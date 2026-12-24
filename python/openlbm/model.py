@@ -726,27 +726,25 @@ class DryLBM:
         and exported by :meth:`to_netcdf` and :meth:`to_xarray`.
         """
         h = self._require_handle()
+        solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        norm_enum = _parse_residual_norm(residual_norm)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
-        f_spec = np.empty(self.state_size, dtype=np.float64)
+        outputs, out_ptrs = self._alloc_grid_outputs()
+        c_info = OpenLBMSolveInfo()
+        c_diag = OpenLBMResidualDiagnostics()
         self._check(
-            self._lib.openlbm_state_grid_to_spec(
-                h, fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                f_spec.ctypes.data_as(_DOUBLE_P),
+            self._lib.openlbm_solve_steady_grid_with_norm(
+                h,
+                fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
+                float(tol), int(max_iter), int(restart), int(solver_enum), int(norm_enum),
+                *out_ptrs,
+                ctypes.byref(c_info),
+                ctypes.byref(c_diag),
             )
         )
-        x_spec, info = self.solve_steady_spec(
-            f_spec,
-            tol=tol,
-            max_iter=max_iter,
-            restart=restart,
-            solver=solver,
-            residual_norm=residual_norm,
-        )
-        grid_out = self.state_spec_to_grid(x_spec)
-        grid_out["info"] = info
-        return grid_out
+        return {**outputs, "info": SolveInfo.from_c(c_info, c_diag, residual_norm=norm_enum)}
 
     def integrate_spec(
         self,
