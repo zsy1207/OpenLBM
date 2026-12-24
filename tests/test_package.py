@@ -328,6 +328,97 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
         assert np.all(np.isfinite(out_data["fields"][var]))
 
 
+def test_cli_integrate_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and writes NetCDF4 output."""
+    import subprocess
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_t10l5.nc"
+        out_nc = tmp_io_dir / "integrated_t10l5.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_nc),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--scheme",
+            "semi_implicit",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
+    assert "Integrated T10L5 (semi_implicit" in proc.stdout
+    assert out_nc.exists() and out_nc.stat().st_size > 0
+    out_data = read_netcdf(out_nc)
+    for var in ("u", "v", "T", "ps"):
+        assert var in out_data["fields"]
+        assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+@pytest.mark.grib
+def test_cli_integrate_grib_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and writes GRIB2 output."""
+    import subprocess
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_grib, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_grib_t10l5.nc"
+        out_grib = tmp_io_dir / "integrated_t10l5.grib2"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_grib),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--scheme",
+            "semi_implicit",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"openlbm integrate (GRIB2) failed: {proc.stderr}\n{proc.stdout}"
+    assert "Integrated T10L5 (semi_implicit" in proc.stdout
+    assert out_grib.exists() and out_grib.stat().st_size > 0
+    out_data = read_grib(out_grib)
+    for var in ("u", "v", "T", "ps"):
+        assert var in out_data["fields"]
+        assert np.all(np.isfinite(out_data["fields"][var]))
+
+
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     """Verify `openlbm solve` exit codes and stderr warnings on non-convergence and convergence."""
     import subprocess
@@ -448,7 +539,6 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     assert conv_nc.exists() and conv_nc.stat().st_size > 0
 
 
-
 @pytest.mark.parametrize(
     ("kwargs", "exc_type", "expected_error"),
     [
@@ -557,4 +647,3 @@ def test_creation_error_thread_local_isolation() -> None:
     assert not errors, f"worker thread failed: {errors}"
     assert results["t1"] == b"truncation must be in [1, 4096]"
     assert results["t2"] == b"nlat must be even and >= T + 1"
-

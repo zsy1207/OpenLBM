@@ -146,15 +146,54 @@ def resolve_openlbm_cli() -> list[str]:
     return [sys.executable, "-m", "openlbm.cli"]
 
 
+def _smoke_official_eccodes(eccodes_mod: object) -> bool:
+    """Verify the official ``eccodes`` Python package can create and release a GRIB2 sample."""
+    h = None
+    try:
+        h = eccodes_mod.codes_grib_new_from_samples("GRIB2")
+        return h is not None
+    finally:
+        if h is not None:
+            eccodes_mod.codes_release(h)
+
+
 def has_eccodes() -> bool:
-    """Return True if the system ecCodes shared library (libeccodes.so) can be loaded."""
-    from openlbm.io import _get_eccodes
+    """Return True if OpenLBM's ecCodes GRIB2 backend can create a GRIB2 sample handle."""
+    try:
+        import openlbm.io as io_mod
+    except Exception:
+        return False
+
+    import_eccodes = getattr(io_mod, "_import_eccodes", None)
+    if callable(import_eccodes):
+        try:
+            return _smoke_official_eccodes(import_eccodes())
+        except Exception:
+            return False
+
+    get_eccodes = getattr(io_mod, "_get_eccodes", None)
+    if callable(get_eccodes):
+        h = None
+        ec = None
+        try:
+            ec = get_eccodes()
+            h = ec.lib.codes_grib_handle_new_from_samples(None, b"GRIB2")
+            return bool(h)
+        except (ImportError, OSError, RuntimeError):
+            return False
+        finally:
+            if h and ec is not None:
+                try:
+                    ec.lib.codes_handle_delete(h)
+                except Exception:
+                    pass
 
     try:
-        _get_eccodes()
-    except (ImportError, OSError):
+        import eccodes
+
+        return _smoke_official_eccodes(eccodes)
+    except Exception:
         return False
-    return True
 
 
 def _is_truthy_env(name: str) -> bool:
@@ -163,7 +202,7 @@ def _is_truthy_env(name: str) -> bool:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Skip @pytest.mark.grib tests when libeccodes.so is absent, unless strictly required."""
+    """Skip @pytest.mark.grib tests when ecCodes is absent, unless strictly required."""
     if _is_truthy_env("OPENLBM_REQUIRE_ECCODES"):
         return
 
@@ -175,7 +214,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         return
 
     skip_grib = pytest.mark.skip(
-        reason="libeccodes.so not available (set OPENLBM_REQUIRE_ECCODES=1 or pass -m grib to require)"
+        reason="ecCodes not available (set OPENLBM_REQUIRE_ECCODES=1 or pass -m grib to require)"
     )
     for item in items:
         if item.get_closest_marker("grib") is not None:
