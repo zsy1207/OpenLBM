@@ -6,7 +6,6 @@ import ctypes
 import ctypes.util
 import os
 from enum import IntEnum
-from functools import lru_cache
 from pathlib import Path
 
 
@@ -244,13 +243,15 @@ class OpenLBMLib:
         lib.openlbm_integrate_grid.restype = c_i
 
 
-@lru_cache(maxsize=1)
-def _get_default_lib() -> OpenLBMLib:
-    return OpenLBMLib()
+_LIB_CACHE: dict[str, OpenLBMLib] = {}
 
 
 def get_lib(lib_path: str | Path | None = None) -> OpenLBMLib:
     """Return a cached :class:`OpenLBMLib` instance."""
     if lib_path is not None:
         return OpenLBMLib(lib_path)
-    return _get_default_lib()
+    lib = _LIB_CACHE.get("default")
+    if lib is None:
+        lib = OpenLBMLib()
+        _LIB_CACHE["default"] = lib
+    return lib

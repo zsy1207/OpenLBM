@@ -32,17 +32,18 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from legacy_baseline import (
-    LEGACY_SPECS,
-    get_peak_rss_mb,
-    project_legacy_dgesv,
-    run_dense_lu_probe,
-)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PYTHON_DIR = REPO_ROOT / "python"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
+
+from legacy_baseline import (  # noqa: E402
+    LEGACY_SPECS,
+    get_peak_rss_mb,
+    project_legacy_dgesv,
+    run_dense_lu_probe,
+)
 
 REQUIRED_REL_RESIDUAL = 1e-8
 
@@ -334,10 +335,10 @@ def _run_subprocess_json(
             f"Subprocess failed (rc={proc.returncode}): {' '.join(cmd)}\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
-    for raw_line in reversed(proc.stdout.splitlines()):
-        line = raw_line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            return json.loads(line)
+    for line in reversed(proc.stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            return json.loads(stripped)
     raise RuntimeError(f"Could not parse JSON output from worker:\n{proc.stdout}")
 
 
@@ -392,10 +393,7 @@ def collect_host_info() -> dict[str, Any]:
                 cpu_model = line.split(":", 1)[1].strip()
                 break
     mem_total_gib = 0.0
-    with (
-        contextlib.suppress(OSError, ValueError),
-        open("/proc/meminfo", encoding="utf-8") as f,
-    ):
+    with contextlib.suppress(OSError, ValueError), open("/proc/meminfo", encoding="utf-8") as f:
         for line in f:
             if line.startswith("MemTotal:"):
                 kb = float(line.split()[1])
