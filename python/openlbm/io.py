@@ -808,6 +808,12 @@ def write_grib(
 ) -> Path:
     """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
 
+    Note that GRIB2 encodes full-level ``sigma`` coordinates only and does not
+    store ``sigma_half`` interfaces or ``vertical_scheme`` metadata. Use
+    :func:`write_netcdf` or :func:`to_xarray` for lossless vertical-grid
+    round-trips, or pass ``vertical_scheme`` / ``sigma_half`` explicitly when
+    loading via :meth:`DryLBM.from_grib`.
+
     Parameters
     ----------
     path : str or Path

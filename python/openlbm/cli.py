@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+import warnings
 from pathlib import Path
+
+import numpy as np
 
 from . import __version__
 from .io import read_grib, read_netcdf, write_grib, write_netcdf
-from .model import DryLBM
+from .model import DryLBM, _midpoint_sigma_half_tb
 
 
 def _positive_finite_float(value: str) -> float:
@@ -32,6 +35,26 @@ def _read_any(path: Path):
 
 def _write_any(path: Path, data):
     if _is_grib(path):
+        attrs = data.get("attrs") or {}
+        vscheme = attrs.get("vertical_scheme")
+        is_non_legacy = vscheme is not None and str(vscheme).strip().lower() != "legacy_midpoint"
+        sh = data.get("sigma_half")
+        sigma = data.get("sigma")
+        has_non_midpoint = False
+        if sh is not None and sigma is not None:
+            sh_arr = np.asarray(sh, dtype=np.float64)
+            sh_tb = sh_arr[::-1] if (sh_arr.size >= 2 and sh_arr[0] > sh_arr[-1]) else sh_arr
+            has_non_midpoint = not np.allclose(
+                sh_tb, _midpoint_sigma_half_tb(sigma), atol=1e-12, rtol=0.0
+            )
+        if is_non_legacy or has_non_midpoint:
+            warnings.warn(
+                "GRIB2 output does not store vertical_scheme or sigma_half interfaces; "
+                "pass vertical_scheme / sigma_half explicitly when importing from GRIB2, "
+                "or use NetCDF4 for lossless vertical-grid round-trips.",
+                UserWarning,
+                stacklevel=2,
+            )
         write_grib(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
     else:
         write_netcdf(
@@ -41,6 +64,11 @@ def _write_any(path: Path, data):
             sigma_half=data.get("sigma_half"),
             lat=data["lat"],
             lon=data["lon"],
+            attrs=(
+                {"vertical_scheme": data["attrs"]["vertical_scheme"]}
+                if (data.get("attrs") or {}).get("vertical_scheme") is not None
+                else None
+            ),
         )
 
 

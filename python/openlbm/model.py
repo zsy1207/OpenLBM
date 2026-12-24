@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +74,18 @@ class SolveInfo:
         )
 
 
+def _midpoint_sigma_half_tb(sigma: np.ndarray) -> np.ndarray:
+    """Return top-to-bottom ascending arithmetic-midpoint half-levels for full sigma."""
+    s = np.asarray(sigma, dtype=np.float64)
+    s_tb = s[::-1] if (s.size >= 2 and s[0] > s[-1]) else s
+    out = np.empty(s_tb.size + 1, dtype=np.float64)
+    out[0] = 0.0
+    out[-1] = 1.0
+    if s_tb.size > 1:
+        out[1:-1] = 0.5 * (s_tb[:-1] + s_tb[1:])
+    return out
+
+
 def _parse_vertical_scheme(value: VerticalScheme | int | str) -> VerticalScheme:
     """Parse a VerticalScheme enum, integer code, or case-insensitive name."""
     if isinstance(value, VerticalScheme):
@@ -112,7 +125,11 @@ class DryLBM:
         Custom 1D half-level sigma interfaces of length ``nlev + 1`` with
         endpoints ``0.0`` and ``1.0`` strictly bracketing every full level.
     vertical_scheme : VerticalScheme or int, default VerticalScheme.SIMMONS_BURRIDGE
-        Vertical sigma-coordinate discretization scheme.
+        Vertical sigma-coordinate discretization scheme. Fresh models default
+        to ``VerticalScheme.SIMMONS_BURRIDGE`` (Simmons & Burridge 1981 Eq. 3.11,
+        with exact CCSR/NIES L20 interfaces when ``nlev == 20``); pass
+        ``VerticalScheme.LEGACY_MIDPOINT`` to reproduce v0.1 arithmetic-midpoint
+        discretization.
     hdiff_order : int, optional
         Hyper-diffusion order ``p`` in ``-nu * (n(n+1)/a^2)^p``.
     hdiff_efold_sec : float, optional
@@ -224,7 +241,7 @@ class DryLBM:
             detail = raw.decode("utf-8", errors="replace") if raw else ""
             if sigma_half is not None and "sigma_half" in detail:
                 raise ValueError(f"Invalid sigma_half configuration: {detail}")
-            msg = f"openlbm_create_v2 failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
+            msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
             if detail:
                 msg = f"{msg}: {detail}"
             raise RuntimeError(msg)
@@ -692,8 +709,14 @@ class DryLBM:
                 init_kwargs["sigma_half"] = sh_arr
 
         attrs = data.get("attrs") or {}
-        if "vertical_scheme" not in init_kwargs and "vertical_scheme" in attrs:
-            init_kwargs["vertical_scheme"] = _parse_vertical_scheme(attrs["vertical_scheme"])
+        if "vertical_scheme" not in init_kwargs:
+            if "vertical_scheme" in attrs:
+                init_kwargs["vertical_scheme"] = _parse_vertical_scheme(attrs["vertical_scheme"])
+            else:
+                # Legacy v0.1 NetCDF files, external datasets without vertical_scheme
+                # metadata, and GRIB2 files default to LEGACY_MIDPOINT so existing
+                # artifacts are never silently reinterpreted under Simmons-Burridge.
+                init_kwargs["vertical_scheme"] = VerticalScheme.LEGACY_MIDPOINT
 
         model = cls(
             truncation=truncation,
@@ -740,7 +763,13 @@ class DryLBM:
         truncation: int | None = None,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file."""
+        """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
+
+        Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
+        present. Files without a ``vertical_scheme`` attribute (e.g. legacy v0.1
+        NetCDF files) default to :attr:`VerticalScheme.LEGACY_MIDPOINT`; pass
+        ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE`` explicitly to migrate.
+        """
         return cls._from_io_dict(read_netcdf(path), truncation=truncation, **kwargs)
 
     @classmethod
@@ -751,7 +780,14 @@ class DryLBM:
         truncation: int | None = None,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file."""
+        """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
+
+        GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme`` or
+        ``sigma_half``), so imports default to :attr:`VerticalScheme.LEGACY_MIDPOINT`
+        with arithmetic-midpoint interfaces. Pass ``vertical_scheme=...`` and/or
+        ``sigma_half=...`` explicitly when importing non-legacy or custom-interface
+        models.
+        """
         return cls._from_io_dict(read_grib(path), truncation=truncation, **kwargs)
 
     @classmethod
@@ -762,7 +798,13 @@ class DryLBM:
         truncation: int | None = None,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
+        """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
+
+        Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
+        present. Datasets without a ``vertical_scheme`` attribute default to
+        :attr:`VerticalScheme.LEGACY_MIDPOINT`; pass ``vertical_scheme=...``
+        explicitly to override.
+        """
         return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
 
     def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -854,6 +896,39 @@ class DryLBM:
             attrs=meta,
         )
 
+    def _warn_if_grib_nonroundtrippable(self) -> None:
+        sh_tb = (
+            self.sigma_half[::-1]
+            if self.sigma_half[0] > self.sigma_half[-1]
+            else self.sigma_half
+        )
+        midpoint_tb = _midpoint_sigma_half_tb(self.sigma)
+        has_non_midpoint_interfaces = not np.allclose(
+            sh_tb, midpoint_tb, atol=1e-12, rtol=0.0
+        )
+        is_non_legacy_scheme = self.vertical_scheme != VerticalScheme.LEGACY_MIDPOINT
+
+        if has_non_midpoint_interfaces or is_non_legacy_scheme:
+            lost: list[str] = []
+            reimport_args: list[str] = []
+            if is_non_legacy_scheme:
+                lost.append(f"vertical_scheme={self.vertical_scheme.name.lower()!r}")
+                reimport_args.append(
+                    f"vertical_scheme=VerticalScheme.{self.vertical_scheme.name}"
+                )
+            if has_non_midpoint_interfaces:
+                lost.append("non-midpoint sigma_half interfaces")
+                reimport_args.append("sigma_half=...")
+            warnings.warn(
+                f"GRIB2 output does not store {' or '.join(lost)}; reloading via "
+                f"DryLBM.from_grib() defaults to VerticalScheme.LEGACY_MIDPOINT with "
+                f"arithmetic-midpoint interfaces. Pass {', '.join(reimport_args)} "
+                f"explicitly on import, or use to_netcdf()/to_xarray() for lossless "
+                f"vertical-grid round-trips.",
+                UserWarning,
+                stacklevel=3,
+            )
+
     def to_grib(
         self,
         path: str | Path,
@@ -861,7 +936,15 @@ class DryLBM:
         *,
         bits_per_value: int = 24,
     ) -> Path:
-        """Write model output (or current basic state) to a GRIB2 file."""
+        """Write model output (or current basic state) to a GRIB2 file.
+
+        Emits a :class:`UserWarning` when the model uses a non-legacy
+        ``vertical_scheme`` or non-midpoint ``sigma_half`` interfaces, since
+        GRIB2 stores only full-level ``sigma`` values. Pass ``vertical_scheme``
+        and/or ``sigma_half`` explicitly to :meth:`from_grib`, or use
+        :meth:`to_netcdf` / :meth:`to_xarray` for lossless round-trips.
+        """
+        self._warn_if_grib_nonroundtrippable()
         fields = self._extract_array_fields(result)
         return write_grib(
             path,
