@@ -366,25 +366,19 @@ std::size_t Grid::memory_bytes() const noexcept {
         + vbytes(eps_offset) + vbytes(eps_table);
 }
 
-Config Config::make_default(int truncation, int nlev) {
-    Config cfg;
-    cfg.truncation = truncation;
-    cfg.nlat = 0;
-    cfg.nlon = 0;
-    cfg.nlev = nlev;
-    cfg.sigma = default_sigma_levels(nlev);
-
+void Config::populate_default_damping() {
     // Textbook LBM linear damping profiles (Watanabe & Kimoto 2000):
     // - Strong PBL friction & thermal damping near surface (sigma > 0.85, ~1 day)
     // - Weak free-tropospheric damping (~20 days for momentum, ~15 days for T)
     // - Upper stratospheric sponge layer (sigma < 0.05, ~2 days)
     constexpr double kDay = 86400.0;
-    cfg.rayleigh_vor.resize(static_cast<std::size_t>(nlev));
-    cfg.rayleigh_div.resize(static_cast<std::size_t>(nlev));
-    cfg.newtonian_T.resize(static_cast<std::size_t>(nlev));
+    const std::size_t n = sigma.size();
+    rayleigh_vor.resize(n);
+    rayleigh_div.resize(n);
+    newtonian_T.resize(n);
 
-    for (int k = 0; k < nlev; ++k) {
-        const double s = cfg.sigma[static_cast<std::size_t>(k)];
+    for (std::size_t k = 0; k < n; ++k) {
+        const double s = sigma[k];
         // Smooth boundary-layer ramp + free-troposphere baseline + top sponge
         double pbl = (s > 0.70) ? std::pow((s - 0.70) / 0.30, 2.0) : 0.0;
         double top = (s < 0.06) ? std::pow((0.06 - s) / 0.06, 2.0) : 0.0;
@@ -396,11 +390,20 @@ Config Config::make_default(int truncation, int nlev) {
             + pbl * (1.0 / (1.0 * kDay))
             + top * (1.0 / (2.0 * kDay));
 
-        cfg.rayleigh_vor[static_cast<std::size_t>(k)] = rate_mom;
-        cfg.rayleigh_div[static_cast<std::size_t>(k)] = rate_mom;
-        cfg.newtonian_T[static_cast<std::size_t>(k)] = rate_T;
+        rayleigh_vor[k] = rate_mom;
+        rayleigh_div[k] = rate_mom;
+        newtonian_T[k] = rate_T;
     }
+}
 
+Config Config::make_default(int truncation, int nlev) {
+    Config cfg;
+    cfg.truncation = truncation;
+    cfg.nlat = 0;
+    cfg.nlon = 0;
+    cfg.nlev = nlev;
+    cfg.sigma = default_sigma_levels(nlev);
+    cfg.populate_default_damping();
     return cfg;
 }
 

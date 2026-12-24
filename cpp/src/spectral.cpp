@@ -292,20 +292,12 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     }
 }
 
-void SpectralTransform::fft_forward_pair(
-    const double* __restrict__ in_n,
-    const double* __restrict__ in_s,
+template <bool Inverse>
+void SpectralTransform::fft_radix2_butterflies(
     double* __restrict__ tmp_re,
     double* __restrict__ tmp_im
 ) const noexcept {
     const int N = nlon_;
-    const int* __restrict__ br = bitrev_.data();
-    for (int i = 0; i < N; ++i) {
-        const int r = br[i];
-        tmp_re[i] = in_n[r];
-        tmp_im[i] = in_s[r];
-    }
-
     const double* __restrict__ tw_re = twiddle_re_.data();
     const double* __restrict__ tw_im = twiddle_im_.data();
     for (int len = 2; len <= N; len <<= 1) {
@@ -315,7 +307,12 @@ void SpectralTransform::fft_forward_pair(
             for (int j = 0; j < half; ++j) {
                 const int tw = j * step;
                 const double wr = tw_re[tw];
-                const double wi = tw_im[tw];
+                double wi;
+                if constexpr (Inverse) {
+                    wi = -tw_im[tw];
+                } else {
+                    wi = tw_im[tw];
+                }
                 const int u = i + j;
                 const int v = u + half;
                 const double vr = tmp_re[v] * wr - tmp_im[v] * wi;
@@ -329,6 +326,22 @@ void SpectralTransform::fft_forward_pair(
     }
 }
 
+void SpectralTransform::fft_forward_pair(
+    const double* __restrict__ in_n,
+    const double* __restrict__ in_s,
+    double* __restrict__ tmp_re,
+    double* __restrict__ tmp_im
+) const noexcept {
+    const int N = nlon_;
+    const int* __restrict__ br = bitrev_.data();
+    for (int i = 0; i < N; ++i) {
+        const int r = br[i];
+        tmp_re[i] = in_n[r];
+        tmp_im[i] = in_s[r];
+    }
+    fft_radix2_butterflies<false>(tmp_re, tmp_im);
+}
+
 void SpectralTransform::fft_inverse_pair(
     double* __restrict__ tmp_re,
     double* __restrict__ tmp_im,
@@ -336,27 +349,7 @@ void SpectralTransform::fft_inverse_pair(
     double* __restrict__ out_s
 ) const noexcept {
     const int N = nlon_;
-    const double* __restrict__ tw_re = twiddle_re_.data();
-    const double* __restrict__ tw_im = twiddle_im_.data();
-    for (int len = 2; len <= N; len <<= 1) {
-        const int half = len >> 1;
-        const int step = N / len;
-        for (int i = 0; i < N; i += len) {
-            for (int j = 0; j < half; ++j) {
-                const int tw = j * step;
-                const double wr = tw_re[tw];
-                const double wi = -tw_im[tw];
-                const int u = i + j;
-                const int v = u + half;
-                const double vr = tmp_re[v] * wr - tmp_im[v] * wi;
-                const double vi = tmp_re[v] * wi + tmp_im[v] * wr;
-                tmp_re[v] = tmp_re[u] - vr;
-                tmp_im[v] = tmp_im[u] - vi;
-                tmp_re[u] += vr;
-                tmp_im[u] += vi;
-            }
-        }
-    }
+    fft_radix2_butterflies<true>(tmp_re, tmp_im);
 
     if (out_n) {
         std::copy_n(tmp_re, static_cast<std::size_t>(N), out_n);
@@ -364,6 +357,108 @@ void SpectralTransform::fft_inverse_pair(
     if (out_s) {
         std::copy_n(tmp_im, static_cast<std::size_t>(N), out_s);
     }
+}
+
+void SpectralTransform::fft_forward_row(
+    int jh,
+    double w,
+    const double* __restrict__ grid_in,
+    double* __restrict__ tr,
+    double* __restrict__ ti,
+    double* __restrict__ s_re,
+    double* __restrict__ s_im,
+    double* __restrict__ a_re,
+    double* __restrict__ a_im
+) const noexcept {
+    const int N = nlon_;
+    const int nh = nh_;
+    const int jn = nlat_ - 1 - jh;
+    const int js = jh;
+    fft_forward_pair(
+        grid_in + static_cast<std::size_t>(jn) * N,
+        grid_in + static_cast<std::size_t>(js) * N,
+        tr,
+        ti
+    );
+    const double w05 = 0.5 * w;
+
+    // m = 0 (real)
+    s_re[jh] = w * (tr[0] + ti[0]);
+    a_re[jh] = w * (tr[0] - ti[0]);
+
+    for (int m = 1; m <= T_; ++m) {
+        const double a = tr[m];
+        const double b = ti[m];
+        const double c = tr[N - m];
+        const double d = ti[N - m];
+        const double ac = a + c;
+        const double bd = b + d;
+        const double b_d = b - d;
+        const double c_a = c - a;
+        const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
+        s_re[off] = w05 * (ac + bd);
+        a_re[off] = w05 * (ac - bd);
+        s_im[off] = w05 * (b_d + c_a);
+        a_im[off] = w05 * (b_d - c_a);
+    }
+}
+
+template <bool Scaled>
+void SpectralTransform::fft_inverse_row(
+    int jh,
+    double scale,
+    const double* __restrict__ s_re,
+    const double* __restrict__ s_im,
+    const double* __restrict__ a_re,
+    const double* __restrict__ a_im,
+    double* __restrict__ tr,
+    double* __restrict__ ti,
+    double* __restrict__ grid_out
+) const noexcept {
+    const int N = nlon_;
+    const int nh = nh_;
+    const int jn = nlat_ - 1 - jh;
+    const int js = jh;
+    const int* __restrict__ br = bitrev_.data();
+
+    std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
+    std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
+
+    if constexpr (Scaled) {
+        tr[br[0]] = scale * (s_re[jh] + a_re[jh]);
+        ti[br[0]] = scale * (s_re[jh] - a_re[jh]);
+    } else {
+        (void)scale;
+        tr[br[0]] = s_re[jh] + a_re[jh];
+        ti[br[0]] = s_re[jh] - a_re[jh];
+    }
+
+    for (int m = 1; m <= T_; ++m) {
+        const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
+        double xnr = s_re[off] + a_re[off];
+        double xsr = s_re[off] - a_re[off];
+        double xni = s_im[off] + a_im[off];
+        double xsi = s_im[off] - a_im[off];
+        if constexpr (Scaled) {
+            xnr *= scale;
+            xsr *= scale;
+            xni *= scale;
+            xsi *= scale;
+        }
+        const int bp = br[m];
+        const int bn = br[N - m];
+        tr[bp] = xnr - xsi;
+        ti[bp] = xni + xsr;
+        tr[bn] = xnr + xsi;
+        ti[bn] = -xni + xsr;
+    }
+
+    fft_inverse_pair(
+        tr,
+        ti,
+        grid_out + static_cast<std::size_t>(jn) * N,
+        grid_out + static_cast<std::size_t>(js) * N
+    );
 }
 
 void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
@@ -382,36 +477,8 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
 
     // Paired NH+SH forward FFT -> directly populate weighted symmetric/antisymmetric arrays [m * nh + jh]
     for (int jh = 0; jh < nh; ++jh) {
-        const int jn = nlat_ - 1 - jh;
-        const int js = jh;
-        fft_forward_pair(
-            grid_in + static_cast<std::size_t>(jn) * N,
-            grid_in + static_cast<std::size_t>(js) * N,
-            tr,
-            ti
-        );
         const double w = w_half_nh_[static_cast<std::size_t>(jh)] * inv_n;
-        const double w05 = 0.5 * w;
-
-        // m = 0 (real)
-        s_re[jh] = w * (tr[0] + ti[0]);
-        a_re[jh] = w * (tr[0] - ti[0]);
-
-        for (int m = 1; m <= T_; ++m) {
-            const double a = tr[m];
-            const double b = ti[m];
-            const double c = tr[N - m];
-            const double d = ti[N - m];
-            const double ac = a + c;
-            const double bd = b + d;
-            const double b_d = b - d;
-            const double c_a = c - a;
-            const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-            s_re[off] = w05 * (ac + bd);
-            a_re[off] = w05 * (ac - bd);
-            s_im[off] = w05 * (b_d + c_a);
-            a_im[off] = w05 * (b_d - c_a);
-        }
+        fft_forward_row(jh, w, grid_in, tr, ti, s_re, s_im, a_re, a_im);
     }
 
     // Legendre integration (unit-stride over jh = 0..nh-1 for NEON SIMD)
@@ -479,7 +546,6 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
 void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __restrict__ grid_out) const {
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
-    const int N = nlon_;
     const int nh = nh_;
 
     double* __restrict__ s_re = sc.sA_re.data();
@@ -548,35 +614,9 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
 
     double* __restrict__ tr = sc.tmp_re.data();
     double* __restrict__ ti = sc.tmp_im.data();
-    const int* __restrict__ br = bitrev_.data();
 
     for (int jh = 0; jh < nh; ++jh) {
-        const int jn = nlat_ - 1 - jh;
-        const int js = jh;
-        std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
-        std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
-
-        tr[br[0]] = s_re[jh] + a_re[jh];
-        ti[br[0]] = s_re[jh] - a_re[jh];
-        for (int m = 1; m <= T_; ++m) {
-            const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-            const double xnr = s_re[off] + a_re[off];
-            const double xsr = s_re[off] - a_re[off];
-            const double xni = s_im[off] + a_im[off];
-            const double xsi = s_im[off] - a_im[off];
-            const int bp = br[m];
-            const int bn = br[N - m];
-            tr[bp] = xnr - xsi;
-            ti[bp] = xni + xsr;
-            tr[bn] = xnr + xsi;
-            ti[bn] = -xni + xsr;
-        }
-        fft_inverse_pair(
-            tr,
-            ti,
-            grid_out + static_cast<std::size_t>(jn) * N,
-            grid_out + static_cast<std::size_t>(js) * N
-        );
+        fft_inverse_row<false>(jh, 1.0, s_re, s_im, a_re, a_im, tr, ti, grid_out);
     }
 }
 
@@ -614,7 +654,6 @@ void SpectralTransform::grad_2d(
     if (!df_dx && !df_dy) return;
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
-    const int N = nlon_;
     const int nh = nh_;
 
     double* __restrict__ sx_re = sc.sA_re.data();
@@ -710,61 +749,16 @@ void SpectralTransform::grad_2d(
 
     double* __restrict__ tr = sc.tmp_re.data();
     double* __restrict__ ti = sc.tmp_im.data();
-    const int* __restrict__ br = bitrev_.data();
 
     for (int jh = 0; jh < nh; ++jh) {
-        const int jn = nlat_ - 1 - jh;
-        const int js = jh;
         const double fac = inv_a_cos_nh_[static_cast<std::size_t>(jh)];
 
         if (df_dx) {
-            std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
-            std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
-            for (int m = 1; m <= T_; ++m) {
-                const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-                const double xnr = fac * (sx_re[off] + ax_re[off]);
-                const double xsr = fac * (sx_re[off] - ax_re[off]);
-                const double xni = fac * (sx_im[off] + ax_im[off]);
-                const double xsi = fac * (sx_im[off] - ax_im[off]);
-                const int bp = br[m];
-                const int bn = br[N - m];
-                tr[bp] = xnr - xsi;
-                ti[bp] = xni + xsr;
-                tr[bn] = xnr + xsi;
-                ti[bn] = -xni + xsr;
-            }
-            fft_inverse_pair(
-                tr,
-                ti,
-                df_dx + static_cast<std::size_t>(jn) * N,
-                df_dx + static_cast<std::size_t>(js) * N
-            );
+            fft_inverse_row<true>(jh, fac, sx_re, sx_im, ax_re, ax_im, tr, ti, df_dx);
         }
 
         if (df_dy) {
-            std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
-            std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
-            tr[br[0]] = fac * (sy_re[jh] + ay_re[jh]);
-            ti[br[0]] = fac * (sy_re[jh] - ay_re[jh]);
-            for (int m = 1; m <= T_; ++m) {
-                const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-                const double xnr = fac * (sy_re[off] + ay_re[off]);
-                const double xsr = fac * (sy_re[off] - ay_re[off]);
-                const double xni = fac * (sy_im[off] + ay_im[off]);
-                const double xsi = fac * (sy_im[off] - ay_im[off]);
-                const int bp = br[m];
-                const int bn = br[N - m];
-                tr[bp] = xnr - xsi;
-                ti[bp] = xni + xsr;
-                tr[bn] = xnr + xsi;
-                ti[bn] = -xni + xsr;
-            }
-            fft_inverse_pair(
-                tr,
-                ti,
-                df_dy + static_cast<std::size_t>(jn) * N,
-                df_dy + static_cast<std::size_t>(js) * N
-            );
+            fft_inverse_row<true>(jh, fac, sy_re, sy_im, ay_re, ay_im, tr, ti, df_dy);
         }
     }
 }
@@ -777,7 +771,6 @@ void SpectralTransform::vordiv_to_uv_2d(
 ) const {
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
-    const int N = nlon_;
     const int nh = nh_;
 
     double* __restrict__ su_re = sc.sA_re.data();
@@ -902,62 +895,13 @@ void SpectralTransform::vordiv_to_uv_2d(
 
     double* __restrict__ tr = sc.tmp_re.data();
     double* __restrict__ ti = sc.tmp_im.data();
-    const int* __restrict__ br = bitrev_.data();
 
     for (int jh = 0; jh < nh; ++jh) {
-        const int jn = nlat_ - 1 - jh;
-        const int js = jh;
         const double fac = inv_a_cos_nh_[static_cast<std::size_t>(jh)];
 
-        // Inverse paired FFT for u
-        std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
-        std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
-        tr[br[0]] = fac * (su_re[jh] + au_re[jh]);
-        ti[br[0]] = fac * (su_re[jh] - au_re[jh]);
-        for (int m = 1; m <= T_; ++m) {
-            const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-            const double xnr = fac * (su_re[off] + au_re[off]);
-            const double xsr = fac * (su_re[off] - au_re[off]);
-            const double xni = fac * (su_im[off] + au_im[off]);
-            const double xsi = fac * (su_im[off] - au_im[off]);
-            const int bp = br[m];
-            const int bn = br[N - m];
-            tr[bp] = xnr - xsi;
-            ti[bp] = xni + xsr;
-            tr[bn] = xnr + xsi;
-            ti[bn] = -xni + xsr;
-        }
-        fft_inverse_pair(
-            tr,
-            ti,
-            u_grid + static_cast<std::size_t>(jn) * N,
-            u_grid + static_cast<std::size_t>(js) * N
-        );
-
-        // Inverse paired FFT for v
-        std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
-        std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
-        tr[br[0]] = fac * (sv_re[jh] + av_re[jh]);
-        ti[br[0]] = fac * (sv_re[jh] - av_re[jh]);
-        for (int m = 1; m <= T_; ++m) {
-            const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-            const double xnr = fac * (sv_re[off] + av_re[off]);
-            const double xsr = fac * (sv_re[off] - av_re[off]);
-            const double xni = fac * (sv_im[off] + av_im[off]);
-            const double xsi = fac * (sv_im[off] - av_im[off]);
-            const int bp = br[m];
-            const int bn = br[N - m];
-            tr[bp] = xnr - xsi;
-            ti[bp] = xni + xsr;
-            tr[bn] = xnr + xsi;
-            ti[bn] = -xni + xsr;
-        }
-        fft_inverse_pair(
-            tr,
-            ti,
-            v_grid + static_cast<std::size_t>(jn) * N,
-            v_grid + static_cast<std::size_t>(js) * N
-        );
+        // Inverse paired FFT for u and v
+        fft_inverse_row<true>(jh, fac, su_re, su_im, au_re, au_im, tr, ti, u_grid);
+        fft_inverse_row<true>(jh, fac, sv_re, sv_im, av_re, av_im, tr, ti, v_grid);
     }
 }
 
@@ -1009,60 +953,11 @@ void SpectralTransform::curl_div_2d(
     double* __restrict__ ti = sc.tmp_im.data();
 
     for (int jh = 0; jh < nh; ++jh) {
-        const int jn = nlat_ - 1 - jh;
-        const int js = jh;
         const double w = w_vec_nh_[static_cast<std::size_t>(jh)] * inv_n;
-        const double w05 = 0.5 * w;
 
-        // Forward paired FFT for A
-        fft_forward_pair(
-            A_grid + static_cast<std::size_t>(jn) * N,
-            A_grid + static_cast<std::size_t>(js) * N,
-            tr,
-            ti
-        );
-        sA_re[jh] = w * (tr[0] + ti[0]);
-        aA_re[jh] = w * (tr[0] - ti[0]);
-        for (int m = 1; m <= T_; ++m) {
-            const double a = tr[m];
-            const double b = ti[m];
-            const double c = tr[N - m];
-            const double d = ti[N - m];
-            const double ac = a + c;
-            const double bd = b + d;
-            const double b_d = b - d;
-            const double c_a = c - a;
-            const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-            sA_re[off] = w05 * (ac + bd);
-            aA_re[off] = w05 * (ac - bd);
-            sA_im[off] = w05 * (b_d + c_a);
-            aA_im[off] = w05 * (b_d - c_a);
-        }
-
-        // Forward paired FFT for B
-        fft_forward_pair(
-            B_grid + static_cast<std::size_t>(jn) * N,
-            B_grid + static_cast<std::size_t>(js) * N,
-            tr,
-            ti
-        );
-        sB_re[jh] = w * (tr[0] + ti[0]);
-        aB_re[jh] = w * (tr[0] - ti[0]);
-        for (int m = 1; m <= T_; ++m) {
-            const double a = tr[m];
-            const double b = ti[m];
-            const double c = tr[N - m];
-            const double d = ti[N - m];
-            const double ac = a + c;
-            const double bd = b + d;
-            const double b_d = b - d;
-            const double c_a = c - a;
-            const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-            sB_re[off] = w05 * (ac + bd);
-            aB_re[off] = w05 * (ac - bd);
-            sB_im[off] = w05 * (b_d + c_a);
-            aB_im[off] = w05 * (b_d - c_a);
-        }
+        // Forward paired FFT for A and B
+        fft_forward_row(jh, w, A_grid, tr, ti, sA_re, sA_im, aA_re, aA_im);
+        fft_forward_row(jh, w, B_grid, tr, ti, sB_re, sB_im, aB_re, aB_im);
     }
 
     auto run_quadrature = [&]<bool DoCurl, bool DoDiv>() {

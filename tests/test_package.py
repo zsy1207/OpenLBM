@@ -105,6 +105,98 @@ def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:
         _ = model.memory_bytes
 
 
+def _expected_default_damping(sigma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    day = 86400.0
+    s = np.asarray(sigma, dtype=np.float64)
+    pbl = np.where(s > 0.70, ((s - 0.70) / 0.30) ** 2, 0.0)
+    top = np.where(s < 0.06, ((0.06 - s) / 0.06) ** 2, 0.0)
+    rate_mom = (1.0 / (20.0 * day)) + pbl * (1.0 / (1.0 * day)) + top * (1.0 / (2.0 * day))
+    rate_T = (1.0 / (15.0 * day)) + pbl * (1.0 / (1.0 * day)) + top * (1.0 / (2.0 * day))
+    return rate_mom, rate_mom.copy(), rate_T
+
+
+def test_custom_sigma_default_damping_ascending_descending_and_stretched() -> None:
+    sigma_asc = np.linspace(0.05, 0.95, 10)
+    sigma_desc = sigma_asc[::-1].copy()
+
+    with DryLBM(truncation=5, nlev=10, sigma=sigma_asc) as m_asc, DryLBM(
+        truncation=5, nlev=10, sigma=sigma_desc
+    ) as m_desc:
+        d_asc = m_asc.get_damping_profiles()
+        d_desc = m_desc.get_damping_profiles()
+        exp_vor, exp_div, exp_T = _expected_default_damping(sigma_asc)
+
+        for key, exp in (
+            ("rayleigh_vor", exp_vor),
+            ("rayleigh_div", exp_div),
+            ("newtonian_T", exp_T),
+        ):
+            np.testing.assert_allclose(d_asc[key], exp, rtol=1e-13, atol=1e-18)
+            np.testing.assert_allclose(d_desc[key], exp[::-1], rtol=1e-13, atol=1e-18)
+            np.testing.assert_allclose(d_asc[key], d_desc[key][::-1], rtol=1e-13, atol=1e-18)
+
+        # Boundary layer (sigma=0.95) must have stronger damping than free troposphere (sigma=0.55)
+        assert d_asc["newtonian_T"][-1] > 10.0 * d_asc["newtonian_T"][5]
+        assert d_desc["newtonian_T"][0] > 10.0 * d_desc["newtonian_T"][4]
+
+    sigma_stretched = np.array([0.01, 0.03, 0.055, 0.15, 0.40, 0.65, 0.75, 0.88, 0.96, 0.99])
+    with DryLBM(truncation=5, nlev=10, sigma=sigma_stretched) as m_str:
+        d_str = m_str.get_damping_profiles()
+        exp_vor, exp_div, exp_T = _expected_default_damping(sigma_stretched)
+        np.testing.assert_allclose(d_str["rayleigh_vor"], exp_vor, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d_str["rayleigh_div"], exp_div, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d_str["newtonian_T"], exp_T, rtol=1e-13, atol=1e-18)
+
+
+def test_custom_sigma_partial_damping_overrides() -> None:
+    sigma = np.linspace(0.05, 0.95, 10)
+    exp_vor, exp_div, exp_T = _expected_default_damping(sigma)
+    custom_vor = np.full(10, 1.0 / (5.0 * 86400.0))
+    custom_div = np.full(10, 1.0 / (7.0 * 86400.0))
+    custom_T = np.full(10, 1.0 / (9.0 * 86400.0))
+
+    with DryLBM(truncation=5, nlev=10, sigma=sigma, rayleigh_vor=custom_vor) as m1:
+        d1 = m1.get_damping_profiles()
+        np.testing.assert_allclose(d1["rayleigh_vor"], custom_vor, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d1["rayleigh_div"], exp_div, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d1["newtonian_T"], exp_T, rtol=1e-13, atol=1e-18)
+
+    with DryLBM(
+        truncation=5, nlev=10, sigma=sigma, rayleigh_div=custom_div, newtonian_T=custom_T
+    ) as m2:
+        d2 = m2.get_damping_profiles()
+        np.testing.assert_allclose(d2["rayleigh_vor"], exp_vor, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d2["rayleigh_div"], custom_div, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d2["newtonian_T"], custom_T, rtol=1e-13, atol=1e-18)
+
+
+@pytest.mark.parametrize("sigma_val", [0.02, 0.50, 0.95])
+def test_custom_sigma_single_level_default_damping(sigma_val: float) -> None:
+    sigma = np.array([sigma_val], dtype=np.float64)
+    exp_vor, exp_div, exp_T = _expected_default_damping(sigma)
+    with DryLBM(truncation=5, nlev=1, sigma=sigma) as model:
+        damp = model.get_damping_profiles()
+        np.testing.assert_allclose(damp["rayleigh_vor"], exp_vor, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(damp["rayleigh_div"], exp_div, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(damp["newtonian_T"], exp_T, rtol=1e-13, atol=1e-18)
+
+
+@pytest.mark.parametrize(
+    ("bad_sigma", "exc_type", "match"),
+    [
+        (np.array([0.0, 0.5, 0.9]), RuntimeError, "openlbm_create failed"),
+        (np.array([0.1, 0.5, 1.0]), RuntimeError, "openlbm_create failed"),
+        (np.array([0.2, 0.8, 0.5]), RuntimeError, "openlbm_create failed"),
+        (np.array([0.1, np.nan, 0.9]), ValueError, r"sigma.*non-finite"),
+    ],
+)
+def test_invalid_custom_sigma_fails_fast(
+    bad_sigma: np.ndarray, exc_type: type[Exception], match: str
+) -> None:
+    with pytest.raises(exc_type, match=match):
+        DryLBM(truncation=5, nlev=len(bad_sigma), sigma=bad_sigma)
+
+
 def test_package_installed_metadata_and_cli() -> None:
     import importlib.metadata
     import os

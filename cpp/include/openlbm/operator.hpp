@@ -94,7 +94,6 @@ private:
 
     // Non-singular gauge damping rate for n=0 mode of pi (and safe fallback for vor/div n=0)
     double pi0_damping_ = 1e-6;
-    double omega_bar_mean_ = 0.0;
 
     // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
     // used by apply_linear_gw and solve_imex_step.
@@ -132,10 +131,9 @@ private:
     // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
     std::vector<double> CTv_im_;
 
-    // Exact (D, pi) Schur-complement LU in complex<float> for low zonal wavenumbers m = 1..m_schur_
+    // Exact (D, pi) Schur-complement LU in complex<float> for all non-zonal wavenumbers m = 1..T
     // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
     using cfloat = std::complex<float>;
-    int m_schur_ = 0;
     std::vector<std::size_t> schur_mat_offset_;  // length T + 2 (in units of cfloat, per m)
     std::vector<std::size_t> schur_piv_offset_;  // length T + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
