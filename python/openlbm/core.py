@@ -5,6 +5,8 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import sys
+import sysconfig
 from enum import IntEnum
 from pathlib import Path
 from typing import Optional
@@ -62,8 +64,17 @@ class OpenLBMSolveInfo(ctypes.Structure):
     ]
 
 
+def _library_filename() -> str:
+    """Return the platform-specific shared library filename."""
+    if sys.platform == "win32":
+        return "openlbm.dll"
+    if sys.platform == "darwin":
+        return "libopenlbm.dylib"
+    return "libopenlbm.so"
+
+
 def find_library() -> Path:
-    """Locate ``libopenlbm.so`` via ``OPENLBM_LIB``, build dir, or package dir."""
+    """Locate the native OpenLBM shared library via ``OPENLBM_LIB``, build dir, or package dir."""
     env_lib = os.environ.get("OPENLBM_LIB")
     if env_lib:
         p = Path(env_lib)
@@ -71,34 +82,68 @@ def find_library() -> Path:
             return p
         raise FileNotFoundError(f"OPENLBM_LIB points to non-existent file: {p}")
 
+    lib_name = _library_filename()
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent.parent
-    local_candidates = [
-        repo_root / "build" / "libopenlbm.so",
-        pkg_dir / "libopenlbm.so",
-        repo_root / "cpp" / "build" / "libopenlbm.so",
-        repo_root / "cpp" / "libopenlbm.so",
-        repo_root / "libopenlbm.so",
+
+    # Collect package directories (including scikit-build-core editable redirect paths)
+    pkg_dirs: list[Path] = [pkg_dir]
+    pkg_mod = sys.modules.get(__package__ or "openlbm")
+    if pkg_mod is not None and hasattr(pkg_mod, "__path__"):
+        for entry in pkg_mod.__path__:
+            entry_path = Path(entry).resolve()
+            if entry_path not in pkg_dirs:
+                pkg_dirs.append(entry_path)
+
+    local_candidates: list[Path] = [
+        repo_root / "build" / lib_name,
+        *(d / lib_name for d in pkg_dirs),
+        repo_root / "cpp" / "build" / lib_name,
+        repo_root / "cpp" / lib_name,
+        repo_root / lib_name,
     ]
+    if sys.platform == "win32":
+        # Multi-config CMake generators (Visual Studio) place artifacts in Release/ or Debug/
+        local_candidates.extend(
+            [
+                repo_root / "build" / "Release" / lib_name,
+                repo_root / "build" / "RelWithDebInfo" / lib_name,
+                repo_root / "build" / "Debug" / lib_name,
+            ]
+        )
+
     existing_local = [p for p in local_candidates if p.exists()]
     if existing_local:
         # In editable installs, prefer the most recently built shared library
-        # so a fresh `make` into build/libopenlbm.so is never shadowed by a stale copy.
+        # so a fresh local build is never shadowed by a stale copy.
         return max(existing_local, key=lambda p: p.stat().st_mtime_ns)
 
-    system_candidates = [
-        Path("/usr/local/lib/libopenlbm.so"),
-        Path("/usr/lib/libopenlbm.so"),
-    ]
+    installed_candidates: list[Path] = []
+    for scheme_key in ("platlib", "purelib"):
+        site_dir = sysconfig.get_path(scheme_key)
+        if site_dir:
+            cand = Path(site_dir) / "openlbm" / lib_name
+            if cand not in installed_candidates:
+                installed_candidates.append(cand)
+    for path in installed_candidates:
+        if path.exists():
+            return path
+
+    system_candidates: list[Path] = []
+    if sys.platform != "win32":
+        system_candidates = [
+            Path("/usr/local/lib") / lib_name,
+            Path("/usr/lib") / lib_name,
+        ]
     for path in system_candidates:
         if path.exists():
             return path
     found = ctypes.util.find_library("openlbm")
     if found:
         return Path(found)
-    searched = [str(p) for p in (*local_candidates, *system_candidates)]
+    searched = [str(p) for p in (*local_candidates, *installed_candidates, *system_candidates)]
     raise FileNotFoundError(
-        "Could not locate libopenlbm.so. Build the C++ core (e.g. `make` at the project root) "
+        f"Could not locate {lib_name}. Build/install OpenLBM (e.g. `pip install .` or `cmake --build build`) "
         f"or set OPENLBM_LIB. Searched: {searched}"
     )
 

@@ -14,26 +14,69 @@ OpenLBM applies its linear operator without assembling a dense matrix. It provid
 
 ## Build and install from source
 
-The supported build in this release targets **Linux** with GNU C++20, OpenMP, Make and Python 3.10+. Build on the machine where you will run the model: the Makefile uses native CPU optimizations. The source release contains no precompiled library. Optional xarray/GRIB operations and the full test suite need their dependencies.
+OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP) and **Windows** (MSVC with C++20 and OpenMP) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Optional xarray/GRIB operations and the full test suite need their dependencies.
 
-On Debian/Ubuntu, install the build tools and system ecCodes runtime/tools:
+### Linux (GCC or Clang)
+
+On Debian/Ubuntu, install the C++20 compiler, CMake, Python, and optional system ecCodes runtime/tools (for GRIB2 I/O):
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y g++ make python3 python3-venv libeccodes-dev libeccodes-tools
+sudo apt-get install -y g++ cmake python3 python3-venv libeccodes-dev libeccodes-tools
 ```
 
-From the top level of the cloned or extracted project (the directory with the Makefile):
+From the repository root, create a virtual environment and install OpenLBM directly with `pip`:
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-make
-python -m pip install -e '.[dev,xarray]'
+python -m pip install .
 openlbm info -T 7 -L 5
 ```
 
-For core use without the test and xarray extras, install with `python -m pip install -e .`. Keep the checkout and `build/libopenlbm.so` together after editable installation. The Python package does **not** build the C++ core automatically; use `OPENLBM_LIB=/path/to/libopenlbm.so` to select an explicitly built library. Prebuilt wheels and a PyPI release are not assumed by these instructions.
+For editable development with test and xarray extras:
+
+```bash
+python -m pip install -e '.[dev,xarray]'
+```
+
+You can also invoke CMake directly (`cmake -S . -B build && cmake --build build --parallel`) or use the thin Linux `Makefile` wrapper (`make`, `make clean`, `make test`).
+
+### Windows (MSVC)
+
+Install **Visual Studio 2022** (or **Build Tools for Visual Studio** with the *Desktop development with C++* workload), **CMake**, and **Python 3.10+**, then run from a developer shell or PowerShell:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install .
+openlbm info -T 7 -L 5
+```
+
+For editable development on Windows:
+
+```powershell
+python -m pip install -e ".[dev,xarray]"
+```
+
+### Portable wheels and native CPU tuning
+
+Wheel builds are portable by default (no `-march=native` / `-mcpu=native` flags):
+
+```bash
+python -m pip install build
+python -m build --wheel
+```
+
+To opt into native host CPU tuning on Linux (GCC/Clang), pass `OPENLBM_NATIVE_ARCH=ON`:
+
+```bash
+python -m pip install . -Ccmake.define.OPENLBM_NATIVE_ARCH=ON
+# or with the standalone CMake build / Makefile wrapper:
+cmake -S . -B build -DOPENLBM_NATIVE_ARCH=ON && cmake --build build --parallel
+```
+
+Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll` on Windows) at runtime to override library discovery with an explicitly built shared library.
 
 ## Quick Start (Python API)
 
