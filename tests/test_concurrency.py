@@ -364,7 +364,8 @@ int main() {
         "-O2",
         f"-I{include_dir}",
         str(cpp_src),
-        str(lib_path),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
         f"-Wl,-rpath,{lib_path.parent}",
         "-pthread",
         "-o",
@@ -549,7 +550,8 @@ int main() {
         "-O2",
         f"-I{include_dir}",
         str(cpp_src),
-        str(lib_path),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
         f"-Wl,-rpath,{lib_path.parent}",
         "-pthread",
         "-o",
@@ -1128,8 +1130,10 @@ def test_warmed_3d_apply_zero_alloc_and_tile_scratch_oom_retry(tmp_path: pathlib
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <iostream>
 #include <new>
@@ -1326,7 +1330,8 @@ int main() {
         "-fopenmp",
         f"-I{include_dir}",
         str(cpp_src),
-        str(lib_path),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
         f"-Wl,-rpath,{lib_path.parent}",
         "-o",
         str(exe_path),
@@ -1361,9 +1366,11 @@ def test_swap_state_lock_failure_rolls_back_without_partial_commit(tmp_path: pat
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -1605,9 +1612,11 @@ int main() {
         cxx,
         "-std=c++20",
         "-O2",
+        "-rdynamic",
         f"-I{include_dir}",
         str(cpp_src),
-        str(lib_path),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
         "-ldl",
         "-pthread",
         f"-Wl,-rpath,{lib_path.parent}",
