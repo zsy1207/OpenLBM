@@ -123,12 +123,6 @@ inline std::size_t compute_level_stride(std::size_t n2d) noexcept {
     return ((n2d * sizeof(double)) % 4096 == 0) ? (n2d + 8) : n2d;
 }
 
-constexpr std::size_t kMaxImexCacheEntries = 8;
-
-inline bool alpha_matches(double a, double b) noexcept {
-    return std::abs(a - b) <= 1e-15 * std::max(1.0, std::abs(a));
-}
-
 int resolve_schur_cutoff(int T, int default_cutoff) noexcept {
     int cutoff = default_cutoff;
     const char* env_val = nullptr;
@@ -440,10 +434,8 @@ void LinearOperator::ApplyScratch::allocate(
     dpi_p_dy.assign(n2d, 0.0);
     Fu.allocate(n3d, buffer_stagger_doubles(5));
     Fv.allocate(n3d, buffer_stagger_doubles(6));
-    KE_p.allocate(n3d, buffer_stagger_doubles(7));
-    T_flux_x.allocate(n3d, buffer_stagger_doubles(8));
-    T_flux_y.allocate(n3d, buffer_stagger_doubles(9));
-    T_src.allocate(n3d, buffer_stagger_doubles(10));
+    T_flux_x.allocate(n3d, buffer_stagger_doubles(7));
+    T_flux_y.allocate(n3d, buffer_stagger_doubles(8));
     dpi_dt_grid.assign(n2d, 0.0);
     ke_spec.assign(k_nm, 0.0);
     t_div_spec.assign(k_nm, 0.0);
@@ -479,8 +471,8 @@ std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
          + vor_p.capacity_bytes() + div_p.capacity_bytes()
          + T_p.capacity_bytes()
          + vbytes(dpi_p_dx) + vbytes(dpi_p_dy)
-         + Fu.capacity_bytes() + Fv.capacity_bytes() + KE_p.capacity_bytes()
-         + T_flux_x.capacity_bytes() + T_flux_y.capacity_bytes() + T_src.capacity_bytes()
+         + Fu.capacity_bytes() + Fv.capacity_bytes()
+         + T_flux_x.capacity_bytes() + T_flux_y.capacity_bytes()
          + vbytes(dpi_dt_grid) + vbytes(ke_spec) + vbytes(t_div_spec)
          + vbytes(tile_A_p) + vbytes(tile_DA_p)
          + vbytes(tile_sigdot_p_tb) + vbytes(tile_omega_p);
@@ -496,14 +488,13 @@ void LinearOperator::pack_basic_state() {
 
     PaddedBasicStateCache next;
     next.level_stride = stride;
-    next.bs_u.allocate(n3d, buffer_stagger_doubles(11));
-    next.bs_v.allocate(n3d, buffer_stagger_doubles(12));
-    next.bs_abs_vor.allocate(n3d, buffer_stagger_doubles(13));
-    next.bs_div.allocate(n3d, buffer_stagger_doubles(14));
-    next.bs_T.allocate(n3d, buffer_stagger_doubles(15));
-    next.bs_T_anom.allocate(n3d, buffer_stagger_doubles(16));
-    next.bs_omega_over_p.allocate(n3d, buffer_stagger_doubles(17));
-    next.bs_sigdot_half_tb.allocate(n3d_half, buffer_stagger_doubles(18));
+    next.bs_u.allocate(n3d, buffer_stagger_doubles(9));
+    next.bs_v.allocate(n3d, buffer_stagger_doubles(10));
+    next.bs_abs_vor.allocate(n3d, buffer_stagger_doubles(11));
+    next.bs_div.allocate(n3d, buffer_stagger_doubles(12));
+    next.bs_T.allocate(n3d, buffer_stagger_doubles(13));
+    next.bs_omega_over_p.allocate(n3d, buffer_stagger_doubles(14));
+    next.bs_sigdot_half_tb.allocate(n3d_half, buffer_stagger_doubles(15));
 
     auto pack_3d = [n2d, stride, slice_bytes](
         const std::vector<double>& src,
@@ -522,7 +513,6 @@ void LinearOperator::pack_basic_state() {
     pack_3d(bs_->abs_vor, next.bs_abs_vor, K);
     pack_3d(bs_->div, next.bs_div, K);
     pack_3d(bs_->T, next.bs_T, K);
-    pack_3d(bs_->T_anom, next.bs_T_anom, K);
     pack_3d(bs_->omega_over_p, next.bs_omega_over_p, K);
     pack_3d(bs_->sigdot_half_tb, next.bs_sigdot_half_tb, K + 1);
 
@@ -627,17 +617,9 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
     schur_piv_.swap(other.schur_piv_);
     std::swap(bs_cache_, other.bs_cache_);
     try {
-        std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+        std::scoped_lock lock(scratch_pool_mutex_, imex_lu_mutex_, imex_ws_mutex_);
         scratch_pool_.swap(other.scratch_pool_);
-    } catch (...) {
-    }
-    try {
-        std::unique_lock<std::shared_mutex> lock(imex_lu_mutex_);
         imex_lu_cache_.swap(other.imex_lu_cache_);
-    } catch (...) {
-    }
-    try {
-        std::lock_guard<std::mutex> lock(imex_ws_mutex_);
         imex_ws_pool_.swap(other.imex_ws_pool_);
     } catch (...) {
     }
@@ -652,8 +634,8 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     }
     bs_ = &bs;
     {
-        std::unique_lock<std::shared_mutex> lock(imex_lu_mutex_);
-        imex_lu_cache_.clear();
+        std::lock_guard<std::mutex> lock(imex_lu_mutex_);
+        imex_lu_cache_.reset();
     }
     try {
         build_gw_matrices();
@@ -666,7 +648,11 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
             const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
             auto initial_scratch = std::make_unique<ApplyScratch>();
             initial_scratch->allocate(
-                n2d, K, bs_cache_.level_stride, k_nm, static_cast<std::size_t>(omp_num_slots()));
+                n2d,
+                K,
+                bs_cache_.level_stride,
+                k_nm,
+                static_cast<std::size_t>(SpectralTransform::active_team_size(0)));
             std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
             scratch_pool_.clear();
             scratch_pool_.reserve(kMaxPooledScratches);
@@ -688,8 +674,8 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         } catch (...) {
         }
         try {
-            std::unique_lock<std::shared_mutex> lock(imex_lu_mutex_);
-            imex_lu_cache_.clear();
+            std::lock_guard<std::mutex> lock(imex_lu_mutex_);
+            imex_lu_cache_.reset();
         } catch (...) {
         }
         try {
@@ -798,13 +784,10 @@ void LinearOperator::build_gw_matrices() {
 
 std::shared_ptr<const LinearOperator::ImexLuCache>
 LinearOperator::ensure_imex_lu(double alpha) const {
-    {
-        std::shared_lock<std::shared_mutex> lock(imex_lu_mutex_);
-        for (const auto& entry : imex_lu_cache_) {
-            if (alpha_matches(alpha, entry->alpha)) {
-                return entry;
-            }
-        }
+    std::lock_guard<std::mutex> lock(imex_lu_mutex_);
+    if (imex_lu_cache_ &&
+        std::abs(alpha - imex_lu_cache_->alpha) <= 1e-15 * std::max(1.0, std::abs(alpha))) {
+        return imex_lu_cache_;
     }
 
     const int T = grid_.T;
@@ -913,20 +896,9 @@ LinearOperator::ensure_imex_lu(double alpha) const {
 
         lu_factor(K, S, piv);
     }
-    std::shared_ptr<const ImexLuCache> result = next;
-    {
-        std::unique_lock<std::shared_mutex> lock(imex_lu_mutex_);
-        for (const auto& entry : imex_lu_cache_) {
-            if (alpha_matches(alpha, entry->alpha)) {
-                return entry;
-            }
-        }
-        if (imex_lu_cache_.size() >= kMaxImexCacheEntries) {
-            imex_lu_cache_.erase(imex_lu_cache_.begin());
-        }
-        imex_lu_cache_.push_back(result);
-    }
-    return result;
+
+    imex_lu_cache_ = next;
+    return next;
 }
 
 void LinearOperator::apply(const State& x, State& y) const {
@@ -1110,9 +1082,9 @@ void LinearOperator::apply(const double* x, double* y) const {
     // General 3D (or zonal-mean) basic state path (zero-alloc in steady state,
     // caller-exclusive leased padded scratch, immutable padded basic-state cache)
     // -------------------------------------------------------------------------
-    const int nthreads = omp_num_slots();
-    spec_.ensure_scratch_capacity(nthreads);
+    const int nthreads = SpectralTransform::active_team_size(0);
     ScratchLease lease = lease_apply_scratch(static_cast<std::size_t>(nthreads));
+    SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
     ApplyScratch& ws = lease.get();
     double* OPENLBM_RESTRICT u_p = ws.u_p.data();
     double* OPENLBM_RESTRICT v_p = ws.v_p.data();
@@ -1123,10 +1095,8 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* OPENLBM_RESTRICT dpi_p_dy = ws.dpi_p_dy.data();
     double* OPENLBM_RESTRICT Fu = ws.Fu.data();
     double* OPENLBM_RESTRICT Fv = ws.Fv.data();
-    double* OPENLBM_RESTRICT KE_p = ws.KE_p.data();
     double* OPENLBM_RESTRICT T_flux_x = ws.T_flux_x.data();
     double* OPENLBM_RESTRICT T_flux_y = ws.T_flux_y.data();
-    double* OPENLBM_RESTRICT T_src = ws.T_src.data();
     double* OPENLBM_RESTRICT dpi_dt_grid = ws.dpi_dt_grid.data();
     double* OPENLBM_RESTRICT ke_spec = ws.ke_spec.data();
     double* OPENLBM_RESTRICT t_div_spec = ws.t_div_spec.data();
@@ -1138,7 +1108,6 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* OPENLBM_RESTRICT bs_abs_vor = bs_cache_.bs_abs_vor.data();
     const double* OPENLBM_RESTRICT bs_div = bs_cache_.bs_div.data();
     const double* OPENLBM_RESTRICT bs_T = bs_cache_.bs_T.data();
-    const double* OPENLBM_RESTRICT bs_T_anom = bs_cache_.bs_T_anom.data();
     const double* OPENLBM_RESTRICT bs_dpx = bs_->dpi_dx.data();
     const double* OPENLBM_RESTRICT bs_dpy = bs_->dpi_dy.data();
     const double* OPENLBM_RESTRICT bs_sd = bs_cache_.bs_sigdot_half_tb.data();
@@ -1149,13 +1118,11 @@ void LinearOperator::apply(const double* x, double* y) const {
     const std::size_t tile_k = K_sz * TILE;
     const std::size_t tile_kp1 = (K_sz + 1) * TILE;
 
-    std::exception_ptr eptr = nullptr;
-    std::atomic<bool> failed{false};
-    std::mutex err_mtx;
-    #pragma omp parallel num_threads(nthreads)
+    #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
     {
-        const int tid_int = omp_tid();
-        const int nthr = omp_num_threads();
+        SpectralTransform::ScopedWorkerScratch worker_scratch(scratch_lease);
+        const int tid_int = (nthreads > 1) ? omp_tid() : 0;
+        const int nthr = (nthreads > 1) ? omp_num_threads() : 1;
         const int k_base = K / nthr;
         const int k_rem = K % nthr;
         const int k_begin = tid_int * k_base + std::min(tid_int, k_rem);
@@ -1163,40 +1130,25 @@ void LinearOperator::apply(const double* x, double* y) const {
 
         // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
         if (k_count > 0) {
-            try {
-                const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
-                const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
-                spec_.vordiv_to_uv_batch(
-                    x_vor + soff, x_div + soff, u_p + goff, v_p + goff, k_count, level_stride);
-                spec_.s2g_batch(x_vor + soff, vor_p + goff, k_count, level_stride);
-                spec_.s2g_batch(x_div + soff, div_p + goff, k_count, level_stride);
-                spec_.s2g_batch(x_T + soff, T_p + goff, k_count, level_stride);
-            } catch (...) {
-                failed.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(err_mtx);
-                if (!eptr) eptr = std::current_exception();
-            }
+            const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
+            const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+            spec_.vordiv_to_uv_batch(
+                x_vor + soff, x_div + soff, u_p + goff, v_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_vor + soff, vor_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_div + soff, div_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_T + soff, T_p + goff, k_count, level_stride);
         }
         #pragma omp single
         {
-            if (!failed.load(std::memory_order_relaxed)) {
-                try {
-                    spec_.grad_2d(x_pi, dpi_p_dx, dpi_p_dy);
-                } catch (...) {
-                    failed.store(true, std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(err_mtx);
-                    if (!eptr) eptr = std::current_exception();
-                }
-            }
+            spec_.grad_2d(x_pi, dpi_p_dx, dpi_p_dy);
         }  // implicit barrier before Phase 2
 
-        if (!failed.load(std::memory_order_relaxed)) {
         // Phase 2: Tiled unit-stride NEON-friendly column physics kernel (zero allocations)
-        const std::size_t tid_sz = static_cast<std::size_t>(tid_int);
-        double* OPENLBM_RESTRICT A_p_buf = ws.tile_A_p.data() + tid_sz * tile_k;
-        double* OPENLBM_RESTRICT DA_p_buf = ws.tile_DA_p.data() + tid_sz * tile_k;
-        double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws.tile_sigdot_p_tb.data() + tid_sz * tile_kp1;
-        double* OPENLBM_RESTRICT omega_p_buf = ws.tile_omega_p.data() + tid_sz * tile_k;
+        const std::size_t tid = static_cast<std::size_t>(tid_int);
+        double* OPENLBM_RESTRICT A_p_buf = ws.tile_A_p.data() + tid * tile_k;
+        double* OPENLBM_RESTRICT DA_p_buf = ws.tile_DA_p.data() + tid * tile_k;
+        double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws.tile_sigdot_p_tb.data() + tid * tile_kp1;
+        double* OPENLBM_RESTRICT omega_p_buf = ws.tile_omega_p.data() + tid * tile_k;
         double S_p[TILE];
 
         const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);
@@ -1279,19 +1231,19 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double inv_2ds = 0.5 / grid_.dsigma_tb[p];
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
+                const double T0_k = bs_->T0[k];
 
                 const double* OPENLBM_RESTRICT ub = bs_u + base;
                 const double* OPENLBM_RESTRICT vb = bs_v + base;
                 const double* OPENLBM_RESTRICT etab = bs_abs_vor + base;
                 const double* OPENLBM_RESTRICT db = bs_div + base;
                 const double* OPENLBM_RESTRICT Tb = bs_T + base;
-                const double* OPENLBM_RESTRICT Tab = bs_T_anom + base;
                 const double* OPENLBM_RESTRICT opb = bs_op + base;
 
                 const double* OPENLBM_RESTRICT up = u_p + base;
                 const double* OPENLBM_RESTRICT vp = v_p + base;
-                const double* OPENLBM_RESTRICT zp = vor_p + base;
-                const double* OPENLBM_RESTRICT dp = div_p + base;
+                double* OPENLBM_RESTRICT vor_ke = vor_p + base;
+                double* OPENLBM_RESTRICT div_tsr = div_p + base;
                 const double* OPENLBM_RESTRICT Tp = T_p + base;
                 const double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
@@ -1339,62 +1291,48 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                 double* OPENLBM_RESTRICT Fu_k = Fu + base;
                 double* OPENLBM_RESTRICT Fv_k = Fv + base;
-                double* OPENLBM_RESTRICT KE_k = KE_p + base;
                 double* OPENLBM_RESTRICT Tfx_k = T_flux_x + base;
                 double* OPENLBM_RESTRICT Tfy_k = T_flux_y + base;
-                double* OPENLBM_RESTRICT Tsr_k = T_src + base;
 
                 for (int t = 0; t < len; ++t) {
-                    Fu_k[t] = etab[t] * vp[t] + zp[t] * vb[t] - inv_2ds * vadv_u[t]
-                            - r_gas * (Tp[t] * dpx_b[t] + Tab[t] * dpx_p[t]);
-                    Fv_k[t] = -etab[t] * up[t] - zp[t] * ub[t] - inv_2ds * vadv_v[t]
-                            - r_gas * (Tp[t] * dpy_b[t] + Tab[t] * dpy_p[t]);
-                    KE_k[t] = ub[t] * up[t] + vb[t] * vp[t];
-                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * Tab[t];
-                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * Tab[t];
-                    Tsr_k[t] = Tp[t] * db[t] + Tab[t] * dp[t] - inv_2ds * vadv_T[t]
-                             + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
+                    const double zp_t = vor_ke[t];
+                    const double dp_t = div_tsr[t];
+                    const double tab = Tb[t] - T0_k;
+                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - inv_2ds * vadv_u[t]
+                            - r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
+                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - inv_2ds * vadv_v[t]
+                            - r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
+                    vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
+                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
+                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
+                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - inv_2ds * vadv_T[t]
+                               + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
                 }
             }
         }  // implicit barrier before Phase 3
 
         // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
         if (k_count > 0) {
-            try {
-                const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
-                const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
-                spec_.curl_div_batch(
-                    Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count, level_stride);
-                spec_.g2s_batch(KE_p + goff, ke_spec + soff, k_count, level_stride);
-                spec_.curl_div_batch(
-                    T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count, level_stride);
-                spec_.g2s_batch(T_src + goff, y_T + soff, k_count, level_stride);
-                const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
-                double* OPENLBM_RESTRICT yTk = y_T + soff;
-                const double* OPENLBM_RESTRICT tdk = t_div_spec + soff;
-                for (std::size_t i = 0; i < total_modes; ++i) {
-                    yTk[i] -= tdk[i];
-                }
-            } catch (...) {
-                failed.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(err_mtx);
-                if (!eptr) eptr = std::current_exception();
+            const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
+            const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+            spec_.curl_div_batch(
+                Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count, level_stride);
+            spec_.g2s_batch(vor_p + goff, ke_spec + soff, k_count, level_stride);
+            spec_.curl_div_batch(
+                T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count, level_stride);
+            spec_.g2s_batch(div_p + goff, y_T + soff, k_count, level_stride);
+            const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
+            double* OPENLBM_RESTRICT yTk = y_T + soff;
+            const double* OPENLBM_RESTRICT tdk = t_div_spec + soff;
+            for (std::size_t i = 0; i < total_modes; ++i) {
+                yTk[i] -= tdk[i];
             }
         }
         #pragma omp single
         {
-            if (!failed.load(std::memory_order_relaxed)) {
-                try {
-                    spec_.g2s_2d(dpi_dt_grid, y_pi);
-                } catch (...) {
-                    failed.store(true, std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(err_mtx);
-                    if (!eptr) eptr = std::current_exception();
-                }
-            }
+            spec_.g2s_2d(dpi_dt_grid, y_pi);
         }  // implicit barrier before Phase 4
 
-        if (!failed.load(std::memory_order_relaxed)) {
         // Phase 4: Spectral geopotential, KE Laplacian, and linear damping
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
@@ -1428,10 +1366,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                 }
             }
         }
-        }
-        }
     }
-    if (eptr) std::rethrow_exception(eptr);
 
     // Non-singular gauge damping for unphysical n=0 modes of vor, div, pi
     for (int k = 0; k < K; ++k) {
@@ -1727,28 +1662,23 @@ void LinearOperator::build_coriolis_preconditioner() {
         const double inv_nlon = 1.0 / static_cast<double>(nlon);
         const double inv_a = 1.0 / grid_.radius;
 
-        const int nthreads = omp_num_slots();
+        const int nthreads = SpectralTransform::active_team_size(K);
+        SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
         const std::size_t nm_sz = static_cast<std::size_t>(grid_.nmodes);
         const std::size_t n2d_sz = static_cast<std::size_t>(n2d);
         std::vector<double> tmp_spec_all(static_cast<std::size_t>(nthreads) * nm_sz, 0.0);
         std::vector<double> deta_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
         std::vector<double> dT_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
 
-        spec_.ensure_scratch_capacity(nthreads);
-
-        std::exception_ptr eptr1 = nullptr;
-        std::atomic<bool> failed1{false};
-        std::mutex err_mtx1;
-        #pragma omp parallel num_threads(nthreads)
+        #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
         {
-            const std::size_t tid = static_cast<std::size_t>(omp_tid());
+            SpectralTransform::ScopedWorkerScratch worker_scratch(scratch_lease);
+            const std::size_t tid = (nthreads > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
             double* tmp_spec = tmp_spec_all.data() + tid * nm_sz;
             double* deta_dy = deta_dy_all.data() + tid * n2d_sz;
             double* dT_dy = dT_dy_all.data() + tid * n2d_sz;
             #pragma omp for schedule(static)
             for (int k = 0; k < K; ++k) {
-                if (failed1.load(std::memory_order_relaxed)) continue;
-                try {
                 const double* uk = bs_->u.data() + static_cast<std::size_t>(k) * n2d;
                 const double* etak = bs_->abs_vor.data() + static_cast<std::size_t>(k) * n2d;
                 const double* Tk = bs_->T.data() + static_cast<std::size_t>(k) * n2d;
@@ -1777,14 +1707,8 @@ void LinearOperator::build_coriolis_preconditioner() {
                     be[j] = (dsum * inv_nlon) * inv_a_cos;
                     dt[j] = (tsum * inv_nlon) * inv_a_cos;
                 }
-                } catch (...) {
-                    failed1.store(true, std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(err_mtx1);
-                    if (!eptr1) eptr1 = std::current_exception();
-                }
             }
         }
-        if (eptr1) std::rethrow_exception(eptr1);
         for (int k = 0; k < K; ++k) {
             const double dsk = grid_.dsigma[k];
             const double* oz = omega_z.data() + static_cast<std::size_t>(k) * nlat;
@@ -1868,7 +1792,8 @@ void LinearOperator::build_coriolis_preconditioner() {
         std::vector<cfloat> p2_W;
     };
 
-    const int nthreads_build = omp_num_slots();
+    const int nthreads_build = SpectralTransform::active_team_size(T + 1);
+    SpectralTransform::TeamScratchLease build_scratch_lease(spec_, nthreads_build);
     const std::size_t max_nm = static_cast<std::size_t>(T + 1);
     std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
     for (int t = 0; t < nthreads_build; ++t) {
@@ -1893,16 +1818,11 @@ void LinearOperator::build_coriolis_preconditioner() {
         }
     }
 
-    if (use_zonal_adv_precond_) {
-        spec_.ensure_scratch_capacity(nthreads_build);
-    }
-
-    std::exception_ptr eptr2 = nullptr;
-    std::atomic<bool> failed2{false};
-    std::mutex err_mtx2;
-    #pragma omp parallel num_threads(nthreads_build)
+    #pragma omp parallel num_threads(nthreads_build) if(nthreads_build > 1)
     {
-        auto& sc = build_scratch[static_cast<std::size_t>(omp_tid())];
+        SpectralTransform::ScopedWorkerScratch worker_scratch(build_scratch_lease);
+        const std::size_t tid = (nthreads_build > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
+        auto& sc = build_scratch[tid];
         auto& Bmat = sc.Bmat;
         auto& tmp_col = sc.tmp_col;
         auto& tmp_x = sc.tmp_x;
@@ -1922,8 +1842,6 @@ void LinearOperator::build_coriolis_preconditioner() {
 
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
-        if (failed2.load(std::memory_order_relaxed)) continue;
-        try {
         const int n_min = std::max(1, m);
         const int Nm = T - m + 1;
         const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
@@ -2441,14 +2359,8 @@ void LinearOperator::build_coriolis_preconditioner() {
                 n_prev = n;
             }
         }
-        } catch (...) {
-            failed2.store(true, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(err_mtx2);
-            if (!eptr2) eptr2 = std::current_exception();
-        }
         }
     }
-    if (eptr2) std::rethrow_exception(eptr2);
 }
 
 LinearOperator::cdouble LinearOperator::precond_vor_diag(int m, int n, int k) const noexcept {
@@ -3267,15 +3179,16 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         // noexcept guarantee: ignore lock errors if any
     }
     try {
-        std::shared_lock<std::shared_mutex> lock(imex_lu_mutex_);
-        bytes += vbytes(imex_lu_cache_);
-        for (const auto& entry : imex_lu_cache_) {
-            if (entry) {
-                bytes += sizeof(ImexLuCache)
-                       + vbytes(entry->lu) + vbytes(entry->piv)
-                       + vbytes(entry->fallback_idx)
-                       + vbytes(entry->full_lu) + vbytes(entry->full_piv);
-            }
+        std::shared_ptr<const ImexLuCache> lu_cache;
+        {
+            std::lock_guard<std::mutex> lock(imex_lu_mutex_);
+            lu_cache = imex_lu_cache_;
+        }
+        if (lu_cache) {
+            bytes += sizeof(ImexLuCache)
+                   + vbytes(lu_cache->lu) + vbytes(lu_cache->piv)
+                   + vbytes(lu_cache->fallback_idx)
+                   + vbytes(lu_cache->full_lu) + vbytes(lu_cache->full_piv);
         }
     } catch (...) {
         // noexcept guarantee: ignore lock errors if any

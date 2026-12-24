@@ -735,7 +735,8 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
     y1_ptr = y_tmp1.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
     y2_ptr = y_tmp2.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-    # Each leased ApplyScratch is ~88 MiB (11 padded 3D buffers of 32*128*256*8 B).
+    # Each leased ApplyScratch is ~72 MiB (9 padded 3D buffers of 32*128*256*8 B;
+    # KE_p aliases vor_p and T_src aliases div_p in place).
     # Single-threaded apply reuses the 1 pre-allocated pooled scratch (zero-alloc).
     # Two concurrent callers force a second ApplyScratch allocation which fails under +12 MiB.
     barrier = threading.Barrier(2)

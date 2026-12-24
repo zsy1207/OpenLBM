@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <vector>
 
 #include "openlbm/export.hpp"
@@ -120,9 +119,8 @@ private:
     // Wavenumbers whose eliminated pivot 1 + alpha*(newtonian_T[k] + hd) or
     // 1 + alpha*pi_damping is near zero (possible only for negative alpha) fall back
     // to a pivoted full (2K+1) x (2K+1) LU factorization in full_lu/full_piv.
-    // Stored as a bounded cache of immutable shared_ptr snapshots guarded by
-    // imex_lu_mutex_ so concurrent host calls can share the same alpha or hold
-    // distinct alphas without thrashing.
+    // Stored as an immutable shared_ptr snapshot guarded by imex_lu_mutex_ so
+    // concurrent host calls can safely share the same alpha or hold distinct alphas.
     struct ImexLuCache {
         double alpha = -1.0;
         std::vector<double> lu;           // [T * K * K], indexed by (n - 1)
@@ -131,8 +129,8 @@ private:
         std::vector<double> full_lu;      // [n_fallback * (2K+1) * (2K+1)]
         std::vector<int> full_piv;        // [n_fallback * (2K+1)]
     };
-    mutable std::shared_mutex imex_lu_mutex_;
-    mutable std::vector<std::shared_ptr<const ImexLuCache>> imex_lu_cache_;
+    mutable std::mutex imex_lu_mutex_;
+    mutable std::shared_ptr<const ImexLuCache> imex_lu_cache_;
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
     // Compactly stored only for modes solved by the Thomas block-tridiagonal path
@@ -227,13 +225,13 @@ private:
     };
     // Immutable padded 3D basic-state cache populated transactionally on set_basic_state()
     // for non-resting states. Never mutated by const methods.
-    // Adds (8 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
-    // non-rest working set (e.g. +712,288 B at T21L5, +2,727,520 B at T42L5), all
+    // Adds (7 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
+    // non-rest working set (T - T0[k] is computed inline, so bs_T_anom is omitted), all
     // accounted for in LinearOperator::memory_bytes().
     struct PaddedBasicStateCache {
         std::size_t level_stride = 0;
         PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
-        PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
+        PaddedBuffer bs_T, bs_omega_over_p, bs_sigdot_half_tb;
 
         void clear() noexcept {
             level_stride = 0;
@@ -242,7 +240,6 @@ private:
             bs_abs_vor.clear();
             bs_div.clear();
             bs_T.clear();
-            bs_T_anom.clear();
             bs_omega_over_p.clear();
             bs_sigdot_half_tb.clear();
         }
@@ -250,7 +247,7 @@ private:
         std::size_t memory_bytes() const noexcept {
             return bs_u.capacity_bytes() + bs_v.capacity_bytes()
                  + bs_abs_vor.capacity_bytes() + bs_div.capacity_bytes()
-                 + bs_T.capacity_bytes() + bs_T_anom.capacity_bytes()
+                 + bs_T.capacity_bytes()
                  + bs_omega_over_p.capacity_bytes() + bs_sigdot_half_tb.capacity_bytes();
         }
     };
@@ -262,7 +259,8 @@ private:
         std::size_t tile_threads = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
+        PaddedBuffer Fu, Fv, T_flux_x, T_flux_y;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
