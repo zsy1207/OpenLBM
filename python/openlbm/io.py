@@ -502,8 +502,8 @@ def _import_eccodes() -> Any:
     except (ImportError, RuntimeError, OSError) as exc:
         raise ImportError(
             "GRIB2 I/O requires the 'eccodes' Python package and its native ecCodes "
-            "library. Install with `pip install openlbm[grib]` or install `eccodes` "
-            "(e.g. `conda install -c conda-forge python-eccodes`)."
+            "library. From the OpenLBM source checkout, run `python -m pip install -e '.[grib]'` "
+            "or install ecCodes separately with `python -m pip install eccodes`."
         ) from exc
 
 

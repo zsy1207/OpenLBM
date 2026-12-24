@@ -429,36 +429,33 @@ def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
         np.testing.assert_array_equal(no_coord["ps"], bs["ps"][::-1, :])
 
 
-class _StubEccodesLib:
-    """Minimal stub for _EccodesLib so write_grib can be unit-tested without libeccodes."""
+class _StubEccodes:
+    """Stub of the official eccodes methods used by the GRIB writer."""
 
     def __init__(self, *, payload: bytes = b"GRIB\x00\x00\x00\x02MOCK7777", fail_on_message: bool = False) -> None:
         self.payload = payload
         self.fail_on_message = fail_on_message
         self.deleted_handles: list[int] = []
 
-        class _RawLib:
-            def codes_grib_handle_new_from_samples(_self, _ctx: object, _sample: bytes) -> int:
-                return 1
+    def codes_grib_new_from_samples(self, _sample: str) -> int:
+        return 1
 
-            def codes_handle_delete(_self, h: int) -> None:
-                self.deleted_handles.append(h)
+    def codes_release(self, h: int) -> None:
+        self.deleted_handles.append(h)
 
-        self.lib = _RawLib()
-
-    def set_string(self, _h: int, _key: str, _val: str) -> None:
+    def codes_set_string(self, _h: int, _key: str, _val: str) -> None:
         pass
 
-    def set_long(self, _h: int, _key: str, _val: int) -> None:
+    def codes_set_long(self, _h: int, _key: str, _val: int) -> None:
         pass
 
-    def set_double(self, _h: int, _key: str, _val: float) -> None:
+    def codes_set_double(self, _h: int, _key: str, _val: float) -> None:
         pass
 
-    def set_double_array(self, _h: int, _key: str, _arr: np.ndarray) -> None:
+    def codes_set_values(self, _h: int, _arr: np.ndarray) -> None:
         pass
 
-    def get_message_bytes(self, _h: int) -> bytes:
+    def codes_get_message(self, _h: int) -> bytes:
         if self.fail_on_message:
             raise RuntimeError("simulated GRIB2 encoding failure")
         return self.payload
@@ -468,8 +465,8 @@ def test_write_grib_does_not_follow_predictable_tmp_symlink(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """write_grib must use an exclusive randomized temp file and never follow .<name>.tmp symlinks."""
-    stub = _StubEccodesLib()
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
     canary = tmp_io_dir / "canary.txt"
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
@@ -496,8 +493,8 @@ def test_write_grib_cleans_up_temp_file_on_error(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """write_grib removes its randomized temp file on failure without touching unrelated symlinks."""
-    stub = _StubEccodesLib(fail_on_message=True)
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+    stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
     canary = tmp_io_dir / "canary.txt"
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
@@ -538,8 +535,8 @@ def test_write_grib_preserves_umask_permissions(
     expected_mode: int,
 ) -> None:
     """Normal new-file creation in write_grib honors the active process umask."""
-    stub = _StubEccodesLib()
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
     out_path = tmp_io_dir / f"out_{mask:03o}.grib2"
     old_mask = os.umask(mask)
@@ -558,8 +555,8 @@ def test_write_grib_retries_on_temp_name_collision_with_symlink(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Exclusive creation refuses to follow a colliding temp symlink and retries."""
-    stub = _StubEccodesLib()
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
     tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
     monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
@@ -594,8 +591,8 @@ def test_write_grib_long_destination_basename(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch, basename: str
 ) -> None:
     """write_grib uses a short bounded sibling temp name so long basenames succeed."""
-    stub = _StubEccodesLib()
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
     out_path = tmp_io_dir / basename
     written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
@@ -623,8 +620,8 @@ def test_write_grib_deep_valid_parent_path(
     deep_dir = _make_deep_parent_dir(tmp_io_dir, target_parent_len)
     assert len(str(deep_dir).encode("utf-8")) == target_parent_len
 
-    stub = _StubEccodesLib()
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
     # Verify the full-path temp sibling would exceed PATH_MAX while destination fits
     out_path = deep_dir / "a.grib2"
@@ -658,8 +655,8 @@ def test_write_grib_deep_valid_parent_path(
     }
 
     # Verify relative error cleanup on the deep path leaves no stray temp files
-    failing_stub = _StubEccodesLib(fail_on_message=True)
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: failing_stub)
+    failing_stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: failing_stub)
     monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
     with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
         write_grib(deep_dir / "b.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
@@ -676,8 +673,8 @@ def test_write_grib_portable_fallback_without_dir_fd(
 ) -> None:
     """Portable path-based fallback preserves symlink safety, collision retry, and cleanup."""
     monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
-    stub = _StubEccodesLib()
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
     tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
     monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
@@ -700,8 +697,8 @@ def test_write_grib_portable_fallback_without_dir_fd(
         colliding_symlink.name,
     }
 
-    failing_stub = _StubEccodesLib(fail_on_message=True)
-    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: failing_stub)
+    failing_stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: failing_stub)
     monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
     with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
         write_grib(tmp_io_dir / "fallback_err.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
@@ -755,13 +752,14 @@ def test_grib2_missing_eccodes_raises_actionable_import_error(
             raise ModuleNotFoundError("No module named 'eccodes'")
         return real_import(name, *args, **kwargs)
 
+    install_hint = r"python -m pip install -e '\.\[grib\]'.*python -m pip install eccodes"
     real_import = importlib.import_module
     monkeypatch.setattr(importlib, "import_module", _raise_missing)
 
-    with pytest.raises(ImportError, match=r"openlbm\[grib\].*eccodes|eccodes.*openlbm\[grib\]"):
+    with pytest.raises(ImportError, match=install_hint):
         write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
 
-    with pytest.raises(ImportError, match=r"openlbm\[grib\].*eccodes|eccodes.*openlbm\[grib\]"):
+    with pytest.raises(ImportError, match=install_hint):
         read_grib(grib_path)
 
     # Also verify native library load errors (RuntimeError/OSError) translate to ImportError
@@ -772,10 +770,10 @@ def test_grib2_missing_eccodes_raises_actionable_import_error(
 
     monkeypatch.setattr(importlib, "import_module", _raise_native_error)
 
-    with pytest.raises(ImportError, match=r"openlbm\[grib\]"):
+    with pytest.raises(ImportError, match=install_hint):
         write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
 
-    with pytest.raises(ImportError, match=r"openlbm\[grib\]"):
+    with pytest.raises(ImportError, match=install_hint):
         read_grib(grib_path)
 
 
