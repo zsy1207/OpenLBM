@@ -628,8 +628,8 @@ void integrate_time(
     double* x_out_spec,
     OpenLBMSolveInfo* info
 ) {
-    if (dt <= 0.0 || nsteps < 0) {
-        throw std::invalid_argument("integrate_time: dt must be > 0 and nsteps >= 0");
+    if (!std::isfinite(dt) || dt <= 0.0 || nsteps < 0) {
+        throw std::invalid_argument("integrate_time: dt must be finite and > 0, and nsteps >= 0");
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -714,7 +714,16 @@ void integrate_time(
 
     const auto t1 = std::chrono::steady_clock::now();
     if (info) {
-        info->converged = 1;
+        bool all_finite = std::isfinite(abs_res) && std::isfinite(rel_res);
+        if (all_finite) {
+            for (std::size_t i = 0; i < N; ++i) {
+                if (!std::isfinite(x[i])) {
+                    all_finite = false;
+                    break;
+                }
+            }
+        }
+        info->converged = all_finite ? 1 : 0;
         info->iterations = nsteps;
         info->matvecs = matvecs;
         info->rel_residual = rel_res;
