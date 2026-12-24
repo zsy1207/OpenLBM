@@ -1710,3 +1710,88 @@ def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "REUSE_OK"),
         failure_context=f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse",
     )
+
+
+def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
+    """CLI preserves raw basic-state by default and projects when --spectral-truncate is passed."""
+    import subprocess
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=3, nlev=2) as m:
+        lam = np.deg2rad(m.lon)
+        T_wave = np.broadcast_to(
+            (280.0 + 5.0 * np.cos(5.0 * lam))[None, None, :],
+            (m.nlev, m.nlat, m.nlon),
+        ).copy()
+        m.set_basic_state(T=T_wave, spectral_truncate=False)
+        bs_nc = tmp_io_dir / "bs_t3l2_raw.nc"
+        m.to_netcdf(bs_nc)
+
+        Q = make_gill_heating(m.lat, m.lon, m.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_t3l2.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m.sigma, lat=m.lat, lon=m.lon)
+
+    for cmd_name, extra_args in (
+        ("solve", ["--max-iter", "50"]),
+        ("integrate", ["--dt", "1800", "--nsteps", "2"]),
+    ):
+        out_raw = tmp_io_dir / f"{cmd_name}_raw.nc"
+        proc_raw = subprocess.run(
+            [
+                *cli,
+                cmd_name,
+                "--basic-state",
+                str(bs_nc),
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_raw),
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc_raw.returncode == 0, f"{cmd_name} raw failed:\n{proc_raw.stderr}"
+        raw_out = read_netcdf(out_raw)
+        raw_attrs = raw_out["attrs"]
+        assert int(raw_attrs["truncation"]) == 3
+        assert "spectral_truncate" not in raw_attrs
+
+        out_proj = tmp_io_dir / f"{cmd_name}_proj.nc"
+        proc_proj = subprocess.run(
+            [
+                *cli,
+                cmd_name,
+                "--basic-state",
+                str(bs_nc),
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_proj),
+                "--spectral-truncate",
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc_proj.returncode == 0, f"{cmd_name} --spectral-truncate failed:\n{proc_proj.stderr}"
+        proj_out = read_netcdf(out_proj)
+        proj_attrs = proj_out["attrs"]
+        assert int(proj_attrs["truncation"]) == 3
+        assert "spectral_truncate" not in proj_attrs
+
+        # Verify CLI raw vs --spectral-truncate actually match Python raw vs projected runs
+        # and produce distinct responses (the m=5 wave changes the linear operator).
+        for flag, cli_fields in ((False, raw_out["fields"]), (True, proj_out["fields"])):
+            with DryLBM.from_netcdf(bs_nc, spectral_truncate=flag, warn_subtruncation=False) as ref_m:
+                ref_forcing = ref_m.read_forcing(forcing_nc)
+                if cmd_name == "solve":
+                    ref_res = ref_m.solve_steady(**ref_forcing, max_iter=50)
+                else:
+                    ref_res = ref_m.integrate(**ref_forcing, dt=1800, nsteps=2)
+                np.testing.assert_allclose(cli_fields["T"], ref_res["T"], rtol=1e-12, atol=1e-12)
+        assert float(np.max(np.abs(raw_out["fields"]["T"] - proj_out["fields"]["T"]))) > 1e-6
+
