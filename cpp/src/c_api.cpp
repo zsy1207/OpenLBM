@@ -92,6 +92,11 @@ void compute_basic_state_diagnostics(
     openlbm::BasicState& bs,
     openlbm::LinearOperator& op
 ) {
+    if (bs.is_rest) {
+        op.set_basic_state(bs);
+        return;
+    }
+
     const int K = g.nlev;
     const int nlat = g.nlat;
     const int nlon = g.nlon;
@@ -125,37 +130,13 @@ void compute_basic_state_diagnostics(
         }
         bs.T0[k] = t_sum;
         bs.omega_bar[k] = (den > 0.0) ? (num / (g.radius * den)) : 0.0;
-        for (std::size_t idx = 0; idx < n2d; ++idx) {
-            const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
-            bs.T_anom[gidx] = bs.T[gidx] - bs.T0[k];
-        }
-    }
-
-    if (bs.is_rest) {
-        std::fill(bs.vor.begin(), bs.vor.end(), 0.0);
-        std::fill(bs.div.begin(), bs.div.end(), 0.0);
-        std::fill(bs.dpi_dx.begin(), bs.dpi_dx.end(), 0.0);
-        std::fill(bs.dpi_dy.begin(), bs.dpi_dy.end(), 0.0);
-        std::fill(bs.v_dot_grad_pi.begin(), bs.v_dot_grad_pi.end(), 0.0);
-        std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
-        std::fill(bs.omega_over_p.begin(), bs.omega_over_p.end(), 0.0);
-        for (int k = 0; k < K; ++k) {
-            for (int j = 0; j < nlat; ++j) {
-                const double f = g.coriolis[j];
-                for (int i = 0; i < nlon; ++i) {
-                    bs.abs_vor[static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * nlon + i] = f;
-                }
-            }
-        }
-        op.set_basic_state(bs);
-        return;
     }
 
     // Spectral vorticity, divergence, and grad(pi)
     std::vector<double> vor_s(static_cast<std::size_t>(K) * g.nmodes);
     std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
     spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
-    spec.s2g_3d(vor_s.data(), bs.vor.data());
+    spec.s2g_3d(vor_s.data(), bs.abs_vor.data());
     spec.s2g_3d(div_s.data(), bs.div.data());
 
     for (int k = 0; k < K; ++k) {
@@ -163,7 +144,7 @@ void compute_basic_state_diagnostics(
             const double f = g.coriolis[j];
             for (int i = 0; i < nlon; ++i) {
                 const std::size_t gidx = static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * nlon + i;
-                bs.abs_vor[gidx] = f + bs.vor[gidx];
+                bs.abs_vor[gidx] += f;
             }
         }
     }
@@ -175,6 +156,7 @@ void compute_basic_state_diagnostics(
     // Column-wise v_dot_grad_pi, sigdot_half_tb, omega_over_p
     std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
     std::vector<double> DA(static_cast<std::size_t>(K));
+    std::vector<double> v_dot_grad_pi(static_cast<std::size_t>(K));
     for (std::size_t idx = 0; idx < n2d; ++idx) {
         const double dpx = bs.dpi_dx[idx];
         const double dpy = bs.dpi_dy[idx];
@@ -182,7 +164,7 @@ void compute_basic_state_diagnostics(
         for (int k = 0; k < K; ++k) {
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
             const double a = bs.u[gidx] * dpx + bs.v[gidx] * dpy;
-            bs.v_dot_grad_pi[gidx] = a;
+            v_dot_grad_pi[k] = a;
             DA[k] = bs.div[gidx] + a;
             S += g.dsigma[k] * DA[k];
         }
@@ -198,7 +180,7 @@ void compute_basic_state_diagnostics(
             double wsum = 0.0;
             for (int l = 0; l < K; ++l) wsum += Wk[l] * DA[l];
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
-            bs.omega_over_p[gidx] = bs.v_dot_grad_pi[gidx] - wsum;
+            bs.omega_over_p[gidx] = v_dot_grad_pi[k] - wsum;
         }
     }
 
@@ -463,17 +445,14 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
         );
 
         auto candidate_bs = std::make_unique<openlbm::BasicState>();
-        candidate_bs->allocate(g);
+        candidate_bs->allocate_rest(g);
         candidate_bs->is_rest = true;
-        std::fill(candidate_bs->u.begin(), candidate_bs->u.end(), 0.0);
-        std::fill(candidate_bs->v.begin(), candidate_bs->v.end(), 0.0);
-        const double p_val = (ps0 > 0.0) ? ps0 : g.p_ref;
-        std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), p_val);
-
-        const std::vector<double> T0 = T0_profile
-            ? std::vector<double>(T0_profile, T0_profile + g.nlev)
-            : openlbm::default_temperature_profile(g.sigma);
-        fill_temperature_from_profile(g, *candidate_bs, T0);
+        candidate_bs->ps0 = (ps0 > 0.0) ? ps0 : g.p_ref;
+        if (T0_profile) {
+            candidate_bs->T0.assign(T0_profile, T0_profile + g.nlev);
+        } else {
+            candidate_bs->T0 = openlbm::default_temperature_profile(g.sigma);
+        }
 
         commit_basic_state(h, std::move(candidate_bs));
         return 0;
@@ -500,7 +479,7 @@ int openlbm_set_basic_state_grid(
         );
 
         auto candidate_bs = std::make_unique<openlbm::BasicState>();
-        candidate_bs->allocate(g);
+        candidate_bs->allocate_3d(g);
         candidate_bs->is_rest = false;
         if (u) std::copy(u, u + n3d, candidate_bs->u.begin());
         else std::fill(candidate_bs->u.begin(), candidate_bs->u.end(), 0.0);
@@ -531,10 +510,44 @@ int openlbm_get_basic_state_grid(
 ) {
     if (!h) return -1;
     clear_err(h);
-    if (u) std::copy(h->bs->u.begin(), h->bs->u.end(), u);
-    if (v) std::copy(h->bs->v.begin(), h->bs->v.end(), v);
-    if (T) std::copy(h->bs->T.begin(), h->bs->T.end(), T);
-    if (ps) std::copy(h->bs->ps.begin(), h->bs->ps.end(), ps);
+    const auto& g = h->grid;
+    const auto& bs = *h->bs;
+    const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+    const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
+    if (u) {
+        if (bs.is_rest || bs.u.empty()) {
+            std::fill(u, u + n3d, 0.0);
+        } else {
+            std::copy(bs.u.begin(), bs.u.end(), u);
+        }
+    }
+    if (v) {
+        if (bs.is_rest || bs.v.empty()) {
+            std::fill(v, v + n3d, 0.0);
+        } else {
+            std::copy(bs.v.begin(), bs.v.end(), v);
+        }
+    }
+    if (T) {
+        if (bs.is_rest || bs.T.empty()) {
+            for (int k = 0; k < g.nlev; ++k) {
+                std::fill(
+                    T + static_cast<std::size_t>(k) * n2d,
+                    T + static_cast<std::size_t>(k + 1) * n2d,
+                    bs.T0[static_cast<std::size_t>(k)]
+                );
+            }
+        } else {
+            std::copy(bs.T.begin(), bs.T.end(), T);
+        }
+    }
+    if (ps) {
+        if (bs.is_rest || bs.ps.empty()) {
+            std::fill(ps, ps + n2d, bs.ps0);
+        } else {
+            std::copy(bs.ps.begin(), bs.ps.end(), ps);
+        }
+    }
     return 0;
 }
 
@@ -621,14 +634,26 @@ int openlbm_state_grid_to_spec(
             if (ps_is_pa) {
                 const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
                 std::vector<double> pi_grid(n2d);
-                for (std::size_t i = 0; i < n2d; ++i) {
-                    const double ps_bar = h->bs->ps[i];
+                if (h->bs->ps.empty()) {
+                    const double ps_bar = h->bs->ps0;
                     if (!std::isfinite(ps_bar) || ps_bar <= 0.0) {
                         return set_err(
                             h, "state_grid_to_spec: basic-state ps must be finite and strictly positive"
                         );
                     }
-                    pi_grid[i] = ps_or_pi[i] / ps_bar;
+                    for (std::size_t i = 0; i < n2d; ++i) {
+                        pi_grid[i] = ps_or_pi[i] / ps_bar;
+                    }
+                } else {
+                    for (std::size_t i = 0; i < n2d; ++i) {
+                        const double ps_bar = h->bs->ps[i];
+                        if (!std::isfinite(ps_bar) || ps_bar <= 0.0) {
+                            return set_err(
+                                h, "state_grid_to_spec: basic-state ps must be finite and strictly positive"
+                            );
+                        }
+                        pi_grid[i] = ps_or_pi[i] / ps_bar;
+                    }
                 }
                 h->spec->g2s_2d(pi_grid.data(), state_spec + 3 * K * nm);
             } else {
@@ -673,8 +698,15 @@ int openlbm_state_spec_to_grid(
         if (ps) {
             const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
             h->spec->s2g_2d(s_pi, ps);
-            for (std::size_t i = 0; i < n2d; ++i) {
-                ps[i] *= h->bs->ps[i];
+            if (h->bs->ps.empty()) {
+                const double ps_bar = h->bs->ps0;
+                for (std::size_t i = 0; i < n2d; ++i) {
+                    ps[i] *= ps_bar;
+                }
+            } else {
+                for (std::size_t i = 0; i < n2d; ++i) {
+                    ps[i] *= h->bs->ps[i];
+                }
             }
         }
         return 0;

@@ -145,7 +145,8 @@ private:
     struct ApplyWorkspace {
         std::vector<double> u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
+        std::vector<double> Fu, Fv, T_flux_x, T_flux_y;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;

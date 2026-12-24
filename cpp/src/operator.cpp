@@ -257,10 +257,8 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
         next.dpi_p_dy.assign(n2d, 0.0);
         next.Fu.assign(n3d, 0.0);
         next.Fv.assign(n3d, 0.0);
-        next.KE_p.assign(n3d, 0.0);
         next.T_flux_x.assign(n3d, 0.0);
         next.T_flux_y.assign(n3d, 0.0);
-        next.T_src.assign(n3d, 0.0);
         next.dpi_dt_grid.assign(n2d, 0.0);
         next.ke_spec.assign(K * nm, 0.0);
         next.t_div_spec.assign(K * nm, 0.0);
@@ -611,10 +609,8 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* __restrict__ dpi_p_dy = ws_.dpi_p_dy.data();
     double* __restrict__ Fu = ws_.Fu.data();
     double* __restrict__ Fv = ws_.Fv.data();
-    double* __restrict__ KE_p = ws_.KE_p.data();
     double* __restrict__ T_flux_x = ws_.T_flux_x.data();
     double* __restrict__ T_flux_y = ws_.T_flux_y.data();
-    double* __restrict__ T_src = ws_.T_src.data();
     double* __restrict__ dpi_dt_grid = ws_.dpi_dt_grid.data();
     double* __restrict__ ke_spec = ws_.ke_spec.data();
     double* __restrict__ t_div_spec = ws_.t_div_spec.data();
@@ -624,7 +620,6 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* __restrict__ bs_abs_vor = bs_->abs_vor.data();
     const double* __restrict__ bs_div = bs_->div.data();
     const double* __restrict__ bs_T = bs_->T.data();
-    const double* __restrict__ bs_T_anom = bs_->T_anom.data();
     const double* __restrict__ bs_dpx = bs_->dpi_dx.data();
     const double* __restrict__ bs_dpy = bs_->dpi_dy.data();
     const double* __restrict__ bs_sd = bs_->sigdot_half_tb.data();
@@ -740,19 +735,19 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double inv_2ds = 0.5 / grid_.dsigma_tb[p];
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
+                const double T0_k = bs_->T0[k];
 
                 const double* __restrict__ ub = bs_u + base;
                 const double* __restrict__ vb = bs_v + base;
                 const double* __restrict__ etab = bs_abs_vor + base;
                 const double* __restrict__ db = bs_div + base;
                 const double* __restrict__ Tb = bs_T + base;
-                const double* __restrict__ Tab = bs_T_anom + base;
                 const double* __restrict__ opb = bs_op + base;
 
                 const double* __restrict__ up = u_p + base;
                 const double* __restrict__ vp = v_p + base;
-                const double* __restrict__ zp = vor_p + base;
-                const double* __restrict__ dp = div_p + base;
+                double* __restrict__ vor_ke = vor_p + base;
+                double* __restrict__ div_tsr = div_p + base;
                 const double* __restrict__ Tp = T_p + base;
                 const double* __restrict__ ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
@@ -800,21 +795,22 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                 double* __restrict__ Fu_k = Fu + base;
                 double* __restrict__ Fv_k = Fv + base;
-                double* __restrict__ KE_k = KE_p + base;
                 double* __restrict__ Tfx_k = T_flux_x + base;
                 double* __restrict__ Tfy_k = T_flux_y + base;
-                double* __restrict__ Tsr_k = T_src + base;
 
                 for (int t = 0; t < len; ++t) {
-                    Fu_k[t] = etab[t] * vp[t] + zp[t] * vb[t] - inv_2ds * vadv_u[t]
-                            - r_gas * (Tp[t] * dpx_b[t] + Tab[t] * dpx_p[t]);
-                    Fv_k[t] = -etab[t] * up[t] - zp[t] * ub[t] - inv_2ds * vadv_v[t]
-                            - r_gas * (Tp[t] * dpy_b[t] + Tab[t] * dpy_p[t]);
-                    KE_k[t] = ub[t] * up[t] + vb[t] * vp[t];
-                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * Tab[t];
-                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * Tab[t];
-                    Tsr_k[t] = Tp[t] * db[t] + Tab[t] * dp[t] - inv_2ds * vadv_T[t]
-                             + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
+                    const double zp_t = vor_ke[t];
+                    const double dp_t = div_tsr[t];
+                    const double tab = Tb[t] - T0_k;
+                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - inv_2ds * vadv_u[t]
+                            - r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
+                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - inv_2ds * vadv_v[t]
+                            - r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
+                    vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
+                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
+                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
+                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - inv_2ds * vadv_T[t]
+                               + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
                 }
             }
         }  // implicit barrier before Phase 3
@@ -825,9 +821,9 @@ void LinearOperator::apply(const double* x, double* y) const {
             const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
             const std::size_t soff = static_cast<std::size_t>(k) * nmodes;
             spec_.curl_div_2d(Fu + goff, Fv + goff, y_vor + soff, y_div + soff);
-            spec_.g2s_2d(KE_p + goff, ke_spec + soff);
+            spec_.g2s_2d(vor_p + goff, ke_spec + soff);
             spec_.curl_div_2d(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff);
-            spec_.g2s_2d(T_src + goff, y_T + soff);
+            spec_.g2s_2d(div_p + goff, y_T + soff);
             double* __restrict__ yTk = y_T + soff;
             const double* __restrict__ tdk = t_div_spec + soff;
             for (int i = 0; i < nmodes; ++i) {
@@ -1911,8 +1907,8 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
     if (ws_.allocated) {
         bytes += vbytes(ws_.u_p) + vbytes(ws_.v_p) + vbytes(ws_.vor_p) + vbytes(ws_.div_p)
                + vbytes(ws_.T_p) + vbytes(ws_.dpi_p_dx) + vbytes(ws_.dpi_p_dy)
-               + vbytes(ws_.Fu) + vbytes(ws_.Fv) + vbytes(ws_.KE_p)
-               + vbytes(ws_.T_flux_x) + vbytes(ws_.T_flux_y) + vbytes(ws_.T_src)
+               + vbytes(ws_.Fu) + vbytes(ws_.Fv)
+               + vbytes(ws_.T_flux_x) + vbytes(ws_.T_flux_y)
                + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec)
                + vbytes(ws_.A_p) + vbytes(ws_.DA_p) + vbytes(ws_.sigdot_p_tb) + vbytes(ws_.omega_p);
     }

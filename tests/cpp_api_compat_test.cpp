@@ -54,6 +54,21 @@ int main() {
     bs.ps0 = grid.p_ref;
     CHECK(bs.memory_bytes() > 0);
 
+    BasicState bs_rest;
+    bs_rest.allocate_rest(grid);
+    CHECK(bs_rest.T0.size() == static_cast<std::size_t>(grid.nlev));
+    CHECK(bs_rest.u.empty());
+    CHECK(bs_rest.ps.empty());
+    CHECK(bs_rest.memory_bytes() < bs.memory_bytes());
+
+    BasicState bs_3d;
+    bs_3d.allocate_3d(grid);
+    CHECK(bs_3d.u.size() == static_cast<std::size_t>(grid.nlev) * grid.nlat * grid.nlon);
+    CHECK(bs_3d.vor.empty());
+    CHECK(bs_3d.T_anom.empty());
+    CHECK(bs_3d.v_dot_grad_pi.empty());
+    CHECK(bs_3d.memory_bytes() < bs.memory_bytes());
+
     LinearOperator op(grid, spec, cfg);
     op.set_basic_state(bs);
     CHECK(op.memory_bytes() > 0);
