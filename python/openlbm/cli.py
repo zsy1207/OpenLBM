@@ -134,12 +134,14 @@ def _open_model(
                 truncation=truncation,
                 num_threads=num_threads,
                 damping_preset=damping_preset,
+                warn_subtruncation=False,
             )
         return DryLBM.from_netcdf(
             basic_state,
             truncation=truncation,
             num_threads=num_threads,
             damping_preset=damping_preset,
+            warn_subtruncation=False,
         )
     return DryLBM(
         truncation=21 if truncation is None else truncation,

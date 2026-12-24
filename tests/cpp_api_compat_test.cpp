@@ -2,11 +2,19 @@
 #include <cstddef>
 #include <iostream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "openlbm/operator.hpp"
 #include "openlbm/portability.hpp"
 #include "openlbm/solver.hpp"
+
+static_assert(std::is_copy_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_nothrow_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(!std::is_copy_assignable_v<openlbm::SpectralTransform>);
+static_assert(!std::is_move_assignable_v<openlbm::SpectralTransform>);
 
 #if defined(_MSC_VER) && defined(__restrict__)
 #error "Downstream MSVC consumer must not inherit PRIVATE __restrict__ definition"
@@ -65,7 +73,8 @@ int main() {
     CHECK(grid.memory_bytes() > 0);
 
     SpectralTransform spec(grid);
-    CHECK(spec.memory_bytes() > 0);
+    const std::size_t spec_cold_bytes = spec.memory_bytes();
+    CHECK(spec_cold_bytes > 0);
 
     BasicState bs;
     bs.allocate(grid);
@@ -178,6 +187,72 @@ int main() {
     for (std::size_t i = 0; i < vor1.size(); ++i) {
         CHECK(std::abs(vor1[i] - vor2[i]) <= 1e-15);
         CHECK(std::abs(div1[i] - div2[i]) <= 1e-15);
+    }
+
+    // SpectralTransform copy and move construction:
+    //  - must start with an independent empty scratch pool (never copy live lease addresses)
+    //  - must produce numerically identical 2D/3D transforms and LinearOperator::apply() results
+    CHECK(spec.memory_bytes() > spec_cold_bytes);
+    {
+        // Hold an active lease on `spec` while copying to verify isolation.
+        SpectralTransform::TeamScratchLease active_lease(spec, 1);
+        SpectralTransform spec_copy(spec);
+        CHECK(spec_copy.memory_bytes() == spec_cold_bytes);
+
+        std::vector<double> vor_copy(static_cast<std::size_t>(grid.nmodes), 0.0);
+        std::vector<double> div_copy(static_cast<std::size_t>(grid.nmodes), 0.0);
+        spec_copy.curl_div_2d(u_grid.data(), v_grid.data(), vor_copy.data(), div_copy.data());
+        for (std::size_t i = 0; i < vor1.size(); ++i) {
+            CHECK(std::abs(vor_copy[i] - vor1[i]) <= 1e-15);
+            CHECK(std::abs(div_copy[i] - div1[i]) <= 1e-15);
+        }
+
+        std::vector<double> u_ref(ngrid2d, 0.0);
+        std::vector<double> v_ref(ngrid2d, 0.0);
+        std::vector<double> u_copy(ngrid2d, 0.0);
+        std::vector<double> v_copy(ngrid2d, 0.0);
+        spec.vordiv_to_uv_2d(vor1.data(), div1.data(), u_ref.data(), v_ref.data());
+        spec_copy.vordiv_to_uv_2d(vor1.data(), div1.data(), u_copy.data(), v_copy.data());
+        for (std::size_t i = 0; i < ngrid2d; ++i) {
+            CHECK(std::abs(u_copy[i] - u_ref[i]) <= 1e-15);
+            CHECK(std::abs(v_copy[i] - v_ref[i]) <= 1e-15);
+        }
+
+        LinearOperator op_copy(grid, spec_copy, cfg);
+        op_copy.set_basic_state(bs);
+        State y_copy(grid);
+        op_copy.apply(x, y_copy);
+        for (std::size_t i = 0; i < y_copy.size(); ++i) {
+            CHECK(std::abs(y_copy.data[i] - y_raw[i]) <= 1e-15);
+        }
+        CHECK(spec_copy.memory_bytes() > spec_cold_bytes);
+    }
+
+    {
+        SpectralTransform spec_src(grid);
+        std::vector<double> tmp_spec(static_cast<std::size_t>(grid.nmodes), 0.0);
+        spec_src.g2s_2d(u_grid.data(), tmp_spec.data());
+        CHECK(spec_src.memory_bytes() > spec_cold_bytes);
+
+        SpectralTransform spec_moved(std::move(spec_src));
+        CHECK(spec_moved.memory_bytes() == spec_cold_bytes);
+
+        std::vector<double> vor_moved(static_cast<std::size_t>(grid.nmodes), 0.0);
+        std::vector<double> div_moved(static_cast<std::size_t>(grid.nmodes), 0.0);
+        spec_moved.curl_div_2d(u_grid.data(), v_grid.data(), vor_moved.data(), div_moved.data());
+        for (std::size_t i = 0; i < vor1.size(); ++i) {
+            CHECK(std::abs(vor_moved[i] - vor1[i]) <= 1e-15);
+            CHECK(std::abs(div_moved[i] - div1[i]) <= 1e-15);
+        }
+
+        LinearOperator op_moved(grid, spec_moved, cfg);
+        op_moved.set_basic_state(bs);
+        State y_moved(grid);
+        op_moved.apply(x, y_moved);
+        for (std::size_t i = 0; i < y_moved.size(); ++i) {
+            CHECK(std::abs(y_moved.data[i] - y_raw[i]) <= 1e-15);
+        }
+        CHECK(spec_moved.memory_bytes() > spec_cold_bytes);
     }
 
     // Solver free functions (solver.hpp): v0.1 overloads, residual_norm overloads,
