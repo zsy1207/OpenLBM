@@ -120,6 +120,46 @@ def test_grib2_roundtrip(tmp_io_dir: Path) -> None:
         assert "edition" in proc.stdout or "messages" in proc.stdout
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows MAX_PATH limits full path length to 260 characters",
+)
+def test_grib2_long_basename_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify real GRIB2 write/read round-trip succeeds for a 240-byte basename."""
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=16, nlon=32)
+    long_name = "x" * 234 + ".grib2"
+    assert len(long_name.encode("utf-8")) == 240
+    grib_path = tmp_io_dir / long_name
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert not grib_path.is_symlink() and grib_path.is_file()
+    assert grib_path.stat().st_size > 0
+    assert {p.name for p in tmp_io_dir.iterdir()} == {long_name}
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    for name, expected in fields.items():
+        assert name in data["fields"], f"Missing variable {name} in GRIB2"
+        actual = data["fields"][name]
+        assert actual.shape == expected.shape
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(actual - expected)))
+        assert max_err / span < 1e-5, (
+            f"GRIB2 round-trip error too large for {name}: {max_err:.3e} / {span:.3e}"
+        )
+
+
 def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
     with pytest.raises(ValueError, match="Unknown GRIB2 field"):
         write_grib(
@@ -361,7 +401,7 @@ def test_write_grib_retries_on_temp_name_collision_with_symlink(
     canary = tmp_io_dir / "canary.txt"
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "out.grib2"
-    colliding_symlink = tmp_io_dir / f".{out_path.name}.deadbeefcafebabe.tmp"
+    colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
     os.symlink(canary, colliding_symlink)
 
     written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
@@ -377,3 +417,25 @@ def test_write_grib_retries_on_temp_name_collision_with_symlink(
         out_path.name,
         colliding_symlink.name,
     }
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows MAX_PATH limits full path length to 260 characters",
+)
+@pytest.mark.parametrize("basename", ["x" * 234 + ".grib2", "x" * 249 + ".grib2"])
+def test_write_grib_long_destination_basename(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch, basename: str
+) -> None:
+    """write_grib uses a short bounded sibling temp name so long basenames succeed."""
+    stub = _StubEccodesLib()
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / basename
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {basename}

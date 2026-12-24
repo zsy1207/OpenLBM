@@ -694,12 +694,16 @@ def _get_eccodes() -> _EccodesLib:
 
 
 _MAX_TEMP_ATTEMPTS = 1000
+_TEMP_PREFIX = ".openlbm-grib-"
+_TEMP_SUFFIX = ".tmp"
 
 
 def _open_exclusive_temp_file(out_path: Path) -> Tuple[Path, BinaryIO]:
-    """Create a randomized sibling temp file exclusively with umask permissions."""
+    """Create a short, randomized sibling temp file exclusively with umask permissions."""
     for _ in range(_MAX_TEMP_ATTEMPTS):
-        candidate = out_path.with_name(f".{out_path.name}.{secrets.token_hex(8)}.tmp")
+        candidate = out_path.with_name(
+            f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
+        )
         try:
             return candidate, open(candidate, "xb")
         except FileExistsError:
