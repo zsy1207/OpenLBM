@@ -31,13 +31,20 @@ _DOUBLE_P = ctypes.POINTER(ctypes.c_double)
 
 
 def _as_c_double(
-    arr: np.ndarray | None, expected_shape: tuple[int, ...] | None = None
+    arr: np.ndarray | None,
+    expected_shape: tuple[int, ...] | None = None,
+    name: str = "array",
 ) -> tuple[np.ndarray | None, _DOUBLE_P]:
     if arr is None:
         return None, _DOUBLE_P()
     a = np.ascontiguousarray(arr, dtype=np.float64)
     if expected_shape is not None and a.shape != expected_shape:
-        raise ValueError(f"Expected array shape {expected_shape}, got {a.shape}")
+        raise ValueError(f"Expected '{name}' to have shape {expected_shape}, got {a.shape}")
+    finite = np.isfinite(a)
+    if not np.all(finite):
+        n_nonfinite = int(finite.size - np.count_nonzero(finite))
+        entry_word = "entry" if n_nonfinite == 1 else "entries"
+        raise ValueError(f"'{name}' contains {n_nonfinite} non-finite (NaN or Inf) {entry_word}")
     return a, a.ctypes.data_as(_DOUBLE_P)
 
 
@@ -122,7 +129,7 @@ class DryLBM:
         # Keep numpy buffers alive during openlbm_create
         _keep = []
         if sigma is not None:
-            a, p = _as_c_double(sigma, (nlev,))
+            a, p = _as_c_double(sigma, (nlev,), "sigma")
             _keep.append(a)
             cfg.sigma = p
         if hdiff_order is not None:
@@ -130,15 +137,15 @@ class DryLBM:
         if hdiff_efold_sec is not None:
             cfg.hdiff_efold_sec = float(hdiff_efold_sec)
         if rayleigh_vor is not None:
-            a, p = _as_c_double(rayleigh_vor, (nlev,))
+            a, p = _as_c_double(rayleigh_vor, (nlev,), "rayleigh_vor")
             _keep.append(a)
             cfg.rayleigh_vor = p
         if rayleigh_div is not None:
-            a, p = _as_c_double(rayleigh_div, (nlev,))
+            a, p = _as_c_double(rayleigh_div, (nlev,), "rayleigh_div")
             _keep.append(a)
             cfg.rayleigh_div = p
         if newtonian_T is not None:
-            a, p = _as_c_double(newtonian_T, (nlev,))
+            a, p = _as_c_double(newtonian_T, (nlev,), "newtonian_T")
             _keep.append(a)
             cfg.newtonian_T = p
         if pi_damping is not None:
@@ -236,7 +243,7 @@ class DryLBM:
         ps0: float = 0.0,
     ) -> None:
         h = self._require_handle()
-        _t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,))
+        _t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
 
     def set_basic_state(
@@ -249,10 +256,10 @@ class DryLBM:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
-        _u_a, u_p = _as_c_double(u, shape3)
-        _v_a, v_p = _as_c_double(v, shape3)
-        _t_a, t_p = _as_c_double(T, shape3)
-        _ps_a, ps_p = _as_c_double(ps, shape2)
+        _u_a, u_p = _as_c_double(u, shape3, "u")
+        _v_a, v_p = _as_c_double(v, shape3, "v")
+        _t_a, t_p = _as_c_double(T, shape3, "T")
+        _ps_a, ps_p = _as_c_double(ps, shape2, "ps")
         self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
 
     def get_basic_state(self) -> dict[str, np.ndarray]:
@@ -278,28 +285,28 @@ class DryLBM:
 
     def grid_to_spec_2d(self, grid: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        _g, g_p = _as_c_double(grid, (self.nlat, self.nlon))
+        _g, g_p = _as_c_double(grid, (self.nlat, self.nlon), "grid")
         out = np.empty(self.nmodes, dtype=np.float64)
         self._check(self._lib.openlbm_grid_to_spec_2d(h, g_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def spec_to_grid_2d(self, spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        _s, s_p = _as_c_double(spec, (self.nmodes,))
+        _s, s_p = _as_c_double(spec, (self.nmodes,), "spec")
         out = np.empty((self.nlat, self.nlon), dtype=np.float64)
         self._check(self._lib.openlbm_spec_to_grid_2d(h, s_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def grid_to_spec_3d(self, grid: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        _g, g_p = _as_c_double(grid, (self.nlev, self.nlat, self.nlon))
+        _g, g_p = _as_c_double(grid, (self.nlev, self.nlat, self.nlon), "grid")
         out = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         self._check(self._lib.openlbm_grid_to_spec_3d(h, g_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def spec_to_grid_3d(self, spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        _s, s_p = _as_c_double(spec, (self.nlev, self.nmodes))
+        _s, s_p = _as_c_double(spec, (self.nlev, self.nmodes), "spec")
         out = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         self._check(self._lib.openlbm_spec_to_grid_3d(h, s_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
@@ -307,8 +314,8 @@ class DryLBM:
     def uv_to_vordiv(self, u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
-        _ua, up = _as_c_double(u, shape3)
-        _va, vp = _as_c_double(v, shape3)
+        _ua, up = _as_c_double(u, shape3, "u")
+        _va, vp = _as_c_double(v, shape3, "v")
         vor = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         div = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         self._check(
@@ -327,8 +334,8 @@ class DryLBM:
     ) -> tuple[np.ndarray, np.ndarray]:
         h = self._require_handle()
         shape_s = (self.nlev, self.nmodes)
-        _va, vp = _as_c_double(vor_spec, shape_s)
-        _da, dp = _as_c_double(div_spec, shape_s)
+        _va, vp = _as_c_double(vor_spec, shape_s, "vor_spec")
+        _da, dp = _as_c_double(div_spec, shape_s, "div_spec")
         u = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         v = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         self._check(
@@ -354,10 +361,10 @@ class DryLBM:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
-        _va, vp = _as_c_double(vor, shape3)
-        _da, dp = _as_c_double(div, shape3)
-        _ta, tp = _as_c_double(T, shape3)
-        _pa, pp = _as_c_double(ps, shape2)
+        _va, vp = _as_c_double(vor, shape3, "vor")
+        _da, dp = _as_c_double(div, shape3, "div")
+        _ta, tp = _as_c_double(T, shape3, "T")
+        _pa, pp = _as_c_double(ps, shape2, "ps")
         out = np.empty(self.state_size, dtype=np.float64)
         self._check(
             self._lib.openlbm_state_grid_to_spec(
@@ -368,7 +375,7 @@ class DryLBM:
 
     def state_spec_to_grid(self, state_spec: np.ndarray) -> dict[str, np.ndarray]:
         h = self._require_handle()
-        _sa, sp = _as_c_double(state_spec, (self.state_size,))
+        _sa, sp = _as_c_double(state_spec, (self.state_size,), "state_spec")
         u = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         v = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         vor = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
@@ -395,7 +402,7 @@ class DryLBM:
 
     def apply_operator(self, x_spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        _xa, xp = _as_c_double(x_spec, (self.state_size,))
+        _xa, xp = _as_c_double(x_spec, (self.state_size,), "x_spec")
         y = np.empty(self.state_size, dtype=np.float64)
         self._check(self._lib.openlbm_apply_operator(h, xp, y.ctypes.data_as(_DOUBLE_P)))
         return y
@@ -411,7 +418,7 @@ class DryLBM:
     ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
-        _fa, fp = _as_c_double(f_spec, (self.state_size,))
+        _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
@@ -446,10 +453,10 @@ class DryLBM:
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
-        _fva, fvp = _as_c_double(forcing_vor, shape3)
-        _fda, fdp = _as_c_double(forcing_div, shape3)
-        _fta, ftp = _as_c_double(forcing_T, shape3)
-        _fpa, fpp = _as_c_double(forcing_ps, shape2)
+        _fva, fvp = _as_c_double(forcing_vor, shape3, "forcing_vor")
+        _fda, fdp = _as_c_double(forcing_div, shape3, "forcing_div")
+        _fta, ftp = _as_c_double(forcing_T, shape3, "forcing_T")
+        _fpa, fpp = _as_c_double(forcing_ps, shape2, "forcing_ps")
 
         u = np.empty(shape3, dtype=np.float64)
         v = np.empty(shape3, dtype=np.float64)
@@ -501,8 +508,8 @@ class DryLBM:
     ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
-        _x0a, x0p = _as_c_double(x0_spec, (self.state_size,))
-        _fa, fp = _as_c_double(f_spec, (self.state_size,))
+        _x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
+        _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
@@ -536,10 +543,10 @@ class DryLBM:
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
-        _fva, fvp = _as_c_double(forcing_vor, shape3)
-        _fda, fdp = _as_c_double(forcing_div, shape3)
-        _fta, ftp = _as_c_double(forcing_T, shape3)
-        _fpa, fpp = _as_c_double(forcing_ps, shape2)
+        _fva, fvp = _as_c_double(forcing_vor, shape3, "forcing_vor")
+        _fda, fdp = _as_c_double(forcing_div, shape3, "forcing_div")
+        _fta, ftp = _as_c_double(forcing_T, shape3, "forcing_T")
+        _fpa, fpp = _as_c_double(forcing_ps, shape2, "forcing_ps")
 
         u = np.empty(shape3, dtype=np.float64)
         v = np.empty(shape3, dtype=np.float64)
