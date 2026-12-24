@@ -613,11 +613,18 @@ class DryLBM:
         t_a, t_p = _as_c_double(T, shape3, "T")
         ps_a, ps_p = _as_c_double(ps, shape2, "ps")
         if spectral_truncate:
-            self._require_truncate_basic_state()
-        self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
-        if spectral_truncate:
-            self.truncate_basic_state()
-        elif warn_subtruncation and (u_a is not None or v_a is not None):
+            self._require_set_basic_state_grid_ex()
+            self._check(
+                self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1)
+            )
+            return
+        if self._core.has_set_basic_state_grid_ex:
+            self._check(
+                self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 0)
+            )
+        else:
+            self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
+        if warn_subtruncation and (u_a is not None or v_a is not None):
             u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
             v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
             vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
@@ -635,6 +642,16 @@ class DryLBM:
                     UserWarning,
                     stacklevel=2,
                 )
+
+    def _require_set_basic_state_grid_ex(self) -> None:
+        if not self._core.has_set_basic_state_grid_ex:
+            raise NotImplementedError(
+                f"Transactional basic-state spectral truncation requires C symbol "
+                f"'openlbm_set_basic_state_grid_ex', which is not exported by the loaded "
+                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or omit spectral_truncate=True."
+            )
 
     def _require_truncate_basic_state(self) -> None:
         if not self._core.has_truncate_basic_state:

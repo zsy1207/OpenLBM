@@ -92,12 +92,94 @@ void compute_basic_state_diagnostics(
     const openlbm::Grid& g,
     const openlbm::SpectralTransform& spec,
     openlbm::BasicState& bs,
-    openlbm::LinearOperator& op
+    openlbm::LinearOperator& op,
+    bool truncate_spectral = false
 ) {
     const int K = g.nlev;
     const int nlat = g.nlat;
     const int nlon = g.nlon;
     const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
+
+    // Initialize pi = ln(ps / p_ref) from grid-space surface pressure
+    for (std::size_t idx = 0; idx < n2d; ++idx) {
+        bs.pi[idx] = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+    }
+
+    if (bs.is_rest) {
+        // Fast path for horizontally uniform resting basic states: skip spectral transforms
+        double ps_sum = 0.0;
+        for (int j = 0; j < nlat; ++j) {
+            const double w = g.weights[j] / (2.0 * nlon);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                ps_sum += w * bs.ps[idx];
+            }
+        }
+        bs.ps0 = ps_sum;
+
+        for (int k = 0; k < K; ++k) {
+            double t_sum = 0.0;
+            for (int j = 0; j < nlat; ++j) {
+                const double w = g.weights[j] / (2.0 * nlon);
+                for (int i = 0; i < nlon; ++i) {
+                    const std::size_t gidx = static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * nlon + i;
+                    t_sum += w * bs.T[gidx];
+                }
+            }
+            bs.T0[k] = t_sum;
+            bs.omega_bar[k] = 0.0;
+            for (std::size_t idx = 0; idx < n2d; ++idx) {
+                const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
+                bs.T_anom[gidx] = bs.T[gidx] - bs.T0[k];
+            }
+        }
+
+        std::fill(bs.vor.begin(), bs.vor.end(), 0.0);
+        std::fill(bs.div.begin(), bs.div.end(), 0.0);
+        std::fill(bs.dpi_dx.begin(), bs.dpi_dx.end(), 0.0);
+        std::fill(bs.dpi_dy.begin(), bs.dpi_dy.end(), 0.0);
+        std::fill(bs.v_dot_grad_pi.begin(), bs.v_dot_grad_pi.end(), 0.0);
+        std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
+        std::fill(bs.omega_over_p.begin(), bs.omega_over_p.end(), 0.0);
+        for (int k = 0; k < K; ++k) {
+            for (int j = 0; j < nlat; ++j) {
+                const double f = g.coriolis[j];
+                for (int i = 0; i < nlon; ++i) {
+                    bs.abs_vor[static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * nlon + i] = f;
+                }
+            }
+        }
+        op.set_basic_state(bs);
+        return;
+    }
+
+    // Spectral vorticity, divergence, and pi
+    std::vector<double> vor_s(static_cast<std::size_t>(K) * g.nmodes);
+    std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
+    spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
+
+    std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
+    spec.g2s_2d(bs.pi.data(), pi_s.data());
+
+    if (truncate_spectral) {
+        // Project (u, v), T, and pi onto truncation T so D_b == div(v_b) identically
+        spec.vordiv_to_uv_3d(vor_s.data(), div_s.data(), bs.u.data(), bs.v.data());
+
+        std::vector<double> T_s(static_cast<std::size_t>(K) * g.nmodes);
+        spec.g2s_3d(bs.T.data(), T_s.data());
+        spec.s2g_3d(T_s.data(), bs.T.data());
+
+        spec.s2g_2d(pi_s.data(), bs.pi.data());
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            const double ps_val = g.p_ref * std::exp(bs.pi[idx]);
+            if (!std::isfinite(ps_val) || ps_val <= 0.0) {
+                throw std::runtime_error(
+                    "truncate_basic_state: truncated surface pressure must be finite and positive"
+                );
+            }
+            bs.ps[idx] = ps_val;
+        }
+    }
 
     // Global area-weighted mean T0(k), ps0, and solid-body omega_bar(k)
     double ps_sum = 0.0;
@@ -106,7 +188,6 @@ void compute_basic_state_diagnostics(
         for (int i = 0; i < nlon; ++i) {
             const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
             ps_sum += w * bs.ps[idx];
-            bs.pi[idx] = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
         }
     }
     bs.ps0 = ps_sum;
@@ -133,30 +214,6 @@ void compute_basic_state_diagnostics(
         }
     }
 
-    if (bs.is_rest) {
-        std::fill(bs.vor.begin(), bs.vor.end(), 0.0);
-        std::fill(bs.div.begin(), bs.div.end(), 0.0);
-        std::fill(bs.dpi_dx.begin(), bs.dpi_dx.end(), 0.0);
-        std::fill(bs.dpi_dy.begin(), bs.dpi_dy.end(), 0.0);
-        std::fill(bs.v_dot_grad_pi.begin(), bs.v_dot_grad_pi.end(), 0.0);
-        std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
-        std::fill(bs.omega_over_p.begin(), bs.omega_over_p.end(), 0.0);
-        for (int k = 0; k < K; ++k) {
-            for (int j = 0; j < nlat; ++j) {
-                const double f = g.coriolis[j];
-                for (int i = 0; i < nlon; ++i) {
-                    bs.abs_vor[static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * nlon + i] = f;
-                }
-            }
-        }
-        op.set_basic_state(bs);
-        return;
-    }
-
-    // Spectral vorticity, divergence, and grad(pi)
-    std::vector<double> vor_s(static_cast<std::size_t>(K) * g.nmodes);
-    std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
-    spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
     spec.s2g_3d(vor_s.data(), bs.vor.data());
     spec.s2g_3d(div_s.data(), bs.div.data());
 
@@ -170,8 +227,6 @@ void compute_basic_state_diagnostics(
         }
     }
 
-    std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
-    spec.g2s_2d(bs.pi.data(), pi_s.data());
     spec.grad_2d(pi_s.data(), bs.dpi_dx.data(), bs.dpi_dy.data());
 
     // Column-wise v_dot_grad_pi, sigdot_half_tb, omega_over_p
@@ -238,10 +293,13 @@ void fill_temperature_from_profile(
 
 void commit_basic_state(
     OpenLBMHandle* h,
-    std::unique_ptr<openlbm::BasicState> candidate_bs
+    std::unique_ptr<openlbm::BasicState> candidate_bs,
+    bool truncate_spectral = false
 ) {
     auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
-    compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, *candidate_op);
+    compute_basic_state_diagnostics(
+        h->grid, *h->spec, *candidate_bs, *candidate_op, truncate_spectral
+    );
 
     // Strong exception safety: commit candidate state and operator atomically.
     h->bs = std::move(candidate_bs);
@@ -672,12 +730,13 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
     });
 }
 
-int openlbm_set_basic_state_grid(
+int openlbm_set_basic_state_grid_ex(
     OpenLBMHandle* h,
     const double* u,
     const double* v,
     const double* T,
-    const double* ps
+    const double* ps,
+    int truncate_spectral
 ) {
     return guard_call(h, [&]() -> int {
         const auto& g = h->grid;
@@ -709,9 +768,19 @@ int openlbm_set_basic_state_grid(
         if (ps) std::copy(ps, ps + n2d, candidate_bs->ps.begin());
         else std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), g.p_ref);
 
-        commit_basic_state(h, std::move(candidate_bs));
+        commit_basic_state(h, std::move(candidate_bs), truncate_spectral != 0);
         return 0;
     });
+}
+
+int openlbm_set_basic_state_grid(
+    OpenLBMHandle* h,
+    const double* u,
+    const double* v,
+    const double* T,
+    const double* ps
+) {
+    return openlbm_set_basic_state_grid_ex(h, u, v, T, ps, 0);
 }
 
 int openlbm_get_basic_state_grid(
@@ -740,45 +809,15 @@ int openlbm_truncate_basic_state(OpenLBMHandle* h) {
         }
 
         const auto& g = h->grid;
-        const int K = g.nlev;
-        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
-        const std::size_t nm = static_cast<std::size_t>(g.nmodes);
-
         auto candidate_bs = std::make_unique<openlbm::BasicState>();
         candidate_bs->allocate(g);
         candidate_bs->is_rest = false;
+        candidate_bs->u = h->bs->u;
+        candidate_bs->v = h->bs->v;
+        candidate_bs->T = h->bs->T;
+        candidate_bs->ps = h->bs->ps;
 
-        // Project (u, v) onto spectral truncation T via vector spherical harmonics
-        std::vector<double> vor_s(static_cast<std::size_t>(K) * nm);
-        std::vector<double> div_s(static_cast<std::size_t>(K) * nm);
-        h->spec->uv_to_vordiv_3d(h->bs->u.data(), h->bs->v.data(), vor_s.data(), div_s.data());
-        h->spec->vordiv_to_uv_3d(vor_s.data(), div_s.data(), candidate_bs->u.data(), candidate_bs->v.data());
-
-        // Project T onto spectral truncation T
-        std::vector<double> T_s(static_cast<std::size_t>(K) * nm);
-        h->spec->g2s_3d(h->bs->T.data(), T_s.data());
-        h->spec->s2g_3d(T_s.data(), candidate_bs->T.data());
-
-        // Project pi = ln(ps / p_ref) onto spectral truncation T and update ps = p_ref * exp(pi)
-        std::vector<double> pi_s(nm);
-        h->spec->g2s_2d(h->bs->pi.data(), pi_s.data());
-        h->spec->s2g_2d(pi_s.data(), candidate_bs->pi.data());
-        for (std::size_t i = 0; i < n2d; ++i) {
-            const double ps_val = g.p_ref * std::exp(candidate_bs->pi[i]);
-            if (!std::isfinite(ps_val) || ps_val <= 0.0) {
-                throw std::runtime_error(
-                    "truncate_basic_state: truncated surface pressure must be finite and positive"
-                );
-            }
-            candidate_bs->ps[i] = ps_val;
-        }
-
-        auto candidate_op = std::make_unique<openlbm::LinearOperator>(g, *h->spec, h->cfg);
-        compute_basic_state_diagnostics(g, *h->spec, *candidate_bs, *candidate_op);
-
-        // Strong exception safety: commit candidate state and operator atomically.
-        h->bs = std::move(candidate_bs);
-        h->op = std::move(candidate_op);
+        commit_basic_state(h, std::move(candidate_bs), /*truncate_spectral=*/true);
         return 0;
     });
 }

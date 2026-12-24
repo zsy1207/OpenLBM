@@ -217,9 +217,13 @@ def test_truncate_basic_state_projects_T_and_pi_and_handles_rest_state() -> None
 def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Loading a v0.1 library lacking both new C symbols works with Python grid fallback and errors only on truncation."""
+    """Loading a v0.1 library lacking the new C symbols works with Python grid fallback and errors only on truncation."""
     real_path, real_cdll = core.load_library()
-    missing_symbols = {"openlbm_is_grid_quadratic", "openlbm_truncate_basic_state"}
+    missing_symbols = {
+        "openlbm_is_grid_quadratic",
+        "openlbm_set_basic_state_grid_ex",
+        "openlbm_truncate_basic_state",
+    }
 
     class _V01CDLLProxy:
         def __init__(self, inner: ctypes.CDLL) -> None:
@@ -232,9 +236,10 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
 
     monkeypatch.setattr(ctypes, "CDLL", lambda _path: _V01CDLLProxy(real_cdll))
 
-    # 1. OpenLBMLib loads cleanly and feature-detects both symbols as absent
+    # 1. OpenLBMLib loads cleanly and feature-detects all three new symbols as absent
     wrapper = core.OpenLBMLib(real_path)
     assert wrapper.has_is_grid_quadratic is False
+    assert wrapper.has_set_basic_state_grid_ex is False
     assert wrapper.has_truncate_basic_state is False
 
     # 2. Quadratic grid (T21 default 32x64) -> True via Python fallback, no warning
@@ -257,14 +262,18 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
                 model.set_basic_state(u=u_m25)
             np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
 
+            x_spec = _make_wavenumber4_temp_perturbation(model, amplitude_k=1.0)
+            y_before = model.apply_operator(x_spec)
+
             # Explicit truncation via truncate_basic_state() raises actionable NotImplementedError
             with pytest.raises(NotImplementedError, match=r"openlbm_truncate_basic_state"):
                 model.truncate_basic_state()
 
             # Explicit truncation via set_basic_state(..., spectral_truncate=True) raises before mutating state
-            with pytest.raises(NotImplementedError, match=r"openlbm_truncate_basic_state"):
+            with pytest.raises(NotImplementedError, match=r"openlbm_set_basic_state_grid_ex"):
                 model.set_basic_state(u=u_clean, spectral_truncate=True)
             np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
+            np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
     assert [w for w in caught if issubclass(w.category, UserWarning)] == []
 
@@ -290,4 +299,72 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
                 assert m.is_quadratic_grid is expected_quad
         boundary_warnings = [w for w in boundary_caught if issubclass(w.category, UserWarning)]
         assert len(boundary_warnings) == (0 if expected_quad else 1)
+
+
+def test_set_basic_state_spectral_truncate_transactional_on_failed_projection() -> None:
+    """Failed explicit spectral projection leaves previous basic-state arrays and apply_operator output unchanged."""
+    lib = get_lib().lib
+    assert lib.openlbm_set_basic_state_grid_ex(None, None, None, None, None, 1) == -1
+
+    with DryLBM(truncation=21, nlev=5) as model:
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+
+        # Establish a non-trivial previous basic state
+        u_prev = np.ascontiguousarray(
+            np.broadcast_to((12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+        )
+        v_prev = np.ascontiguousarray(
+            np.broadcast_to((2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :], (model.nlev, model.nlat, model.nlon))
+        )
+        T_prev = model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        ps_prev = 100000.0 * np.exp(0.005 * env * np.cos(lon_rad)[None, :])
+
+        model.set_basic_state(u=u_prev, v=v_prev, T=T_prev, ps=ps_prev, spectral_truncate=True)
+        bs_before = {k: v.copy() for k, v in model.get_basic_state().items()}
+
+        x_spec = _make_wavenumber4_temp_perturbation(model, amplitude_k=1.0)
+        y_before = model.apply_operator(x_spec)
+        assert np.all(np.isfinite(y_before))
+        assert float(np.linalg.norm(y_before)) > 0.0
+
+        # Build a valid finite strictly-positive ps whose hemispheric step causes Gibbs overshoot
+        # in spectrally truncated pi = ln(ps / p_ref), making p_ref * exp(pi_trunc) overflow to +inf.
+        u_bad = np.full_like(u_prev, 25.0)
+        v_bad = np.full_like(v_prev, -4.0)
+        T_bad = T_prev + 15.0
+        ps_bad = np.full((model.nlat, model.nlon), 1.0, dtype=np.float64)
+        ps_bad[: model.nlat // 2, :] = 1e307
+
+        # 1. Single-commit set_basic_state(..., spectral_truncate=True) must fail transactionally
+        with pytest.raises(RuntimeError, match=r"truncated surface pressure"):
+            model.set_basic_state(
+                u=u_bad, v=v_bad, T=T_bad, ps=ps_bad, spectral_truncate=True
+            )
+
+        bs_after = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 2. Standalone truncate_basic_state() on an already-set raw basic state must also be transactional
+        model.set_basic_state(
+            u=u_bad,
+            v=v_bad,
+            T=T_bad,
+            ps=ps_bad,
+            spectral_truncate=False,
+            warn_subtruncation=False,
+        )
+        bs_raw = {k: v.copy() for k, v in model.get_basic_state().items()}
+        y_raw = model.apply_operator(x_spec)
+
+        with pytest.raises(RuntimeError, match=r"truncated surface pressure"):
+            model.truncate_basic_state()
+
+        bs_after_trunc_fail = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after_trunc_fail[key], bs_raw[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_raw)
 

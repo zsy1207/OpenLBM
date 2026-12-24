@@ -290,6 +290,22 @@ OPENLBM_API int openlbm_set_basic_state_grid(
     const double* ps
 );
 
+/**
+ * Extended variant of openlbm_set_basic_state_grid with explicit spectral
+ * truncation control in a single transactional commit:
+ * - truncate_spectral != 0: project (u, v, T, pi) onto truncation T and update
+ *   ps = p_ref * exp(pi) before committing basic state and operator
+ * - truncate_spectral == 0: preserve raw grid-space basic-state arrays
+ */
+OPENLBM_API int openlbm_set_basic_state_grid_ex(
+    OpenLBMHandle* handle,
+    const double* u,
+    const double* v,
+    const double* T,
+    const double* ps,
+    int truncate_spectral
+);
+
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */
 OPENLBM_API int openlbm_get_basic_state_grid(
     const OpenLBMHandle* handle,

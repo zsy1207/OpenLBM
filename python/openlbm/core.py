@@ -234,6 +234,9 @@ class OpenLBMLib:
         self.path, self.lib = load_library(lib_path)
         self.has_config_v2: bool = False
         self.has_vertical_grid: bool = False
+        self.has_is_grid_quadratic: bool = False
+        self.has_set_basic_state_grid_ex: bool = False
+        self.has_truncate_basic_state: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
@@ -323,13 +326,9 @@ class OpenLBMLib:
             getattr(lib, fn).argtypes = [c_vp]
             getattr(lib, fn).restype = c_i
 
-        is_grid_quadratic = getattr(lib, "openlbm_is_grid_quadratic", None)
-        if is_grid_quadratic is not None:
-            is_grid_quadratic.argtypes = [c_vp]
-            is_grid_quadratic.restype = c_i
-            self.has_is_grid_quadratic = True
-        else:
-            self.has_is_grid_quadratic = False
+        self.has_is_grid_quadratic = self._bind_optional(
+            "openlbm_is_grid_quadratic", [c_vp], c_i
+        )
 
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
@@ -348,16 +347,16 @@ class OpenLBMLib:
         lib.openlbm_set_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_set_basic_state_grid.restype = c_i
 
+        self.has_set_basic_state_grid_ex = self._bind_optional(
+            "openlbm_set_basic_state_grid_ex", [c_vp, c_dp, c_dp, c_dp, c_dp, c_i], c_i
+        )
+
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_basic_state_grid.restype = c_i
 
-        truncate_basic_state = getattr(lib, "openlbm_truncate_basic_state", None)
-        if truncate_basic_state is not None:
-            truncate_basic_state.argtypes = [c_vp]
-            truncate_basic_state.restype = c_i
-            self.has_truncate_basic_state = True
-        else:
-            self.has_truncate_basic_state = False
+        self.has_truncate_basic_state = self._bind_optional(
+            "openlbm_truncate_basic_state", [c_vp], c_i
+        )
 
         # Spectral transforms & state packing
         for fn in (
