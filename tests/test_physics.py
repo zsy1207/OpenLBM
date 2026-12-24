@@ -13,14 +13,20 @@ Covers:
 
 from __future__ import annotations
 
+import ctypes
+import os
+import platform
+import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
-from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm import DryLBM, SolverType, TimeScheme, VerticalScheme
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -617,6 +623,345 @@ def test_incompatible_mass_source_forcing_not_reported_converged(solver: SolverT
         np.testing.assert_allclose(info.rel_residual, info.pinned_rel_residual, rtol=1e-14, atol=0.0)
         phys_rel_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
         assert phys_rel_res < 1e-12
+
+
+def _compile_fp_control_reader(tmp_path: Path) -> Callable[[], int | None] | None:
+    """Compile a typed C++ helper that reads the calling thread's MXCSR or FPCR.
+
+    Avoids any libc-specific ``fenv_t`` struct layout or buffer-size assumptions by
+    compiling directly against ``<xmmintrin.h>`` (x86/x86_64) or ``mrs fpcr``
+    (AArch64). Returns ``None`` if no POSIX C++ compiler is available on PATH.
+    """
+    if platform.system() == "Windows":
+        return None
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        return None
+
+    src_path = tmp_path / "fp_ctrl_helper.cpp"
+    suffix = ".dylib" if platform.system() == "Darwin" else ".so"
+    lib_path = tmp_path / f"libfp_ctrl_helper{suffix}"
+    src_path.write_text(
+        r"""
+#include <cstdint>
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#include <xmmintrin.h>
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    // Mask out sticky exception status flags [5:0] to compare control bits (incl. FTZ/DAZ).
+    *out = static_cast<std::uint64_t>(_mm_getcsr() & ~0x3FU);
+    return 1;
+}
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    std::uint64_t fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    *out = fpcr;
+    return 1;
+}
+#else
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    (void)out;
+    return 0;
+}
+#endif
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-shared",
+        "-fPIC",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        str(src_path),
+        "-o",
+        str(lib_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile FP control register test helper:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    lib = ctypes.CDLL(str(lib_path))
+    lib.openlbm_read_fp_ctrl.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+    lib.openlbm_read_fp_ctrl.restype = ctypes.c_int
+
+    def _read() -> int | None:
+        val = ctypes.c_uint64(0)
+        if lib.openlbm_read_fp_ctrl(ctypes.byref(val)) != 1:
+            return None
+        return int(val.value)
+
+    return _read
+
+
+def test_3d_basic_state_preserves_caller_fp_state_and_parity(tmp_path: Path) -> None:
+    """Verify 3D Schur LU FTZ/DAZ guard preserves caller MXCSR/FPCR and GMRES parity."""
+    read_fp_ctrl = _compile_fp_control_reader(tmp_path)
+    fp_before = read_fp_ctrl() if read_fp_ctrl is not None else None
+
+    # Record entry-state subnormal arithmetic results so the test preserves
+    # whatever FP mode (gradual underflow or FTZ/DAZ) the host started with.
+    sub_f32 = np.float32(1e-40)
+    sub_f64 = np.float64(1e-315)
+    sub_f32_before = float(sub_f32 * np.float32(1.0))
+    sub_f64_before = float(sub_f64 * np.float64(1.0))
+
+    with DryLBM(truncation=21, nlev=20, num_threads=4) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+
+        fp_after_setup = read_fp_ctrl() if read_fp_ctrl is not None else None
+        if fp_before is not None:
+            assert fp_after_setup == fp_before, (
+                f"Caller FP control register mutated by set_basic_state: "
+                f"{hex(fp_before)} -> {hex(fp_after_setup)}"
+            )
+        assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
+        assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+
+        fp_after_solve = read_fp_ctrl() if read_fp_ctrl is not None else None
+        if fp_before is not None:
+            assert fp_after_solve == fp_before, (
+                f"Caller FP control register mutated by solve_steady_spec: "
+                f"{hex(fp_before)} -> {hex(fp_after_solve)}"
+            )
+        assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
+        assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
+
+        assert info.pinned_converged, f"T21L20 3D GMRES gauge-pinned solve did not converge: {info}"
+        assert info.pinned_rel_residual is not None and info.pinned_rel_residual < 1e-8, (
+            f"T21L20 3D pinned residual too high: {info.pinned_rel_residual}"
+        )
+        res = model.apply_operator(x_spec) + f_spec
+        f_norm = float(np.linalg.norm(f_spec))
+        pi0_idx = 3 * model.nlev * model.nmodes
+        res_non_gauge = res.copy()
+        res_non_gauge[pi0_idx] = 0.0
+        non_gauge_res = float(np.linalg.norm(res_non_gauge) / f_norm)
+        assert non_gauge_res < 1e-8, f"T21L20 3D non-gauge residual too high: {non_gauge_res:.3e}"
+        res_pinned = res.copy()
+        res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
+        pinned_res = float(np.linalg.norm(res_pinned) / f_norm)
+        assert pinned_res < 1e-8, f"T21L20 3D gauge-pinned residual too high: {pinned_res:.3e}"
+
+
+def test_simmons_burridge_default_l20_vertical_discretization() -> None:
+    """Default L20 uses exact CCSR/NIES half-levels and Simmons-Burridge (1981) Eq. (3.11)."""
+    expected_sh_tb = np.array(
+        [
+            0.00, 0.02, 0.03, 0.04, 0.05, 0.07, 0.10, 0.15, 0.20, 0.26, 0.33,
+            0.41, 0.50, 0.60, 0.70, 0.79, 0.87, 0.93, 0.97, 0.99, 1.00,
+        ],
+        dtype=np.float64,
+    )
+    with DryLBM(truncation=21, nlev=20) as model:
+        assert model.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+        # Default L20 sigma is descending (surface to top), so sigma_half is reversed vs top-to-bottom
+        np.testing.assert_allclose(model.sigma_half, expected_sh_tb[::-1], atol=1e-15, rtol=0.0)
+        # Top-layer thickness dsigma_tb[0] is model.dsigma[-1] on descending L20
+        assert abs(float(model.dsigma[-1]) - 0.02) < 1e-15
+        np.testing.assert_allclose(np.sum(model.dsigma), 1.0, atol=1e-15)
+
+        # For uniform divergence D = 1, -(omega_W @ 1) must match -1.0 on all 19 interior levels
+        omega_over_p = -(model.omega_W @ np.ones(20, dtype=np.float64))
+        interior_err = float(np.max(np.abs(omega_over_p[:-1] - (-1.0))))
+        assert interior_err < 1e-12, f"Interior omega/p error too large: {interior_err:.3e}"
+        # Top level uses alpha_0 = ln(2)
+        assert abs(float(omega_over_p[-1]) - (-np.log(2.0))) < 1e-14
+
+
+@pytest.mark.parametrize(
+    "vertical_scheme",
+    [VerticalScheme.SIMMONS_BURRIDGE, VerticalScheme.LEGACY_MIDPOINT],
+)
+def test_isothermal_dry_energy_conservation(vertical_scheme: VerticalScheme) -> None:
+    """Isothermal dry-energy conservation holds to < 1e-13 in both default and legacy schemes."""
+    rng = np.random.default_rng(202601)
+    T0_val = 250.0
+    R = 287.05
+    cp = 1004.64
+    radius = 6.371e6
+    zeros = np.zeros(20, dtype=np.float64)
+
+    with DryLBM(
+        truncation=10,
+        nlev=20,
+        vertical_scheme=vertical_scheme,
+        hdiff_efold_sec=0.0,
+        rayleigh_vor=zeros,
+        rayleigh_div=zeros,
+        newtonian_T=zeros,
+        pi_damping=0.0,
+    ) as model:
+        # 1. Exact discrete adjoint identity between hydro_G and omega_W
+        D = rng.standard_normal(20)
+        T = rng.standard_normal(20)
+        lhs = float(np.sum(model.dsigma * D * (model.hydro_G @ T)))
+        rhs = float(np.sum(model.dsigma * R * T * (model.omega_W @ D)))
+        adj_rel_err = abs(lhs - rhs) / max(abs(lhs), abs(rhs))
+        assert adj_rel_err < 1e-13, f"Adjoint identity error ({vertical_scheme.name}): {adj_rel_err:.3e}"
+
+        # 2. Full inviscid operator dE/dt = <x, L(x)>_E == 0 on isothermal resting basic state
+        model.set_basic_state_rest(T0_profile=np.full(20, T0_val, dtype=np.float64))
+
+        # Build spectral energy weights per real DOF (n >= 1 modes only; n=0 modes are damped/fixed)
+        T_trunc = model.truncation
+        nmodes = model.nmodes
+        nlev = model.nlev
+        n_of_dof = np.zeros(nmodes, dtype=np.int64)
+        idx = 0
+        for n in range(T_trunc + 1):
+            n_of_dof[idx] = n
+            idx += 1
+        for m in range(1, T_trunc + 1):
+            for n in range(m, T_trunc + 1):
+                n_of_dof[idx] = n
+                n_of_dof[idx + 1] = n
+                idx += 2
+
+        # Real-storage factor: m==0 has weight 1, m>=1 Re/Im pairs have weight 2 in complex norm
+        # (equivalently each real DOF of m>=1 carries factor 2 relative to m=0 in Parseval's identity)
+        m_weight = np.ones(nmodes, dtype=np.float64)
+        m_weight[T_trunc + 1 :] = 2.0
+
+        inv_lap_pos = np.zeros(nmodes, dtype=np.float64)
+        nz = n_of_dof >= 1
+        inv_lap_pos[nz] = (radius * radius) / (n_of_dof[nz] * (n_of_dof[nz] + 1.0))
+
+        # Random state with n=0 zeroed out
+        x = rng.standard_normal(model.state_size)
+        for block in range(3 * nlev + 1):
+            x[block * nmodes] = 0.0  # zero (m=0, n=0)
+        Lx = model.apply_operator(x)
+
+        # Assemble quadratic energy weights W_E
+        W_E = np.zeros(model.state_size, dtype=np.float64)
+        for k in range(nlev):
+            ds = model.dsigma[k]
+            W_E[k * nmodes : (k + 1) * nmodes] = ds * m_weight * inv_lap_pos
+            W_E[(nlev + k) * nmodes : (nlev + k + 1) * nmodes] = ds * m_weight * inv_lap_pos
+            W_E[(2 * nlev + k) * nmodes : (2 * nlev + k + 1) * nmodes] = ds * m_weight * (cp / T0_val)
+        W_E[3 * nlev * nmodes :] = m_weight * (R * T0_val)
+
+        dE_dt = float(np.sum(W_E * x * Lx))
+        scale = float(np.sum(np.abs(W_E * x * Lx)))
+        rel_energy_err = abs(dE_dt) / scale
+        assert rel_energy_err < 1e-13, (
+            f"Isothermal dry-energy conservation error ({vertical_scheme.name}): {rel_energy_err:.3e}"
+        )
+
+
+def test_legacy_midpoint_reproduces_prefix_discretization() -> None:
+    """LEGACY_MIDPOINT reproduces pre-fix arithmetic-midpoint hydro_G, omega_W, and dsigma to < 1e-14."""
+    R = 287.05
+    with DryLBM(truncation=21, nlev=20, vertical_scheme=VerticalScheme.LEGACY_MIDPOINT) as m_leg:
+        sigma_desc = m_leg.sigma
+        sigma_tb = sigma_desc[::-1]
+        K = len(sigma_tb)
+
+        # Reference pre-fix arithmetic-midpoint discretization
+        sh_tb = np.empty(K + 1, dtype=np.float64)
+        sh_tb[0] = 0.0
+        sh_tb[1:-1] = 0.5 * (sigma_tb[:-1] + sigma_tb[1:])
+        sh_tb[-1] = 1.0
+        ds_tb = np.diff(sh_tb)
+        alpha_tb = np.log(sh_tb[1:] / sigma_tb)
+        beta_tb = np.zeros(K, dtype=np.float64)
+        beta_tb[1:] = np.log(sigma_tb[1:] / sh_tb[1:-1])
+
+        G_ref = np.zeros((K, K), dtype=np.float64)
+        W_ref = np.zeros((K, K), dtype=np.float64)
+        for p in range(K):
+            kp = K - 1 - p
+            for q in range(p, K):
+                kq = K - 1 - q
+                coeff = alpha_tb[p] if q == p else (alpha_tb[q] + beta_tb[q])
+                G_ref[kp, kq] = R * coeff
+                W_ref[kq, kp] = coeff * (ds_tb[p] / ds_tb[q])
+
+        np.testing.assert_allclose(m_leg.sigma_half, sh_tb[::-1], atol=1e-15, rtol=0.0)
+        np.testing.assert_allclose(m_leg.dsigma, ds_tb[::-1], atol=1e-15, rtol=0.0)
+        np.testing.assert_allclose(m_leg.hydro_G, G_ref, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(m_leg.omega_W, W_ref, rtol=1e-14, atol=1e-14)
+
+        # Confirm legacy top-layer thickness is the old ~0.01659 value, distinct from Simmons-Burridge 0.02
+        assert abs(float(m_leg.dsigma[-1]) - 0.016589505) < 1e-8
+
+        # Confirm steady-state solve in legacy mode converges cleanly
+        m_leg.set_basic_state_rest()
+        Q = make_gill_heating(m_leg.lat, m_leg.lon, m_leg.sigma, amplitude_k_per_day=2.0)
+        f_spec = m_leg.state_grid_to_spec(T=Q)
+        x_leg, info_leg = m_leg.solve_steady_spec(f_spec, tol=1e-8, max_iter=300, restart=40)
+        assert info_leg.converged
+
+    # Confirm default Simmons-Burridge produces distinct matrices from legacy mode
+    with DryLBM(truncation=21, nlev=20) as m_sb:
+        assert float(np.max(np.abs(m_sb.omega_W - W_ref))) > 1e-2
+
+
+def test_custom_sigma_half_ascending_and_descending() -> None:
+    """Custom sigma_half works in both ascending and descending order and gives identical physics."""
+    sigma_asc = np.array([0.05, 0.20, 0.45, 0.72, 0.92], dtype=np.float64)
+    sh_asc = np.array([0.0, 0.12, 0.32, 0.58, 0.84, 1.0], dtype=np.float64)
+    sigma_desc = sigma_asc[::-1].copy()
+    sh_desc = sh_asc[::-1].copy()
+
+    damp_asc = np.array([1.0 / (5.0 * 86400.0), 1.0 / (20.0 * 86400.0), 1.0 / (20.0 * 86400.0), 1.0 / (15.0 * 86400.0), 1.0 / (2.0 * 86400.0)], dtype=np.float64)
+    damp_desc = damp_asc[::-1].copy()
+
+    with DryLBM(
+        truncation=10,
+        nlev=5,
+        sigma=sigma_asc,
+        sigma_half=sh_asc,
+        rayleigh_vor=damp_asc,
+        rayleigh_div=damp_asc,
+        newtonian_T=damp_asc,
+    ) as m_asc, DryLBM(
+        truncation=10,
+        nlev=5,
+        sigma=sigma_desc,
+        sigma_half=sh_desc,
+        rayleigh_vor=damp_desc,
+        rayleigh_div=damp_desc,
+        newtonian_T=damp_desc,
+    ) as m_desc:
+        np.testing.assert_allclose(m_asc.sigma_half, sh_asc, atol=1e-15)
+        np.testing.assert_allclose(m_desc.sigma_half, sh_desc, atol=1e-15)
+        np.testing.assert_allclose(m_asc.dsigma, np.diff(sh_asc), atol=1e-15)
+        np.testing.assert_allclose(m_desc.dsigma, m_asc.dsigma[::-1], atol=1e-15)
+
+        # Interior -omega_W @ 1 == -1.0 for both orientations
+        w_asc = -(m_asc.omega_W @ np.ones(5))
+        w_desc = -(m_desc.omega_W @ np.ones(5))
+        np.testing.assert_allclose(w_asc[1:], -1.0, atol=1e-12)
+        np.testing.assert_allclose(w_desc[:-1], -1.0, atol=1e-12)
+
+        # Same physical steady-state response up to vertical axis reversal
+        Q_asc = make_gill_heating(m_asc.lat, m_asc.lon, m_asc.sigma, amplitude_k_per_day=1.5)
+        Q_desc = Q_asc[::-1].copy()
+        r_asc = m_asc.solve_steady(forcing_T=Q_asc, tol=1e-10, max_iter=300, restart=40)
+        r_desc = m_desc.solve_steady(forcing_T=Q_desc, tol=1e-10, max_iter=300, restart=40)
+        assert r_asc["info"].converged and r_desc["info"].converged
+
+        for field in ("u", "v", "T"):
+            np.testing.assert_allclose(r_desc[field], r_asc[field][::-1], rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(r_desc["ps"], r_asc["ps"], rtol=1e-8, atol=1e-8)
 
 
 def test_experimental_weak_ft_biharmonic_diffusion_and_damping_sensitivity() -> None:

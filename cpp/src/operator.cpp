@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -13,9 +14,92 @@
 #include <omp.h>
 #endif
 
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#define OPENLBM_HAS_X86_MXCSR 1
+#include <xmmintrin.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE3__)
+#define OPENLBM_HAS_X86_DAZ 1
+#if defined(__SSE3__) || defined(_M_X64)
+#include <pmmintrin.h>
+#endif
+#else
+#define OPENLBM_HAS_X86_DAZ 0
+#endif
+#else
+#define OPENLBM_HAS_X86_MXCSR 0
+#define OPENLBM_HAS_X86_DAZ 0
+#endif
+
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#define OPENLBM_HAS_AARCH64_FPCR 1
+#else
+#define OPENLBM_HAS_AARCH64_FPCR 0
+#endif
+
 namespace openlbm {
 
 namespace {
+
+// Thread-local RAII guard that flushes subnormals inside float32 Schur LU routines
+// and restores the calling thread's FP control register on scope exit.
+//
+// Platform behavior:
+// - x86_64 (GCC/Clang __x86_64__, MSVC _M_X64) and SSE3+ (__SSE3__):
+//   enables both FTZ (_MM_FLUSH_ZERO_ON) and DAZ (MXCSR bit 6) in MXCSR.
+// - 32-bit x86 with SSE/SSE2 but without __SSE3__ (__SSE__ or MSVC _M_IX86_FP >= 1):
+//   enables FTZ only and intentionally omits DAZ, because pre-DAZ SSE/early-SSE2
+//   CPUs lack bit 6 in MXCSR_MASK and raise #GP on LDMXCSR if DAZ is set.
+// - AArch64 (__aarch64__ on GCC/Clang):
+//   sets FPCR bit 24 (FZ), which flushes both denormal inputs and outputs.
+// - Other targets (including MSVC ARM64 _M_ARM64 and non-SSE ISAs):
+//   compiles cleanly as a no-op with standard IEEE-754 gradual underflow.
+struct ScopedFlushDenormals {
+    ScopedFlushDenormals() noexcept {
+#if OPENLBM_HAS_X86_MXCSR
+        prev_mxcsr_ = _mm_getcsr();
+        unsigned int flush_bits = _MM_FLUSH_ZERO_ON;
+#if OPENLBM_HAS_X86_DAZ
+#ifdef _MM_DENORMALS_ZERO_ON
+        flush_bits |= _MM_DENORMALS_ZERO_ON;
+#else
+        // MXCSR bit 6 (DAZ): architecturally supported on all x86_64 CPUs
+        // even when compiling for baseline -march=x86-64 without -msse3.
+        flush_bits |= 0x0040U;
+#endif
+#endif
+        _mm_setcsr(prev_mxcsr_ | flush_bits);
+#elif OPENLBM_HAS_AARCH64_FPCR
+        std::uint64_t fpcr = 0;
+        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+        prev_fpcr_ = fpcr;
+        const std::uint64_t next_fpcr = fpcr | (1ULL << 24);
+        asm volatile("msr fpcr, %0" : : "r"(next_fpcr));
+#endif
+    }
+
+    ~ScopedFlushDenormals() noexcept {
+#if OPENLBM_HAS_X86_MXCSR
+        _mm_setcsr(prev_mxcsr_);
+#elif OPENLBM_HAS_AARCH64_FPCR
+        asm volatile("msr fpcr, %0" : : "r"(prev_fpcr_));
+#endif
+    }
+
+    ScopedFlushDenormals(const ScopedFlushDenormals&) = delete;
+    ScopedFlushDenormals& operator=(const ScopedFlushDenormals&) = delete;
+
+private:
+#if OPENLBM_HAS_X86_MXCSR
+    unsigned int prev_mxcsr_ = 0;
+#elif OPENLBM_HAS_AARCH64_FPCR
+    std::uint64_t prev_fpcr_ = 0;
+#endif
+};
+
+struct NoOpGuard {
+    NoOpGuard() noexcept = default;
+};
 
 inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
@@ -37,6 +121,14 @@ inline int omp_tid() noexcept {
 #endif
 }
 
+inline int omp_num_threads() noexcept {
+#ifdef _OPENMP
+    return std::max(1, omp_get_num_threads());
+#else
+    return 1;
+#endif
+}
+
 template <typename T>
 void lu_factor(int n, T* A, int* piv) {
     static_assert(
@@ -45,6 +137,10 @@ void lu_factor(int n, T* A, int* piv) {
         std::is_same_v<T, std::complex<float>>,
         "lu_factor supports double, std::complex<double>, and std::complex<float>"
     );
+    [[maybe_unused]] const std::conditional_t<
+        std::is_same_v<T, std::complex<float>>,
+        ScopedFlushDenormals,
+        NoOpGuard> flush_denormals;
     auto pivot_mag = [](T v) noexcept {
         if constexpr (std::is_same_v<T, double>) {
             return std::abs(v);
@@ -107,6 +203,10 @@ void lu_solve(
     int n, const T* __restrict__ LU, const int* __restrict__ piv,
     T* __restrict__ b, T* __restrict__ x
 ) {
+    [[maybe_unused]] const std::conditional_t<
+        std::is_same_v<T, std::complex<float>>,
+        ScopedFlushDenormals,
+        NoOpGuard> flush_denormals;
     for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
     for (int i = 0; i < n; ++i) {
         T sum = x[i];
@@ -730,15 +830,22 @@ void LinearOperator::apply(const double* x, double* y) const {
 
     #pragma omp parallel num_threads(nthreads)
     {
+        const int tid_int = omp_tid();
+        const int nthr = omp_num_threads();
+        const int k_base = K / nthr;
+        const int k_rem = K % nthr;
+        const int k_begin = tid_int * k_base + std::min(tid_int, k_rem);
+        const int k_count = k_base + (tid_int < k_rem ? 1 : 0);
+
         // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
-        #pragma omp for schedule(static) nowait
-        for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * level_stride;
-            const std::size_t soff = static_cast<std::size_t>(k) * nmodes_sz;
-            spec_.vordiv_to_uv_2d(x_vor + soff, x_div + soff, u_p + goff, v_p + goff);
-            spec_.s2g_2d(x_vor + soff, vor_p + goff);
-            spec_.s2g_2d(x_div + soff, div_p + goff);
-            spec_.s2g_2d(x_T + soff, T_p + goff);
+        if (k_count > 0) {
+            const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
+            const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+            spec_.vordiv_to_uv_batch(
+                x_vor + soff, x_div + soff, u_p + goff, v_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_vor + soff, vor_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_div + soff, div_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_T + soff, T_p + goff, k_count, level_stride);
         }
         #pragma omp single
         {
@@ -913,17 +1020,19 @@ void LinearOperator::apply(const double* x, double* y) const {
         }  // implicit barrier before Phase 3
 
         // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
-        #pragma omp for schedule(static) nowait
-        for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * level_stride;
-            const std::size_t soff = static_cast<std::size_t>(k) * nmodes;
-            spec_.curl_div_2d(Fu + goff, Fv + goff, y_vor + soff, y_div + soff);
-            spec_.g2s_2d(KE_p + goff, ke_spec + soff);
-            spec_.curl_div_2d(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff);
-            spec_.g2s_2d(T_src + goff, y_T + soff);
+        if (k_count > 0) {
+            const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
+            const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+            spec_.curl_div_batch(
+                Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count, level_stride);
+            spec_.g2s_batch(KE_p + goff, ke_spec + soff, k_count, level_stride);
+            spec_.curl_div_batch(
+                T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count, level_stride);
+            spec_.g2s_batch(T_src + goff, y_T + soff, k_count, level_stride);
+            const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
             double* __restrict__ yTk = y_T + soff;
             const double* __restrict__ tdk = t_div_spec + soff;
-            for (int i = 0; i < nmodes; ++i) {
+            for (std::size_t i = 0; i < total_modes; ++i) {
                 yTk[i] -= tdk[i];
             }
         }
