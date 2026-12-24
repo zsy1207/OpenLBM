@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -159,7 +158,7 @@ extern "C" {
 
 void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     if (!cfg) return;
-    std::memset(cfg, 0, sizeof(OpenLBMConfig));
+    *cfg = OpenLBMConfig{};
     cfg->truncation = truncation;
     cfg->nlat = 0;
     cfg->nlon = 0;
