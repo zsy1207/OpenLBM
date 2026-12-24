@@ -2,15 +2,36 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import numpy as np
 import openlbm
 import pytest
 from openlbm import DryLBM
 
 
+def _pyproject_version() -> str:
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        version = tomllib.loads(text).get("project", {}).get("version")
+    except ModuleNotFoundError:
+        match = re.search(
+            r'(?ms)^\[project\]\s.*?^version\s*=\s*"([^"]+)"',
+            text,
+        )
+        version = match.group(1) if match else None
+    assert isinstance(version, str) and version, "Missing [project].version in pyproject.toml"
+    return version
+
+
 def test_package_exports() -> None:
+    expected_version = _pyproject_version()
     assert hasattr(openlbm, "__version__")
-    assert openlbm.__version__ == "0.1.0"
+    assert openlbm.__version__ == expected_version
     for sym in (
         "DryLBM",
         "SolveInfo",
@@ -65,7 +86,7 @@ def test_drylbm_dimensions_and_grid(
         # Memory footprint must stay well below 50 MiB even at T42L20 (vs 101.7 GB legacy!)
         mem_mb = model.memory_bytes / (1024.0 * 1024.0)
         assert 0.0 < mem_mb < 50.0, f"Unexpectedly large handle memory: {mem_mb:.2f} MiB"
-        assert model.version
+        assert model.version == openlbm.__version__
 
 
 def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
@@ -203,11 +224,15 @@ def test_package_installed_metadata_and_cli() -> None:
     import shutil
     import subprocess
 
-    assert importlib.metadata.version("openlbm") == "0.1.0"
+    expected_version = _pyproject_version()
+    installed_version = importlib.metadata.version("openlbm")
+    assert installed_version == expected_version == openlbm.__version__
+    with DryLBM(truncation=7, nlev=5) as model:
+        assert model.version == installed_version
     cli = shutil.which("openlbm")
     assert cli is not None, "openlbm CLI script not found on PATH"
     proc = subprocess.run(
-        [cli, "info", "-T", "21", "-L", "10"], check=False, capture_output=True, text=True
+        [cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
     assert "T21L10" in proc.stdout
@@ -218,15 +243,15 @@ def test_package_installed_metadata_and_cli() -> None:
         ["python3", "-c", "import openlbm; print(openlbm.__version__)"],
         cwd="/tmp",
         env=env,
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert imp.returncode == 0, f"import openlbm from /tmp failed: {imp.stderr}"
-    assert "0.1.0" in imp.stdout
+    assert imp.stdout.strip() == installed_version
 
     # Verify CLI --help
-    help_proc = subprocess.run([cli, "--help"], check=False, capture_output=True, text=True)
+    help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True, check=False)
     assert help_proc.returncode == 0
     assert "solve" in help_proc.stdout and "integrate" in help_proc.stdout
 
@@ -265,9 +290,9 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
             "--max-iter",
             "300",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 0, f"openlbm solve failed: {proc.stderr}\n{proc.stdout}"
     assert "converged=True" in proc.stdout, f"CLI solve did not converge: {proc.stdout}"
@@ -276,6 +301,57 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
     for var in ("u", "v", "T", "ps"):
         assert var in out_data["fields"]
         assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+def test_cli_integrate_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and dispatches NetCDF4 and GRIB2 output."""
+    import shutil
+    import subprocess
+
+    from conftest import make_gill_heating
+    from openlbm.io import read_grib, read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_t10l5.nc"
+        out_nc = tmp_io_dir / "integrated_t10l5.nc"
+        out_grib = tmp_io_dir / "integrated_t10l5.grib2"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    for out_path, reader in ((out_nc, read_netcdf), (out_grib, read_grib)):
+        proc = subprocess.run(
+            [
+                cli,
+                "integrate",
+                "-T",
+                "10",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                "--scheme",
+                "semi_implicit",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
+        assert "Integrated T10L5 (semi_implicit" in proc.stdout
+        assert out_path.exists() and out_path.stat().st_size > 0
+        out_data = reader(out_path)
+        for var in ("u", "v", "T", "ps"):
+            assert var in out_data["fields"]
+            assert np.all(np.isfinite(out_data["fields"][var]))
 
 
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
@@ -318,9 +394,9 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
             "--max-iter",
             "1",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_nonconv.returncode == 2, (
         f"Expected exit code 2 on non-convergence, got {proc_nonconv.returncode}\n"
@@ -358,9 +434,9 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
             "1",
             "--allow-nonconverged",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_allowed.returncode == 0, (
         f"Expected exit code 0 with --allow-nonconverged, got {proc_allowed.returncode}\n"
@@ -391,9 +467,9 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
             "--max-iter",
             "300",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_conv.returncode == 0, (
         f"Expected exit code 0 on converged run, got {proc_conv.returncode}\n"
@@ -405,26 +481,69 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "expected_error"),
+    ("kwargs", "exc_type", "expected_error"),
     [
-        ({"truncation": 0, "nlev": 5}, "truncation must be >= 1"),
-        ({"truncation": 4, "nlev": 5, "nlat": 15}, "nlat must be even and >= T + 1"),
-        ({"truncation": 4, "nlev": 5, "nlon": 30}, "nlon must be a power of 2 and >= 2*T + 2"),
+        ({"truncation": 0, "nlev": 5}, ValueError, "truncation=0 is out of valid range [1, 4096]"),
+        (
+            {"truncation": 4, "nlev": 5, "nlat": 15},
+            ValueError,
+            "nlat=15 must be even and >= T + 1 (5)",
+        ),
+        (
+            {"truncation": 4, "nlev": 5, "nlon": 30},
+            ValueError,
+            "nlon=30 must be a power of 2 and >= 2*T + 2 (10)",
+        ),
         (
             {"truncation": 4, "nlev": 2, "sigma": np.array([0.0, 1.0])},
+            RuntimeError,
             "all sigma levels must be strictly in (0, 1)",
         ),
         (
             {"truncation": 4, "nlev": 3, "sigma": np.array([0.9, 0.5, 0.7])},
+            RuntimeError,
             "sigma levels must be strictly monotonic",
         ),
     ],
 )
-def test_drylbm_creation_error_propagation(kwargs: dict, expected_error: str) -> None:
+def test_drylbm_creation_error_propagation(
+    kwargs: dict, exc_type: type[Exception], expected_error: str
+) -> None:
     import re
 
-    with pytest.raises(RuntimeError, match=re.escape(expected_error)):
+    with pytest.raises(exc_type, match=re.escape(expected_error)):
         DryLBM(**kwargs)
+
+
+def _assert_native_dimension_failure(lib, kwargs: dict[str, int]) -> None:
+    """Exercise the real native validation independently of Python's earlier ValueError."""
+    import ctypes
+
+    from openlbm.core import OpenLBMConfig
+
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 4, 5)
+    for field, value in kwargs.items():
+        setattr(cfg, field, value)
+    assert not lib.openlbm_create(ctypes.byref(cfg))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"truncation": 0}, b"truncation must be in [1, 4096]"),
+        ({"nlat": 15}, b"nlat must be even and >= T + 1"),
+        ({"nlon": 30}, b"nlon must be a power of 2 and >= 2*T + 2"),
+    ],
+)
+def test_native_dimension_creation_error_propagation(
+    kwargs: dict[str, int], expected: bytes
+) -> None:
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+    _assert_native_dimension_failure(lib, kwargs)
+    assert lib.openlbm_last_error(None) == expected
 
 
 def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
@@ -433,9 +552,8 @@ def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
     lib = get_lib().lib
 
     # Trigger a creation error and verify thread-local buffer holds the message
-    with pytest.raises(RuntimeError, match="truncation must be >= 1"):
-        DryLBM(truncation=0, nlev=5)
-    assert lib.openlbm_last_error(None) == b"truncation must be >= 1"
+    _assert_native_dimension_failure(lib, {"truncation": 0})
+    assert lib.openlbm_last_error(None) == b"truncation must be in [1, 4096]"
 
     # A subsequent valid DryLBM creation must clear the thread-local error buffer
     with DryLBM(truncation=4, nlev=5):
@@ -464,8 +582,7 @@ def test_creation_error_thread_local_isolation() -> None:
 
     def worker(name: str, kwargs: dict) -> None:
         try:
-            with pytest.raises(RuntimeError):
-                DryLBM(**kwargs)
+            _assert_native_dimension_failure(lib, kwargs)
             barrier.wait()
             results[name] = lib.openlbm_last_error(None)
             with DryLBM(truncation=4, nlev=5):
@@ -483,5 +600,18 @@ def test_creation_error_thread_local_isolation() -> None:
 
     assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
     assert not errors, f"worker thread failed: {errors}"
-    assert results["t1"] == b"truncation must be >= 1"
+    assert results["t1"] == b"truncation must be in [1, 4096]"
     assert results["t2"] == b"nlat must be even and >= T + 1"
+
+
+def test_public_runtime_type_hints() -> None:
+    """Verify public runtime type annotations resolve without NameError."""
+    import typing
+
+    from openlbm.model import SolveInfo
+
+    assert typing.get_type_hints(DryLBM.__enter__) == {"return": DryLBM}
+    assert typing.get_type_hints(SolveInfo.from_c)["return"] is SolveInfo
+    for name in ("__init__", "__enter__", "close", "get_basic_state", "solve_steady", "integrate"):
+        hints = typing.get_type_hints(getattr(DryLBM, name))
+        assert isinstance(hints, dict)

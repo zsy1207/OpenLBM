@@ -1,7 +1,6 @@
 #ifndef OPENLBM_SPECTRAL_HPP
 #define OPENLBM_SPECTRAL_HPP
 
-#include <complex>
 #include <cstddef>
 #include <vector>
 
@@ -73,7 +72,6 @@ private:
     int nlat_ = 0;
     int nh_ = 0; // nlat / 2 (Northern Hemisphere latitudes)
     int nlon_ = 0;
-    int log2_nlon_ = 0;
 
     // Precomputed FFT tables (radix-2)
     std::vector<int> bitrev_;
@@ -98,10 +96,7 @@ private:
     // Precomputed NH quadrature weights and geometric factors (length nh)
     std::vector<double> w_half_nh_;    // 0.5 * weights[jn]
     std::vector<double> w_vec_nh_;     // 0.5 * weights[jn] / (a * cos(lat[jn]))
-    std::vector<double> coslat_nh_;    // cos(lat[jn])
-    std::vector<double> inv_cos_nh_;   // 1 / cos(lat[jn])
     std::vector<double> inv_a_cos_nh_; // 1 / (a * cos(lat[jn]))
-    std::vector<double> inv_cos2_nh_;  // 1 / cos^2(lat[jn])
 
     // Preallocated per-thread scratch buffers (zero heap allocations in hot loops)
     struct ThreadScratch {

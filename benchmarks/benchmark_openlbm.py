@@ -32,18 +32,17 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-PYTHON_DIR = REPO_ROOT / "python"
-if str(PYTHON_DIR) not in sys.path:
-    sys.path.insert(0, str(PYTHON_DIR))
-
-from legacy_baseline import (  # noqa: E402
+from legacy_baseline import (
     LEGACY_SPECS,
     get_peak_rss_mb,
     project_legacy_dgesv,
     run_dense_lu_probe,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PYTHON_DIR = REPO_ROOT / "python"
+if str(PYTHON_DIR) not in sys.path:
+    sys.path.insert(0, str(PYTHON_DIR))
 
 REQUIRED_REL_RESIDUAL = 1e-8
 
