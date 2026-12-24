@@ -1,3 +1,4 @@
+#include "openlbm/basis_slab.hpp"
 #include "openlbm/solver.hpp"
 
 #include <algorithm>
@@ -31,75 +32,6 @@ inline void axpy(double alpha, const double* __restrict__ x, double* __restrict_
     for (std::size_t i = 0; i < n; ++i) {
         y[i] += alpha * x[i];
     }
-}
-
-// Bit-deterministic OpenMP-parallel CGS2 with DGKS selective reorthogonalization.
-// Parallelizes dot products across basis index i and tiled updates across vector chunks,
-// preserving exact sequential FP accumulation order for 1-vs-N thread bit-determinism.
-double cgs2_orthogonalize(
-    const std::vector<std::vector<double>>& V,
-    int j,
-    std::vector<double>& w,
-    double* __restrict__ h_col,
-    double* __restrict__ dh_tmp,
-    std::size_t N
-) noexcept {
-    constexpr std::size_t BLK = 256;
-    const std::size_t nblk = (N + BLK - 1) / BLK;
-    double* __restrict__ wp = w.data();
-    const double w_norm0 = norm2(wp, N);
-
-    #pragma omp parallel if (j >= 3)
-    {
-        // Pass 1: h_col[i] = V[i]^T w
-        #pragma omp for schedule(static)
-        for (int i = 0; i <= j; ++i) {
-            h_col[i] = dot(wp, V[static_cast<std::size_t>(i)].data(), N);
-        }
-        // Pass 1 update: w -= sum_{i=0}^j h_col[i] * V[i]
-        #pragma omp for schedule(static)
-        for (std::size_t blk = 0; blk < nblk; ++blk) {
-            const std::size_t b = blk * BLK;
-            const std::size_t len = std::min(BLK, N - b);
-            double* __restrict__ wb = wp + b;
-            for (int i = 0; i <= j; ++i) {
-                const double hi = h_col[i];
-                const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
-                for (std::size_t t = 0; t < len; ++t) {
-                    wb[t] -= hi * vi[t];
-                }
-            }
-        }
-    }
-
-    double w_norm1 = norm2(wp, N);
-    // DGKS criterion: reorthogonalize only when significant cancellation occurred
-    if (w_norm1 < 0.7 * w_norm0) {
-        #pragma omp parallel if (j >= 3)
-        {
-            #pragma omp for schedule(static)
-            for (int i = 0; i <= j; ++i) {
-                const double dh = dot(wp, V[static_cast<std::size_t>(i)].data(), N);
-                dh_tmp[i] = dh;
-                h_col[i] += dh;
-            }
-            #pragma omp for schedule(static)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
-                const std::size_t len = std::min(BLK, N - b);
-                double* __restrict__ wb = wp + b;
-                for (int i = 0; i <= j; ++i) {
-                    const double dhi = dh_tmp[i];
-                    const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
-                    for (std::size_t t = 0; t < len; ++t) {
-                        wb[t] -= dhi * vi[t];
-                    }
-                }
-            }
-        }
-        w_norm1 = norm2(wp, N);
-    }
-    return w_norm1;
 }
 
 // Physical nondimensionalization weights D_L for Krylov inner products:
@@ -228,14 +160,9 @@ void solve_gmres(
     std::vector<double> u_tmp(N);
     std::vector<double> w(N);
 
-    // Lazily allocated Arnoldi basis V[0..m_cur] (zero realloc copy spikes, minimal RSS)
-    std::vector<std::vector<double>> V;
-    auto ensure_V = [&](int idx) -> std::vector<double>& {
-        const std::size_t u = static_cast<std::size_t>(idx);
-        if (V.size() <= u) V.resize(u + 1);
-        if (V[u].size() != N) V[u].resize(N);
-        return V[u];
-    };
+    // Lazily allocated contiguous, cache-line-aligned Arnoldi basis slabs
+    BasisSlabStorage V(N);
+    std::vector<double> tile_sq((N + CGS2_TILE_BLK - 1) / CGS2_TILE_BLK, 0.0);
 
     std::vector<std::vector<double>> Z_aug;
     std::vector<std::vector<double>> W_aug;
@@ -288,7 +215,7 @@ void solve_gmres(
 
         std::copy(r.begin(), r.end(), r_prev.begin());
         const double inv_beta = 1.0 / beta;
-        auto& v0 = ensure_V(0);
+        double* v0 = V.ensure(0);
         for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] * inv_beta;
 
         int m_cur = m_init;
@@ -303,7 +230,7 @@ void solve_gmres(
         int j = 0;
         while (j < m_cur && total_iter < max_iter) {
             if (j < m_arnoldi) {
-                const double* vj = V[static_cast<std::size_t>(j)].data();
+                const double* vj = V[static_cast<std::size_t>(j)];
                 eq.unscale(vj, u_tmp.data(), N);
                 op.apply_preconditioner(u_tmp.data(), z.data());
                 op.apply(z.data(), u_tmp.data());
@@ -322,15 +249,14 @@ void solve_gmres(
                 dh_tmp.resize(static_cast<std::size_t>(j + 1), 0.0);
             }
 
-            const double h_next = cgs2_orthogonalize(V, j, w, h_col, dh_tmp.data(), N);
+            const double h_next = cgs2_orthogonalize(V, j, w.data(), h_col, dh_tmp.data(), tile_sq.data(), N);
             h_col[j + 1] = h_next;
+            double* vnext = V.ensure(static_cast<std::size_t>(j + 1));
             if (h_next > 1e-300) {
-                auto& vnext = ensure_V(j + 1);
                 const double inv_h = 1.0 / h_next;
                 for (std::size_t i = 0; i < N; ++i) vnext[i] = w[i] * inv_h;
             } else {
-                auto& vnext = ensure_V(j + 1);
-                std::fill(vnext.begin(), vnext.end(), 0.0);
+                std::fill(vnext, vnext + N, 0.0);
             }
 
             // Apply previous Givens rotations to column j of H
@@ -392,25 +318,7 @@ void solve_gmres(
 
         // Accumulate dx = M^{-1} D_L^{-1} (V[:, 0..j_arn-1] * y) + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
-        std::fill(w.begin(), w.end(), 0.0);
-        {
-            constexpr std::size_t BLK = 256;
-            const std::size_t nblk = (N + BLK - 1) / BLK;
-            double* __restrict__ wp = w.data();
-            #pragma omp parallel for schedule(static) if (j_arn >= 4)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
-                const std::size_t len = std::min(BLK, N - b);
-                double* __restrict__ wb = wp + b;
-                for (int i = 0; i < j_arn; ++i) {
-                    const double yi = y_sol[static_cast<std::size_t>(i)];
-                    const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
-                    for (std::size_t t = 0; t < len; ++t) {
-                        wb[t] += yi * vi[t];
-                    }
-                }
-            }
-        }
+        accumulate_arnoldi_combination(V, y_sol.data(), j_arn, w.data(), N);
         eq.unscale(w.data(), u_tmp.data(), N);
         op.apply_preconditioner(u_tmp.data(), dx.data());
         for (int i = m_arnoldi; i < j; ++i) {
