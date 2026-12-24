@@ -20,9 +20,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -376,26 +378,70 @@ def run_case_in_subprocess(
     return _run_subprocess_json(cmd, env_overrides=env_overrides)
 
 
+def _get_windows_total_memory_gib() -> float:
+    """Query total physical memory in GiB via Windows GlobalMemoryStatusEx."""
+    class _MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 0.0
+    try:
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(status)
+        if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return float(status.ullTotalPhys) / (1024.0 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+
 def collect_host_info() -> Dict[str, Any]:
     cpu_model = platform.processor() or platform.machine()
-    try:
-        out = subprocess.check_output(["lscpu"], text=True, stderr=subprocess.DEVNULL)
-        for line in out.splitlines():
-            if "Model name:" in line:
-                cpu_model = line.split(":", 1)[1].strip()
-                break
-    except Exception:
-        pass
-    mem_total_gib = 0.0
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    kb = float(line.split()[1])
-                    mem_total_gib = kb / (1024.0 * 1024.0)
+    lscpu_cmd = shutil.which("lscpu")
+    if lscpu_cmd:
+        try:
+            out = subprocess.check_output([lscpu_cmd], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                if "Model name:" in line:
+                    cpu_model = line.split(":", 1)[1].strip()
                     break
-    except Exception:
-        pass
+        except Exception:
+            pass
+
+    mem_total_gib = 0.0
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        kb = float(line.split()[1])
+                        mem_total_gib = kb / (1024.0 * 1024.0)
+                        break
+        except Exception:
+            pass
+    elif sys.platform == "win32":
+        mem_total_gib = _get_windows_total_memory_gib()
+
+    if mem_total_gib == 0.0 and hasattr(os, "sysconf"):
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and phys_pages > 0:
+                mem_total_gib = (float(page_size) * float(phys_pages)) / (1024.0 ** 3)
+        except Exception:
+            pass
+
     return {
         "architecture": platform.machine(),
         "cpu_model": cpu_model,

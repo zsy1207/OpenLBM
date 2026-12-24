@@ -105,11 +105,12 @@ def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:
         _ = model.memory_bytes
 
 
-def test_package_installed_metadata_and_cli() -> None:
+def test_package_installed_metadata_and_cli(tmp_path) -> None:
     import importlib.metadata
     import os
     import shutil
     import subprocess
+    import sys
 
     assert importlib.metadata.version("openlbm") == "0.1.0"
     cli = shutil.which("openlbm")
@@ -118,16 +119,16 @@ def test_package_installed_metadata_and_cli() -> None:
     assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
     assert "T21L10" in proc.stdout
 
-    # Verify direct `import openlbm` works from /tmp without PYTHONPATH
+    # Verify direct `import openlbm` works outside the repository without PYTHONPATH
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     imp = subprocess.run(
-        ["python3", "-c", "import openlbm; print(openlbm.__version__)"],
-        cwd="/tmp",
+        [sys.executable, "-c", "import openlbm; print(openlbm.__version__)"],
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
     )
-    assert imp.returncode == 0, f"import openlbm from /tmp failed: {imp.stderr}"
+    assert imp.returncode == 0, f"import openlbm from {tmp_path} failed: {imp.stderr}"
     assert "0.1.0" in imp.stdout
 
     # Verify CLI --help
