@@ -14,7 +14,7 @@ endif
 
 CXXFLAGS := -std=c++20 -O3 $(ARCH_FLAGS) -fopenmp -fPIC -Wall -Wextra \
             -ffp-contract=fast -fno-math-errno -fno-trapping-math -fcx-limited-range \
-            -Icpp/include
+            -DOPENLBM_BUILD_DLL -Icpp/include
 LDFLAGS  := -shared -fopenmp
 
 BUILD_DIR := build
