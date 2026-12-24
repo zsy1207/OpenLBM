@@ -1162,6 +1162,7 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
     }
 
     // Even-even block (i = 2*ie, j = 2*je)
+    const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
     for (int ie = 0; ie < ne; ++ie) {
         const double* Pi = Pe + static_cast<std::size_t>(ie) * nh;
         for (int je = ie; je < ne; ++je) {
@@ -1170,8 +1171,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
             for (int jh = 0; jh < nh; ++jh) {
                 s += g_sym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
             }
-            M_out[(2 * ie) * Nm + (2 * je)] = s;
-            M_out[(2 * je) * Nm + (2 * ie)] = s;
+            const std::size_t ri = 2 * static_cast<std::size_t>(ie);
+            const std::size_t rj = 2 * static_cast<std::size_t>(je);
+            M_out[ri * Nm_sz + rj] = s;
+            M_out[rj * Nm_sz + ri] = s;
         }
     }
 
@@ -1184,8 +1187,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
             for (int jh = 0; jh < nh; ++jh) {
                 s += g_sym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
             }
-            M_out[(2 * io + 1) * Nm + (2 * jo + 1)] = s;
-            M_out[(2 * jo + 1) * Nm + (2 * io + 1)] = s;
+            const std::size_t ri = 2 * static_cast<std::size_t>(io) + 1;
+            const std::size_t rj = 2 * static_cast<std::size_t>(jo) + 1;
+            M_out[ri * Nm_sz + rj] = s;
+            M_out[rj * Nm_sz + ri] = s;
         }
     }
 
@@ -1198,8 +1203,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
             for (int jh = 0; jh < nh; ++jh) {
                 s += g_asym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
             }
-            M_out[(2 * ie) * Nm + (2 * jo + 1)] = s;
-            M_out[(2 * jo + 1) * Nm + (2 * ie)] = s;
+            const std::size_t ri = 2 * static_cast<std::size_t>(ie);
+            const std::size_t rj = 2 * static_cast<std::size_t>(jo) + 1;
+            M_out[ri * Nm_sz + rj] = s;
+            M_out[rj * Nm_sz + ri] = s;
         }
     }
 }
