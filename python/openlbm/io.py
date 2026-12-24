@@ -600,9 +600,6 @@ class _EccodesLib:
         ]
         self.lib.codes_get_double_array.restype = c_int
 
-        self.lib.codes_write_message.argtypes = [c_void_p, c_char_p, c_char_p]
-        self.lib.codes_write_message.restype = c_int
-
         self.lib.codes_get_message.argtypes = [
             c_void_p,
             ctypes.POINTER(c_void_p),
