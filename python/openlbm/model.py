@@ -166,55 +166,52 @@ class DryLBM:
         num_threads: int = 0,
         lib_path: Optional[str | Path] = None,
     ) -> None:
-        t_val, k_val, lat_val, lon_val = _validate_dimensions(truncation, nlev, nlat, nlon)
-        num_threads_val = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
-        hdiff_order_val = (
-            _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
-            if hdiff_order is not None
-            else None
-        )
+        truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
+        num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
+        if hdiff_order is not None:
+            hdiff_order = _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
 
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
         self._handle: Optional[int] = None
 
         cfg = OpenLBMConfig()
-        self._lib.openlbm_default_config(ctypes.byref(cfg), t_val, k_val)
-        if lat_val > 0:
-            cfg.nlat = lat_val
-        if lon_val > 0:
-            cfg.nlon = lon_val
+        self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
+        if nlat > 0:
+            cfg.nlat = int(nlat)
+        if nlon > 0:
+            cfg.nlon = int(nlon)
 
         # Keep numpy buffers alive during openlbm_create
         _keep = []
         if sigma is not None:
-            a, p = _as_c_double(sigma, (k_val,))
+            a, p = _as_c_double(sigma, (nlev,))
             _keep.append(a)
             cfg.sigma = p
-        if hdiff_order_val is not None:
-            cfg.hdiff_order = hdiff_order_val
+        if hdiff_order is not None:
+            cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
             cfg.hdiff_efold_sec = float(hdiff_efold_sec)
         if rayleigh_vor is not None:
-            a, p = _as_c_double(rayleigh_vor, (k_val,))
+            a, p = _as_c_double(rayleigh_vor, (nlev,))
             _keep.append(a)
             cfg.rayleigh_vor = p
         if rayleigh_div is not None:
-            a, p = _as_c_double(rayleigh_div, (k_val,))
+            a, p = _as_c_double(rayleigh_div, (nlev,))
             _keep.append(a)
             cfg.rayleigh_div = p
         if newtonian_T is not None:
-            a, p = _as_c_double(newtonian_T, (k_val,))
+            a, p = _as_c_double(newtonian_T, (nlev,))
             _keep.append(a)
             cfg.newtonian_T = p
         if pi_damping is not None:
             cfg.pi_damping = float(pi_damping)
-        cfg.num_threads = num_threads_val
+        cfg.num_threads = int(num_threads)
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
             raise RuntimeError(
-                f"openlbm_create failed for T{t_val}L{k_val} (nlat={lat_val}, nlon={lon_val})"
+                f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
             )
         self._handle = handle
 
@@ -224,7 +221,7 @@ class DryLBM:
         self.nlev = int(self._lib.openlbm_get_nlev(self._handle))
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
-        self.num_threads = num_threads_val
+        self.num_threads = int(num_threads)
 
         self.lat = np.empty(self.nlat, dtype=np.float64)
         self.lon = np.empty(self.nlon, dtype=np.float64)
