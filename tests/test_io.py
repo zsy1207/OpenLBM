@@ -375,6 +375,59 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 assert max_err / span < 1e-4
 
 
+@pytest.mark.parametrize("suffix,writer", [(".nc", write_netcdf), (".grib2", write_grib)])
+def test_read_forcing_aligns_signed_longitudes(tmp_io_dir: Path, suffix, writer) -> None:
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        path = tmp_io_dir / f"signed{suffix}"
+        lon = model.lon - 180.0
+        heat = make_gill_heating(model.lat, lon, model.sigma, lon0_deg=90.0)
+        writer(path, {"forcing_T": heat}, sigma=model.sigma, lat=model.lat, lon=lon)
+        forcing = model.read_forcing(path)
+        expected = make_gill_heating(model.lat, model.lon, model.sigma, lon0_deg=90.0)
+        np.testing.assert_allclose(forcing["forcing_T"], expected, atol=2e-12)
+
+
+def test_basic_state_aligns_wrapped_longitudes_and_reversed_axes() -> None:
+    from conftest import make_3d_basic_state
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        lon = np.roll(model.lon[::-1], 5)
+        lat, sigma = model.lat[::-1], model.sigma[::-1]
+        ds = to_xarray(make_3d_basic_state(lat, lon, sigma), sigma=sigma, lat=lat, lon=lon)
+        state = make_3d_basic_state(model.lat, model.lon, model.sigma)
+        with DryLBM.from_xarray(ds, truncation=10) as loaded:
+            actual = loaded.get_basic_state()
+            for key, field in state.items():
+                np.testing.assert_allclose(actual[key], field)
+
+
+@pytest.mark.parametrize("bad_lon", [360.0, 5.0, np.nan])
+def test_reject_incompatible_longitudes(bad_lon: float) -> None:
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        lon = model.lon.copy()
+        lon[-1] = bad_lon
+        with pytest.raises(ValueError, match="longitude"):
+            model.orient_fields({"lon": lon, "fields": {"ps": np.ones((model.nlat, model.nlon))}})
+
+
+def test_read_forcing_accepts_explicit_zero_and_aliases(tmp_io_dir: Path) -> None:
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        path = tmp_io_dir / "zero.nc"
+        zeros = np.zeros((model.nlat, model.nlon))
+        write_netcdf(path, {"ps": zeros, "extra": zeros}, lat=model.lat, lon=model.lon)
+        forcing = model.read_forcing(path)
+        np.testing.assert_array_equal(forcing["forcing_ps"], zeros)
+        assert forcing["forcing_T"] is None
+
+
 def test_is_grib_path_suffixes() -> None:
     """Verify shared GRIB suffix detection handles str/Path and case-insensitivity."""
     for name in ("a.grib", "b.grib2", "c.grb", "d.grb2", "E.GRIB2", "F.Grb"):

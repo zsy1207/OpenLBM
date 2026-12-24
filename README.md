@@ -141,6 +141,10 @@ with DryLBM(truncation=21, nlev=20) as model:
 
 ## NetCDF4, xarray & GRIB2 I/O
 
+When loading a basic state or forcing, OpenLBM reorders columns to match the model's longitude grid modulo 360°. Both `[-180, 180)` and `[0, 360)` work. Each model longitude must appear exactly once. Regrid incompatible data before loading it. If longitude coordinates are absent, OpenLBM assumes model order.
+
+`DryLBM.read_forcing` requires at least one of `forcing_vor`, `forcing_div`, `forcing_T` or `forcing_ps`. The short names `vor`, `div`, `T` and `ps` are also accepted, with the prefixed names taking precedence. For an unforced run, supply an explicitly zero field.
+
 ```python
 import numpy as np
 from openlbm import DryLBM, read_netcdf, write_netcdf, read_grib, write_grib
@@ -176,6 +180,8 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 # Convert between NetCDF4 and GRIB2
 openlbm convert response.nc response.grib2
 ```
+
+Both `solve` and `integrate` exit with code 1 for unrecognized forcing files. If the integration produces a non-finite state or residual, `integrate` exits with code 2 and leaves the output path untouched.
 
 ## Running Tests & Benchmarks
 

@@ -695,7 +695,7 @@ class DryLBM:
                 selected[target_name] = fields[key]
 
         if selected:
-            oriented = model._orient_field_mapping(selected, sigma=sigma, lat=lat)
+            oriented = model._orient_field_mapping(selected, data)
             model.set_basic_state(
                 u=oriented.get("u"),
                 v=oriented.get("v"),
@@ -737,13 +737,30 @@ class DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
         return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
 
+    def _longitude_order(self, lon: np.ndarray | None) -> np.ndarray | None:
+        """Return source column indices in model order, or None for an aligned grid."""
+        if lon is None:
+            return None
+        lon = np.asarray(lon, dtype=np.float64)
+        if lon.shape != self.lon.shape or not np.isfinite(lon).all():
+            raise ValueError(f"Expected {self.nlon} finite longitude coordinates on a 1D axis")
+
+        # Wrap at the cell edge so a rounded value just west of 0 stays in column 0.
+        half_cell = 180.0 / self.nlon
+        wrapped = (lon + half_cell) % 360.0 - half_cell
+        if np.allclose(wrapped, self.lon, rtol=0, atol=1e-6):
+            return None
+        order = np.argsort(wrapped)
+        if not np.allclose(wrapped[order], self.lon, rtol=0, atol=1e-6):
+            raise ValueError("Input longitudes must match the model grid exactly once modulo 360 degrees")
+        return order
+
     def _orient_field_mapping(
-        self,
-        fields: Mapping[str, Any],
-        *,
-        sigma: np.ndarray | None,
-        lat: np.ndarray | None,
+        self, fields: Mapping[str, Any], data: Mapping[str, Any]
     ) -> dict[str, np.ndarray]:
+        sigma = data.get("sigma")
+        lat = data.get("lat")
+        lon_order = self._longitude_order(data.get("lon"))
         flip_sigma = (
             sigma is not None
             and len(sigma) >= 2
@@ -763,28 +780,35 @@ class DryLBM:
                 arr = np.flip(arr, axis=0)
             if flip_lat and arr.ndim >= 2:
                 arr = np.flip(arr, axis=-2)
+            if lon_order is not None and arr.ndim >= 2:
+                if arr.shape[-1] != self.nlon:
+                    raise ValueError(f"Field '{name}' must have {self.nlon} longitude columns")
+                arr = np.take(arr, lon_order, axis=-1)
             oriented[name] = np.ascontiguousarray(arr)
         return oriented
 
     def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:
         """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
-        return self._orient_field_mapping(
-            data["fields"],
-            sigma=data.get("sigma"),
-            lat=data.get("lat"),
-        )
+        return self._orient_field_mapping(data["fields"], data)
 
     def read_forcing(self, path: str | Path) -> dict[str, np.ndarray | None]:
         """Read and orient forcing fields from a NetCDF4 or GRIB2 file."""
         p = Path(path)
         data = read_grib(p) if is_grib_path(p) else read_netcdf(p)
-        fields = self.orient_fields(data)
-        return {
-            "forcing_vor": fields.get("forcing_vor", fields.get("vor")),
-            "forcing_div": fields.get("forcing_div", fields.get("div")),
-            "forcing_T": fields.get("forcing_T", fields.get("T")),
-            "forcing_ps": fields.get("forcing_ps", fields.get("ps")),
-        }
+        fields = data["fields"]
+        aliases = ("vor", "div", "T", "ps")
+        selected = {}
+        for alias in aliases:
+            name = f"forcing_{alias}"
+            if name in fields or alias in fields:
+                selected[name] = fields.get(name, fields.get(alias))
+        if not selected:
+            accepted = ", ".join(f"forcing_{alias} or {alias}" for alias in aliases)
+            raise ValueError(
+                f"No recognized forcing fields in {p}. Found {sorted(fields)}. Expected one of {accepted}"
+            )
+        oriented = self._orient_field_mapping(selected, data)
+        return {f"forcing_{alias}": oriented.get(f"forcing_{alias}") for alias in aliases}
 
     def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()

@@ -348,6 +348,45 @@ def test_cli_integrate_real_run(tmp_io_dir) -> None:
             assert np.all(np.isfinite(out_data["fields"][var]))
 
 
+@pytest.mark.parametrize("command", ["solve", "integrate"])
+def test_cli_rejects_unknown_forcing(command, tmp_io_dir, capsys) -> None:
+    from openlbm.cli import main
+
+    source = tmp_io_dir / "unknown.nc"
+    output = tmp_io_dir / "result.nc"
+    with DryLBM(truncation=10, nlev=5) as model:
+        heat = np.full((model.nlev, model.nlat, model.nlon), 1e-5)
+        openlbm.write_netcdf(source, {"heating": heat}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    code = main([command, "-T", "10", "-L", "5", "--forcing", str(source), "--output", str(output)])
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "heating" in error and "forcing_T" in error
+    assert not output.exists()
+
+
+def test_cli_unstable_integration_preserves_output(tmp_io_dir, capsys) -> None:
+    from conftest import make_gill_heating
+    from openlbm.cli import main
+
+    source = tmp_io_dir / "forcing.nc"
+    output = tmp_io_dir / "result.nc"
+    output.write_bytes(b"previous result")
+    with DryLBM(truncation=10, nlev=5) as model:
+        heat = make_gill_heating(model.lat, model.lon, model.sigma)
+        openlbm.write_netcdf(source, {"forcing_T": heat}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    code = main([
+        "integrate", "-T", "10", "-L", "5", "--forcing", str(source), "--output", str(output),
+        "--scheme", "rk4", "--dt", "1e6", "--nsteps", "40",
+    ])
+    assert code == 2
+    captured = capsys.readouterr()
+    assert "rk4" in captured.err and "non-finite" in captured.err
+    assert "Integrated" not in captured.out
+    assert output.read_bytes() == b"previous result"
+
+
 def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
     """Trigger std::bad_alloc inside openlbm_solve_steady_grid under RLIMIT_AS.
 

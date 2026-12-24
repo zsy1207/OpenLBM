@@ -145,6 +145,13 @@ def _run_command(args: argparse.Namespace) -> int:
                     scheme=args.scheme,
                 )
                 info = res["info"]
+                if not info.converged:
+                    print(
+                        f"openlbm: error: {args.scheme} integration produced a non-finite state "
+                        f"or residual (dt={args.dt}s, nsteps={args.nsteps}). Try a smaller --dt.",
+                        file=sys.stderr,
+                    )
+                    return 2
                 summary = (
                     f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
                     f"dt={args.dt}s, nsteps={args.nsteps}): "
