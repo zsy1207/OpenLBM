@@ -69,6 +69,22 @@ inline bool alpha_matches(double a, double b) noexcept {
     return std::abs(a - b) <= 1e-15 * std::max(1.0, std::abs(a));
 }
 
+inline int omp_num_slots() noexcept {
+#ifdef _OPENMP
+    return std::max(1, omp_get_max_threads());
+#else
+    return 1;
+#endif
+}
+
+inline int omp_tid() noexcept {
+#ifdef _OPENMP
+    return omp_get_thread_num();
+#else
+    return 0;
+#endif
+}
+
 template <typename T>
 void lu_factor(int n, T* A, int* piv) {
     static_assert(
@@ -406,7 +422,6 @@ std::shared_ptr<const LinearOperator::ImexCache> LinearOperator::get_imex_lu(dou
         }
         lu_factor(dim, LU, piv);
     }
-
     std::shared_ptr<const ImexCache> result = fresh;
     {
         std::unique_lock<std::shared_mutex> lock(imex_mutex_);
@@ -635,8 +650,10 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* __restrict__ bs_sd = bs_->sigdot_half_tb.data();
     const double* __restrict__ bs_op = bs_->omega_over_p.data();
 
-    constexpr std::size_t TILE = 64;
+    constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
     const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
+    const std::size_t tile_k = K_sz * TILE;
+    const std::size_t tile_kp1 = (K_sz + 1) * TILE;
 
     std::exception_ptr eptr = nullptr;
     std::atomic<bool> failed{false};
@@ -649,10 +666,10 @@ void LinearOperator::apply(const double* x, double* y) const {
         std::vector<double> omega_p;
         try {
             spec_.reserve_thread_scratch();
-            A_p.resize(K_sz * TILE);
-            DA_p.resize(K_sz * TILE);
-            sigdot_p_tb.assign((K_sz + 1) * TILE, 0.0);
-            omega_p.resize(K_sz * TILE);
+            A_p.resize(tile_k);
+            DA_p.resize(tile_k);
+            sigdot_p_tb.assign(tile_kp1, 0.0);
+            omega_p.resize(tile_k);
         } catch (...) {
             failed.store(true, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lock(err_mtx);
@@ -676,6 +693,10 @@ void LinearOperator::apply(const double* x, double* y) const {
         }  // implicit barrier before Phase 2
 
         // Phase 2: Tiled unit-stride NEON-friendly column physics kernel
+        double* __restrict__ A_p_buf = A_p.data();
+        double* __restrict__ DA_p_buf = DA_p.data();
+        double* __restrict__ sigdot_p_tb_buf = sigdot_p_tb.data();
+        double* __restrict__ omega_p_buf = omega_p.data();
         double S_p[TILE];
 
         #pragma omp for schedule(static)
@@ -697,8 +718,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double* __restrict__ up = u_p + base;
                 const double* __restrict__ vp = v_p + base;
                 const double* __restrict__ dp = div_p + base;
-                double* __restrict__ ak = A_p.data() + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ dak = DA_p.data() + static_cast<std::size_t>(k) * TILE;
+                double* __restrict__ ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* __restrict__ dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
                 const double ds = grid_.dsigma[k];
                 for (int t = 0; t < len; ++t) {
                     const double a = ub[t] * dpx_p[t] + vb[t] * dpy_p[t]
@@ -714,8 +735,8 @@ void LinearOperator::apply(const double* x, double* y) const {
             for (int t = 0; t < len; ++t) dpi_out[t] = -S_p[t];
 
             // Half-level sigdot_p in canonical top-to-bottom order
-            double* __restrict__ sd0 = sigdot_p_tb.data();
-            double* __restrict__ sdK = sigdot_p_tb.data() + static_cast<std::size_t>(K) * TILE;
+            double* __restrict__ sd0 = sigdot_p_tb_buf;
+            double* __restrict__ sdK = sigdot_p_tb_buf + static_cast<std::size_t>(K) * TILE;
             for (int t = 0; t < len; ++t) {
                 sd0[t] = 0.0;
                 sdK[t] = 0.0;
@@ -726,8 +747,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const int k = grid_.top_to_bot[p];
                 const double dsp = grid_.dsigma_tb[p];
                 const double sh = grid_.sigma_half_tb[p + 1];
-                const double* __restrict__ dak = DA_p.data() + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ sdn = sigdot_p_tb.data() + static_cast<std::size_t>(p + 1) * TILE;
+                const double* __restrict__ dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* __restrict__ sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                 for (int t = 0; t < len; ++t) {
                     cum[t] += dsp * dak[t];
                     sdn[t] = sh * S_p[t] - cum[t];
@@ -737,13 +758,13 @@ void LinearOperator::apply(const double* x, double* y) const {
             // Perturbation (omega / p)'
             for (int k = 0; k < K; ++k) {
                 const double* __restrict__ Wk = grid_.omega_W.data() + static_cast<std::size_t>(k) * K;
-                const double* __restrict__ ak = A_p.data() + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ ok = omega_p.data() + static_cast<std::size_t>(k) * TILE;
+                const double* __restrict__ ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* __restrict__ ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
                 for (int t = 0; t < len; ++t) ok[t] = ak[t];
                 for (int l = 0; l < K; ++l) {
                     const double wkl = Wk[l];
                     if (wkl == 0.0) continue;
-                    const double* __restrict__ dal = DA_p.data() + static_cast<std::size_t>(l) * TILE;
+                    const double* __restrict__ dal = DA_p_buf + static_cast<std::size_t>(l) * TILE;
                     for (int t = 0; t < len; ++t) {
                         ok[t] -= wkl * dal[t];
                     }
@@ -771,7 +792,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double* __restrict__ zp = vor_p + base;
                 const double* __restrict__ dp = div_p + base;
                 const double* __restrict__ Tp = T_p + base;
-                const double* __restrict__ ok = omega_p.data() + static_cast<std::size_t>(k) * TILE;
+                const double* __restrict__ ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
                 double vadv_u[TILE], vadv_v[TILE], vadv_T[TILE];
                 for (int t = 0; t < len; ++t) {
@@ -790,7 +811,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double* __restrict__ vpd = v_p + bdn;
                     const double* __restrict__ Tpd = T_p + bdn;
                     const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p + 1) * ngrid2d + i0;
-                    const double* __restrict__ sdp = sigdot_p_tb.data() + static_cast<std::size_t>(p + 1) * TILE;
+                    const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ubd[t] - ub[t]) + sdb[t] * (upd[t] - up[t]);
                         vadv_v[t] += sdp[t] * (vbd[t] - vb[t]) + sdb[t] * (vpd[t] - vp[t]);
@@ -807,7 +828,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double* __restrict__ vpu = v_p + bup;
                     const double* __restrict__ Tpu = T_p + bup;
                     const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p) * ngrid2d + i0;
-                    const double* __restrict__ sdp = sigdot_p_tb.data() + static_cast<std::size_t>(p) * TILE;
+                    const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ub[t] - ubu[t]) + sdb[t] * (up[t] - upu[t]);
                         vadv_v[t] += sdp[t] * (vb[t] - vbu[t]) + sdb[t] * (vp[t] - vpu[t]);
@@ -923,21 +944,12 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     double* y_T = y + 2 * K_sz * nmodes_sz;
     double* y_pi = y + 3 * K_sz * nmodes_sz;
 
-    std::exception_ptr eptr = nullptr;
-    std::atomic<bool> failed{false};
-    std::mutex err_mtx;
-    #pragma omp parallel
+    const int nthreads = omp_num_slots();
+    std::vector<double> xv_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
+
+    #pragma omp parallel num_threads(nthreads)
     {
-        std::vector<double> xv;
-        try {
-            xv.resize(static_cast<std::size_t>(dim));
-        } catch (...) {
-            failed.store(true, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(err_mtx);
-            if (!eptr) eptr = std::current_exception();
-        }
-        #pragma omp barrier
-        if (!failed.load(std::memory_order_relaxed)) {
+        double* xv = xv_all.data() + static_cast<std::size_t>(omp_tid()) * static_cast<std::size_t>(dim);
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
             const int ncomp = (m == 0) ? 1 : 2;
@@ -973,9 +985,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                 }
             }
         }
-        }
     }
-    if (eptr) std::rethrow_exception(eptr);
 }
 
 void LinearOperator::build_coriolis_preconditioner() {
@@ -1016,19 +1026,24 @@ void LinearOperator::build_coriolis_preconditioner() {
         const double inv_nlon = 1.0 / static_cast<double>(nlon);
         const double inv_a = 1.0 / grid_.radius;
 
+        const int nthreads = omp_num_slots();
+        const std::size_t nm_sz = static_cast<std::size_t>(grid_.nmodes);
+        const std::size_t n2d_sz = static_cast<std::size_t>(n2d);
+        std::vector<double> tmp_spec_all(static_cast<std::size_t>(nthreads) * nm_sz, 0.0);
+        std::vector<double> deta_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
+        std::vector<double> dT_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
+
         std::exception_ptr eptr1 = nullptr;
         std::atomic<bool> failed1{false};
         std::mutex err_mtx1;
-        #pragma omp parallel
+        #pragma omp parallel num_threads(nthreads)
         {
-            std::vector<double> tmp_spec;
-            std::vector<double> deta_dy;
-            std::vector<double> dT_dy;
+            const std::size_t tid = static_cast<std::size_t>(omp_tid());
+            double* tmp_spec = tmp_spec_all.data() + tid * nm_sz;
+            double* deta_dy = deta_dy_all.data() + tid * n2d_sz;
+            double* dT_dy = dT_dy_all.data() + tid * n2d_sz;
             try {
                 spec_.reserve_thread_scratch();
-                tmp_spec.assign(static_cast<std::size_t>(grid_.nmodes), 0.0);
-                deta_dy.assign(n2d, 0.0);
-                dT_dy.assign(n2d, 0.0);
             } catch (...) {
                 failed1.store(true, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(err_mtx1);
@@ -1041,10 +1056,10 @@ void LinearOperator::build_coriolis_preconditioner() {
                 const double* uk = bs_->u.data() + static_cast<std::size_t>(k) * n2d;
                 const double* etak = bs_->abs_vor.data() + static_cast<std::size_t>(k) * n2d;
                 const double* Tk = bs_->T.data() + static_cast<std::size_t>(k) * n2d;
-                spec_.g2s_2d(etak, tmp_spec.data());
-                spec_.grad_2d(tmp_spec.data(), nullptr, deta_dy.data());
-                spec_.g2s_2d(Tk, tmp_spec.data());
-                spec_.grad_2d(tmp_spec.data(), nullptr, dT_dy.data());
+                spec_.g2s_2d(etak, tmp_spec);
+                spec_.grad_2d(tmp_spec, nullptr, deta_dy);
+                spec_.g2s_2d(Tk, tmp_spec);
+                spec_.grad_2d(tmp_spec, nullptr, dT_dy);
 
                 double* oz = omega_z.data() + static_cast<std::size_t>(k) * nlat;
                 double* be = beta_eff.data() + static_cast<std::size_t>(k) * nlat;
@@ -1054,8 +1069,8 @@ void LinearOperator::build_coriolis_preconditioner() {
                     double dsum = 0.0;
                     double tsum = 0.0;
                     const double* ukj = uk + static_cast<std::size_t>(j) * nlon;
-                    const double* dyj = deta_dy.data() + static_cast<std::size_t>(j) * nlon;
-                    const double* tyj = dT_dy.data() + static_cast<std::size_t>(j) * nlon;
+                    const double* dyj = deta_dy + static_cast<std::size_t>(j) * nlon;
+                    const double* tyj = dT_dy + static_cast<std::size_t>(j) * nlon;
                     for (int i = 0; i < nlon; ++i) {
                         usum += ukj[i];
                         dsum += dyj[i];
@@ -1149,29 +1164,88 @@ void LinearOperator::build_coriolis_preconditioner() {
         return cdouble(re, im);
     };
 
+    struct PrecondBuildScratch {
+        std::vector<cdouble> Bmat;
+        std::vector<cdouble> tmp_col;
+        std::vector<cdouble> tmp_x;
+        std::vector<cdouble> Wmat;
+        std::vector<double> M_om;
+        std::vector<double> M_be;
+        std::vector<double> M_dT;
+        std::vector<cdouble> e_rhs;
+        std::vector<cdouble> e_tmp;
+        std::vector<cdouble> T_inv_all;
+        std::vector<cdouble> V_inv;
+        std::vector<cdouble> CV_tmp;
+        std::vector<cdouble> Q_baroc;
+    };
+
+    const int nthreads_build = omp_num_slots();
+    const std::size_t max_nm = static_cast<std::size_t>(T + 1);
+    std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
+    for (int t = 0; t < nthreads_build; ++t) {
+        auto& sc = build_scratch[static_cast<std::size_t>(t)];
+        sc.Bmat.resize(B_sz * B_sz);
+        sc.tmp_col.resize(B_sz);
+        sc.tmp_x.resize(B_sz);
+        sc.Wmat.resize(B_sz * K_sz);
+        if (use_zonal_adv_precond_) {
+            sc.M_om.resize(max_nm * max_nm);
+            sc.M_be.resize(max_nm * max_nm);
+            sc.M_dT.resize(max_nm * max_nm);
+            sc.e_rhs.resize(max_nm);
+            sc.e_tmp.resize(max_nm);
+            sc.T_inv_all.resize(K_sz * max_nm * max_nm);
+            sc.V_inv.resize(max_nm * max_nm);
+            sc.CV_tmp.resize(max_nm * max_nm);
+            sc.Q_baroc.resize(max_nm * max_nm);
+        }
+    }
+
     std::exception_ptr eptr2 = nullptr;
     std::atomic<bool> failed2{false};
     std::mutex err_mtx2;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int m = 0; m <= T; ++m) {
-        if (failed2.load(std::memory_order_relaxed)) continue;
-        try {
+    #pragma omp parallel num_threads(nthreads_build)
+    {
+        auto& sc = build_scratch[static_cast<std::size_t>(omp_tid())];
+        auto& Bmat = sc.Bmat;
+        auto& tmp_col = sc.tmp_col;
+        auto& tmp_x = sc.tmp_x;
+        auto& Wmat = sc.Wmat;
+        auto& M_om = sc.M_om;
+        auto& M_be = sc.M_be;
+        auto& M_dT = sc.M_dT;
+        auto& e_rhs = sc.e_rhs;
+        auto& e_tmp = sc.e_tmp;
+        auto& T_inv_all = sc.T_inv_all;
+        auto& V_inv = sc.V_inv;
+        auto& CV_tmp = sc.CV_tmp;
+        auto& Q_baroc = sc.Q_baroc;
+
+        if (use_zonal_adv_precond_) {
+            try {
+                spec_.reserve_thread_scratch();
+            } catch (...) {
+                failed2.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(err_mtx2);
+                if (!eptr2) eptr2 = std::current_exception();
+            }
+        }
+        #pragma omp barrier
+        if (!failed2.load(std::memory_order_relaxed)) {
+        #pragma omp for schedule(dynamic, 1)
+        for (int m = 0; m <= T; ++m) {
         const int n_min = std::max(1, m);
         const int Nm = T - m + 1;
         const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
-        std::vector<cdouble> Bmat(B_sz * B_sz);
-        std::vector<cdouble> tmp_col(B_sz);
-        std::vector<cdouble> tmp_x(B_sz);
-        std::vector<cdouble> Wmat(B_sz * K_sz);
 
         // For non-resting basic states with m >= 1, build and factor L_vor(m, k), L_T(m, k),
         // and the exact (D, pi) Schur complement.
         if (use_zonal_adv_precond_ && m >= 1) {
-            std::vector<double> M_om(Nm_sz * Nm_sz, 0.0);
-            std::vector<double> M_be(Nm_sz * Nm_sz, 0.0);
-            std::vector<double> M_dT(Nm_sz * Nm_sz, 0.0);
-            std::vector<cdouble> e_rhs(Nm_sz);
-            std::vector<cdouble> e_tmp(Nm_sz);
+            const std::size_t nm2 = Nm_sz * Nm_sz;
+            std::fill_n(M_om.data(), nm2, 0.0);
+            std::fill_n(M_be.data(), nm2, 0.0);
+            std::fill_n(M_dT.data(), nm2, 0.0);
 
             const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
             const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
@@ -1182,10 +1256,7 @@ void LinearOperator::build_coriolis_preconditioner() {
             cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
             int* Spiv = schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)];
             std::fill(Smat, Smat + Mdim_sz * Mdim_sz, cfloat(0.0f, 0.0f));
-            std::vector<cdouble> T_inv_all(K_sz * Nm_sz * Nm_sz, cdouble(0.0, 0.0));
-            std::vector<cdouble> V_inv(Nm_sz * Nm_sz);
-            std::vector<cdouble> CV_tmp(Nm_sz * Nm_sz);
-            std::vector<cdouble> Q_baroc(Nm_sz * Nm_sz);
+            std::fill_n(T_inv_all.data(), K_sz * nm2, cdouble(0.0, 0.0));
 
             for (int k = 0; k < K; ++k) {
                 spec_.zonal_projection_matrix(
@@ -1228,12 +1299,12 @@ void LinearOperator::build_coriolis_preconditioner() {
                 // Extract full L_vor^{-1} and L_T^{-1} matrices
                 cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
                 for (int j = 0; j < Nm; ++j) {
-                    std::fill(e_rhs.begin(), e_rhs.end(), cdouble(0.0, 0.0));
+                    std::fill_n(e_rhs.data(), static_cast<std::size_t>(Nm), cdouble(0.0, 0.0));
                     e_rhs[j] = cdouble(1.0, 0.0);
                     lu_solve(Nm, Lvor, pvor, e_rhs.data(), e_tmp.data());
                     for (int i = 0; i < Nm; ++i) V_inv[i * Nm_sz + j] = e_rhs[i];
 
-                    std::fill(e_rhs.begin(), e_rhs.end(), cdouble(0.0, 0.0));
+                    std::fill_n(e_rhs.data(), static_cast<std::size_t>(Nm), cdouble(0.0, 0.0));
                     e_rhs[j] = cdouble(1.0, 0.0);
                     lu_solve(Nm, LT, pT, e_rhs.data(), e_tmp.data());
                     for (int i = 0; i < Nm; ++i) Tinv_k[i * Nm_sz + j] = e_rhs[i];
@@ -1461,10 +1532,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                 n_prev = n;
             }
         }
-        } catch (...) {
-            failed2.store(true, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(err_mtx2);
-            if (!eptr2) eptr2 = std::current_exception();
+        }
         }
     }
     if (eptr2) std::rethrow_exception(eptr2);
@@ -1537,14 +1605,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         if (m > 0) arr[idx + 1] = v.imag();
     };
 
-    std::exception_ptr eptr = nullptr;
-    std::atomic<bool> failed{false};
-    std::mutex err_mtx;
-    #pragma omp parallel
-    {
-        const int max_nm = T + 1;
-        const int max_len = T / 2 + 2;
-        const std::size_t max_mdim = B_sz * static_cast<std::size_t>(max_nm);
+    struct PrecondApplyScratch {
         std::vector<cdouble> y_chain;
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> rhs;
@@ -1554,25 +1615,40 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         std::vector<cdouble> z_tmp;
         std::vector<cfloat> srhs;
         std::vector<cfloat> stmp;
-        try {
-            y_chain.resize(static_cast<std::size_t>(max_len) * B_sz);
-            tmp_x.resize(B_sz);
-            rhs.resize(B_sz);
-            n_list.reserve(static_cast<std::size_t>(max_len));
-            if (use_zonal_adv_precond_) {
-                v0.resize(K_sz * max_nm);
-                t0.resize(K_sz * max_nm);
-                z_tmp.resize(static_cast<std::size_t>(max_nm));
-                srhs.resize(max_mdim);
-                stmp.resize(max_mdim);
-            }
-        } catch (...) {
-            failed.store(true, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(err_mtx);
-            if (!eptr) eptr = std::current_exception();
+    };
+
+    const int nthreads = omp_num_slots();
+    const std::size_t max_nm = static_cast<std::size_t>(T + 1);
+    const std::size_t max_len = static_cast<std::size_t>(T / 2 + 2);
+    const std::size_t max_mdim = B_sz * max_nm;
+    std::vector<PrecondApplyScratch> apply_scratch(static_cast<std::size_t>(nthreads));
+    for (int t = 0; t < nthreads; ++t) {
+        auto& sc = apply_scratch[static_cast<std::size_t>(t)];
+        sc.y_chain.resize(max_len * B_sz);
+        sc.tmp_x.resize(B_sz);
+        sc.rhs.resize(B_sz);
+        sc.n_list.reserve(max_len);
+        if (use_zonal_adv_precond_) {
+            sc.v0.resize(K_sz * max_nm);
+            sc.t0.resize(K_sz * max_nm);
+            sc.z_tmp.resize(max_nm);
+            sc.srhs.resize(max_mdim);
+            sc.stmp.resize(max_mdim);
         }
-        #pragma omp barrier
-        if (!failed.load(std::memory_order_relaxed)) {
+    }
+
+    #pragma omp parallel num_threads(nthreads)
+    {
+        auto& sc = apply_scratch[static_cast<std::size_t>(omp_tid())];
+        auto& y_chain = sc.y_chain;
+        auto& tmp_x = sc.tmp_x;
+        auto& rhs = sc.rhs;
+        auto& n_list = sc.n_list;
+        auto& v0 = sc.v0;
+        auto& t0 = sc.t0;
+        auto& z_tmp = sc.z_tmp;
+        auto& srhs = sc.srhs;
+        auto& stmp = sc.stmp;
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
         const int n_min = std::max(1, m);
@@ -1823,9 +1899,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
             }
         }
         }
-        }
     }
-    if (eptr) std::rethrow_exception(eptr);
 }
 
 void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_out) const {
@@ -1853,23 +1927,15 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     double* x_T = x_out + 2 * K_sz * nmodes_sz;
     double* x_pi = x_out + 3 * K_sz * nmodes_sz;
 
-    std::exception_ptr eptr = nullptr;
-    std::atomic<bool> failed{false};
-    std::mutex err_mtx;
-    #pragma omp parallel
+    const int nthreads = omp_num_slots();
+    std::vector<double> buf_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
+    std::vector<double> xtmp_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
+
+    #pragma omp parallel num_threads(nthreads)
     {
-        std::vector<double> buf;
-        std::vector<double> xtmp;
-        try {
-            buf.resize(static_cast<std::size_t>(dim));
-            xtmp.resize(static_cast<std::size_t>(dim));
-        } catch (...) {
-            failed.store(true, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(err_mtx);
-            if (!eptr) eptr = std::current_exception();
-        }
-        #pragma omp barrier
-        if (!failed.load(std::memory_order_relaxed)) {
+        const std::size_t tid = static_cast<std::size_t>(omp_tid());
+        double* buf = buf_all.data() + tid * static_cast<std::size_t>(dim);
+        double* xtmp = xtmp_all.data() + tid * static_cast<std::size_t>(dim);
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
             for (int n = m; n <= T; ++n) {
@@ -1893,7 +1959,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                     }
                     buf[2 * K] = r_pi[idx];
 
-                    lu_solve(dim, LU, piv, buf.data(), xtmp.data());
+                    lu_solve(dim, LU, piv, buf, xtmp);
 
                     for (int k = 0; k < K; ++k) {
                         const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
@@ -1904,9 +1970,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                 }
             }
         }
-        }
     }
-    if (eptr) std::rethrow_exception(eptr);
 }
 
 std::size_t LinearOperator::memory_bytes() const noexcept {

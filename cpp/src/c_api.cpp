@@ -183,7 +183,6 @@ int guard_call(const OpenLBMHandle* h, Fn&& fn) noexcept {
         return set_err(h, "unknown C++ exception");
     }
 }
-
 void compute_basic_state_diagnostics(
     const openlbm::Grid& g,
     const openlbm::SpectralTransform& spec,

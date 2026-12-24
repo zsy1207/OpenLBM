@@ -145,6 +145,8 @@ private:
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
 
+    static constexpr int kApplyTile = 64;
+
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void swap_state(LinearOperator& other) noexcept;

@@ -16,7 +16,6 @@
 namespace openlbm {
 
 namespace {
-
 template <bool DoCurl, bool DoDiv>
 inline void accumulate_curl_div_zonal_parity(
     const double* __restrict__ H_table,
