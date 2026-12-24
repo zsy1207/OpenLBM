@@ -4,6 +4,8 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "openlbm/export.hpp"
@@ -53,6 +55,10 @@ public:
     /**
      * Apply only the horizontally-uniform linear gravity-wave + damping
      * reference operator L0(x) -> y (used by IMEX semi-implicit time stepping).
+     *
+     * Thread safety: safe for concurrent host calls on the same LinearOperator
+     * (provided set_basic_state() is not called concurrently); each call leases
+     * an exclusive per-team scratch workspace.
      */
     OPENLBM_API void apply_linear_gw(const double* x, double* y) const;
 
@@ -62,6 +68,14 @@ public:
      * Uses a batched K x K divergence Schur-complement LU solve when all eliminated
      * pivots are well-conditioned (always true for alpha >= 0) and falls back per
      * wavenumber to a pivoted full (2K+1) x (2K+1) LU solve near/at damping poles.
+     *
+     * Thread safety & alpha-cache contract: safe for concurrent host calls on the
+     * same LinearOperator (provided set_basic_state() is not called concurrently).
+     * Each host call leases an exclusive per-team scratch workspace, and the cached
+     * factorization for the most recent alpha is published as an immutable snapshot
+     * under a mutex: concurrent callers using the same alpha share the cached LU
+     * lock-free during the solve, while concurrent callers with different alpha
+     * values safely retain their own immutable snapshot.
      */
     OPENLBM_API void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
@@ -104,14 +118,19 @@ private:
     // across n = 1..T in solve_imex_step (n = 0 is purely diagonal).
     // Wavenumbers whose eliminated pivot 1 + alpha*(newtonian_T[k] + hd) or
     // 1 + alpha*pi_damping is near zero (possible only for negative alpha) fall back
-    // to a pivoted full (2K+1) x (2K+1) LU factorization in imex_full_lu_/piv_.
-    mutable bool imex_lu_valid_ = false;
-    mutable double cached_alpha_ = -1.0;
-    mutable std::vector<double> imex_lu_;        // [T * K * K], indexed by (n - 1)
-    mutable std::vector<int> imex_piv_;          // [T * K], indexed by (n - 1)
-    mutable std::vector<int> imex_fallback_idx_; // [T], -1 for Schur path, else index into imex_full_*
-    mutable std::vector<double> imex_full_lu_;   // [n_fallback * (2K+1) * (2K+1)]
-    mutable std::vector<int> imex_full_piv_;     // [n_fallback * (2K+1)]
+    // to a pivoted full (2K+1) x (2K+1) LU factorization in full_lu/full_piv.
+    // Stored as an immutable shared_ptr snapshot guarded by imex_lu_mutex_ so
+    // concurrent host calls can safely share the same alpha or hold distinct alphas.
+    struct ImexLuCache {
+        double alpha = -1.0;
+        std::vector<double> lu;           // [T * K * K], indexed by (n - 1)
+        std::vector<int> piv;             // [T * K], indexed by (n - 1)
+        std::vector<int> fallback_idx;    // [T], -1 for Schur path, else index into full_*
+        std::vector<double> full_lu;      // [n_fallback * (2K+1) * (2K+1)]
+        std::vector<int> full_piv;        // [n_fallback * (2K+1)]
+    };
+    mutable std::mutex imex_lu_mutex_;
+    mutable std::shared_ptr<const ImexLuCache> imex_lu_cache_;
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
     // For each complex mode cidx = (m, n) with n >= 1:
@@ -194,7 +213,9 @@ private:
     };
     mutable ApplyWorkspace ws_;
 
-    // Preallocated per-thread scratch workspace for batched n-outer linear GW & IMEX solves
+    // Pooled per-team scratch workspaces for batched n-outer linear GW & IMEX solves.
+    // Each host call leases an exclusive ImexWorkspace via ImexWorkspaceLease so
+    // concurrent host callers never share scratch slots or race on resizing.
     static constexpr int kImexBatchTile = 64;
     struct ImexWorkspace {
         std::vector<double> buf_d;    // [nthreads * K * kImexBatchTile]
@@ -206,17 +227,31 @@ private:
         std::size_t inv_a_t_stride = 0;
         int nthreads = 0;
     };
-    mutable ImexWorkspace imex_ws_;
+    struct ImexWorkspaceLease {
+        const LinearOperator& op;
+        ImexWorkspace ws;
+
+        ImexWorkspaceLease(const LinearOperator& owner, int nthreads)
+            : op(owner), ws(owner.acquire_imex_workspace(nthreads)) {}
+        ~ImexWorkspaceLease() noexcept {
+            op.release_imex_workspace(std::move(ws));
+        }
+        ImexWorkspaceLease(const ImexWorkspaceLease&) = delete;
+        ImexWorkspaceLease& operator=(const ImexWorkspaceLease&) = delete;
+    };
+    mutable std::mutex imex_ws_mutex_;
+    mutable std::vector<ImexWorkspace> imex_ws_pool_;
 
     void ensure_apply_workspace(int nthreads) const;
-    void ensure_imex_workspace(int nthreads) const;
+    ImexWorkspace acquire_imex_workspace(int nthreads) const;
+    void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
     void pack_basic_state();
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;
-    void ensure_imex_lu(double alpha) const;
+    std::shared_ptr<const ImexLuCache> ensure_imex_lu(double alpha) const;
     void swap_state(LinearOperator& other) noexcept;
 };
 

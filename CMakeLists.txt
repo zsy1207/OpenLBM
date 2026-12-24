@@ -260,7 +260,8 @@ else()
             openlbm
         )
         if(TARGET cpp_imex_schur_test)
-            target_link_libraries(cpp_imex_schur_test PRIVATE OpenMP::OpenMP_CXX)
+            find_package(Threads REQUIRED)
+            target_link_libraries(cpp_imex_schur_test PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
         endif()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test

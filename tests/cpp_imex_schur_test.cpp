@@ -1,8 +1,13 @@
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _OPENMP
@@ -682,6 +687,173 @@ void verify_small_dt_large_background_trajectory() {
     }
 }
 
+class TwoThreadBarrier {
+public:
+    explicit TwoThreadBarrier(int count) : threshold_(count), count_(count), generation_(0) {}
+
+    bool arrive_and_wait(std::chrono::seconds timeout = std::chrono::seconds(5)) {
+        std::unique_lock<std::mutex> lock(mu_);
+        const int gen = generation_;
+        if (--count_ == 0) {
+            ++generation_;
+            count_ = threshold_;
+            cv_.notify_all();
+            return true;
+        }
+        return cv_.wait_for(lock, timeout, [this, gen]() { return gen != generation_; });
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int threshold_;
+    int count_;
+    int generation_;
+};
+
+void verify_concurrent_host_calls() {
+    // T42L20 exercises multi-tile batching (2*n + 1 = 85 > kImexBatchTile = 64)
+    Config cfg = Config::make_default(42, 20);
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
+        cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+    BasicState bs = make_rest_basic_state(grid);
+
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs);
+
+    const std::size_t N = static_cast<std::size_t>(grid.state_size);
+    const std::vector<double> rhs_a = make_synthetic_state(grid, 1.0, 0.013);
+    const std::vector<double> rhs_b = make_synthetic_state(grid, 2.3, 0.029);
+
+    const double dt_same = 1800.0;
+    const double alpha_same = 0.5 * dt_same;
+    const double alpha_other = 0.5 * 900.0;
+
+    // Single-threaded exact reference outputs (also prewarms alpha_same on `op`)
+    std::vector<double> gw_ref_a(N, 0.0), gw_ref_b(N, 0.0);
+    std::vector<double> sol_ref_a(N, 0.0), sol_ref_b(N, 0.0), sol_ref_b_other(N, 0.0);
+    op.apply_linear_gw(rhs_a.data(), gw_ref_a.data());
+    op.apply_linear_gw(rhs_b.data(), gw_ref_b.data());
+    op.solve_imex_step(alpha_other, rhs_b.data(), sol_ref_b_other.data());
+    op.solve_imex_step(alpha_same, rhs_a.data(), sol_ref_a.data());
+    op.solve_imex_step(alpha_same, rhs_b.data(), sol_ref_b.data());
+
+    // Phase 1: Two concurrent host threads solving the SAME prewarmed dt/alpha
+    // (and concurrently calling apply_linear_gw) on the same LinearOperator.
+    {
+        constexpr int kIters = 16;
+        TwoThreadBarrier barrier(2);
+        std::atomic<int> thread_failures{0};
+
+        auto worker = [&](const std::vector<double>& rhs,
+                          const std::vector<double>& gw_ref,
+                          const std::vector<double>& sol_ref) {
+#ifdef _OPENMP
+            omp_set_num_threads(2);
+#endif
+            std::vector<double> gw_out(N, 0.0);
+            std::vector<double> sol_out(N, 0.0);
+            for (int iter = 0; iter < kIters; ++iter) {
+                if (!barrier.arrive_and_wait()) {
+                    thread_failures.fetch_add(1);
+                    return;
+                }
+                op.apply_linear_gw(rhs.data(), gw_out.data());
+                if (l2_rel_err(gw_out, gw_ref) >= 1e-14) {
+                    thread_failures.fetch_add(1);
+                }
+
+                if (!barrier.arrive_and_wait()) {
+                    thread_failures.fetch_add(1);
+                    return;
+                }
+                op.solve_imex_step(alpha_same, rhs.data(), sol_out.data());
+                if (l2_rel_err(sol_out, sol_ref) >= 1e-14) {
+                    thread_failures.fetch_add(1);
+                }
+            }
+        };
+
+        std::thread t1(worker, std::cref(rhs_a), std::cref(gw_ref_a), std::cref(sol_ref_a));
+        std::thread t2(worker, std::cref(rhs_b), std::cref(gw_ref_b), std::cref(sol_ref_b));
+        t1.join();
+        t2.join();
+        CHECK(thread_failures.load() == 0);
+    }
+
+    // Phase 2: Cold-start same-dt race on a fresh LinearOperator (simultaneous first
+    // alpha-cache build + workspace allocation/growth).
+    {
+        LinearOperator op_cold(grid, spec, cfg);
+        op_cold.set_basic_state(bs);
+
+        TwoThreadBarrier barrier(2);
+        std::atomic<int> thread_failures{0};
+
+        auto cold_worker = [&](const std::vector<double>& rhs,
+                               const std::vector<double>& sol_ref,
+                               int nthreads) {
+#ifdef _OPENMP
+            omp_set_num_threads(nthreads);
+#else
+            (void)nthreads;
+#endif
+            std::vector<double> sol_out(N, 0.0);
+            if (!barrier.arrive_and_wait()) {
+                thread_failures.fetch_add(1);
+                return;
+            }
+            op_cold.solve_imex_step(alpha_same, rhs.data(), sol_out.data());
+            if (l2_rel_err(sol_out, sol_ref) >= 1e-14) {
+                thread_failures.fetch_add(1);
+            }
+        };
+
+        std::thread t1(cold_worker, std::cref(rhs_a), std::cref(sol_ref_a), 1);
+        std::thread t2(cold_worker, std::cref(rhs_b), std::cref(sol_ref_b), 4);
+        t1.join();
+        t2.join();
+        CHECK(thread_failures.load() == 0);
+    }
+
+    // Phase 3: Two concurrent host threads solving DIFFERENT dt/alpha values
+    // simultaneously on the same LinearOperator (verifies immutable alpha-cache snapshot).
+    {
+        constexpr int kIters = 10;
+        TwoThreadBarrier barrier(2);
+        std::atomic<int> thread_failures{0};
+
+        auto diff_worker = [&](double alpha,
+                               const std::vector<double>& rhs,
+                               const std::vector<double>& sol_ref) {
+#ifdef _OPENMP
+            omp_set_num_threads(2);
+#endif
+            std::vector<double> sol_out(N, 0.0);
+            for (int iter = 0; iter < kIters; ++iter) {
+                if (!barrier.arrive_and_wait()) {
+                    thread_failures.fetch_add(1);
+                    return;
+                }
+                op.solve_imex_step(alpha, rhs.data(), sol_out.data());
+                if (l2_rel_err(sol_out, sol_ref) >= 1e-14) {
+                    thread_failures.fetch_add(1);
+                }
+            }
+        };
+
+        std::thread t1(diff_worker, alpha_same, std::cref(rhs_a), std::cref(sol_ref_a));
+        std::thread t2(diff_worker, alpha_other, std::cref(rhs_b), std::cref(sol_ref_b_other));
+        t1.join();
+        t2.join();
+        CHECK(thread_failures.load() == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -703,6 +875,9 @@ int main() {
 
     // Very small positive dt + large 3D background-state trajectory regression
     verify_small_dt_large_background_trajectory();
+
+    // Concurrent two-host same-dt, cold-start, and different-dt regression
+    verify_concurrent_host_calls();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
