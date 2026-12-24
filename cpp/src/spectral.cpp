@@ -18,7 +18,7 @@ template <typename Fn>
 inline void dispatch_levels_omp(const SpectralTransform& st, int nlev, Fn&& fn) {
     if (nlev <= 0) return;
     const int nthreads = SpectralTransform::active_team_size(nlev);
-    SpectralTransform::TeamScratchLease lease(st, nthreads, /*need_batched=*/false);
+    SpectralTransform::TeamScratchLease lease(st, nthreads);
     #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
     {
         SpectralTransform::ScopedWorkerScratch worker_scratch(lease);
@@ -721,14 +721,10 @@ inline void accumulate_curl_div_nonzonal_parity(
 struct SpectralTransform::ThreadScratch {
     std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [kVectorBatch * ((T+1) * nh + 8)]
     std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [kVectorBatch * ((T+1) * nh + 8)]
-    std::vector<double> sC_re, sC_im, aC_re, aC_im;  // [(T+1) * nh] (batched only)
-    std::vector<double> sD_re, sD_im, aD_re, aD_im;  // [(T+1) * nh] (batched only)
-    std::vector<double> sE_re, sE_im, aE_re, aE_im;  // [(T+1) * nh] (batched only)
     std::vector<double> fft_buf0_re, fft_buf0_im;    // [nlon * kFftBatch]
     std::vector<double> fft_buf1_re, fft_buf1_im;    // [nlon * kFftBatch]
     std::vector<double> g_sym, g_asym;               // [nh]
     std::vector<double> c_pack;                      // [8 * ((T+2)/2 + 1) * kVectorBatch]
-    bool batched_ready = false;
 };
 
 namespace {
@@ -736,13 +732,10 @@ thread_local const SpectralTransform* tl_bound_spec = nullptr;
 thread_local SpectralTransform::ThreadScratch* tl_bound_scratch = nullptr;
 
 inline SpectralTransform::ThreadScratch* get_bound_scratch(
-    const SpectralTransform* self,
-    bool need_batched
+    const SpectralTransform* self
 ) noexcept {
     if (tl_bound_spec == self && tl_bound_scratch != nullptr) {
-        if (!need_batched || tl_bound_scratch->batched_ready) {
-            return tl_bound_scratch;
-        }
+        return tl_bound_scratch;
     }
     return nullptr;
 }
@@ -769,7 +762,7 @@ int SpectralTransform::active_team_size(int work_items) noexcept {
 #endif
 }
 
-void SpectralTransform::init_scratch_base(ThreadScratch& sc) const {
+void SpectralTransform::init_scratch(ThreadScratch& sc) const {
     const std::size_t level_stride =
         static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_) + 8;
     const std::size_t panel_sz = static_cast<std::size_t>(kVectorBatch) * level_stride;
@@ -793,27 +786,6 @@ void SpectralTransform::init_scratch_base(ThreadScratch& sc) const {
     sc.c_pack.assign(8U * max_modes_per_parity * static_cast<std::size_t>(kVectorBatch), 0.0);
 }
 
-void SpectralTransform::init_scratch_batched(ThreadScratch& sc) const {
-    const std::size_t m_nh = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_);
-    // Allocate into local temporaries first so sc remains completely untouched if bad_alloc is thrown.
-    std::vector<double> sC_re(m_nh, 0.0), sC_im(m_nh, 0.0), aC_re(m_nh, 0.0), aC_im(m_nh, 0.0);
-    std::vector<double> sD_re(m_nh, 0.0), sD_im(m_nh, 0.0), aD_re(m_nh, 0.0), aD_im(m_nh, 0.0);
-    std::vector<double> sE_re(m_nh, 0.0), sE_im(m_nh, 0.0), aE_re(m_nh, 0.0), aE_im(m_nh, 0.0);
-    sc.sC_re.swap(sC_re);
-    sc.sC_im.swap(sC_im);
-    sc.aC_re.swap(aC_re);
-    sc.aC_im.swap(aC_im);
-    sc.sD_re.swap(sD_re);
-    sc.sD_im.swap(sD_im);
-    sc.aD_re.swap(aD_re);
-    sc.aD_im.swap(aD_im);
-    sc.sE_re.swap(sE_re);
-    sc.sE_im.swap(sE_im);
-    sc.aE_re.swap(aE_re);
-    sc.aE_im.swap(aE_im);
-    sc.batched_ready = true;
-}
-
 void SpectralTransform::ensure_scratch_capacity(int num_threads) const {
     if (num_threads <= 0) {
         return;
@@ -829,7 +801,7 @@ void SpectralTransform::ensure_scratch_capacity(int num_threads) const {
             return;
         }
         auto ptr = std::make_unique<ThreadScratch>();
-        init_scratch_base(*ptr);
+        init_scratch(*ptr);
         ThreadScratch* raw = ptr.get();
         {
             std::lock_guard<std::mutex> lock(scratch_mutex_);
@@ -845,8 +817,7 @@ void SpectralTransform::ensure_scratch_capacity(int num_threads) const {
 
 SpectralTransform::TeamScratchLease::TeamScratchLease(
     const SpectralTransform& spec,
-    int num_slots,
-    bool need_batched
+    int num_slots
 ) : spec_(&spec) {
     if (num_slots <= 0) {
         return;
@@ -858,44 +829,19 @@ SpectralTransform::TeamScratchLease::TeamScratchLease(
     ThreadScratch** slots = slot_data();
 
     try {
-        // 1. Pop up to `count` idle slots from the pool, preferring already-batched
-        //    slots when `need_batched` is true so we avoid upgrading extra slots.
+        // 1. Pop up to `count` idle slots from the pool.
         {
             std::lock_guard<std::mutex> lock(spec_->scratch_mutex_);
-            if (need_batched) {
-                for (std::size_t i = spec_->free_scratch_.size(); i > 0 && num_slots_ < count; --i) {
-                    ThreadScratch* sc = spec_->free_scratch_[i - 1];
-                    if (sc->batched_ready) {
-                        slots[num_slots_++] = sc;
-                        spec_->free_scratch_.erase(
-                            spec_->free_scratch_.begin() + static_cast<std::ptrdiff_t>(i - 1)
-                        );
-                    }
-                }
-            }
             while (!spec_->free_scratch_.empty() && num_slots_ < count) {
                 slots[num_slots_++] = spec_->free_scratch_.back();
                 spec_->free_scratch_.pop_back();
             }
         }
 
-        // 2. Upgrade any checked-out slots that need batched buffers (outside mutex).
-        if (need_batched) {
-            for (std::size_t i = 0; i < num_slots_; ++i) {
-                ThreadScratch* sc = slots[i];
-                if (!sc->batched_ready) {
-                    spec_->init_scratch_batched(*sc);
-                }
-            }
-        }
-
-        // 3. Allocate any remaining slots needed for this active team (outside mutex).
+        // 2. Allocate any remaining slots needed for this active team (outside mutex).
         while (num_slots_ < count) {
             auto ptr = std::make_unique<ThreadScratch>();
-            spec_->init_scratch_base(*ptr);
-            if (need_batched) {
-                spec_->init_scratch_batched(*ptr);
-            }
+            spec_->init_scratch(*ptr);
             ThreadScratch* raw = ptr.get();
             {
                 std::lock_guard<std::mutex> lock(spec_->scratch_mutex_);
@@ -1633,145 +1579,12 @@ void SpectralTransform::fft_inverse_grid(
     }
 }
 
-template <int B>
-void SpectralTransform::fft_forward_batch_add_neg_d_dx(
-    int jh0,
-    const double* __restrict__ weights,
-    double inv_n,
-    const double* __restrict__ grid_in,
-    ThreadScratch& sc,
-    double* __restrict__ s_re,
-    double* __restrict__ s_im,
-    double* __restrict__ a_re,
-    double* __restrict__ a_im
-) const noexcept {
-    const int N = nlon_;
-    const int nh = nh_;
-    const int q0 = N >> 2;
-    const int q2 = q0 * 2;
-    const int q3 = q0 * 3;
-
-    double* __restrict__ buf0_re = sc.fft_buf0_re.data();
-    double* __restrict__ buf0_im = sc.fft_buf0_im.data();
-    double* __restrict__ buf1_re = sc.fft_buf1_re.data();
-    double* __restrict__ buf1_im = sc.fft_buf1_im.data();
-
-    // Fused load + twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4)
-    for (int b = 0; b < B; ++b) {
-        const int jh = jh0 + b;
-        const int jn = nlat_ - 1 - jh;
-        const double* __restrict__ in_n = grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
-        const double* __restrict__ in_s = grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
-        for (int p = 0; p < q0; ++p) {
-            const double a0r = in_n[p];
-            const double a0i = in_s[p];
-            const double a1r = in_n[p + q0];
-            const double a1i = in_s[p + q0];
-            const double a2r = in_n[p + q2];
-            const double a2i = in_s[p + q2];
-            const double a3r = in_n[p + q3];
-            const double a3i = in_s[p + q3];
-
-            const double t0r = a0r + a2r;
-            const double t0i = a0i + a2i;
-            const double t1r = a0r - a2r;
-            const double t1i = a0i - a2i;
-            const double t2r = a1r + a3r;
-            const double t2i = a1i + a3i;
-            const double t3r = a1r - a3r;
-            const double t3i = a1i - a3i;
-
-            const std::size_t base =
-                static_cast<std::size_t>(p * 4) * static_cast<std::size_t>(B) + static_cast<std::size_t>(b);
-            buf0_re[base] = t0r + t2r;
-            buf0_im[base] = t0i + t2i;
-            buf0_re[base + B] = t1r + t3i;
-            buf0_im[base + B] = t1i - t3r;
-            buf0_re[base + 2 * B] = t0r - t2r;
-            buf0_im[base + 2 * B] = t0i - t2i;
-            buf0_re[base + 3 * B] = t1r - t3i;
-            buf0_im[base + 3 * B] = t1i + t3r;
-        }
-    }
-
-    double* out_re = nullptr;
-    double* out_im = nullptr;
-    fft_stockham_from_s4<false, B>(buf0_re, buf0_im, buf1_re, buf1_im, out_re, out_im);
-
-    double w05_batch[B];
-    for (int b = 0; b < B; ++b) {
-        w05_batch[b] = 0.5 * weights[jh0 + b] * inv_n;
-    }
-
-    for (int m = 1; m <= T_; ++m) {
-        const double* __restrict__ rp = out_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        const double* __restrict__ ip = out_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        const double* __restrict__ rn = out_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
-        const double* __restrict__ in = out_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
-        const std::size_t off = static_cast<std::size_t>(m) * static_cast<std::size_t>(nh) + static_cast<std::size_t>(jh0);
-
-        double* __restrict__ sr = s_re + off;
-        double* __restrict__ si = s_im + off;
-        double* __restrict__ ar = a_re + off;
-        double* __restrict__ ai = a_im + off;
-
-        const double md = static_cast<double>(m);
-        for (int b = 0; b < B; ++b) {
-            const double mw = md * w05_batch[b];
-            const double a = rp[b];
-            const double bi = ip[b];
-            const double c = rn[b];
-            const double d = in[b];
-            const double ac = a + c;
-            const double bd = bi + d;
-            const double b_d = bi - d;
-            const double c_a = c - a;
-            sr[b] += mw * (b_d + c_a);
-            si[b] -= mw * (ac + bd);
-            ar[b] += mw * (b_d - c_a);
-            ai[b] -= mw * (ac - bd);
-        }
-    }
-}
-
-void SpectralTransform::fft_forward_grid_add_neg_d_dx(
-    const double* __restrict__ grid_in,
-    const double* __restrict__ weights,
-    double inv_n,
-    ThreadScratch& sc,
-    double* __restrict__ s_re,
-    double* __restrict__ s_im,
-    double* __restrict__ a_re,
-    double* __restrict__ a_im
-) const noexcept {
-    int jh = 0;
-    for (; jh + kFftBatch <= nh_; jh += kFftBatch) {
-        fft_forward_batch_add_neg_d_dx<kFftBatch>(jh, weights, inv_n, grid_in, sc, s_re, s_im, a_re, a_im);
-    }
-    int rem = nh_ - jh;
-    if constexpr (kFftBatch >= 8) {
-        if (rem >= 4) {
-            fft_forward_batch_add_neg_d_dx<4>(jh, weights, inv_n, grid_in, sc, s_re, s_im, a_re, a_im);
-            jh += 4;
-            rem -= 4;
-        }
-    }
-    if (rem >= 2) {
-        fft_forward_batch_add_neg_d_dx<2>(jh, weights, inv_n, grid_in, sc, s_re, s_im, a_re, a_im);
-        jh += 2;
-        rem -= 2;
-    }
-    if (rem == 1) {
-        fft_forward_batch_add_neg_d_dx<1>(jh, weights, inv_n, grid_in, sc, s_re, s_im, a_re, a_im);
-    }
-}
-
 void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         g2s_2d_impl(grid_in, spec_out, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     g2s_2d_impl(grid_in, spec_out, lease.for_current_thread());
 }
 
@@ -1855,11 +1668,11 @@ void SpectralTransform::g2s_2d_impl(
 }
 
 void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __restrict__ grid_out) const {
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         s2g_2d_impl(spec_in, grid_out, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     s2g_2d_impl(spec_in, grid_out, lease.for_current_thread());
 }
 
@@ -1948,11 +1761,11 @@ void SpectralTransform::g2s_batch(
         g2s_2d(grid_in, spec_out);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         g2s_batch_impl(grid_in, spec_out, nlev, grid_stride, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     g2s_batch_impl(grid_in, spec_out, nlev, grid_stride, lease.for_current_thread());
 }
 
@@ -2085,11 +1898,11 @@ void SpectralTransform::s2g_batch(
         s2g_2d(spec_in, grid_out);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         s2g_batch_impl(spec_in, grid_out, nlev, grid_stride, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     s2g_batch_impl(spec_in, grid_out, nlev, grid_stride, lease.for_current_thread());
 }
 
@@ -2253,11 +2066,11 @@ void SpectralTransform::grad_2d(
     double* __restrict__ df_dy
 ) const {
     if (!df_dx && !df_dy) return;
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         grad_2d_impl(f_spec, df_dx, df_dy, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     grad_2d_impl(f_spec, df_dx, df_dy, lease.for_current_thread());
 }
 
@@ -2335,11 +2148,11 @@ void SpectralTransform::vordiv_to_uv_2d(
     double* __restrict__ u_grid,
     double* __restrict__ v_grid
 ) const {
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         vordiv_to_uv_2d_impl(vor_spec, div_spec, u_grid, v_grid, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     vordiv_to_uv_2d_impl(vor_spec, div_spec, u_grid, v_grid, lease.for_current_thread());
 }
 
@@ -2424,11 +2237,11 @@ void SpectralTransform::vordiv_to_uv_batch(
         vordiv_to_uv_2d(vor_spec, div_spec, u_grid, v_grid);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         vordiv_to_uv_batch_impl(vor_spec, div_spec, u_grid, v_grid, nlev, grid_stride, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     vordiv_to_uv_batch_impl(vor_spec, div_spec, u_grid, v_grid, nlev, grid_stride, lease.for_current_thread());
 }
 
@@ -2654,11 +2467,11 @@ void SpectralTransform::curl_div_2d(
     double* __restrict__ div_spec
 ) const {
     if (!curl_spec && !div_spec) return;
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, lease.for_current_thread());
 }
 
@@ -2744,11 +2557,11 @@ void SpectralTransform::curl_div_batch(
         curl_div_2d(A_grid, B_grid, curl_spec, div_spec);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         curl_div_batch_impl(A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     curl_div_batch_impl(A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride, lease.for_current_thread());
 }
 
@@ -2871,11 +2684,11 @@ void SpectralTransform::uv_to_vordiv_3d(
 }
 
 void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, double* M_out) const {
-    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
         zonal_projection_matrix_impl(m, g_lat, M_out, *bound);
         return;
     }
-    TeamScratchLease lease(*this, 1, false);
+    TeamScratchLease lease(*this, 1);
     zonal_projection_matrix_impl(m, g_lat, M_out, lease.for_current_thread());
 }
 
@@ -2926,466 +2739,6 @@ void SpectralTransform::zonal_projection_matrix_impl(
     }
 }
 
-void SpectralTransform::apply_phase1_2d(
-    const double* __restrict__ vor_spec,
-    const double* __restrict__ div_spec,
-    const double* __restrict__ T_spec,
-    double* __restrict__ u_grid,
-    double* __restrict__ v_grid,
-    double* __restrict__ vor_grid,
-    double* __restrict__ div_grid,
-    double* __restrict__ T_grid
-) const {
-    if (ThreadScratch* bound = get_bound_scratch(this, true)) {
-        apply_phase1_2d_impl(
-            vor_spec, div_spec, T_spec, u_grid, v_grid, vor_grid, div_grid, T_grid, *bound
-        );
-        return;
-    }
-    TeamScratchLease lease(*this, 1, true);
-    apply_phase1_2d_impl(
-        vor_spec, div_spec, T_spec, u_grid, v_grid, vor_grid, div_grid, T_grid,
-        lease.for_current_thread()
-    );
-}
-
-void SpectralTransform::apply_phase1_2d_impl(
-    const double* __restrict__ vor_spec,
-    const double* __restrict__ div_spec,
-    const double* __restrict__ T_spec,
-    double* __restrict__ u_grid,
-    double* __restrict__ v_grid,
-    double* __restrict__ vor_grid,
-    double* __restrict__ div_grid,
-    double* __restrict__ T_grid,
-    ThreadScratch& sc
-) const noexcept {
-    const int nh = nh_;
-
-    // Slot A: u, Slot B: v, Slot C: vor, Slot D: div, Slot E: T
-    double* __restrict__ su_re = sc.sA_re.data();
-    double* __restrict__ su_im = sc.sA_im.data();
-    double* __restrict__ au_re = sc.aA_re.data();
-    double* __restrict__ au_im = sc.aA_im.data();
-
-    double* __restrict__ sv_re = sc.sB_re.data();
-    double* __restrict__ sv_im = sc.sB_im.data();
-    double* __restrict__ av_re = sc.aB_re.data();
-    double* __restrict__ av_im = sc.aB_im.data();
-
-    double* __restrict__ sz_re = sc.sC_re.data();
-    double* __restrict__ sz_im = sc.sC_im.data();
-    double* __restrict__ az_re = sc.aC_re.data();
-    double* __restrict__ az_im = sc.aC_im.data();
-
-    double* __restrict__ sd_re = sc.sD_re.data();
-    double* __restrict__ sd_im = sc.sD_im.data();
-    double* __restrict__ ad_re = sc.aD_re.data();
-    double* __restrict__ ad_im = sc.aD_im.data();
-
-    double* __restrict__ sT_re = sc.sE_re.data();
-    double* __restrict__ sT_im = sc.sE_im.data();
-    double* __restrict__ aT_re = sc.aE_re.data();
-    double* __restrict__ aT_im = sc.aE_im.data();
-
-    // Batched Legendre synthesis:
-    // loads P_even_, P_odd_, H_even_, H_odd_ contiguously once per (m, mode) across all 5 fields.
-    for (int m = 0; m <= T_; ++m) {
-        const int eo = even_offset_[static_cast<std::size_t>(m)];
-        const int oo = odd_offset_[static_cast<std::size_t>(m)];
-        const int ne = even_count_[static_cast<std::size_t>(m)];
-        const int no = odd_count_[static_cast<std::size_t>(m)];
-        const std::size_t moff = static_cast<std::size_t>(m) * nh;
-        const std::size_t nh_count = static_cast<std::size_t>(nh);
-
-        double* __restrict__ sur = su_re + moff;
-        double* __restrict__ aur = au_re + moff;
-        double* __restrict__ svr = sv_re + moff;
-        double* __restrict__ avr = av_re + moff;
-        double* __restrict__ szr = sz_re + moff;
-        double* __restrict__ azr = az_re + moff;
-        double* __restrict__ sdr = sd_re + moff;
-        double* __restrict__ adr = ad_re + moff;
-        double* __restrict__ sTr = sT_re + moff;
-        double* __restrict__ aTr = aT_re + moff;
-
-        std::fill_n(sur, nh_count, 0.0);
-        std::fill_n(aur, nh_count, 0.0);
-        std::fill_n(svr, nh_count, 0.0);
-        std::fill_n(avr, nh_count, 0.0);
-        std::fill_n(szr, nh_count, 0.0);
-        std::fill_n(azr, nh_count, 0.0);
-        std::fill_n(sdr, nh_count, 0.0);
-        std::fill_n(adr, nh_count, 0.0);
-        std::fill_n(sTr, nh_count, 0.0);
-        std::fill_n(aTr, nh_count, 0.0);
-
-        if (m == 0) {
-            for (int ie = 0; ie < ne; ++ie) {
-                const int n = 2 * ie;
-                const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
-                const double vr = vor_spec[n];
-                const double dr = div_spec[n];
-                const double tr_c = T_spec[n];
-                const double psi = ilap * vr;
-                const double chi = ilap * dr;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-#if defined(_OPENMP) && _OPENMP >= 201307
-                #pragma omp simd
-#endif
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    aur[jh] -= psi * h;
-                    avr[jh] += chi * h;
-                    szr[jh] += vr * p;
-                    sdr[jh] += dr * p;
-                    sTr[jh] += tr_c * p;
-                }
-            }
-            for (int io = 0; io < no; ++io) {
-                const int n = 2 * io + 1;
-                const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
-                const double vr = vor_spec[n];
-                const double dr = div_spec[n];
-                const double tr_c = T_spec[n];
-                const double psi = ilap * vr;
-                const double chi = ilap * dr;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-#if defined(_OPENMP) && _OPENMP >= 201307
-                #pragma omp simd
-#endif
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    sur[jh] -= psi * h;
-                    svr[jh] += chi * h;
-                    azr[jh] += vr * p;
-                    adr[jh] += dr * p;
-                    aTr[jh] += tr_c * p;
-                }
-            }
-        } else {
-            double* __restrict__ sui = su_im + moff;
-            double* __restrict__ aui = au_im + moff;
-            double* __restrict__ svi = sv_im + moff;
-            double* __restrict__ avi = av_im + moff;
-            double* __restrict__ szi = sz_im + moff;
-            double* __restrict__ azi = az_im + moff;
-            double* __restrict__ sdi = sd_im + moff;
-            double* __restrict__ adi = ad_im + moff;
-            double* __restrict__ sTi = sT_im + moff;
-            double* __restrict__ aTi = aT_im + moff;
-
-            std::fill_n(sui, nh_count, 0.0);
-            std::fill_n(aui, nh_count, 0.0);
-            std::fill_n(svi, nh_count, 0.0);
-            std::fill_n(avi, nh_count, 0.0);
-            std::fill_n(szi, nh_count, 0.0);
-            std::fill_n(azi, nh_count, 0.0);
-            std::fill_n(sdi, nh_count, 0.0);
-            std::fill_n(adi, nh_count, 0.0);
-            std::fill_n(sTi, nh_count, 0.0);
-            std::fill_n(aTi, nh_count, 0.0);
-
-            const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
-            const double md = static_cast<double>(m);
-
-            for (int ie = 0; ie < ne; ++ie) {
-                const int n = m + 2 * ie;
-                const int ridx = rbase + 2 * (2 * ie);
-                const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
-                const double vr = vor_spec[ridx], vi = vor_spec[ridx + 1];
-                const double dr = div_spec[ridx], di = div_spec[ridx + 1];
-                const double tr_c = T_spec[ridx], ti_c = T_spec[ridx + 1];
-                const double psir = ilap * vr, psii = ilap * vi;
-                const double chir = ilap * dr, chii = ilap * di;
-                const double m_chii = -md * chii, m_chir = md * chir;
-                const double m_psii = -md * psii, m_psir = md * psir;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-#if defined(_OPENMP) && _OPENMP >= 201307
-                #pragma omp simd
-#endif
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    sur[jh] += m_chii * p;
-                    sui[jh] += m_chir * p;
-                    aur[jh] -= psir * h;
-                    aui[jh] -= psii * h;
-                    svr[jh] += m_psii * p;
-                    svi[jh] += m_psir * p;
-                    avr[jh] += chir * h;
-                    avi[jh] += chii * h;
-                    szr[jh] += vr * p;
-                    szi[jh] += vi * p;
-                    sdr[jh] += dr * p;
-                    sdi[jh] += di * p;
-                    sTr[jh] += tr_c * p;
-                    sTi[jh] += ti_c * p;
-                }
-            }
-            for (int io = 0; io < no; ++io) {
-                const int n = m + 2 * io + 1;
-                const int ridx = rbase + 2 * (2 * io + 1);
-                const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
-                const double vr = vor_spec[ridx], vi = vor_spec[ridx + 1];
-                const double dr = div_spec[ridx], di = div_spec[ridx + 1];
-                const double tr_c = T_spec[ridx], ti_c = T_spec[ridx + 1];
-                const double psir = ilap * vr, psii = ilap * vi;
-                const double chir = ilap * dr, chii = ilap * di;
-                const double m_chii = -md * chii, m_chir = md * chir;
-                const double m_psii = -md * psii, m_psir = md * psir;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-#if defined(_OPENMP) && _OPENMP >= 201307
-                #pragma omp simd
-#endif
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    aur[jh] += m_chii * p;
-                    aui[jh] += m_chir * p;
-                    sur[jh] -= psir * h;
-                    sui[jh] -= psii * h;
-                    avr[jh] += m_psii * p;
-                    avi[jh] += m_psir * p;
-                    svr[jh] += chir * h;
-                    svi[jh] += chii * h;
-                    azr[jh] += vr * p;
-                    azi[jh] += vi * p;
-                    adr[jh] += dr * p;
-                    adi[jh] += di * p;
-                    aTr[jh] += tr_c * p;
-                    aTi[jh] += ti_c * p;
-                }
-            }
-        }
-    }
-
-    fft_inverse_grid<true>(inv_a_cos_nh_.data(), su_re, su_im, au_re, au_im, sc, u_grid);
-    fft_inverse_grid<true>(inv_a_cos_nh_.data(), sv_re, sv_im, av_re, av_im, sc, v_grid);
-    fft_inverse_grid<false>(nullptr, sz_re, sz_im, az_re, az_im, sc, vor_grid);
-    fft_inverse_grid<false>(nullptr, sd_re, sd_im, ad_re, ad_im, sc, div_grid);
-    fft_inverse_grid<false>(nullptr, sT_re, sT_im, aT_re, aT_im, sc, T_grid);
-}
-
-void SpectralTransform::apply_phase3_2d(
-    const double* __restrict__ Fu_grid,
-    const double* __restrict__ Fv_grid,
-    const double* __restrict__ KE_grid,
-    const double* __restrict__ T_flux_x_grid,
-    const double* __restrict__ T_flux_y_grid,
-    const double* __restrict__ T_src_grid,
-    double* __restrict__ y_vor_spec,
-    double* __restrict__ y_div_spec,
-    double* __restrict__ ke_spec,
-    double* __restrict__ y_T_spec
-) const {
-    if (ThreadScratch* bound = get_bound_scratch(this, true)) {
-        apply_phase3_2d_impl(
-            Fu_grid, Fv_grid, KE_grid, T_flux_x_grid, T_flux_y_grid, T_src_grid,
-            y_vor_spec, y_div_spec, ke_spec, y_T_spec, *bound
-        );
-        return;
-    }
-    TeamScratchLease lease(*this, 1, true);
-    apply_phase3_2d_impl(
-        Fu_grid, Fv_grid, KE_grid, T_flux_x_grid, T_flux_y_grid, T_src_grid,
-        y_vor_spec, y_div_spec, ke_spec, y_T_spec, lease.for_current_thread()
-    );
-}
-
-void SpectralTransform::apply_phase3_2d_impl(
-    const double* __restrict__ Fu_grid,
-    const double* __restrict__ Fv_grid,
-    const double* __restrict__ KE_grid,
-    const double* __restrict__ T_flux_x_grid,
-    const double* __restrict__ T_flux_y_grid,
-    const double* __restrict__ T_src_grid,
-    double* __restrict__ y_vor_spec,
-    double* __restrict__ y_div_spec,
-    double* __restrict__ ke_spec,
-    double* __restrict__ y_T_spec,
-    ThreadScratch& sc
-) const noexcept {
-    const int N = nlon_;
-    const int nh = nh_;
-    const double inv_n = 1.0 / static_cast<double>(N);
-
-    // Slot A: Fu, Slot B: Fv, Slot C: KE_p, Slot D: T_src + (-d(T_flux_x)/dx), Slot E: T_flux_y
-    double* __restrict__ sFu_re = sc.sA_re.data();
-    double* __restrict__ sFu_im = sc.sA_im.data();
-    double* __restrict__ aFu_re = sc.aA_re.data();
-    double* __restrict__ aFu_im = sc.aA_im.data();
-
-    double* __restrict__ sFv_re = sc.sB_re.data();
-    double* __restrict__ sFv_im = sc.sB_im.data();
-    double* __restrict__ aFv_re = sc.aB_re.data();
-    double* __restrict__ aFv_im = sc.aB_im.data();
-
-    double* __restrict__ sKE_re = sc.sC_re.data();
-    double* __restrict__ sKE_im = sc.sC_im.data();
-    double* __restrict__ aKE_re = sc.aC_re.data();
-    double* __restrict__ aKE_im = sc.aC_im.data();
-
-    double* __restrict__ sT_re = sc.sD_re.data();
-    double* __restrict__ sT_im = sc.sD_im.data();
-    double* __restrict__ aT_re = sc.aD_re.data();
-    double* __restrict__ aT_im = sc.aD_im.data();
-
-    double* __restrict__ sTy_re = sc.sE_re.data();
-    double* __restrict__ sTy_im = sc.sE_im.data();
-    double* __restrict__ aTy_re = sc.aE_re.data();
-    double* __restrict__ aTy_im = sc.aE_im.data();
-
-    fft_forward_grid(Fu_grid, w_vec_nh_.data(), inv_n, sc, sFu_re, sFu_im, aFu_re, aFu_im);
-    fft_forward_grid(Fv_grid, w_vec_nh_.data(), inv_n, sc, sFv_re, sFv_im, aFv_re, aFv_im);
-    fft_forward_grid(KE_grid, w_half_nh_.data(), inv_n, sc, sKE_re, sKE_im, aKE_re, aKE_im);
-    fft_forward_grid(T_src_grid, w_half_nh_.data(), inv_n, sc, sT_re, sT_im, aT_re, aT_im);
-    // T_flux_x: fuse -d(T_flux_x)/dx = (+m * im, -m * re) directly into sT / aT
-    fft_forward_grid_add_neg_d_dx(T_flux_x_grid, w_vec_nh_.data(), inv_n, sc, sT_re, sT_im, aT_re, aT_im);
-    fft_forward_grid(T_flux_y_grid, w_vec_nh_.data(), inv_n, sc, sTy_re, sTy_im, aTy_re, aTy_im);
-
-    // Batched Legendre analysis: loads P_even_, P_odd_, H_even_, H_odd_ once per (m, mode)
-    // and produces y_vor, y_div, ke_spec, and fused y_T = g2s(T_src) - div(T_flux_x, T_flux_y).
-    for (int m = 0; m <= T_; ++m) {
-        const int eo = even_offset_[static_cast<std::size_t>(m)];
-        const int oo = odd_offset_[static_cast<std::size_t>(m)];
-        const int ne = even_count_[static_cast<std::size_t>(m)];
-        const int no = odd_count_[static_cast<std::size_t>(m)];
-        const std::size_t moff = static_cast<std::size_t>(m) * nh;
-
-        const double* __restrict__ sFur = sFu_re + moff;
-        const double* __restrict__ aFur = aFu_re + moff;
-        const double* __restrict__ sFvr = sFv_re + moff;
-        const double* __restrict__ aFvr = aFv_re + moff;
-        const double* __restrict__ sKEr = sKE_re + moff;
-        const double* __restrict__ aKEr = aKE_re + moff;
-        const double* __restrict__ sTr  = sT_re  + moff;
-        const double* __restrict__ aTr  = aT_re  + moff;
-        const double* __restrict__ sTyr = sTy_re + moff;
-        const double* __restrict__ aTyr = aTy_re + moff;
-
-        if (m == 0) {
-            for (int ie = 0; ie < ne; ++ie) {
-                const int n = 2 * ie;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                double vor_v = 0.0, div_v = 0.0, ke_v = 0.0, t_v = 0.0;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    vor_v += h * aFur[jh];
-                    div_v -= h * aFvr[jh];
-                    ke_v  += p * sKEr[jh];
-                    t_v   += p * sTr[jh] + h * aTyr[jh];
-                }
-                y_vor_spec[n] = vor_v;
-                y_div_spec[n] = div_v;
-                ke_spec[n]    = ke_v;
-                y_T_spec[n]   = t_v;
-            }
-            for (int io = 0; io < no; ++io) {
-                const int n = 2 * io + 1;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                double vor_v = 0.0, div_v = 0.0, ke_v = 0.0, t_v = 0.0;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    vor_v += h * sFur[jh];
-                    div_v -= h * sFvr[jh];
-                    ke_v  += p * aKEr[jh];
-                    t_v   += p * aTr[jh] + h * sTyr[jh];
-                }
-                y_vor_spec[n] = vor_v;
-                y_div_spec[n] = div_v;
-                ke_spec[n]    = ke_v;
-                y_T_spec[n]   = t_v;
-            }
-        } else {
-            const double* __restrict__ sFui = sFu_im + moff;
-            const double* __restrict__ aFui = aFu_im + moff;
-            const double* __restrict__ sFvi = sFv_im + moff;
-            const double* __restrict__ aFvi = aFv_im + moff;
-            const double* __restrict__ sKEi = sKE_im + moff;
-            const double* __restrict__ aKEi = aKE_im + moff;
-            const double* __restrict__ sTi  = sT_im  + moff;
-            const double* __restrict__ aTi  = aT_im  + moff;
-            const double* __restrict__ sTyi = sTy_im + moff;
-            const double* __restrict__ aTyi = aTy_im + moff;
-
-            const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
-            const double md = static_cast<double>(m);
-
-            for (int ie = 0; ie < ne; ++ie) {
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                double vor_r = 0.0, vor_i = 0.0;
-                double div_r = 0.0, div_i = 0.0;
-                double ke_r  = 0.0, ke_i  = 0.0;
-                double t_r   = 0.0, t_i   = 0.0;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    const double mp = md * p;
-                    vor_r += aFur[jh] * h - sFvi[jh] * mp;
-                    vor_i += aFui[jh] * h + sFvr[jh] * mp;
-                    div_r -= aFvr[jh] * h + sFui[jh] * mp;
-                    div_i += sFur[jh] * mp - aFvi[jh] * h;
-                    ke_r  += sKEr[jh] * p;
-                    ke_i  += sKEi[jh] * p;
-                    t_r   += sTr[jh]  * p + aTyr[jh] * h;
-                    t_i   += sTi[jh]  * p + aTyi[jh] * h;
-                }
-                const int ridx = rbase + 2 * (2 * ie);
-                y_vor_spec[ridx]     = vor_r;
-                y_vor_spec[ridx + 1] = vor_i;
-                y_div_spec[ridx]     = div_r;
-                y_div_spec[ridx + 1] = div_i;
-                ke_spec[ridx]        = ke_r;
-                ke_spec[ridx + 1]    = ke_i;
-                y_T_spec[ridx]       = t_r;
-                y_T_spec[ridx + 1]   = t_i;
-            }
-            for (int io = 0; io < no; ++io) {
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                double vor_r = 0.0, vor_i = 0.0;
-                double div_r = 0.0, div_i = 0.0;
-                double ke_r  = 0.0, ke_i  = 0.0;
-                double t_r   = 0.0, t_i   = 0.0;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    const double mp = md * p;
-                    vor_r += sFur[jh] * h - aFvi[jh] * mp;
-                    vor_i += sFui[jh] * h + aFvr[jh] * mp;
-                    div_r -= sFvr[jh] * h + aFui[jh] * mp;
-                    div_i += aFur[jh] * mp - sFvi[jh] * h;
-                    ke_r  += aKEr[jh] * p;
-                    ke_i  += aKEi[jh] * p;
-                    t_r   += aTr[jh]  * p + sTyr[jh] * h;
-                    t_i   += aTi[jh]  * p + sTyi[jh] * h;
-                }
-                const int ridx = rbase + 2 * (2 * io + 1);
-                y_vor_spec[ridx]     = vor_r;
-                y_vor_spec[ridx + 1] = vor_i;
-                y_div_spec[ridx]     = div_r;
-                y_div_spec[ridx + 1] = div_i;
-                ke_spec[ridx]        = ke_r;
-                ke_spec[ridx + 1]    = ke_i;
-                y_T_spec[ridx]       = t_r;
-                y_T_spec[ridx + 1]   = t_i;
-            }
-        }
-    }
-}
-
 std::size_t SpectralTransform::memory_bytes() const noexcept {
     auto vbytes = [](const auto& v) {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
@@ -3403,9 +2756,6 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
             bytes += sizeof(ThreadScratch)
                 + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)
                 + vbytes(sc.sB_re) + vbytes(sc.sB_im) + vbytes(sc.aB_re) + vbytes(sc.aB_im)
-                + vbytes(sc.sC_re) + vbytes(sc.sC_im) + vbytes(sc.aC_re) + vbytes(sc.aC_im)
-                + vbytes(sc.sD_re) + vbytes(sc.sD_im) + vbytes(sc.aD_re) + vbytes(sc.aD_im)
-                + vbytes(sc.sE_re) + vbytes(sc.sE_im) + vbytes(sc.aE_re) + vbytes(sc.aE_im)
                 + vbytes(sc.fft_buf0_re) + vbytes(sc.fft_buf0_im)
                 + vbytes(sc.fft_buf1_re) + vbytes(sc.fft_buf1_im)
                 + vbytes(sc.g_sym) + vbytes(sc.g_asym)

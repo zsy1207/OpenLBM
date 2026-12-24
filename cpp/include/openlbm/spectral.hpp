@@ -131,39 +131,10 @@ public:
     // where Nm = T - m + 1. M_out must have size Nm * Nm.
     OPENLBM_API void zonal_projection_matrix(int m, const double* g_lat, double* M_out) const;
 
-    // Batched Phase 1 inverse SHT for a single vertical level (used by LinearOperator::apply):
-    //   (vor_spec, div_spec, T_spec) -> (u_grid, v_grid, vor_grid, div_grid, T_grid)
-    OPENLBM_API void apply_phase1_2d(
-        const double* vor_spec,
-        const double* div_spec,
-        const double* T_spec,
-        double* u_grid,
-        double* v_grid,
-        double* vor_grid,
-        double* div_grid,
-        double* T_grid
-    ) const;
-
-    // Batched Phase 3 forward SHT for a single vertical level (used by LinearOperator::apply):
-    //   (Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src) -> (y_vor, y_div, ke_spec, y_T)
-    //   where y_T = g2s(T_src) - div(T_flux_x, T_flux_y) is fused directly into the transform.
-    OPENLBM_API void apply_phase3_2d(
-        const double* Fu_grid,
-        const double* Fv_grid,
-        const double* KE_grid,
-        const double* T_flux_x_grid,
-        const double* T_flux_y_grid,
-        const double* T_src_grid,
-        double* y_vor_spec,
-        double* y_div_spec,
-        double* ke_spec,
-        double* y_T_spec
-    ) const;
-
     // Approximate heap memory footprint in bytes
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
-    // Pre-allocate at least `num_threads` base per-worker scratch slots in the pool.
+    // Pre-allocate at least `num_threads` per-worker scratch slots in the pool.
     OPENLBM_API void ensure_scratch_capacity(int num_threads) const;
 
     // Determine the active OpenMP team size for a parallel region with `work_items`
@@ -179,7 +150,7 @@ public:
     class TeamScratchLease {
     public:
         TeamScratchLease() = default;
-        OPENLBM_API TeamScratchLease(const SpectralTransform& spec, int num_slots, bool need_batched);
+        OPENLBM_API TeamScratchLease(const SpectralTransform& spec, int num_slots);
         OPENLBM_API ~TeamScratchLease() noexcept;
         TeamScratchLease(const TeamScratchLease&) = delete;
         TeamScratchLease& operator=(const TeamScratchLease&) = delete;
@@ -259,14 +230,12 @@ private:
 
     // Lazily allocated pool of reusable per-worker scratch buffers (zero heap allocations
     // inside OpenMP worker loops; slots are reserved on the calling thread before parallel
-    // regions, and batched multi-field buffers C/D/E are only allocated when batched
-    // transforms run).
+    // regions).
     mutable std::vector<std::unique_ptr<ThreadScratch>> owned_scratch_;
     mutable std::vector<ThreadScratch*> free_scratch_;
     mutable std::mutex scratch_mutex_;
 
-    void init_scratch_base(ThreadScratch& sc) const;
-    void init_scratch_batched(ThreadScratch& sc) const;
+    void init_scratch(ThreadScratch& sc) const;
 
     // Noexcept 2D and level-batched transform implementations operating on a caller-supplied ThreadScratch
     void g2s_2d_impl(const double* grid_in, double* spec_out, ThreadScratch& sc) const noexcept;
@@ -324,30 +293,6 @@ private:
         double* M_out,
         ThreadScratch& sc
     ) const noexcept;
-    void apply_phase1_2d_impl(
-        const double* vor_spec,
-        const double* div_spec,
-        const double* T_spec,
-        double* u_grid,
-        double* v_grid,
-        double* vor_grid,
-        double* div_grid,
-        double* T_grid,
-        ThreadScratch& sc
-    ) const noexcept;
-    void apply_phase3_2d_impl(
-        const double* Fu_grid,
-        const double* Fv_grid,
-        const double* KE_grid,
-        const double* T_flux_x_grid,
-        const double* T_flux_y_grid,
-        const double* T_src_grid,
-        double* y_vor_spec,
-        double* y_div_spec,
-        double* ke_spec,
-        double* y_T_spec,
-        ThreadScratch& sc
-    ) const noexcept;
 
     // Batched Stockham auto-sort mixed radix-4 / radix-2 FFT helpers across hemisphere pairs
     template <bool Inverse, int B>
@@ -394,30 +339,6 @@ private:
         const double* a_im,
         ThreadScratch& sc,
         double* grid_out
-    ) const noexcept;
-
-    template <int B>
-    void fft_forward_batch_add_neg_d_dx(
-        int jh0,
-        const double* weights,
-        double inv_n,
-        const double* grid_in,
-        ThreadScratch& sc,
-        double* s_re,
-        double* s_im,
-        double* a_re,
-        double* a_im
-    ) const noexcept;
-
-    void fft_forward_grid_add_neg_d_dx(
-        const double* grid_in,
-        const double* weights,
-        double inv_n,
-        ThreadScratch& sc,
-        double* s_re,
-        double* s_im,
-        double* a_re,
-        double* a_im
     ) const noexcept;
 
     template <bool Scaled>

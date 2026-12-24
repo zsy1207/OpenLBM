@@ -180,6 +180,7 @@ private:
         PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
+        std::vector<double> t_div_spec;
         // Per-thread tiled column-physics buffers (sized for tile_nthreads workers)
         std::vector<double> A_p, DA_p, sigdot_p_tb, omega_p;
         int tile_nthreads = 0;

@@ -121,6 +121,14 @@ inline int omp_tid() noexcept {
 #endif
 }
 
+inline int omp_num_threads() noexcept {
+#ifdef _OPENMP
+    return std::max(1, omp_get_num_threads());
+#else
+    return 1;
+#endif
+}
+
 template <typename T>
 void lu_factor(int n, T* A, int* piv) {
     static_assert(
@@ -406,6 +414,7 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
 
         next.dpi_dt_grid.assign(n2d, 0.0);
         next.ke_spec.assign(K * nm, 0.0);
+        next.t_div_spec.assign(K * nm, 0.0);
         next.A_p.assign(nt * tile_k, 0.0);
         next.DA_p.assign(nt * tile_k, 0.0);
         next.sigdot_p_tb.assign(nt * tile_kp1, 0.0);
@@ -770,7 +779,7 @@ void LinearOperator::apply(const double* x, double* y) const {
     // General 3D (or zonal-mean) basic state path (zero-alloc, single OMP region, tiled SIMD)
     // -------------------------------------------------------------------------
     const int nthreads = SpectralTransform::active_team_size(0);
-    SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads, /*need_batched=*/true);
+    SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
     ensure_apply_workspace(nthreads);
     double* __restrict__ u_p = ws_.u_p.data();
     double* __restrict__ v_p = ws_.v_p.data();
@@ -787,6 +796,7 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* __restrict__ T_src = ws_.T_src.data();
     double* __restrict__ dpi_dt_grid = ws_.dpi_dt_grid.data();
     double* __restrict__ ke_spec = ws_.ke_spec.data();
+    double* __restrict__ t_div_spec = ws_.t_div_spec.data();
 
     const std::size_t level_stride = ws_.level_stride;
 
@@ -809,15 +819,22 @@ void LinearOperator::apply(const double* x, double* y) const {
     #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
     {
         SpectralTransform::ScopedWorkerScratch worker_scratch(scratch_lease);
-        // Phase 1: Batched inverse spherical harmonic transforms (spectral -> grid)
-        #pragma omp for schedule(static) nowait
-        for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * level_stride;
-            const std::size_t soff = static_cast<std::size_t>(k) * nmodes_sz;
-            spec_.apply_phase1_2d(
-                x_vor + soff, x_div + soff, x_T + soff,
-                u_p + goff, v_p + goff, vor_p + goff, div_p + goff, T_p + goff
-            );
+        const int tid_int = (nthreads > 1) ? omp_tid() : 0;
+        const int nthr = (nthreads > 1) ? omp_num_threads() : 1;
+        const int k_base = K / nthr;
+        const int k_rem = K % nthr;
+        const int k_begin = tid_int * k_base + std::min(tid_int, k_rem);
+        const int k_count = k_base + (tid_int < k_rem ? 1 : 0);
+
+        // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
+        if (k_count > 0) {
+            const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
+            const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+            spec_.vordiv_to_uv_batch(
+                x_vor + soff, x_div + soff, u_p + goff, v_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_vor + soff, vor_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_div + soff, div_p + goff, k_count, level_stride);
+            spec_.s2g_batch(x_T + soff, T_p + goff, k_count, level_stride);
         }
         #pragma omp single
         {
@@ -825,7 +842,7 @@ void LinearOperator::apply(const double* x, double* y) const {
         }  // implicit barrier before Phase 2
 
         // Phase 2: Tiled unit-stride NEON-friendly column physics kernel
-        const std::size_t tid = (nthreads > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
+        const std::size_t tid = static_cast<std::size_t>(tid_int);
         double* __restrict__ A_p_buf = ws_.A_p.data() + tid * tile_k;
         double* __restrict__ DA_p_buf = ws_.DA_p.data() + tid * tile_k;
         double* __restrict__ sigdot_p_tb_buf = ws_.sigdot_p_tb.data() + tid * tile_kp1;
@@ -991,16 +1008,22 @@ void LinearOperator::apply(const double* x, double* y) const {
             }
         }  // implicit barrier before Phase 3
 
-        // Phase 3: Batched forward spherical harmonic transforms (grid -> spectral)
-        #pragma omp for schedule(static) nowait
-        for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * level_stride;
-            const std::size_t soff = static_cast<std::size_t>(k) * nmodes_sz;
-            spec_.apply_phase3_2d(
-                Fu + goff, Fv + goff, KE_p + goff,
-                T_flux_x + goff, T_flux_y + goff, T_src + goff,
-                y_vor + soff, y_div + soff, ke_spec + soff, y_T + soff
-            );
+        // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
+        if (k_count > 0) {
+            const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
+            const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+            spec_.curl_div_batch(
+                Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count, level_stride);
+            spec_.g2s_batch(KE_p + goff, ke_spec + soff, k_count, level_stride);
+            spec_.curl_div_batch(
+                T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count, level_stride);
+            spec_.g2s_batch(T_src + goff, y_T + soff, k_count, level_stride);
+            const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
+            double* __restrict__ yTk = y_T + soff;
+            const double* __restrict__ tdk = t_div_spec + soff;
+            for (std::size_t i = 0; i < total_modes; ++i) {
+                yTk[i] -= tdk[i];
+            }
         }
         #pragma omp single
         {
@@ -1155,7 +1178,7 @@ void LinearOperator::build_coriolis_preconditioner() {
         const double inv_a = 1.0 / grid_.radius;
 
         const int nthreads = SpectralTransform::active_team_size(K);
-        SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads, /*need_batched=*/false);
+        SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
         const std::size_t nm_sz = static_cast<std::size_t>(grid_.nmodes);
         const std::size_t n2d_sz = static_cast<std::size_t>(n2d);
         std::vector<double> tmp_spec_all(static_cast<std::size_t>(nthreads) * nm_sz, 0.0);
@@ -1278,7 +1301,7 @@ void LinearOperator::build_coriolis_preconditioner() {
     };
 
     const int nthreads_build = SpectralTransform::active_team_size(T + 1);
-    SpectralTransform::TeamScratchLease build_scratch_lease(spec_, nthreads_build, /*need_batched=*/false);
+    SpectralTransform::TeamScratchLease build_scratch_lease(spec_, nthreads_build);
     const std::size_t max_nm = static_cast<std::size_t>(T + 1);
     std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
     for (int t = 0; t < nthreads_build; ++t) {
@@ -2069,7 +2092,7 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                + ws_.bs_abs_vor.capacity_bytes() + ws_.bs_div.capacity_bytes()
                + ws_.bs_T.capacity_bytes() + ws_.bs_T_anom.capacity_bytes()
                + ws_.bs_omega_over_p.capacity_bytes() + ws_.bs_sigdot_half_tb.capacity_bytes()
-               + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec)
+               + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec)
                + vbytes(ws_.A_p) + vbytes(ws_.DA_p) + vbytes(ws_.sigdot_p_tb) + vbytes(ws_.omega_p);
     }
     return bytes;

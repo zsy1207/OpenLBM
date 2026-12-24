@@ -288,11 +288,16 @@ def test_single_worker_scratch_independent_of_visible_cpus() -> None:
     import sys
 
     T, nlat, nlon = 85, 128, 256
-    expected_batched_one_worker = 12 * (T + 1) * (nlat // 2) * 8
 
-    # 1. In-process check: batched C/D/E scratch grows by exactly 1 worker on apply_operator
+    # 1. In-process check: with num_threads=1, DryLBM allocates only 1 active worker slot during
+    #    setup and reuses it across grid_to_spec_2d and apply_operator with zero extra scratch.
     rng = np.random.default_rng(1234)
     with DryLBM(truncation=T, nlat=nlat, nlon=nlon, nlev=1, num_threads=1) as model:
+        mem_init = model.memory_bytes
+        g_in = rng.standard_normal((nlat, nlon))
+        _ = model.grid_to_spec_2d(g_in)
+        mem_after_g2s = model.memory_bytes
+
         u = rng.standard_normal((1, nlat, nlon)) * 5.0
         v = rng.standard_normal((1, nlat, nlon)) * 2.0
         temp = 270.0 + rng.standard_normal((1, nlat, nlon))
@@ -304,7 +309,8 @@ def test_single_worker_scratch_independent_of_visible_cpus() -> None:
         _ = model.apply_operator(x)
         mem_after_apply = model.memory_bytes
 
-    assert mem_after_apply - mem_before_apply == expected_batched_one_worker
+    assert mem_after_g2s == mem_init
+    assert mem_after_apply == mem_before_apply
 
     # 2. Subprocess check (Linux with >1 visible CPUs): memory_bytes with num_threads=1
     #    must be identical whether 1 CPU or all visible CPUs are in the affinity mask.
@@ -318,6 +324,8 @@ def test_single_worker_scratch_independent_of_visible_cpus() -> None:
                 "rng = np.random.default_rng(42)\n"
                 "with DryLBM(truncation=T, nlat=nlat, nlon=nlon, nlev=1, num_threads=1) as m:\n"
                 "    m_init = m.memory_bytes\n"
+                "    _ = m.grid_to_spec_2d(rng.standard_normal((nlat, nlon)))\n"
+                "    m_g2s = m.memory_bytes\n"
                 "    u = rng.standard_normal((1, nlat, nlon)) * 5.0\n"
                 "    v = rng.standard_normal((1, nlat, nlon)) * 2.0\n"
                 "    temp = 270.0 + rng.standard_normal((1, nlat, nlon))\n"
@@ -327,7 +335,7 @@ def test_single_worker_scratch_independent_of_visible_cpus() -> None:
                 "    x = rng.standard_normal(m.state_size) * 1e-5\n"
                 "    _ = m.apply_operator(x)\n"
                 "    m_apply = m.memory_bytes\n"
-                "print(json.dumps({'init': m_init, 'bs': m_bs, 'apply': m_apply}))\n"
+                "print(json.dumps({'init': m_init, 'g2s': m_g2s, 'bs': m_bs, 'apply': m_apply}))\n"
             )
             r_all = json.loads(subprocess.check_output([sys.executable, "-c", probe], text=True))
             r_one = json.loads(
@@ -337,9 +345,11 @@ def test_single_worker_scratch_independent_of_visible_cpus() -> None:
                 )
             )
             assert r_all["init"] == r_one["init"]
+            assert r_all["g2s"] == r_one["g2s"]
             assert r_all["bs"] == r_one["bs"]
             assert r_all["apply"] == r_one["apply"]
-            assert r_all["apply"] - r_all["bs"] == expected_batched_one_worker
+            assert r_all["g2s"] == r_all["init"]
+            assert r_all["apply"] == r_all["bs"]
 
 
 def test_lazy_scratch_thread_safe_growth() -> None:
@@ -502,9 +512,6 @@ int main() {
         (static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) + 8) *
         sizeof(double);
     assert(base_vec_bytes == 11520);
-    const std::size_t batched_vec_bytes =
-        static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) * sizeof(double);
-    assert(batched_vec_bytes == 2816);
 
     const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     const std::size_t n3d = static_cast<std::size_t>(grid.nlev) * n2d;
@@ -567,15 +574,15 @@ int main() {
         assert(any_nonzero);
     }
 
-    // 2. Calling-thread bad_alloc fault-recovery on base scratch and batched scratch upgrade:
+    // 2. Calling-thread bad_alloc fault-recovery on initial slot allocation and pool growth:
     //    bad_alloc propagates cleanly to caller without std::terminate, leaves SpectralTransform
-    //    uncorrupted, and subsequent calls succeed with exact output.
+    //    uncorrupted without leaking slots, and subsequent calls succeed with exact output.
     {
         SpectralTransform spec(grid);
         const std::size_t mem_init = spec.memory_bytes();
         std::vector<double> spec_out(nm3d, 0.0);
 
-        // Fail partway through base scratch allocation (3rd 11520-byte panel vector)
+        // 2a. Fail partway through initial slot allocation (3rd 11520-byte panel vector)
         arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/3);
         bool caught_base = false;
         try {
@@ -587,39 +594,37 @@ int main() {
         assert(caught_base);
         assert(spec.memory_bytes() == mem_init);
 
-        // Retry succeeds cleanly
+        // Allocate 1 slot via g2s_2d
+        spec.g2s_2d(grid_ref.data(), spec_out.data());
+        for (std::size_t i = 0; i < static_cast<std::size_t>(grid.nmodes); ++i) {
+            assert(std::abs(spec_out[i] - spec_ref[i]) < 1e-12);
+        }
+
+        // 2b. Fail partway through pool growth (1 -> 2 slots): verifies TeamScratchLease::release()
+        //     returns the checked-out 1st slot to the pool on unwind without leaking the failed 2nd slot.
+        const std::size_t mem_after_one = spec.memory_bytes();
+        assert(mem_after_one > mem_init);
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/4);
+        bool caught_grow = false;
+        try {
+            SpectralTransform::TeamScratchLease lease(spec, 2);
+            (void)lease;
+        } catch (const std::bad_alloc&) {
+            caught_grow = true;
+        }
+        disarm_fault();
+        assert(caught_grow);
+        assert(spec.memory_bytes() == mem_after_one);
+
+        // Retry multi-threaded 3D transform succeeds cleanly with exact output
         spec.g2s_3d(grid_ref.data(), spec_out.data());
         for (std::size_t i = 0; i < nm3d; ++i) {
             assert(std::abs(spec_out[i] - spec_ref[i]) < 1e-12);
         }
-
-        // Now fail partway through batched scratch upgrade (5th 2816-byte vector)
-        const std::size_t mem_after_base = spec.memory_bytes();
-        std::vector<double> u(n2d), v(n2d), vor(n2d), div(n2d), T(n2d);
-        arm_fault(batched_vec_bytes, /*worker_only=*/false, /*countdown=*/5);
-        bool caught_batched = false;
-        try {
-            SpectralTransform::TeamScratchLease lease(spec, 2, /*need_batched=*/true);
-            (void)lease;
-        } catch (const std::bad_alloc&) {
-            caught_batched = true;
-        }
-        disarm_fault();
-        assert(caught_batched);
-        assert(spec.memory_bytes() == mem_after_base);
-
-        // Retry batched transform succeeds cleanly
-        spec.apply_phase1_2d(
-            spec_in.data(), spec_in.data(), spec_in.data(),
-            u.data(), v.data(), vor.data(), div.data(), T.data()
-        );
-        for (std::size_t i = 0; i < n2d; ++i) {
-            assert(std::abs(T[i] - grid_ref[i]) < 1e-12);
-        }
     }
 
     // 3. Cross-team scratch isolation: 4 concurrent std::threads sharing one const SpectralTransform,
-    //    each running OpenMP-parallel 3D transforms and batched 2D transforms on distinct inputs.
+    //    each running OpenMP-parallel 3D transforms and level-batched transforms on distinct inputs.
     {
         const SpectralTransform shared_spec(grid);
         constexpr int kCallers = 4;
@@ -638,7 +643,9 @@ int main() {
         for (int c = 0; c < kCallers; ++c) {
             threads.emplace_back([&, c]() {
                 std::vector<double> out(nm3d, 0.0);
-                std::vector<double> u(n2d), v(n2d), vor(n2d), div(n2d), T(n2d);
+                std::vector<double> grid_rt(n3d, 0.0);
+                std::vector<double> u(n3d, 0.0), v(n3d, 0.0);
+                std::vector<double> vor_rt(nm3d, 0.0), div_rt(nm3d, 0.0);
                 for (int iter = 0; iter < 15; ++iter) {
                     shared_spec.g2s_3d(inputs[c].data(), out.data());
                     for (std::size_t i = 0; i < nm3d; ++i) {
@@ -647,10 +654,23 @@ int main() {
                             return;
                         }
                     }
-                    shared_spec.apply_phase1_2d(
-                        refs[c].data(), refs[c].data(), refs[c].data(),
-                        u.data(), v.data(), vor.data(), div.data(), T.data()
+                    shared_spec.s2g_batch(refs[c].data(), grid_rt.data(), grid.nlev);
+                    for (std::size_t i = 0; i < n3d; ++i) {
+                        if (std::abs(grid_rt[i] - inputs[c][i]) > 1e-11) {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    shared_spec.vordiv_to_uv_batch(
+                        refs[c].data(), refs[c].data(), u.data(), v.data(), grid.nlev
                     );
+                    shared_spec.curl_div_batch(
+                        u.data(), v.data(), vor_rt.data(), div_rt.data(), grid.nlev
+                    );
+                    if (!std::isfinite(vor_rt[0]) || !std::isfinite(div_rt[0])) {
+                        ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
                 }
             });
         }
