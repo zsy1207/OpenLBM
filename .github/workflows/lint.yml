@@ -33,10 +33,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang-format
 
       - name: Check Python lint with Ruff
-        run: ruff check python tests benchmarks
+        run: ruff check python tests benchmarks .github/scripts
 
       - name: Check Python formatting with Ruff
-        run: ruff format --check python tests benchmarks
+        run: ruff format --check python tests benchmarks .github/scripts
 
       - name: Check C++ formatting with clang-format
-        run: clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.cpp tests/*.cpp
+        run: clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.hpp cpp/src/*.cpp tests/*.cpp

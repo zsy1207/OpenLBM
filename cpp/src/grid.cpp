@@ -246,8 +246,6 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
 
     g.m_complex_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
     g.m_real_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
-    g.mode_m.resize(static_cast<std::size_t>(g.ncomplex), 0);
-    g.mode_n.resize(static_cast<std::size_t>(g.ncomplex), 0);
 
     int c_off = 0;
     int r_off = 0;
@@ -255,10 +253,6 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
         g.m_complex_offset[static_cast<std::size_t>(m)] = c_off;
         g.m_real_offset[static_cast<std::size_t>(m)] = r_off;
         const int count = g.T - m + 1;
-        for (int i = 0; i < count; ++i) {
-            g.mode_m[static_cast<std::size_t>(c_off + i)] = m;
-            g.mode_n[static_cast<std::size_t>(c_off + i)] = m + i;
-        }
         c_off += count;
         r_off += (m == 0) ? count : (2 * count);
     }
@@ -303,7 +297,6 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
     // Gaussian latitudes & quadrature weights
     compute_gauss_legendre(g.nlat, g.mu, g.weights);
     g.coslat.resize(static_cast<std::size_t>(g.nlat));
-    g.inv_cos2.resize(static_cast<std::size_t>(g.nlat));
     g.lat_rad.resize(static_cast<std::size_t>(g.nlat));
     g.lat_deg.resize(static_cast<std::size_t>(g.nlat));
     g.coriolis.resize(static_cast<std::size_t>(g.nlat));
@@ -313,7 +306,6 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
         const double m = g.mu[ju];
         const double c2 = 1.0 - m * m;
         g.coslat[ju] = std::sqrt(c2);
-        g.inv_cos2[ju] = 1.0 / c2;
         g.lat_rad[ju] = std::asin(m);
         g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / std::numbers::pi);
         g.coriolis[ju] = 2.0 * g.omega * m;
@@ -360,15 +352,11 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
 
     const int K = g.nlev;
     g.top_to_bot.resize(static_cast<std::size_t>(K));
-    g.bot_to_top.resize(static_cast<std::size_t>(K));
-    g.user_to_tb.resize(static_cast<std::size_t>(K));
     g.sigma_tb.resize(static_cast<std::size_t>(K));
 
     for (int p = 0; p < K; ++p) {
         int k = g.sigma_descending ? (K - 1 - p) : p;
         g.top_to_bot[static_cast<std::size_t>(p)] = k;
-        g.bot_to_top[static_cast<std::size_t>(K - 1 - p)] = k;
-        g.user_to_tb[static_cast<std::size_t>(k)] = p;
         g.sigma_tb[static_cast<std::size_t>(p)] = g.sigma[static_cast<std::size_t>(k)];
     }
 
@@ -430,20 +418,19 @@ std::size_t Grid::memory_bytes() const noexcept {
     auto vbytes = [](const auto& v) {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
-    return sizeof(Grid) + vbytes(mu) + vbytes(weights) + vbytes(coslat) + vbytes(inv_cos2) +
-           vbytes(lat_rad) + vbytes(lat_deg) + vbytes(coriolis) + vbytes(lon_rad) +
-           vbytes(lon_deg) + vbytes(sigma) + vbytes(top_to_bot) + vbytes(bot_to_top) +
-           vbytes(user_to_tb) + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb) +
+    return sizeof(Grid) + vbytes(mu) + vbytes(weights) + vbytes(coslat) + vbytes(lat_rad) +
+           vbytes(lat_deg) + vbytes(coriolis) + vbytes(lon_rad) + vbytes(lon_deg) + vbytes(sigma) +
+           vbytes(top_to_bot) + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb) +
            vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma) + vbytes(hydro_G) + vbytes(omega_W) +
-           vbytes(m_complex_offset) + vbytes(m_real_offset) + vbytes(mode_m) + vbytes(mode_n) +
-           vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1) + vbytes(eps_offset) + vbytes(eps_table);
+           vbytes(m_complex_offset) + vbytes(m_real_offset) + vbytes(lap) + vbytes(inv_lap) +
+           vbytes(n_np1) + vbytes(eps_offset) + vbytes(eps_table);
 }
 
 void Config::populate_default_damping() {
-    // Textbook LBM linear damping profiles (Watanabe & Kimoto 2000):
-    // - Strong PBL friction & thermal damping near surface (sigma > 0.85, ~1 day)
-    // - Weak free-tropospheric damping (~20 days for momentum, ~15 days for T)
-    // - Upper stratospheric sponge layer (sigma < 0.05, ~2 days)
+    // Default OpenLBM linear damping profiles (biharmonic e-folding time 24 h):
+    // - Strong PBL friction & thermal damping near surface (sigma > 0.70, ~1 day at surface)
+    // - Free-tropospheric baseline damping (20 days for momentum, 15 days for T)
+    // - Upper stratospheric sponge layer (sigma < 0.06, ~2 days at top)
     constexpr double kDay = 86400.0;
     const std::size_t n = sigma.size();
     rayleigh_vor.resize(n);
@@ -479,13 +466,96 @@ Config Config::make_default(int truncation, int nlev) {
     return cfg;
 }
 
+void fill_experimental_weak_ft_damping_profiles(const std::vector<double>& sigma,
+                                                std::vector<double>& rayleigh_vor,
+                                                std::vector<double>& rayleigh_div,
+                                                std::vector<double>& newtonian_T,
+                                                double& hdiff_efold_sec) {
+    if (sigma.empty() || sigma.size() > static_cast<std::size_t>(kMaxNlev)) {
+        throw std::invalid_argument("sigma length must be in [1, " + std::to_string(kMaxNlev) +
+                                    "]");
+    }
+
+    // Experimental weak free-tropospheric damping preset defined by explicit
+    // (sigma, tau_days) knots sorted from top-of-atmosphere to surface, with
+    // piecewise-linear interpolation in tau_days (clamped outside [0.010, 0.899])
+    // so any vertical grid (20-level or custom) is mapped smoothly by sigma value.
+    // Note: This is an experimental L20-style weak free-tropospheric profile and
+    // is NOT a reproduction of Watanabe & Kimoto (2000, QJRMS Appendix B p.3365,
+    // which uses a 5-level model and a 1-day truncation-scale biharmonic damping time).
+    //
+    // Knot table (sigma -> tau_days, applied identically to vor, div, and T):
+    //   sigma <= 0.010 :  0.5 d (stratospheric sponge top)
+    //   sigma  = 0.025 :  1.0 d
+    //   sigma  = 0.035 :  5.0 d
+    //   sigma  = 0.045 : 15.0 d
+    //   0.059 <= sigma <= 0.650 : 30.0 d (weak free-tropospheric damping)
+    //   sigma  = 0.74468 : 15.0 d (PBL transition)
+    //   sigma  = 0.82977 :  5.0 d (PBL transition)
+    //   sigma >= 0.899   :  1.0 d (surface PBL, covering L20's 0.89988..0.995)
+    // Biharmonic hyper-diffusion e-folding time at wavenumber T: 6 hours (21600 s).
+    constexpr double kDay = 86400.0;
+    constexpr double kExperimentalHdiffEfoldSec = 21600.0;
+    constexpr int kNumKnots = 9;
+    constexpr double kKnotSigma[kNumKnots] = {0.010, 0.025,   0.035,   0.045, 0.059,
+                                              0.650, 0.74468, 0.82977, 0.899};
+    constexpr double kKnotTauDays[kNumKnots] = {0.5, 1.0, 5.0, 15.0, 30.0, 30.0, 15.0, 5.0, 1.0};
+
+    const std::size_t nlev = sigma.size();
+    rayleigh_vor.resize(nlev);
+    rayleigh_div.resize(nlev);
+    newtonian_T.resize(nlev);
+
+    for (std::size_t k = 0; k < nlev; ++k) {
+        const double s = sigma[k];
+        if (!std::isfinite(s) || s <= 0.0 || s >= 1.0) {
+            throw std::invalid_argument("sigma values must be finite and in (0, 1)");
+        }
+
+        double tau_days = 0.0;
+        if (s <= kKnotSigma[0]) {
+            tau_days = kKnotTauDays[0];
+        } else if (s >= kKnotSigma[kNumKnots - 1]) {
+            tau_days = kKnotTauDays[kNumKnots - 1];
+        } else {
+            for (int i = 0; i < kNumKnots - 1; ++i) {
+                if (s <= kKnotSigma[i + 1]) {
+                    const double t = (s - kKnotSigma[i]) / (kKnotSigma[i + 1] - kKnotSigma[i]);
+                    tau_days = kKnotTauDays[i] + t * (kKnotTauDays[i + 1] - kKnotTauDays[i]);
+                    break;
+                }
+            }
+        }
+
+        const double rate = 1.0 / (tau_days * kDay);
+        rayleigh_vor[k] = rate;
+        rayleigh_div[k] = rate;
+        newtonian_T[k] = rate;
+    }
+
+    hdiff_efold_sec = kExperimentalHdiffEfoldSec;
+}
+
+void Config::apply_experimental_weak_ft_damping(Config& cfg) {
+    if (cfg.sigma.empty()) {
+        cfg.sigma = default_sigma_levels(cfg.nlev);
+    }
+    fill_experimental_weak_ft_damping_profiles(cfg.sigma, cfg.rayleigh_vor, cfg.rayleigh_div,
+                                               cfg.newtonian_T, cfg.hdiff_efold_sec);
+}
+
+Config Config::make_experimental_weak_ft(int truncation, int nlev) {
+    Config cfg = make_default(truncation, nlev);
+    apply_experimental_weak_ft_damping(cfg);
+    return cfg;
+}
+
 void BasicState::allocate(const Grid& g) {
     const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
     const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
     const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;
 
     T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
-    dT0_dsig.assign(static_cast<std::size_t>(g.nlev), 0.0);
     omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
     ps0 = g.p_ref;
 
@@ -510,9 +580,9 @@ std::size_t BasicState::memory_bytes() const noexcept {
     auto vbytes = [](const auto& vec) {
         return vec.capacity() * sizeof(typename std::decay_t<decltype(vec)>::value_type);
     };
-    return sizeof(BasicState) + vbytes(T0) + vbytes(dT0_dsig) + vbytes(omega_bar) + vbytes(u) +
-           vbytes(v) + vbytes(vor) + vbytes(abs_vor) + vbytes(div) + vbytes(T) + vbytes(T_anom) +
-           vbytes(ps) + vbytes(pi) + vbytes(dpi_dx) + vbytes(dpi_dy) + vbytes(v_dot_grad_pi) +
+    return sizeof(BasicState) + vbytes(T0) + vbytes(omega_bar) + vbytes(u) + vbytes(v) +
+           vbytes(vor) + vbytes(abs_vor) + vbytes(div) + vbytes(T) + vbytes(T_anom) + vbytes(ps) +
+           vbytes(pi) + vbytes(dpi_dx) + vbytes(dpi_dy) + vbytes(v_dot_grad_pi) +
            vbytes(sigdot_half_tb) + vbytes(omega_over_p);
 }
 

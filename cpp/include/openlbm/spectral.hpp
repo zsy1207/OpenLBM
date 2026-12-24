@@ -11,7 +11,7 @@ namespace openlbm {
 
 /**
  * High-performance spherical harmonic transform engine:
- *  - Precomputed radix-2 Cooley-Tukey FFT (power-of-2 nlon)
+ *  - Batched Stockham auto-sort mixed radix-4 / radix-2 FFT (power-of-2 nlon)
  *  - Hemisphere-folded Gauss-Legendre transforms (2x FLOP reduction)
  *  - Contiguous [mode][nh] table layout for NEON / AVX SIMD vectorization
  *  - OpenMP parallelization across vertical levels (thread-local scratch buffers)
@@ -78,10 +78,14 @@ private:
     int nh_ = 0; // nlat / 2 (Northern Hemisphere latitudes)
     int nlon_ = 0;
 
-    // Precomputed FFT tables (radix-2)
-    std::vector<int> bitrev_;
-    std::vector<double> twiddle_re_; // length nlon / 2: cos(-2*pi*k/nlon)
-    std::vector<double> twiddle_im_; // length nlon / 2: sin(-2*pi*k/nlon)
+    static constexpr int kFftBatch = 4;
+
+    // Precomputed stage-packed unit-stride twiddle tables for Stockham radix-4 / radix-2 FFT.
+    // Stage s=1 (radix-4) is twiddle-free. For each radix-4 stage s >= 4 (4*s <= nlon),
+    // packs (W_{4s}^k, W_{4s}^{2k}, W_{4s}^{3k}) contiguously for k = 0..s-1.
+    // For odd log2(nlon), appends the final radix-2 stage (s = nlon/2) with W_N^k for k = 0..s-1.
+    std::vector<double> stage_tw_re_;
+    std::vector<double> stage_tw_im_;
 
     // Precomputed Northern Hemisphere Legendre tables (mu > 0, jh = 0..nh-1, jn = nlat-1-jh):
     // For each m = 0..T:
@@ -107,7 +111,8 @@ private:
     struct ThreadScratch {
         std::vector<double> sA_re, sA_im, aA_re, aA_im; // [(T+1) * nh]
         std::vector<double> sB_re, sB_im, aB_re, aB_im; // [(T+1) * nh]
-        std::vector<double> tmp_re, tmp_im;             // [nlon]
+        std::vector<double> fft_buf0_re, fft_buf0_im;   // [nlon * kFftBatch]
+        std::vector<double> fft_buf1_re, fft_buf1_im;   // [nlon * kFftBatch]
         std::vector<double> g_sym, g_asym;              // [nh]
     };
     mutable std::vector<ThreadScratch> scratch_;
@@ -115,19 +120,29 @@ private:
     void init_scratch(ThreadScratch& sc) const;
     ThreadScratch& get_scratch(ThreadScratch& fallback) const;
 
-    // Paired NH+SH real FFTs (2x fewer FFTs than single-row complex FFT)
-    template <bool Inverse>
-    void fft_radix2_butterflies(double* tmp_re, double* tmp_im) const noexcept;
-    void fft_forward_pair(const double* in_n, const double* in_s, double* tmp_re,
-                          double* tmp_im) const noexcept;
-    void fft_inverse_pair(double* tmp_re, double* tmp_im, double* out_n,
-                          double* out_s) const noexcept;
-    void fft_forward_row(int jh, double w, const double* grid_in, double* tr, double* ti,
-                         double* s_re, double* s_im, double* a_re, double* a_im) const noexcept;
+    // Batched Stockham auto-sort mixed radix-4 / radix-2 FFT helpers across hemisphere pairs
+    template <bool Inverse, int B>
+    void fft_stockham_from_s4(double* in_re, double* in_im, double* alt_re, double* alt_im,
+                              double*& out_re, double*& out_im) const noexcept;
+
+    template <int B>
+    void fft_forward_batch(int jh0, const double* weights, double inv_n, const double* grid_in,
+                           ThreadScratch& sc, double* s_re, double* s_im, double* a_re,
+                           double* a_im) const noexcept;
+
+    void fft_forward_grid(const double* grid_in, const double* weights, double inv_n,
+                          ThreadScratch& sc, double* s_re, double* s_im, double* a_re,
+                          double* a_im) const noexcept;
+
+    template <bool Scaled, int B>
+    void fft_inverse_batch(int jh0, const double* scale, const double* s_re, const double* s_im,
+                           const double* a_re, const double* a_im, ThreadScratch& sc,
+                           double* grid_out) const noexcept;
+
     template <bool Scaled>
-    void fft_inverse_row(int jh, double scale, const double* s_re, const double* s_im,
-                         const double* a_re, const double* a_im, double* tr, double* ti,
-                         double* grid_out) const noexcept;
+    void fft_inverse_grid(const double* scale, const double* s_re, const double* s_im,
+                          const double* a_re, const double* a_im, ThreadScratch& sc,
+                          double* grid_out) const noexcept;
 };
 
 } // namespace openlbm

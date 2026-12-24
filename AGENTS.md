@@ -79,13 +79,13 @@ Every pull request and push to `main` runs `.github/workflows/lint.yml` in stric
 
 ```bash
 # Lint Python code (same as `make lint`)
-ruff check python tests benchmarks
+ruff check python tests benchmarks .github/scripts
 
 # Verify Python formatting (included in `make format-check`)
-ruff format --check python tests benchmarks
+ruff format --check python tests benchmarks .github/scripts
 
 # Auto-format Python code (included in `make format`)
-ruff format python tests benchmarks
+ruff format python tests benchmarks .github/scripts
 ```
 
 Ruff is configured in `pyproject.toml` (`[tool.ruff]` and `[tool.ruff.lint]`) with `target-version = "py310"`. Do not disable rule codes globally; only add targeted `per-file-ignores` when a rule conflicts with valid test or benchmark patterns.
@@ -94,10 +94,10 @@ Ruff is configured in `pyproject.toml` (`[tool.ruff]` and `[tool.ruff.lint]`) wi
 
 ```bash
 # Verify C++ formatting (included in `make format-check`)
-clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.cpp tests/*.cpp
+clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.hpp cpp/src/*.cpp tests/*.cpp
 
 # Auto-format C++ headers, sources, and C++ tests (included in `make format`)
-clang-format -i cpp/include/openlbm/*.hpp cpp/src/*.cpp tests/*.cpp
+clang-format -i cpp/include/openlbm/*.hpp cpp/src/*.hpp cpp/src/*.cpp tests/*.cpp
 ```
 
 C++ formatting rules are defined in `.clang-format` at the repository root.

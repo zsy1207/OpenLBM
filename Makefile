@@ -11,11 +11,11 @@ SRCS      := cpp/src/grid.cpp \
              cpp/src/operator.cpp \
              cpp/src/solver.cpp \
              cpp/src/c_api.cpp
-HDRS      := $(wildcard cpp/include/openlbm/*.hpp)
+HDRS      := $(wildcard cpp/include/openlbm/*.hpp cpp/src/*.hpp)
 TEST_SRCS := $(wildcard tests/*.cpp)
 CPP_FILES := $(HDRS) $(SRCS) $(TEST_SRCS)
 
-PY_DIRS      := python tests benchmarks
+PY_DIRS      := python tests benchmarks .github/scripts
 RUFF         ?= ruff
 CLANG_FORMAT ?= clang-format
 

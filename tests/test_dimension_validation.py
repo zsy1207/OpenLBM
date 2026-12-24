@@ -83,15 +83,16 @@ def test_c_abi_rejects_crafted_dimensions_directly() -> None:
 
 
 def test_cli_info_overflow_exits_fast_without_hanging() -> None:
-    """``openlbm info -T 357913942 -L 1`` must exit cleanly with a validation error."""
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
+    """`openlbm info -T 357913942 -L 1` exits cleanly with a validation error without hanging."""
+    from conftest import resolve_openlbm_cli
+
+    cli = resolve_openlbm_cli()
     proc = subprocess.run(
-        [cli, "info", "-T", "357913942", "-L", "1"],
+        [*cli, "info", "-T", "357913942", "-L", "1"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=30,
-        check=False,
     )
     assert proc.returncode != 0
     assert "ValueError" in proc.stderr or "truncation" in proc.stderr
@@ -142,7 +143,7 @@ def _run_cpp_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
         existing_path = env.get("PATH", "")
         env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
     return subprocess.run(
-        [str(exe_path)], env=env, capture_output=True, text=True, timeout=30, check=False
+        [str(exe_path)], check=False, env=env, capture_output=True, text=True, timeout=30
     )
 
 
@@ -171,9 +172,9 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_TESTING=ON",
             ],
+            check=False,
             capture_output=True,
             text=True,
-            check=False,
         )
         assert cfg.returncode == 0, f"CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
         bld = subprocess.run(
@@ -187,9 +188,9 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
                 "cpp_grid_validation_test",
                 "--parallel",
             ],
+            check=False,
             capture_output=True,
             text=True,
-            check=False,
         )
         assert bld.returncode == 0, f"CMake build failed:\n{bld.stdout}\n{bld.stderr}"
         out_bin = _find_ctest_binary("cpp_grid_validation_test", build_dir=build_dir)
@@ -222,7 +223,7 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
         "-o",
         str(out_bin),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, f"C++ test compile failed:\n{comp.stderr}"
 
     run = _run_cpp_binary(out_bin)
