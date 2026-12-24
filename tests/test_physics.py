@@ -385,3 +385,49 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_preconditioner_compact_memory_and_schur_cutoff() -> None:
+    """Verify compact BTD buffers and bounded Schur cutoff reduce RAM at T42L20 and T63L20."""
+    mib = 1024.0 * 1024.0
+    with DryLBM(truncation=42, nlev=20) as m42:
+        rest_mem0 = m42.memory_bytes / mib
+        bs3d = make_3d_basic_state(m42.lat, m42.lon, m42.sigma)
+        m42.set_basic_state(**bs3d)
+        mem_3d = m42.memory_bytes / mib
+        # Baseline unbounded Schur (m_schur=T=42) consumed ~141.6 MiB; with n_schur=20 it is ~71 MiB.
+        assert mem_3d < 85.0, f"T42L20 3D memory too high: {mem_3d:.2f} MiB"
+
+        # Switching back to resting state must release Schur and paired-BTD buffers.
+        m42.set_basic_state_rest()
+        rest_mem1 = m42.memory_bytes / mib
+        assert rest_mem1 < mem_3d - 25.0, (
+            f"Expected >25 MiB released when switching 3D -> rest, got {mem_3d:.2f} -> {rest_mem1:.2f} MiB"
+        )
+        assert rest_mem0 < 30.0
+
+    with DryLBM(truncation=63, nlev=20) as m63:
+        bs63 = make_3d_basic_state(m63.lat, m63.lon, m63.sigma)
+        m63.set_basic_state(**bs63)
+        mem_63 = m63.memory_bytes / mib
+        # Baseline unbounded Schur at T63L20 consumed ~480 MiB; bounded n_schur=20 stays ~222 MiB.
+        assert mem_63 < 260.0, f"T63L20 3D memory too high: {mem_63:.2f} MiB"
+
+
+def test_openmp_thread_determinism_t42_schur_and_btd() -> None:
+    """Verify 1 vs 4 OpenMP threads match at T42L10 (exercising both n<=20 Schur and n>20 BTD)."""
+    with DryLBM(truncation=42, nlev=10, num_threads=1) as m1, DryLBM(
+        truncation=42, nlev=10, num_threads=4
+    ) as m4:
+        bs = make_zonal_basic_state(m1.lat, m1.lon, m1.sigma, u_jet_ms=20.0)
+        m1.set_basic_state(**bs)
+        m4.set_basic_state(**bs)
+
+        Q = make_gill_heating(m1.lat, m1.lon, m1.sigma, amplitude_k_per_day=1.5)
+        f_spec = m1.state_grid_to_spec(T=Q)
+        s1, info1 = m1.solve_steady_spec(f_spec, tol=1e-9, max_iter=500, restart=60)
+        s4, info4 = m4.solve_steady_spec(f_spec, tol=1e-9, max_iter=500, restart=60)
+        assert info1.converged and info4.converged, f"T42L10 thread determinism failed: {info1} / {info4}"
+        solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
+        assert solve_diff < 1e-11, f"T42L10 OpenMP 1 vs 4 thread diff: {solve_diff:.3e}"
+

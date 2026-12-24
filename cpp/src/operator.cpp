@@ -918,12 +918,99 @@ void LinearOperator::build_coriolis_preconditioner() {
     const int nc = grid_.ncomplex;
     const int B = blk_dim_;  // K + 1
 
-    btd_lu_.assign(static_cast<std::size_t>(nc) * B * B, cdouble(0.0, 0.0));
-    btd_piv_.assign(static_cast<std::size_t>(nc) * B, 0);
-    btd_sub_.assign(static_cast<std::size_t>(nc) * K, cdouble(0.0, 0.0));
-    btd_sup_.assign(static_cast<std::size_t>(nc) * K, cdouble(0.0, 0.0));
-
     use_zonal_adv_precond_ = (!bs_->is_rest && T >= 1);
+    n_schur_ = use_zonal_adv_precond_ ? std::min(T, kDefaultSchurCutoff) : 0;
+    m_schur_ = n_schur_;
+
+    // Build compact BTD mode mapping for modes solved by the cdouble Thomas block-tridiagonal path:
+    //   Resting state: all active modes (m = 0..T, n = max(1, m)..T).
+    //   Non-resting state: m == 0 (n = 1..T); non-resting m >= 1 BTD modes (n > n_schur_ and m > n_schur_)
+    //   are stored in the paired 2B x 2B cfloat block-tridiagonal tables p2_*.
+    btd_idx_.assign(static_cast<std::size_t>(nc), -1);
+    int n_btd_modes = 0;
+    const int m_cdouble_max = use_zonal_adv_precond_ ? 0 : T;
+    for (int m = 0; m <= m_cdouble_max; ++m) {
+        const int n_start = std::max(1, m);
+        for (int n = n_start; n <= T; ++n) {
+            btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n))] = n_btd_modes++;
+        }
+    }
+
+    btd_lu_.assign(static_cast<std::size_t>(n_btd_modes) * B * B, cdouble(0.0, 0.0));
+    btd_lu_.shrink_to_fit();
+    btd_piv_.assign(static_cast<std::size_t>(n_btd_modes) * B, 0);
+    btd_piv_.shrink_to_fit();
+    btd_sub_.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
+    btd_sub_.shrink_to_fit();
+    btd_sup_.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
+    btd_sup_.shrink_to_fit();
+
+    if (use_zonal_adv_precond_) {
+        p2_chain_off_.assign(static_cast<std::size_t>(2 * T + 1), 0);
+        p2_meta_.clear();
+        std::size_t p2_lu_tot = 0;
+        std::size_t p2_piv_tot = 0;
+        std::size_t p2_sub_tot = 0;
+        std::size_t p2_sup_tot = 0;
+        std::size_t p2_up_tot = 0;
+        for (int m = 1; m <= T; ++m) {
+            const int n_btd_start = (m <= m_schur_) ? (n_schur_ + 1) : m;
+            for (int parity = 0; parity < 2; ++parity) {
+                const int cid = (m - 1) * 2 + parity;
+                p2_chain_off_[static_cast<std::size_t>(cid)] = static_cast<int>(p2_meta_.size());
+                const int n0 = n_btd_start + parity;
+                if (n0 > T) continue;
+                const int nlen = (T - n0) / 2 + 1;
+                const int ng = (nlen + 1) / 2;
+                const int n_seam_cnt = (m <= m_schur_ && n0 - 2 >= m)
+                    ? std::min(2, (n0 - m) / 2)
+                    : 0;
+                for (int g = 0; g < ng; ++g) {
+                    const int cnt = std::min(2, nlen - 2 * g);
+                    const int dim = cnt * B;
+                    const int prev_dim = (g > 0) ? (2 * B) : (n_seam_cnt * B);
+                    const int next_dim = (g + 1 < ng) ? (std::min(2, nlen - 2 * (g + 1)) * B) : 0;
+                    P2BlockMeta meta;
+                    meta.lu_off = p2_lu_tot;
+                    meta.piv_off = p2_piv_tot;
+                    meta.sub_off = p2_sub_tot;
+                    meta.sup_off = p2_sup_tot;
+                    meta.up_off = p2_up_tot;
+                    meta.dim = dim;
+                    meta.prev_dim = prev_dim;
+                    meta.next_dim = next_dim;
+                    p2_meta_.push_back(meta);
+                    p2_lu_tot += static_cast<std::size_t>(dim) * dim;
+                    p2_piv_tot += static_cast<std::size_t>(dim);
+                    p2_sub_tot += static_cast<std::size_t>(dim) * prev_dim;
+                    p2_sup_tot += static_cast<std::size_t>(dim) * next_dim;
+                    if (g == 0 && prev_dim > 0) {
+                        p2_up_tot += static_cast<std::size_t>(prev_dim) * dim;
+                    }
+                }
+            }
+        }
+        p2_chain_off_[static_cast<std::size_t>(2 * T)] = static_cast<int>(p2_meta_.size());
+        p2_meta_.shrink_to_fit();
+        p2_lu_.assign(p2_lu_tot, cfloat(0.0f, 0.0f));
+        p2_lu_.shrink_to_fit();
+        p2_piv_.assign(p2_piv_tot, 0);
+        p2_piv_.shrink_to_fit();
+        p2_sub_.assign(p2_sub_tot, cfloat(0.0f, 0.0f));
+        p2_sub_.shrink_to_fit();
+        p2_sup_.assign(p2_sup_tot, cfloat(0.0f, 0.0f));
+        p2_sup_.shrink_to_fit();
+        p2_seam_up_.assign(p2_up_tot, cfloat(0.0f, 0.0f));
+        p2_seam_up_.shrink_to_fit();
+    } else {
+        p2_chain_off_.clear(); p2_chain_off_.shrink_to_fit();
+        p2_meta_.clear(); p2_meta_.shrink_to_fit();
+        p2_lu_.clear(); p2_lu_.shrink_to_fit();
+        p2_piv_.clear(); p2_piv_.shrink_to_fit();
+        p2_sub_.clear(); p2_sub_.shrink_to_fit();
+        p2_sup_.clear(); p2_sup_.shrink_to_fit();
+        p2_seam_up_.clear(); p2_seam_up_.shrink_to_fit();
+    }
 
     // Precompute zonal-mean omega_z(k, lat) = u_zonal / (a cos phi) and
     // beta_eff(k, lat) = (d(eta_zonal)/dy) / (a cos phi) for non-resting basic states.
@@ -1012,36 +1099,39 @@ void LinearOperator::build_coriolis_preconditioner() {
         LT_piv_.assign(piv_tot, 0);
         CTv_im_.assign(mat_tot, 0.0);
 
-        // Allocate exact (D, pi) Schur-complement LU in complex<float> for all m = 1..T
-        m_schur_ = T;
-        schur_mat_offset_.assign(static_cast<std::size_t>(T + 2), 0);
-        schur_piv_offset_.assign(static_cast<std::size_t>(T + 2), 0);
+        // Allocate exact (D, pi) Schur-complement LU in complex<float> for 1 <= m <= n <= n_schur_
+        schur_mat_offset_.assign(static_cast<std::size_t>(m_schur_ + 2), 0);
+        schur_piv_offset_.assign(static_cast<std::size_t>(m_schur_ + 2), 0);
         std::size_t smat_tot = 0;
         std::size_t spiv_tot = 0;
         for (int m = 1; m <= m_schur_; ++m) {
             schur_mat_offset_[static_cast<std::size_t>(m)] = smat_tot;
             schur_piv_offset_[static_cast<std::size_t>(m)] = spiv_tot;
-            const std::size_t Mdim = static_cast<std::size_t>(B) * static_cast<std::size_t>(T - m + 1);
+            const std::size_t Nm_s = static_cast<std::size_t>(n_schur_ - m + 1);
+            const std::size_t Mdim = static_cast<std::size_t>(B) * Nm_s;
             smat_tot += Mdim * Mdim;
             spiv_tot += Mdim;
         }
         schur_mat_offset_[static_cast<std::size_t>(m_schur_ + 1)] = smat_tot;
         schur_piv_offset_[static_cast<std::size_t>(m_schur_ + 1)] = spiv_tot;
         schur_lu_.assign(smat_tot, cfloat(0.0f, 0.0f));
+        schur_lu_.shrink_to_fit();
         schur_piv_.assign(spiv_tot, 0);
+        schur_piv_.shrink_to_fit();
     } else {
         m_schur_ = 0;
-        zonal_mat_offset_.clear();
-        zonal_piv_offset_.clear();
-        Lvor_lu_.clear();
-        Lvor_piv_.clear();
-        LT_lu_.clear();
-        LT_piv_.clear();
-        CTv_im_.clear();
-        schur_mat_offset_.clear();
-        schur_piv_offset_.clear();
-        schur_lu_.clear();
-        schur_piv_.clear();
+        n_schur_ = 0;
+        zonal_mat_offset_.clear(); zonal_mat_offset_.shrink_to_fit();
+        zonal_piv_offset_.clear(); zonal_piv_offset_.shrink_to_fit();
+        Lvor_lu_.clear(); Lvor_lu_.shrink_to_fit();
+        Lvor_piv_.clear(); Lvor_piv_.shrink_to_fit();
+        LT_lu_.clear(); LT_lu_.shrink_to_fit();
+        LT_piv_.clear(); LT_piv_.shrink_to_fit();
+        CTv_im_.clear(); CTv_im_.shrink_to_fit();
+        schur_mat_offset_.clear(); schur_mat_offset_.shrink_to_fit();
+        schur_piv_offset_.clear(); schur_piv_offset_.shrink_to_fit();
+        schur_lu_.clear(); schur_lu_.shrink_to_fit();
+        schur_piv_.clear(); schur_piv_.shrink_to_fit();
     }
 
     auto vor_diag = [&](int m, int n, int k) -> cdouble {
@@ -1073,16 +1163,9 @@ void LinearOperator::build_coriolis_preconditioner() {
         std::vector<cdouble> tmp_x(static_cast<std::size_t>(B));
         std::vector<cdouble> Wmat(static_cast<std::size_t>(B * K));
 
-        // For non-resting basic states with m >= 1, build and factor L_vor(m, k) and L_T(m, k)
-        // and extract their inverse diagonals for the (D, pi) Schur complement.
-        std::vector<cdouble> inv_vor_diag;
-        std::vector<cdouble> inv_T_diag;
-        std::vector<double> div_omega_diag;
+        // For non-resting basic states with m >= 1, build and factor L_vor(m, k), L_T(m, k),
+        // the dense Schur block (1 <= m <= n <= n_schur_), and the paired 2B x 2B BTD blocks.
         if (use_zonal_adv_precond_ && m >= 1) {
-            inv_vor_diag.assign(static_cast<std::size_t>(K) * Nm, cdouble(0.0, 0.0));
-            inv_T_diag.assign(static_cast<std::size_t>(K) * Nm, cdouble(0.0, 0.0));
-            div_omega_diag.assign(static_cast<std::size_t>(K) * Nm, 0.0);
-
             std::vector<double> M_om(static_cast<std::size_t>(Nm * Nm), 0.0);
             std::vector<double> M_be(static_cast<std::size_t>(Nm * Nm), 0.0);
             std::vector<double> M_dT(static_cast<std::size_t>(Nm * Nm), 0.0);
@@ -1094,21 +1177,91 @@ void LinearOperator::build_coriolis_preconditioner() {
             const double md = static_cast<double>(m);
 
             const bool build_exact_schur = (m <= m_schur_);
-            const int Mdim = B * Nm;
+            const int Nm_s = build_exact_schur ? (n_schur_ - m + 1) : 0;
+            const int Mdim = B * Nm_s;
             cfloat* Smat = build_exact_schur
                 ? (schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)])
                 : nullptr;
             int* Spiv = build_exact_schur
                 ? (schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)])
                 : nullptr;
-            std::vector<cdouble> T_inv_all;
             if (build_exact_schur) {
                 std::fill(Smat, Smat + static_cast<std::size_t>(Mdim) * Mdim, cfloat(0.0f, 0.0f));
-                T_inv_all.assign(static_cast<std::size_t>(K) * Nm * Nm, cdouble(0.0, 0.0));
             }
-            std::vector<cdouble> V_inv(build_exact_schur ? static_cast<std::size_t>(Nm * Nm) : 0);
-            std::vector<cdouble> CV_tmp(build_exact_schur ? static_cast<std::size_t>(Nm * Nm) : 0);
-            std::vector<cdouble> Q_baroc(build_exact_schur ? static_cast<std::size_t>(Nm * Nm) : 0);
+
+            const int n_btd_start = build_exact_schur ? (n_schur_ + 1) : m;
+            const bool has_p2 = (n_btd_start <= T);
+
+            std::vector<cdouble> T_inv_all(static_cast<std::size_t>(K) * Nm * Nm, cdouble(0.0, 0.0));
+            std::vector<cdouble> V_inv(static_cast<std::size_t>(Nm) * Nm);
+            std::vector<cdouble> CV_tmp(static_cast<std::size_t>(Nm) * Nm);
+            std::vector<cdouble> Q_baroc(static_cast<std::size_t>(Nm) * Nm);
+
+            // Helper to iterate over all (row_i, col_j) pairs belonging to paired BTD blocks for this m
+            auto for_each_p2_pair = [&](auto&& fn) {
+                if (!has_p2) return;
+                for (int parity = 0; parity < 2; ++parity) {
+                    const int cid = (m - 1) * 2 + parity;
+                    const int g0 = p2_chain_off_[static_cast<std::size_t>(cid)];
+                    const int g1 = p2_chain_off_[static_cast<std::size_t>(cid + 1)];
+                    const int n0 = n_btd_start + parity;
+                    const int n_seam_cnt = (build_exact_schur && n0 - 2 >= m)
+                        ? std::min(2, (n0 - m) / 2)
+                        : 0;
+                    for (int gid = g0; gid < g1; ++gid) {
+                        const int g = gid - g0;
+                        const P2BlockMeta& meta = p2_meta_[static_cast<std::size_t>(gid)];
+                        const int cnt = meta.dim / B;
+                        cfloat* Blu = p2_lu_.data() + meta.lu_off;
+                        cfloat* Asub = p2_sub_.data() + meta.sub_off;
+                        cfloat* Csup = p2_sup_.data() + meta.sup_off;
+                        // Diagonal block B_g
+                        for (int a = 0; a < cnt; ++a) {
+                            const int ni = n0 + 2 * (2 * g + a);
+                            for (int b = 0; b < cnt; ++b) {
+                                const int nj = n0 + 2 * (2 * g + b);
+                                fn(ni - m, nj - m, Blu, meta.dim, a * B, b * B);
+                            }
+                        }
+                        // Sub-diagonal block A_g (or seam blocks S_21 and S_12 at g == 0)
+                        if (meta.prev_dim > 0) {
+                            const int pcnt = meta.prev_dim / B;
+                            const int n_prev0 = (g > 0)
+                                ? (n0 + 2 * (2 * (g - 1)))
+                                : (n0 - 2 * n_seam_cnt);
+                            for (int a = 0; a < cnt; ++a) {
+                                const int ni = n0 + 2 * (2 * g + a);
+                                for (int b = 0; b < pcnt; ++b) {
+                                    const int nj = n_prev0 + 2 * b;
+                                    fn(ni - m, nj - m, Asub, meta.prev_dim, a * B, b * B);
+                                }
+                            }
+                            if (g == 0) {
+                                cfloat* Sup_seam = p2_seam_up_.data() + meta.up_off;
+                                for (int b = 0; b < pcnt; ++b) {
+                                    const int ni = n_prev0 + 2 * b;
+                                    for (int a = 0; a < cnt; ++a) {
+                                        const int nj = n0 + 2 * a;
+                                        fn(ni - m, nj - m, Sup_seam, meta.dim, b * B, a * B);
+                                    }
+                                }
+                            }
+                        }
+                        // Super-diagonal block C_g
+                        if (meta.next_dim > 0) {
+                            const int ncnt = meta.next_dim / B;
+                            const int n_next0 = n0 + 2 * (2 * (g + 1));
+                            for (int a = 0; a < cnt; ++a) {
+                                const int ni = n0 + 2 * (2 * g + a);
+                                for (int b = 0; b < ncnt; ++b) {
+                                    const int nj = n_next0 + 2 * b;
+                                    fn(ni - m, nj - m, Csup, meta.next_dim, a * B, b * B);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
 
             for (int k = 0; k < K; ++k) {
                 spec_.zonal_projection_matrix(
@@ -1129,7 +1282,6 @@ void LinearOperator::build_coriolis_preconditioner() {
 
                 for (int i = 0; i < Nm; ++i) {
                     const int ni = m + i;
-                    div_omega_diag[static_cast<std::size_t>(k) * Nm + i] = M_om[i * Nm + i];
                     for (int j = 0; j < Nm; ++j) {
                         const int nj = m + j;
                         const double om_ij = M_om[i * Nm + j];
@@ -1149,127 +1301,135 @@ void LinearOperator::build_coriolis_preconditioner() {
                 lu_factor_cplx(Nm, Lvor, pvor);
                 lu_factor_cplx(Nm, LT, pT);
 
-                // Extract L_vor^{-1} and L_T^{-1} (full matrix if build_exact_schur, else diagonal)
+                cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm * Nm;
                 for (int j = 0; j < Nm; ++j) {
                     std::fill(e_rhs.begin(), e_rhs.end(), cdouble(0.0, 0.0));
                     e_rhs[j] = cdouble(1.0, 0.0);
                     lu_solve_cplx(Nm, Lvor, pvor, e_rhs.data(), e_tmp.data());
-                    inv_vor_diag[static_cast<std::size_t>(k) * Nm + j] = e_rhs[j];
-                    if (build_exact_schur) {
-                        for (int i = 0; i < Nm; ++i) V_inv[i * Nm + j] = e_rhs[i];
-                    }
+                    for (int i = 0; i < Nm; ++i) V_inv[i * Nm + j] = e_rhs[i];
 
                     std::fill(e_rhs.begin(), e_rhs.end(), cdouble(0.0, 0.0));
                     e_rhs[j] = cdouble(1.0, 0.0);
                     lu_solve_cplx(Nm, LT, pT, e_rhs.data(), e_tmp.data());
-                    inv_T_diag[static_cast<std::size_t>(k) * Nm + j] = e_rhs[j];
-                    if (build_exact_schur) {
-                        cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm * Nm;
-                        for (int i = 0; i < Nm; ++i) Tinv_k[i * Nm + j] = e_rhs[i];
+                    for (int i = 0; i < Nm; ++i) Tinv_k[i * Nm + j] = e_rhs[i];
+                }
+
+                auto eval_div_entry = [&](int i, int j) -> cdouble {
+                    const int ni = m + i;
+                    const int nj = m + j;
+                    const int ci = grid_.complex_idx(m, ni);
+                    const double cmi = cor_minus_[ci];
+                    const double cpi = cor_plus_[ci];
+                    cdouble val(
+                        (i == j) ? -(cfg_.rayleigh_div[k] + hdiff_rate_[ni]) : 0.0,
+                        ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm + j]
+                    );
+                    const double c_to_jm1 = (j > 0) ? cor_plus_[grid_.complex_idx(m, nj - 1)] : 0.0;
+                    const double c_to_jp1 = (j + 1 < Nm) ? cor_minus_[grid_.complex_idx(m, nj + 1)] : 0.0;
+                    if (cmi != 0.0 && i > 0) {
+                        if (c_to_jm1 != 0.0) val += (cmi * c_to_jm1) * V_inv[(i - 1) * Nm + (j - 1)];
+                        if (c_to_jp1 != 0.0) val += (cmi * c_to_jp1) * V_inv[(i - 1) * Nm + (j + 1)];
+                    }
+                    if (cpi != 0.0 && i + 1 < Nm) {
+                        if (c_to_jm1 != 0.0) val += (cpi * c_to_jm1) * V_inv[(i + 1) * Nm + (j - 1)];
+                        if (c_to_jp1 != 0.0) val += (cpi * c_to_jp1) * V_inv[(i + 1) * Nm + (j + 1)];
+                    }
+                    return val;
+                };
+
+                // Baroclinic Schur contribution from C_Tv(k):
+                //   Q_baroc = T_inv(k) * (i * CTv_im(k)) * V_inv(k)
+                for (int i = 0; i < Nm; ++i) {
+                    const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm;
+                    for (int j = 0; j < Nm; ++j) {
+                        cdouble s(0.0, 0.0);
+                        for (int r = 0; r < Nm; ++r) {
+                            const double c_im = CTv_row[r];
+                            if (c_im != 0.0) {
+                                const cdouble v = V_inv[static_cast<std::size_t>(r) * Nm + j];
+                                s += cdouble(-c_im * v.imag(), c_im * v.real());
+                            }
+                        }
+                        CV_tmp[static_cast<std::size_t>(i) * Nm + j] = s;
+                    }
+                }
+                for (int i = 0; i < Nm; ++i) {
+                    const cdouble* Ti_row = Tinv_k + static_cast<std::size_t>(i) * Nm;
+                    for (int j = 0; j < Nm; ++j) {
+                        cdouble s(0.0, 0.0);
+                        for (int r = 0; r < Nm; ++r) {
+                            s += Ti_row[r] * CV_tmp[static_cast<std::size_t>(r) * Nm + j];
+                        }
+                        Q_baroc[static_cast<std::size_t>(i) * Nm + j] = s;
                     }
                 }
 
+                auto eval_q_cvd = [&](int i, int j) -> cdouble {
+                    const int nj = m + j;
+                    const cdouble* Qrow = Q_baroc.data() + static_cast<std::size_t>(i) * Nm;
+                    cdouble val(0.0, 0.0);
+                    if (j > 0) val += cor_plus_[grid_.complex_idx(m, nj - 1)] * Qrow[j - 1];
+                    if (j + 1 < Nm) val += cor_minus_[grid_.complex_idx(m, nj + 1)] * Qrow[j + 1];
+                    return val;
+                };
+
                 if (build_exact_schur) {
-                    // Add L_div(m, k) + C_dv * V_inv * C_vd into Smat[(k, :), (k, :)]
-                    for (int i = 0; i < Nm; ++i) {
+                    for (int i = 0; i < Nm_s; ++i) {
                         const int ni = m + i;
-                        const int ci = grid_.complex_idx(m, ni);
-                        const double cmi = cor_minus_[ci];
-                        const double cpi = cor_plus_[ci];
-                        const std::size_t row_off = static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(k) * Nm;
-                        for (int j = 0; j < Nm; ++j) {
-                            const int nj = m + j;
-                            const int cj = grid_.complex_idx(m, nj);
-                            const double cmj = cor_minus_[cj];
-                            const double cpj = cor_plus_[cj];
-                            cdouble val(
-                                (i == j) ? -(cfg_.rayleigh_div[k] + hdiff_rate_[ni]) : 0.0,
-                                ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm + j]
-                            );
-                            // (C_dv * V_inv * C_vd)[i, j]:
-                            //   C_dv maps vor_{i-1} (with cmi) and vor_{i+1} (with cpi) -> div_i
-                            //   C_vd maps div_j -> vor_{j-1} (with cp_{j-1}) and vor_{j+1} (with cm_{j+1})
-                            //   Note: cp_{j-1} = cor_plus_[m, nj-1], cm_{j+1} = cor_minus_[m, nj+1]
-                            const double c_to_jm1 = (j > 0) ? cor_plus_[grid_.complex_idx(m, nj - 1)] : 0.0;
-                            const double c_to_jp1 = (j + 1 < Nm) ? cor_minus_[grid_.complex_idx(m, nj + 1)] : 0.0;
-                            (void)cmj;
-                            (void)cpj;
-                            if (cmi != 0.0 && i > 0) {
-                                if (c_to_jm1 != 0.0) val += (cmi * c_to_jm1) * V_inv[(i - 1) * Nm + (j - 1)];
-                                if (c_to_jp1 != 0.0) val += (cmi * c_to_jp1) * V_inv[(i - 1) * Nm + (j + 1)];
-                            }
-                            if (cpi != 0.0 && i + 1 < Nm) {
-                                if (c_to_jm1 != 0.0) val += (cpi * c_to_jm1) * V_inv[(i + 1) * Nm + (j - 1)];
-                                if (c_to_jp1 != 0.0) val += (cpi * c_to_jp1) * V_inv[(i + 1) * Nm + (j + 1)];
-                            }
+                        const std::size_t row_off = static_cast<std::size_t>(k * Nm_s + i) * Mdim + static_cast<std::size_t>(k) * Nm_s;
+                        for (int j = 0; j < Nm_s; ++j) {
+                            const cdouble val = eval_div_entry(i, j);
                             Smat[row_off + j] += cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
                         }
-                        // -lam * R * T0[k] * pi_i
                         const float pi_coef = static_cast<float>(-grid_.lap[ni] * grid_.r_gas * bs_->T0[k]);
-                        Smat[static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(K * Nm + i)] = cfloat(pi_coef, 0.0f);
-                    }
-
-                    // Baroclinic Schur contribution from C_Tv(k):
-                    //   Q_baroc = T_inv(k) * (i * CTv_im(k)) * V_inv(k)
-                    //   Adds +lam[m+i] * G[k_row, k] * (Q_baroc * C_vd_pos)[i, j] into Smat[(k_row, i), (k, j)]
-                    const cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm * Nm;
-                    for (int i = 0; i < Nm; ++i) {
-                        const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm;
-                        for (int j = 0; j < Nm; ++j) {
-                            cdouble s(0.0, 0.0);
-                            for (int r = 0; r < Nm; ++r) {
-                                const double c_im = CTv_row[r];
-                                if (c_im != 0.0) {
-                                    const cdouble v = V_inv[static_cast<std::size_t>(r) * Nm + j];
-                                    s += cdouble(-c_im * v.imag(), c_im * v.real());
-                                }
-                            }
-                            CV_tmp[static_cast<std::size_t>(i) * Nm + j] = s;
-                        }
-                    }
-                    for (int i = 0; i < Nm; ++i) {
-                        const cdouble* Ti_row = Tinv_k + static_cast<std::size_t>(i) * Nm;
-                        for (int j = 0; j < Nm; ++j) {
-                            cdouble s(0.0, 0.0);
-                            for (int r = 0; r < Nm; ++r) {
-                                s += Ti_row[r] * CV_tmp[static_cast<std::size_t>(r) * Nm + j];
-                            }
-                            Q_baroc[static_cast<std::size_t>(i) * Nm + j] = s;
-                        }
+                        Smat[static_cast<std::size_t>(k * Nm_s + i) * Mdim + static_cast<std::size_t>(K * Nm_s + i)] = cfloat(pi_coef, 0.0f);
                     }
                     for (int k_row = 0; k_row < K; ++k_row) {
                         const double g_rk = grid_.hydro_G[static_cast<std::size_t>(k_row) * K + k];
                         if (g_rk == 0.0) continue;
-                        for (int i = 0; i < Nm; ++i) {
+                        for (int i = 0; i < Nm_s; ++i) {
                             const double coef = grid_.lap[m + i] * g_rk;
-                            const cdouble* Qrow = Q_baroc.data() + static_cast<std::size_t>(i) * Nm;
-                            cfloat* Srow = Smat + static_cast<std::size_t>(k_row * Nm + i) * Mdim + static_cast<std::size_t>(k) * Nm;
-                            for (int j = 0; j < Nm; ++j) {
-                                const int nj = m + j;
-                                cdouble val(0.0, 0.0);
-                                if (j > 0) {
-                                    val += cor_plus_[grid_.complex_idx(m, nj - 1)] * Qrow[j - 1];
-                                }
-                                if (j + 1 < Nm) {
-                                    val += cor_minus_[grid_.complex_idx(m, nj + 1)] * Qrow[j + 1];
-                                }
-                                val *= coef;
+                            cfloat* Srow = Smat + static_cast<std::size_t>(k_row * Nm_s + i) * Mdim + static_cast<std::size_t>(k) * Nm_s;
+                            for (int j = 0; j < Nm_s; ++j) {
+                                const cdouble val = coef * eval_q_cvd(i, j);
                                 Srow[j] += cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
                             }
                         }
                     }
                 }
+
+                // Accumulate level-k (L_div + C_dv V_inv C_vd), pi_coef, and Q_baroc into paired BTD blocks
+                for_each_p2_pair([&](int i, int j, cfloat* dst, int stride, int roff, int coff) {
+                    const cdouble dval = eval_div_entry(i, j);
+                    dst[static_cast<std::size_t>(roff + k) * stride + (coff + k)] +=
+                        cfloat(static_cast<float>(dval.real()), static_cast<float>(dval.imag()));
+                    if (i == j) {
+                        const float pi_coef = static_cast<float>(-grid_.lap[m + i] * grid_.r_gas * bs_->T0[k]);
+                        dst[static_cast<std::size_t>(roff + k) * stride + (coff + K)] = cfloat(pi_coef, 0.0f);
+                    }
+                    const cdouble qv = eval_q_cvd(i, j);
+                    const double lam_i = grid_.lap[m + i];
+                    for (int k_row = 0; k_row < K; ++k_row) {
+                        const double g_rk = grid_.hydro_G[static_cast<std::size_t>(k_row) * K + k];
+                        if (g_rk == 0.0) continue;
+                        const cdouble bv = (lam_i * g_rk) * qv;
+                        dst[static_cast<std::size_t>(roff + k_row) * stride + (coff + k)] +=
+                            cfloat(static_cast<float>(bv.real()), static_cast<float>(bv.imag()));
+                    }
+                });
             }
+
+            spec_.zonal_projection_matrix(m, omega_z_mean.data(), M_om.data());
 
             if (build_exact_schur) {
                 // Add gravity-wave Schur complement: +lam[m+i] * sum_q G[k, q] * T_inv(q)[i, j] * C_gw[q, l]
                 for (int k = 0; k < K; ++k) {
                     const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
                     for (int l = 0; l < K; ++l) {
-                        for (int i = 0; i < Nm; ++i) {
+                        for (int i = 0; i < Nm_s; ++i) {
                             const double lam_i = grid_.lap[m + i];
-                            cfloat* Srow = Smat + static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(l) * Nm;
-                            for (int j = 0; j < Nm; ++j) {
+                            cfloat* Srow = Smat + static_cast<std::size_t>(k * Nm_s + i) * Mdim + static_cast<std::size_t>(l) * Nm_s;
+                            for (int j = 0; j < Nm_s; ++j) {
                                 cdouble s(0.0, 0.0);
                                 for (int q = 0; q < K; ++q) {
                                     const double gc = Gk[q] * C_gw_[static_cast<std::size_t>(q) * K + l];
@@ -1283,58 +1443,166 @@ void LinearOperator::build_coriolis_preconditioner() {
                         }
                     }
                 }
-
-                // pi rows: -dsigma[l] * D(l, i) + (-pi_damping * I - i*m*M_om_mean) * pi
-                spec_.zonal_projection_matrix(m, omega_z_mean.data(), M_om.data());
-                for (int i = 0; i < Nm; ++i) {
-                    cfloat* Srow = Smat + static_cast<std::size_t>(K * Nm + i) * Mdim;
+                for (int i = 0; i < Nm_s; ++i) {
+                    cfloat* Srow = Smat + static_cast<std::size_t>(K * Nm_s + i) * Mdim;
                     for (int l = 0; l < K; ++l) {
-                        Srow[l * Nm + i] = cfloat(static_cast<float>(-grid_.dsigma[l]), 0.0f);
+                        Srow[l * Nm_s + i] = cfloat(static_cast<float>(-grid_.dsigma[l]), 0.0f);
                     }
-                    for (int j = 0; j < Nm; ++j) {
+                    for (int j = 0; j < Nm_s; ++j) {
                         const float re = (i == j) ? static_cast<float>(-cfg_.pi_damping) : 0.0f;
                         const float im = static_cast<float>(-md * M_om[i * Nm + j]);
-                        Srow[K * Nm + j] = cfloat(re, im);
+                        Srow[K * Nm_s + j] = cfloat(re, im);
                     }
                 }
-
-                lu_factor_cfloat(Mdim, Smat, Spiv);
-                continue;  // m <= m_schur_ uses exact Schur LU instead of btd_lu_
             }
+
+            // Finish paired BTD blocks (gravity-wave + pi rows) and run reverse-Thomas block-LU per parity,
+            // folding the exact tail Schur complement (-S_12 * B_tilde_0^{-1} * S_21) into Smat before LU.
+            if (has_p2) {
+                for_each_p2_pair([&](int i, int j, cfloat* dst, int stride, int roff, int coff) {
+                    const double lam_i = grid_.lap[m + i];
+                    for (int k = 0; k < K; ++k) {
+                        const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
+                        cfloat* drow = dst + static_cast<std::size_t>(roff + k) * stride + coff;
+                        for (int l = 0; l < K; ++l) {
+                            cdouble s(0.0, 0.0);
+                            for (int q = 0; q < K; ++q) {
+                                const double gc = Gk[q] * C_gw_[static_cast<std::size_t>(q) * K + l];
+                                if (gc != 0.0) {
+                                    s += gc * T_inv_all[(static_cast<std::size_t>(q) * Nm + i) * Nm + j];
+                                }
+                            }
+                            s *= lam_i;
+                            drow[l] += cfloat(static_cast<float>(s.real()), static_cast<float>(s.imag()));
+                        }
+                    }
+                    cfloat* pi_row = dst + static_cast<std::size_t>(roff + K) * stride + coff;
+                    if (i == j) {
+                        for (int l = 0; l < K; ++l) {
+                            pi_row[l] = cfloat(static_cast<float>(-grid_.dsigma[l]), 0.0f);
+                        }
+                    }
+                    const float re = (i == j) ? static_cast<float>(-cfg_.pi_damping) : 0.0f;
+                    const float im = static_cast<float>(-md * M_om[i * Nm + j]);
+                    pi_row[K] = cfloat(re, im);
+                });
+
+                std::vector<cfloat> p2_col(static_cast<std::size_t>(2 * B));
+                std::vector<cfloat> p2_tmp(static_cast<std::size_t>(2 * B));
+                std::vector<cfloat> p2_W(static_cast<std::size_t>(4 * B * B));
+
+                for (int parity = 0; parity < 2; ++parity) {
+                    const int cid = (m - 1) * 2 + parity;
+                    const int g0 = p2_chain_off_[static_cast<std::size_t>(cid)];
+                    const int g1 = p2_chain_off_[static_cast<std::size_t>(cid + 1)];
+                    if (g0 == g1) continue;
+                    // Reverse-Thomas elimination from g = g1 - 1 down to g0:
+                    //   B_tilde_g = B_g - C_g * B_tilde_{g+1}^{-1} * A_{g+1}
+                    for (int gid = g1 - 1; gid >= g0; --gid) {
+                        const P2BlockMeta& meta = p2_meta_[static_cast<std::size_t>(gid)];
+                        cfloat* Blu = p2_lu_.data() + meta.lu_off;
+                        int* Bpiv = p2_piv_.data() + meta.piv_off;
+                        if (gid + 1 < g1) {
+                            const P2BlockMeta& nmeta = p2_meta_[static_cast<std::size_t>(gid + 1)];
+                            const cfloat* LU_next = p2_lu_.data() + nmeta.lu_off;
+                            const int* piv_next = p2_piv_.data() + nmeta.piv_off;
+                            const cfloat* Anext = p2_sub_.data() + nmeta.sub_off;
+                            const cfloat* Ccur = p2_sup_.data() + meta.sup_off;
+                            const int dn = nmeta.dim;
+                            const int dc = meta.dim;
+                            // Solve LU_next * W[:, l] = Anext[:, l] for l = 0..dc-1
+                            for (int l = 0; l < dc; ++l) {
+                                for (int r = 0; r < dn; ++r) p2_col[r] = Anext[static_cast<std::size_t>(r) * dc + l];
+                                lu_solve_cfloat(dn, LU_next, piv_next, p2_col.data(), p2_tmp.data());
+                                for (int r = 0; r < dn; ++r) p2_W[static_cast<std::size_t>(r) * dc + l] = p2_col[r];
+                            }
+                            // Blu -= Ccur * W
+                            for (int r = 0; r < dc; ++r) {
+                                const cfloat* Crow = Ccur + static_cast<std::size_t>(r) * dn;
+                                cfloat* Brow = Blu + static_cast<std::size_t>(r) * dc;
+                                for (int p = 0; p < dn; ++p) {
+                                    const cfloat c = Crow[p];
+                                    const cfloat* Wrow = p2_W.data() + static_cast<std::size_t>(p) * dc;
+                                    for (int l = 0; l < dc; ++l) {
+                                        Brow[l] -= c * Wrow[l];
+                                    }
+                                }
+                            }
+                        }
+                        lu_factor_cfloat(meta.dim, Blu, Bpiv);
+                    }
+
+                    // Fold exact tail Schur complement into Smat: S_11 -= U_0 * B_tilde_0^{-1} * A_0
+                    if (build_exact_schur) {
+                        const P2BlockMeta& meta0 = p2_meta_[static_cast<std::size_t>(g0)];
+                        if (meta0.prev_dim > 0) {
+                            const cfloat* LU0 = p2_lu_.data() + meta0.lu_off;
+                            const int* piv0 = p2_piv_.data() + meta0.piv_off;
+                            const cfloat* A0 = p2_sub_.data() + meta0.sub_off;
+                            const cfloat* U0 = p2_seam_up_.data() + meta0.up_off;
+                            const int d0 = meta0.dim;
+                            const int dp = meta0.prev_dim;
+                            const int pcnt = dp / B;
+                            const int n0 = n_btd_start + parity;
+                            const int n_prev0 = n0 - 2 * pcnt;
+                            // Solve LU0 * W[:, c] = A0[:, c] for c = 0..dp-1
+                            for (int c = 0; c < dp; ++c) {
+                                for (int r = 0; r < d0; ++r) p2_col[r] = A0[static_cast<std::size_t>(r) * dp + c];
+                                lu_solve_cfloat(d0, LU0, piv0, p2_col.data(), p2_tmp.data());
+                                for (int r = 0; r < d0; ++r) p2_W[static_cast<std::size_t>(r) * dp + c] = p2_col[r];
+                            }
+                            // Smat[seam_row, seam_col] -= (U0 * W)[r, c]
+                            for (int b1 = 0; b1 < pcnt; ++b1) {
+                                const int i_s = (n_prev0 + 2 * b1) - m;
+                                for (int v1 = 0; v1 < B; ++v1) {
+                                    const int s_row = v1 * Nm_s + i_s;
+                                    const cfloat* Urow = U0 + static_cast<std::size_t>(b1 * B + v1) * d0;
+                                    cfloat* Srow = Smat + static_cast<std::size_t>(s_row) * Mdim;
+                                    for (int b2 = 0; b2 < pcnt; ++b2) {
+                                        const int j_s = (n_prev0 + 2 * b2) - m;
+                                        for (int v2 = 0; v2 < B; ++v2) {
+                                            const int col_idx = b2 * B + v2;
+                                            cfloat sum(0.0f, 0.0f);
+                                            for (int p = 0; p < d0; ++p) {
+                                                sum += Urow[p] * p2_W[static_cast<std::size_t>(p) * dp + col_idx];
+                                            }
+                                            Srow[v2 * Nm_s + j_s] -= sum;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (build_exact_schur) {
+                lu_factor_cfloat(Mdim, Smat, Spiv);
+            }
+            continue;
         }
 
-        // Process the two decoupled equatorial-parity chains: n = n_min+p, n_min+p+2, ...
+        // Exact cdouble Coriolis block-tridiagonal assembly for resting states and m == 0
         for (int parity = 0; parity < 2; ++parity) {
             int n_prev = -1;
             for (int n = n_min + parity; n <= T; n += 2) {
                 const int cidx = grid_.complex_idx(m, n);
+                const int bidx = btd_idx_[static_cast<std::size_t>(cidx)];
                 const double lam = grid_.lap[n];
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
 
                 std::fill(Bmat.begin(), Bmat.end(), cdouble(0.0, 0.0));
 
-                // Gravity-wave Schur complement after eliminating T_n:
-                //   D_n block: diag(div_diag) + lam * G * diag(inv_T) * C_gw
                 for (int k = 0; k < K; ++k) {
-                    if (use_zonal_adv_precond_ && m >= 1) {
-                        const double re = -(cfg_.rayleigh_div[k] + hdiff_rate_[n]);
-                        const double im = cor_beta_[cidx]
-                            - static_cast<double>(m) * div_omega_diag[static_cast<std::size_t>(k) * Nm + (n - m)];
-                        Bmat[k * B + k] = cdouble(re, im);
-                    } else {
-                        Bmat[k * B + k] = div_diag(m, n, k);
-                    }
+                    Bmat[k * B + k] = div_diag(m, n, k);
                     for (int l = 0; l < K; ++l) {
                         cdouble s(0.0, 0.0);
                         for (int q = 0; q < K; ++q) {
                             const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K + q];
                             const double cql = C_gw_[static_cast<std::size_t>(q) * K + l];
                             if (gkq != 0.0 && cql != 0.0) {
-                                const cdouble inv_t = (use_zonal_adv_precond_ && m >= 1)
-                                    ? inv_T_diag[static_cast<std::size_t>(q) * Nm + (n - m)]
-                                    : (cdouble(1.0, 0.0) / temp_diag(m, n, q));
-                                s += (gkq * cql) * inv_t;
+                                s += (gkq * cql) / temp_diag(m, n, q);
                             }
                         }
                         Bmat[k * B + l] += lam * s;
@@ -1349,17 +1617,15 @@ void LinearOperator::build_coriolis_preconditioner() {
                 Bmat[K * B + K] = cdouble(-cfg_.pi_damping, (m > 0) ? (-static_cast<double>(m) * omega_bar_mean_) : 0.0);
 
                 // Eliminate vorticity modes vor_{n-1} and vor_{n+1} -> block-tridiagonal in D_{n-2}, D_n, D_{n+2}
-                cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(cidx) * K;
-                cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(cidx) * K;
+                cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(bidx) * K;
+                cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(bidx) * K;
 
                 if (cm != 0.0 && n - 1 >= n_min) {
                     const int cidx_nm1 = grid_.complex_idx(m, n - 1);
                     const double cp_nm1 = cor_plus_[cidx_nm1];
                     const double cm_nm1 = cor_minus_[cidx_nm1];
                     for (int k = 0; k < K; ++k) {
-                        const cdouble inv_z = (use_zonal_adv_precond_ && m >= 1)
-                            ? inv_vor_diag[static_cast<std::size_t>(k) * Nm + (n - 1 - m)]
-                            : (cdouble(1.0, 0.0) / vor_diag(m, n - 1, k));
+                        const cdouble inv_z = cdouble(1.0, 0.0) / vor_diag(m, n - 1, k);
                         Bmat[k * B + k] += (cm * cp_nm1) * inv_z;
                         if (n_prev >= 0 && cm_nm1 != 0.0) {
                             sub_k[k] = (cm * cm_nm1) * inv_z;
@@ -1371,9 +1637,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                     const double cm_np1 = cor_minus_[cidx_np1];
                     const double cp_np1 = cor_plus_[cidx_np1];
                     for (int k = 0; k < K; ++k) {
-                        const cdouble inv_z = (use_zonal_adv_precond_ && m >= 1)
-                            ? inv_vor_diag[static_cast<std::size_t>(k) * Nm + (n + 1 - m)]
-                            : (cdouble(1.0, 0.0) / vor_diag(m, n + 1, k));
+                        const cdouble inv_z = cdouble(1.0, 0.0) / vor_diag(m, n + 1, k);
                         Bmat[k * B + k] += (cp * cm_np1) * inv_z;
                         if (n + 2 <= T && cp_np1 != 0.0) {
                             sup_k[k] = (cp * cp_np1) * inv_z;
@@ -1383,10 +1647,10 @@ void LinearOperator::build_coriolis_preconditioner() {
 
                 // Thomas block-tridiagonal Schur update: B_tilde_j = B_j - A_j * B_tilde_{j-1}^{-1} * C_{j-1}
                 if (n_prev >= 0) {
-                    const int cidx_prev = grid_.complex_idx(m, n_prev);
-                    const cdouble* LU_prev = btd_lu_.data() + static_cast<std::size_t>(cidx_prev) * B * B;
-                    const int* piv_prev = btd_piv_.data() + static_cast<std::size_t>(cidx_prev) * B;
-                    const cdouble* sup_prev = btd_sup_.data() + static_cast<std::size_t>(cidx_prev) * K;
+                    const int bidx_prev = btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n_prev))];
+                    const cdouble* LU_prev = btd_lu_.data() + static_cast<std::size_t>(bidx_prev) * B * B;
+                    const int* piv_prev = btd_piv_.data() + static_cast<std::size_t>(bidx_prev) * B;
+                    const cdouble* sup_prev = btd_sup_.data() + static_cast<std::size_t>(bidx_prev) * K;
 
                     // Solve B_tilde_{j-1} * W[:, l] = e_l * sup_prev[l] for l = 0..K-1
                     for (int l = 0; l < K; ++l) {
@@ -1406,8 +1670,8 @@ void LinearOperator::build_coriolis_preconditioner() {
                     }
                 }
 
-                cdouble* LU_cur = btd_lu_.data() + static_cast<std::size_t>(cidx) * B * B;
-                int* piv_cur = btd_piv_.data() + static_cast<std::size_t>(cidx) * B;
+                cdouble* LU_cur = btd_lu_.data() + static_cast<std::size_t>(bidx) * B * B;
+                int* piv_cur = btd_piv_.data() + static_cast<std::size_t>(bidx) * B;
                 std::copy(Bmat.begin(), Bmat.end(), LU_cur);
                 lu_factor_cplx(B, LU_cur, piv_cur);
 
@@ -1486,12 +1750,17 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     {
         const int max_nm = T + 1;
         const int max_len = T / 2 + 2;
-        const int max_mdim = B * max_nm;
+        const int max_mdim = B * ((m_schur_ > 0) ? n_schur_ : 0);
         std::vector<cdouble> y_chain(static_cast<std::size_t>(max_len) * B);
         std::vector<cdouble> tmp_x(static_cast<std::size_t>(B));
         std::vector<cdouble> rhs(static_cast<std::size_t>(B));
         std::vector<int> n_list;
         n_list.reserve(static_cast<std::size_t>(max_len));
+        const std::size_t p2_par_stride = static_cast<std::size_t>(max_len) * B;
+        std::vector<cfloat> p2_y(use_zonal_adv_precond_ ? 2 * p2_par_stride : 0);
+        std::vector<cfloat> p2_rhs(use_zonal_adv_precond_ ? static_cast<std::size_t>(2 * B) : 0);
+        std::vector<cfloat> p2_tmp(use_zonal_adv_precond_ ? static_cast<std::size_t>(2 * B) : 0);
+        std::vector<cfloat> p2_seam(use_zonal_adv_precond_ ? static_cast<std::size_t>(2 * B) : 0);
         std::vector<cdouble> v0(use_zonal_adv_precond_ ? static_cast<std::size_t>(K) * max_nm : 0);
         std::vector<cdouble> t0(use_zonal_adv_precond_ ? static_cast<std::size_t>(K) * max_nm : 0);
         std::vector<cdouble> z_tmp(use_zonal_adv_precond_ ? static_cast<std::size_t>(max_nm) : 0);
@@ -1532,140 +1801,295 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
             }
         }
 
-        // 1. Solve for (D_n, pi_n): exact Schur LU for 1 <= m <= m_schur_, else Thomas block-tridiagonal
-        if (use_zonal && m <= m_schur_) {
-            const int Mdim = B * Nm;
+        // 1. Solve for (D_n, pi_n):
+        //    For non-resting m >= 1: exact Schur LU on m..n_schur_ (when m <= m_schur_)
+        //    and paired 2B x 2B cfloat BTD on remaining modes (n > n_schur_ or m > m_schur_).
+        //    For resting states and m == 0: exact cdouble Thomas block-tridiagonal.
+        if (use_zonal) {
+            const int n_btd_start = (m <= m_schur_) ? (n_schur_ + 1) : m;
+            const bool has_schur = (m <= m_schur_);
+            const bool has_p2 = (n_btd_start <= T);
 
-            for (int k = 0; k < K; ++k) {
-                const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
-                for (int i = 0; i < Nm; ++i) {
-                    const int n = m + i;
+            // Step 1a: Assemble Schur RHS for m <= m_schur_
+            if (has_schur) {
+                const int Nm_s = n_schur_ - m + 1;
+                for (int k = 0; k < K; ++k) {
+                    const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
+                    for (int i = 0; i < Nm_s; ++i) {
+                        const int n = m + i;
+                        const int cidx = grid_.complex_idx(m, n);
+                        const double lam = grid_.lap[n];
+                        const double cm = cor_minus_[cidx];
+                        const double cp = cor_plus_[cidx];
+
+                        cdouble val = get_c(r_div, m, n, k);
+                        cdouble tsum(0.0, 0.0);
+                        for (int q = 0; q < K; ++q) {
+                            if (Gk[q] != 0.0) {
+                                tsum += Gk[q] * t0[static_cast<std::size_t>(q) * Nm + i];
+                            }
+                        }
+                        val += lam * tsum;
+                        if (cm != 0.0 && i > 0) {
+                            val -= cm * v0[static_cast<std::size_t>(k) * Nm + (i - 1)];
+                        }
+                        if (cp != 0.0 && i + 1 < Nm) {
+                            val -= cp * v0[static_cast<std::size_t>(k) * Nm + (i + 1)];
+                        }
+                        srhs[static_cast<std::size_t>(k * Nm_s + i)] =
+                            cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
+                    }
+                }
+                for (int i = 0; i < Nm_s; ++i) {
+                    const cdouble p = get_pi(r_pi, m, m + i);
+                    srhs[static_cast<std::size_t>(K * Nm_s + i)] =
+                        cfloat(static_cast<float>(p.real()), static_cast<float>(p.imag()));
+                }
+            }
+
+            // Step 1b: Reverse-Thomas backward elimination on paired 2B x 2B BTD tail (g = ng-1 down to 0)
+            if (has_p2) {
+                for (int parity = 0; parity < 2; ++parity) {
+                    const int cid = (m - 1) * 2 + parity;
+                    const int g0 = p2_chain_off_[static_cast<std::size_t>(cid)];
+                    const int g1 = p2_chain_off_[static_cast<std::size_t>(cid + 1)];
+                    if (g0 == g1) continue;
+                    const int ng = g1 - g0;
+                    const int n0 = n_btd_start + parity;
+                    cfloat* y_par = p2_y.data() + static_cast<std::size_t>(parity) * p2_par_stride;
+
+                    for (int g = ng - 1; g >= 0; --g) {
+                        const P2BlockMeta& meta = p2_meta_[static_cast<std::size_t>(g0 + g)];
+                        const int cnt = meta.dim / B;
+                        for (int a = 0; a < cnt; ++a) {
+                            const int n = n0 + 2 * (2 * g + a);
+                            const int cidx = grid_.complex_idx(m, n);
+                            const double lam = grid_.lap[n];
+                            const double cm = cor_minus_[cidx];
+                            const double cp = cor_plus_[cidx];
+                            for (int k = 0; k < K; ++k) {
+                                cdouble val = get_c(r_div, m, n, k);
+                                cdouble tsum(0.0, 0.0);
+                                const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
+                                for (int q = 0; q < K; ++q) {
+                                    if (Gk[q] != 0.0) {
+                                        tsum += Gk[q] * t0[static_cast<std::size_t>(q) * Nm + (n - m)];
+                                    }
+                                }
+                                val += lam * tsum;
+                                if (cm != 0.0 && n - 1 >= n_min) {
+                                    val -= cm * v0[static_cast<std::size_t>(k) * Nm + (n - 1 - m)];
+                                }
+                                if (cp != 0.0 && n + 1 <= T) {
+                                    val -= cp * v0[static_cast<std::size_t>(k) * Nm + (n + 1 - m)];
+                                }
+                                p2_rhs[static_cast<std::size_t>(a * B + k)] =
+                                    cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
+                            }
+                            const cdouble p = get_pi(r_pi, m, n);
+                            p2_rhs[static_cast<std::size_t>(a * B + K)] =
+                                cfloat(static_cast<float>(p.real()), static_cast<float>(p.imag()));
+                        }
+
+                        if (g + 1 < ng) {
+                            const cfloat* Csup = p2_sup_.data() + meta.sup_off;
+                            const cfloat* ynext = y_par + static_cast<std::size_t>(2 * (g + 1)) * B;
+                            const int dn = meta.next_dim;
+                            for (int r = 0; r < meta.dim; ++r) {
+                                cfloat sum(0.0f, 0.0f);
+                                const cfloat* Crow = Csup + static_cast<std::size_t>(r) * dn;
+                                for (int p = 0; p < dn; ++p) sum += Crow[p] * ynext[p];
+                                p2_rhs[static_cast<std::size_t>(r)] -= sum;
+                            }
+                        }
+
+                        const cfloat* LU = p2_lu_.data() + meta.lu_off;
+                        const int* piv = p2_piv_.data() + meta.piv_off;
+                        lu_solve_cfloat(meta.dim, LU, piv, p2_rhs.data(), p2_tmp.data());
+                        cfloat* ycur = y_par + static_cast<std::size_t>(2 * g) * B;
+                        std::copy(p2_rhs.begin(), p2_rhs.begin() + meta.dim, ycur);
+                    }
+
+                    // Fold eliminated tail RHS into Schur RHS: srhs -= U_0 * y(0)
+                    if (has_schur) {
+                        const P2BlockMeta& meta0 = p2_meta_[static_cast<std::size_t>(g0)];
+                        if (meta0.prev_dim > 0) {
+                            const int Nm_s = n_schur_ - m + 1;
+                            const int pcnt = meta0.prev_dim / B;
+                            const int n_prev0 = n0 - 2 * pcnt;
+                            const cfloat* U0 = p2_seam_up_.data() + meta0.up_off;
+                            const cfloat* y0 = y_par;
+                            for (int b = 0; b < pcnt; ++b) {
+                                const int i_s = (n_prev0 + 2 * b) - m;
+                                for (int v = 0; v < B; ++v) {
+                                    const cfloat* Urow = U0 + static_cast<std::size_t>(b * B + v) * meta0.dim;
+                                    cfloat sum(0.0f, 0.0f);
+                                    for (int p = 0; p < meta0.dim; ++p) sum += Urow[p] * y0[p];
+                                    srhs[static_cast<std::size_t>(v * Nm_s + i_s)] -= sum;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Step 1c: Solve coupled Schur block Smat * x_1 = srhs_tilde
+            if (has_schur) {
+                const int Nm_s = n_schur_ - m + 1;
+                const int Mdim = B * Nm_s;
+                const cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
+                const int* Spiv = schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)];
+                lu_solve_cfloat(Mdim, Smat, Spiv, srhs.data(), stmp.data());
+
+                for (int k = 0; k < K; ++k) {
+                    for (int i = 0; i < Nm_s; ++i) {
+                        const cfloat v = srhs[static_cast<std::size_t>(k * Nm_s + i)];
+                        set_c(z_div, m, m + i, k, cdouble(v.real(), v.imag()));
+                    }
+                }
+                for (int i = 0; i < Nm_s; ++i) {
+                    const cfloat v = srhs[static_cast<std::size_t>(K * Nm_s + i)];
+                    set_pi(z_pi, m, m + i, cdouble(v.real(), v.imag()));
+                }
+            }
+
+            // Step 1d: Forward substitution on paired 2B x 2B BTD tail (g = 0 up to ng-1)
+            if (has_p2) {
+                for (int parity = 0; parity < 2; ++parity) {
+                    const int cid = (m - 1) * 2 + parity;
+                    const int g0 = p2_chain_off_[static_cast<std::size_t>(cid)];
+                    const int g1 = p2_chain_off_[static_cast<std::size_t>(cid + 1)];
+                    if (g0 == g1) continue;
+                    const int ng = g1 - g0;
+                    const int n0 = n_btd_start + parity;
+                    cfloat* y_par = p2_y.data() + static_cast<std::size_t>(parity) * p2_par_stride;
+
+                    for (int g = 0; g < ng; ++g) {
+                        const P2BlockMeta& meta = p2_meta_[static_cast<std::size_t>(g0 + g)];
+                        cfloat* xcur = y_par + static_cast<std::size_t>(2 * g) * B;
+                        if (meta.prev_dim > 0) {
+                            const cfloat* Asub = p2_sub_.data() + meta.sub_off;
+                            const cfloat* xprev = nullptr;
+                            if (g > 0) {
+                                xprev = y_par + static_cast<std::size_t>(2 * (g - 1)) * B;
+                            } else {
+                                const int pcnt = meta.prev_dim / B;
+                                const int n_prev0 = n0 - 2 * pcnt;
+                                for (int b = 0; b < pcnt; ++b) {
+                                    const int np = n_prev0 + 2 * b;
+                                    for (int k = 0; k < K; ++k) {
+                                        const cdouble v = get_c(z_div, m, np, k);
+                                        p2_seam[static_cast<std::size_t>(b * B + k)] =
+                                            cfloat(static_cast<float>(v.real()), static_cast<float>(v.imag()));
+                                    }
+                                    const cdouble pv = get_pi(z_pi, m, np);
+                                    p2_seam[static_cast<std::size_t>(b * B + K)] =
+                                        cfloat(static_cast<float>(pv.real()), static_cast<float>(pv.imag()));
+                                }
+                                xprev = p2_seam.data();
+                            }
+                            const int dp = meta.prev_dim;
+                            for (int r = 0; r < meta.dim; ++r) {
+                                cfloat sum(0.0f, 0.0f);
+                                const cfloat* Arow = Asub + static_cast<std::size_t>(r) * dp;
+                                for (int p = 0; p < dp; ++p) sum += Arow[p] * xprev[p];
+                                p2_rhs[static_cast<std::size_t>(r)] = sum;
+                            }
+                            const cfloat* LU = p2_lu_.data() + meta.lu_off;
+                            const int* piv = p2_piv_.data() + meta.piv_off;
+                            lu_solve_cfloat(meta.dim, LU, piv, p2_rhs.data(), p2_tmp.data());
+                            for (int r = 0; r < meta.dim; ++r) xcur[r] -= p2_rhs[static_cast<std::size_t>(r)];
+                        }
+
+                        // Scatter (D_n, pi_n) into output z
+                        const int cnt = meta.dim / B;
+                        for (int a = 0; a < cnt; ++a) {
+                            const int n = n0 + 2 * (2 * g + a);
+                            for (int k = 0; k < K; ++k) {
+                                const cfloat v = xcur[static_cast<std::size_t>(a * B + k)];
+                                set_c(z_div, m, n, k, cdouble(v.real(), v.imag()));
+                            }
+                            const cfloat pv = xcur[static_cast<std::size_t>(a * B + K)];
+                            set_pi(z_pi, m, n, cdouble(pv.real(), pv.imag()));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int parity = 0; parity < 2; ++parity) {
+                n_list.clear();
+                for (int n = n_min + parity; n <= T; n += 2) n_list.push_back(n);
+                const int nlen = static_cast<int>(n_list.size());
+                if (nlen == 0) continue;
+
+                // Forward sweep
+                for (int j = 0; j < nlen; ++j) {
+                    const int n = n_list[j];
                     const int cidx = grid_.complex_idx(m, n);
+                    const int bidx = btd_idx_[static_cast<std::size_t>(cidx)];
                     const double lam = grid_.lap[n];
                     const double cm = cor_minus_[cidx];
                     const double cp = cor_plus_[cidx];
 
-                    cdouble val = get_c(r_div, m, n, k);
-                    cdouble tsum(0.0, 0.0);
-                    for (int q = 0; q < K; ++q) {
-                        if (Gk[q] != 0.0) {
-                            tsum += Gk[q] * t0[static_cast<std::size_t>(q) * Nm + i];
+                    for (int k = 0; k < K; ++k) {
+                        cdouble val = get_c(r_div, m, n, k);
+                        cdouble tsum(0.0, 0.0);
+                        for (int q = 0; q < K; ++q) {
+                            const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K + q];
+                            if (gkq != 0.0) {
+                                tsum += gkq * (get_c(r_T, m, n, q) / temp_diag(m, n, q));
+                            }
                         }
-                    }
-                    val += lam * tsum;
-                    if (cm != 0.0 && i > 0) {
-                        val -= cm * v0[static_cast<std::size_t>(k) * Nm + (i - 1)];
-                    }
-                    if (cp != 0.0 && i + 1 < Nm) {
-                        val -= cp * v0[static_cast<std::size_t>(k) * Nm + (i + 1)];
-                    }
-                    srhs[static_cast<std::size_t>(k * Nm + i)] =
-                        cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
-                }
-            }
-            for (int i = 0; i < Nm; ++i) {
-                const cdouble p = get_pi(r_pi, m, m + i);
-                srhs[static_cast<std::size_t>(K * Nm + i)] =
-                    cfloat(static_cast<float>(p.real()), static_cast<float>(p.imag()));
-            }
+                        val += lam * tsum;
 
-            const cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
-            const int* Spiv = schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)];
-            lu_solve_cfloat(Mdim, Smat, Spiv, srhs.data(), stmp.data());
-
-            for (int k = 0; k < K; ++k) {
-                for (int i = 0; i < Nm; ++i) {
-                    const cfloat v = srhs[static_cast<std::size_t>(k * Nm + i)];
-                    set_c(z_div, m, m + i, k, cdouble(v.real(), v.imag()));
-                }
-            }
-            for (int i = 0; i < Nm; ++i) {
-                const cfloat v = srhs[static_cast<std::size_t>(K * Nm + i)];
-                set_pi(z_pi, m, m + i, cdouble(v.real(), v.imag()));
-            }
-        } else for (int parity = 0; parity < 2; ++parity) {
-            n_list.clear();
-            for (int n = n_min + parity; n <= T; n += 2) n_list.push_back(n);
-            const int nlen = static_cast<int>(n_list.size());
-            if (nlen == 0) continue;
-
-            // Forward sweep
-            for (int j = 0; j < nlen; ++j) {
-                const int n = n_list[j];
-                const int cidx = grid_.complex_idx(m, n);
-                const double lam = grid_.lap[n];
-                const double cm = cor_minus_[cidx];
-                const double cp = cor_plus_[cidx];
-
-                for (int k = 0; k < K; ++k) {
-                    cdouble val = get_c(r_div, m, n, k);
-                    // Subtract T_n contribution: +lam * G * (L_T^{-1} r_T)
-                    cdouble tsum(0.0, 0.0);
-                    for (int q = 0; q < K; ++q) {
-                        const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K + q];
-                        if (gkq != 0.0) {
-                            const cdouble tq = use_zonal
-                                ? t0[static_cast<std::size_t>(q) * Nm + (n - m)]
-                                : (get_c(r_T, m, n, q) / temp_diag(m, n, q));
-                            tsum += gkq * tq;
+                        if (cm != 0.0 && n - 1 >= n_min) {
+                            val -= cm * (get_c(r_vor, m, n - 1, k) / vor_diag(m, n - 1, k));
                         }
+                        if (cp != 0.0 && n + 1 <= T) {
+                            val -= cp * (get_c(r_vor, m, n + 1, k) / vor_diag(m, n + 1, k));
+                        }
+                        if (j > 0) {
+                            const cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(bidx) * K;
+                            const cdouble* yprev = y_chain.data() + static_cast<std::size_t>(j - 1) * B;
+                            val -= sub_k[k] * yprev[k];
+                        }
+                        rhs[k] = val;
                     }
-                    val += lam * tsum;
+                    rhs[K] = get_pi(r_pi, m, n);
 
-                    // Subtract vor_{n-1} and vor_{n+1} contributions
-                    if (cm != 0.0 && n - 1 >= n_min) {
-                        const cdouble vm = use_zonal
-                            ? v0[static_cast<std::size_t>(k) * Nm + (n - 1 - m)]
-                            : (get_c(r_vor, m, n - 1, k) / vor_diag(m, n - 1, k));
-                        val -= cm * vm;
-                    }
-                    if (cp != 0.0 && n + 1 <= T) {
-                        const cdouble vp = use_zonal
-                            ? v0[static_cast<std::size_t>(k) * Nm + (n + 1 - m)]
-                            : (get_c(r_vor, m, n + 1, k) / vor_diag(m, n + 1, k));
-                        val -= cp * vp;
-                    }
-                    if (j > 0) {
-                        const cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(cidx) * K;
-                        const cdouble* yprev = y_chain.data() + static_cast<std::size_t>(j - 1) * B;
-                        val -= sub_k[k] * yprev[k];
-                    }
-                    rhs[k] = val;
+                    const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(bidx) * B * B;
+                    const int* piv = btd_piv_.data() + static_cast<std::size_t>(bidx) * B;
+                    lu_solve_cplx(B, LU, piv, rhs.data(), tmp_x.data());
+
+                    cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B;
+                    std::copy(rhs.begin(), rhs.end(), ycur);
                 }
-                rhs[K] = get_pi(r_pi, m, n);
 
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B * B;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B;
-                lu_solve_cplx(B, LU, piv, rhs.data(), tmp_x.data());
+                // Back substitution
+                for (int j = nlen - 2; j >= 0; --j) {
+                    const int n = n_list[j];
+                    const int bidx = btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n))];
+                    const cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(bidx) * K;
+                    const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B;
 
-                cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B;
-                std::copy(rhs.begin(), rhs.end(), ycur);
-            }
+                    for (int k = 0; k < K; ++k) rhs[k] = sup_k[k] * xnext[k];
+                    rhs[K] = cdouble(0.0, 0.0);
 
-            // Back substitution
-            for (int j = nlen - 2; j >= 0; --j) {
-                const int n = n_list[j];
-                const int cidx = grid_.complex_idx(m, n);
-                const cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(cidx) * K;
-                const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B;
+                    const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(bidx) * B * B;
+                    const int* piv = btd_piv_.data() + static_cast<std::size_t>(bidx) * B;
+                    lu_solve_cplx(B, LU, piv, rhs.data(), tmp_x.data());
 
-                for (int k = 0; k < K; ++k) rhs[k] = sup_k[k] * xnext[k];
-                rhs[K] = cdouble(0.0, 0.0);
+                    cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B;
+                    for (int i = 0; i < B; ++i) xcur[i] -= rhs[i];
+                }
 
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B * B;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B;
-                lu_solve_cplx(B, LU, piv, rhs.data(), tmp_x.data());
-
-                cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B;
-                for (int i = 0; i < B; ++i) xcur[i] -= rhs[i];
-            }
-
-            // Scatter (D_n, pi_n) into output z
-            for (int j = 0; j < nlen; ++j) {
-                const int n = n_list[j];
-                const cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B;
-                for (int k = 0; k < K; ++k) set_c(z_div, m, n, k, xcur[k]);
-                set_pi(z_pi, m, n, xcur[K]);
+                // Scatter (D_n, pi_n) into output z
+                for (int j = 0; j < nlen; ++j) {
+                    const int n = n_list[j];
+                    const cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B;
+                    for (int k = 0; k < K; ++k) set_c(z_div, m, n, k, xcur[k]);
+                    set_pi(z_pi, m, n, xcur[K]);
+                }
             }
         }
 
@@ -1825,7 +2249,9 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         + vbytes(hdiff_rate_) + vbytes(C_gw_)
         + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_)
         + vbytes(gw_mat_) + vbytes(imex_lu_) + vbytes(imex_piv_)
-        + vbytes(btd_lu_) + vbytes(btd_piv_) + vbytes(btd_sub_) + vbytes(btd_sup_)
+        + vbytes(btd_idx_) + vbytes(btd_lu_) + vbytes(btd_piv_) + vbytes(btd_sub_) + vbytes(btd_sup_)
+        + vbytes(p2_chain_off_) + vbytes(p2_meta_) + vbytes(p2_lu_) + vbytes(p2_piv_)
+        + vbytes(p2_sub_) + vbytes(p2_sup_) + vbytes(p2_seam_up_)
         + vbytes(zonal_mat_offset_) + vbytes(zonal_piv_offset_)
         + vbytes(Lvor_lu_) + vbytes(Lvor_piv_) + vbytes(LT_lu_) + vbytes(LT_piv_)
         + vbytes(CTv_im_)
