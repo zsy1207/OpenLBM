@@ -14,9 +14,12 @@ Covers:
 from __future__ import annotations
 
 import ctypes
-import ctypes.util
+import os
 import platform
-import struct
+import shutil
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -392,33 +395,88 @@ def test_openmp_thread_determinism() -> None:
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
 
 
-def _read_fp_control_register() -> int | None:
-    """Read caller MXCSR control bits (x86_64) or FPCR (AArch64) via glibc fegetenv."""
-    if platform.system() != "Linux":
+def _compile_fp_control_reader(tmp_path: Path) -> Callable[[], int | None] | None:
+    """Compile a typed C++ helper that reads the calling thread's MXCSR or FPCR.
+
+    Avoids any libc-specific ``fenv_t`` struct layout or buffer-size assumptions by
+    compiling directly against ``<xmmintrin.h>`` (x86/x86_64) or ``mrs fpcr``
+    (AArch64). Returns ``None`` if no POSIX C++ compiler is available on PATH.
+    """
+    if platform.system() == "Windows":
         return None
-    libm_name = ctypes.util.find_library("m") or "libm.so.6"
-    try:
-        libm = ctypes.CDLL(libm_name)
-    except OSError:
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
         return None
-    buf = ctypes.create_string_buffer(64)
-    if libm.fegetenv(buf) != 0:
-        return None
-    arch = platform.machine().lower()
-    if arch in ("x86_64", "amd64"):
-        # glibc x86_64 fenv_t stores __mxcsr (uint32) at byte offset 28;
-        # mask out sticky exception status bits [5:0] to compare control bits (incl. FTZ/DAZ).
-        mxcsr = struct.unpack_from("<I", buf.raw, 28)[0]
-        return mxcsr & ~0x3F
-    if arch in ("aarch64", "arm64"):
-        # glibc aarch64 fenv_t stores __fpcr (uint32) at byte offset 0 (bit 24 = FZ).
-        return struct.unpack_from("<I", buf.raw, 0)[0]
-    return None
+
+    src_path = tmp_path / "fp_ctrl_helper.cpp"
+    suffix = ".dylib" if platform.system() == "Darwin" else ".so"
+    lib_path = tmp_path / f"libfp_ctrl_helper{suffix}"
+    src_path.write_text(
+        r"""
+#include <cstdint>
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#include <xmmintrin.h>
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    // Mask out sticky exception status flags [5:0] to compare control bits (incl. FTZ/DAZ).
+    *out = static_cast<std::uint64_t>(_mm_getcsr() & ~0x3FU);
+    return 1;
+}
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    std::uint64_t fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    *out = fpcr;
+    return 1;
+}
+#else
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    (void)out;
+    return 0;
+}
+#endif
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-shared",
+        "-fPIC",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        str(src_path),
+        "-o",
+        str(lib_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile FP control register test helper:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    lib = ctypes.CDLL(str(lib_path))
+    lib.openlbm_read_fp_ctrl.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+    lib.openlbm_read_fp_ctrl.restype = ctypes.c_int
+
+    def _read() -> int | None:
+        val = ctypes.c_uint64(0)
+        if lib.openlbm_read_fp_ctrl(ctypes.byref(val)) != 1:
+            return None
+        return int(val.value)
+
+    return _read
 
 
-def test_3d_basic_state_preserves_caller_fp_state_and_parity() -> None:
+def test_3d_basic_state_preserves_caller_fp_state_and_parity(tmp_path: Path) -> None:
     """Verify 3D Schur LU FTZ/DAZ guard preserves caller MXCSR/FPCR and GMRES parity."""
-    fp_before = _read_fp_control_register()
+    read_fp_ctrl = _compile_fp_control_reader(tmp_path)
+    fp_before = read_fp_ctrl() if read_fp_ctrl is not None else None
 
     # Record entry-state subnormal arithmetic results so the test preserves
     # whatever FP mode (gradual underflow or FTZ/DAZ) the host started with.
@@ -431,7 +489,7 @@ def test_3d_basic_state_preserves_caller_fp_state_and_parity() -> None:
         bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
         model.set_basic_state(**bs)
 
-        fp_after_setup = _read_fp_control_register()
+        fp_after_setup = read_fp_ctrl() if read_fp_ctrl is not None else None
         if fp_before is not None:
             assert fp_after_setup == fp_before, (
                 f"Caller FP control register mutated by set_basic_state: "
@@ -446,7 +504,7 @@ def test_3d_basic_state_preserves_caller_fp_state_and_parity() -> None:
             f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
         )
 
-        fp_after_solve = _read_fp_control_register()
+        fp_after_solve = read_fp_ctrl() if read_fp_ctrl is not None else None
         if fp_before is not None:
             assert fp_after_solve == fp_before, (
                 f"Caller FP control register mutated by solve_steady_spec: "
