@@ -33,6 +33,14 @@ endif()
 
 project(openlbm VERSION ${_openlbm_cmake_version} LANGUAGES CXX)
 
+# OpenLBM uses standard headers rather than C++20 modules. Disabling CMake's
+# automatic C++20 module dependency scanning avoids unnecessary scan steps and
+# prevents Ninja + GCC 14+/Clang from passing -fmodules-ts flags that make
+# ccache treat compilations as uncacheable.
+if(NOT DEFINED CMAKE_CXX_SCAN_FOR_MODULES)
+    set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+endif()
+
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
 endif()
