@@ -13,12 +13,13 @@ from openlbm.core import get_lib
 
 _MIB = 1024 * 1024
 # Pre-optimization baselines on main (T42L20, num_threads=1, with PR #40 padded level-stride
-# workspace, PR #61 field cleanup, and PR #73 Stockham FFT tables):
-#   resting handle: 22,334,992 bytes (21.3003 MiB) -> 12.8125 MiB reducible
-#   3D handle after apply(): 159,146,372 bytes (151.7738 MiB) -> 7.5135 MiB reducible
+# workspace, PR #61 field cleanup, PR #73 Stockham FFT tables, batched Legendre GEMM, and
+# Simmons-Burridge sigma_half):
+#   resting handle: 23,423,880 bytes (22.3388 MiB) -> 12.8125 MiB reducible
+#   3D handle after apply(): 160,235,260 bytes (152.8123 MiB) -> 7.5135 MiB reducible
 #     (3 omitted BasicState 3D buffers + 2 aliased ApplyWorkspace buffers + 1 omitted bs_T_anom cache)
-_BASELINE_T42L20_REST_BYTES = 22_334_992
-_BASELINE_T42L20_3D_BYTES = 159_146_372
+_BASELINE_T42L20_REST_BYTES = 23_423_880
+_BASELINE_T42L20_3D_BYTES = 160_235_260
 
 
 def test_resting_state_basic_state_grid_and_state_transforms_match_uniform_3d() -> None:

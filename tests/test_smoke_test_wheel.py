@@ -365,3 +365,24 @@ def test_ci_workflow_enables_delvewheel_check_only_for_cibuildwheel() -> None:
 
     assert "smoke_test_wheel.py" in sdist_run
     assert "--check-delvewheel" not in sdist_run
+
+
+def test_smoke_code_verifies_metadata_python_native_version_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """SMOKE_CODE asserts metadata, Python, and native library version parity."""
+    import importlib.metadata
+
+    mod = _load_smoke_module()
+    monkeypatch.setattr(sys, "argv", ["smoke_test_wheel", "ParityCheck"])
+
+    exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
+    out = capsys.readouterr().out
+    expected_version = importlib.metadata.version("openlbm")
+    assert f"ParityCheck smoke test passed: {expected_version} {expected_version} {expected_version}" in out
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.0.0-mismatch")
+    with pytest.raises(AssertionError, match="0.0.0-mismatch"):
+        exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
+

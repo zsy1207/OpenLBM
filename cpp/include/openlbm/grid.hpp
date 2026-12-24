@@ -12,6 +12,12 @@
 
 namespace openlbm {
 
+/** Vertical sigma-coordinate discretization scheme. */
+enum class VerticalScheme : int {
+    SimmonsBurridge = 0,  // Simmons & Burridge (1981) Eq. (3.11)
+    LegacyMidpoint  = 1   // Legacy arithmetic midpoint + ln(sh_bot / s_full)
+};
+
 // Explicit upper bounds on grid dimensions to prevent 32-bit integer overflow
 // and unbounded memory allocation while supporting high-resolution scientific runs.
 inline constexpr int kMaxTruncation = 4096;
@@ -83,16 +89,18 @@ struct Grid {
     std::vector<double> lon_deg;     // longitude [deg], length nlon
 
     // Vertical sigma coordinates (user index order k = 0..nlev-1)
+    VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge;
     bool sigma_descending = true;    // true if sigma[0] > sigma[nlev-1] (surface-to-top)
     std::vector<double> sigma;       // full-level sigma values, length nlev
+    std::vector<double> sigma_half;  // half-level interfaces in user order, length nlev + 1
     std::vector<int> top_to_bot;     // maps canonical top(0)..bottom(K-1) -> user index k
 
     // Canonical top-to-bottom (p = 0..nlev-1, sigma increasing from 0 to 1) arrays:
     std::vector<double> sigma_tb;       // length nlev, strictly increasing
     std::vector<double> sigma_half_tb;  // length nlev + 1, [0, ..., 1]
     std::vector<double> dsigma_tb;      // length nlev, sum = 1.0
-    std::vector<double> alpha_tb;       // ln(sigma_half[p+1] / sigma[p])
-    std::vector<double> beta_tb;        // ln(sigma[p] / sigma_half[p]) for p>=1, 0 for p=0
+    std::vector<double> alpha_tb;       // Simmons-Burridge Eq. (3.11) or legacy ln(sh_bot / s_full)
+    std::vector<double> beta_tb;        // ln(sh_bot / sh_top) - alpha_tb[p] (or legacy ln(s_full / sh_top)) for p>=1, 0 for p=0
 
     // Same vertical thickness in user index order k = 0..nlev-1
     std::vector<double> dsigma;         // length nlev, sum = 1.0
@@ -138,7 +146,9 @@ struct Grid {
         double gravity,
         double r_gas,
         double cp,
-        double p_ref
+        double p_ref,
+        const double* custom_sigma_half = nullptr,
+        VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge
     );
 
     inline int complex_idx(int m, int n) const noexcept {
