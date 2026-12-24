@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <stdexcept>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -47,9 +46,9 @@ SpectralTransform::SpectralTransform(const Grid& grid)
       nlat_(grid.nlat),
       nh_(grid.nlat / 2),
       nlon_(grid.nlon) {
-    log2_nlon_ = 0;
+    int log2_nlon = 0;
     for (int n = nlon_; n > 1; n >>= 1) {
-        ++log2_nlon_;
+        ++log2_nlon;
     }
 
     // Bit-reversal and twiddle tables for radix-2 Cooley-Tukey FFT
@@ -57,7 +56,7 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     for (int i = 0; i < nlon_; ++i) {
         int rev = 0;
         int x = i;
-        for (int b = 0; b < log2_nlon_; ++b) {
+        for (int b = 0; b < log2_nlon; ++b) {
             rev = (rev << 1) | (x & 1);
             x >>= 1;
         }
@@ -77,22 +76,15 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     const double inv_a = 1.0 / grid_.radius;
     w_half_nh_.resize(static_cast<std::size_t>(nh_));
     w_vec_nh_.resize(static_cast<std::size_t>(nh_));
-    coslat_nh_.resize(static_cast<std::size_t>(nh_));
-    inv_cos_nh_.resize(static_cast<std::size_t>(nh_));
     inv_a_cos_nh_.resize(static_cast<std::size_t>(nh_));
-    inv_cos2_nh_.resize(static_cast<std::size_t>(nh_));
     for (int jh = 0; jh < nh_; ++jh) {
         const std::size_t jhu = static_cast<std::size_t>(jh);
         const int jn = nlat_ - 1 - jh;
         const double wh = 0.5 * grid_.weights[static_cast<std::size_t>(jn)];
-        const double c = grid_.coslat[static_cast<std::size_t>(jn)];
-        const double ic = 1.0 / c;
+        const double ic = 1.0 / grid_.coslat[static_cast<std::size_t>(jn)];
         w_half_nh_[jhu] = wh;
-        coslat_nh_[jhu] = c;
-        inv_cos_nh_[jhu] = ic;
         inv_a_cos_nh_[jhu] = inv_a * ic;
         w_vec_nh_[jhu] = wh * inv_a * ic;
-        inv_cos2_nh_[jhu] = grid_.inv_cos2[static_cast<std::size_t>(jn)];
     }
 
     // Mode offsets for even (n - m even) and odd (n - m odd) Legendre tables
@@ -128,7 +120,7 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     for (int jh = 0; jh < nh_; ++jh) {
         const int jn = nlat_ - 1 - jh;
         const double mu = grid_.mu[static_cast<std::size_t>(jn)];
-        const double cos_phi = coslat_nh_[static_cast<std::size_t>(jh)];
+        const double cos_phi = grid_.coslat[static_cast<std::size_t>(jn)];
 
         double pmm = 1.0;  // P_0^0 = 1
         for (int m = 0; m <= T_; ++m) {
@@ -1212,8 +1204,7 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         + vbytes(bitrev_) + vbytes(twiddle_re_) + vbytes(twiddle_im_)
         + vbytes(even_offset_) + vbytes(odd_offset_) + vbytes(even_count_) + vbytes(odd_count_)
         + vbytes(P_even_) + vbytes(P_odd_) + vbytes(H_even_) + vbytes(H_odd_)
-        + vbytes(w_half_nh_) + vbytes(w_vec_nh_) + vbytes(coslat_nh_)
-        + vbytes(inv_cos_nh_) + vbytes(inv_a_cos_nh_) + vbytes(inv_cos2_nh_);
+        + vbytes(w_half_nh_) + vbytes(w_vec_nh_) + vbytes(inv_a_cos_nh_);
     for (const auto& sc : scratch_) {
         bytes += sizeof(ThreadScratch)
             + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)

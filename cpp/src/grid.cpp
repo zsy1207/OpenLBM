@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
-#include <string>
 
 namespace openlbm {
 
@@ -32,11 +31,10 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     for (int i = 0; i < half; ++i) {
         // Initial guess (Bogaert / Golub-Welsch asymptotic formula)
         double z = std::cos(kPi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
-        double p1 = 0.0;
         double pp = 0.0;
         for (int iter = 0; iter < 50; ++iter) {
             double p0 = 1.0;
-            p1 = z;
+            double p1 = z;
             for (int k = 2; k <= n; ++k) {
                 double p2 = ((2.0 * k - 1.0) * z * p1 - (k - 1.0) * p0) / static_cast<double>(k);
                 p0 = p1;
@@ -103,8 +101,7 @@ std::vector<double> default_temperature_profile(const std::vector<double>& sigma
         } else if (s >= 0.05) {
             // Isothermal lower stratosphere ~216.65 K
             double t_trop = kT_sfc * std::pow(0.22, kExp);
-            double w = (0.22 - s) / (0.22 - 0.05);
-            T0[k] = t_trop * (1.0 - 0.0 * w);
+            T0[k] = t_trop;
         } else {
             // Gentle stratospheric warming above 50 hPa
             double t_trop = kT_sfc * std::pow(0.22, kExp);
@@ -178,8 +175,6 @@ Grid Grid::create(
 
     g.m_complex_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
     g.m_real_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
-    g.mode_m.resize(static_cast<std::size_t>(g.ncomplex), 0);
-    g.mode_n.resize(static_cast<std::size_t>(g.ncomplex), 0);
 
     int c_off = 0;
     int r_off = 0;
@@ -187,10 +182,6 @@ Grid Grid::create(
         g.m_complex_offset[static_cast<std::size_t>(m)] = c_off;
         g.m_real_offset[static_cast<std::size_t>(m)] = r_off;
         const int count = g.T - m + 1;
-        for (int i = 0; i < count; ++i) {
-            g.mode_m[static_cast<std::size_t>(c_off + i)] = m;
-            g.mode_n[static_cast<std::size_t>(c_off + i)] = m + i;
-        }
         c_off += count;
         r_off += (m == 0) ? count : (2 * count);
     }
@@ -234,8 +225,6 @@ Grid Grid::create(
     // Gaussian latitudes & quadrature weights
     compute_gauss_legendre(g.nlat, g.mu, g.weights);
     g.coslat.resize(static_cast<std::size_t>(g.nlat));
-    g.inv_cos2.resize(static_cast<std::size_t>(g.nlat));
-    g.lat_rad.resize(static_cast<std::size_t>(g.nlat));
     g.lat_deg.resize(static_cast<std::size_t>(g.nlat));
     g.coriolis.resize(static_cast<std::size_t>(g.nlat));
 
@@ -243,18 +232,15 @@ Grid Grid::create(
         const std::size_t ju = static_cast<std::size_t>(j);
         const double m = g.mu[ju];
         const double c2 = 1.0 - m * m;
+        const double lat_rad = std::asin(m);
         g.coslat[ju] = std::sqrt(c2);
-        g.inv_cos2[ju] = 1.0 / c2;
-        g.lat_rad[ju] = std::asin(m);
-        g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / kPi);
+        g.lat_deg[ju] = lat_rad * (180.0 / kPi);
         g.coriolis[ju] = 2.0 * g.omega * m;
     }
 
-    g.lon_rad.resize(static_cast<std::size_t>(g.nlon));
     g.lon_deg.resize(static_cast<std::size_t>(g.nlon));
     for (int i = 0; i < g.nlon; ++i) {
         const std::size_t iu = static_cast<std::size_t>(i);
-        g.lon_rad[iu] = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(g.nlon);
         g.lon_deg[iu] = (360.0 * static_cast<double>(i)) / static_cast<double>(g.nlon);
     }
 
@@ -272,17 +258,16 @@ Grid Grid::create(
         }
     }
 
-    if (g.nlev == 1) {
-        g.sigma_descending = true;
-    } else {
-        g.sigma_descending = (g.sigma[0] > g.sigma[static_cast<std::size_t>(g.nlev - 1)]);
+    bool sigma_descending = true;
+    if (g.nlev > 1) {
+        sigma_descending = (g.sigma[0] > g.sigma[static_cast<std::size_t>(g.nlev - 1)]);
         for (int k = 0; k + 1 < g.nlev; ++k) {
             double s0 = g.sigma[static_cast<std::size_t>(k)];
             double s1 = g.sigma[static_cast<std::size_t>(k + 1)];
-            if (g.sigma_descending && !(s0 > s1)) {
+            if (sigma_descending && !(s0 > s1)) {
                 throw std::invalid_argument("sigma levels must be strictly monotonic");
             }
-            if (!g.sigma_descending && !(s0 < s1)) {
+            if (!sigma_descending && !(s0 < s1)) {
                 throw std::invalid_argument("sigma levels must be strictly monotonic");
             }
         }
@@ -290,16 +275,12 @@ Grid Grid::create(
 
     const int K = g.nlev;
     g.top_to_bot.resize(static_cast<std::size_t>(K));
-    g.bot_to_top.resize(static_cast<std::size_t>(K));
-    g.user_to_tb.resize(static_cast<std::size_t>(K));
-    g.sigma_tb.resize(static_cast<std::size_t>(K));
+    std::vector<double> sigma_tb(static_cast<std::size_t>(K));
 
     for (int p = 0; p < K; ++p) {
-        int k = g.sigma_descending ? (K - 1 - p) : p;
+        int k = sigma_descending ? (K - 1 - p) : p;
         g.top_to_bot[static_cast<std::size_t>(p)] = k;
-        g.bot_to_top[static_cast<std::size_t>(K - 1 - p)] = k;
-        g.user_to_tb[static_cast<std::size_t>(k)] = p;
-        g.sigma_tb[static_cast<std::size_t>(p)] = g.sigma[static_cast<std::size_t>(k)];
+        sigma_tb[static_cast<std::size_t>(p)] = g.sigma[static_cast<std::size_t>(k)];
     }
 
     // Half-level interfaces in canonical top-to-bottom order: 0 < s_half[1] < ... < 1
@@ -307,23 +288,23 @@ Grid Grid::create(
     g.sigma_half_tb[0] = 0.0;
     for (int p = 0; p + 1 < K; ++p) {
         g.sigma_half_tb[static_cast<std::size_t>(p + 1)] =
-            0.5 * (g.sigma_tb[static_cast<std::size_t>(p)] + g.sigma_tb[static_cast<std::size_t>(p + 1)]);
+            0.5 * (sigma_tb[static_cast<std::size_t>(p)] + sigma_tb[static_cast<std::size_t>(p + 1)]);
     }
     g.sigma_half_tb[static_cast<std::size_t>(K)] = 1.0;
 
     g.dsigma_tb.resize(static_cast<std::size_t>(K));
-    g.alpha_tb.resize(static_cast<std::size_t>(K));
-    g.beta_tb.resize(static_cast<std::size_t>(K), 0.0);
+    std::vector<double> alpha_tb(static_cast<std::size_t>(K));
+    std::vector<double> beta_tb(static_cast<std::size_t>(K), 0.0);
     g.dsigma.resize(static_cast<std::size_t>(K));
 
     for (int p = 0; p < K; ++p) {
         const std::size_t pu = static_cast<std::size_t>(p);
         const double sh_top = g.sigma_half_tb[pu];
         const double sh_bot = g.sigma_half_tb[pu + 1];
-        const double s_full = g.sigma_tb[pu];
+        const double s_full = sigma_tb[pu];
         g.dsigma_tb[pu] = sh_bot - sh_top;
-        g.alpha_tb[pu] = std::log(sh_bot / s_full);
-        g.beta_tb[pu] = (p > 0) ? std::log(s_full / sh_top) : 0.0;
+        alpha_tb[pu] = std::log(sh_bot / s_full);
+        beta_tb[pu] = (p > 0) ? std::log(s_full / sh_top) : 0.0;
         g.dsigma[static_cast<std::size_t>(g.top_to_bot[pu])] = g.dsigma_tb[pu];
     }
 
@@ -341,8 +322,8 @@ Grid Grid::create(
             const int kq = g.top_to_bot[static_cast<std::size_t>(q)];
             const double dq = g.dsigma_tb[static_cast<std::size_t>(q)];
             const double coeff = (q == p)
-                ? g.alpha_tb[static_cast<std::size_t>(p)]
-                : (g.alpha_tb[static_cast<std::size_t>(q)] + g.beta_tb[static_cast<std::size_t>(q)]);
+                ? alpha_tb[static_cast<std::size_t>(p)]
+                : (alpha_tb[static_cast<std::size_t>(q)] + beta_tb[static_cast<std::size_t>(q)]);
             const double G_pq = g.r_gas * coeff;
             g.hydro_G[static_cast<std::size_t>(kp * K + kq)] = G_pq;
             // Adjoint conversion: (omega / p)_div[kq] = - sum_kp W[kq, kp] * D[kp]
@@ -358,15 +339,12 @@ std::size_t Grid::memory_bytes() const noexcept {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
     return sizeof(Grid)
-        + vbytes(mu) + vbytes(weights) + vbytes(coslat) + vbytes(inv_cos2)
-        + vbytes(lat_rad) + vbytes(lat_deg) + vbytes(coriolis)
-        + vbytes(lon_rad) + vbytes(lon_deg)
-        + vbytes(sigma) + vbytes(top_to_bot) + vbytes(bot_to_top) + vbytes(user_to_tb)
-        + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb)
-        + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma)
+        + vbytes(mu) + vbytes(weights) + vbytes(coslat)
+        + vbytes(lat_deg) + vbytes(coriolis) + vbytes(lon_deg)
+        + vbytes(sigma) + vbytes(top_to_bot)
+        + vbytes(sigma_half_tb) + vbytes(dsigma_tb) + vbytes(dsigma)
         + vbytes(hydro_G) + vbytes(omega_W)
         + vbytes(m_complex_offset) + vbytes(m_real_offset)
-        + vbytes(mode_m) + vbytes(mode_n)
         + vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1)
         + vbytes(eps_offset) + vbytes(eps_table);
 }
@@ -415,23 +393,18 @@ void BasicState::allocate(const Grid& g) {
     const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;
 
     T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
-    dT0_dsig.assign(static_cast<std::size_t>(g.nlev), 0.0);
     omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
-    ps0 = g.p_ref;
 
     u.assign(n3d, 0.0);
     v.assign(n3d, 0.0);
-    vor.assign(n3d, 0.0);
     abs_vor.assign(n3d, 0.0);
     div.assign(n3d, 0.0);
     T.assign(n3d, 250.0);
     T_anom.assign(n3d, 0.0);
     ps.assign(n2d, g.p_ref);
-    pi.assign(n2d, 0.0);
     dpi_dx.assign(n2d, 0.0);
     dpi_dy.assign(n2d, 0.0);
 
-    v_dot_grad_pi.assign(n3d, 0.0);
     sigdot_half_tb.assign(n3d_half, 0.0);
     omega_over_p.assign(n3d, 0.0);
 }
@@ -441,11 +414,11 @@ std::size_t BasicState::memory_bytes() const noexcept {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
     return sizeof(BasicState)
-        + vbytes(T0) + vbytes(dT0_dsig) + vbytes(omega_bar)
-        + vbytes(u) + vbytes(v) + vbytes(vor) + vbytes(abs_vor) + vbytes(div)
-        + vbytes(T) + vbytes(T_anom) + vbytes(ps) + vbytes(pi)
+        + vbytes(T0) + vbytes(omega_bar)
+        + vbytes(u) + vbytes(v) + vbytes(abs_vor) + vbytes(div)
+        + vbytes(T) + vbytes(T_anom) + vbytes(ps)
         + vbytes(dpi_dx) + vbytes(dpi_dy)
-        + vbytes(v_dot_grad_pi) + vbytes(sigdot_half_tb) + vbytes(omega_over_p);
+        + vbytes(sigdot_half_tb) + vbytes(omega_over_p);
 }
 
 }  // namespace openlbm
