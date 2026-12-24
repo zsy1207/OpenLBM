@@ -54,17 +54,17 @@ struct State {
 
     void zero() noexcept { std::fill(data.begin(), data.end(), 0.0); }
 
-    double* vor(int k) noexcept { return data.data() + static_cast<std::size_t>(k) * nmodes; }
-    const double* vor(int k) const noexcept { return data.data() + static_cast<std::size_t>(k) * nmodes; }
+    double* vor(int k) noexcept { return data.data() + static_cast<std::size_t>(k) * static_cast<std::size_t>(nmodes); }
+    const double* vor(int k) const noexcept { return data.data() + static_cast<std::size_t>(k) * static_cast<std::size_t>(nmodes); }
 
-    double* div(int k) noexcept { return data.data() + static_cast<std::size_t>(nlev + k) * nmodes; }
-    const double* div(int k) const noexcept { return data.data() + static_cast<std::size_t>(nlev + k) * nmodes; }
+    double* div(int k) noexcept { return data.data() + (static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nmodes); }
+    const double* div(int k) const noexcept { return data.data() + (static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nmodes); }
 
-    double* temp(int k) noexcept { return data.data() + static_cast<std::size_t>(2 * nlev + k) * nmodes; }
-    const double* temp(int k) const noexcept { return data.data() + static_cast<std::size_t>(2 * nlev + k) * nmodes; }
+    double* temp(int k) noexcept { return data.data() + (2 * static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nmodes); }
+    const double* temp(int k) const noexcept { return data.data() + (2 * static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nmodes); }
 
-    double* pi() noexcept { return data.data() + static_cast<std::size_t>(3 * nlev) * nmodes; }
-    const double* pi() const noexcept { return data.data() + static_cast<std::size_t>(3 * nlev) * nmodes; }
+    double* pi() noexcept { return data.data() + 3 * static_cast<std::size_t>(nlev) * static_cast<std::size_t>(nmodes); }
+    const double* pi() const noexcept { return data.data() + 3 * static_cast<std::size_t>(nlev) * static_cast<std::size_t>(nmodes); }
 
     std::size_t size() const noexcept { return data.size(); }
     std::size_t memory_bytes() const noexcept { return data.capacity() * sizeof(double); }
