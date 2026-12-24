@@ -230,6 +230,7 @@ def _run_command(args: argparse.Namespace) -> int:
                     max_iter=args.max_iter,
                     restart=args.restart,
                     solver=args.solver,
+                    residual_norm=args.residual_norm,
                 )
                 info = res["info"]
                 summary = (
@@ -246,6 +247,15 @@ def _run_command(args: argparse.Namespace) -> int:
                     scheme=args.scheme,
                 )
                 info = res["info"]
+                if not info.converged or any(
+                    not np.isfinite(field).all() for name, field in res.items() if name != "info"
+                ):
+                    print(
+                        f"Integration failed ({args.scheme}, dt={args.dt}s, nsteps={args.nsteps}): "
+                        "non-finite state or residual. Try a smaller time step. Output not written.",
+                        file=sys.stderr,
+                    )
+                    return 2
                 summary = (
                     f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
                     f"dt={args.dt}s, nsteps={args.nsteps}): "
@@ -293,6 +303,12 @@ def main(argv: list[str] | None = None) -> int:
     p_solve = sub.add_parser("solve", help="Solve steady linear response L(x) + f = 0")
     _add_model_run_args(p_solve)
     p_solve.add_argument("--solver", choices=["gmres", "bicgstab"], default="gmres")
+    p_solve.add_argument(
+        "--residual-norm",
+        choices=["energy_scaled", "unscaled"],
+        default="energy_scaled",
+        help="Convergence residual norm for --tol (default: energy_scaled; use unscaled for legacy Euclidean 2-norm)",
+    )
     p_solve.add_argument("--tol", type=_positive_finite_float, default=1e-8)
     p_solve.add_argument("--max-iter", type=_c_int_range(1), default=200)
     p_solve.add_argument("--restart", type=_c_int_range(1), default=30, help="GMRES Krylov restart size")
