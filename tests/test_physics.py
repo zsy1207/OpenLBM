@@ -2325,3 +2325,87 @@ def test_underflowed_weighted_forcing_reports_nonconvergence_not_false_success(
         assert info_zero.abs_residual == 0.0
         assert np.all(x_zero == 0.0)
 
+
+@pytest.mark.parametrize("level_idx", [0, 19])
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+@pytest.mark.parametrize("residual_norm", ["energy_scaled", "unscaled"])
+def test_t21l20_simmons_burridge_tiny_temp_forcing_and_pinned_semantics(
+    level_idx: int,
+    solver: SolverType,
+    residual_norm: str,
+) -> None:
+    """Exact T21L20 Simmons-Burridge 1.6e-162 regression for solver & diagnostics.
+
+    Verifies both k=0 (dsigma=0.01) and top-level k=19 (dsigma=0.02) with a
+    single T forcing coefficient (m=0, n=1) = 1.6e-162 where f^2 > 0 in IEEE
+    double while (w_T * f)^2 rounds to 0. Checks:
+    - compute_residual_diagnostics(f, x=0) reports rel_scaled == 1 and rel_unscaled == 1
+    - GMRES & BiCGSTAB in both energy_scaled and unscaled norms solve accurately
+    - Incompatible pi0 forcing at the same tiny scale preserves #33 physical vs
+      pinned convergence semantics (pinned_converged=True, converged=False).
+    """
+    with DryLBM(truncation=21, nlev=20) as model:
+        T0 = 287.8753219874616
+        T_bs = np.full((model.nlev, model.nlat, model.nlon), T0, dtype=np.float64)
+        model.set_basic_state(
+            u=np.zeros_like(T_bs),
+            v=np.zeros_like(T_bs),
+            T=T_bs,
+            ps=np.full((model.nlat, model.nlon), 101325.0, dtype=np.float64),
+        )
+        dsigma = abs(float(model.sigma_half[level_idx + 1] - model.sigma_half[level_idx]))
+        w_T = math.sqrt(dsigma * 1004.64 / T0)
+        amp = 1.6e-162
+        assert amp * amp > 0.0
+        assert (w_T * amp) * (w_T * amp) == 0.0
+
+        t_idx = (2 * model.nlev + level_idx) * model.nmodes + 1  # m=0, n=1
+        f_tiny = np.zeros(model.state_size, dtype=np.float64)
+        f_tiny[t_idx] = amp
+
+        # Diagnostics at x=0 must report rel_scaled == 1.0 and rel_unscaled == 1.0
+        diag0 = model.compute_residual_diagnostics(f_tiny, np.zeros(model.state_size, dtype=np.float64))
+        assert diag0["rel_scaled"] == pytest.approx(1.0, rel=1e-12)
+        assert diag0["rel_unscaled"] == pytest.approx(1.0, rel=1e-12)
+        assert diag0["rel_scaled_T"] == pytest.approx(1.0, rel=1e-12)
+
+        f_unit = np.zeros(model.state_size, dtype=np.float64)
+        f_unit[t_idx] = 1.0
+        x_unit, info_unit = model.solve_steady_spec(
+            f_unit, tol=1e-10, max_iter=200, restart=30, solver=solver, residual_norm=residual_norm
+        )
+        assert info_unit.converged is True
+
+        x_tiny, info_tiny = model.solve_steady_spec(
+            f_tiny, tol=1e-8, max_iter=200, restart=30, solver=solver, residual_norm=residual_norm
+        )
+        assert info_tiny.converged is True
+        assert info_tiny.pinned_converged is True
+        assert info_tiny.iterations > 0
+        assert info_tiny.matvecs > 0
+        assert math.isfinite(info_tiny.rel_residual) and info_tiny.rel_residual <= 1e-8
+        assert math.isfinite(info_tiny.pinned_rel_residual) and info_tiny.pinned_rel_residual <= 1e-8
+        assert float(np.max(np.abs(x_tiny))) > 0.0
+
+        expected = amp * x_unit
+        rel_err = float(np.max(np.abs(x_tiny - expected)) / np.max(np.abs(expected)))
+        assert rel_err < 1e-8, f"T21L20 tiny-forcing mismatch: rel_err={rel_err:.3e}"
+
+        diag = model.compute_residual_diagnostics(f_tiny, x_tiny)
+        assert math.isfinite(diag["rel_scaled"]) and diag["rel_scaled"] <= 1e-8
+        assert math.isfinite(diag["rel_unscaled"]) and diag["rel_unscaled"] <= 1e-8
+
+        # Incompatible pi0 forcing at 1.6e-162 must preserve #33 physical vs pinned semantics
+        f_incompat = f_tiny.copy()
+        f_incompat[3 * model.nlev * model.nmodes] = amp  # pi0 (m=0, n=0)
+        x_inc, info_inc = model.solve_steady_spec(
+            f_incompat, tol=1e-8, max_iter=200, restart=30, solver=solver, residual_norm=residual_norm
+        )
+        assert info_inc.pinned_converged is True
+        assert math.isfinite(info_inc.pinned_rel_residual) and info_inc.pinned_rel_residual <= 1e-8
+        assert info_inc.converged is False
+        assert math.isfinite(info_inc.rel_residual) and info_inc.rel_residual > 0.5
+        assert info_inc.iterations > 0
+        assert float(np.max(np.abs(x_inc))) > 0.0
+
+
