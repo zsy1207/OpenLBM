@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -11,6 +13,7 @@ import pytest
 
 from openlbm.io import (
     FIELD_META,
+    is_grib_path,
     read_grib,
     read_netcdf,
     to_xarray,
@@ -118,6 +121,110 @@ def test_grib2_roundtrip(tmp_io_dir: Path) -> None:
         assert "edition" in proc.stdout or "messages" in proc.stdout
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows MAX_PATH limits full path length to 260 characters",
+)
+def test_grib2_long_basename_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify real GRIB2 write/read round-trip succeeds for a 240-byte basename."""
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=16, nlon=32)
+    long_name = "x" * 234 + ".grib2"
+    assert len(long_name.encode("utf-8")) == 240
+    grib_path = tmp_io_dir / long_name
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert not grib_path.is_symlink() and grib_path.is_file()
+    assert grib_path.stat().st_size > 0
+    assert {p.name for p in tmp_io_dir.iterdir()} == {long_name}
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    for name, expected in fields.items():
+        assert name in data["fields"], f"Missing variable {name} in GRIB2"
+        actual = data["fields"][name]
+        assert actual.shape == expected.shape
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(actual - expected)))
+        assert max_err / span < 1e-5, (
+            f"GRIB2 round-trip error too large for {name}: {max_err:.3e} / {span:.3e}"
+        )
+
+
+def _make_deep_parent_dir(base: Path, target_len: int) -> Path:
+    """Create nested directories under ``base`` whose UTF-8 path length equals ``target_len``."""
+    current = base
+    while True:
+        cur_len = len(str(current).encode("utf-8"))
+        remaining = target_len - cur_len - 1
+        if remaining <= 0:
+            break
+        if remaining <= 200:
+            current = current / ("d" * remaining)
+            break
+        seg_len = min(200, remaining - 2)
+        current = current / ("d" * seg_len)
+    current.mkdir(parents=True, exist_ok=True)
+    return current
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "pathconf"),
+    reason="POSIX PATH_MAX deep-path test requires os.pathconf",
+)
+def test_grib2_deep_valid_parent_path_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify real GRIB2 write/read round-trip succeeds when parent + temp basename exceeds PATH_MAX."""
+    path_max = os.pathconf(str(tmp_io_dir), "PC_PATH_MAX")
+    target_parent_len = path_max - 26  # 4070 bytes on Linux (PATH_MAX=4096)
+    if path_max <= 0 or len(str(tmp_io_dir).encode("utf-8")) >= target_parent_len - 4:
+        pytest.skip("PATH_MAX too small or base temp dir too deep for deep-path test")
+
+    deep_dir = _make_deep_parent_dir(tmp_io_dir, target_parent_len)
+    assert len(str(deep_dir).encode("utf-8")) == target_parent_len
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=16, nlon=32)
+    grib_path = deep_dir / "a.grib2"
+    assert len(str(grib_path).encode("utf-8")) == target_parent_len + 8
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert not grib_path.is_symlink() and grib_path.is_file()
+    assert grib_path.stat().st_size > 0
+    assert {p.name for p in deep_dir.iterdir()} == {"a.grib2"}
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    for name, expected in fields.items():
+        assert name in data["fields"], f"Missing variable {name} in GRIB2"
+        actual = data["fields"][name]
+        assert actual.shape == expected.shape
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(actual - expected)))
+        assert max_err / span < 1e-5, (
+            f"GRIB2 round-trip error too large for {name}: {max_err:.3e} / {span:.3e}"
+        )
+
+
 def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
     with pytest.raises(ValueError, match="Unknown GRIB2 field"):
         write_grib(
@@ -129,6 +236,20 @@ def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
 def test_field_metadata_covers_dry_lbm() -> None:
     for required in ("u", "v", "T", "vor", "div", "ps", "forcing_T"):
         assert required in FIELD_META
+
+
+def test_field_metadata_shape() -> None:
+    expected_2d = {"ps", "lnps", "forcing_ps"}
+    expected_3d = {"u", "v", "T", "vor", "div", "forcing_vor", "forcing_div", "forcing_T"}
+    assert set(FIELD_META) == expected_2d | expected_3d
+
+    for name, meta in FIELD_META.items():
+        assert isinstance(meta["long_name"], str) and meta["long_name"]
+        assert isinstance(meta["units"], str) and meta["units"]
+        assert meta["ndim"] == (2 if name in expected_2d else 3)
+        grib2 = meta["grib2"]
+        assert isinstance(grib2, tuple) and len(grib2) == 3
+        assert all(isinstance(part, int) for part in grib2)
 
 
 def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
@@ -221,6 +342,441 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 assert max_err / span < 1e-4
 
 
+def test_is_grib_path_suffixes() -> None:
+    """Verify shared GRIB suffix detection handles str/Path and case-insensitivity."""
+    for name in ("a.grib", "b.grib2", "c.grb", "d.grb2", "E.GRIB2", "F.Grb"):
+        assert is_grib_path(name) is True
+        assert is_grib_path(Path(name)) is True
+    for name in ("a.nc", "b.nc4", "c.txt", "no_suffix"):
+        assert is_grib_path(name) is False
+        assert is_grib_path(Path(name)) is False
+
+
+def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
+    """Verify _from_io_dict and orient_fields share bidirectional checks and skip unrelated fields."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    class _NSLatDryLBM(DryLBM):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # Simulate a model whose latitude axis runs North-to-South
+            self.lat = self.lat[::-1].copy()
+
+    class _TouchGuard:
+        """Raises if _from_io_dict tries to convert an unrelated field to float64."""
+
+        def __array__(self, dtype=None, copy=None):
+            raise AssertionError("Unrelated field in data['fields'] should not be converted")
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        # Non-contiguous float32 views to verify contiguous float64 output
+        data_sn_lat = {
+            "fields": {
+                "u": bs["u"].astype(np.float32)[::-1, :, :],  # sigma reversed (ascending)
+                "v": bs["v"].astype(np.float32)[::-1, :, :],
+                "T": bs["T"].astype(np.float32)[::-1, :, :],
+                "ps": bs["ps"].astype(np.float32),
+                "unrelated_extra": _TouchGuard(),
+            },
+            "sigma": ref.sigma[::-1].copy(),  # ascending sigma
+            "lat": ref.lat.copy(),  # S->N lat (opposite to _NSLatDryLBM's N->S lat)
+            "lon": ref.lon.copy(),
+        }
+
+        # 1. _from_io_dict on N->S model flips S->N input lat (bidirectional check) and ignores unrelated_extra
+        with _NSLatDryLBM._from_io_dict(data_sn_lat, truncation=10) as m_ns:
+            bs_loaded = m_ns.get_basic_state()
+            for key in ("u", "v", "T"):
+                np.testing.assert_allclose(
+                    bs_loaded[key],
+                    np.flip(bs[key], axis=1),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+            np.testing.assert_allclose(
+                bs_loaded["ps"],
+                np.flip(bs["ps"], axis=0),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+            # 2. orient_fields on the same model produces identical bidirectional flips & contiguous float64
+            oriented = m_ns.orient_fields(
+                {
+                    "fields": {k: data_sn_lat["fields"][k] for k in ("u", "ps")},
+                    "sigma": data_sn_lat["sigma"],
+                    "lat": data_sn_lat["lat"],
+                }
+            )
+            assert oriented["u"].dtype == np.float64 and oriented["u"].flags["C_CONTIGUOUS"]
+            assert oriented["ps"].dtype == np.float64 and oriented["ps"].flags["C_CONTIGUOUS"]
+            np.testing.assert_allclose(oriented["u"], bs_loaded["u"], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(oriented["ps"], bs_loaded["ps"], rtol=1e-12, atol=1e-12)
+
+        # 3. Missing coordinates (sigma=None, lat=None) leave arrays unflipped but contiguous float64
+        no_coord = ref.orient_fields(
+            {
+                "fields": {"u": bs["u"][:, ::-1, ::1], "ps": bs["ps"][::-1, :]},
+                "sigma": None,
+                "lat": None,
+            }
+        )
+        assert no_coord["u"].flags["C_CONTIGUOUS"] and no_coord["u"].dtype == np.float64
+        assert no_coord["ps"].flags["C_CONTIGUOUS"] and no_coord["ps"].dtype == np.float64
+        np.testing.assert_array_equal(no_coord["u"], bs["u"][:, ::-1, :])
+        np.testing.assert_array_equal(no_coord["ps"], bs["ps"][::-1, :])
+
+
+class _StubEccodes:
+    """Stub of the official eccodes methods used by the GRIB writer."""
+
+    def __init__(self, *, payload: bytes = b"GRIB\x00\x00\x00\x02MOCK7777", fail_on_message: bool = False) -> None:
+        self.payload = payload
+        self.fail_on_message = fail_on_message
+        self.deleted_handles: list[int] = []
+
+    def codes_grib_new_from_samples(self, _sample: str) -> int:
+        return 1
+
+    def codes_release(self, h: int) -> None:
+        self.deleted_handles.append(h)
+
+    def codes_set_string(self, _h: int, _key: str, _val: str) -> None:
+        pass
+
+    def codes_set_long(self, _h: int, _key: str, _val: int) -> None:
+        pass
+
+    def codes_set_double(self, _h: int, _key: str, _val: float) -> None:
+        pass
+
+    def codes_set_values(self, _h: int, _arr: np.ndarray) -> None:
+        pass
+
+    def codes_get_message(self, _h: int) -> bytes:
+        if self.fail_on_message:
+            raise RuntimeError("simulated GRIB2 encoding failure")
+        return self.payload
+
+
+def test_write_grib_does_not_follow_predictable_tmp_symlink(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib must use an exclusive randomized temp file and never follow .<name>.tmp symlinks."""
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
+    os.symlink(canary, preexisting_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert preexisting_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        preexisting_symlink.name,
+    }
+
+
+def test_write_grib_cleans_up_temp_file_on_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib removes its randomized temp file on failure without touching unrelated symlinks."""
+    stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
+    os.symlink(canary, preexisting_symlink)
+
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert not out_path.exists()
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert preexisting_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        preexisting_symlink.name,
+    }
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize(
+    ("mask", "expected_mode"),
+    [
+        (0o022, 0o644),
+        (0o002, 0o664),
+        (0o027, 0o640),
+        (0o077, 0o600),
+    ],
+)
+def test_write_grib_preserves_umask_permissions(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mask: int,
+    expected_mode: int,
+) -> None:
+    """Normal new-file creation in write_grib honors the active process umask."""
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"out_{mask:03o}.grib2"
+    old_mask = os.umask(mask)
+    try:
+        written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+def test_write_grib_retries_on_temp_name_collision_with_symlink(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exclusive creation refuses to follow a colliding temp symlink and retries."""
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
+    os.symlink(canary, colliding_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert colliding_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows MAX_PATH limits full path length to 260 characters",
+)
+@pytest.mark.parametrize("basename", ["x" * 234 + ".grib2", "x" * 249 + ".grib2"])
+def test_write_grib_long_destination_basename(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch, basename: str
+) -> None:
+    """write_grib uses a short bounded sibling temp name so long basenames succeed."""
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / basename
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {basename}
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "pathconf"),
+    reason="POSIX PATH_MAX deep-path test requires os.pathconf",
+)
+def test_write_grib_deep_valid_parent_path(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib succeeds on a deep valid parent path where a full temp path exceeds PATH_MAX."""
+    path_max = os.pathconf(str(tmp_io_dir), "PC_PATH_MAX")
+    target_parent_len = path_max - 26  # 4070 bytes on Linux (PATH_MAX=4096)
+    if path_max <= 0 or len(str(tmp_io_dir).encode("utf-8")) >= target_parent_len - 4:
+        pytest.skip("PATH_MAX too small or base temp dir too deep for deep-path test")
+
+    deep_dir = _make_deep_parent_dir(tmp_io_dir, target_parent_len)
+    assert len(str(deep_dir).encode("utf-8")) == target_parent_len
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    # Verify the full-path temp sibling would exceed PATH_MAX while destination fits
+    out_path = deep_dir / "a.grib2"
+    assert len(str(out_path).encode("utf-8")) == target_parent_len + 8 < path_max
+    assert len(str(deep_dir / ".openlbm-grib-0123456789abcdef.tmp").encode("utf-8")) >= path_max
+
+    # Preserve symlink safety even on the deep path (both predictable and colliding temp symlinks)
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    predictable_symlink = deep_dir / ".a.grib2.tmp"
+    os.symlink(canary, predictable_symlink)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+    dir_fd = os.open(deep_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.symlink(str(canary), ".openlbm-grib-deadbeefcafebabe.tmp", dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert {p.name for p in deep_dir.iterdir()} == {
+        "a.grib2",
+        ".a.grib2.tmp",
+        ".openlbm-grib-deadbeefcafebabe.tmp",
+    }
+
+    # Verify relative error cleanup on the deep path leaves no stray temp files
+    failing_stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: failing_stub)
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(deep_dir / "b.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert {p.name for p in deep_dir.iterdir()} == {
+        "a.grib2",
+        ".a.grib2.tmp",
+        ".openlbm-grib-deadbeefcafebabe.tmp",
+    }
+
+
+def test_write_grib_portable_fallback_without_dir_fd(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Portable path-based fallback preserves symlink safety, collision retry, and cleanup."""
+    monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "fallback.grib2"
+    colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
+    os.symlink(canary, colliding_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+    failing_stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: failing_stub)
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(tmp_io_dir / "fallback_err.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+
+def test_grib2_unicode_path_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify write_grib and read_grib round-trip files in non-ASCII Unicode paths."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=16, nlon=32)
+    unicode_dir = tmp_io_dir / "気象_αβγ_données"
+    grib_path = unicode_dir / "état_気象.grib2"
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert grib_path.exists() and grib_path.stat().st_size > 0
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+    for name, expected in fields.items():
+        assert name in data["fields"]
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(data["fields"][name] - expected)))
+        assert max_err / span < 1e-5
+
+
+def test_grib2_missing_eccodes_raises_actionable_import_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify read_grib and write_grib raise ImportError with install guidance when eccodes is unavailable."""
+    import importlib
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=8, nlon=16)
+    grib_path = tmp_io_dir / "missing_eccodes.grib2"
+
+    def _raise_missing(name: str, *args, **kwargs):
+        if name == "eccodes":
+            raise ModuleNotFoundError("No module named 'eccodes'")
+        return real_import(name, *args, **kwargs)
+
+    install_hint = r"python -m pip install -e '\.\[grib\]'.*python -m pip install eccodes"
+    real_import = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", _raise_missing)
+
+    with pytest.raises(ImportError, match=install_hint):
+        write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    with pytest.raises(ImportError, match=install_hint):
+        read_grib(grib_path)
+
+    # Also verify native library load errors (RuntimeError/OSError) translate to ImportError
+    def _raise_native_error(name: str, *args, **kwargs):
+        if name == "eccodes":
+            raise RuntimeError("Cannot find the ecCodes library")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", _raise_native_error)
+
+    with pytest.raises(ImportError, match=install_hint):
+        write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    with pytest.raises(ImportError, match=install_hint):
+        read_grib(grib_path)
+
+
 @pytest.mark.parametrize(
     "fields,sigma,lat,lon",
     [
@@ -299,7 +855,9 @@ def test_single_point_grid_remains_valid(tmp_io_dir: Path) -> None:
 
 
 class _FakeEccodes:
-    """Minimal _EccodesLib stub for testing read_grib metadata validation."""
+    """Minimal eccodes module stub for testing read_grib metadata validation."""
+
+    CodesInternalError = RuntimeError
 
     def __init__(
         self,
@@ -312,39 +870,23 @@ class _FakeEccodes:
         self._missing = set(missing) if missing else set()
         self._consumed = False
 
-        class _FakeLibc:
-            @staticmethod
-            def fopen(_path: bytes, _mode: bytes) -> int:
-                return 1
+    def codes_grib_new_from_file(self, _fin) -> int | None:
+        if self._consumed:
+            return None
+        self._consumed = True
+        return 1
 
-            @staticmethod
-            def fclose(_fp: int) -> int:
-                return 0
+    @staticmethod
+    def codes_release(_h: int) -> None:
+        return None
 
-        class _FakeLib:
-            def __init__(self, outer: _FakeEccodes) -> None:
-                self._outer = outer
-
-            def codes_handle_new_from_file(self, _ctx, _fp, _prod, _err_ref) -> int:
-                if self._outer._consumed:
-                    return 0
-                self._outer._consumed = True
-                return 1
-
-            @staticmethod
-            def codes_handle_delete(_h: int) -> int:
-                return 0
-
-        self.libc = _FakeLibc()
-        self.lib = _FakeLib(self)
-
-    def is_missing(self, _h: int, key: str) -> bool:
+    def codes_is_missing(self, _h: int, key: str) -> bool:
         return key in self._missing
 
-    def get_long(self, _h: int, key: str) -> int:
+    def codes_get_long(self, _h: int, key: str) -> int:
         return self._longs[key]
 
-    def get_double(self, _h: int, key: str) -> float:
+    def codes_get_double(self, _h: int, key: str) -> float:
         return {
             "latitudeOfFirstGridPointInDegrees": 0.0,
             "latitudeOfLastGridPointInDegrees": 0.0,
@@ -352,9 +894,10 @@ class _FakeEccodes:
             "longitudeOfLastGridPointInDegrees": 0.0,
         }[key]
 
-    def get_double_array(self, _h: int, key: str) -> np.ndarray:
-        if key == "values":
-            return self._values
+    def codes_get_values(self, _h: int) -> np.ndarray:
+        return self._values
+
+    def codes_get_double_array(self, _h: int, key: str) -> np.ndarray:
         raise RuntimeError(f"unsupported key {key}")
 
 
@@ -406,7 +949,7 @@ def test_read_grib_rejects_invalid_metadata(
     }
     longs.update(overrides)
 
-    monkeypatch.setattr(io_mod, "_get_eccodes", lambda: _FakeEccodes(longs, values, missing))
+    monkeypatch.setattr(io_mod, "_import_eccodes", lambda: _FakeEccodes(longs, values, missing))
 
     with pytest.raises(ValueError, match=match):
         read_grib(dummy)
@@ -419,35 +962,35 @@ def _make_patched_sigma_grib2(
     scaled_value_bytes: bytes,
 ) -> Path:
     """Create a real ecCodes GRIB2 sigma-surface message with exact Section 4 octets."""
-    from openlbm.io import _get_eccodes
+    from openlbm.io import _import_eccodes
 
     assert len(scaled_value_bytes) == 4
-    ec = _get_eccodes()
-    h = ec.lib.codes_grib_handle_new_from_samples(None, b"GRIB2")
-    if not h:
+    ec = _import_eccodes()
+    h = ec.codes_grib_new_from_samples("GRIB2")
+    if h is None:
         raise RuntimeError("Failed to create GRIB2 handle from samples")
     try:
-        ec.set_string(h, "gridType", "regular_ll")
-        ec.set_long(h, "Ni", 2)
-        ec.set_long(h, "Nj", 2)
-        ec.set_double(h, "latitudeOfFirstGridPointInDegrees", 10.0)
-        ec.set_double(h, "latitudeOfLastGridPointInDegrees", -10.0)
-        ec.set_double(h, "longitudeOfFirstGridPointInDegrees", 0.0)
-        ec.set_double(h, "longitudeOfLastGridPointInDegrees", 180.0)
-        ec.set_double(h, "iDirectionIncrementInDegrees", 180.0)
-        ec.set_double(h, "jDirectionIncrementInDegrees", 20.0)
-        ec.set_long(h, "jScansPositively", 0)
-        ec.set_long(h, "discipline", 0)
-        ec.set_long(h, "parameterCategory", 2)
-        ec.set_long(h, "parameterNumber", 2)
-        ec.set_long(h, "typeOfFirstFixedSurface", 104)
-        ec.set_long(h, "scaleFactorOfFirstFixedSurface", 10)
-        ec.set_long(h, "scaledValueOfFirstFixedSurface", 0x12345678)
-        ec.set_long(h, "bitsPerValue", 24)
-        ec.set_double_array(h, "values", np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
-        msg = bytearray(ec.get_message_bytes(h))
+        ec.codes_set_string(h, "gridType", "regular_ll")
+        ec.codes_set_long(h, "Ni", 2)
+        ec.codes_set_long(h, "Nj", 2)
+        ec.codes_set_double(h, "latitudeOfFirstGridPointInDegrees", 10.0)
+        ec.codes_set_double(h, "latitudeOfLastGridPointInDegrees", -10.0)
+        ec.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", 0.0)
+        ec.codes_set_double(h, "longitudeOfLastGridPointInDegrees", 180.0)
+        ec.codes_set_double(h, "iDirectionIncrementInDegrees", 180.0)
+        ec.codes_set_double(h, "jDirectionIncrementInDegrees", 20.0)
+        ec.codes_set_long(h, "jScansPositively", 0)
+        ec.codes_set_long(h, "discipline", 0)
+        ec.codes_set_long(h, "parameterCategory", 2)
+        ec.codes_set_long(h, "parameterNumber", 2)
+        ec.codes_set_long(h, "typeOfFirstFixedSurface", 104)
+        ec.codes_set_long(h, "scaleFactorOfFirstFixedSurface", 10)
+        ec.codes_set_long(h, "scaledValueOfFirstFixedSurface", 0x12345678)
+        ec.codes_set_long(h, "bitsPerValue", 24)
+        ec.codes_set_values(h, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
+        msg = bytearray(ec.codes_get_message(h))
     finally:
-        ec.lib.codes_handle_delete(h)
+        ec.codes_release(h)
 
     marker = bytes([104, 10, 0x12, 0x34, 0x56, 0x78])
     idx = msg.index(marker)
@@ -502,4 +1045,3 @@ def test_read_grib_rejects_real_missing_sigma_metadata(
 
     with pytest.raises(ValueError, match="missing sigma level metadata"):
         read_grib(grib_path)
-
