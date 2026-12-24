@@ -420,11 +420,12 @@ static_assert(
 
 static_assert(
     sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
-        (sizeof(OpenLBMConfigV2) == 160 &&
+        (sizeof(OpenLBMConfigV2) == 168 &&
          offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
          offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
-         offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156),
-    "OpenLBMConfigV2 unified layout must remain 160 bytes with coordinated extension offsets on 64-bit platforms"
+         offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156 &&
+         offsetof(OpenLBMConfigV2, hdiff_momentum_mode) == 160),
+    "OpenLBMConfigV2 unified layout must remain 168 bytes with coordinated extension offsets on 64-bit platforms"
 );
 
 void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
@@ -495,6 +496,9 @@ int openlbm_default_config_v2(
     if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))) {
         cfg->allow_aliased_grid = 0;
     }
+    if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, hdiff_momentum_mode))) {
+        cfg->hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_SHIFTED;
+    }
     return 0;
 }
 
@@ -533,8 +537,20 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))
             ? cfg_in->allow_aliased_grid
             : 0;
-    (void)allow_aliased_grid_val;
+    const int hdiff_momentum_mode_val =
+        has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, hdiff_momentum_mode))
+            ? cfg_in->hdiff_momentum_mode
+            : OPENLBM_HDIFF_MOMENTUM_LEGACY;
     try {
+        if (allow_aliased_grid_val != 0 && allow_aliased_grid_val != 1) {
+            throw std::invalid_argument("allow_aliased_grid must be 0 or 1");
+        }
+        if (hdiff_momentum_mode_val != OPENLBM_HDIFF_MOMENTUM_SHIFTED &&
+            hdiff_momentum_mode_val != OPENLBM_HDIFF_MOMENTUM_LEGACY) {
+            throw std::invalid_argument(
+                "hdiff_momentum_mode must be OPENLBM_HDIFF_MOMENTUM_SHIFTED (0) or OPENLBM_HDIFF_MOMENTUM_LEGACY (1)"
+            );
+        }
         (void)openlbm::validate_grid_dimensions(
             cfg_in->truncation, cfg_in->nlat, cfg_in->nlon, cfg_in->nlev
         );
@@ -553,6 +569,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         h->cfg.p_ref = cfg_in->p_ref;
         h->cfg.hdiff_order = cfg_in->hdiff_order;
         h->cfg.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
+        h->cfg.hdiff_momentum_mode = hdiff_momentum_mode_val;
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
         if (vertical_scheme_val != OPENLBM_VERTICAL_SIMMONS_BURRIDGE &&
@@ -644,6 +661,7 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
     v2.sigma_half = nullptr;
     v2.vertical_scheme = OPENLBM_VERTICAL_LEGACY_MIDPOINT;
     v2.allow_aliased_grid = 1;
+    v2.hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_LEGACY;
     return openlbm_create_v2(&v2);
 }
 
@@ -728,6 +746,11 @@ int openlbm_get_vertical_grid(
     if (hydro_G) std::copy(h->grid.hydro_G.begin(), h->grid.hydro_G.end(), hydro_G);
     if (omega_W) std::copy(h->grid.omega_W.begin(), h->grid.omega_W.end(), omega_W);
     return 0;
+}
+
+int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* h) {
+    if (!h) return -1;
+    return h->cfg.hdiff_momentum_mode;
 }
 
 int openlbm_get_damping_profiles(

@@ -27,6 +27,13 @@ class TimeScheme(IntEnum):
     RK4 = 1
 
 
+class HdiffMomentumMode(IntEnum):
+    """Momentum (vorticity/divergence) horizontal hyper-diffusion convention."""
+
+    SHIFTED = 0
+    LEGACY = 1
+
+
 class VerticalScheme(IntEnum):
     """Vertical sigma-coordinate discretization scheme selection."""
 
@@ -38,7 +45,7 @@ OPENLBM_CONFIG_V2_ABI_VERSION = 2
 
 
 class OpenLBMConfig(ctypes.Structure):
-    """C ABI mirror of v0.1 ``struct OpenLBMConfig`` in ``c_api.hpp``."""
+    """C ABI mirror of frozen v0.1 ``struct OpenLBMConfig`` in ``c_api.hpp``."""
 
     _fields_ = [
         ("truncation", ctypes.c_int),
@@ -63,7 +70,7 @@ class OpenLBMConfig(ctypes.Structure):
 
 
 class OpenLBMConfigV2(ctypes.Structure):
-    """C ABI mirror of versioned/sized ``struct OpenLBMConfigV2`` in ``c_api.hpp``."""
+    """C ABI mirror of coordinated versioned/sized ``struct OpenLBMConfigV2`` in ``c_api.hpp``."""
 
     _fields_ = [
         ("struct_size", ctypes.c_size_t),
@@ -89,7 +96,17 @@ class OpenLBMConfigV2(ctypes.Structure):
         ("sigma_half", ctypes.POINTER(ctypes.c_double)),
         ("vertical_scheme", ctypes.c_int),
         ("allow_aliased_grid", ctypes.c_int),
+        ("hdiff_momentum_mode", ctypes.c_int),
     ]
+
+
+class _OpenLBMConfigV2PreHdiff(ctypes.Structure):
+    """Pre-``hdiff_momentum_mode`` (#34/#35, 160-byte on 64-bit) prefix of ``OpenLBMConfigV2``."""
+
+    _fields_ = OpenLBMConfigV2._fields_[:-1]
+
+
+OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE = ctypes.sizeof(_OpenLBMConfigV2PreHdiff)
 
 
 class OpenLBMSolveInfo(ctypes.Structure):
@@ -251,6 +268,7 @@ class OpenLBMLib:
         self.path, self.lib = load_library(lib_path)
         self.has_config_v2: bool = False
         self.has_vertical_grid: bool = False
+        self.has_hdiff_momentum_mode: bool = False
         self.has_solve_steady_spec_ex: bool = False
         self.has_solve_steady_grid_ex: bool = False
         self.has_integrate_spec_ex: bool = False
@@ -358,6 +376,10 @@ class OpenLBMLib:
 
         self.has_vertical_grid = self._bind_optional(
             "openlbm_get_vertical_grid", [c_vp, c_dp, c_dp, c_dp, c_dp], c_i
+        )
+
+        self.has_hdiff_momentum_mode = self._bind_optional(
+            "openlbm_get_hdiff_momentum_mode", [c_vp], c_i
         )
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]

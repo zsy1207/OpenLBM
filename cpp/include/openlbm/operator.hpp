@@ -100,8 +100,27 @@ public:
      */
     OPENLBM_API void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
-    /** Precomputed hyper-diffusion rate [s^-1] for total wavenumber n = 0..T. */
+    /**
+     * Precomputed scalar (temperature) hyper-diffusion rate [s^-1] for total
+     * wavenumber n = 0..T, using the unshifted power law
+     * rate_T * (n(n+1) / (T(T+1)))^p for n = 1..T (and 0 for n = 0).
+     */
     const std::vector<double>& hdiff_rate() const noexcept { return hdiff_rate_; }
+
+    /**
+     * Precomputed momentum (vorticity/divergence) hyper-diffusion rate [s^-1]
+     * for total wavenumber n = 0..T.
+     * - When cfg.hdiff_momentum_mode == 0 (SHIFTED, default): the n = 1
+     *   solid-body rotation eigenvalue (2/a^2)^p is subtracted, giving
+     *   rate_T * ((r_n^p - r_1^p) / (1 - r_1^p)) for n = 2..T when T >= 2, and
+     *   0 for n = 0, 1 (identically 0 for all modes in the T <= 1 limit), so
+     *   the horizontal hyper-diffusion contribution conserves global angular
+     *   momentum (other damping such as Rayleigh friction or external forcing
+     *   can still alter angular momentum).
+     * - When cfg.hdiff_momentum_mode == 1 (LEGACY): matches the v0.1 unshifted
+     *   scalar rate hdiff_rate()[n] for all n = 0..T (including n = 1 at T = 1).
+     */
+    const std::vector<double>& hdiff_rate_mom() const noexcept { return hdiff_rate_mom_; }
 
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
@@ -117,8 +136,10 @@ private:
     Config cfg_;
     const BasicState* bs_ = nullptr;
 
-    // Hyper-diffusion damping rate nu * (n(n+1)/a^2)^p for n = 0..T [s^-1]
+    // Scalar hyper-diffusion damping rate nu * (n(n+1)/a^2)^p for n = 0..T [s^-1]
     std::vector<double> hdiff_rate_;
+    // Momentum (vor/div) hyper-diffusion rate with n=1 solid-body rotation eigenvalue subtracted [s^-1]
+    std::vector<double> hdiff_rate_mom_;
 
     // Linearized static-stability + adiabatic conversion matrix C_gw [nlev x nlev]
     // in user level order: (dT/dt)_gw = C_gw * D
