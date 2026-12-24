@@ -77,6 +77,8 @@ class OpenLBMConfigV2(ctypes.Structure):
         ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
         ("pi_damping", ctypes.c_double),
         ("num_threads", ctypes.c_int),
+        ("sigma_half", ctypes.POINTER(ctypes.c_double)),
+        ("vertical_scheme", ctypes.c_int),
         ("allow_aliased_grid", ctypes.c_int),
     ]
 

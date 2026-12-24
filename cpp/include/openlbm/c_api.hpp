@@ -4,19 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifndef OPENLBM_API
-#  if defined(_WIN32) || defined(__CYGWIN__)
-#    if defined(OPENLBM_EXPORTS) || defined(OPENLBM_BUILD_DLL)
-#      define OPENLBM_API __declspec(dllexport)
-#    else
-#      define OPENLBM_API __declspec(dllimport)
-#    endif
-#  elif defined(__GNUC__) || defined(__clang__)
-#    define OPENLBM_API __attribute__((visibility("default")))
-#  else
-#    define OPENLBM_API
-#  endif
-#endif
+#include "openlbm/export.hpp"
 
 #ifdef __cplusplus
 extern "C" {
@@ -107,6 +95,8 @@ typedef struct OpenLBMConfigV2 {
     double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
+    const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto (reserved for #34) */
+    int vertical_scheme;         /* Vertical discretization scheme (0 = default; reserved for #34) */
     int allow_aliased_grid;      /* 0 = enforce quadratic grid (default), 1 = allow linear/aliased grid */
 } OpenLBMConfigV2;
 

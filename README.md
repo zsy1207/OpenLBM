@@ -59,6 +59,21 @@ For editable development on Windows (including the official `eccodes` extra for 
 python -m pip install -e ".[dev,xarray,grib]"
 ```
 
+### C++ library & CMake integration
+
+Standalone CMake builds (outside Python wheel `SKBUILD` builds) produce both the shared library (`openlbm`) and static library (`openlbm_static`), run native C++ unit and API tests via CTest, and install public headers (`openlbm/*.hpp`) alongside CMake package config files (`openlbm::openlbm` and `openlbm::openlbm_static`):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+cmake --install build --config Release --prefix /path/to/install
+```
+
+Downstream CMake projects can consume the installed package with `find_package(openlbm CONFIG REQUIRED)` and link either `openlbm::openlbm` or `openlbm::openlbm_static`.
+
+> **Windows ABI note:** C++ consumers linking `openlbm.dll` (`openlbm::openlbm`) on Windows must use a matching MSVC toolset and `/MD` dynamic C++ runtime because public C++ functions such as `Grid::create` and `default_sigma_levels` pass or return `std::vector` objects across the DLL boundary. Link `openlbm::openlbm_static` (which defines `OPENLBM_STATIC`) or use the C ABI (`openlbm/c_api.hpp`) when ABI stability across compiler/runtime boundaries is required.
+
 ### Portable wheels and native CPU tuning
 
 Wheel builds are portable by default (no `-march=native` / `-mcpu=native` flags):

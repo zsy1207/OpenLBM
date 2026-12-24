@@ -252,11 +252,16 @@ def test_c_abi_v1_config_legacy_and_v2_config_quadratic() -> None:
 
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert ctypes.sizeof(OpenLBMConfig) == 128
+        assert ctypes.sizeof(OpenLBMConfigV2) == 160
+        assert OpenLBMConfigV2.sigma_half.offset == 144
+        assert OpenLBMConfigV2.vertical_scheme.offset == 152
+        assert OpenLBMConfigV2.allow_aliased_grid.offset == 156
 
     lib = get_lib().lib
 
     # Legacy v0.1 OpenLBMConfig + openlbm_create accepts T3L2 4x8 linear grid
     cfg_v1 = OpenLBMConfig()
+    ctypes.memset(ctypes.byref(cfg_v1), 0xAA, ctypes.sizeof(cfg_v1))
     lib.openlbm_default_config(ctypes.byref(cfg_v1), 3, 2)
     cfg_v1.nlat = 4
     cfg_v1.nlon = 8
@@ -274,6 +279,8 @@ def test_c_abi_v1_config_legacy_and_v2_config_quadratic() -> None:
     assert lib.openlbm_default_config_v2(ctypes.byref(cfg_v2), ctypes.sizeof(cfg_v2), 3, 2) == 0
     assert cfg_v2.struct_size == ctypes.sizeof(OpenLBMConfigV2)
     assert cfg_v2.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION
+    assert not bool(cfg_v2.sigma_half)
+    assert cfg_v2.vertical_scheme == 0
     assert cfg_v2.allow_aliased_grid == 0
 
     cfg_v2.nlat = 4
@@ -289,6 +296,68 @@ def test_c_abi_v1_config_legacy_and_v2_config_quadratic() -> None:
         assert lib.openlbm_get_nlon(h_v2) == 8
     finally:
         lib.openlbm_destroy(h_v2)
+
+    # Unsupported PR #34 fields are explicitly rejected rather than silently ignored
+    dummy_sh = (ctypes.c_double * 3)(1.0, 0.5, 0.0)
+    cfg_v2.sigma_half = dummy_sh
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+    assert b"sigma_half" in lib.openlbm_last_error(None)
+    cfg_v2.sigma_half = ctypes.POINTER(ctypes.c_double)()
+
+    cfg_v2.vertical_scheme = 1
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+    assert b"vertical_scheme" in lib.openlbm_last_error(None)
+    cfg_v2.vertical_scheme = 0
+
+    # PR #34-layout v2 caller (ending at vertical_scheme) shares identical 160-byte size/offsets
+    class _PR34CompatConfigV2(ctypes.Structure):
+        _fields_ = OpenLBMConfigV2._fields_[:-1]
+
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(_PR34CompatConfigV2) == ctypes.sizeof(OpenLBMConfigV2)
+
+    cfg_pr34 = _PR34CompatConfigV2()
+    ctypes.memset(ctypes.byref(cfg_pr34), 0xCC, ctypes.sizeof(cfg_pr34))
+    cfg_pr34_ptr = ctypes.cast(ctypes.byref(cfg_pr34), ctypes.POINTER(OpenLBMConfigV2))
+    assert lib.openlbm_default_config_v2(cfg_pr34_ptr, ctypes.sizeof(cfg_pr34), 5, 2) == 0
+    cfg_pr34.num_threads = 1
+    h_pr34 = lib.openlbm_create_v2(cfg_pr34_ptr)
+    assert h_pr34
+    try:
+        assert lib.openlbm_get_truncation(h_pr34) == 5
+        assert lib.openlbm_get_nlev(h_pr34) == 2
+    finally:
+        lib.openlbm_destroy(h_pr34)
+
+    # Cross-platform C API basic-state check: legacy grid preserves raw, _ex(..., 1) projects
+    cfg_bs = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_bs), 3, 2)
+    h_bs = lib.openlbm_create(ctypes.byref(cfg_bs))
+    assert h_bs
+    try:
+        nlev = lib.openlbm_get_nlev(h_bs)
+        nlat = lib.openlbm_get_nlat(h_bs)
+        nlon = lib.openlbm_get_nlon(h_bs)
+        lon_deg = np.empty(nlon, dtype=np.float64)
+        assert lib.openlbm_get_grid(
+            h_bs, None, lon_deg.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None, None
+        ) == 0
+        T_raw = np.broadcast_to(
+            (280.0 + 5.0 * np.cos(5.0 * np.deg2rad(lon_deg)))[None, None, :], (nlev, nlat, nlon)
+        ).copy()
+        T_out = np.empty_like(T_raw)
+        T_raw_p = T_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        T_out_p = T_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        assert lib.openlbm_set_basic_state_grid(h_bs, None, None, T_raw_p, None) == 0
+        assert lib.openlbm_get_basic_state_grid(h_bs, None, None, T_out_p, None) == 0
+        np.testing.assert_allclose(T_out, T_raw, rtol=1e-12, atol=1e-12)
+
+        assert lib.openlbm_set_basic_state_grid_ex(h_bs, None, None, T_raw_p, None, 1) == 0
+        assert lib.openlbm_get_basic_state_grid(h_bs, None, None, T_out_p, None) == 0
+        np.testing.assert_allclose(T_out, 280.0, rtol=1e-10, atol=1e-10)
+    finally:
+        lib.openlbm_destroy(h_bs)
 
 
 def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:
