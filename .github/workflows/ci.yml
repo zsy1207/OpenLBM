@@ -60,7 +60,26 @@ jobs:
           openlbm info -T 7 -L 5
 
       - name: Run test suite
-        run: python -m pytest tests/
+        run: python -m pytest tests/ -v --tb=short --junitxml="${{ runner.temp }}/pytest-results.xml"
+
+      - name: Report test failures
+        if: failure()
+        shell: bash
+        run: |
+          python -c "
+          import os, xml.etree.ElementTree as ET
+          path = os.path.join(os.environ['RUNNER_TEMP'], 'pytest-results.xml')
+          if os.path.exists(path):
+              root = ET.parse(path).getroot()
+              for tc in root.iter('testcase'):
+                  for tag in ('failure', 'error'):
+                      el = tc.find(tag)
+                      if el is not None:
+                          cls = tc.get('classname', '')
+                          name = tc.get('name', '')
+                          msg = (el.get('message') or el.text or '').strip().splitlines()[0]
+                          print(f'::error title={cls}.{name}::{msg}')
+          "
 
   build-wheels:
     name: Build sdist/wheel and clean-install test (${{ matrix.os }})
