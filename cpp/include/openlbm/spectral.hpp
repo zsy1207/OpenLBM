@@ -6,6 +6,7 @@
 
 #include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
+#include "openlbm/portability.hpp"
 
 namespace openlbm {
 
@@ -18,12 +19,32 @@ namespace openlbm {
  */
 class SpectralTransform {
 public:
+    // Level-batched panel widths (bounded to avoid SIMD register spilling)
+    static constexpr int kVectorBatch = 4;
+    static constexpr int kScalarBatch = 8;
+
     OPENLBM_API explicit SpectralTransform(const Grid& grid);
 
     // 2D scalar transforms:
     //   grid[nlat * nlon] <-> spec[nmodes]
     OPENLBM_API void g2s_2d(const double* grid_in, double* spec_out) const;
     OPENLBM_API void s2g_2d(const double* spec_in, double* grid_out) const;
+
+    // Level-batched scalar transforms (single-threaded over `nlev` contiguous levels):
+    //   grid[nlev * grid_stride] <-> spec[nlev * nmodes]
+    //   If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void g2s_batch(
+        const double* grid_in,
+        double* spec_out,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
+    OPENLBM_API void s2g_batch(
+        const double* spec_in,
+        double* grid_out,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
 
     // 3D scalar transforms (OpenMP parallel across k = 0..nlev-1):
     //   grid[nlev * nlat * nlon] <-> spec[nlev * nmodes]
@@ -43,6 +64,17 @@ public:
         double* v_grid
     ) const;
 
+    // Level-batched vector synthesis (single-threaded over `nlev` contiguous levels):
+    //   If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void vordiv_to_uv_batch(
+        const double* vor_spec,
+        const double* div_spec,
+        double* u_grid,
+        double* v_grid,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
+
     // 3D vector synthesis (OpenMP parallel across levels)
     OPENLBM_API void vordiv_to_uv_3d(
         const double* vor_spec,
@@ -60,6 +92,18 @@ public:
         const double* B_grid,
         double* curl_spec,
         double* div_spec
+    ) const;
+
+    // Level-batched vector analysis (single-threaded over `nlev` contiguous levels).
+    // Either curl_spec or div_spec may be nullptr if not needed.
+    // If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void curl_div_batch(
+        const double* A_grid,
+        const double* B_grid,
+        double* curl_spec,
+        double* div_spec,
+        int nlev,
+        std::size_t grid_stride = 0
     ) const;
 
     // 2D/3D (u, v) -> (vor, div) convenience wrappers
@@ -127,13 +171,18 @@ private:
     std::vector<double> w_vec_nh_;     // 0.5 * weights[jn] / (a * cos(lat[jn]))
     std::vector<double> inv_a_cos_nh_; // 1 / (a * cos(lat[jn]))
 
-    // Preallocated per-thread scratch buffers (zero heap allocations in hot loops)
+    // Preallocated per-thread scratch buffers (zero heap allocations in hot loops).
+    // sA_*, aA_*, sB_*, aB_* each hold kVectorBatch * ((T+1) * nh + 8) doubles:
+    //   - 2D methods use slot 0
+    //   - vector batched methods store field A in sA_*/aA_* and field B in sB_*/aB_* (up to 4 levels)
+    //   - scalar batched methods store levels 0..3 in sA_*/aA_* and levels 4..7 in sB_*/aB_* (up to 8 levels)
     struct ThreadScratch {
-        std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
-        std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
+        std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [kVectorBatch * ((T+1) * nh + 8)]
+        std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [kVectorBatch * ((T+1) * nh + 8)]
         std::vector<double> fft_buf0_re, fft_buf0_im;    // [nlon * kFftBatch]
         std::vector<double> fft_buf1_re, fft_buf1_im;    // [nlon * kFftBatch]
         std::vector<double> g_sym, g_asym;               // [nh]
+        std::vector<double> c_pack;                      // [8 * ((T+2)/2 + 1) * kVectorBatch]
     };
     mutable std::vector<ThreadScratch> scratch_;
 
