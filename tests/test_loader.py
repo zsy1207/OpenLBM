@@ -309,8 +309,9 @@ def test_openlbmlib_windows_repeated_explicit_loads_close_every_dll_directory(
     assert closed == 20
 
 
+@pytest.mark.parametrize("use_wrapper", [False, True])
 def test_load_library_windows_closes_dll_handle_on_cdll_failure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_wrapper: bool
 ) -> None:
     dll_path = _touch_with_mtime(tmp_path / "openlbm.dll", 1_000_000_000)
     monkeypatch.setattr(sys, "platform", "win32")
@@ -332,8 +333,9 @@ def test_load_library_windows_closes_dll_handle_on_cdll_failure(
     monkeypatch.setattr(os, "add_dll_directory", fake_add_dll_directory, raising=False)
     monkeypatch.setattr(ctypes, "CDLL", failing_cdll)
 
+    loader = core.OpenLBMLib if use_wrapper else core.load_library
     with pytest.raises(OSError, match="missing dependent DLL"):
-        core.OpenLBMLib(dll_path)
+        loader(dll_path)
 
     assert events == ["add", "CDLL", "close"]
 
