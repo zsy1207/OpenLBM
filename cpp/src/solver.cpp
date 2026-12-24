@@ -454,26 +454,35 @@ inline bool eval_true_residual(
 constexpr int kMinBudgetForAdaptiveSwitch = 16;
 constexpr int kMaxAdaptiveProbeIters = 10;
 
-// Fraction of squared L2 norm residing in zonal wavenumbers m > m_cutoff.
-double high_m_energy_fraction(const Grid& g, const double* OPENLBM_RESTRICT vec, int m_cutoff) noexcept {
+// Fraction of squared L2 norm residing in non-zonal modes outside the n <= n_cutoff Schur block
+// (i.e., m >= 1 with total wavenumber n > n_cutoff, covering both 1 <= m <= n_cutoff < n and m > n_cutoff).
+double high_m_energy_fraction(const Grid& g, const double* OPENLBM_RESTRICT vec, int n_cutoff) noexcept {
     const int T = g.T;
-    if (m_cutoff >= T) return 0.0;
+    if (n_cutoff >= T) return 0.0;
     const int nfields = 3 * g.nlev + 1;
     const std::size_t nm = static_cast<std::size_t>(g.nmodes);
-    const std::size_t split_idx = static_cast<std::size_t>(g.real_idx(m_cutoff + 1, m_cutoff + 1));
+    const std::size_t high_m_start = static_cast<std::size_t>(g.real_idx(n_cutoff + 1, n_cutoff + 1));
 
-    double low_sq = 0.0;
+    double total_sq = 0.0;
     double high_sq = 0.0;
     for (int f = 0; f < nfields; ++f) {
         const double* OPENLBM_RESTRICT fld = vec + static_cast<std::size_t>(f) * nm;
-        for (std::size_t i = 0; i < split_idx; ++i) {
-            low_sq += fld[i] * fld[i];
+        for (std::size_t i = 0; i < nm; ++i) {
+            total_sq += fld[i] * fld[i];
         }
-        for (std::size_t i = split_idx; i < nm; ++i) {
+        // Modes with 1 <= m <= n_cutoff and n > n_cutoff
+        for (int m = 1; m <= n_cutoff; ++m) {
+            const std::size_t beg = static_cast<std::size_t>(g.real_idx(m, n_cutoff + 1));
+            const std::size_t end = static_cast<std::size_t>(g.real_idx(m, T)) + 2;
+            for (std::size_t i = beg; i < end; ++i) {
+                high_sq += fld[i] * fld[i];
+            }
+        }
+        // Modes with m > n_cutoff (all n >= m > n_cutoff)
+        for (std::size_t i = high_m_start; i < nm; ++i) {
             high_sq += fld[i] * fld[i];
         }
     }
-    const double total_sq = low_sq + high_sq;
     return (total_sq > 0.0) ? (high_sq / total_sq) : 0.0;
 }
 

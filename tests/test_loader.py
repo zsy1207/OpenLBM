@@ -65,7 +65,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 38, f"Expected 38 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 41, f"Expected 41 C API declarations, found {len(all_decls)}: {all_decls}"
     assert "openlbm_default_config_v2" in annotated_decls
     assert "openlbm_create_v2" in annotated_decls
     assert "openlbm_get_vertical_grid" in annotated_decls
@@ -74,6 +74,9 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
     assert "openlbm_set_precond_schur_auto_fallback" in annotated_decls
     assert "openlbm_get_precond_schur_auto_fallback" in annotated_decls
     assert "openlbm_experimental_weak_ft_damping_profiles" in annotated_decls
+    assert "openlbm_set_basic_state_grid_ex" in annotated_decls
+    assert "openlbm_truncate_basic_state" in annotated_decls
+    assert "openlbm_is_grid_quadratic" in annotated_decls
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )

@@ -183,32 +183,40 @@ private:
     mutable std::shared_ptr<const ImexLuCache> imex_lu_cache_;
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
-    // Stored compactly only for modes that use the Thomas solver:
-    //   m = 0 (n = 1..T) and m > m_schur_ (n = m..T).
-    // For each compact mode index bidx = btd_idx(m, n):
+    // Compactly stored only for modes solved by the Thomas block-tridiagonal path
+    // (m == 0 with n >= 1, m > n_schur_, and n > n_schur_ for 1 <= m <= n_schur_).
+    // For each active BTD mode with dense index bidx = btd_idx_[cidx] >= 0:
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
     //   btd_lu_[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
     //   btd_piv_[bidx * blk_dim]:          pivot indices
-    //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) for resting / m = 0
-    //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) for resting / m = 0
-    // For non-resting m > m_schur_ (zonal_bidx = bidx - T), exact full B x B tridiagonal
-    // Schur blocks B_tilde (LU), A_j, and C_j are stored in complex<float> to preserve
-    // gravity-wave / baroclinic balance across n <-> n +/- 2 without O(T^3) dense Schur storage.
-    using cfloat = std::complex<float>;
+    //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
+    //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
     int blk_dim_ = 0;  // nlev + 1
-    std::vector<int> btd_m_offset_;  // length T + 1; -1 for 1 <= m <= m_schur_
+    std::vector<int> btd_idx_;
     std::vector<cdouble> btd_lu_;
     std::vector<int> btd_piv_;
     std::vector<cdouble> btd_sub_;
     std::vector<cdouble> btd_sup_;
-    std::vector<cfloat> btd_lu_full_;   // (btd_zonal_count * B * B) for non-resting m > m_schur_
-    std::vector<cfloat> btd_sub_full_;  // (btd_zonal_count * B * B) for non-resting m > m_schur_
-    std::vector<cfloat> btd_sup_full_;  // (btd_zonal_count * B * B) for non-resting m > m_schur_
-
-    inline int btd_idx(int m, int n) const noexcept {
-        const int n_min = (m == 0) ? 1 : m;
-        return btd_m_offset_[static_cast<std::size_t>(m)] + (n - n_min);
-    }
+    // Compact paired block-tridiagonal (2B x 2B, |i-j| <= 4) tables in complex<float>
+    // for non-resting m >= 1 BTD modes (n > n_schur_ and m > n_schur_).
+    using cfloat = std::complex<float>;
+    struct P2BlockMeta {
+        std::size_t lu_off = 0;
+        std::size_t piv_off = 0;
+        std::size_t sub_off = 0;
+        std::size_t sup_off = 0;
+        std::size_t up_off = 0;
+        int dim = 0;
+        int prev_dim = 0;
+        int next_dim = 0;
+    };
+    std::vector<int> p2_chain_off_;  // length 2 * T + 1, indexed by (m - 1) * 2 + parity
+    std::vector<P2BlockMeta> p2_meta_;
+    std::vector<cfloat> p2_lu_;
+    std::vector<int> p2_piv_;
+    std::vector<cfloat> p2_sub_;
+    std::vector<cfloat> p2_sup_;
+    std::vector<cfloat> p2_seam_up_;  // S_12 seam blocks (g == 0) coupling n > n_schur_ -> n <= n_schur_
 
     // Zonal-mean advection + beta* block preconditioner for non-resting basic states (m >= 1):
     // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores LU of Nm x Nm complex matrices
@@ -223,14 +231,12 @@ private:
     // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
     std::vector<double> CTv_im_;
 
-    // Exact (D, pi) Schur-complement LU in complex<float> for zonal wavenumbers m = 1..m_schur_
-    // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
-    // When cfg_.precond_schur_max_m < 0 (adaptive default), uses full Schur (m_schur_ = T)
-    // whenever total Schur LU storage fits within kDefaultSchurFullBudgetBytes, and caps
-    // at std::min(T, kDefaultCappedSchurM) at high resolutions (e.g., T42L20, T63L20).
-    static constexpr int kDefaultCappedSchurM = 10;
-    static constexpr std::size_t kDefaultSchurFullBudgetBytes = 48ULL * 1024ULL * 1024ULL;
+    // Exact (D, pi) Schur-complement LU in complex<float> for planetary/synoptic modes
+    // 1 <= m <= n <= n_schur_ (captures full non-diagonal L_vor^{-1}, L_T^{-1},
+    // and L_div zonal advection within the bounded total-wavenumber Schur block).
+    static constexpr int kDefaultSchurCutoff = 20;
     int m_schur_ = 0;
+    int n_schur_ = 0;
     std::vector<std::size_t> schur_mat_offset_;  // length m_schur_ + 2 (in units of cfloat, per m)
     std::vector<std::size_t> schur_piv_offset_;  // length m_schur_ + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
@@ -292,6 +298,10 @@ private:
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> rhs;
         std::vector<int> n_list;
+        std::vector<cfloat> p2_y;
+        std::vector<cfloat> p2_rhs;
+        std::vector<cfloat> p2_tmp;
+        std::vector<cfloat> p2_seam;
         std::vector<cdouble> v0;
         std::vector<cdouble> t0;
         std::vector<cdouble> z_tmp;
@@ -302,7 +312,7 @@ private:
         std::vector<PrecondThreadWorkspace> threads;
         bool allocated = false;
         bool with_zonal = false;
-        bool with_schur = false;
+        int schur_cutoff = 0;
     };
     mutable std::mutex precond_ws_pool_mutex_;
     mutable std::vector<std::unique_ptr<PrecondWorkspace>> precond_ws_pool_;
