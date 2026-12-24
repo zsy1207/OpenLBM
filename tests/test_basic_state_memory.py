@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import ctypes
 
 import numpy as np
+import pytest
 
 from conftest import make_3d_basic_state
 from openlbm import DryLBM
@@ -229,3 +230,86 @@ def test_basic_state_two_way_transitions_and_concurrent_apply() -> None:
             out, t_arr = fut.result()
             np.testing.assert_array_equal(out, seq_3d_out)
             np.testing.assert_array_equal(t_arr, seq_3d_T)
+
+
+def test_lean_storage_preserved_across_truncate_and_projection_rollback() -> None:
+    """Verify lean rest/3D storage and atomic rollback across rest, raw, and explicit truncate paths."""
+    rng = np.random.default_rng(2028)
+    with DryLBM(truncation=15, nlev=5, num_threads=1) as m:
+        x = rng.standard_normal(m.state_size) * 1e-6
+        bs = make_3d_basic_state(m.lat, m.lon, m.sigma)
+
+        # Warm spectral scratch pool once via a 2D transform, then reset to rest so
+        # memory_bytes comparisons isolate BasicState + LinearOperator storage.
+        _ = m.grid_to_spec_2d(np.zeros((m.nlat, m.nlon), dtype=np.float64))
+        m.set_basic_state_rest()
+        rest_mem = m.memory_bytes
+        bs_rest_before = {k: v.copy() for k, v in m.get_basic_state().items()}
+        y_rest_before = m.apply_operator(x)
+
+        # 1. Explicit truncate_basic_state() on resting state is a no-op and preserves lean rest storage.
+        m.truncate_basic_state()
+        assert m.memory_bytes == rest_mem
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(m.get_basic_state()[key], bs_rest_before[key])
+        np.testing.assert_array_equal(m.apply_operator(x), y_rest_before)
+
+        # 2. Failed opt-in projection from resting state rolls back atomically with lean rest storage.
+        ps_overflow = np.full((m.nlat, m.nlon), 1.0, dtype=np.float64)
+        ps_overflow[: m.nlat // 2, :] = 1e307
+        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+            m.set_basic_state(
+                u=bs["u"], v=bs["v"], T=bs["T"], ps=ps_overflow, spectral_truncate=True
+            )
+        assert m.memory_bytes == rest_mem
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(m.get_basic_state()[key], bs_rest_before[key])
+        np.testing.assert_array_equal(m.apply_operator(x), y_rest_before)
+
+        # 3. Raw 3D, opt-in truncated 3D, and explicit truncate_basic_state() all keep identical lean 3D storage.
+        m.set_basic_state(**bs, spectral_truncate=False, warn_subtruncation=False)
+        _ = m.apply_operator(x)
+        mem_raw_3d = m.memory_bytes
+
+        m.truncate_basic_state()
+        y_explicit_trunc = m.apply_operator(x)
+        bs_explicit_trunc = {k: v.copy() for k, v in m.get_basic_state().items()}
+        assert m.memory_bytes == mem_raw_3d
+
+        m.set_basic_state(**bs, spectral_truncate=True)
+        y_opt_trunc = m.apply_operator(x)
+        bs_opt_trunc = {k: v.copy() for k, v in m.get_basic_state().items()}
+        assert m.memory_bytes == mem_raw_3d
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_opt_trunc[key], bs_explicit_trunc[key])
+        np.testing.assert_array_equal(y_opt_trunc, y_explicit_trunc)
+
+        # 4. Failed opt-in projection from 3D state rolls back atomically with lean 3D storage.
+        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+            m.set_basic_state(
+                u=bs["u"], v=bs["v"], T=bs["T"], ps=ps_overflow, spectral_truncate=True
+            )
+        assert m.memory_bytes == mem_raw_3d
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(m.get_basic_state()[key], bs_opt_trunc[key])
+        np.testing.assert_array_equal(m.apply_operator(x), y_opt_trunc)
+
+        # 5. Failed explicit truncate_basic_state() on raw 3D rolls back atomically with lean 3D storage.
+        m.set_basic_state(
+            u=bs["u"],
+            v=bs["v"],
+            T=bs["T"],
+            ps=ps_overflow,
+            spectral_truncate=False,
+            warn_subtruncation=False,
+        )
+        y_raw_overflow = m.apply_operator(x)
+        bs_raw_overflow = {k: v.copy() for k, v in m.get_basic_state().items()}
+        assert m.memory_bytes == mem_raw_3d
+
+        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+            m.truncate_basic_state()
+        assert m.memory_bytes == mem_raw_3d
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(m.get_basic_state()[key], bs_raw_overflow[key])
+        np.testing.assert_array_equal(m.apply_operator(x), y_raw_overflow)
