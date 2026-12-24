@@ -13,11 +13,11 @@ namespace openlbm {
 
 /**
  * High-performance spherical harmonic transform engine:
- *  - Precomputed Stockham mixed-radix (radix-4/2) auto-sort FFT (power-of-2 nlon)
+ *  - Precomputed radix-2 Cooley-Tukey FFT (power-of-2 nlon)
  *  - Hemisphere-folded Gauss-Legendre transforms (2x FLOP reduction)
  *  - Contiguous [mode][nh] table layout for NEON / AVX SIMD vectorization
  *  - Batched multi-field Legendre transforms for LinearOperator Phases 1 & 3
- *  - OpenMP parallelization across vertical levels (thread-local scratch buffers)
+ *  - OpenMP parallelization across vertical levels (pool-leased per-worker scratch buffers)
  */
 class SpectralTransform {
 public:
@@ -173,17 +173,10 @@ private:
     int nh_ = 0;      // nlat / 2 (Northern Hemisphere latitudes)
     int nlon_ = 0;
 
-    // Precomputed Stockham mixed-radix (radix-4 / radix-2) FFT stage descriptors and
-    // contiguous per-stage forward twiddle arrays for SIMD auto-vectorization
-    struct FftStage {
-        int radix = 4;             // 4 or 2
-        int s = 1;                 // sub-DFT length before this stage
-        int m = 1;                 // N / (radix * s)
-        std::size_t tw_offset = 0; // start offset in stage_tw_re_ / stage_tw_im_
-    };
-    std::vector<FftStage> fft_stages_;
-    std::vector<double> stage_tw_re_;
-    std::vector<double> stage_tw_im_;
+    // Precomputed FFT tables (radix-2)
+    std::vector<int> bitrev_;
+    std::vector<double> twiddle_re_;  // length nlon / 2: cos(-2*pi*k/nlon)
+    std::vector<double> twiddle_im_;  // length nlon / 2: sin(-2*pi*k/nlon)
 
     // Precomputed Northern Hemisphere Legendre tables (mu > 0, jh = 0..nh-1, jn = nlat-1-jh):
     // For each m = 0..T:
@@ -265,14 +258,55 @@ private:
         ThreadScratch& sc
     ) const noexcept;
 
-    // Paired NH+SH real Stockham FFTs (2x fewer FFTs than single-row complex FFT,
-    // natural-order inputs and outputs with no bit-reversal permutation)
+    // Paired NH+SH real FFTs (2x fewer FFTs than single-row complex FFT)
+    template <bool Inverse>
+    void fft_radix2_butterflies(double* tmp_re, double* tmp_im) const noexcept;
     void fft_forward_pair(const double* in_n, const double* in_s,
-                          double* out_re, double* out_im,
-                          double* work_re, double* work_im) const noexcept;
-    void fft_inverse_pair(double* in_re, double* in_im,
-                          double* work_re, double* work_im,
+                          double* tmp_re, double* tmp_im) const noexcept;
+    void fft_inverse_pair(double* tmp_re, double* tmp_im,
                           double* out_n, double* out_s) const noexcept;
+    void fft_forward_row(int jh, double w, const double* grid_in,
+                         double* tr, double* ti,
+                         double* s_re, double* s_im,
+                         double* a_re, double* a_im) const noexcept;
+    template <bool Scaled>
+    void fft_inverse_row(int jh, double scale,
+                         const double* s_re, const double* s_im,
+                         const double* a_re, const double* a_im,
+                         double* tr, double* ti,
+                         double* grid_out) const noexcept;
+
+    // Grid-level FFT dispatch wrappers (matching PR #73 batched Stockham FFT interface)
+    void fft_forward_grid(
+        const double* grid_in,
+        const double* weights,
+        double inv_n,
+        ThreadScratch& sc,
+        double* s_re,
+        double* s_im,
+        double* a_re,
+        double* a_im
+    ) const noexcept;
+    void fft_forward_grid_add_neg_d_dx(
+        const double* grid_in,
+        const double* weights,
+        double inv_n,
+        ThreadScratch& sc,
+        double* s_re,
+        double* s_im,
+        double* a_re,
+        double* a_im
+    ) const noexcept;
+    template <bool Scaled>
+    void fft_inverse_grid(
+        const double* scale,
+        const double* s_re,
+        const double* s_im,
+        const double* a_re,
+        const double* a_im,
+        ThreadScratch& sc,
+        double* grid_out
+    ) const noexcept;
 };
 
 }  // namespace openlbm
