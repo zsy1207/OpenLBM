@@ -56,15 +56,54 @@ typedef struct OpenLBMConfig {
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
 } OpenLBMConfig;
 
-/** Diagnostic summary returned by steady and time-integration solvers. */
+/**
+ * Diagnostic summary returned by steady and time-integration solvers.
+ *
+ * For steady solves (openlbm_solve_steady_*), rel_residual and abs_residual
+ * report the physical energy-scaled residual using EquationScale weights D_L:
+ *   - abs_residual = ||D_L (L(x) + f)||_2
+ *   - rel_residual = ||D_L (L(x) + f)||_2 / ||D_L f||_2
+ *
+ * For time integration (openlbm_integrate_*), rel_residual and abs_residual
+ * report the raw (unscaled) Euclidean 2-norm trailing tendency residual:
+ *   - abs_residual = ||L(x) + f||_2
+ *   - rel_residual = ||L(x) + f||_2 / ||f||_2
+ */
 typedef struct OpenLBMSolveInfo {
     int converged;               /* 1 if tolerance reached (or time integration completed), 0 otherwise */
     int iterations;              /* Krylov iterations or time steps executed */
     int matvecs;                 /* Number of linear operator L(x) evaluations */
-    double rel_residual;         /* ||L(x) + f||_2 / ||f||_2 */
-    double abs_residual;         /* ||L(x) + f||_2 */
+    double rel_residual;         /* Energy-scaled (steady) or raw Euclidean (integrate) relative residual */
+    double abs_residual;         /* Energy-scaled (steady) or raw Euclidean (integrate) absolute residual */
     double elapsed_sec;          /* Wall-clock duration [s] */
 } OpenLBMSolveInfo;
+
+/**
+ * Per-equation energy-scaled and unscaled residual diagnostics for L(x) + f = 0.
+ *
+ * Energy-scaled residuals apply the physical nondimensionalization weights D_L
+ * (balancing vor/div, T, and pi equations to O(1) energy units):
+ *   - abs_scaled               = ||D_L (L(x) + f)||_2
+ *   - rel_scaled               = ||D_L (L(x) + f)||_2 / ||D_L f||_2
+ *   - abs_unscaled             = ||L(x) + f||_2
+ *   - rel_unscaled             = ||L(x) + f||_2 / ||f||_2
+ *   - abs_scaled_{vor,div,T,pi}= ||(D_L (L(x) + f))_var||_2
+ *   - rel_scaled_{vor,div,T,pi}= ||(D_L (L(x) + f))_var||_2 / ||D_L f||_2
+ */
+typedef struct OpenLBMResidualDiagnostics {
+    double rel_scaled;
+    double abs_scaled;
+    double rel_unscaled;
+    double abs_unscaled;
+    double rel_scaled_vor;
+    double rel_scaled_div;
+    double rel_scaled_T;
+    double rel_scaled_pi;
+    double abs_scaled_vor;
+    double abs_scaled_div;
+    double abs_scaled_T;
+    double abs_scaled_pi;
+} OpenLBMResidualDiagnostics;
 
 /* -------------------------------------------------------------------------
  * Lifecycle and metadata
@@ -266,7 +305,7 @@ int openlbm_apply_operator(
  * Matrix-free steady-state solver for L(x) + f = 0 (i.e. L(x) = -f) in spectral space.
  * - f_spec[state_size]: forcing tendency vector.
  * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
- * - tol: relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
+ * - tol: energy-scaled relative residual tolerance ||D_L (L(x) + f)||_2 / ||D_L f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
  * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
@@ -281,6 +320,20 @@ int openlbm_solve_steady_spec(
     int restart,
     int solver_type,
     OpenLBMSolveInfo* info
+);
+
+/**
+ * Compute per-equation energy-scaled residuals (vor, div, T, pi) and unscaled
+ * Euclidean 2-norm residuals for any spectral (f_spec, x_spec) pair.
+ * - f_spec[state_size]: forcing tendency vector.
+ * - x_spec[state_size]: spectral perturbation vector.
+ * - diag: output diagnostic struct (must be non-NULL).
+ */
+int openlbm_compute_residual_diagnostics(
+    const OpenLBMHandle* handle,
+    const double* f_spec,
+    const double* x_spec,
+    OpenLBMResidualDiagnostics* diag
 );
 
 /**

@@ -385,3 +385,208 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def _build_equation_scale_weights(model: DryLBM) -> np.ndarray:
+    """Independently compute EquationScale D_L weights matching cpp/src/solver.cpp."""
+    T_trunc = model.truncation
+    K = model.nlev
+    nm = model.nmodes
+    radius = 6.371e6
+    r_gas = 287.05
+    cp = 1004.64
+
+    # Compute dsigma in user order (matching Grid::create)
+    sigma = model.sigma
+    descending = K == 1 or sigma[0] > sigma[-1]
+    top_to_bot = [K - 1 - p if descending else p for p in range(K)]
+    sigma_tb = np.array([sigma[k] for k in top_to_bot], dtype=np.float64)
+    sigma_half_tb = np.empty(K + 1, dtype=np.float64)
+    sigma_half_tb[0] = 0.0
+    for p in range(K - 1):
+        sigma_half_tb[p + 1] = 0.5 * (sigma_tb[p] + sigma_tb[p + 1])
+    sigma_half_tb[K] = 1.0
+    dsigma = np.empty(K, dtype=np.float64)
+    for p in range(K):
+        dsigma[top_to_bot[p]] = sigma_half_tb[p + 1] - sigma_half_tb[p]
+
+    # Global area-weighted mean T0(k) from current basic state
+    bs_T = model.get_basic_state()["T"]
+    w_lat = model.gauss_weights / (2.0 * model.nlon)
+    T0 = np.einsum("j,kji->k", w_lat, bs_T)
+    T_ref = np.maximum(T0, 100.0)
+    c_ref = np.sqrt(r_gas * T_ref[0])
+
+    weights = np.ones(model.state_size, dtype=np.float64)
+    r_off = 0
+    for m in range(T_trunc + 1):
+        ncomp = 1 if m == 0 else 2
+        m_wt = 1.0 if m == 0 else np.sqrt(2.0)
+        for i, n in enumerate(range(m, T_trunc + 1)):
+            ridx0 = r_off + i * ncomp
+            inv_kn = radius / np.sqrt(n * (n + 1.0)) if n >= 1 else radius
+            for c in range(ncomp):
+                idx = ridx0 + c
+                for k in range(K):
+                    ds_wt = np.sqrt(max(dsigma[k], 1e-6))
+                    w_mom = m_wt * ds_wt * inv_kn
+                    w_T = m_wt * ds_wt * np.sqrt(cp / T_ref[k])
+                    weights[k * nm + idx] = w_mom
+                    weights[(K + k) * nm + idx] = w_mom
+                    weights[(2 * K + k) * nm + idx] = w_T
+                weights[3 * K * nm + idx] = m_wt * c_ref
+        r_off += (T_trunc - m + 1) * ncomp
+    return weights
+
+
+def _make_localized_vorticity_forcing(
+    lat_deg: np.ndarray,
+    lon_deg: np.ndarray,
+    sigma: np.ndarray,
+    amplitude_s2: float = 1e-11,
+) -> np.ndarray:
+    dlon = ((lon_deg - 120.0 + 180.0) % 360.0) - 180.0
+    horiz = np.exp(-0.5 * ((lat_deg[:, None] - 35.0) / 10.0) ** 2 - 0.5 * (dlon[None, :] / 25.0) ** 2)
+    vert = np.sin(np.pi * np.clip(sigma, 0.0, 1.0))
+    return np.ascontiguousarray(amplitude_s2 * vert[:, None, None] * horiz[None, :, :], dtype=np.float64)
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_pure_vorticity_forcing_converges_on_35ms_zonal_jet(solver: SolverType) -> None:
+    """Pure vorticity forcing (1e-11 s^-2) on T21L20 35 m/s jet converges in GMRES and BiCGSTAB."""
+    with DryLBM(truncation=21, nlev=20) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=35.0)
+        model.set_basic_state(**bs)
+        f_vor = _make_localized_vorticity_forcing(model.lat, model.lon, model.sigma, amplitude_s2=1e-11)
+        f_spec = model.state_grid_to_spec(vor=f_vor)
+
+        x_ref, info_ref = model.solve_steady_spec(
+            f_spec, tol=1e-12, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+        assert info_ref.converged
+
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-6, max_iter=300, restart=60, solver=solver
+        )
+        assert info.converged, f"{solver.name} failed to converge on pure vorticity forcing: {info}"
+        assert info.rel_residual <= 1e-6, f"{solver.name} rel_residual={info.rel_residual:.3e} > 1e-6"
+        sol_err = float(np.linalg.norm(x_spec - x_ref) / np.linalg.norm(x_ref))
+        assert sol_err < 1e-5, f"{solver.name} solution error={sol_err:.3e} >= 1e-5"
+
+        assert info.per_variable_residuals is not None
+        assert set(info.per_variable_residuals.keys()) == {"vor", "div", "T", "pi"}
+        for var_name, val in info.per_variable_residuals.items():
+            assert val <= info.rel_residual + 1e-15, f"{var_name} residual {val:.3e} > total {info.rel_residual:.3e}"
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_mixed_thermal_and_vorticity_forcing_bounds_divergence_residual(solver: SolverType) -> None:
+    """Mixed 2 K/day heating + 1e-11 s^-2 vorticity forcing at tol=1e-4 bounds scaled div residual."""
+    with DryLBM(truncation=21, nlev=20) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=35.0)
+        model.set_basic_state(**bs)
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_vor = _make_localized_vorticity_forcing(model.lat, model.lon, model.sigma, amplitude_s2=1e-11)
+
+        res = model.solve_steady(
+            forcing_vor=f_vor,
+            forcing_T=Q,
+            tol=1e-4,
+            max_iter=300,
+            restart=60,
+            solver=solver,
+        )
+        info = res["info"]
+        assert info.converged, f"{solver.name} did not converge on mixed forcing: {info}"
+        assert info.rel_residual <= 1e-4
+        assert info.div_rel_residual is not None and info.div_rel_residual < 1e-4
+        assert info.vor_rel_residual is not None and info.vor_rel_residual < 1e-4
+        assert info.T_rel_residual is not None and info.T_rel_residual < 1e-4
+        assert info.pi_rel_residual is not None and info.pi_rel_residual < 1e-4
+        assert info.unscaled_rel_residual is not None and info.unscaled_abs_residual is not None
+
+
+def test_per_variable_residual_diagnostics_match_direct_equation_scale() -> None:
+    """Verify SolveInfo and compute_residual_diagnostics match direct EquationScale evaluation on b - L(x)."""
+    with DryLBM(truncation=21, nlev=10) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=25.0)
+        model.set_basic_state(**bs)
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_vor = _make_localized_vorticity_forcing(model.lat, model.lon, model.sigma, amplitude_s2=1e-11)
+        f_spec = model.state_grid_to_spec(vor=f_vor, T=Q)
+
+        x_spec, info = model.solve_steady_spec(f_spec, tol=1e-5, max_iter=300, restart=40)
+        assert info.converged
+
+        diag = model.compute_residual_diagnostics(f_spec, x_spec)
+        weights = _build_equation_scale_weights(model)
+        b = -f_spec
+        r = b - model.apply_operator(x_spec)
+        r_sc = weights * r
+        b_sc = weights * b
+
+        K = model.nlev
+        nm = model.nmodes
+        b3 = K * nm
+        b_norm = float(np.linalg.norm(b))
+        b_sc_norm = float(np.linalg.norm(b_sc))
+
+        expected = {
+            "abs_scaled": float(np.linalg.norm(r_sc)),
+            "rel_scaled": float(np.linalg.norm(r_sc) / b_sc_norm),
+            "abs_unscaled": float(np.linalg.norm(r)),
+            "rel_unscaled": float(np.linalg.norm(r) / b_norm),
+            "abs_scaled_vor": float(np.linalg.norm(r_sc[:b3])),
+            "abs_scaled_div": float(np.linalg.norm(r_sc[b3 : 2 * b3])),
+            "abs_scaled_T": float(np.linalg.norm(r_sc[2 * b3 : 3 * b3])),
+            "abs_scaled_pi": float(np.linalg.norm(r_sc[3 * b3 :])),
+            "rel_scaled_vor": float(np.linalg.norm(r_sc[:b3]) / b_sc_norm),
+            "rel_scaled_div": float(np.linalg.norm(r_sc[b3 : 2 * b3]) / b_sc_norm),
+            "rel_scaled_T": float(np.linalg.norm(r_sc[2 * b3 : 3 * b3]) / b_sc_norm),
+            "rel_scaled_pi": float(np.linalg.norm(r_sc[3 * b3 :]) / b_sc_norm),
+        }
+
+        for k, exp_val in expected.items():
+            np.testing.assert_allclose(diag[k], exp_val, rtol=1e-11, atol=1e-25)
+
+        np.testing.assert_allclose(info.rel_residual, expected["rel_scaled"], rtol=1e-11, atol=1e-25)
+        np.testing.assert_allclose(info.abs_residual, expected["abs_scaled"], rtol=1e-11, atol=1e-25)
+        np.testing.assert_allclose(info.unscaled_rel_residual, expected["rel_unscaled"], rtol=1e-11, atol=1e-25)
+        np.testing.assert_allclose(info.unscaled_abs_residual, expected["abs_unscaled"], rtol=1e-11, atol=1e-25)
+        np.testing.assert_allclose(info.vor_rel_residual, expected["rel_scaled_vor"], rtol=1e-11, atol=1e-25)
+        np.testing.assert_allclose(info.div_rel_residual, expected["rel_scaled_div"], rtol=1e-11, atol=1e-25)
+        np.testing.assert_allclose(info.T_rel_residual, expected["rel_scaled_T"], rtol=1e-11, atol=1e-25)
+        np.testing.assert_allclose(info.pi_rel_residual, expected["rel_scaled_pi"], rtol=1e-11, atol=1e-25)
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_zero_forcing_returns_converged_zero_residuals(solver: SolverType) -> None:
+    """Zero forcing returns converged=True, zero iterations/matvecs, and zero residuals."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        f_zero = np.zeros(model.state_size, dtype=np.float64)
+        x_spec, info = model.solve_steady_spec(f_zero, tol=1e-8, max_iter=100, solver=solver)
+        assert info.converged is True
+        assert info.iterations == 0
+        assert info.matvecs == 0
+        assert info.rel_residual == 0.0
+        assert info.abs_residual == 0.0
+        assert info.unscaled_rel_residual == 0.0
+        assert info.unscaled_abs_residual == 0.0
+        assert info.per_variable_residuals == {"vor": 0.0, "div": 0.0, "T": 0.0, "pi": 0.0}
+        assert float(np.linalg.norm(x_spec)) == 0.0
+
+
+def test_openlbm_solve_info_abi_layout_preserved() -> None:
+    """Preserve exact field names, types, and order of OpenLBMSolveInfo C ABI struct."""
+    import ctypes
+    from openlbm import OpenLBMSolveInfo
+
+    assert OpenLBMSolveInfo._fields_ == [
+        ("converged", ctypes.c_int),
+        ("iterations", ctypes.c_int),
+        ("matvecs", ctypes.c_int),
+        ("rel_residual", ctypes.c_double),
+        ("abs_residual", ctypes.c_double),
+        ("elapsed_sec", ctypes.c_double),
+    ]
+

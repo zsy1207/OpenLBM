@@ -219,3 +219,43 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 span = max(float(np.ptp(bs[key])), 1.0)
                 max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
                 assert max_err / span < 1e-4
+
+
+def test_solve_steady_netcdf_and_xarray_residual_metadata(tmp_io_dir: Path) -> None:
+    """Verify NetCDF4 and xarray exports include per-variable and unscaled residual metadata."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        result = model.solve_steady(forcing_T=Q, tol=1e-6, max_iter=200, restart=30)
+        info = result["info"]
+        assert info.converged
+
+        expected_keys = {
+            "rel_residual": info.rel_residual,
+            "abs_residual": info.abs_residual,
+            "unscaled_rel_residual": info.unscaled_rel_residual,
+            "unscaled_abs_residual": info.unscaled_abs_residual,
+            "vor_rel_residual": info.vor_rel_residual,
+            "div_rel_residual": info.div_rel_residual,
+            "T_rel_residual": info.T_rel_residual,
+            "pi_rel_residual": info.pi_rel_residual,
+            "vor_abs_residual": info.vor_abs_residual,
+            "div_abs_residual": info.div_abs_residual,
+            "T_abs_residual": info.T_abs_residual,
+            "pi_abs_residual": info.pi_abs_residual,
+        }
+
+        nc_path = tmp_io_dir / "steady_meta.nc"
+        model.to_netcdf(nc_path, result)
+        nc_data = read_netcdf(nc_path)
+        for key, val in expected_keys.items():
+            assert key in nc_data["attrs"], f"Missing NetCDF attr {key}"
+            np.testing.assert_allclose(float(nc_data["attrs"][key]), val, rtol=1e-12, atol=1e-25)
+
+        ds = model.to_xarray(result)
+        for key, val in expected_keys.items():
+            assert key in ds.attrs, f"Missing xarray attr {key}"
+            np.testing.assert_allclose(float(ds.attrs[key]), val, rtol=1e-12, atol=1e-25)
+

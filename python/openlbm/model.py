@@ -9,7 +9,15 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
-from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
+from .core import (
+    OpenLBMConfig,
+    OpenLBMLib,
+    OpenLBMResidualDiagnostics,
+    OpenLBMSolveInfo,
+    SolverType,
+    TimeScheme,
+    get_lib,
+)
 from .io import (
     from_xarray as _from_xarray,
     read_grib,
@@ -33,7 +41,15 @@ def _as_c_double(arr: Optional[np.ndarray], expected_shape: Optional[Tuple[int, 
 
 @dataclass
 class SolveInfo:
-    """Diagnostics returned by steady-state and time-integration solvers."""
+    """Diagnostics returned by steady-state and time-integration solvers.
+
+    For steady solves, ``rel_residual`` and ``abs_residual`` report the
+    dimensionless physical energy-scaled residual ``||D_L (L(x) + f)||_2 / ||D_L f||_2``
+    and ``||D_L (L(x) + f)||_2``, accompanied by optional per-equation energy-scaled
+    residuals (``vor``, ``div``, ``T``, ``pi``) and unscaled Euclidean 2-norm residuals.
+    For time integration, ``rel_residual`` and ``abs_residual`` report the raw
+    unscaled Euclidean 2-norm trailing tendency residual.
+    """
 
     converged: bool
     iterations: int
@@ -41,9 +57,49 @@ class SolveInfo:
     rel_residual: float
     abs_residual: float
     elapsed_sec: float
+    unscaled_rel_residual: Optional[float] = None
+    unscaled_abs_residual: Optional[float] = None
+    vor_rel_residual: Optional[float] = None
+    div_rel_residual: Optional[float] = None
+    T_rel_residual: Optional[float] = None
+    pi_rel_residual: Optional[float] = None
+    vor_abs_residual: Optional[float] = None
+    div_abs_residual: Optional[float] = None
+    T_abs_residual: Optional[float] = None
+    pi_abs_residual: Optional[float] = None
+
+    @property
+    def per_variable_residuals(self) -> Optional[Dict[str, float]]:
+        """Per-equation energy-scaled relative residuals for ``vor``, ``div``, ``T``, ``pi``."""
+        if (
+            self.vor_rel_residual is None
+            or self.div_rel_residual is None
+            or self.T_rel_residual is None
+            or self.pi_rel_residual is None
+        ):
+            return None
+        return {
+            "vor": self.vor_rel_residual,
+            "div": self.div_rel_residual,
+            "T": self.T_rel_residual,
+            "pi": self.pi_rel_residual,
+        }
 
     @classmethod
-    def from_c(cls, c_info: OpenLBMSolveInfo) -> "SolveInfo":
+    def from_c(
+        cls,
+        c_info: OpenLBMSolveInfo,
+        diag: Optional[OpenLBMResidualDiagnostics] = None,
+    ) -> "SolveInfo":
+        if diag is None:
+            return cls(
+                converged=bool(c_info.converged),
+                iterations=int(c_info.iterations),
+                matvecs=int(c_info.matvecs),
+                rel_residual=float(c_info.rel_residual),
+                abs_residual=float(c_info.abs_residual),
+                elapsed_sec=float(c_info.elapsed_sec),
+            )
         return cls(
             converged=bool(c_info.converged),
             iterations=int(c_info.iterations),
@@ -51,6 +107,16 @@ class SolveInfo:
             rel_residual=float(c_info.rel_residual),
             abs_residual=float(c_info.abs_residual),
             elapsed_sec=float(c_info.elapsed_sec),
+            unscaled_rel_residual=float(diag.rel_unscaled),
+            unscaled_abs_residual=float(diag.abs_unscaled),
+            vor_rel_residual=float(diag.rel_scaled_vor),
+            div_rel_residual=float(diag.rel_scaled_div),
+            T_rel_residual=float(diag.rel_scaled_T),
+            pi_rel_residual=float(diag.rel_scaled_pi),
+            vor_abs_residual=float(diag.abs_scaled_vor),
+            div_abs_residual=float(diag.abs_scaled_div),
+            T_abs_residual=float(diag.abs_scaled_T),
+            pi_abs_residual=float(diag.abs_scaled_pi),
         )
 
 
@@ -383,6 +449,44 @@ class DryLBM:
         self._check(self._lib.openlbm_apply_operator(h, xp, y.ctypes.data_as(_DOUBLE_P)))
         return y
 
+    def _compute_residual_diagnostics_c(
+        self,
+        f_spec: np.ndarray,
+        x_spec: np.ndarray,
+    ) -> OpenLBMResidualDiagnostics:
+        h = self._require_handle()
+        fa, fp = _as_c_double(f_spec, (self.state_size,))
+        xa, xp = _as_c_double(x_spec, (self.state_size,))
+        c_diag = OpenLBMResidualDiagnostics()
+        self._check(
+            self._lib.openlbm_compute_residual_diagnostics(
+                h, fp, xp, ctypes.byref(c_diag)
+            )
+        )
+        return c_diag
+
+    def compute_residual_diagnostics(
+        self,
+        f_spec: np.ndarray,
+        x_spec: np.ndarray,
+    ) -> Dict[str, float]:
+        """Compute total and per-equation energy-scaled plus unscaled residual diagnostics."""
+        d = self._compute_residual_diagnostics_c(f_spec, x_spec)
+        return {
+            "rel_scaled": float(d.rel_scaled),
+            "abs_scaled": float(d.abs_scaled),
+            "rel_unscaled": float(d.rel_unscaled),
+            "abs_unscaled": float(d.abs_unscaled),
+            "rel_scaled_vor": float(d.rel_scaled_vor),
+            "rel_scaled_div": float(d.rel_scaled_div),
+            "rel_scaled_T": float(d.rel_scaled_T),
+            "rel_scaled_pi": float(d.rel_scaled_pi),
+            "abs_scaled_vor": float(d.abs_scaled_vor),
+            "abs_scaled_div": float(d.abs_scaled_div),
+            "abs_scaled_T": float(d.abs_scaled_T),
+            "abs_scaled_pi": float(d.abs_scaled_pi),
+        }
+
     def solve_steady_spec(
         self,
         f_spec: np.ndarray,
@@ -404,7 +508,8 @@ class DryLBM:
                 ctypes.byref(c_info),
             )
         )
-        return x, SolveInfo.from_c(c_info)
+        c_diag = self._compute_residual_diagnostics_c(fa, x)
+        return x, SolveInfo.from_c(c_info, c_diag)
 
     def solve_steady(
         self,
@@ -420,46 +525,23 @@ class DryLBM:
         solver: SolverType | str = SolverType.GMRES,
     ) -> Dict[str, Any]:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
-        h = self._require_handle()
-        solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
-        shape3 = (self.nlev, self.nlat, self.nlon)
-        shape2 = (self.nlat, self.nlon)
-        fva, fvp = _as_c_double(forcing_vor, shape3)
-        fda, fdp = _as_c_double(forcing_div, shape3)
-        fta, ftp = _as_c_double(forcing_T, shape3)
-        fpa, fpp = _as_c_double(forcing_ps, shape2)
-
-        u = np.empty(shape3, dtype=np.float64)
-        v = np.empty(shape3, dtype=np.float64)
-        vor = np.empty(shape3, dtype=np.float64)
-        div = np.empty(shape3, dtype=np.float64)
-        T = np.empty(shape3, dtype=np.float64)
-        ps = np.empty(shape2, dtype=np.float64)
-        c_info = OpenLBMSolveInfo()
-
-        self._check(
-            self._lib.openlbm_solve_steady_grid(
-                h,
-                fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                float(tol), int(max_iter), int(restart), int(solver_enum),
-                u.ctypes.data_as(_DOUBLE_P),
-                v.ctypes.data_as(_DOUBLE_P),
-                vor.ctypes.data_as(_DOUBLE_P),
-                div.ctypes.data_as(_DOUBLE_P),
-                T.ctypes.data_as(_DOUBLE_P),
-                ps.ctypes.data_as(_DOUBLE_P),
-                ctypes.byref(c_info),
-            )
+        f_spec = self.state_grid_to_spec(
+            vor=forcing_vor,
+            div=forcing_div,
+            T=forcing_T,
+            ps=forcing_ps,
+            ps_is_pa=forcing_ps_is_pa,
         )
-        return {
-            "u": u,
-            "v": v,
-            "vor": vor,
-            "div": div,
-            "T": T,
-            "ps": ps,
-            "info": SolveInfo.from_c(c_info),
-        }
+        x_spec, info = self.solve_steady_spec(
+            f_spec,
+            tol=tol,
+            max_iter=max_iter,
+            restart=restart,
+            solver=solver,
+        )
+        grid_out = self.state_spec_to_grid(x_spec)
+        grid_out["info"] = info
+        return grid_out
 
     def integrate_spec(
         self,
@@ -710,6 +792,21 @@ class DryLBM:
                     "elapsed_sec": float(info.elapsed_sec),
                 }
             )
+            optional_residuals = {
+                "unscaled_rel_residual": info.unscaled_rel_residual,
+                "unscaled_abs_residual": info.unscaled_abs_residual,
+                "vor_rel_residual": info.vor_rel_residual,
+                "div_rel_residual": info.div_rel_residual,
+                "T_rel_residual": info.T_rel_residual,
+                "pi_rel_residual": info.pi_rel_residual,
+                "vor_abs_residual": info.vor_abs_residual,
+                "div_abs_residual": info.div_abs_residual,
+                "T_abs_residual": info.T_abs_residual,
+                "pi_abs_residual": info.pi_abs_residual,
+            }
+            for key, val in optional_residuals.items():
+                if val is not None:
+                    meta[key] = float(val)
         return meta
 
     def to_netcdf(

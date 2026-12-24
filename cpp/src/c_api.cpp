@@ -549,6 +549,22 @@ int openlbm_solve_steady_spec(
     }
 }
 
+int openlbm_compute_residual_diagnostics(
+    const OpenLBMHandle* h,
+    const double* f_spec,
+    const double* x_spec,
+    OpenLBMResidualDiagnostics* diag
+) {
+    if (!h || !f_spec || !x_spec || !diag) return set_err(h, "null pointer");
+    clear_err(h);
+    try {
+        openlbm::compute_residual_diagnostics(h->grid, *h->op, f_spec, x_spec, diag);
+        return 0;
+    } catch (const std::exception& e) {
+        return set_err(h, e.what());
+    }
+}
+
 int openlbm_solve_steady_grid(
     const OpenLBMHandle* h,
     const double* f_vor,

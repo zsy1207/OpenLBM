@@ -37,8 +37,21 @@ void solve_bicgstab(
 );
 
 /**
+ * Compute per-equation energy-scaled residuals (vor, div, T, pi) and unscaled
+ * Euclidean 2-norm residuals for L(x) + f = 0.
+ */
+void compute_residual_diagnostics(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    const double* x_spec,
+    OpenLBMResidualDiagnostics* diag
+);
+
+/**
  * Time integration for dx/dt = L(x) + f over nsteps steps of size dt [s].
  * Supports OPENLBM_SCHEME_SEMI_IMPLICIT (IMEX Crank-Nicolson) and OPENLBM_SCHEME_RK4.
+ * Note: trailing abs_residual and rel_residual in info use the raw (unscaled) Euclidean 2-norm.
  */
 void integrate_time(
     const Grid& grid,

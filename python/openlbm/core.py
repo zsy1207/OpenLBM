@@ -62,6 +62,25 @@ class OpenLBMSolveInfo(ctypes.Structure):
     ]
 
 
+class OpenLBMResidualDiagnostics(ctypes.Structure):
+    """C ABI mirror of ``struct OpenLBMResidualDiagnostics`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("rel_scaled", ctypes.c_double),
+        ("abs_scaled", ctypes.c_double),
+        ("rel_unscaled", ctypes.c_double),
+        ("abs_unscaled", ctypes.c_double),
+        ("rel_scaled_vor", ctypes.c_double),
+        ("rel_scaled_div", ctypes.c_double),
+        ("rel_scaled_T", ctypes.c_double),
+        ("rel_scaled_pi", ctypes.c_double),
+        ("abs_scaled_vor", ctypes.c_double),
+        ("abs_scaled_div", ctypes.c_double),
+        ("abs_scaled_T", ctypes.c_double),
+        ("abs_scaled_pi", ctypes.c_double),
+    ]
+
+
 def find_library() -> Path:
     """Locate ``libopenlbm.so`` via ``OPENLBM_LIB``, build dir, or package dir."""
     env_lib = os.environ.get("OPENLBM_LIB")
@@ -122,6 +141,7 @@ class OpenLBMLib:
         c_cp = ctypes.c_char_p
         cfg_p = ctypes.POINTER(OpenLBMConfig)
         info_p = ctypes.POINTER(OpenLBMSolveInfo)
+        diag_p = ctypes.POINTER(OpenLBMResidualDiagnostics)
 
         # Lifecycle & metadata
         lib.openlbm_default_config.argtypes = [cfg_p, c_i, c_i]
@@ -198,6 +218,9 @@ class OpenLBMLib:
 
         lib.openlbm_solve_steady_spec.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_p]
         lib.openlbm_solve_steady_spec.restype = c_i
+
+        lib.openlbm_compute_residual_diagnostics.argtypes = [c_vp, c_dp, c_dp, diag_p]
+        lib.openlbm_compute_residual_diagnostics.restype = c_i
 
         lib.openlbm_solve_steady_grid.argtypes = [
             c_vp,
