@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 
 namespace openlbm {
@@ -33,9 +34,28 @@ struct Config {
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
 
-    void populate_default_damping();
-    static Config make_default(int truncation, int nlev);
+    OPENLBM_API void populate_default_damping();
+    OPENLBM_API static Config make_default(int truncation, int nlev);
+    OPENLBM_API static void apply_experimental_weak_ft_damping(Config& cfg);
+    OPENLBM_API static Config make_experimental_weak_ft(int truncation, int nlev);
 };
+
+/**
+ * Populate experimental weak free-tropospheric linear damping profiles [s^-1]
+ * and biharmonic diffusion e-folding time (21600 s = 6 h) for a given sigma vector.
+ *
+ * Uses piecewise-linear interpolation in damping timescale tau(sigma) across
+ * explicit knots (30 d free troposphere, 15/5/1 d PBL transition, 0.5-15 d
+ * stratospheric sponge). This is an experimental profile and does not claim
+ * equivalence with Watanabe & Kimoto (2000, QJRMS Appendix B).
+ */
+OPENLBM_API void fill_experimental_weak_ft_damping_profiles(
+    const std::vector<double>& sigma,
+    std::vector<double>& rayleigh_vor,
+    std::vector<double>& rayleigh_div,
+    std::vector<double>& newtonian_T,
+    double& hdiff_efold_sec
+);
 
 /**
  * Contiguous spectral state vector for dry LBM perturbations:
@@ -74,13 +94,16 @@ using Forcing = State;
  * Precomputed 3D (or resting/zonal-mean) basic state in SoA grid + spectral layout.
  * All horizontal 3D grid arrays have shape [nlev, nlat, nlon] (C-contiguous).
  * All 2D grid arrays have shape [nlat, nlon].
+ *
+ * Note: The C++ struct layout of BasicState is not ABI-stable across releases;
+ * downstream C++ consumers must recompile against matching headers when
+ * upgrading libopenlbm (or link against the opaque C ABI in c_api.hpp).
  */
 struct BasicState {
     bool is_rest = true;  // Fast-path flag: u=0, v=0, T=T0(sigma), ps=const
 
     // Reference horizontally uniform profiles (global area-weighted mean of basic state)
     std::vector<double> T0;        // [nlev] reference temperature T0(sigma) [K]
-    std::vector<double> dT0_dsig;  // [nlev] vertical static stability term (unused directly if explicit)
     std::vector<double> omega_bar; // [nlev] global-mean solid-body angular velocity [s^-1]
     double ps0 = 100000.0;         // Global-mean surface pressure [Pa]
 
@@ -110,8 +133,8 @@ struct BasicState {
     std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
     std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
 
-    void allocate(const Grid& g);
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API void allocate(const Grid& g);
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 };
 
 }  // namespace openlbm

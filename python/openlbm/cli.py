@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import math
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .io import is_grib_path, read_grib, read_netcdf, write_grib, write_netcdf
-from .model import DryLBM
+from .model import DryLBM, _INT32_MAX
 
 
 def _positive_finite_float(value: str) -> float:
@@ -22,6 +22,21 @@ def _positive_finite_float(value: str) -> float:
     if not math.isfinite(val) or val <= 0.0:
         raise argparse.ArgumentTypeError(f"must be a finite positive number, got {value!r}")
     return val
+
+
+def _c_int_range(min_value: int, max_value: int = _INT32_MAX) -> Callable[[str], int]:
+    def _parse(value: str) -> int:
+        try:
+            val = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+        if val < min_value or val > max_value:
+            raise argparse.ArgumentTypeError(
+                f"must be an integer in [{min_value}, {max_value}], got {value!r}"
+            )
+        return val
+
+    return _parse
 
 
 def _read_any(path: Path):
@@ -68,6 +83,12 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
+    subparser.add_argument(
+        "--damping-preset",
+        choices=["default", "experimental_weak_ft"],
+        default="default",
+        help="Linear damping and hyper-diffusion preset (default or experimental_weak_ft)",
+    )
 
 
 def _open_model(
@@ -75,6 +96,7 @@ def _open_model(
     truncation: int | None,
     nlev: int | None,
     num_threads: int,
+    damping_preset: str = "default",
 ) -> DryLBM:
     if basic_state is not None:
         if nlev is not None:
@@ -83,12 +105,23 @@ def _open_model(
                 "vertical levels are taken from the basic state file"
             )
         if is_grib_path(basic_state):
-            return DryLBM.from_grib(basic_state, truncation=truncation, num_threads=num_threads)
-        return DryLBM.from_netcdf(basic_state, truncation=truncation, num_threads=num_threads)
+            return DryLBM.from_grib(
+                basic_state,
+                truncation=truncation,
+                num_threads=num_threads,
+                damping_preset=damping_preset,
+            )
+        return DryLBM.from_netcdf(
+            basic_state,
+            truncation=truncation,
+            num_threads=num_threads,
+            damping_preset=damping_preset,
+        )
     return DryLBM(
         truncation=21 if truncation is None else truncation,
         nlev=20 if nlev is None else nlev,
         num_threads=num_threads,
+        damping_preset=damping_preset,
     )
 
 
@@ -120,7 +153,13 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd in ("solve", "integrate"):
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+        with _open_model(
+            args.basic_state,
+            args.truncation,
+            args.nlev,
+            args.threads,
+            damping_preset=args.damping_preset,
+        ) as model:
             forcing = model.read_forcing(args.forcing)
             if args.cmd == "solve":
                 res = model.solve_steady(
@@ -187,8 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     _add_model_run_args(p_solve)
     p_solve.add_argument("--solver", choices=["gmres", "bicgstab"], default="gmres")
     p_solve.add_argument("--tol", type=_positive_finite_float, default=1e-8)
-    p_solve.add_argument("--max-iter", type=int, default=200)
-    p_solve.add_argument("--restart", type=int, default=30, help="GMRES Krylov restart size")
+    p_solve.add_argument("--max-iter", type=_c_int_range(1), default=200)
+    p_solve.add_argument("--restart", type=_c_int_range(1), default=30, help="GMRES Krylov restart size")
     p_solve.add_argument(
         "--allow-nonconverged",
         action="store_true",
@@ -199,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
     _add_model_run_args(p_int)
     p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
-    p_int.add_argument("--nsteps", type=int, default=48, help="Number of time steps")
+    p_int.add_argument("--nsteps", type=_c_int_range(0), default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
 
     p_conv = sub.add_parser("convert", help="Convert between NetCDF4 and GRIB2")

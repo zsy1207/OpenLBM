@@ -34,6 +34,11 @@ MAX_NLEV = 4096
 MAX_NLAT = 16384
 MAX_NLON = 32768
 
+# Maximum angular discrepancy (degrees) allowed when matching input longitudes
+# to the model's [0, 360) grid. Large enough for GRIB2 microdegree quantization
+# (< 1e-3 deg) while tight enough to reject half-grid offsets (0.5 * 360 / nlon).
+_LON_MATCH_TOL_DEG = 1e-3
+
 
 def _require_int(value: Any, name: str) -> int:
     if isinstance(value, bool):
@@ -93,6 +98,15 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
     return t_val, k_val, lat_val, lon_val
 
 
+def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
+    if arr is None:
+        return None
+    a = np.asarray(arr, dtype=np.float64)
+    if a.ndim != 1:
+        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {a.shape}")
+    return a
+
+
 def _as_c_double(
     arr: np.ndarray | None,
     expected_shape: tuple[int, ...] | None = None,
@@ -149,6 +163,17 @@ class DryLBM:
         Number of longitudes, power of 2 (0 = automatic).
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
+    damping_preset : {"default", "experimental_weak_ft"}, default "default"
+        Named linear damping and biharmonic diffusion preset. ``"default"``
+        preserves OpenLBM's standard 20-day momentum / 15-day thermal / 24-hour
+        biharmonic defaults. ``"experimental_weak_ft"`` applies an experimental
+        weak free-tropospheric profile via piecewise-linear interpolation in
+        damping timescale ``tau(sigma)`` across explicit knots (0.5 d at
+        ``sigma <= 0.010``, 1/5/15 d stratospheric ramp, 30 d for
+        ``0.059 <= sigma <= 0.650``, 15 d at ``0.74468``, 5 d at ``0.82977``,
+        1 d for ``sigma >= 0.899``) with 6-hour (21600 s) biharmonic diffusion;
+        it does not claim equivalence with Watanabe & Kimoto (2000, Appendix B).
+        Explicit damping arguments override the selected preset.
     hdiff_order : int, optional
         Hyper-diffusion order ``p`` in ``-nu * (n(n+1)/a^2)^p``.
     hdiff_efold_sec : float, optional
@@ -169,6 +194,7 @@ class DryLBM:
         nlat: int = 0,
         nlon: int = 0,
         sigma: np.ndarray | None = None,
+        damping_preset: str = "default",
         hdiff_order: int | None = None,
         hdiff_efold_sec: float | None = None,
         rayleigh_vor: np.ndarray | None = None,
@@ -182,6 +208,17 @@ class DryLBM:
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
         if hdiff_order is not None:
             hdiff_order = _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
+        if not isinstance(damping_preset, str):
+            raise ValueError(
+                f"Unknown damping_preset {damping_preset!r}; "
+                "expected 'default' or 'experimental_weak_ft'"
+            )
+        preset = damping_preset.lower()
+        if preset not in ("default", "experimental_weak_ft"):
+            raise ValueError(
+                f"Unknown damping_preset {damping_preset!r}; "
+                "expected 'default' or 'experimental_weak_ft'"
+            )
 
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
@@ -196,10 +233,42 @@ class DryLBM:
 
         # Keep numpy buffers alive during openlbm_create
         _keep = []
+        sigma_ptr = _DOUBLE_P()
         if sigma is not None:
-            a, p = _as_c_double(sigma, (nlev,), "sigma")
+            a, sigma_ptr = _as_c_double(sigma, (nlev,), "sigma")
             _keep.append(a)
-            cfg.sigma = p
+            cfg.sigma = sigma_ptr
+
+        if preset == "experimental_weak_ft":
+            preset_fn = self._core.get_experimental_weak_ft_damping_profiles_fn()
+            if preset_fn is None:
+                raise RuntimeError(
+                    "damping_preset='experimental_weak_ft' requires a libopenlbm.so "
+                    "exporting 'openlbm_experimental_weak_ft_damping_profiles'; "
+                    "rebuild the native library (e.g. `make`) or use damping_preset='default'"
+                )
+            p_r_vor = np.empty(int(nlev), dtype=np.float64)
+            p_r_div = np.empty(int(nlev), dtype=np.float64)
+            p_n_T = np.empty(int(nlev), dtype=np.float64)
+            p_hdiff = ctypes.c_double(0.0)
+            rc = preset_fn(
+                int(nlev),
+                sigma_ptr,
+                p_r_vor.ctypes.data_as(_DOUBLE_P),
+                p_r_div.ctypes.data_as(_DOUBLE_P),
+                p_n_T.ctypes.data_as(_DOUBLE_P),
+                ctypes.byref(p_hdiff),
+            )
+            if rc != 0:
+                raise ValueError(
+                    f"Failed to build experimental_weak_ft damping profiles for nlev={nlev}"
+                )
+            _keep.extend([p_r_vor, p_r_div, p_n_T])
+            cfg.rayleigh_vor = p_r_vor.ctypes.data_as(_DOUBLE_P)
+            cfg.rayleigh_div = p_r_div.ctypes.data_as(_DOUBLE_P)
+            cfg.newtonian_T = p_n_T.ctypes.data_as(_DOUBLE_P)
+            cfg.hdiff_efold_sec = p_hdiff.value
+
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
@@ -249,6 +318,8 @@ class DryLBM:
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
         self.num_threads = int(num_threads)
+        self.damping_preset = preset
+        self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
 
         self.lat = np.empty(self.nlat, dtype=np.float64)
         self.lon = np.empty(self.nlon, dtype=np.float64)
@@ -524,13 +595,15 @@ class DryLBM:
     ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_solve_steady_spec(
                 h, fp, x.ctypes.data_as(_DOUBLE_P),
-                float(tol), int(max_iter), int(restart), int(solver_enum),
+                float(tol), max_iter, restart, int(solver_enum),
                 ctypes.byref(c_info),
             )
         )
@@ -552,6 +625,8 @@ class DryLBM:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
@@ -562,7 +637,7 @@ class DryLBM:
             self._lib.openlbm_solve_steady_grid(
                 h,
                 fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                float(tol), int(max_iter), int(restart), int(solver_enum),
+                float(tol), max_iter, restart, int(solver_enum),
                 *out_ptrs,
                 ctypes.byref(c_info),
             )
@@ -580,13 +655,14 @@ class DryLBM:
     ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_integrate_spec(
-                h, x0p, fp, float(dt), int(nsteps), int(scheme_enum),
+                h, x0p, fp, float(dt), nsteps, int(scheme_enum),
                 x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info),
             )
         )
@@ -607,6 +683,7 @@ class DryLBM:
         """Integrate ``dx/dt = L(x) + f`` from zero initial perturbation on the grid."""
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
@@ -617,7 +694,7 @@ class DryLBM:
             self._lib.openlbm_integrate_grid(
                 h,
                 fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                float(dt), int(nsteps), int(scheme_enum),
+                float(dt), nsteps, int(scheme_enum),
                 *out_ptrs,
                 ctypes.byref(c_info),
             )
@@ -637,17 +714,44 @@ class DryLBM:
         **kwargs: Any,
     ) -> DryLBM:
         fields = data["fields"]
-        sigma = data.get("sigma")
-        lat = data.get("lat")
-        lon = data.get("lon")
-        nlev = len(sigma) if sigma is not None else next(
-            (a.shape[0] for a in fields.values() if a.ndim == 3), 20
+        sigma = _validate_1d_coord(data.get("sigma"), "sigma")
+        lat = _validate_1d_coord(data.get("lat"), "lat")
+        lon = _validate_1d_coord(data.get("lon"), "lon")
+
+        lower_map = {k.lower(): k for k in fields}
+
+        def _select_key(*names: str) -> str | None:
+            for nm in names:
+                key = nm if nm in fields else lower_map.get(nm.lower())
+                if key is not None:
+                    return key
+            return None
+
+        selected: dict[str, np.ndarray] = {}
+        for target_name, aliases in (
+            ("u", ("u", "uwind", "uwnd")),
+            ("v", ("v", "vwind", "vwnd")),
+            ("T", ("T", "t", "temp", "temperature")),
+            ("ps", ("ps", "sp", "pres", "surface_pressure")),
+        ):
+            key = _select_key(*aliases)
+            if key is not None:
+                arr = np.asarray(fields[key], dtype=np.float64)
+                if arr.ndim not in (2, 3):
+                    raise ValueError(
+                        f"Field '{key}' must be 2D or 3D, got shape {arr.shape}"
+                    )
+                selected[target_name] = arr
+
+        infer_arrays = tuple(selected.values()) if selected else tuple(fields.values())
+        nlev = int(sigma.shape[0]) if sigma is not None else next(
+            (int(a.shape[0]) for a in infer_arrays if getattr(a, "ndim", None) == 3), 20
         )
-        nlat = len(lat) if lat is not None else next(
-            (a.shape[-2] for a in fields.values()), 32
+        nlat = int(lat.shape[0]) if lat is not None else next(
+            (int(a.shape[-2]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 32
         )
-        nlon = len(lon) if lon is not None else next(
-            (a.shape[-1] for a in fields.values()), 64
+        nlon = int(lon.shape[0]) if lon is not None else next(
+            (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
         )
         if truncation is None:
             # Standard Gaussian grid rule: T21 -> 32x64, T42 -> 64x128
@@ -656,11 +760,11 @@ class DryLBM:
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma_input = (
             sigma is not None
-            and len(sigma) >= 2
+            and sigma.shape[0] >= 2
             and float(sigma[0]) < float(sigma[-1])
         )
         sigma_ordered = (
-            np.ascontiguousarray(np.asarray(sigma, dtype=np.float64)[::-1])
+            np.ascontiguousarray(sigma[::-1])
             if flip_sigma_input
             else sigma
         )
@@ -674,34 +778,20 @@ class DryLBM:
             **kwargs,
         )
 
-        lower_map = {k.lower(): k for k in fields}
-
-        def _select_key(*names: str) -> str | None:
-            for nm in names:
-                key = nm if nm in fields else lower_map.get(nm.lower())
-                if key is not None:
-                    return key
-            return None
-
-        selected: dict[str, Any] = {}
-        for target_name, aliases in (
-            ("u", ("u", "uwind", "uwnd")),
-            ("v", ("v", "vwind", "vwnd")),
-            ("T", ("T", "t", "temp", "temperature")),
-            ("ps", ("ps", "sp", "pres", "surface_pressure")),
-        ):
-            key = _select_key(*aliases)
-            if key is not None:
-                selected[target_name] = fields[key]
-
         if selected:
-            oriented = model._orient_field_mapping(selected, sigma=sigma, lat=lat)
-            model.set_basic_state(
-                u=oriented.get("u"),
-                v=oriented.get("v"),
-                T=oriented.get("T"),
-                ps=oriented.get("ps"),
-            )
+            try:
+                oriented = model._orient_field_mapping(
+                    selected, sigma=sigma, lat=lat, lon=lon
+                )
+                model.set_basic_state(
+                    u=oriented.get("u"),
+                    v=oriented.get("v"),
+                    T=oriented.get("T"),
+                    ps=oriented.get("ps"),
+                )
+            except BaseException:
+                model.close()
+                raise
         return model
 
     @classmethod
@@ -737,25 +827,91 @@ class DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
         return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
 
+    def _resolve_longitude_permutation(
+        self, lon: np.ndarray | None
+    ) -> np.ndarray | None:
+        if lon is None:
+            return None
+
+        lon_arr = np.asarray(lon, dtype=np.float64)
+        if lon_arr.ndim != 1:
+            raise ValueError(
+                f"Expected 1D longitude coordinate, got shape {lon_arr.shape}"
+            )
+        if len(lon_arr) != self.nlon:
+            raise ValueError(
+                f"Longitude coordinate length {len(lon_arr)} does not match model nlon={self.nlon}"
+            )
+        if not np.all(np.isfinite(lon_arr)):
+            raise ValueError(
+                "Longitude coordinate contains non-finite (NaN or Inf) values"
+            )
+
+        dlon = 360.0 / self.nlon
+        tol = min(_LON_MATCH_TOL_DEG, 0.25 * dlon)
+
+        def _wrap_360(angles: np.ndarray) -> np.ndarray:
+            wrapped = np.mod(angles, 360.0)
+            wrapped = np.where((360.0 - wrapped) <= tol, 0.0, wrapped)
+            return np.where(wrapped == 0.0, 0.0, wrapped)
+
+        target_lon = _wrap_360(np.asarray(self.lon, dtype=np.float64))
+        wrapped_in = _wrap_360(lon_arr)
+
+        order_in = np.argsort(wrapped_in, kind="stable")
+        sorted_in = wrapped_in[order_in]
+        if self.nlon > 1:
+            gaps = np.diff(sorted_in)
+            wrap_gap = 360.0 - sorted_in[-1] + sorted_in[0]
+            if np.any(gaps <= tol) or wrap_gap <= tol:
+                raise ValueError(
+                    "Longitude coordinate contains duplicate wrapped longitudes "
+                    f"(within {tol:.3e} deg tolerance)"
+                )
+
+        order_target = np.argsort(target_lon, kind="stable")
+        inv_target = np.empty_like(order_target)
+        inv_target[order_target] = np.arange(self.nlon)
+        perm = order_in[inv_target]
+
+        diff = np.abs(((lon_arr[perm] - target_lon + 180.0) % 360.0) - 180.0)
+        max_diff = float(np.max(diff))
+        if max_diff > tol:
+            raise ValueError(
+                f"Input longitude grid does not match model [0, 360) grid within "
+                f"{tol:.3e} deg tolerance (max deviation {max_diff:.6g} deg; "
+                f"dlon={dlon:.6g} deg)"
+            )
+
+        if np.array_equal(perm, np.arange(self.nlon)):
+            return None
+        return perm
+
     def _orient_field_mapping(
         self,
         fields: Mapping[str, Any],
         *,
         sigma: np.ndarray | None,
         lat: np.ndarray | None,
+        lon: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
+        sigma_arr = _validate_1d_coord(sigma, "sigma")
+        lat_arr = _validate_1d_coord(lat, "lat")
         flip_sigma = (
-            sigma is not None
-            and len(sigma) >= 2
+            sigma_arr is not None
+            and sigma_arr.shape[0] >= 2
             and self.nlev >= 2
-            and (float(sigma[0]) < float(sigma[-1])) != (float(self.sigma[0]) < float(self.sigma[-1]))
+            and (float(sigma_arr[0]) < float(sigma_arr[-1]))
+            != (float(self.sigma[0]) < float(self.sigma[-1]))
         )
         flip_lat = (
-            lat is not None
-            and len(lat) >= 2
+            lat_arr is not None
+            and lat_arr.shape[0] >= 2
             and self.nlat >= 2
-            and (float(lat[0]) < float(lat[-1])) != (float(self.lat[0]) < float(self.lat[-1]))
+            and (float(lat_arr[0]) < float(lat_arr[-1]))
+            != (float(self.lat[0]) < float(self.lat[-1]))
         )
+        lon_perm = self._resolve_longitude_permutation(lon)
         oriented: dict[str, np.ndarray] = {}
         for name, val in fields.items():
             arr = np.asarray(val, dtype=np.float64)
@@ -763,6 +919,13 @@ class DryLBM:
                 arr = np.flip(arr, axis=0)
             if flip_lat and arr.ndim >= 2:
                 arr = np.flip(arr, axis=-2)
+            if lon_perm is not None and arr.ndim >= 2:
+                if arr.shape[-1] != self.nlon:
+                    raise ValueError(
+                        f"Field '{name}' longitude axis size {arr.shape[-1]} "
+                        f"does not match model nlon={self.nlon}"
+                    )
+                arr = np.take(arr, lon_perm, axis=-1)
             oriented[name] = np.ascontiguousarray(arr)
         return oriented
 
@@ -772,6 +935,7 @@ class DryLBM:
             data["fields"],
             sigma=data.get("sigma"),
             lat=data.get("lat"),
+            lon=data.get("lon"),
         )
 
     def read_forcing(self, path: str | Path) -> dict[str, np.ndarray | None]:
@@ -779,12 +943,16 @@ class DryLBM:
         p = Path(path)
         data = read_grib(p) if is_grib_path(p) else read_netcdf(p)
         fields = self.orient_fields(data)
-        return {
+        result = {
             "forcing_vor": fields.get("forcing_vor", fields.get("vor")),
             "forcing_div": fields.get("forcing_div", fields.get("div")),
             "forcing_T": fields.get("forcing_T", fields.get("T")),
             "forcing_ps": fields.get("forcing_ps", fields.get("ps")),
         }
+        for name, arr in result.items():
+            if arr is not None and arr.ndim not in (2, 3):
+                raise ValueError(f"Field '{name}' must be 2D or 3D, got shape {arr.shape}")
+        return result
 
     def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()

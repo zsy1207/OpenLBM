@@ -23,34 +23,170 @@ def _resolve_library_path() -> Path:
     return REPO_ROOT / "build" / "libopenlbm.so"
 
 
-def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
-    """Verify downstream C++ translation units can use State, LinearOperator, Grid, and SpectralTransform wrappers."""
+def _find_ctest_binary(target_name: str, build_dir: Path | None = None) -> Path | None:
+    root = build_dir if build_dir is not None else (REPO_ROOT / "build")
+    exe_name = f"{target_name}.exe" if sys.platform == "win32" else target_name
+    candidates = [
+        root / "Release" / exe_name,
+        root / exe_name,
+        root / "RelWithDebInfo" / exe_name,
+        root / "Debug" / exe_name,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _run_cpp_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
     if sys.platform == "win32":
-        pytest.skip("POSIX C++ shared-library linking test is not applicable to MSVC DLLs on Windows")
+        dll_dirs = [
+            str(exe_path.parent),
+            str(REPO_ROOT / "build" / "Release"),
+            str(REPO_ROOT / "build"),
+        ]
+        existing_path = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
+    return subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=30)
+
+
+def _build_ctest_target_with_cmake(target_name: str, tmp_path: Path) -> Path:
+    cmake = shutil.which("cmake")
+    assert cmake is not None, "cmake is required to build C++ tests when prebuilt CTest binaries are absent"
+    build_dir = tmp_path / "cmake_build"
+    cfg = subprocess.run(
+        [cmake, "-S", str(REPO_ROOT), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"],
+        capture_output=True,
+        text=True,
+    )
+    assert cfg.returncode == 0, f"CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
+    bld = subprocess.run(
+        [cmake, "--build", str(build_dir), "--config", "Release", "--target", target_name, "--parallel"],
+        capture_output=True,
+        text=True,
+    )
+    assert bld.returncode == 0, f"CMake build failed for {target_name}:\n{bld.stdout}\n{bld.stderr}"
+    exe_path = _find_ctest_binary(target_name, build_dir=build_dir)
+    assert exe_path is not None, f"Built target '{target_name}' not found under {build_dir}"
+    return exe_path
+
+
+def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
+    """Verify downstream C++ translation units can use State, LinearOperator, Grid, SpectralTransform, and solver APIs."""
+    prebuilt = _find_ctest_binary("cpp_api_compat_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt C++ compatibility test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ API compatibility tests passed." in run.stdout
+
+        prebuilt_static = _find_ctest_binary("cpp_api_compat_test_static")
+        if prebuilt_static is not None:
+            run_static = _run_cpp_binary(prebuilt_static)
+            assert run_static.returncode == 0, (
+                f"Prebuilt static C++ compatibility test binary failed ({prebuilt_static}):\n"
+                f"stderr:\n{run_static.stderr}\n"
+                f"stdout:\n{run_static.stdout}"
+            )
+            assert "All C++ API compatibility tests passed." in run_static.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake("cpp_api_compat_test", tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built C++ compatibility test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ API compatibility tests passed." in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake("cpp_api_compat_test", tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, f"CMake-built C++ test failed:\n{run.stdout}\n{run.stderr}"
+            assert "All C++ API compatibility tests passed." in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_src = REPO_ROOT / "tests" / "cpp_api_compat_test.cpp"
+    exe_path = tmp_path / "cpp_api_compat_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile downstream C++ compatibility test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"Downstream C++ compatibility test binary failed:\n"
+        f"stderr:\n{run.stderr}\n"
+        f"stdout:\n{run.stdout}"
+    )
+    assert "All C++ API compatibility tests passed." in run.stdout
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
+def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
+    """Under a strict 128 MiB RLIMIT_AS, T3L2 resting GMRES with restart=max_iter=1,000,000 and INT_MAX converges in 1 step."""
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
 
     lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run `make` first."
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
 
-    cpp_src = tmp_path / "downstream_cpp_compat.cpp"
-    exe_path = tmp_path / "downstream_cpp_compat"
+    cpp_src = tmp_path / "gmres_rlimit_test.cpp"
+    exe_path = tmp_path / "gmres_rlimit_test"
 
     cpp_src.write_text(
         r"""
 #include <cassert>
+#include <climits>
 #include <cmath>
-#include <cstddef>
-#include <iostream>
+#include <sys/resource.h>
 #include <vector>
 
 #include "openlbm/operator.hpp"
+#include "openlbm/solver.hpp"
 
 int main() {
     using namespace openlbm;
 
-    Config cfg = Config::make_default(7, 5);
+    // Enforce a strict 128 MiB virtual address-space limit for the entire solve
+    struct rlimit rl {};
+    rl.rlim_cur = 128ULL * 1024ULL * 1024ULL;
+    rl.rlim_max = 128ULL * 1024ULL * 1024ULL;
+    assert(setrlimit(RLIMIT_AS, &rl) == 0);
+
+    Config cfg = Config::make_default(3, 2);
     Grid grid = Grid::create(
         cfg.truncation,
         cfg.nlat,
@@ -76,98 +212,16 @@ int main() {
     LinearOperator op(grid, spec, cfg);
     op.set_basic_state(bs);
 
-    // State and Forcing wrappers + Grid offset helpers
-    State empty_state;
-    assert(empty_state.size() == 0);
+    std::vector<double> f(static_cast<std::size_t>(grid.state_size), 0.0);
+    f[static_cast<std::size_t>(grid.temp_offset(0))] = 1e-6;
+    std::vector<double> x(static_cast<std::size_t>(grid.state_size), 0.0);
 
-    State x(grid);
-    State y(grid);
-    Forcing f(grid);
-    assert(x.size() == static_cast<std::size_t>(grid.state_size));
-    assert(x.memory_bytes() >= x.size() * sizeof(double));
-
-    assert(grid.vor_offset(0) == 0);
-    assert(grid.div_offset(0) == grid.nlev * grid.nmodes);
-    assert(grid.temp_offset(0) == 2 * grid.nlev * grid.nmodes);
-    assert(grid.pi_offset() == 3 * grid.nlev * grid.nmodes);
-
-    assert(x.vor(0) == x.data.data() + grid.vor_offset(0));
-    assert(x.div(0) == x.data.data() + grid.div_offset(0));
-    assert(x.temp(0) == x.data.data() + grid.temp_offset(0));
-    assert(x.pi() == x.data.data() + grid.pi_offset());
-
-    const State& cx = x;
-    assert(cx.vor(0) == cx.data.data() + grid.vor_offset(0));
-    assert(cx.div(0) == cx.data.data() + grid.div_offset(0));
-    assert(cx.temp(0) == cx.data.data() + grid.temp_offset(0));
-    assert(cx.pi() == cx.data.data() + grid.pi_offset());
-
-    // Populate non-trivial perturbation and forcing
-    for (int k = 0; k < grid.nlev; ++k) {
-        x.vor(k)[1] = 1e-6 * (k + 1);
-        x.div(k)[1] = -5e-7 * (k + 1);
-        x.temp(k)[0] = 0.25 * (k + 1);
-        f.temp(k)[1] = 1e-5 * (k + 1);
-    }
-    x.pi()[1] = 1e-4;
-    f.pi()[1] = 2e-5;
-
-    // LinearOperator::apply(const State&, State&) matches raw-pointer apply()
-    op.apply(x, y);
-    std::vector<double> y_raw(static_cast<std::size_t>(grid.state_size), 0.0);
-    op.apply(x.data.data(), y_raw.data());
-    for (std::size_t i = 0; i < y.size(); ++i) {
-        assert(std::abs(y.data[i] - y_raw[i]) <= 1e-15);
-    }
-
-    // LinearOperator::apply_with_forcing(const State&, const State&, State&)
-    State y_forced(grid);
-    op.apply_with_forcing(x, f, y_forced);
-    for (std::size_t i = 0; i < y_forced.size(); ++i) {
-        assert(std::abs(y_forced.data[i] - (y.data[i] + f.data[i])) <= 1e-15);
-    }
-
-    // LinearOperator::apply_preconditioner(const State&, State&) matches raw-pointer overload
-    State z(grid);
-    op.apply_preconditioner(f, z);
-    std::vector<double> z_raw(static_cast<std::size_t>(grid.state_size), 0.0);
-    op.apply_preconditioner(f.data.data(), z_raw.data());
-    for (std::size_t i = 0; i < z.size(); ++i) {
-        assert(std::abs(z.data[i] - z_raw[i]) <= 1e-15);
-    }
-
-    // LinearOperator::hdiff_rate()
-    const auto& hdiff = op.hdiff_rate();
-    assert(hdiff.size() == static_cast<std::size_t>(grid.T + 1));
-    assert(hdiff[0] == 0.0);
-    assert(hdiff[static_cast<std::size_t>(grid.T)] > 0.0);
-
-    // State::zero()
-    y.zero();
-    for (double val : y.data) {
-        assert(val == 0.0);
-    }
-
-    // SpectralTransform::uv_to_vordiv_2d matches curl_div_2d
-    const std::size_t ngrid2d = static_cast<std::size_t>(grid.nlat) * grid.nlon;
-    std::vector<double> u_grid(ngrid2d, 0.0);
-    std::vector<double> v_grid(ngrid2d, 0.0);
-    for (int j = 0; j < grid.nlat; ++j) {
-        for (int i = 0; i < grid.nlon; ++i) {
-            const std::size_t idx = static_cast<std::size_t>(j) * grid.nlon + i;
-            u_grid[idx] = std::cos(grid.lat_rad[j]) * std::cos(grid.lon_rad[i]);
-            v_grid[idx] = std::cos(grid.lat_rad[j]) * std::sin(2.0 * grid.lon_rad[i]);
-        }
-    }
-    std::vector<double> vor1(static_cast<std::size_t>(grid.nmodes), 0.0);
-    std::vector<double> div1(static_cast<std::size_t>(grid.nmodes), 0.0);
-    std::vector<double> vor2(static_cast<std::size_t>(grid.nmodes), 0.0);
-    std::vector<double> div2(static_cast<std::size_t>(grid.nmodes), 0.0);
-    spec.uv_to_vordiv_2d(u_grid.data(), v_grid.data(), vor1.data(), div1.data());
-    spec.curl_div_2d(u_grid.data(), v_grid.data(), vor2.data(), div2.data());
-    for (std::size_t i = 0; i < vor1.size(); ++i) {
-        assert(std::abs(vor1[i] - vor2[i]) <= 1e-15);
-        assert(std::abs(div1[i] - div2[i]) <= 1e-15);
+    for (int restart : {30, 1000000, INT_MAX}) {
+        OpenLBMSolveInfo info{};
+        solve_gmres(grid, op, f.data(), x.data(), 1e-10, restart, restart, &info);
+        assert(info.converged == 1);
+        assert(info.iterations == 1);
+        assert(info.rel_residual < 1e-12);
     }
 
     return 0;
@@ -192,34 +246,97 @@ int main() {
     ]
     comp = subprocess.run(compile_cmd, capture_output=True, text=True)
     assert comp.returncode == 0, (
-        f"Failed to compile downstream C++ compatibility test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
+        f"Failed to compile C++ RLIMIT_AS regression test:\n"
+        f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
     )
 
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True)
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env)
     assert run.returncode == 0, (
-        f"Downstream C++ compatibility test binary failed:\n"
-        f"stderr:\n{run.stderr}\n"
-        f"stdout:\n{run.stdout}"
+        f"C++ 128 MiB RLIMIT_AS GMRES regression test failed:\n"
+        f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
+
+
+def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
+    """Verify SlabBasis::ensure_col releases failed slab attempts before retrying on metadata reserve OOM."""
+    prebuilt = _find_ctest_binary("cpp_slab_basis_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt SlabBasis OOM test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All SlabBasis OOM tests passed." in run.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake("cpp_slab_basis_test", tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built SlabBasis OOM test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All SlabBasis OOM tests passed." in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake("cpp_slab_basis_test", tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, f"CMake-built SlabBasis OOM test failed:\n{run.stdout}\n{run.stderr}"
+            assert "All SlabBasis OOM tests passed." in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    cpp_src = REPO_ROOT / "tests" / "cpp_slab_basis_test.cpp"
+    exe_path = tmp_path / "cpp_slab_basis_test"
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'src'}",
+        str(cpp_src),
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile SlabBasis OOM test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"SlabBasis OOM test binary failed:\n"
+        f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+    )
+    assert "All SlabBasis OOM tests passed." in run.stdout
 
 
 def test_cpp_batched_transforms_memory_and_zero_alloc_apply(tmp_path: Path) -> None:
-    """Verify C++ batched Legendre transforms vs 2D routines, memory_bytes(), and zero-alloc apply()."""
+    """Verify *_batch transforms across levels 1,2,3,4,5,7,8,9,20, odd/even T, both FFT radices,
+    padded grid_stride, nullptr outputs, 1 & 4 threads, memory_bytes(), and zero-alloc apply()."""
     if sys.platform == "win32":
-        pytest.skip("POSIX C++ shared-library linking test is not applicable to MSVC DLLs on Windows")
+        pytest.skip("Custom operator new + direct g++ link check runs on POSIX; MSVC headers tested separately")
+
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
 
     lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run `make` first."
+    if not lib_path.exists():
+        pytest.skip(f"Shared library not found at {lib_path}")
 
-    cpp_src = tmp_path / "downstream_batched_test.cpp"
-    exe_path = tmp_path / "downstream_batched_test"
-
+    cpp_src = tmp_path / "batched_spectral_test.cpp"
+    exe_path = tmp_path / "batched_spectral_test"
     cpp_src.write_text(
         r"""
 #include <atomic>
@@ -230,14 +347,29 @@ def test_cpp_batched_transforms_memory_and_zero_alloc_apply(tmp_path: Path) -> N
 #include <new>
 #include <vector>
 
+#include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
+#include "openlbm/spectral.hpp"
+#include "openlbm/state.hpp"
 
 namespace {
-
 std::atomic<bool> g_count_allocs{false};
 std::atomic<std::size_t> g_alloc_count{0};
+}  // namespace
 
-double rel_l2(const std::vector<double>& a, const std::vector<double>& b) {
+void* operator new(std::size_t sz) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) {
+        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    void* p = std::malloc(sz == 0 ? 1 : sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+static double rel_l2(const std::vector<double>& a, const std::vector<double>& b) {
     assert(a.size() == b.size());
     double num = 0.0;
     double den = 0.0;
@@ -246,46 +378,43 @@ double rel_l2(const std::vector<double>& a, const std::vector<double>& b) {
         num += d * d;
         den += b[i] * b[i];
     }
-    return std::sqrt(num) / (std::sqrt(den) + 1e-30);
-}
-
-}  // namespace
-
-void* operator new(std::size_t sz) {
-    if (g_count_allocs.load(std::memory_order_relaxed)) {
-        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
-    }
-    void* p = std::malloc(sz ? sz : 1);
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-
-void* operator new[](std::size_t sz) {
-    return ::operator new(sz);
-}
-
-void operator delete(void* p) noexcept {
-    std::free(p);
-}
-
-void operator delete[](void* p) noexcept {
-    std::free(p);
-}
-
-void operator delete(void* p, std::size_t) noexcept {
-    std::free(p);
-}
-
-void operator delete[](void* p, std::size_t) noexcept {
-    std::free(p);
+    return std::sqrt(num) / std::max(1e-30, std::sqrt(den));
 }
 
 int main() {
     using namespace openlbm;
 
-    const int level_counts[] = {1, 5, 20};
-    for (int K : level_counts) {
-        Config cfg = Config::make_default(21, K);
+    // 1. Verify levels 1,2,3,4,5,7,8,9,20 on T21 (odd T, pure radix-4 nlon=64)
+    //    plus odd/even T and both FFT radices (mixed radix-4/2 nlon=32 and pure radix-4 nlon=64).
+    struct Case {
+        int T;
+        int nlat;
+        int nlon;
+        int K;
+        bool test_padded_stride;
+    };
+    const Case cases[] = {
+        {21, 32, 64, 1, false},
+        {21, 32, 64, 2, false},
+        {21, 32, 64, 3, false},
+        {21, 32, 64, 4, false},
+        {21, 32, 64, 5, true},
+        {21, 32, 64, 7, false},
+        {21, 32, 64, 8, false},
+        {21, 32, 64, 9, true},
+        {21, 32, 64, 20, false},
+        // Odd T, odd log2 nlon (mixed radix-4 + radix-2)
+        {7, 12, 32, 9, true},
+        // Even T, odd log2 nlon (mixed radix-4 + radix-2)
+        {10, 16, 32, 9, true},
+        // Even T, even log2 nlon (pure radix-4)
+        {10, 16, 64, 9, true},
+    };
+
+    for (const auto& tc : cases) {
+        Config cfg = Config::make_default(tc.T, tc.K);
+        cfg.nlat = tc.nlat;
+        cfg.nlon = tc.nlon;
         Grid grid = Grid::create(
             cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
             cfg.sigma.data(), cfg.radius, cfg.omega,
@@ -293,53 +422,73 @@ int main() {
         );
         SpectralTransform spec(grid);
 
-        // Verify memory_bytes() accounts for preallocated panel scratch buffers
-        const std::size_t level_stride = static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) + 8;
-        const std::size_t min_panel_bytes = 8 * static_cast<std::size_t>(SpectralTransform::kVectorBatch) * level_stride * sizeof(double);
-        assert(spec.memory_bytes() > min_panel_bytes);
+        // Verify memory_bytes() accounts for batched panel buffers, Stockham FFT buffers, and c_pack
+        const std::size_t nh = static_cast<std::size_t>(grid.nlat / 2);
+        const std::size_t panel_sz =
+            static_cast<std::size_t>(SpectralTransform::kVectorBatch) *
+            (static_cast<std::size_t>(grid.T + 1) * nh + 8);
+        const std::size_t c_pack_sz =
+            8U * static_cast<std::size_t>((grid.T + 2) / 2 + 1) *
+            static_cast<std::size_t>(SpectralTransform::kVectorBatch);
+        const std::size_t fft_buf_sz = static_cast<std::size_t>(grid.nlon) * 4U;
+        const std::size_t min_one_slot_bytes =
+            (8U * panel_sz + 4U * fft_buf_sz + 2U * nh + c_pack_sz) * sizeof(double);
+        const std::size_t bytes_before = spec.memory_bytes();
+        assert(bytes_before >= min_one_slot_bytes);
 
+        const int K = tc.K;
         const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
         const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
 
-        std::vector<double> spec_in(static_cast<std::size_t>(K) * nm);
+        std::vector<double> s_in(static_cast<std::size_t>(K) * nm);
         std::vector<double> vor_in(static_cast<std::size_t>(K) * nm);
         std::vector<double> div_in(static_cast<std::size_t>(K) * nm);
-        for (std::size_t i = 0; i < spec_in.size(); ++i) {
-            spec_in[i] = std::sin(0.13 * static_cast<double>(i + 1));
-            vor_in[i] = 1e-5 * std::cos(0.17 * static_cast<double>(i + 1));
-            div_in[i] = 1e-6 * std::sin(0.23 * static_cast<double>(i + 1));
-        }
         for (int k = 0; k < K; ++k) {
+            for (std::size_t i = 0; i < nm; ++i) {
+                const double idx = static_cast<double>(k * 131 + static_cast<int>(i) + 1);
+                s_in[static_cast<std::size_t>(k) * nm + i] = std::sin(0.13 * idx);
+                vor_in[static_cast<std::size_t>(k) * nm + i] = 1e-5 * std::cos(0.17 * idx);
+                div_in[static_cast<std::size_t>(k) * nm + i] = 1e-6 * std::sin(0.23 * idx);
+            }
             vor_in[static_cast<std::size_t>(k) * nm] = 0.0;
             div_in[static_cast<std::size_t>(k) * nm] = 0.0;
         }
 
-        // s2g_batch vs s2g_2d
+        // s2g_batch & s2g_3d vs s2g_2d
         std::vector<double> g_batch(static_cast<std::size_t>(K) * n2d, 0.0);
+        std::vector<double> g_3d(static_cast<std::size_t>(K) * n2d, 0.0);
         std::vector<double> g_ref(static_cast<std::size_t>(K) * n2d, 0.0);
-        spec.s2g_batch(spec_in.data(), g_batch.data(), K);
+        spec.s2g_batch(s_in.data(), g_batch.data(), K);
+        spec.s2g_3d(s_in.data(), g_3d.data());
         for (int k = 0; k < K; ++k) {
-            spec.s2g_2d(spec_in.data() + static_cast<std::size_t>(k) * nm,
+            spec.s2g_2d(s_in.data() + static_cast<std::size_t>(k) * nm,
                         g_ref.data() + static_cast<std::size_t>(k) * n2d);
         }
         assert(rel_l2(g_batch, g_ref) < 1e-13);
+        assert(rel_l2(g_3d, g_ref) < 1e-13);
 
-        // g2s_batch vs g2s_2d
+        // g2s_batch & g2s_3d vs g2s_2d
         std::vector<double> s_batch(static_cast<std::size_t>(K) * nm, 0.0);
+        std::vector<double> s_3d(static_cast<std::size_t>(K) * nm, 0.0);
         std::vector<double> s_ref(static_cast<std::size_t>(K) * nm, 0.0);
         spec.g2s_batch(g_ref.data(), s_batch.data(), K);
+        spec.g2s_3d(g_ref.data(), s_3d.data());
         for (int k = 0; k < K; ++k) {
             spec.g2s_2d(g_ref.data() + static_cast<std::size_t>(k) * n2d,
                         s_ref.data() + static_cast<std::size_t>(k) * nm);
         }
         assert(rel_l2(s_batch, s_ref) < 1e-13);
+        assert(rel_l2(s_3d, s_ref) < 1e-13);
 
-        // vordiv_to_uv_batch vs vordiv_to_uv_2d
+        // vordiv_to_uv_batch & vordiv_to_uv_3d vs vordiv_to_uv_2d
         std::vector<double> u_batch(static_cast<std::size_t>(K) * n2d, 0.0);
         std::vector<double> v_batch(static_cast<std::size_t>(K) * n2d, 0.0);
+        std::vector<double> u_3d(static_cast<std::size_t>(K) * n2d, 0.0);
+        std::vector<double> v_3d(static_cast<std::size_t>(K) * n2d, 0.0);
         std::vector<double> u_ref(static_cast<std::size_t>(K) * n2d, 0.0);
         std::vector<double> v_ref(static_cast<std::size_t>(K) * n2d, 0.0);
         spec.vordiv_to_uv_batch(vor_in.data(), div_in.data(), u_batch.data(), v_batch.data(), K);
+        spec.vordiv_to_uv_3d(vor_in.data(), div_in.data(), u_3d.data(), v_3d.data());
         for (int k = 0; k < K; ++k) {
             spec.vordiv_to_uv_2d(
                 vor_in.data() + static_cast<std::size_t>(k) * nm,
@@ -350,13 +499,18 @@ int main() {
         }
         assert(rel_l2(u_batch, u_ref) < 1e-13);
         assert(rel_l2(v_batch, v_ref) < 1e-13);
+        assert(rel_l2(u_3d, u_ref) < 1e-13);
+        assert(rel_l2(v_3d, v_ref) < 1e-13);
 
-        // curl_div_batch vs curl_div_2d (both, div-only, curl-only, both-nullptr)
+        // curl_div_batch & uv_to_vordiv_3d vs curl_div_2d (all nullptr combinations)
         std::vector<double> c_batch(static_cast<std::size_t>(K) * nm, 0.0);
         std::vector<double> d_batch(static_cast<std::size_t>(K) * nm, 0.0);
+        std::vector<double> c_3d(static_cast<std::size_t>(K) * nm, 0.0);
+        std::vector<double> d_3d(static_cast<std::size_t>(K) * nm, 0.0);
         std::vector<double> c_ref(static_cast<std::size_t>(K) * nm, 0.0);
         std::vector<double> d_ref(static_cast<std::size_t>(K) * nm, 0.0);
         spec.curl_div_batch(u_ref.data(), v_ref.data(), c_batch.data(), d_batch.data(), K);
+        spec.uv_to_vordiv_3d(u_ref.data(), v_ref.data(), c_3d.data(), d_3d.data());
         for (int k = 0; k < K; ++k) {
             spec.curl_div_2d(
                 u_ref.data() + static_cast<std::size_t>(k) * n2d,
@@ -367,6 +521,8 @@ int main() {
         }
         assert(rel_l2(c_batch, c_ref) < 1e-13);
         assert(rel_l2(d_batch, d_ref) < 1e-13);
+        assert(rel_l2(c_3d, c_ref) < 1e-13);
+        assert(rel_l2(d_3d, d_ref) < 1e-13);
 
         std::vector<double> d_only(static_cast<std::size_t>(K) * nm, 0.0);
         spec.curl_div_batch(u_ref.data(), v_ref.data(), nullptr, d_only.data(), K);
@@ -377,11 +533,58 @@ int main() {
         assert(rel_l2(c_only, c_ref) < 1e-13);
 
         spec.curl_div_batch(u_ref.data(), v_ref.data(), nullptr, nullptr, K);
+        spec.uv_to_vordiv_3d(u_ref.data(), v_ref.data(), nullptr, nullptr);
+
+        // Verify custom padded grid_stride (as used by LinearOperator::apply's ws_.level_stride)
+        if (tc.test_padded_stride) {
+            const std::size_t pad_stride = n2d + 16;
+            std::vector<double> g_pad(static_cast<std::size_t>(K) * pad_stride, -999.0);
+            spec.s2g_batch(s_in.data(), g_pad.data(), K, pad_stride);
+            for (int k = 0; k < K; ++k) {
+                for (std::size_t j = 0; j < n2d; ++j) {
+                    const double diff = std::abs(
+                        g_pad[static_cast<std::size_t>(k) * pad_stride + j] -
+                        g_ref[static_cast<std::size_t>(k) * n2d + j]
+                    );
+                    assert(diff < 1e-12);
+                }
+                for (std::size_t j = n2d; j < pad_stride; ++j) {
+                    assert(g_pad[static_cast<std::size_t>(k) * pad_stride + j] == -999.0);
+                }
+            }
+            std::vector<double> s_from_pad(static_cast<std::size_t>(K) * nm, 0.0);
+            spec.g2s_batch(g_pad.data(), s_from_pad.data(), K, pad_stride);
+            assert(rel_l2(s_from_pad, s_ref) < 1e-13);
+
+            std::vector<double> u_pad(static_cast<std::size_t>(K) * pad_stride, -777.0);
+            std::vector<double> v_pad(static_cast<std::size_t>(K) * pad_stride, -777.0);
+            spec.vordiv_to_uv_batch(vor_in.data(), div_in.data(), u_pad.data(), v_pad.data(), K, pad_stride);
+            std::vector<double> c_pad(static_cast<std::size_t>(K) * nm, 0.0);
+            std::vector<double> d_pad(static_cast<std::size_t>(K) * nm, 0.0);
+            spec.curl_div_batch(u_pad.data(), v_pad.data(), c_pad.data(), d_pad.data(), K, pad_stride);
+            assert(rel_l2(c_pad, c_ref) < 1e-13);
+            assert(rel_l2(d_pad, d_ref) < 1e-13);
+        }
     }
 
-    // Verify zero dynamic allocations during LinearOperator::apply on a non-resting 3D basic state
+    // 2. Verify ensure_scratch_capacity grows memory_bytes() by at least one full ThreadScratch slot
     {
-        Config cfg = Config::make_default(15, 5);
+        Config cfg = Config::make_default(21, 5);
+        Grid grid = Grid::create(
+            cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+            cfg.sigma.data(), cfg.radius, cfg.omega,
+            cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref
+        );
+        SpectralTransform spec(grid);
+        const std::size_t b0 = spec.memory_bytes();
+        spec.ensure_scratch_capacity(64);
+        const std::size_t b1 = spec.memory_bytes();
+        assert(b1 > b0);
+    }
+
+    // 3. Verify zero dynamic allocations during LinearOperator::apply on a non-resting 3D basic state
+    {
+        Config cfg = Config::make_default(15, 9);
         Grid grid = Grid::create(
             cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
             cfg.sigma.data(), cfg.radius, cfg.omega,
@@ -459,10 +662,13 @@ int main() {
         f"stdout:\n{comp.stdout}"
     )
 
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True)
-    assert run.returncode == 0, (
-        f"Downstream batched test binary failed:\n"
-        f"stderr:\n{run.stderr}\n"
-        f"stdout:\n{run.stdout}"
-    )
+    for nthreads in ("1", "4"):
+        env = os.environ.copy()
+        env["OMP_NUM_THREADS"] = nthreads
+        run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env, timeout=60)
+        assert run.returncode == 0, (
+            f"Downstream batched test binary failed with OMP_NUM_THREADS={nthreads}:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
 
