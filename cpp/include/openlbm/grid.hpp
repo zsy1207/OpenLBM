@@ -42,6 +42,10 @@ OPENLBM_API ValidatedGridDimensions validate_grid_dimensions(
  * Horizontal Gaussian grid, triangular spectral truncation indexing,
  * and energy-conserving vertical sigma-coordinate discretization
  * (Simmons & Burridge 1981).
+ *
+ * Note: The C++ struct layout of Grid is not ABI-stable across releases;
+ * downstream C++ consumers must recompile against matching headers when
+ * upgrading libopenlbm (or link against the opaque C ABI in c_api.hpp).
  */
 struct Grid {
     // Horizontal dimensions
@@ -68,7 +72,6 @@ struct Grid {
     std::vector<double> mu;          // sin(lat)
     std::vector<double> weights;     // Gauss-Legendre weights, sum = 2.0
     std::vector<double> coslat;      // cos(lat) = sqrt(1 - mu^2)
-    std::vector<double> inv_cos2;    // 1 / (1 - mu^2)
     std::vector<double> lat_rad;     // latitude [rad]
     std::vector<double> lat_deg;     // latitude [deg]
     std::vector<double> coriolis;    // f = 2 * omega * mu [s^-1]
@@ -79,8 +82,6 @@ struct Grid {
     bool sigma_descending = true;    // true if sigma[0] > sigma[nlev-1] (surface-to-top)
     std::vector<double> sigma;       // full-level sigma values, length nlev
     std::vector<int> top_to_bot;     // maps canonical top(0)..bottom(K-1) -> user index k
-    std::vector<int> bot_to_top;     // maps canonical bottom(0)..top(K-1) -> user index k
-    std::vector<int> user_to_tb;     // inverse of top_to_bot: user k -> top-to-bottom p
 
     // Canonical top-to-bottom (p = 0..nlev-1, sigma increasing from 0 to 1) arrays:
     std::vector<double> sigma_tb;       // length nlev, strictly increasing
@@ -109,8 +110,6 @@ struct Grid {
     //   m >= 1: real index = m_real_offset[m] + 2 * (n - m)  (Re, Im consecutive)
     std::vector<int> m_complex_offset;  // length T + 2
     std::vector<int> m_real_offset;     // length T + 2
-    std::vector<int> mode_m;            // length ncomplex
-    std::vector<int> mode_n;            // length ncomplex
 
     // Spectral Laplacian eigenvalues and inverse eigenvalues (length T + 1, indexed by n)
     std::vector<double> lap;         // -n*(n+1) / a^2
