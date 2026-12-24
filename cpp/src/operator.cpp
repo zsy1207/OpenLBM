@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -23,44 +24,16 @@ inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
 }
 
-// Per-calling-thread scratch workspace for general 3D LinearOperator::apply().
-// Each caller thread reuses its own buffers across matvecs (zero per-matvec heap
-// allocations in steady state, zero stale pointers on handle destruction, bounded memory).
-struct ApplyWorkspace {
-    std::vector<double> u_p, v_p, vor_p, div_p, T_p;
-    std::vector<double> dpi_p_dx, dpi_p_dy;
-    std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
-    std::vector<double> dpi_dt_grid;
-    std::vector<double> ke_spec;
-    std::vector<double> t_div_spec;
-};
+// Best-effort relative base offset (3 cache lines = 24 doubles apart, coprime to 64 sets)
+// to reduce same-level conflicts when large allocations share a common page offset (e.g. mmap).
+// Does not guarantee cache-set separation across independently heap-allocated buffers;
+// inter-level 4 KiB aliasing within each 3D array is broken by level_stride.
+inline std::size_t buffer_stagger_doubles(std::size_t idx) noexcept {
+    return ((idx * 3u) % 64u) * 8u;
+}
 
-ApplyWorkspace& get_apply_workspace(std::size_t n3d, std::size_t n2d, std::size_t k_nm) {
-    thread_local ApplyWorkspace ws;
-    const auto ensure_size = [](std::vector<double>& buf, std::size_t n) {
-        if (buf.size() < n) {
-            buf.resize(n);
-        }
-    };
-    ensure_size(ws.u_p, n3d);
-    ensure_size(ws.v_p, n3d);
-    ensure_size(ws.vor_p, n3d);
-    ensure_size(ws.div_p, n3d);
-    ensure_size(ws.T_p, n3d);
-    ensure_size(ws.Fu, n3d);
-    ensure_size(ws.Fv, n3d);
-    ensure_size(ws.KE_p, n3d);
-    ensure_size(ws.T_flux_x, n3d);
-    ensure_size(ws.T_flux_y, n3d);
-    ensure_size(ws.T_src, n3d);
-
-    ensure_size(ws.dpi_p_dx, n2d);
-    ensure_size(ws.dpi_p_dy, n2d);
-    ensure_size(ws.dpi_dt_grid, n2d);
-
-    ensure_size(ws.ke_spec, k_nm);
-    ensure_size(ws.t_div_spec, k_nm);
-    return ws;
+inline std::size_t compute_level_stride(std::size_t n2d) noexcept {
+    return ((n2d * sizeof(double)) % 4096 == 0) ? (n2d + 8) : n2d;
 }
 
 constexpr std::size_t kMaxImexCacheEntries = 8;
@@ -235,6 +208,131 @@ LinearOperator::LinearOperator(
     }
 }
 
+void LinearOperator::ApplyScratch::allocate(
+    std::size_t n2d,
+    std::size_t K,
+    std::size_t stride,
+    std::size_t k_nm
+) {
+    const std::size_t n3d = K * stride;
+    level_stride = stride;
+    u_p.allocate(n3d, buffer_stagger_doubles(0));
+    v_p.allocate(n3d, buffer_stagger_doubles(1));
+    vor_p.allocate(n3d, buffer_stagger_doubles(2));
+    div_p.allocate(n3d, buffer_stagger_doubles(3));
+    T_p.allocate(n3d, buffer_stagger_doubles(4));
+    dpi_p_dx.assign(n2d, 0.0);
+    dpi_p_dy.assign(n2d, 0.0);
+    Fu.allocate(n3d, buffer_stagger_doubles(5));
+    Fv.allocate(n3d, buffer_stagger_doubles(6));
+    KE_p.allocate(n3d, buffer_stagger_doubles(7));
+    T_flux_x.allocate(n3d, buffer_stagger_doubles(8));
+    T_flux_y.allocate(n3d, buffer_stagger_doubles(9));
+    T_src.allocate(n3d, buffer_stagger_doubles(10));
+    dpi_dt_grid.assign(n2d, 0.0);
+    ke_spec.assign(k_nm, 0.0);
+    t_div_spec.assign(k_nm, 0.0);
+}
+
+std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
+    auto vbytes = [](const std::vector<double>& v) noexcept {
+        return v.capacity() * sizeof(double);
+    };
+    return sizeof(*this)
+         + u_p.capacity_bytes() + v_p.capacity_bytes()
+         + vor_p.capacity_bytes() + div_p.capacity_bytes()
+         + T_p.capacity_bytes()
+         + vbytes(dpi_p_dx) + vbytes(dpi_p_dy)
+         + Fu.capacity_bytes() + Fv.capacity_bytes() + KE_p.capacity_bytes()
+         + T_flux_x.capacity_bytes() + T_flux_y.capacity_bytes() + T_src.capacity_bytes()
+         + vbytes(dpi_dt_grid) + vbytes(ke_spec) + vbytes(t_div_spec);
+}
+
+void LinearOperator::pack_basic_state() {
+    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+    const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+    const std::size_t stride = compute_level_stride(n2d);
+    const std::size_t n3d = K * stride;
+    const std::size_t n3d_half = (K + 1) * stride;
+    const std::size_t slice_bytes = n2d * sizeof(double);
+
+    PaddedBasicStateCache next;
+    next.level_stride = stride;
+    next.bs_u.allocate(n3d, buffer_stagger_doubles(11));
+    next.bs_v.allocate(n3d, buffer_stagger_doubles(12));
+    next.bs_abs_vor.allocate(n3d, buffer_stagger_doubles(13));
+    next.bs_div.allocate(n3d, buffer_stagger_doubles(14));
+    next.bs_T.allocate(n3d, buffer_stagger_doubles(15));
+    next.bs_T_anom.allocate(n3d, buffer_stagger_doubles(16));
+    next.bs_omega_over_p.allocate(n3d, buffer_stagger_doubles(17));
+    next.bs_sigdot_half_tb.allocate(n3d_half, buffer_stagger_doubles(18));
+
+    auto pack_3d = [n2d, stride, slice_bytes](
+        const std::vector<double>& src,
+        PaddedBuffer& dst,
+        std::size_t nlevels
+    ) {
+        const double* s = src.data();
+        double* d = dst.data();
+        for (std::size_t k = 0; k < nlevels; ++k) {
+            std::memcpy(d + k * stride, s + k * n2d, slice_bytes);
+        }
+    };
+
+    pack_3d(bs_->u, next.bs_u, K);
+    pack_3d(bs_->v, next.bs_v, K);
+    pack_3d(bs_->abs_vor, next.bs_abs_vor, K);
+    pack_3d(bs_->div, next.bs_div, K);
+    pack_3d(bs_->T, next.bs_T, K);
+    pack_3d(bs_->T_anom, next.bs_T_anom, K);
+    pack_3d(bs_->omega_over_p, next.bs_omega_over_p, K);
+    pack_3d(bs_->sigdot_half_tb, next.bs_sigdot_half_tb, K + 1);
+
+    bs_cache_ = std::move(next);
+}
+
+LinearOperator::ScratchLease LinearOperator::lease_apply_scratch() const {
+    std::unique_ptr<ApplyScratch> scratch;
+    std::size_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+        if (!scratch_pool_.empty()) {
+            scratch = std::move(scratch_pool_.back());
+            scratch_pool_.pop_back();
+            bytes = scratch->memory_bytes();
+            leased_scratch_bytes_ += bytes;
+            return ScratchLease(*this, std::move(scratch), bytes);
+        }
+    }
+
+    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+    const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+    const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
+    scratch = std::make_unique<ApplyScratch>();
+    scratch->allocate(n2d, K, bs_cache_.level_stride, k_nm);
+    bytes = scratch->memory_bytes();
+    {
+        std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+        leased_scratch_bytes_ += bytes;
+    }
+    return ScratchLease(*this, std::move(scratch), bytes);
+}
+
+void LinearOperator::release_apply_scratch(
+    std::unique_ptr<ApplyScratch> scratch,
+    std::size_t bytes
+) const noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+        leased_scratch_bytes_ = (leased_scratch_bytes_ >= bytes) ? (leased_scratch_bytes_ - bytes) : 0;
+        if (scratch_pool_.size() < scratch_pool_.capacity()) {
+            scratch_pool_.push_back(std::move(scratch));
+        }
+    } catch (...) {
+        // noexcept destructor safety: scratch is destroyed on scope exit if locking fails
+    }
+}
+
 void LinearOperator::swap_state(LinearOperator& other) noexcept {
     std::swap(bs_, other.bs_);
     C_gw_.swap(other.C_gw_);
@@ -255,6 +353,12 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
     schur_piv_offset_.swap(other.schur_piv_offset_);
     schur_lu_.swap(other.schur_lu_);
     schur_piv_.swap(other.schur_piv_);
+    std::swap(bs_cache_, other.bs_cache_);
+    try {
+        std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+        scratch_pool_.swap(other.scratch_pool_);
+    } catch (...) {
+    }
     try {
         std::unique_lock<std::shared_mutex> lock(imex_mutex_);
         imex_cache_.clear();
@@ -277,9 +381,32 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     try {
         build_gw_matrices();
         build_coriolis_preconditioner();
+        if (!bs_->is_rest) {
+            pack_basic_state();
+            const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+            const std::size_t n2d =
+                static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+            const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
+            auto initial_scratch = std::make_unique<ApplyScratch>();
+            initial_scratch->allocate(n2d, K, bs_cache_.level_stride, k_nm);
+            std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+            scratch_pool_.clear();
+            scratch_pool_.reserve(kMaxPooledScratches);
+            scratch_pool_.push_back(std::move(initial_scratch));
+        } else {
+            bs_cache_.clear();
+            std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+            scratch_pool_.clear();
+        }
     } catch (...) {
         bs_ = nullptr;
         use_zonal_adv_precond_ = false;
+        bs_cache_.clear();
+        try {
+            std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+            scratch_pool_.clear();
+        } catch (...) {
+        }
         try {
             std::unique_lock<std::shared_mutex> lock(imex_mutex_);
             imex_cache_.clear();
@@ -616,12 +743,11 @@ void LinearOperator::apply(const double* x, double* y) const {
     }
 
     // -------------------------------------------------------------------------
-    // General 3D (or zonal-mean) basic state path (zero-alloc, single OMP region, tiled SIMD)
+    // General 3D (or zonal-mean) basic state path (zero-alloc in steady state,
+    // caller-exclusive leased padded scratch, immutable padded basic-state cache)
     // -------------------------------------------------------------------------
-    const std::size_t n2d = static_cast<std::size_t>(ngrid2d);
-    const std::size_t n3d = static_cast<std::size_t>(K) * n2d;
-    const std::size_t k_nm = static_cast<std::size_t>(K) * static_cast<std::size_t>(nmodes);
-    ApplyWorkspace& ws = get_apply_workspace(n3d, n2d, k_nm);
+    ScratchLease lease = lease_apply_scratch();
+    ApplyScratch& ws = lease.get();
     double* __restrict__ u_p = ws.u_p.data();
     double* __restrict__ v_p = ws.v_p.data();
     double* __restrict__ vor_p = ws.vor_p.data();
@@ -639,16 +765,18 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* __restrict__ ke_spec = ws.ke_spec.data();
     double* __restrict__ t_div_spec = ws.t_div_spec.data();
 
-    const double* __restrict__ bs_u = bs_->u.data();
-    const double* __restrict__ bs_v = bs_->v.data();
-    const double* __restrict__ bs_abs_vor = bs_->abs_vor.data();
-    const double* __restrict__ bs_div = bs_->div.data();
-    const double* __restrict__ bs_T = bs_->T.data();
-    const double* __restrict__ bs_T_anom = bs_->T_anom.data();
+    const std::size_t level_stride = bs_cache_.level_stride;
+
+    const double* __restrict__ bs_u = bs_cache_.bs_u.data();
+    const double* __restrict__ bs_v = bs_cache_.bs_v.data();
+    const double* __restrict__ bs_abs_vor = bs_cache_.bs_abs_vor.data();
+    const double* __restrict__ bs_div = bs_cache_.bs_div.data();
+    const double* __restrict__ bs_T = bs_cache_.bs_T.data();
+    const double* __restrict__ bs_T_anom = bs_cache_.bs_T_anom.data();
     const double* __restrict__ bs_dpx = bs_->dpi_dx.data();
     const double* __restrict__ bs_dpy = bs_->dpi_dy.data();
-    const double* __restrict__ bs_sd = bs_->sigdot_half_tb.data();
-    const double* __restrict__ bs_op = bs_->omega_over_p.data();
+    const double* __restrict__ bs_sd = bs_cache_.bs_sigdot_half_tb.data();
+    const double* __restrict__ bs_op = bs_cache_.bs_omega_over_p.data();
 
     constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
     const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
@@ -680,7 +808,7 @@ void LinearOperator::apply(const double* x, double* y) const {
         // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
         #pragma omp for schedule(static) nowait
         for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
+            const std::size_t goff = static_cast<std::size_t>(k) * level_stride;
             const std::size_t soff = static_cast<std::size_t>(k) * nmodes_sz;
             spec_.vordiv_to_uv_2d(x_vor + soff, x_div + soff, u_p + goff, v_p + goff);
             spec_.s2g_2d(x_vor + soff, vor_p + goff);
@@ -712,7 +840,7 @@ void LinearOperator::apply(const double* x, double* y) const {
             const double* __restrict__ dpy_p = dpi_p_dy + i0;
 
             for (int k = 0; k < K; ++k) {
-                const std::size_t base = static_cast<std::size_t>(k) * ngrid2d + i0;
+                const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
                 const double* __restrict__ ub = bs_u + base;
                 const double* __restrict__ vb = bs_v + base;
                 const double* __restrict__ up = u_p + base;
@@ -774,7 +902,7 @@ void LinearOperator::apply(const double* x, double* y) const {
             // Vertical advection + momentum/thermodynamic grid tendencies
             for (int p = 0; p < K; ++p) {
                 const int k = grid_.top_to_bot[p];
-                const std::size_t base = static_cast<std::size_t>(k) * ngrid2d + i0;
+                const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
                 const double inv_2ds = 0.5 / grid_.dsigma_tb[p];
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
@@ -803,14 +931,14 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                 if (p + 1 < K) {
                     const int k_dn = grid_.top_to_bot[p + 1];
-                    const std::size_t bdn = static_cast<std::size_t>(k_dn) * ngrid2d + i0;
+                    const std::size_t bdn = static_cast<std::size_t>(k_dn) * level_stride + i0;
                     const double* __restrict__ ubd = bs_u + bdn;
                     const double* __restrict__ vbd = bs_v + bdn;
                     const double* __restrict__ Tbd = bs_T + bdn;
                     const double* __restrict__ upd = u_p + bdn;
                     const double* __restrict__ vpd = v_p + bdn;
                     const double* __restrict__ Tpd = T_p + bdn;
-                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p + 1) * ngrid2d + i0;
+                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
                     const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ubd[t] - ub[t]) + sdb[t] * (upd[t] - up[t]);
@@ -820,14 +948,14 @@ void LinearOperator::apply(const double* x, double* y) const {
                 }
                 if (p > 0) {
                     const int k_up = grid_.top_to_bot[p - 1];
-                    const std::size_t bup = static_cast<std::size_t>(k_up) * ngrid2d + i0;
+                    const std::size_t bup = static_cast<std::size_t>(k_up) * level_stride + i0;
                     const double* __restrict__ ubu = bs_u + bup;
                     const double* __restrict__ vbu = bs_v + bup;
                     const double* __restrict__ Tbu = bs_T + bup;
                     const double* __restrict__ upu = u_p + bup;
                     const double* __restrict__ vpu = v_p + bup;
                     const double* __restrict__ Tpu = T_p + bup;
-                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p) * ngrid2d + i0;
+                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p) * level_stride + i0;
                     const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ub[t] - ubu[t]) + sdb[t] * (up[t] - upu[t]);
@@ -860,7 +988,7 @@ void LinearOperator::apply(const double* x, double* y) const {
         // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
         #pragma omp for schedule(static) nowait
         for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
+            const std::size_t goff = static_cast<std::size_t>(k) * level_stride;
             const std::size_t soff = static_cast<std::size_t>(k) * nmodes;
             spec_.curl_div_2d(Fu + goff, Fv + goff, y_vor + soff, y_div + soff);
             spec_.g2s_2d(KE_p + goff, ke_spec + soff);
@@ -1986,7 +2114,19 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         + vbytes(Lvor_lu_) + vbytes(Lvor_piv_) + vbytes(LT_lu_) + vbytes(LT_piv_)
         + vbytes(CTv_im_)
         + vbytes(schur_mat_offset_) + vbytes(schur_piv_offset_)
-        + vbytes(schur_lu_) + vbytes(schur_piv_);
+        + vbytes(schur_lu_) + vbytes(schur_piv_)
+        + bs_cache_.memory_bytes();
+    try {
+        std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+        bytes += vbytes(scratch_pool_) + leased_scratch_bytes_;
+        for (const auto& scratch : scratch_pool_) {
+            if (scratch) {
+                bytes += scratch->memory_bytes();
+            }
+        }
+    } catch (...) {
+        // noexcept guarantee: ignore lock errors if any
+    }
     try {
         std::shared_lock<std::shared_mutex> lock(imex_mutex_);
         bytes += vbytes(imex_cache_);

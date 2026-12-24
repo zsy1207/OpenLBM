@@ -93,7 +93,12 @@ OPENLBM_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 OPENLBM_API void openlbm_destroy(OpenLBMHandle* handle);
 
 /**
- * Return last error message for this handle (empty string if none).
+ * Return last error message for this handle on the calling thread (empty string if none).
+ * Errors are isolated per handle and per calling thread. If error bookkeeping cannot
+ * allocate under out-of-memory conditions, each handle falls back to a preallocated
+ * fixed-capacity no-throw table (16 caller-thread slots of up to 255 bytes each, with
+ * least-recently-used slot eviction if more than 16 threads simultaneously hold
+ * allocation-free fallback errors on the same handle).
  * When handle is NULL, returns the thread-local error from the most recent
  * failed openlbm_create() call on the calling thread, or "null handle" if none.
  */

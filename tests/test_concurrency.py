@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
+import os
+import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -11,6 +14,7 @@ import numpy as np
 import pytest
 
 from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm.core import find_library
 
 
 def _make_jet_u(model: DryLBM, amp: float = 25.0) -> np.ndarray:
@@ -202,6 +206,174 @@ def test_per_handle_error_isolation_single_thread() -> None:
         assert last_err(model_b) == err_b
 
 
+def test_two_handle_error_isolation_under_bookkeeping_alloc_failure(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two tiny handles keep independent last_error when error bookkeeping cannot allocate."""
+    cxx = shutil.which("g++") or shutil.which("c++")
+    if cxx is None:
+        pytest.skip("C++ compiler required for operator-new fault injection test")
+
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    include_dir = repo_root / "cpp" / "include"
+    lib_path = find_library().resolve()
+
+    cpp_src = tmp_path / "test_err_oom.cpp"
+    exe_path = tmp_path / "test_err_oom"
+    cpp_src.write_text(
+        r"""
+#include "openlbm/c_api.hpp"
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <string>
+#include <thread>
+
+namespace {
+std::atomic<bool> g_fail_alloc{false};
+std::atomic<int> g_alloc_failures{0};
+}  // namespace
+
+void* operator new(std::size_t sz) {
+    if (g_fail_alloc.load(std::memory_order_acquire)) {
+        g_alloc_failures.fetch_add(1, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
+    void* p = std::malloc(sz == 0 ? 1 : sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void* operator new[](std::size_t sz) {
+    return ::operator new(sz);
+}
+
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
+
+void operator delete[](void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete[](void* p, std::size_t) noexcept {
+    std::free(p);
+}
+
+static bool require(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        return false;
+    }
+    return true;
+}
+
+int main() {
+    OpenLBMConfig cfg;
+    openlbm_default_config(&cfg, 5, 3);
+    cfg.num_threads = 1;
+
+    OpenLBMHandle* a = openlbm_create(&cfg);
+    OpenLBMHandle* b = openlbm_create(&cfg);
+    if (!require(a != nullptr && b != nullptr, "create handles A and B")) {
+        openlbm_destroy(a);
+        openlbm_destroy(b);
+        return 1;
+    }
+
+    // Inject allocation failure ONLY during error bookkeeping.
+    g_fail_alloc.store(true, std::memory_order_release);
+
+    const int rc_a = openlbm_apply_operator(a, nullptr, nullptr);
+    const char* err_a_1 = openlbm_last_error(a);
+    const char* err_b_1 = openlbm_last_error(b);
+
+    const int rc_b = openlbm_apply_operator(b, nullptr, nullptr);
+    const char* err_a_2 = openlbm_last_error(a);
+    const char* err_b_2 = openlbm_last_error(b);
+
+    // Clear A without allocating; B must remain intact.
+    const int rc_clear_a = openlbm_get_grid(a, nullptr, nullptr, nullptr, nullptr);
+    const char* err_a_3 = openlbm_last_error(a);
+    const char* err_b_3 = openlbm_last_error(b);
+
+    // Re-trigger error on A on the main thread, then verify a second thread
+    // recording an allocation-free fallback error on A is isolated per caller.
+    const int rc_a_again = openlbm_apply_operator(a, nullptr, nullptr);
+
+    g_fail_alloc.store(false, std::memory_order_release);
+    bool worker_ok = false;
+    std::thread worker([&]() {
+        g_fail_alloc.store(true, std::memory_order_release);
+        const int w_rc = openlbm_integrate_spec(a, nullptr, nullptr, 1.0, 1, 0, nullptr, nullptr);
+        const char* w_err = openlbm_last_error(a);
+        const bool w_err_ok = (std::strcmp(w_err, "null pointer") == 0);
+        const int w_clr = openlbm_get_grid(a, nullptr, nullptr, nullptr, nullptr);
+        const char* w_err_after = openlbm_last_error(a);
+        worker_ok = (w_rc == -1)
+            && w_err_ok
+            && (w_clr == 0)
+            && (std::strcmp(w_err_after, "") == 0);
+        g_fail_alloc.store(false, std::memory_order_release);
+    });
+    worker.join();
+
+    const char* err_a_after_worker = openlbm_last_error(a);
+    const int failures = g_alloc_failures.load(std::memory_order_relaxed);
+
+    bool ok = true;
+    ok &= require(failures > 0, "allocation failure was actually injected");
+    ok &= require(rc_a == -1, "apply_operator(A, null, null) returns -1");
+    ok &= require(std::strcmp(err_a_1, "null pointer") == 0, "after A, last_error(A) == 'null pointer'");
+    ok &= require(std::strcmp(err_b_1, "") == 0, "after A, last_error(B) == ''");
+    ok &= require(rc_b == -1, "apply_operator(B, null, null) returns -1");
+    ok &= require(std::strcmp(err_a_2, "null pointer") == 0, "after B, last_error(A) retains 'null pointer'");
+    ok &= require(std::strcmp(err_b_2, "null pointer") == 0, "after B, last_error(B) == 'null pointer'");
+    ok &= require(rc_clear_a == 0, "openlbm_get_grid(A) succeeds");
+    ok &= require(std::strcmp(err_a_3, "") == 0, "after clearing A, last_error(A) == ''");
+    ok &= require(std::strcmp(err_b_3, "null pointer") == 0, "after clearing A, last_error(B) retains 'null pointer'");
+    ok &= require(rc_a_again == -1, "second apply_operator(A, null, null) returns -1");
+    ok &= require(worker_ok, "worker thread fallback error is isolated on handle A");
+    ok &= require(std::strcmp(err_a_after_worker, "null pointer") == 0, "clearing A on worker preserves main thread's error on A");
+
+    openlbm_destroy(a);
+    openlbm_destroy(b);
+    return ok ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        f"-I{include_dir}",
+        str(cpp_src),
+        str(lib_path),
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-pthread",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
+
+    env = os.environ.copy()
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env, check=False)
+    assert run.returncode == 0, (
+        f"Two-handle OOM fallback regression failed (rc={run.returncode})\n"
+        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
+
 def test_cross_thread_handle_destruction_and_worker_reuse() -> None:
     """Destroying handles on the owner thread releases worker errors cleanly."""
     rng = np.random.default_rng(23)
@@ -326,11 +498,12 @@ def test_set_basic_state_invalidates_imex_cache() -> None:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
 def test_apply_workspace_allocation_failure_and_retry() -> None:
-    """Mid-growth std::bad_alloc in ApplyWorkspace recovers cleanly on same and different handles."""
+    """Concurrent leased ApplyScratch std::bad_alloc recovers cleanly with exact memory accounting."""
     script = r"""
 import concurrent.futures
 import ctypes
 import resource
+import threading
 import numpy as np
 from openlbm import DryLBM
 
@@ -355,59 +528,132 @@ def make_jet(model: DryLBM, amp: float = 20.0) -> np.ndarray:
 rng = np.random.default_rng(314)
 soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
-with DryLBM(truncation=5, nlev=3, num_threads=1) as small_op, \
-     DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a, \
+with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a, \
      DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_b:
-    small_op.set_basic_state(u=make_jet(small_op))
-    x_small = rng.standard_normal(small_op.state_size)
-    assert np.all(np.isfinite(small_op.apply_operator(x_small)))
-
     u_large = make_jet(large_a)
     large_a.set_basic_state(u=u_large)
     large_b.set_basic_state(u=u_large)
     x_large = np.ascontiguousarray(rng.standard_normal(large_a.state_size), dtype=np.float64)
-    y_tmp = np.empty(large_a.state_size, dtype=np.float64)
+    y_ref = large_a.apply_operator(x_large)
+    assert np.all(np.isfinite(y_ref))
+    mem_before = large_a.memory_bytes
+
+    y_tmp1 = np.empty(large_a.state_size, dtype=np.float64)
+    y_tmp2 = np.empty(large_a.state_size, dtype=np.float64)
     x_ptr = x_large.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    y_ptr = y_tmp.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    y1_ptr = y_tmp1.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    y2_ptr = y_tmp2.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-    # Each 3D ApplyWorkspace buffer is 32*128*256*8 = 8 MiB (11 buffers = 88 MiB).
-    # Capping AS at VmSize + 12 MiB lets u_p grow to 1048576 while forcing std::bad_alloc mid-group.
-    vm = current_vmsize_bytes()
-    cap = vm + 12 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
-    try:
-        rc = large_a._lib.openlbm_apply_operator(large_a._handle, x_ptr, y_ptr)
-        err = large_a._lib.openlbm_last_error(large_a._handle).decode("utf-8")
-    finally:
-        resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
-    assert rc != 0, "expected std::bad_alloc under capped RLIMIT_AS"
-    assert "bad_alloc" in err, f"unexpected error: {err}"
+    # Each leased ApplyScratch is ~88 MiB (11 padded 3D buffers of 32*128*256*8 B).
+    # Single-threaded apply reuses the 1 pre-allocated pooled scratch (zero-alloc).
+    # Two concurrent callers force a second ApplyScratch allocation which fails under +12 MiB.
+    barrier = threading.Barrier(2)
 
-    # Retry on the SAME handle
+    def caller(y_ptr, reps: int) -> list[tuple[int, str]]:
+        barrier.wait()
+        out = []
+        for _ in range(reps):
+            rc = large_a._lib.openlbm_apply_operator(large_a._handle, x_ptr, y_ptr)
+            err = large_a._lib.openlbm_last_error(large_a._handle).decode("utf-8")
+            out.append((rc, err))
+        return out
+
+    # Pre-create the worker pool before capping RLIMIT_AS so thread stack mmap succeeds.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        # Warm both worker threads.
+        f_warm = [pool.submit(lambda: None) for _ in range(2)]
+        for f in f_warm:
+            f.result()
+
+        vm = current_vmsize_bytes()
+        cap = vm + 12 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+        try:
+            f1 = pool.submit(caller, y1_ptr, 6)
+            f2 = pool.submit(caller, y2_ptr, 6)
+            res = f1.result() + f2.result()
+        finally:
+            resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+
+    failed = [(rc, err) for rc, err in res if rc != 0]
+    assert len(failed) > 0, "expected concurrent lease overflow std::bad_alloc under capped RLIMIT_AS"
+    assert all("bad_alloc" in err for _, err in failed), f"unexpected errors: {failed}"
+
+    # Pool and memory accounting remain intact after failed lease allocation.
+    assert large_a.memory_bytes == mem_before
+
+    # Retry on the SAME handle and on a DIFFERENT handle of the same shape.
     y_same = large_a.apply_operator(x_large)
-    assert np.all(np.isfinite(y_same))
-
-    # Retry on a DIFFERENT handle of the same shape
     y_diff = large_b.apply_operator(x_large)
+    assert np.all(np.isfinite(y_same))
     assert np.all(np.isfinite(y_diff))
-
-    # Compare both against a separate thread with its own clean thread_local workspace.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        y_ref = pool.submit(large_a.apply_operator, x_large).result()
     ref_norm = max(float(np.linalg.norm(y_ref)), 1e-30)
     assert float(np.linalg.norm(y_same - y_ref)) / ref_norm < 1e-12
     assert float(np.linalg.norm(y_diff - y_ref)) / ref_norm < 1e-12
 """
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
     proc = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert proc.returncode == 0, (
-        f"ApplyWorkspace retry subprocess failed (rc={proc.returncode})\n"
+        f"ApplyScratch retry subprocess failed (rc={proc.returncode})\n"
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
+
+
+def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
+    """Immutable padded basic-state cache and leased scratch pool preserve #40 accounting and #8 safety."""
+    rng = np.random.default_rng(408)
+    with DryLBM(truncation=21, nlev=10, num_threads=1) as reused, DryLBM(
+        truncation=21, nlev=10, num_threads=1
+    ) as fresh:
+        ngrid2d = len(reused.lat) * len(reused.lon)
+        assert (ngrid2d * 8) % 4096 == 0
+        level_stride = ngrid2d + 8
+
+        u1 = _make_jet_u(reused, amp=15.0)
+        u2 = _make_jet_u(reused, amp=28.0)
+        x = rng.standard_normal(reused.state_size) * 1e-5
+
+        reused.set_basic_state_rest()
+        mem_rest = reused.memory_bytes
+        _ = reused.apply_operator(x)
+
+        reused.set_basic_state(u=u1)
+        mem_non_rest = reused.memory_bytes
+        # 8 cached 3D basic-state buffers (1 with K+1 half-levels) + 11 pooled 3D scratch buffers
+        min_ws_3d_bytes = (19 * reused.nlev + 1) * level_stride * 8
+        assert mem_non_rest - mem_rest >= min_ws_3d_bytes
+
+        out_bs1 = reused.apply_operator(x)
+        reused.set_basic_state_rest()
+        _ = reused.apply_operator(x)
+        reused.set_basic_state(u=u2)
+        out_reused = reused.apply_operator(x)
+
+        fresh.set_basic_state(u=u2)
+        out_fresh = fresh.apply_operator(x)
+        assert not np.array_equal(out_bs1, out_reused)
+        assert np.array_equal(out_reused, out_fresh)
+
+        # Concurrent const apply() leases exclusive padded scratch buffers safely.
+        xs = [rng.standard_normal(reused.state_size) * 1e-5 for _ in range(4)]
+        refs = [reused.apply_operator(xi) for xi in xs]
+
+        def worker(i: int) -> None:
+            for _ in range(5):
+                y = reused.apply_operator(xs[i])
+                assert np.array_equal(y, refs[i])
+                assert reused.memory_bytes >= mem_non_rest
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for fut in [pool.submit(worker, i) for i in range(4)]:
+                fut.result()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")

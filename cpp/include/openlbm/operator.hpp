@@ -3,7 +3,9 @@
 
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <vector>
 
@@ -146,7 +148,112 @@ private:
     std::vector<int> schur_piv_;
 
     static constexpr int kApplyTile = 64;
+    static constexpr std::size_t kMaxPooledScratches = 8;
 
+    // Aligns data() to a 64-byte cache line plus a caller-supplied relative offset.
+    // Note: because each PaddedBuffer owns an independently allocated std::vector, relative
+    // stagger offsets are best-effort and do not guarantee cross-array L1d cache-set separation;
+    // inter-level 4 KiB aliasing within each 3D buffer is eliminated by level_stride.
+    struct PaddedBuffer {
+        std::vector<double> storage;
+        std::size_t offset = 0;
+
+        void allocate(std::size_t n_elems, std::size_t stagger_doubles) {
+            storage.assign(n_elems + stagger_doubles + 8, 0.0);
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(storage.data());
+            const std::size_t misalign_bytes = addr & 63u;
+            const std::size_t align_doubles =
+                (misalign_bytes == 0) ? 0 : ((64u - misalign_bytes) / sizeof(double));
+            offset = align_doubles + stagger_doubles;
+        }
+
+        void clear() noexcept {
+            storage.clear();
+            offset = 0;
+        }
+
+        double* data() noexcept { return storage.data() + offset; }
+        const double* data() const noexcept { return storage.data() + offset; }
+        std::size_t capacity_bytes() const noexcept {
+            return storage.capacity() * sizeof(double);
+        }
+    };
+
+    // Immutable padded 3D basic-state cache populated transactionally on set_basic_state()
+    // for non-resting states. Never mutated by const methods.
+    struct PaddedBasicStateCache {
+        std::size_t level_stride = 0;
+        PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
+        PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
+
+        void clear() noexcept {
+            level_stride = 0;
+            bs_u.clear();
+            bs_v.clear();
+            bs_abs_vor.clear();
+            bs_div.clear();
+            bs_T.clear();
+            bs_T_anom.clear();
+            bs_omega_over_p.clear();
+            bs_sigdot_half_tb.clear();
+        }
+
+        std::size_t memory_bytes() const noexcept {
+            return bs_u.capacity_bytes() + bs_v.capacity_bytes()
+                 + bs_abs_vor.capacity_bytes() + bs_div.capacity_bytes()
+                 + bs_T.capacity_bytes() + bs_T_anom.capacity_bytes()
+                 + bs_omega_over_p.capacity_bytes() + bs_sigdot_half_tb.capacity_bytes();
+        }
+    };
+    PaddedBasicStateCache bs_cache_;
+
+    // Caller-exclusive reusable padded scratch workspace leased during const apply().
+    struct ApplyScratch {
+        std::size_t level_stride = 0;
+        PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
+        std::vector<double> dpi_p_dx, dpi_p_dy;
+        PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        std::vector<double> dpi_dt_grid;
+        std::vector<double> ke_spec;
+        std::vector<double> t_div_spec;
+
+        void allocate(std::size_t n2d, std::size_t K, std::size_t stride, std::size_t k_nm);
+        std::size_t memory_bytes() const noexcept;
+    };
+
+    class ScratchLease {
+    public:
+        ScratchLease(
+            const LinearOperator& op,
+            std::unique_ptr<ApplyScratch> scratch,
+            std::size_t bytes
+        ) noexcept
+            : op_(op), scratch_(std::move(scratch)), bytes_(bytes) {}
+
+        ~ScratchLease() noexcept {
+            if (scratch_) {
+                op_.release_apply_scratch(std::move(scratch_), bytes_);
+            }
+        }
+
+        ScratchLease(const ScratchLease&) = delete;
+        ScratchLease& operator=(const ScratchLease&) = delete;
+
+        ApplyScratch& get() noexcept { return *scratch_; }
+
+    private:
+        const LinearOperator& op_;
+        std::unique_ptr<ApplyScratch> scratch_;
+        std::size_t bytes_ = 0;
+    };
+
+    mutable std::mutex scratch_pool_mutex_;
+    mutable std::vector<std::unique_ptr<ApplyScratch>> scratch_pool_;
+    mutable std::size_t leased_scratch_bytes_ = 0;
+
+    void pack_basic_state();
+    ScratchLease lease_apply_scratch() const;
+    void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch, std::size_t bytes) const noexcept;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void swap_state(LinearOperator& other) noexcept;

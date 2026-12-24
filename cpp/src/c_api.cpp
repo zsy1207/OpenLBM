@@ -6,6 +6,7 @@
 #include "openlbm/state.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -25,10 +26,27 @@
 namespace openlbm::detail {
 
 struct ErrorTable {
-    std::uint64_t id = 0;
+    // Bounded no-throw fallback storage owned by each handle so error bookkeeping
+    // under allocation failure remains isolated per handle and per calling thread.
+    // Capacity: up to kFallbackSlots concurrent calling threads per handle retain
+    // independent allocation-free fallback messages (each truncated to
+    // kFallbackBufSize - 1 bytes); beyond kFallbackSlots concurrent OOM callers on
+    // the same handle, the least-recently-used slot is evicted.
+    static constexpr std::size_t kFallbackSlots = 16;
+    static constexpr std::size_t kFallbackBufSize = 256;
+
+    struct FallbackSlot {
+        std::uint64_t thread_id = 0;  // 0 = unused
+        std::uint64_t seq = 0;        // monotonic recency counter for LRU eviction
+        char msg[kFallbackBufSize] = {};
+    };
+
     std::mutex mutex;
     std::atomic<std::size_t> active_count{0};
+    std::atomic<std::size_t> fallback_count{0};
+    std::uint64_t fallback_seq = 0;
     std::unordered_map<std::uint64_t, std::string> by_thread;
+    std::array<FallbackSlot, kFallbackSlots> fallback_slots{};
 };
 
 }  // namespace openlbm::detail
@@ -45,13 +63,10 @@ struct OpenLBMHandle {
 namespace {
 
 std::atomic<std::uint64_t> g_next_thread_id{1};
-std::atomic<std::uint64_t> g_next_table_id{1};
 
 struct ThreadErrorRegistry {
     std::uint64_t thread_id = g_next_thread_id.fetch_add(1, std::memory_order_relaxed);
     std::vector<std::weak_ptr<openlbm::detail::ErrorTable>> tables_with_errors;
-    std::uint64_t fallback_table_id = 0;
-    char fallback_buf[256] = {};
 
     ~ThreadErrorRegistry() {
         for (auto& wp : tables_with_errors) {
@@ -59,6 +74,15 @@ struct ThreadErrorRegistry {
                 std::lock_guard<std::mutex> lock(tbl->mutex);
                 if (tbl->by_thread.erase(thread_id) > 0) {
                     tbl->active_count.fetch_sub(1, std::memory_order_release);
+                }
+                for (auto& slot : tbl->fallback_slots) {
+                    if (slot.thread_id == thread_id) {
+                        slot.thread_id = 0;
+                        slot.seq = 0;
+                        slot.msg[0] = '\0';
+                        tbl->fallback_count.fetch_sub(1, std::memory_order_release);
+                        break;
+                    }
                 }
             }
         }
@@ -127,19 +151,59 @@ int set_err(const OpenLBMHandle* h, const char* msg) noexcept {
             if (inserted) {
                 tbl.active_count.fetch_add(1, std::memory_order_release);
             }
-        }
-        if (reg.fallback_table_id == tbl.id) {
-            reg.fallback_table_id = 0;
-            reg.fallback_buf[0] = '\0';
+            if (tbl.fallback_count.load(std::memory_order_relaxed) > 0) {
+                for (auto& slot : tbl.fallback_slots) {
+                    if (slot.thread_id == reg.thread_id) {
+                        slot.thread_id = 0;
+                        slot.seq = 0;
+                        slot.msg[0] = '\0';
+                        tbl.fallback_count.fetch_sub(1, std::memory_order_release);
+                        break;
+                    }
+                }
+            }
         }
     } catch (...) {
-        // Non-allocating fallback under OOM so openlbm_last_error(h) still reports the failure.
-        const std::size_t max_len = sizeof(reg.fallback_buf) - 1;
-        std::size_t len = std::strlen(text);
-        if (len > max_len) len = max_len;
-        std::memcpy(reg.fallback_buf, text, len);
-        reg.fallback_buf[len] = '\0';
-        reg.fallback_table_id = tbl.id;
+        // Non-allocating per-handle, per-caller fallback under OOM so
+        // openlbm_last_error(h) retains this handle's failure independently.
+        try {
+            std::lock_guard<std::mutex> lock(tbl.mutex);
+            if (tbl.by_thread.erase(reg.thread_id) > 0) {
+                tbl.active_count.fetch_sub(1, std::memory_order_release);
+            }
+            openlbm::detail::ErrorTable::FallbackSlot* target = nullptr;
+            openlbm::detail::ErrorTable::FallbackSlot* empty_slot = nullptr;
+            openlbm::detail::ErrorTable::FallbackSlot* lru_slot = &tbl.fallback_slots[0];
+            for (auto& slot : tbl.fallback_slots) {
+                if (slot.thread_id == reg.thread_id) {
+                    target = &slot;
+                    break;
+                }
+                if (slot.thread_id == 0 && !empty_slot) {
+                    empty_slot = &slot;
+                }
+                if (slot.seq < lru_slot->seq) {
+                    lru_slot = &slot;
+                }
+            }
+            if (!target) {
+                if (empty_slot) {
+                    target = empty_slot;
+                    target->thread_id = reg.thread_id;
+                    tbl.fallback_count.fetch_add(1, std::memory_order_release);
+                } else {
+                    target = lru_slot;
+                    target->thread_id = reg.thread_id;
+                }
+            }
+            target->seq = ++tbl.fallback_seq;
+            const std::size_t max_len = openlbm::detail::ErrorTable::kFallbackBufSize - 1;
+            std::size_t len = std::strlen(text);
+            if (len > max_len) len = max_len;
+            std::memcpy(target->msg, text, len);
+            target->msg[len] = '\0';
+        } catch (...) {
+        }
     }
     return -1;
 }
@@ -148,23 +212,31 @@ void clear_err(const OpenLBMHandle* h) noexcept {
     if (!h || !h->error_table) return;
     auto& tbl = *h->error_table;
     auto& reg = thread_error_registry();
-    if (reg.fallback_table_id == tbl.id) {
-        reg.fallback_table_id = 0;
-        reg.fallback_buf[0] = '\0';
-    }
-    if (tbl.active_count.load(std::memory_order_acquire) == 0) {
-        return;
-    }
-    if (reg.tables_with_errors.empty()) {
+    const bool check_map =
+        tbl.active_count.load(std::memory_order_acquire) > 0 && !reg.tables_with_errors.empty();
+    const bool check_fb = tbl.fallback_count.load(std::memory_order_acquire) > 0;
+    if (!check_map && !check_fb) {
         return;
     }
     bool erased = false;
-    {
+    try {
         std::lock_guard<std::mutex> lock(tbl.mutex);
-        if (tbl.by_thread.erase(reg.thread_id) > 0) {
+        if (check_map && tbl.by_thread.erase(reg.thread_id) > 0) {
             tbl.active_count.fetch_sub(1, std::memory_order_release);
             erased = true;
         }
+        if (check_fb) {
+            for (auto& slot : tbl.fallback_slots) {
+                if (slot.thread_id == reg.thread_id) {
+                    slot.thread_id = 0;
+                    slot.seq = 0;
+                    slot.msg[0] = '\0';
+                    tbl.fallback_count.fetch_sub(1, std::memory_order_release);
+                    break;
+                }
+            }
+        }
+    } catch (...) {
     }
     if (erased) {
         reg.untrack(&tbl);
@@ -341,7 +413,6 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         );
         auto h = std::make_unique<OpenLBMHandle>();
         h->error_table.reset(new openlbm::detail::ErrorTable());
-        h->error_table->id = g_next_table_id.fetch_add(1, std::memory_order_relaxed);
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
         h->cfg.nlat = cfg_in->nlat;
         h->cfg.nlon = cfg_in->nlon;
@@ -421,18 +492,27 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
     if (!handle->error_table) return "";
     auto& tbl = *handle->error_table;
     auto& reg = thread_error_registry();
-    if (reg.fallback_table_id == tbl.id) {
-        return reg.fallback_buf;
-    }
-    if (tbl.active_count.load(std::memory_order_acquire) == 0) {
-        return "";
-    }
-    if (reg.tables_with_errors.empty()) {
+    const bool check_map =
+        tbl.active_count.load(std::memory_order_acquire) > 0 && !reg.tables_with_errors.empty();
+    const bool check_fb = tbl.fallback_count.load(std::memory_order_acquire) > 0;
+    if (!check_map && !check_fb) {
         return "";
     }
     std::lock_guard<std::mutex> lock(tbl.mutex);
-    const auto it = tbl.by_thread.find(reg.thread_id);
-    return (it != tbl.by_thread.end()) ? it->second.c_str() : "";
+    if (check_fb) {
+        for (const auto& slot : tbl.fallback_slots) {
+            if (slot.thread_id == reg.thread_id) {
+                return slot.msg;
+            }
+        }
+    }
+    if (check_map) {
+        const auto it = tbl.by_thread.find(reg.thread_id);
+        if (it != tbl.by_thread.end()) {
+            return it->second.c_str();
+        }
+    }
+    return "";
 }
 
 #ifndef OPENLBM_VERSION
