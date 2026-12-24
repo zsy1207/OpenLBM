@@ -313,19 +313,87 @@ def test_read_grib_real_roundtrip_coordinate_byte_boundaries(tmp_path: Path) -> 
     np.testing.assert_allclose(data_2d["lat"], lat, rtol=1e-4, atol=1e-3)
     np.testing.assert_allclose(data_2d["lon"], lon, rtol=1e-4, atol=1e-3)
 
-    # 3D field (2x8x16): 2,048 B values + 192 B lat/lon + 16 B sigma = 2,256 B
+    # 3D field (2x8x16): 2,048 B values + 192 B lat/lon + 16 B var_sigma["u"] + 16 B sigma = 2,272 B
     sigma = np.array([0.85, 0.25], dtype=np.float64)
     u = np.full((2, nlat, nlon), 12.5, dtype=np.float64)
     grib_3d = tmp_path / "upper_2x8x16.grib2"
     write_grib(grib_3d, {"u": u}, sigma=sigma, lat=lat, lon=lon)
 
-    with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
-        read_grib(grib_3d, max_bytes=2255)
+    for cap in (2255, 2256, 2271):
+        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+            read_grib(grib_3d, max_bytes=cap)
 
-    data_3d = read_grib(grib_3d, max_bytes=2256)
+    data_3d = read_grib(grib_3d, max_bytes=2272)
     assert data_3d["fields"]["u"].shape == (2, nlat, nlon)
     np.testing.assert_allclose(data_3d["fields"]["u"], u, atol=1e-4)
     np.testing.assert_allclose(data_3d["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_3d["var_sigma"]["u"], sigma, rtol=1e-5, atol=1e-6)
+
+    # Multi-variable shared-sigma (2 fields x 2x8x16):
+    # 4,096 B values + 192 B lat/lon + 16 B var_sigma["u"] + 16 B var_sigma["T"] + 16 B sigma = 4,336 B
+    T = np.full((2, nlat, nlon), 255.0, dtype=np.float64)
+    grib_shared = tmp_path / "shared_sigma_2x8x16.grib2"
+    write_grib(grib_shared, {"u": u, "T": T}, sigma=sigma, lat=lat, lon=lon)
+    with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+        read_grib(grib_shared, max_bytes=4335)
+    data_shared = read_grib(grib_shared, max_bytes=4336)
+    np.testing.assert_allclose(data_shared["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_shared["var_sigma"]["u"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_shared["var_sigma"]["T"], sigma, rtol=1e-5, atol=1e-6)
+
+    # Mixed-level GRIB2: u on 2 sigma levels, T on 3 sigma levels (distinct -> global sigma=None),
+    # and v on 2 isobaric levels (global levels populated):
+    # 7,168 B values + 192 B lat/lon + 16 B var_sigma["u"] + 24 B var_sigma["T"] + 16 B levels = 7,416 B
+    eccodes = pytest.importorskip("eccodes")
+    sigma_u = np.array([0.85, 0.25], dtype=np.float64)
+    sigma_t = np.array([0.9, 0.5, 0.1], dtype=np.float64)
+    press_v = np.array([850.0, 500.0], dtype=np.float64)
+    grib_u = tmp_path / "part_u.grib2"
+    grib_t = tmp_path / "part_t.grib2"
+    write_grib(grib_u, {"u": u}, sigma=sigma_u, lat=lat, lon=lon)
+    write_grib(
+        grib_t,
+        {"T": np.full((3, nlat, nlon), 250.0, dtype=np.float64)},
+        sigma=sigma_t,
+        lat=lat,
+        lon=lon,
+    )
+    grib_mixed = tmp_path / "mixed_levels.grib2"
+    raw_bytes = grib_u.read_bytes() + grib_t.read_bytes()
+    with open(grib_mixed, "wb") as fout:
+        fout.write(raw_bytes)
+        for p_hpa in press_v:
+            h = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+            try:
+                eccodes.codes_set_long(h, "Ni", nlon)
+                eccodes.codes_set_long(h, "Nj", nlat)
+                eccodes.codes_set_double(h, "latitudeOfFirstGridPointInDegrees", float(lat[0]))
+                eccodes.codes_set_double(h, "latitudeOfLastGridPointInDegrees", float(lat[-1]))
+                eccodes.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", float(lon[0]))
+                eccodes.codes_set_double(h, "longitudeOfLastGridPointInDegrees", float(lon[-1]))
+                eccodes.codes_set_long(h, "jScansPositively", 0)
+                eccodes.codes_set_long(h, "discipline", 0)
+                eccodes.codes_set_long(h, "parameterCategory", 2)
+                eccodes.codes_set_long(h, "parameterNumber", 3)  # v
+                eccodes.codes_set_long(h, "typeOfFirstFixedSurface", 100)  # isobaric
+                eccodes.codes_set_long(h, "level", int(p_hpa))
+                eccodes.codes_set_long(h, "bitsPerValue", 16)
+                eccodes.codes_set_values(h, np.full(nlat * nlon, 3.0, dtype=np.float64))
+                fout.write(eccodes.codes_get_message(h))
+            finally:
+                eccodes.codes_release(h)
+
+    with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+        read_grib(grib_mixed, max_bytes=7415)
+
+    data_mixed = read_grib(grib_mixed, max_bytes=7416)
+    assert data_mixed["sigma"] is None
+    assert data_mixed["attrs"]["vertical_coord_type"] == "mixed"
+    assert data_mixed["vertical_coord_type_derived"] is True
+    assert data_mixed["var_vertical_coord_types"] == {"v": "isobaric"}
+    np.testing.assert_allclose(data_mixed["var_sigma"]["u"], sigma_u, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_mixed["var_sigma"]["T"], sigma_t, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_mixed["levels"], press_v, rtol=1e-5, atol=1e-6)
 
 
 def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
@@ -525,7 +593,7 @@ def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
             self.attrs: dict[str, str] = {"source": "lazy-test"}
 
     sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
-    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
     lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
     T = np.full((3, 4, 8), 250.0, dtype=np.float64)
     exact_bytes = (sigma.size + lat.size + lon.size + T.size) * 8  # (3+4+8+96)*8 = 888
@@ -582,6 +650,7 @@ def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
         assert model.nlon == 8
         assert model.truncation == 2
     assert set(reads) == {"sigma", "lat", "lon", "T"}
+    assert len(reads) == 4
 
 
 def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
@@ -613,7 +682,7 @@ def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
             )
 
     sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
-    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
     lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
     T = np.full((3, 4, 8), 250.0, dtype=np.float64)
     exact_bytes = (sigma.size + lat.size + lon.size + T.size) * 8
@@ -725,6 +794,7 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model.truncation == 21
     assert len(rec) == 1
     assert set(reads) == {"unrelated_bnds", "T"}
+    assert len(reads) == 2
 
     # 2. Metadata-only CF standard_name/attrs resolution ignores aux + incompatible-metadata vars
     reads.clear()
@@ -759,6 +829,7 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model_cf.truncation == 5
     assert len(rec_cf) == 1
     assert set(reads) == {"unrelated_bnds", "T_bad", "temp_cf"}
+    assert len(reads) == 3
 
     # 3. Unrecognized-only dataset: no fallback when allow_empty=False, fallback when allow_empty=True
     reads.clear()
@@ -978,7 +1049,7 @@ def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None
 def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Path) -> None:
     """max_bytes, max_messages, max_nlev, and max_truncation must reject bool/fractional/<=0."""
     nc_path = tmp_path / "tiny.nc"
-    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
     lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
     sigma = np.array([0.85, 0.25], dtype=np.float64)
     T = np.full((2, 4, 8), 250.0, dtype=np.float64)

@@ -280,6 +280,488 @@ def test_curl_div_optional_output_pointers() -> None:
         assert rc == 0
 
 
+def test_single_worker_scratch_independent_of_visible_cpus() -> None:
+    """Regression: num_threads=1 must not eagerly allocate scratch for idle visible CPUs."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    T, nlat, nlon = 85, 128, 256
+
+    # 1. In-process check: with num_threads=1, DryLBM allocates only 1 active worker slot during
+    #    setup and reuses it across grid_to_spec_2d and apply_operator with zero extra scratch.
+    rng = np.random.default_rng(1234)
+    with DryLBM(truncation=T, nlat=nlat, nlon=nlon, nlev=1, num_threads=1) as model:
+        mem_init = model.memory_bytes
+        g_in = rng.standard_normal((nlat, nlon))
+        _ = model.grid_to_spec_2d(g_in)
+        mem_after_g2s = model.memory_bytes
+
+        u = rng.standard_normal((1, nlat, nlon)) * 5.0
+        v = rng.standard_normal((1, nlat, nlon)) * 2.0
+        temp = 270.0 + rng.standard_normal((1, nlat, nlon))
+        ps = np.full((nlat, nlon), 100000.0)
+        model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+        mem_before_apply = model.memory_bytes
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        _ = model.apply_operator(x)
+        mem_after_apply = model.memory_bytes
+
+    assert mem_after_g2s == mem_init
+    assert mem_after_apply == mem_before_apply
+
+    # 2. Subprocess check (Linux with >1 visible CPUs): memory_bytes with num_threads=1
+    #    must be identical whether 1 CPU or all visible CPUs are in the affinity mask.
+    if hasattr(os, "sched_getaffinity"):
+        cpus = sorted(os.sched_getaffinity(0))
+        if len(cpus) > 1:
+            probe = (
+                "import json, numpy as np\n"
+                "from openlbm import DryLBM\n"
+                f"T, nlat, nlon = {T}, {nlat}, {nlon}\n"
+                "rng = np.random.default_rng(42)\n"
+                "with DryLBM(truncation=T, nlat=nlat, nlon=nlon, nlev=1, num_threads=1) as m:\n"
+                "    m_init = m.memory_bytes\n"
+                "    _ = m.grid_to_spec_2d(rng.standard_normal((nlat, nlon)))\n"
+                "    m_g2s = m.memory_bytes\n"
+                "    u = rng.standard_normal((1, nlat, nlon)) * 5.0\n"
+                "    v = rng.standard_normal((1, nlat, nlon)) * 2.0\n"
+                "    temp = 270.0 + rng.standard_normal((1, nlat, nlon))\n"
+                "    ps = np.full((nlat, nlon), 100000.0)\n"
+                "    m.set_basic_state(u=u, v=v, T=temp, ps=ps)\n"
+                "    m_bs = m.memory_bytes\n"
+                "    x = rng.standard_normal(m.state_size) * 1e-5\n"
+                "    _ = m.apply_operator(x)\n"
+                "    m_apply = m.memory_bytes\n"
+                "print(json.dumps({'init': m_init, 'g2s': m_g2s, 'bs': m_bs, 'apply': m_apply}))\n"
+            )
+            r_all = json.loads(subprocess.check_output([sys.executable, "-c", probe], text=True))
+            r_one = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-c", f"import os; os.sched_setaffinity(0, {{{cpus[0]}}})\n" + probe],
+                    text=True,
+                )
+            )
+            assert r_all["init"] == r_one["init"]
+            assert r_all["g2s"] == r_one["g2s"]
+            assert r_all["bs"] == r_one["bs"]
+            assert r_all["apply"] == r_one["apply"]
+            assert r_all["g2s"] == r_all["init"]
+            assert r_all["apply"] == r_all["bs"]
+
+
+def test_lazy_scratch_thread_safe_growth() -> None:
+    """Verify SpectralTransform lazily grows per-thread scratch safely when thread count increases."""
+    rng = np.random.default_rng(2027)
+    with DryLBM(truncation=21, nlev=8, num_threads=1) as model:
+        u = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 5.0
+        v = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 2.0
+        temp = 270.0 + rng.standard_normal((model.nlev, model.nlat, model.nlon))
+        ps = np.full((model.nlat, model.nlon), 100000.0)
+        model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        s_in = rng.standard_normal((model.nlev, model.nmodes))
+        y1 = model.apply_operator(x)
+        s1 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+        mem_1 = model.memory_bytes
+
+        # Raise OpenMP thread count via a second handle and exercise the original handle concurrently
+        with DryLBM(truncation=21, nlev=8, num_threads=4):
+            y4 = model.apply_operator(x)
+            s4 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+            mem_4 = model.memory_bytes
+
+        np.testing.assert_allclose(y4, y1, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(s4, s1, rtol=1e-12, atol=1e-14)
+        assert mem_4 >= mem_1
+
+
+def test_spectral_bad_alloc_fault_recovery_and_cross_team_isolation(tmp_path) -> None:
+    """Subprocess regression: bad_alloc in scratch allocation never calls std::terminate,
+    recovers cleanly on retry, and concurrent teams sharing a const SpectralTransform
+    never alias scratch buffers."""
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("C++ operator new fault-injection harness runs on POSIX CI")
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    repo_root = REPO_ROOT
+    cpp_src = tmp_path / "spectral_fault_recovery.cpp"
+    exe_path = tmp_path / "spectral_fault_recovery"
+
+    cpp_src.write_text(
+        r"""
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <exception>
+#include <iostream>
+#include <new>
+#include <thread>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "openlbm/grid.hpp"
+#include "openlbm/operator.hpp"
+#include "openlbm/spectral.hpp"
+
+namespace {
+std::atomic<std::size_t> g_fail_size{0};
+std::atomic<bool> g_worker_only{false};
+std::atomic<int> g_fail_countdown{0};  // >0: throw when countdown hits 1; <0: always throw
+std::atomic<int> g_injected_count{0};
+
+bool should_fail_alloc(std::size_t n) noexcept {
+    const std::size_t target = g_fail_size.load(std::memory_order_relaxed);
+    if (target == 0 || n != target) {
+        return false;
+    }
+    if (g_worker_only.load(std::memory_order_relaxed)) {
+#ifdef _OPENMP
+        if (!omp_in_parallel()) {
+            return false;
+        }
+#else
+        return false;
+#endif
+    }
+    int cur = g_fail_countdown.load(std::memory_order_relaxed);
+    if (cur < 0) {
+        g_injected_count.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    while (cur > 0) {
+        if (g_fail_countdown.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {
+            if (cur == 1) {
+                g_injected_count.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+void arm_fault(std::size_t bytes, bool worker_only, int countdown) noexcept {
+    g_injected_count.store(0, std::memory_order_relaxed);
+    g_worker_only.store(worker_only, std::memory_order_relaxed);
+    g_fail_countdown.store(countdown, std::memory_order_relaxed);
+    g_fail_size.store(bytes, std::memory_order_release);
+}
+
+void disarm_fault() noexcept {
+    g_fail_size.store(0, std::memory_order_release);
+    g_fail_countdown.store(0, std::memory_order_relaxed);
+    g_worker_only.store(false, std::memory_order_relaxed);
+}
+
+void custom_terminate() noexcept {
+    std::_Exit(77);
+}
+}  // namespace
+
+void* operator new(std::size_t n) {
+    if (should_fail_alloc(n)) {
+        throw std::bad_alloc();
+    }
+    void* p = std::malloc(n == 0 ? 1 : n);
+    if (!p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
+
+int main() {
+    std::set_terminate(custom_terminate);
+
+#ifdef _OPENMP
+    omp_set_num_threads(2);
+#endif
+
+    using namespace openlbm;
+    Config cfg = Config::make_default(21, 4);
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega,
+        cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+
+    const std::size_t base_vec_bytes =
+        static_cast<std::size_t>(SpectralTransform::kVectorBatch) *
+        (static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) + 8) *
+        sizeof(double);
+    assert(base_vec_bytes == 11520);
+
+    const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
+    const std::size_t n3d = static_cast<std::size_t>(grid.nlev) * n2d;
+    const std::size_t nm3d = static_cast<std::size_t>(grid.nlev) * static_cast<std::size_t>(grid.nmodes);
+
+    std::vector<double> spec_in(nm3d, 0.0);
+    for (std::size_t i = 0; i < nm3d; ++i) {
+        spec_in[i] = 1e-5 * std::sin(0.13 * static_cast<double>(i + 1));
+    }
+    std::vector<double> grid_ref(n3d, 0.0);
+    std::vector<double> spec_ref(nm3d, 0.0);
+    {
+        SpectralTransform ref_spec(grid);
+        ref_spec.s2g_3d(spec_in.data(), grid_ref.data());
+        ref_spec.g2s_3d(grid_ref.data(), spec_ref.data());
+    }
+
+    // 1. Exact worker-only bad_alloc probe with OMP=2 on T21L4:
+    //    workspace is reserved on the calling thread before the parallel loop, so workers
+    //    never allocate and g2s_3d / s2g_3d / batched LinearOperator::apply complete cleanly.
+    {
+        SpectralTransform spec(grid);
+        assert(spec.memory_bytes() < 100000);
+
+        std::vector<double> spec_out(nm3d, 0.0);
+        std::vector<double> grid_out(n3d, 0.0);
+
+        arm_fault(base_vec_bytes, /*worker_only=*/true, /*countdown=*/-1);
+        spec.g2s_3d(grid_ref.data(), spec_out.data());
+        spec.s2g_3d(spec_out.data(), grid_out.data());
+
+        // Also exercise batched Phase 1 & Phase 3 in LinearOperator::apply under worker fault injection
+        BasicState bs;
+        bs.allocate(grid);
+        bs.is_rest = false;
+        bs.T0 = default_temperature_profile(grid.sigma);
+        bs.ps0 = grid.p_ref;
+        for (std::size_t i = 0; i < n3d; ++i) {
+            bs.u[i] = 5.0 * std::cos(0.01 * static_cast<double>(i));
+            bs.v[i] = 1.5 * std::sin(0.02 * static_cast<double>(i));
+            bs.T[i] = 270.0 + std::sin(0.03 * static_cast<double>(i));
+            bs.T_anom[i] = std::sin(0.03 * static_cast<double>(i));
+        }
+        LinearOperator op(grid, spec, cfg);
+        op.set_basic_state(bs);
+        std::vector<double> x(static_cast<std::size_t>(grid.state_size), 1e-6);
+        std::vector<double> y(static_cast<std::size_t>(grid.state_size), 0.0);
+        op.apply(x.data(), y.data());
+        disarm_fault();
+
+        assert(g_injected_count.load() == 0);
+        for (std::size_t i = 0; i < nm3d; ++i) {
+            assert(std::abs(spec_out[i] - spec_ref[i]) < 1e-12);
+        }
+        bool any_nonzero = false;
+        for (double val : y) {
+            assert(std::isfinite(val));
+            if (val != 0.0) any_nonzero = true;
+        }
+        assert(any_nonzero);
+    }
+
+    // 2. Calling-thread bad_alloc fault-recovery on initial slot allocation and pool growth:
+    //    bad_alloc propagates cleanly to caller without std::terminate, leaves SpectralTransform
+    //    uncorrupted without leaking slots, and subsequent calls succeed with exact output.
+    {
+        SpectralTransform spec(grid);
+        const std::size_t mem_init = spec.memory_bytes();
+        std::vector<double> spec_out(nm3d, 0.0);
+
+        // 2a. Fail partway through initial slot allocation (3rd 11520-byte panel vector)
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/3);
+        bool caught_base = false;
+        try {
+            spec.g2s_3d(grid_ref.data(), spec_out.data());
+        } catch (const std::bad_alloc&) {
+            caught_base = true;
+        }
+        disarm_fault();
+        assert(caught_base);
+        assert(spec.memory_bytes() == mem_init);
+
+        // Allocate 1 slot via g2s_2d
+        spec.g2s_2d(grid_ref.data(), spec_out.data());
+        for (std::size_t i = 0; i < static_cast<std::size_t>(grid.nmodes); ++i) {
+            assert(std::abs(spec_out[i] - spec_ref[i]) < 1e-12);
+        }
+
+        // 2b. Fail partway through pool growth (1 -> 2 slots): verifies TeamScratchLease::release()
+        //     returns the checked-out 1st slot to the pool on unwind without leaking the failed 2nd slot.
+        const std::size_t mem_after_one = spec.memory_bytes();
+        assert(mem_after_one > mem_init);
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/4);
+        bool caught_grow = false;
+        try {
+            SpectralTransform::TeamScratchLease lease(spec, 2);
+            (void)lease;
+        } catch (const std::bad_alloc&) {
+            caught_grow = true;
+        }
+        disarm_fault();
+        assert(caught_grow);
+        assert(spec.memory_bytes() == mem_after_one);
+
+        // 2c. Fail partway through ensure_scratch_capacity(4) (on the 2nd staged slot,
+        //     i.e. 12th 11520-byte panel allocation): verifies transactional rollback leaves
+        //     memory_bytes() completely unchanged and subsequent retry succeeds.
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/12);
+        bool caught_ensure = false;
+        try {
+            spec.ensure_scratch_capacity(4);
+        } catch (const std::bad_alloc&) {
+            caught_ensure = true;
+        }
+        disarm_fault();
+        assert(caught_ensure);
+        assert(spec.memory_bytes() == mem_after_one);
+
+        spec.ensure_scratch_capacity(4);
+        assert(spec.memory_bytes() > mem_after_one);
+
+        // Retry multi-threaded 3D transform succeeds cleanly with exact output
+        spec.g2s_3d(grid_ref.data(), spec_out.data());
+        for (std::size_t i = 0; i < nm3d; ++i) {
+            assert(std::abs(spec_out[i] - spec_ref[i]) < 1e-12);
+        }
+    }
+
+    // 3. Cross-team scratch isolation & concurrent memory_bytes() during cold lazy growth:
+    //    4 concurrent std::threads sharing one cold const SpectralTransform (0 initial slots),
+    //    each running OpenMP-parallel 3D transforms and level-batched transforms on distinct inputs
+    //    while a concurrent observer polls memory_bytes() during first-time slot allocation.
+    {
+        const SpectralTransform shared_spec(grid);
+        const std::size_t shared_mem_init = shared_spec.memory_bytes();
+        constexpr int kCallers = 4;
+        std::vector<std::vector<double>> inputs(kCallers, std::vector<double>(n3d, 0.0));
+        std::vector<std::vector<double>> refs(kCallers, std::vector<double>(nm3d, 0.0));
+        for (int c = 0; c < kCallers; ++c) {
+            const double scale = static_cast<double>(c + 1);
+            for (std::size_t i = 0; i < n3d; ++i) {
+                inputs[c][i] = scale * grid_ref[i];
+            }
+            for (std::size_t i = 0; i < nm3d; ++i) {
+                refs[c][i] = scale * spec_ref[i];
+            }
+        }
+
+        std::atomic<bool> ok{true};
+        std::atomic<bool> workers_done{false};
+        std::atomic<std::size_t> mem_samples{0};
+        std::thread mem_reader([&]() {
+            std::size_t prev_mem = shared_mem_init;
+            while (!workers_done.load(std::memory_order_acquire)) {
+                const std::size_t cur_mem = shared_spec.memory_bytes();
+                if (cur_mem < prev_mem) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                prev_mem = cur_mem;
+                mem_samples.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        std::vector<std::thread> threads;
+        for (int c = 0; c < kCallers; ++c) {
+            threads.emplace_back([&, c]() {
+                std::vector<double> out(nm3d, 0.0);
+                std::vector<double> grid_rt(n3d, 0.0);
+                std::vector<double> u(n3d, 0.0), v(n3d, 0.0);
+                std::vector<double> vor_rt(nm3d, 0.0), div_rt(nm3d, 0.0);
+                for (int iter = 0; iter < 15; ++iter) {
+                    shared_spec.g2s_3d(inputs[c].data(), out.data());
+                    for (std::size_t i = 0; i < nm3d; ++i) {
+                        if (std::abs(out[i] - refs[c][i]) > 1e-12) {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    shared_spec.g2s_batch(inputs[c].data(), out.data(), grid.nlev);
+                    for (std::size_t i = 0; i < nm3d; ++i) {
+                        if (std::abs(out[i] - refs[c][i]) > 1e-12) {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    shared_spec.s2g_batch(refs[c].data(), grid_rt.data(), grid.nlev);
+                    for (std::size_t i = 0; i < n3d; ++i) {
+                        if (std::abs(grid_rt[i] - inputs[c][i]) > 1e-11) {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    shared_spec.vordiv_to_uv_batch(
+                        refs[c].data(), refs[c].data(), u.data(), v.data(), grid.nlev
+                    );
+                    shared_spec.curl_div_batch(
+                        u.data(), v.data(), vor_rt.data(), div_rt.data(), grid.nlev
+                    );
+                    if (!std::isfinite(vor_rt[0]) || !std::isfinite(div_rt[0])) {
+                        ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        workers_done.store(true, std::memory_order_release);
+        mem_reader.join();
+        assert(ok.load());
+        assert(mem_samples.load() > 0);
+        assert(shared_spec.memory_bytes() > shared_mem_init);
+    }
+
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        "-pthread",
+        "-DOPENLBM_STATIC",
+        f"-I{repo_root / 'cpp' / 'include'}",
+        str(cpp_src),
+        str(repo_root / "cpp" / "src" / "grid.cpp"),
+        str(repo_root / "cpp" / "src" / "spectral.cpp"),
+        str(repo_root / "cpp" / "src" / "operator.cpp"),
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stderr}"
+
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "2"
+    run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, check=False)
+    assert run.returncode == 0, (
+        f"Subprocess failed with exit code {run.returncode} "
+        f"(77 indicates std::terminate from uncaught OpenMP exception):\n"
+        f"stdout: {run.stdout}\nstderr: {run.stderr}"
+    )
+
+
 @pytest.mark.parametrize(
     "truncation,nlat,nlon",
     [
@@ -388,9 +870,16 @@ def test_spectral_header_downstream_compile(tmp_path: Path) -> None:
     # 1. Standalone downstream inclusion of openlbm/spectral.hpp without any PRIVATE defs.
     (src_dir / "downstream_spectral.cpp").write_text(
         r"""
+#include <type_traits>
+
 #include "openlbm/spectral.hpp"
 
 static_assert(sizeof(openlbm::SpectralTransform) > 0);
+static_assert(std::is_copy_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_nothrow_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(!std::is_copy_assignable_v<openlbm::SpectralTransform>);
+static_assert(!std::is_move_assignable_v<openlbm::SpectralTransform>);
 
 void openlbm_downstream_spectral_signatures(
     const openlbm::SpectralTransform& spec,
