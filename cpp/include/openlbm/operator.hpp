@@ -3,6 +3,7 @@
 
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "openlbm/grid.hpp"
@@ -142,10 +143,34 @@ private:
     std::vector<int> schur_piv_;
 
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
+    struct PaddedBuffer {
+        std::vector<double> storage;
+        std::size_t offset = 0;
+
+        void allocate(std::size_t n_elems, std::size_t stagger_doubles) {
+            storage.assign(n_elems + stagger_doubles + 8, 0.0);
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(storage.data());
+            const std::size_t misalign_bytes = addr & 63u;
+            const std::size_t align_doubles =
+                (misalign_bytes == 0) ? 0 : ((64u - misalign_bytes) / sizeof(double));
+            offset = align_doubles + stagger_doubles;
+        }
+
+        double* data() noexcept { return storage.data() + offset; }
+        const double* data() const noexcept { return storage.data() + offset; }
+        std::size_t capacity_bytes() const noexcept {
+            return storage.capacity() * sizeof(double);
+        }
+    };
+
     struct ApplyWorkspace {
-        std::vector<double> u_p, v_p, vor_p, div_p, T_p;
+        std::size_t level_stride = 0;
+        PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        // Cached padded 3D basic-state buffers (re-packed on set_basic_state())
+        PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
+        PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
@@ -154,6 +179,7 @@ private:
     mutable ApplyWorkspace ws_;
 
     void ensure_apply_workspace() const;
+    void pack_basic_state();
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;

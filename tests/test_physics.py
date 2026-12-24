@@ -385,3 +385,74 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_basic_state_update_repacks_workspace() -> None:
+    """Updating basic state on an existing operator must re-pack cached padded buffers."""
+    rng = np.random.default_rng(77)
+    with DryLBM(truncation=21, nlev=10) as m_reused, DryLBM(
+        truncation=21, nlev=10
+    ) as m_fresh:
+        assert (len(m_reused.lat) * len(m_reused.lon) * 8) % 4096 == 0
+
+        bs1 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=15.0)
+        bs2 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=28.0)
+        # Add 3D wave perturbation to bs2 so all 3D basic-state fields differ
+        lon_rad = np.deg2rad(m_reused.lon)
+        lat_rad = np.deg2rad(m_reused.lat)
+        bs2["u"] = np.ascontiguousarray(bs2["u"] + 3.0 * np.cos(2.0 * lon_rad)[None, None, :])
+        bs2["v"] = np.ascontiguousarray(bs2["v"] + 2.0 * np.sin(2.0 * lon_rad)[None, None, :])
+        bs2["ps"] = np.ascontiguousarray(
+            bs2["ps"] + 300.0 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+        )
+
+        x = rng.standard_normal(m_reused.state_size) * 1e-5
+
+        # Transition: rest -> bs1 -> rest -> bs2 on the same operator instance
+        m_reused.set_basic_state_rest()
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs1)
+        out_bs1 = m_reused.apply_operator(x)
+        m_reused.set_basic_state_rest()
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs2)
+        out_reused = m_reused.apply_operator(x)
+
+        m_fresh.set_basic_state(**bs2)
+        out_fresh = m_fresh.apply_operator(x)
+
+        assert not np.array_equal(out_bs1, out_reused)
+        assert np.array_equal(out_reused, out_fresh)
+
+
+def test_non_power_of_two_grid_apply_solve_and_imex() -> None:
+    """Verify apply(), GMRES steady solve, and IMEX steps on a non-4KiB-multiple grid."""
+    rng = np.random.default_rng(99)
+    with DryLBM(truncation=12, nlev=10, nlat=20, nlon=64) as model:
+        ngrid2d = len(model.lat) * len(model.lon)
+        assert (ngrid2d * 8) % 4096 != 0, f"Expected non-4KiB-multiple grid, got ngrid2d={ngrid2d}"
+
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=18.0)
+        model.set_basic_state(**bs)
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        y = rng.standard_normal(model.state_size) * 1e-5
+        lhs = model.apply_operator(1.7 * x - 0.6 * y)
+        rhs = 1.7 * model.apply_operator(x) - 0.6 * model.apply_operator(y)
+        rel_lin = float(np.linalg.norm(lhs - rhs) / np.linalg.norm(rhs))
+        assert rel_lin < 1e-13, f"Linearity error on non-power-of-2 grid: {rel_lin:.3e}"
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(f_spec, tol=1e-9, max_iter=400, restart=50)
+        assert info.converged and info.rel_residual < 1e-8
+
+        integ = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=10,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        assert np.all(np.isfinite(integ["T"]))
+        assert float(np.max(np.abs(integ["T"]))) > 0.0
+
