@@ -304,6 +304,30 @@ OPENLBM_API const char* openlbm_version(void);
 /** Return approximate heap memory footprint of the handle in bytes. */
 OPENLBM_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
 
+/**
+ * Set the preconditioner memory budget in bytes (0 = default 256 MiB).
+ *
+ * Bounds persistent non-resting single-precision (cfloat/float) zonal-advection
+ * tables (Lvor_lu_, Lvor_piv_, LT_lu_, LT_piv_, CTv_im_, zonal_*_offset_),
+ * Schur-complement LU and equilibration scale tables (schur_lu_, schur_piv_,
+ * schur_*_offset_, schur_row_scale_, schur_col_scale_), and
+ * paired 2B x 2B block-tridiagonal tail tables (p2_chain_off_, p2_meta_,
+ * p2_lu_, p2_piv_, p2_sub_, p2_sup_, p2_seam_up_), falling back to the
+ * lightweight Thomas block-tridiagonal preconditioner when exceeded. Does NOT
+ * bound baseline Thomas block-tridiagonal tables (btd_*), gravity-wave/IMEX
+ * matrices (gw_mat_, imex_*), persistent or transient per-thread workspaces and
+ * peak build/apply/transform/preconditioner scratch (ws_, precond_ws_pool_,
+ * TeamScratchLease), transient transactional rebuild candidates, grid or
+ * basic-state buffers, or GMRES Arnoldi basis vectors (separate 640 MiB cap).
+ *
+ * If a non-resting basic state is already active, rebuilds the preconditioner
+ * under the new budget. Returns 0 on success, -1 on error.
+ */
+OPENLBM_API int openlbm_set_precond_max_bytes(OpenLBMHandle* handle, size_t max_bytes);
+
+/** Return the active preconditioner memory budget in bytes (0 if handle is NULL). */
+OPENLBM_API size_t openlbm_get_precond_max_bytes(const OpenLBMHandle* handle);
+
 /* Grid and spectral dimension queries */
 OPENLBM_API int openlbm_get_truncation(const OpenLBMHandle* handle);
 OPENLBM_API int openlbm_get_nlat(const OpenLBMHandle* handle);

@@ -1,5 +1,6 @@
 #include "openlbm/solver.hpp"
 #include "openlbm/portability.hpp"
+#include "omp_bounds.hpp"
 #include "slab_basis.hpp"
 
 #include <algorithm>
@@ -175,7 +176,8 @@ double cgs2_orthogonalize_and_normalize(
     double w_norm1 = 0.0;
     bool need_reorth = false;
 
-    #pragma omp parallel if (j >= 3 || N >= 4096)
+    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+    #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && (j >= 3 || N >= 4096))
     {
         // Step 1: Compute initial tile norms ||w||_2^2 (read-only on wp)
         #pragma omp for schedule(static) nowait
@@ -598,15 +600,15 @@ void solve_gmres_ex(
 
     const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
-    const int m_init = restart;
     // Memory-bounded maximum subspace for stagnation-aware lazy Arnoldi continuation
     // (~640 MiB cap for V; slabs are allocated lazily in bounded chunks only when needed).
     const std::size_t vec_bytes = std::max<std::size_t>(1, checked_mul_size(N, sizeof(double)));
-    const std::size_t max_cols_640 = (640ULL << 20) / vec_bytes;
+    const std::size_t max_vecs = std::max<std::size_t>(1, (640ULL << 20) / vec_bytes);
     const int m_mem_cap = static_cast<int>(
-        std::min<std::size_t>(max_cols_640, static_cast<std::size_t>(max_iter))
+        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max()))
     );
-    const int m_cap = std::min(max_iter, std::max(m_init, m_mem_cap));
+    const int m_init = std::max(1, std::min(restart, m_mem_cap));
+    const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
 
     // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
     // (Baker, Jessup & Manteuffel 2005).
@@ -654,7 +656,7 @@ void solve_gmres_ex(
         // Direct division also handles subnormal beta without overflowing 1/beta.
         for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] / beta;
 
-        int m_cur = m_init;
+        int m_cur = std::min(m_init, m_cap);
         int m_arnoldi = std::max(1, m_cur - n_aug);
         bool continuing = false;
 
@@ -753,7 +755,8 @@ void solve_gmres_ex(
         } else {
             const std::ptrdiff_t nblk_omp = static_cast<std::ptrdiff_t>(nblk);
             const double* OPENLBM_RESTRICT ys = y_sol.data();
-            #pragma omp parallel for schedule(static) if (j_arn >= 4 || N >= 4096)
+            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+            #pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && (j_arn >= 4 || N >= 4096))
             for (std::ptrdiff_t blk = 0; blk < nblk_omp; ++blk) {
                 const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b);
