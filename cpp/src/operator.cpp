@@ -543,7 +543,7 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* __restrict__ bs_op = bs_->omega_over_p.data();
 
     constexpr std::size_t TILE = 64;
-    const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
+    const std::ptrdiff_t ntiles = static_cast<std::ptrdiff_t>((ngrid2d + TILE - 1) / TILE);
 
     #pragma omp parallel
     {
@@ -570,8 +570,8 @@ void LinearOperator::apply(const double* x, double* y) const {
         double S_p[TILE];
 
         #pragma omp for schedule(static)
-        for (std::size_t tile = 0; tile < ntiles; ++tile) {
-            const std::size_t i0 = tile * TILE;
+        for (std::ptrdiff_t tile = 0; tile < ntiles; ++tile) {
+            const std::size_t i0 = static_cast<std::size_t>(tile) * TILE;
             const int len = static_cast<int>(std::min(TILE, ngrid2d - i0));
 
             for (int t = 0; t < len; ++t) S_p[t] = 0.0;
