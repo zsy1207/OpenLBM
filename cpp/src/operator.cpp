@@ -183,6 +183,32 @@ void lu_solve_multi(
     }
 }
 
+inline void solve_zonal_vor_temp_level(
+    int Nm, int k, std::size_t m_mat_off, std::size_t m_piv_off,
+    const std::complex<double>* Lvor_lu, const int* Lvor_piv,
+    const std::complex<double>* LT_lu, const int* LT_piv, const double* CTv_im,
+    std::complex<double>* __restrict__ vk, std::complex<double>* __restrict__ tk,
+    std::complex<double>* __restrict__ z_tmp
+) {
+    const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
+    const std::size_t k_sz = static_cast<std::size_t>(k);
+    const std::size_t mat_off = m_mat_off + k_sz * Nm_sz * Nm_sz;
+    const std::size_t piv_off = m_piv_off + k_sz * Nm_sz;
+
+    lu_solve(Nm, Lvor_lu + mat_off, Lvor_piv + piv_off, vk, z_tmp);
+    const double* CTv = CTv_im + mat_off;
+    for (int i = 0; i < Nm; ++i) {
+        std::complex<double> rhs_t = tk[i];
+        const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
+        for (int j = 0; j < Nm; ++j) {
+            const double c_im = CTv_row[j];
+            rhs_t -= std::complex<double>(-c_im * vk[j].imag(), c_im * vk[j].real());
+        }
+        tk[i] = rhs_t;
+    }
+    lu_solve(Nm, LT_lu + mat_off, LT_piv + piv_off, tk, z_tmp);
+}
+
 }  // namespace
 
 LinearOperator::LinearOperator(
@@ -1856,40 +1882,29 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
         const int n_min = std::max(1, m);
-        const int Nm = T - m + 1;
-        const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
-
         const bool use_zonal = (use_zonal_adv_precond_ && m >= 1);
+
         if (use_zonal) {
+            const int Nm = T - m + 1;
+            const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
             const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
             const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
+
+            // 1. Forward elimination of (vor, T) for the Schur complement RHS
             for (int k = 0; k < K; ++k) {
                 cdouble* v0k = v0.data() + static_cast<std::size_t>(k) * Nm_sz;
                 cdouble* t0k = t0.data() + static_cast<std::size_t>(k) * Nm_sz;
                 for (int i = 0; i < Nm; ++i) {
                     v0k[i] = get_c(r_vor, m, m + i, k);
+                    t0k[i] = get_c(r_T, m, m + i, k);
                 }
-                const cdouble* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                const int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const cdouble* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                const int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const double* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                lu_solve(Nm, Lvor, pvor, v0k, z_tmp.data());
-                for (int i = 0; i < Nm; ++i) {
-                    cdouble rhs_t = get_c(r_T, m, m + i, k);
-                    const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        const double c_im = CTv_row[j];
-                        rhs_t -= cdouble(-c_im * v0k[j].imag(), c_im * v0k[j].real());
-                    }
-                    t0k[i] = rhs_t;
-                }
-                lu_solve(Nm, LT, pT, t0k, z_tmp.data());
+                solve_zonal_vor_temp_level(
+                    Nm, k, m_mat_off, m_piv_off, Lvor_lu_.data(), Lvor_piv_.data(),
+                    LT_lu_.data(), LT_piv_.data(), CTv_im_.data(), v0k, t0k, z_tmp.data()
+                );
             }
-        }
 
-        // 1. Solve for (D_n, pi_n): exact Schur LU for non-resting m >= 1, else Thomas block-tridiagonal
-        if (use_zonal) {
+            // 2. Solve for (D_n, pi_n) via exact Schur LU
             const std::size_t Mdim_sz = B_sz * Nm_sz;
             const int Mdim = static_cast<int>(Mdim_sz);
 
@@ -1940,90 +1955,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 const cfloat v = srhs[(K_sz * Nm_sz + i)];
                 set_pi(z_pi, m, m + i, cdouble(v.real(), v.imag()));
             }
-        } else for (int parity = 0; parity < 2; ++parity) {
-            n_list.clear();
-            for (int n = n_min + parity; n <= T; n += 2) n_list.push_back(n);
-            const int nlen = static_cast<int>(n_list.size());
-            if (nlen == 0) continue;
 
-            // Forward sweep
-            for (int j = 0; j < nlen; ++j) {
-                const int n = n_list[j];
-                const int cidx = grid_.complex_idx(m, n);
-                const double lam = grid_.lap[n];
-                const double cm = cor_minus_[cidx];
-                const double cp = cor_plus_[cidx];
-
-                for (int k = 0; k < K; ++k) {
-                    cdouble val = get_c(r_div, m, n, k);
-                    // Subtract T_n contribution: +lam * G * (L_T^{-1} r_T)
-                    cdouble tsum(0.0, 0.0);
-                    for (int q = 0; q < K; ++q) {
-                        const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
-                        if (gkq != 0.0) {
-                            const cdouble tq = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
-                            tsum += gkq * tq;
-                        }
-                    }
-                    val += lam * tsum;
-
-                    // Subtract vor_{n-1} and vor_{n+1} contributions
-                    if (cm != 0.0 && n - 1 >= n_min) {
-                        const cdouble vm = get_c(r_vor, m, n - 1, k) / precond_vor_diag(m, n - 1, k);
-                        val -= cm * vm;
-                    }
-                    if (cp != 0.0 && n + 1 <= T) {
-                        const cdouble vp = get_c(r_vor, m, n + 1, k) / precond_vor_diag(m, n + 1, k);
-                        val -= cp * vp;
-                    }
-                    if (j > 0) {
-                        const cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(cidx) * K_sz;
-                        const cdouble* yprev = y_chain.data() + static_cast<std::size_t>(j - 1) * B_sz;
-                        val -= sub_k[k] * yprev[k];
-                    }
-                    rhs[k] = val;
-                }
-                rhs[K] = get_pi(r_pi, m, n);
-
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B_sz * B_sz;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B_sz;
-                lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
-
-                cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                std::copy(rhs.begin(), rhs.end(), ycur);
-            }
-
-            // Back substitution
-            for (int j = nlen - 2; j >= 0; --j) {
-                const int n = n_list[j];
-                const int cidx = grid_.complex_idx(m, n);
-                const cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(cidx) * K_sz;
-                const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B_sz;
-
-                for (int k = 0; k < K; ++k) rhs[k] = sup_k[k] * xnext[k];
-                rhs[K] = cdouble(0.0, 0.0);
-
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B_sz * B_sz;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B_sz;
-                lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
-
-                cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                for (int i = 0; i < B; ++i) xcur[i] -= rhs[i];
-            }
-
-            // Scatter (D_n, pi_n) into output z
-            for (int j = 0; j < nlen; ++j) {
-                const int n = n_list[j];
-                const cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                for (int k = 0; k < K; ++k) set_c(z_div, m, n, k, xcur[k]);
-                set_pi(z_pi, m, n, xcur[K]);
-            }
-        }
-
-        // 2. Recover T_n and vor_n from solved D_n
-        if (use_zonal) {
-            const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
-            const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
+            // 3. Recover T_n and vor_n from solved D_n
             for (int k = 0; k < K; ++k) {
                 cdouble* vk = v0.data() + static_cast<std::size_t>(k) * Nm_sz;
                 cdouble* tk = t0.data() + static_cast<std::size_t>(k) * Nm_sz;
@@ -2053,20 +1986,10 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     vk[i] = v_rhs;
                 }
 
-                const cdouble* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                const int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const cdouble* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                const int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const double* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                lu_solve(Nm, Lvor, pvor, vk, z_tmp.data());
-                for (int i = 0; i < Nm; ++i) {
-                    const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        const double c_im = CTv_row[j];
-                        tk[i] -= cdouble(-c_im * vk[j].imag(), c_im * vk[j].real());
-                    }
-                }
-                lu_solve(Nm, LT, pT, tk, z_tmp.data());
+                solve_zonal_vor_temp_level(
+                    Nm, k, m_mat_off, m_piv_off, Lvor_lu_.data(), Lvor_piv_.data(),
+                    LT_lu_.data(), LT_piv_.data(), CTv_im_.data(), vk, tk, z_tmp.data()
+                );
 
                 for (int i = 0; i < Nm; ++i) {
                     set_c(z_vor, m, m + i, k, vk[i]);
@@ -2074,13 +1997,95 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 }
             }
         } else {
+            // 1. Solve for (D_n, pi_n) via Thomas block-tridiagonal per parity chain
+            for (int parity = 0; parity < 2; ++parity) {
+                n_list.clear();
+                for (int n = n_min + parity; n <= T; n += 2) n_list.push_back(n);
+                const int nlen = static_cast<int>(n_list.size());
+                if (nlen == 0) continue;
+
+                // Forward sweep
+                for (int j = 0; j < nlen; ++j) {
+                    const int n = n_list[j];
+                    const int cidx = grid_.complex_idx(m, n);
+                    const double lam = grid_.lap[n];
+                    const double cm = cor_minus_[cidx];
+                    const double cp = cor_plus_[cidx];
+
+                    for (int k = 0; k < K; ++k) {
+                        cdouble val = get_c(r_div, m, n, k);
+                        // Subtract T_n contribution: +lam * G * (L_T^{-1} r_T)
+                        cdouble tsum(0.0, 0.0);
+                        for (int q = 0; q < K; ++q) {
+                            const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
+                            if (gkq != 0.0) {
+                                const cdouble tq = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
+                                tsum += gkq * tq;
+                            }
+                        }
+                        val += lam * tsum;
+
+                        // Subtract vor_{n-1} and vor_{n+1} contributions
+                        if (cm != 0.0 && n - 1 >= n_min) {
+                            const cdouble vm = get_c(r_vor, m, n - 1, k) / precond_vor_diag(m, n - 1, k);
+                            val -= cm * vm;
+                        }
+                        if (cp != 0.0 && n + 1 <= T) {
+                            const cdouble vp = get_c(r_vor, m, n + 1, k) / precond_vor_diag(m, n + 1, k);
+                            val -= cp * vp;
+                        }
+                        if (j > 0) {
+                            const cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(cidx) * K_sz;
+                            const cdouble* yprev = y_chain.data() + static_cast<std::size_t>(j - 1) * B_sz;
+                            val -= sub_k[k] * yprev[k];
+                        }
+                        rhs[k] = val;
+                    }
+                    rhs[K] = get_pi(r_pi, m, n);
+
+                    const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B_sz * B_sz;
+                    const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B_sz;
+                    lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
+
+                    cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    std::copy(rhs.begin(), rhs.end(), ycur);
+                }
+
+                // Back substitution
+                for (int j = nlen - 2; j >= 0; --j) {
+                    const int n = n_list[j];
+                    const int cidx = grid_.complex_idx(m, n);
+                    const cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(cidx) * K_sz;
+                    const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B_sz;
+
+                    for (int k = 0; k < K; ++k) rhs[k] = sup_k[k] * xnext[k];
+                    rhs[K] = cdouble(0.0, 0.0);
+
+                    const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B_sz * B_sz;
+                    const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B_sz;
+                    lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
+
+                    cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    for (int i = 0; i < B; ++i) xcur[i] -= rhs[i];
+                }
+
+                // Scatter (D_n, pi_n) into output z
+                for (int j = 0; j < nlen; ++j) {
+                    const int n = n_list[j];
+                    const cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    for (int k = 0; k < K; ++k) set_c(z_div, m, n, k, xcur[k]);
+                    set_pi(z_pi, m, n, xcur[K]);
+                }
+            }
+
+            // 2. Recover T_n and vor_n from solved D_n
             for (int n = n_min; n <= T; ++n) {
                 const int cidx = grid_.complex_idx(m, n);
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
 
                 for (int k = 0; k < K; ++k) {
-                    // T_n = (r_T - C_gw * D_n) / temp_diag
+                    // T_n = (r_T - C_gw * D_n) / precond_temp_diag
                     cdouble t_rhs = get_c(r_T, m, n, k);
                     const double* Ck = C_gw_.data() + static_cast<std::size_t>(k) * K_sz;
                     for (int l = 0; l < K; ++l) {

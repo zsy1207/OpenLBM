@@ -78,7 +78,9 @@ jobs:
 
       - name: Run test suite
         shell: bash
-        run: python -m pytest tests/
+        env:
+          OPENLBM_REQUIRE_ECCODES: "1"
+        run: python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
   build-wheels:
     name: Build and smoke-test wheels and sdist (${{ matrix.os }})
