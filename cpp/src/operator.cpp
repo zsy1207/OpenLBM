@@ -821,6 +821,20 @@ void LinearOperator::apply(const State& x, State& y) const {
     apply(x.data.data(), y.data.data());
 }
 
+void LinearOperator::apply_steady(const double* x, double* y) const {
+    const std::size_t pi0_off =
+        static_cast<std::size_t>(3 * grid_.nlev) * static_cast<std::size_t>(grid_.nmodes);
+    const double x_pi0 = x[pi0_off];
+    apply(x, y);
+    if (cfg_.pi_damping <= 1e-12) {
+        y[pi0_off] -= pi0_damping_ * x_pi0;
+    }
+}
+
+void LinearOperator::apply_steady(const State& x, State& y) const {
+    apply_steady(x.data.data(), y.data.data());
+}
+
 void LinearOperator::apply_with_forcing(const State& x, const State& f, State& y) const {
     apply(x.data.data(), y.data.data());
     const std::size_t N = y.data.size();
@@ -857,14 +871,14 @@ void LinearOperator::apply(const double* x, double* y) const {
     // Fast path: horizontally uniform resting basic state (pure spectral, 0 transforms!)
     // -------------------------------------------------------------------------
     if (bs_->is_rest) {
-        // n = 0 (m = 0) global-mean modes (gauge-damped for vor, div, pi; physical Newtonian for T)
+        // n = 0 (m = 0) global-mean modes (gauge-damped for vor, div; physical damping for T, pi)
         for (int k = 0; k < K; ++k) {
             const std::size_t off0 = static_cast<std::size_t>(k) * nmodes;
             y_vor[off0] = safe_neg_diag(cfg_.rayleigh_vor[k]) * x_vor[off0];
             y_div[off0] = safe_neg_diag(cfg_.rayleigh_div[k]) * x_div[off0];
             y_T[off0] = -cfg_.newtonian_T[k] * x_T[off0];
         }
-        y_pi[0] = -pi0_damping_ * x_pi[0];
+        y_pi[0] = -cfg_.pi_damping * x_pi[0];
 
         #pragma omp parallel for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
@@ -997,8 +1011,8 @@ void LinearOperator::apply(const double* x, double* y) const {
     // -------------------------------------------------------------------------
     // General 3D (or zonal-mean) basic state path (zero-alloc, single OMP region, tiled SIMD)
     // -------------------------------------------------------------------------
-    const int nthreads = omp_num_slots();
-    spec_.ensure_scratch_capacity(nthreads);
+    const int nthreads = SpectralTransform::active_team_size(0);
+    SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
     ensure_apply_workspace(nthreads);
     double* OPENLBM_RESTRICT u_p = ws_.u_p.data();
     double* OPENLBM_RESTRICT v_p = ws_.v_p.data();
@@ -1035,10 +1049,11 @@ void LinearOperator::apply(const double* x, double* y) const {
     const std::size_t tile_k = K_sz * TILE;
     const std::size_t tile_kp1 = (K_sz + 1) * TILE;
 
-    #pragma omp parallel num_threads(nthreads)
+    #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
     {
-        const int tid_int = omp_tid();
-        const int nthr = omp_num_threads();
+        SpectralTransform::ScopedWorkerScratch worker_scratch(scratch_lease);
+        const int tid_int = (nthreads > 1) ? omp_tid() : 0;
+        const int nthr = (nthreads > 1) ? omp_num_threads() : 1;
         const int k_base = K / nthr;
         const int k_rem = K % nthr;
         const int k_begin = tid_int * k_base + std::min(tid_int, k_rem);
@@ -1060,7 +1075,7 @@ void LinearOperator::apply(const double* x, double* y) const {
         }  // implicit barrier before Phase 2
 
         // Phase 2: Tiled unit-stride NEON-friendly column physics kernel
-        const std::size_t tid = static_cast<std::size_t>(omp_tid());
+        const std::size_t tid = static_cast<std::size_t>(tid_int);
         double* OPENLBM_RESTRICT A_p_buf = ws_.A_p.data() + tid * tile_k;
         double* OPENLBM_RESTRICT DA_p_buf = ws_.DA_p.data() + tid * tile_k;
         double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws_.sigdot_p_tb.data() + tid * tile_kp1;
@@ -1260,7 +1275,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                 for (int c = 0; c < ncomp; ++c) {
                     const int idx = ridx0 + c;
                     const double pi_val = x_pi[idx];
-                    if (n >= 1 && cfg_.pi_damping > 0.0) {
+                    if (cfg_.pi_damping > 0.0) {
                         y_pi[idx] -= cfg_.pi_damping * pi_val;
                     }
 
@@ -1283,13 +1298,12 @@ void LinearOperator::apply(const double* x, double* y) const {
         }
     }
 
-    // Non-singular gauge damping for unphysical n=0 modes of vor, div, pi
+    // Non-singular gauge damping for unphysical n=0 modes of vor and div
     for (int k = 0; k < K; ++k) {
         const std::size_t off0 = static_cast<std::size_t>(k) * nmodes;
         y_vor[off0] = safe_neg_diag(cfg_.rayleigh_vor[k]) * x_vor[off0];
         y_div[off0] = safe_neg_diag(cfg_.rayleigh_div[k]) * x_div[off0];
     }
-    y_pi[0] = -pi0_damping_ * x_pi[0];
 }
 
 void LinearOperator::apply_linear_gw(const double* x, double* y) const {
@@ -1319,7 +1333,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
         y_div[off0] = safe_neg_diag(cfg_.rayleigh_div[k]) * x_div[off0];
         y_T[off0] = safe_neg_diag(cfg_.newtonian_T[k]) * x_T[off0];
     }
-    y_pi[0] = -pi0_damping_ * x_pi[0];
+    y_pi[0] = -cfg_.pi_damping * x_pi[0];
 
     if (T < 1) {
         return;
@@ -1585,17 +1599,18 @@ void LinearOperator::build_coriolis_preconditioner() {
         const double inv_nlon = 1.0 / static_cast<double>(nlon);
         const double inv_a = 1.0 / grid_.radius;
 
-        const int nthreads = omp_num_slots();
-        spec_.ensure_scratch_capacity(nthreads);
+        const int nthreads = SpectralTransform::active_team_size(K);
+        SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
         const std::size_t nm_sz = static_cast<std::size_t>(grid_.nmodes);
         const std::size_t n2d_sz = static_cast<std::size_t>(n2d);
         std::vector<double> tmp_spec_all(static_cast<std::size_t>(nthreads) * nm_sz, 0.0);
         std::vector<double> deta_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
         std::vector<double> dT_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
 
-        #pragma omp parallel num_threads(nthreads)
+        #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
         {
-            const std::size_t tid = static_cast<std::size_t>(omp_tid());
+            SpectralTransform::ScopedWorkerScratch worker_scratch(scratch_lease);
+            const std::size_t tid = (nthreads > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
             double* tmp_spec = tmp_spec_all.data() + tid * nm_sz;
             double* deta_dy = deta_dy_all.data() + tid * n2d_sz;
             double* dT_dy = dT_dy_all.data() + tid * n2d_sz;
@@ -1715,8 +1730,8 @@ void LinearOperator::build_coriolis_preconditioner() {
         std::vector<cfloat> p2_W;
     };
 
-    const int nthreads_build = omp_num_slots();
-    spec_.ensure_scratch_capacity(nthreads_build);
+    const int nthreads_build = SpectralTransform::active_team_size(T + 1);
+    SpectralTransform::TeamScratchLease build_scratch_lease(spec_, nthreads_build);
     const std::size_t max_nm = static_cast<std::size_t>(T + 1);
     std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
     for (int t = 0; t < nthreads_build; ++t) {
@@ -1741,9 +1756,11 @@ void LinearOperator::build_coriolis_preconditioner() {
         }
     }
 
-    #pragma omp parallel num_threads(nthreads_build)
+    #pragma omp parallel num_threads(nthreads_build) if(nthreads_build > 1)
     {
-        auto& sc = build_scratch[static_cast<std::size_t>(omp_tid())];
+        SpectralTransform::ScopedWorkerScratch worker_scratch(build_scratch_lease);
+        const std::size_t tid = (nthreads_build > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
+        auto& sc = build_scratch[tid];
         auto& Bmat = sc.Bmat;
         auto& tmp_col = sc.tmp_col;
         auto& tmp_x = sc.tmp_x;
@@ -2936,7 +2953,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
         x_div[off0] = r_div[off0] / a_div;
         x_T[off0] = r_T[off0] / a_T;
     }
-    x_pi[0] = r_pi[0] / safe_imex_denom(1.0 + alpha * pi0_damping_);
+    x_pi[0] = r_pi[0] / safe_imex_denom(1.0 + alpha * cfg_.pi_damping);
 
     if (T < 1) {
         return;

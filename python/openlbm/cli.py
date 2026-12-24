@@ -218,9 +218,15 @@ def _run_command(args: argparse.Namespace) -> int:
             _write_model_output(model, args.output, res)
             print(summary)
             if args.cmd == "solve" and not info.converged:
+                extra = (
+                    f", pinned_rel_res={info.pinned_rel_residual:.2e} "
+                    f"(gauge-pinned system converged; forcing may be physically incompatible)"
+                    if info.pinned_converged and info.pinned_rel_residual is not None
+                    else ""
+                )
                 print(
                     f"Warning: {args.solver} did not converge after {info.iterations} iterations "
-                    f"(rel_res={info.rel_residual:.2e}).",
+                    f"(rel_res={info.rel_residual:.2e}{extra}).",
                     file=sys.stderr,
                 )
                 if not args.allow_nonconverged:

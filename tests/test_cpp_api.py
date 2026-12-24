@@ -150,6 +150,87 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
     assert "All C++ API compatibility tests passed." in run.stdout
 
 
+def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
+    """Verify v0.1 OpenLBMSolveInfo* and extended OpenLBMSolveInfoEx* C++ solver entry points."""
+    prebuilt = _find_ctest_binary("cpp_solver_compat_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt C++ solver compatibility test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ solver compatibility tests passed." in run.stdout
+
+        prebuilt_static = _find_ctest_binary("cpp_solver_compat_test_static")
+        if prebuilt_static is not None:
+            run_static = _run_cpp_binary(prebuilt_static)
+            assert run_static.returncode == 0, (
+                f"Prebuilt static C++ solver compatibility test binary failed ({prebuilt_static}):\n"
+                f"stderr:\n{run_static.stderr}\n"
+                f"stdout:\n{run_static.stdout}"
+            )
+            assert "All C++ solver compatibility tests passed." in run_static.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built C++ solver compatibility test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ solver compatibility tests passed." in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, f"CMake-built C++ solver test failed:\n{run.stdout}\n{run.stderr}"
+            assert "All C++ solver compatibility tests passed." in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_src = REPO_ROOT / "tests" / "cpp_solver_compat_test.cpp"
+    exe_path = tmp_path / "cpp_solver_compat_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile downstream C++ solver compatibility test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"Downstream C++ solver compatibility test binary failed:\n"
+        f"stderr:\n{run.stderr}\n"
+        f"stdout:\n{run.stdout}"
+    )
+    assert "All C++ solver compatibility tests passed." in run.stdout
+
+
 def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
     """Verify an external installed-package CMake consumer can use OPENLBM_RESTRICT without PRIVATE definitions."""
     cmake = shutil.which("cmake")
@@ -223,6 +304,8 @@ endif()
         """#include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "openlbm/grid.hpp"
@@ -230,6 +313,12 @@ endif()
 #include "openlbm/portability.hpp"
 #include "openlbm/solver.hpp"
 #include "openlbm/spectral.hpp"
+
+static_assert(std::is_copy_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_nothrow_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(!std::is_copy_assignable_v<openlbm::SpectralTransform>);
+static_assert(!std::is_move_assignable_v<openlbm::SpectralTransform>);
 
 #if defined(_MSC_VER) && defined(__restrict__)
 #error "External MSVC consumer must not inherit PRIVATE __restrict__ definition"
@@ -272,6 +361,7 @@ int main() {
         cfg.p_ref
     );
     SpectralTransform spec(grid);
+    const std::size_t cold_bytes = spec.memory_bytes();
 
     const std::size_t ngrid2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     std::vector<double> field(ngrid2d, 0.0);
@@ -292,6 +382,40 @@ int main() {
     for (std::size_t i = 0; i < ngrid2d; ++i) {
         if (std::abs(roundtrip[i] - scaled[i]) > 1e-12) {
             std::cerr << "Roundtrip mismatch at " << i << ": " << roundtrip[i] << " vs " << scaled[i] << "\\n";
+            return 1;
+        }
+    }
+
+    // Verify copied and moved SpectralTransform instances link cleanly, start with
+    // independent empty scratch pools, and match the original numerically.
+    SpectralTransform spec_copy(spec);
+    if (spec_copy.memory_bytes() != cold_bytes) {
+        std::cerr << "Copied SpectralTransform did not start with empty scratch pool\\n";
+        return 1;
+    }
+    std::vector<double> spec_buf_copy(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> roundtrip_copy(ngrid2d, 0.0);
+    spec_copy.g2s_2d(scaled.data(), spec_buf_copy.data());
+    spec_copy.s2g_2d(spec_buf_copy.data(), roundtrip_copy.data());
+    for (std::size_t i = 0; i < ngrid2d; ++i) {
+        if (std::abs(roundtrip_copy[i] - roundtrip[i]) > 1e-15) {
+            std::cerr << "Copy parity mismatch at " << i << "\\n";
+            return 1;
+        }
+    }
+
+    SpectralTransform spec_moved(std::move(spec_copy));
+    if (spec_moved.memory_bytes() != cold_bytes) {
+        std::cerr << "Moved SpectralTransform did not start with empty scratch pool\\n";
+        return 1;
+    }
+    std::vector<double> spec_buf_moved(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> roundtrip_moved(ngrid2d, 0.0);
+    spec_moved.g2s_2d(scaled.data(), spec_buf_moved.data());
+    spec_moved.s2g_2d(spec_buf_moved.data(), roundtrip_moved.data());
+    for (std::size_t i = 0; i < ngrid2d; ++i) {
+        if (std::abs(roundtrip_moved[i] - roundtrip[i]) > 1e-15) {
+            std::cerr << "Move parity mismatch at " << i << "\\n";
             return 1;
         }
     }
@@ -627,7 +751,6 @@ int main() {
         const std::size_t min_one_slot_bytes =
             (8U * panel_sz + 4U * fft_buf_sz + 2U * nh + c_pack_sz) * sizeof(double);
         const std::size_t bytes_before = spec.memory_bytes();
-        assert(bytes_before >= min_one_slot_bytes);
 
         const int K = tc.K;
         const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
@@ -652,6 +775,7 @@ int main() {
         std::vector<double> g_3d(static_cast<std::size_t>(K) * n2d, 0.0);
         std::vector<double> g_ref(static_cast<std::size_t>(K) * n2d, 0.0);
         spec.s2g_batch(s_in.data(), g_batch.data(), K);
+        assert(spec.memory_bytes() - bytes_before >= min_one_slot_bytes);
         spec.s2g_3d(s_in.data(), g_3d.data());
         for (int k = 0; k < K; ++k) {
             spec.s2g_2d(s_in.data() + static_cast<std::size_t>(k) * nm,

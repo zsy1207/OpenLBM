@@ -6,7 +6,7 @@ import ctypes
 import math
 import operator
 import warnings
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +18,7 @@ from .core import (
     OpenLBMConfigV2,
     OpenLBMLib,
     OpenLBMSolveInfo,
+    OpenLBMSolveInfoEx,
     SolverType,
     TimeScheme,
     VerticalScheme,
@@ -53,6 +54,129 @@ MAX_NLON = 32768
 # to the model's [0, 360) grid. Large enough for GRIB2 microdegree quantization
 # (< 1e-3 deg) while tight enough to reject half-grid offsets (0.5 * 360 / nlon).
 _LON_MATCH_TOL_DEG = 1e-3
+
+# Maximum angular discrepancy (degrees) allowed when matching input latitudes
+# to the model's Gauss-Legendre grid (matches _is_gaussian_latitudes and GRIB2).
+_LAT_MATCH_TOL_DEG = 1e-3
+
+# Maximum discrepancy allowed when matching input sigma levels to model.sigma
+# (capped by 0.25 * min_dsigma when nlev >= 2).
+_SIGMA_MATCH_TOL = 1e-4
+
+
+def _validate_vertical_coord_type(
+    attrs: Mapping[str, Any] | None,
+    *,
+    field_name: str | None = None,
+) -> None:
+    if not attrs:
+        return
+    vtype = attrs.get("vertical_coord_type")
+    if vtype is None:
+        return
+    vtype_str = str(vtype).strip()
+    if vtype_str and vtype_str.lower() != "sigma":
+        field_ctx = f" for field '{field_name}'" if field_name is not None else ""
+        raise ValueError(
+            f"Unsupported vertical coordinate type {vtype_str!r}{field_ctx}; "
+            f"OpenLBM requires atmospheric sigma levels in (0, 1). "
+            f"Interpolate the input onto sigma levels before loading."
+        )
+
+
+def _validate_vertical_coord_types(
+    attrs: Mapping[str, Any] | None,
+    *,
+    var_vertical_coord_types: Mapping[str, str] | None = None,
+    selected_keys: Collection[str] | None = None,
+    attrs_vertical_coord_type_derived: bool = False,
+) -> None:
+    if var_vertical_coord_types is not None and selected_keys is not None and len(selected_keys) > 0:
+        for key in selected_keys:
+            vtype = var_vertical_coord_types.get(key)
+            if vtype is not None:
+                _validate_vertical_coord_type({"vertical_coord_type": vtype}, field_name=key)
+            elif not attrs_vertical_coord_type_derived:
+                _validate_vertical_coord_type(attrs, field_name=key)
+        return
+    if var_vertical_coord_types is not None and selected_keys is None:
+        for key, vtype in var_vertical_coord_types.items():
+            if vtype is not None:
+                _validate_vertical_coord_type({"vertical_coord_type": vtype}, field_name=key)
+    _validate_vertical_coord_type(attrs)
+
+
+def _resolve_selected_sigma(
+    sigma: np.ndarray | None,
+    selected_fields: Mapping[str, np.ndarray],
+    var_sigma: Mapping[str, np.ndarray] | None,
+    source_key_by_target: Mapping[str, str] | None = None,
+) -> np.ndarray | None:
+    """Resolve the vertical sigma axis for selected 3D fields.
+
+    When per-variable sigma axes are available (e.g. from ``read_grib``), uses
+    the selected 3D fields' own sigma axis and raises ``ValueError`` if selected
+    3D fields have inconsistent or missing sigma axes instead of silently
+    falling back to ``None`` (model-default levels).
+    """
+    if not var_sigma:
+        return sigma
+
+    selected_3d_sigmas: list[tuple[str, np.ndarray]] = []
+    for target_name, arr in selected_fields.items():
+        if arr.ndim != 3:
+            continue
+        src_key = (
+            source_key_by_target[target_name]
+            if source_key_by_target is not None
+            else target_name
+        )
+        if src_key in var_sigma:
+            selected_3d_sigmas.append((src_key, _io_validate_1d_coord(var_sigma[src_key], "sigma")))
+        elif sigma is None:
+            raise ValueError(
+                f"Selected 3D field '{src_key}' has no sigma coordinate axis; "
+                f"cannot silently substitute model-default sigma levels"
+            )
+
+    if not selected_3d_sigmas:
+        return sigma
+
+    ref_name, ref_sigma = selected_3d_sigmas[0]
+    for other_name, other_sigma in selected_3d_sigmas[1:]:
+        if other_sigma.shape != ref_sigma.shape or not np.allclose(
+            other_sigma, ref_sigma, rtol=0.0, atol=1e-12
+        ):
+            raise ValueError(
+                f"Selected 3D fields have inconsistent sigma levels: "
+                f"'{ref_name}' has {ref_sigma.tolist()} whereas "
+                f"'{other_name}' has {other_sigma.tolist()}"
+            )
+    return ref_sigma
+
+
+def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
+    """Validate sigma finiteness, strict (0, 1) bounds, and strict monotonicity.
+
+    Returns ``True`` if ``sigma_arr`` has length >= 2 and is strictly ascending.
+    """
+    if sigma_arr.size == 0:
+        raise ValueError("Sigma coordinate must be non-empty")
+    if not np.all(np.isfinite(sigma_arr)):
+        raise ValueError("Sigma coordinate contains non-finite (NaN or Inf) values")
+    if np.any((sigma_arr <= 0.0) | (sigma_arr >= 1.0)):
+        raise ValueError(
+            f"Sigma coordinate values must lie strictly inside (0, 1), "
+            f"got range [{float(np.min(sigma_arr)):.6g}, {float(np.max(sigma_arr)):.6g}]"
+        )
+    if sigma_arr.shape[0] >= 2:
+        diffs = np.diff(sigma_arr)
+        is_inc = bool(np.all(diffs > 0.0))
+        is_dec = bool(np.all(diffs < 0.0))
+        if not (is_inc or is_dec):
+            raise ValueError("Sigma coordinate must be strictly monotonic")
+        return is_inc
+    return False
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -155,7 +279,36 @@ def _as_c_double(
 
 @dataclass
 class SolveInfo:
-    """Diagnostics returned by steady-state and time-integration solvers."""
+    """Diagnostics returned by steady-state and time-integration solvers.
+
+    Attributes
+    ----------
+    converged : bool
+        ``True`` if the physical residual ``||L(x) + f||_2 / ||f||_2 <= tol``
+        (or time integration completed with finite state), ``False`` otherwise.
+    iterations : int
+        Krylov iterations or time steps executed.
+    matvecs : int
+        Number of linear operator evaluations.
+    rel_residual : float
+        Physical relative residual ``||L(x) + f||_2 / ||f||_2``.
+    abs_residual : float
+        Physical absolute residual ``||L(x) + f||_2``.
+    elapsed_sec : float
+        Wall-clock duration [s].
+    pinned_converged : bool or None
+        ``True`` if the gauge-pinned steady system ``L_pinned(x) + f = 0``
+        reached ``pinned_rel_residual <= tol`` (equals ``converged`` when
+        ``pi_damping > 1e-12`` or for time integration). ``None`` when the
+        loaded native library does not export the extended ``*_ex`` ABI
+        entry points and only legacy v0.1 diagnostics are available.
+    pinned_rel_residual : float or None
+        Gauge-pinned relative residual ``||L_pinned(x) + f||_2 / ||f||_2``,
+        or ``None`` when unavailable from an older native library.
+    pinned_abs_residual : float or None
+        Gauge-pinned absolute residual ``||L_pinned(x) + f||_2``,
+        or ``None`` when unavailable from an older native library.
+    """
 
     converged: bool
     iterations: int
@@ -163,6 +316,9 @@ class SolveInfo:
     rel_residual: float
     abs_residual: float
     elapsed_sec: float
+    pinned_converged: bool | None = None
+    pinned_rel_residual: float | None = None
+    pinned_abs_residual: float | None = None
 
     @classmethod
     def from_c(cls, c_info: OpenLBMSolveInfo) -> SolveInfo:
@@ -173,6 +329,23 @@ class SolveInfo:
             rel_residual=float(c_info.rel_residual),
             abs_residual=float(c_info.abs_residual),
             elapsed_sec=float(c_info.elapsed_sec),
+            pinned_converged=None,
+            pinned_rel_residual=None,
+            pinned_abs_residual=None,
+        )
+
+    @classmethod
+    def from_c_ex(cls, c_info: OpenLBMSolveInfoEx) -> SolveInfo:
+        return cls(
+            converged=bool(c_info.converged),
+            iterations=int(c_info.iterations),
+            matvecs=int(c_info.matvecs),
+            rel_residual=float(c_info.rel_residual),
+            abs_residual=float(c_info.abs_residual),
+            elapsed_sec=float(c_info.elapsed_sec),
+            pinned_converged=bool(c_info.pinned_converged),
+            pinned_rel_residual=float(c_info.pinned_rel_residual),
+            pinned_abs_residual=float(c_info.pinned_abs_residual),
         )
 
 
@@ -294,7 +467,7 @@ class DryLBM:
     rayleigh_vor, rayleigh_div, newtonian_T : np.ndarray, optional
         Custom 1D damping profiles [s^-1] of length ``nlev``.
     pi_damping : float, optional
-        Extra ``ln(ps)`` damping [s^-1] for ``n >= 1``.
+        Extra ``ln(ps)`` damping [s^-1] for all ``n >= 0``.
     num_threads : int, default 0
         OpenMP thread count (0 = all available cores).
     precond_schur_max_m : int, default -1
@@ -902,12 +1075,32 @@ class DryLBM:
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
     ) -> tuple[np.ndarray, SolveInfo]:
+        """Solve ``L(x) + f = 0`` in spectral space.
+
+        When ``pi_damping <= 1e-12``, the Krylov solver internally pins the singular
+        ``n = 0`` surface-pressure null mode (``L_pinned``), then evaluates both the
+        physical residual ``||L(x) + f||_2`` and the pinned residual
+        ``||L_pinned(x) + f||_2``. ``info.converged`` is ``True`` only when the
+        physical relative residual satisfies ``tol``; incompatible forcing (e.g., a
+        net global-mean mass source) yields ``info.converged is False`` while
+        ``info.pinned_converged is True``.
+        """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
+        if self._core.has_solve_steady_spec_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_solve_steady_spec_ex(
+                    h, fp, x.ctypes.data_as(_DOUBLE_P),
+                    float(tol), max_iter, restart, int(solver_enum),
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return x, SolveInfo.from_c_ex(c_info_ex)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_solve_steady_spec(
@@ -931,7 +1124,13 @@ class DryLBM:
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
     ) -> dict[str, Any]:
-        """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
+        """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid.
+
+        ``result["info"].converged`` and ``rel_residual`` reflect the physical
+        operator ``L(x) + f = 0``; ``pinned_converged`` and ``pinned_rel_residual``
+        report convergence of the gauge-pinned steady operator used when
+        ``pi_damping <= 1e-12``.
+        """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
@@ -940,8 +1139,19 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
+        if self._core.has_solve_steady_grid_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_solve_steady_grid_ex(
+                    h,
+                    fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
+                    float(tol), max_iter, restart, int(solver_enum),
+                    *out_ptrs,
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
         c_info = OpenLBMSolveInfo()
-
         self._check(
             self._lib.openlbm_solve_steady_grid(
                 h,
@@ -968,6 +1178,15 @@ class DryLBM:
         x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
+        if self._core.has_integrate_spec_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_integrate_spec_ex(
+                    h, x0p, fp, float(dt), nsteps, int(scheme_enum),
+                    x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info_ex),
+                )
+            )
+            return x_out, SolveInfo.from_c_ex(c_info_ex)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_integrate_spec(
@@ -997,8 +1216,19 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
+        if self._core.has_integrate_grid_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_integrate_grid_ex(
+                    h,
+                    fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
+                    float(dt), nsteps, int(scheme_enum),
+                    *out_ptrs,
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
         c_info = OpenLBMSolveInfo()
-
         self._check(
             self._lib.openlbm_integrate_grid(
                 h,
@@ -1026,6 +1256,9 @@ class DryLBM:
         **kwargs: Any,
     ) -> DryLBM:
         fields = data["fields"]
+        attrs = data.get("attrs") or {}
+        var_vtypes = data.get("var_vertical_coord_types")
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
         sigma = _validate_1d_coord(data.get("sigma"), "sigma")
         lat = _validate_1d_coord(data.get("lat"), "lat")
         lon = _validate_1d_coord(data.get("lon"), "lon")
@@ -1039,7 +1272,17 @@ class DryLBM:
             stacklevel=4,
         )
 
+        selected_source_keys = tuple(key for key in resolved.values() if key is not None)
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_source_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        )
+
         selected: dict[str, np.ndarray] = {}
+        source_key_by_target: dict[str, str] = {}
+        selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
         for target_name, key in resolved.items():
             if key is not None:
                 arr = np.asarray(fields[key], dtype=np.float64)
@@ -1048,6 +1291,16 @@ class DryLBM:
                         f"Field '{key}' must be 2D or 3D, got shape {arr.shape}"
                     )
                 selected[target_name] = arr
+                source_key_by_target[target_name] = key
+                if selected_var_vtypes is not None and key in var_vtypes:
+                    selected_var_vtypes[target_name] = var_vtypes[key]
+
+        sigma = _resolve_selected_sigma(
+            sigma,
+            selected,
+            data.get("var_sigma"),
+            source_key_by_target,
+        )
 
         infer_arrays = tuple(selected.values()) if selected else tuple(fields.values())
         nlev = int(sigma.shape[0]) if sigma is not None else next(
@@ -1064,11 +1317,9 @@ class DryLBM:
             truncation = max(1, (2 * nlat - 1) // 3)
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
-        flip_sigma_input = (
-            sigma is not None
-            and sigma.shape[0] >= 2
-            and float(sigma[0]) < float(sigma[-1])
-        )
+        flip_sigma_input = False
+        if sigma is not None:
+            flip_sigma_input = _validate_sigma_values(sigma)
         sigma_ordered = (
             np.ascontiguousarray(sigma[::-1])
             if flip_sigma_input
@@ -1084,7 +1335,6 @@ class DryLBM:
                     sh_arr = np.ascontiguousarray(sh_arr[::-1])
                 init_kwargs["sigma_half"] = sh_arr
 
-        attrs = data.get("attrs") or {}
         if "vertical_scheme" not in init_kwargs:
             if "vertical_scheme" in attrs:
                 init_kwargs["vertical_scheme"] = _parse_vertical_scheme(attrs["vertical_scheme"])
@@ -1103,11 +1353,18 @@ class DryLBM:
             **init_kwargs,
         )
 
-        if selected:
-            try:
-                oriented = model._orient_field_mapping(
-                    selected, sigma=sigma, lat=lat, lon=lon
-                )
+        try:
+            oriented = model._orient_field_mapping(
+                selected,
+                sigma=sigma,
+                lat=lat,
+                lon=lon,
+                attrs=attrs,
+                var_vertical_coord_types=selected_var_vtypes,
+                selected_keys=tuple(selected.keys()),
+                attrs_vertical_coord_type_derived=attrs_vtype_derived,
+            )
+            if oriented:
                 model.set_basic_state(
                     u=oriented.get("u"),
                     v=oriented.get("v"),
@@ -1116,9 +1373,9 @@ class DryLBM:
                     spectral_truncate=spectral_truncate,
                     warn_subtruncation=warn_subtruncation,
                 )
-            except BaseException:
-                model.close()
-                raise
+        except BaseException:
+            model.close()
+            raise
         return model
 
     @classmethod
@@ -1242,6 +1499,92 @@ class DryLBM:
             return None
         return perm
 
+    def _resolve_latitude_flip(self, lat: np.ndarray | None) -> bool:
+        if lat is None:
+            return False
+
+        lat_arr = _validate_1d_coord(lat, "lat")
+        assert lat_arr is not None
+        if len(lat_arr) != self.nlat:
+            raise ValueError(
+                f"Latitude coordinate length {len(lat_arr)} does not match model nlat={self.nlat}"
+            )
+        if not np.all(np.isfinite(lat_arr)):
+            raise ValueError(
+                "Latitude coordinate contains non-finite (NaN or Inf) values"
+            )
+
+        target_lat = np.asarray(self.lat, dtype=np.float64)
+        if self.nlat >= 2:
+            diffs = np.diff(lat_arr)
+            is_inc = bool(np.all(diffs > 0.0))
+            is_dec = bool(np.all(diffs < 0.0))
+            if not (is_inc or is_dec):
+                raise ValueError("Latitude coordinate must be strictly monotonic")
+            target_inc = float(target_lat[0]) < float(target_lat[-1])
+            flip_lat = is_inc != target_inc
+            expected_lat = target_lat[::-1] if flip_lat else target_lat
+        else:
+            flip_lat = False
+            expected_lat = target_lat
+
+        max_diff = float(np.max(np.abs(lat_arr - expected_lat)))
+        if max_diff > _LAT_MATCH_TOL_DEG:
+            raise ValueError(
+                f"Input latitude grid does not match model Gauss-Legendre latitudes "
+                f"within {_LAT_MATCH_TOL_DEG:.3e} deg tolerance "
+                f"(max deviation {max_diff:.6g} deg); "
+                f"regrid the input onto the model's Gaussian latitudes before loading"
+            )
+        return flip_lat
+
+    def _resolve_sigma_flip(
+        self,
+        sigma: np.ndarray | None,
+        *,
+        attrs: Mapping[str, Any] | None = None,
+        var_vertical_coord_types: Mapping[str, str] | None = None,
+        selected_keys: Collection[str] | None = None,
+        attrs_vertical_coord_type_derived: bool = False,
+    ) -> bool:
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vertical_coord_types,
+            selected_keys=selected_keys,
+            attrs_vertical_coord_type_derived=attrs_vertical_coord_type_derived,
+        )
+        if sigma is None:
+            return False
+
+        sigma_arr = _validate_1d_coord(sigma, "sigma")
+        assert sigma_arr is not None
+        if len(sigma_arr) != self.nlev:
+            raise ValueError(
+                f"Sigma coordinate length {len(sigma_arr)} does not match model nlev={self.nlev}"
+            )
+        is_inc = _validate_sigma_values(sigma_arr)
+
+        target_sigma = np.asarray(self.sigma, dtype=np.float64)
+        if self.nlev >= 2:
+            min_dsigma = float(np.min(np.abs(np.diff(target_sigma))))
+            tol = min(_SIGMA_MATCH_TOL, 0.25 * min_dsigma)
+            target_inc = float(target_sigma[0]) < float(target_sigma[-1])
+            flip_sigma = is_inc != target_inc
+            expected_sigma = target_sigma[::-1] if flip_sigma else target_sigma
+        else:
+            tol = _SIGMA_MATCH_TOL
+            flip_sigma = False
+            expected_sigma = target_sigma
+
+        max_diff = float(np.max(np.abs(sigma_arr - expected_sigma)))
+        if max_diff > tol:
+            raise ValueError(
+                f"Input sigma levels do not match model.sigma within "
+                f"{tol:.3e} tolerance (max deviation {max_diff:.6g}); "
+                f"interpolate the input onto model.sigma before loading"
+            )
+        return flip_sigma
+
     def _orient_field_mapping(
         self,
         fields: Mapping[str, Any],
@@ -1249,23 +1592,19 @@ class DryLBM:
         sigma: np.ndarray | None,
         lat: np.ndarray | None,
         lon: np.ndarray | None = None,
+        attrs: Mapping[str, Any] | None = None,
+        var_vertical_coord_types: Mapping[str, str] | None = None,
+        selected_keys: Collection[str] | None = None,
+        attrs_vertical_coord_type_derived: bool = False,
     ) -> dict[str, np.ndarray]:
-        sigma_arr = _validate_1d_coord(sigma, "sigma")
-        lat_arr = _validate_1d_coord(lat, "lat")
-        flip_sigma = (
-            sigma_arr is not None
-            and sigma_arr.shape[0] >= 2
-            and self.nlev >= 2
-            and (float(sigma_arr[0]) < float(sigma_arr[-1]))
-            != (float(self.sigma[0]) < float(self.sigma[-1]))
+        flip_sigma = self._resolve_sigma_flip(
+            sigma,
+            attrs=attrs,
+            var_vertical_coord_types=var_vertical_coord_types,
+            selected_keys=selected_keys,
+            attrs_vertical_coord_type_derived=attrs_vertical_coord_type_derived,
         )
-        flip_lat = (
-            lat_arr is not None
-            and lat_arr.shape[0] >= 2
-            and self.nlat >= 2
-            and (float(lat_arr[0]) < float(lat_arr[-1]))
-            != (float(self.lat[0]) < float(self.lat[-1]))
-        )
+        flip_lat = self._resolve_latitude_flip(lat)
         lon_perm = self._resolve_longitude_permutation(lon)
         oriented: dict[str, np.ndarray] = {}
         for name, val in fields.items():
@@ -1286,11 +1625,31 @@ class DryLBM:
 
     def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:
         """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
+        fields = data["fields"]
+        attrs = data.get("attrs")
+        var_vtypes = data.get("var_vertical_coord_types")
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
+        selected_keys = tuple(fields.keys())
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        )
+        sigma = _resolve_selected_sigma(
+            data.get("sigma"),
+            {k: np.asarray(v, dtype=np.float64) for k, v in fields.items()},
+            data.get("var_sigma"),
+        )
         return self._orient_field_mapping(
-            data["fields"],
-            sigma=data.get("sigma"),
+            fields,
+            sigma=sigma,
             lat=data.get("lat"),
             lon=data.get("lon"),
+            attrs=attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
 
     def read_forcing(
@@ -1325,17 +1684,53 @@ class DryLBM:
             allow_empty=allow_empty,
             stacklevel=3,
         )
-        fields = self.orient_fields(data)
-        result: dict[str, np.ndarray | None] = {
-            "forcing_vor": fields[resolved["forcing_vor"]] if resolved["forcing_vor"] is not None else None,
-            "forcing_div": fields[resolved["forcing_div"]] if resolved["forcing_div"] is not None else None,
-            "forcing_T": fields[resolved["forcing_T"]] if resolved["forcing_T"] is not None else None,
-            "forcing_ps": fields[resolved["forcing_ps"]] if resolved["forcing_ps"] is not None else None,
+        attrs = data.get("attrs") or {}
+        var_vtypes = data.get("var_vertical_coord_types")
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
+        selected_source_keys = tuple(key for key in resolved.values() if key is not None)
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_source_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        )
+        selected: dict[str, np.ndarray] = {}
+        source_key_by_target: dict[str, str] = {}
+        selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
+        for target_name, key in resolved.items():
+            if key is not None:
+                arr = np.asarray(data["fields"][key], dtype=np.float64)
+                if arr.ndim not in (2, 3):
+                    raise ValueError(
+                        f"Field '{target_name}' must be 2D or 3D, got shape {arr.shape}"
+                    )
+                selected[target_name] = arr
+                source_key_by_target[target_name] = key
+                if selected_var_vtypes is not None and key in var_vtypes:
+                    selected_var_vtypes[target_name] = var_vtypes[key]
+
+        sigma = _resolve_selected_sigma(
+            data.get("sigma"),
+            selected,
+            data.get("var_sigma"),
+            source_key_by_target,
+        )
+        oriented = self._orient_field_mapping(
+            selected,
+            sigma=sigma,
+            lat=data.get("lat"),
+            lon=data.get("lon"),
+            attrs=attrs,
+            var_vertical_coord_types=selected_var_vtypes,
+            selected_keys=tuple(selected.keys()),
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        )
+        return {
+            "forcing_vor": oriented.get("forcing_vor"),
+            "forcing_div": oriented.get("forcing_div"),
+            "forcing_T": oriented.get("forcing_T"),
+            "forcing_ps": oriented.get("forcing_ps"),
         }
-        for name, arr in result.items():
-            if arr is not None and arr.ndim not in (2, 3):
-                raise ValueError(f"Field '{name}' must be 2D or 3D, got shape {arr.shape}")
-        return result
 
     def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()
@@ -1359,6 +1754,12 @@ class DryLBM:
                     "elapsed_sec": float(info.elapsed_sec),
                 }
             )
+            if info.pinned_converged is not None:
+                meta["pinned_converged"] = int(info.pinned_converged)
+            if info.pinned_rel_residual is not None:
+                meta["pinned_rel_residual"] = float(info.pinned_rel_residual)
+            if info.pinned_abs_residual is not None:
+                meta["pinned_abs_residual"] = float(info.pinned_abs_residual)
         return meta
 
     def to_netcdf(
