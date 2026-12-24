@@ -52,7 +52,7 @@ def test_k_squared_wraparound_rejected_without_segfault() -> None:
     ],
 )
 def test_drylbm_rejects_invalid_and_overflow_dimensions(kwargs: dict, match: str) -> None:
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises((ValueError, RuntimeError), match=match):
         DryLBM(**kwargs)
 
 
@@ -109,7 +109,7 @@ def test_from_netcdf_rejects_crafted_overflow_dimensions(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="truncation"):
         DryLBM.from_netcdf(nc_path, truncation=2**31)
 
-    with pytest.raises(ValueError, match="nlon"):
+    with pytest.raises((ValueError, RuntimeError), match="nlon"):
         DryLBM.from_netcdf(nc_path, truncation=40)
 
 

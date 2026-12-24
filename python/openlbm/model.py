@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import operator
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
@@ -52,54 +54,37 @@ def _validate_c_int(value: Any, name: str, *, min_value: int = _INT32_MIN, max_v
     return iv
 
 
-def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> Tuple[int, int, int, int]:
-    t_val = _validate_c_int(truncation, "truncation", min_value=1, max_value=min(MAX_TRUNCATION, _INT32_MAX))
-    k_val = _validate_c_int(nlev, "nlev", min_value=1, max_value=min(MAX_NLEV, _INT32_MAX))
-    lat_val = _validate_c_int(nlat, "nlat", min_value=0, max_value=min(MAX_NLAT, _INT32_MAX))
-    lon_val = _validate_c_int(nlon, "nlon", min_value=0, max_value=min(MAX_NLON, _INT32_MAX))
-
-    if lon_val == 0:
-        min_nlon = 3 * t_val + 1
-        eff_nlon = max(8, 1 << (min_nlon - 1).bit_length())
-        if eff_nlon > MAX_NLON:
-            raise ValueError(f"computed nlon={eff_nlon} exceeds maximum allowed nlon ({MAX_NLON})")
-    else:
-        if (lon_val & (lon_val - 1)) != 0 or lon_val < 2 * t_val + 2:
-            raise ValueError(f"nlon={lon_val} must be a power of 2 and >= 2*T + 2 ({2 * t_val + 2})")
-        eff_nlon = lon_val
-
-    if lat_val == 0:
-        eff_nlat = eff_nlon // 2
-        if eff_nlat < t_val + 2:
-            eff_nlat = ((t_val + 3) // 2) * 2
-        if eff_nlat > MAX_NLAT:
-            raise ValueError(f"computed nlat={eff_nlat} exceeds maximum allowed nlat ({MAX_NLAT})")
-    else:
-        if lat_val < t_val + 1 or (lat_val % 2) != 0:
-            raise ValueError(f"nlat={lat_val} must be even and >= T + 1 ({t_val + 1})")
-        eff_nlat = lat_val
-
-    nmodes = (t_val + 1) * (t_val + 1)
-    if nmodes > _INT32_MAX:
-        raise ValueError(f"nmodes={nmodes} for truncation={t_val} exceeds 32-bit signed int limit")
-    state_size = (3 * k_val + 1) * nmodes
-    if state_size > _INT32_MAX:
-        raise ValueError(
-            f"state_size={state_size} for T{t_val}L{k_val} exceeds 32-bit signed int limit"
-        )
-    if eff_nlat * eff_nlon > _INT32_MAX:
-        raise ValueError(
-            f"grid size {eff_nlat}x{eff_nlon}={eff_nlat * eff_nlon} exceeds 32-bit signed int limit"
-        )
+def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tuple[int, int, int, int]:
+    t_val = _validate_c_int(
+        truncation, "truncation", min_value=_INT32_MIN, max_value=min(MAX_TRUNCATION, _INT32_MAX)
+    )
+    k_val = _validate_c_int(
+        nlev, "nlev", min_value=_INT32_MIN, max_value=min(MAX_NLEV, _INT32_MAX)
+    )
+    lat_val = _validate_c_int(
+        nlat, "nlat", min_value=0, max_value=min(MAX_NLAT, _INT32_MAX)
+    )
+    lon_val = _validate_c_int(
+        nlon, "nlon", min_value=0, max_value=min(MAX_NLON, _INT32_MAX)
+    )
     return t_val, k_val, lat_val, lon_val
 
 
-def _as_c_double(arr: Optional[np.ndarray], expected_shape: Optional[Tuple[int, ...]] = None) -> Tuple[Optional[np.ndarray], _DOUBLE_P]:
+def _as_c_double(
+    arr: np.ndarray | None,
+    expected_shape: tuple[int, ...] | None = None,
+    name: str = "array",
+) -> tuple[np.ndarray | None, _DOUBLE_P]:
     if arr is None:
         return None, _DOUBLE_P()
     a = np.ascontiguousarray(arr, dtype=np.float64)
     if expected_shape is not None and a.shape != expected_shape:
-        raise ValueError(f"Expected array shape {expected_shape}, got {a.shape}")
+        raise ValueError(f"Expected '{name}' to have shape {expected_shape}, got {a.shape}")
+    finite = np.isfinite(a)
+    if not np.all(finite):
+        n_nonfinite = int(finite.size - np.count_nonzero(finite))
+        entry_word = "entry" if n_nonfinite == 1 else "entries"
+        raise ValueError(f"'{name}' contains {n_nonfinite} non-finite (NaN or Inf) {entry_word}")
     return a, a.ctypes.data_as(_DOUBLE_P)
 
 
@@ -115,7 +100,7 @@ class SolveInfo:
     elapsed_sec: float
 
     @classmethod
-    def from_c(cls, c_info: OpenLBMSolveInfo) -> "SolveInfo":
+    def from_c(cls, c_info: OpenLBMSolveInfo) -> SolveInfo:
         return cls(
             converged=bool(c_info.converged),
             iterations=int(c_info.iterations),
@@ -160,16 +145,16 @@ class DryLBM:
         *,
         nlat: int = 0,
         nlon: int = 0,
-        sigma: Optional[np.ndarray] = None,
-        hdiff_order: Optional[int] = None,
-        hdiff_efold_sec: Optional[float] = None,
-        rayleigh_vor: Optional[np.ndarray] = None,
-        rayleigh_div: Optional[np.ndarray] = None,
-        newtonian_T: Optional[np.ndarray] = None,
-        pi_damping: Optional[float] = None,
+        sigma: np.ndarray | None = None,
+        hdiff_order: int | None = None,
+        hdiff_efold_sec: float | None = None,
+        rayleigh_vor: np.ndarray | None = None,
+        rayleigh_div: np.ndarray | None = None,
+        newtonian_T: np.ndarray | None = None,
+        pi_damping: float | None = None,
         num_threads: int = 0,
-        precond_max_bytes: Optional[int] = None,
-        lib_path: Optional[str | Path] = None,
+        precond_max_bytes: int | None = None,
+        lib_path: str | Path | None = None,
     ) -> None:
         truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
@@ -178,7 +163,7 @@ class DryLBM:
 
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
-        self._handle: Optional[int] = None
+        self._handle: int | None = None
 
         cfg = OpenLBMConfig()
         self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
@@ -190,27 +175,39 @@ class DryLBM:
         # Keep numpy buffers alive during openlbm_create
         _keep = []
         if sigma is not None:
-            a, p = _as_c_double(sigma, (nlev,))
+            a, p = _as_c_double(sigma, (nlev,), "sigma")
             _keep.append(a)
             cfg.sigma = p
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
-            cfg.hdiff_efold_sec = float(hdiff_efold_sec)
+            val = float(hdiff_efold_sec)
+            if not math.isfinite(val):
+                raise ValueError(f"hdiff_efold_sec must be finite, got {hdiff_efold_sec!r}")
+            cfg.hdiff_efold_sec = val
         if rayleigh_vor is not None:
-            a, p = _as_c_double(rayleigh_vor, (nlev,))
+            a, p = _as_c_double(rayleigh_vor, (nlev,), "rayleigh_vor")
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("rayleigh_vor must contain only finite values >= 0")
             _keep.append(a)
             cfg.rayleigh_vor = p
         if rayleigh_div is not None:
-            a, p = _as_c_double(rayleigh_div, (nlev,))
+            a, p = _as_c_double(rayleigh_div, (nlev,), "rayleigh_div")
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("rayleigh_div must contain only finite values >= 0")
             _keep.append(a)
             cfg.rayleigh_div = p
         if newtonian_T is not None:
-            a, p = _as_c_double(newtonian_T, (nlev,))
+            a, p = _as_c_double(newtonian_T, (nlev,), "newtonian_T")
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("newtonian_T must contain only finite values >= 0")
             _keep.append(a)
             cfg.newtonian_T = p
         if pi_damping is not None:
-            cfg.pi_damping = float(pi_damping)
+            val = float(pi_damping)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"pi_damping must be finite and >= 0, got {pi_damping!r}")
+            cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
         pm_val: Optional[int] = None
         if precond_max_bytes is not None:
@@ -222,9 +219,12 @@ class DryLBM:
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
-            raise RuntimeError(
-                f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
-            )
+            raw = self._lib.openlbm_last_error(None)
+            detail = raw.decode("utf-8", errors="replace") if raw else ""
+            msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise RuntimeError(msg)
         self._handle = handle
         if pm_val is not None:
             try:
@@ -274,7 +274,7 @@ class DryLBM:
             self._lib.openlbm_destroy(self._handle)
             self._handle = None
 
-    def __enter__(self) -> "DryLBM":
+    def __enter__(self) -> DryLBM:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -291,7 +291,7 @@ class DryLBM:
     def version(self) -> str:
         return self._lib.openlbm_version().decode("utf-8")
 
-    def get_damping_profiles(self) -> Dict[str, np.ndarray]:
+    def get_damping_profiles(self) -> dict[str, np.ndarray]:
         """Return active 1D damping profiles [s^-1] of length ``nlev``."""
         h = self._require_handle()
         r_vor = np.empty(self.nlev, dtype=np.float64)
@@ -313,30 +313,30 @@ class DryLBM:
 
     def set_basic_state_rest(
         self,
-        T0_profile: Optional[np.ndarray] = None,
+        T0_profile: np.ndarray | None = None,
         ps0: float = 0.0,
     ) -> None:
         h = self._require_handle()
-        t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,))
+        t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
 
     def set_basic_state(
         self,
-        u: Optional[np.ndarray] = None,
-        v: Optional[np.ndarray] = None,
-        T: Optional[np.ndarray] = None,
-        ps: Optional[np.ndarray] = None,
+        u: np.ndarray | None = None,
+        v: np.ndarray | None = None,
+        T: np.ndarray | None = None,
+        ps: np.ndarray | None = None,
     ) -> None:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
-        u_a, u_p = _as_c_double(u, shape3)
-        v_a, v_p = _as_c_double(v, shape3)
-        t_a, t_p = _as_c_double(T, shape3)
-        ps_a, ps_p = _as_c_double(ps, shape2)
+        u_a, u_p = _as_c_double(u, shape3, "u")
+        v_a, v_p = _as_c_double(v, shape3, "v")
+        t_a, t_p = _as_c_double(T, shape3, "T")
+        ps_a, ps_p = _as_c_double(ps, shape2, "ps")
         self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
 
-    def get_basic_state(self) -> Dict[str, np.ndarray]:
+    def get_basic_state(self) -> dict[str, np.ndarray]:
         h = self._require_handle()
         u = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         v = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
@@ -359,37 +359,37 @@ class DryLBM:
 
     def grid_to_spec_2d(self, grid: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        g, g_p = _as_c_double(grid, (self.nlat, self.nlon))
+        g, g_p = _as_c_double(grid, (self.nlat, self.nlon), "grid")
         out = np.empty(self.nmodes, dtype=np.float64)
         self._check(self._lib.openlbm_grid_to_spec_2d(h, g_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def spec_to_grid_2d(self, spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        s, s_p = _as_c_double(spec, (self.nmodes,))
+        s, s_p = _as_c_double(spec, (self.nmodes,), "spec")
         out = np.empty((self.nlat, self.nlon), dtype=np.float64)
         self._check(self._lib.openlbm_spec_to_grid_2d(h, s_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def grid_to_spec_3d(self, grid: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        g, g_p = _as_c_double(grid, (self.nlev, self.nlat, self.nlon))
+        g, g_p = _as_c_double(grid, (self.nlev, self.nlat, self.nlon), "grid")
         out = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         self._check(self._lib.openlbm_grid_to_spec_3d(h, g_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def spec_to_grid_3d(self, spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        s, s_p = _as_c_double(spec, (self.nlev, self.nmodes))
+        s, s_p = _as_c_double(spec, (self.nlev, self.nmodes), "spec")
         out = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         self._check(self._lib.openlbm_spec_to_grid_3d(h, s_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
-    def uv_to_vordiv(self, u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def uv_to_vordiv(self, u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
-        ua, up = _as_c_double(u, shape3)
-        va, vp = _as_c_double(v, shape3)
+        ua, up = _as_c_double(u, shape3, "u")
+        va, vp = _as_c_double(v, shape3, "v")
         vor = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         div = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         self._check(
@@ -401,11 +401,11 @@ class DryLBM:
         )
         return vor, div
 
-    def vordiv_to_uv(self, vor_spec: np.ndarray, div_spec: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def vordiv_to_uv(self, vor_spec: np.ndarray, div_spec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h = self._require_handle()
         shape_s = (self.nlev, self.nmodes)
-        va, vp = _as_c_double(vor_spec, shape_s)
-        da, dp = _as_c_double(div_spec, shape_s)
+        va, vp = _as_c_double(vor_spec, shape_s, "vor_spec")
+        da, dp = _as_c_double(div_spec, shape_s, "div_spec")
         u = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         v = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         self._check(
@@ -420,19 +420,19 @@ class DryLBM:
     def state_grid_to_spec(
         self,
         *,
-        vor: Optional[np.ndarray] = None,
-        div: Optional[np.ndarray] = None,
-        T: Optional[np.ndarray] = None,
-        ps: Optional[np.ndarray] = None,
+        vor: np.ndarray | None = None,
+        div: np.ndarray | None = None,
+        T: np.ndarray | None = None,
+        ps: np.ndarray | None = None,
         ps_is_pa: bool = True,
     ) -> np.ndarray:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
-        va, vp = _as_c_double(vor, shape3)
-        da, dp = _as_c_double(div, shape3)
-        ta, tp = _as_c_double(T, shape3)
-        pa, pp = _as_c_double(ps, shape2)
+        va, vp = _as_c_double(vor, shape3, "vor")
+        da, dp = _as_c_double(div, shape3, "div")
+        ta, tp = _as_c_double(T, shape3, "T")
+        pa, pp = _as_c_double(ps, shape2, "ps")
         out = np.empty(self.state_size, dtype=np.float64)
         self._check(
             self._lib.openlbm_state_grid_to_spec(
@@ -441,9 +441,9 @@ class DryLBM:
         )
         return out
 
-    def state_spec_to_grid(self, state_spec: np.ndarray) -> Dict[str, np.ndarray]:
+    def state_spec_to_grid(self, state_spec: np.ndarray) -> dict[str, np.ndarray]:
         h = self._require_handle()
-        sa, sp = _as_c_double(state_spec, (self.state_size,))
+        sa, sp = _as_c_double(state_spec, (self.state_size,), "state_spec")
         u = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         v = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         vor = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
@@ -469,7 +469,7 @@ class DryLBM:
 
     def apply_operator(self, x_spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        xa, xp = _as_c_double(x_spec, (self.state_size,))
+        xa, xp = _as_c_double(x_spec, (self.state_size,), "x_spec")
         y = np.empty(self.state_size, dtype=np.float64)
         self._check(self._lib.openlbm_apply_operator(h, xp, y.ctypes.data_as(_DOUBLE_P)))
         return y
@@ -482,10 +482,10 @@ class DryLBM:
         max_iter: int = 200,
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
-    ) -> Tuple[np.ndarray, SolveInfo]:
+    ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
-        fa, fp = _as_c_double(f_spec, (self.state_size,))
+        fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
@@ -500,25 +500,25 @@ class DryLBM:
     def solve_steady(
         self,
         *,
-        forcing_vor: Optional[np.ndarray] = None,
-        forcing_div: Optional[np.ndarray] = None,
-        forcing_T: Optional[np.ndarray] = None,
-        forcing_ps: Optional[np.ndarray] = None,
+        forcing_vor: np.ndarray | None = None,
+        forcing_div: np.ndarray | None = None,
+        forcing_T: np.ndarray | None = None,
+        forcing_ps: np.ndarray | None = None,
         forcing_ps_is_pa: bool = True,
         tol: float = 1e-8,
         max_iter: int = 200,
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
-        fva, fvp = _as_c_double(forcing_vor, shape3)
-        fda, fdp = _as_c_double(forcing_div, shape3)
-        fta, ftp = _as_c_double(forcing_T, shape3)
-        fpa, fpp = _as_c_double(forcing_ps, shape2)
+        fva, fvp = _as_c_double(forcing_vor, shape3, "forcing_vor")
+        fda, fdp = _as_c_double(forcing_div, shape3, "forcing_div")
+        fta, ftp = _as_c_double(forcing_T, shape3, "forcing_T")
+        fpa, fpp = _as_c_double(forcing_ps, shape2, "forcing_ps")
 
         u = np.empty(shape3, dtype=np.float64)
         v = np.empty(shape3, dtype=np.float64)
@@ -555,16 +555,16 @@ class DryLBM:
     def integrate_spec(
         self,
         *,
-        x0_spec: Optional[np.ndarray] = None,
-        f_spec: Optional[np.ndarray] = None,
+        x0_spec: np.ndarray | None = None,
+        f_spec: np.ndarray | None = None,
         dt: float = 1800.0,
         nsteps: int = 48,
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
-    ) -> Tuple[np.ndarray, SolveInfo]:
+    ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
-        x0a, x0p = _as_c_double(x0_spec, (self.state_size,))
-        fa, fp = _as_c_double(f_spec, (self.state_size,))
+        x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
+        fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
@@ -578,24 +578,24 @@ class DryLBM:
     def integrate(
         self,
         *,
-        forcing_vor: Optional[np.ndarray] = None,
-        forcing_div: Optional[np.ndarray] = None,
-        forcing_T: Optional[np.ndarray] = None,
-        forcing_ps: Optional[np.ndarray] = None,
+        forcing_vor: np.ndarray | None = None,
+        forcing_div: np.ndarray | None = None,
+        forcing_T: np.ndarray | None = None,
+        forcing_ps: np.ndarray | None = None,
         forcing_ps_is_pa: bool = True,
         dt: float = 1800.0,
         nsteps: int = 48,
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Integrate ``dx/dt = L(x) + f`` from zero initial perturbation on the grid."""
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
-        fva, fvp = _as_c_double(forcing_vor, shape3)
-        fda, fdp = _as_c_double(forcing_div, shape3)
-        fta, ftp = _as_c_double(forcing_T, shape3)
-        fpa, fpp = _as_c_double(forcing_ps, shape2)
+        fva, fvp = _as_c_double(forcing_vor, shape3, "forcing_vor")
+        fda, fdp = _as_c_double(forcing_div, shape3, "forcing_div")
+        fta, ftp = _as_c_double(forcing_T, shape3, "forcing_T")
+        fpa, fpp = _as_c_double(forcing_ps, shape2, "forcing_ps")
 
         u = np.empty(shape3, dtype=np.float64)
         v = np.empty(shape3, dtype=np.float64)
@@ -638,11 +638,11 @@ class DryLBM:
         cls,
         data: Mapping[str, Any],
         *,
-        truncation: Optional[int] = None,
-        max_truncation: Optional[int] = DEFAULT_MAX_TRUNCATION,
-        max_nlev: Optional[int] = DEFAULT_MAX_NLEV,
+        truncation: int | None = None,
+        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
+        max_nlev: int | None = DEFAULT_MAX_NLEV,
         **kwargs: Any,
-    ) -> "DryLBM":
+    ) -> DryLBM:
         fields = data["fields"]
         sigma = data.get("sigma")
         lat = data.get("lat")
@@ -706,7 +706,7 @@ class DryLBM:
 
         lower_map = {k.lower(): k for k in fields}
 
-        def _pick(*names: str) -> Optional[np.ndarray]:
+        def _pick(*names: str) -> np.ndarray | None:
             for nm in names:
                 key = nm if nm in fields else lower_map.get(nm.lower())
                 if key is not None:
@@ -731,12 +731,12 @@ class DryLBM:
         cls,
         path: str | Path,
         *,
-        truncation: Optional[int] = None,
-        max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
-        max_truncation: Optional[int] = DEFAULT_MAX_TRUNCATION,
-        max_nlev: Optional[int] = DEFAULT_MAX_NLEV,
+        truncation: int | None = None,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
+        max_nlev: int | None = DEFAULT_MAX_NLEV,
         **kwargs: Any,
-    ) -> "DryLBM":
+    ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file."""
         return cls._from_io_dict(
             read_netcdf(path, max_bytes=max_bytes),
@@ -751,12 +751,12 @@ class DryLBM:
         cls,
         path: str | Path,
         *,
-        truncation: Optional[int] = None,
-        max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
-        max_truncation: Optional[int] = DEFAULT_MAX_TRUNCATION,
-        max_nlev: Optional[int] = DEFAULT_MAX_NLEV,
+        truncation: int | None = None,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
+        max_nlev: int | None = DEFAULT_MAX_NLEV,
         **kwargs: Any,
-    ) -> "DryLBM":
+    ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file."""
         return cls._from_io_dict(
             read_grib(path, max_bytes=max_bytes),
@@ -771,21 +771,81 @@ class DryLBM:
         cls,
         dataset: Any,
         *,
-        truncation: Optional[int] = None,
-        max_truncation: Optional[int] = DEFAULT_MAX_TRUNCATION,
-        max_nlev: Optional[int] = DEFAULT_MAX_NLEV,
+        truncation: int | None = None,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
+        max_nlev: int | None = DEFAULT_MAX_NLEV,
         **kwargs: Any,
-    ) -> "DryLBM":
-        """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
+    ) -> DryLBM:
+        """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
+
+        Grid sizes, dimension limits (``max_nlev``, ``max_truncation``), and
+        cumulative uncompressed ``float64`` byte size (``max_bytes``) are
+        validated from dataset metadata before materializing any lazy
+        ``DataArray.values``.
+        """
+        # Infer grid dimensions from metadata (.shape / .dims) without touching .values
+        coords = dataset.coords
+        data_vars = dataset.data_vars
+
+        def _coord_len(*names: str) -> int | None:
+            for cname in names:
+                if cname in coords:
+                    shape = tuple(int(d) for d in getattr(coords[cname], "shape", ()))
+                    return shape[0] if shape else 0
+            return None
+
+        eff_shapes: list[tuple[int, ...]] = []
+        for da in data_vars.values():
+            shape = tuple(int(d) for d in getattr(da, "shape", ()))
+            dims = getattr(da, "dims", ())
+            if len(shape) in (3, 4) and dims and dims[0] == "time" and shape[0] == 1:
+                shape = shape[1:]
+            eff_shapes.append(shape)
+
+        nlev_meta = _coord_len("sigma", "lev", "level")
+        if nlev_meta is None:
+            nlev_meta = next((s[0] for s in eff_shapes if len(s) == 3), 20)
+        nlat_meta = _coord_len("lat", "latitude")
+        if nlat_meta is None:
+            nlat_meta = next((s[-2] for s in eff_shapes if len(s) >= 2), 32)
+        nlon_meta = _coord_len("lon", "longitude")
+        if nlon_meta is None:
+            nlon_meta = next((s[-1] for s in eff_shapes if len(s) >= 1), 64)
+
+        if nlev_meta < 1 or nlat_meta < 2 or nlon_meta < 4:
+            raise ValueError(
+                f"Invalid grid dimensions inferred from dataset: "
+                f"nlev={nlev_meta}, nlat={nlat_meta}, nlon={nlon_meta}"
+            )
+        if max_nlev is not None and nlev_meta > int(max_nlev):
+            raise ValueError(
+                f"Dataset nlev={nlev_meta} exceeds max_nlev={int(max_nlev)}. "
+                "Pass a larger max_nlev (or max_nlev=None) to override."
+            )
+        eff_trunc = (
+            max(1, (2 * nlat_meta - 1) // 3) if truncation is None else truncation
+        )
+        eff_trunc = _require_int(eff_trunc, "truncation")
+        if eff_trunc < 1:
+            raise ValueError(f"truncation must be >= 1, got {eff_trunc}")
+        if max_truncation is not None and eff_trunc > int(max_truncation):
+            raise ValueError(
+                f"Inferred or requested truncation T={eff_trunc} (from nlat={nlat_meta}) "
+                f"exceeds max_truncation={int(max_truncation)}. "
+                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."
+            )
+        _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)
+
         return cls._from_io_dict(
-            _from_xarray(dataset),
+            _from_xarray(dataset, max_bytes=max_bytes),
             truncation=truncation,
             max_truncation=max_truncation,
             max_nlev=max_nlev,
             **kwargs,
         )
 
-    def orient_fields(self, data: Mapping[str, Any]) -> Dict[str, np.ndarray]:
+    def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:
         """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
         fields = data["fields"]
         sigma = data.get("sigma")
@@ -802,7 +862,7 @@ class DryLBM:
             and self.nlat >= 2
             and (float(lat[0]) < float(lat[-1])) != (float(self.lat[0]) < float(self.lat[-1]))
         )
-        oriented: Dict[str, np.ndarray] = {}
+        oriented: dict[str, np.ndarray] = {}
         for name, val in fields.items():
             arr = np.asarray(val, dtype=np.float64)
             if flip_sigma and arr.ndim == 3:
@@ -816,8 +876,8 @@ class DryLBM:
         self,
         path: str | Path,
         *,
-        max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
-    ) -> Dict[str, Optional[np.ndarray]]:
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+    ) -> dict[str, np.ndarray | None]:
         """Read and orient forcing fields from a NetCDF4 or GRIB2 file."""
         p = Path(path)
         data = (
@@ -833,12 +893,12 @@ class DryLBM:
             "forcing_ps": fields.get("forcing_ps", fields.get("ps")),
         }
 
-    def _extract_array_fields(self, result: Optional[Mapping[str, Any]]) -> Dict[str, np.ndarray]:
+    def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()
         return {k: v for k, v in src.items() if isinstance(v, np.ndarray)}
 
-    def _extract_result_attrs(self, result: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-        meta: Dict[str, Any] = {"truncation": self.truncation, "nlev": self.nlev}
+    def _extract_result_attrs(self, result: Mapping[str, Any] | None) -> dict[str, Any]:
+        meta: dict[str, Any] = {"truncation": self.truncation, "nlev": self.nlev}
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
             meta.update(
@@ -856,9 +916,9 @@ class DryLBM:
     def to_netcdf(
         self,
         path: str | Path,
-        result: Optional[Mapping[str, Any]] = None,
+        result: Mapping[str, Any] | None = None,
         *,
-        attrs: Optional[Mapping[str, Any]] = None,
+        attrs: Mapping[str, Any] | None = None,
     ) -> Path:
         """Write model output (or current basic state) to a NetCDF4 file."""
         fields = self._extract_array_fields(result)
@@ -872,7 +932,7 @@ class DryLBM:
     def to_grib(
         self,
         path: str | Path,
-        result: Optional[Mapping[str, Any]] = None,
+        result: Mapping[str, Any] | None = None,
         *,
         bits_per_value: int = 24,
     ) -> Path:
@@ -887,7 +947,7 @@ class DryLBM:
             bits_per_value=bits_per_value,
         )
 
-    def to_xarray(self, result: Optional[Mapping[str, Any]] = None):
+    def to_xarray(self, result: Mapping[str, Any] | None = None):
         """Convert model output (or current basic state) to an ``xarray.Dataset``."""
         fields = self._extract_array_fields(result)
         return _to_xarray(

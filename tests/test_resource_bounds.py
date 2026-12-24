@@ -194,6 +194,9 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
         def _msg(self, h: int) -> dict:
             return self._messages[h - 1]
 
+        def is_missing(self, h: int, key: str) -> bool:
+            return key not in self._msg(h)
+
         def get_long(self, h: int, key: str) -> int:
             m = self._msg(h)
             if key not in m:
@@ -461,3 +464,160 @@ def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None
         assert res_normal["info"].converged
         assert res_huge_restart["info"].converged
         np.testing.assert_allclose(res_huge_restart["T"], res_normal["T"], rtol=1e-6, atol=1e-8)
+
+
+def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
+    """from_xarray and DryLBM.from_xarray must enforce limits before touching lazy .values."""
+    from openlbm.io import from_xarray
+
+    reads: list[str] = []
+
+    class _LazyDataArray:
+        def __init__(self, name: str, arr: np.ndarray, dims: tuple[str, ...]) -> None:
+            self._name = name
+            self._arr = np.asarray(arr, dtype=np.float64)
+            self.shape = self._arr.shape
+            self.dims = dims
+            self.ndim = self._arr.ndim
+
+        @property
+        def values(self) -> np.ndarray:
+            reads.append(self._name)
+            return self._arr
+
+    class _LazyDataset:
+        def __init__(
+            self,
+            coords: dict[str, _LazyDataArray],
+            data_vars: dict[str, _LazyDataArray],
+        ) -> None:
+            self.coords = coords
+            self.data_vars = data_vars
+            self.attrs: dict[str, str] = {"source": "lazy-test"}
+
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    T = np.full((3, 4, 8), 250.0, dtype=np.float64)
+    exact_bytes = (sigma.size + lat.size + lon.size + T.size) * 8  # (3+4+8+96)*8 = 888
+
+    ds = _LazyDataset(
+        coords={
+            "sigma": _LazyDataArray("sigma", sigma, ("sigma",)),
+            "lat": _LazyDataArray("lat", lat, ("lat",)),
+            "lon": _LazyDataArray("lon", lon, ("lon",)),
+        },
+        data_vars={
+            "T": _LazyDataArray("T", T, ("sigma", "lat", "lon")),
+        },
+    )
+
+    # 1. max_nlev rejection must not materialize any coordinate or field
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds, max_nlev=1)
+    assert reads == [], f"Unexpected materialization on max_nlev rejection: {reads}"
+
+    # 2. max_truncation rejection must not materialize any coordinate or field
+    with pytest.raises(ValueError, match="max_truncation"):
+        DryLBM.from_xarray(ds, max_truncation=1)
+    assert reads == [], f"Unexpected materialization on max_truncation rejection: {reads}"
+
+    # 3. max_bytes=64 and exact_bytes-1 must raise ValueError without materializing
+    for bad_limit in (64, exact_bytes - 1):
+        with pytest.raises(ValueError, match="max_bytes"):
+            DryLBM.from_xarray(ds, max_bytes=bad_limit)
+        assert reads == [], f"Unexpected materialization on DryLBM.from_xarray(max_bytes={bad_limit}): {reads}"
+
+        with pytest.raises(ValueError, match="max_bytes"):
+            from_xarray(ds, max_bytes=bad_limit)
+        assert reads == [], f"Unexpected materialization on from_xarray(max_bytes={bad_limit}): {reads}"
+
+    # 4. Leading singleton time dimension still checks nlev before materializing
+    ds_time = _LazyDataset(
+        coords={
+            "lat": _LazyDataArray("lat", lat, ("lat",)),
+            "lon": _LazyDataArray("lon", lon, ("lon",)),
+        },
+        data_vars={
+            "T": _LazyDataArray("T", T[np.newaxis, ...], ("time", "sigma", "lat", "lon")),
+        },
+    )
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds_time, max_nlev=1)
+    assert reads == [], f"Unexpected materialization on time-dim dataset: {reads}"
+
+    # 5. Exact budget succeeds and materializes the expected arrays
+    with DryLBM.from_xarray(ds, max_bytes=exact_bytes, num_threads=1) as model:
+        assert model.nlev == 3
+        assert model.nlat == 4
+        assert model.nlon == 8
+        assert model.truncation == 2
+    assert set(reads) == {"sigma", "lat", "lon", "T"}
+
+
+def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
+    """Verify real xarray.Dataset with lazy BackendArray data never materializes on rejection."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+    from openlbm.io import from_xarray
+
+    reads: list[str] = []
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data, dtype=np.float64)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    T = np.full((3, 4, 8), 250.0, dtype=np.float64)
+    exact_bytes = (sigma.size + lat.size + lon.size + T.size) * 8
+
+    ds = xr.Dataset(
+        data_vars={
+            "T": xr.Variable(
+                ("sigma", "lat", "lon"),
+                indexing.LazilyIndexedArray(_TrackingLazyArray("T", T)),
+            ),
+        },
+        coords={
+            "sigma": ("sigma", sigma),
+            "lat": ("lat", lat),
+            "lon": ("lon", lon),
+        },
+    )
+
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds, max_nlev=1)
+    assert reads == []
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        DryLBM.from_xarray(ds, max_bytes=64)
+    assert reads == []
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        from_xarray(ds, max_bytes=exact_bytes - 1)
+    assert reads == []
+
+    with DryLBM.from_xarray(ds, max_bytes=exact_bytes, num_threads=1) as model:
+        assert model.nlev == 3
+        assert model.nlat == 4
+        assert model.nlon == 8
+    assert reads == ["T"]
+

@@ -97,7 +97,6 @@ private:
 
     // Non-singular gauge damping rate for n=0 mode of pi (and safe fallback for vor/div n=0)
     double pi0_damping_ = 1e-6;
-    double omega_bar_mean_ = 0.0;
 
     // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
     // used by apply_linear_gw and solve_imex_step.
@@ -135,8 +134,8 @@ private:
     // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
     std::vector<double> CTv_im_;
 
-    // Exact (D, pi) Schur-complement LU in complex<float> for low zonal wavenumbers m = 1..m_schur_
-    // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
+    // Exact (D, pi) Schur-complement LU in complex<float> for non-zonal wavenumbers m = 1..m_schur_
+    // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection within precond_max_bytes).
     using cfloat = std::complex<float>;
     int m_schur_ = 0;
     std::vector<std::size_t> schur_mat_offset_;  // length T + 2 (in units of cfloat, per m)
@@ -160,13 +159,6 @@ private:
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;
-
-    static void lu_factor_real(int n, double* A, int* piv);
-    static void lu_solve_real(int n, const double* LU, const int* piv, double* b, double* x_tmp);
-    static void lu_factor_cplx(int n, cdouble* A, int* piv);
-    static void lu_solve_cplx(int n, const cdouble* LU, const int* piv, cdouble* b, cdouble* x_tmp);
-    static void lu_factor_cfloat(int n, cfloat* A, int* piv);
-    static void lu_solve_cfloat(int n, const cfloat* LU, const int* piv, cfloat* b, cfloat* x_tmp);
 };
 
 }  // namespace openlbm

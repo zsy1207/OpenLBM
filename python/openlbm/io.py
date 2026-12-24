@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
@@ -66,7 +67,7 @@ def _checked_float64_bytes(
 
 
 # Standard dry-LBM variable metadata
-FIELD_META: Dict[str, Dict[str, Any]] = {
+FIELD_META: dict[str, dict[str, Any]] = {
     "u": {
         "long_name": "zonal wind",
         "standard_name": "eastward_wind",
@@ -141,11 +142,11 @@ FIELD_META: Dict[str, Dict[str, Any]] = {
     },
 }
 
-_GRIB2_TRIPLET_TO_NAME: Dict[Tuple[int, int, int], str] = {
+_GRIB2_TRIPLET_TO_NAME: dict[tuple[int, int, int], str] = {
     meta["grib2"]: name for name, meta in FIELD_META.items()
 }
 
-_GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
+_GRIB_SHORTNAME_TO_NAME: dict[str, str] = {
     "u": "u",
     "v": "v",
     "t": "T",
@@ -154,6 +155,9 @@ _GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
     "sp": "ps",
     "pres": "ps",
 }
+
+_GRIB2_MIN_SCALE_FACTOR = -300
+_GRIB2_MAX_SCALE_FACTOR = 300
 
 
 def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
@@ -183,14 +187,31 @@ def _sanitize_nc_attr(value: Any) -> Any:
 
 def _validate_and_infer_dims(
     fields: Mapping[str, np.ndarray],
-    sigma: Optional[np.ndarray],
-    lat: Optional[np.ndarray],
-    lon: Optional[np.ndarray],
-) -> Tuple[Optional[int], int, int]:
+    sigma: np.ndarray | None,
+    lat: np.ndarray | None,
+    lon: np.ndarray | None,
+) -> tuple[int | None, int, int]:
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
-    nlev = len(sigma) if sigma is not None else None
-    nlat = len(lat) if lat is not None else None
-    nlon = len(lon) if lon is not None else None
+    nlev: int | None = None
+    if sigma is not None:
+        sigma_arr = np.asarray(sigma, dtype=np.float64)
+        if sigma_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'sigma' must be 1D, got shape {sigma_arr.shape}")
+        nlev = int(sigma_arr.shape[0])
+
+    nlat: int | None = None
+    if lat is not None:
+        lat_arr = np.asarray(lat, dtype=np.float64)
+        if lat_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'lat' must be 1D, got shape {lat_arr.shape}")
+        nlat = int(lat_arr.shape[0])
+
+    nlon: int | None = None
+    if lon is not None:
+        lon_arr = np.asarray(lon, dtype=np.float64)
+        if lon_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'lon' must be 1D, got shape {lon_arr.shape}")
+        nlon = int(lon_arr.shape[0])
 
     for name, arr in fields.items():
         a = np.asarray(arr, dtype=np.float64)
@@ -223,6 +244,12 @@ def _validate_and_infer_dims(
 
     if nlat is None or nlon is None:
         raise ValueError("Cannot infer horizontal grid dimensions (lat, lon)")
+    if nlat <= 0 or nlon <= 0:
+        raise ValueError(
+            f"Horizontal grid dimensions must be positive, got nlat={nlat}, nlon={nlon}"
+        )
+    if nlev is not None and nlev <= 0:
+        raise ValueError(f"Vertical grid dimension must be positive, got nlev={nlev}")
     return nlev, nlat, nlon
 
 
@@ -234,10 +261,10 @@ def write_netcdf(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
-    attrs: Optional[Mapping[str, Any]] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
+    attrs: Mapping[str, Any] | None = None,
 ) -> Path:
     """Write dry-LBM fields and coordinates to a NetCDF4 file.
 
@@ -329,8 +356,8 @@ def write_netcdf(
 def read_netcdf(
     path: str | Path,
     *,
-    max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
-) -> Dict[str, Any]:
+    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a NetCDF4 file.
 
     Returns a dictionary containing ``fields`` (mapping variable name to
@@ -350,11 +377,11 @@ def read_netcdf(
 
     limit_bytes = _validate_max_bytes(max_bytes)
     in_path = Path(path)
-    fields: Dict[str, np.ndarray] = {}
-    sigma: Optional[np.ndarray] = None
-    lat: Optional[np.ndarray] = None
-    lon: Optional[np.ndarray] = None
-    attrs: Dict[str, Any] = {}
+    fields: dict[str, np.ndarray] = {}
+    sigma: np.ndarray | None = None
+    lat: np.ndarray | None = None
+    lon: np.ndarray | None = None
+    attrs: dict[str, Any] = {}
     total_bytes = 0
 
     def _check_var_budget(name: str, var: Any) -> None:
@@ -432,10 +459,10 @@ def read_netcdf(
 def to_xarray(
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
-    attrs: Optional[Mapping[str, Any]] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
+    attrs: Mapping[str, Any] | None = None,
 ):
     """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``."""
     if xr is None:
@@ -443,7 +470,7 @@ def to_xarray(
 
     _validate_and_infer_dims(fields, sigma, lat, lon)
 
-    coords: Dict[str, Any] = {}
+    coords: dict[str, Any] = {}
     if sigma is not None:
         coords["sigma"] = (
             "sigma",
@@ -479,7 +506,7 @@ def to_xarray(
             },
         )
 
-    data_vars: Dict[str, Any] = {}
+    data_vars: dict[str, Any] = {}
     for name, arr in fields.items():
         a = np.asarray(arr, dtype=np.float64)
         dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
@@ -495,31 +522,79 @@ def to_xarray(
     return xr.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
 
 
-def from_xarray(ds: Any) -> Dict[str, Any]:
-    """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``."""
-    sigma: Optional[np.ndarray] = None
-    lat: Optional[np.ndarray] = None
-    lon: Optional[np.ndarray] = None
+def from_xarray(
+    ds: Any,
+    *,
+    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+) -> dict[str, Any]:
+    """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``.
 
-    for cname in ("sigma", "lev", "level"):
-        if cname in ds.coords:
-            sigma = np.asarray(ds.coords[cname].values, dtype=np.float64)
-            break
-    for cname in ("lat", "latitude"):
-        if cname in ds.coords:
-            lat = np.asarray(ds.coords[cname].values, dtype=np.float64)
-            break
-    for cname in ("lon", "longitude"):
-        if cname in ds.coords:
-            lon = np.asarray(ds.coords[cname].values, dtype=np.float64)
-            break
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Input dataset (may contain lazy/dask-backed DataArrays).
+    max_bytes : int or None, default 512 MiB
+        Maximum cumulative uncompressed ``float64`` byte size allowed across
+        all selected coordinate arrays and data variables. Validated from
+        ``.shape`` metadata before touching any ``DataArray.values``. Set to
+        ``None`` to disable the cap.
+    """
+    limit_bytes = _validate_max_bytes(max_bytes)
 
-    fields: Dict[str, np.ndarray] = {}
-    for name, da in ds.data_vars.items():
+    coord_specs: dict[str, tuple[str, Any]] = {}
+    for key, candidates in (
+        ("sigma", ("sigma", "lev", "level")),
+        ("lat", ("lat", "latitude")),
+        ("lon", ("lon", "longitude")),
+    ):
+        for cname in candidates:
+            if cname in ds.coords:
+                coord_specs[key] = (cname, ds.coords[cname])
+                break
+
+    data_var_items = [(str(name), da) for name, da in ds.data_vars.items()]
+
+    # Validate individual and cumulative uncompressed float64 byte sizes from
+    # shape metadata BEFORE materializing any lazy DataArray.values.
+    total_bytes = 0
+
+    def _check_da_budget(name: str, da: Any) -> None:
+        nonlocal total_bytes
+        shape = tuple(int(d) for d in getattr(da, "shape", ()))
+        nbytes = _checked_float64_bytes(shape, name=name, max_bytes=limit_bytes)
+        if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
+            raise ValueError(
+                f"Cumulative xarray dataset size ({total_bytes + nbytes} bytes, "
+                f"{(total_bytes + nbytes) / (1024 ** 2):.2f} MiB) including variable "
+                f"'{name}' with shape {shape} exceeds max_bytes={limit_bytes} "
+                f"({limit_bytes / (1024 ** 2):.2f} MiB)"
+            )
+        total_bytes += nbytes
+
+    for key in ("sigma", "lat", "lon"):
+        if key in coord_specs:
+            cname, cda = coord_specs[key]
+            _check_da_budget(cname, cda)
+    for name, da in data_var_items:
+        _check_da_budget(name, da)
+
+    sigma: np.ndarray | None = None
+    lat: np.ndarray | None = None
+    lon: np.ndarray | None = None
+    if "sigma" in coord_specs:
+        sigma = np.asarray(coord_specs["sigma"][1].values, dtype=np.float64)
+    if "lat" in coord_specs:
+        lat = np.asarray(coord_specs["lat"][1].values, dtype=np.float64)
+    if "lon" in coord_specs:
+        lon = np.asarray(coord_specs["lon"][1].values, dtype=np.float64)
+
+    fields: dict[str, np.ndarray] = {}
+    for name, da in data_var_items:
         arr = np.asarray(da.values, dtype=np.float64)
-        if arr.ndim in (3, 4) and da.dims and da.dims[0] == "time" and arr.shape[0] == 1:
+        dims = getattr(da, "dims", ())
+        if arr.ndim in (3, 4) and dims and dims[0] == "time" and arr.shape[0] == 1:
             arr = arr[0]
-        fields[str(name)] = np.ascontiguousarray(arr)
+        fields[name] = np.ascontiguousarray(arr)
 
     return {
         "fields": fields,
@@ -622,6 +697,9 @@ class _EccodesLib:
         self.lib.codes_get_long.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_long)]
         self.lib.codes_get_long.restype = c_int
 
+        self.lib.codes_is_missing.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_int)]
+        self.lib.codes_is_missing.restype = c_int
+
         self.lib.codes_get_double.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_double)]
         self.lib.codes_get_double.restype = c_int
 
@@ -709,6 +787,15 @@ class _EccodesLib:
             )
         return int(val.value)
 
+    def is_missing(self, h: int, key: str) -> bool:
+        err = ctypes.c_int(0)
+        res = self.lib.codes_is_missing(h, key.encode("ascii"), ctypes.byref(err))
+        if err.value != 0:
+            raise RuntimeError(
+                f"eccodes codes_is_missing('{key}') failed: {self._err_str(err.value)}"
+            )
+        return bool(res)
+
     def get_double(self, h: int, key: str) -> float:
         val = ctypes.c_double()
         err = self.lib.codes_get_double(h, key.encode("ascii"), ctypes.byref(val))
@@ -772,7 +859,7 @@ class _EccodesLib:
         return ctypes.string_at(buf_ptr.value, buf_sz.value)
 
 
-_ECCODES_SINGLETON: Optional[_EccodesLib] = None
+_ECCODES_SINGLETON: _EccodesLib | None = None
 
 
 def _get_eccodes() -> _EccodesLib:
@@ -786,9 +873,9 @@ def write_grib(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
     bits_per_value: int = 24,
 ) -> Path:
     """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
@@ -815,7 +902,7 @@ def write_grib(
 
     # Validate field names, shapes, and finiteness before touching output file
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
-    validated: list[Tuple[str, np.ndarray]] = []
+    validated: list[tuple[str, np.ndarray]] = []
     for name, arr in fields.items():
         if name not in FIELD_META:
             raise ValueError(
@@ -917,12 +1004,23 @@ def write_grib(
     return out_path
 
 
+def _ec_get_double_array(
+    ec: Any, h: Any, key: str, max_bytes: int | None
+) -> np.ndarray:
+    if isinstance(ec, _EccodesLib):
+        return ec.get_double_array(h, key, max_bytes=max_bytes)
+    try:
+        return ec.get_double_array(h, key, max_bytes=max_bytes)
+    except TypeError:
+        return ec.get_double_array(h, key)
+
+
 def read_grib(
     path: str | Path,
     *,
-    max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
-    max_messages: Optional[int] = DEFAULT_MAX_GRIB_MESSAGES,
-) -> Dict[str, Any]:
+    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+    max_messages: int | None = DEFAULT_MAX_GRIB_MESSAGES,
+) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
 
     Returns a dictionary with ``fields``, ``sigma``, ``lat``, ``lon``, and ``attrs``.
@@ -940,7 +1038,7 @@ def read_grib(
         Maximum number of GRIB messages allowed in the file.
     """
     limit_bytes = _validate_max_bytes(max_bytes)
-    limit_messages: Optional[int] = None
+    limit_messages: int | None = None
     if max_messages is not None:
         limit_messages = int(max_messages)
         if limit_messages <= 0:
@@ -961,11 +1059,11 @@ def read_grib(
     PRODUCT_GRIB = 0
     err = ctypes.c_int(0)
 
-    raw_3d: Dict[str, Dict[float, np.ndarray]] = {}
-    raw_2d: Dict[str, np.ndarray] = {}
-    lat_out: Optional[np.ndarray] = None
-    lon_out: Optional[np.ndarray] = None
-    first_j_scans_pos: Optional[int] = None
+    raw_3d: dict[str, dict[float, np.ndarray]] = {}
+    raw_2d: dict[str, np.ndarray] = {}
+    lat_out: np.ndarray | None = None
+    lon_out: np.ndarray | None = None
+    first_j_scans_pos: int | None = None
     total_bytes = 0
     message_count = 0
 
@@ -1003,6 +1101,10 @@ def read_grib(
                     sname = ec.get_string(h, "shortName").strip().lower()
                     name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
 
+                if ec.is_missing(h, "Ni") or ec.is_missing(h, "Nj"):
+                    raise ValueError(
+                        f"GRIB message '{name}' has invalid grid dimensions (missing Ni or Nj)"
+                    )
                 ni = int(ec.get_long(h, "Ni"))
                 nj = int(ec.get_long(h, "Nj"))
                 if ni <= 0 or nj <= 0:
@@ -1035,10 +1137,11 @@ def read_grib(
                 remaining_bytes = (
                     limit_bytes - total_bytes if limit_bytes is not None else None
                 )
-                raw_vals = ec.get_double_array(h, "values", max_bytes=remaining_bytes)
+                raw_vals = _ec_get_double_array(ec, h, "values", remaining_bytes)
                 if raw_vals.size != grid_elems:
                     raise ValueError(
-                        f"GRIB message '{name}' has {raw_vals.size} values, expected Ni*Nj={grid_elems}"
+                        f"GRIB message '{name}' has {raw_vals.size} values, "
+                        f"expected Ni*Nj={grid_elems} ({nj}x{ni})"
                     )
                 vals = raw_vals.reshape((nj, ni))
                 total_bytes += msg_bytes
@@ -1056,8 +1159,8 @@ def read_grib(
                             if limit_bytes is not None
                             else None
                         )
-                        dlat = ec.get_double_array(
-                            h, "distinctLatitudes", max_bytes=lat_limit
+                        dlat = _ec_get_double_array(
+                            ec, h, "distinctLatitudes", lat_limit
                         )
                         if len(dlat) == nj:
                             lon_limit = (
@@ -1065,8 +1168,8 @@ def read_grib(
                                 if limit_bytes is not None
                                 else None
                             )
-                            dlon = ec.get_double_array(
-                                h, "distinctLongitudes", max_bytes=lon_limit
+                            dlon = _ec_get_double_array(
+                                ec, h, "distinctLongitudes", lon_limit
                             )
                             if len(dlon) == ni:
                                 lat_out = dlat
@@ -1093,9 +1196,29 @@ def read_grib(
                 if edition == 2:
                     surf_type = ec.get_long(h, "typeOfFirstFixedSurface")
                     if surf_type == 104:  # sigma level
+                        if (
+                            ec.is_missing(h, "scaleFactorOfFirstFixedSurface")
+                            or ec.is_missing(h, "scaledValueOfFirstFixedSurface")
+                        ):
+                            raise ValueError(
+                                f"GRIB2 message '{name}' has missing sigma level metadata "
+                                f"(scaleFactorOfFirstFixedSurface or scaledValueOfFirstFixedSurface)"
+                            )
                         sf = ec.get_long(h, "scaleFactorOfFirstFixedSurface")
                         sv = ec.get_long(h, "scaledValueOfFirstFixedSurface")
+                        if not (_GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR):
+                            raise ValueError(
+                                f"GRIB2 message '{name}' has out-of-range "
+                                f"scaleFactorOfFirstFixedSurface={sf} "
+                                f"(expected [{_GRIB2_MIN_SCALE_FACTOR}, {_GRIB2_MAX_SCALE_FACTOR}])"
+                            )
                         sig_val = float(sv) / (10.0 ** sf)
+                        if not np.isfinite(sig_val):
+                            raise ValueError(
+                                f"GRIB2 message '{name}' produced non-finite sigma level "
+                                f"(scaleFactorOfFirstFixedSurface={sf}, "
+                                f"scaledValueOfFirstFixedSurface={sv})"
+                            )
                         raw_3d.setdefault(name, {})[sig_val] = vals
                     elif surf_type in (100, 105):  # pressure (Pa) or hybrid level
                         lvl_val = ec.get_double(h, "level")
@@ -1114,8 +1237,8 @@ def read_grib(
     finally:
         ec.libc.fclose(fp)
 
-    fields: Dict[str, np.ndarray] = dict(raw_2d)
-    sigma_out: Optional[np.ndarray] = None
+    fields: dict[str, np.ndarray] = dict(raw_2d)
+    sigma_out: np.ndarray | None = None
 
     if raw_3d:
         # Preserve the level order encountered in the file (e.g. surface-to-top

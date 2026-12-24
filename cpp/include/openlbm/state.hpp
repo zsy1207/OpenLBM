@@ -35,6 +35,7 @@ struct Config {
     static constexpr std::size_t kDefaultPrecondMaxBytes = 256ULL << 20;  // 256 MiB
     std::size_t precond_max_bytes = kDefaultPrecondMaxBytes;
 
+    void populate_default_damping();
     static Config make_default(int truncation, int nlev);
 };
 
