@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -122,6 +123,55 @@ void lu_solve(
     for (int i = 0; i < n; ++i) b[i] = x[i];
 }
 
+void lu_solve(
+    int n, const std::complex<float>* __restrict__ LU, const int* __restrict__ piv,
+    std::complex<double>* __restrict__ b, std::complex<double>* __restrict__ x
+) {
+    using cdouble = std::complex<double>;
+    for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
+    for (int i = 0; i < n; ++i) {
+        cdouble sum = x[i];
+        const std::complex<float>* __restrict__ row = LU + static_cast<std::size_t>(i) * n;
+        for (int j = 0; j < i; ++j) {
+            const cdouble a(
+                static_cast<double>(row[j].real()),
+                static_cast<double>(row[j].imag())
+            );
+            sum -= a * x[j];
+        }
+        x[i] = sum;
+    }
+    for (int i = n - 1; i >= 0; --i) {
+        cdouble sum = x[i];
+        const std::complex<float>* __restrict__ row = LU + static_cast<std::size_t>(i) * n;
+        for (int j = i + 1; j < n; ++j) {
+            const cdouble a(
+                static_cast<double>(row[j].real()),
+                static_cast<double>(row[j].imag())
+            );
+            sum -= a * x[j];
+        }
+        const cdouble diag(
+            static_cast<double>(row[i].real()),
+            static_cast<double>(row[i].imag())
+        );
+        x[i] = sum / diag;
+    }
+    for (int i = 0; i < n; ++i) b[i] = x[i];
+}
+
+inline float flush_subnormal_float(double v) noexcept {
+    const float f = static_cast<float>(v);
+    return (std::abs(f) < std::numeric_limits<float>::min()) ? 0.0f : f;
+}
+
+inline std::complex<float> flush_subnormal_cfloat(std::complex<double> v) noexcept {
+    return std::complex<float>(
+        flush_subnormal_float(v.real()),
+        flush_subnormal_float(v.imag())
+    );
+}
+
 }  // namespace
 
 LinearOperator::LinearOperator(
@@ -210,6 +260,7 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
     schur_lu_.swap(other.schur_lu_);
     schur_piv_.swap(other.schur_piv_);
     std::swap(ws_, other.ws_);
+    std::swap(precond_ws_, other.precond_ws_);
 }
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
@@ -225,9 +276,11 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         cached_alpha_ = -1.0;
         build_gw_matrices();
         build_coriolis_preconditioner();
+        const int nthreads = omp_num_slots();
         if (!bs_->is_rest) {
-            ensure_apply_workspace(omp_num_slots());
+            ensure_apply_workspace(nthreads);
         }
+        ensure_precond_workspace(nthreads);
     } catch (...) {
         bs_ = nullptr;
         cached_alpha_ = -1.0;
@@ -287,6 +340,43 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
         ws_.omega_p.swap(next_omega_p);
         ws_.tile_nthreads = nthreads;
     }
+}
+
+void LinearOperator::ensure_precond_workspace(int nthreads) const {
+    if (nthreads < 1) nthreads = 1;
+    const std::size_t nt = static_cast<std::size_t>(nthreads);
+    const bool need_zonal = use_zonal_adv_precond_;
+    if (precond_ws_.threads.size() >= nt && (!need_zonal || precond_ws_.zonal_allocated)) {
+        return;
+    }
+
+    const int T = grid_.T;
+    const std::size_t K_sz = static_cast<std::size_t>(grid_.nlev);
+    const std::size_t B_sz = static_cast<std::size_t>(blk_dim_);
+    const std::size_t max_nm = static_cast<std::size_t>(T + 1);
+    const std::size_t max_len = static_cast<std::size_t>(T / 2 + 2);
+    const std::size_t max_mdim = B_sz * max_nm;
+
+    const std::size_t target_nt = std::max(precond_ws_.threads.size(), nt);
+    const bool alloc_zonal = need_zonal || precond_ws_.zonal_allocated;
+    if (precond_ws_.threads.size() < target_nt) {
+        precond_ws_.threads.resize(target_nt);
+    }
+    for (std::size_t t = 0; t < target_nt; ++t) {
+        auto& sc = precond_ws_.threads[t];
+        if (sc.y_chain.size() < max_len * B_sz) sc.y_chain.resize(max_len * B_sz);
+        if (sc.tmp_x.size() < B_sz) sc.tmp_x.resize(B_sz);
+        if (sc.rhs.size() < B_sz) sc.rhs.resize(B_sz);
+        if (sc.n_list.capacity() < max_len) sc.n_list.reserve(max_len);
+        if (alloc_zonal) {
+            if (sc.v0.size() < K_sz * max_nm) sc.v0.resize(K_sz * max_nm);
+            if (sc.t0.size() < K_sz * max_nm) sc.t0.resize(K_sz * max_nm);
+            if (sc.z_tmp.size() < max_nm) sc.z_tmp.resize(max_nm);
+            if (sc.srhs.size() < max_mdim) sc.srhs.resize(max_mdim);
+            if (sc.stmp.size() < max_mdim) sc.stmp.resize(max_mdim);
+        }
+    }
+    precond_ws_.zonal_allocated = alloc_zonal;
 }
 
 void LinearOperator::build_gw_matrices() {
@@ -1056,11 +1146,11 @@ void LinearOperator::build_coriolis_preconditioner() {
         zonal_mat_offset_[static_cast<std::size_t>(T + 1)] = mat_tot;
         zonal_piv_offset_[static_cast<std::size_t>(T + 1)] = piv_tot;
 
-        Lvor_lu_.assign(mat_tot, cdouble(0.0, 0.0));
+        Lvor_lu_.assign(mat_tot, cfloat(0.0f, 0.0f));
         Lvor_piv_.assign(piv_tot, 0);
-        LT_lu_.assign(mat_tot, cdouble(0.0, 0.0));
+        LT_lu_.assign(mat_tot, cfloat(0.0f, 0.0f));
         LT_piv_.assign(piv_tot, 0);
-        CTv_im_.assign(mat_tot, 0.0);
+        CTv_im_.assign(mat_tot, 0.0f);
 
         // Allocate exact (D, pi) Schur-complement LU in complex<float> for all m = 1..T
         schur_mat_offset_.assign(static_cast<std::size_t>(T + 2), 0);
@@ -1100,6 +1190,9 @@ void LinearOperator::build_coriolis_preconditioner() {
         std::vector<double> M_om;
         std::vector<double> M_be;
         std::vector<double> M_dT;
+        std::vector<cdouble> Lvor_d;
+        std::vector<cdouble> LT_d;
+        std::vector<double> CTv_d;
         std::vector<cdouble> e_rhs;
         std::vector<cdouble> e_tmp;
         std::vector<cdouble> T_inv_all;
@@ -1122,6 +1215,9 @@ void LinearOperator::build_coriolis_preconditioner() {
             sc.M_om.resize(max_nm * max_nm);
             sc.M_be.resize(max_nm * max_nm);
             sc.M_dT.resize(max_nm * max_nm);
+            sc.Lvor_d.resize(max_nm * max_nm);
+            sc.LT_d.resize(max_nm * max_nm);
+            sc.CTv_d.resize(max_nm * max_nm);
             sc.e_rhs.resize(max_nm);
             sc.e_tmp.resize(max_nm);
             sc.T_inv_all.resize(K_sz * max_nm * max_nm);
@@ -1141,6 +1237,9 @@ void LinearOperator::build_coriolis_preconditioner() {
         auto& M_om = sc.M_om;
         auto& M_be = sc.M_be;
         auto& M_dT = sc.M_dT;
+        auto& Lvor_d = sc.Lvor_d;
+        auto& LT_d = sc.LT_d;
+        auto& CTv_d = sc.CTv_d;
         auto& e_rhs = sc.e_rhs;
         auto& e_tmp = sc.e_tmp;
         auto& T_inv_all = sc.T_inv_all;
@@ -1184,11 +1283,11 @@ void LinearOperator::build_coriolis_preconditioner() {
                     m, dTdy_eff.data() + static_cast<std::size_t>(k) * nlat, M_dT.data()
                 );
 
-                cdouble* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                cdouble* Lvor = Lvor_d.data();
                 int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                cdouble* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                cdouble* LT = LT_d.data();
                 int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                double* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                double* CTv = CTv_d.data();
 
                 for (int i = 0; i < Nm; ++i) {
                     const int ni = m + i;
@@ -1210,6 +1309,16 @@ void LinearOperator::build_coriolis_preconditioner() {
 
                 lu_factor(Nm, Lvor, pvor);
                 lu_factor(Nm, LT, pT);
+
+                // Store float32 factors with subnormals flushed to avoid x86 denormal stalls
+                cfloat* Lvor_out = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                cfloat* LT_out = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                float* CTv_out = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                for (std::size_t idx = 0; idx < nm2; ++idx) {
+                    Lvor_out[idx] = flush_subnormal_cfloat(Lvor[idx]);
+                    LT_out[idx] = flush_subnormal_cfloat(LT[idx]);
+                    CTv_out[idx] = flush_subnormal_float(CTv[idx]);
+                }
 
                 // Extract full L_vor^{-1} and L_T^{-1} matrices
                 cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
@@ -1527,41 +1636,12 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         if (m > 0) arr[idx + 1] = v.imag();
     };
 
-    struct PrecondApplyScratch {
-        std::vector<cdouble> y_chain;
-        std::vector<cdouble> tmp_x;
-        std::vector<cdouble> rhs;
-        std::vector<int> n_list;
-        std::vector<cdouble> v0;
-        std::vector<cdouble> t0;
-        std::vector<cdouble> z_tmp;
-        std::vector<cfloat> srhs;
-        std::vector<cfloat> stmp;
-    };
-
     const int nthreads = omp_num_slots();
-    const std::size_t max_nm = static_cast<std::size_t>(T + 1);
-    const std::size_t max_len = static_cast<std::size_t>(T / 2 + 2);
-    const std::size_t max_mdim = B_sz * max_nm;
-    std::vector<PrecondApplyScratch> apply_scratch(static_cast<std::size_t>(nthreads));
-    for (int t = 0; t < nthreads; ++t) {
-        auto& sc = apply_scratch[static_cast<std::size_t>(t)];
-        sc.y_chain.resize(max_len * B_sz);
-        sc.tmp_x.resize(B_sz);
-        sc.rhs.resize(B_sz);
-        sc.n_list.reserve(max_len);
-        if (use_zonal_adv_precond_) {
-            sc.v0.resize(K_sz * max_nm);
-            sc.t0.resize(K_sz * max_nm);
-            sc.z_tmp.resize(max_nm);
-            sc.srhs.resize(max_mdim);
-            sc.stmp.resize(max_mdim);
-        }
-    }
+    ensure_precond_workspace(nthreads);
 
     #pragma omp parallel num_threads(nthreads)
     {
-        auto& sc = apply_scratch[static_cast<std::size_t>(omp_tid())];
+        auto& sc = precond_ws_.threads[static_cast<std::size_t>(omp_tid())];
         auto& y_chain = sc.y_chain;
         auto& tmp_x = sc.tmp_x;
         auto& rhs = sc.rhs;
@@ -1588,17 +1668,17 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 for (int i = 0; i < Nm; ++i) {
                     v0k[i] = get_c(r_vor, m, m + i, k);
                 }
-                const cdouble* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                const cfloat* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
                 const int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const cdouble* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                const cfloat* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
                 const int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const double* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                const float* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
                 lu_solve(Nm, Lvor, pvor, v0k, z_tmp.data());
                 for (int i = 0; i < Nm; ++i) {
                     cdouble rhs_t = get_c(r_T, m, m + i, k);
-                    const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
+                    const float* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
                     for (int j = 0; j < Nm; ++j) {
-                        const double c_im = CTv_row[j];
+                        const double c_im = static_cast<double>(CTv_row[j]);
                         rhs_t -= cdouble(-c_im * v0k[j].imag(), c_im * v0k[j].real());
                     }
                     t0k[i] = rhs_t;
@@ -1772,16 +1852,16 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     vk[i] = v_rhs;
                 }
 
-                const cdouble* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                const cfloat* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
                 const int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const cdouble* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                const cfloat* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
                 const int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const double* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                const float* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
                 lu_solve(Nm, Lvor, pvor, vk, z_tmp.data());
                 for (int i = 0; i < Nm; ++i) {
-                    const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
+                    const float* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
                     for (int j = 0; j < Nm; ++j) {
-                        const double c_im = CTv_row[j];
+                        const double c_im = static_cast<double>(CTv_row[j]);
                         tk[i] -= cdouble(-c_im * vk[j].imag(), c_im * vk[j].real());
                     }
                 }
@@ -1915,6 +1995,12 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                + vbytes(ws_.T_flux_x) + vbytes(ws_.T_flux_y) + vbytes(ws_.T_src)
                + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec)
                + vbytes(ws_.A_p) + vbytes(ws_.DA_p) + vbytes(ws_.sigdot_p_tb) + vbytes(ws_.omega_p);
+    }
+    bytes += vbytes(precond_ws_.threads);
+    for (const auto& sc : precond_ws_.threads) {
+        bytes += vbytes(sc.y_chain) + vbytes(sc.tmp_x) + vbytes(sc.rhs)
+               + vbytes(sc.n_list) + vbytes(sc.v0) + vbytes(sc.t0)
+               + vbytes(sc.z_tmp) + vbytes(sc.srhs) + vbytes(sc.stmp);
     }
     return bytes;
 }

@@ -120,21 +120,21 @@ private:
     std::vector<cdouble> btd_sup_;
 
     // Zonal-mean advection + beta* block preconditioner for non-resting basic states (m >= 1):
-    // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores LU of Nm x Nm complex matrices
-    // L_vor(m, k) and L_T(m, k).
+    // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores float32 LU of Nm x Nm complex matrices
+    // L_vor(m, k) and L_T(m, k) (factored in double with subnormals flushed before narrowing).
+    using cfloat = std::complex<float>;
     bool use_zonal_adv_precond_ = false;
-    std::vector<std::size_t> zonal_mat_offset_;  // length T + 2 (in units of cdouble, per m)
+    std::vector<std::size_t> zonal_mat_offset_;  // length T + 2 (in units of cfloat/float, per m)
     std::vector<std::size_t> zonal_piv_offset_;  // length T + 2 (in units of int, per m)
-    std::vector<cdouble> Lvor_lu_;
+    std::vector<cfloat> Lvor_lu_;
     std::vector<int> Lvor_piv_;
-    std::vector<cdouble> LT_lu_;
+    std::vector<cfloat> LT_lu_;
     std::vector<int> LT_piv_;
     // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
-    std::vector<double> CTv_im_;
+    std::vector<float> CTv_im_;
 
     // Exact (D, pi) Schur-complement LU in complex<float> for all non-zonal wavenumbers m = 1..T
     // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
-    using cfloat = std::complex<float>;
     std::vector<std::size_t> schur_mat_offset_;  // length T + 2 (in units of cfloat, per m)
     std::vector<std::size_t> schur_piv_offset_;  // length T + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
@@ -156,7 +156,26 @@ private:
     };
     mutable ApplyWorkspace ws_;
 
+    // Preallocated per-thread scratch workspace for apply_preconditioner() (zero heap allocations per call)
+    struct PrecondApplyScratch {
+        std::vector<cdouble> y_chain;
+        std::vector<cdouble> tmp_x;
+        std::vector<cdouble> rhs;
+        std::vector<int> n_list;
+        std::vector<cdouble> v0;
+        std::vector<cdouble> t0;
+        std::vector<cdouble> z_tmp;
+        std::vector<cfloat> srhs;
+        std::vector<cfloat> stmp;
+    };
+    struct PrecondWorkspace {
+        std::vector<PrecondApplyScratch> threads;
+        bool zonal_allocated = false;
+    };
+    mutable PrecondWorkspace precond_ws_;
+
     void ensure_apply_workspace(int nthreads) const;
+    void ensure_precond_workspace(int nthreads) const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
