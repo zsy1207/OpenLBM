@@ -1,6 +1,7 @@
 #ifndef OPENLBM_KERNELS_SPECTRAL_KERNELS_HPP
 #define OPENLBM_KERNELS_SPECTRAL_KERNELS_HPP
 
+#include "cpu_dispatch.hpp"
 #include "openlbm/portability.hpp"
 
 #include <cstddef>
@@ -52,21 +53,21 @@ struct SpectralScratchView {
     double* c_pack = nullptr;
 };
 
-#define OPENLBM_DECLARE_SPECTRAL_KERNELS(NS)                                                    \
+#define OPENLBM_DECLARE_SPECTRAL_KERNELS(NS, ATTR)                                              \
 namespace NS {                                                                                  \
-void g2s_2d_impl(                                                                               \
+ATTR void g2s_2d_impl(                                                                          \
     const SpectralDataView& d,                                                                  \
     const double* OPENLBM_RESTRICT grid_in,                                                     \
     double* OPENLBM_RESTRICT spec_out,                                                          \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void s2g_2d_impl(                                                                               \
+ATTR void s2g_2d_impl(                                                                          \
     const SpectralDataView& d,                                                                  \
     const double* OPENLBM_RESTRICT spec_in,                                                     \
     double* OPENLBM_RESTRICT grid_out,                                                          \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void g2s_batch_impl(                                                                            \
+ATTR void g2s_batch_impl(                                                                       \
     const SpectralDataView& d,                                                                  \
     const double* grid_in,                                                                      \
     double* spec_out,                                                                           \
@@ -74,7 +75,7 @@ void g2s_batch_impl(                                                            
     std::size_t grid_stride,                                                                    \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void s2g_batch_impl(                                                                            \
+ATTR void s2g_batch_impl(                                                                       \
     const SpectralDataView& d,                                                                  \
     const double* spec_in,                                                                      \
     double* grid_out,                                                                           \
@@ -82,14 +83,14 @@ void s2g_batch_impl(                                                            
     std::size_t grid_stride,                                                                    \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void grad_2d_impl(                                                                              \
+ATTR void grad_2d_impl(                                                                         \
     const SpectralDataView& d,                                                                  \
     const double* OPENLBM_RESTRICT f_spec,                                                      \
     double* OPENLBM_RESTRICT df_dx,                                                             \
     double* OPENLBM_RESTRICT df_dy,                                                             \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void vordiv_to_uv_2d_impl(                                                                      \
+ATTR void vordiv_to_uv_2d_impl(                                                                 \
     const SpectralDataView& d,                                                                  \
     const double* OPENLBM_RESTRICT vor_spec,                                                    \
     const double* OPENLBM_RESTRICT div_spec,                                                    \
@@ -97,7 +98,7 @@ void vordiv_to_uv_2d_impl(                                                      
     double* OPENLBM_RESTRICT v_grid,                                                            \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void vordiv_to_uv_batch_impl(                                                                   \
+ATTR void vordiv_to_uv_batch_impl(                                                              \
     const SpectralDataView& d,                                                                  \
     const double* vor_spec,                                                                     \
     const double* div_spec,                                                                     \
@@ -107,7 +108,7 @@ void vordiv_to_uv_batch_impl(                                                   
     std::size_t grid_stride,                                                                    \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void curl_div_2d_impl(                                                                          \
+ATTR void curl_div_2d_impl(                                                                     \
     const SpectralDataView& d,                                                                  \
     const double* OPENLBM_RESTRICT A_grid,                                                      \
     const double* OPENLBM_RESTRICT B_grid,                                                      \
@@ -115,7 +116,7 @@ void curl_div_2d_impl(                                                          
     double* OPENLBM_RESTRICT div_spec,                                                          \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void curl_div_batch_impl(                                                                       \
+ATTR void curl_div_batch_impl(                                                                  \
     const SpectralDataView& d,                                                                  \
     const double* A_grid,                                                                       \
     const double* B_grid,                                                                       \
@@ -125,7 +126,7 @@ void curl_div_batch_impl(                                                       
     std::size_t grid_stride,                                                                    \
     SpectralScratchView& sc                                                                     \
 ) noexcept;                                                                                     \
-void zonal_projection_matrix_impl(                                                              \
+ATTR void zonal_projection_matrix_impl(                                                         \
     const SpectralDataView& d,                                                                  \
     int m,                                                                                      \
     const double* g_lat,                                                                        \
@@ -134,10 +135,10 @@ void zonal_projection_matrix_impl(                                              
 ) noexcept;                                                                                     \
 }  // namespace NS
 
-OPENLBM_DECLARE_SPECTRAL_KERNELS(baseline)
+OPENLBM_DECLARE_SPECTRAL_KERNELS(baseline, OPENLBM_INTERNAL)
 
 #if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
-OPENLBM_DECLARE_SPECTRAL_KERNELS(avx2)
+OPENLBM_DECLARE_SPECTRAL_KERNELS(avx2, OPENLBM_INTERNAL OPENLBM_NOINLINE)
 #endif
 
 #undef OPENLBM_DECLARE_SPECTRAL_KERNELS

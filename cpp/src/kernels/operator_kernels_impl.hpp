@@ -100,6 +100,8 @@ inline void lu_factor_impl(int n, T* A, int* piv) noexcept {
     auto pivot_mag = [](T v) noexcept {
         if constexpr (std::is_same_v<T, double>) {
             return std::abs(v);
+        } else if constexpr (std::is_same_v<T, std::complex<float>>) {
+            return std::abs(v.real()) + std::abs(v.imag());
         } else {
             return std::norm(v);
         }
@@ -140,7 +142,7 @@ inline void lu_factor_impl(int n, T* A, int* piv) noexcept {
                 A[static_cast<std::size_t>(k) * n + k] = diag;
             }
         } else {
-            if (std::abs(diag) < 1e-25f) {
+            if (std::abs(diag.real()) + std::abs(diag.imag()) < 1e-25f) {
                 diag = std::complex<float>(1e-25f, 0.0f);
                 A[static_cast<std::size_t>(k) * n + k] = diag;
             }
@@ -150,6 +152,10 @@ inline void lu_factor_impl(int n, T* A, int* piv) noexcept {
         for (int i = k + 1; i < n; ++i) {
             T* OPENLBM_RESTRICT ri = A + static_cast<std::size_t>(i) * n;
             const T mult = ri[k] * inv_diag;
+            if (mult == T(0)) {
+                ri[k] = T(0);
+                continue;
+            }
             ri[k] = mult;
             for (int j = k + 1; j < n; ++j) {
                 ri[j] -= mult * rk[j];
@@ -413,33 +419,22 @@ void apply_phase2_tile(
         sd0[t] = 0.0;
         sdK[t] = 0.0;
     }
-    double cum[TILE];
-    for (int t = 0; t < len; ++t) cum[t] = 0.0;
-    for (int p = 0; p < K - 1; ++p) {
+    double above[TILE] = {};
+    // The prefix mean gives W before adding the current layer
+    // and the normalized velocity at the next face afterwards.
+    for (int p = 0; p < K; ++p) {
         const int k = params.top_to_bot[p];
-        const double dsp = params.dsigma_tb[p];
-        const double sh = params.sigma_half_tb[p + 1];
-        const double* OPENLBM_RESTRICT dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
+        const auto& layer = params.mass_flux_tb[p];
+        const std::size_t off = static_cast<std::size_t>(k) * TILE;
+        const double* OPENLBM_RESTRICT dak = DA_p_buf + off;
+        const double* OPENLBM_RESTRICT ak = A_p_buf + off;
+        double* OPENLBM_RESTRICT ok = omega_p_buf + off;
         double* OPENLBM_RESTRICT sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
+        const double alpha_p = params.alpha_tb[p];
         for (int t = 0; t < len; ++t) {
-            cum[t] += dsp * dak[t];
-            sdn[t] = sh * S_p[t] - cum[t];
-        }
-    }
-
-    // Perturbation (omega / p)'
-    for (int k = 0; k < K; ++k) {
-        const double* OPENLBM_RESTRICT Wk = params.omega_W + static_cast<std::size_t>(k) * K;
-        const double* OPENLBM_RESTRICT ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
-        double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
-        for (int t = 0; t < len; ++t) ok[t] = ak[t];
-        for (int l = 0; l < K; ++l) {
-            const double wkl = Wk[l];
-            if (wkl == 0.0) continue;
-            const double* OPENLBM_RESTRICT dal = DA_p_buf + static_cast<std::size_t>(l) * TILE;
-            for (int t = 0; t < len; ++t) {
-                ok[t] -= wkl * dal[t];
-            }
+            ok[t] = ak[t] - (layer.omega_weight * above[t] + alpha_p * dak[t]);
+            above[t] = layer.advance(above[t], dak[t]);
+            if (p + 1 < K) sdn[t] = S_p[t] - above[t];
         }
     }
 
@@ -447,7 +442,9 @@ void apply_phase2_tile(
     for (int p = 0; p < K; ++p) {
         const int k = params.top_to_bot[p];
         const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
-        const double inv_2ds = 0.5 / params.dsigma_tb[p];
+        // Normalized interface velocities must be multiplied by
+        // h[i]/ds[p] for each face, never by h[i] in isolation.
+        const auto& layer = params.mass_flux_tb[p];
         const double r_gas = params.r_gas;
         const double kappa = params.kappa;
         const double T0_k = params.T0[k];
@@ -484,10 +481,13 @@ void apply_phase2_tile(
             const double* OPENLBM_RESTRICT Tpd = params.T_p + bdn;
             const double* OPENLBM_RESTRICT sdb = params.bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
             const double* OPENLBM_RESTRICT sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
+            const double scale = layer.lower_scale;
             for (int t = 0; t < len; ++t) {
-                vadv_u[t] += sdp[t] * (ubd[t] - ub[t]) + sdb[t] * (upd[t] - up[t]);
-                vadv_v[t] += sdp[t] * (vbd[t] - vb[t]) + sdb[t] * (vpd[t] - vp[t]);
-                vadv_T[t] += sdp[t] * (Tbd[t] - Tb[t]) + sdb[t] * (Tpd[t] - Tp[t]);
+                const double dp = scale * sdp[t];
+                const double dbasic = scale * sdb[t];
+                vadv_u[t] += dp * (ubd[t] - ub[t]) + dbasic * (upd[t] - up[t]);
+                vadv_v[t] += dp * (vbd[t] - vb[t]) + dbasic * (vpd[t] - vp[t]);
+                vadv_T[t] += dp * (Tbd[t] - Tb[t]) + dbasic * (Tpd[t] - Tp[t]);
             }
         }
         if (p > 0) {
@@ -501,10 +501,13 @@ void apply_phase2_tile(
             const double* OPENLBM_RESTRICT Tpu = params.T_p + bup;
             const double* OPENLBM_RESTRICT sdb = params.bs_sd + static_cast<std::size_t>(p) * level_stride + i0;
             const double* OPENLBM_RESTRICT sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
+            const double scale = layer.upper_scale;
             for (int t = 0; t < len; ++t) {
-                vadv_u[t] += sdp[t] * (ub[t] - ubu[t]) + sdb[t] * (up[t] - upu[t]);
-                vadv_v[t] += sdp[t] * (vb[t] - vbu[t]) + sdb[t] * (vp[t] - vpu[t]);
-                vadv_T[t] += sdp[t] * (Tb[t] - Tbu[t]) + sdb[t] * (Tp[t] - Tpu[t]);
+                const double dp = scale * sdp[t];
+                const double dbasic = scale * sdb[t];
+                vadv_u[t] += dp * (ub[t] - ubu[t]) + dbasic * (up[t] - upu[t]);
+                vadv_v[t] += dp * (vb[t] - vbu[t]) + dbasic * (vp[t] - vpu[t]);
+                vadv_T[t] += dp * (Tb[t] - Tbu[t]) + dbasic * (Tp[t] - Tpu[t]);
             }
         }
 
@@ -517,14 +520,14 @@ void apply_phase2_tile(
             const double zp_t = vor_ke[t];
             const double dp_t = div_tsr[t];
             const double tab = Tb[t] - T0_k;
-            Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - inv_2ds * vadv_u[t]
+            Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - 0.5 * vadv_u[t]
                     - r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
-            Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - inv_2ds * vadv_v[t]
+            Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - 0.5 * vadv_v[t]
                     - r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
             vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
             Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
             Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
-            div_tsr[t] = Tp[t] * db[t] + tab * dp_t - inv_2ds * vadv_T[t]
+            div_tsr[t] = Tp[t] * db[t] + tab * dp_t - 0.5 * vadv_T[t]
                        + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
         }
     }

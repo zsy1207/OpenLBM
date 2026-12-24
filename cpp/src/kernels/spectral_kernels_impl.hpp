@@ -1979,10 +1979,6 @@ void curl_div_batch_impl(
     SpectralScratchView& sc
 ) noexcept {
     if (nlev <= 0 || (!curl_spec && !div_spec)) return;
-    if (nlev == 1) {
-        curl_div_2d_impl(d, A_grid, B_grid, curl_spec, div_spec, sc);
-        return;
-    }
     const int N = d.nlon;
     const int nh = d.nh;
     const double inv_n = 1.0 / static_cast<double>(N);

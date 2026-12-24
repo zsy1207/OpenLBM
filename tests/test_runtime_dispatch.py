@@ -1,8 +1,10 @@
-"""Tests for x86-64 runtime AVX2+FMA dispatch and OPENLBM_DISABLE_AVX2 override."""
+"""Tests for x86-64 runtime AVX2+FMA dispatch, observable backend selection, and no-AVX safety."""
 
 from __future__ import annotations
 
 import os
+import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -78,6 +80,27 @@ def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(a - b) / denom)
 
 
+def _host_has_avx2_fma() -> bool:
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        text = cpuinfo.read_text(encoding="utf-8", errors="ignore")
+        for line in text.splitlines():
+            if line.lower().startswith("flags"):
+                flags = set(line.split(":", 1)[1].split())
+                return "avx2" in flags and "fma" in flags and "avx" in flags
+    return False
+
+
+def _extract_dispatch_trace(stderr: str) -> str | None:
+    for line in stderr.splitlines():
+        line = line.strip()
+        if line.startswith("[openlbm] dispatch="):
+            return line.split("=", 1)[1]
+    return None
+
+
 def _run_worker(
     tmp_path: Path,
     tag: str,
@@ -85,7 +108,9 @@ def _run_worker(
     disable_avx2: str | None = None,
     omp_threads: int = 2,
     run_solve: bool = True,
-) -> dict[str, np.ndarray]:
+    trace: bool = False,
+    qemu_cpu: str | None = None,
+) -> tuple[dict[str, np.ndarray], str | None]:
     out_npz = tmp_path / f"{tag}.npz"
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = str(omp_threads)
@@ -93,22 +118,45 @@ def _run_worker(
         env.pop("OPENLBM_DISABLE_AVX2", None)
     else:
         env["OPENLBM_DISABLE_AVX2"] = disable_avx2
+    if trace:
+        env["OPENLBM_DISPATCH_TRACE"] = "1"
+    else:
+        env.pop("OPENLBM_DISPATCH_TRACE", None)
+
+    cmd = [sys.executable, "-c", _WORKER_SCRIPT, str(out_npz), "1" if run_solve else "0"]
+    if qemu_cpu is not None:
+        qemu_bin = shutil.which("qemu-x86_64")
+        assert qemu_bin is not None, "qemu-x86_64 not found"
+        cmd = [qemu_bin, "-cpu", qemu_cpu, *cmd]
+
     proc = subprocess.run(
-        [sys.executable, "-c", _WORKER_SCRIPT, str(out_npz), "1" if run_solve else "0"],
+        cmd,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"Worker {tag} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 0, f"Worker {tag} failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    backend = _extract_dispatch_trace(proc.stderr)
     with np.load(out_npz) as data:
-        return {k: data[k].copy() for k in data.files}
+        return {k: data[k].copy() for k in data.files}, backend
 
 
 def test_runtime_dispatch_avx2_vs_baseline_equivalence(tmp_path: Path) -> None:
-    """Default AVX2+FMA path and OPENLBM_DISABLE_AVX2=1 baseline path agree to near machine precision."""
-    default_res = _run_worker(tmp_path, "default", disable_avx2=None, omp_threads=2, run_solve=True)
-    baseline_res = _run_worker(tmp_path, "baseline", disable_avx2="1", omp_threads=2, run_solve=True)
+    """Default AVX2+FMA path and OPENLBM_DISABLE_AVX2=1 baseline path agree and report distinct backends."""
+    default_res, default_backend = _run_worker(
+        tmp_path, "default", disable_avx2=None, omp_threads=2, run_solve=True, trace=True
+    )
+    baseline_res, baseline_backend = _run_worker(
+        tmp_path, "baseline", disable_avx2="1", omp_threads=2, run_solve=True, trace=True
+    )
+
+    # When runtime dispatch is compiled in on an AVX2+FMA host, prove auto-selection
+    # actually picks AVX2 rather than silently falling back to baseline.
+    if default_backend is not None:
+        if _host_has_avx2_fma():
+            assert default_backend == "avx2"
+        assert baseline_backend == "baseline"
 
     assert _rel_l2(default_res["y_apply"], baseline_res["y_apply"]) < 1e-13
     for field in ("imex_u", "imex_v", "imex_T", "imex_ps"):
@@ -121,17 +169,59 @@ def test_runtime_dispatch_avx2_vs_baseline_equivalence(tmp_path: Path) -> None:
 def test_runtime_dispatch_thread_determinism(tmp_path: Path, disable_avx2: str | None) -> None:
     """1-thread and 4-thread runs agree on both default and OPENLBM_DISABLE_AVX2=1 paths."""
     tag = "baseline" if disable_avx2 == "1" else "default"
-    r1 = _run_worker(tmp_path, f"{tag}_t1", disable_avx2=disable_avx2, omp_threads=1, run_solve=False)
-    r4 = _run_worker(tmp_path, f"{tag}_t4", disable_avx2=disable_avx2, omp_threads=4, run_solve=False)
+    r1, _ = _run_worker(tmp_path, f"{tag}_t1", disable_avx2=disable_avx2, omp_threads=1, run_solve=False)
+    r4, _ = _run_worker(tmp_path, f"{tag}_t4", disable_avx2=disable_avx2, omp_threads=4, run_solve=False)
 
     assert _rel_l2(r1["y_apply"], r4["y_apply"]) < 1e-13
     for field in ("imex_u", "imex_v", "imex_T", "imex_ps"):
         assert _rel_l2(r1[field], r4[field]) < 1e-11, field
 
 
-@pytest.mark.parametrize("env_val", ["0", "true", "YES"])
-def test_runtime_dispatch_env_override_values(tmp_path: Path, env_val: str) -> None:
-    """OPENLBM_DISABLE_AVX2 accepts 0/1/true/yes without error and produces consistent results."""
-    ref = _run_worker(tmp_path, "ref", disable_avx2="1", omp_threads=1, run_solve=False)
-    got = _run_worker(tmp_path, f"env_{env_val}", disable_avx2=env_val, omp_threads=1, run_solve=False)
+@pytest.mark.parametrize(
+    ("env_val", "expected_backend"),
+    [
+        ("0", "avx2"),
+        ("1", "baseline"),
+        ("true", "baseline"),
+        ("YES", "baseline"),
+    ],
+)
+def test_runtime_dispatch_env_override_values(
+    tmp_path: Path, env_val: str, expected_backend: str
+) -> None:
+    """OPENLBM_DISABLE_AVX2 accepts 0/1/true/yes and selects the expected backend."""
+    ref, _ = _run_worker(tmp_path, "ref", disable_avx2="1", omp_threads=1, run_solve=False)
+    got, backend = _run_worker(
+        tmp_path, f"env_{env_val}", disable_avx2=env_val, omp_threads=1, run_solve=False, trace=True
+    )
+    if backend is not None:
+        if expected_backend == "avx2" and not _host_has_avx2_fma():
+            assert backend == "baseline"
+        else:
+            assert backend == expected_backend
     assert _rel_l2(got["y_apply"], ref["y_apply"]) < 1e-13
+
+
+@pytest.mark.parametrize("qemu_cpu", ["Nehalem", "SandyBridge"])
+def test_runtime_dispatch_masked_no_avx2_cpu_execution(tmp_path: Path, qemu_cpu: str) -> None:
+    """Execute the default library on real masked no-AVX (Nehalem) and AVX1-only (SandyBridge) CPUs via qemu-x86_64."""
+    if sys.platform != "linux" or platform.machine().lower() != "x86_64":
+        pytest.skip("qemu-x86_64 masked CPU test requires Linux x86-64")
+    if shutil.which("qemu-x86_64") is None:
+        pytest.skip("qemu-x86_64 not installed")
+
+    ref, _ = _run_worker(tmp_path, f"ref_{qemu_cpu}", disable_avx2="1", omp_threads=1, run_solve=False)
+    masked, backend = _run_worker(
+        tmp_path,
+        f"qemu_{qemu_cpu}",
+        disable_avx2=None,
+        omp_threads=1,
+        run_solve=True,
+        trace=True,
+        qemu_cpu=qemu_cpu,
+    )
+    if backend is not None:
+        assert backend == "baseline"
+    assert _rel_l2(masked["y_apply"], ref["y_apply"]) < 1e-13
+    for field in ("imex_u", "imex_v", "imex_T", "imex_ps"):
+        assert _rel_l2(masked[field], ref[field]) < 1e-10, field

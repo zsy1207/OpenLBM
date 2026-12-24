@@ -1,6 +1,8 @@
 #ifndef OPENLBM_KERNELS_OPERATOR_KERNELS_HPP
 #define OPENLBM_KERNELS_OPERATOR_KERNELS_HPP
 
+#include "cpu_dispatch.hpp"
+#include "openlbm/grid.hpp"
 #include "openlbm/portability.hpp"
 
 #include <complex>
@@ -17,9 +19,8 @@ struct ApplyPhase2Params {
     double kappa = 0.0;
     const int* top_to_bot = nullptr;
     const double* dsigma = nullptr;
-    const double* dsigma_tb = nullptr;
-    const double* sigma_half_tb = nullptr;
-    const double* omega_W = nullptr;
+    const double* alpha_tb = nullptr;
+    const Grid::MassFluxLayer* mass_flux_tb = nullptr;
     const double* T0 = nullptr;
     const double* bs_u = nullptr;
     const double* bs_v = nullptr;
@@ -44,54 +45,54 @@ struct ApplyPhase2Params {
     double* T_flux_y = nullptr;
 };
 
-#define OPENLBM_DECLARE_OPERATOR_KERNELS(NS)                                                    \
+#define OPENLBM_DECLARE_OPERATOR_KERNELS(NS, ATTR)                                              \
 namespace NS {                                                                                  \
-void lu_factor_double(int n, double* A, int* piv) noexcept;                                     \
-void lu_factor_cdouble(int n, std::complex<double>* A, int* piv) noexcept;                      \
-void lu_factor_cfloat(int n, std::complex<float>* A, int* piv) noexcept;                        \
-void lu_solve_double(                                                                           \
+ATTR void lu_factor_double(int n, double* A, int* piv) noexcept;                                \
+ATTR void lu_factor_cdouble(int n, std::complex<double>* A, int* piv) noexcept;                 \
+ATTR void lu_factor_cfloat(int n, std::complex<float>* A, int* piv) noexcept;                   \
+ATTR void lu_solve_double(                                                                      \
     int n, const double* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,                  \
     double* OPENLBM_RESTRICT b, double* OPENLBM_RESTRICT x                                      \
 ) noexcept;                                                                                     \
-void lu_solve_cdouble(                                                                          \
+ATTR void lu_solve_cdouble(                                                                     \
     int n, const std::complex<double>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,    \
     std::complex<double>* OPENLBM_RESTRICT b, std::complex<double>* OPENLBM_RESTRICT x          \
 ) noexcept;                                                                                     \
-void lu_solve_cfloat(                                                                           \
+ATTR void lu_solve_cfloat(                                                                      \
     int n, const std::complex<float>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,     \
     std::complex<float>* OPENLBM_RESTRICT b, std::complex<float>* OPENLBM_RESTRICT x            \
 ) noexcept;                                                                                     \
-void lu_solve_cfloat_to_cdouble(                                                                \
+ATTR void lu_solve_cfloat_to_cdouble(                                                           \
     int n, const std::complex<float>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,     \
     std::complex<double>* OPENLBM_RESTRICT b, std::complex<double>* OPENLBM_RESTRICT x          \
 ) noexcept;                                                                                     \
-void lu_solve_multi_double(                                                                     \
+ATTR void lu_solve_multi_double(                                                                \
     int n, int B,                                                                               \
     const double* OPENLBM_RESTRICT LU,                                                          \
     const int* OPENLBM_RESTRICT piv,                                                            \
     const double* OPENLBM_RESTRICT rhs,                                                         \
     double* OPENLBM_RESTRICT x                                                                  \
 ) noexcept;                                                                                     \
-void solve_zonal_vor_temp_level(                                                                \
+ATTR void solve_zonal_vor_temp_level(                                                           \
     int Nm, int k, std::size_t m_mat_off, std::size_t m_piv_off,                                \
     const std::complex<float>* Lvor_lu, const int* Lvor_piv,                                    \
     const std::complex<float>* LT_lu, const int* LT_piv, const float* CTv_im,                   \
     std::complex<double>* OPENLBM_RESTRICT vk, std::complex<double>* OPENLBM_RESTRICT tk,       \
     std::complex<double>* OPENLBM_RESTRICT z_tmp                                                \
 ) noexcept;                                                                                     \
-void cfloat_gemm_sub(                                                                           \
+ATTR void cfloat_gemm_sub(                                                                      \
     int dc, int dn,                                                                             \
     const std::complex<float>* OPENLBM_RESTRICT C,                                              \
     const std::complex<float>* OPENLBM_RESTRICT W,                                              \
     std::complex<float>* OPENLBM_RESTRICT B                                                     \
 ) noexcept;                                                                                     \
-void imex_row_tile_accum(                                                                       \
+ATTR void imex_row_tile_accum(                                                                  \
     int K, int B, double row_scale,                                                             \
     const double* OPENLBM_RESTRICT M_row,                                                       \
     const double* OPENLBM_RESTRICT X,                                                           \
     double* OPENLBM_RESTRICT out_row                                                            \
 ) noexcept;                                                                                     \
-void apply_phase2_tile(                                                                         \
+ATTR void apply_phase2_tile(                                                                    \
     const ApplyPhase2Params& params,                                                            \
     std::size_t i0,                                                                             \
     int len,                                                                                    \
@@ -102,10 +103,10 @@ void apply_phase2_tile(                                                         
 ) noexcept;                                                                                     \
 }  // namespace NS
 
-OPENLBM_DECLARE_OPERATOR_KERNELS(baseline)
+OPENLBM_DECLARE_OPERATOR_KERNELS(baseline, OPENLBM_INTERNAL)
 
 #if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
-OPENLBM_DECLARE_OPERATOR_KERNELS(avx2)
+OPENLBM_DECLARE_OPERATOR_KERNELS(avx2, OPENLBM_INTERNAL OPENLBM_NOINLINE)
 #endif
 
 #undef OPENLBM_DECLARE_OPERATOR_KERNELS

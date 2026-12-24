@@ -1,6 +1,7 @@
 #ifndef OPENLBM_KERNELS_SOLVER_KERNELS_HPP
 #define OPENLBM_KERNELS_SOLVER_KERNELS_HPP
 
+#include "cpu_dispatch.hpp"
 #include "openlbm/portability.hpp"
 
 #include <cstddef>
@@ -12,7 +13,7 @@ constexpr std::size_t kSolverBasisTileSize = 256;
 
 namespace baseline {
 
-double cgs2_orthogonalize_and_normalize(
+OPENLBM_INTERNAL double cgs2_orthogonalize_and_normalize(
     const double* const* V_cols,
     int j,
     double* OPENLBM_RESTRICT wp,
@@ -24,7 +25,7 @@ double cgs2_orthogonalize_and_normalize(
     std::size_t N
 ) noexcept;
 
-void accumulate_basis_linear_comb(
+OPENLBM_INTERNAL void accumulate_basis_linear_comb(
     const double* const* V_cols,
     const double* OPENLBM_RESTRICT coeffs,
     int count,
@@ -37,7 +38,7 @@ void accumulate_basis_linear_comb(
 #if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
 namespace avx2 {
 
-double cgs2_orthogonalize_and_normalize(
+OPENLBM_INTERNAL OPENLBM_NOINLINE double cgs2_orthogonalize_and_normalize(
     const double* const* V_cols,
     int j,
     double* OPENLBM_RESTRICT wp,
@@ -49,7 +50,7 @@ double cgs2_orthogonalize_and_normalize(
     std::size_t N
 ) noexcept;
 
-void accumulate_basis_linear_comb(
+OPENLBM_INTERNAL OPENLBM_NOINLINE void accumulate_basis_linear_comb(
     const double* const* V_cols,
     const double* OPENLBM_RESTRICT coeffs,
     int count,

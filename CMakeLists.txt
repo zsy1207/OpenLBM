@@ -51,32 +51,70 @@ option(
     OFF
 )
 
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_arch)
-set(_openlbm_is_x86_64 FALSE)
-if(_openlbm_arch MATCHES "^(x86_64|amd64|x64)$")
-    set(_openlbm_is_x86_64 TRUE)
-endif()
+include(CheckCXXSourceCompiles)
+
+set(_openlbm_can_probe_avx2 TRUE)
 if(APPLE AND DEFINED CMAKE_OSX_ARCHITECTURES AND NOT "${CMAKE_OSX_ARCHITECTURES}" STREQUAL "")
-    if(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
-        set(_openlbm_is_x86_64 TRUE)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _openlbm_osx_arch_count)
+    if(NOT _openlbm_osx_arch_count EQUAL 1 OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+        set(_openlbm_can_probe_avx2 FALSE)
+    endif()
+endif()
+
+set(_openlbm_target_is_x86_64 FALSE)
+set(_openlbm_compiler_supports_avx2 FALSE)
+if(_openlbm_can_probe_avx2)
+    check_cxx_source_compiles("
+        #if !(defined(__x86_64__) || defined(_M_X64)) || defined(__aarch64__) || defined(_M_ARM64) || defined(__i386__) || defined(_M_IX86)
+        #error \"Target is not 64-bit x86-64\"
+        #endif
+        int main() { return 0; }
+    " OPENLBM_TARGET_IS_X86_64)
+    if(OPENLBM_TARGET_IS_X86_64)
+        set(_openlbm_target_is_x86_64 TRUE)
+    endif()
+endif()
+
+if(_openlbm_target_is_x86_64 AND NOT OPENLBM_NATIVE_ARCH)
+    set(_openlbm_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+    if(MSVC)
+        set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
+        check_cxx_source_compiles("
+            #if !defined(__AVX2__)
+            #error \"MSVC /arch:AVX2 did not define __AVX2__\"
+            #endif
+            int main() { return 0; }
+        " OPENLBM_COMPILER_SUPPORTS_AVX2_FMA)
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma")
+        check_cxx_source_compiles("
+            #if !defined(__AVX2__) || !defined(__FMA__)
+            #error \"Compiler did not define __AVX2__ and __FMA__\"
+            #endif
+            int main() { return 0; }
+        " OPENLBM_COMPILER_SUPPORTS_AVX2_FMA)
     else()
-        set(_openlbm_is_x86_64 FALSE)
+        set(OPENLBM_COMPILER_SUPPORTS_AVX2_FMA FALSE)
+    endif()
+    set(CMAKE_REQUIRED_FLAGS "${_openlbm_saved_required_flags}")
+    if(OPENLBM_COMPILER_SUPPORTS_AVX2_FMA)
+        set(_openlbm_compiler_supports_avx2 TRUE)
     endif()
 endif()
 
 set(_openlbm_default_runtime_dispatch OFF)
-if(_openlbm_is_x86_64 AND NOT OPENLBM_NATIVE_ARCH)
+if(_openlbm_target_is_x86_64 AND _openlbm_compiler_supports_avx2 AND NOT OPENLBM_NATIVE_ARCH)
     set(_openlbm_default_runtime_dispatch ON)
 endif()
 
 option(
     OPENLBM_RUNTIME_DISPATCH
-    "Enable split-TU runtime AVX2/FMA dispatch on portable x86-64 builds (defaults ON for portable x86-64, OFF on ARM64 or OPENLBM_NATIVE_ARCH=ON)."
+    "Enable split-TU runtime AVX2/FMA dispatch on portable x86-64 builds (defaults ON for portable x86-64, OFF on ARM64/Win32/universal or OPENLBM_NATIVE_ARCH=ON)."
     ${_openlbm_default_runtime_dispatch}
 )
 
 set(_openlbm_use_runtime_avx2 OFF)
-if(OPENLBM_RUNTIME_DISPATCH AND _openlbm_is_x86_64 AND NOT OPENLBM_NATIVE_ARCH)
+if(OPENLBM_RUNTIME_DISPATCH AND _openlbm_target_is_x86_64 AND _openlbm_compiler_supports_avx2 AND NOT OPENLBM_NATIVE_ARCH)
     set(_openlbm_use_runtime_avx2 ON)
 endif()
 
@@ -100,18 +138,23 @@ set(_openlbm_sources
     cpp/src/kernels/solver_kernels_baseline.cpp
 )
 
+set(_openlbm_avx2_objects "")
 if(_openlbm_use_runtime_avx2)
     set(_openlbm_avx2_sources
         cpp/src/kernels/spectral_kernels_avx2.cpp
         cpp/src/kernels/operator_kernels_avx2.cpp
         cpp/src/kernels/solver_kernels_avx2.cpp
     )
-    list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
-    if(MSVC)
-        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-    endif()
+    # Compile AVX2/FMA kernels in a dedicated OBJECT library with LTO/IPO
+    # explicitly disabled so cross-TU IPO/LTO can never hoist VEX/AVX2/BMI
+    # instructions into baseline translation units.
+    add_library(openlbm_avx2_kernels OBJECT ${_openlbm_avx2_sources})
+    set_target_properties(openlbm_avx2_kernels PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION OFF
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    set(_openlbm_avx2_objects $<TARGET_OBJECTS:openlbm_avx2_kernels>)
 endif()
 
 set(_openlbm_version_header "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbm_version.hpp")
@@ -179,7 +222,17 @@ function(_openlbm_configure_library target_name)
     endif()
 endfunction()
 
-add_library(openlbm SHARED ${_openlbm_sources})
+if(TARGET openlbm_avx2_kernels)
+    _openlbm_configure_library(openlbm_avx2_kernels)
+    target_link_libraries(openlbm_avx2_kernels PRIVATE OpenMP::OpenMP_CXX)
+    if(MSVC)
+        target_compile_options(openlbm_avx2_kernels PRIVATE /arch:AVX2 /GL-)
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(openlbm_avx2_kernels PRIVATE -mavx2 -mfma -fno-lto)
+    endif()
+endif()
+
+add_library(openlbm SHARED ${_openlbm_sources} ${_openlbm_avx2_objects})
 add_library(openlbm::openlbm ALIAS openlbm)
 _openlbm_configure_library(openlbm)
 target_compile_definitions(openlbm
@@ -193,7 +246,7 @@ target_link_libraries(openlbm
 )
 
 if(NOT SKBUILD AND OPENLBM_BUILD_STATIC)
-    add_library(openlbm_static STATIC ${_openlbm_sources})
+    add_library(openlbm_static STATIC ${_openlbm_sources} ${_openlbm_avx2_objects})
     add_library(openlbm::openlbm_static ALIAS openlbm_static)
     _openlbm_configure_library(openlbm_static)
     target_compile_definitions(openlbm_static
@@ -350,6 +403,11 @@ else()
             openlbm
         )
         _openlbm_add_cpp_test(
+            cpp_solver_old_header_abi_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_solver_old_header_abi_test.cpp"
+            openlbm
+        )
+        _openlbm_add_cpp_test(
             cpp_solver_compat_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_solver_compat_test.cpp"
             openlbm
@@ -380,6 +438,11 @@ else()
                 openlbm_static
             )
             _openlbm_add_cpp_test(
+                cpp_solver_old_header_abi_test_static
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_solver_old_header_abi_test.cpp"
+                openlbm_static
+            )
+            _openlbm_add_cpp_test(
                 cpp_solver_compat_test_static
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_solver_compat_test.cpp"
                 openlbm_static
@@ -389,6 +452,17 @@ else()
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
                 openlbm_static
             )
+            _openlbm_add_cpp_test(
+                cpp_runtime_dispatch_test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_runtime_dispatch_test.cpp"
+                openlbm_static
+            )
+            if(TARGET cpp_runtime_dispatch_test)
+                target_include_directories(cpp_runtime_dispatch_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+                if(_openlbm_use_runtime_avx2)
+                    target_compile_definitions(cpp_runtime_dispatch_test PRIVATE OPENLBM_ENABLE_RUNTIME_AVX2=1)
+                endif()
+            endif()
         endif()
         _openlbm_add_c_test(
             c_abi_v01_compat_test
