@@ -9,7 +9,9 @@
 namespace openlbm {
 
 /**
- * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
+ * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
+ * The Krylov space grows in steps of `restart` columns up to max_iter columns or 1 GiB,
+ * whichever comes first, and is restarted (with LGMRES augmentation) only at that limit.
  * Retains the v0.1 OpenLBMSolveInfo* signature; see solve_gmres_ex() for extended diagnostics.
  */
 OPENLBM_API void solve_gmres(
@@ -24,7 +26,7 @@ OPENLBM_API void solve_gmres(
 );
 
 /**
- * Extended right-preconditioned restarted GMRES(restart) populating OpenLBMSolveInfoEx
+ * Extended right-preconditioned flexible GMRES (see solve_gmres) populating OpenLBMSolveInfoEx
  * (including physical vs. gauge-pinned residual diagnostics).
  */
 OPENLBM_API void solve_gmres_ex(

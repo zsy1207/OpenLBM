@@ -625,33 +625,49 @@ def test_incompatible_mass_source_forcing_not_reported_converged(solver: SolverT
         assert phys_rel_res < 1e-12
 
 
-def test_preconditioner_compact_memory_and_schur_cutoff() -> None:
-    """Verify compact BTD buffers and bounded Schur cutoff reduce RAM at T42L20 and T63L20."""
+def test_preconditioner_compact_memory_and_schur_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify memory of the dense Schur tables at T42L20, their release, and the cutoff override."""
     mib = 1024.0 * 1024.0
+    monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
     with DryLBM(truncation=42, nlev=20) as m42:
         rest_mem0 = m42.memory_bytes / mib
         bs3d = make_3d_basic_state(m42.lat, m42.lon, m42.sigma)
         m42.set_basic_state(**bs3d)
-        mem_3d = m42.memory_bytes / mib
-        # Baseline unbounded Schur (m_schur=T=42) consumed ~152 MiB (with padded basic-state cache);
-        # with n_schur=20 it stays ~81 MiB.
-        assert mem_3d < 95.0, f"T42L20 3D memory too high: {mem_3d:.2f} MiB"
+        mem_full = m42.memory_bytes / mib
+        # The Schur blocks of all total wavenumbers fit the 1 GiB budget (86 MiB in float32)
+        assert mem_full < 150.0, f"T42L20 3D memory too high: {mem_full:.2f} MiB"
 
-        # Switching back to resting state must release Schur and paired-BTD buffers.
+        # Switching back to resting state must release the zonal-mean preconditioner tables.
         m42.set_basic_state_rest()
         rest_mem1 = m42.memory_bytes / mib
-        assert rest_mem1 < mem_3d - 25.0, (
-            f"Expected >25 MiB released when switching 3D -> rest, got {mem_3d:.2f} -> {rest_mem1:.2f} MiB"
+        assert rest_mem1 < mem_full - 25.0, (
+            f"Expected >25 MiB released when switching 3D -> rest, got {mem_full:.2f} -> {rest_mem1:.2f} MiB"
         )
         assert rest_mem0 < 30.0
+
+        # A small cutoff trades iterations for memory.
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
+        m42.set_basic_state(**bs3d)
+        mem_cut = m42.memory_bytes / mib
+        assert mem_cut < 95.0, f"T42L20 3D memory with cutoff 20 too high: {mem_cut:.2f} MiB"
 
     with DryLBM(truncation=63, nlev=20) as m63:
         bs63 = make_3d_basic_state(m63.lat, m63.lon, m63.sigma)
         m63.set_basic_state(**bs63)
         mem_63 = m63.memory_bytes / mib
-        # Baseline unbounded Schur at T63L20 consumed ~521 MiB (with padded basic-state cache);
-        # bounded n_schur=20 stays ~262 MiB.
-        assert mem_63 < 300.0, f"T63L20 3D memory too high: {mem_63:.2f} MiB"
+        assert mem_63 < 300.0, f"T63L20 3D memory with cutoff 20 too high: {mem_63:.2f} MiB"
+
+
+def test_steady_gmres_iteration_counts_t21l20(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard GMRES efficiency: reference counts are 20 (zonal) and about 120 (3D) iterations."""
+    monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
+    with DryLBM(truncation=21, nlev=20) as model:
+        f_spec = model.state_grid_to_spec(T=make_gill_heating(model.lat, model.lon, model.sigma))
+        for make_state, limit in ((make_zonal_basic_state, 30), (make_3d_basic_state, 160)):
+            model.set_basic_state(**make_state(model.lat, model.lon, model.sigma))
+            _, info = model.solve_steady_spec(f_spec, tol=1e-8, max_iter=400, restart=60)
+            assert info.pinned_converged, info
+            assert info.iterations <= limit, info
 
 
 def test_openmp_thread_determinism_t42_schur_and_btd() -> None:
@@ -752,7 +768,7 @@ def test_mixed_schur_btd_seam_and_high_m_matches_full_schur(monkeypatch: pytest.
     high_m_modes = [(m, n) for m in range(21, 28) for n in range(m, min(T, m + 4) + 1)]
     combined_modes = seam_modes + high_m_modes
 
-    monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
+    monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
     with DryLBM(truncation=T, nlev=K) as m_mixed:
         bs = build_strong_nonzonal_state(m_mixed.lat, m_mixed.lon, m_mixed.sigma)
         m_mixed.set_basic_state(**bs)

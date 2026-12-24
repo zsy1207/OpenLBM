@@ -1,0 +1,109 @@
+#ifndef OPENLBM_ZONAL_PRECONDITIONER_HPP
+#define OPENLBM_ZONAL_PRECONDITIONER_HPP
+
+#include <cstddef>
+#include <vector>
+
+#include "openlbm/grid.hpp"
+#include "openlbm/spectral.hpp"
+#include "openlbm/state.hpp"
+
+namespace openlbm::detail {
+
+/**
+ * Approximate inverse of the steady operator linearized about the zonal-mean basic state,
+ * for zonal wavenumbers m >= 1 (each m decouples).
+ *
+ * For every (m, level) the vorticity and temperature equations keep zonal-mean advection,
+ * the meridional gradients of absolute vorticity and temperature, and damping, and are
+ * inverted exactly. Eliminating them leaves a dense Schur complement for (div, pi):
+ *   - total wavenumbers n <= schur_cutoff() are solved with a dense LU per m;
+ *   - the remaining tail n > schur_cutoff() keeps couplings |n - n'| <= 4 of equal parity
+ *     as a block-tridiagonal system that is eliminated into the dense block.
+ *
+ * All tables are stored in single precision; the operator is only a preconditioner.
+ * Thread safety: apply_all() is const and safe for concurrent callers.
+ */
+class ZonalPreconditioner {
+public:
+    /** Couplings of the linear operator, owned by LinearOperator. */
+    struct Couplings {
+        const std::vector<double>& hdiff_rate;  // [T + 1]
+        const std::vector<double>& C_gw;        // [K * K]
+        const std::vector<double>& cor_minus;   // [ncomplex]
+        const std::vector<double>& cor_plus;    // [ncomplex]
+        const std::vector<double>& cor_beta;    // [ncomplex]
+    };
+
+    ZonalPreconditioner(
+        const Grid& grid,
+        const SpectralTransform& spec,
+        const Config& cfg,
+        const BasicState& bs,
+        const Couplings& op,
+        int schur_cutoff
+    );
+
+    /** Largest cutoff n <= T whose dense Schur tables fit into max_bytes. */
+    static int cutoff_for_budget(const Grid& grid, std::size_t max_bytes) noexcept;
+
+    int schur_cutoff() const noexcept { return n_schur_; }
+
+    /** Solve for all modes with m >= 1 of the state r into z (parallel over m). */
+    void apply_all(const double* r, double* z) const;
+
+    std::size_t memory_bytes() const noexcept;
+
+private:
+    // One group of up to two consecutive same-parity modes of the tail (dim = modes * (K + 1)),
+    // ordered from the smallest n. prev is the group (or, for the first one, the dense block)
+    // with smaller n, next the group with larger n.
+    struct TailBlock {
+        int n0 = 0;             // smallest n of the group (step 2)
+        int count = 0;          // modes in this group (1 or 2)
+        int prev_count = 0;     // modes coupled below
+        int next_count = 0;     // modes coupled above
+        std::size_t inv = 0;    // B^{-1}                  [dim x dim]
+        std::size_t upper = 0;  // coupling to next group  [dim x next_dim]
+        std::size_t lower = 0;  // B^{-1} * coupling below [dim x prev_dim]
+        std::size_t seam = 0;   // coupling dense -> first group [prev_dim x dim], first group only
+    };
+    struct BuildInput;
+    struct BuildScratch;
+
+    std::size_t scratch_size() const noexcept;
+    void apply(int m, const double* r, double* z, float* scratch) const noexcept;
+    void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
+    void layout_tail();
+    void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc);
+    void solve_vor_temp(int m, float* vor, float* temp, float* tmp) const noexcept;
+
+    const Grid& grid_;
+    int K_ = 0;
+    int B_ = 0;  // K + 1
+    int T_ = 0;
+    int n_schur_ = 0;
+
+    // Couplings in single precision, by complex mode index and level pair
+    std::vector<float> lap_, cor_minus_, cor_plus_, hydro_G_, C_gw_;
+
+    // Per (m, level): L_vor^{-1}, L_T^{-1} (split complex) and Im of the vor -> T coupling
+    std::vector<std::size_t> level_offset_;  // per m, in units of ld * Nm floats
+    std::vector<float> vor_inv_, temp_inv_, vor_to_temp_;
+
+    // Equilibrated dense (div, pi) Schur complement per m
+    std::vector<std::size_t> schur_offset_;  // per m, floats
+    std::vector<std::size_t> scale_offset_;  // per m, elements
+    std::vector<float> schur_lu_;
+    std::vector<float> schur_row_, schur_col_;
+    std::vector<int> schur_perm_;
+
+    // Tail groups of chain (m, parity) at [tail_offset_[2 (m - 1) + parity], next)
+    std::vector<int> tail_offset_;
+    std::vector<TailBlock> tail_;
+    std::vector<float> tail_mat_;
+};
+
+}  // namespace openlbm::detail
+
+#endif  // OPENLBM_ZONAL_PRECONDITIONER_HPP

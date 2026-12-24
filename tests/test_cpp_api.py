@@ -638,6 +638,38 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
     assert "All SlabBasis OOM tests passed." in run.stdout
 
 
+def test_cpp_split_complex_dense_kernels(tmp_path: Path) -> None:
+    """Verify the split-complex GEMV/GEMM/LU kernels of the zonal-mean preconditioner."""
+    exe_path = _find_ctest_binary("cpp_split_dense_test")
+    cxx = os.environ.get("CXX", "g++")
+    if exe_path is None and sys.platform != "win32" and shutil.which(cxx) is not None:
+        exe_path = tmp_path / "cpp_split_dense_test"
+        compile_cmd = [
+            cxx,
+            "-std=c++20",
+            "-O2",
+            "-fopenmp",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{REPO_ROOT / 'cpp' / 'include'}",
+            f"-I{REPO_ROOT / 'cpp' / 'src'}",
+            str(REPO_ROOT / "tests" / "cpp_split_dense_test.cpp"),
+            "-o",
+            str(exe_path),
+        ]
+        comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+        assert comp.returncode == 0, f"Failed to compile split-dense test:\n{comp.stderr}\n{comp.stdout}"
+    elif exe_path is None:
+        if shutil.which("cmake") is None:
+            pytest.skip("Neither a C++ compiler nor CMake is available on PATH")
+        exe_path = _build_ctest_target_with_cmake("cpp_split_dense_test", tmp_path)
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, f"Split-dense test failed:\n{run.stderr}\n{run.stdout}"
+    assert "All split-complex dense tests passed." in run.stdout
+
+
 def test_cpp_batched_transforms_memory_and_zero_alloc_apply(tmp_path: Path) -> None:
     """Verify *_batch transforms across levels 1,2,3,4,5,7,8,9,20, odd/even T, both FFT radices,
     padded grid_stride, nullptr outputs, 1 & 4 threads, memory_bytes(), and zero-alloc apply()."""
