@@ -206,6 +206,7 @@ def test_per_handle_error_isolation_single_thread() -> None:
         assert last_err(model_b) == err_b
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="C++ operator new interposition test requires Linux")
 def test_two_handle_error_isolation_under_bookkeeping_alloc_failure(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -820,8 +821,9 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
         reused.set_basic_state(u=u1)
         mem_non_rest = reused.memory_bytes
-        # 8 cached 3D basic-state buffers (1 with K+1 half-levels) + 11 pooled 3D scratch buffers
-        min_ws_3d_bytes = (19 * reused.nlev + 1) * level_stride * 8
+        # 7 cached 3D basic-state buffers (1 with K+1 half-levels; #77 omits bs_T_anom)
+        # + 9 pooled 3D scratch buffers (#77 aliases KE_p/vor_p and T_src/div_p in place)
+        min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
         assert mem_non_rest - mem_rest >= min_ws_3d_bytes
 
         out_bs1 = reused.apply_operator(x)
@@ -1087,6 +1089,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="C++ operator new interposition test requires Linux")
 def test_warmed_3d_apply_zero_alloc_and_tile_scratch_oom_retry(tmp_path: pathlib.Path) -> None:
     """Warmed 3D apply() performs zero heap allocations and grows tile scratch transactionally on OOM."""
     cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")

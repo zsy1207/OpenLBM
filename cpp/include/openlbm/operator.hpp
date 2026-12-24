@@ -255,7 +255,7 @@ private:
         }
 
         void clear() noexcept {
-            storage.clear();
+            std::vector<double>().swap(storage);
             offset = 0;
         }
 

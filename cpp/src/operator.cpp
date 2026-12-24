@@ -694,6 +694,7 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
             imex_ws_mutex_
         );
         scratch_pool_.swap(other.scratch_pool_);
+        std::swap(leased_scratch_bytes_, other.leased_scratch_bytes_);
         precond_ws_pool_.swap(other.precond_ws_pool_);
         imex_lu_cache_.swap(other.imex_lu_cache_);
         imex_ws_pool_.swap(other.imex_ws_pool_);
@@ -763,7 +764,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         } else {
             bs_cache_.clear();
             std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
-            scratch_pool_.clear();
+            std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
         }
     } catch (...) {
         bs_ = nullptr;
@@ -773,7 +774,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         bs_cache_.clear();
         try {
             std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
-            scratch_pool_.clear();
+            std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
         } catch (...) {
         }
         try {
