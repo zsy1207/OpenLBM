@@ -493,6 +493,323 @@ int main() {
     assert "Zonal float32 + zero-alloc preconditioner tests passed." in run.stdout
 
 
+def test_precond_concurrent_host_threads_and_true_residuals(tmp_path: Path) -> None:
+    """Verify concurrent host-thread apply_preconditioner safety and true residuals near zero damping and strong/high-m jets."""
+    if sys.platform == "win32":
+        pytest.skip("Standalone POSIX -pthread compilation check runs on POSIX platforms")
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_code = r"""
+#include <atomic>
+#include <cmath>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+#include "openlbm/operator.hpp"
+#include "openlbm/solver.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                               \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            std::cerr << "FAIL (" << __LINE__ << "): " << #cond << "\n";          \
+            ++g_failures;                                                         \
+        }                                                                         \
+    } while (0)
+
+openlbm::BasicState make_zonal_jet(
+    const openlbm::Grid& grid,
+    const openlbm::SpectralTransform& spec,
+    double u_max
+) {
+    using namespace openlbm;
+    BasicState bs;
+    bs.allocate(grid);
+    bs.is_rest = false;
+    bs.T0 = default_temperature_profile(grid.sigma);
+    bs.ps0 = grid.p_ref;
+
+    const int K = grid.nlev;
+    const int nlat = grid.nlat;
+    const int nlon = grid.nlon;
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
+    std::vector<double> spec_vor(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> spec_div(static_cast<std::size_t>(grid.nmodes), 0.0);
+
+    for (int k = 0; k < K; ++k) {
+        const double sig = grid.sigma[static_cast<std::size_t>(k)];
+        const double jet_vert = std::exp(-std::pow((sig - 0.25) / 0.22, 2.0));
+        double* uk = bs.u.data() + static_cast<std::size_t>(k) * n2d;
+        double* vk = bs.v.data() + static_cast<std::size_t>(k) * n2d;
+        double* Tk = bs.T.data() + static_cast<std::size_t>(k) * n2d;
+        double* Tanomk = bs.T_anom.data() + static_cast<std::size_t>(k) * n2d;
+        double* vork = bs.vor.data() + static_cast<std::size_t>(k) * n2d;
+        double* divk = bs.div.data() + static_cast<std::size_t>(k) * n2d;
+        double* absv = bs.abs_vor.data() + static_cast<std::size_t>(k) * n2d;
+
+        for (int j = 0; j < nlat; ++j) {
+            const double lat = grid.lat_rad[static_cast<std::size_t>(j)];
+            const double s2 = std::sin(2.0 * lat);
+            const double c = grid.coslat[static_cast<std::size_t>(j)];
+            const double u_val = u_max * jet_vert * s2 * s2;
+            const double t_val = bs.T0[static_cast<std::size_t>(k)] + 25.0 * (c * c - 2.0 / 3.0);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                uk[idx] = u_val;
+                vk[idx] = 0.0;
+                Tk[idx] = t_val;
+                Tanomk[idx] = t_val - bs.T0[static_cast<std::size_t>(k)];
+            }
+        }
+        spec.uv_to_vordiv_2d(uk, vk, spec_vor.data(), spec_div.data());
+        spec.s2g_2d(spec_vor.data(), vork);
+        spec.s2g_2d(spec_div.data(), divk);
+        for (int j = 0; j < nlat; ++j) {
+            const double fcor = 2.0 * grid.omega * std::sin(grid.lat_rad[static_cast<std::size_t>(j)]);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                absv[idx] = vork[idx] + fcor;
+            }
+        }
+    }
+    for (std::size_t idx = 0; idx < n2d; ++idx) {
+        bs.pi[idx] = 0.0;
+        bs.ps[idx] = bs.ps0;
+    }
+    return bs;
+}
+
+void verify_concurrent_apply_preconditioner(
+    const openlbm::Grid& grid,
+    const openlbm::LinearOperator& op
+) {
+    using namespace openlbm;
+    constexpr int kNumHosts = 4;
+    constexpr int kIters = 40;
+
+    std::vector<State> r_vecs;
+    std::vector<State> z_refs;
+    r_vecs.reserve(kNumHosts);
+    z_refs.reserve(kNumHosts);
+
+    for (int t = 0; t < kNumHosts; ++t) {
+        State r(grid);
+        for (int k = 0; k < grid.nlev; ++k) {
+            for (int m = 0; m <= grid.T; ++m) {
+                for (int n = std::max(1, m); n <= grid.T; ++n) {
+                    const int ridx = grid.real_idx(m, n);
+                    const double phase = 0.37 * (t + 1) + 0.13 * k + 0.07 * m + 0.03 * n;
+                    const double scale = 1e-5 / (1.0 + 0.1 * n);
+                    r.vor(k)[ridx] = scale * std::sin(phase);
+                    r.div(k)[ridx] = 0.5 * scale * std::cos(phase * 1.3);
+                    r.temp(k)[ridx] = 2.0 * scale * std::sin(phase * 0.7 + 0.5);
+                    if (m > 0) {
+                        r.vor(k)[ridx + 1] = scale * std::cos(phase * 1.1);
+                        r.div(k)[ridx + 1] = -0.5 * scale * std::sin(phase * 0.9);
+                        r.temp(k)[ridx + 1] = 2.0 * scale * std::cos(phase * 1.7);
+                    }
+                }
+            }
+        }
+        State z_ref(grid);
+        op.apply_preconditioner(r, z_ref);
+        r_vecs.push_back(std::move(r));
+        z_refs.push_back(std::move(z_ref));
+    }
+
+    std::atomic<int> arrived{0};
+    std::atomic<int> phase{0};
+    std::atomic<int> mismatches{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kNumHosts);
+
+    for (int t = 0; t < kNumHosts; ++t) {
+        threads.emplace_back([&, t]() {
+            State z_out(grid);
+            for (int iter = 0; iter < kIters; ++iter) {
+                const int cur_phase = iter;
+                if (arrived.fetch_add(1, std::memory_order_acq_rel) == kNumHosts - 1) {
+                    arrived.store(0, std::memory_order_relaxed);
+                    phase.store(cur_phase + 1, std::memory_order_release);
+                } else {
+                    while (phase.load(std::memory_order_acquire) < cur_phase + 1) {
+                        std::this_thread::yield();
+                    }
+                }
+                op.apply_preconditioner(r_vecs[static_cast<std::size_t>(t)], z_out);
+                const auto& ref = z_refs[static_cast<std::size_t>(t)].data;
+                bool ok = true;
+                for (std::size_t i = 0; i < ref.size(); ++i) {
+                    if (z_out.data[i] != ref[i]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    mismatches.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    CHECK(mismatches.load(std::memory_order_relaxed) == 0);
+}
+
+void verify_true_residual(
+    int T,
+    int K,
+    double u_max,
+    double damping_rate,
+    double hdiff_efold,
+    int m_force,
+    double max_true_rel
+) {
+    using namespace openlbm;
+    Config cfg = Config::make_default(T, K);
+    if (damping_rate >= 0.0) {
+        for (int k = 0; k < K; ++k) {
+            cfg.rayleigh_vor[k] = damping_rate;
+            cfg.rayleigh_div[k] = damping_rate;
+            cfg.newtonian_T[k] = damping_rate;
+        }
+        cfg.pi_damping = damping_rate;
+    }
+    if (hdiff_efold >= 0.0) {
+        cfg.hdiff_efold_sec = hdiff_efold;
+    }
+
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
+        cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+    BasicState bs = make_zonal_jet(grid, spec, u_max);
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs);
+
+    Forcing f(grid);
+    for (int k = 0; k < K; ++k) {
+        const double amp = 1e-5 * std::sin(3.14159265358979323846 * (k + 0.5) / K);
+        const int n_mode = std::min(T, m_force + 1);
+        const int ridx = grid.real_idx(m_force, n_mode);
+        f.temp(k)[ridx] = amp;
+        f.temp(k)[ridx + 1] = -0.5 * amp;
+    }
+
+    State x(grid), y(grid);
+    OpenLBMSolveInfo info{};
+    solve_gmres(grid, op, f.data.data(), x.data.data(), 1e-10, 120, 40, &info);
+    CHECK(info.converged == 1);
+
+    op.apply(x.data.data(), y.data.data());
+    double num2 = 0.0;
+    double den2 = 0.0;
+    for (int i = 0; i < grid.state_size; ++i) {
+        const double r = y.data[static_cast<std::size_t>(i)] + f.data[static_cast<std::size_t>(i)];
+        num2 += r * r;
+        const double fi = f.data[static_cast<std::size_t>(i)];
+        den2 += fi * fi;
+    }
+    const double true_rel = std::sqrt(num2 / den2);
+    CHECK(std::isfinite(true_rel));
+    CHECK(true_rel < max_true_rel);
+}
+
+}  // namespace
+
+int main() {
+    using namespace openlbm;
+
+    // 1. Concurrent host-thread apply_preconditioner on shared const LinearOperator
+    Config cfg = Config::make_default(21, 5);
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
+        cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+
+    BasicState bs_rest;
+    bs_rest.allocate(grid);
+    bs_rest.is_rest = true;
+    bs_rest.T0 = default_temperature_profile(grid.sigma);
+    bs_rest.ps0 = grid.p_ref;
+
+    BasicState bs_jet = make_zonal_jet(grid, spec, 45.0);
+
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs_jet);
+    verify_concurrent_apply_preconditioner(grid, op);
+
+    op.set_basic_state(bs_rest);
+    verify_concurrent_apply_preconditioner(grid, op);
+
+    // 2. True residual verification near zero damping and on strong/high-m jets
+    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1e-9);
+    verify_true_residual(21, 5, 60.0, -1.0, -1.0, 11, 1e-9);
+    verify_true_residual(21, 5, 60.0, -1.0, -1.0, 15, 1e-9);
+    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15, 1e-9);
+
+    if (g_failures > 0) {
+        std::cerr << g_failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "Concurrent host-thread preconditioner and true residual tests passed.\n";
+    return 0;
+}
+"""
+    cpp_src = tmp_path / "precond_concurrent_residual_test.cpp"
+    cpp_src.write_text(cpp_code, encoding="utf-8")
+    exe_path = tmp_path / "precond_concurrent_residual_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-pthread",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile concurrent preconditioner regression test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    for omp_threads in ("1", "2"):
+        env = dict(os.environ)
+        env["OMP_NUM_THREADS"] = omp_threads
+        run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=60)
+        assert run.returncode == 0, (
+            f"Concurrent preconditioner test failed with OMP_NUM_THREADS={omp_threads}:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "Concurrent host-thread preconditioner and true residual tests passed." in run.stdout
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
 def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
     """Under a strict 128 MiB RLIMIT_AS, T3L2 resting GMRES with restart=max_iter=1,000,000 and INT_MAX converges in 1 step."""

@@ -4,6 +4,8 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "openlbm/export.hpp"
@@ -46,6 +48,10 @@ public:
     /**
      * Apply exact Coriolis-coupled block-tridiagonal spectral preconditioner z = M^{-1} r
      * for the matrix-free Krylov steady solver (L(x) = -f).
+     *
+     * Thread-safety: safe for concurrent calls from multiple host threads on the same
+     * const LinearOperator (each invocation leases an exclusive scratch workspace from
+     * an internal pool). Callers must not invoke set_basic_state() concurrently.
      */
     OPENLBM_API void apply_preconditioner(const double* r, double* z) const;
     OPENLBM_API void apply_preconditioner(const State& r, State& z) const;
@@ -188,8 +194,11 @@ private:
     };
     mutable ApplyWorkspace ws_;
 
-    // Preallocated per-thread scratch workspace for apply_preconditioner() (zero heap allocations per call)
-    struct PrecondApplyScratch {
+    // Reusable per-invocation scratch workspaces for apply_preconditioner().
+    // Each call leases an exclusive PrecondWorkspace from precond_ws_pool_ so concurrent
+    // host threads/teams never alias scratch buffers, while steady-state calls perform zero
+    // heap allocations inside #pragma omp parallel.
+    struct PrecondThreadWorkspace {
         std::vector<cdouble> y_chain;
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> rhs;
@@ -201,13 +210,17 @@ private:
         std::vector<cfloat> stmp;
     };
     struct PrecondWorkspace {
-        std::vector<PrecondApplyScratch> threads;
-        bool zonal_allocated = false;
+        std::vector<PrecondThreadWorkspace> threads;
+        bool allocated = false;
+        bool with_zonal = false;
     };
-    mutable PrecondWorkspace precond_ws_;
+    mutable std::mutex precond_ws_pool_mutex_;
+    mutable std::vector<std::unique_ptr<PrecondWorkspace>> precond_ws_pool_;
 
     void ensure_apply_workspace(int nthreads) const;
-    void ensure_precond_workspace(int nthreads) const;
+    std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
+    void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
+    void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
     void pack_basic_state();
     void build_gw_matrices();
     void build_coriolis_preconditioner();

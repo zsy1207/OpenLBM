@@ -173,6 +173,32 @@ inline std::complex<float> flush_subnormal_cfloat(std::complex<double> v) noexce
     );
 }
 
+inline void solve_zonal_vor_temp_level(
+    int Nm, int k, std::size_t m_mat_off, std::size_t m_piv_off,
+    const std::complex<float>* Lvor_lu, const int* Lvor_piv,
+    const std::complex<float>* LT_lu, const int* LT_piv, const float* CTv_im,
+    std::complex<double>* __restrict__ vk, std::complex<double>* __restrict__ tk,
+    std::complex<double>* __restrict__ z_tmp
+) {
+    const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
+    const std::size_t k_sz = static_cast<std::size_t>(k);
+    const std::size_t mat_off = m_mat_off + k_sz * Nm_sz * Nm_sz;
+    const std::size_t piv_off = m_piv_off + k_sz * Nm_sz;
+
+    lu_solve(Nm, Lvor_lu + mat_off, Lvor_piv + piv_off, vk, z_tmp);
+    const float* CTv = CTv_im + mat_off;
+    for (int i = 0; i < Nm; ++i) {
+        std::complex<double> rhs_t = tk[i];
+        const float* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
+        for (int j = 0; j < Nm; ++j) {
+            const double c_im = static_cast<double>(CTv_row[j]);
+            rhs_t -= std::complex<double>(-c_im * vk[j].imag(), c_im * vk[j].real());
+        }
+        tk[i] = rhs_t;
+    }
+    lu_solve(Nm, LT_lu + mat_off, LT_piv + piv_off, tk, z_tmp);
+}
+
 }  // namespace
 
 LinearOperator::LinearOperator(
@@ -261,7 +287,7 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
     schur_lu_.swap(other.schur_lu_);
     schur_piv_.swap(other.schur_piv_);
     std::swap(ws_, other.ws_);
-    std::swap(precond_ws_, other.precond_ws_);
+    precond_ws_pool_.swap(other.precond_ws_pool_);
 }
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
@@ -277,12 +303,10 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         cached_alpha_ = -1.0;
         build_gw_matrices();
         build_coriolis_preconditioner();
-        const int nthreads = omp_num_slots();
         if (!bs_->is_rest) {
-            ensure_apply_workspace(nthreads);
+            ensure_apply_workspace(omp_num_slots());
             pack_basic_state();
         }
-        ensure_precond_workspace(nthreads);
     } catch (...) {
         bs_ = nullptr;
         cached_alpha_ = -1.0;
@@ -365,43 +389,6 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
         ws_.omega_p.swap(next_omega_p);
         ws_.tile_nthreads = nthreads;
     }
-}
-
-void LinearOperator::ensure_precond_workspace(int nthreads) const {
-    if (nthreads < 1) nthreads = 1;
-    const std::size_t nt = static_cast<std::size_t>(nthreads);
-    const bool need_zonal = use_zonal_adv_precond_;
-    if (precond_ws_.threads.size() >= nt && (!need_zonal || precond_ws_.zonal_allocated)) {
-        return;
-    }
-
-    const int T = grid_.T;
-    const std::size_t K_sz = static_cast<std::size_t>(grid_.nlev);
-    const std::size_t B_sz = static_cast<std::size_t>(blk_dim_);
-    const std::size_t max_nm = static_cast<std::size_t>(T + 1);
-    const std::size_t max_len = static_cast<std::size_t>(T / 2 + 2);
-    const std::size_t max_mdim = B_sz * max_nm;
-
-    const std::size_t target_nt = std::max(precond_ws_.threads.size(), nt);
-    const bool alloc_zonal = need_zonal || precond_ws_.zonal_allocated;
-    if (precond_ws_.threads.size() < target_nt) {
-        precond_ws_.threads.resize(target_nt);
-    }
-    for (std::size_t t = 0; t < target_nt; ++t) {
-        auto& sc = precond_ws_.threads[t];
-        if (sc.y_chain.size() < max_len * B_sz) sc.y_chain.resize(max_len * B_sz);
-        if (sc.tmp_x.size() < B_sz) sc.tmp_x.resize(B_sz);
-        if (sc.rhs.size() < B_sz) sc.rhs.resize(B_sz);
-        if (sc.n_list.capacity() < max_len) sc.n_list.reserve(max_len);
-        if (alloc_zonal) {
-            if (sc.v0.size() < K_sz * max_nm) sc.v0.resize(K_sz * max_nm);
-            if (sc.t0.size() < K_sz * max_nm) sc.t0.resize(K_sz * max_nm);
-            if (sc.z_tmp.size() < max_nm) sc.z_tmp.resize(max_nm);
-            if (sc.srhs.size() < max_mdim) sc.srhs.resize(max_mdim);
-            if (sc.stmp.size() < max_mdim) sc.stmp.resize(max_mdim);
-        }
-    }
-    precond_ws_.zonal_allocated = alloc_zonal;
 }
 
 void LinearOperator::pack_basic_state() {
@@ -1613,6 +1600,95 @@ void LinearOperator::build_coriolis_preconditioner() {
         }
         }
     }
+
+    // Reset workspace pool and pre-warm one workspace for the current preconditioner mode
+    auto initial_ws = std::make_unique<PrecondWorkspace>();
+    prepare_precond_workspace(*initial_ws, omp_num_slots());
+    {
+        std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
+        precond_ws_pool_.clear();
+        precond_ws_pool_.shrink_to_fit();
+        precond_ws_pool_.push_back(std::move(initial_ws));
+    }
+}
+
+std::unique_ptr<LinearOperator::PrecondWorkspace>
+LinearOperator::acquire_precond_workspace() const {
+    std::unique_ptr<PrecondWorkspace> ws;
+    {
+        std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
+        if (!precond_ws_pool_.empty()) {
+            ws = std::move(precond_ws_pool_.back());
+            precond_ws_pool_.pop_back();
+        }
+    }
+    if (!ws) {
+        ws = std::make_unique<PrecondWorkspace>();
+    }
+    return ws;
+}
+
+void LinearOperator::release_precond_workspace(
+    std::unique_ptr<PrecondWorkspace> ws
+) const noexcept {
+    if (!ws) return;
+    try {
+        std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
+        precond_ws_pool_.push_back(std::move(ws));
+    } catch (...) {
+        // Drop workspace on unexpected lock/allocation error to honor noexcept
+    }
+}
+
+void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const {
+    const int K = grid_.nlev;
+    const int T = grid_.T;
+    const int B = blk_dim_;
+    const bool need_zonal = use_zonal_adv_precond_;
+    const std::size_t req_threads = static_cast<std::size_t>(std::max(1, nthreads));
+
+    if (ws.allocated
+        && ws.threads.size() >= req_threads
+        && ws.with_zonal == need_zonal) {
+        return;
+    }
+
+    const int max_nm = T + 1;
+    const int max_len = T / 2 + 2;
+    const int max_mdim = B * max_nm;
+
+    const std::size_t target_threads = std::max(ws.threads.size(), req_threads);
+    ws.threads.resize(target_threads);
+    for (std::size_t t = 0; t < target_threads; ++t) {
+        auto& tws = ws.threads[t];
+        tws.y_chain.assign(static_cast<std::size_t>(max_len) * B, cdouble(0.0, 0.0));
+        tws.tmp_x.assign(static_cast<std::size_t>(B), cdouble(0.0, 0.0));
+        tws.rhs.assign(static_cast<std::size_t>(B), cdouble(0.0, 0.0));
+        tws.n_list.clear();
+        tws.n_list.reserve(static_cast<std::size_t>(max_len));
+
+        if (need_zonal) {
+            tws.v0.assign(static_cast<std::size_t>(K) * max_nm, cdouble(0.0, 0.0));
+            tws.t0.assign(static_cast<std::size_t>(K) * max_nm, cdouble(0.0, 0.0));
+            tws.z_tmp.assign(static_cast<std::size_t>(max_nm), cdouble(0.0, 0.0));
+            tws.srhs.assign(static_cast<std::size_t>(max_mdim), cfloat(0.0f, 0.0f));
+            tws.stmp.assign(static_cast<std::size_t>(max_mdim), cfloat(0.0f, 0.0f));
+        } else {
+            tws.v0.clear();
+            tws.v0.shrink_to_fit();
+            tws.t0.clear();
+            tws.t0.shrink_to_fit();
+            tws.z_tmp.clear();
+            tws.z_tmp.shrink_to_fit();
+            tws.srhs.clear();
+            tws.srhs.shrink_to_fit();
+            tws.stmp.clear();
+            tws.stmp.shrink_to_fit();
+        }
+    }
+
+    ws.allocated = true;
+    ws.with_zonal = need_zonal;
 }
 
 LinearOperator::cdouble LinearOperator::precond_vor_diag(int m, int n, int k) const noexcept {
@@ -1691,59 +1767,64 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         if (m > 0) arr[idx + 1] = v.imag();
     };
 
+    struct PrecondWorkspaceLease {
+        const LinearOperator* op;
+        std::unique_ptr<PrecondWorkspace> ws;
+        PrecondWorkspaceLease(const LinearOperator* op_in, std::unique_ptr<PrecondWorkspace> ws_in)
+            : op(op_in), ws(std::move(ws_in)) {}
+        ~PrecondWorkspaceLease() {
+            if (ws) {
+                op->release_precond_workspace(std::move(ws));
+            }
+        }
+        PrecondWorkspaceLease(const PrecondWorkspaceLease&) = delete;
+        PrecondWorkspaceLease& operator=(const PrecondWorkspaceLease&) = delete;
+    };
+
     const int nthreads = omp_num_slots();
-    ensure_precond_workspace(nthreads);
+    PrecondWorkspaceLease ws_lease(this, acquire_precond_workspace());
+    prepare_precond_workspace(*ws_lease.ws, nthreads);
+    auto& active_threads = ws_lease.ws->threads;
 
     #pragma omp parallel num_threads(nthreads)
     {
-        auto& sc = precond_ws_.threads[static_cast<std::size_t>(omp_tid())];
-        auto& y_chain = sc.y_chain;
-        auto& tmp_x = sc.tmp_x;
-        auto& rhs = sc.rhs;
-        auto& n_list = sc.n_list;
-        auto& v0 = sc.v0;
-        auto& t0 = sc.t0;
-        auto& z_tmp = sc.z_tmp;
-        auto& srhs = sc.srhs;
-        auto& stmp = sc.stmp;
+        auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+        auto& y_chain = tws.y_chain;
+        auto& tmp_x = tws.tmp_x;
+        auto& rhs = tws.rhs;
+        auto& n_list = tws.n_list;
+        auto& v0 = tws.v0;
+        auto& t0 = tws.t0;
+        auto& z_tmp = tws.z_tmp;
+        auto& srhs = tws.srhs;
+        auto& stmp = tws.stmp;
 
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
         const int n_min = std::max(1, m);
-        const int Nm = T - m + 1;
-        const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
-
         const bool use_zonal = (use_zonal_adv_precond_ && m >= 1);
+
         if (use_zonal) {
+            const int Nm = T - m + 1;
+            const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
             const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
             const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
+
+            // 1. Forward elimination of (vor, T) for the Schur complement RHS
             for (int k = 0; k < K; ++k) {
                 cdouble* v0k = v0.data() + static_cast<std::size_t>(k) * Nm_sz;
                 cdouble* t0k = t0.data() + static_cast<std::size_t>(k) * Nm_sz;
                 for (int i = 0; i < Nm; ++i) {
                     v0k[i] = get_c(r_vor, m, m + i, k);
+                    t0k[i] = get_c(r_T, m, m + i, k);
                 }
-                const cfloat* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                const int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const cfloat* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                const int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const float* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                lu_solve(Nm, Lvor, pvor, v0k, z_tmp.data());
-                for (int i = 0; i < Nm; ++i) {
-                    cdouble rhs_t = get_c(r_T, m, m + i, k);
-                    const float* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        const double c_im = static_cast<double>(CTv_row[j]);
-                        rhs_t -= cdouble(-c_im * v0k[j].imag(), c_im * v0k[j].real());
-                    }
-                    t0k[i] = rhs_t;
-                }
-                lu_solve(Nm, LT, pT, t0k, z_tmp.data());
+                solve_zonal_vor_temp_level(
+                    Nm, k, m_mat_off, m_piv_off, Lvor_lu_.data(), Lvor_piv_.data(),
+                    LT_lu_.data(), LT_piv_.data(), CTv_im_.data(), v0k, t0k, z_tmp.data()
+                );
             }
-        }
 
-        // 1. Solve for (D_n, pi_n): exact Schur LU for non-resting m >= 1, else Thomas block-tridiagonal
-        if (use_zonal) {
+            // 2. Solve for (D_n, pi_n) via exact Schur LU
             const std::size_t Mdim_sz = B_sz * Nm_sz;
             const int Mdim = static_cast<int>(Mdim_sz);
 
@@ -1794,90 +1875,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 const cfloat v = srhs[(K_sz * Nm_sz + i)];
                 set_pi(z_pi, m, m + i, cdouble(v.real(), v.imag()));
             }
-        } else for (int parity = 0; parity < 2; ++parity) {
-            n_list.clear();
-            for (int n = n_min + parity; n <= T; n += 2) n_list.push_back(n);
-            const int nlen = static_cast<int>(n_list.size());
-            if (nlen == 0) continue;
 
-            // Forward sweep
-            for (int j = 0; j < nlen; ++j) {
-                const int n = n_list[j];
-                const int cidx = grid_.complex_idx(m, n);
-                const double lam = grid_.lap[n];
-                const double cm = cor_minus_[cidx];
-                const double cp = cor_plus_[cidx];
-
-                for (int k = 0; k < K; ++k) {
-                    cdouble val = get_c(r_div, m, n, k);
-                    // Subtract T_n contribution: +lam * G * (L_T^{-1} r_T)
-                    cdouble tsum(0.0, 0.0);
-                    for (int q = 0; q < K; ++q) {
-                        const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
-                        if (gkq != 0.0) {
-                            const cdouble tq = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
-                            tsum += gkq * tq;
-                        }
-                    }
-                    val += lam * tsum;
-
-                    // Subtract vor_{n-1} and vor_{n+1} contributions
-                    if (cm != 0.0 && n - 1 >= n_min) {
-                        const cdouble vm = get_c(r_vor, m, n - 1, k) / precond_vor_diag(m, n - 1, k);
-                        val -= cm * vm;
-                    }
-                    if (cp != 0.0 && n + 1 <= T) {
-                        const cdouble vp = get_c(r_vor, m, n + 1, k) / precond_vor_diag(m, n + 1, k);
-                        val -= cp * vp;
-                    }
-                    if (j > 0) {
-                        const cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(cidx) * K_sz;
-                        const cdouble* yprev = y_chain.data() + static_cast<std::size_t>(j - 1) * B_sz;
-                        val -= sub_k[k] * yprev[k];
-                    }
-                    rhs[k] = val;
-                }
-                rhs[K] = get_pi(r_pi, m, n);
-
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B_sz * B_sz;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B_sz;
-                lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
-
-                cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                std::copy(rhs.begin(), rhs.end(), ycur);
-            }
-
-            // Back substitution
-            for (int j = nlen - 2; j >= 0; --j) {
-                const int n = n_list[j];
-                const int cidx = grid_.complex_idx(m, n);
-                const cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(cidx) * K_sz;
-                const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B_sz;
-
-                for (int k = 0; k < K; ++k) rhs[k] = sup_k[k] * xnext[k];
-                rhs[K] = cdouble(0.0, 0.0);
-
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B_sz * B_sz;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B_sz;
-                lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
-
-                cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                for (int i = 0; i < B; ++i) xcur[i] -= rhs[i];
-            }
-
-            // Scatter (D_n, pi_n) into output z
-            for (int j = 0; j < nlen; ++j) {
-                const int n = n_list[j];
-                const cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                for (int k = 0; k < K; ++k) set_c(z_div, m, n, k, xcur[k]);
-                set_pi(z_pi, m, n, xcur[K]);
-            }
-        }
-
-        // 2. Recover T_n and vor_n from solved D_n
-        if (use_zonal) {
-            const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
-            const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
+            // 3. Recover T_n and vor_n from solved D_n
             for (int k = 0; k < K; ++k) {
                 cdouble* vk = v0.data() + static_cast<std::size_t>(k) * Nm_sz;
                 cdouble* tk = t0.data() + static_cast<std::size_t>(k) * Nm_sz;
@@ -1907,20 +1906,10 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     vk[i] = v_rhs;
                 }
 
-                const cfloat* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                const int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const cfloat* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                const int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                const float* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                lu_solve(Nm, Lvor, pvor, vk, z_tmp.data());
-                for (int i = 0; i < Nm; ++i) {
-                    const float* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        const double c_im = static_cast<double>(CTv_row[j]);
-                        tk[i] -= cdouble(-c_im * vk[j].imag(), c_im * vk[j].real());
-                    }
-                }
-                lu_solve(Nm, LT, pT, tk, z_tmp.data());
+                solve_zonal_vor_temp_level(
+                    Nm, k, m_mat_off, m_piv_off, Lvor_lu_.data(), Lvor_piv_.data(),
+                    LT_lu_.data(), LT_piv_.data(), CTv_im_.data(), vk, tk, z_tmp.data()
+                );
 
                 for (int i = 0; i < Nm; ++i) {
                     set_c(z_vor, m, m + i, k, vk[i]);
@@ -1928,13 +1917,95 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 }
             }
         } else {
+            // 1. Solve for (D_n, pi_n) via Thomas block-tridiagonal per parity chain
+            for (int parity = 0; parity < 2; ++parity) {
+                n_list.clear();
+                for (int n = n_min + parity; n <= T; n += 2) n_list.push_back(n);
+                const int nlen = static_cast<int>(n_list.size());
+                if (nlen == 0) continue;
+
+                // Forward sweep
+                for (int j = 0; j < nlen; ++j) {
+                    const int n = n_list[j];
+                    const int cidx = grid_.complex_idx(m, n);
+                    const double lam = grid_.lap[n];
+                    const double cm = cor_minus_[cidx];
+                    const double cp = cor_plus_[cidx];
+
+                    for (int k = 0; k < K; ++k) {
+                        cdouble val = get_c(r_div, m, n, k);
+                        // Subtract T_n contribution: +lam * G * (L_T^{-1} r_T)
+                        cdouble tsum(0.0, 0.0);
+                        for (int q = 0; q < K; ++q) {
+                            const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
+                            if (gkq != 0.0) {
+                                const cdouble tq = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
+                                tsum += gkq * tq;
+                            }
+                        }
+                        val += lam * tsum;
+
+                        // Subtract vor_{n-1} and vor_{n+1} contributions
+                        if (cm != 0.0 && n - 1 >= n_min) {
+                            const cdouble vm = get_c(r_vor, m, n - 1, k) / precond_vor_diag(m, n - 1, k);
+                            val -= cm * vm;
+                        }
+                        if (cp != 0.0 && n + 1 <= T) {
+                            const cdouble vp = get_c(r_vor, m, n + 1, k) / precond_vor_diag(m, n + 1, k);
+                            val -= cp * vp;
+                        }
+                        if (j > 0) {
+                            const cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(cidx) * K_sz;
+                            const cdouble* yprev = y_chain.data() + static_cast<std::size_t>(j - 1) * B_sz;
+                            val -= sub_k[k] * yprev[k];
+                        }
+                        rhs[k] = val;
+                    }
+                    rhs[K] = get_pi(r_pi, m, n);
+
+                    const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B_sz * B_sz;
+                    const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B_sz;
+                    lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
+
+                    cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    std::copy(rhs.begin(), rhs.end(), ycur);
+                }
+
+                // Back substitution
+                for (int j = nlen - 2; j >= 0; --j) {
+                    const int n = n_list[j];
+                    const int cidx = grid_.complex_idx(m, n);
+                    const cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(cidx) * K_sz;
+                    const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B_sz;
+
+                    for (int k = 0; k < K; ++k) rhs[k] = sup_k[k] * xnext[k];
+                    rhs[K] = cdouble(0.0, 0.0);
+
+                    const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(cidx) * B_sz * B_sz;
+                    const int* piv = btd_piv_.data() + static_cast<std::size_t>(cidx) * B_sz;
+                    lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
+
+                    cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    for (int i = 0; i < B; ++i) xcur[i] -= rhs[i];
+                }
+
+                // Scatter (D_n, pi_n) into output z
+                for (int j = 0; j < nlen; ++j) {
+                    const int n = n_list[j];
+                    const cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    for (int k = 0; k < K; ++k) set_c(z_div, m, n, k, xcur[k]);
+                    set_pi(z_pi, m, n, xcur[K]);
+                }
+            }
+
+            // 2. Recover T_n and vor_n from solved D_n
             for (int n = n_min; n <= T; ++n) {
                 const int cidx = grid_.complex_idx(m, n);
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
 
                 for (int k = 0; k < K; ++k) {
-                    // T_n = (r_T - C_gw * D_n) / temp_diag
+                    // T_n = (r_T - C_gw * D_n) / precond_temp_diag
                     cdouble t_rhs = get_c(r_T, m, n, k);
                     const double* Ck = C_gw_.data() + static_cast<std::size_t>(k) * K_sz;
                     for (int l = 0; l < K; ++l) {
@@ -2057,11 +2128,20 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec)
                + vbytes(ws_.A_p) + vbytes(ws_.DA_p) + vbytes(ws_.sigdot_p_tb) + vbytes(ws_.omega_p);
     }
-    bytes += vbytes(precond_ws_.threads);
-    for (const auto& sc : precond_ws_.threads) {
-        bytes += vbytes(sc.y_chain) + vbytes(sc.tmp_x) + vbytes(sc.rhs)
-               + vbytes(sc.n_list) + vbytes(sc.v0) + vbytes(sc.t0)
-               + vbytes(sc.z_tmp) + vbytes(sc.srhs) + vbytes(sc.stmp);
+    try {
+        std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
+        bytes += vbytes(precond_ws_pool_);
+        for (const auto& ws_ptr : precond_ws_pool_) {
+            if (!ws_ptr || !ws_ptr->allocated) continue;
+            bytes += sizeof(PrecondWorkspace) + vbytes(ws_ptr->threads);
+            for (const auto& tws : ws_ptr->threads) {
+                bytes += vbytes(tws.y_chain) + vbytes(tws.tmp_x) + vbytes(tws.rhs)
+                       + vbytes(tws.n_list) + vbytes(tws.v0) + vbytes(tws.t0)
+                       + vbytes(tws.z_tmp) + vbytes(tws.srhs) + vbytes(tws.stmp);
+            }
+        }
+    } catch (...) {
+        // Ignore mutex error to preserve noexcept guarantee
     }
     return bytes;
 }
