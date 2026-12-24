@@ -1127,6 +1127,202 @@ int main() {
     assert "PrecondWorkspace growth alloc-failure recovery tests passed." in run.stdout
 
 
+def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
+    """Verify an external installed-package CMake consumer can use OPENLBM_RESTRICT without PRIVATE definitions."""
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        pytest.skip("cmake is required to test installed-package external consumers")
+
+    build_dir = REPO_ROOT / "build"
+    if not (build_dir / "CMakeCache.txt").is_file():
+        build_dir = tmp_path / "openlbm_build"
+        cfg_lib = subprocess.run(
+            [
+                cmake,
+                "-S",
+                str(REPO_ROOT),
+                "-B",
+                str(build_dir),
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DBUILD_TESTING=OFF",
+                "-DOPENLBM_BUILD_STATIC=OFF",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert cfg_lib.returncode == 0, f"OpenLBM CMake configure failed:\n{cfg_lib.stdout}\n{cfg_lib.stderr}"
+        bld_lib = subprocess.run(
+            [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
+            capture_output=True,
+            text=True,
+        )
+        assert bld_lib.returncode == 0, f"OpenLBM CMake build failed:\n{bld_lib.stdout}\n{bld_lib.stderr}"
+
+    install_dir = tmp_path / "install"
+    inst = subprocess.run(
+        [cmake, "--install", str(build_dir), "--config", "Release", "--prefix", str(install_dir)],
+        capture_output=True,
+        text=True,
+    )
+    assert inst.returncode == 0, f"CMake install failed:\n{inst.stdout}\n{inst.stderr}"
+    assert (install_dir / "include" / "openlbm" / "portability.hpp").is_file(), (
+        "Installed package is missing include/openlbm/portability.hpp"
+    )
+
+    consumer_src = tmp_path / "consumer_src"
+    consumer_build = tmp_path / "consumer_build"
+    consumer_src.mkdir()
+
+    (consumer_src / "CMakeLists.txt").write_text(
+        """cmake_minimum_required(VERSION 3.18)
+project(openlbm_external_consumer LANGUAGES CXX)
+
+find_package(openlbm CONFIG REQUIRED)
+
+add_executable(external_consumer main.cpp)
+target_link_libraries(external_consumer PRIVATE openlbm::openlbm)
+target_compile_features(external_consumer PRIVATE cxx_std_20)
+set_target_properties(external_consumer PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+if(MSVC)
+    target_compile_options(external_consumer PRIVATE /W4)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(external_consumer PRIVATE -Wall -Wextra -Werror)
+endif()
+""",
+        encoding="utf-8",
+    )
+
+    (consumer_src / "main.cpp").write_text(
+        """#include <cmath>
+#include <cstddef>
+#include <iostream>
+#include <vector>
+
+#include "openlbm/grid.hpp"
+#include "openlbm/operator.hpp"
+#include "openlbm/portability.hpp"
+#include "openlbm/solver.hpp"
+#include "openlbm/spectral.hpp"
+
+#if defined(_MSC_VER) && defined(__restrict__)
+#error "External MSVC consumer must not inherit PRIVATE __restrict__ definition"
+#endif
+
+#ifndef OPENLBM_RESTRICT
+#error "OPENLBM_RESTRICT must be defined by openlbm/portability.hpp"
+#endif
+
+namespace {
+
+void weighted_copy(
+    const double* OPENLBM_RESTRICT src,
+    double* OPENLBM_RESTRICT dst,
+    std::size_t n,
+    double weight
+) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = weight * src[i];
+    }
+}
+
+}  // namespace
+
+int main() {
+    using namespace openlbm;
+
+    Config cfg = Config::make_default(7, 5);
+    Grid grid = Grid::create(
+        cfg.truncation,
+        cfg.nlat,
+        cfg.nlon,
+        cfg.nlev,
+        cfg.sigma.data(),
+        cfg.radius,
+        cfg.omega,
+        cfg.gravity,
+        cfg.r_gas,
+        cfg.cp,
+        cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+
+    const std::size_t ngrid2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
+    std::vector<double> field(ngrid2d, 0.0);
+    std::vector<double> scaled(ngrid2d, 0.0);
+    for (int j = 0; j < grid.nlat; ++j) {
+        for (int i = 0; i < grid.nlon; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(j) * static_cast<std::size_t>(grid.nlon) + i;
+            field[idx] = std::cos(grid.lat_rad[j]) * std::cos(grid.lon_rad[i]);
+        }
+    }
+    weighted_copy(field.data(), scaled.data(), ngrid2d, 2.0);
+
+    std::vector<double> spec_buf(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> roundtrip(ngrid2d, 0.0);
+    spec.g2s_2d(scaled.data(), spec_buf.data());
+    spec.s2g_2d(spec_buf.data(), roundtrip.data());
+
+    for (std::size_t i = 0; i < ngrid2d; ++i) {
+        if (std::abs(roundtrip[i] - scaled[i]) > 1e-12) {
+            std::cerr << "Roundtrip mismatch at " << i << ": " << roundtrip[i] << " vs " << scaled[i] << "\\n";
+            return 1;
+        }
+    }
+
+    std::cout << "External consumer portability test passed.\\n";
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    cfg = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(consumer_src),
+            "-B",
+            str(consumer_build),
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DCMAKE_PREFIX_PATH={install_dir}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert cfg.returncode == 0, f"External consumer CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
+
+    bld = subprocess.run(
+        [cmake, "--build", str(consumer_build), "--config", "Release", "--parallel"],
+        capture_output=True,
+        text=True,
+    )
+    assert bld.returncode == 0, f"External consumer CMake build failed:\n{bld.stdout}\n{bld.stderr}"
+
+    exe_path = _find_ctest_binary("external_consumer", build_dir=consumer_build)
+    assert exe_path is not None, f"External consumer executable not found under {consumer_build}"
+
+    env = dict(os.environ)
+    if sys.platform == "win32":
+        dll_dirs = [str(install_dir / "bin"), str(exe_path.parent)]
+        existing_path = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
+    else:
+        lib_dirs = [str(p) for p in (install_dir / "lib", install_dir / "lib64") if p.is_dir()]
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        if lib_dirs:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([existing_ld] if existing_ld else []))
+
+    run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, (
+        f"External consumer binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+    )
+    assert "External consumer portability test passed." in run.stdout
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
 def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
     """Under a strict 128 MiB RLIMIT_AS, T3L2 resting GMRES with restart=max_iter=1,000,000 and INT_MAX converges in 1 step."""
