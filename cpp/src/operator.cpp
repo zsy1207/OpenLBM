@@ -654,9 +654,10 @@ void LinearOperator::apply(const double* x, double* y) const {
         double* __restrict__ omega_p_buf = ws_.omega_p.data() + tid * tile_k;
         double S_p[TILE];
 
+        const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);
 #pragma omp for schedule(static)
-        for (std::size_t tile = 0; tile < ntiles; ++tile) {
-            const std::size_t i0 = tile * TILE;
+        for (std::ptrdiff_t tile_idx = 0; tile_idx < ntiles_omp; ++tile_idx) {
+            const std::size_t i0 = static_cast<std::size_t>(tile_idx) * TILE;
             const int len = static_cast<int>(std::min(TILE, ngrid2d - i0));
 
             for (int t = 0; t < len; ++t)

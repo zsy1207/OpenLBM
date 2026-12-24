@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=64"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "openlbm"
@@ -24,14 +24,11 @@ dev = ["pytest>=7.0", "scipy>=1.10", "ruff>=0.9", "pre-commit>=3.7"]
 [project.scripts]
 openlbm = "openlbm.cli:main"
 
-[tool.setuptools]
-package-dir = {"" = "python"}
-
-[tool.setuptools.packages.find]
-where = ["python"]
-
-[tool.setuptools.package-data]
-openlbm = ["*.so", "*.dylib", "*.dll"]
+[tool.scikit-build]
+cmake.build-type = "Release"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["python/openlbm"]
+wheel.py-api = "py3"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -58,3 +55,15 @@ select = [
 [tool.ruff.lint.per-file-ignores]
 "tests/*.py" = ["S101", "S108", "S603", "S607"]
 "benchmarks/benchmark_openlbm.py" = ["S603", "S607"]
+
+[tool.cibuildwheel]
+# openlbm loads the native shared library via ctypes (py3-none-<platform> wheel),
+# so building once per OS produces a Python-ABI-independent wheel for Python 3.10+.
+build = "cp312-*"
+skip = "*-musllinux_* *-win32 pp*"
+archs = ["auto64"]
+test-command = "python -c \"import openlbm; print(openlbm.__version__)\" && openlbm --help && openlbm info -T 7 -L 5"
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"

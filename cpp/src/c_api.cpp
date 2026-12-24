@@ -309,6 +309,12 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
     return (g_create_error[0] != '\0') ? g_create_error : "null handle";
 }
 
+#if defined(__has_include)
+#if __has_include("openlbm_version.hpp")
+#include "openlbm_version.hpp"
+#endif
+#endif
+
 #ifndef OPENLBM_VERSION
 #define OPENLBM_VERSION "0.0.0+unknown"
 #endif

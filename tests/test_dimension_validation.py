@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -116,6 +117,10 @@ def test_from_netcdf_rejects_crafted_overflow_dimensions(tmp_path: Path) -> None
 
 def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
     """Compile and execute the standalone C++ unit test suite for Grid/C ABI validation."""
+    if sys.platform == "win32":
+        pytest.skip(
+            "POSIX g++ shared-library linking test is not applicable to MSVC DLLs on Windows"
+        )
     cxx = shutil.which("g++")
     if cxx is None:
         pytest.skip("g++ not available")
