@@ -133,6 +133,20 @@ def test_field_metadata_covers_dry_lbm() -> None:
         assert required in FIELD_META
 
 
+def test_field_metadata_shape() -> None:
+    expected_2d = {"ps", "lnps", "forcing_ps"}
+    expected_3d = {"u", "v", "T", "vor", "div", "forcing_vor", "forcing_div", "forcing_T"}
+    assert set(FIELD_META) == expected_2d | expected_3d
+
+    for name, meta in FIELD_META.items():
+        assert isinstance(meta["long_name"], str) and meta["long_name"]
+        assert isinstance(meta["units"], str) and meta["units"]
+        assert meta["ndim"] == (2 if name in expected_2d else 3)
+        grib2 = meta["grib2"]
+        assert isinstance(grib2, tuple) and len(grib2) == 3
+        assert all(isinstance(part, int) for part in grib2)
+
+
 @pytest.mark.grib
 def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
     """Verify exact Gauss-Legendre latitudes round-trip via GRIB2 regular_gg."""
