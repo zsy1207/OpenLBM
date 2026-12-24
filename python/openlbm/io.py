@@ -1126,14 +1126,23 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
                 if vtype is not None:
                     var_vertical_coord_types[name] = vtype
 
-        if three_d_var_names:
-            if len(var_vertical_coord_types) == len(three_d_var_names):
-                unique_vtypes = set(var_vertical_coord_types.values())
-                attrs["vertical_coord_type"] = (
-                    next(iter(unique_vtypes)) if len(unique_vtypes) == 1 else "mixed"
-                )
-        elif sigma_coord_vtype is not None:
-            attrs["vertical_coord_type"] = sigma_coord_vtype
+        explicit_dataset_vtype = (
+            "vertical_coord_type" in attrs
+            and attrs["vertical_coord_type"] is not None
+            and str(attrs["vertical_coord_type"]).strip() != ""
+        )
+        vertical_coord_type_derived = False
+        if not explicit_dataset_vtype:
+            if three_d_var_names:
+                if len(var_vertical_coord_types) == len(three_d_var_names):
+                    unique_vtypes = set(var_vertical_coord_types.values())
+                    attrs["vertical_coord_type"] = (
+                        next(iter(unique_vtypes)) if len(unique_vtypes) == 1 else "mixed"
+                    )
+                    vertical_coord_type_derived = True
+            elif sigma_coord_vtype is not None:
+                attrs["vertical_coord_type"] = sigma_coord_vtype
+                vertical_coord_type_derived = True
 
     return {
         "fields": fields,
@@ -1144,6 +1153,7 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
         "attrs": attrs,
         "var_attrs": var_attrs,
         "var_vertical_coord_types": var_vertical_coord_types,
+        "vertical_coord_type_derived": vertical_coord_type_derived,
     }
 
 
@@ -1231,14 +1241,23 @@ def from_xarray(ds: Any) -> dict[str, Any]:
                 var_vertical_coord_types[key] = vtype
 
     attrs = dict(ds.attrs)
-    if three_d_var_names:
-        if len(var_vertical_coord_types) == len(three_d_var_names):
-            unique_vtypes = set(var_vertical_coord_types.values())
-            attrs["vertical_coord_type"] = (
-                next(iter(unique_vtypes)) if len(unique_vtypes) == 1 else "mixed"
-            )
-    elif sigma_coord_vtype is not None:
-        attrs["vertical_coord_type"] = sigma_coord_vtype
+    explicit_dataset_vtype = (
+        "vertical_coord_type" in attrs
+        and attrs["vertical_coord_type"] is not None
+        and str(attrs["vertical_coord_type"]).strip() != ""
+    )
+    vertical_coord_type_derived = False
+    if not explicit_dataset_vtype:
+        if three_d_var_names:
+            if len(var_vertical_coord_types) == len(three_d_var_names):
+                unique_vtypes = set(var_vertical_coord_types.values())
+                attrs["vertical_coord_type"] = (
+                    next(iter(unique_vtypes)) if len(unique_vtypes) == 1 else "mixed"
+                )
+                vertical_coord_type_derived = True
+        elif sigma_coord_vtype is not None:
+            attrs["vertical_coord_type"] = sigma_coord_vtype
+            vertical_coord_type_derived = True
 
     return {
         "fields": fields,
@@ -1249,6 +1268,7 @@ def from_xarray(ds: Any) -> dict[str, Any]:
         "attrs": attrs,
         "var_attrs": var_attrs,
         "var_vertical_coord_types": var_vertical_coord_types,
+        "vertical_coord_type_derived": vertical_coord_type_derived,
     }
 
 
@@ -1692,7 +1712,7 @@ def read_grib(path: str | Path) -> dict[str, Any]:
     if not in_path.exists():
         raise FileNotFoundError(f"GRIB file not found: {in_path}")
 
-    raw_3d: dict[str, dict[float, np.ndarray]] = {}
+    raw_3d: dict[str, dict[tuple[str, float], np.ndarray]] = {}
     raw_2d: dict[str, np.ndarray] = {}
     vertical_types: set[str] = set()
     var_vertical_types: dict[str, set[str]] = {}
@@ -1808,17 +1828,17 @@ def read_grib(path: str | Path) -> dict[str, Any]:
                             )
                         vertical_types.add("sigma")
                         var_vertical_types.setdefault(name, set()).add("sigma")
-                        raw_3d.setdefault(name, {})[sig_val] = vals
+                        raw_3d.setdefault(name, {})[("sigma", sig_val)] = vals
                     elif surf_type == 100:  # isobaric pressure level (Pa)
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         vertical_types.add("isobaric")
                         var_vertical_types.setdefault(name, set()).add("isobaric")
-                        raw_3d.setdefault(name, {})[lvl_val] = vals
+                        raw_3d.setdefault(name, {})[("isobaric", lvl_val)] = vals
                     elif surf_type == 105:  # hybrid level
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         vertical_types.add("hybrid")
                         var_vertical_types.setdefault(name, set()).add("hybrid")
-                        raw_3d.setdefault(name, {})[lvl_val] = vals
+                        raw_3d.setdefault(name, {})[("hybrid", lvl_val)] = vals
                     else:
                         raw_2d[name] = vals
                 else:
@@ -1827,17 +1847,17 @@ def read_grib(path: str | Path) -> dict[str, Any]:
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         vertical_types.add("sigma")
                         var_vertical_types.setdefault(name, set()).add("sigma")
-                        raw_3d.setdefault(name, {})[lvl_val] = vals
+                        raw_3d.setdefault(name, {})[("sigma", lvl_val)] = vals
                     elif lvl_type in ("isobaricInhPa", "isobaricInPa"):
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         vertical_types.add("isobaric")
                         var_vertical_types.setdefault(name, set()).add("isobaric")
-                        raw_3d.setdefault(name, {})[lvl_val] = vals
+                        raw_3d.setdefault(name, {})[("isobaric", lvl_val)] = vals
                     elif lvl_type == "hybrid":
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         vertical_types.add("hybrid")
                         var_vertical_types.setdefault(name, set()).add("hybrid")
-                        raw_3d.setdefault(name, {})[lvl_val] = vals
+                        raw_3d.setdefault(name, {})[("hybrid", lvl_val)] = vals
                     else:
                         raw_2d[name] = vals
             finally:
@@ -1846,37 +1866,66 @@ def read_grib(path: str | Path) -> dict[str, Any]:
     fields: dict[str, np.ndarray] = dict(raw_2d)
     sigma_out: np.ndarray | None = None
     levels_out: np.ndarray | None = None
+    var_sigma: dict[str, np.ndarray] = {}
     attrs: dict[str, Any] = {"format": "GRIB2"}
+    vertical_coord_type_derived = False
 
     if raw_3d:
-        # Preserve the level order encountered in the file (e.g. surface-to-top
-        # or top-to-surface) rather than forcing ascending sort.
-        seen_levels: list[float] = []
-        seen_set: set[float] = set()
-        for lvl_map in raw_3d.values():
-            for s in lvl_map:
-                if s not in seen_set:
-                    seen_set.add(s)
-                    seen_levels.append(s)
-        levels_arr = np.asarray(seen_levels, dtype=np.float64)
+        # Stack each 3D variable along its own level set while aligning variables
+        # that share the same (vertical_type, level_set) to a consistent
+        # encountered order, rather than unioning disjoint level sets across
+        # unrelated variables (e.g. a sigma field alongside a pressure auxiliary).
+        canonical_order_by_group: dict[
+            tuple[str, frozenset[float]], list[tuple[str, float]]
+        ] = {}
+        sigma_level_sets: list[frozenset[float]] = []
+        non_sigma_level_sets: list[frozenset[tuple[str, float]]] = []
+        first_sigma_levels: list[float] | None = None
+        first_non_sigma_levels: list[float] | None = None
+
         for name, lvl_map in raw_3d.items():
-            missing = [s for s in seen_levels if s not in lvl_map]
-            if missing:
-                raise ValueError(
-                    f"GRIB 3D variable '{name}' is missing levels {missing} "
-                    f"(expected {seen_levels})"
+            vtypes = var_vertical_types[name]
+            if len(vtypes) == 1:
+                vtype = next(iter(vtypes))
+                lvl_set = frozenset(lvl for _, lvl in lvl_map)
+                group_key = (vtype, lvl_set)
+                ordered_keys = canonical_order_by_group.setdefault(
+                    group_key, list(lvl_map.keys())
                 )
-            fields[name] = np.stack([lvl_map[s] for s in seen_levels], axis=0)
+                fields[name] = np.stack([lvl_map[k] for k in ordered_keys], axis=0)
+                lvl_arr = np.asarray([lvl for _, lvl in ordered_keys], dtype=np.float64)
+                if vtype == "sigma":
+                    var_sigma[name] = lvl_arr
+                    sigma_level_sets.append(lvl_set)
+                    if first_sigma_levels is None:
+                        first_sigma_levels = [lvl for _, lvl in ordered_keys]
+                else:
+                    non_sigma_level_sets.append(frozenset(ordered_keys))
+                    if first_non_sigma_levels is None:
+                        first_non_sigma_levels = [lvl for _, lvl in ordered_keys]
+            else:
+                ordered_keys = list(lvl_map.keys())
+                fields[name] = np.stack([lvl_map[k] for k in ordered_keys], axis=0)
+                non_sigma_level_sets.append(frozenset(ordered_keys))
+                if first_non_sigma_levels is None:
+                    first_non_sigma_levels = [lvl for _, lvl in ordered_keys]
+
+        if first_sigma_levels is not None and len(set(sigma_level_sets)) == 1:
+            sigma_out = np.asarray(first_sigma_levels, dtype=np.float64)
 
         if vertical_types == {"sigma"}:
-            sigma_out = levels_arr
             attrs["vertical_coord_type"] = "sigma"
+            vertical_coord_type_derived = True
         elif len(vertical_types) == 1:
             attrs["vertical_coord_type"] = next(iter(vertical_types))
-            levels_out = levels_arr
+            vertical_coord_type_derived = True
+            if first_non_sigma_levels is not None and len(set(non_sigma_level_sets)) == 1:
+                levels_out = np.asarray(first_non_sigma_levels, dtype=np.float64)
         else:
             attrs["vertical_coord_type"] = "mixed"
-            levels_out = levels_arr
+            vertical_coord_type_derived = True
+            if first_non_sigma_levels is not None and len(set(non_sigma_level_sets)) == 1:
+                levels_out = np.asarray(first_non_sigma_levels, dtype=np.float64)
 
     var_vertical_coord_types: dict[str, str] = {}
     for name, vtypes in var_vertical_types.items():
@@ -1894,6 +1943,8 @@ def read_grib(path: str | Path) -> dict[str, Any]:
         "attrs": attrs,
         "var_attrs": {},
         "var_vertical_coord_types": var_vertical_coord_types,
+        "vertical_coord_type_derived": vertical_coord_type_derived,
+        "var_sigma": var_sigma,
     }
     if levels_out is not None:
         result["levels"] = levels_out

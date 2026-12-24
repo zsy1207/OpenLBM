@@ -88,18 +88,70 @@ def _validate_vertical_coord_types(
     *,
     var_vertical_coord_types: Mapping[str, str] | None = None,
     selected_keys: Collection[str] | None = None,
+    attrs_vertical_coord_type_derived: bool = False,
 ) -> None:
     if var_vertical_coord_types is not None and selected_keys is not None and len(selected_keys) > 0:
         for key in selected_keys:
             vtype = var_vertical_coord_types.get(key)
             if vtype is not None:
                 _validate_vertical_coord_type({"vertical_coord_type": vtype}, field_name=key)
+            elif not attrs_vertical_coord_type_derived:
+                _validate_vertical_coord_type(attrs, field_name=key)
         return
     if var_vertical_coord_types is not None and selected_keys is None:
         for key, vtype in var_vertical_coord_types.items():
             if vtype is not None:
                 _validate_vertical_coord_type({"vertical_coord_type": vtype}, field_name=key)
     _validate_vertical_coord_type(attrs)
+
+
+def _resolve_selected_sigma(
+    sigma: np.ndarray | None,
+    selected_fields: Mapping[str, np.ndarray],
+    var_sigma: Mapping[str, np.ndarray] | None,
+    source_key_by_target: Mapping[str, str] | None = None,
+) -> np.ndarray | None:
+    """Resolve the vertical sigma axis for selected 3D fields.
+
+    When per-variable sigma axes are available (e.g. from ``read_grib``), uses
+    the selected 3D fields' own sigma axis and raises ``ValueError`` if selected
+    3D fields have inconsistent or missing sigma axes instead of silently
+    falling back to ``None`` (model-default levels).
+    """
+    if not var_sigma:
+        return sigma
+
+    selected_3d_sigmas: list[tuple[str, np.ndarray]] = []
+    for target_name, arr in selected_fields.items():
+        if arr.ndim != 3:
+            continue
+        src_key = (
+            source_key_by_target[target_name]
+            if source_key_by_target is not None
+            else target_name
+        )
+        if src_key in var_sigma:
+            selected_3d_sigmas.append((src_key, _io_validate_1d_coord(var_sigma[src_key], "sigma")))
+        elif sigma is None:
+            raise ValueError(
+                f"Selected 3D field '{src_key}' has no sigma coordinate axis; "
+                f"cannot silently substitute model-default sigma levels"
+            )
+
+    if not selected_3d_sigmas:
+        return sigma
+
+    ref_name, ref_sigma = selected_3d_sigmas[0]
+    for other_name, other_sigma in selected_3d_sigmas[1:]:
+        if other_sigma.shape != ref_sigma.shape or not np.allclose(
+            other_sigma, ref_sigma, rtol=0.0, atol=1e-12
+        ):
+            raise ValueError(
+                f"Selected 3D fields have inconsistent sigma levels: "
+                f"'{ref_name}' has {ref_sigma.tolist()} whereas "
+                f"'{other_name}' has {other_sigma.tolist()}"
+            )
+    return ref_sigma
 
 
 def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
@@ -954,6 +1006,7 @@ class DryLBM:
         fields = data["fields"]
         attrs = data.get("attrs") or {}
         var_vtypes = data.get("var_vertical_coord_types")
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
         sigma = _validate_1d_coord(data.get("sigma"), "sigma")
         lat = _validate_1d_coord(data.get("lat"), "lat")
         lon = _validate_1d_coord(data.get("lon"), "lon")
@@ -972,9 +1025,11 @@ class DryLBM:
             attrs,
             var_vertical_coord_types=var_vtypes,
             selected_keys=selected_source_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
 
         selected: dict[str, np.ndarray] = {}
+        source_key_by_target: dict[str, str] = {}
         selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
         for target_name, key in resolved.items():
             if key is not None:
@@ -984,8 +1039,16 @@ class DryLBM:
                         f"Field '{key}' must be 2D or 3D, got shape {arr.shape}"
                     )
                 selected[target_name] = arr
+                source_key_by_target[target_name] = key
                 if selected_var_vtypes is not None and key in var_vtypes:
                     selected_var_vtypes[target_name] = var_vtypes[key]
+
+        sigma = _resolve_selected_sigma(
+            sigma,
+            selected,
+            data.get("var_sigma"),
+            source_key_by_target,
+        )
 
         infer_arrays = tuple(selected.values()) if selected else tuple(fields.values())
         nlev = int(sigma.shape[0]) if sigma is not None else next(
@@ -1047,6 +1110,7 @@ class DryLBM:
                 attrs=attrs,
                 var_vertical_coord_types=selected_var_vtypes,
                 selected_keys=tuple(selected.keys()),
+                attrs_vertical_coord_type_derived=attrs_vtype_derived,
             )
             if oriented:
                 model.set_basic_state(
@@ -1227,11 +1291,13 @@ class DryLBM:
         attrs: Mapping[str, Any] | None = None,
         var_vertical_coord_types: Mapping[str, str] | None = None,
         selected_keys: Collection[str] | None = None,
+        attrs_vertical_coord_type_derived: bool = False,
     ) -> bool:
         _validate_vertical_coord_types(
             attrs,
             var_vertical_coord_types=var_vertical_coord_types,
             selected_keys=selected_keys,
+            attrs_vertical_coord_type_derived=attrs_vertical_coord_type_derived,
         )
         if sigma is None:
             return False
@@ -1275,12 +1341,14 @@ class DryLBM:
         attrs: Mapping[str, Any] | None = None,
         var_vertical_coord_types: Mapping[str, str] | None = None,
         selected_keys: Collection[str] | None = None,
+        attrs_vertical_coord_type_derived: bool = False,
     ) -> dict[str, np.ndarray]:
         flip_sigma = self._resolve_sigma_flip(
             sigma,
             attrs=attrs,
             var_vertical_coord_types=var_vertical_coord_types,
             selected_keys=selected_keys,
+            attrs_vertical_coord_type_derived=attrs_vertical_coord_type_derived,
         )
         flip_lat = self._resolve_latitude_flip(lat)
         lon_perm = self._resolve_longitude_permutation(lon)
@@ -1304,14 +1372,30 @@ class DryLBM:
     def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:
         """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
         fields = data["fields"]
+        attrs = data.get("attrs")
+        var_vtypes = data.get("var_vertical_coord_types")
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
+        selected_keys = tuple(fields.keys())
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        )
+        sigma = _resolve_selected_sigma(
+            data.get("sigma"),
+            {k: np.asarray(v, dtype=np.float64) for k, v in fields.items()},
+            data.get("var_sigma"),
+        )
         return self._orient_field_mapping(
             fields,
-            sigma=data.get("sigma"),
+            sigma=sigma,
             lat=data.get("lat"),
             lon=data.get("lon"),
-            attrs=data.get("attrs"),
-            var_vertical_coord_types=data.get("var_vertical_coord_types"),
-            selected_keys=tuple(fields.keys()),
+            attrs=attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
 
     def read_forcing(
@@ -1348,13 +1432,16 @@ class DryLBM:
         )
         attrs = data.get("attrs") or {}
         var_vtypes = data.get("var_vertical_coord_types")
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
         selected_source_keys = tuple(key for key in resolved.values() if key is not None)
         _validate_vertical_coord_types(
             attrs,
             var_vertical_coord_types=var_vtypes,
             selected_keys=selected_source_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
         selected: dict[str, np.ndarray] = {}
+        source_key_by_target: dict[str, str] = {}
         selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
         for target_name, key in resolved.items():
             if key is not None:
@@ -1364,17 +1451,25 @@ class DryLBM:
                         f"Field '{target_name}' must be 2D or 3D, got shape {arr.shape}"
                     )
                 selected[target_name] = arr
+                source_key_by_target[target_name] = key
                 if selected_var_vtypes is not None and key in var_vtypes:
                     selected_var_vtypes[target_name] = var_vtypes[key]
 
+        sigma = _resolve_selected_sigma(
+            data.get("sigma"),
+            selected,
+            data.get("var_sigma"),
+            source_key_by_target,
+        )
         oriented = self._orient_field_mapping(
             selected,
-            sigma=data.get("sigma"),
+            sigma=sigma,
             lat=data.get("lat"),
             lon=data.get("lon"),
             attrs=attrs,
             var_vertical_coord_types=selected_var_vtypes,
             selected_keys=tuple(selected.keys()),
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
         return {
             "forcing_vor": oriented.get("forcing_vor"),

@@ -4030,3 +4030,239 @@ def test_cf_vertical_metadata_follows_selected_fields_and_ignores_aux(
                 DryLBM.from_xarray(ds_xr_bad, truncation=7)
 
 
+def test_explicit_dataset_vertical_coord_type_rejected_when_coord_untyped(
+    tmp_io_dir: Path,
+) -> None:
+    """Explicit dataset-level attrs['vertical_coord_type'] must not be bypassed when coords are untyped."""
+    import netCDF4
+    xr = pytest.importorskip("xarray")
+    from openlbm import DryLBM
+    from openlbm.io import from_xarray
+
+    with DryLBM(truncation=7, nlev=4) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        q_ref = np.full((model.nlev, model.nlat, model.nlon), 1e-5, dtype=np.float64)
+
+        for declared_type in ("isobaric", "hybrid"):
+            # 1. NetCDF with untyped vertical coordinate and explicit global vertical_coord_type
+            nc_bs = tmp_io_dir / f"explicit_global_{declared_type}_bs.nc"
+            with netCDF4.Dataset(str(nc_bs), "w", format="NETCDF4") as ds:
+                ds.setncattr("vertical_coord_type", declared_type)
+                ds.createDimension("lev", model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                ds.createVariable("lev", "f8", ("lev",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                ds.createVariable("T", "f8", ("lev", "lat", "lon"))[:] = bs_ref["T"]
+
+            nc_data = read_netcdf(nc_bs)
+            assert nc_data["attrs"]["vertical_coord_type"] == declared_type
+            assert nc_data["var_vertical_coord_types"] == {}
+            assert nc_data["vertical_coord_type_derived"] is False
+            with pytest.raises(ValueError, match=declared_type):
+                DryLBM.from_netcdf(nc_bs, truncation=7)
+            with pytest.raises(ValueError, match=declared_type):
+                model.orient_fields(nc_data)
+
+            # 2. NetCDF forcing with untyped vertical coordinate and explicit global vertical_coord_type
+            nc_f = tmp_io_dir / f"explicit_global_{declared_type}_f.nc"
+            with netCDF4.Dataset(str(nc_f), "w", format="NETCDF4") as ds:
+                ds.setncattr("vertical_coord_type", declared_type)
+                ds.createDimension("lev", model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                ds.createVariable("lev", "f8", ("lev",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                ds.createVariable("forcing_T", "f8", ("lev", "lat", "lon"))[:] = q_ref
+
+            with pytest.raises(ValueError, match=declared_type):
+                model.read_forcing(nc_f)
+
+            # 3. xarray Dataset with untyped vertical coordinate and explicit global vertical_coord_type
+            ds_xr = xr.Dataset(
+                data_vars={"T": (("lev", "lat", "lon"), bs_ref["T"])},
+                coords={
+                    "lev": model.sigma,
+                    "lat": model.lat,
+                    "lon": model.lon,
+                },
+                attrs={"vertical_coord_type": declared_type},
+            )
+            xr_data = from_xarray(ds_xr)
+            assert xr_data["attrs"]["vertical_coord_type"] == declared_type
+            assert xr_data["var_vertical_coord_types"] == {}
+            assert xr_data["vertical_coord_type_derived"] is False
+            with pytest.raises(ValueError, match=declared_type):
+                DryLBM.from_xarray(ds_xr, truncation=7)
+            with pytest.raises(ValueError, match=declared_type):
+                model.orient_fields(xr_data)
+
+            # 4. Manual dict with explicit attrs and empty var_vertical_coord_types
+            with pytest.raises(ValueError, match=declared_type):
+                model.orient_fields(
+                    {
+                        "fields": {"T": bs_ref["T"]},
+                        "sigma": model.sigma,
+                        "lat": model.lat,
+                        "lon": model.lon,
+                        "attrs": {"vertical_coord_type": declared_type},
+                        "var_vertical_coord_types": {},
+                    }
+                )
+
+
+@pytest.mark.grib
+def test_mixed_level_grib_preserves_selected_sigma_and_ignores_pressure_aux(
+    tmp_io_dir: Path,
+) -> None:
+    """Mixed-level GRIB preserves selected sigma coordinates and ignores unrelated pressure auxiliaries."""
+    import eccodes as ec
+    from openlbm import DryLBM
+
+    custom_sigma = np.array([0.92, 0.68, 0.42, 0.14], dtype=np.float64)
+    with DryLBM(truncation=7, nlev=4, sigma=custom_sigma) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        q_ref = np.stack(
+            [
+                np.full((model.nlat, model.nlon), (k + 1) * 1e-5, dtype=np.float64)
+                for k in range(model.nlev)
+            ],
+            axis=0,
+        )
+
+        def _write_messages(
+            path: Path,
+            messages: list[tuple[tuple[int, int, int], int, int, int, np.ndarray]],
+        ) -> None:
+            h = ec.codes_grib_new_from_samples("GRIB2")
+            try:
+                ec.codes_set_string(h, "gridType", "regular_gg")
+                ec.codes_set_long(h, "Ni", model.nlon)
+                ec.codes_set_long(h, "Nj", model.nlat)
+                ec.codes_set_long(h, "N", model.nlat // 2)
+                ec.codes_set_double(h, "latitudeOfFirstGridPointInDegrees", float(model.lat[0]))
+                ec.codes_set_double(h, "latitudeOfLastGridPointInDegrees", float(model.lat[-1]))
+                ec.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", float(model.lon[0]))
+                ec.codes_set_double(h, "longitudeOfLastGridPointInDegrees", float(model.lon[-1]))
+                ec.codes_set_long(h, "jScansPositively", 1)
+                with open(path, "wb") as fout:
+                    for (disc, cat, num), surf_type, sf, sv, field_2d in messages:
+                        ec.codes_set_long(h, "discipline", disc)
+                        ec.codes_set_long(h, "parameterCategory", cat)
+                        ec.codes_set_long(h, "parameterNumber", num)
+                        ec.codes_set_long(h, "typeOfFirstFixedSurface", surf_type)
+                        ec.codes_set_long(h, "scaleFactorOfFirstFixedSurface", sf)
+                        ec.codes_set_long(h, "scaledValueOfFirstFixedSurface", sv)
+                        ec.codes_set_long(h, "bitsPerValue", 24)
+                        ec.codes_set_values(h, field_2d.reshape(-1))
+                        fout.write(ec.codes_get_message(h))
+            finally:
+                ec.codes_release(h)
+
+        aux_triplet = (0, 3, 5)  # geopotential height (unrecognized auxiliary)
+        aux_slice = np.full((model.nlat, model.nlon), 5000.0, dtype=np.float64)
+
+        # 1. Valid T on ascending custom_sigma[::-1] + unrelated pressure auxiliary on 3 disjoint levels
+        grb_bs_plus_aux = tmp_io_dir / "sigma_T_plus_pressure_aux.grib2"
+        sigma_asc = custom_sigma[::-1]
+        T_asc = bs_ref["T"][::-1]
+        msgs_bs = [
+            ((0, 0, 0), 104, 8, int(round(float(s) * 1e8)), T_asc[k])
+            for k, s in enumerate(sigma_asc)
+        ] + [
+            (aux_triplet, 100, 0, p, aux_slice)
+            for p in (100000, 85000, 50000)
+        ]
+        _write_messages(grb_bs_plus_aux, msgs_bs)
+
+        data = read_grib(grb_bs_plus_aux)
+        assert data["attrs"]["vertical_coord_type"] == "mixed"
+        assert data["vertical_coord_type_derived"] is True
+        assert data["var_vertical_coord_types"] == {"var_0_3_5": "isobaric"}
+        assert data["sigma"] is not None
+        np.testing.assert_allclose(data["sigma"], sigma_asc, atol=1e-7)
+        np.testing.assert_allclose(data["var_sigma"]["T"], sigma_asc, atol=1e-7)
+
+        with pytest.warns(UserWarning, match="var_0_3_5"):
+            with DryLBM.from_grib(grb_bs_plus_aux, truncation=7) as loaded:
+                # Must preserve T's custom sigma levels (descending), NOT model defaults
+                np.testing.assert_allclose(loaded.sigma, custom_sigma, atol=1e-7)
+                np.testing.assert_allclose(loaded.get_basic_state()["T"], bs_ref["T"], rtol=1e-4, atol=1e-4)
+
+        # 2. Valid forcing_T on ascending model.sigma + unrelated pressure auxiliary
+        grb_f_plus_aux = tmp_io_dir / "sigma_forcing_plus_pressure_aux.grib2"
+        q_asc = q_ref[::-1]
+        msgs_f = [
+            ((0, 0, 192), 104, 8, int(round(float(s) * 1e8)), q_asc[k])
+            for k, s in enumerate(sigma_asc)
+        ] + [
+            (aux_triplet, 100, 0, p, aux_slice)
+            for p in (100000, 85000, 50000)
+        ]
+        _write_messages(grb_f_plus_aux, msgs_f)
+        with pytest.warns(UserWarning, match="var_0_3_5"):
+            forcing = model.read_forcing(grb_f_plus_aux)
+        assert forcing["forcing_T"] is not None
+        np.testing.assert_allclose(forcing["forcing_T"], q_ref, rtol=1e-5, atol=1e-8)
+
+        # 3. Shifted sigma forcing_T + unrelated pressure auxiliary MUST still be rejected
+        #    (proving sigma was preserved rather than silently cleared to None)
+        grb_f_shifted = tmp_io_dir / "shifted_sigma_forcing_plus_pressure_aux.grib2"
+        sigma_shifted = np.array([0.85, 0.60, 0.35, 0.10], dtype=np.float64)
+        msgs_f_shifted = [
+            ((0, 0, 192), 104, 8, int(round(float(s) * 1e8)), q_ref[k])
+            for k, s in enumerate(sigma_shifted)
+        ] + [
+            (aux_triplet, 100, 0, p, aux_slice)
+            for p in (100000, 85000, 50000)
+        ]
+        _write_messages(grb_f_shifted, msgs_f_shifted)
+        with pytest.warns(UserWarning, match="var_0_3_5"):
+            with pytest.raises(ValueError, match="do not match model.sigma"):
+                model.read_forcing(grb_f_shifted)
+
+        # 4. Selected T on pressure levels + unrelated sigma auxiliary MUST be rejected
+        grb_pressure_T = tmp_io_dir / "pressure_T_plus_sigma_aux.grib2"
+        msgs_p_T = [
+            ((0, 0, 0), 100, 0, p, bs_ref["T"][k])
+            for k, p in enumerate((100000, 85000, 50000, 20000))
+        ] + [
+            (aux_triplet, 104, 8, int(round(float(s) * 1e8)), aux_slice)
+            for s in custom_sigma
+        ]
+        _write_messages(grb_pressure_T, msgs_p_T)
+        with pytest.warns(UserWarning, match="var_0_3_5"):
+            with pytest.raises(ValueError, match="isobaric"):
+                DryLBM.from_grib(grb_pressure_T, truncation=7)
+
+        # 5. Valid T on 4 custom sigma levels + unrelated sigma auxiliary on 2 different sigma levels
+        grb_disjoint_sigma_aux = tmp_io_dir / "disjoint_sigma_aux.grib2"
+        msgs_disjoint_aux = [
+            ((0, 0, 0), 104, 8, int(round(float(s) * 1e8)), bs_ref["T"][k])
+            for k, s in enumerate(custom_sigma)
+        ] + [
+            (aux_triplet, 104, 8, int(round(float(s) * 1e8)), aux_slice)
+            for s in (0.8, 0.3)
+        ]
+        _write_messages(grb_disjoint_sigma_aux, msgs_disjoint_aux)
+        with pytest.warns(UserWarning, match="var_0_3_5"):
+            with DryLBM.from_grib(grb_disjoint_sigma_aux, truncation=7) as loaded:
+                np.testing.assert_allclose(loaded.sigma, custom_sigma, atol=1e-7)
+                np.testing.assert_allclose(loaded.get_basic_state()["T"], bs_ref["T"], rtol=1e-4, atol=1e-4)
+
+        # 6. Two selected 3D fields (u and T) with inconsistent sigma axes fail explicitly
+        grb_inconsistent_selected = tmp_io_dir / "inconsistent_selected_sigma.grib2"
+        msgs_inconsistent = [
+            ((0, 2, 2), 104, 8, int(round(float(s) * 1e8)), bs_ref["u"][k])
+            for k, s in enumerate(custom_sigma)
+        ] + [
+            ((0, 0, 0), 104, 8, int(round(float(s) * 1e8)), bs_ref["T"][k])
+            for k, s in enumerate(custom_sigma[:3])
+        ]
+        _write_messages(grb_inconsistent_selected, msgs_inconsistent)
+        with pytest.raises(ValueError, match="inconsistent sigma levels"):
+            DryLBM.from_grib(grb_inconsistent_selected, truncation=7)
+
+
