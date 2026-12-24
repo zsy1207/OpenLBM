@@ -171,13 +171,14 @@ def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
                 str(build_dir),
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_TESTING=OFF",
+                "-DOPENLBM_BUILD_STATIC=OFF",
             ],
             capture_output=True,
             text=True,
         )
         assert cfg_lib.returncode == 0, f"OpenLBM CMake configure failed:\n{cfg_lib.stdout}\n{cfg_lib.stderr}"
         bld_lib = subprocess.run(
-            [cmake, "--build", str(build_dir), "--config", "Release", "--target", "openlbm", "--parallel"],
+            [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
             capture_output=True,
             text=True,
         )
