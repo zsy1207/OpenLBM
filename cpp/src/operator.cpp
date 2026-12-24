@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -116,6 +117,19 @@ LinearOperator::LinearOperator(
       cfg_(cfg),
       gw_dim_(2 * grid.nlev + 1),
       blk_dim_(grid.nlev + 1) {
+    const auto validate_nonneg_finite = [](double val, const char* name) {
+        if (!std::isfinite(val) || val < 0.0) {
+            throw std::invalid_argument(std::string(name) + " must be finite and >= 0");
+        }
+    };
+    if (!std::isfinite(cfg_.hdiff_efold_sec)) {
+        throw std::invalid_argument("hdiff_efold_sec must be finite");
+    }
+    validate_nonneg_finite(cfg_.pi_damping, "pi_damping");
+    for (double v : cfg_.rayleigh_vor) validate_nonneg_finite(v, "rayleigh_vor");
+    for (double v : cfg_.rayleigh_div) validate_nonneg_finite(v, "rayleigh_div");
+    for (double v : cfg_.newtonian_T) validate_nonneg_finite(v, "newtonian_T");
+
     const int T = grid_.T;
     pi0_damping_ = (cfg_.pi_damping > 1e-12) ? cfg_.pi_damping : 1e-6;
 
