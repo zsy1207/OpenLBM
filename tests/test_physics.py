@@ -556,3 +556,55 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         )
         assert not np.all(np.isfinite(res_grid["T"])) or not np.isfinite(res_grid["info"].rel_residual)
         assert res_grid["info"].converged is False
+
+
+@pytest.mark.parametrize("basic_state", ["rest", "3d"])
+@pytest.mark.parametrize("zero_field", ["newtonian_T", "rayleigh_vor", "rayleigh_div"])
+def test_solve_steady_zero_damping_no_hyperdiffusion(basic_state: str, zero_field: str) -> None:
+    """solve_steady must converge without NaNs when hdiff=0 and a level has zero damping."""
+    with DryLBM(truncation=10, nlev=5) as default_model:
+        profiles = default_model.get_damping_profiles()
+
+    damping_kwargs = {
+        "rayleigh_vor": profiles["rayleigh_vor"].copy(),
+        "rayleigh_div": profiles["rayleigh_div"].copy(),
+        "newtonian_T": profiles["newtonian_T"].copy(),
+        "hdiff_efold_sec": 0.0,
+    }
+    damping_kwargs[zero_field][2] = 0.0
+
+    with DryLBM(truncation=10, nlev=5, **damping_kwargs) as model:
+        if basic_state == "rest":
+            model.set_basic_state_rest()
+        else:
+            bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+            model.set_basic_state(**bs)
+
+        # Pure m = 1 thermal forcing localized in the mid-troposphere
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        Q = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        Q[2] = (1.0 / 86400.0) * (np.cos(lat_rad)[:, None] ** 2) * np.cos(lon_rad)[None, :]
+
+        res = model.solve_steady(forcing_T=Q, tol=1e-7, max_iter=300, restart=40)
+        assert res["info"].converged, (
+            f"solve_steady did not converge for {basic_state}/{zero_field}: {res['info']}"
+        )
+        assert np.isfinite(res["info"].rel_residual)
+        assert res["info"].rel_residual < 1e-7
+
+        for field in ("u", "v", "T", "ps"):
+            assert np.all(np.isfinite(res[field])), (
+                f"Non-finite values in {field} for {basic_state}/{zero_field}"
+            )
+
+        # Verify the true physical residual ||L(x) + f|| / ||f|| on the unmodified operator
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, spec_info = model.solve_steady_spec(f_spec, tol=1e-7, max_iter=300, restart=40)
+        assert spec_info.converged
+        assert np.all(np.isfinite(x_spec))
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-6, (
+            f"True physical residual too high for {basic_state}/{zero_field}: {true_res:.3e}"
+        )
+
