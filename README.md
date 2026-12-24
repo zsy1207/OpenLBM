@@ -285,6 +285,8 @@ python -m pytest tests/
 python3 benchmarks/benchmark_openlbm.py --json-out build/benchmark.json
 ```
 
+The full benchmark requires physical steady convergence and finite transient integration results for every production and OpenMP scaling case before reporting speed comparisons. A failed integration is not a valid throughput measurement; a run that fails these validation checks does not replace an existing benchmark JSON report.
+
 The benchmark explicitly selects `residual_norm="unscaled"` for comparability with the dense Euclidean residual. The steady solver reports two residuals when the uniform log-pressure mode is undamped. Use `info.converged` and `info.rel_residual` to check the physical equations. The `pinned_*` fields describe the auxiliary system with a constraint on the mean mode. The dense T7L5 reference uses the same constraint for factorization and restores the physical matrix for the residual check.
 
 The synthetic 3D flow can leave a nonzero global-mean pressure tendency even after the constrained solve converges. The full driver now uses explicit `pi_damping=1e-6` s⁻¹ for **all pressure modes in the 3D cases only**, including time integration. This changes those benchmark equations. The model default remains zero. Each run records the damping and both steady residuals. To inspect the undamped case separately, run
