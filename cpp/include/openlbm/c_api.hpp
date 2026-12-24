@@ -244,7 +244,8 @@ OPENLBM_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
  *
  * Bounds persistent non-resting single-precision (cfloat/float) zonal-advection
  * tables (Lvor_lu_, Lvor_piv_, LT_lu_, LT_piv_, CTv_im_, zonal_*_offset_),
- * Schur-complement LU tables (schur_lu_, schur_piv_, schur_*_offset_), and
+ * Schur-complement LU and equilibration scale tables (schur_lu_, schur_piv_,
+ * schur_*_offset_, schur_row_scale_, schur_col_scale_), and
  * paired 2B x 2B block-tridiagonal tail tables (p2_chain_off_, p2_meta_,
  * p2_lu_, p2_piv_, p2_sub_, p2_sup_, p2_seam_up_), falling back to the
  * lightweight Thomas block-tridiagonal preconditioner when exceeded. Does NOT

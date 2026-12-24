@@ -38,7 +38,8 @@ struct Config {
     int num_threads = 0;
     // Budget for persistent non-resting single-precision (cfloat/float) zonal-advection
     // tables (Lvor_lu_/piv, LT_lu_/piv, CTv_im_, zonal_*_offset_), Schur-complement LU
-    // tables (schur_lu_/piv, schur_*_offset_), and paired 2B x 2B block-tridiagonal
+    // and equilibration scale tables (schur_lu_/piv, schur_*_offset_,
+    // schur_row_scale_, schur_col_scale_), and paired 2B x 2B block-tridiagonal
     // tail tables (p2_*); does not bound baseline Thomas btd_* tables, gw_mat_/imex_*,
     // persistent/transient workspaces or peak scratch, rebuild candidates,
     // grid/basic-state buffers, or GMRES Arnoldi vectors.

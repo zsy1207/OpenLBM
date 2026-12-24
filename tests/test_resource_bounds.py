@@ -997,6 +997,7 @@ def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None
         True,
         False,
         np.bool_(True),
+        np.bool_(False),
         1.5,
         1024.0,
         float("inf"),
@@ -1084,6 +1085,7 @@ def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Pa
         True,
         False,
         np.bool_(True),
+        np.bool_(False),
         1.5,
         1024.0,
         Fraction(3, 2),
@@ -1123,8 +1125,55 @@ def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Pa
         assert m.nlev == 2
 
 
+def test_numpy_bool_rejected_before_operator_index_all_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject both bool and np.bool_ before operator.index even when index(np.bool_) returns int."""
+    import operator as _operator
+
+    from openlbm.core import _validate_size_t
+    from openlbm.io import _validate_positive_int_limit
+    from openlbm.model import _require_int
+
+    bool_inputs = (True, False, np.bool_(True), np.bool_(False))
+
+    def _assert_all_reject() -> None:
+        for val in bool_inputs:
+            with pytest.raises(ValueError, match="not bool"):
+                _validate_size_t(val, "precond_max_bytes", min_value=1)
+            with pytest.raises(ValueError, match="not bool"):
+                _validate_size_t(val, "max_bytes", min_value=0)
+            with pytest.raises(ValueError, match="not bool"):
+                _validate_positive_int_limit(val, "max_bytes")
+            with pytest.raises(ValueError, match="not bool"):
+                _validate_positive_int_limit(val, "max_messages")
+            with pytest.raises(ValueError, match="not bool"):
+                _require_int(val, "max_nlev")
+
+    # 1. Native environment (CI NumPy)
+    _assert_all_reject()
+
+    # 2. Simulated older NumPy (e.g. NumPy 1.24..2.2.4) where operator.index(np.bool_(True)) == 1
+    orig_index = _operator.index
+
+    def _legacy_numpy_index(obj: object) -> int:
+        if isinstance(obj, np.bool_):
+            return int(obj)
+        return orig_index(obj)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_operator, "index", _legacy_numpy_index)
+    assert _operator.index(np.bool_(True)) == 1
+    assert _operator.index(np.bool_(False)) == 0
+    _assert_all_reject()
+
+    # Genuine numpy integer types still work under both paths
+    assert _validate_size_t(np.int64(42), "precond_max_bytes", min_value=1) == 42
+    assert _validate_positive_int_limit(np.int64(42), "max_bytes") == 42
+    assert _require_int(np.int64(42), "max_nlev") == 42
+
+
 def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
-    """Verify precond_max_bytes accounts for exact #75 cfloat/float zonal + paired p2 tables."""
+    """Verify precond_max_bytes accounts for exact #75/#38 zonal + equilibrated Schur + paired p2 tables."""
 
     class _P2BlockMeta(ctypes.Structure):
         _fields_ = [
@@ -1165,7 +1214,8 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         schur_b = 2 * (ns + 2) * sz_size_t
         for m in range(1, ns + 1):
             mdim = B * (ns - m + 1)
-            schur_b += mdim * mdim * sz_cfloat + mdim * sz_int
+            # schur_lu_ (cfloat) + schur_piv_ (int) + schur_row_scale_/schur_col_scale_ (2 * double)
+            schur_b += mdim * mdim * sz_cfloat + mdim * sz_int + mdim * 2 * sz_double
         p2_cf = 0
         p2_piv = 0
         p2_meta = 0

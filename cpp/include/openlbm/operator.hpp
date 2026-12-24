@@ -131,8 +131,9 @@ public:
     /**
      * Update the memory budget (0 = default 256 MiB) for persistent non-resting
      * single-precision (cfloat/float) zonal-advection tables (Lvor_lu_/piv,
-     * LT_lu_/piv, CTv_im_, zonal_*_offset_), Schur-complement LU tables
-     * (schur_lu_/piv, schur_*_offset_), and paired 2B x 2B block-tridiagonal
+     * LT_lu_/piv, CTv_im_, zonal_*_offset_), Schur-complement LU and
+     * equilibration scale tables (schur_lu_/piv, schur_*_offset_,
+     * schur_row_scale_, schur_col_scale_), and paired 2B x 2B block-tridiagonal
      * tail tables (p2_chain_off_, p2_meta_, p2_lu_, p2_piv_, p2_sub_, p2_sup_,
      * p2_seam_up_) and rebuild if a non-resting basic state is active. Does not
      * bound baseline Thomas btd_* tables, gw_mat_/imex_*, persistent/transient
@@ -240,7 +241,8 @@ private:
     // Exact (D, pi) Schur-complement LU in complex<float> for planetary/synoptic modes
     // 1 <= m <= n <= n_schur_ (captures full non-diagonal L_vor^{-1}, L_T^{-1},
     // and L_div zonal advection within the bounded total-wavenumber Schur block
-    // and cfg_.precond_max_bytes budget).
+    // and cfg_.precond_max_bytes budget), equilibrated with per-block diagonal
+    // row/column scales D_r * S * D_c.
     static constexpr int kDefaultSchurCutoff = 20;
     int m_schur_ = 0;
     int n_schur_ = 0;
@@ -248,6 +250,8 @@ private:
     std::vector<std::size_t> schur_piv_offset_;  // length m_schur_ + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
+    std::vector<double> schur_row_scale_;        // length spiv_tot (D_r per m)
+    std::vector<double> schur_col_scale_;        // length spiv_tot (D_c per m)
 
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec).
     static constexpr int kApplyTile = 64;
@@ -313,6 +317,7 @@ private:
         std::vector<cdouble> v0;
         std::vector<cdouble> t0;
         std::vector<cdouble> z_tmp;
+        std::vector<cdouble> srhs_d;
         std::vector<cfloat> srhs;
         std::vector<cfloat> stmp;
     };
