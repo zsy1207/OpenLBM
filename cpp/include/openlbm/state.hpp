@@ -34,6 +34,7 @@ struct Config {
     int num_threads = 0;
     bool allow_aliased_grid = false;
 
+    void populate_default_damping();
     static Config make_default(int truncation, int nlev);
 };
 
