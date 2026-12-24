@@ -27,6 +27,10 @@ public:
     static constexpr int kScalarBatch = 8;
 
     OPENLBM_API explicit SpectralTransform(const Grid& grid);
+    OPENLBM_API SpectralTransform(const SpectralTransform& other);
+    OPENLBM_API SpectralTransform(SpectralTransform&& other) noexcept;
+    SpectralTransform& operator=(const SpectralTransform&) = delete;
+    SpectralTransform& operator=(SpectralTransform&&) = delete;
     OPENLBM_API ~SpectralTransform();
 
     // 2D scalar transforms:

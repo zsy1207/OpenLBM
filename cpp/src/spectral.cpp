@@ -741,6 +741,52 @@ inline SpectralTransform::ThreadScratch* get_bound_scratch(
 }
 }  // namespace
 
+SpectralTransform::SpectralTransform(const SpectralTransform& other)
+    : grid_(other.grid_),
+      T_(other.T_),
+      nlat_(other.nlat_),
+      nh_(other.nh_),
+      nlon_(other.nlon_),
+      stage_tw_re_(other.stage_tw_re_),
+      stage_tw_im_(other.stage_tw_im_),
+      even_offset_(other.even_offset_),
+      odd_offset_(other.odd_offset_),
+      even_count_(other.even_count_),
+      odd_count_(other.odd_count_),
+      P_even_(other.P_even_),
+      P_odd_(other.P_odd_),
+      H_even_(other.H_even_),
+      H_odd_(other.H_odd_),
+      w_half_nh_(other.w_half_nh_),
+      w_vec_nh_(other.w_vec_nh_),
+      inv_a_cos_nh_(other.inv_a_cos_nh_),
+      owned_scratch_(),
+      free_scratch_(),
+      scratch_mutex_() {}
+
+SpectralTransform::SpectralTransform(SpectralTransform&& other) noexcept
+    : grid_(other.grid_),
+      T_(other.T_),
+      nlat_(other.nlat_),
+      nh_(other.nh_),
+      nlon_(other.nlon_),
+      stage_tw_re_(std::move(other.stage_tw_re_)),
+      stage_tw_im_(std::move(other.stage_tw_im_)),
+      even_offset_(std::move(other.even_offset_)),
+      odd_offset_(std::move(other.odd_offset_)),
+      even_count_(std::move(other.even_count_)),
+      odd_count_(std::move(other.odd_count_)),
+      P_even_(std::move(other.P_even_)),
+      P_odd_(std::move(other.P_odd_)),
+      H_even_(std::move(other.H_even_)),
+      H_odd_(std::move(other.H_odd_)),
+      w_half_nh_(std::move(other.w_half_nh_)),
+      w_vec_nh_(std::move(other.w_vec_nh_)),
+      inv_a_cos_nh_(std::move(other.inv_a_cos_nh_)),
+      owned_scratch_(),
+      free_scratch_(),
+      scratch_mutex_() {}
+
 SpectralTransform::~SpectralTransform() = default;
 
 int SpectralTransform::active_team_size(int work_items) noexcept {

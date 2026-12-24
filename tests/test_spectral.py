@@ -870,9 +870,16 @@ def test_spectral_header_downstream_compile(tmp_path: Path) -> None:
     # 1. Standalone downstream inclusion of openlbm/spectral.hpp without any PRIVATE defs.
     (src_dir / "downstream_spectral.cpp").write_text(
         r"""
+#include <type_traits>
+
 #include "openlbm/spectral.hpp"
 
 static_assert(sizeof(openlbm::SpectralTransform) > 0);
+static_assert(std::is_copy_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_nothrow_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(!std::is_copy_assignable_v<openlbm::SpectralTransform>);
+static_assert(!std::is_move_assignable_v<openlbm::SpectralTransform>);
 
 void openlbm_downstream_spectral_signatures(
     const openlbm::SpectralTransform& spec,

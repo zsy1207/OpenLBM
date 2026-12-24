@@ -223,6 +223,8 @@ endif()
         """#include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "openlbm/grid.hpp"
@@ -230,6 +232,12 @@ endif()
 #include "openlbm/portability.hpp"
 #include "openlbm/solver.hpp"
 #include "openlbm/spectral.hpp"
+
+static_assert(std::is_copy_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_nothrow_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(!std::is_copy_assignable_v<openlbm::SpectralTransform>);
+static_assert(!std::is_move_assignable_v<openlbm::SpectralTransform>);
 
 #if defined(_MSC_VER) && defined(__restrict__)
 #error "External MSVC consumer must not inherit PRIVATE __restrict__ definition"
@@ -272,6 +280,7 @@ int main() {
         cfg.p_ref
     );
     SpectralTransform spec(grid);
+    const std::size_t cold_bytes = spec.memory_bytes();
 
     const std::size_t ngrid2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     std::vector<double> field(ngrid2d, 0.0);
@@ -292,6 +301,40 @@ int main() {
     for (std::size_t i = 0; i < ngrid2d; ++i) {
         if (std::abs(roundtrip[i] - scaled[i]) > 1e-12) {
             std::cerr << "Roundtrip mismatch at " << i << ": " << roundtrip[i] << " vs " << scaled[i] << "\\n";
+            return 1;
+        }
+    }
+
+    // Verify copied and moved SpectralTransform instances link cleanly, start with
+    // independent empty scratch pools, and match the original numerically.
+    SpectralTransform spec_copy(spec);
+    if (spec_copy.memory_bytes() != cold_bytes) {
+        std::cerr << "Copied SpectralTransform did not start with empty scratch pool\\n";
+        return 1;
+    }
+    std::vector<double> spec_buf_copy(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> roundtrip_copy(ngrid2d, 0.0);
+    spec_copy.g2s_2d(scaled.data(), spec_buf_copy.data());
+    spec_copy.s2g_2d(spec_buf_copy.data(), roundtrip_copy.data());
+    for (std::size_t i = 0; i < ngrid2d; ++i) {
+        if (std::abs(roundtrip_copy[i] - roundtrip[i]) > 1e-15) {
+            std::cerr << "Copy parity mismatch at " << i << "\\n";
+            return 1;
+        }
+    }
+
+    SpectralTransform spec_moved(std::move(spec_copy));
+    if (spec_moved.memory_bytes() != cold_bytes) {
+        std::cerr << "Moved SpectralTransform did not start with empty scratch pool\\n";
+        return 1;
+    }
+    std::vector<double> spec_buf_moved(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> roundtrip_moved(ngrid2d, 0.0);
+    spec_moved.g2s_2d(scaled.data(), spec_buf_moved.data());
+    spec_moved.s2g_2d(spec_buf_moved.data(), roundtrip_moved.data());
+    for (std::size_t i = 0; i < ngrid2d; ++i) {
+        if (std::abs(roundtrip_moved[i] - roundtrip[i]) > 1e-15) {
+            std::cerr << "Move parity mismatch at " << i << "\\n";
             return 1;
         }
     }
