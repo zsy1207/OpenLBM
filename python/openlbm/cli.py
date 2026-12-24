@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from . import __version__
 from .io import is_grib_path, read_grib, read_netcdf, write_grib, write_netcdf
 from .model import DryLBM
+
+
+def _positive_finite_float(value: str) -> float:
+    try:
+        val = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite positive number, got {value!r}")
+    return val
 
 
 def _read_any(path: Path):
@@ -78,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     p_solve = sub.add_parser("solve", help="Solve steady linear response L(x) + f = 0")
     _add_model_run_args(p_solve)
     p_solve.add_argument("--solver", choices=["gmres", "bicgstab"], default="gmres")
-    p_solve.add_argument("--tol", type=float, default=1e-8)
+    p_solve.add_argument("--tol", type=_positive_finite_float, default=1e-8)
     p_solve.add_argument("--max-iter", type=int, default=200)
     p_solve.add_argument("--restart", type=int, default=30, help="GMRES Krylov restart size")
     p_solve.add_argument(
@@ -90,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
     _add_model_run_args(p_int)
-    p_int.add_argument("--dt", type=float, default=1800.0, help="Time step [s]")
+    p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=int, default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
 
