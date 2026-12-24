@@ -11,9 +11,9 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
-import tempfile
+import secrets
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -693,6 +693,22 @@ def _get_eccodes() -> _EccodesLib:
     return _ECCODES_SINGLETON
 
 
+_MAX_TEMP_ATTEMPTS = 1000
+
+
+def _open_exclusive_temp_file(out_path: Path) -> Tuple[Path, BinaryIO]:
+    """Create a randomized sibling temp file exclusively with umask permissions."""
+    for _ in range(_MAX_TEMP_ATTEMPTS):
+        candidate = out_path.with_name(f".{out_path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            return candidate, open(candidate, "xb")
+        except FileExistsError:
+            continue
+    raise FileExistsError(
+        f"Could not create an exclusive temporary file in {out_path.parent}"
+    )
+
+
 def write_grib(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
@@ -786,14 +802,8 @@ def write_grib(
                 )
         ec.set_long(h, "jScansPositively", 1 if lat_arr[-1] > lat_arr[0] else 0)
 
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=out_path.parent,
-            prefix=f".{out_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fout:
-            tmp_path = Path(fout.name)
+        tmp_path, fout = _open_exclusive_temp_file(out_path)
+        with fout:
             for name, a in validated:
                 discipline, category, number = FIELD_META[name]["grib2"]
                 ec.set_long(h, "discipline", discipline)

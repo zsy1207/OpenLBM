@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -308,4 +309,71 @@ def test_write_grib_cleans_up_temp_file_on_error(
     assert {p.name for p in tmp_io_dir.iterdir()} == {
         canary.name,
         preexisting_symlink.name,
+    }
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize(
+    ("mask", "expected_mode"),
+    [
+        (0o022, 0o644),
+        (0o002, 0o664),
+        (0o027, 0o640),
+        (0o077, 0o600),
+    ],
+)
+def test_write_grib_preserves_umask_permissions(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mask: int,
+    expected_mode: int,
+) -> None:
+    """Normal new-file creation in write_grib honors the active process umask."""
+    stub = _StubEccodesLib()
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"out_{mask:03o}.grib2"
+    old_mask = os.umask(mask)
+    try:
+        written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+def test_write_grib_retries_on_temp_name_collision_with_symlink(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exclusive creation refuses to follow a colliding temp symlink and retries."""
+    stub = _StubEccodesLib()
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    colliding_symlink = tmp_io_dir / f".{out_path.name}.deadbeefcafebabe.tmp"
+    os.symlink(canary, colliding_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert colliding_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
     }
