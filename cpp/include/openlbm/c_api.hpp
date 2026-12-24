@@ -126,6 +126,24 @@ int openlbm_get_damping_profiles(
     double* newtonian_T
 );
 
+/**
+ * Populate Watanabe & Kimoto (2000) linear damping profiles [s^-1] and
+ * biharmonic diffusion e-folding time (21600 s = 6 h) for a vertical grid of
+ * length nlev without modifying OpenLBMConfig layout.
+ * - sigma: optional length-nlev sigma levels in (0, 1); NULL uses default sigma levels.
+ * - rayleigh_vor, rayleigh_div, newtonian_T: optional length-nlev output buffers [s^-1].
+ * - hdiff_efold_sec: optional output pointer receiving 21600.0.
+ * Returns 0 on success, -1 on invalid arguments.
+ */
+int openlbm_wk2000_damping_profiles(
+    int nlev,
+    const double* sigma,
+    double* rayleigh_vor,
+    double* rayleigh_div,
+    double* newtonian_T,
+    double* hdiff_efold_sec
+);
+
 /* -------------------------------------------------------------------------
  * Basic state configuration
  * ------------------------------------------------------------------------- */

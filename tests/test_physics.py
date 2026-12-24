@@ -385,3 +385,55 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_wk2000_biharmonic_diffusion_and_rossby_wave_sensitivity() -> None:
+    """Verify WK2000 6h biharmonic diffusion in operator and stronger Rossby wave-train response."""
+    day = 86400.0
+    T = 21
+    nlev = 20
+
+    # 1. Probe wavenumber n=T (m=0, n=T -> index T in vor block) on a resting basic state.
+    # For m=0, n=T vorticity on a resting state, L(vor)_{k,0,T} = -(rayleigh_vor[k] + 1/hdiff_efold_sec) * vor.
+    with DryLBM(truncation=T, nlev=nlev, damping_preset="default") as m_def, DryLBM(
+        truncation=T, nlev=nlev, damping_preset="wk2000"
+    ) as m_wk:
+        m_def.set_basic_state_rest()
+        m_wk.set_basic_state_rest()
+
+        k_free = int(np.argmin(np.abs(m_wk.sigma - 0.30)))
+        mode_idx = k_free * m_wk.nmodes + T  # m=0, n=T vorticity mode at free-tropospheric level
+
+        x = np.zeros(m_wk.state_size, dtype=np.float64)
+        x[mode_idx] = 1.0
+
+        diag_def = -float(m_def.apply_operator(x)[mode_idx])
+        diag_wk = -float(m_wk.apply_operator(x)[mode_idx])
+
+        expected_def = 1.0 / (20.0 * day) + 1.0 / 86400.0
+        expected_wk = 1.0 / (30.0 * day) + 1.0 / 21600.0
+        assert diag_def == pytest.approx(expected_def, rel=1e-10)
+        assert diag_wk == pytest.approx(expected_wk, rel=1e-10)
+
+        # 2. Midlatitude Rossby wave-train damping sensitivity check:
+        # T21L20 35 m/s zonal jet with 2 K/day tropical heating, upper-tropospheric (sigma ~ 0.295, 30N-70N)
+        bs = make_zonal_basic_state(m_def.lat, m_def.lon, m_def.sigma, u_jet_ms=35.0)
+        m_def.set_basic_state(**bs)
+        m_wk.set_basic_state(**bs)
+        Q = make_gill_heating(
+            m_def.lat, m_def.lon, m_def.sigma, lon0_deg=120.0, lat0_deg=0.0, amplitude_k_per_day=2.0
+        )
+
+        res_def = m_def.solve_steady(forcing_T=Q, tol=1e-7, max_iter=500, restart=60)
+        res_wk = m_wk.solve_steady(forcing_T=Q, tol=1e-7, max_iter=500, restart=60)
+        assert res_def["info"].converged, f"Default jet solve did not converge: {res_def['info']}"
+        assert res_wk["info"].converged, f"WK2000 jet solve did not converge: {res_wk['info']}"
+
+        k_295 = int(np.argmin(np.abs(m_def.sigma - 0.295)))
+        lat_mask = (m_def.lat >= 30.0) & (m_def.lat <= 70.0)
+        rms_def = float(np.sqrt(np.mean(res_def["vor"][k_295, lat_mask, :] ** 2)))
+        rms_wk = float(np.sqrt(np.mean(res_wk["vor"][k_295, lat_mask, :] ** 2)))
+        assert rms_wk > 1.2 * rms_def, (
+            f"Expected WK2000 upper-tropospheric Rossby RMS vorticity to exceed default by >20%, "
+            f"got wk2000={rms_wk:.3e} vs default={rms_def:.3e}"
+        )

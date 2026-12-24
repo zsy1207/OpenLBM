@@ -31,15 +31,27 @@ def _open_model(
     truncation: int | None,
     nlev: int,
     num_threads: int,
+    damping_preset: str = "default",
 ) -> DryLBM:
     if basic_state is not None:
         if _is_grib(basic_state):
-            return DryLBM.from_grib(basic_state, truncation=truncation, num_threads=num_threads)
-        return DryLBM.from_netcdf(basic_state, truncation=truncation, num_threads=num_threads)
+            return DryLBM.from_grib(
+                basic_state,
+                truncation=truncation,
+                num_threads=num_threads,
+                damping_preset=damping_preset,
+            )
+        return DryLBM.from_netcdf(
+            basic_state,
+            truncation=truncation,
+            num_threads=num_threads,
+            damping_preset=damping_preset,
+        )
     return DryLBM(
         truncation=21 if truncation is None else truncation,
         nlev=nlev,
         num_threads=num_threads,
+        damping_preset=damping_preset,
     )
 
 
@@ -72,6 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     p_solve.add_argument("--tol", type=float, default=1e-8)
     p_solve.add_argument("--max-iter", type=int, default=200)
     p_solve.add_argument("--restart", type=int, default=30, help="GMRES Krylov restart size")
+    p_solve.add_argument(
+        "--damping-preset",
+        choices=["default", "wk2000"],
+        default="default",
+        help="Linear damping and hyper-diffusion preset (default or wk2000)",
+    )
     p_solve.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
@@ -89,6 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     p_int.add_argument("--dt", type=float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=int, default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
+    p_int.add_argument(
+        "--damping-preset",
+        choices=["default", "wk2000"],
+        default="default",
+        help="Linear damping and hyper-diffusion preset (default or wk2000)",
+    )
     p_int.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
     p_conv = sub.add_parser("convert", help="Convert between NetCDF4 and GRIB2")
@@ -113,7 +137,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "solve":
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+        with _open_model(
+            args.basic_state,
+            args.truncation,
+            args.nlev,
+            args.threads,
+            damping_preset=args.damping_preset,
+        ) as model:
             forcing = model.read_forcing(args.forcing)
             res = model.solve_steady(
                 forcing_vor=forcing["forcing_vor"],
@@ -139,7 +169,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "integrate":
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+        with _open_model(
+            args.basic_state,
+            args.truncation,
+            args.nlev,
+            args.threads,
+            damping_preset=args.damping_preset,
+        ) as model:
             forcing = model.read_forcing(args.forcing)
             res = model.integrate(
                 forcing_vor=forcing["forcing_vor"],

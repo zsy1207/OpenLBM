@@ -69,6 +69,13 @@ class DryLBM:
         Number of longitudes, power of 2 (0 = automatic).
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
+    damping_preset : {"default", "wk2000"}, default "default"
+        Named linear damping and biharmonic diffusion preset. ``"default"``
+        preserves OpenLBM's standard 20-day momentum / 15-day thermal / 24-hour
+        biharmonic defaults; ``"wk2000"`` applies Watanabe & Kimoto (2000)
+        damping (30-day free troposphere, 1/5/15-day PBL, stratospheric sponge,
+        and 6-hour biharmonic diffusion). Explicit damping arguments override
+        the selected preset.
     hdiff_order : int, optional
         Hyper-diffusion order ``p`` in ``-nu * (n(n+1)/a^2)^p``.
     hdiff_efold_sec : float, optional
@@ -89,6 +96,7 @@ class DryLBM:
         nlat: int = 0,
         nlon: int = 0,
         sigma: Optional[np.ndarray] = None,
+        damping_preset: str = "default",
         hdiff_order: Optional[int] = None,
         hdiff_efold_sec: Optional[float] = None,
         rayleigh_vor: Optional[np.ndarray] = None,
@@ -98,6 +106,16 @@ class DryLBM:
         num_threads: int = 0,
         lib_path: Optional[str | Path] = None,
     ) -> None:
+        if not isinstance(damping_preset, str):
+            raise ValueError(
+                f"Unknown damping_preset {damping_preset!r}; expected 'default' or 'wk2000'"
+            )
+        preset = damping_preset.lower()
+        if preset not in ("default", "wk2000"):
+            raise ValueError(
+                f"Unknown damping_preset {damping_preset!r}; expected 'default' or 'wk2000'"
+            )
+
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
         self._handle: Optional[int] = None
@@ -111,10 +129,35 @@ class DryLBM:
 
         # Keep numpy buffers alive during openlbm_create
         _keep = []
+        sigma_ptr = _DOUBLE_P()
         if sigma is not None:
-            a, p = _as_c_double(sigma, (nlev,))
+            a, sigma_ptr = _as_c_double(sigma, (nlev,))
             _keep.append(a)
-            cfg.sigma = p
+            cfg.sigma = sigma_ptr
+
+        if preset == "wk2000":
+            wk_r_vor = np.empty(int(nlev), dtype=np.float64)
+            wk_r_div = np.empty(int(nlev), dtype=np.float64)
+            wk_n_T = np.empty(int(nlev), dtype=np.float64)
+            wk_hdiff = ctypes.c_double(0.0)
+            rc = self._lib.openlbm_wk2000_damping_profiles(
+                int(nlev),
+                sigma_ptr,
+                wk_r_vor.ctypes.data_as(_DOUBLE_P),
+                wk_r_div.ctypes.data_as(_DOUBLE_P),
+                wk_n_T.ctypes.data_as(_DOUBLE_P),
+                ctypes.byref(wk_hdiff),
+            )
+            if rc != 0:
+                raise ValueError(
+                    f"Failed to build wk2000 damping profiles for nlev={nlev}"
+                )
+            _keep.extend([wk_r_vor, wk_r_div, wk_n_T])
+            cfg.rayleigh_vor = wk_r_vor.ctypes.data_as(_DOUBLE_P)
+            cfg.rayleigh_div = wk_r_div.ctypes.data_as(_DOUBLE_P)
+            cfg.newtonian_T = wk_n_T.ctypes.data_as(_DOUBLE_P)
+            cfg.hdiff_efold_sec = wk_hdiff.value
+
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
@@ -149,6 +192,8 @@ class DryLBM:
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
         self.num_threads = int(num_threads)
+        self.damping_preset = preset
+        self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
 
         self.lat = np.empty(self.nlat, dtype=np.float64)
         self.lon = np.empty(self.nlon, dtype=np.float64)

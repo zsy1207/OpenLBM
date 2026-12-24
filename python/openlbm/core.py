@@ -160,6 +160,9 @@ class OpenLBMLib:
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i
 
+        lib.openlbm_wk2000_damping_profiles.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp]
+        lib.openlbm_wk2000_damping_profiles.restype = c_i
+
         # Basic state
         lib.openlbm_set_basic_state_rest.argtypes = [c_vp, c_dp, c_d]
         lib.openlbm_set_basic_state_rest.restype = c_i

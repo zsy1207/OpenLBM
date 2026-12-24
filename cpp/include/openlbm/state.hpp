@@ -34,7 +34,21 @@ struct Config {
     int num_threads = 0;
 
     static Config make_default(int truncation, int nlev);
+    static void apply_wk2000_damping(Config& cfg);
+    static Config make_wk2000(int truncation, int nlev);
 };
+
+/**
+ * Populate Watanabe & Kimoto (2000) linear damping profiles [s^-1] and
+ * biharmonic diffusion e-folding time (21600 s = 6 h) for a given sigma vector.
+ */
+void fill_wk2000_damping_profiles(
+    const std::vector<double>& sigma,
+    std::vector<double>& rayleigh_vor,
+    std::vector<double>& rayleigh_div,
+    std::vector<double>& newtonian_T,
+    double& hdiff_efold_sec
+);
 
 /**
  * Contiguous spectral state vector for dry LBM perturbations:

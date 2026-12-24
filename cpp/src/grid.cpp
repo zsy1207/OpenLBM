@@ -379,10 +379,10 @@ Config Config::make_default(int truncation, int nlev) {
     cfg.nlev = nlev;
     cfg.sigma = default_sigma_levels(nlev);
 
-    // Textbook LBM linear damping profiles (Watanabe & Kimoto 2000):
-    // - Strong PBL friction & thermal damping near surface (sigma > 0.85, ~1 day)
-    // - Weak free-tropospheric damping (~20 days for momentum, ~15 days for T)
-    // - Upper stratospheric sponge layer (sigma < 0.05, ~2 days)
+    // Default OpenLBM linear damping profiles (biharmonic e-folding time 24 h):
+    // - Strong PBL friction & thermal damping near surface (sigma > 0.70, ~1 day at surface)
+    // - Free-tropospheric baseline damping (20 days for momentum, 15 days for T)
+    // - Upper stratospheric sponge layer (sigma < 0.06, ~2 days at top)
     constexpr double kDay = 86400.0;
     cfg.rayleigh_vor.resize(static_cast<std::size_t>(nlev));
     cfg.rayleigh_div.resize(static_cast<std::size_t>(nlev));
@@ -406,6 +406,89 @@ Config Config::make_default(int truncation, int nlev) {
         cfg.newtonian_T[static_cast<std::size_t>(k)] = rate_T;
     }
 
+    return cfg;
+}
+
+void fill_wk2000_damping_profiles(
+    const std::vector<double>& sigma,
+    std::vector<double>& rayleigh_vor,
+    std::vector<double>& rayleigh_div,
+    std::vector<double>& newtonian_T,
+    double& hdiff_efold_sec
+) {
+    if (sigma.empty()) {
+        throw std::invalid_argument("sigma must be non-empty");
+    }
+
+    // Canonical Watanabe & Kimoto (2000, QJRMS) linear damping timescale knots
+    // (sigma, tau_days) sorted from top-of-atmosphere to surface so any vertical
+    // grid (20-level or custom) is mapped smoothly by sigma value:
+    // - Stratospheric sponge at top levels: 0.5 d (sigma <= 0.01) ramping to 30 d by sigma = 0.059
+    // - Free troposphere (0.059 <= sigma <= 0.65): 30 days
+    // - PBL transition: 15 days near sigma = 0.74, 5 days near sigma = 0.83
+    // - Surface PBL (sigma >= 0.899, covering sigma >= 0.9 and L20's 0.89988): 1 day
+    // - Biharmonic hyper-diffusion e-folding time: 6 hours (21600 s)
+    constexpr double kDay = 86400.0;
+    constexpr double kWk2000HdiffEfoldSec = 21600.0;
+    constexpr int kNumKnots = 9;
+    constexpr double kKnotSigma[kNumKnots] = {
+        0.010, 0.025, 0.035, 0.045, 0.059, 0.650, 0.74468, 0.82977, 0.899
+    };
+    constexpr double kKnotTauDays[kNumKnots] = {
+        0.5,   1.0,   5.0,   15.0,  30.0,  30.0,  15.0,    5.0,     1.0
+    };
+
+    const std::size_t nlev = sigma.size();
+    rayleigh_vor.resize(nlev);
+    rayleigh_div.resize(nlev);
+    newtonian_T.resize(nlev);
+
+    for (std::size_t k = 0; k < nlev; ++k) {
+        const double s = sigma[k];
+        if (!std::isfinite(s) || s <= 0.0 || s >= 1.0) {
+            throw std::invalid_argument("sigma values must be finite and in (0, 1)");
+        }
+
+        double tau_days = 0.0;
+        if (s <= kKnotSigma[0]) {
+            tau_days = kKnotTauDays[0];
+        } else if (s >= kKnotSigma[kNumKnots - 1]) {
+            tau_days = kKnotTauDays[kNumKnots - 1];
+        } else {
+            for (int i = 0; i < kNumKnots - 1; ++i) {
+                if (s <= kKnotSigma[i + 1]) {
+                    const double t = (s - kKnotSigma[i]) / (kKnotSigma[i + 1] - kKnotSigma[i]);
+                    tau_days = kKnotTauDays[i] + t * (kKnotTauDays[i + 1] - kKnotTauDays[i]);
+                    break;
+                }
+            }
+        }
+
+        const double rate = 1.0 / (tau_days * kDay);
+        rayleigh_vor[k] = rate;
+        rayleigh_div[k] = rate;
+        newtonian_T[k] = rate;
+    }
+
+    hdiff_efold_sec = kWk2000HdiffEfoldSec;
+}
+
+void Config::apply_wk2000_damping(Config& cfg) {
+    if (cfg.sigma.empty()) {
+        cfg.sigma = default_sigma_levels(cfg.nlev);
+    }
+    fill_wk2000_damping_profiles(
+        cfg.sigma,
+        cfg.rayleigh_vor,
+        cfg.rayleigh_div,
+        cfg.newtonian_T,
+        cfg.hdiff_efold_sec
+    );
+}
+
+Config Config::make_wk2000(int truncation, int nlev) {
+    Config cfg = make_default(truncation, nlev);
+    apply_wk2000_damping(cfg);
     return cfg;
 }
 

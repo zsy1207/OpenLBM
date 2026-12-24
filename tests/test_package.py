@@ -179,3 +179,215 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
     for var in ("u", "v", "T", "ps"):
         assert var in out_data["fields"]
         assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+def test_wk2000_damping_preset_and_default_compatibility() -> None:
+    """Verify 'wk2000' preset profiles and that 'default' remains unchanged."""
+    day = 86400.0
+    with DryLBM(truncation=21, nlev=20) as m_default, DryLBM(
+        truncation=21, nlev=20, damping_preset="default"
+    ) as m_default_explicit, DryLBM(
+        truncation=21, nlev=20, damping_preset="wk2000"
+    ) as m_wk:
+        assert m_default.damping_preset == "default"
+        assert m_default.hdiff_efold_sec == pytest.approx(86400.0)
+        assert m_wk.damping_preset == "wk2000"
+        assert m_wk.hdiff_efold_sec == pytest.approx(21600.0)
+
+        d_def = m_default.get_damping_profiles()
+        d_def_exp = m_default_explicit.get_damping_profiles()
+        d_wk = m_wk.get_damping_profiles()
+        sigma = m_wk.sigma
+
+        # Explicit "default" matches omitted preset identically
+        for key in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+            np.testing.assert_allclose(d_def[key], d_def_exp[key], rtol=0.0, atol=0.0)
+
+        # Default free-tropospheric baselines remain 20-day momentum / 15-day thermal
+        k_free = int(np.argmin(np.abs(sigma - 0.30)))
+        assert d_def["rayleigh_vor"][k_free] == pytest.approx(1.0 / (20.0 * day), rel=1e-12)
+        assert d_def["rayleigh_div"][k_free] == pytest.approx(1.0 / (20.0 * day), rel=1e-12)
+        assert d_def["newtonian_T"][k_free] == pytest.approx(1.0 / (15.0 * day), rel=1e-12)
+
+        # WK2000 applies identical profile to vor, div, and T
+        np.testing.assert_allclose(d_wk["rayleigh_vor"], d_wk["rayleigh_div"], rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(d_wk["rayleigh_vor"], d_wk["newtonian_T"], rtol=0.0, atol=0.0)
+        r = d_wk["rayleigh_vor"]
+
+        # Lowest 4 levels (sigma >= 0.899, covering L20's 0.89988..0.995): 1-day PBL damping
+        for k in range(4):
+            assert r[k] == pytest.approx(1.0 / (1.0 * day), rel=1e-12)
+
+        # Transition levels near sigma = 0.83 (5 days) and sigma = 0.74 (15 days)
+        k_83 = int(np.argmin(np.abs(sigma - 0.83)))
+        k_74 = int(np.argmin(np.abs(sigma - 0.74)))
+        assert r[k_83] == pytest.approx(1.0 / (5.0 * day), rel=1e-12)
+        assert r[k_74] == pytest.approx(1.0 / (15.0 * day), rel=1e-12)
+
+        # Free troposphere (0.06 <= sigma <= 0.65): 30-day damping
+        free_mask = (sigma >= 0.059) & (sigma <= 0.65)
+        assert np.sum(free_mask) >= 8
+        np.testing.assert_allclose(r[free_mask], 1.0 / (30.0 * day), rtol=1e-12)
+
+        # Stratospheric sponge at top levels: much stronger than free troposphere
+        assert r[-1] >= 1.0 / (1.0 * day)
+        assert r[-2] >= 1.0 / (2.0 * day)
+        assert r[-1] > r[-2] > r[k_free]
+
+
+def test_wk2000_damping_preset_overrides_custom_sigma_and_validation() -> None:
+    """Verify overrides take precedence, custom/non-20 sigma grids work, and invalid presets fail."""
+    day = 86400.0
+
+    # Unknown preset raises ValueError
+    with pytest.raises(ValueError, match="damping_preset"):
+        DryLBM(truncation=10, nlev=5, damping_preset="invalid_preset")
+
+    # Non-20-level and custom sigma grid (including ascending order)
+    custom_sigma = np.array([0.008, 0.025, 0.30, 0.74468, 0.82977, 0.90, 0.98], dtype=np.float64)
+    with DryLBM(truncation=10, nlev=len(custom_sigma), sigma=custom_sigma, damping_preset="wk2000") as m:
+        r = m.get_damping_profiles()["rayleigh_vor"]
+        assert m.hdiff_efold_sec == pytest.approx(21600.0)
+        assert r[0] == pytest.approx(1.0 / (0.5 * day), rel=1e-12)
+        assert r[1] == pytest.approx(1.0 / (1.0 * day), rel=1e-12)
+        assert r[2] == pytest.approx(1.0 / (30.0 * day), rel=1e-12)
+        assert r[3] == pytest.approx(1.0 / (15.0 * day), rel=1e-12)
+        assert r[4] == pytest.approx(1.0 / (5.0 * day), rel=1e-12)
+        assert r[5] == pytest.approx(1.0 / (1.0 * day), rel=1e-12)
+        assert r[6] == pytest.approx(1.0 / (1.0 * day), rel=1e-12)
+
+    # Explicit overrides take precedence over wk2000 preset
+    custom_vor = np.full(10, 1.0 / (7.0 * day), dtype=np.float64)
+    custom_div = np.full(10, 1.0 / (9.0 * day), dtype=np.float64)
+    custom_T = np.full(10, 1.0 / (11.0 * day), dtype=np.float64)
+    with DryLBM(
+        truncation=10,
+        nlev=10,
+        damping_preset="wk2000",
+        rayleigh_vor=custom_vor,
+        hdiff_efold_sec=43200.0,
+    ) as m_partial, DryLBM(
+        truncation=10,
+        nlev=10,
+        damping_preset="wk2000",
+    ) as m_ref:
+        assert m_partial.hdiff_efold_sec == pytest.approx(43200.0)
+        d_part = m_partial.get_damping_profiles()
+        d_ref = m_ref.get_damping_profiles()
+        np.testing.assert_allclose(d_part["rayleigh_vor"], custom_vor, rtol=1e-12)
+        np.testing.assert_allclose(d_part["rayleigh_div"], d_ref["rayleigh_div"], rtol=1e-12)
+        np.testing.assert_allclose(d_part["newtonian_T"], d_ref["newtonian_T"], rtol=1e-12)
+
+    with DryLBM(
+        truncation=10,
+        nlev=10,
+        damping_preset="wk2000",
+        rayleigh_vor=custom_vor,
+        rayleigh_div=custom_div,
+        newtonian_T=custom_T,
+    ) as m_all:
+        assert m_all.hdiff_efold_sec == pytest.approx(21600.0)
+        d_all = m_all.get_damping_profiles()
+        np.testing.assert_allclose(d_all["rayleigh_vor"], custom_vor, rtol=1e-12)
+        np.testing.assert_allclose(d_all["rayleigh_div"], custom_div, rtol=1e-12)
+        np.testing.assert_allclose(d_all["newtonian_T"], custom_T, rtol=1e-12)
+
+
+def test_wk2000_damping_preset_from_netcdf_xarray_and_cli(tmp_io_dir) -> None:
+    """Verify damping_preset forwards through from_netcdf, from_xarray, and CLI solve/integrate."""
+    import shutil
+    import subprocess
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm.io import read_netcdf, write_netcdf
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**bs)
+        nc_bs = tmp_io_dir / "bs_t10l5.nc"
+        model.to_netcdf(nc_bs)
+        ds = model.to_xarray()
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_wk_t10l5.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    with DryLBM.from_netcdf(nc_bs, truncation=10, damping_preset="wk2000") as m_nc, DryLBM.from_xarray(
+        ds, truncation=10, damping_preset="wk2000"
+    ) as m_xr, DryLBM(truncation=10, nlev=5, damping_preset="wk2000") as m_direct:
+        assert m_nc.damping_preset == "wk2000"
+        assert m_nc.hdiff_efold_sec == pytest.approx(21600.0)
+        assert m_xr.damping_preset == "wk2000"
+        assert m_xr.hdiff_efold_sec == pytest.approx(21600.0)
+        np.testing.assert_allclose(
+            m_nc.get_damping_profiles()["rayleigh_vor"],
+            m_direct.get_damping_profiles()["rayleigh_vor"],
+            rtol=1e-12,
+        )
+        np.testing.assert_allclose(
+            m_xr.get_damping_profiles()["rayleigh_vor"],
+            m_direct.get_damping_profiles()["rayleigh_vor"],
+            rtol=1e-12,
+        )
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    out_solve_def = tmp_io_dir / "solve_def.nc"
+    out_solve_wk = tmp_io_dir / "solve_wk.nc"
+    out_int_wk = tmp_io_dir / "int_wk.nc"
+
+    for preset, out_path in (("default", out_solve_def), ("wk2000", out_solve_wk)):
+        proc = subprocess.run(
+            [
+                cli,
+                "solve",
+                "-T",
+                "10",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--damping-preset",
+                preset,
+                "--tol",
+                "1e-8",
+                "--max-iter",
+                "300",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"openlbm solve ({preset}) failed: {proc.stderr}\n{proc.stdout}"
+        assert "converged=True" in proc.stdout
+
+    # WK2000 steady solution must differ from default due to different damping timescales
+    u_def = read_netcdf(out_solve_def)["fields"]["u"]
+    u_wk = read_netcdf(out_solve_wk)["fields"]["u"]
+    assert not np.allclose(u_def, u_wk, rtol=1e-2)
+
+    proc_int = subprocess.run(
+        [
+            cli,
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_int_wk),
+            "--damping-preset",
+            "wk2000",
+            "--dt",
+            "1800",
+            "--nsteps",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_int.returncode == 0, f"openlbm integrate (wk2000) failed: {proc_int.stderr}\n{proc_int.stdout}"
+    assert out_int_wk.exists() and out_int_wk.stat().st_size > 0
