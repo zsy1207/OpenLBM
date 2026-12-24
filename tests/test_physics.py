@@ -589,3 +589,51 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     assert proc_fb.returncode == 0, (
         f"T42L20 OOM chunk-fallback regression failed:\nstdout:\n{proc_fb.stdout}\nstderr:\n{proc_fb.stderr}"
     )
+
+
+def test_gmres_restart_contract_convergence_3d_t16l8() -> None:
+    """Verify GMRES preserves convergence across low and high restart values on a nonzonal T16L8 3D basic state."""
+    with DryLBM(truncation=16, nlev=8, num_threads=1) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=45.0)
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        vert = np.exp(-0.5 * ((model.sigma - 0.30) / 0.20) ** 2)[:, None, None]
+        bs["u"] = np.ascontiguousarray(
+            bs["u"] + 12.0 * vert * (np.sin(2.0 * lat_rad)[None, :, None] ** 2) * np.cos(2.0 * lon_rad)[None, None, :],
+            dtype=np.float64,
+        )
+        bs["v"] = np.ascontiguousarray(
+            bs["v"] + 6.0 * vert * (np.cos(lat_rad)[None, :, None] ** 2) * np.sin(2.0 * lon_rad)[None, None, :],
+            dtype=np.float64,
+        )
+        model.set_basic_state(**bs)
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_spec = model.state_grid_to_spec(T=Q)
+        f_norm = float(np.linalg.norm(f_spec))
+
+        solutions: dict[int, np.ndarray] = {}
+        for restart in (5, 30, 60):
+            x_spec, info = model.solve_steady_spec(
+                f_spec, tol=1e-8, max_iter=300, restart=restart, solver=SolverType.GMRES
+            )
+            true_rel_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / f_norm)
+            assert info.converged, (
+                f"T16L8 3D GMRES with restart={restart} failed to converge: "
+                f"iters={info.iterations}, true_rel_res={true_rel_res:.3e}"
+            )
+            assert info.iterations <= 300
+            assert true_rel_res <= 1e-8, (
+                f"T16L8 3D GMRES direct residual too high for restart={restart}: {true_rel_res:.3e}"
+            )
+            solutions[restart] = x_spec
+
+        ref = solutions[60]
+        ref_norm = float(np.linalg.norm(ref))
+        for restart in (5, 30):
+            rel_diff = float(np.linalg.norm(solutions[restart] - ref) / ref_norm)
+            assert rel_diff < 1e-6, (
+                f"T16L8 3D GMRES solution mismatch between restart={restart} and restart=60: "
+                f"rel_diff={rel_diff:.3e}"
+            )
+

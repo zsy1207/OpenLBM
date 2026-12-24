@@ -598,29 +598,14 @@ void solve_gmres(
     }
 
     const int m_init = restart;
-    // Bounded adaptive subspace cap for stagnation-aware Arnoldi continuation:
-    // Start capped at min(160 MiB, 3 * m_init) so LGMRES restarts recycle error
-    // vectors before basis memory bloats. If an outer restart cycle stagnates
-    // (residual reduction < 4x), relax adaptively up to min(320 MiB, 6 * m_init)
-    // to guarantee convergence on strongly non-normal 3D basic states.
-    const std::size_t col_stride = checked_align_up(N, kAlignDoubles);
-    const std::size_t col_bytes = checked_mul_size(col_stride, sizeof(double));
-    const std::size_t max_cols_160 = (160ULL << 20) / col_bytes;
-    const std::size_t max_cols_320 = (320ULL << 20) / col_bytes;
-    const int m_mem_soft = (max_cols_160 >= 1)
-        ? static_cast<int>(std::min<std::size_t>(max_cols_160, static_cast<std::size_t>(max_iter)))
-        : 1;
-    const int m_mem_hard = (max_cols_320 >= 1)
-        ? static_cast<int>(std::min<std::size_t>(max_cols_320, static_cast<std::size_t>(max_iter)))
-        : 1;
-    const int m_3x_cap = static_cast<int>(
-        std::min<std::size_t>(static_cast<std::size_t>(max_iter), 3ULL * static_cast<std::size_t>(m_init))
+    // Memory-bounded maximum subspace for stagnation-aware lazy Arnoldi continuation
+    // (~640 MiB cap for V; slabs are allocated lazily in bounded chunks only when needed).
+    const std::size_t vec_bytes = std::max<std::size_t>(1, checked_mul_size(N, sizeof(double)));
+    const std::size_t max_cols_640 = (640ULL << 20) / vec_bytes;
+    const int m_mem_cap = static_cast<int>(
+        std::min<std::size_t>(max_cols_640, static_cast<std::size_t>(max_iter))
     );
-    const int m_6x_cap = static_cast<int>(
-        std::min<std::size_t>(static_cast<std::size_t>(max_iter), 6ULL * static_cast<std::size_t>(m_init))
-    );
-    int m_cap = std::min(max_iter, std::max(m_init, std::min(m_mem_soft, m_3x_cap)));
-    const int m_hard_cap = std::min(max_iter, std::max(m_cap, std::min(m_mem_hard, m_6x_cap)));
+    const int m_cap = std::min(max_iter, std::max(m_init, m_mem_cap));
 
     // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
     // (Baker, Jessup & Manteuffel 2005).
@@ -638,10 +623,10 @@ void solve_gmres(
     std::vector<double> tile_sq0(nblk);
     std::vector<double> tile_sq(nblk);
 
-    // Slab-allocated 64-byte aligned contiguous Arnoldi basis V[0..m_hard_cap-1].
+    // Slab-allocated 64-byte aligned contiguous Arnoldi basis V[0..m_cap-1].
     // Chunk width is bounded independently of m_init (<= kMaxSlabCols and <= kMaxSlabBytes)
     // with automatic fallback to smaller chunks on allocation failure.
-    SlabBasis V(N, m_init, m_hard_cap);
+    SlabBasis V(N, m_init, m_cap);
 
     std::vector<std::vector<double>> Z_aug;
     std::vector<std::vector<double>> W_aug;
@@ -661,7 +646,6 @@ void solve_gmres(
     bool has_fresh_r = false;
     double abs_res = b_norm;
     double rel_res = 1.0;
-    double prev_cycle_beta = -1.0;
 
     while (total_iter < max_iter && !converged) {
         if (total_iter == 0) {
@@ -682,13 +666,6 @@ void solve_gmres(
                 break;
             }
         }
-
-        // If the previous restart cycle stagnated at m_cap (did not reduce beta by >= 50x),
-        // relax m_cap to m_hard_cap so strongly non-normal 3D problems converge within max_iter.
-        if (prev_cycle_beta > 0.0 && beta > 0.02 * prev_cycle_beta && m_cap < m_hard_cap) {
-            m_cap = m_hard_cap;
-        }
-        prev_cycle_beta = beta;
 
         std::copy(r.begin(), r.end(), r_prev.begin());
         const double inv_beta = 1.0 / beta;
