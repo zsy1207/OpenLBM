@@ -298,6 +298,55 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
         assert np.all(np.isfinite(out_data["fields"][var]))
 
 
+def test_cli_integrate_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and dispatches NetCDF4 and GRIB2 output."""
+    import shutil
+    import subprocess
+    from conftest import make_gill_heating
+    from openlbm.io import read_grib, read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_t10l5.nc"
+        out_nc = tmp_io_dir / "integrated_t10l5.nc"
+        out_grib = tmp_io_dir / "integrated_t10l5.grib2"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    for out_path, reader in ((out_nc, read_netcdf), (out_grib, read_grib)):
+        proc = subprocess.run(
+            [
+                cli,
+                "integrate",
+                "-T",
+                "10",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                "--scheme",
+                "semi_implicit",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
+        assert "Integrated T10L5 (semi_implicit" in proc.stdout
+        assert out_path.exists() and out_path.stat().st_size > 0
+        out_data = reader(out_path)
+        for var in ("u", "v", "T", "ps"):
+            assert var in out_data["fields"]
+            assert np.all(np.isfinite(out_data["fields"][var]))
+
+
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     """Verify `openlbm solve` exit codes and stderr warnings on non-convergence and convergence."""
     import shutil
@@ -907,4 +956,3 @@ def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
     assert len(sdist_wheels) == 1
     with zipfile.ZipFile(sdist_wheels[0]) as zf:
         assert "openlbm/libopenlbm.so" in zf.namelist()
-
