@@ -20,7 +20,7 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-}  // namespace
+} // namespace
 
 int main() {
     using namespace openlbm;
@@ -29,19 +29,8 @@ int main() {
     const std::vector<double> default_sigma = default_sigma_levels(cfg.nlev);
     CHECK(default_sigma.size() == static_cast<std::size_t>(cfg.nlev));
 
-    Grid grid = Grid::create(
-        cfg.truncation,
-        cfg.nlat,
-        cfg.nlon,
-        cfg.nlev,
-        cfg.sigma.data(),
-        cfg.radius,
-        cfg.omega,
-        cfg.gravity,
-        cfg.r_gas,
-        cfg.cp,
-        cfg.p_ref
-    );
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     CHECK(grid.memory_bytes() > 0);
 
     SpectralTransform spec(grid);
@@ -167,17 +156,8 @@ int main() {
 
     State x_int(grid);
     OpenLBMSolveInfo info_int{};
-    integrate_time(
-        grid,
-        op,
-        nullptr,
-        f.data.data(),
-        1800.0,
-        2,
-        OPENLBM_SCHEME_SEMI_IMPLICIT,
-        x_int.data.data(),
-        &info_int
-    );
+    integrate_time(grid, op, nullptr, f.data.data(), 1800.0, 2, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                   x_int.data.data(), &info_int);
     CHECK(info_int.converged == 1);
     CHECK(info_int.iterations == 2);
 

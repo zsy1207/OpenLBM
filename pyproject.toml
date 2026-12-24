@@ -19,7 +19,7 @@ dependencies = [
 xarray = ["xarray>=2023.1"]
 # GRIB2 I/O delegates to the official cross-platform eccodes Python package.
 grib = ["eccodes>=1.5"]
-dev = ["pytest>=7.0", "scipy>=1.10", "ruff>=0.9", "pre-commit>=3.7"]
+dev = ["pytest>=7.0", "scipy>=1.10", "ruff==0.17.6", "pre-commit>=3.7"]
 
 [project.scripts]
 openlbm = "openlbm.cli:main"

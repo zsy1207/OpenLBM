@@ -94,10 +94,10 @@ Ruff is configured in `pyproject.toml` (`[tool.ruff]` and `[tool.ruff.lint]`) wi
 
 ```bash
 # Verify C++ formatting (included in `make format-check`)
-clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.cpp
+clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.cpp tests/*.cpp
 
-# Auto-format C++ headers and sources (included in `make format`)
-clang-format -i cpp/include/openlbm/*.hpp cpp/src/*.cpp
+# Auto-format C++ headers, sources, and C++ tests (included in `make format`)
+clang-format -i cpp/include/openlbm/*.hpp cpp/src/*.cpp tests/*.cpp
 ```
 
 C++ formatting rules are defined in `.clang-format` at the repository root.

@@ -39,4 +39,4 @@ jobs:
         run: ruff format --check python tests benchmarks
 
       - name: Check C++ formatting with clang-format
-        run: clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.cpp
+        run: clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.cpp tests/*.cpp

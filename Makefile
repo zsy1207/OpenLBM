@@ -6,12 +6,14 @@ CMAKE_BUILD_TYPE    ?= Release
 OPENLBM_NATIVE_ARCH ?= OFF
 CMAKE_ARGS          ?=
 
-SRCS := cpp/src/grid.cpp \
-        cpp/src/spectral.cpp \
-        cpp/src/operator.cpp \
-        cpp/src/solver.cpp \
-        cpp/src/c_api.cpp
-HDRS := $(wildcard cpp/include/openlbm/*.hpp)
+SRCS      := cpp/src/grid.cpp \
+             cpp/src/spectral.cpp \
+             cpp/src/operator.cpp \
+             cpp/src/solver.cpp \
+             cpp/src/c_api.cpp
+HDRS      := $(wildcard cpp/include/openlbm/*.hpp)
+TEST_SRCS := $(wildcard tests/*.cpp)
+CPP_FILES := $(HDRS) $(SRCS) $(TEST_SRCS)
 
 PY_DIRS      := python tests benchmarks
 RUFF         ?= ruff
@@ -39,8 +41,8 @@ lint:
 
 format:
 	$(RUFF) format $(PY_DIRS)
-	$(CLANG_FORMAT) -i $(HDRS) $(SRCS)
+	$(CLANG_FORMAT) -i $(CPP_FILES)
 
 format-check:
 	$(RUFF) format --check $(PY_DIRS)
-	$(CLANG_FORMAT) --dry-run --Werror $(HDRS) $(SRCS)
+	$(CLANG_FORMAT) --dry-run --Werror $(CPP_FILES)

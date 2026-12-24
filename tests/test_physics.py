@@ -252,8 +252,8 @@ def test_gill_tropical_heating_response() -> None:
         k_lower = int(np.argmin(np.abs(model.sigma - 0.85)))
         k_mid = int(np.argmin(np.abs(model.sigma - 0.50)))
 
-        # 1. Baroclinic overturning over heating:
-        # lower-level convergence (<0), upper-level divergence (>0)
+        # 1. Baroclinic overturning over heating: lower-level convergence (<0),
+        #    upper-level divergence (>0)
         div_lower = float(np.mean(div[k_lower, eq_mask, i_heat]))
         div_upper = float(np.mean(div[k_upper, eq_mask, i_heat]))
         assert div_lower < 0.0, (
@@ -281,24 +281,24 @@ def test_gill_tropical_heating_response() -> None:
             f"Expected upper-level easterlies west of heating, got {u_upper_west:.3f} m/s"
         )
 
-        # 3. Equatorial symmetry: symmetric heating on resting state
-        # -> symmetric u, T, ps across equator
+        # 3. Equatorial symmetry: symmetric heating on resting state -> symmetric u, T, ps
+        #    across equator
         np.testing.assert_allclose(u, u[:, ::-1, :], rtol=1e-4, atol=1e-5)
         np.testing.assert_allclose(T, T[:, ::-1, :], rtol=1e-4, atol=1e-5)
         np.testing.assert_allclose(ps, ps[::-1, :], rtol=1e-4, atol=1e-3)
         # Meridional wind v must be antisymmetric across the equator
         np.testing.assert_allclose(res["v"], -res["v"][:, ::-1, :], rtol=1e-4, atol=1e-5)
 
-        # 4. Warm tropospheric temperature anomaly and negative surface pressure
-        # anomaly near heating
+        # 4. Warm tropospheric temperature anomaly and negative surface pressure anomaly
+        #    near heating
         T_mid_heat = float(np.mean(T[k_mid, eq_mask, i_heat]))
         ps_heat = float(np.mean(ps[eq_mask, i_heat]))
         assert T_mid_heat > 0.0, f"Expected warm mid-tropospheric response, got {T_mid_heat:.3f} K"
         assert ps_heat < 0.0, f"Expected surface low near equatorial heating, got {ps_heat:.3f} Pa"
 
         # 5. Twin off-equatorial Rossby gyres west of heating (peaking around |lat| ~ 8-20 deg):
-        # Upper-level anticyclonic (NH vor < 0, SH vor > 0) and
-        # lower-level cyclonic (NH vor > 0, SH vor < 0)
+        # Upper-level anticyclonic (NH vor < 0, SH vor > 0) and lower-level cyclonic
+        # (NH vor > 0, SH vor < 0)
         vor = res["vor"]
         nh_gyre = (model.lat >= 5.0) & (model.lat <= 20.0)
         sh_gyre = (model.lat <= -5.0) & (model.lat >= -20.0)
@@ -445,8 +445,8 @@ def test_midlatitude_rossby_wave_train() -> None:
         res = model.solve_steady(forcing_T=Q, tol=1e-8, max_iter=500, restart=60)
         assert res["info"].converged, f"Midlatitude jet solve did not converge: {res['info']}"
 
-        # Inspect upper-tropospheric (~sigma=0.3) meridional wind v
-        # along 30N-55N downstream (140E-320E)
+        # Inspect upper-tropospheric (~sigma=0.3) meridional wind v along 30N-55N
+        # downstream (140E-320E)
         k_up = int(np.argmin(np.abs(model.sigma - 0.30)))
         midlat_mask = (model.lat >= 30.0) & (model.lat <= 55.0)
         downstream_mask = (model.lon >= 140.0) & (model.lon <= 320.0)
@@ -465,7 +465,7 @@ def test_midlatitude_rossby_wave_train() -> None:
 
 
 def test_openmp_thread_determinism() -> None:
-    """Verify 1 vs 4 OpenMP threads produce identical operator and steady-solve results."""
+    """Verify 1 vs 4 OpenMP threads produce identical operator and solve results (< 1e-11)."""
     rng = np.random.default_rng(2026)
     with (
         DryLBM(truncation=21, nlev=10, num_threads=1) as m1,
@@ -500,7 +500,7 @@ def test_openmp_thread_determinism() -> None:
     ],
 )
 def test_custom_sigma_global_mean_temperature_decay_matches_newtonian_T(sigma: np.ndarray) -> None:
-    """Verify global-mean (m=0, n=0) temperature decay matches newtonian_T at each custom sigma."""
+    """Verify global-mean (m=0, n=0) T decay rate matches newtonian_T at each custom sigma level."""
     with DryLBM(truncation=5, nlev=len(sigma), sigma=sigma) as model:
         model.set_basic_state_rest()
         newtonian_T = model.get_damping_profiles()["newtonian_T"]
@@ -664,3 +664,78 @@ def test_solve_steady_zero_damping_no_hyperdiffusion(basic_state: str, zero_fiel
         assert true_res < 1e-6, (
             f"True physical residual too high for {basic_state}/{zero_field}: {true_res:.3e}"
         )
+
+
+def test_basic_state_update_repacks_workspace() -> None:
+    """Updating basic state on an existing operator must re-pack cached padded buffers."""
+    rng = np.random.default_rng(77)
+    with DryLBM(truncation=21, nlev=10) as m_reused, DryLBM(truncation=21, nlev=10) as m_fresh:
+        assert (len(m_reused.lat) * len(m_reused.lon) * 8) % 4096 == 0
+
+        bs1 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=15.0)
+        bs2 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=28.0)
+        # Add 3D wave perturbation to bs2 so all 3D basic-state fields differ
+        lon_rad = np.deg2rad(m_reused.lon)
+        lat_rad = np.deg2rad(m_reused.lat)
+        bs2["u"] = np.ascontiguousarray(bs2["u"] + 3.0 * np.cos(2.0 * lon_rad)[None, None, :])
+        bs2["v"] = np.ascontiguousarray(bs2["v"] + 2.0 * np.sin(2.0 * lon_rad)[None, None, :])
+        bs2["ps"] = np.ascontiguousarray(
+            bs2["ps"] + 300.0 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+        )
+
+        x = rng.standard_normal(m_reused.state_size) * 1e-5
+
+        # Transition: rest -> bs1 -> rest -> bs2 on the same operator instance
+        m_reused.set_basic_state_rest()
+        mem_rest = m_reused.memory_bytes
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs1)
+        mem_non_rest = m_reused.memory_bytes
+        ngrid2d = len(m_reused.lat) * len(m_reused.lon)
+        level_stride = ngrid2d + 8 if (ngrid2d * 8) % 4096 == 0 else ngrid2d
+        # 11 scratch + 8 cached 3D basic-state buffers (one with K+1 half-levels)
+        min_ws_3d_bytes = (19 * m_reused.nlev + 1) * level_stride * 8
+        assert mem_non_rest - mem_rest >= min_ws_3d_bytes
+        out_bs1 = m_reused.apply_operator(x)
+        m_reused.set_basic_state_rest()
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs2)
+        out_reused = m_reused.apply_operator(x)
+
+        m_fresh.set_basic_state(**bs2)
+        out_fresh = m_fresh.apply_operator(x)
+
+        assert not np.array_equal(out_bs1, out_reused)
+        assert np.array_equal(out_reused, out_fresh)
+
+
+def test_non_power_of_two_grid_apply_solve_and_imex() -> None:
+    """Verify apply(), GMRES steady solve, and IMEX steps on a non-4KiB-multiple grid."""
+    rng = np.random.default_rng(99)
+    with DryLBM(truncation=12, nlev=10, nlat=20, nlon=64) as model:
+        ngrid2d = len(model.lat) * len(model.lon)
+        assert (ngrid2d * 8) % 4096 != 0, f"Expected non-4KiB-multiple grid, got ngrid2d={ngrid2d}"
+
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=18.0)
+        model.set_basic_state(**bs)
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        y = rng.standard_normal(model.state_size) * 1e-5
+        lhs = model.apply_operator(1.7 * x - 0.6 * y)
+        rhs = 1.7 * model.apply_operator(x) - 0.6 * model.apply_operator(y)
+        rel_lin = float(np.linalg.norm(lhs - rhs) / np.linalg.norm(rhs))
+        assert rel_lin < 1e-13, f"Linearity error on non-power-of-2 grid: {rel_lin:.3e}"
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        _x_spec, info = model.solve_steady_spec(f_spec, tol=1e-9, max_iter=400, restart=50)
+        assert info.converged and info.rel_residual < 1e-8
+
+        integ = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=10,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        assert np.all(np.isfinite(integ["T"]))
+        assert float(np.max(np.abs(integ["T"]))) > 0.0
