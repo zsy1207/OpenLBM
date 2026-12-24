@@ -256,6 +256,9 @@ private:
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch, std::size_t bytes) const noexcept;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
+    cdouble precond_vor_diag(int m, int n, int k) const noexcept;
+    cdouble precond_div_diag(int m, int n, int k) const noexcept;
+    cdouble precond_temp_diag(int m, int n, int k) const noexcept;
     void swap_state(LinearOperator& other) noexcept;
     std::shared_ptr<const ImexCache> get_imex_lu(double alpha) const;
 };

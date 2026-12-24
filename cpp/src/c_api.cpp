@@ -515,6 +515,12 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
     return "";
 }
 
+#if defined(__has_include)
+#  if __has_include("openlbm_version.hpp")
+#    include "openlbm_version.hpp"
+#  endif
+#endif
+
 #ifndef OPENLBM_VERSION
 #define OPENLBM_VERSION "0.0.0+unknown"
 #endif
