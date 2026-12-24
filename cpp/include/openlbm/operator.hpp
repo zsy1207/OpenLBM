@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
@@ -25,23 +26,23 @@ namespace openlbm {
  */
 class LinearOperator {
 public:
-    LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
+    OPENLBM_API LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
 
     /**
      * Bind a basic state and precompute linear gravity-wave matrices and
      * Coriolis-coupled block-tridiagonal spectral preconditioner LU factorizations.
      * The BasicState must remain alive while this operator is used.
      */
-    void set_basic_state(const BasicState& bs);
+    OPENLBM_API void set_basic_state(const BasicState& bs);
 
     /** Apply L(x) -> y (raw spectral state pointers, length grid.state_size). */
-    void apply(const double* x, double* y) const;
+    OPENLBM_API void apply(const double* x, double* y) const;
 
     /** Apply L(x) -> y (State wrapper). */
-    void apply(const State& x, State& y) const;
+    OPENLBM_API void apply(const State& x, State& y) const;
 
     /** Apply L(x) + f -> y (State wrapper). */
-    void apply_with_forcing(const State& x, const State& f, State& y) const;
+    OPENLBM_API void apply_with_forcing(const State& x, const State& f, State& y) const;
 
     /**
      * Apply exact Coriolis-coupled block-tridiagonal spectral preconditioner z = M^{-1} r
@@ -51,20 +52,20 @@ public:
      * const LinearOperator (each invocation leases an exclusive scratch workspace from
      * an internal pool). Callers must not invoke set_basic_state() concurrently.
      */
-    void apply_preconditioner(const double* r, double* z) const;
-    void apply_preconditioner(const State& r, State& z) const;
+    OPENLBM_API void apply_preconditioner(const double* r, double* z) const;
+    OPENLBM_API void apply_preconditioner(const State& r, State& z) const;
 
     /**
      * Apply only the horizontally-uniform linear gravity-wave + damping
      * reference operator L0(x) -> y (used by IMEX semi-implicit time stepping).
      */
-    void apply_linear_gw(const double* x, double* y) const;
+    OPENLBM_API void apply_linear_gw(const double* x, double* y) const;
 
     /**
      * Solve (I - alpha * L0) x_out = rhs directly per spectral wavenumber
      * (used by IMEX Crank-Nicolson semi-implicit time integration).
      */
-    void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
+    OPENLBM_API void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
     /** Precomputed hyper-diffusion rate [s^-1] for total wavenumber n = 0..T. */
     const std::vector<double>& hdiff_rate() const noexcept { return hdiff_rate_; }
@@ -82,7 +83,7 @@ public:
      * Update Schur-complement wavenumber cutoff (<0 adaptive, 0 pure Thomas, >0 explicit).
      * If a basic state is already bound, rebuilds the preconditioner immediately.
      */
-    void set_precond_schur_max_m(int max_m);
+    OPENLBM_API void set_precond_schur_max_m(int max_m);
 
     /**
      * True when the adaptive default (< 0) capped m_schur_ below T for a non-resting basic state,
@@ -96,10 +97,10 @@ public:
      * Create a temporary full-Schur (m_schur = T) LinearOperator bound to the same basic state,
      * without mutating this operator (preserving const thread-safety).
      */
-    std::unique_ptr<LinearOperator> make_full_schur_clone() const;
+    OPENLBM_API std::unique_ptr<LinearOperator> make_full_schur_clone() const;
 
     /** Approximate heap memory footprint in bytes. */
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 
 private:
     using cdouble = std::complex<double>;

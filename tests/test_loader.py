@@ -21,6 +21,7 @@ import openlbm.core as core
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPORT_HEADER = REPO_ROOT / "cpp" / "include" / "openlbm" / "export.hpp"
 C_API_HEADER = REPO_ROOT / "cpp" / "include" / "openlbm" / "c_api.hpp"
 
 
@@ -41,13 +42,16 @@ def _touch_with_mtime(path: Path, mtime_ns: int) -> Path:
 
 
 def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
+    export_text = EXPORT_HEADER.read_text(encoding="utf-8")
+    assert "#ifndef OPENLBM_API" in export_text
+    assert "OPENLBM_STATIC" in export_text
+    assert "__declspec(dllexport)" in export_text
+    assert "__declspec(dllimport)" in export_text
+    assert '__attribute__((visibility("default")))' in export_text
+    assert "OPENLBM_EXPORTS" in export_text
+    assert "OPENLBM_BUILD_DLL" in export_text
     text = C_API_HEADER.read_text(encoding="utf-8")
-    assert "#ifndef OPENLBM_API" in text
-    assert "__declspec(dllexport)" in text
-    assert "__declspec(dllimport)" in text
-    assert '__attribute__((visibility("default")))' in text
-    assert "OPENLBM_EXPORTS" in text
-    assert "OPENLBM_BUILD_DLL" in text
+    assert '#include "openlbm/export.hpp"' in text
 
     # Find all function declarations starting with a return type and openlbm_*
     all_decls = re.findall(
@@ -472,3 +476,24 @@ def test_openlbmlib_linux_does_not_call_add_dll_directory(
     assert wrapper.path == so_path
     assert wrapper.lib is fake_cdll
     add_mock.assert_not_called()
+
+
+def test_pyproject_configures_windows_delvewheel_repair() -> None:
+    pyproject_path = REPO_ROOT / "pyproject.toml"
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        config = tomllib.loads(text)
+    except ModuleNotFoundError:
+        pytest.skip("tomllib requires Python 3.11+")
+
+    cibw = config["tool"]["cibuildwheel"]
+    win = cibw["windows"]
+    assert "delvewheel" in win["before-build"]
+    repair_cmd = win["repair-wheel-command"]
+    assert "delvewheel repair" in repair_cmd
+    assert "--analyze-existing" in repair_cmd
+    assert "{dest_dir}" in repair_cmd
+    assert "{wheel}" in repair_cmd
+
