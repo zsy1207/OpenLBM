@@ -107,6 +107,12 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
+    subparser.add_argument(
+        "--damping-preset",
+        choices=["default", "experimental_weak_ft"],
+        default="default",
+        help="Linear damping and hyper-diffusion preset (default or experimental_weak_ft)",
+    )
 
 
 def _open_model(
@@ -114,6 +120,7 @@ def _open_model(
     truncation: int | None,
     nlev: int | None,
     num_threads: int,
+    damping_preset: str = "default",
 ) -> DryLBM:
     if basic_state is not None:
         if nlev is not None:
@@ -122,12 +129,23 @@ def _open_model(
                 "vertical levels are taken from the basic state file"
             )
         if is_grib_path(basic_state):
-            return DryLBM.from_grib(basic_state, truncation=truncation, num_threads=num_threads)
-        return DryLBM.from_netcdf(basic_state, truncation=truncation, num_threads=num_threads)
+            return DryLBM.from_grib(
+                basic_state,
+                truncation=truncation,
+                num_threads=num_threads,
+                damping_preset=damping_preset,
+            )
+        return DryLBM.from_netcdf(
+            basic_state,
+            truncation=truncation,
+            num_threads=num_threads,
+            damping_preset=damping_preset,
+        )
     return DryLBM(
         truncation=21 if truncation is None else truncation,
         nlev=20 if nlev is None else nlev,
         num_threads=num_threads,
+        damping_preset=damping_preset,
     )
 
 
@@ -159,7 +177,13 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd in ("solve", "integrate"):
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+        with _open_model(
+            args.basic_state,
+            args.truncation,
+            args.nlev,
+            args.threads,
+            damping_preset=args.damping_preset,
+        ) as model:
             forcing = model.read_forcing(args.forcing)
             if args.cmd == "solve":
                 res = model.solve_steady(

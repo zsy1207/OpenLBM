@@ -7,6 +7,7 @@ import ctypes.util
 import os
 import sys
 import sysconfig
+import threading
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -233,6 +234,9 @@ class OpenLBMLib:
         self.path, self.lib = load_library(lib_path)
         self.has_config_v2: bool = False
         self.has_vertical_grid: bool = False
+        self._experimental_weak_ft_lock = threading.Lock()
+        self._experimental_weak_ft_checked = False
+        self._experimental_weak_ft_fn = None
         self._bind()
 
     def _bind_optional(
@@ -248,6 +252,27 @@ class OpenLBMLib:
         fn.argtypes = argtypes
         fn.restype = restype
         return True
+
+    def get_experimental_weak_ft_damping_profiles_fn(self):
+        """Lazily bind ``openlbm_experimental_weak_ft_damping_profiles`` if exported."""
+        if self._experimental_weak_ft_checked:
+            return self._experimental_weak_ft_fn
+        with self._experimental_weak_ft_lock:
+            if not self._experimental_weak_ft_checked:
+                fn = getattr(self.lib, "openlbm_experimental_weak_ft_damping_profiles", None)
+                if fn is not None:
+                    c_i = ctypes.c_int
+                    c_dp = ctypes.POINTER(ctypes.c_double)
+                    fn.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp]
+                    fn.restype = c_i
+                self._experimental_weak_ft_fn = fn
+                self._experimental_weak_ft_checked = True
+        return self._experimental_weak_ft_fn
+
+    @property
+    def has_experimental_weak_ft_damping(self) -> bool:
+        """Whether the loaded native library exports the experimental weak-FT damping symbol."""
+        return self.get_experimental_weak_ft_damping_profiles_fn() is not None
 
     def _bind(self) -> None:
         lib = self.lib
