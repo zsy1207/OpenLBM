@@ -12,7 +12,15 @@ from typing import Any
 
 import numpy as np
 
-from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
+from .core import (
+    _SIZE_T_MAX,
+    OpenLBMConfig,
+    OpenLBMLib,
+    OpenLBMSolveInfo,
+    SolverType,
+    TimeScheme,
+    get_lib,
+)
 from .io import (
     DEFAULT_MAX_IO_BYTES,
     from_xarray as _from_xarray,
@@ -51,6 +59,15 @@ def _require_int(value: Any, name: str) -> int:
         return operator.index(value)
     except TypeError as exc:
         raise ValueError(f"{name} must be an integer, got {type(value).__name__}") from exc
+
+
+def _validate_positive_limit(value: Any, name: str) -> int | None:
+    if value is None:
+        return None
+    iv = _require_int(value, name)
+    if iv < 1:
+        raise ValueError(f"{name} must be a positive integer or None, got {iv}")
+    return iv
 
 
 def _validate_c_int(value: Any, name: str, *, min_value: int = _INT32_MIN, max_value: int = _INT32_MAX) -> int:
@@ -168,6 +185,22 @@ class DryLBM:
         Extra ``ln(ps)`` damping [s^-1] for ``n >= 1``.
     num_threads : int, default 0
         OpenMP thread count (0 = all available cores).
+    precond_max_bytes : int, optional
+        Memory budget in bytes (integer in ``[1, SIZE_MAX]``; ``None`` uses
+        the native 256 MiB default) for the non-resting zonal-advection and
+        exact ``(D, pi)`` Schur-complement preconditioner LU tables
+        (``Lvor_lu_``, ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``,
+        ``schur_lu_``, ``schur_piv_``). When the cap is exceeded, higher
+        wavenumbers (or the entire zonal-advection preconditioner) fall back
+        to the lightweight Thomas block-tridiagonal preconditioner.
+
+        This cap does **not** bound the baseline Thomas block-tridiagonal
+        tables (``btd_lu_``, ``btd_piv_``, ``btd_sub_``, ``btd_sup_``),
+        gravity-wave/IMEX matrices (``gw_mat_``, ``imex_lu_``, ``imex_piv_``),
+        temporary per-thread build/apply/transform scratch buffers, transient
+        candidate operators allocated during transactional rebuilds, grid or
+        basic-state buffers, or GMRES Arnoldi basis vectors (which have a
+        separate 640 MiB cap).
     """
 
     def __init__(
@@ -192,6 +225,13 @@ class DryLBM:
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
         if hdiff_order is not None:
             hdiff_order = _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
+        pm_val: int | None = None
+        if precond_max_bytes is not None:
+            pm_val = _require_int(precond_max_bytes, "precond_max_bytes")
+            if pm_val < 1 or pm_val > _SIZE_T_MAX:
+                raise ValueError(
+                    f"precond_max_bytes must be a positive integer in [1, {_SIZE_T_MAX}], got {pm_val}"
+                )
 
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
@@ -241,13 +281,6 @@ class DryLBM:
                 raise ValueError(f"pi_damping must be finite and >= 0, got {pi_damping!r}")
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
-        pm_val: Optional[int] = None
-        if precond_max_bytes is not None:
-            pm_val = int(precond_max_bytes)
-            if pm_val <= 0:
-                raise ValueError(
-                    f"precond_max_bytes must be a positive integer, got {precond_max_bytes}"
-                )
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
@@ -684,20 +717,24 @@ class DryLBM:
             raise ValueError(
                 f"Invalid grid dimensions inferred from dataset: nlev={nlev}, nlat={nlat}, nlon={nlon}"
             )
-        if max_nlev is not None and nlev > int(max_nlev):
+        limit_nlev = _validate_positive_limit(max_nlev, "max_nlev")
+        limit_trunc = _validate_positive_limit(max_truncation, "max_truncation")
+        if limit_nlev is not None and nlev > limit_nlev:
             raise ValueError(
-                f"Dataset nlev={nlev} exceeds max_nlev={int(max_nlev)}. "
+                f"Dataset nlev={nlev} exceeds max_nlev={limit_nlev}. "
                 "Pass a larger max_nlev (or max_nlev=None) to override."
             )
         if truncation is None:
             # Standard Gaussian grid rule: T21 -> 32x64, T42 -> 64x128
             truncation = max(1, (2 * nlat - 1) // 3)
+        else:
+            truncation = _require_int(truncation, "truncation")
         if truncation < 1:
             raise ValueError(f"truncation must be >= 1, got {truncation}")
-        if max_truncation is not None and truncation > int(max_truncation):
+        if limit_trunc is not None and truncation > limit_trunc:
             raise ValueError(
                 f"Inferred or requested truncation T={truncation} (from nlat={nlat}) "
-                f"exceeds max_truncation={int(max_truncation)}. "
+                f"exceeds max_truncation={limit_trunc}. "
                 "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."
             )
 
@@ -850,9 +887,11 @@ class DryLBM:
                 f"Invalid grid dimensions inferred from dataset: "
                 f"nlev={nlev_meta}, nlat={nlat_meta}, nlon={nlon_meta}"
             )
-        if max_nlev is not None and nlev_meta > int(max_nlev):
+        limit_nlev = _validate_positive_limit(max_nlev, "max_nlev")
+        limit_trunc = _validate_positive_limit(max_truncation, "max_truncation")
+        if limit_nlev is not None and nlev_meta > limit_nlev:
             raise ValueError(
-                f"Dataset nlev={nlev_meta} exceeds max_nlev={int(max_nlev)}. "
+                f"Dataset nlev={nlev_meta} exceeds max_nlev={limit_nlev}. "
                 "Pass a larger max_nlev (or max_nlev=None) to override."
             )
         eff_trunc = (
@@ -861,10 +900,10 @@ class DryLBM:
         eff_trunc = _require_int(eff_trunc, "truncation")
         if eff_trunc < 1:
             raise ValueError(f"truncation must be >= 1, got {eff_trunc}")
-        if max_truncation is not None and eff_trunc > int(max_truncation):
+        if limit_trunc is not None and eff_trunc > limit_trunc:
             raise ValueError(
                 f"Inferred or requested truncation T={eff_trunc} (from nlat={nlat_meta}) "
-                f"exceeds max_truncation={int(max_truncation)}. "
+                f"exceeds max_truncation={limit_trunc}. "
                 "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."
             )
         _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)

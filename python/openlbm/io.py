@@ -8,6 +8,7 @@ Supports:
 from __future__ import annotations
 
 import importlib
+import operator
 import os
 import secrets
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -33,13 +34,28 @@ DEFAULT_MAX_IO_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_GRIB_MESSAGES: int = 100_000
 
 
-def _validate_max_bytes(max_bytes: int | None) -> int | None:
-    if max_bytes is None:
+def _validate_positive_int_limit(value: Any, name: str) -> int | None:
+    if value is None:
         return None
-    val = int(max_bytes)
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive integer or None, not bool")
+    try:
+        val = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(
+            f"{name} must be a positive integer or None, got {type(value).__name__}"
+        ) from exc
     if val <= 0:
-        raise ValueError(f"max_bytes must be a positive integer or None, got {max_bytes}")
+        raise ValueError(f"{name} must be a positive integer or None, got {val}")
     return val
+
+
+def _validate_max_bytes(max_bytes: int | None) -> int | None:
+    return _validate_positive_int_limit(max_bytes, "max_bytes")
+
+
+def _validate_max_messages(max_messages: int | None) -> int | None:
+    return _validate_positive_int_limit(max_messages, "max_messages")
 
 
 def _checked_float64_bytes(
@@ -908,13 +924,7 @@ def read_grib(
         Maximum number of GRIB messages allowed in the file.
     """
     limit_bytes = _validate_max_bytes(max_bytes)
-    limit_messages: int | None = None
-    if max_messages is not None:
-        limit_messages = int(max_messages)
-        if limit_messages <= 0:
-            raise ValueError(
-                f"max_messages must be a positive integer or None, got {max_messages}"
-            )
+    limit_messages = _validate_max_messages(max_messages)
 
     eccodes = _import_eccodes()
     in_path = Path(path)

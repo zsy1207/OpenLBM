@@ -33,6 +33,10 @@ struct Config {
     std::vector<double> newtonian_T;   // [s^-1], length nlev
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
+    // Budget for persistent non-resting zonal-advection & Schur-complement LU tables
+    // (Lvor_lu_/piv, LT_lu_/piv, CTv_im_, schur_lu_/piv); does not bound baseline
+    // Thomas btd_* tables, gw_mat_/imex_*, temporary scratch, rebuild candidates,
+    // grid/basic-state buffers, or GMRES Arnoldi vectors.
     static constexpr std::size_t kDefaultPrecondMaxBytes = 256ULL << 20;  // 256 MiB
     std::size_t precond_max_bytes = kDefaultPrecondMaxBytes;
 

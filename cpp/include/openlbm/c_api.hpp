@@ -95,6 +95,15 @@ OPENLBM_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
 
 /**
  * Set the preconditioner memory budget in bytes (0 = default 256 MiB).
+ *
+ * Bounds persistent non-resting zonal-advection and Schur-complement LU tables
+ * (Lvor_lu_, Lvor_piv_, LT_lu_, LT_piv_, CTv_im_, schur_lu_, schur_piv_),
+ * falling back to the lightweight Thomas block-tridiagonal preconditioner when
+ * exceeded. Does NOT bound baseline Thomas block-tridiagonal tables (btd_*),
+ * gravity-wave/IMEX matrices (gw_mat_, imex_*), temporary per-thread
+ * build/apply/transform scratch, transactional rebuild candidates, grid or
+ * basic-state buffers, or GMRES Arnoldi basis vectors (separate 640 MiB cap).
+ *
  * If a non-resting basic state is already active, rebuilds the preconditioner
  * under the new budget. Returns 0 on success, -1 on error.
  */

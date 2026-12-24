@@ -70,7 +70,13 @@ public:
     /** Approximate heap memory footprint in bytes. */
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
-    /** Update the preconditioner memory budget (0 = default) and rebuild if active. */
+    /**
+     * Update the memory budget (0 = default 256 MiB) for persistent non-resting
+     * zonal-advection and Schur-complement LU tables (Lvor_lu_/piv, LT_lu_/piv,
+     * CTv_im_, schur_lu_/piv) and rebuild if a non-resting basic state is active.
+     * Does not bound baseline Thomas btd_* tables, gw_mat_/imex_*, temporary
+     * build/apply/transform scratch, or transient transactional rebuild candidates.
+     */
     OPENLBM_API void set_precond_max_bytes(std::size_t max_bytes);
 
 private:

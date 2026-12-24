@@ -4,12 +4,29 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import operator
 import os
 import sys
 import sysconfig
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
+
+_SIZE_T_MAX: int = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
+
+
+def _validate_size_t(value: Any, name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    try:
+        iv = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}") from exc
+    if iv < min_value or iv > _SIZE_T_MAX:
+        raise ValueError(
+            f"{name} must be an integer in [{min_value}, {_SIZE_T_MAX}], got {iv}"
+        )
+    return iv
 
 
 class SolverType(IntEnum):
@@ -204,7 +221,18 @@ class OpenLBMLib:
         return fn
 
     def set_precond_max_bytes(self, handle: int, max_bytes: int) -> int:
-        """Lazily bind and call ``openlbm_set_precond_max_bytes``."""
+        """Lazily bind and call ``openlbm_set_precond_max_bytes``.
+
+        ``max_bytes`` must be an integer in ``[0, SIZE_MAX]`` (``0`` resets to
+        the native 256 MiB default). The cap bounds persistent non-resting
+        zonal-advection and Schur-complement LU tables (``Lvor_lu_``,
+        ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``, ``schur_lu_``,
+        ``schur_piv_``); it does not bound baseline Thomas block-tridiagonal
+        tables, gravity-wave/IMEX matrices, temporary per-thread build/apply
+        scratch, transactional rebuild candidates, grid/basic-state buffers, or
+        GMRES Arnoldi basis vectors.
+        """
+        validated = _validate_size_t(max_bytes, "max_bytes", min_value=0)
         fn = self._set_precond_max_bytes
         if fn is None:
             fn = self._bind_optional(
@@ -219,7 +247,7 @@ class OpenLBMLib:
                     "to configure precond_max_bytes."
                 )
             self._set_precond_max_bytes = fn
-        return int(fn(handle, max_bytes))
+        return int(fn(handle, validated))
 
     def get_precond_max_bytes(self, handle: int) -> int:
         """Lazily bind and call ``openlbm_get_precond_max_bytes``."""

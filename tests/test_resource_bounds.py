@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+from decimal import Decimal
+from fractions import Fraction
 import shutil
 import subprocess
 import sys
@@ -14,8 +16,8 @@ import numpy as np
 import pytest
 
 from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
-from openlbm.core import OpenLBMConfig, OpenLBMLib, get_lib
-from openlbm.io import _eccodes_checked_array
+from openlbm.core import _SIZE_T_MAX, OpenLBMConfig, OpenLBMLib, get_lib
+from openlbm.io import _eccodes_checked_array, from_xarray
 from openlbm.model import MAX_NLEV, MAX_TRUNCATION
 
 
@@ -770,3 +772,137 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
     )
     assert "CAUGHT_SETTER_OOM:" in proc.stdout
     assert "SETTER_REUSE_OK" in proc.stdout
+
+
+def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None:
+    """precond_max_bytes must require an actual integer in [1, SIZE_MAX] (no wraparound)."""
+    size_t_wrap_zero = _SIZE_T_MAX + 1  # 2**(8*sizeof(size_t)); would wrap to 0 in c_size_t
+
+    bad_type_inputs = [
+        True,
+        False,
+        np.bool_(True),
+        1.5,
+        1024.0,
+        float("inf"),
+        float("nan"),
+        Fraction(3, 2),
+        Decimal("1.5"),
+        Decimal("1024"),
+        "1024",
+    ]
+    for bad in bad_type_inputs:
+        with pytest.raises(ValueError, match="precond_max_bytes must be an integer"):
+            DryLBM(truncation=7, nlev=5, num_threads=1, precond_max_bytes=bad)  # type: ignore[arg-type]
+
+    out_of_range_inputs = [
+        0,
+        -1,
+        -1024,
+        size_t_wrap_zero,
+        size_t_wrap_zero + 4096,
+        1 << 128,
+    ]
+    for bad in out_of_range_inputs:
+        with pytest.raises(ValueError, match="precond_max_bytes must be a positive integer"):
+            DryLBM(truncation=7, nlev=5, num_threads=1, precond_max_bytes=bad)
+
+    # Exact upper bound SIZE_MAX and numpy integer types succeed without wrapping to default
+    with DryLBM(truncation=7, nlev=5, num_threads=1, precond_max_bytes=_SIZE_T_MAX) as m:
+        assert m._core.get_precond_max_bytes(m._handle) == _SIZE_T_MAX
+
+        # Low-level OpenLBMLib.set_precond_max_bytes also rejects bool/fractional/overflow
+        for bad in bad_type_inputs:
+            with pytest.raises(ValueError, match="max_bytes must be an integer"):
+                m._core.set_precond_max_bytes(m._handle, bad)  # type: ignore[arg-type]
+        for bad in (-1, size_t_wrap_zero, size_t_wrap_zero + 1, 1 << 128):
+            with pytest.raises(ValueError, match="max_bytes must be an integer in"):
+                m._core.set_precond_max_bytes(m._handle, bad)
+
+        # Low-level setter accepts 0 (reset to 256 MiB default), np.int64, and SIZE_MAX
+        assert m._core.set_precond_max_bytes(m._handle, 0) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == (256 << 20)
+        assert m._core.set_precond_max_bytes(m._handle, np.int64(2_000_000)) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == 2_000_000
+        assert m._core.set_precond_max_bytes(m._handle, _SIZE_T_MAX) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == _SIZE_T_MAX
+
+    with DryLBM(truncation=7, nlev=5, num_threads=1, precond_max_bytes=np.int64(1_000_000)) as m_np:
+        assert m_np._core.get_precond_max_bytes(m_np._handle) == 1_000_000
+
+
+def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Path) -> None:
+    """max_bytes, max_messages, max_nlev, and max_truncation must reject bool/fractional/<=0."""
+    nc_path = tmp_path / "tiny.nc"
+    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    sigma = np.array([0.85, 0.25], dtype=np.float64)
+    T = np.full((2, 4, 8), 250.0, dtype=np.float64)
+    write_netcdf(nc_path, {"T": T}, sigma=sigma, lat=lat, lon=lon)
+
+    grib_path = tmp_path / "tiny.grib2"
+    write_grib(grib_path, {"T": T}, sigma=sigma, lat=lat, lon=lon)
+
+    class _SimpleDA:
+        def __init__(self, arr: np.ndarray, dims: tuple[str, ...]) -> None:
+            self._arr = arr
+            self.shape = arr.shape
+            self.dims = dims
+
+        @property
+        def values(self) -> np.ndarray:
+            return self._arr
+
+    class _SimpleDS:
+        def __init__(self) -> None:
+            self.coords = {
+                "sigma": _SimpleDA(sigma, ("sigma",)),
+                "lat": _SimpleDA(lat, ("lat",)),
+                "lon": _SimpleDA(lon, ("lon",)),
+            }
+            self.data_vars = {"T": _SimpleDA(T, ("sigma", "lat", "lon"))}
+            self.attrs: dict[str, str] = {}
+
+    ds = _SimpleDS()
+
+    bad_limits = [
+        True,
+        False,
+        np.bool_(True),
+        1.5,
+        1024.0,
+        Fraction(3, 2),
+        Decimal("1024"),
+        "1024",
+        0,
+        -1,
+    ]
+    for bad in bad_limits:
+        with pytest.raises(ValueError, match="max_bytes"):
+            read_netcdf(nc_path, max_bytes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_bytes"):
+            from_xarray(ds, max_bytes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_bytes"):
+            read_grib(grib_path, max_bytes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_messages"):
+            read_grib(grib_path, max_messages=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_nlev"):
+            DryLBM.from_xarray(ds, max_nlev=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_truncation"):
+            DryLBM.from_xarray(ds, max_truncation=bad)  # type: ignore[arg-type]
+
+    # Genuine integer types such as numpy.int64 remain accepted
+    data_nc = read_netcdf(nc_path, max_bytes=np.int64(100_000))
+    assert "T" in data_nc["fields"]
+    data_grib = read_grib(
+        grib_path, max_bytes=np.int64(100_000), max_messages=np.int64(10)
+    )
+    assert "T" in data_grib["fields"]
+    with DryLBM.from_xarray(
+        ds,
+        max_bytes=np.int64(100_000),
+        max_nlev=np.int64(10),
+        max_truncation=np.int64(10),
+        num_threads=1,
+    ) as m:
+        assert m.nlev == 2
