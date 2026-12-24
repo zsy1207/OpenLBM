@@ -89,9 +89,13 @@ class SolveInfo:
       ``||L(x) + f||_2 / ||f||_2`` and ``||L(x) + f||_2``.
 
     In both steady modes, optional ``scaled_*``, ``unscaled_*``, and per-equation
-    energy-scaled residuals (``vor``, ``div``, ``T``, ``pi``) are populated.
+    energy-scaled residuals (``vor``, ``div``, ``T``, ``pi``) are populated, and
+    written alongside ``residual_norm`` as global attributes by
+    :meth:`DryLBM.to_netcdf` and :meth:`DryLBM.to_xarray`.
     For time integration, ``rel_residual`` and ``abs_residual`` report the raw
-    unscaled Euclidean 2-norm trailing tendency residual.
+    unscaled Euclidean 2-norm trailing tendency residual ``||L(x) + f||_2`` (or
+    ``||L(x)||_2`` when ``f_spec`` is ``None`` or zero, in which case
+    ``rel_residual == abs_residual``).
     """
 
     converged: bool
@@ -608,7 +612,15 @@ class DryLBM:
         solver: SolverType | str = SolverType.GMRES,
         residual_norm: ResidualNorm | str = ResidualNorm.ENERGY_SCALED,
     ) -> dict[str, Any]:
-        """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
+        """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid.
+
+        By default (``residual_norm="energy_scaled"``), convergence is gated on the
+        dimensionless physical energy-scaled residual ``||D_L(L(x)+f)||_2 / ||D_L f||_2``.
+        Pass ``residual_norm="unscaled"`` (or ``ResidualNorm.UNSCALED``) to retain the
+        legacy v0.1 raw Euclidean 2-norm ``tol`` contract. Both scaled and unscaled
+        residuals plus per-variable energy-scaled residuals are stored on ``result["info"]``
+        and exported by :meth:`to_netcdf` and :meth:`to_xarray`.
+        """
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
@@ -644,6 +656,13 @@ class DryLBM:
         nsteps: int = 48,
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
     ) -> tuple[np.ndarray, SolveInfo]:
+        """Integrate ``dx/dt = L(x) + f`` in spectral space.
+
+        The returned :class:`SolveInfo` reports the raw Euclidean 2-norm trailing
+        tendency residual ``abs_residual = ||L(x) + f||_2`` (with ``f = 0`` when
+        ``f_spec is None``) and ``rel_residual = abs_residual / ||f||_2`` when
+        ``||f||_2 > 0`` (otherwise ``rel_residual = abs_residual``).
+        """
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
         x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")

@@ -65,29 +65,33 @@ typedef struct OpenLBMConfig {
 /**
  * Diagnostic summary returned by steady and time-integration solvers.
  *
- * For steady solves (openlbm_solve_steady_*), rel_residual and abs_residual
- * report the convergence-gating residual norm:
- *   - OPENLBM_NORM_ENERGY_SCALED (default): physical energy-scaled residual using
- *     orientation-independent EquationScale weights D_L (with surface-pressure
- *     sound-speed scale c_ref = sqrt(R * T_ref(sigma_max)) taken at the lowest /
- *     largest-sigma model level, invariant under vertical storage-order reversal):
- *       abs_residual = ||D_L (L(x) + f)||_2
- *       rel_residual = ||D_L (L(x) + f)||_2 / ||D_L f||_2
- *   - OPENLBM_NORM_UNSCALED (legacy opt-in via *_with_norm): raw Euclidean 2-norm:
+ * For steady solves, rel_residual and abs_residual report the convergence-gating
+ * residual norm:
+ *   - Legacy v0.1 entry points (openlbm_solve_steady_spec, openlbm_solve_steady_grid)
+ *     preserve the raw Euclidean 2-norm tol contract (OPENLBM_NORM_UNSCALED):
  *       abs_residual = ||L(x) + f||_2
  *       rel_residual = ||L(x) + f||_2 / ||f||_2
+ *   - Explicit norm entry points (openlbm_solve_steady_spec_with_norm,
+ *     openlbm_solve_steady_grid_with_norm) accept OPENLBM_NORM_ENERGY_SCALED
+ *     (physical energy-scaled norm using orientation-independent EquationScale
+ *     weights D_L, with surface-pressure sound-speed scale
+ *     c_ref = sqrt(R * T_ref(sigma_max)) taken at the lowest / largest-sigma
+ *     model level, invariant under vertical storage-order reversal):
+ *       abs_residual = ||D_L (L(x) + f)||_2
+ *       rel_residual = ||D_L (L(x) + f)||_2 / ||D_L f||_2
+ *     or OPENLBM_NORM_UNSCALED.
  *
  * For time integration (openlbm_integrate_*), rel_residual and abs_residual
  * report the raw (unscaled) Euclidean 2-norm trailing tendency residual:
- *   - abs_residual = ||L(x) + f||_2
- *   - rel_residual = ||L(x) + f||_2 / ||f||_2
+ *   - abs_residual = ||L(x) + f||_2  (or ||L(x)||_2 when f_spec is NULL or zero)
+ *   - rel_residual = ||L(x) + f||_2 / ||f||_2 when ||f||_2 > 0, else abs_residual
  */
 typedef struct OpenLBMSolveInfo {
     int converged;               /* 1 if tolerance reached (or time integration completed), 0 otherwise */
     int iterations;              /* Krylov iterations or time steps executed */
     int matvecs;                 /* Number of linear operator L(x) evaluations */
-    double rel_residual;         /* Energy-scaled (steady) or raw Euclidean (integrate) relative residual */
-    double abs_residual;         /* Energy-scaled (steady) or raw Euclidean (integrate) absolute residual */
+    double rel_residual;         /* Active convergence-norm (steady) or raw Euclidean (integrate) relative residual */
+    double abs_residual;         /* Active convergence-norm (steady) or raw Euclidean (integrate) absolute residual */
     double elapsed_sec;          /* Wall-clock duration [s] */
 } OpenLBMSolveInfo;
 
@@ -324,9 +328,12 @@ int openlbm_apply_operator(
 
 /**
  * Matrix-free steady-state solver for L(x) + f = 0 (i.e. L(x) = -f) in spectral space.
+ * Preserves the v0.1 unscaled Euclidean 2-norm tol contract (OPENLBM_NORM_UNSCALED);
+ * use openlbm_solve_steady_spec_with_norm() with OPENLBM_NORM_ENERGY_SCALED for
+ * physically balanced energy-scaled convergence gating.
  * - f_spec[state_size]: forcing tendency vector.
  * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
- * - tol: energy-scaled relative residual tolerance ||D_L (L(x) + f)||_2 / ||D_L f||_2 (<=0 defaults to 1e-8).
+ * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
  * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
@@ -345,8 +352,8 @@ int openlbm_solve_steady_spec(
 
 /**
  * Same as openlbm_solve_steady_spec(), with explicit selection of the convergence
- * residual norm: OPENLBM_NORM_ENERGY_SCALED (0, default) or OPENLBM_NORM_UNSCALED (1,
- * legacy raw Euclidean 2-norm tol contract).
+ * residual norm: OPENLBM_NORM_ENERGY_SCALED (0, physically balanced dry-energy norm)
+ * or OPENLBM_NORM_UNSCALED (1, legacy raw Euclidean 2-norm tol contract).
  */
 int openlbm_solve_steady_spec_with_norm(
     const OpenLBMHandle* handle,
@@ -376,6 +383,9 @@ int openlbm_compute_residual_diagnostics(
 
 /**
  * Convenience grid-to-grid steady solver for L(x) + f = 0.
+ * Preserves the v0.1 unscaled Euclidean 2-norm tol contract (OPENLBM_NORM_UNSCALED);
+ * use openlbm_solve_steady_grid_with_norm() with OPENLBM_NORM_ENERGY_SCALED for
+ * physically balanced energy-scaled convergence gating.
  * Any forcing pointer may be NULL (zero). Any output pointer may be NULL.
  * - f_vor, f_div [nlev, nlat, nlon] [s^-2]
  * - f_T          [nlev, nlat, nlon] [K s^-1]

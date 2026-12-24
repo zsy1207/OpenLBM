@@ -219,15 +219,6 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         h->cfg.p_ref = cfg_in->p_ref;
         h->cfg.hdiff_order = cfg_in->hdiff_order;
         h->cfg.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
-        if (cfg_in->rayleigh_vor) {
-            h->cfg.rayleigh_vor.assign(cfg_in->rayleigh_vor, cfg_in->rayleigh_vor + cfg_in->nlev);
-        }
-        if (cfg_in->rayleigh_div) {
-            h->cfg.rayleigh_div.assign(cfg_in->rayleigh_div, cfg_in->rayleigh_div + cfg_in->nlev);
-        }
-        if (cfg_in->newtonian_T) {
-            h->cfg.newtonian_T.assign(cfg_in->newtonian_T, cfg_in->newtonian_T + cfg_in->nlev);
-        }
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
 
@@ -250,6 +241,19 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
             h->cfg.cp,
             h->cfg.p_ref
         );
+        if (cfg_in->sigma) {
+            h->cfg.sigma = h->grid.sigma;
+            h->cfg.populate_default_damping();
+        }
+        if (cfg_in->rayleigh_vor) {
+            h->cfg.rayleigh_vor.assign(cfg_in->rayleigh_vor, cfg_in->rayleigh_vor + h->grid.nlev);
+        }
+        if (cfg_in->rayleigh_div) {
+            h->cfg.rayleigh_div.assign(cfg_in->rayleigh_div, cfg_in->rayleigh_div + h->grid.nlev);
+        }
+        if (cfg_in->newtonian_T) {
+            h->cfg.newtonian_T.assign(cfg_in->newtonian_T, cfg_in->newtonian_T + h->grid.nlev);
+        }
         h->spec = std::make_unique<openlbm::SpectralTransform>(h->grid);
         h->bs.allocate(h->grid);
         h->op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
@@ -637,7 +641,7 @@ int openlbm_solve_steady_spec(
     OpenLBMSolveInfo* info
 ) {
     return openlbm_solve_steady_spec_with_norm(
-        h, f_spec, x_spec, tol, max_iter, restart, solver_type, OPENLBM_NORM_ENERGY_SCALED, info
+        h, f_spec, x_spec, tol, max_iter, restart, solver_type, OPENLBM_NORM_UNSCALED, info
     );
 }
 
@@ -711,7 +715,7 @@ int openlbm_solve_steady_grid(
 ) {
     return openlbm_solve_steady_grid_with_norm(
         h, f_vor, f_div, f_T, f_ps, f_ps_is_pa,
-        tol, max_iter, restart, solver_type, OPENLBM_NORM_ENERGY_SCALED,
+        tol, max_iter, restart, solver_type, OPENLBM_NORM_UNSCALED,
         out_u, out_v, out_vor, out_div, out_T, out_ps, info
     );
 }

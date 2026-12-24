@@ -98,12 +98,22 @@ openlbm info -T 42 -L 20
 # Solve steady linear response from NetCDF4 or GRIB2 forcing (and optional --basic-state)
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --restart 60
 
+# Opt into legacy v0.1 raw Euclidean 2-norm convergence gating when migrating existing tolerances
+openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --residual-norm unscaled
+
 # Integrate transiently in time
 openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 1800 --nsteps 480
 
 # Convert between NetCDF4 and GRIB2
 openlbm convert response.nc response.grib2
 ```
+
+### Residual Norms, Migration & Stored Metadata
+
+- **Python & CLI default (`energy_scaled`)**: `DryLBM.solve_steady`, `DryLBM.solve_steady_spec`, and `openlbm solve` gate convergence against `--tol`/`tol` using the orientation-independent physical energy-scaled residual $\|D_L(L x + f)\|_2 / \|D_L f\|_2$ (balancing vorticity/divergence, temperature, and surface-pressure equations in dimensionless energy units, with $c_{\text{ref}} = \sqrt{R\,T_{\text{ref}}(\sigma_{\max})}$ evaluated at the lowest / largest-$\sigma$ model level).
+- **Migrating from v0.1 unscaled tolerances**: Callers whose existing scripts or tolerance checks expect the legacy raw Euclidean 2-norm $\|L x + f\|_2 / \|f\|_2 \le \text{tol}$ can opt in explicitly via `residual_norm="unscaled"` (or `ResidualNorm.UNSCALED`) in Python or `--residual-norm unscaled` on `openlbm solve`.
+- **C ABI compatibility**: The legacy v0.1 C entry points `openlbm_solve_steady_spec` and `openlbm_solve_steady_grid` preserve the unscaled Euclidean 2-norm `tol` contract (`OPENLBM_NORM_UNSCALED`). C callers can select the physically balanced norm via `openlbm_solve_steady_spec_with_norm` and `openlbm_solve_steady_grid_with_norm` with `OPENLBM_NORM_ENERGY_SCALED` (or `OPENLBM_NORM_UNSCALED`).
+- **Stored residual metadata**: Steady solves populate `SolveInfo` and NetCDF4/xarray global attributes with `residual_norm` (`"energy_scaled"` or `"unscaled"`), the active-norm `rel_residual` and `abs_residual`, plus `scaled_rel_residual`, `scaled_abs_residual`, `unscaled_rel_residual`, `unscaled_abs_residual`, and per-equation energy-scaled residuals (`{vor,div,T,pi}_{rel,abs}_residual`). Time integration (`integrate`, `integrate_spec`) reports the raw Euclidean 2-norm trailing tendency residual $\|L x + f\|_2$ (or $\|L x\|_2$ when unforced / `f_spec=None`).
 
 ## Running Tests & Benchmarks
 

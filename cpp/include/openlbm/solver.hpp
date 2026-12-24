@@ -11,7 +11,7 @@ namespace openlbm {
 
 /**
  * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
- * residual_norm selects OPENLBM_NORM_ENERGY_SCALED (default) or OPENLBM_NORM_UNSCALED.
+ * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED (legacy default).
  */
 void solve_gmres(
     const Grid& grid,
@@ -22,12 +22,12 @@ void solve_gmres(
     int max_iter,
     int restart,
     OpenLBMSolveInfo* info,
-    int residual_norm = OPENLBM_NORM_ENERGY_SCALED
+    int residual_norm = OPENLBM_NORM_UNSCALED
 );
 
 /**
  * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).
- * residual_norm selects OPENLBM_NORM_ENERGY_SCALED (default) or OPENLBM_NORM_UNSCALED.
+ * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED (legacy default).
  */
 void solve_bicgstab(
     const Grid& grid,
@@ -37,7 +37,7 @@ void solve_bicgstab(
     double tol,
     int max_iter,
     OpenLBMSolveInfo* info,
-    int residual_norm = OPENLBM_NORM_ENERGY_SCALED
+    int residual_norm = OPENLBM_NORM_UNSCALED
 );
 
 /**
@@ -55,7 +55,8 @@ void compute_residual_diagnostics(
 /**
  * Time integration for dx/dt = L(x) + f over nsteps steps of size dt [s].
  * Supports OPENLBM_SCHEME_SEMI_IMPLICIT (IMEX Crank-Nicolson) and OPENLBM_SCHEME_RK4.
- * Note: trailing abs_residual and rel_residual in info use the raw (unscaled) Euclidean 2-norm.
+ * Note: trailing abs_residual and rel_residual in info use the raw (unscaled) Euclidean 2-norm
+ * ||L(x) + f||_2 (with f = 0 when f_spec is nullptr, and rel_residual = abs_residual when ||f||_2 == 0).
  */
 void integrate_time(
     const Grid& grid,

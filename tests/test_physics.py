@@ -765,6 +765,161 @@ def test_openlbm_solve_info_abi_layout_preserved() -> None:
     ]
 
 
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_legacy_c_api_preserves_unscaled_tol_contract(solver: SolverType) -> None:
+    """Legacy v0.1 C entry points preserve the unscaled Euclidean tol contract; _with_norm exposes balanced norm."""
+    import ctypes
+    from conftest import make_3d_basic_state
+    from openlbm import OpenLBMSolveInfo, ResidualNorm
+
+    with DryLBM(truncation=5, nlev=3) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**bs)
+        f_vor = _make_localized_vorticity_forcing(model.lat, model.lon, model.sigma, amplitude_s2=1e-11)
+        f_spec = model.state_grid_to_spec(vor=f_vor)
+        tol = 1e-8
+
+        dp = ctypes.POINTER(ctypes.c_double)
+        x_legacy = np.empty(model.state_size, dtype=np.float64)
+        info_legacy = OpenLBMSolveInfo()
+        rc = model._lib.openlbm_solve_steady_spec(
+            model._handle,
+            f_spec.ctypes.data_as(dp),
+            x_legacy.ctypes.data_as(dp),
+            tol, 300, 30, int(solver), ctypes.byref(info_legacy),
+        )
+        assert rc == 0
+        assert info_legacy.converged == 1
+        diag_legacy = model.compute_residual_diagnostics(f_spec, x_legacy)
+        assert diag_legacy["rel_unscaled"] <= tol
+        np.testing.assert_allclose(info_legacy.rel_residual, diag_legacy["rel_unscaled"], rtol=1e-11)
+        np.testing.assert_allclose(info_legacy.abs_residual, diag_legacy["abs_unscaled"], rtol=1e-11)
+
+        # Explicit _with_norm(OPENLBM_NORM_UNSCALED) matches legacy C entry point identically
+        x_un = np.empty(model.state_size, dtype=np.float64)
+        info_un = OpenLBMSolveInfo()
+        rc = model._lib.openlbm_solve_steady_spec_with_norm(
+            model._handle,
+            f_spec.ctypes.data_as(dp),
+            x_un.ctypes.data_as(dp),
+            tol, 300, 30, int(solver), int(ResidualNorm.UNSCALED), ctypes.byref(info_un),
+        )
+        assert rc == 0
+        assert info_un.converged == 1
+        assert info_un.iterations == info_legacy.iterations
+        np.testing.assert_array_equal(x_un, x_legacy)
+        np.testing.assert_allclose(info_un.rel_residual, info_legacy.rel_residual, rtol=1e-14)
+
+        # Explicit _with_norm(OPENLBM_NORM_ENERGY_SCALED) gates on the balanced energy-scaled norm
+        x_sc = np.empty(model.state_size, dtype=np.float64)
+        info_sc = OpenLBMSolveInfo()
+        rc = model._lib.openlbm_solve_steady_spec_with_norm(
+            model._handle,
+            f_spec.ctypes.data_as(dp),
+            x_sc.ctypes.data_as(dp),
+            tol, 300, 30, int(solver), int(ResidualNorm.ENERGY_SCALED), ctypes.byref(info_sc),
+        )
+        assert rc == 0
+        assert info_sc.converged == 1
+        diag_sc = model.compute_residual_diagnostics(f_spec, x_sc)
+        assert diag_sc["rel_scaled"] <= tol
+        np.testing.assert_allclose(info_sc.rel_residual, diag_sc["rel_scaled"], rtol=1e-11)
+        np.testing.assert_allclose(info_sc.abs_residual, diag_sc["abs_scaled"], rtol=1e-11)
+
+        # Legacy grid entry point openlbm_solve_steady_grid also preserves unscaled tol contract
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+        out_vor = np.empty(shape3, dtype=np.float64)
+        out_div = np.empty(shape3, dtype=np.float64)
+        out_T = np.empty(shape3, dtype=np.float64)
+        out_ps = np.empty(shape2, dtype=np.float64)
+        info_grid = OpenLBMSolveInfo()
+        null_dp = dp()
+        rc = model._lib.openlbm_solve_steady_grid(
+            model._handle,
+            f_vor.ctypes.data_as(dp), null_dp, null_dp, null_dp, 1,
+            tol, 300, 30, int(solver),
+            null_dp, null_dp,
+            out_vor.ctypes.data_as(dp), out_div.ctypes.data_as(dp),
+            out_T.ctypes.data_as(dp), out_ps.ctypes.data_as(dp),
+            ctypes.byref(info_grid),
+        )
+        assert rc == 0
+        assert info_grid.converged == 1
+        assert info_grid.rel_residual <= tol
+        np.testing.assert_allclose(info_grid.rel_residual, info_legacy.rel_residual, rtol=1e-12)
+
+
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+def test_unforced_integrate_none_matches_zero_forcing_and_operator(scheme: TimeScheme) -> None:
+    """Unforced integrate_spec(f_spec=None) matches explicit zero forcing and direct ||L(x)||_2."""
+    with DryLBM(truncation=3, nlev=2) as model:
+        model.set_basic_state_rest()
+        x0 = np.zeros(model.state_size, dtype=np.float64)
+        x0[0] = 1e-5
+        x0[2 * model.nlev * model.nmodes] = 1.0
+
+        f_zero = np.zeros(model.state_size, dtype=np.float64)
+        x_none, info_none = model.integrate_spec(
+            x0_spec=x0, f_spec=None, dt=1800.0, nsteps=1, scheme=scheme
+        )
+        x_zero, info_zero = model.integrate_spec(
+            x0_spec=x0, f_spec=f_zero, dt=1800.0, nsteps=1, scheme=scheme
+        )
+
+        np.testing.assert_array_equal(x_none, x_zero)
+        direct_norm = float(np.linalg.norm(model.apply_operator(x_none)))
+        assert direct_norm > 0.0
+        assert info_none.converged is True and info_zero.converged is True
+        assert info_none.matvecs == info_zero.matvecs
+        np.testing.assert_allclose(info_none.abs_residual, direct_norm, rtol=1e-14, atol=1e-25)
+        np.testing.assert_allclose(info_none.abs_residual, info_zero.abs_residual, rtol=1e-14, atol=1e-25)
+        np.testing.assert_allclose(info_none.rel_residual, direct_norm, rtol=1e-14, atol=1e-25)
+        np.testing.assert_allclose(info_none.rel_residual, info_zero.rel_residual, rtol=1e-14, atol=1e-25)
+
+
+@pytest.mark.parametrize(
+    "sigma",
+    [
+        np.linspace(0.05, 0.95, 10),
+        np.linspace(0.95, 0.05, 10),
+    ],
+)
+def test_custom_sigma_global_mean_temperature_decay_matches_newtonian_T(sigma: np.ndarray) -> None:
+    """Verify global-mean (m=0, n=0) temperature decay rate matches newtonian_T at each custom sigma level."""
+    with DryLBM(truncation=5, nlev=len(sigma), sigma=sigma) as model:
+        model.set_basic_state_rest()
+        newtonian_T = model.get_damping_profiles()["newtonian_T"]
+
+        # Horizontally uniform temperature perturbation T'=1 K at every level (pure m=0, n=0 mode)
+        T0 = np.ones((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        x0_spec = model.state_grid_to_spec(T=T0)
+
+        # Direct operator check: dT/dt = -newtonian_T[k] * T[k]
+        Lx = model.apply_operator(x0_spec)
+        dT_dt = model.state_spec_to_grid(Lx)["T"]
+        level_tendency = np.mean(dT_dt, axis=(1, 2))
+        np.testing.assert_allclose(level_tendency, -newtonian_T, rtol=1e-12, atol=1e-18)
+
+        # Time-integration decay rate check over 1 day
+        dt = 3600.0
+        nsteps = 24
+        total_time = dt * nsteps
+        x_1d, info = model.integrate_spec(
+            x0_spec=x0_spec, f_spec=None, dt=dt, nsteps=nsteps, scheme=TimeScheme.RK4
+        )
+        assert info.converged
+        T_1d = model.state_spec_to_grid(x_1d)["T"]
+        mean_T_1d = np.mean(T_1d, axis=(1, 2))
+        inferred_rate = -np.log(mean_T_1d) / total_time
+        np.testing.assert_allclose(inferred_rate, newtonian_T, rtol=1e-6, atol=1e-15)
+
+        # Confirm strong PBL damping is located at sigma=0.95, not sigma=0.05
+        k_sfc = int(np.argmax(sigma))
+        k_mid = int(np.argmin(np.abs(sigma - 0.55)))
+        assert inferred_rate[k_sfc] > 10.0 * inferred_rate[k_mid]
+
+
 @pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf])
 def test_nonfinite_inputs_rejected_with_field_name_and_count(bad_val: float) -> None:
     """Reject NaN/Inf inputs early in solve_steady, integrate, set_basic_state, and init."""
@@ -842,4 +997,3 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         )
         assert not np.all(np.isfinite(res_grid["T"])) or not np.isfinite(res_grid["info"].rel_residual)
         assert res_grid["info"].converged is False
-
