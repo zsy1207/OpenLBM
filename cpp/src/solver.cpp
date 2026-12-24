@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -33,72 +35,325 @@ inline void axpy(double alpha, const double* __restrict__ x, double* __restrict_
     }
 }
 
-// Bit-deterministic OpenMP-parallel CGS2 with DGKS selective reorthogonalization.
-// Parallelizes dot products across basis index i and tiled updates across vector chunks,
-// preserving exact sequential FP accumulation order for 1-vs-N thread bit-determinism.
-double cgs2_orthogonalize(
-    const std::vector<std::vector<double>>& V,
+constexpr std::size_t kCacheLineBytes = 64;
+constexpr std::size_t kAlignDoubles = kCacheLineBytes / sizeof(double);  // 8 doubles = 64 bytes
+
+struct AlignedDeleter {
+    void operator()(double* ptr) const noexcept {
+        if (ptr) {
+            ::operator delete[](ptr, std::align_val_t{kCacheLineBytes});
+        }
+    }
+};
+
+using AlignedPtr = std::unique_ptr<double[], AlignedDeleter>;
+
+inline AlignedPtr alloc_aligned_doubles(std::size_t count) {
+    const std::size_t padded = std::max<std::size_t>(kAlignDoubles, ((count + kAlignDoubles - 1) / kAlignDoubles) * kAlignDoubles);
+    return AlignedPtr(static_cast<double*>(::operator new[](padded * sizeof(double), std::align_val_t{kCacheLineBytes})));
+}
+
+// Contiguous 64-byte cache-line aligned slab-allocated column-major Arnoldi basis.
+// Allocates fixed-size chunks (slab_cols, a multiple of 4 and >= m_init + 1) on demand
+// without reallocating or copying earlier slabs, and caps total columns at max_cols.
+class SlabBasis {
+public:
+    SlabBasis(std::size_t n, int slab_cols, int max_cols)
+        : n_(n),
+          stride_(std::max<std::size_t>(kAlignDoubles, ((n + kAlignDoubles - 1) / kAlignDoubles) * kAlignDoubles)),
+          slab_cols_(std::max(4, ((slab_cols + 3) / 4) * 4)),
+          max_cols_(std::max(1, max_cols)) {}
+
+    double* ensure_col(int idx) {
+        const int s = idx / slab_cols_;
+        const int c = idx % slab_cols_;
+        while (static_cast<int>(slabs_.size()) <= s) {
+            const int slab_start = static_cast<int>(slabs_.size()) * slab_cols_;
+            const int cols_in_slab = std::min(slab_cols_, std::max(1, max_cols_ - slab_start));
+            slabs_.push_back(alloc_aligned_doubles(static_cast<std::size_t>(cols_in_slab) * stride_));
+        }
+        return slabs_[static_cast<std::size_t>(s)].get() + static_cast<std::size_t>(c) * stride_;
+    }
+
+    const double* col(int idx) const noexcept {
+        const int s = idx / slab_cols_;
+        const int c = idx % slab_cols_;
+        return slabs_[static_cast<std::size_t>(s)].get() + static_cast<std::size_t>(c) * stride_;
+    }
+
+    double* col(int idx) noexcept {
+        const int s = idx / slab_cols_;
+        const int c = idx % slab_cols_;
+        return slabs_[static_cast<std::size_t>(s)].get() + static_cast<std::size_t>(c) * stride_;
+    }
+
+    std::size_t stride() const noexcept { return stride_; }
+    std::size_t n() const noexcept { return n_; }
+
+private:
+    std::size_t n_;
+    std::size_t stride_;
+    int slab_cols_;
+    int max_cols_;
+    std::vector<AlignedPtr> slabs_;
+};
+
+inline double dot1_simd(const double* __restrict__ a, const double* __restrict__ b, std::size_t n) noexcept {
+    a = std::assume_aligned<kCacheLineBytes>(a);
+    b = std::assume_aligned<kCacheLineBytes>(b);
+    double s = 0.0;
+    #pragma omp simd reduction(+:s)
+    for (std::size_t t = 0; t < n; ++t) {
+        s += a[t] * b[t];
+    }
+    return s;
+}
+
+inline void dot4_simd(
+    const double* __restrict__ w,
+    const double* __restrict__ v0,
+    const double* __restrict__ v1,
+    const double* __restrict__ v2,
+    const double* __restrict__ v3,
+    std::size_t n,
+    double& out0,
+    double& out1,
+    double& out2,
+    double& out3
+) noexcept {
+    w  = std::assume_aligned<kCacheLineBytes>(w);
+    v0 = std::assume_aligned<kCacheLineBytes>(v0);
+    v1 = std::assume_aligned<kCacheLineBytes>(v1);
+    v2 = std::assume_aligned<kCacheLineBytes>(v2);
+    v3 = std::assume_aligned<kCacheLineBytes>(v3);
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    #pragma omp simd reduction(+:s0, s1, s2, s3)
+    for (std::size_t t = 0; t < n; ++t) {
+        const double wt = w[t];
+        s0 += v0[t] * wt;
+        s1 += v1[t] * wt;
+        s2 += v2[t] * wt;
+        s3 += v3[t] * wt;
+    }
+    out0 = s0;
+    out1 = s1;
+    out2 = s2;
+    out3 = s3;
+}
+
+// Bit-deterministic fused OpenMP-parallel 4-way blocked CGS2 with DGKS selective
+// reorthogonalization and fused vnext normalization.
+// Uses fixed-tile deterministic reductions and 4-way register-blocked dot/axpy kernels
+// over 64-byte aligned contiguous slabs, guaranteeing 1-vs-N thread bit-determinism.
+double cgs2_orthogonalize_and_normalize(
+    const SlabBasis& V,
     int j,
-    std::vector<double>& w,
+    double* __restrict__ wp,
+    double* __restrict__ vnext,
     double* __restrict__ h_col,
     double* __restrict__ dh_tmp,
+    double* __restrict__ tile_sq0,
+    double* __restrict__ tile_sq,
     std::size_t N
 ) noexcept {
     constexpr std::size_t BLK = 256;
     const std::size_t nblk = (N + BLK - 1) / BLK;
-    double* __restrict__ wp = w.data();
-    const double w_norm0 = norm2(wp, N);
+    const std::size_t stride = V.stride();
+    const int ncols = j + 1;
+    const int n4 = ncols / 4;
 
-    #pragma omp parallel if (j >= 3)
+    double w_norm0 = 0.0;
+    double w_norm1 = 0.0;
+    bool need_reorth = false;
+
+    #pragma omp parallel if (j >= 3 || N >= 4096)
     {
-        // Pass 1: h_col[i] = V[i]^T w
-        #pragma omp for schedule(static)
-        for (int i = 0; i <= j; ++i) {
-            h_col[i] = dot(wp, V[static_cast<std::size_t>(i)].data(), N);
+        // Step 1: Compute initial tile norms ||w||_2^2 (read-only on wp)
+        #pragma omp for schedule(static) nowait
+        for (std::size_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t b = blk * BLK;
+            const std::size_t len = std::min(BLK, N - b);
+            const double* __restrict__ wb = wp + b;
+            tile_sq0[blk] = dot1_simd(wb, wb, len);
         }
-        // Pass 1 update: w -= sum_{i=0}^j h_col[i] * V[i]
+
+        // Step 2: Pass 1 dot products h_col[i] = V[i]^T w (read-only on wp)
+        if (ncols >= 16) {
+            #pragma omp for schedule(static) nowait
+            for (int g = 0; g < n4; ++g) {
+                const int i0 = g * 4;
+                const double* __restrict__ v0 = V.col(i0);
+                double s0, s1, s2, s3;
+                dot4_simd(wp, v0, v0 + stride, v0 + 2 * stride, v0 + 3 * stride, N, s0, s1, s2, s3);
+                h_col[i0 + 0] = s0;
+                h_col[i0 + 1] = s1;
+                h_col[i0 + 2] = s2;
+                h_col[i0 + 3] = s3;
+            }
+            #pragma omp single
+            {
+                for (int i = n4 * 4; i < ncols; ++i) {
+                    h_col[i] = dot1_simd(wp, V.col(i), N);
+                }
+            }
+        } else {
+            #pragma omp for schedule(static)
+            for (int i = 0; i < ncols; ++i) {
+                h_col[i] = dot1_simd(wp, V.col(i), N);
+            }
+        }
+
+        // Step 3: Deterministic reduction for w_norm0 (overlaps with Step 4, synced at Step 4 barrier)
+        #pragma omp single nowait
+        {
+            double s = 0.0;
+            for (std::size_t blk = 0; blk < nblk; ++blk) {
+                s += tile_sq0[blk];
+            }
+            w_norm0 = std::sqrt(s);
+        }
+
+        // Step 4: Pass 1 cache-tiled 4-way update w -= sum h_col[i]*V[i] + fused tile norm^2
         #pragma omp for schedule(static)
         for (std::size_t blk = 0; blk < nblk; ++blk) {
             const std::size_t b = blk * BLK;
             const std::size_t len = std::min(BLK, N - b);
-            double* __restrict__ wb = wp + b;
-            for (int i = 0; i <= j; ++i) {
+            double* __restrict__ wb = std::assume_aligned<kCacheLineBytes>(wp + b);
+            for (int g = 0; g < n4; ++g) {
+                const int i0 = g * 4;
+                const double h0 = h_col[i0 + 0];
+                const double h1 = h_col[i0 + 1];
+                const double h2 = h_col[i0 + 2];
+                const double h3 = h_col[i0 + 3];
+                const double* __restrict__ v0 = std::assume_aligned<kCacheLineBytes>(V.col(i0) + b);
+                const double* __restrict__ v1 = std::assume_aligned<kCacheLineBytes>(v0 + stride);
+                const double* __restrict__ v2 = std::assume_aligned<kCacheLineBytes>(v0 + 2 * stride);
+                const double* __restrict__ v3 = std::assume_aligned<kCacheLineBytes>(v0 + 3 * stride);
+                for (std::size_t t = 0; t < len; ++t) {
+                    wb[t] = wb[t] - h0 * v0[t] - h1 * v1[t] - h2 * v2[t] - h3 * v3[t];
+                }
+            }
+            for (int i = n4 * 4; i < ncols; ++i) {
                 const double hi = h_col[i];
-                const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
+                const double* __restrict__ vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
                 for (std::size_t t = 0; t < len; ++t) {
                     wb[t] -= hi * vi[t];
+                }
+            }
+            tile_sq[blk] = dot1_simd(wb, wb, len);
+        }
+
+        // Step 5: Deterministic DGKS norm check
+        #pragma omp single
+        {
+            double s = 0.0;
+            for (std::size_t blk = 0; blk < nblk; ++blk) {
+                s += tile_sq[blk];
+            }
+            w_norm1 = std::sqrt(s);
+            need_reorth = (w_norm1 < 0.7 * w_norm0);
+        }
+
+        // Step 6: Optional Pass 2 reorthogonalization
+        if (need_reorth) {
+            if (ncols >= 16) {
+                #pragma omp for schedule(static) nowait
+                for (int g = 0; g < n4; ++g) {
+                    const int i0 = g * 4;
+                    const double* __restrict__ v0 = V.col(i0);
+                    double s0, s1, s2, s3;
+                    dot4_simd(wp, v0, v0 + stride, v0 + 2 * stride, v0 + 3 * stride, N, s0, s1, s2, s3);
+                    dh_tmp[i0 + 0] = s0;
+                    dh_tmp[i0 + 1] = s1;
+                    dh_tmp[i0 + 2] = s2;
+                    dh_tmp[i0 + 3] = s3;
+                    h_col[i0 + 0] += s0;
+                    h_col[i0 + 1] += s1;
+                    h_col[i0 + 2] += s2;
+                    h_col[i0 + 3] += s3;
+                }
+                #pragma omp single
+                {
+                    for (int i = n4 * 4; i < ncols; ++i) {
+                        const double dh = dot1_simd(wp, V.col(i), N);
+                        dh_tmp[i] = dh;
+                        h_col[i] += dh;
+                    }
+                }
+            } else {
+                #pragma omp for schedule(static)
+                for (int i = 0; i < ncols; ++i) {
+                    const double dh = dot1_simd(wp, V.col(i), N);
+                    dh_tmp[i] = dh;
+                    h_col[i] += dh;
+                }
+            }
+
+            #pragma omp for schedule(static)
+            for (std::size_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b = blk * BLK;
+                const std::size_t len = std::min(BLK, N - b);
+                double* __restrict__ wb = std::assume_aligned<kCacheLineBytes>(wp + b);
+                for (int g = 0; g < n4; ++g) {
+                    const int i0 = g * 4;
+                    const double dh0 = dh_tmp[i0 + 0];
+                    const double dh1 = dh_tmp[i0 + 1];
+                    const double dh2 = dh_tmp[i0 + 2];
+                    const double dh3 = dh_tmp[i0 + 3];
+                    const double* __restrict__ v0 = std::assume_aligned<kCacheLineBytes>(V.col(i0) + b);
+                    const double* __restrict__ v1 = std::assume_aligned<kCacheLineBytes>(v0 + stride);
+                    const double* __restrict__ v2 = std::assume_aligned<kCacheLineBytes>(v0 + 2 * stride);
+                    const double* __restrict__ v3 = std::assume_aligned<kCacheLineBytes>(v0 + 3 * stride);
+                    for (std::size_t t = 0; t < len; ++t) {
+                        wb[t] = wb[t] - dh0 * v0[t] - dh1 * v1[t] - dh2 * v2[t] - dh3 * v3[t];
+                    }
+                }
+                for (int i = n4 * 4; i < ncols; ++i) {
+                    const double dhi = dh_tmp[i];
+                    const double* __restrict__ vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
+                    for (std::size_t t = 0; t < len; ++t) {
+                        wb[t] -= dhi * vi[t];
+                    }
+                }
+                tile_sq[blk] = dot1_simd(wb, wb, len);
+            }
+
+            #pragma omp single
+            {
+                double s = 0.0;
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    s += tile_sq[blk];
+                }
+                w_norm1 = std::sqrt(s);
+            }
+        }
+
+        // Step 7: Fused vnext normalization (or zero-fill on lucky breakdown)
+        if (vnext) {
+            if (w_norm1 > 1e-300) {
+                const double inv_h = 1.0 / w_norm1;
+                #pragma omp for schedule(static)
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b = blk * BLK;
+                    const std::size_t len = std::min(BLK, N - b);
+                    double* __restrict__ vn = std::assume_aligned<kCacheLineBytes>(vnext + b);
+                    const double* __restrict__ wb = std::assume_aligned<kCacheLineBytes>(wp + b);
+                    for (std::size_t t = 0; t < len; ++t) {
+                        vn[t] = wb[t] * inv_h;
+                    }
+                }
+            } else {
+                #pragma omp for schedule(static)
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b = blk * BLK;
+                    const std::size_t len = std::min(BLK, N - b);
+                    double* __restrict__ vn = std::assume_aligned<kCacheLineBytes>(vnext + b);
+                    std::fill_n(vn, len, 0.0);
                 }
             }
         }
     }
 
-    double w_norm1 = norm2(wp, N);
-    // DGKS criterion: reorthogonalize only when significant cancellation occurred
-    if (w_norm1 < 0.7 * w_norm0) {
-        #pragma omp parallel if (j >= 3)
-        {
-            #pragma omp for schedule(static)
-            for (int i = 0; i <= j; ++i) {
-                const double dh = dot(wp, V[static_cast<std::size_t>(i)].data(), N);
-                dh_tmp[i] = dh;
-                h_col[i] += dh;
-            }
-            #pragma omp for schedule(static)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
-                const std::size_t len = std::min(BLK, N - b);
-                double* __restrict__ wb = wp + b;
-                for (int i = 0; i <= j; ++i) {
-                    const double dhi = dh_tmp[i];
-                    const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
-                    for (std::size_t t = 0; t < len; ++t) {
-                        wb[t] -= dhi * vi[t];
-                    }
-                }
-            }
-        }
-        w_norm1 = norm2(wp, N);
-    }
     return w_norm1;
 }
 
@@ -212,11 +467,31 @@ void solve_gmres(
     }
 
     const int m_init = restart;
-    // Memory-bounded maximum subspace for stagnation-aware lazy Arnoldi continuation
-    // (~640 MiB cap for V; vectors are allocated lazily only when actually needed).
-    const std::size_t vec_bytes = std::max<std::size_t>(1, N * sizeof(double));
-    const int m_mem_cap = static_cast<int>((640ULL << 20) / vec_bytes);
-    const int m_cap = std::min(max_iter, std::max(m_init, m_mem_cap));
+    // Bounded adaptive subspace cap for stagnation-aware Arnoldi continuation:
+    // Start capped at min(160 MiB, 3 * m_init) so LGMRES restarts recycle error
+    // vectors before basis memory bloats. If an outer restart cycle stagnates
+    // (residual reduction < 4x), relax adaptively up to min(320 MiB, 6 * m_init)
+    // to guarantee convergence on strongly non-normal 3D basic states.
+    const std::size_t col_stride = std::max<std::size_t>(
+        kAlignDoubles, ((N + kAlignDoubles - 1) / kAlignDoubles) * kAlignDoubles
+    );
+    const std::size_t col_bytes = col_stride * sizeof(double);
+    const std::size_t max_cols_160 = (160ULL << 20) / col_bytes;
+    const std::size_t max_cols_320 = (320ULL << 20) / col_bytes;
+    const int m_mem_soft = (max_cols_160 >= 1)
+        ? static_cast<int>(std::min<std::size_t>(max_cols_160, static_cast<std::size_t>(max_iter)))
+        : 1;
+    const int m_mem_hard = (max_cols_320 >= 1)
+        ? static_cast<int>(std::min<std::size_t>(max_cols_320, static_cast<std::size_t>(max_iter)))
+        : 1;
+    const int m_3x_cap = static_cast<int>(
+        std::min<std::size_t>(static_cast<std::size_t>(max_iter), 3ULL * static_cast<std::size_t>(m_init))
+    );
+    const int m_6x_cap = static_cast<int>(
+        std::min<std::size_t>(static_cast<std::size_t>(max_iter), 6ULL * static_cast<std::size_t>(m_init))
+    );
+    int m_cap = std::min(max_iter, std::max(m_init, std::min(m_mem_soft, m_3x_cap)));
+    const int m_hard_cap = std::min(max_iter, std::max(m_cap, std::min(m_mem_hard, m_6x_cap)));
 
     // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
     // (Baker, Jessup & Manteuffel 2005).
@@ -226,16 +501,19 @@ void solve_gmres(
     std::vector<double> z(N);
     std::vector<double> dx(N);
     std::vector<double> u_tmp(N);
-    std::vector<double> w(N);
+    AlignedPtr w_buf = alloc_aligned_doubles(N);
+    double* w = w_buf.get();
 
-    // Lazily allocated Arnoldi basis V[0..m_cur] (zero realloc copy spikes, minimal RSS)
-    std::vector<std::vector<double>> V;
-    auto ensure_V = [&](int idx) -> std::vector<double>& {
-        const std::size_t u = static_cast<std::size_t>(idx);
-        if (V.size() <= u) V.resize(u + 1);
-        if (V[u].size() != N) V[u].resize(N);
-        return V[u];
-    };
+    // Preallocated tile buffers for deterministic fused OpenMP norm reductions
+    constexpr std::size_t kTileBlk = 256;
+    const std::size_t nblk = (N + kTileBlk - 1) / kTileBlk;
+    std::vector<double> tile_sq0(nblk);
+    std::vector<double> tile_sq(nblk);
+
+    // Slab-allocated 64-byte aligned contiguous Arnoldi basis V[0..m_hard_cap-1].
+    // slab_cols = m_init rounded up to a multiple of 4 so solves converging within
+    // m_init iterations allocate only the initial slab and 3 slabs stay < 160 MiB.
+    SlabBasis V(N, m_init, m_hard_cap);
 
     std::vector<std::vector<double>> Z_aug;
     std::vector<std::vector<double>> W_aug;
@@ -255,12 +533,13 @@ void solve_gmres(
     bool has_fresh_r = false;
     double abs_res = b_norm;
     double rel_res = 1.0;
+    double prev_cycle_beta = -1.0;
 
     while (total_iter < max_iter && !converged) {
         if (total_iter == 0) {
             std::copy(b_sc.begin(), b_sc.end(), r.begin());
         } else if (!has_fresh_r) {
-            op.apply(x_spec, w.data());
+            op.apply(x_spec, w);
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
             abs_res = norm2(u_tmp.data(), N);
@@ -275,7 +554,7 @@ void solve_gmres(
 
         double beta = norm2(r.data(), N);
         if (beta / b_sc_norm <= tol * 0.1) {
-            op.apply(x_spec, w.data());
+            op.apply(x_spec, w);
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
             abs_res = norm2(u_tmp.data(), N);
@@ -286,9 +565,16 @@ void solve_gmres(
             }
         }
 
+        // If the previous restart cycle stagnated at m_cap (did not reduce beta by >= 50x),
+        // relax m_cap to m_hard_cap so strongly non-normal 3D problems converge within max_iter.
+        if (prev_cycle_beta > 0.0 && beta > 0.02 * prev_cycle_beta && m_cap < m_hard_cap) {
+            m_cap = m_hard_cap;
+        }
+        prev_cycle_beta = beta;
+
         std::copy(r.begin(), r.end(), r_prev.begin());
         const double inv_beta = 1.0 / beta;
-        auto& v0 = ensure_V(0);
+        double* v0 = V.ensure_col(0);
         for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] * inv_beta;
 
         int m_cur = m_init;
@@ -303,17 +589,17 @@ void solve_gmres(
         int j = 0;
         while (j < m_cur && total_iter < max_iter) {
             if (j < m_arnoldi) {
-                const double* vj = V[static_cast<std::size_t>(j)].data();
+                const double* vj = V.col(j);
                 eq.unscale(vj, u_tmp.data(), N);
                 op.apply_preconditioner(u_tmp.data(), z.data());
                 op.apply(z.data(), u_tmp.data());
-                eq.scale(u_tmp.data(), w.data(), N);
+                eq.scale(u_tmp.data(), w, N);
                 ++matvecs;
                 ++total_iter;
             } else {
                 const int p = j - m_arnoldi;
-                const double* wp = W_aug[static_cast<std::size_t>(p)].data();
-                std::copy(wp, wp + N, w.begin());
+                const double* wp_aug = W_aug[static_cast<std::size_t>(p)].data();
+                std::copy(wp_aug, wp_aug + N, w);
             }
 
             H.emplace_back(static_cast<std::size_t>(j + 2), 0.0);
@@ -322,16 +608,11 @@ void solve_gmres(
                 dh_tmp.resize(static_cast<std::size_t>(j + 1), 0.0);
             }
 
-            const double h_next = cgs2_orthogonalize(V, j, w, h_col, dh_tmp.data(), N);
+            double* vnext = (j + 1 < m_cap && total_iter < max_iter) ? V.ensure_col(j + 1) : nullptr;
+            const double h_next = cgs2_orthogonalize_and_normalize(
+                V, j, w, vnext, h_col, dh_tmp.data(), tile_sq0.data(), tile_sq.data(), N
+            );
             h_col[j + 1] = h_next;
-            if (h_next > 1e-300) {
-                auto& vnext = ensure_V(j + 1);
-                const double inv_h = 1.0 / h_next;
-                for (std::size_t i = 0; i < N; ++i) vnext[i] = w[i] * inv_h;
-            } else {
-                auto& vnext = ensure_V(j + 1);
-                std::fill(vnext.begin(), vnext.end(), 0.0);
-            }
 
             // Apply previous Givens rotations to column j of H
             for (int i = 0; i < j; ++i) {
@@ -392,26 +673,40 @@ void solve_gmres(
 
         // Accumulate dx = M^{-1} D_L^{-1} (V[:, 0..j_arn-1] * y) + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
-        std::fill(w.begin(), w.end(), 0.0);
         {
-            constexpr std::size_t BLK = 256;
-            const std::size_t nblk = (N + BLK - 1) / BLK;
-            double* __restrict__ wp = w.data();
-            #pragma omp parallel for schedule(static) if (j_arn >= 4)
+            const std::size_t stride = V.stride();
+            const int n4 = j_arn / 4;
+            const double* __restrict__ ys = y_sol.data();
+            #pragma omp parallel for schedule(static) if (j_arn >= 4 || N >= 4096)
             for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
-                const std::size_t len = std::min(BLK, N - b);
-                double* __restrict__ wb = wp + b;
-                for (int i = 0; i < j_arn; ++i) {
-                    const double yi = y_sol[static_cast<std::size_t>(i)];
-                    const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
+                const std::size_t b = blk * kTileBlk;
+                const std::size_t len = std::min(kTileBlk, N - b);
+                double* __restrict__ wb = std::assume_aligned<kCacheLineBytes>(w + b);
+                std::fill_n(wb, len, 0.0);
+                for (int g_idx = 0; g_idx < n4; ++g_idx) {
+                    const int i0 = g_idx * 4;
+                    const double y0 = ys[i0 + 0];
+                    const double y1 = ys[i0 + 1];
+                    const double y2 = ys[i0 + 2];
+                    const double y3 = ys[i0 + 3];
+                    const double* __restrict__ v0 = std::assume_aligned<kCacheLineBytes>(V.col(i0) + b);
+                    const double* __restrict__ v1 = std::assume_aligned<kCacheLineBytes>(v0 + stride);
+                    const double* __restrict__ v2 = std::assume_aligned<kCacheLineBytes>(v0 + 2 * stride);
+                    const double* __restrict__ v3 = std::assume_aligned<kCacheLineBytes>(v0 + 3 * stride);
+                    for (std::size_t t = 0; t < len; ++t) {
+                        wb[t] = wb[t] + y0 * v0[t] + y1 * v1[t] + y2 * v2[t] + y3 * v3[t];
+                    }
+                }
+                for (int i = n4 * 4; i < j_arn; ++i) {
+                    const double yi = ys[i];
+                    const double* __restrict__ vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
                     for (std::size_t t = 0; t < len; ++t) {
                         wb[t] += yi * vi[t];
                     }
                 }
             }
         }
-        eq.unscale(w.data(), u_tmp.data(), N);
+        eq.unscale(w, u_tmp.data(), N);
         op.apply_preconditioner(u_tmp.data(), dx.data());
         for (int i = m_arnoldi; i < j; ++i) {
             const int p = i - m_arnoldi;
@@ -424,7 +719,7 @@ void solve_gmres(
             const double dx_norm = norm2(dx.data(), N);
             if (dx_norm > 1e-300) {
                 const double inv_dx = 1.0 / dx_norm;
-                op.apply(x_spec, w.data());
+                op.apply(x_spec, w);
                 ++matvecs;
                 for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
                 abs_res = norm2(u_tmp.data(), N);
@@ -457,7 +752,7 @@ void solve_gmres(
     }
 
     // Final true residual check
-    op.apply(x_spec, w.data());
+    op.apply(x_spec, w);
     ++matvecs;
     for (std::size_t i = 0; i < N; ++i) r[i] = b[i] - w[i];
     abs_res = norm2(r.data(), N);
