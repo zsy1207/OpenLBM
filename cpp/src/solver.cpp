@@ -554,6 +554,19 @@ void solve_gmres(
                     std::chrono::duration<double>(t1 - t0).count());
 }
 
+void solve_gmres(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    OpenLBMSolveInfo* info
+) {
+    solve_gmres(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
+}
+
 void solve_bicgstab(
     const Grid& grid,
     const LinearOperator& op,
@@ -672,8 +685,20 @@ void solve_bicgstab(
     }
 
     const auto t1 = std::chrono::steady_clock::now();
-    fill_solve_info(info, converged, std::min(iter, max_iter), matvecs, rel_res, abs_res,
+    fill_solve_info(info, converged, iter, matvecs, rel_res, abs_res,
                     std::chrono::duration<double>(t1 - t0).count());
+}
+
+void solve_bicgstab(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    OpenLBMSolveInfo* info
+) {
+    solve_bicgstab(grid, op, f_spec, x_spec, tol, max_iter, info, OPENLBM_NORM_UNSCALED);
 }
 
 void compute_residual_diagnostics(

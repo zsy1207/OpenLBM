@@ -152,18 +152,43 @@ int main() {
         CHECK(std::abs(div1[i] - div2[i]) <= 1e-15);
     }
 
-    // Solver free functions (solver.hpp): GMRES, BiCGSTAB, and time integration
+    // Solver free functions (solver.hpp): v0.1 overloads, residual_norm overloads,
+    // compute_residual_diagnostics, and time integration
     State x_gmres(grid);
     OpenLBMSolveInfo info_gmres{};
     solve_gmres(grid, op, f.data.data(), x_gmres.data.data(), 1e-8, 50, 20, &info_gmres);
     CHECK(info_gmres.converged == 1);
     CHECK(info_gmres.rel_residual < 1e-8);
 
+    State x_gmres_scaled(grid);
+    OpenLBMSolveInfo info_gmres_scaled{};
+    solve_gmres(
+        grid, op, f.data.data(), x_gmres_scaled.data.data(), 1e-8, 50, 20, &info_gmres_scaled,
+        OPENLBM_NORM_ENERGY_SCALED
+    );
+    CHECK(info_gmres_scaled.converged == 1);
+    CHECK(info_gmres_scaled.rel_residual < 1e-8);
+
     State x_bicg(grid);
     OpenLBMSolveInfo info_bicg{};
     solve_bicgstab(grid, op, f.data.data(), x_bicg.data.data(), 1e-8, 50, &info_bicg);
     CHECK(info_bicg.converged == 1);
     CHECK(info_bicg.rel_residual < 1e-8);
+
+    State x_bicg_scaled(grid);
+    OpenLBMSolveInfo info_bicg_scaled{};
+    solve_bicgstab(
+        grid, op, f.data.data(), x_bicg_scaled.data.data(), 1e-8, 50, &info_bicg_scaled,
+        OPENLBM_NORM_ENERGY_SCALED
+    );
+    CHECK(info_bicg_scaled.converged == 1);
+    CHECK(info_bicg_scaled.rel_residual < 1e-8);
+
+    OpenLBMResidualDiagnostics diag{};
+    compute_residual_diagnostics(grid, op, f.data.data(), x_gmres_scaled.data.data(), &diag);
+    CHECK(diag.rel_scaled < 1e-8);
+    CHECK(std::abs(diag.rel_scaled - info_gmres_scaled.rel_residual) <= 1e-12);
+    CHECK(diag.rel_unscaled < 1e-7);
 
     State x_int(grid);
     OpenLBMSolveInfo info_int{};

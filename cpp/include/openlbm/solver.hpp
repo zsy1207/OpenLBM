@@ -10,7 +10,22 @@ namespace openlbm {
 
 /**
  * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
- * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED (legacy default).
+ * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default).
+ */
+OPENLBM_API void solve_gmres(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    OpenLBMSolveInfo* info
+);
+
+/**
+ * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
+ * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres(
     const Grid& grid,
@@ -21,12 +36,26 @@ OPENLBM_API void solve_gmres(
     int max_iter,
     int restart,
     OpenLBMSolveInfo* info,
-    int residual_norm = OPENLBM_NORM_UNSCALED
+    int residual_norm
 );
 
 /**
  * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).
- * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED (legacy default).
+ * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default).
+ */
+OPENLBM_API void solve_bicgstab(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    OpenLBMSolveInfo* info
+);
+
+/**
+ * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).
+ * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_bicgstab(
     const Grid& grid,
@@ -36,7 +65,7 @@ OPENLBM_API void solve_bicgstab(
     double tol,
     int max_iter,
     OpenLBMSolveInfo* info,
-    int residual_norm = OPENLBM_NORM_UNSCALED
+    int residual_norm
 );
 
 /**
