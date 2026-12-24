@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -147,9 +146,9 @@ struct EquationScale {
                         const double ds_wt = std::sqrt(std::max(g.dsigma[k], 1e-6));
                         const double w_mom = m_wt * ds_wt * inv_kn;
                         const double w_T = m_wt * ds_wt * std::sqrt(g.cp / T_ref[k]);
-                        const std::size_t ov = static_cast<std::size_t>(k) * nm + idx;
-                        const std::size_t od = static_cast<std::size_t>(K + k) * nm + idx;
-                        const std::size_t ot = static_cast<std::size_t>(2 * K + k) * nm + idx;
+                        const std::size_t ov = static_cast<std::size_t>(k) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
+                        const std::size_t od = (static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
+                        const std::size_t ot = (2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
                         w[ov] = w_mom;
                         inv_w[ov] = 1.0 / w_mom;
                         w[od] = w_mom;
@@ -158,7 +157,7 @@ struct EquationScale {
                         inv_w[ot] = 1.0 / w_T;
                     }
                     const double w_pi = m_wt * c_ref;
-                    const std::size_t opi = static_cast<std::size_t>(3 * K) * nm + idx;
+                    const std::size_t opi = 3 * static_cast<std::size_t>(K) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
                     w[opi] = w_pi;
                     inv_w[opi] = 1.0 / w_pi;
                 }

@@ -2,6 +2,20 @@ cmake_minimum_required(VERSION 3.18...3.30)
 
 project(openlbm VERSION 0.1.0 LANGUAGES CXX)
 
+if(NOT DEFINED OPENLBM_VERSION OR OPENLBM_VERSION STREQUAL "")
+    if(DEFINED SKBUILD_PROJECT_VERSION AND NOT SKBUILD_PROJECT_VERSION STREQUAL "")
+        set(OPENLBM_VERSION "${SKBUILD_PROJECT_VERSION}")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml")
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml" _openlbm_pyproject)
+        if(_openlbm_pyproject MATCHES "\\[project\\][^\\[]*version[ \t]*=[ \t]*\"([^\"]+)\"")
+            set(OPENLBM_VERSION "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+    if(NOT DEFINED OPENLBM_VERSION OR OPENLBM_VERSION STREQUAL "")
+        set(OPENLBM_VERSION "${PROJECT_VERSION}")
+    endif()
+endif()
+
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
 endif()
@@ -38,6 +52,7 @@ target_include_directories(openlbm
 target_compile_definitions(openlbm
     PRIVATE
         OPENLBM_EXPORTS
+        OPENLBM_VERSION="${OPENLBM_VERSION}"
         $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
         $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
 )

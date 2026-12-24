@@ -2,16 +2,37 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import re
+
 import numpy as np
 import pytest
 
 import openlbm
-from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm import DryLBM
+
+
+def _pyproject_version() -> str:
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        version = tomllib.loads(text).get("project", {}).get("version")
+    except ModuleNotFoundError:
+        match = re.search(
+            r'(?ms)^\[project\]\s.*?^version\s*=\s*"([^"]+)"',
+            text,
+        )
+        version = match.group(1) if match else None
+    assert isinstance(version, str) and version, "Missing [project].version in pyproject.toml"
+    return version
 
 
 def test_package_exports() -> None:
+    expected_version = _pyproject_version()
     assert hasattr(openlbm, "__version__")
-    assert openlbm.__version__ == "0.1.0"
+    assert openlbm.__version__ == expected_version
     for sym in (
         "DryLBM",
         "SolveInfo",
@@ -66,7 +87,7 @@ def test_drylbm_dimensions_and_grid(
         # Memory footprint must stay well below 50 MiB even at T42L20 (vs 101.7 GB legacy!)
         mem_mb = model.memory_bytes / (1024.0 * 1024.0)
         assert 0.0 < mem_mb < 50.0, f"Unexpectedly large handle memory: {mem_mb:.2f} MiB"
-        assert model.version
+        assert model.version == openlbm.__version__
 
 
 def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
@@ -105,6 +126,98 @@ def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:
         _ = model.memory_bytes
 
 
+def _expected_default_damping(sigma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    day = 86400.0
+    s = np.asarray(sigma, dtype=np.float64)
+    pbl = np.where(s > 0.70, ((s - 0.70) / 0.30) ** 2, 0.0)
+    top = np.where(s < 0.06, ((0.06 - s) / 0.06) ** 2, 0.0)
+    rate_mom = (1.0 / (20.0 * day)) + pbl * (1.0 / (1.0 * day)) + top * (1.0 / (2.0 * day))
+    rate_T = (1.0 / (15.0 * day)) + pbl * (1.0 / (1.0 * day)) + top * (1.0 / (2.0 * day))
+    return rate_mom, rate_mom.copy(), rate_T
+
+
+def test_custom_sigma_default_damping_ascending_descending_and_stretched() -> None:
+    sigma_asc = np.linspace(0.05, 0.95, 10)
+    sigma_desc = sigma_asc[::-1].copy()
+
+    with DryLBM(truncation=5, nlev=10, sigma=sigma_asc) as m_asc, DryLBM(
+        truncation=5, nlev=10, sigma=sigma_desc
+    ) as m_desc:
+        d_asc = m_asc.get_damping_profiles()
+        d_desc = m_desc.get_damping_profiles()
+        exp_vor, exp_div, exp_T = _expected_default_damping(sigma_asc)
+
+        for key, exp in (
+            ("rayleigh_vor", exp_vor),
+            ("rayleigh_div", exp_div),
+            ("newtonian_T", exp_T),
+        ):
+            np.testing.assert_allclose(d_asc[key], exp, rtol=1e-13, atol=1e-18)
+            np.testing.assert_allclose(d_desc[key], exp[::-1], rtol=1e-13, atol=1e-18)
+            np.testing.assert_allclose(d_asc[key], d_desc[key][::-1], rtol=1e-13, atol=1e-18)
+
+        # Boundary layer (sigma=0.95) must have stronger damping than free troposphere (sigma=0.55)
+        assert d_asc["newtonian_T"][-1] > 10.0 * d_asc["newtonian_T"][5]
+        assert d_desc["newtonian_T"][0] > 10.0 * d_desc["newtonian_T"][4]
+
+    sigma_stretched = np.array([0.01, 0.03, 0.055, 0.15, 0.40, 0.65, 0.75, 0.88, 0.96, 0.99])
+    with DryLBM(truncation=5, nlev=10, sigma=sigma_stretched) as m_str:
+        d_str = m_str.get_damping_profiles()
+        exp_vor, exp_div, exp_T = _expected_default_damping(sigma_stretched)
+        np.testing.assert_allclose(d_str["rayleigh_vor"], exp_vor, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d_str["rayleigh_div"], exp_div, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d_str["newtonian_T"], exp_T, rtol=1e-13, atol=1e-18)
+
+
+def test_custom_sigma_partial_damping_overrides() -> None:
+    sigma = np.linspace(0.05, 0.95, 10)
+    exp_vor, exp_div, exp_T = _expected_default_damping(sigma)
+    custom_vor = np.full(10, 1.0 / (5.0 * 86400.0))
+    custom_div = np.full(10, 1.0 / (7.0 * 86400.0))
+    custom_T = np.full(10, 1.0 / (9.0 * 86400.0))
+
+    with DryLBM(truncation=5, nlev=10, sigma=sigma, rayleigh_vor=custom_vor) as m1:
+        d1 = m1.get_damping_profiles()
+        np.testing.assert_allclose(d1["rayleigh_vor"], custom_vor, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d1["rayleigh_div"], exp_div, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d1["newtonian_T"], exp_T, rtol=1e-13, atol=1e-18)
+
+    with DryLBM(
+        truncation=5, nlev=10, sigma=sigma, rayleigh_div=custom_div, newtonian_T=custom_T
+    ) as m2:
+        d2 = m2.get_damping_profiles()
+        np.testing.assert_allclose(d2["rayleigh_vor"], exp_vor, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d2["rayleigh_div"], custom_div, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(d2["newtonian_T"], custom_T, rtol=1e-13, atol=1e-18)
+
+
+@pytest.mark.parametrize("sigma_val", [0.02, 0.50, 0.95])
+def test_custom_sigma_single_level_default_damping(sigma_val: float) -> None:
+    sigma = np.array([sigma_val], dtype=np.float64)
+    exp_vor, exp_div, exp_T = _expected_default_damping(sigma)
+    with DryLBM(truncation=5, nlev=1, sigma=sigma) as model:
+        damp = model.get_damping_profiles()
+        np.testing.assert_allclose(damp["rayleigh_vor"], exp_vor, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(damp["rayleigh_div"], exp_div, rtol=1e-13, atol=1e-18)
+        np.testing.assert_allclose(damp["newtonian_T"], exp_T, rtol=1e-13, atol=1e-18)
+
+
+@pytest.mark.parametrize(
+    ("bad_sigma", "exc_type", "match"),
+    [
+        (np.array([0.0, 0.5, 0.9]), RuntimeError, "openlbm_create failed"),
+        (np.array([0.1, 0.5, 1.0]), RuntimeError, "openlbm_create failed"),
+        (np.array([0.2, 0.8, 0.5]), RuntimeError, "openlbm_create failed"),
+        (np.array([0.1, np.nan, 0.9]), ValueError, r"sigma.*non-finite"),
+    ],
+)
+def test_invalid_custom_sigma_fails_fast(
+    bad_sigma: np.ndarray, exc_type: type[Exception], match: str
+) -> None:
+    with pytest.raises(exc_type, match=match):
+        DryLBM(truncation=5, nlev=len(bad_sigma), sigma=bad_sigma)
+
+
 def test_package_installed_metadata_and_cli() -> None:
     import importlib.metadata
     import os
@@ -113,7 +226,11 @@ def test_package_installed_metadata_and_cli() -> None:
     import sys
     import tempfile
 
-    assert importlib.metadata.version("openlbm") == "0.1.0"
+    expected_version = _pyproject_version()
+    installed_version = importlib.metadata.version("openlbm")
+    assert installed_version == expected_version == openlbm.__version__
+    with DryLBM(truncation=7, nlev=5) as model:
+        assert model.version == installed_version
     cli = shutil.which("openlbm")
     assert cli is not None, "openlbm CLI script not found on PATH"
     proc = subprocess.run([cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
@@ -130,7 +247,7 @@ def test_package_installed_metadata_and_cli() -> None:
         text=True,
     )
     assert imp.returncode == 0, f"import openlbm from temp dir failed: {imp.stderr}"
-    assert "0.1.0" in imp.stdout
+    assert imp.stdout.strip() == installed_version
 
     # Verify CLI --help
     help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True)
@@ -307,26 +424,56 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "expected_error"),
+    ("kwargs", "exc_type", "expected_error"),
     [
-        ({"truncation": 0, "nlev": 5}, "truncation must be >= 1"),
-        ({"truncation": 4, "nlev": 5, "nlat": 15}, "nlat must be even and >= T + 1"),
-        ({"truncation": 4, "nlev": 5, "nlon": 30}, "nlon must be a power of 2 and >= 2*T + 2"),
+        ({"truncation": 0, "nlev": 5}, ValueError, "truncation=0 is out of valid range [1, 4096]"),
+        ({"truncation": 4, "nlev": 5, "nlat": 15}, ValueError, "nlat=15 must be even and >= T + 1 (5)"),
+        ({"truncation": 4, "nlev": 5, "nlon": 30}, ValueError, "nlon=30 must be a power of 2 and >= 2*T + 2 (10)"),
         (
             {"truncation": 4, "nlev": 2, "sigma": np.array([0.0, 1.0])},
+            RuntimeError,
             "all sigma levels must be strictly in (0, 1)",
         ),
         (
             {"truncation": 4, "nlev": 3, "sigma": np.array([0.9, 0.5, 0.7])},
+            RuntimeError,
             "sigma levels must be strictly monotonic",
         ),
     ],
 )
-def test_drylbm_creation_error_propagation(kwargs: dict, expected_error: str) -> None:
+def test_drylbm_creation_error_propagation(kwargs: dict, exc_type: type[Exception], expected_error: str) -> None:
     import re
 
-    with pytest.raises(RuntimeError, match=re.escape(expected_error)):
+    with pytest.raises(exc_type, match=re.escape(expected_error)):
         DryLBM(**kwargs)
+
+
+def _assert_native_dimension_failure(lib, kwargs: dict[str, int]) -> None:
+    """Exercise the real native validation independently of Python's earlier ValueError."""
+    import ctypes
+    from openlbm.core import OpenLBMConfig
+
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 4, 5)
+    for field, value in kwargs.items():
+        setattr(cfg, field, value)
+    assert not lib.openlbm_create(ctypes.byref(cfg))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"truncation": 0}, b"truncation must be in [1, 4096]"),
+        ({"nlat": 15}, b"nlat must be even and >= T + 1"),
+        ({"nlon": 30}, b"nlon must be a power of 2 and >= 2*T + 2"),
+    ],
+)
+def test_native_dimension_creation_error_propagation(kwargs: dict[str, int], expected: bytes) -> None:
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+    _assert_native_dimension_failure(lib, kwargs)
+    assert lib.openlbm_last_error(None) == expected
 
 
 def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
@@ -335,9 +482,8 @@ def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
     lib = get_lib().lib
 
     # Trigger a creation error and verify thread-local buffer holds the message
-    with pytest.raises(RuntimeError, match="truncation must be >= 1"):
-        DryLBM(truncation=0, nlev=5)
-    assert lib.openlbm_last_error(None) == b"truncation must be >= 1"
+    _assert_native_dimension_failure(lib, {"truncation": 0})
+    assert lib.openlbm_last_error(None) == b"truncation must be in [1, 4096]"
 
     # A subsequent valid DryLBM creation must clear the thread-local error buffer
     with DryLBM(truncation=4, nlev=5):
@@ -365,8 +511,7 @@ def test_creation_error_thread_local_isolation() -> None:
 
     def worker(name: str, kwargs: dict) -> None:
         try:
-            with pytest.raises(RuntimeError):
-                DryLBM(**kwargs)
+            _assert_native_dimension_failure(lib, kwargs)
             barrier.wait()
             results[name] = lib.openlbm_last_error(None)
             with DryLBM(truncation=4, nlev=5):
@@ -384,6 +529,6 @@ def test_creation_error_thread_local_isolation() -> None:
 
     assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
     assert not errors, f"worker thread failed: {errors}"
-    assert results["t1"] == b"truncation must be >= 1"
+    assert results["t1"] == b"truncation must be in [1, 4096]"
     assert results["t2"] == b"nlat must be even and >= T + 1"
 
