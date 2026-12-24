@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #ifdef _OPENMP
@@ -33,7 +34,16 @@ inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRI
 }
 
 inline double norm2(const double* a, std::size_t n) noexcept {
-    return std::sqrt(dot(a, a, n));
+    const double sum = dot(a, a, n);
+    if (std::isnormal(sum)) return std::sqrt(sum);
+
+    // A representable forcing or residual can have an unrepresentable
+    // squared norm. Never classify a nonzero RHS as the zero solution.
+    double norm = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (a[i] != 0.0) norm = std::hypot(norm, a[i]);
+    }
+    return norm;
 }
 
 inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y, std::size_t n) noexcept {
@@ -776,8 +786,18 @@ void solve_bicgstab_ex(
         return;
     }
 
-    std::vector<double> r = b_sc;
-    std::vector<double> r_hat = b_sc;
+    // Keep BiCGSTAB inner products away from overflow and underflow.
+    // Only the recurrence is normalized. Update x and check both true
+    // residuals in the original units of the problem.
+    double rhs_scale = 1.0;
+    if (b_sc_norm > 0.0 && std::isfinite(b_sc_norm) &&
+        (b_sc_norm < 1e-100 || b_sc_norm > 1e100)) {
+        rhs_scale = b_sc_norm;
+        for (double& value : b_sc) value /= rhs_scale;
+        b_sc_norm = 1.0;
+    }
+    std::vector<double> r = std::move(b_sc);
+    const std::vector<double> r_hat = r;
     std::vector<double> p(N, 0.0);
     std::vector<double> v(N, 0.0);
     std::vector<double> s(N, 0.0);
@@ -830,7 +850,7 @@ void solve_bicgstab_ex(
         for (std::size_t i = 0; i < N; ++i) {
             s[i] = r[i] - alpha * v[i];
         }
-        axpy(alpha, y.data(), x_spec, N);
+        axpy(rhs_scale * alpha, y.data(), x_spec, N);
         if (norm2(s.data(), N) / b_sc_norm <= tol * 0.05) {
             eval_residuals();
             if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
@@ -846,7 +866,7 @@ void solve_bicgstab_ex(
         omega = dot(t.data(), s.data(), N) / tt;
 
         for (std::size_t i = 0; i < N; ++i) {
-            x_spec[i] += omega * z[i];
+            x_spec[i] += (rhs_scale * omega) * z[i];
             r[i] = s[i] - omega * t[i];
         }
 

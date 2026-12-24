@@ -77,6 +77,22 @@ def test_steady_solver_residual_rest_basic_state(solver: SolverType) -> None:
         assert true_rel_res < 1e-6, f"Independent residual check failed: {true_rel_res:.3e}"
 
 
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+@pytest.mark.parametrize("amplitude", [1e-200, 1e180])
+def test_extreme_finite_forcing_norm(solver: SolverType, amplitude: float) -> None:
+    """Squaring the forcing under/overflows, but the solution is representable."""
+    with DryLBM(3, 2, newtonian_T=np.full(2, 1e-5)) as m:
+        f = np.zeros(m.state_size)
+        index = 2 * m.nlev * m.nmodes  # uniform temperature, pure Newtonian damping
+        f[index] = amplitude
+        x, info = m.solve_steady_spec(f, solver=solver)
+        assert info.converged and info.iterations > 0
+        assert x[index] == pytest.approx(amplitude / 1e-5, rel=1e-12, abs=0)
+        relative = np.linalg.norm((m.apply_operator(x) + f) / amplitude)
+        assert relative < 1e-12
+        assert info.rel_residual == pytest.approx(relative, rel=1e-12, abs=0)
+
+
 def test_gmres_reuses_final_residual() -> None:
     """A one-column solve needs one Arnoldi product and one true residual."""
     with DryLBM(7, 5) as model:
