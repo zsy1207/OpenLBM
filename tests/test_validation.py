@@ -253,6 +253,48 @@ def test_set_basic_state_rejects_invalid_ps_and_preserves_state(bad_ps: float) -
         _assert_basic_state_unchanged(model, valid_bs)
 
 
+def test_set_basic_state_derived_ps0_underflow_rejected_without_mutation() -> None:
+    """Subnormal surface pressure whose area-weighted mean ps0 underflows to 0 must be rejected."""
+    import ctypes
+
+    tiny_subnormal = np.nextafter(0.0, 1.0)
+    assert tiny_subnormal > 0.0 and np.isfinite(tiny_subnormal)
+
+    with DryLBM(truncation=1, nlev=2, nlat=4, nlon=4) as model:
+        valid_bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**valid_bs)
+        before = model.get_basic_state()
+        x_spec = np.linspace(-1e-5, 1e-5, model.state_size, dtype=np.float64)
+        y_before = model.apply_operator(x_spec)
+
+        # Raw grid path: ps is strictly positive, but w * ps underflows to 0 -> derived ps0 == 0.
+        tiny_ps = np.full((model.nlat, model.nlon), tiny_subnormal, dtype=np.float64)
+        with pytest.raises(RuntimeError, match="derived ps0 must be finite and strictly positive"):
+            model.set_basic_state(ps=tiny_ps, spectral_truncate=False)
+        _assert_basic_state_unchanged(model, before)
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # Direct C ABI openlbm_set_basic_state_grid_ex must also reject without mutating state.
+        lib, handle = model._lib, model._require_handle()
+        double_ptr = ctypes.POINTER(ctypes.c_double)
+        ps_c = np.ascontiguousarray(tiny_ps, dtype=np.float64)
+        rc = lib.openlbm_set_basic_state_grid_ex(
+            handle, None, None, None, ps_c.ctypes.data_as(double_ptr), 0
+        )
+        assert rc == -1
+        assert "derived ps0 must be finite and strictly positive" in (
+            lib.openlbm_last_error(handle).decode("utf-8")
+        )
+        _assert_basic_state_unchanged(model, before)
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # Resting-state path: ps0 is strictly positive, but w * ps0 underflows to 0.
+        with pytest.raises(RuntimeError, match="derived ps0 must be finite and strictly positive"):
+            model.set_basic_state_rest(ps0=float(tiny_subnormal))
+        _assert_basic_state_unchanged(model, before)
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+
 @pytest.mark.parametrize("field", ["u", "v", "T"])
 @pytest.mark.parametrize("bad_val", NON_FINITE_FLOATS)
 def test_set_basic_state_rejects_non_finite_3d_fields(field: str, bad_val: float) -> None:

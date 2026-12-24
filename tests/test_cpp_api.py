@@ -91,7 +91,9 @@ def _build_ctest_target_with_cmake(target_name: str, tmp_path: Path) -> Path:
 
 
 def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
-    """Verify downstream C++ units can use State, LinearOperator, Grid, and solver APIs."""
+    """Verify downstream C++ translation units can use State, LinearOperator, Grid,
+    SpectralTransform,
+    and solver APIs."""
     prebuilt = _find_ctest_binary("cpp_api_compat_test")
     if prebuilt is not None:
         run = _run_cpp_binary(prebuilt)
@@ -173,8 +175,93 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
     assert "All C++ API compatibility tests passed." in run.stdout
 
 
+def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
+    """Verify v0.1 OpenLBMSolveInfo* and extended OpenLBMSolveInfoEx* C++ solver entry points."""
+    prebuilt = _find_ctest_binary("cpp_solver_compat_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt C++ solver compatibility test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ solver compatibility tests passed." in run.stdout
+
+        prebuilt_static = _find_ctest_binary("cpp_solver_compat_test_static")
+        if prebuilt_static is not None:
+            run_static = _run_cpp_binary(prebuilt_static)
+            assert run_static.returncode == 0, (
+                f"Prebuilt static C++ solver compatibility test binary failed "
+                f"({prebuilt_static}):\n"
+                f"stderr:\n{run_static.stderr}\n"
+                f"stdout:\n{run_static.stdout}"
+            )
+            assert "All C++ solver compatibility tests passed." in run_static.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built C++ solver compatibility test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ solver compatibility tests passed." in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, (
+                f"CMake-built C++ solver test failed:\n{run.stdout}\n{run.stderr}"
+            )
+            assert "All C++ solver compatibility tests passed." in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_src = REPO_ROOT / "tests" / "cpp_solver_compat_test.cpp"
+    exe_path = tmp_path / "cpp_solver_compat_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, (
+        f"Failed to compile downstream C++ solver compatibility test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"Downstream C++ solver compatibility test binary failed:\n"
+        f"stderr:\n{run.stderr}\n"
+        f"stdout:\n{run.stdout}"
+    )
+    assert "All C++ solver compatibility tests passed." in run.stdout
+
+
 def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
-    """Verify an installed CMake consumer can use OPENLBM_RESTRICT without PRIVATE definitions."""
+    """Verify an external installed-package CMake consumer can use OPENLBM_RESTRICT without PRIVATE
+    definitions."""
     cmake = shutil.which("cmake")
     if cmake is None:
         pytest.skip("cmake is required to test installed-package external consumers")
@@ -434,7 +521,9 @@ int main() {
     not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux"
 )
 def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
-    """Under 128 MiB RLIMIT_AS, T3L2 resting GMRES with huge/INT_MAX restart converges in 1 step."""
+    """Under a strict 128 MiB RLIMIT_AS, T3L2 resting GMRES with restart=max_iter=1,000,000 and
+    INT_MAX
+    converges in 1 step."""
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
@@ -523,7 +612,7 @@ int main() {
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
     assert comp.returncode == 0, (
         f"Failed to compile C++ RLIMIT_AS regression test:\n"
         f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
@@ -531,7 +620,7 @@ int main() {
 
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
-    run = subprocess.run([str(exe_path)], check=False, capture_output=True, text=True, env=env)
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env, check=False)
     assert run.returncode == 0, (
         f"C++ 128 MiB RLIMIT_AS GMRES regression test failed:\n"
         f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
@@ -539,7 +628,9 @@ int main() {
 
 
 def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
-    """Verify SlabBasis::ensure_col frees failed slabs before retrying on metadata reserve OOM."""
+    """Verify SlabBasis::ensure_col releases failed slab attempts before retrying on metadata
+    reserve
+    OOM."""
     prebuilt = _find_ctest_binary("cpp_slab_basis_test")
     if prebuilt is not None:
         run = _run_cpp_binary(prebuilt)
@@ -587,7 +678,7 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
     assert comp.returncode == 0, (
         f"Failed to compile SlabBasis OOM test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -843,19 +934,17 @@ int main() {
             std::vector<double> u_pad(static_cast<std::size_t>(K) * pad_stride, -777.0);
             std::vector<double> v_pad(static_cast<std::size_t>(K) * pad_stride, -777.0);
             spec.vordiv_to_uv_batch(
-                vor_in.data(), div_in.data(), u_pad.data(), v_pad.data(), K, pad_stride
-            );
+                vor_in.data(), div_in.data(), u_pad.data(), v_pad.data(), K, pad_stride);
             std::vector<double> c_pad(static_cast<std::size_t>(K) * nm, 0.0);
             std::vector<double> d_pad(static_cast<std::size_t>(K) * nm, 0.0);
             spec.curl_div_batch(
-                u_pad.data(), v_pad.data(), c_pad.data(), d_pad.data(), K, pad_stride
-            );
+                u_pad.data(), v_pad.data(), c_pad.data(), d_pad.data(), K, pad_stride);
             assert(rel_l2(c_pad, c_ref) < 1e-13);
             assert(rel_l2(d_pad, d_ref) < 1e-13);
         }
     }
 
-    // 2. Verify ensure_scratch_capacity grows memory_bytes() by >=1 full ThreadScratch slot
+    // 2. Verify ensure_scratch_capacity grows memory_bytes() by >= 1 ThreadScratch slot
     {
         Config cfg = Config::make_default(21, 5);
         Grid grid = Grid::create(
@@ -894,9 +983,9 @@ int main() {
                     const std::size_t idx =
                         static_cast<std::size_t>(k) * n2d +
                         static_cast<std::size_t>(j) * grid.nlon + i;
-                    const double lon = grid.lon_rad[static_cast<std::size_t>(i)];
-                    bs.u[idx] = 20.0 * c * (1.0 + 0.1 * std::cos(lon));
-                    bs.v[idx] = 2.0 * c * std::sin(lon);
+                    bs.u[idx] = 20.0 * c *
+                        (1.0 + 0.1 * std::cos(grid.lon_rad[static_cast<std::size_t>(i)]));
+                    bs.v[idx] = 2.0 * c * std::sin(grid.lon_rad[static_cast<std::size_t>(i)]);
                     bs.T[idx] = bs.T0[static_cast<std::size_t>(k)] + 5.0 * c;
                 }
             }
@@ -946,7 +1035,7 @@ int main() {
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
     assert comp.returncode == 0, (
         f"Failed to compile downstream batched test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -958,10 +1047,82 @@ int main() {
         env = os.environ.copy()
         env["OMP_NUM_THREADS"] = nthreads
         run = subprocess.run(
-            [str(exe_path)], check=False, capture_output=True, text=True, env=env, timeout=60
+            [str(exe_path)], capture_output=True, text=True, env=env, timeout=60, check=False
         )
         assert run.returncode == 0, (
             f"Downstream batched test binary failed with OMP_NUM_THREADS={nthreads}:\n"
             f"stderr:\n{run.stderr}\n"
             f"stdout:\n{run.stdout}"
         )
+
+
+def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> None:
+    """Verify native C ABI basic-state raw/project, overflow rollback, sub-1 Pa, and ps0
+    underflow."""
+    target_name = "c_api_basic_state_compat_test"
+    prebuilt = _find_ctest_binary(target_name)
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt C API basic-state test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C API basic-state compatibility tests passed." in run.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake(target_name, tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built C API basic-state test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C API basic-state compatibility tests passed." in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake(target_name, tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, f"CMake-built C test failed:\n{run.stdout}\n{run.stderr}"
+            assert "All C API basic-state compatibility tests passed." in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), (
+        f"Shared library not found at {lib_path}; build or install openlbm first."
+    )
+
+    cpp_src = REPO_ROOT / "tests" / f"{target_name}.cpp"
+    exe_path = tmp_path / target_name
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, (
+        f"Failed to compile {target_name}:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"{target_name} failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+    )
+    assert "All C API basic-state compatibility tests passed." in run.stdout

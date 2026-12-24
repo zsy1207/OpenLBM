@@ -18,6 +18,7 @@ from .core import (
     OpenLBMConfigV2,
     OpenLBMLib,
     OpenLBMSolveInfo,
+    OpenLBMSolveInfoEx,
     SolverType,
     TimeScheme,
     VerticalScheme,
@@ -253,7 +254,7 @@ def _validate_dimensions(
 
 
 def _is_quadratic_grid(truncation: int, nlat: int, nlon: int) -> bool:
-    """Return True if ``(nlat, nlon)`` meets the quadratic dealiasing bound for ``truncation``."""
+    """Return True if ``(nlat, nlon)`` satisfies the quadratic dealiasing bound."""
     quad_min = 3 * truncation + 1
     return nlon >= quad_min and 2 * nlat >= quad_min
 
@@ -266,6 +267,82 @@ def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
         min_nlat += 1
     min_nlon = 1 << (min_quad - 1).bit_length()
     return min_nlat, min_nlon
+
+
+def _infer_truncation_from_grid(nlat: int, nlon: int) -> int:
+    """Infer the largest quadratic truncation supported by both ``nlat`` and ``nlon``."""
+    return max(1, min((2 * nlat - 1) // 3, (nlon - 1) // 3))
+
+
+def _saved_truncation(
+    attrs: Mapping[str, Any] | None,
+    *,
+    nlat: int | None = None,
+    nlon: int | None = None,
+) -> int | None:
+    """Extract a valid saved ``truncation`` integer from dataset ``attrs``, else ``None``."""
+    if not attrs or "truncation" not in attrs:
+        return None
+    raw = attrs["truncation"]
+    if isinstance(raw, (bool, np.bool_)):
+        return None
+    try:
+        val = int(operator.index(raw))
+    except TypeError:
+        if isinstance(raw, str):
+            try:
+                val = int(raw.strip())
+            except ValueError:
+                return None
+        else:
+            return None
+    if val < 1 or val > MAX_TRUNCATION:
+        return None
+    if nlat is not None and nlat < val + 1:
+        return None
+    if nlon is not None and nlon < 2 * val + 2:
+        return None
+    return val
+
+
+def _resolve_io_truncation(
+    truncation: int | None,
+    attrs: Mapping[str, Any] | None,
+    nlat: int,
+    nlon: int,
+) -> tuple[int, int | None]:
+    """Resolve effective ``(truncation, saved_truncation)`` purely from metadata.
+
+    Explicit ``truncation`` always wins. Otherwise, recovers a valid saved
+    ``truncation`` attribute when present, falling back to quadratic inference
+    capped by both ``nlat`` and ``nlon``.
+    """
+    saved_t = _saved_truncation(attrs, nlat=nlat, nlon=nlon)
+    if truncation is not None:
+        return _require_int(truncation, "truncation"), saved_t
+    if saved_t is not None:
+        return saved_t, saved_t
+    return _infer_truncation_from_grid(nlat, nlon), None
+
+
+def _saved_spectral_truncate(attrs: Mapping[str, Any] | None) -> bool | None:
+    """Extract a saved ``spectral_truncate`` boolean provenance flag from dataset ``attrs``."""
+    if not attrs or "spectral_truncate" not in attrs:
+        return None
+    raw = attrs["spectral_truncate"]
+    if isinstance(raw, (bool, np.bool_)):
+        return bool(raw)
+    if isinstance(raw, (int, np.integer)):
+        if int(raw) in (0, 1):
+            return bool(int(raw))
+        return None
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes"):
+            return True
+        if norm in ("0", "false", "no"):
+            return False
+    return None
 
 
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
@@ -294,7 +371,36 @@ def _as_c_double(
 
 @dataclass
 class SolveInfo:
-    """Diagnostics returned by steady-state and time-integration solvers."""
+    """Diagnostics returned by steady-state and time-integration solvers.
+
+    Attributes
+    ----------
+    converged : bool
+        ``True`` if the physical residual ``||L(x) + f||_2 / ||f||_2 <= tol``
+        (or time integration completed with finite state), ``False`` otherwise.
+    iterations : int
+        Krylov iterations or time steps executed.
+    matvecs : int
+        Number of linear operator evaluations.
+    rel_residual : float
+        Physical relative residual ``||L(x) + f||_2 / ||f||_2``.
+    abs_residual : float
+        Physical absolute residual ``||L(x) + f||_2``.
+    elapsed_sec : float
+        Wall-clock duration [s].
+    pinned_converged : bool or None
+        ``True`` if the gauge-pinned steady system ``L_pinned(x) + f = 0``
+        reached ``pinned_rel_residual <= tol`` (equals ``converged`` when
+        ``pi_damping > 1e-12`` or for time integration). ``None`` when the
+        loaded native library does not export the extended ``*_ex`` ABI
+        entry points and only legacy v0.1 diagnostics are available.
+    pinned_rel_residual : float or None
+        Gauge-pinned relative residual ``||L_pinned(x) + f||_2 / ||f||_2``,
+        or ``None`` when unavailable from an older native library.
+    pinned_abs_residual : float or None
+        Gauge-pinned absolute residual ``||L_pinned(x) + f||_2``,
+        or ``None`` when unavailable from an older native library.
+    """
 
     converged: bool
     iterations: int
@@ -302,6 +408,9 @@ class SolveInfo:
     rel_residual: float
     abs_residual: float
     elapsed_sec: float
+    pinned_converged: bool | None = None
+    pinned_rel_residual: float | None = None
+    pinned_abs_residual: float | None = None
 
     @classmethod
     def from_c(cls, c_info: OpenLBMSolveInfo) -> SolveInfo:
@@ -312,6 +421,23 @@ class SolveInfo:
             rel_residual=float(c_info.rel_residual),
             abs_residual=float(c_info.abs_residual),
             elapsed_sec=float(c_info.elapsed_sec),
+            pinned_converged=None,
+            pinned_rel_residual=None,
+            pinned_abs_residual=None,
+        )
+
+    @classmethod
+    def from_c_ex(cls, c_info: OpenLBMSolveInfoEx) -> SolveInfo:
+        return cls(
+            converged=bool(c_info.converged),
+            iterations=int(c_info.iterations),
+            matvecs=int(c_info.matvecs),
+            rel_residual=float(c_info.rel_residual),
+            abs_residual=float(c_info.abs_residual),
+            elapsed_sec=float(c_info.elapsed_sec),
+            pinned_converged=bool(c_info.pinned_converged),
+            pinned_rel_residual=float(c_info.pinned_rel_residual),
+            pinned_abs_residual=float(c_info.pinned_abs_residual),
         )
 
 
@@ -433,7 +559,7 @@ class DryLBM:
     rayleigh_vor, rayleigh_div, newtonian_T : np.ndarray, optional
         Custom 1D damping profiles [s^-1] of length ``nlev``.
     pi_damping : float, optional
-        Extra ``ln(ps)`` damping [s^-1] for ``n >= 1``.
+        Extra ``ln(ps)`` damping [s^-1] for all ``n >= 0``.
     num_threads : int, default 0
         OpenMP thread count (0 = all available cores).
     """
@@ -629,6 +755,7 @@ class DryLBM:
         else:
             self.is_quadratic_grid = _is_quadratic_grid(self.truncation, self.nlat, self.nlon)
         self.num_threads = int(num_threads)
+        self.spectral_truncate: bool = False
         self.vertical_scheme = vscheme_enum
         self.damping_preset = preset
         self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
@@ -741,6 +868,7 @@ class DryLBM:
         h = self._require_handle()
         _t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
+        self.spectral_truncate = False
 
     def set_basic_state(
         self,
@@ -762,6 +890,7 @@ class DryLBM:
         if spectral_truncate:
             self._require_set_basic_state_grid_ex()
             self._check(self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1))
+            self.spectral_truncate = True
             return
         if warn_subtruncation and (u_a is not None or v_a is not None):
             inputs_valid = (
@@ -790,10 +919,11 @@ class DryLBM:
                 if max(rel_u, rel_v) > 1e-6:
                     warnings.warn(
                         f"Basic-state wind contains significant sub-truncation power beyond "
-                        f"T{self.truncation} (relative L2 difference: u={rel_u:.3e}, "
-                        f"v={rel_v:.3e}). Pass spectral_truncate=True to set_basic_state() or "
-                        f"call truncate_basic_state() to project the basic state onto truncation "
-                        f"T{self.truncation}.",
+                        f"T{self.truncation} "
+                        f"(relative L2 difference: u={rel_u:.3e}, v={rel_v:.3e}). "
+                        f"Pass spectral_truncate=True to set_basic_state() or call "
+                        f"truncate_basic_state() "
+                        f"to project the basic state onto truncation T{self.truncation}.",
                         UserWarning,
                         stacklevel=2,
                     )
@@ -801,6 +931,7 @@ class DryLBM:
             self._check(self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 0))
         else:
             self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
+        self.spectral_truncate = False
 
     def _require_set_basic_state_grid_ex(self) -> None:
         if not self._core.has_set_basic_state_grid_ex:
@@ -816,10 +947,11 @@ class DryLBM:
         if not self._core.has_truncate_basic_state:
             raise NotImplementedError(
                 f"Basic-state spectral truncation requires C symbol "
-                f"'openlbm_truncate_basic_state', which is not exported by the loaded "
-                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
-                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
-                f"or omit spectral_truncate=True / truncate_basic_state()."
+                f"'openlbm_truncate_basic_state', "
+                f"which is not exported by the loaded native library ({self._core.path}). "
+                f"Rebuild or upgrade libopenlbm (e.g. `cmake --build build --config Release` "
+                f"or `pip install -U openlbm`), or omit spectral_truncate=True / "
+                f"truncate_basic_state()."
             )
 
     def truncate_basic_state(self) -> None:
@@ -827,6 +959,7 @@ class DryLBM:
         h = self._require_handle()
         self._require_truncate_basic_state()
         self._check(self._lib.openlbm_truncate_basic_state(h))
+        self.spectral_truncate = True
 
     def get_basic_state(self) -> dict[str, np.ndarray]:
         h = self._require_handle()
@@ -1009,12 +1142,37 @@ class DryLBM:
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
     ) -> tuple[np.ndarray, SolveInfo]:
+        """Solve ``L(x) + f = 0`` in spectral space.
+
+        When ``pi_damping <= 1e-12``, the Krylov solver internally pins the singular
+        ``n = 0`` surface-pressure null mode (``L_pinned``), then evaluates both the
+        physical residual ``||L(x) + f||_2`` and the pinned residual
+        ``||L_pinned(x) + f||_2``. ``info.converged`` is ``True`` only when the
+        physical relative residual satisfies ``tol``; incompatible forcing (e.g., a
+        net global-mean mass source) yields ``info.converged is False`` while
+        ``info.pinned_converged is True``.
+        """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
+        if self._core.has_solve_steady_spec_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_solve_steady_spec_ex(
+                    h,
+                    fp,
+                    x.ctypes.data_as(_DOUBLE_P),
+                    float(tol),
+                    max_iter,
+                    restart,
+                    int(solver_enum),
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return x, SolveInfo.from_c_ex(c_info_ex)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_solve_steady_spec(
@@ -1043,7 +1201,13 @@ class DryLBM:
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
     ) -> dict[str, Any]:
-        """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
+        """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid.
+
+        ``result["info"].converged`` and ``rel_residual`` reflect the physical
+        operator ``L(x) + f = 0``; ``pinned_converged`` and ``pinned_rel_residual``
+        report convergence of the gauge-pinned steady operator used when
+        ``pi_damping <= 1e-12``.
+        """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
@@ -1052,8 +1216,26 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
+        if self._core.has_solve_steady_grid_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_solve_steady_grid_ex(
+                    h,
+                    fvp,
+                    fdp,
+                    ftp,
+                    fpp,
+                    int(bool(forcing_ps_is_pa)),
+                    float(tol),
+                    max_iter,
+                    restart,
+                    int(solver_enum),
+                    *out_ptrs,
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
         c_info = OpenLBMSolveInfo()
-
         self._check(
             self._lib.openlbm_solve_steady_grid(
                 h,
@@ -1087,6 +1269,21 @@ class DryLBM:
         _x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
+        if self._core.has_integrate_spec_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_integrate_spec_ex(
+                    h,
+                    x0p,
+                    fp,
+                    float(dt),
+                    nsteps,
+                    int(scheme_enum),
+                    x_out.ctypes.data_as(_DOUBLE_P),
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return x_out, SolveInfo.from_c_ex(c_info_ex)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_integrate_spec(
@@ -1122,8 +1319,25 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
+        if self._core.has_integrate_grid_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_integrate_grid_ex(
+                    h,
+                    fvp,
+                    fdp,
+                    ftp,
+                    fpp,
+                    int(bool(forcing_ps_is_pa)),
+                    float(dt),
+                    nsteps,
+                    int(scheme_enum),
+                    *out_ptrs,
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
         c_info = OpenLBMSolveInfo()
-
         self._check(
             self._lib.openlbm_integrate_grid(
                 h,
@@ -1221,9 +1435,8 @@ class DryLBM:
                 (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
             )
         )
-        if truncation is None:
-            # Standard Gaussian grid rule: T21 -> 32x64, T42 -> 64x128
-            truncation = max(1, (2 * nlat - 1) // 3)
+        attrs = data.get("attrs") or {}
+        truncation, saved_truncation = _resolve_io_truncation(truncation, attrs, nlat, nlon)
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma_input = False
@@ -1275,9 +1488,18 @@ class DryLBM:
                     v=oriented.get("v"),
                     T=oriented.get("T"),
                     ps=oriented.get("ps"),
-                    spectral_truncate=spectral_truncate,
+                    spectral_truncate=bool(spectral_truncate),
                     warn_subtruncation=warn_subtruncation,
                 )
+                if (
+                    not spectral_truncate
+                    and _saved_spectral_truncate(attrs) is True
+                    and saved_truncation is not None
+                    and model.truncation == saved_truncation
+                ):
+                    # Preserve accurate projection provenance for already-projected
+                    # datasets without implicitly re-projecting the loaded fields.
+                    model.spectral_truncate = True
         except BaseException:
             model.close()
             raise
@@ -1293,6 +1515,12 @@ class DryLBM:
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
+
+        If ``truncation`` is omitted, recovers the saved valid ``truncation``
+        global attribute when present; otherwise infers the largest quadratic
+        truncation supported by both ``nlat`` and ``nlon``. Basic-state arrays
+        are loaded raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
 
         Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
         present. Files without a ``vertical_scheme`` attribute (e.g. legacy v0.1
@@ -1314,6 +1542,11 @@ class DryLBM:
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
 
+        If ``truncation`` is omitted, infers the largest quadratic truncation
+        supported by both ``nlat`` and ``nlon``. Basic-state arrays are loaded
+        raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
+
         GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme`` or
         ``sigma_half``), so imports default to :attr:`VerticalScheme.LEGACY_MIDPOINT`
         with arithmetic-midpoint interfaces. Pass ``vertical_scheme=...`` and/or
@@ -1334,6 +1567,12 @@ class DryLBM:
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
+
+        If ``truncation`` is omitted, recovers the saved valid ``truncation``
+        dataset attribute when present; otherwise infers the largest quadratic
+        truncation supported by both ``nlat`` and ``nlon``. Basic-state arrays
+        are loaded raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
 
         Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
         present. Datasets without a ``vertical_scheme`` attribute default to
@@ -1639,6 +1878,10 @@ class DryLBM:
             "nlev": self.nlev,
             "vertical_scheme": self.vertical_scheme.name.lower(),
         }
+        if result is None:
+            # Projection provenance applies only to the model's actual basic-state
+            # snapshot, never to caller-supplied arbitrary result mappings.
+            meta["spectral_truncate"] = bool(self.spectral_truncate)
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
             meta.update(
@@ -1651,6 +1894,12 @@ class DryLBM:
                     "elapsed_sec": float(info.elapsed_sec),
                 }
             )
+            if info.pinned_converged is not None:
+                meta["pinned_converged"] = int(info.pinned_converged)
+            if info.pinned_rel_residual is not None:
+                meta["pinned_rel_residual"] = float(info.pinned_rel_residual)
+            if info.pinned_abs_residual is not None:
+                meta["pinned_abs_residual"] = float(info.pinned_abs_residual)
         return meta
 
     def to_netcdf(

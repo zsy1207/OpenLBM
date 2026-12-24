@@ -70,7 +70,9 @@ def test_netcdf_roundtrip(tmp_io_dir: Path) -> None:
 
 
 def test_netcdf_reserved_attr_names_and_numpy_scalar_dtypes(tmp_io_dir: Path) -> None:
-    """Verify write/read_netcdf supports reserved Dataset attr names and NumPy scalar dtypes."""
+    """Verify write_netcdf/read_netcdf supports reserved Dataset attr names and preserves NumPy
+    scalar
+    dtypes."""
     fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=8, nlon=16)
     nc_path = tmp_io_dir / "reserved_and_dtypes.nc"
 
@@ -221,7 +223,8 @@ def _make_deep_parent_dir(base: Path, target_len: int) -> Path:
     reason="POSIX PATH_MAX deep-path test requires os.pathconf",
 )
 def test_grib2_deep_valid_parent_path_roundtrip(tmp_io_dir: Path) -> None:
-    """Verify real GRIB2 round-trip succeeds when parent + temp basename exceeds PATH_MAX."""
+    """Verify real GRIB2 write/read round-trip succeeds when parent + temp basename exceeds
+    PATH_MAX."""
     path_max = os.pathconf(str(tmp_io_dir), "PC_PATH_MAX")
     target_parent_len = path_max - 26  # 4070 bytes on Linux (PATH_MAX=4096)
     if path_max <= 0 or len(str(tmp_io_dir).encode("utf-8")) >= target_parent_len - 4:
@@ -870,7 +873,8 @@ def test_read_forcing_legacy_bare_names_require_valid_tendency_metadata(
 
 
 def test_read_forcing_rejects_state_fields_and_non_tendency_units(tmp_io_dir: Path) -> None:
-    """State variables (air_temperature, vorticity, divergence, ps) are rejected as forcing."""
+    """State variables (air_temperature, relative_vorticity, divergence, ps) are rejected as
+    forcing."""
     from openlbm import DryLBM
 
     with DryLBM(7, 5) as model:
@@ -1308,7 +1312,8 @@ def test_cli_solve_and_integrate_fail_fast_on_unrecognized_variables(
     assert not out_bare_q.exists()
     assert "q" in captured_bare_q.err
 
-    # solve with Q carrying valid CF tendency metadata succeeds with non-zero physical response
+    # solve with Q carrying valid CF tendency metadata succeeds and produces non-zero physical
+    # response
     out_q = tmp_io_dir / "response_Q.nc"
     rc_q = cli_main(
         [
@@ -1418,7 +1423,8 @@ def _write_rotated_pole_netcdf(
 def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
     tmp_io_dir: Path,
 ) -> None:
-    """Grid-relative CF x_wind/y_wind and 2D rotated-pole lat/lon fail with rotate/regrid hints."""
+    """Grid-relative CF x_wind/y_wind and 2D rotated-pole lat/lon are rejected with rotate/regrid
+    diagnostics."""
     from conftest import make_zonal_basic_state
     from openlbm import DryLBM
     from openlbm.io import BASIC_STATE_ALIASES, read_netcdf, resolve_fields
@@ -1571,7 +1577,8 @@ def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
 
 
 def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
-    """Verify write_netcdf applies N->S Gaussian fallback for even nlat>=2."""
+    """Verify write_netcdf applies N->S Gaussian fallback for even nlat>=2 and preserves
+    hemispheres."""
     import netCDF4
     from openlbm import DryLBM
 
@@ -1600,15 +1607,18 @@ def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
         np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(nc_data["fields"]["T"], T_ns, rtol=1e-12, atol=1e-12)
 
-        # Writer-to-model round-trip preserves NH/SH placement (model.lat S->N, sigma descending)
+        # Writer-to-model round-trip preserves NH/SH placement (model.lat is S->N, model.sigma is
+        # descending)
         with DryLBM.from_netcdf(nc_path, truncation=trunc) as loaded:
             np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
             bs = loaded.get_basic_state()
-            # Sigma ascending [0.05..0.95] -> descending; lat N->S -> S->N
+            # Sigma was ascending [0.05..0.95] -> flipped to descending; lat was N->S -> flipped to
+            # S->N
             np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
             np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
             np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-12, atol=1e-12)
-            # Northernmost row (loaded.lat > 0) has NH (+20), southernmost has SH (-10)
+            # Northernmost row in model (loaded.lat > 0) has the NH (+20) value, southernmost has SH
+            # (-10)
             assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0)
             assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0)
 
@@ -1635,7 +1645,9 @@ def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
 
 @pytest.mark.grib
 def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
-    """Verify write_grib applies N->S Gaussian fallback for even nlat>=2 (including N=1)."""
+    """Verify write_grib applies N->S Gaussian fallback for even nlat>=2 (including N=1) and
+    preserves
+    hemispheres."""
     import eccodes as ec
     from openlbm import DryLBM
 
@@ -1830,7 +1842,8 @@ def test_is_grib_path_suffixes() -> None:
 
 
 def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
-    """Verify _from_io_dict and orient_fields share bidirectional checks and skip extra fields."""
+    """Verify _from_io_dict and orient_fields share bidirectional checks and skip unrelated
+    fields."""
     from conftest import make_zonal_basic_state
     from openlbm import DryLBM
 
@@ -1862,7 +1875,8 @@ def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
             "lon": ref.lon.copy(),
         }
 
-        # 1. _from_io_dict on N->S model flips S->N input lat (bidirectional) and ignores extra
+        # 1. _from_io_dict on N->S model flips S->N input lat (bidirectional check) and ignores
+        # unrelated_extra
         with _NSLatDryLBM._from_io_dict(data_sn_lat, truncation=10) as m_ns:
             bs_loaded = m_ns.get_basic_state()
             for key in ("u", "v", "T"):
@@ -1879,7 +1893,8 @@ def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
                 atol=1e-5,
             )
 
-            # 2. orient_fields on the same model gives identical bidirectional flips & float64
+            # 2. orient_fields on the same model produces identical bidirectional flips & contiguous
+            # float64
             oriented = m_ns.orient_fields(
                 {
                     "fields": {k: data_sn_lat["fields"][k] for k in ("u", "ps")},
@@ -1892,7 +1907,8 @@ def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
             np.testing.assert_allclose(oriented["u"], bs_loaded["u"], rtol=1e-12, atol=1e-12)
             np.testing.assert_allclose(oriented["ps"], bs_loaded["ps"], rtol=1e-12, atol=1e-12)
 
-        # 3. Missing coordinates (sigma=None, lat=None) leave arrays unflipped, contiguous f64
+        # 3. Missing coordinates (sigma=None, lat=None) leave arrays unflipped but contiguous
+        # float64
         no_coord = ref.orient_fields(
             {
                 "fields": {"u": bs["u"][:, ::-1, ::1], "ps": bs["ps"][::-1, :]},
@@ -1943,7 +1959,8 @@ class _StubEccodes:
 def test_write_grib_does_not_follow_predictable_tmp_symlink(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """write_grib uses an exclusive randomized temp file and never follows .<name>.tmp symlinks."""
+    """write_grib must use an exclusive randomized temp file and never follow .<name>.tmp
+    symlinks."""
     stub = _StubEccodes()
     monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
@@ -1971,7 +1988,8 @@ def test_write_grib_does_not_follow_predictable_tmp_symlink(
 def test_write_grib_cleans_up_temp_file_on_error(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """write_grib removes its randomized temp file on failure without touching other symlinks."""
+    """write_grib removes its randomized temp file on failure without touching unrelated
+    symlinks."""
     stub = _StubEccodes(fail_on_message=True)
     monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
 
@@ -2221,7 +2239,8 @@ def test_grib2_unicode_path_roundtrip(tmp_io_dir: Path) -> None:
 def test_grib2_missing_eccodes_raises_actionable_import_error(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify read_grib/write_grib raise ImportError with install guidance without eccodes."""
+    """Verify read_grib and write_grib raise ImportError with install guidance when eccodes is
+    unavailable."""
     import importlib
 
     fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=8, nlon=16)
@@ -2561,7 +2580,8 @@ def _random_physical_state(model, rng: np.random.Generator) -> np.ndarray:
 
 
 def test_default_l20_roundtrip_preserves_interfaces_scheme_and_operator(tmp_io_dir: Path) -> None:
-    """Default L20 survives xarray, NetCDF4, and GRIB2 round-trips with identical operator."""
+    """A default L20 model survives xarray, NetCDF4, and GRIB2 round-trips with identical
+    operator."""
     from openlbm import DryLBM, VerticalScheme
 
     rng = np.random.default_rng(202612)
@@ -2620,7 +2640,8 @@ def test_default_l20_roundtrip_preserves_interfaces_scheme_and_operator(tmp_io_d
 
 
 def test_legacy_v01_netcdf_and_xarray_without_scheme_default_to_legacy(tmp_io_dir: Path) -> None:
-    """Legacy v0.1 L20 NetCDF/xarray files without scheme metadata reload as LEGACY_MIDPOINT."""
+    """Legacy v0.1 L20 NetCDF/xarray files without vertical_scheme/sigma_half reload as
+    LEGACY_MIDPOINT."""
     from openlbm import DryLBM, VerticalScheme
 
     rng = np.random.default_rng(9001)
@@ -2737,7 +2758,8 @@ def test_custom_sigma_half_and_scheme_roundtrip_operator(
     tmp_io_dir: Path,
     vertical_scheme: str,
 ) -> None:
-    """Custom sigma_half/vertical_scheme survive xarray & NetCDF4 round-trips with same operator."""
+    """Custom sigma_half and vertical_scheme survive xarray and NetCDF4 round-trips with identical
+    operator."""
     from conftest import make_zonal_basic_state
     from openlbm import DryLBM, VerticalScheme
 
@@ -2790,7 +2812,8 @@ def test_custom_sigma_half_and_scheme_roundtrip_operator(
 
 
 def test_explicit_default_l20_sigma_recognizes_published_interfaces() -> None:
-    """Passing default L20 full sigma table (desc or asc) uses exact CCSR/NIES interfaces."""
+    """Explicitly passing the default L20 full sigma table (desc or asc) uses exact CCSR/NIES
+    interfaces."""
     from openlbm import DryLBM
 
     rng = np.random.default_rng(31415)
@@ -3066,7 +3089,8 @@ def test_write_netcdf_mode_preservation_does_not_follow_destination_symlink_and_
     assert not symlink_out.is_symlink() and symlink_out.is_file()
     assert stat.S_IMODE(symlink_out.stat().st_mode) == 0o644
 
-    # Existing 0644 regular file replaced under stricter 0077 umask is restricted to 0600
+    # Existing 0644 regular file replaced under stricter 0077 umask is conservatively restricted to
+    # 0600
     existing_out = tmp_io_dir / "widened_existing.nc"
     write_netcdf(existing_out, {"ps": np.ones((4, 8), dtype=np.float64)})
     os.chmod(existing_out, 0o644)
@@ -3098,7 +3122,8 @@ def test_write_netcdf_long_destination_basename(tmp_io_dir: Path, basename: str)
 
 
 def test_cli_convert_replaces_netcdf_destination_symlink(tmp_io_dir: Path) -> None:
-    """openlbm convert replaces a destination NetCDF4 symlink without touching its target."""
+    """openlbm convert replaces a pre-existing NetCDF4 destination symlink without touching its
+    target."""
     from openlbm.cli import main as cli_main
 
     fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=4, nlon=8)
@@ -3154,7 +3179,8 @@ def _make_wave1_basic_state(
 def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
     tmp_io_dir: Path,
 ) -> None:
-    """DryLBM.from_netcdf/from_xarray align [-180, 180) with flipped axes; raw I/O is lossless."""
+    """DryLBM.from_netcdf/from_xarray align [-180, 180) with flipped sigma/lat while raw I/O stays
+    lossless."""
     from openlbm import DryLBM
     from openlbm.io import from_xarray
 
@@ -3198,7 +3224,8 @@ def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
 def test_from_grib_normalizes_minus180_to_180_longitudes_and_combined_flips(
     tmp_io_dir: Path,
 ) -> None:
-    """DryLBM.from_grib aligns [-180, 180) with flipped sigma/lat; raw GRIB2 stays lossless."""
+    """DryLBM.from_grib aligns [-180, 180) with flipped sigma/lat while raw GRIB2 I/O stays
+    lossless."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=10, nlev=5) as ref:
@@ -3308,7 +3335,8 @@ def test_read_forcing_grib_preserves_peak_longitude(tmp_io_dir: Path) -> None:
 
 
 def test_orient_fields_reversed_edge_wrapped_and_grib2_quantized_longitudes() -> None:
-    """orient_fields handles E->W, (0, 360], -0.0, and GRIB2 microdegree-quantized longitudes."""
+    """orient_fields supports reversed E->W, (0, 360], -0.0, and GRIB2 microdegree-quantized
+    longitudes."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=10, nlev=4) as model:
@@ -3377,7 +3405,8 @@ def test_orient_fields_reversed_edge_wrapped_and_grib2_quantized_longitudes() ->
 
 
 def test_orient_fields_lon_none_is_noop_and_contiguous_float64() -> None:
-    """When lon is omitted or None, orient_fields leaves axis=-1 untouched as contiguous float64."""
+    """When lon is omitted or None, orient_fields leaves axis=-1 untouched and returns contiguous
+    float64."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=10, nlev=4) as model:
@@ -3402,7 +3431,8 @@ def test_orient_fields_lon_none_is_noop_and_contiguous_float64() -> None:
 def test_orient_fields_and_from_netcdf_reject_misaligned_and_invalid_longitudes(
     tmp_io_dir: Path,
 ) -> None:
-    """Misaligned, half-shifted, non-finite, duplicate-seam, and bad-shape lons raise ValueError."""
+    """Misaligned, half-grid-shifted, non-finite, duplicate-seam, and wrong-shape longitudes raise
+    ValueError."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=10, nlev=4) as model:
@@ -3456,8 +3486,231 @@ def test_orient_fields_and_from_netcdf_reject_misaligned_and_invalid_longitudes(
             DryLBM.from_netcdf(bad_nc, truncation=10)
 
 
+def test_from_io_recovers_saved_truncation_and_infers_against_lat_and_lon(
+    tmp_io_dir: Path,
+) -> None:
+    """I/O loaders recover valid saved truncation, honor explicit override, and cap inference by lat
+    &
+    lon."""
+    import warnings
+
+    from openlbm import DryLBM
+    from openlbm.model import _resolve_io_truncation
+
+    # Pure-metadata helper checks (compatible with lazy xarray metadata preflight)
+    assert _resolve_io_truncation(None, {"truncation": 4}, 12, 16) == (4, 4)
+    assert _resolve_io_truncation(3, {"truncation": 4}, 12, 16) == (3, 4)
+    # Absent metadata caps by both lat (2*12-1)//3=7 and lon (16-1)//3=5 -> 5
+    assert _resolve_io_truncation(None, None, 12, 16) == (5, None)
+    # Latitude-limited grid: (2*8-1)//3=5 vs (32-1)//3=10 -> 5
+    assert _resolve_io_truncation(None, {}, 8, 32) == (5, None)
+    # Invalid / incompatible saved truncation falls back to dual-axis inference
+    assert _resolve_io_truncation(None, {"truncation": True}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": "invalid"}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": 0}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": 20}, 12, 16) == (5, None)
+
+    # Non-default truncation (T4 on 12x16 grid where dual-axis inference would pick T5)
+    with DryLBM(truncation=4, nlev=2, nlat=12, nlon=16) as orig:
+        ds = orig.to_xarray()
+        assert int(ds.attrs["truncation"]) == 4
+
+        # xarray round-trip recovers saved T4
+        with DryLBM.from_xarray(ds) as reloaded_xr:
+            assert reloaded_xr.truncation == 4
+            assert (reloaded_xr.nlat, reloaded_xr.nlon) == (12, 16)
+
+        # Explicit truncation override wins over saved attribute
+        with DryLBM.from_xarray(ds, truncation=3) as override_xr:
+            assert override_xr.truncation == 3
+
+        # NetCDF4 round-trip recovers saved T4 and honors explicit override
+        nc_path = tmp_io_dir / "saved_t4_12x16.nc"
+        orig.to_netcdf(nc_path)
+        with DryLBM.from_netcdf(nc_path) as reloaded_nc:
+            assert reloaded_nc.truncation == 4
+        with DryLBM.from_netcdf(nc_path, truncation=3) as override_nc:
+            assert override_nc.truncation == 3
+
+        # Stripped truncation metadata infers T5 (capped by lon: (16-1)//3 = 5, not lat 7)
+        ds_no_t = ds.copy()
+        ds_no_t.attrs.pop("truncation", None)
+        with DryLBM.from_xarray(ds_no_t) as inferred_xr:
+            assert inferred_xr.truncation == 5
+            assert inferred_xr.is_quadratic_grid is True
+
+    # Latitude-limited grid (8x32) without saved truncation infers T5 (capped by lat)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with DryLBM(truncation=5, nlev=2, nlat=8, nlon=32) as lat_limited:
+            ds_lat = lat_limited.to_xarray()
+            ds_lat.attrs.pop("truncation", None)
+            with DryLBM.from_xarray(ds_lat) as inferred_lat:
+                assert inferred_lat.truncation == 5
+                assert inferred_lat.is_quadratic_grid is True
+
+
+def test_from_io_persists_spectral_truncate_provenance_without_implicit_reprojection(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persist accurate spectral_truncate provenance and reload already-projected files without
+    re-projecting."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=3, nlev=2) as orig:
+        lam = np.deg2rad(orig.lon)
+        T_raw = np.broadcast_to(
+            (280.0 + 5.0 * np.cos(5.0 * lam))[None, None, :],
+            (orig.nlev, orig.nlat, orig.nlon),
+        ).copy()
+
+        # Default raw mode retains exact m=5 wave and persists spectral_truncate=False
+        orig.set_basic_state(T=T_raw)
+        assert orig.spectral_truncate is False
+        ds_raw = orig.to_xarray()
+        assert ds_raw.attrs["spectral_truncate"] is False
+
+        with DryLBM.from_xarray(ds_raw) as reloaded_raw:
+            assert reloaded_raw.spectral_truncate is False
+            np.testing.assert_allclose(
+                reloaded_raw.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12
+            )
+
+        nc_raw = tmp_io_dir / "t3l2_raw.nc"
+        orig.to_netcdf(nc_raw)
+        with DryLBM.from_netcdf(nc_raw) as reloaded_raw_nc:
+            assert reloaded_raw_nc.spectral_truncate is False
+            np.testing.assert_allclose(
+                reloaded_raw_nc.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12
+            )
+
+        # Stripped spectral_truncate metadata retains raw default (False)
+        ds_no_meta = ds_raw.copy()
+        ds_no_meta.attrs.pop("spectral_truncate", None)
+        with DryLBM.from_xarray(ds_no_meta) as default_raw:
+            assert default_raw.spectral_truncate is False
+            np.testing.assert_allclose(
+                default_raw.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12
+            )
+
+        # Explicit opt-in projection on load projects m=5 away and sets provenance True
+        with DryLBM.from_netcdf(nc_raw, spectral_truncate=True) as explicit_proj:
+            assert explicit_proj.spectral_truncate is True
+            np.testing.assert_allclose(
+                explicit_proj.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
+            )
+
+        # truncate_basic_state() also updates provenance to True
+        orig.truncate_basic_state()
+        assert orig.spectral_truncate is True
+        proj_T_saved = orig.get_basic_state()["T"].copy()
+        ds_proj = orig.to_xarray()
+        assert ds_proj.attrs["spectral_truncate"] is True
+        nc_proj = tmp_io_dir / "t3l2_proj.nc"
+        orig.to_netcdf(nc_proj)
+
+        # Reloading an already-projected file with default spectral_truncate=False must NOT
+        # re-project implicitly, while preserving accurate provenance (spectral_truncate=True).
+        recorded_flags: list[bool] = []
+        orig_set_basic_state = DryLBM.set_basic_state
+
+        def _spy_set_basic_state(self, *args, **kwargs):
+            recorded_flags.append(bool(kwargs.get("spectral_truncate", False)))
+            return orig_set_basic_state(self, *args, **kwargs)
+
+        monkeypatch.setattr(DryLBM, "set_basic_state", _spy_set_basic_state)
+
+        with DryLBM.from_xarray(ds_proj) as reloaded_proj_xr:
+            assert recorded_flags[-1] is False
+            assert reloaded_proj_xr.spectral_truncate is True
+            np.testing.assert_array_equal(reloaded_proj_xr.get_basic_state()["T"], proj_T_saved)
+            assert reloaded_proj_xr.to_xarray().attrs["spectral_truncate"] is True
+
+        with DryLBM.from_netcdf(nc_proj) as reloaded_proj_nc:
+            assert recorded_flags[-1] is False
+            assert reloaded_proj_nc.spectral_truncate is True
+            np.testing.assert_array_equal(reloaded_proj_nc.get_basic_state()["T"], proj_T_saved)
+
+        # Reloading an already-projected file at a DIFFERENT explicit truncation without
+        # requesting projection must neither re-project nor claim provenance for the new T.
+        with DryLBM.from_xarray(ds_proj, truncation=2) as reloaded_diff_t:
+            assert recorded_flags[-1] is False
+            assert reloaded_diff_t.truncation == 2
+            assert reloaded_diff_t.spectral_truncate is False
+            np.testing.assert_array_equal(reloaded_diff_t.get_basic_state()["T"], proj_T_saved)
+
+
+def test_to_xarray_and_to_netcdf_with_result_do_not_emit_false_spectral_truncate_provenance(
+    tmp_io_dir: Path,
+) -> None:
+    """Arbitrary result=... payloads must never inherit the model's basic-state
+    spectral_truncate=True
+    flag."""
+    from openlbm import DryLBM
+    from openlbm.io import read_netcdf
+
+    with DryLBM(truncation=3, nlev=2, nlat=8, nlon=16) as m:
+        lam = np.deg2rad(m.lon)
+        T_raw = np.broadcast_to(
+            (280.0 + 2.0 * np.cos(5.0 * lam))[None, None, :],
+            (m.nlev, m.nlat, m.nlon),
+        ).copy()
+
+        m.set_basic_state(T=T_raw, spectral_truncate=True)
+        assert m.spectral_truncate is True
+        assert float(np.max(np.abs(m.get_basic_state()["T"] - 280.0))) < 1e-10
+
+        # Real basic-state snapshot (result=None) still emits trusted spectral_truncate=True
+        ds_snapshot = m.to_xarray()
+        assert ds_snapshot.attrs["spectral_truncate"] is True
+        with DryLBM.from_xarray(ds_snapshot) as reloaded_snap_xr:
+            assert reloaded_snap_xr.spectral_truncate is True
+            assert float(np.max(np.abs(reloaded_snap_xr.get_basic_state()["T"] - 280.0))) < 1e-10
+
+        nc_snapshot = tmp_io_dir / "t3l2_projected_snapshot.nc"
+        m.to_netcdf(nc_snapshot)
+        assert int(read_netcdf(nc_snapshot)["attrs"]["spectral_truncate"]) == 1
+        with DryLBM.from_netcdf(nc_snapshot) as reloaded_snap_nc:
+            assert reloaded_snap_nc.spectral_truncate is True
+            assert float(np.max(np.abs(reloaded_snap_nc.get_basic_state()["T"] - 280.0))) < 1e-10
+
+        # Arbitrary unprojected result via to_xarray({'T': T_raw}) must NOT write spectral_truncate
+        ds_arb = m.to_xarray({"T": T_raw})
+        assert "spectral_truncate" not in ds_arb.attrs
+        with DryLBM.from_xarray(ds_arb) as reloaded_arb_xr:
+            assert reloaded_arb_xr.spectral_truncate is False
+            restored_xr = reloaded_arb_xr.get_basic_state()["T"]
+            np.testing.assert_allclose(restored_xr, T_raw, rtol=1e-12, atol=1e-12)
+            assert float(np.ptp(restored_xr)) == pytest.approx(4.0, abs=1e-12)
+
+        # Arbitrary unprojected result via to_netcdf(path, {'T': T_raw}) must NOT write
+        # spectral_truncate
+        nc_arb = tmp_io_dir / "t3l2_arbitrary_result.nc"
+        m.to_netcdf(nc_arb, {"T": T_raw})
+        assert "spectral_truncate" not in read_netcdf(nc_arb)["attrs"]
+        with DryLBM.from_netcdf(nc_arb) as reloaded_arb_nc:
+            assert reloaded_arb_nc.spectral_truncate is False
+            restored_nc = reloaded_arb_nc.get_basic_state()["T"]
+            np.testing.assert_allclose(restored_nc, T_raw, rtol=1e-12, atol=1e-12)
+            assert float(np.ptp(restored_nc)) == pytest.approx(4.0, abs=1e-12)
+
+        # Passing an explicit dict copied/mutated from get_basic_state() also omits
+        # spectral_truncate
+        mutated_bs = m.get_basic_state()
+        mutated_bs["T"] = T_raw.copy()
+        ds_mut = m.to_xarray(mutated_bs)
+        assert "spectral_truncate" not in ds_mut.attrs
+        with DryLBM.from_xarray(ds_mut) as reloaded_mut:
+            assert reloaded_mut.spectral_truncate is False
+            np.testing.assert_allclose(
+                reloaded_mut.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12
+            )
+
+
 def test_strict_latitude_validation_across_all_io_paths(tmp_io_dir: Path) -> None:
-    """All Python I/O paths reject regular, uniform, non-monotonic, non-finite, bad-length lat."""
+    """All Python I/O paths reject regular, uniform, non-monotonic, non-finite, and wrong-length
+    latitudes."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=10, nlev=4) as model:
@@ -3514,7 +3767,8 @@ def test_strict_latitude_validation_across_all_io_paths(tmp_io_dir: Path) -> Non
         with pytest.raises(ValueError, match="does not match model nlat"):
             model.orient_fields({"fields": {"u": bs_ref["u"]}, "lat": model.lat[:-1]})
 
-        # Valid reversed N->S Gaussian latitudes and microdegree-quantized latitudes succeed
+        # Valid reversed N->S Gaussian latitudes and microdegree-quantized Gaussian latitudes
+        # succeed
         lat_ns_quant = model.lat[::-1] + np.linspace(-5e-4, 5e-4, model.nlat)
         oriented = model.orient_fields(
             {
@@ -3555,7 +3809,9 @@ def test_strict_latitude_validation_grib(tmp_io_dir: Path) -> None:
 
 
 def test_strict_sigma_validation_across_all_io_paths(tmp_io_dir: Path) -> None:
-    """All Python I/O paths reject shifted, out-of-range, non-monotonic, non-finite sigma."""
+    """All Python I/O paths reject shifted, out-of-range, non-monotonic, non-finite, and
+    wrong-length
+    sigma."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=10, nlev=5) as model:
@@ -3655,7 +3911,9 @@ def test_strict_sigma_validation_across_all_io_paths(tmp_io_dir: Path) -> None:
 
 @pytest.mark.grib
 def test_strict_sigma_validation_grib_and_vertical_types(tmp_io_dir: Path) -> None:
-    """read_grib separates isobaric/hybrid/mixed levels from sigma and DryLBM rejects them."""
+    """read_grib separates isobaric/hybrid/mixed levels from sigma and DryLBM rejects them and
+    shifted
+    sigma."""
     import eccodes as ec
     from openlbm import DryLBM
 
@@ -3825,7 +4083,8 @@ def test_read_grib1_vertical_coord_types_via_stub(
 
 
 def test_cf_vertical_metadata_rejected_in_netcdf_and_xarray(tmp_io_dir: Path) -> None:
-    """NetCDF/xarray files with pressure units or non-sigma standard_name are rejected."""
+    """NetCDF and xarray files with pressure units or non-sigma standard_name are rejected by
+    DryLBM."""
     import netCDF4
 
     xr = pytest.importorskip("xarray")
@@ -3932,7 +4191,9 @@ def test_cf_vertical_metadata_rejected_in_netcdf_and_xarray(tmp_io_dir: Path) ->
 def test_cf_vertical_metadata_follows_selected_fields_and_ignores_aux(
     tmp_io_dir: Path,
 ) -> None:
-    """Unrecognized pressure/hybrid aux variables must not taint attrs or reject sigma fields."""
+    """Unrecognized pressure/hybrid aux variables must not taint attrs or reject valid selected
+    sigma
+    fields."""
     import netCDF4
 
     xr = pytest.importorskip("xarray")
@@ -3946,7 +4207,8 @@ def test_cf_vertical_metadata_follows_selected_fields_and_ignores_aux(
         aux_pressure = np.ones((len(plevs), model.nlat, model.nlon), dtype=np.float64)
         aux_pressure_other_lon = np.ones((len(plevs), model.nlat, 5), dtype=np.float64)
 
-        # 1. Valid T(sigma, lat, lon) + unrecognized unrelated_aux(pressure, lat, lon)
+        # 1. Valid T(sigma, lat, lon) + unrecognized unrelated_aux(pressure, lat, lon) marked
+        # air_pressure/hPa
         nc_valid_plus_aux = tmp_io_dir / "valid_T_plus_pressure_aux.nc"
         with netCDF4.Dataset(str(nc_valid_plus_aux), "w", format="NETCDF4") as ds:
             ds.createDimension("sigma", model.nlev)
@@ -4048,7 +4310,8 @@ def test_cf_vertical_metadata_follows_selected_fields_and_ignores_aux(
                 loaded.get_basic_state()["ps"], bs_ref["ps"], rtol=1e-12, atol=1e-12
             )
 
-        # 4. Selected pressure/hybrid field is rejected even when valid sigma + sigma aux exist
+        # 4. Actually selected pressure/hybrid field is rejected even when valid sigma + sigma aux
+        # exist
         for label, vdim, vattrs, expected_type in (
             (
                 "selected_pressure",
@@ -4114,7 +4377,8 @@ def test_cf_vertical_metadata_follows_selected_fields_and_ignores_aux(
 def test_explicit_dataset_vertical_coord_type_rejected_when_coord_untyped(
     tmp_io_dir: Path,
 ) -> None:
-    """Explicit dataset attrs['vertical_coord_type'] is enforced when coords are untyped."""
+    """Explicit dataset-level attrs['vertical_coord_type'] must not be bypassed when coords are
+    untyped."""
     import netCDF4
 
     xr = pytest.importorskip("xarray")
@@ -4147,7 +4411,8 @@ def test_explicit_dataset_vertical_coord_type_rejected_when_coord_untyped(
             with pytest.raises(ValueError, match=declared_type):
                 model.orient_fields(nc_data)
 
-            # 2. NetCDF forcing with untyped vertical coord and explicit vertical_coord_type
+            # 2. NetCDF forcing with untyped vertical coordinate and explicit global
+            # vertical_coord_type
             nc_f = tmp_io_dir / f"explicit_global_{declared_type}_f.nc"
             with netCDF4.Dataset(str(nc_f), "w", format="NETCDF4") as ds:
                 ds.setncattr("vertical_coord_type", declared_type)
@@ -4162,7 +4427,8 @@ def test_explicit_dataset_vertical_coord_type_rejected_when_coord_untyped(
             with pytest.raises(ValueError, match=declared_type):
                 model.read_forcing(nc_f)
 
-            # 3. xarray Dataset with untyped vertical coord and explicit vertical_coord_type
+            # 3. xarray Dataset with untyped vertical coordinate and explicit global
+            # vertical_coord_type
             ds_xr = xr.Dataset(
                 data_vars={"T": (("lev", "lat", "lon"), bs_ref["T"])},
                 coords={
@@ -4199,7 +4465,8 @@ def test_explicit_dataset_vertical_coord_type_rejected_when_coord_untyped(
 def test_mixed_level_grib_preserves_selected_sigma_and_ignores_pressure_aux(
     tmp_io_dir: Path,
 ) -> None:
-    """Mixed-level GRIB preserves selected sigma coords and ignores unrelated pressure aux."""
+    """Mixed-level GRIB preserves selected sigma coordinates and ignores unrelated pressure
+    auxiliaries."""
     import eccodes as ec
     from openlbm import DryLBM
 
@@ -4246,7 +4513,8 @@ def test_mixed_level_grib_preserves_selected_sigma_and_ignores_pressure_aux(
         aux_triplet = (0, 3, 5)  # geopotential height (unrecognized auxiliary)
         aux_slice = np.full((model.nlat, model.nlon), 5000.0, dtype=np.float64)
 
-        # 1. Valid T on ascending custom_sigma[::-1] + unrelated pressure aux on 3 levels
+        # 1. Valid T on ascending custom_sigma[::-1] + unrelated pressure auxiliary on 3 disjoint
+        # levels
         grb_bs_plus_aux = tmp_io_dir / "sigma_T_plus_pressure_aux.grib2"
         sigma_asc = custom_sigma[::-1]
         T_asc = bs_ref["T"][::-1]
@@ -4307,7 +4575,8 @@ def test_mixed_level_grib_preserves_selected_sigma_and_ignores_pressure_aux(
             with pytest.raises(ValueError, match="isobaric"):
                 DryLBM.from_grib(grb_pressure_T, truncation=7)
 
-        # 5. Valid T on 4 custom sigma levels + unrelated sigma aux on 2 different levels
+        # 5. Valid T on 4 custom sigma levels + unrelated sigma auxiliary on 2 different sigma
+        # levels
         grb_disjoint_sigma_aux = tmp_io_dir / "disjoint_sigma_aux.grib2"
         msgs_disjoint_aux = [
             ((0, 0, 0), 104, 8, round(float(s) * 1e8), bs_ref["T"][k])

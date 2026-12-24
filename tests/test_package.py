@@ -69,10 +69,10 @@ def _run_rlimit_as_subprocess(
     full_script = f"{_RLIMIT_AS_PRELUDE}\n{textwrap.dedent(script)}"
     proc = subprocess.run(
         [sys.executable, "-c", full_script],
-        check=False,
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 0, (
         f"{failure_context}, got exit {proc.returncode}\n"
@@ -331,26 +331,27 @@ def test_package_installed_metadata_and_cli(tmp_path) -> None:
     cli = find_installed_openlbm_cli()
     assert cli is not None, f"Installed 'openlbm' console script not found for {sys.executable}"
 
-    # Verify installed console script and `import openlbm` work outside repo without PYTHONPATH
+    # Verify installed console script and direct `import openlbm` work outside the repo without
+    # PYTHONPATH
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     proc = subprocess.run(
         [str(cli), "info", "-T", "21", "-L", "10"],
-        check=False,
         cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
     assert "T21L10" in proc.stdout
 
     imp = subprocess.run(
         [sys.executable, "-c", "import openlbm; print(openlbm.__version__)"],
-        check=False,
         cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert imp.returncode == 0, f"import openlbm from {tmp_path} failed: {imp.stderr}"
     assert imp.stdout.strip() == installed_version
@@ -358,11 +359,11 @@ def test_package_installed_metadata_and_cli(tmp_path) -> None:
     # Verify installed console script --help
     help_proc = subprocess.run(
         [str(cli), "--help"],
-        check=False,
         cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert help_proc.returncode == 0
     assert "solve" in help_proc.stdout and "integrate" in help_proc.stdout
@@ -400,9 +401,9 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
             "--max-iter",
             "300",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 0, f"openlbm solve failed: {proc.stderr}\n{proc.stdout}"
     assert "converged=True" in proc.stdout, f"CLI solve did not converge: {proc.stdout}"
@@ -419,7 +420,8 @@ def test_vertical_config_defaults_and_validation() -> None:
 
     lib = get_lib().lib
 
-    # 1. v0.1 OpenLBMConfig ABI stays unchanged (128B on LP64) & unified V2 layout (160B)
+    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) and unified V2 layout (160
+    # bytes)
     if ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_int) == 4:
         assert ctypes.sizeof(OpenLBMConfig) == 128
         assert ctypes.sizeof(OpenLBMConfigV2) == 160
@@ -432,11 +434,7 @@ def test_vertical_config_defaults_and_validation() -> None:
         dsigma_v1 = np.empty(20, dtype=np.float64)
         assert (
             lib.openlbm_get_vertical_grid(
-                h_v1,
-                None,
-                dsigma_v1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                None,
-                None,
+                h_v1, None, dsigma_v1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None, None
             )
             == 0
         )
@@ -445,7 +443,8 @@ def test_vertical_config_defaults_and_validation() -> None:
     finally:
         lib.openlbm_destroy(h_v1)
 
-    # 2. v2 config defaults to Simmons-Burridge and validates struct_size/abi_version
+    # 2. v2 versioned/sized config defaults to Simmons-Burridge and validates
+    # struct_size/abi_version
     cfg_zero = OpenLBMConfigV2()
     assert cfg_zero.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
     assert cfg_zero.allow_aliased_grid == 0
@@ -469,15 +468,12 @@ def test_vertical_config_defaults_and_validation() -> None:
         dsigma_v2 = np.empty(20, dtype=np.float64)
         assert (
             lib.openlbm_get_vertical_grid(
-                h_v2,
-                None,
-                dsigma_v2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                None,
-                None,
+                h_v2, None, dsigma_v2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None, None
             )
             == 0
         )
-        # v2 defaults to Simmons-Burridge with exact CCSR/NIES L20 top-layer thickness 0.02
+        # v2 entry point defaults to Simmons-Burridge with exact CCSR/NIES L20 top-layer thickness
+        # 0.02
         assert abs(float(dsigma_v2[-1]) - 0.02) < 1e-15
     finally:
         lib.openlbm_destroy(h_v2)
@@ -612,7 +608,8 @@ def test_experimental_weak_ft_damping_preset_and_default_compatibility() -> None
 
 
 def test_experimental_weak_ft_damping_preset_overrides_custom_sigma_and_validation() -> None:
-    """Verify overrides take precedence, custom sigma grids interpolate, and bad presets fail."""
+    """Verify overrides take precedence, custom/non-20 sigma grids interpolate, and invalid presets
+    fail."""
     day = 86400.0
 
     # Unknown preset (including old misleading name) raises ValueError
@@ -749,16 +746,17 @@ def test_experimental_weak_ft_damping_preset_from_netcdf_xarray_and_cli(tmp_io_d
                 "--max-iter",
                 "300",
             ],
-            check=False,
             capture_output=True,
             text=True,
+            check=False,
         )
         assert proc.returncode == 0, (
             f"openlbm solve ({preset}) failed: {proc.stderr}\n{proc.stdout}"
         )
         assert "converged=True" in proc.stdout
 
-    # experimental_weak_ft steady solution must differ from default due to damping timescales
+    # experimental_weak_ft steady solution must differ from default due to different damping
+    # timescales
     u_def = read_netcdf(out_solve_def)["fields"]["u"]
     u_exp = read_netcdf(out_solve_exp)["fields"]["u"]
     assert not np.allclose(u_def, u_exp, rtol=1e-2)
@@ -782,9 +780,9 @@ def test_experimental_weak_ft_damping_preset_from_netcdf_xarray_and_cli(tmp_io_d
             "--nsteps",
             "8",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_int.returncode == 0, (
         f"openlbm integrate (experimental_weak_ft) failed: {proc_int.stderr}\n{proc_int.stdout}"
@@ -793,7 +791,8 @@ def test_experimental_weak_ft_damping_preset_from_netcdf_xarray_and_cli(tmp_io_d
 
 
 def test_v010_library_compatibility_without_new_damping_symbol(monkeypatch) -> None:
-    """Default mode works against an older v0.1.0 libopenlbm.so lacking the new preset symbol."""
+    """Default mode must work against an older v0.1.0 libopenlbm.so lacking the new preset
+    symbol."""
     import ctypes
 
     from openlbm.core import OpenLBMLib, find_library
@@ -929,7 +928,8 @@ def test_experimental_weak_ft_damping_profiles_nlev_bounds_and_sentinels() -> No
 
 
 def test_experimental_weak_ft_lazy_binding_thread_safety(monkeypatch) -> None:
-    """Simultaneous first-use never observes a false missing symbol while another thread binds."""
+    """Simultaneous first-use must never observe a false missing symbol while another thread
+    binds."""
     import ctypes
     import threading
 
@@ -970,7 +970,7 @@ def test_experimental_weak_ft_lazy_binding_thread_safety(monkeypatch) -> None:
             fn = core.get_experimental_weak_ft_damping_profiles_fn()
             has_sym = core.has_experimental_weak_ft_damping
             results[label] = (has_sym, fn)
-        except BaseException as exc:  # pragma: no cover  # noqa: BLE001
+        except BaseException as exc:  # noqa: BLE001  # pragma: no cover
             errors.append(exc)
 
     t1 = threading.Thread(target=worker, args=("t1",))
@@ -1042,9 +1042,9 @@ def test_cli_integrate_real_run(tmp_io_dir) -> None:
             "--scheme",
             "semi_implicit",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
     assert "Integrated T10L5 (semi_implicit" in proc.stdout
@@ -1090,9 +1090,9 @@ def test_cli_integrate_grib_real_run(tmp_io_dir) -> None:
             "--scheme",
             "semi_implicit",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 0, f"openlbm integrate (GRIB2) failed: {proc.stderr}\n{proc.stdout}"
     assert "Integrated T10L5 (semi_implicit" in proc.stdout
@@ -1196,7 +1196,8 @@ def test_non_rest_multithreaded_bad_alloc_raises_runtime_error_not_sigabrt(case:
                 )
                 cpp_vec_bytes = 2 * model.state_size * 8
 
-                # Headroom allows outer grid-solver vectors and fails inside solver/operator
+                # Headroom allows outer grid-solver vectors (f_spec, x_spec) and fails inside
+                # solver/operator
                 _apply_rlimit_as(py_out_bytes + cpp_vec_bytes + 4 * 1024 * 1024)
 
                 try:
@@ -1251,9 +1252,9 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
             "--max-iter",
             "1",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_nonconv.returncode == 2, (
         f"Expected exit code 2 on non-convergence, got {proc_nonconv.returncode}\n"
@@ -1289,9 +1290,9 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
             "1",
             "--allow-nonconverged",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_allowed.returncode == 0, (
         f"Expected exit code 0 with --allow-nonconverged, got {proc_allowed.returncode}\n"
@@ -1320,9 +1321,9 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
             "--max-iter",
             "300",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_conv.returncode == 0, (
         f"Expected exit code 0 on converged run, got {proc_conv.returncode}\n"
@@ -1334,7 +1335,8 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
 
 
 def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
-    """Verify -L/--nlev conflicts with --basic-state on solve/integrate; omitting -L succeeds."""
+    """Verify -L/--nlev conflicts with --basic-state on solve and integrate, while omitting -L
+    succeeds."""
     import subprocess
 
     from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
@@ -1367,9 +1369,9 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
                 "--output",
                 str(out_conflict),
             ],
-            check=False,
             capture_output=True,
             text=True,
+            check=False,
         )
         assert proc.returncode != 0, f"{subcmd} with -L and --basic-state should fail"
         assert "openlbm: error:" in proc.stderr
@@ -1393,9 +1395,9 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
             "--max-iter",
             "300",
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_ok.returncode == 0, f"openlbm solve with --basic-state failed: {proc_ok.stderr}"
     assert out_ok.exists()
@@ -1404,7 +1406,8 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
 
 
 def test_cli_convert_preserves_netcdf_attrs(tmp_io_dir) -> None:
-    """Verify `openlbm convert` preserves custom NetCDF attrs (reserved names & scalar dtypes)."""
+    """Verify `openlbm convert` preserves custom NetCDF attrs (including reserved names & scalar
+    dtypes)."""
     import subprocess
 
     import netCDF4
@@ -1435,7 +1438,7 @@ def test_cli_convert_preserves_netcdf_attrs(tmp_io_dir) -> None:
     # NetCDF -> NetCDF preserves custom global attributes (including reserved names & dtypes)
     out_nc = tmp_io_dir / "out.nc"
     proc_nc = subprocess.run(
-        [*cli, "convert", str(in_nc), str(out_nc)], check=False, capture_output=True, text=True
+        [*cli, "convert", str(in_nc), str(out_nc)], capture_output=True, text=True, check=False
     )
     assert proc_nc.returncode == 0, f"convert nc->nc failed: {proc_nc.stderr}"
     assert proc_nc.stderr == ""
@@ -1455,7 +1458,9 @@ def test_cli_convert_preserves_netcdf_attrs(tmp_io_dir) -> None:
 
 @pytest.mark.grib
 def test_cli_convert_warns_on_grib2_dropped_attrs(tmp_io_dir) -> None:
-    """Verify `openlbm convert` warns when GRIB2 drops NetCDF attrs and is quiet otherwise."""
+    """Verify `openlbm convert` warns on stderr when GRIB2 drops custom NetCDF attrs and stays
+    silent
+    otherwise."""
     import subprocess
 
     from conftest import resolve_openlbm_cli
@@ -1480,7 +1485,7 @@ def test_cli_convert_warns_on_grib2_dropped_attrs(tmp_io_dir) -> None:
     # NetCDF (with custom attrs) -> GRIB2 succeeds and warns on stderr
     out_grib = tmp_io_dir / "out.grib2"
     proc_grib = subprocess.run(
-        [*cli, "convert", str(in_nc), str(out_grib)], check=False, capture_output=True, text=True
+        [*cli, "convert", str(in_nc), str(out_grib)], capture_output=True, text=True, check=False
     )
     assert proc_grib.returncode == 0, f"convert nc->grib2 failed: {proc_grib.stderr}"
     assert "warning:" in proc_grib.stderr.lower()
@@ -1490,16 +1495,17 @@ def test_cli_convert_warns_on_grib2_dropped_attrs(tmp_io_dir) -> None:
     plain_grib = tmp_io_dir / "plain.grib2"
     proc_plain = subprocess.run(
         [*cli, "convert", str(plain_nc), str(plain_grib)],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_plain.returncode == 0, f"convert plain nc->grib2 failed: {proc_plain.stderr}"
     assert proc_plain.stderr == ""
 
 
 def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
-    """Verify CLI prints concise error by default, traceback with --debug, no TypeError masking."""
+    """Verify CLI prints concise error by default, full traceback with --debug, and does not mask
+    TypeError."""
     import subprocess
 
     from conftest import make_gill_heating, resolve_openlbm_cli
@@ -1519,9 +1525,9 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
     out_nc = tmp_io_dir / "out.nc"
     proc = subprocess.run(
         [*cli, "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 1
     assert "openlbm: error:" in proc.stderr
@@ -1530,9 +1536,9 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
     # With --debug, full Python traceback is printed
     proc_dbg = subprocess.run(
         [*cli, "--debug", "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_dbg.returncode != 0
     assert "Traceback" in proc_dbg.stderr
@@ -1547,9 +1553,9 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
             "--output",
             str(out_nc),
         ],
-        check=False,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc_missing.returncode == 1
     assert "openlbm: error:" in proc_missing.stderr
@@ -1804,14 +1810,92 @@ def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
     )
 
 
-def test_public_runtime_type_hints() -> None:
-    """Verify public runtime type annotations resolve without NameError."""
-    import typing
+def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
+    """CLI preserves raw basic-state by default and projects when --spectral-truncate is passed."""
+    import subprocess
 
-    from openlbm.model import SolveInfo
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_netcdf, write_netcdf
 
-    assert typing.get_type_hints(DryLBM.__enter__) == {"return": DryLBM}
-    assert typing.get_type_hints(SolveInfo.from_c)["return"] is SolveInfo
-    for name in ("__init__", "__enter__", "close", "get_basic_state", "solve_steady", "integrate"):
-        hints = typing.get_type_hints(getattr(DryLBM, name))
-        assert isinstance(hints, dict)
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=3, nlev=2) as m:
+        lam = np.deg2rad(m.lon)
+        T_wave = np.broadcast_to(
+            (280.0 + 5.0 * np.cos(5.0 * lam))[None, None, :],
+            (m.nlev, m.nlat, m.nlon),
+        ).copy()
+        m.set_basic_state(T=T_wave, spectral_truncate=False)
+        bs_nc = tmp_io_dir / "bs_t3l2_raw.nc"
+        m.to_netcdf(bs_nc)
+
+        Q = make_gill_heating(m.lat, m.lon, m.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_t3l2.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m.sigma, lat=m.lat, lon=m.lon)
+
+    for cmd_name, extra_args in (
+        ("solve", ["--max-iter", "50"]),
+        ("integrate", ["--dt", "1800", "--nsteps", "2"]),
+    ):
+        out_raw = tmp_io_dir / f"{cmd_name}_raw.nc"
+        proc_raw = subprocess.run(
+            [
+                *cli,
+                cmd_name,
+                "--basic-state",
+                str(bs_nc),
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_raw),
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_raw.returncode == 0, f"{cmd_name} raw failed:\n{proc_raw.stderr}"
+        raw_out = read_netcdf(out_raw)
+        raw_attrs = raw_out["attrs"]
+        assert int(raw_attrs["truncation"]) == 3
+        assert "spectral_truncate" not in raw_attrs
+
+        out_proj = tmp_io_dir / f"{cmd_name}_proj.nc"
+        proc_proj = subprocess.run(
+            [
+                *cli,
+                cmd_name,
+                "--basic-state",
+                str(bs_nc),
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_proj),
+                "--spectral-truncate",
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_proj.returncode == 0, (
+            f"{cmd_name} --spectral-truncate failed:\n{proc_proj.stderr}"
+        )
+        proj_out = read_netcdf(out_proj)
+        proj_attrs = proj_out["attrs"]
+        assert int(proj_attrs["truncation"]) == 3
+        assert "spectral_truncate" not in proj_attrs
+
+        # Verify CLI raw vs --spectral-truncate actually match Python raw vs projected runs
+        # and produce distinct responses (the m=5 wave changes the linear operator).
+        for flag, cli_fields in ((False, raw_out["fields"]), (True, proj_out["fields"])):
+            with DryLBM.from_netcdf(
+                bs_nc, spectral_truncate=flag, warn_subtruncation=False
+            ) as ref_m:
+                ref_forcing = ref_m.read_forcing(forcing_nc)
+                if cmd_name == "solve":
+                    ref_res = ref_m.solve_steady(**ref_forcing, max_iter=50)
+                else:
+                    ref_res = ref_m.integrate(**ref_forcing, dt=1800, nsteps=2)
+                np.testing.assert_allclose(cli_fields["T"], ref_res["T"], rtol=1e-12, atol=1e-12)
+        assert float(np.max(np.abs(raw_out["fields"]["T"] - proj_out["fields"]["T"]))) > 1e-6

@@ -110,6 +110,14 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         "--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file"
     )
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
+    subparser.add_argument(
+        "--spectral-truncate",
+        action="store_true",
+        default=False,
+        help=(
+            "Spectrally project --basic-state onto truncation T (default: preserve raw grid values)"
+        ),
+    )
     subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
     subparser.add_argument(
         "--damping-preset",
@@ -125,6 +133,8 @@ def _open_model(
     nlev: int | None,
     num_threads: int,
     damping_preset: str = "default",
+    *,
+    spectral_truncate: bool = False,
 ) -> DryLBM:
     if basic_state is not None:
         if nlev is not None:
@@ -138,6 +148,7 @@ def _open_model(
                 truncation=truncation,
                 num_threads=num_threads,
                 damping_preset=damping_preset,
+                spectral_truncate=spectral_truncate,
                 warn_subtruncation=False,
             )
         return DryLBM.from_netcdf(
@@ -145,6 +156,7 @@ def _open_model(
             truncation=truncation,
             num_threads=num_threads,
             damping_preset=damping_preset,
+            spectral_truncate=spectral_truncate,
             warn_subtruncation=False,
         )
     return DryLBM(
@@ -189,6 +201,7 @@ def _run_command(args: argparse.Namespace) -> int:
             args.nlev,
             args.threads,
             damping_preset=args.damping_preset,
+            spectral_truncate=args.spectral_truncate,
         ) as model:
             forcing = model.read_forcing(args.forcing)
             if args.cmd == "solve":
@@ -222,9 +235,15 @@ def _run_command(args: argparse.Namespace) -> int:
             _write_model_output(model, args.output, res)
             print(summary)
             if args.cmd == "solve" and not info.converged:
+                extra = (
+                    f", pinned_rel_res={info.pinned_rel_residual:.2e} "
+                    f"(gauge-pinned system converged; forcing may be physically incompatible)"
+                    if info.pinned_converged and info.pinned_rel_residual is not None
+                    else ""
+                )
                 print(
                     f"Warning: {args.solver} did not converge after {info.iterations} iterations "
-                    f"(rel_res={info.rel_residual:.2e}).",
+                    f"(rel_res={info.rel_residual:.2e}{extra}).",
                     file=sys.stderr,
                 )
                 if not args.allow_nonconverged:

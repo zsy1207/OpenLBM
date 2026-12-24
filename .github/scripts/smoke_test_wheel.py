@@ -15,17 +15,64 @@ from pathlib import Path
 WHEEL_GLOB = "openlbm-*-py3-none-*.whl"
 
 SMOKE_CODE = (
-    "import importlib.metadata, sys, numpy as np, openlbm\n"
+    "import importlib.metadata, os, sys\n"
+    "from pathlib import Path\n"
+    "import numpy as np, openlbm\n"
     "label = sys.argv[1]\n"
     "metadata_version = importlib.metadata.version('openlbm')\n"
+    "expected_version = os.environ.get('OPENLBM_SMOKE_EXPECTED_VERSION')\n"
+    "venv_root_raw = os.environ.get('OPENLBM_SMOKE_VENV_ROOT')\n"
+    "if venv_root_raw:\n"
+    "    venv_root = Path(venv_root_raw).resolve()\n"
+    "    lib_path = openlbm.find_library().resolve()\n"
+    "    assert lib_path.is_file() and lib_path.is_relative_to(venv_root), (\n"
+    "        f'Expected bundled lib in {venv_root}, loaded {lib_path}'\n"
+    "    )\n"
+    "    expected_lib_name = os.environ.get('OPENLBM_SMOKE_EXPECTED_LIB_NAME')\n"
+    "    if expected_lib_name:\n"
+    "        assert lib_path.name == expected_lib_name, (\n"
+    "            f'Expected {expected_lib_name}, loaded {lib_path}'\n"
+    "        )\n"
     "with openlbm.DryLBM(truncation=7, nlev=5) as m:\n"
     "    assert metadata_version == openlbm.__version__ == m.version, (\n"
     "        metadata_version, openlbm.__version__, m.version\n"
     "    )\n"
+    "    if expected_version:\n"
+    "        assert metadata_version == expected_version, (\n"
+    "            metadata_version, expected_version\n"
+    "        )\n"
     "    q = np.zeros((m.nlev, m.nlat, m.nlon))\n"
     "    q[2] = 1e-5 * np.exp(-0.5 * (m.lat[:, None] / 15.0) ** 2)\n"
     "    res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)\n"
     "    assert res['info'].converged\n"
+    "    expected_omp = os.environ.get('OPENLBM_SMOKE_EXPECTED_OPENMP_DLL')\n"
+    "    if sys.platform == 'win32' and expected_omp:\n"
+    "        import ctypes\n"
+    "        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+    "        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]\n"
+    "        kernel32.GetModuleHandleW.restype = ctypes.c_void_p\n"
+    "        kernel32.GetModuleFileNameW.argtypes = [\n"
+    "            ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32\n"
+    "        ]\n"
+    "        kernel32.GetModuleFileNameW.restype = ctypes.c_uint32\n"
+    "        handle = kernel32.GetModuleHandleW(expected_omp)\n"
+    "        assert handle, (\n"
+    "            f'Expected bundled OpenMP runtime {expected_omp} to be loaded in process'\n"
+    "        )\n"
+    "        buf = ctypes.create_unicode_buffer(32768)\n"
+    "        nchars = kernel32.GetModuleFileNameW(handle, buf, len(buf))\n"
+    "        assert nchars > 0, (\n"
+    "            f'GetModuleFileNameW failed for {expected_omp}: {ctypes.get_last_error()}'\n"
+    "        )\n"
+    "        omp_path = Path(buf.value).resolve()\n"
+    "        if venv_root_raw:\n"
+    "            assert omp_path.is_relative_to(Path(venv_root_raw).resolve()), (\n"
+    "                f'Expected bundled OpenMP runtime inside {venv_root_raw}, loaded {omp_path}'\n"
+    "            )\n"
+    "        assert omp_path.parent.name == 'openlbm.libs', (\n"
+    "            f'Expected OpenMP runtime in openlbm.libs/, loaded {omp_path}'\n"
+    "        )\n"
+    "        print('Verified bundled Windows OpenMP runtime loaded from wheel:', omp_path)\n"
     "    print(f'{label} smoke test passed:', metadata_version, openlbm.__version__, m.version)\n"
 )
 
@@ -43,6 +90,35 @@ def find_wheel(wheel_dir: Path) -> Path:
     if len(wheels) != 1:
         raise RuntimeError(f"Expected 1 py3-none wheel in {resolved_dir}, found {wheels}")
     return wheels[0]
+
+
+def check_wheel_filename(
+    wheel: Path,
+    expected_version: str,
+    platform: str | None = None,
+) -> None:
+    """Verify that the wheel filename matches the expected version and platform tag."""
+    target_platform = sys.platform if platform is None else platform
+    if target_platform == "win32":
+        expected_name = f"openlbm-{expected_version}-py3-none-win_amd64.whl"
+        if wheel.name != expected_name:
+            raise RuntimeError(f"Expected {expected_name}, got {wheel.name}")
+    else:
+        expected_prefix = f"openlbm-{expected_version}-py3-none-manylinux_2_28_"
+        if not (wheel.name.startswith(expected_prefix) and wheel.name.endswith(".whl")):
+            raise RuntimeError(
+                f"Expected manylinux_2_28 wheel matching {expected_prefix}*.whl, got {wheel.name}"
+            )
+
+
+def _find_bundled_vcomp(names: Sequence[str]) -> list[str]:
+    """Return name-mangled delvewheel vcomp140-*.dll entries under openlbm.libs/."""
+    return [
+        name
+        for name in names
+        if name.startswith("openlbm.libs/")
+        and re.fullmatch(r"vcomp140-[0-9a-f]+\.dll", Path(name).name.lower())
+    ]
 
 
 def check_wheel_contents(
@@ -70,12 +146,7 @@ def check_wheel_contents(
     if expected_lib not in names:
         raise RuntimeError(f"Missing {expected_lib} in {wheel}: {names}")
     if check_delvewheel and target_platform == "win32":
-        bundled_vcomp = [
-            name
-            for name in names
-            if name.startswith("openlbm.libs/")
-            and re.fullmatch(r"vcomp140-[0-9a-f]+\.dll", Path(name).name.lower())
-        ]
+        bundled_vcomp = _find_bundled_vcomp(names)
         if not bundled_vcomp:
             raise RuntimeError(
                 f"Missing bundled name-mangled vcomp140-*.dll in openlbm.libs/ of {wheel}: {names}"
@@ -87,9 +158,9 @@ def check_wheel_contents(
 
 
 def clean_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return a copy of the environment with PYTHONPATH stripped case-insensitively."""
+    """Return a copy of the environment with PYTHONPATH and OPENLBM_LIB stripped."""
     source = os.environ if environ is None else environ
-    return {k: v for k, v in source.items() if k.upper() != "PYTHONPATH"}
+    return {k: v for k, v in source.items() if k.upper() not in {"PYTHONPATH", "OPENLBM_LIB"}}
 
 
 def verify_wheel(
@@ -97,17 +168,27 @@ def verify_wheel(
     label: str = "Wheel",
     *,
     check_delvewheel: bool = False,
+    expected_version: str | None = None,
 ) -> None:
     """Inspect a built OpenLBM wheel and smoke-test it inside an isolated venv."""
     wheel = find_wheel(wheel_dir)
+    if expected_version is not None:
+        check_wheel_filename(wheel, expected_version)
     check_wheel_contents(wheel, check_delvewheel=check_delvewheel)
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
+    is_windows = sys.platform == "win32"
+    expected_openmp_dll = ""
+    if check_delvewheel and is_windows:
+        with zipfile.ZipFile(wheel) as zf:
+            bundled_vcomp = _find_bundled_vcomp(zf.namelist())
+        if bundled_vcomp:
+            expected_openmp_dll = Path(bundled_vcomp[0]).name
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        tmp_dir = Path(tmp).resolve()
         venv_dir = tmp_dir / "venv"
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
 
-        is_windows = sys.platform == "win32"
         bin_dir = venv_dir / ("Scripts" if is_windows else "bin")
         venv_python = bin_dir / ("python.exe" if is_windows else "python")
         venv_cli = bin_dir / ("openlbm.exe" if is_windows else "openlbm")
@@ -123,11 +204,18 @@ def verify_wheel(
             check=True,
             env=env,
         )
+        smoke_env = dict(env)
+        smoke_env["OPENLBM_SMOKE_VENV_ROOT"] = str(venv_dir)
+        smoke_env["OPENLBM_SMOKE_EXPECTED_LIB_NAME"] = Path(expected_shared_library()).name
+        if expected_version is not None:
+            smoke_env["OPENLBM_SMOKE_EXPECTED_VERSION"] = expected_version
+        if expected_openmp_dll:
+            smoke_env["OPENLBM_SMOKE_EXPECTED_OPENMP_DLL"] = expected_openmp_dll
         subprocess.run(
             [str(venv_python), "-c", SMOKE_CODE, label],
             cwd=tmp_dir,
             check=True,
-            env=env,
+            env=smoke_env,
         )
         subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
         subprocess.run(
@@ -164,13 +252,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "and patched openlbm/__init__.py."
         ),
     )
+    parser.add_argument(
+        "--expected-version",
+        default=None,
+        help="Optional expected release version to enforce on wheel filename and runtime parity.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     args = parse_args(argv)
-    verify_wheel(args.wheel_dir, label=args.label, check_delvewheel=args.check_delvewheel)
+    if args.expected_version is not None:
+        verify_wheel(
+            args.wheel_dir,
+            label=args.label,
+            check_delvewheel=args.check_delvewheel,
+            expected_version=args.expected_version,
+        )
+    else:
+        verify_wheel(args.wheel_dir, label=args.label, check_delvewheel=args.check_delvewheel)
     return 0
 
 
