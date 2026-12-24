@@ -431,3 +431,123 @@ def test_openmp_thread_determinism_t42_schur_and_btd() -> None:
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"T42L10 OpenMP 1 vs 4 thread diff: {solve_diff:.3e}"
 
+
+@pytest.mark.parametrize(
+    "sigma",
+    [
+        np.linspace(0.05, 0.95, 10),
+        np.linspace(0.95, 0.05, 10),
+    ],
+)
+def test_custom_sigma_global_mean_temperature_decay_matches_newtonian_T(sigma: np.ndarray) -> None:
+    """Verify global-mean (m=0, n=0) temperature decay rate matches newtonian_T at each custom sigma level."""
+    with DryLBM(truncation=5, nlev=len(sigma), sigma=sigma) as model:
+        model.set_basic_state_rest()
+        newtonian_T = model.get_damping_profiles()["newtonian_T"]
+
+        # Horizontally uniform temperature perturbation T'=1 K at every level (pure m=0, n=0 mode)
+        T0 = np.ones((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        x0_spec = model.state_grid_to_spec(T=T0)
+
+        # Direct operator check: dT/dt = -newtonian_T[k] * T[k]
+        Lx = model.apply_operator(x0_spec)
+        dT_dt = model.state_spec_to_grid(Lx)["T"]
+        level_tendency = np.mean(dT_dt, axis=(1, 2))
+        np.testing.assert_allclose(level_tendency, -newtonian_T, rtol=1e-12, atol=1e-18)
+
+        # Time-integration decay rate check over 1 day
+        dt = 3600.0
+        nsteps = 24
+        total_time = dt * nsteps
+        x_1d, info = model.integrate_spec(
+            x0_spec=x0_spec, f_spec=None, dt=dt, nsteps=nsteps, scheme=TimeScheme.RK4
+        )
+        assert info.converged
+        T_1d = model.state_spec_to_grid(x_1d)["T"]
+        mean_T_1d = np.mean(T_1d, axis=(1, 2))
+        inferred_rate = -np.log(mean_T_1d) / total_time
+        np.testing.assert_allclose(inferred_rate, newtonian_T, rtol=1e-6, atol=1e-15)
+
+        # Confirm strong PBL damping is located at sigma=0.95, not sigma=0.05
+        k_sfc = int(np.argmax(sigma))
+        k_mid = int(np.argmin(np.abs(sigma - 0.55)))
+        assert inferred_rate[k_sfc] > 10.0 * inferred_rate[k_mid]
+
+
+@pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf])
+def test_nonfinite_inputs_rejected_with_field_name_and_count(bad_val: float) -> None:
+    """Reject NaN/Inf inputs early in solve_steady, integrate, set_basic_state, and init."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+
+        # 1 non-finite entry in solve_steady forcing_T
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        Q[0, 0, 0] = bad_val
+        with pytest.raises(ValueError, match=r"forcing_T.*1 non-finite"):
+            model.solve_steady(forcing_T=Q, max_iter=5)
+
+        # 3 non-finite entries in integrate forcing_T
+        Q_multi = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        Q_multi[0, 0, 0] = bad_val
+        Q_multi[1, 2, 3] = np.nan
+        Q_multi[2, 1, 0] = np.inf
+        with pytest.raises(ValueError, match=r"forcing_T.*3 non-finite"):
+            model.integrate(forcing_T=Q_multi, dt=1800.0, nsteps=3)
+
+        # Non-finite entry in set_basic_state
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        bs["u"][0, 1, 2] = bad_val
+        with pytest.raises(ValueError, match=r"'u'.*1 non-finite"):
+            model.set_basic_state(**bs)
+
+        # Non-finite entry in integrate_spec x0_spec
+        x0 = np.zeros(model.state_size, dtype=np.float64)
+        x0[0] = bad_val
+        x0[5] = bad_val
+        with pytest.raises(ValueError, match=r"x0_spec.*2 non-finite"):
+            model.integrate_spec(x0_spec=x0, dt=1800.0, nsteps=2)
+
+    # Non-finite entry in DryLBM.__init__ sigma
+    bad_sigma = np.linspace(0.9, 0.1, 5)
+    bad_sigma[2] = bad_val
+    with pytest.raises(ValueError, match=r"sigma.*1 non-finite"):
+        DryLBM(truncation=10, nlev=5, sigma=bad_sigma)
+
+
+def test_shape_mismatch_names_offending_field() -> None:
+    """Shape validation errors identify the offending argument name."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        with pytest.raises(ValueError, match=r"forcing_T"):
+            model.solve_steady(forcing_T=np.zeros((2, 2), dtype=np.float64))
+
+
+@pytest.mark.parametrize("bad_dt", [np.nan, np.inf, -np.inf])
+def test_integrate_rejects_nonfinite_dt(bad_dt: float) -> None:
+    """C++ integrate_time rejects NaN and Inf time steps."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        with pytest.raises(RuntimeError, match=r"dt must be finite"):
+            model.integrate(forcing_T=Q, dt=bad_dt, nsteps=2)
+
+
+def test_unstable_time_integration_reports_not_converged() -> None:
+    """Unstable RK4 integration that blows up to NaN/Inf must report info.converged is False."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_spec = model.state_grid_to_spec(T=Q)
+
+        # Violate explicit RK4 CFL severely so state overflows to Inf/NaN from finite inputs
+        x_spec, info_spec = model.integrate_spec(
+            f_spec=f_spec, dt=1e6, nsteps=40, scheme=TimeScheme.RK4
+        )
+        assert not np.all(np.isfinite(x_spec)) or not np.isfinite(info_spec.rel_residual)
+        assert info_spec.converged is False
+
+        res_grid = model.integrate(
+            forcing_T=Q, dt=1e6, nsteps=40, scheme=TimeScheme.RK4
+        )
+        assert not np.all(np.isfinite(res_grid["T"])) or not np.isfinite(res_grid["info"].rel_residual)
+        assert res_grid["info"].converged is False

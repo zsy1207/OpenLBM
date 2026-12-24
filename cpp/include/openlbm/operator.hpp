@@ -94,7 +94,6 @@ private:
 
     // Non-singular gauge damping rate for n=0 mode of pi (and safe fallback for vor/div n=0)
     double pi0_damping_ = 1e-6;
-    double omega_bar_mean_ = 0.0;
 
     // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
     // used by apply_linear_gw and solve_imex_step.
@@ -167,6 +166,7 @@ private:
     std::vector<int> schur_piv_;
 
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
+    static constexpr int kApplyTile = 64;
     struct ApplyWorkspace {
         std::vector<double> u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
@@ -174,21 +174,18 @@ private:
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
+        // Per-thread tiled column-physics buffers (sized for tile_nthreads workers)
+        std::vector<double> A_p, DA_p, sigdot_p_tb, omega_p;
+        int tile_nthreads = 0;
         bool allocated = false;
     };
     mutable ApplyWorkspace ws_;
 
-    void ensure_apply_workspace() const;
+    void ensure_apply_workspace(int nthreads) const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;
-
-    static void lu_factor_real(int n, double* A, int* piv);
-    static void lu_solve_real(int n, const double* LU, const int* piv, double* b, double* x_tmp);
-    static void lu_factor_cplx(int n, cdouble* A, int* piv);
-    static void lu_solve_cplx(int n, const cdouble* LU, const int* piv, cdouble* b, cdouble* x_tmp);
-    static void lu_factor_cfloat(int n, cfloat* A, int* piv);
-    static void lu_solve_cfloat(int n, const cfloat* LU, const int* piv, cfloat* b, cfloat* x_tmp);
+    void swap_state(LinearOperator& other) noexcept;
 };
 
 }  // namespace openlbm

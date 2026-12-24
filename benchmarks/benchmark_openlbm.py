@@ -20,15 +20,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 import numpy as np
 
@@ -37,7 +39,7 @@ PYTHON_DIR = REPO_ROOT / "python"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
-from legacy_baseline import (  # noqa: E402
+from legacy_baseline import (
     LEGACY_SPECS,
     get_peak_rss_mb,
     project_legacy_dgesv,
@@ -56,7 +58,7 @@ def _make_gill_forcing(lat: np.ndarray, lon: np.ndarray, sigma: np.ndarray) -> n
     )
 
 
-def _make_zonal_jet(lat: np.ndarray, lon: np.ndarray, sigma: np.ndarray) -> Dict[str, np.ndarray]:
+def _make_zonal_jet(lat: np.ndarray, lon: np.ndarray, sigma: np.ndarray) -> dict[str, np.ndarray]:
     nlev, nlat, nlon = len(sigma), len(lat), len(lon)
     lat_rad = np.deg2rad(lat)
     vert_jet = np.exp(-0.5 * ((sigma - 0.25) / 0.18) ** 2)
@@ -73,7 +75,7 @@ def _make_zonal_jet(lat: np.ndarray, lon: np.ndarray, sigma: np.ndarray) -> Dict
 
 def _make_3d_basic_state(
     lat: np.ndarray, lon: np.ndarray, sigma: np.ndarray
-) -> Dict[str, np.ndarray]:
+) -> dict[str, np.ndarray]:
     """Zonal jet + stationary planetary wave (wavenumbers 1 & 2) 3D basic state."""
     bs = _make_zonal_jet(lat, lon, sigma)
     lat_rad = np.deg2rad(lat)
@@ -117,7 +119,7 @@ def _worker_measure_case(
     restart: int,
     integrate_steps: int,
     integrate_dt: float,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Run one resolution/mode benchmark in an isolated process."""
     from openlbm import DryLBM, SolverType, TimeScheme
 
@@ -152,7 +154,7 @@ def _worker_measure_case(
     s_info = res_steady["info"]
 
     # Semi-implicit time integration
-    int_info_dict: Dict[str, Any] = {}
+    int_info_dict: dict[str, Any] = {}
     if integrate_steps > 0:
         t_i0 = time.perf_counter()
         res_int = model.integrate(
@@ -207,7 +209,7 @@ def _worker_measure_case(
     return out
 
 
-def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> Dict[str, Any]:
+def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> dict[str, Any]:
     """Direct head-to-head: explicit dense matrix assembly + LAPACK DGESV vs OpenLBM."""
     from openlbm import DryLBM, SolverType
 
@@ -269,7 +271,7 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> D
     }
 
 
-def _worker_io_benchmark(truncation: int, nlev: int) -> Dict[str, Any]:
+def _worker_io_benchmark(truncation: int, nlev: int) -> dict[str, Any]:
     """Benchmark NetCDF4 and GRIB2 write/read throughput."""
     from openlbm import DryLBM
     from openlbm.io import read_grib, read_netcdf, write_grib, write_netcdf
@@ -285,7 +287,7 @@ def _worker_io_benchmark(truncation: int, nlev: int) -> Dict[str, Any]:
     n_bytes_raw = sum(arr.nbytes for arr in fields.values())
     raw_mib = n_bytes_raw / (1024.0 * 1024.0)
 
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "resolution": f"T{truncation}L{nlev}",
         "raw_payload_mib": raw_mib,
     }
@@ -326,7 +328,7 @@ def _worker_io_benchmark(truncation: int, nlev: int) -> Dict[str, Any]:
     return out
 
 
-def _run_subprocess_json(cmd: List[str], env_overrides: Dict[str, str] | None = None) -> Dict[str, Any]:
+def _run_subprocess_json(cmd: list[str], env_overrides: dict[str, str] | None = None) -> dict[str, Any]:
     env = os.environ.copy()
     if env_overrides:
         env.update(env_overrides)
@@ -354,7 +356,7 @@ def run_case_in_subprocess(
     integrate_steps: int = 480,
     integrate_dt: float = 1800.0,
     omp_threads: int | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Run benchmark case in a fresh subprocess with OPENBLAS_NUM_THREADS=1."""
     cmd = [
         sys.executable,
@@ -376,26 +378,70 @@ def run_case_in_subprocess(
     return _run_subprocess_json(cmd, env_overrides=env_overrides)
 
 
-def collect_host_info() -> Dict[str, Any]:
+def _get_windows_total_memory_gib() -> float:
+    """Query total physical memory in GiB via Windows GlobalMemoryStatusEx."""
+    class _MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 0.0
+    try:
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(status)
+        if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return float(status.ullTotalPhys) / (1024.0 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+
+def collect_host_info() -> dict[str, Any]:
     cpu_model = platform.processor() or platform.machine()
-    try:
-        out = subprocess.check_output(["lscpu"], text=True, stderr=subprocess.DEVNULL)
-        for line in out.splitlines():
-            if "Model name:" in line:
-                cpu_model = line.split(":", 1)[1].strip()
-                break
-    except Exception:
-        pass
-    mem_total_gib = 0.0
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    kb = float(line.split()[1])
-                    mem_total_gib = kb / (1024.0 * 1024.0)
+    lscpu_cmd = shutil.which("lscpu")
+    if lscpu_cmd:
+        try:
+            out = subprocess.check_output([lscpu_cmd], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                if "Model name:" in line:
+                    cpu_model = line.split(":", 1)[1].strip()
                     break
-    except Exception:
-        pass
+        except Exception:
+            pass
+
+    mem_total_gib = 0.0
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        kb = float(line.split()[1])
+                        mem_total_gib = kb / (1024.0 * 1024.0)
+                        break
+        except Exception:
+            pass
+    elif sys.platform == "win32":
+        mem_total_gib = _get_windows_total_memory_gib()
+
+    if mem_total_gib == 0.0 and hasattr(os, "sysconf"):
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and phys_pages > 0:
+                mem_total_gib = (float(page_size) * float(phys_pages)) / (1024.0 ** 3)
+        except Exception:
+            pass
+
     return {
         "architecture": platform.machine(),
         "cpu_model": cpu_model,
@@ -406,7 +452,7 @@ def collect_host_info() -> Dict[str, Any]:
     }
 
 
-def run_full_benchmark(json_out: Path | None = None) -> Dict[str, Any]:
+def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
     host = collect_host_info()
 
     # 1. Live dense LAPACK DGESV probe (full multi-threaded BLAS for fair legacy baseline)
@@ -434,13 +480,13 @@ def run_full_benchmark(json_out: Path | None = None) -> Dict[str, Any]:
         ("T42L20_zonal_jet", 42, 20, "zonal_jet", 1e-9, 800, 60, 240, 1800.0),
         ("T42L20_3d", 42, 20, "3d", 1e-9, 1200, 60, 240, 1800.0),
     ]
-    openlbm_results: List[Dict[str, Any]] = []
+    openlbm_results: list[dict[str, Any]] = []
     for args in cases_spec:
         openlbm_results.append(run_case_in_subprocess(*args))
 
     # 4. OpenMP thread scaling (1 vs 2 vs 4 threads) on T42L20_zonal_jet
     thread_counts = sorted({t for t in (1, 2, 4) if t <= host["cpu_count"]})
-    omp_scaling: List[Dict[str, Any]] = []
+    omp_scaling: list[dict[str, Any]] = []
     for nt in thread_counts:
         r = run_case_in_subprocess(
             case_name=f"T42L20_zonal_jet_omp{nt}",
@@ -484,8 +530,8 @@ def run_full_benchmark(json_out: Path | None = None) -> Dict[str, Any]:
     )
 
     # 6. Compute comparison ratios against legacy ln_solver2.2 baseline
-    comparisons: Dict[str, Dict[str, Any]] = {}
-    convergence_failures: List[str] = []
+    comparisons: dict[str, dict[str, Any]] = {}
+    convergence_failures: list[str] = []
     for res in openlbm_results:
         res_key = f"T{res['truncation']}L{res['nlev']}"
         spec = LEGACY_SPECS[res_key]

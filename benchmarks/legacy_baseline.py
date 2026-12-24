@@ -15,10 +15,15 @@ Dry-LBM problem dimensions (matching ln_solver2.2):
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
-import resource
+import sys
 import time
-from typing import Dict, List
+
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -56,7 +61,7 @@ class LegacySpec:
         return (2.0 / 3.0) * (n ** 3) + 2.0 * (n ** 2)
 
 
-LEGACY_SPECS: Dict[str, LegacySpec] = {
+LEGACY_SPECS: dict[str, LegacySpec] = {
     "T7L5": LegacySpec(
         name="T7L5",
         truncation=7,
@@ -92,24 +97,70 @@ LEGACY_SPECS: Dict[str, LegacySpec] = {
 }
 
 
-def get_peak_rss_mb() -> float:
-    """Return current process peak RSS (VmHWM) in MiB on Linux.
+def _get_windows_peak_rss_mb() -> float:
+    """Query current process PeakWorkingSetSize in MiB via Windows PSAPI."""
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_uint32),
+            ("PageFaultCount", ctypes.c_uint32),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
 
-    Uses `/proc/self/status` VmHWM rather than `getrusage(RUSAGE_SELF).ru_maxrss`
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 0.0
+    try:
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        kernel32 = windll.kernel32
+        psapi = windll.psapi
+        handle = kernel32.GetCurrentProcess()
+        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return float(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def get_peak_rss_mb() -> float:
+    """Return current process peak RSS in MiB across Linux, macOS, and Windows.
+
+    On Linux, reads `/proc/self/status` VmHWM rather than `getrusage(RUSAGE_SELF).ru_maxrss`
     because Linux `ru_maxrss` can inherit the parent process's pre-exec high-water
     mark across `fork+exec` (e.g. after a parent ran a large LAPACK DGESV probe).
-    Falls back to `ru_maxrss` on non-Linux platforms.
+    On Windows, queries `GetProcessMemoryInfo` via `ctypes`.
+    On macOS and other POSIX systems, uses `resource.getrusage` (scaling bytes on
+    macOS and KiB on other POSIX platforms).
     """
-    try:
-        with open("/proc/self/status", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("VmHWM:"):
-                    kb = float(line.split()[1])
-                    return kb / 1024.0
-    except OSError:
-        pass
-    # ru_maxrss is in KiB on Linux
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/status", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        kb = float(line.split()[1])
+                        return kb / 1024.0
+        except OSError:
+            pass
+
+    if sys.platform == "win32":
+        return _get_windows_peak_rss_mb()
+
+    if resource is not None:
+        maxrss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if sys.platform == "darwin":
+            # ru_maxrss is in bytes on macOS
+            return maxrss / (1024.0 * 1024.0)
+        # ru_maxrss is in KiB on Linux and other POSIX systems
+        return maxrss / 1024.0
+
+    return 0.0
 
 
 @dataclasses.dataclass
@@ -121,7 +172,7 @@ class DenseLUProbeResult:
     residual_rel: float
 
 
-def run_dense_lu_probe(sizes: List[int] | None = None, seed: int = 42) -> List[DenseLUProbeResult]:
+def run_dense_lu_probe(sizes: list[int] | None = None, seed: int = 42) -> list[DenseLUProbeResult]:
     """Run live LAPACK DGESV (via numpy.linalg.solve) on scaled dense systems.
 
     Measures real host GFLOP/s and memory scaling so projected legacy DGESV times
@@ -131,7 +182,7 @@ def run_dense_lu_probe(sizes: List[int] | None = None, seed: int = 42) -> List[D
         sizes = [512, 1024, 2048, 3072]
 
     rng = np.random.default_rng(seed)
-    results: List[DenseLUProbeResult] = []
+    results: list[DenseLUProbeResult] = []
 
     # Warmup small solve so BLAS threadpool is initialized
     a_w = np.eye(128, dtype=np.float64) + 0.01 * rng.standard_normal((128, 128))
@@ -171,7 +222,7 @@ def project_legacy_dgesv(
     spec: LegacySpec,
     measured_gflops: float,
     column_apply_sec: float | None = None,
-) -> Dict[str, float]:
+) -> dict[str, float]:
     """Project legacy dense-matrix steady solve cost from measured host DGESV GFLOP/s.
 
     Note: This projection is conservative — it estimates ONLY the LAPACK DGESV

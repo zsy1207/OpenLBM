@@ -1,46 +1,19 @@
-# OpenLBM C++20/OpenMP Shared Library Makefile
+# Thin optional CMake wrapper for local Linux development
 
-CXX      ?= g++
-UNAME_M  := $(shell uname -m)
-
-ARCH_FLAGS ?=
-ifeq ($(ARCH_FLAGS),)
-  ifeq ($(UNAME_M),aarch64)
-    ARCH_FLAGS := -mcpu=native
-  else
-    ARCH_FLAGS := -march=native
-  endif
-endif
-
-CXXFLAGS := -std=c++20 -O3 $(ARCH_FLAGS) -fopenmp -fPIC -Wall -Wextra \
-            -ffp-contract=fast -fno-math-errno -fno-trapping-math -fcx-limited-range \
-            -Icpp/include
-LDFLAGS  := -shared -fopenmp
-
-BUILD_DIR := build
-TARGET    := $(BUILD_DIR)/libopenlbm.so
-
-SRCS := cpp/src/grid.cpp \
-        cpp/src/spectral.cpp \
-        cpp/src/operator.cpp \
-        cpp/src/solver.cpp \
-        cpp/src/c_api.cpp
-
-OBJS := $(patsubst cpp/src/%.cpp,$(BUILD_DIR)/%.o,$(SRCS))
-HDRS := $(wildcard cpp/include/openlbm/*.hpp)
+BUILD_DIR           ?= build
+CMAKE               ?= cmake
+CMAKE_BUILD_TYPE    ?= Release
+OPENLBM_NATIVE_ARCH ?= OFF
+CMAKE_ARGS          ?=
 
 .PHONY: all clean rebuild test
 
-all: $(TARGET)
-
-$(BUILD_DIR):
-	mkdir -p $(BUILD_DIR)
-
-$(BUILD_DIR)/%.o: cpp/src/%.cpp $(HDRS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(TARGET): $(OBJS)
-	$(CXX) $(LDFLAGS) $(OBJS) -o $@
+all:
+	$(CMAKE) -S . -B $(BUILD_DIR) \
+		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
+		-DOPENLBM_NATIVE_ARCH=$(OPENLBM_NATIVE_ARCH) \
+		$(CMAKE_ARGS)
+	$(CMAKE) --build $(BUILD_DIR) --parallel
 
 clean:
 	rm -rf $(BUILD_DIR)
