@@ -137,6 +137,8 @@ struct BasicState {
     std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
 
     OPENLBM_API void allocate(const Grid& g);
+    OPENLBM_API void allocate_rest(const Grid& g);
+    OPENLBM_API void allocate_3d(const Grid& g);
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 };
 

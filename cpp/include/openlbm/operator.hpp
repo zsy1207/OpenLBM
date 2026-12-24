@@ -225,7 +225,8 @@ private:
 
     // Exact (D, pi) Schur-complement LU in complex<float> for planetary/synoptic modes
     // 1 <= m <= n <= n_schur_ (captures full non-diagonal L_vor^{-1}, L_T^{-1},
-    // and L_div zonal advection within the bounded total-wavenumber Schur block).
+    // and L_div zonal advection within the bounded total-wavenumber Schur block),
+    // equilibrated with per-block diagonal row/column scales D_r * S * D_c.
     static constexpr int kDefaultSchurCutoff = 20;
     int m_schur_ = 0;
     int n_schur_ = 0;
@@ -233,6 +234,8 @@ private:
     std::vector<std::size_t> schur_piv_offset_;  // length m_schur_ + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
+    std::vector<double> schur_row_scale_;        // length spiv_tot (D_r per m)
+    std::vector<double> schur_col_scale_;        // length spiv_tot (D_c per m)
 
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec).
     static constexpr int kApplyTile = 64;
@@ -264,13 +267,14 @@ private:
         std::size_t level_stride = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
+        PaddedBuffer Fu, Fv, T_flux_x, T_flux_y;
         // Cached padded 3D basic-state buffers (re-packed on set_basic_state()).
-        // Adds (8 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
-        // non-rest working set (e.g. +712,288 B at T21L5, +2,727,520 B at T42L5), all
+        // Adds (7 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
+        // non-rest working set (T - T0[k] is computed inline, so bs_T_anom is omitted), all
         // accounted for in LinearOperator::memory_bytes().
         PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
-        PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
+        PaddedBuffer bs_T, bs_omega_over_p, bs_sigdot_half_tb;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
@@ -297,6 +301,7 @@ private:
         std::vector<cdouble> v0;
         std::vector<cdouble> t0;
         std::vector<cdouble> z_tmp;
+        std::vector<cdouble> srhs_d;
         std::vector<cfloat> srhs;
         std::vector<cfloat> stmp;
     };

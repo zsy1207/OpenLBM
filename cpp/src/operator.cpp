@@ -187,6 +187,8 @@ void lu_factor(int n, T* A, int* piv) {
     auto pivot_mag = [](T v) noexcept {
         if constexpr (std::is_same_v<T, double>) {
             return std::abs(v);
+        } else if constexpr (std::is_same_v<T, std::complex<float>>) {
+            return std::abs(v.real()) + std::abs(v.imag());
         } else {
             return std::norm(v);
         }
@@ -223,7 +225,7 @@ void lu_factor(int n, T* A, int* piv) {
                 A[static_cast<std::size_t>(k) * n + k] = diag;
             }
         } else {
-            if (std::abs(diag) < 1e-25f) {
+            if (std::abs(diag.real()) + std::abs(diag.imag()) < 1e-25f) {
                 diag = std::complex<float>(1e-25f, 0.0f);
                 A[static_cast<std::size_t>(k) * n + k] = diag;
             }
@@ -233,6 +235,10 @@ void lu_factor(int n, T* A, int* piv) {
         for (int i = k + 1; i < n; ++i) {
             T* OPENLBM_RESTRICT ri = A + static_cast<std::size_t>(i) * n;
             const T mult = ri[k] * inv_diag;
+            if (mult == T(0)) {
+                ri[k] = T(0);
+                continue;
+            }
             ri[k] = mult;
             for (int j = k + 1; j < n; ++j) {
                 ri[j] -= mult * rk[j];
@@ -505,11 +511,40 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
     schur_piv_offset_.swap(other.schur_piv_offset_);
     schur_lu_.swap(other.schur_lu_);
     schur_piv_.swap(other.schur_piv_);
+    schur_row_scale_.swap(other.schur_row_scale_);
+    schur_col_scale_.swap(other.schur_col_scale_);
     std::swap(ws_, other.ws_);
     precond_ws_pool_.swap(other.precond_ws_pool_);
 }
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
+    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+    if (bs.T0.size() != K) {
+        throw std::invalid_argument(
+            "LinearOperator::set_basic_state: BasicState::T0 size does not match grid.nlev"
+        );
+    }
+    if (bs.omega_bar.size() != K) {
+        throw std::invalid_argument(
+            "LinearOperator::set_basic_state: BasicState::omega_bar size does not match grid.nlev"
+        );
+    }
+    if (!bs.is_rest) {
+        const std::size_t n2d =
+            static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+        const std::size_t n3d = K * n2d;
+        const std::size_t n3d_half = (K + 1) * n2d;
+        if (bs.u.size() != n3d || bs.v.size() != n3d || bs.abs_vor.size() != n3d ||
+            bs.div.size() != n3d || bs.T.size() != n3d || bs.omega_over_p.size() != n3d ||
+            bs.sigdot_half_tb.size() != n3d_half || bs.dpi_dx.size() != n2d ||
+            bs.dpi_dy.size() != n2d) {
+            throw std::invalid_argument(
+                "LinearOperator::set_basic_state: non-resting BasicState has unallocated or "
+                "mismatched 2D/3D grid buffers (call allocate_3d() or allocate() before binding)"
+            );
+        }
+    }
+
     if (bs_ != nullptr) {
         LinearOperator candidate(grid_, spec_, cfg_);
         candidate.set_basic_state(bs);
@@ -576,19 +611,16 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
         next.dpi_p_dy.assign(n2d, 0.0);
         next.Fu.allocate(n3d, stagger(5));
         next.Fv.allocate(n3d, stagger(6));
-        next.KE_p.allocate(n3d, stagger(7));
-        next.T_flux_x.allocate(n3d, stagger(8));
-        next.T_flux_y.allocate(n3d, stagger(9));
-        next.T_src.allocate(n3d, stagger(10));
+        next.T_flux_x.allocate(n3d, stagger(7));
+        next.T_flux_y.allocate(n3d, stagger(8));
 
-        next.bs_u.allocate(n3d, stagger(11));
-        next.bs_v.allocate(n3d, stagger(12));
-        next.bs_abs_vor.allocate(n3d, stagger(13));
-        next.bs_div.allocate(n3d, stagger(14));
-        next.bs_T.allocate(n3d, stagger(15));
-        next.bs_T_anom.allocate(n3d, stagger(16));
-        next.bs_omega_over_p.allocate(n3d, stagger(17));
-        next.bs_sigdot_half_tb.allocate(n3d_half, stagger(18));
+        next.bs_u.allocate(n3d, stagger(9));
+        next.bs_v.allocate(n3d, stagger(10));
+        next.bs_abs_vor.allocate(n3d, stagger(11));
+        next.bs_div.allocate(n3d, stagger(12));
+        next.bs_T.allocate(n3d, stagger(13));
+        next.bs_omega_over_p.allocate(n3d, stagger(14));
+        next.bs_sigdot_half_tb.allocate(n3d_half, stagger(15));
 
         next.dpi_dt_grid.assign(n2d, 0.0);
         next.ke_spec.assign(K * nm, 0.0);
@@ -682,7 +714,6 @@ void LinearOperator::pack_basic_state() {
     pack_3d(bs_->abs_vor, ws_.bs_abs_vor, K);
     pack_3d(bs_->div, ws_.bs_div, K);
     pack_3d(bs_->T, ws_.bs_T, K);
-    pack_3d(bs_->T_anom, ws_.bs_T_anom, K);
     pack_3d(bs_->omega_over_p, ws_.bs_omega_over_p, K);
     pack_3d(bs_->sigdot_half_tb, ws_.bs_sigdot_half_tb, K + 1);
 }
@@ -1066,10 +1097,8 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* OPENLBM_RESTRICT dpi_p_dy = ws_.dpi_p_dy.data();
     double* OPENLBM_RESTRICT Fu = ws_.Fu.data();
     double* OPENLBM_RESTRICT Fv = ws_.Fv.data();
-    double* OPENLBM_RESTRICT KE_p = ws_.KE_p.data();
     double* OPENLBM_RESTRICT T_flux_x = ws_.T_flux_x.data();
     double* OPENLBM_RESTRICT T_flux_y = ws_.T_flux_y.data();
-    double* OPENLBM_RESTRICT T_src = ws_.T_src.data();
     double* OPENLBM_RESTRICT dpi_dt_grid = ws_.dpi_dt_grid.data();
     double* OPENLBM_RESTRICT ke_spec = ws_.ke_spec.data();
     double* OPENLBM_RESTRICT t_div_spec = ws_.t_div_spec.data();
@@ -1081,7 +1110,6 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* OPENLBM_RESTRICT bs_abs_vor = ws_.bs_abs_vor.data();
     const double* OPENLBM_RESTRICT bs_div = ws_.bs_div.data();
     const double* OPENLBM_RESTRICT bs_T = ws_.bs_T.data();
-    const double* OPENLBM_RESTRICT bs_T_anom = ws_.bs_T_anom.data();
     const double* OPENLBM_RESTRICT bs_dpx = bs_->dpi_dx.data();
     const double* OPENLBM_RESTRICT bs_dpy = bs_->dpi_dy.data();
     const double* OPENLBM_RESTRICT bs_sd = ws_.bs_sigdot_half_tb.data();
@@ -1205,19 +1233,19 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double inv_2ds = 0.5 / grid_.dsigma_tb[p];
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
+                const double T0_k = bs_->T0[k];
 
                 const double* OPENLBM_RESTRICT ub = bs_u + base;
                 const double* OPENLBM_RESTRICT vb = bs_v + base;
                 const double* OPENLBM_RESTRICT etab = bs_abs_vor + base;
                 const double* OPENLBM_RESTRICT db = bs_div + base;
                 const double* OPENLBM_RESTRICT Tb = bs_T + base;
-                const double* OPENLBM_RESTRICT Tab = bs_T_anom + base;
                 const double* OPENLBM_RESTRICT opb = bs_op + base;
 
                 const double* OPENLBM_RESTRICT up = u_p + base;
                 const double* OPENLBM_RESTRICT vp = v_p + base;
-                const double* OPENLBM_RESTRICT zp = vor_p + base;
-                const double* OPENLBM_RESTRICT dp = div_p + base;
+                double* OPENLBM_RESTRICT vor_ke = vor_p + base;
+                double* OPENLBM_RESTRICT div_tsr = div_p + base;
                 const double* OPENLBM_RESTRICT Tp = T_p + base;
                 const double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
@@ -1265,21 +1293,22 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                 double* OPENLBM_RESTRICT Fu_k = Fu + base;
                 double* OPENLBM_RESTRICT Fv_k = Fv + base;
-                double* OPENLBM_RESTRICT KE_k = KE_p + base;
                 double* OPENLBM_RESTRICT Tfx_k = T_flux_x + base;
                 double* OPENLBM_RESTRICT Tfy_k = T_flux_y + base;
-                double* OPENLBM_RESTRICT Tsr_k = T_src + base;
 
                 for (int t = 0; t < len; ++t) {
-                    Fu_k[t] = etab[t] * vp[t] + zp[t] * vb[t] - inv_2ds * vadv_u[t]
-                            - r_gas * (Tp[t] * dpx_b[t] + Tab[t] * dpx_p[t]);
-                    Fv_k[t] = -etab[t] * up[t] - zp[t] * ub[t] - inv_2ds * vadv_v[t]
-                            - r_gas * (Tp[t] * dpy_b[t] + Tab[t] * dpy_p[t]);
-                    KE_k[t] = ub[t] * up[t] + vb[t] * vp[t];
-                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * Tab[t];
-                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * Tab[t];
-                    Tsr_k[t] = Tp[t] * db[t] + Tab[t] * dp[t] - inv_2ds * vadv_T[t]
-                             + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
+                    const double zp_t = vor_ke[t];
+                    const double dp_t = div_tsr[t];
+                    const double tab = Tb[t] - T0_k;
+                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - inv_2ds * vadv_u[t]
+                            - r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
+                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - inv_2ds * vadv_v[t]
+                            - r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
+                    vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
+                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
+                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
+                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - inv_2ds * vadv_T[t]
+                               + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
                 }
             }
         }  // implicit barrier before Phase 3
@@ -1290,10 +1319,10 @@ void LinearOperator::apply(const double* x, double* y) const {
             const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
             spec_.curl_div_batch(
                 Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count, level_stride);
-            spec_.g2s_batch(KE_p + goff, ke_spec + soff, k_count, level_stride);
+            spec_.g2s_batch(vor_p + goff, ke_spec + soff, k_count, level_stride);
             spec_.curl_div_batch(
                 T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count, level_stride);
-            spec_.g2s_batch(T_src + goff, y_T + soff, k_count, level_stride);
+            spec_.g2s_batch(div_p + goff, y_T + soff, k_count, level_stride);
             const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
             double* OPENLBM_RESTRICT yTk = y_T + soff;
             const double* OPENLBM_RESTRICT tdk = t_div_spec + soff;
@@ -1732,6 +1761,10 @@ void LinearOperator::build_coriolis_preconditioner() {
         schur_lu_.shrink_to_fit();
         schur_piv_.assign(spiv_tot, 0);
         schur_piv_.shrink_to_fit();
+        schur_row_scale_.assign(spiv_tot, 1.0);
+        schur_row_scale_.shrink_to_fit();
+        schur_col_scale_.assign(spiv_tot, 1.0);
+        schur_col_scale_.shrink_to_fit();
     } else {
         m_schur_ = 0;
         n_schur_ = 0;
@@ -1746,525 +1779,23 @@ void LinearOperator::build_coriolis_preconditioner() {
         schur_piv_offset_.clear(); schur_piv_offset_.shrink_to_fit();
         schur_lu_.clear(); schur_lu_.shrink_to_fit();
         schur_piv_.clear(); schur_piv_.shrink_to_fit();
+        schur_row_scale_.clear(); schur_row_scale_.shrink_to_fit();
+        schur_col_scale_.clear(); schur_col_scale_.shrink_to_fit();
     }
 
-    struct PrecondBuildScratch {
+    struct BtdBuildScratch {
         std::vector<cdouble> Bmat;
         std::vector<cdouble> tmp_col;
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> Wmat;
-        std::vector<double> M_om;
-        std::vector<double> M_be;
-        std::vector<double> M_dT;
-        std::vector<cdouble> Lvor_d;
-        std::vector<cdouble> LT_d;
-        std::vector<double> CTv_d;
-        std::vector<cdouble> e_rhs;
-        std::vector<cdouble> e_tmp;
-        std::vector<cdouble> T_inv_all;
-        std::vector<cdouble> V_inv;
-        std::vector<cdouble> CV_tmp;
-        std::vector<cdouble> Q_baroc;
-        std::vector<cfloat> p2_col;
-        std::vector<cfloat> p2_tmp;
-        std::vector<cfloat> p2_W;
     };
 
-    const int nthreads_build = SpectralTransform::active_team_size(T + 1);
-    SpectralTransform::TeamScratchLease build_scratch_lease(spec_, nthreads_build);
-    const std::size_t max_nm = static_cast<std::size_t>(T + 1);
-    std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
-    for (int t = 0; t < nthreads_build; ++t) {
-        auto& sc = build_scratch[static_cast<std::size_t>(t)];
-        sc.Bmat.resize(B_sz * B_sz);
-        sc.tmp_col.resize(B_sz);
-        sc.tmp_x.resize(B_sz);
-        sc.Wmat.resize(B_sz * K_sz);
-        if (use_zonal_adv_precond_) {
-            sc.M_om.resize(max_nm * max_nm);
-            sc.M_be.resize(max_nm * max_nm);
-            sc.M_dT.resize(max_nm * max_nm);
-            sc.Lvor_d.resize(max_nm * max_nm);
-            sc.LT_d.resize(max_nm * max_nm);
-            sc.CTv_d.resize(max_nm * max_nm);
-            sc.e_rhs.resize(max_nm);
-            sc.e_tmp.resize(max_nm);
-            sc.T_inv_all.resize(K_sz * max_nm * max_nm);
-            sc.V_inv.resize(max_nm * max_nm);
-            sc.CV_tmp.resize(max_nm * max_nm);
-            sc.Q_baroc.resize(max_nm * max_nm);
-            sc.p2_col.resize(2 * B_sz);
-            sc.p2_tmp.resize(2 * B_sz);
-            sc.p2_W.resize(4 * B_sz * B_sz);
-        }
-    }
-
-    #pragma omp parallel num_threads(nthreads_build) if(nthreads_build > 1)
-    {
-        SpectralTransform::ScopedWorkerScratch worker_scratch(build_scratch_lease);
-        const std::size_t tid = (nthreads_build > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
-        auto& sc = build_scratch[tid];
+    auto build_btd_for_m = [&](int m, BtdBuildScratch& sc) {
         auto& Bmat = sc.Bmat;
         auto& tmp_col = sc.tmp_col;
         auto& tmp_x = sc.tmp_x;
         auto& Wmat = sc.Wmat;
-        auto& M_om = sc.M_om;
-        auto& M_be = sc.M_be;
-        auto& M_dT = sc.M_dT;
-        auto& Lvor_d = sc.Lvor_d;
-        auto& LT_d = sc.LT_d;
-        auto& CTv_d = sc.CTv_d;
-        auto& e_rhs = sc.e_rhs;
-        auto& e_tmp = sc.e_tmp;
-        auto& T_inv_all = sc.T_inv_all;
-        auto& V_inv = sc.V_inv;
-        auto& CV_tmp = sc.CV_tmp;
-        auto& Q_baroc = sc.Q_baroc;
-        auto& p2_col = sc.p2_col;
-        auto& p2_tmp = sc.p2_tmp;
-        auto& p2_W = sc.p2_W;
-
-        #pragma omp for schedule(dynamic, 1)
-        for (int m = 0; m <= T; ++m) {
         const int n_min = std::max(1, m);
-        const int Nm = T - m + 1;
-        const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
-
-        // For non-resting basic states with m >= 1, build and factor L_vor(m, k), L_T(m, k),
-        // the dense Schur block (1 <= m <= n <= n_schur_), and the paired 2B x 2B BTD blocks.
-        if (use_zonal_adv_precond_ && m >= 1) {
-            const std::size_t nm2 = Nm_sz * Nm_sz;
-            std::fill_n(M_om.data(), nm2, 0.0);
-            std::fill_n(M_be.data(), nm2, 0.0);
-            std::fill_n(M_dT.data(), nm2, 0.0);
-
-            const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
-            const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
-            const double md = static_cast<double>(m);
-
-            const bool build_exact_schur = (m <= m_schur_);
-            const int Nm_s = build_exact_schur ? (n_schur_ - m + 1) : 0;
-            const std::size_t Nm_s_sz = static_cast<std::size_t>(Nm_s);
-            const std::size_t Mdim_sz = B_sz * Nm_s_sz;
-            const int Mdim = static_cast<int>(Mdim_sz);
-            cfloat* Smat = build_exact_schur
-                ? (schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)])
-                : nullptr;
-            int* Spiv = build_exact_schur
-                ? (schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)])
-                : nullptr;
-            if (build_exact_schur) {
-                std::fill(Smat, Smat + Mdim_sz * Mdim_sz, cfloat(0.0f, 0.0f));
-            }
-
-            const int n_btd_start = build_exact_schur ? (n_schur_ + 1) : m;
-            const bool has_p2 = (n_btd_start <= T);
-
-            std::fill_n(T_inv_all.data(), K_sz * nm2, cdouble(0.0, 0.0));
-
-            // Helper to iterate over all (row_i, col_j) pairs belonging to paired BTD blocks for this m
-            auto for_each_p2_pair = [&](auto&& fn) {
-                if (!has_p2) return;
-                for (int parity = 0; parity < 2; ++parity) {
-                    const int cid = (m - 1) * 2 + parity;
-                    const int g0 = p2_chain_off_[static_cast<std::size_t>(cid)];
-                    const int g1 = p2_chain_off_[static_cast<std::size_t>(cid + 1)];
-                    const int n0 = n_btd_start + parity;
-                    const int n_seam_cnt = (build_exact_schur && n0 - 2 >= m)
-                        ? std::min(2, (n0 - m) / 2)
-                        : 0;
-                    for (int gid = g0; gid < g1; ++gid) {
-                        const int g = gid - g0;
-                        const P2BlockMeta& meta = p2_meta_[static_cast<std::size_t>(gid)];
-                        const int cnt = meta.dim / B;
-                        cfloat* Blu = p2_lu_.data() + meta.lu_off;
-                        cfloat* Asub = p2_sub_.data() + meta.sub_off;
-                        cfloat* Csup = p2_sup_.data() + meta.sup_off;
-                        // Diagonal block B_g
-                        for (int a = 0; a < cnt; ++a) {
-                            const int ni = n0 + 2 * (2 * g + a);
-                            for (int b = 0; b < cnt; ++b) {
-                                const int nj = n0 + 2 * (2 * g + b);
-                                fn(ni - m, nj - m, Blu, meta.dim, a * B, b * B);
-                            }
-                        }
-                        // Sub-diagonal block A_g (or seam blocks S_21 and S_12 at g == 0)
-                        if (meta.prev_dim > 0) {
-                            const int pcnt = meta.prev_dim / B;
-                            const int n_prev0 = (g > 0)
-                                ? (n0 + 2 * (2 * (g - 1)))
-                                : (n0 - 2 * n_seam_cnt);
-                            for (int a = 0; a < cnt; ++a) {
-                                const int ni = n0 + 2 * (2 * g + a);
-                                for (int b = 0; b < pcnt; ++b) {
-                                    const int nj = n_prev0 + 2 * b;
-                                    fn(ni - m, nj - m, Asub, meta.prev_dim, a * B, b * B);
-                                }
-                            }
-                            if (g == 0) {
-                                cfloat* Sup_seam = p2_seam_up_.data() + meta.up_off;
-                                for (int b = 0; b < pcnt; ++b) {
-                                    const int ni = n_prev0 + 2 * b;
-                                    for (int a = 0; a < cnt; ++a) {
-                                        const int nj = n0 + 2 * a;
-                                        fn(ni - m, nj - m, Sup_seam, meta.dim, b * B, a * B);
-                                    }
-                                }
-                            }
-                        }
-                        // Super-diagonal block C_g
-                        if (meta.next_dim > 0) {
-                            const int ncnt = meta.next_dim / B;
-                            const int n_next0 = n0 + 2 * (2 * (g + 1));
-                            for (int a = 0; a < cnt; ++a) {
-                                const int ni = n0 + 2 * (2 * g + a);
-                                for (int b = 0; b < ncnt; ++b) {
-                                    const int nj = n_next0 + 2 * b;
-                                    fn(ni - m, nj - m, Csup, meta.next_dim, a * B, b * B);
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            for (int k = 0; k < K; ++k) {
-                spec_.zonal_projection_matrix(
-                    m, omega_z.data() + static_cast<std::size_t>(k) * nlat, M_om.data()
-                );
-                spec_.zonal_projection_matrix(
-                    m, beta_eff.data() + static_cast<std::size_t>(k) * nlat, M_be.data()
-                );
-                spec_.zonal_projection_matrix(
-                    m, dTdy_eff.data() + static_cast<std::size_t>(k) * nlat, M_dT.data()
-                );
-
-                cdouble* Lvor = Lvor_d.data();
-                int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                cdouble* LT = LT_d.data();
-                int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                double* CTv = CTv_d.data();
-
-                for (int i = 0; i < Nm; ++i) {
-                    const int ni = m + i;
-                    double v_row_norm2 = 0.0;
-                    double t_row_norm2 = 0.0;
-                    for (int j = 0; j < Nm; ++j) {
-                        const int nj = m + j;
-                        const double om_ij = M_om[i * Nm_sz + j];
-                        const double be_ij = M_be[i * Nm_sz + j];
-                        const double re_v = (i == j) ? safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_mom_[ni]) : 0.0;
-                        const double im_v = -md * (om_ij + be_ij * grid_.inv_lap[nj]);
-                        const cdouble lv(re_v, im_v);
-                        Lvor[i * Nm_sz + j] = lv;
-                        v_row_norm2 += std::norm(lv);
-
-                        const double re_t = (i == j) ? safe_neg_diag(cfg_.newtonian_T[k] + hdiff_rate_[ni]) : 0.0;
-                        const double im_t = -md * om_ij;
-                        const cdouble lt(re_t, im_t);
-                        LT[i * Nm_sz + j] = lt;
-                        t_row_norm2 += std::norm(lt);
-
-                        CTv[i * Nm_sz + j] = -md * M_dT[i * Nm_sz + j] * grid_.inv_lap[nj];
-                    }
-                    if (v_row_norm2 <= 1e-24) {
-                        Lvor[i * Nm_sz + i] = cdouble(-1e-7, 0.0);
-                    }
-                    if (t_row_norm2 <= 1e-24) {
-                        LT[i * Nm_sz + i] = cdouble(-1e-7, 0.0);
-                    }
-                }
-
-                lu_factor(Nm, Lvor, pvor);
-                lu_factor(Nm, LT, pT);
-
-                // Store float32 factors with subnormals flushed to avoid x86 denormal stalls
-                cfloat* Lvor_out = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                cfloat* LT_out = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                float* CTv_out = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                for (std::size_t idx = 0; idx < nm2; ++idx) {
-                    Lvor_out[idx] = flush_subnormal_cfloat(Lvor[idx]);
-                    LT_out[idx] = flush_subnormal_cfloat(LT[idx]);
-                    CTv_out[idx] = flush_subnormal_float(CTv[idx]);
-                }
-
-                // Extract full L_vor^{-1} and L_T^{-1} matrices
-                cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                for (int j = 0; j < Nm; ++j) {
-                    std::fill_n(e_rhs.data(), Nm_sz, cdouble(0.0, 0.0));
-                    e_rhs[j] = cdouble(1.0, 0.0);
-                    lu_solve(Nm, Lvor, pvor, e_rhs.data(), e_tmp.data());
-                    for (int i = 0; i < Nm; ++i) V_inv[i * Nm_sz + j] = e_rhs[i];
-
-                    std::fill_n(e_rhs.data(), Nm_sz, cdouble(0.0, 0.0));
-                    e_rhs[j] = cdouble(1.0, 0.0);
-                    lu_solve(Nm, LT, pT, e_rhs.data(), e_tmp.data());
-                    for (int i = 0; i < Nm; ++i) Tinv_k[i * Nm_sz + j] = e_rhs[i];
-                }
-
-                auto eval_div_entry = [&](int i, int j) -> cdouble {
-                    const int ni = m + i;
-                    const int nj = m + j;
-                    const int ci = grid_.complex_idx(m, ni);
-                    const double cmi = cor_minus_[ci];
-                    const double cpi = cor_plus_[ci];
-                    cdouble val(
-                        (i == j) ? safe_neg_diag(cfg_.rayleigh_div[k] + hdiff_rate_mom_[ni]) : 0.0,
-                        ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm_sz + j]
-                    );
-                    const double c_to_jm1 = (j > 0) ? cor_plus_[grid_.complex_idx(m, nj - 1)] : 0.0;
-                    const double c_to_jp1 = (j + 1 < Nm) ? cor_minus_[grid_.complex_idx(m, nj + 1)] : 0.0;
-                    if (cmi != 0.0 && i > 0) {
-                        if (c_to_jm1 != 0.0) val += (cmi * c_to_jm1) * V_inv[(i - 1) * Nm_sz + (j - 1)];
-                        if (c_to_jp1 != 0.0) val += (cmi * c_to_jp1) * V_inv[(i - 1) * Nm_sz + (j + 1)];
-                    }
-                    if (cpi != 0.0 && i + 1 < Nm) {
-                        if (c_to_jm1 != 0.0) val += (cpi * c_to_jm1) * V_inv[(i + 1) * Nm_sz + (j - 1)];
-                        if (c_to_jp1 != 0.0) val += (cpi * c_to_jp1) * V_inv[(i + 1) * Nm_sz + (j + 1)];
-                    }
-                    return val;
-                };
-
-                // Baroclinic Schur contribution from C_Tv(k):
-                //   Q_baroc = T_inv(k) * (i * CTv_im(k)) * V_inv(k)
-                for (int i = 0; i < Nm; ++i) {
-                    const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        cdouble s(0.0, 0.0);
-                        for (int r = 0; r < Nm; ++r) {
-                            const double c_im = CTv_row[r];
-                            if (c_im != 0.0) {
-                                const cdouble v = V_inv[static_cast<std::size_t>(r) * Nm_sz + j];
-                                s += cdouble(-c_im * v.imag(), c_im * v.real());
-                            }
-                        }
-                        CV_tmp[static_cast<std::size_t>(i) * Nm_sz + j] = s;
-                    }
-                }
-                for (int i = 0; i < Nm; ++i) {
-                    const cdouble* Ti_row = Tinv_k + static_cast<std::size_t>(i) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        cdouble s(0.0, 0.0);
-                        for (int r = 0; r < Nm; ++r) {
-                            s += Ti_row[r] * CV_tmp[static_cast<std::size_t>(r) * Nm_sz + j];
-                        }
-                        Q_baroc[static_cast<std::size_t>(i) * Nm_sz + j] = s;
-                    }
-                }
-
-                auto eval_q_cvd = [&](int i, int j) -> cdouble {
-                    const int nj = m + j;
-                    const cdouble* Qrow = Q_baroc.data() + static_cast<std::size_t>(i) * Nm_sz;
-                    cdouble val(0.0, 0.0);
-                    if (j > 0) val += cor_plus_[grid_.complex_idx(m, nj - 1)] * Qrow[j - 1];
-                    if (j + 1 < Nm) val += cor_minus_[grid_.complex_idx(m, nj + 1)] * Qrow[j + 1];
-                    return val;
-                };
-
-                if (build_exact_schur) {
-                    for (int i = 0; i < Nm_s; ++i) {
-                        const int ni = m + i;
-                        const std::size_t row_off = (k * Nm_s_sz + i) * Mdim_sz + static_cast<std::size_t>(k) * Nm_s_sz;
-                        for (int j = 0; j < Nm_s; ++j) {
-                            const cdouble val = eval_div_entry(i, j);
-                            Smat[row_off + j] += cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
-                        }
-                        const float pi_coef = static_cast<float>(-grid_.lap[ni] * grid_.r_gas * bs_->T0[k]);
-                        Smat[(k * Nm_s_sz + i) * Mdim_sz + (K_sz * Nm_s_sz + i)] = cfloat(pi_coef, 0.0f);
-                    }
-                    for (int k_row = 0; k_row < K; ++k_row) {
-                        const double g_rk = grid_.hydro_G[static_cast<std::size_t>(k_row) * K_sz + k];
-                        if (g_rk == 0.0) continue;
-                        for (int i = 0; i < Nm_s; ++i) {
-                            const double coef = grid_.lap[m + i] * g_rk;
-                            cfloat* Srow = Smat + (k_row * Nm_s_sz + i) * Mdim_sz + static_cast<std::size_t>(k) * Nm_s_sz;
-                            for (int j = 0; j < Nm_s; ++j) {
-                                const cdouble val = coef * eval_q_cvd(i, j);
-                                Srow[j] += cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
-                            }
-                        }
-                    }
-                }
-
-                // Accumulate level-k (L_div + C_dv V_inv C_vd), pi_coef, and Q_baroc into paired BTD blocks
-                for_each_p2_pair([&](int i, int j, cfloat* dst, int stride, int roff, int coff) {
-                    const cdouble dval = eval_div_entry(i, j);
-                    dst[static_cast<std::size_t>(roff + k) * stride + (coff + k)] +=
-                        cfloat(static_cast<float>(dval.real()), static_cast<float>(dval.imag()));
-                    if (i == j) {
-                        const float pi_coef = static_cast<float>(-grid_.lap[m + i] * grid_.r_gas * bs_->T0[k]);
-                        dst[static_cast<std::size_t>(roff + k) * stride + (coff + K)] = cfloat(pi_coef, 0.0f);
-                    }
-                    const cdouble qv = eval_q_cvd(i, j);
-                    const double lam_i = grid_.lap[m + i];
-                    for (int k_row = 0; k_row < K; ++k_row) {
-                        const double g_rk = grid_.hydro_G[static_cast<std::size_t>(k_row) * K_sz + k];
-                        if (g_rk == 0.0) continue;
-                        const cdouble bv = (lam_i * g_rk) * qv;
-                        dst[static_cast<std::size_t>(roff + k_row) * stride + (coff + k)] +=
-                            cfloat(static_cast<float>(bv.real()), static_cast<float>(bv.imag()));
-                    }
-                });
-            }
-
-            spec_.zonal_projection_matrix(m, omega_z_mean.data(), M_om.data());
-
-            if (build_exact_schur) {
-                // Add gravity-wave Schur complement: +lam[m+i] * sum_q G[k, q] * T_inv(q)[i, j] * C_gw[q, l]
-                for (int k = 0; k < K; ++k) {
-                    const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K_sz;
-                    for (int l = 0; l < K; ++l) {
-                        for (int i = 0; i < Nm_s; ++i) {
-                            const double lam_i = grid_.lap[m + i];
-                            cfloat* Srow = Smat + (k * Nm_s_sz + i) * Mdim_sz + static_cast<std::size_t>(l) * Nm_s_sz;
-                            for (int j = 0; j < Nm_s; ++j) {
-                                cdouble s(0.0, 0.0);
-                                for (int q = 0; q < K; ++q) {
-                                    const double gc = Gk[q] * C_gw_[static_cast<std::size_t>(q) * K_sz + l];
-                                    if (gc != 0.0) {
-                                        s += gc * T_inv_all[(static_cast<std::size_t>(q) * Nm_sz + i) * Nm_sz + j];
-                                    }
-                                }
-                                s *= lam_i;
-                                Srow[j] += cfloat(static_cast<float>(s.real()), static_cast<float>(s.imag()));
-                            }
-                        }
-                    }
-                }
-                for (int i = 0; i < Nm_s; ++i) {
-                    cfloat* Srow = Smat + (K_sz * Nm_s_sz + i) * Mdim_sz;
-                    for (int l = 0; l < K; ++l) {
-                        Srow[l * Nm_s_sz + i] = cfloat(static_cast<float>(-grid_.dsigma[l]), 0.0f);
-                    }
-                    for (int j = 0; j < Nm_s; ++j) {
-                        const float re = (i == j) ? static_cast<float>(-cfg_.pi_damping) : 0.0f;
-                        const float im = static_cast<float>(-md * M_om[i * Nm_sz + j]);
-                        Srow[K_sz * Nm_s_sz + j] = cfloat(re, im);
-                    }
-                }
-            }
-
-            // Finish paired BTD blocks (gravity-wave + pi rows) and run reverse-Thomas block-LU per parity,
-            // folding the exact tail Schur complement (-S_12 * B_tilde_0^{-1} * S_21) into Smat before LU.
-            if (has_p2) {
-                for_each_p2_pair([&](int i, int j, cfloat* dst, int stride, int roff, int coff) {
-                    const double lam_i = grid_.lap[m + i];
-                    for (int k = 0; k < K; ++k) {
-                        const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K_sz;
-                        cfloat* drow = dst + static_cast<std::size_t>(roff + k) * stride + coff;
-                        for (int l = 0; l < K; ++l) {
-                            cdouble s(0.0, 0.0);
-                            for (int q = 0; q < K; ++q) {
-                                const double gc = Gk[q] * C_gw_[static_cast<std::size_t>(q) * K_sz + l];
-                                if (gc != 0.0) {
-                                    s += gc * T_inv_all[(static_cast<std::size_t>(q) * Nm_sz + i) * Nm_sz + j];
-                                }
-                            }
-                            s *= lam_i;
-                            drow[l] += cfloat(static_cast<float>(s.real()), static_cast<float>(s.imag()));
-                        }
-                    }
-                    cfloat* pi_row = dst + static_cast<std::size_t>(roff + K) * stride + coff;
-                    if (i == j) {
-                        for (int l = 0; l < K; ++l) {
-                            pi_row[l] = cfloat(static_cast<float>(-grid_.dsigma[l]), 0.0f);
-                        }
-                    }
-                    const float re = (i == j) ? static_cast<float>(-cfg_.pi_damping) : 0.0f;
-                    const float im = static_cast<float>(-md * M_om[i * Nm_sz + j]);
-                    pi_row[K] = cfloat(re, im);
-                });
-
-                for (int parity = 0; parity < 2; ++parity) {
-                    const int cid = (m - 1) * 2 + parity;
-                    const int g0 = p2_chain_off_[static_cast<std::size_t>(cid)];
-                    const int g1 = p2_chain_off_[static_cast<std::size_t>(cid + 1)];
-                    if (g0 == g1) continue;
-                    // Reverse-Thomas elimination from g = g1 - 1 down to g0:
-                    //   B_tilde_g = B_g - C_g * B_tilde_{g+1}^{-1} * A_{g+1}
-                    for (int gid = g1 - 1; gid >= g0; --gid) {
-                        const P2BlockMeta& meta = p2_meta_[static_cast<std::size_t>(gid)];
-                        cfloat* Blu = p2_lu_.data() + meta.lu_off;
-                        int* Bpiv = p2_piv_.data() + meta.piv_off;
-                        if (gid + 1 < g1) {
-                            const P2BlockMeta& nmeta = p2_meta_[static_cast<std::size_t>(gid + 1)];
-                            const cfloat* LU_next = p2_lu_.data() + nmeta.lu_off;
-                            const int* piv_next = p2_piv_.data() + nmeta.piv_off;
-                            const cfloat* Anext = p2_sub_.data() + nmeta.sub_off;
-                            const cfloat* Ccur = p2_sup_.data() + meta.sup_off;
-                            const int dn = nmeta.dim;
-                            const int dc = meta.dim;
-                            // Solve LU_next * W[:, l] = Anext[:, l] for l = 0..dc-1
-                            for (int l = 0; l < dc; ++l) {
-                                for (int r = 0; r < dn; ++r) p2_col[r] = Anext[static_cast<std::size_t>(r) * dc + l];
-                                lu_solve(dn, LU_next, piv_next, p2_col.data(), p2_tmp.data());
-                                for (int r = 0; r < dn; ++r) p2_W[static_cast<std::size_t>(r) * dc + l] = p2_col[r];
-                            }
-                            // Blu -= Ccur * W
-                            for (int r = 0; r < dc; ++r) {
-                                const cfloat* Crow = Ccur + static_cast<std::size_t>(r) * dn;
-                                cfloat* Brow = Blu + static_cast<std::size_t>(r) * dc;
-                                for (int p = 0; p < dn; ++p) {
-                                    const cfloat c = Crow[p];
-                                    const cfloat* Wrow = p2_W.data() + static_cast<std::size_t>(p) * dc;
-                                    for (int l = 0; l < dc; ++l) {
-                                        Brow[l] -= c * Wrow[l];
-                                    }
-                                }
-                            }
-                        }
-                        lu_factor(meta.dim, Blu, Bpiv);
-                    }
-
-                    // Fold exact tail Schur complement into Smat: S_11 -= U_0 * B_tilde_0^{-1} * A_0
-                    if (build_exact_schur) {
-                        const P2BlockMeta& meta0 = p2_meta_[static_cast<std::size_t>(g0)];
-                        if (meta0.prev_dim > 0) {
-                            const cfloat* LU0 = p2_lu_.data() + meta0.lu_off;
-                            const int* piv0 = p2_piv_.data() + meta0.piv_off;
-                            const cfloat* A0 = p2_sub_.data() + meta0.sub_off;
-                            const cfloat* U0 = p2_seam_up_.data() + meta0.up_off;
-                            const int d0 = meta0.dim;
-                            const int dp = meta0.prev_dim;
-                            const int pcnt = dp / B;
-                            const int n0 = n_btd_start + parity;
-                            const int n_prev0 = n0 - 2 * pcnt;
-                            // Solve LU0 * W[:, c] = A0[:, c] for c = 0..dp-1
-                            for (int c = 0; c < dp; ++c) {
-                                for (int r = 0; r < d0; ++r) p2_col[r] = A0[static_cast<std::size_t>(r) * dp + c];
-                                lu_solve(d0, LU0, piv0, p2_col.data(), p2_tmp.data());
-                                for (int r = 0; r < d0; ++r) p2_W[static_cast<std::size_t>(r) * dp + c] = p2_col[r];
-                            }
-                            // Smat[seam_row, seam_col] -= (U0 * W)[r, c]
-                            for (int b1 = 0; b1 < pcnt; ++b1) {
-                                const int i_s = (n_prev0 + 2 * b1) - m;
-                                for (int v1 = 0; v1 < B; ++v1) {
-                                    const std::size_t s_row = static_cast<std::size_t>(v1) * Nm_s_sz + i_s;
-                                    const cfloat* Urow = U0 + static_cast<std::size_t>(b1 * B + v1) * d0;
-                                    cfloat* Srow = Smat + s_row * Mdim_sz;
-                                    for (int b2 = 0; b2 < pcnt; ++b2) {
-                                        const int j_s = (n_prev0 + 2 * b2) - m;
-                                        for (int v2 = 0; v2 < B; ++v2) {
-                                            const int col_idx = b2 * B + v2;
-                                            cfloat sum(0.0f, 0.0f);
-                                            for (int p = 0; p < d0; ++p) {
-                                                sum += Urow[p] * p2_W[static_cast<std::size_t>(p) * dp + col_idx];
-                                            }
-                                            Srow[static_cast<std::size_t>(v2) * Nm_s_sz + j_s] -= sum;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (build_exact_schur) {
-                lu_factor(Mdim, Smat, Spiv);
-            }
-            continue;
-        }
 
         // Exact cdouble Coriolis block-tridiagonal assembly for resting states and m == 0
         for (int parity = 0; parity < 2; ++parity) {
@@ -2365,7 +1896,641 @@ void LinearOperator::build_coriolis_preconditioner() {
                 n_prev = n;
             }
         }
+    };
+
+    if (!use_zonal_adv_precond_) {
+        const int nthreads_btd = SpectralTransform::active_team_size(T + 1);
+        SpectralTransform::TeamScratchLease build_scratch_lease(spec_, nthreads_btd);
+        std::vector<BtdBuildScratch> btd_scratch(static_cast<std::size_t>(nthreads_btd));
+        for (int t = 0; t < nthreads_btd; ++t) {
+            auto& sc = btd_scratch[static_cast<std::size_t>(t)];
+            sc.Bmat.resize(B_sz * B_sz);
+            sc.tmp_col.resize(B_sz);
+            sc.tmp_x.resize(B_sz);
+            sc.Wmat.resize(B_sz * K_sz);
         }
+        #pragma omp parallel num_threads(nthreads_btd) if(nthreads_btd > 1)
+        {
+            const std::size_t tid = (nthreads_btd > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
+            auto& sc = btd_scratch[tid];
+            #pragma omp for schedule(dynamic, 1)
+            for (int m = 0; m <= T; ++m) {
+                build_btd_for_m(m, sc);
+            }
+        }
+    } else {
+
+    // Non-resting basic state:
+    // 1. m = 0 uses the decoupled block-tridiagonal preconditioner (single wavenumber, tiny scratch).
+    {
+        BtdBuildScratch m0_scratch;
+        m0_scratch.Bmat.resize(B_sz * B_sz);
+        m0_scratch.tmp_col.resize(B_sz);
+        m0_scratch.tmp_x.resize(B_sz);
+        m0_scratch.Wmat.resize(B_sz * K_sz);
+        build_btd_for_m(0, m0_scratch);
+    }
+
+    // 2. Stage A: Assemble and equilibrate the exact (D, pi) Schur blocks (1 <= m <= n <= n_schur_)
+    //    and assemble + reverse-Thomas factor the paired 2B x 2B BTD tails for m = 1..T.
+    //    Cap total team Smat_d scratch at 64 MiB (always allowing >= 1 worker) and size
+    //    each worker slot t to its actual largest cyclic block m = 1 + t,
+    //    keeping zero heap allocations inside the OpenMP parallel region.
+    if (T >= 1) {
+        struct SchurAsmScratch {
+            std::vector<double> M_om;
+            std::vector<double> M_be;
+            std::vector<double> M_dT;
+            std::vector<cdouble> Lvor_d;
+            std::vector<cdouble> LT_d;
+            std::vector<double> CTv_d;
+            std::vector<cdouble> e_rhs;
+            std::vector<cdouble> e_tmp;
+            std::vector<cdouble> T_inv_all;
+            std::vector<cdouble> V_inv;
+            std::vector<cdouble> CV_tmp;
+            std::vector<cdouble> Q_baroc;
+            std::vector<cfloat> p2_col;
+            std::vector<cfloat> p2_tmp;
+            std::vector<cfloat> p2_W;
+            std::vector<cdouble> Smat_d;
+            std::vector<double> col_max;
+        };
+
+        constexpr std::size_t kMaxSchurTeamScratchBytes = 64ULL * 1024ULL * 1024ULL;
+        const int max_workers = SpectralTransform::active_team_size(T);
+        int nthreads_asm = 0;
+        std::size_t team_smat_bytes = 0;
+        for (int t = 0; t < max_workers; ++t) {
+            const std::size_t slot_nm_s = (1 + t <= m_schur_)
+                ? static_cast<std::size_t>(n_schur_ - t)
+                : std::size_t{0};
+            const std::size_t slot_mdim = B_sz * slot_nm_s;
+            const std::size_t slot_bytes = slot_mdim * slot_mdim * sizeof(cdouble);
+            if (t > 0 && team_smat_bytes + slot_bytes > kMaxSchurTeamScratchBytes) {
+                break;
+            }
+            team_smat_bytes += slot_bytes;
+            ++nthreads_asm;
+        }
+        if (nthreads_asm < 1) nthreads_asm = 1;
+
+        SpectralTransform::TeamScratchLease asm_scratch_lease(spec_, nthreads_asm);
+        std::vector<SchurAsmScratch> asm_scratch(static_cast<std::size_t>(nthreads_asm));
+        for (int t = 0; t < nthreads_asm; ++t) {
+            auto& sc = asm_scratch[static_cast<std::size_t>(t)];
+            const std::size_t slot_nm = static_cast<std::size_t>(T - t);
+            const std::size_t slot_nm_s = (1 + t <= m_schur_)
+                ? static_cast<std::size_t>(n_schur_ - t)
+                : std::size_t{0};
+            const std::size_t slot_mdim = B_sz * slot_nm_s;
+            sc.M_om.resize(slot_nm * slot_nm);
+            sc.M_be.resize(slot_nm * slot_nm);
+            sc.M_dT.resize(slot_nm * slot_nm);
+            sc.Lvor_d.resize(slot_nm * slot_nm);
+            sc.LT_d.resize(slot_nm * slot_nm);
+            sc.CTv_d.resize(slot_nm * slot_nm);
+            sc.e_rhs.resize(slot_nm);
+            sc.e_tmp.resize(slot_nm);
+            sc.T_inv_all.resize(K_sz * slot_nm * slot_nm);
+            sc.V_inv.resize(slot_nm * slot_nm);
+            sc.CV_tmp.resize(slot_nm * slot_nm);
+            sc.Q_baroc.resize(slot_nm * slot_nm);
+            sc.p2_col.resize(2 * B_sz);
+            sc.p2_tmp.resize(2 * B_sz);
+            sc.p2_W.resize(4 * B_sz * B_sz);
+            sc.Smat_d.resize(slot_mdim * slot_mdim);
+            sc.col_max.resize(slot_mdim);
+        }
+
+        #pragma omp parallel num_threads(nthreads_asm) if(nthreads_asm > 1)
+        {
+            SpectralTransform::ScopedWorkerScratch worker_scratch(asm_scratch_lease);
+            const int tid = (nthreads_asm > 1) ? omp_tid() : 0;
+            const int actual_threads = (nthreads_asm > 1) ? omp_num_threads() : 1;
+            auto& sc = asm_scratch[static_cast<std::size_t>(tid)];
+            auto& M_om = sc.M_om;
+            auto& M_be = sc.M_be;
+            auto& M_dT = sc.M_dT;
+            auto& Lvor_d = sc.Lvor_d;
+            auto& LT_d = sc.LT_d;
+            auto& CTv_d = sc.CTv_d;
+            auto& e_rhs = sc.e_rhs;
+            auto& e_tmp = sc.e_tmp;
+            auto& T_inv_all = sc.T_inv_all;
+            auto& V_inv = sc.V_inv;
+            auto& CV_tmp = sc.CV_tmp;
+            auto& Q_baroc = sc.Q_baroc;
+            auto& p2_col = sc.p2_col;
+            auto& p2_tmp = sc.p2_tmp;
+            auto& p2_W = sc.p2_W;
+            cdouble* Smat_d = sc.Smat_d.data();
+            double* col_max = sc.col_max.data();
+
+            // Static cyclic assignment using the actual OpenMP team size guarantees every
+            // m in 1..T is visited once even when the runtime caps the team below nthreads_asm
+            // (e.g. OMP_THREAD_LIMIT < OMP_NUM_THREADS), while preserving m >= 1 + tid so
+            // every block fits inside slot tid's preallocated actual-max-block scratch.
+            for (int m = 1 + tid; m <= T; m += actual_threads) {
+                const int Nm = T - m + 1;
+                const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
+                const std::size_t nm2 = Nm_sz * Nm_sz;
+                std::fill_n(M_om.data(), nm2, 0.0);
+                std::fill_n(M_be.data(), nm2, 0.0);
+                std::fill_n(M_dT.data(), nm2, 0.0);
+
+                const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
+                const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
+                const double md = static_cast<double>(m);
+
+                const bool build_exact_schur = (m <= m_schur_);
+                const int Nm_s = build_exact_schur ? (n_schur_ - m + 1) : 0;
+                const std::size_t Nm_s_sz = static_cast<std::size_t>(Nm_s);
+                const std::size_t Mdim_sz = B_sz * Nm_s_sz;
+                const int Mdim = static_cast<int>(Mdim_sz);
+                cfloat* Smat = build_exact_schur
+                    ? (schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)])
+                    : nullptr;
+                if (build_exact_schur) {
+                    std::fill_n(Smat_d, Mdim_sz * Mdim_sz, cdouble(0.0, 0.0));
+                }
+
+                const int n_btd_start = build_exact_schur ? (n_schur_ + 1) : m;
+                const bool has_p2 = (n_btd_start <= T);
+                std::fill_n(T_inv_all.data(), K_sz * nm2, cdouble(0.0, 0.0));
+
+                // Helper to iterate over all (row_i, col_j) pairs belonging to paired BTD blocks for this m
+                auto for_each_p2_pair = [&](auto&& fn) {
+                    if (!has_p2) return;
+                    for (int parity = 0; parity < 2; ++parity) {
+                        const int cid = (m - 1) * 2 + parity;
+                        const int g0 = p2_chain_off_[static_cast<std::size_t>(cid)];
+                        const int g1 = p2_chain_off_[static_cast<std::size_t>(cid + 1)];
+                        const int n0 = n_btd_start + parity;
+                        const int n_seam_cnt = (build_exact_schur && n0 - 2 >= m)
+                            ? std::min(2, (n0 - m) / 2)
+                            : 0;
+                        for (int gid = g0; gid < g1; ++gid) {
+                            const int g = gid - g0;
+                            const P2BlockMeta& meta = p2_meta_[static_cast<std::size_t>(gid)];
+                            const int cnt = meta.dim / B;
+                            cfloat* Blu = p2_lu_.data() + meta.lu_off;
+                            cfloat* Asub = p2_sub_.data() + meta.sub_off;
+                            cfloat* Csup = p2_sup_.data() + meta.sup_off;
+                            // Diagonal block B_g
+                            for (int a = 0; a < cnt; ++a) {
+                                const int ni = n0 + 2 * (2 * g + a);
+                                for (int b = 0; b < cnt; ++b) {
+                                    const int nj = n0 + 2 * (2 * g + b);
+                                    fn(ni - m, nj - m, Blu, meta.dim, a * B, b * B);
+                                }
+                            }
+                            // Sub-diagonal block A_g (or seam blocks S_21 and S_12 at g == 0)
+                            if (meta.prev_dim > 0) {
+                                const int pcnt = meta.prev_dim / B;
+                                const int n_prev0 = (g > 0)
+                                    ? (n0 + 2 * (2 * (g - 1)))
+                                    : (n0 - 2 * n_seam_cnt);
+                                for (int a = 0; a < cnt; ++a) {
+                                    const int ni = n0 + 2 * (2 * g + a);
+                                    for (int b = 0; b < pcnt; ++b) {
+                                        const int nj = n_prev0 + 2 * b;
+                                        fn(ni - m, nj - m, Asub, meta.prev_dim, a * B, b * B);
+                                    }
+                                }
+                                if (g == 0) {
+                                    cfloat* Sup_seam = p2_seam_up_.data() + meta.up_off;
+                                    for (int b = 0; b < pcnt; ++b) {
+                                        const int ni = n_prev0 + 2 * b;
+                                        for (int a = 0; a < cnt; ++a) {
+                                            const int nj = n0 + 2 * a;
+                                            fn(ni - m, nj - m, Sup_seam, meta.dim, b * B, a * B);
+                                        }
+                                    }
+                                }
+                            }
+                            // Super-diagonal block C_g
+                            if (meta.next_dim > 0) {
+                                const int ncnt = meta.next_dim / B;
+                                const int n_next0 = n0 + 2 * (2 * (g + 1));
+                                for (int a = 0; a < cnt; ++a) {
+                                    const int ni = n0 + 2 * (2 * g + a);
+                                    for (int b = 0; b < ncnt; ++b) {
+                                        const int nj = n_next0 + 2 * b;
+                                        fn(ni - m, nj - m, Csup, meta.next_dim, a * B, b * B);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                for (int k = 0; k < K; ++k) {
+                    spec_.zonal_projection_matrix(
+                        m, omega_z.data() + static_cast<std::size_t>(k) * nlat, M_om.data()
+                    );
+                    spec_.zonal_projection_matrix(
+                        m, beta_eff.data() + static_cast<std::size_t>(k) * nlat, M_be.data()
+                    );
+                    spec_.zonal_projection_matrix(
+                        m, dTdy_eff.data() + static_cast<std::size_t>(k) * nlat, M_dT.data()
+                    );
+
+                    cdouble* Lvor = Lvor_d.data();
+                    int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
+                    cdouble* LT = LT_d.data();
+                    int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
+                    double* CTv = CTv_d.data();
+
+                    for (int i = 0; i < Nm; ++i) {
+                        const int ni = m + i;
+                        double v_row_norm2 = 0.0;
+                        double t_row_norm2 = 0.0;
+                        for (int j = 0; j < Nm; ++j) {
+                            const int nj = m + j;
+                            const double om_ij = M_om[i * Nm_sz + j];
+                            const double be_ij = M_be[i * Nm_sz + j];
+                            const double re_v = (i == j) ? safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_mom_[ni]) : 0.0;
+                            const double im_v = -md * (om_ij + be_ij * grid_.inv_lap[nj]);
+                            const cdouble lv(re_v, im_v);
+                            Lvor[i * Nm_sz + j] = lv;
+                            v_row_norm2 += std::norm(lv);
+
+                            const double re_t = (i == j) ? safe_neg_diag(cfg_.newtonian_T[k] + hdiff_rate_[ni]) : 0.0;
+                            const double im_t = -md * om_ij;
+                            const cdouble lt(re_t, im_t);
+                            LT[i * Nm_sz + j] = lt;
+                            t_row_norm2 += std::norm(lt);
+
+                            CTv[i * Nm_sz + j] = -md * M_dT[i * Nm_sz + j] * grid_.inv_lap[nj];
+                        }
+                        if (v_row_norm2 <= 1e-24) {
+                            Lvor[i * Nm_sz + i] = cdouble(-1e-7, 0.0);
+                        }
+                        if (t_row_norm2 <= 1e-24) {
+                            LT[i * Nm_sz + i] = cdouble(-1e-7, 0.0);
+                        }
+                    }
+
+                    lu_factor(Nm, Lvor, pvor);
+                    lu_factor(Nm, LT, pT);
+
+                    // Store float32 factors with subnormals flushed to avoid x86 denormal stalls
+                    cfloat* Lvor_out = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                    cfloat* LT_out = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                    float* CTv_out = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                    for (std::size_t idx = 0; idx < nm2; ++idx) {
+                        Lvor_out[idx] = flush_subnormal_cfloat(Lvor[idx]);
+                        LT_out[idx] = flush_subnormal_cfloat(LT[idx]);
+                        CTv_out[idx] = flush_subnormal_float(CTv[idx]);
+                    }
+
+                    // Extract full L_vor^{-1} and L_T^{-1} matrices
+                    cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                    for (int j = 0; j < Nm; ++j) {
+                        std::fill_n(e_rhs.data(), Nm_sz, cdouble(0.0, 0.0));
+                        e_rhs[j] = cdouble(1.0, 0.0);
+                        lu_solve(Nm, Lvor, pvor, e_rhs.data(), e_tmp.data());
+                        for (int i = 0; i < Nm; ++i) V_inv[i * Nm_sz + j] = e_rhs[i];
+
+                        std::fill_n(e_rhs.data(), Nm_sz, cdouble(0.0, 0.0));
+                        e_rhs[j] = cdouble(1.0, 0.0);
+                        lu_solve(Nm, LT, pT, e_rhs.data(), e_tmp.data());
+                        for (int i = 0; i < Nm; ++i) Tinv_k[i * Nm_sz + j] = e_rhs[i];
+                    }
+
+                    auto eval_div_entry = [&](int i, int j) -> cdouble {
+                        const int ni = m + i;
+                        const int nj = m + j;
+                        const int ci = grid_.complex_idx(m, ni);
+                        const double cmi = cor_minus_[ci];
+                        const double cpi = cor_plus_[ci];
+                        cdouble val(
+                            (i == j) ? safe_neg_diag(cfg_.rayleigh_div[k] + hdiff_rate_mom_[ni]) : 0.0,
+                            ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm_sz + j]
+                        );
+                        const double c_to_jm1 = (j > 0) ? cor_plus_[grid_.complex_idx(m, nj - 1)] : 0.0;
+                        const double c_to_jp1 = (j + 1 < Nm) ? cor_minus_[grid_.complex_idx(m, nj + 1)] : 0.0;
+                        if (cmi != 0.0 && i > 0) {
+                            if (c_to_jm1 != 0.0) val += (cmi * c_to_jm1) * V_inv[(i - 1) * Nm_sz + (j - 1)];
+                            if (c_to_jp1 != 0.0) val += (cmi * c_to_jp1) * V_inv[(i - 1) * Nm_sz + (j + 1)];
+                        }
+                        if (cpi != 0.0 && i + 1 < Nm) {
+                            if (c_to_jm1 != 0.0) val += (cpi * c_to_jm1) * V_inv[(i + 1) * Nm_sz + (j - 1)];
+                            if (c_to_jp1 != 0.0) val += (cpi * c_to_jp1) * V_inv[(i + 1) * Nm_sz + (j + 1)];
+                        }
+                        return val;
+                    };
+
+                    // Baroclinic Schur contribution from C_Tv(k):
+                    //   Q_baroc = T_inv(k) * (i * CTv_im(k)) * V_inv(k)
+                    for (int i = 0; i < Nm; ++i) {
+                        const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
+                        for (int j = 0; j < Nm; ++j) {
+                            cdouble s(0.0, 0.0);
+                            for (int r = 0; r < Nm; ++r) {
+                                const double c_im = CTv_row[r];
+                                if (c_im != 0.0) {
+                                    const cdouble v = V_inv[static_cast<std::size_t>(r) * Nm_sz + j];
+                                    s += cdouble(-c_im * v.imag(), c_im * v.real());
+                                }
+                            }
+                            CV_tmp[static_cast<std::size_t>(i) * Nm_sz + j] = s;
+                        }
+                    }
+                    for (int i = 0; i < Nm; ++i) {
+                        const cdouble* Ti_row = Tinv_k + static_cast<std::size_t>(i) * Nm_sz;
+                        for (int j = 0; j < Nm; ++j) {
+                            cdouble s(0.0, 0.0);
+                            for (int r = 0; r < Nm; ++r) {
+                                s += Ti_row[r] * CV_tmp[static_cast<std::size_t>(r) * Nm_sz + j];
+                            }
+                            Q_baroc[static_cast<std::size_t>(i) * Nm_sz + j] = s;
+                        }
+                    }
+
+                    auto eval_q_cvd = [&](int i, int j) -> cdouble {
+                        const int nj = m + j;
+                        const cdouble* Qrow = Q_baroc.data() + static_cast<std::size_t>(i) * Nm_sz;
+                        cdouble val(0.0, 0.0);
+                        if (j > 0) val += cor_plus_[grid_.complex_idx(m, nj - 1)] * Qrow[j - 1];
+                        if (j + 1 < Nm) val += cor_minus_[grid_.complex_idx(m, nj + 1)] * Qrow[j + 1];
+                        return val;
+                    };
+
+                    if (build_exact_schur) {
+                        for (int i = 0; i < Nm_s; ++i) {
+                            const int ni = m + i;
+                            const std::size_t row_off = (k * Nm_s_sz + i) * Mdim_sz + static_cast<std::size_t>(k) * Nm_s_sz;
+                            for (int j = 0; j < Nm_s; ++j) {
+                                Smat_d[row_off + j] += eval_div_entry(i, j);
+                            }
+                            const double pi_coef = -grid_.lap[ni] * grid_.r_gas * bs_->T0[k];
+                            Smat_d[(k * Nm_s_sz + i) * Mdim_sz + (K_sz * Nm_s_sz + i)] = cdouble(pi_coef, 0.0);
+                        }
+                        for (int k_row = 0; k_row < K; ++k_row) {
+                            const double g_rk = grid_.hydro_G[static_cast<std::size_t>(k_row) * K_sz + k];
+                            if (g_rk == 0.0) continue;
+                            for (int i = 0; i < Nm_s; ++i) {
+                                const double coef = grid_.lap[m + i] * g_rk;
+                                cdouble* Srow = Smat_d + (k_row * Nm_s_sz + i) * Mdim_sz + static_cast<std::size_t>(k) * Nm_s_sz;
+                                for (int j = 0; j < Nm_s; ++j) {
+                                    Srow[j] += coef * eval_q_cvd(i, j);
+                                }
+                            }
+                        }
+                    }
+
+                    // Accumulate level-k (L_div + C_dv V_inv C_vd), pi_coef, and Q_baroc into paired BTD blocks
+                    for_each_p2_pair([&](int i, int j, cfloat* dst, int stride, int roff, int coff) {
+                        const cdouble dval = eval_div_entry(i, j);
+                        dst[static_cast<std::size_t>(roff + k) * stride + (coff + k)] +=
+                            cfloat(static_cast<float>(dval.real()), static_cast<float>(dval.imag()));
+                        if (i == j) {
+                            const float pi_coef = static_cast<float>(-grid_.lap[m + i] * grid_.r_gas * bs_->T0[k]);
+                            dst[static_cast<std::size_t>(roff + k) * stride + (coff + K)] = cfloat(pi_coef, 0.0f);
+                        }
+                        const cdouble qv = eval_q_cvd(i, j);
+                        const double lam_i = grid_.lap[m + i];
+                        for (int k_row = 0; k_row < K; ++k_row) {
+                            const double g_rk = grid_.hydro_G[static_cast<std::size_t>(k_row) * K_sz + k];
+                            if (g_rk == 0.0) continue;
+                            const cdouble bv = (lam_i * g_rk) * qv;
+                            dst[static_cast<std::size_t>(roff + k_row) * stride + (coff + k)] +=
+                                cfloat(static_cast<float>(bv.real()), static_cast<float>(bv.imag()));
+                        }
+                    });
+                }
+
+                spec_.zonal_projection_matrix(m, omega_z_mean.data(), M_om.data());
+
+                if (build_exact_schur) {
+                    // Add gravity-wave Schur complement: +lam[m+i] * sum_q G[k, q] * T_inv(q)[i, j] * C_gw[q, l]
+                    for (int k = 0; k < K; ++k) {
+                        const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K_sz;
+                        for (int l = 0; l < K; ++l) {
+                            for (int i = 0; i < Nm_s; ++i) {
+                                const double lam_i = grid_.lap[m + i];
+                                cdouble* Srow = Smat_d + (k * Nm_s_sz + i) * Mdim_sz + static_cast<std::size_t>(l) * Nm_s_sz;
+                                for (int j = 0; j < Nm_s; ++j) {
+                                    cdouble s(0.0, 0.0);
+                                    for (int q = 0; q < K; ++q) {
+                                        const double gc = Gk[q] * C_gw_[static_cast<std::size_t>(q) * K_sz + l];
+                                        if (gc != 0.0) {
+                                            s += gc * T_inv_all[(static_cast<std::size_t>(q) * Nm_sz + i) * Nm_sz + j];
+                                        }
+                                    }
+                                    s *= lam_i;
+                                    Srow[j] += s;
+                                }
+                            }
+                        }
+                    }
+                    // pi rows: -dsigma[l] * D(l, i) + (-pi_damping * I - i*m*M_om_mean) * pi
+                    for (int i = 0; i < Nm_s; ++i) {
+                        cdouble* Srow = Smat_d + (K_sz * Nm_s_sz + i) * Mdim_sz;
+                        for (int l = 0; l < K; ++l) {
+                            Srow[l * Nm_s_sz + i] = cdouble(-grid_.dsigma[l], 0.0);
+                        }
+                        for (int j = 0; j < Nm_s; ++j) {
+                            const double re = (i == j) ? -cfg_.pi_damping : 0.0;
+                            const double im = -md * M_om[i * Nm_sz + j];
+                            Srow[K_sz * Nm_s_sz + j] = cdouble(re, im);
+                        }
+                    }
+                }
+
+                // Finish paired BTD blocks (gravity-wave + pi rows) and run reverse-Thomas block-LU per parity,
+                // folding the exact tail Schur complement (-S_12 * B_tilde_0^{-1} * S_21) into Smat_d before equilibration.
+                if (has_p2) {
+                    for_each_p2_pair([&](int i, int j, cfloat* dst, int stride, int roff, int coff) {
+                        const double lam_i = grid_.lap[m + i];
+                        for (int k = 0; k < K; ++k) {
+                            const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K_sz;
+                            cfloat* drow = dst + static_cast<std::size_t>(roff + k) * stride + coff;
+                            for (int l = 0; l < K; ++l) {
+                                cdouble s(0.0, 0.0);
+                                for (int q = 0; q < K; ++q) {
+                                    const double gc = Gk[q] * C_gw_[static_cast<std::size_t>(q) * K_sz + l];
+                                    if (gc != 0.0) {
+                                        s += gc * T_inv_all[(static_cast<std::size_t>(q) * Nm_sz + i) * Nm_sz + j];
+                                    }
+                                }
+                                s *= lam_i;
+                                drow[l] += cfloat(static_cast<float>(s.real()), static_cast<float>(s.imag()));
+                            }
+                        }
+                        cfloat* pi_row = dst + static_cast<std::size_t>(roff + K) * stride + coff;
+                        if (i == j) {
+                            for (int l = 0; l < K; ++l) {
+                                pi_row[l] = cfloat(static_cast<float>(-grid_.dsigma[l]), 0.0f);
+                            }
+                        }
+                        const float re = (i == j) ? static_cast<float>(-cfg_.pi_damping) : 0.0f;
+                        const float im = static_cast<float>(-md * M_om[i * Nm_sz + j]);
+                        pi_row[K] = cfloat(re, im);
+                    });
+
+                    for (int parity = 0; parity < 2; ++parity) {
+                        const int cid = (m - 1) * 2 + parity;
+                        const int g0 = p2_chain_off_[static_cast<std::size_t>(cid)];
+                        const int g1 = p2_chain_off_[static_cast<std::size_t>(cid + 1)];
+                        if (g0 == g1) continue;
+                        // Reverse-Thomas elimination from g = g1 - 1 down to g0:
+                        //   B_tilde_g = B_g - C_g * B_tilde_{g+1}^{-1} * A_{g+1}
+                        for (int gid = g1 - 1; gid >= g0; --gid) {
+                            const P2BlockMeta& meta = p2_meta_[static_cast<std::size_t>(gid)];
+                            cfloat* Blu = p2_lu_.data() + meta.lu_off;
+                            int* Bpiv = p2_piv_.data() + meta.piv_off;
+                            if (gid + 1 < g1) {
+                                const P2BlockMeta& nmeta = p2_meta_[static_cast<std::size_t>(gid + 1)];
+                                const cfloat* LU_next = p2_lu_.data() + nmeta.lu_off;
+                                const int* piv_next = p2_piv_.data() + nmeta.piv_off;
+                                const cfloat* Anext = p2_sub_.data() + nmeta.sub_off;
+                                const cfloat* Ccur = p2_sup_.data() + meta.sup_off;
+                                const int dn = nmeta.dim;
+                                const int dc = meta.dim;
+                                // Solve LU_next * W[:, l] = Anext[:, l] for l = 0..dc-1
+                                for (int l = 0; l < dc; ++l) {
+                                    for (int r = 0; r < dn; ++r) p2_col[r] = Anext[static_cast<std::size_t>(r) * dc + l];
+                                    lu_solve(dn, LU_next, piv_next, p2_col.data(), p2_tmp.data());
+                                    for (int r = 0; r < dn; ++r) p2_W[static_cast<std::size_t>(r) * dc + l] = p2_col[r];
+                                }
+                                // Blu -= Ccur * W
+                                for (int r = 0; r < dc; ++r) {
+                                    const cfloat* Crow = Ccur + static_cast<std::size_t>(r) * dn;
+                                    cfloat* Brow = Blu + static_cast<std::size_t>(r) * dc;
+                                    for (int p = 0; p < dn; ++p) {
+                                        const cfloat c = Crow[p];
+                                        const cfloat* Wrow = p2_W.data() + static_cast<std::size_t>(p) * dc;
+                                        for (int l = 0; l < dc; ++l) {
+                                            Brow[l] -= c * Wrow[l];
+                                        }
+                                    }
+                                }
+                            }
+                            lu_factor(meta.dim, Blu, Bpiv);
+                        }
+
+                        // Fold exact tail Schur complement into Smat_d: S_11 -= U_0 * B_tilde_0^{-1} * A_0
+                        if (build_exact_schur) {
+                            const P2BlockMeta& meta0 = p2_meta_[static_cast<std::size_t>(g0)];
+                            if (meta0.prev_dim > 0) {
+                                const cfloat* LU0 = p2_lu_.data() + meta0.lu_off;
+                                const int* piv0 = p2_piv_.data() + meta0.piv_off;
+                                const cfloat* A0 = p2_sub_.data() + meta0.sub_off;
+                                const cfloat* U0 = p2_seam_up_.data() + meta0.up_off;
+                                const int d0 = meta0.dim;
+                                const int dp = meta0.prev_dim;
+                                const int pcnt = dp / B;
+                                const int n0 = n_btd_start + parity;
+                                const int n_prev0 = n0 - 2 * pcnt;
+                                // Solve LU0 * W[:, c] = A0[:, c] for c = 0..dp-1
+                                for (int c = 0; c < dp; ++c) {
+                                    for (int r = 0; r < d0; ++r) p2_col[r] = A0[static_cast<std::size_t>(r) * dp + c];
+                                    lu_solve(d0, LU0, piv0, p2_col.data(), p2_tmp.data());
+                                    for (int r = 0; r < d0; ++r) p2_W[static_cast<std::size_t>(r) * dp + c] = p2_col[r];
+                                }
+                                // Smat_d[seam_row, seam_col] -= (U0 * W)[r, c]
+                                for (int b1 = 0; b1 < pcnt; ++b1) {
+                                    const int i_s = (n_prev0 + 2 * b1) - m;
+                                    for (int v1 = 0; v1 < B; ++v1) {
+                                        const std::size_t s_row = static_cast<std::size_t>(v1) * Nm_s_sz + i_s;
+                                        const cfloat* Urow = U0 + static_cast<std::size_t>(b1 * B + v1) * d0;
+                                        cdouble* Srow = Smat_d + s_row * Mdim_sz;
+                                        for (int b2 = 0; b2 < pcnt; ++b2) {
+                                            const int j_s = (n_prev0 + 2 * b2) - m;
+                                            for (int v2 = 0; v2 < B; ++v2) {
+                                                const int col_idx = b2 * B + v2;
+                                                cfloat sum(0.0f, 0.0f);
+                                                for (int p = 0; p < d0; ++p) {
+                                                    sum += Urow[p] * p2_W[static_cast<std::size_t>(p) * dp + col_idx];
+                                                }
+                                                Srow[static_cast<std::size_t>(v2) * Nm_s_sz + j_s] -=
+                                                    cdouble(static_cast<double>(sum.real()), static_cast<double>(sum.imag()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (build_exact_schur) {
+                    // Two-pass row-then-column infinity-norm equilibration: S_scaled = D_r * S * D_c
+                    const std::size_t spiv_off = schur_piv_offset_[static_cast<std::size_t>(m)];
+                    double* Srow_scale = schur_row_scale_.data() + spiv_off;
+                    double* Scol_scale = schur_col_scale_.data() + spiv_off;
+                    std::fill(Srow_scale, Srow_scale + Mdim, 1.0);
+                    std::fill(Scol_scale, Scol_scale + Mdim, 1.0);
+                    constexpr double kScaleFloor = 1e-300;
+
+                    for (int pass = 0; pass < 2; ++pass) {
+                        for (int i = 0; i < Mdim; ++i) {
+                            cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
+                            double rmax = 0.0;
+                            for (int j = 0; j < Mdim; ++j) {
+                                const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
+                                if (mag > rmax) rmax = mag;
+                            }
+                            if (rmax >= kScaleFloor) {
+                                const double dr = 1.0 / rmax;
+                                Srow_scale[i] *= dr;
+                                for (int j = 0; j < Mdim; ++j) {
+                                    Srow[j] *= dr;
+                                }
+                            }
+                        }
+                        std::fill_n(col_max, Mdim_sz, 0.0);
+                        for (int i = 0; i < Mdim; ++i) {
+                            const cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
+                            for (int j = 0; j < Mdim; ++j) {
+                                const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
+                                if (mag > col_max[j]) col_max[j] = mag;
+                            }
+                        }
+                        for (int j = 0; j < Mdim; ++j) {
+                            col_max[j] = (col_max[j] >= kScaleFloor) ? (1.0 / col_max[j]) : 1.0;
+                            Scol_scale[j] *= col_max[j];
+                        }
+                        for (int i = 0; i < Mdim; ++i) {
+                            cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
+                            for (int j = 0; j < Mdim; ++j) {
+                                Srow[j] *= col_max[j];
+                            }
+                        }
+                    }
+
+                    // Cast unit-equilibrated S_scaled (||S_scaled||_max = 1) to complex<float>;
+                    // flushing < 1e-15 double rounding noise perturbs S_scaled by < 1e-15 << 0.5*u_float32 (~3e-8).
+                    const std::size_t mdim_sq = Mdim_sz * Mdim_sz;
+                    constexpr double kNoiseFloor = 1e-15;
+                    for (std::size_t idx = 0; idx < mdim_sq; ++idx) {
+                        const double re = Smat_d[idx].real();
+                        const double im = Smat_d[idx].imag();
+                        Smat[idx] = cfloat(
+                            (std::abs(re) >= kNoiseFloor) ? static_cast<float>(re) : 0.0f,
+                            (std::abs(im) >= kNoiseFloor) ? static_cast<float>(im) : 0.0f
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Stage B: Factor all equilibrated Schur blocks (1 <= m <= m_schur_) in-place across OpenMP workers
+    //    (asm_scratch has already been released, so this phase uses zero temporary heap memory).
+    if (m_schur_ >= 1) {
+        const int nthreads_lu = std::min(omp_num_slots(), m_schur_);
+        #pragma omp parallel for num_threads(nthreads_lu) schedule(dynamic, 1) if(nthreads_lu > 1)
+        for (int m = 1; m <= m_schur_; ++m) {
+            const int Mdim = static_cast<int>(B_sz * static_cast<std::size_t>(n_schur_ - m + 1));
+            cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
+            int* Spiv = schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)];
+            lu_factor(Mdim, Smat, Spiv);
+        }
+    }
     }
 
     // Reset workspace pool and pre-warm one workspace for the current preconditioner mode
@@ -2446,6 +2611,7 @@ void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthread
             tws.t0.assign(K_sz * max_nm, cdouble(0.0, 0.0));
             tws.z_tmp.assign(max_nm, cdouble(0.0, 0.0));
             if (m_schur_ > 0) {
+                tws.srhs_d.assign(max_mdim, cdouble(0.0, 0.0));
                 tws.srhs.assign(max_mdim, cfloat(0.0f, 0.0f));
                 tws.stmp.assign(max_mdim, cfloat(0.0f, 0.0f));
             }
@@ -2568,6 +2734,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         auto& v0 = tws.v0;
         auto& t0 = tws.t0;
         auto& z_tmp = tws.z_tmp;
+        auto& srhs_d = tws.srhs_d;
         auto& srhs = tws.srhs;
         auto& stmp = tws.stmp;
 
@@ -2597,13 +2764,13 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
             }
 
             // 2. Solve for (D_n, pi_n):
-            //    Exact Schur LU on m..n_schur_ (when m <= m_schur_) and paired 2B x 2B
+            //    Exact equilibrated Schur LU on m..n_schur_ (when m <= m_schur_) and paired 2B x 2B
             //    cfloat BTD on remaining modes (n > n_schur_ or m > m_schur_).
             const int n_btd_start = (m <= m_schur_) ? (n_schur_ + 1) : m;
             const bool has_schur = (m <= m_schur_);
             const bool has_p2 = (n_btd_start <= T);
 
-            // Step 1a: Assemble Schur RHS for m <= m_schur_
+            // Step 1a: Assemble unscaled Schur RHS in double for m <= m_schur_
             if (has_schur) {
                 const int Nm_s = n_schur_ - m + 1;
                 const std::size_t Nm_s_sz = static_cast<std::size_t>(Nm_s);
@@ -2630,14 +2797,11 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                         if (cp != 0.0 && i + 1 < Nm) {
                             val -= cp * v0[static_cast<std::size_t>(k) * Nm_sz + (i + 1)];
                         }
-                        srhs[static_cast<std::size_t>(k) * Nm_s_sz + i] =
-                            cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
+                        srhs_d[static_cast<std::size_t>(k) * Nm_s_sz + i] = val;
                     }
                 }
                 for (int i = 0; i < Nm_s; ++i) {
-                    const cdouble p = get_pi(r_pi, m, m + i);
-                    srhs[K_sz * Nm_s_sz + i] =
-                        cfloat(static_cast<float>(p.real()), static_cast<float>(p.imag()));
+                    srhs_d[K_sz * Nm_s_sz + i] = get_pi(r_pi, m, m + i);
                 }
             }
 
@@ -2704,7 +2868,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                         std::copy(p2_rhs.begin(), p2_rhs.begin() + meta.dim, ycur);
                     }
 
-                    // Fold eliminated tail RHS into Schur RHS: srhs -= U_0 * y(0)
+                    // Fold eliminated tail RHS into unscaled Schur RHS: srhs_d -= U_0 * y(0)
                     if (has_schur) {
                         const P2BlockMeta& meta0 = p2_meta_[static_cast<std::size_t>(g0)];
                         if (meta0.prev_dim > 0) {
@@ -2720,7 +2884,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                                     const cfloat* Urow = U0 + static_cast<std::size_t>(b * B + v) * meta0.dim;
                                     cfloat sum(0.0f, 0.0f);
                                     for (int p = 0; p < meta0.dim; ++p) sum += Urow[p] * y0[p];
-                                    srhs[static_cast<std::size_t>(v) * Nm_s_sz + i_s] -= sum;
+                                    srhs_d[static_cast<std::size_t>(v) * Nm_s_sz + i_s] -=
+                                        cdouble(static_cast<double>(sum.real()), static_cast<double>(sum.imag()));
                                 }
                             }
                         }
@@ -2728,24 +2893,71 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 }
             }
 
-            // Step 1c: Solve coupled Schur block Smat * x_1 = srhs_tilde
+            // Step 1c: Solve coupled equilibrated Schur block (D_r * S * D_c) * y_hat = (D_r * srhs_d) / rhs_scale
             if (has_schur) {
                 const int Nm_s = n_schur_ - m + 1;
                 const std::size_t Nm_s_sz = static_cast<std::size_t>(Nm_s);
-                const int Mdim = B * Nm_s;
-                const cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
-                const int* Spiv = schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)];
-                lu_solve(Mdim, Smat, Spiv, srhs.data(), stmp.data());
+                const std::size_t Mdim_sz = B_sz * Nm_s_sz;
+                const int Mdim = static_cast<int>(Mdim_sz);
+                const std::size_t spiv_off = schur_piv_offset_[static_cast<std::size_t>(m)];
+                const double* Srow_scale = schur_row_scale_.data() + spiv_off;
+                const double* Scol_scale = schur_col_scale_.data() + spiv_off;
 
-                for (int k = 0; k < K; ++k) {
-                    for (int i = 0; i < Nm_s; ++i) {
-                        const cfloat v = srhs[static_cast<std::size_t>(k) * Nm_s_sz + i];
-                        set_c(z_div, m, m + i, k, cdouble(v.real(), v.imag()));
-                    }
+                double rhs_scale = 0.0;
+                for (std::size_t idx = 0; idx < Mdim_sz; ++idx) {
+                    const cdouble scaled = srhs_d[idx] * Srow_scale[idx];
+                    srhs_d[idx] = scaled;
+                    const double mag = std::max(std::abs(scaled.real()), std::abs(scaled.imag()));
+                    if (mag > rhs_scale) rhs_scale = mag;
                 }
-                for (int i = 0; i < Nm_s; ++i) {
-                    const cfloat v = srhs[K_sz * Nm_s_sz + i];
-                    set_pi(z_pi, m, m + i, cdouble(v.real(), v.imag()));
+
+                if (rhs_scale == 0.0) {
+                    for (int k = 0; k < K; ++k) {
+                        for (int i = 0; i < Nm_s; ++i) {
+                            set_c(z_div, m, m + i, k, cdouble(0.0, 0.0));
+                        }
+                    }
+                    for (int i = 0; i < Nm_s; ++i) {
+                        set_pi(z_pi, m, m + i, cdouble(0.0, 0.0));
+                    }
+                } else {
+                    // Unit-normalized RHS (||srhs_d / rhs_scale||_max = 1): flushing < 1e-15
+                    // double rounding noise perturbs the RHS by < 1e-15 << 0.5*u_float32 (~3e-8).
+                    constexpr double kNoiseFloor = 1e-15;
+                    for (std::size_t idx = 0; idx < Mdim_sz; ++idx) {
+                        const cdouble& v = srhs_d[idx];
+                        const double re = v.real() / rhs_scale;
+                        const double im = v.imag() / rhs_scale;
+                        srhs[idx] = cfloat(
+                            (std::abs(re) >= kNoiseFloor) ? static_cast<float>(re) : 0.0f,
+                            (std::abs(im) >= kNoiseFloor) ? static_cast<float>(im) : 0.0f
+                        );
+                    }
+
+                    const cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
+                    const int* Spiv = schur_piv_.data() + spiv_off;
+                    lu_solve(Mdim, Smat, Spiv, srhs.data(), stmp.data());
+
+                    for (int k = 0; k < K; ++k) {
+                        for (int i = 0; i < Nm_s; ++i) {
+                            const std::size_t col_idx = static_cast<std::size_t>(k) * Nm_s_sz + static_cast<std::size_t>(i);
+                            const cfloat v = srhs[col_idx];
+                            const double scale = rhs_scale * Scol_scale[col_idx];
+                            set_c(
+                                z_div, m, m + i, k,
+                                cdouble(scale * static_cast<double>(v.real()), scale * static_cast<double>(v.imag()))
+                            );
+                        }
+                    }
+                    for (int i = 0; i < Nm_s; ++i) {
+                        const std::size_t col_idx = K_sz * Nm_s_sz + static_cast<std::size_t>(i);
+                        const cfloat v = srhs[col_idx];
+                        const double scale = rhs_scale * Scol_scale[col_idx];
+                        set_pi(
+                            z_pi, m, m + i,
+                            cdouble(scale * static_cast<double>(v.real()), scale * static_cast<double>(v.imag()))
+                        );
+                    }
                 }
             }
 
@@ -3239,7 +3451,8 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         + vbytes(Lvor_lu_) + vbytes(Lvor_piv_) + vbytes(LT_lu_) + vbytes(LT_piv_)
         + vbytes(CTv_im_)
         + vbytes(schur_mat_offset_) + vbytes(schur_piv_offset_)
-        + vbytes(schur_lu_) + vbytes(schur_piv_);
+        + vbytes(schur_lu_) + vbytes(schur_piv_)
+        + vbytes(schur_row_scale_) + vbytes(schur_col_scale_);
     try {
         std::shared_ptr<const ImexLuCache> lu_cache;
         {
@@ -3265,12 +3478,11 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         bytes += ws_.u_p.capacity_bytes() + ws_.v_p.capacity_bytes()
                + ws_.vor_p.capacity_bytes() + ws_.div_p.capacity_bytes()
                + ws_.T_p.capacity_bytes() + vbytes(ws_.dpi_p_dx) + vbytes(ws_.dpi_p_dy)
-               + ws_.Fu.capacity_bytes() + ws_.Fv.capacity_bytes() + ws_.KE_p.capacity_bytes()
+               + ws_.Fu.capacity_bytes() + ws_.Fv.capacity_bytes()
                + ws_.T_flux_x.capacity_bytes() + ws_.T_flux_y.capacity_bytes()
-               + ws_.T_src.capacity_bytes()
                + ws_.bs_u.capacity_bytes() + ws_.bs_v.capacity_bytes()
                + ws_.bs_abs_vor.capacity_bytes() + ws_.bs_div.capacity_bytes()
-               + ws_.bs_T.capacity_bytes() + ws_.bs_T_anom.capacity_bytes()
+               + ws_.bs_T.capacity_bytes()
                + ws_.bs_omega_over_p.capacity_bytes() + ws_.bs_sigdot_half_tb.capacity_bytes()
                + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec)
                + vbytes(ws_.A_p) + vbytes(ws_.DA_p) + vbytes(ws_.sigdot_p_tb) + vbytes(ws_.omega_p);
@@ -3287,7 +3499,7 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                        + vbytes(tws.p2_y) + vbytes(tws.p2_rhs)
                        + vbytes(tws.p2_tmp) + vbytes(tws.p2_seam)
                        + vbytes(tws.v0) + vbytes(tws.t0)
-                       + vbytes(tws.z_tmp) + vbytes(tws.srhs) + vbytes(tws.stmp);
+                       + vbytes(tws.z_tmp) + vbytes(tws.srhs_d) + vbytes(tws.srhs) + vbytes(tws.stmp);
             }
         }
     } catch (...) {
