@@ -145,8 +145,10 @@ void solve_gmres(
 
     const int m_init = restart;
     // Memory-bounded maximum subspace for stagnation-aware lazy Arnoldi continuation
-    // (~640 MiB cap for V; vectors are allocated lazily only when actually needed).
-    const std::size_t vec_bytes = std::max<std::size_t>(1, N * sizeof(double));
+    // (~640 MiB cap for V using padded slab stride; vectors are allocated lazily on demand).
+    const std::size_t vec_bytes = std::max<std::size_t>(
+        1, BasisSlabStorage::aligned_stride(N) * sizeof(double)
+    );
     const int m_mem_cap = static_cast<int>((640ULL << 20) / vec_bytes);
     const int m_cap = std::min(max_iter, std::max(m_init, m_mem_cap));
 
@@ -160,8 +162,9 @@ void solve_gmres(
     std::vector<double> u_tmp(N);
     std::vector<double> w(N);
 
-    // Lazily allocated contiguous, cache-line-aligned Arnoldi basis slabs
-    BasisSlabStorage V(N);
+    // Lazily allocated contiguous, cache-line-aligned Arnoldi basis slabs,
+    // capped by actual iteration demand (m_cap + 1) with fallback to smaller slabs.
+    BasisSlabStorage V(N, static_cast<std::size_t>(m_cap) + 1);
     std::vector<double> tile_sq((N + CGS2_TILE_BLK - 1) / CGS2_TILE_BLK, 0.0);
 
     std::vector<std::vector<double>> Z_aug;

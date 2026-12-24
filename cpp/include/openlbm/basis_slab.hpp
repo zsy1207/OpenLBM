@@ -17,9 +17,11 @@ namespace openlbm {
 /**
  * Contiguous, cache-line-aligned, lazily allocated slab container for Krylov basis vectors.
  *
- * Allocates fixed-size slabs of SLAB_VECS basis vectors on demand without upfront
- * zero-initialization of untouched vectors so demand-paged physical RSS stays minimal
- * on fast solves while large subspaces benefit from contiguous memory layout.
+ * Allocates slabs of up to SLAB_VECS basis vectors on demand, capped by an optional
+ * maximum vector demand hint (max_vecs) and falling back to smaller power-of-two slab
+ * sizes (down to 1 vector) if a full slab exceeds available address space (e.g. RLIMIT_AS).
+ * Untouched vectors are not zero-initialized upfront so demand-paged physical RSS stays
+ * minimal on fast solves while large subspaces benefit from contiguous memory layout.
  */
 class BasisSlabStorage {
 public:
@@ -27,12 +29,18 @@ public:
     static constexpr std::size_t ALIGN_BYTES = 64;
     static constexpr std::size_t ALIGN_DOUBLES = ALIGN_BYTES / sizeof(double);
 
-    explicit BasisSlabStorage(std::size_t vec_size) noexcept
+    static constexpr std::size_t aligned_stride(std::size_t vec_size) noexcept {
+        return std::max<std::size_t>(
+            ALIGN_DOUBLES,
+            ((vec_size + ALIGN_DOUBLES - 1) / ALIGN_DOUBLES) * ALIGN_DOUBLES
+        );
+    }
+
+    explicit BasisSlabStorage(std::size_t vec_size, std::size_t max_vecs = 0) noexcept
         : vec_size_(vec_size),
-          stride_(std::max<std::size_t>(
-              ALIGN_DOUBLES,
-              ((vec_size + ALIGN_DOUBLES - 1) / ALIGN_DOUBLES) * ALIGN_DOUBLES
-          )) {}
+          stride_(aligned_stride(vec_size)),
+          max_vecs_(max_vecs),
+          slab_cap_limit_(SLAB_VECS) {}
 
     BasisSlabStorage(const BasisSlabStorage&) = delete;
     BasisSlabStorage& operator=(const BasisSlabStorage&) = delete;
@@ -41,36 +49,89 @@ public:
     ~BasisSlabStorage() = default;
 
     double* ensure(std::size_t idx) {
-        const std::size_t slab_idx = idx / SLAB_VECS;
-        const std::size_t local_idx = idx % SLAB_VECS;
-        if (slabs_.size() <= slab_idx) {
-            slabs_.resize(slab_idx + 1);
+        while (idx >= total_cap_) {
+            std::size_t want = slab_cap_limit_;
+            if (max_vecs_ > total_cap_) {
+                want = std::min(want, max_vecs_ - total_cap_);
+            } else if (max_vecs_ > 0) {
+                // Exceeded initial demand hint: grow minimally one vector at a time.
+                want = 1;
+            }
+            if (want == 0) {
+                want = 1;
+            }
+
+            double* raw = nullptr;
+            bool fell_back = false;
+            while (want >= 1) {
+                const std::size_t slab_doubles = want * stride_;
+                raw = static_cast<double*>(
+                    ::operator new(
+                        slab_doubles * sizeof(double),
+                        std::align_val_t{ALIGN_BYTES},
+                        std::nothrow
+                    )
+                );
+                if (raw != nullptr) {
+                    break;
+                }
+                fell_back = true;
+                if (want == 1) {
+                    break;
+                }
+                want /= 2;
+            }
+            if (raw == nullptr) {
+                throw std::bad_alloc();
+            }
+
+            std::unique_ptr<double, AlignedDeleter> guard(raw);
+            if (fell_back && want < slab_cap_limit_) {
+                slab_cap_limit_ = want;
+            }
+
+            const std::size_t new_cap = total_cap_ + want;
+            slabs_.reserve(slabs_.size() + 1);
+            vec_ptrs_.reserve(new_cap);
+
+            Slab slab;
+            slab.data = std::move(guard);
+            slab.start = total_cap_;
+            slab.cap = want;
+            slabs_.push_back(std::move(slab));
+
+            for (std::size_t k = 0; k < want; ++k) {
+                vec_ptrs_.push_back(raw + k * stride_);
+            }
+            total_cap_ = new_cap;
         }
-        if (!slabs_[slab_idx]) {
-            const std::size_t slab_doubles = SLAB_VECS * stride_;
-            double* raw = static_cast<double*>(
-                ::operator new(slab_doubles * sizeof(double), std::align_val_t{ALIGN_BYTES})
-            );
-            slabs_[slab_idx].reset(raw);
-        }
-        return slabs_[slab_idx].get() + local_idx * stride_;
+        return vec_ptrs_[idx];
     }
 
     double* operator[](std::size_t idx) noexcept {
-        return slabs_[idx / SLAB_VECS].get() + (idx % SLAB_VECS) * stride_;
+        return vec_ptrs_[idx];
     }
 
     const double* operator[](std::size_t idx) const noexcept {
-        return slabs_[idx / SLAB_VECS].get() + (idx % SLAB_VECS) * stride_;
+        return vec_ptrs_[idx];
     }
 
     const double* slab_data(std::size_t slab_idx) const noexcept {
-        return slabs_[slab_idx].get();
+        return slabs_[slab_idx].data.get();
+    }
+
+    std::size_t slab_start(std::size_t slab_idx) const noexcept {
+        return slabs_[slab_idx].start;
+    }
+
+    std::size_t slab_size(std::size_t slab_idx) const noexcept {
+        return slabs_[slab_idx].cap;
     }
 
     std::size_t vec_size() const noexcept { return vec_size_; }
     std::size_t stride() const noexcept { return stride_; }
     std::size_t num_slabs() const noexcept { return slabs_.size(); }
+    std::size_t capacity() const noexcept { return total_cap_; }
 
 private:
     struct AlignedDeleter {
@@ -79,9 +140,19 @@ private:
         }
     };
 
+    struct Slab {
+        std::unique_ptr<double, AlignedDeleter> data;
+        std::size_t start = 0;
+        std::size_t cap = 0;
+    };
+
     std::size_t vec_size_;
     std::size_t stride_;
-    std::vector<std::unique_ptr<double, AlignedDeleter>> slabs_;
+    std::size_t max_vecs_;
+    std::size_t slab_cap_limit_;
+    std::size_t total_cap_ = 0;
+    std::vector<Slab> slabs_;
+    std::vector<double*> vec_ptrs_;
 };
 
 namespace detail {
@@ -102,9 +173,9 @@ inline double tile_norm_sq_seq(const double* __restrict__ a, std::size_t len) no
     return s;
 }
 
-// Compute dot products for a contiguous within-slab panel of basis vectors
-// [i0, i0 + panel_len) against w[0..N-1], keeping L1-resident tiles of w (BLK doubles)
-// and preserving exact sequential floating-point accumulation order per dot product.
+// Compute dot products for a panel of basis vectors [i0, i0 + panel_len) against w[0..N-1],
+// keeping L1-resident tiles of w (BLK doubles) and preserving exact sequential
+// floating-point accumulation order per dot product.
 template <std::size_t BLK, bool AccumulateIntoH>
 inline void panel_dot_slab(
     const BasisSlabStorage& V,
@@ -115,11 +186,6 @@ inline void panel_dot_slab(
     double* __restrict__ h_col,
     double* __restrict__ dh_tmp
 ) noexcept {
-    const std::size_t stride = V.stride();
-    const double* __restrict__ slab_base =
-        V.slab_data(i0 / BasisSlabStorage::SLAB_VECS) +
-        (i0 % BasisSlabStorage::SLAB_VECS) * stride;
-
     auto store = [&](std::size_t idx, double val) noexcept {
         if constexpr (AccumulateIntoH) {
             dh_tmp[idx] = val;
@@ -133,14 +199,14 @@ inline void panel_dot_slab(
     if (panel_len == 8) {
         double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
         double s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
-        const double* __restrict__ v0 = slab_base + 0 * stride;
-        const double* __restrict__ v1 = slab_base + 1 * stride;
-        const double* __restrict__ v2 = slab_base + 2 * stride;
-        const double* __restrict__ v3 = slab_base + 3 * stride;
-        const double* __restrict__ v4 = slab_base + 4 * stride;
-        const double* __restrict__ v5 = slab_base + 5 * stride;
-        const double* __restrict__ v6 = slab_base + 6 * stride;
-        const double* __restrict__ v7 = slab_base + 7 * stride;
+        const double* __restrict__ v0 = V[i0 + 0];
+        const double* __restrict__ v1 = V[i0 + 1];
+        const double* __restrict__ v2 = V[i0 + 2];
+        const double* __restrict__ v3 = V[i0 + 3];
+        const double* __restrict__ v4 = V[i0 + 4];
+        const double* __restrict__ v5 = V[i0 + 5];
+        const double* __restrict__ v6 = V[i0 + 6];
+        const double* __restrict__ v7 = V[i0 + 7];
         for (std::size_t b = 0; b < N; b += BLK) {
             const std::size_t len = std::min(BLK, N - b);
             const double* __restrict__ wb = wp + b;
@@ -177,10 +243,10 @@ inline void panel_dot_slab(
 
     for (; k + 4 <= panel_len; k += 4) {
         double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        const double* __restrict__ v0 = slab_base + (k + 0) * stride;
-        const double* __restrict__ v1 = slab_base + (k + 1) * stride;
-        const double* __restrict__ v2 = slab_base + (k + 2) * stride;
-        const double* __restrict__ v3 = slab_base + (k + 3) * stride;
+        const double* __restrict__ v0 = V[i0 + k + 0];
+        const double* __restrict__ v1 = V[i0 + k + 1];
+        const double* __restrict__ v2 = V[i0 + k + 2];
+        const double* __restrict__ v3 = V[i0 + k + 3];
         for (std::size_t b = 0; b < N; b += BLK) {
             const std::size_t len = std::min(BLK, N - b);
             const double* __restrict__ wb = wp + b;
@@ -204,7 +270,7 @@ inline void panel_dot_slab(
 
     for (; k < panel_len; ++k) {
         double s0 = 0.0;
-        const double* __restrict__ vk = slab_base + k * stride;
+        const double* __restrict__ vk = V[i0 + k];
         for (std::size_t b = 0; b < N; b += BLK) {
             const std::size_t len = std::min(BLK, N - b);
             const double* __restrict__ wb = wp + b;
@@ -228,11 +294,14 @@ inline double panel_update_tile_and_norm_sq(
     double* __restrict__ wb
 ) noexcept {
     const std::size_t stride = V.stride();
-    const std::size_t nslabs = (count + BasisSlabStorage::SLAB_VECS - 1) / BasisSlabStorage::SLAB_VECS;
+    const std::size_t nslabs = V.num_slabs();
 
     for (std::size_t s = 0; s < nslabs; ++s) {
-        const std::size_t i_base = s * BasisSlabStorage::SLAB_VECS;
-        const std::size_t s_len = std::min(BasisSlabStorage::SLAB_VECS, count - i_base);
+        const std::size_t i_base = V.slab_start(s);
+        if (i_base >= count) {
+            break;
+        }
+        const std::size_t s_len = std::min(V.slab_size(s), count - i_base);
         const double* __restrict__ slab_b = V.slab_data(s) + b;
         const double* __restrict__ cs = coeff + i_base;
 
@@ -396,7 +465,7 @@ inline void accumulate_arnoldi_combination(
     const std::size_t nblk = (N + BLK - 1) / BLK;
     const std::size_t count = static_cast<std::size_t>(count_int);
     const std::size_t stride = V.stride();
-    const std::size_t nslabs = (count + BasisSlabStorage::SLAB_VECS - 1) / BasisSlabStorage::SLAB_VECS;
+    const std::size_t nslabs = V.num_slabs();
 
     #pragma omp parallel for schedule(static) if (count_int >= 4)
     for (std::size_t blk = 0; blk < nblk; ++blk) {
@@ -407,8 +476,11 @@ inline void accumulate_arnoldi_combination(
             wb[t] = 0.0;
         }
         for (std::size_t s = 0; s < nslabs; ++s) {
-            const std::size_t i_base = s * BasisSlabStorage::SLAB_VECS;
-            const std::size_t s_len = std::min(BasisSlabStorage::SLAB_VECS, count - i_base);
+            const std::size_t i_base = V.slab_start(s);
+            if (i_base >= count) {
+                break;
+            }
+            const std::size_t s_len = std::min(V.slab_size(s), count - i_base);
             const double* __restrict__ slab_b = V.slab_data(s) + b;
             const double* __restrict__ ys = y + i_base;
 
