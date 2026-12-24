@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -33,7 +34,24 @@ inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRI
 }
 
 inline double norm2(const double* a, std::size_t n) noexcept {
-    return std::sqrt(dot(a, a, n));
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double v = std::abs(a[i]);
+        if (std::isnan(v)) return v;
+        if (v > max_abs) max_abs = v;
+    }
+    if (max_abs == 0.0 || std::isinf(max_abs)) {
+        return max_abs;
+    }
+    if (max_abs >= 1e-100 && max_abs <= 1e100) {
+        return std::sqrt(dot(a, a, n));
+    }
+    double sum_sq = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double r = a[i] / max_abs;
+        sum_sq += r * r;
+    }
+    return max_abs * std::sqrt(sum_sq);
 }
 
 inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y, std::size_t n) noexcept {
@@ -414,7 +432,13 @@ inline void copy_solve_info_v1(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfo* 
     dst->elapsed_sec = src.elapsed_sec;
 }
 
-inline bool init_krylov_rhs(
+enum class KrylovRhsStatus {
+    Ready,
+    ZeroForcing,
+    InvalidRhs,
+};
+
+inline KrylovRhsStatus init_krylov_rhs(
     const double* OPENLBM_RESTRICT f_spec,
     const EquationScale& eq,
     std::size_t N,
@@ -423,11 +447,27 @@ inline bool init_krylov_rhs(
     double& b_norm,
     double& b_sc_norm
 ) noexcept {
-    for (std::size_t i = 0; i < N; ++i) b[i] = -f_spec[i];
+    bool has_nonzero = false;
+    for (std::size_t i = 0; i < N; ++i) {
+        const double fi = f_spec[i];
+        if (fi != 0.0) {
+            has_nonzero = true;
+        }
+        b[i] = -fi;
+    }
+    if (!has_nonzero) {
+        std::fill_n(b_sc, N, 0.0);
+        b_norm = 0.0;
+        b_sc_norm = 0.0;
+        return KrylovRhsStatus::ZeroForcing;
+    }
     b_norm = norm2(b, N);
     eq.scale(b, b_sc, N);
     b_sc_norm = norm2(b_sc, N);
-    return b_norm != 0.0 && b_sc_norm != 0.0;
+    if (!std::isfinite(b_norm) || !std::isfinite(b_sc_norm) || b_norm <= 0.0 || b_sc_norm <= 0.0) {
+        return KrylovRhsStatus::InvalidRhs;
+    }
+    return KrylovRhsStatus::Ready;
 }
 
 inline void apply_scaled_precond(
@@ -582,8 +622,17 @@ void solve_gmres_ex(
     std::vector<double> b_sc(N);
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
-    if (!init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm)) {
+    const KrylovRhsStatus rhs_status = init_krylov_rhs(
+        f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm
+    );
+    if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
+        return;
+    }
+    if (rhs_status == KrylovRhsStatus::InvalidRhs) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double abs_rhs = use_unscaled ? b_norm : b_sc_norm;
+        fill_solve_info(info, 0, 0, 0, nan, abs_rhs, 0.0, 0, nan, abs_rhs);
         return;
     }
 
@@ -664,10 +713,12 @@ void solve_gmres_ex(
             beta = use_unscaled ? norm2(r.data(), N) : abs_res;
         }
 
+        if (!std::isfinite(beta) || beta <= 0.0) {
+            break;
+        }
         std::copy(r.begin(), r.end(), r_prev.begin());
-        const double inv_beta = 1.0 / beta;
         double* v0 = V.ensure_col(0);
-        for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] * inv_beta;
+        for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] / beta;
 
         int m_cur = m_init;
         int m_arnoldi = std::max(1, m_cur - n_aug);
@@ -913,15 +964,27 @@ void solve_bicgstab_ex(
     std::vector<double> b_sc(N);
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
-    if (!init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm)) {
+    const KrylovRhsStatus rhs_status = init_krylov_rhs(
+        f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm
+    );
+    if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
+        return;
+    }
+    if (rhs_status == KrylovRhsStatus::InvalidRhs) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double abs_rhs = use_unscaled ? b_norm : b_sc_norm;
+        fill_solve_info(info, 0, 0, 0, nan, abs_rhs, 0.0, 0, nan, abs_rhs);
         return;
     }
 
     const double trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
-    std::vector<double> r = b_sc;
-    std::vector<double> r_hat = b_sc;
+    // Normalize Krylov residuals by b_sc_norm so dot products stay O(1) even for
+    // tiny forcing magnitudes whose squared norm would otherwise underflow.
+    std::vector<double> r(N);
+    for (std::size_t i = 0; i < N; ++i) r[i] = b_sc[i] / b_sc_norm;
+    std::vector<double> r_hat = r;
     std::vector<double> p(N, 0.0);
     std::vector<double> v(N, 0.0);
     std::vector<double> s(N, 0.0);
@@ -975,8 +1038,8 @@ void solve_bicgstab_ex(
         for (std::size_t i = 0; i < N; ++i) {
             s[i] = r[i] - alpha * v[i];
         }
-        axpy(alpha, y.data(), x_spec, N);
-        if (norm2(s.data(), N) / b_sc_norm <= trigger_tol) {
+        axpy(alpha * b_sc_norm, y.data(), x_spec, N);
+        if (norm2(s.data(), N) <= trigger_tol) {
             eval_residuals();
             if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
                 pinned_converged = 1;
@@ -990,12 +1053,13 @@ void solve_bicgstab_ex(
         if (tt < 1e-300) break;
         omega = dot(t.data(), s.data(), N) / tt;
 
+        const double omega_scaled = omega * b_sc_norm;
         for (std::size_t i = 0; i < N; ++i) {
-            x_spec[i] += omega * z[i];
+            x_spec[i] += omega_scaled * z[i];
             r[i] = s[i] - omega * t[i];
         }
 
-        if (norm2(r.data(), N) / b_sc_norm <= trigger_tol) {
+        if (norm2(r.data(), N) <= trigger_tol) {
             eval_residuals();
             if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
                 pinned_converged = 1;
@@ -1085,6 +1149,14 @@ void compute_residual_diagnostics(
     eq.scale(r.data(), r_sc.data(), N);
     eq.scale(f_spec, f_sc.data(), N);
 
+    bool has_nonzero_f = false;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (f_spec[i] != 0.0) {
+            has_nonzero_f = true;
+            break;
+        }
+    }
+
     const double f_norm = norm2(f_spec, N);
     const double f_sc_norm = norm2(f_sc.data(), N);
 
@@ -1097,20 +1169,24 @@ void compute_residual_diagnostics(
     const double abs_T = norm2(r_sc.data() + 2 * block3d, block3d);
     const double abs_pi = norm2(r_sc.data() + 3 * block3d, nm);
 
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const bool valid_f_sc = std::isfinite(f_sc_norm) && f_sc_norm > 0.0;
+    const bool valid_f_raw = std::isfinite(f_norm) && f_norm > 0.0;
+
     diag->abs_scaled = abs_scaled;
-    diag->rel_scaled = (f_sc_norm > 0.0) ? (abs_scaled / f_sc_norm) : abs_scaled;
+    diag->rel_scaled = valid_f_sc ? (abs_scaled / f_sc_norm) : (has_nonzero_f ? nan : abs_scaled);
     diag->abs_unscaled = abs_unscaled;
-    diag->rel_unscaled = (f_norm > 0.0) ? (abs_unscaled / f_norm) : abs_unscaled;
+    diag->rel_unscaled = valid_f_raw ? (abs_unscaled / f_norm) : (has_nonzero_f ? nan : abs_unscaled);
 
     diag->abs_scaled_vor = abs_vor;
     diag->abs_scaled_div = abs_div;
     diag->abs_scaled_T = abs_T;
     diag->abs_scaled_pi = abs_pi;
 
-    diag->rel_scaled_vor = (f_sc_norm > 0.0) ? (abs_vor / f_sc_norm) : abs_vor;
-    diag->rel_scaled_div = (f_sc_norm > 0.0) ? (abs_div / f_sc_norm) : abs_div;
-    diag->rel_scaled_T = (f_sc_norm > 0.0) ? (abs_T / f_sc_norm) : abs_T;
-    diag->rel_scaled_pi = (f_sc_norm > 0.0) ? (abs_pi / f_sc_norm) : abs_pi;
+    diag->rel_scaled_vor = valid_f_sc ? (abs_vor / f_sc_norm) : (has_nonzero_f ? nan : abs_vor);
+    diag->rel_scaled_div = valid_f_sc ? (abs_div / f_sc_norm) : (has_nonzero_f ? nan : abs_div);
+    diag->rel_scaled_T = valid_f_sc ? (abs_T / f_sc_norm) : (has_nonzero_f ? nan : abs_T);
+    diag->rel_scaled_pi = valid_f_sc ? (abs_pi / f_sc_norm) : (has_nonzero_f ? nan : abs_pi);
 }
 
 void integrate_time_ex(

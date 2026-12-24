@@ -1183,10 +1183,13 @@ class DryLBM:
         ----------
         residual_norm : ResidualNorm or {"energy_scaled", "unscaled"}, default "energy_scaled"
             Norm used to gate convergence against ``tol`` and scale both physical
-            and gauge-pinned residuals consistently. ``"energy_scaled"`` uses the
+            and gauge-pinned residuals consistently. Defaults to ``"energy_scaled"``
+            (changed from v0.1's unscaled Euclidean 2-norm), which uses the
             orientation-independent physical energy norm ``||D_L(L(x)+f)||_2 / ||D_L f||_2``.
             Pass ``"unscaled"`` (or ``ResidualNorm.UNSCALED``) to opt into the legacy raw
-            Euclidean 2-norm contract ``||L(x)+f||_2 / ||f||_2 <= tol``.
+            Euclidean 2-norm contract ``||L(x)+f||_2 / ||f||_2 <= tol``. Against an older
+            native library lacking ``openlbm_solve_steady_spec_with_norm``, requesting
+            ``"energy_scaled"`` raises :class:`NotImplementedError`.
 
         Notes
         -----
@@ -1274,15 +1277,19 @@ class DryLBM:
     ) -> dict[str, Any]:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid.
 
-        By default (``residual_norm="energy_scaled"``), convergence is gated on the
-        dimensionless physical energy-scaled residual ``||D_L(L(x)+f)||_2 / ||D_L f||_2``.
-        Pass ``residual_norm="unscaled"`` (or ``ResidualNorm.UNSCALED``) to retain the
-        legacy v0.1 raw Euclidean 2-norm ``tol`` contract. ``result["info"].converged``
-        and ``rel_residual`` reflect the physical operator ``L(x) + f = 0``, while
-        ``pinned_converged`` and ``pinned_rel_residual`` report convergence of the
-        gauge-pinned steady operator in the same selected norm. Both scaled and
-        unscaled residuals plus per-variable energy-scaled residuals are stored on
-        ``result["info"]`` and exported by :meth:`to_netcdf` and :meth:`to_xarray`.
+        By default (``residual_norm="energy_scaled"``, changed from v0.1's unscaled
+        Euclidean 2-norm), convergence is gated on the dimensionless physical
+        energy-scaled residual ``||D_L(L(x)+f)||_2 / ||D_L f||_2``. Pass
+        ``residual_norm="unscaled"`` (or ``ResidualNorm.UNSCALED``) to retain the
+        legacy v0.1 raw Euclidean 2-norm ``tol`` contract (and for compatibility with
+        older native libraries lacking ``openlbm_solve_steady_grid_with_norm``, which
+        otherwise raise :class:`NotImplementedError` for ``"energy_scaled"``).
+        ``result["info"].converged`` and ``rel_residual`` reflect the physical operator
+        ``L(x) + f = 0``, while ``pinned_converged`` and ``pinned_rel_residual`` report
+        convergence of the gauge-pinned steady operator in the same selected norm. Both
+        scaled and unscaled residuals plus per-variable energy-scaled residuals are
+        stored on ``result["info"]`` and exported by :meth:`to_netcdf` and
+        :meth:`to_xarray`.
         """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)

@@ -14,6 +14,7 @@ Covers:
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import platform
 import shutil
@@ -2204,3 +2205,123 @@ def test_non_power_of_two_grid_apply_solve_and_imex() -> None:
         )
         assert np.all(np.isfinite(integ["T"]))
         assert float(np.max(np.abs(integ["T"]))) > 0.0
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+@pytest.mark.parametrize("residual_norm", ["energy_scaled", "unscaled"])
+def test_tiny_subnormal_squared_forcing_does_not_falsely_converge_to_zero(
+    solver: SolverType,
+    residual_norm: str,
+) -> None:
+    """Nonzero forcing with subnormal squared magnitude under w_T < 1 must solve accurately.
+
+    Regression for init_krylov_rhs / norm2 underflow: a single tiny temperature
+    spectral coefficient with ``f^2 > 0`` (subnormal) and ``(w_T * f)^2 == 0.0``
+    previously underflowed ``b_sc_norm`` to 0 and falsely returned ``converged=True``
+    with ``x = 0``.
+    """
+    sigma = np.array([0.02, 0.5], dtype=np.float64)
+    sigma_half = np.array([0.0, 0.04, 1.0], dtype=np.float64)
+    with DryLBM(truncation=3, nlev=2, sigma=sigma, sigma_half=sigma_half) as model:
+        T_bs = np.full((model.nlev, model.nlat, model.nlon), 300.0, dtype=np.float64)
+        model.set_basic_state(
+            u=np.zeros_like(T_bs),
+            v=np.zeros_like(T_bs),
+            T=T_bs,
+            ps=np.full((model.nlat, model.nlon), 101325.0, dtype=np.float64),
+        )
+        # Level 0 has dsigma = 0.04, T_ref = 300 K -> w_T = sqrt(0.04 * cp / 300) ~ 0.366 < 1
+        w_T = math.sqrt(0.04 * 1004.5 / 300.0)
+        assert w_T < 1.0
+        amp = 3.0e-162
+        assert amp * amp > 0.0
+        assert (w_T * amp) * (w_T * amp) == 0.0
+
+        t_idx = 2 * model.nlev * model.nmodes + 1  # level 0, m=0, n=1
+        f_unit = np.zeros(model.state_size, dtype=np.float64)
+        f_unit[t_idx] = 1.0
+        x_unit, info_unit = model.solve_steady_spec(
+            f_unit, tol=1e-10, max_iter=100, restart=20, solver=solver, residual_norm=residual_norm
+        )
+        assert info_unit.converged
+
+        f_tiny = np.zeros(model.state_size, dtype=np.float64)
+        f_tiny[t_idx] = amp
+        x_tiny, info_tiny = model.solve_steady_spec(
+            f_tiny, tol=1e-8, max_iter=100, restart=20, solver=solver, residual_norm=residual_norm
+        )
+        assert info_tiny.converged is True
+        assert info_tiny.pinned_converged is True
+        assert info_tiny.iterations > 0
+        assert info_tiny.matvecs > 0
+        assert math.isfinite(info_tiny.rel_residual) and info_tiny.rel_residual <= 1e-8
+        assert math.isfinite(info_tiny.abs_residual) and info_tiny.abs_residual >= 0.0
+        assert float(np.max(np.abs(x_tiny))) > 0.0
+
+        expected = amp * x_unit
+        rel_err = float(np.max(np.abs(x_tiny - expected)) / np.max(np.abs(expected)))
+        assert rel_err < 1e-6, f"Tiny-forcing solution mismatch: rel_err={rel_err:.3e}"
+
+        diag = model.compute_residual_diagnostics(f_tiny, x_tiny)
+        assert math.isfinite(diag["rel_scaled"]) and diag["rel_scaled"] <= 1e-8
+        assert math.isfinite(diag["rel_unscaled"]) and diag["rel_unscaled"] <= 1e-8
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+@pytest.mark.parametrize("residual_norm", ["energy_scaled", "unscaled"])
+def test_underflowed_weighted_forcing_reports_nonconvergence_not_false_success(
+    solver: SolverType,
+    residual_norm: str,
+) -> None:
+    """Only identically zero forcing may take the zero-solution success path.
+
+    When nonzero forcing underflows after energy weighting (``w_T * f == 0.0``)
+    or contains NaN, solvers must report ``converged=False`` with ``NaN``
+    relative residual instead of false convergence.
+    """
+    sigma = np.array([0.02, 0.5], dtype=np.float64)
+    sigma_half = np.array([0.0, 0.04, 1.0], dtype=np.float64)
+    with DryLBM(truncation=3, nlev=2, sigma=sigma, sigma_half=sigma_half) as model:
+        T_bs = np.full((model.nlev, model.nlat, model.nlon), 300.0, dtype=np.float64)
+        model.set_basic_state(
+            u=np.zeros_like(T_bs),
+            v=np.zeros_like(T_bs),
+            T=T_bs,
+            ps=np.full((model.nlat, model.nlon), 101325.0, dtype=np.float64),
+        )
+        w_T = math.sqrt(0.04 * 1004.5 / 300.0)
+        tiny_subnormal = float(np.nextafter(0.0, 1.0))
+        assert tiny_subnormal > 0.0
+        assert w_T * tiny_subnormal == 0.0
+
+        t_idx = 2 * model.nlev * model.nmodes + 1
+        f_underflow = np.zeros(model.state_size, dtype=np.float64)
+        f_underflow[t_idx] = tiny_subnormal
+        x_uf, info_uf = model.solve_steady_spec(
+            f_underflow, tol=1e-8, max_iter=50, restart=10, solver=solver, residual_norm=residual_norm
+        )
+        assert info_uf.converged is False
+        assert info_uf.pinned_converged is False
+        assert info_uf.iterations == 0
+        assert info_uf.matvecs == 0
+        assert math.isnan(info_uf.rel_residual)
+        assert math.isnan(info_uf.pinned_rel_residual)
+        assert np.all(x_uf == 0.0)
+
+        diag_uf = model.compute_residual_diagnostics(f_underflow, x_uf)
+        assert math.isnan(diag_uf["rel_scaled"])
+        assert math.isnan(diag_uf["rel_scaled_T"])
+
+        # Exact zero forcing still takes the zero-solution success path
+        f_zero = np.zeros(model.state_size, dtype=np.float64)
+        x_zero, info_zero = model.solve_steady_spec(
+            f_zero, tol=1e-8, max_iter=50, restart=10, solver=solver, residual_norm=residual_norm
+        )
+        assert info_zero.converged is True
+        assert info_zero.pinned_converged is True
+        assert info_zero.iterations == 0
+        assert info_zero.matvecs == 0
+        assert info_zero.rel_residual == 0.0
+        assert info_zero.abs_residual == 0.0
+        assert np.all(x_zero == 0.0)
+
