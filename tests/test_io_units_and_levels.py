@@ -666,3 +666,52 @@ def test_xarray_time_axis_as_long_as_sigma(
     with pytest.warns(UserWarning, match="pr"):
         with DryLBM.from_xarray(ds, truncation=5) as loaded:
             np.testing.assert_array_equal(loaded.get_basic_state()["T"], state["T"])
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_xarray_pressure_levels_are_refused_without_an_index(
+    model: DryLBM, state: dict[str, np.ndarray], reset: bool
+) -> None:
+    """The level variable counts even when it is stored as an ordinary data variable."""
+    xr = pytest.importorskip("xarray")
+    ds = xr.Dataset(
+        {name: (("plev", "lat", "lon"), state[name]) for name in ("u", "v", "T")},
+        coords={"plev": 1e5 * model.sigma, "lat": model.lat, "lon": model.lon},
+    )
+    ds["plev"].attrs.update(units="Pa", standard_name="air_pressure")
+    if reset:
+        ds = ds.drop_indexes("plev").reset_coords("plev")
+        assert "plev" in ds.data_vars
+    with pytest.raises(ValueError, match="isobaric"):
+        DryLBM.from_xarray(ds, truncation=5)
+
+
+@pytest.mark.parametrize(
+    "fmt", ["nc", "xarray", pytest.param("grib2", marks=pytest.mark.grib)]
+)
+def test_allow_empty_ignores_unrelated_variables_on_other_levels(
+    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray], fmt: str
+) -> None:
+    """Soil levels of an unused variable say nothing about the file as a whole."""
+    if fmt == "grib2":
+        path = _write_with_extra_levels(
+            tmp_path / "a.grib2", model, {"ps": state["ps"]}, (2, 0, 2), 106, [(1, 0), (1, 1)]
+        )
+        data = read_grib(path)
+    else:
+        import netCDF4
+
+        path = _write_nc(tmp_path / "a.nc", model, {"ps": (state["ps"], {"units": "Pa"})})
+        with netCDF4.Dataset(str(path), "a") as ds:
+            ds.createDimension("z", 3)
+            ds.createVariable("soil", "f8", ("z", "lat", "lon"))[:] = 280.0
+        data = read_netcdf(path)
+    assert "vertical_coord_type" not in data["attrs"]
+    assert len(data["var_vertical_coord_types"]) == 1
+    if fmt == "xarray":
+        xr = pytest.importorskip("xarray")
+        with xr.open_dataset(path) as ds:
+            DryLBM.from_xarray(ds.drop_vars("ps"), truncation=5, allow_empty=True).close()
+        return
+    forcing = model.read_forcing(path, allow_empty=True)
+    assert all(value is None for value in forcing.values())

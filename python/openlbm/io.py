@@ -1313,15 +1313,31 @@ def _unmask_float64(raw: Any) -> np.ndarray:
     return np.asarray(data, dtype=np.float64)
 
 
+_OTHER_DIMENSION = "not the dimension of"
+
+
+def _derived_vertical_type(var_types: Mapping[str, str], n_fields: int) -> str | None:
+    """Return the vertical type of a whole dataset if every 3D field declares a non-sigma one."""
+    declared = {name: t for name, t in var_types.items() if _OTHER_DIMENSION not in t}
+    if not declared or len(declared) != n_fields:
+        return None
+    unique = set(declared.values())
+    return next(iter(unique)) if len(unique) == 1 else "mixed"
+
+
 def _vertical_type_of_field(
     vdim: str | None,
+    variables: Mapping[str, Any],
     coords: Mapping[str, Any],
     get_attrs: Callable[[Any], Mapping[str, Any]],
     get_values: Callable[[Any], Any],
     get_dims: Callable[[Any], Sequence[str]],
 ) -> str | None:
-    """Return the non-sigma vertical type of a 3D field from its first dimension ``vdim``."""
-    own = coords[vdim] if vdim is not None and vdim in coords else None
+    """Return the non-sigma vertical type of a 3D field from its first dimension ``vdim``.
+
+    The variable of that dimension is looked up in ``variables``, the sigma levels in ``coords``.
+    """
+    own = variables[vdim] if vdim is not None and vdim in variables else None
     sigma_name = next((c for c in _COORD_ALIASES["sigma"] if c in coords), None)
     sigma = coords[sigma_name] if sigma_name is not None else None
     if own is not None:
@@ -1341,7 +1357,7 @@ def _vertical_type_of_field(
             or not np.issubdtype(levels.dtype, np.number)
             or not np.allclose(levels, np.asarray(get_values(sigma)), rtol=0.0, atol=1e-6)
         ):
-            return f"{vdim} (not the dimension of '{sigma_name}')"
+            return f"{vdim} ({_OTHER_DIMENSION} '{sigma_name}')"
     return _detect_cf_vertical_coord_type(get_attrs(sigma)) if own is None else None
 
 
@@ -1553,6 +1569,7 @@ def read_netcdf(
                 vtype = _vertical_type_of_field(
                     vdims[0] if len(vdims) == 3 else None,
                     ds.variables,
+                    ds.variables,
                     lambda c: {k: c.getncattr(k) for k in c.ncattrs()},
                     lambda c: c[:],
                     lambda c: c.dimensions,
@@ -1568,11 +1585,9 @@ def read_netcdf(
         vertical_coord_type_derived = False
         if not explicit_dataset_vtype:
             if three_d_var_names:
-                if len(var_vertical_coord_types) == len(three_d_var_names):
-                    unique_vtypes = set(var_vertical_coord_types.values())
-                    attrs["vertical_coord_type"] = (
-                        next(iter(unique_vtypes)) if len(unique_vtypes) == 1 else "mixed"
-                    )
+                derived = _derived_vertical_type(var_vertical_coord_types, len(three_d_var_names))
+                if derived is not None:
+                    attrs["vertical_coord_type"] = derived
                     vertical_coord_type_derived = True
             elif sigma_coord_vtype is not None:
                 attrs["vertical_coord_type"] = sigma_coord_vtype
@@ -1745,6 +1760,7 @@ def from_xarray(
             )
             vtype = _vertical_type_of_field(
                 vdims[0] if len(vdims) == 3 else None,
+                getattr(ds, "variables", ds.coords),
                 ds.coords,
                 lambda c: getattr(c, "attrs", {}),
                 lambda c: c.values,
@@ -1762,11 +1778,9 @@ def from_xarray(
     vertical_coord_type_derived = False
     if not explicit_dataset_vtype:
         if three_d_var_names:
-            if len(var_vertical_coord_types) == len(three_d_var_names):
-                unique_vtypes = set(var_vertical_coord_types.values())
-                attrs["vertical_coord_type"] = (
-                    next(iter(unique_vtypes)) if len(unique_vtypes) == 1 else "mixed"
-                )
+            derived = _derived_vertical_type(var_vertical_coord_types, len(three_d_var_names))
+            if derived is not None:
+                attrs["vertical_coord_type"] = derived
                 vertical_coord_type_derived = True
         elif sigma_coord_vtype is not None:
             attrs["vertical_coord_type"] = sigma_coord_vtype
@@ -2585,6 +2599,11 @@ def read_grib(
                     f"levels coordinate ({len(first_non_sigma_levels)} levels)",
                 )
                 levels_out = np.asarray(first_non_sigma_levels, dtype=np.float64)
+
+    if raw_3d and not has_vertical_type:
+        # Soil or similar levels describe only their own variables, not the file.
+        del attrs["vertical_coord_type"]
+        vertical_coord_type_derived = False
 
     var_vertical_coord_types: dict[str, str] = {}
     for name, vtypes in var_vertical_types.items():
