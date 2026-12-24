@@ -248,8 +248,12 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
     return handle ? handle->last_error.c_str() : "null handle";
 }
 
+#ifndef OPENLBM_VERSION
+#define OPENLBM_VERSION "0.0.0+unknown"
+#endif
+
 const char* openlbm_version(void) {
-    return "0.1.0";
+    return OPENLBM_VERSION;
 }
 
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
