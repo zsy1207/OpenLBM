@@ -76,6 +76,56 @@ def test_steady_solver_residual_rest_basic_state(solver: SolverType) -> None:
         assert true_rel_res < 1e-6, f"Independent residual check failed: {true_rel_res:.3e}"
 
 
+@pytest.mark.parametrize(("u_jet_ms", "tol"), [(0.25, 1e-2), (5.0, 1e-1)])
+def test_bicgstab_zonal_jet_vorticity_forcing_matches_gmres(u_jet_ms: float, tol: float) -> None:
+    """Regression test for BiCGSTAB half-step residual check failure under zonal-jet vorticity forcing."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=u_jet_ms)
+        model.set_basic_state(**bs)
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        vor_forcing = np.ascontiguousarray(
+            1e-10
+            * np.sin(np.pi * model.sigma)[:, None, None]
+            * np.sin(2.0 * lat_rad)[None, :, None]
+            * np.cos(lon_rad)[None, None, :],
+            dtype=np.float64,
+        )
+
+        ref = model.solve_steady(
+            forcing_vor=vor_forcing, tol=1e-8, max_iter=200, solver=SolverType.GMRES
+        )
+        assert ref["info"].converged, f"GMRES reference did not converge: {ref['info']}"
+
+        max_iter = 50
+        res = model.solve_steady(
+            forcing_vor=vor_forcing, tol=tol, max_iter=max_iter, solver=SolverType.BICGSTAB
+        )
+        info = res["info"]
+        assert info.converged, f"BiCGSTAB did not converge: {info}"
+        assert info.iterations <= max_iter, f"Reported iterations exceeded max_iter: {info.iterations} > {max_iter}"
+        assert info.rel_residual <= tol, f"Reported residual exceeded tol: {info.rel_residual:.3e} > {tol:.3e}"
+
+        u_rel_err = float(np.linalg.norm(res["u"] - ref["u"]) / np.linalg.norm(ref["u"]))
+        assert u_rel_err < 1e-3, f"BiCGSTAB zonal wind diverged from GMRES reference: {u_rel_err:.3e}"
+
+
+def test_bicgstab_max_iter_caps_reported_iterations() -> None:
+    """Exhausting max_iter in BiCGSTAB must report iterations <= max_iter."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+
+        max_iter = 2
+        res = model.solve_steady(
+            forcing_T=Q, tol=1e-12, max_iter=max_iter, solver=SolverType.BICGSTAB
+        )
+        info = res["info"]
+        assert not info.converged, f"Expected non-convergence with max_iter={max_iter}: {info}"
+        assert info.iterations == max_iter, f"Expected iterations == {max_iter}, got {info.iterations}"
+
+
 def test_steady_solver_with_zonal_jet_basic_state() -> None:
     with DryLBM(truncation=21, nlev=20) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
@@ -638,3 +688,131 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         )
         assert not np.all(np.isfinite(res_grid["T"])) or not np.isfinite(res_grid["info"].rel_residual)
         assert res_grid["info"].converged is False
+
+
+@pytest.mark.parametrize("basic_state", ["rest", "3d"])
+@pytest.mark.parametrize("zero_field", ["newtonian_T", "rayleigh_vor", "rayleigh_div"])
+def test_solve_steady_zero_damping_no_hyperdiffusion(basic_state: str, zero_field: str) -> None:
+    """solve_steady must converge without NaNs when hdiff=0 and a level has zero damping."""
+    with DryLBM(truncation=10, nlev=5) as default_model:
+        profiles = default_model.get_damping_profiles()
+
+    damping_kwargs = {
+        "rayleigh_vor": profiles["rayleigh_vor"].copy(),
+        "rayleigh_div": profiles["rayleigh_div"].copy(),
+        "newtonian_T": profiles["newtonian_T"].copy(),
+        "hdiff_efold_sec": 0.0,
+    }
+    damping_kwargs[zero_field][2] = 0.0
+
+    with DryLBM(truncation=10, nlev=5, **damping_kwargs) as model:
+        if basic_state == "rest":
+            model.set_basic_state_rest()
+        else:
+            bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+            model.set_basic_state(**bs)
+
+        # Pure m = 1 thermal forcing localized in the mid-troposphere
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        Q = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        Q[2] = (1.0 / 86400.0) * (np.cos(lat_rad)[:, None] ** 2) * np.cos(lon_rad)[None, :]
+
+        res = model.solve_steady(forcing_T=Q, tol=1e-7, max_iter=300, restart=40)
+        assert res["info"].converged, (
+            f"solve_steady did not converge for {basic_state}/{zero_field}: {res['info']}"
+        )
+        assert np.isfinite(res["info"].rel_residual)
+        assert res["info"].rel_residual < 1e-7
+
+        for field in ("u", "v", "T", "ps"):
+            assert np.all(np.isfinite(res[field])), (
+                f"Non-finite values in {field} for {basic_state}/{zero_field}"
+            )
+
+        # Verify the true physical residual ||L(x) + f|| / ||f|| on the unmodified operator
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, spec_info = model.solve_steady_spec(f_spec, tol=1e-7, max_iter=300, restart=40)
+        assert spec_info.converged
+        assert np.all(np.isfinite(x_spec))
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-6, (
+            f"True physical residual too high for {basic_state}/{zero_field}: {true_res:.3e}"
+        )
+
+
+def test_basic_state_update_repacks_workspace() -> None:
+    """Updating basic state on an existing operator must re-pack cached padded buffers."""
+    rng = np.random.default_rng(77)
+    with DryLBM(truncation=21, nlev=10) as m_reused, DryLBM(
+        truncation=21, nlev=10
+    ) as m_fresh:
+        assert (len(m_reused.lat) * len(m_reused.lon) * 8) % 4096 == 0
+
+        bs1 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=15.0)
+        bs2 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=28.0)
+        # Add 3D wave perturbation to bs2 so all 3D basic-state fields differ
+        lon_rad = np.deg2rad(m_reused.lon)
+        lat_rad = np.deg2rad(m_reused.lat)
+        bs2["u"] = np.ascontiguousarray(bs2["u"] + 3.0 * np.cos(2.0 * lon_rad)[None, None, :])
+        bs2["v"] = np.ascontiguousarray(bs2["v"] + 2.0 * np.sin(2.0 * lon_rad)[None, None, :])
+        bs2["ps"] = np.ascontiguousarray(
+            bs2["ps"] + 300.0 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+        )
+
+        x = rng.standard_normal(m_reused.state_size) * 1e-5
+
+        # Transition: rest -> bs1 -> rest -> bs2 on the same operator instance
+        m_reused.set_basic_state_rest()
+        mem_rest = m_reused.memory_bytes
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs1)
+        mem_non_rest = m_reused.memory_bytes
+        ngrid2d = len(m_reused.lat) * len(m_reused.lon)
+        level_stride = ngrid2d + 8 if (ngrid2d * 8) % 4096 == 0 else ngrid2d
+        # 11 scratch + 8 cached 3D basic-state buffers (one with K+1 half-levels)
+        min_ws_3d_bytes = (19 * m_reused.nlev + 1) * level_stride * 8
+        assert mem_non_rest - mem_rest >= min_ws_3d_bytes
+        out_bs1 = m_reused.apply_operator(x)
+        m_reused.set_basic_state_rest()
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs2)
+        out_reused = m_reused.apply_operator(x)
+
+        m_fresh.set_basic_state(**bs2)
+        out_fresh = m_fresh.apply_operator(x)
+
+        assert not np.array_equal(out_bs1, out_reused)
+        assert np.array_equal(out_reused, out_fresh)
+
+
+def test_non_power_of_two_grid_apply_solve_and_imex() -> None:
+    """Verify apply(), GMRES steady solve, and IMEX steps on a non-4KiB-multiple grid."""
+    rng = np.random.default_rng(99)
+    with DryLBM(truncation=12, nlev=10, nlat=20, nlon=64) as model:
+        ngrid2d = len(model.lat) * len(model.lon)
+        assert (ngrid2d * 8) % 4096 != 0, f"Expected non-4KiB-multiple grid, got ngrid2d={ngrid2d}"
+
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=18.0)
+        model.set_basic_state(**bs)
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        y = rng.standard_normal(model.state_size) * 1e-5
+        lhs = model.apply_operator(1.7 * x - 0.6 * y)
+        rhs = 1.7 * model.apply_operator(x) - 0.6 * model.apply_operator(y)
+        rel_lin = float(np.linalg.norm(lhs - rhs) / np.linalg.norm(rhs))
+        assert rel_lin < 1e-13, f"Linearity error on non-power-of-2 grid: {rel_lin:.3e}"
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(f_spec, tol=1e-9, max_iter=400, restart=50)
+        assert info.converged and info.rel_residual < 1e-8
+
+        integ = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=10,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        assert np.all(np.isfinite(integ["T"]))
+        assert float(np.max(np.abs(integ["T"]))) > 0.0

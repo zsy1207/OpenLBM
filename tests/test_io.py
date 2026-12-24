@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -11,6 +13,9 @@ import pytest
 
 from openlbm.io import (
     FIELD_META,
+    _validate_and_infer_dims,
+    from_xarray,
+    is_grib_path,
     read_grib,
     read_netcdf,
     to_xarray,
@@ -62,6 +67,39 @@ def test_netcdf_roundtrip(tmp_io_dir: Path) -> None:
     for name, expected in fields.items():
         assert name in data["fields"], f"Missing variable {name} in NetCDF"
         np.testing.assert_allclose(data["fields"][name], expected, rtol=1e-12, atol=1e-15)
+
+
+def test_netcdf_reserved_attr_names_and_numpy_scalar_dtypes(tmp_io_dir: Path) -> None:
+    """Verify write_netcdf/read_netcdf supports reserved Dataset attr names and preserves NumPy scalar dtypes."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=8, nlon=16)
+    nc_path = tmp_io_dir / "reserved_and_dtypes.nc"
+
+    attrs = {
+        "name": "experiment",
+        "dimensions": "sigma,lat,lon",
+        "i8": np.int8(-5),
+        "u8": np.uint8(7),
+        "i16": np.int16(12),
+        "i32": np.int32(1024),
+        "f32": np.float32(3.25),
+        "f64": np.float64(6.5),
+        "flag": np.bool_(True),
+        "half": np.float16(1.5),
+    }
+    write_netcdf(nc_path, fields, sigma=sigma, lat=lat, lon=lon, attrs=attrs)
+    data = read_netcdf(nc_path)
+    out_attrs = data["attrs"]
+
+    assert out_attrs["name"] == "experiment"
+    assert out_attrs["dimensions"] == "sigma,lat,lon"
+    assert isinstance(out_attrs["i8"], np.int8) and out_attrs["i8"] == np.int8(-5)
+    assert isinstance(out_attrs["u8"], np.uint8) and out_attrs["u8"] == np.uint8(7)
+    assert isinstance(out_attrs["i16"], np.int16) and out_attrs["i16"] == np.int16(12)
+    assert isinstance(out_attrs["i32"], np.int32) and out_attrs["i32"] == np.int32(1024)
+    assert isinstance(out_attrs["f32"], np.float32) and out_attrs["f32"] == np.float32(3.25)
+    assert isinstance(out_attrs["f64"], np.float64) and out_attrs["f64"] == np.float64(6.5)
+    assert int(out_attrs["flag"]) == 1
+    assert float(out_attrs["half"]) == pytest.approx(1.5)
 
 
 def test_xarray_conversion() -> None:
@@ -116,6 +154,110 @@ def test_grib2_roundtrip(tmp_io_dir: Path) -> None:
         )
         assert proc.returncode == 0, f"grib_ls failed: {proc.stderr}"
         assert "edition" in proc.stdout or "messages" in proc.stdout
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows MAX_PATH limits full path length to 260 characters",
+)
+def test_grib2_long_basename_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify real GRIB2 write/read round-trip succeeds for a 240-byte basename."""
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=16, nlon=32)
+    long_name = "x" * 234 + ".grib2"
+    assert len(long_name.encode("utf-8")) == 240
+    grib_path = tmp_io_dir / long_name
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert not grib_path.is_symlink() and grib_path.is_file()
+    assert grib_path.stat().st_size > 0
+    assert {p.name for p in tmp_io_dir.iterdir()} == {long_name}
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    for name, expected in fields.items():
+        assert name in data["fields"], f"Missing variable {name} in GRIB2"
+        actual = data["fields"][name]
+        assert actual.shape == expected.shape
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(actual - expected)))
+        assert max_err / span < 1e-5, (
+            f"GRIB2 round-trip error too large for {name}: {max_err:.3e} / {span:.3e}"
+        )
+
+
+def _make_deep_parent_dir(base: Path, target_len: int) -> Path:
+    """Create nested directories under ``base`` whose UTF-8 path length equals ``target_len``."""
+    current = base
+    while True:
+        cur_len = len(str(current).encode("utf-8"))
+        remaining = target_len - cur_len - 1
+        if remaining <= 0:
+            break
+        if remaining <= 200:
+            current = current / ("d" * remaining)
+            break
+        seg_len = min(200, remaining - 2)
+        current = current / ("d" * seg_len)
+    current.mkdir(parents=True, exist_ok=True)
+    return current
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "pathconf"),
+    reason="POSIX PATH_MAX deep-path test requires os.pathconf",
+)
+def test_grib2_deep_valid_parent_path_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify real GRIB2 write/read round-trip succeeds when parent + temp basename exceeds PATH_MAX."""
+    path_max = os.pathconf(str(tmp_io_dir), "PC_PATH_MAX")
+    target_parent_len = path_max - 26  # 4070 bytes on Linux (PATH_MAX=4096)
+    if path_max <= 0 or len(str(tmp_io_dir).encode("utf-8")) >= target_parent_len - 4:
+        pytest.skip("PATH_MAX too small or base temp dir too deep for deep-path test")
+
+    deep_dir = _make_deep_parent_dir(tmp_io_dir, target_parent_len)
+    assert len(str(deep_dir).encode("utf-8")) == target_parent_len
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=16, nlon=32)
+    grib_path = deep_dir / "a.grib2"
+    assert len(str(grib_path).encode("utf-8")) == target_parent_len + 8
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert not grib_path.is_symlink() and grib_path.is_file()
+    assert grib_path.stat().st_size > 0
+    assert {p.name for p in deep_dir.iterdir()} == {"a.grib2"}
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    for name, expected in fields.items():
+        assert name in data["fields"], f"Missing variable {name} in GRIB2"
+        actual = data["fields"][name]
+        assert actual.shape == expected.shape
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(actual - expected)))
+        assert max_err / span < 1e-5, (
+            f"GRIB2 round-trip error too large for {name}: {max_err:.3e} / {span:.3e}"
+        )
 
 
 def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
@@ -235,6 +377,613 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 assert max_err / span < 1e-4
 
 
+def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
+    """Verify write_netcdf applies shared fallback coordinates and CF-1.8 metadata."""
+    import netCDF4
+
+    nlev, nlat, nlon = 4, 8, 16
+    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    expected_sigma = np.linspace(0.05, 0.95, nlev)
+    expected_lat = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+
+    nc_path = tmp_io_dir / "fallback.nc"
+    write_netcdf(nc_path, fields)
+    nc_data = read_netcdf(nc_path)
+    np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nc_data["lat"], expected_lat, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
+
+    with netCDF4.Dataset(str(nc_path), "r") as ds:
+        assert ds.variables["sigma"].standard_name == "atmosphere_sigma_coordinate"
+        assert ds.variables["sigma"].positive == "down"
+        assert ds.variables["lat"].units == "degrees_north"
+        assert ds.variables["lon"].units == "degrees_east"
+        assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
+        assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
+
+
+def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
+    """Verify write_grib applies the same fallback coordinates as write_netcdf."""
+    nlev, nlat, nlon = 4, 8, 16
+    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    expected_sigma = np.linspace(0.05, 0.95, nlev)
+    expected_lat = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+
+    grib_path = tmp_io_dir / "fallback.grib2"
+    write_grib(grib_path, fields)
+    grib_data = read_grib(grib_path)
+    np.testing.assert_allclose(grib_data["sigma"], expected_sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(grib_data["lat"], expected_lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(grib_data["lon"], expected_lon, rtol=1e-4, atol=1e-3)
+
+
+def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
+    """Verify to_xarray omits None coords and attaches CF-1.8 metadata when provided."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=6, nlon=12)
+
+    ds_no_coords = to_xarray(fields)
+    assert "sigma" not in ds_no_coords.coords
+    assert "lat" not in ds_no_coords.coords
+    assert "lon" not in ds_no_coords.coords
+    assert ds_no_coords["u"].attrs["standard_name"] == FIELD_META["u"]["standard_name"]
+    assert ds_no_coords["ps"].attrs["units"] == FIELD_META["ps"]["units"]
+
+    ds_with_coords = to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+    assert ds_with_coords.coords["sigma"].attrs["positive"] == "down"
+    assert ds_with_coords.coords["lat"].attrs["axis"] == "Y"
+    assert ds_with_coords.coords["lon"].attrs["axis"] == "X"
+
+
+def test_from_xarray_aliases_and_time_squeeze() -> None:
+    """Verify from_xarray resolves coordinate aliases and squeezes singleton time."""
+    xr = pytest.importorskip("xarray")
+
+    nlev, nlat, nlon = 3, 6, 8
+    fields, sigma, lat, lon = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    ds = xr.Dataset(
+        data_vars={
+            "u": (("time", "lev", "latitude", "longitude"), fields["u"][None, ...]),
+            "ps": (("time", "latitude", "longitude"), fields["ps"][None, ...]),
+        },
+        coords={
+            "time": ("time", np.array([0.0])),
+            "lev": ("lev", sigma),
+            "latitude": ("latitude", lat),
+            "longitude": ("longitude", lon),
+        },
+        attrs={"source": "alias_test"},
+    )
+
+    out = from_xarray(ds)
+    np.testing.assert_allclose(out["sigma"], sigma)
+    np.testing.assert_allclose(out["lat"], lat)
+    np.testing.assert_allclose(out["lon"], lon)
+    assert out["fields"]["u"].shape == (nlev, nlat, nlon)
+    assert out["fields"]["ps"].shape == (nlat, nlon)
+    assert out["fields"]["u"].flags["C_CONTIGUOUS"]
+    assert out["fields"]["ps"].flags["C_CONTIGUOUS"]
+    np.testing.assert_allclose(out["fields"]["u"], fields["u"])
+    np.testing.assert_allclose(out["fields"]["ps"], fields["ps"])
+    assert out["attrs"]["source"] == "alias_test"
+
+
+def test_read_netcdf_masked_values_aliases_and_time_squeeze(tmp_io_dir: Path) -> None:
+    """Verify read_netcdf unmasks masked values to NaN, resolves aliases, and squeezes time."""
+    import netCDF4
+
+    nc_path = tmp_io_dir / "masked_alias.nc"
+    nlev, nlat, nlon = 3, 4, 6
+    sigma = np.array([0.2, 0.5, 0.8], dtype=np.float64)
+    lat = np.linspace(60.0, -60.0, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 300.0, nlon, dtype=np.float64)
+
+    u_vals = np.arange(nlev * nlat * nlon, dtype=np.float64).reshape((1, nlev, nlat, nlon))
+    ps_vals = np.full((1, nlat, nlon), 101000.0, dtype=np.float64)
+
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 1)
+        ds.createDimension("level", nlev)
+        ds.createDimension("latitude", nlat)
+        ds.createDimension("longitude", nlon)
+
+        v_t = ds.createVariable("time", "f8", ("time",))
+        v_t[:] = [0.0]
+        v_lev = ds.createVariable("level", "f8", ("level",), fill_value=-999.0)
+        v_lev[:] = np.ma.masked_array(sigma, mask=[False, True, False])
+        v_lat = ds.createVariable("latitude", "f8", ("latitude",))
+        v_lat[:] = lat
+        v_lon = ds.createVariable("longitude", "f8", ("longitude",))
+        v_lon[:] = lon
+
+        v_u = ds.createVariable("u", "f8", ("time", "level", "latitude", "longitude"), fill_value=-9999.0)
+        u_mask = np.zeros_like(u_vals, dtype=bool)
+        u_mask[0, 1, 2, 3] = True
+        v_u[:] = np.ma.masked_array(u_vals, mask=u_mask)
+
+        v_ps = ds.createVariable("ps", "f8", ("time", "latitude", "longitude"))
+        v_ps[:] = ps_vals
+
+    out = read_netcdf(nc_path)
+    assert not np.ma.isMaskedArray(out["sigma"])
+    assert np.isnan(out["sigma"][1])
+    np.testing.assert_allclose(out["sigma"][[0, 2]], sigma[[0, 2]])
+    np.testing.assert_allclose(out["lat"], lat)
+    np.testing.assert_allclose(out["lon"], lon)
+
+    u_out = out["fields"]["u"]
+    assert not np.ma.isMaskedArray(u_out)
+    assert u_out.shape == (nlev, nlat, nlon)
+    assert np.isnan(u_out[1, 2, 3])
+    assert out["fields"]["ps"].shape == (nlat, nlon)
+
+
+def test_validate_and_infer_dims_errors() -> None:
+    """Verify _validate_and_infer_dims reports dimension mismatches and invalid shapes."""
+    u3d = np.zeros((3, 4, 5))
+    ps2d = np.zeros((4, 5))
+
+    assert _validate_and_infer_dims({"u": u3d, "ps": ps2d}, None, None, None) == (3, 4, 5)
+    assert _validate_and_infer_dims({"ps": ps2d}, None, None, None) == (None, 4, 5)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlev=3, expected 4"):
+        _validate_and_infer_dims({"u": u3d}, np.linspace(0.1, 0.9, 4), None, None)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlat=4, expected 6"):
+        _validate_and_infer_dims({"u": u3d}, None, np.zeros(6), None)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlon=5, expected 8"):
+        _validate_and_infer_dims({"u": u3d}, None, None, np.zeros(8))
+
+    with pytest.raises(ValueError, match="Field 'ps' has nlat=7, expected 4"):
+        _validate_and_infer_dims({"u": u3d, "ps": np.zeros((7, 5))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Field 'ps' has nlon=9, expected 5"):
+        _validate_and_infer_dims({"u": u3d, "ps": np.zeros((4, 9))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Field 'bad' must be 2D or 3D"):
+        _validate_and_infer_dims({"bad": np.zeros((2, 3, 4, 5))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Cannot infer horizontal grid dimensions"):
+        _validate_and_infer_dims({}, None, None, None)
+
+
+def test_is_grib_path_suffixes() -> None:
+    """Verify shared GRIB suffix detection handles str/Path and case-insensitivity."""
+    for name in ("a.grib", "b.grib2", "c.grb", "d.grb2", "E.GRIB2", "F.Grb"):
+        assert is_grib_path(name) is True
+        assert is_grib_path(Path(name)) is True
+    for name in ("a.nc", "b.nc4", "c.txt", "no_suffix"):
+        assert is_grib_path(name) is False
+        assert is_grib_path(Path(name)) is False
+
+
+def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
+    """Verify _from_io_dict and orient_fields share bidirectional checks and skip unrelated fields."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    class _NSLatDryLBM(DryLBM):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # Simulate a model whose latitude axis runs North-to-South
+            self.lat = self.lat[::-1].copy()
+
+    class _TouchGuard:
+        """Raises if _from_io_dict tries to convert an unrelated field to float64."""
+
+        def __array__(self, dtype=None, copy=None):
+            raise AssertionError("Unrelated field in data['fields'] should not be converted")
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        # Non-contiguous float32 views to verify contiguous float64 output
+        data_sn_lat = {
+            "fields": {
+                "u": bs["u"].astype(np.float32)[::-1, :, :],  # sigma reversed (ascending)
+                "v": bs["v"].astype(np.float32)[::-1, :, :],
+                "T": bs["T"].astype(np.float32)[::-1, :, :],
+                "ps": bs["ps"].astype(np.float32),
+                "unrelated_extra": _TouchGuard(),
+            },
+            "sigma": ref.sigma[::-1].copy(),  # ascending sigma
+            "lat": ref.lat.copy(),  # S->N lat (opposite to _NSLatDryLBM's N->S lat)
+            "lon": ref.lon.copy(),
+        }
+
+        # 1. _from_io_dict on N->S model flips S->N input lat (bidirectional check) and ignores unrelated_extra
+        with _NSLatDryLBM._from_io_dict(data_sn_lat, truncation=10) as m_ns:
+            bs_loaded = m_ns.get_basic_state()
+            for key in ("u", "v", "T"):
+                np.testing.assert_allclose(
+                    bs_loaded[key],
+                    np.flip(bs[key], axis=1),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+            np.testing.assert_allclose(
+                bs_loaded["ps"],
+                np.flip(bs["ps"], axis=0),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+            # 2. orient_fields on the same model produces identical bidirectional flips & contiguous float64
+            oriented = m_ns.orient_fields(
+                {
+                    "fields": {k: data_sn_lat["fields"][k] for k in ("u", "ps")},
+                    "sigma": data_sn_lat["sigma"],
+                    "lat": data_sn_lat["lat"],
+                }
+            )
+            assert oriented["u"].dtype == np.float64 and oriented["u"].flags["C_CONTIGUOUS"]
+            assert oriented["ps"].dtype == np.float64 and oriented["ps"].flags["C_CONTIGUOUS"]
+            np.testing.assert_allclose(oriented["u"], bs_loaded["u"], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(oriented["ps"], bs_loaded["ps"], rtol=1e-12, atol=1e-12)
+
+        # 3. Missing coordinates (sigma=None, lat=None) leave arrays unflipped but contiguous float64
+        no_coord = ref.orient_fields(
+            {
+                "fields": {"u": bs["u"][:, ::-1, ::1], "ps": bs["ps"][::-1, :]},
+                "sigma": None,
+                "lat": None,
+            }
+        )
+        assert no_coord["u"].flags["C_CONTIGUOUS"] and no_coord["u"].dtype == np.float64
+        assert no_coord["ps"].flags["C_CONTIGUOUS"] and no_coord["ps"].dtype == np.float64
+        np.testing.assert_array_equal(no_coord["u"], bs["u"][:, ::-1, :])
+        np.testing.assert_array_equal(no_coord["ps"], bs["ps"][::-1, :])
+
+
+class _StubEccodes:
+    """Stub of the official eccodes methods used by the GRIB writer."""
+
+    def __init__(self, *, payload: bytes = b"GRIB\x00\x00\x00\x02MOCK7777", fail_on_message: bool = False) -> None:
+        self.payload = payload
+        self.fail_on_message = fail_on_message
+        self.deleted_handles: list[int] = []
+
+    def codes_grib_new_from_samples(self, _sample: str) -> int:
+        return 1
+
+    def codes_release(self, h: int) -> None:
+        self.deleted_handles.append(h)
+
+    def codes_set_string(self, _h: int, _key: str, _val: str) -> None:
+        pass
+
+    def codes_set_long(self, _h: int, _key: str, _val: int) -> None:
+        pass
+
+    def codes_set_double(self, _h: int, _key: str, _val: float) -> None:
+        pass
+
+    def codes_set_values(self, _h: int, _arr: np.ndarray) -> None:
+        pass
+
+    def codes_get_message(self, _h: int) -> bytes:
+        if self.fail_on_message:
+            raise RuntimeError("simulated GRIB2 encoding failure")
+        return self.payload
+
+
+def test_write_grib_does_not_follow_predictable_tmp_symlink(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib must use an exclusive randomized temp file and never follow .<name>.tmp symlinks."""
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
+    os.symlink(canary, preexisting_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert preexisting_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        preexisting_symlink.name,
+    }
+
+
+def test_write_grib_cleans_up_temp_file_on_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib removes its randomized temp file on failure without touching unrelated symlinks."""
+    stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
+    os.symlink(canary, preexisting_symlink)
+
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert not out_path.exists()
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert preexisting_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        preexisting_symlink.name,
+    }
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize(
+    ("mask", "expected_mode"),
+    [
+        (0o022, 0o644),
+        (0o002, 0o664),
+        (0o027, 0o640),
+        (0o077, 0o600),
+    ],
+)
+def test_write_grib_preserves_umask_permissions(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mask: int,
+    expected_mode: int,
+) -> None:
+    """Normal new-file creation in write_grib honors the active process umask."""
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"out_{mask:03o}.grib2"
+    old_mask = os.umask(mask)
+    try:
+        written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+def test_write_grib_retries_on_temp_name_collision_with_symlink(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exclusive creation refuses to follow a colliding temp symlink and retries."""
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
+    os.symlink(canary, colliding_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert colliding_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows MAX_PATH limits full path length to 260 characters",
+)
+@pytest.mark.parametrize("basename", ["x" * 234 + ".grib2", "x" * 249 + ".grib2"])
+def test_write_grib_long_destination_basename(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch, basename: str
+) -> None:
+    """write_grib uses a short bounded sibling temp name so long basenames succeed."""
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / basename
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {basename}
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "pathconf"),
+    reason="POSIX PATH_MAX deep-path test requires os.pathconf",
+)
+def test_write_grib_deep_valid_parent_path(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib succeeds on a deep valid parent path where a full temp path exceeds PATH_MAX."""
+    path_max = os.pathconf(str(tmp_io_dir), "PC_PATH_MAX")
+    target_parent_len = path_max - 26  # 4070 bytes on Linux (PATH_MAX=4096)
+    if path_max <= 0 or len(str(tmp_io_dir).encode("utf-8")) >= target_parent_len - 4:
+        pytest.skip("PATH_MAX too small or base temp dir too deep for deep-path test")
+
+    deep_dir = _make_deep_parent_dir(tmp_io_dir, target_parent_len)
+    assert len(str(deep_dir).encode("utf-8")) == target_parent_len
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    # Verify the full-path temp sibling would exceed PATH_MAX while destination fits
+    out_path = deep_dir / "a.grib2"
+    assert len(str(out_path).encode("utf-8")) == target_parent_len + 8 < path_max
+    assert len(str(deep_dir / ".openlbm-grib-0123456789abcdef.tmp").encode("utf-8")) >= path_max
+
+    # Preserve symlink safety even on the deep path (both predictable and colliding temp symlinks)
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    predictable_symlink = deep_dir / ".a.grib2.tmp"
+    os.symlink(canary, predictable_symlink)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+    dir_fd = os.open(deep_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.symlink(str(canary), ".openlbm-grib-deadbeefcafebabe.tmp", dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert {p.name for p in deep_dir.iterdir()} == {
+        "a.grib2",
+        ".a.grib2.tmp",
+        ".openlbm-grib-deadbeefcafebabe.tmp",
+    }
+
+    # Verify relative error cleanup on the deep path leaves no stray temp files
+    failing_stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: failing_stub)
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(deep_dir / "b.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert {p.name for p in deep_dir.iterdir()} == {
+        "a.grib2",
+        ".a.grib2.tmp",
+        ".openlbm-grib-deadbeefcafebabe.tmp",
+    }
+
+
+def test_write_grib_portable_fallback_without_dir_fd(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Portable path-based fallback preserves symlink safety, collision retry, and cleanup."""
+    monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "fallback.grib2"
+    colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
+    os.symlink(canary, colliding_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+    failing_stub = _StubEccodes(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: failing_stub)
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(tmp_io_dir / "fallback_err.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+
+def test_grib2_unicode_path_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify write_grib and read_grib round-trip files in non-ASCII Unicode paths."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=16, nlon=32)
+    unicode_dir = tmp_io_dir / "気象_αβγ_données"
+    grib_path = unicode_dir / "état_気象.grib2"
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert grib_path.exists() and grib_path.stat().st_size > 0
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+    for name, expected in fields.items():
+        assert name in data["fields"]
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(data["fields"][name] - expected)))
+        assert max_err / span < 1e-5
+
+
+def test_grib2_missing_eccodes_raises_actionable_import_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify read_grib and write_grib raise ImportError with install guidance when eccodes is unavailable."""
+    import importlib
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=8, nlon=16)
+    grib_path = tmp_io_dir / "missing_eccodes.grib2"
+
+    def _raise_missing(name: str, *args, **kwargs):
+        if name == "eccodes":
+            raise ModuleNotFoundError("No module named 'eccodes'")
+        return real_import(name, *args, **kwargs)
+
+    install_hint = r"python -m pip install -e '\.\[grib\]'.*python -m pip install eccodes"
+    real_import = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", _raise_missing)
+
+    with pytest.raises(ImportError, match=install_hint):
+        write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    with pytest.raises(ImportError, match=install_hint):
+        read_grib(grib_path)
+
+    # Also verify native library load errors (RuntimeError/OSError) translate to ImportError
+    def _raise_native_error(name: str, *args, **kwargs):
+        if name == "eccodes":
+            raise RuntimeError("Cannot find the ecCodes library")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", _raise_native_error)
+
+    with pytest.raises(ImportError, match=install_hint):
+        write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    with pytest.raises(ImportError, match=install_hint):
+        read_grib(grib_path)
+
+
 @pytest.mark.parametrize(
     "fields,sigma,lat,lon",
     [
@@ -281,7 +1030,9 @@ def test_non_1d_coordinates_rejected(tmp_io_dir: Path, coord_kwargs: dict[str, n
         write_netcdf(tmp_io_dir / "bad_coord.nc", {"ps": np.zeros((2, 2))}, **coord_kwargs)
 
 
-def test_cli_convert_rejects_zero_length_netcdf(tmp_io_dir: Path) -> None:
+def test_cli_convert_rejects_zero_length_netcdf(
+    tmp_io_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     netCDF4 = pytest.importorskip("netCDF4")
     from openlbm.cli import main as cli_main
 
@@ -292,8 +1043,13 @@ def test_cli_convert_rejects_zero_length_netcdf(tmp_io_dir: Path) -> None:
         ds.createDimension("lon", 0)
         ds.createVariable("ps", "f8", ("lat", "lon"))
 
+    rc = cli_main(["convert", str(zero_nc), str(out_nc)])
+    assert rc == 1
+    assert "must be positive" in capsys.readouterr().err
+    assert not out_nc.exists()
+
     with pytest.raises(ValueError, match="must be positive"):
-        cli_main(["convert", str(zero_nc), str(out_nc)])
+        cli_main(["--debug", "convert", str(zero_nc), str(out_nc)])
     assert not out_nc.exists()
 
 
@@ -313,7 +1069,9 @@ def test_single_point_grid_remains_valid(tmp_io_dir: Path) -> None:
 
 
 class _FakeEccodes:
-    """Minimal _EccodesLib stub for testing read_grib metadata validation."""
+    """Minimal eccodes module stub for testing read_grib metadata validation."""
+
+    CodesInternalError = RuntimeError
 
     def __init__(
         self,
@@ -326,39 +1084,23 @@ class _FakeEccodes:
         self._missing = set(missing) if missing else set()
         self._consumed = False
 
-        class _FakeLibc:
-            @staticmethod
-            def fopen(_path: bytes, _mode: bytes) -> int:
-                return 1
+    def codes_grib_new_from_file(self, _fin) -> int | None:
+        if self._consumed:
+            return None
+        self._consumed = True
+        return 1
 
-            @staticmethod
-            def fclose(_fp: int) -> int:
-                return 0
+    @staticmethod
+    def codes_release(_h: int) -> None:
+        return None
 
-        class _FakeLib:
-            def __init__(self, outer: _FakeEccodes) -> None:
-                self._outer = outer
-
-            def codes_handle_new_from_file(self, _ctx, _fp, _prod, _err_ref) -> int:
-                if self._outer._consumed:
-                    return 0
-                self._outer._consumed = True
-                return 1
-
-            @staticmethod
-            def codes_handle_delete(_h: int) -> int:
-                return 0
-
-        self.libc = _FakeLibc()
-        self.lib = _FakeLib(self)
-
-    def is_missing(self, _h: int, key: str) -> bool:
+    def codes_is_missing(self, _h: int, key: str) -> bool:
         return key in self._missing
 
-    def get_long(self, _h: int, key: str) -> int:
+    def codes_get_long(self, _h: int, key: str) -> int:
         return self._longs[key]
 
-    def get_double(self, _h: int, key: str) -> float:
+    def codes_get_double(self, _h: int, key: str) -> float:
         return {
             "latitudeOfFirstGridPointInDegrees": 0.0,
             "latitudeOfLastGridPointInDegrees": 0.0,
@@ -366,9 +1108,10 @@ class _FakeEccodes:
             "longitudeOfLastGridPointInDegrees": 0.0,
         }[key]
 
-    def get_double_array(self, _h: int, key: str) -> np.ndarray:
-        if key == "values":
-            return self._values
+    def codes_get_values(self, _h: int) -> np.ndarray:
+        return self._values
+
+    def codes_get_double_array(self, _h: int, key: str) -> np.ndarray:
         raise RuntimeError(f"unsupported key {key}")
 
 
@@ -420,7 +1163,7 @@ def test_read_grib_rejects_invalid_metadata(
     }
     longs.update(overrides)
 
-    monkeypatch.setattr(io_mod, "_get_eccodes", lambda: _FakeEccodes(longs, values, missing))
+    monkeypatch.setattr(io_mod, "_import_eccodes", lambda: _FakeEccodes(longs, values, missing))
 
     with pytest.raises(ValueError, match=match):
         read_grib(dummy)
@@ -433,35 +1176,35 @@ def _make_patched_sigma_grib2(
     scaled_value_bytes: bytes,
 ) -> Path:
     """Create a real ecCodes GRIB2 sigma-surface message with exact Section 4 octets."""
-    from openlbm.io import _get_eccodes
+    from openlbm.io import _import_eccodes
 
     assert len(scaled_value_bytes) == 4
-    ec = _get_eccodes()
-    h = ec.lib.codes_grib_handle_new_from_samples(None, b"GRIB2")
-    if not h:
+    ec = _import_eccodes()
+    h = ec.codes_grib_new_from_samples("GRIB2")
+    if h is None:
         raise RuntimeError("Failed to create GRIB2 handle from samples")
     try:
-        ec.set_string(h, "gridType", "regular_ll")
-        ec.set_long(h, "Ni", 2)
-        ec.set_long(h, "Nj", 2)
-        ec.set_double(h, "latitudeOfFirstGridPointInDegrees", 10.0)
-        ec.set_double(h, "latitudeOfLastGridPointInDegrees", -10.0)
-        ec.set_double(h, "longitudeOfFirstGridPointInDegrees", 0.0)
-        ec.set_double(h, "longitudeOfLastGridPointInDegrees", 180.0)
-        ec.set_double(h, "iDirectionIncrementInDegrees", 180.0)
-        ec.set_double(h, "jDirectionIncrementInDegrees", 20.0)
-        ec.set_long(h, "jScansPositively", 0)
-        ec.set_long(h, "discipline", 0)
-        ec.set_long(h, "parameterCategory", 2)
-        ec.set_long(h, "parameterNumber", 2)
-        ec.set_long(h, "typeOfFirstFixedSurface", 104)
-        ec.set_long(h, "scaleFactorOfFirstFixedSurface", 10)
-        ec.set_long(h, "scaledValueOfFirstFixedSurface", 0x12345678)
-        ec.set_long(h, "bitsPerValue", 24)
-        ec.set_double_array(h, "values", np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
-        msg = bytearray(ec.get_message_bytes(h))
+        ec.codes_set_string(h, "gridType", "regular_ll")
+        ec.codes_set_long(h, "Ni", 2)
+        ec.codes_set_long(h, "Nj", 2)
+        ec.codes_set_double(h, "latitudeOfFirstGridPointInDegrees", 10.0)
+        ec.codes_set_double(h, "latitudeOfLastGridPointInDegrees", -10.0)
+        ec.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", 0.0)
+        ec.codes_set_double(h, "longitudeOfLastGridPointInDegrees", 180.0)
+        ec.codes_set_double(h, "iDirectionIncrementInDegrees", 180.0)
+        ec.codes_set_double(h, "jDirectionIncrementInDegrees", 20.0)
+        ec.codes_set_long(h, "jScansPositively", 0)
+        ec.codes_set_long(h, "discipline", 0)
+        ec.codes_set_long(h, "parameterCategory", 2)
+        ec.codes_set_long(h, "parameterNumber", 2)
+        ec.codes_set_long(h, "typeOfFirstFixedSurface", 104)
+        ec.codes_set_long(h, "scaleFactorOfFirstFixedSurface", 10)
+        ec.codes_set_long(h, "scaledValueOfFirstFixedSurface", 0x12345678)
+        ec.codes_set_long(h, "bitsPerValue", 24)
+        ec.codes_set_values(h, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
+        msg = bytearray(ec.codes_get_message(h))
     finally:
-        ec.lib.codes_handle_delete(h)
+        ec.codes_release(h)
 
     marker = bytes([104, 10, 0x12, 0x34, 0x56, 0x78])
     idx = msg.index(marker)
@@ -516,4 +1259,287 @@ def test_read_grib_rejects_real_missing_sigma_metadata(
 
     with pytest.raises(ValueError, match="missing sigma level metadata"):
         read_grib(grib_path)
+
+
+def _make_wave1_basic_state(
+    lat_deg: np.ndarray, lon_deg: np.ndarray, sigma: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Create a zonally asymmetric basic state with strong wave-1 eddies."""
+    from conftest import make_zonal_basic_state
+
+    bs = make_zonal_basic_state(lat_deg, lon_deg, sigma)
+    lat_rad = np.deg2rad(lat_deg)
+    lon_rad = np.deg2rad(lon_deg)
+    vert_u = np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None]
+    vert_t = np.sin(np.pi * np.clip(sigma, 0.0, 1.0))[:, None, None]
+    cos_lat2 = (np.cos(lat_rad) ** 2)[None, :, None]
+
+    bs["u"] = np.ascontiguousarray(bs["u"] + 8.0 * vert_u * cos_lat2 * np.cos(lon_rad)[None, None, :])
+    bs["v"] = np.ascontiguousarray(bs["v"] + 4.0 * vert_u * cos_lat2 * np.sin(lon_rad)[None, None, :])
+    bs["T"] = np.ascontiguousarray(
+        bs["T"] + 10.0 * vert_t * cos_lat2 * np.cos(lon_rad - 0.5)[None, None, :]
+    )
+    bs["ps"] = np.ascontiguousarray(
+        bs["ps"] + 400.0 * (np.cos(lat_rad)[:, None] ** 2) * np.cos(lon_rad)[None, :]
+    )
+    return bs
+
+
+def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
+    tmp_io_dir: Path,
+) -> None:
+    """DryLBM.from_netcdf/from_grib/from_xarray align [-180, 180) with flipped sigma/lat while raw I/O stays lossless."""
+    from openlbm import DryLBM
+    from openlbm.io import from_xarray
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs_ref = _make_wave1_basic_state(ref.lat, ref.lon, ref.sigma)
+        half = ref.nlon // 2
+        lon_180 = np.where(ref.lon >= 180.0, ref.lon - 360.0, ref.lon)
+        lon_180 = np.roll(lon_180, half)
+        assert lon_180[0] == pytest.approx(-180.0)
+        assert lon_180[-1] == pytest.approx(180.0 - 360.0 / ref.nlon)
+
+        sigma_asc = ref.sigma[::-1].copy()
+        lat_ns = ref.lat[::-1].copy()
+        bs_shifted = {
+            "u": np.roll(np.flip(bs_ref["u"], axis=(0, 1)), half, axis=-1).copy(),
+            "v": np.roll(np.flip(bs_ref["v"], axis=(0, 1)), half, axis=-1).copy(),
+            "T": np.roll(np.flip(bs_ref["T"], axis=(0, 1)), half, axis=-1).copy(),
+            "ps": np.roll(np.flip(bs_ref["ps"], axis=0), half, axis=-1).copy(),
+        }
+
+        nc_path = tmp_io_dir / "basic_minus180.nc"
+        grb_path = tmp_io_dir / "basic_minus180.grib2"
+        write_netcdf(nc_path, bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180)
+        write_grib(grb_path, bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180, bits_per_value=24)
+        ds = to_xarray(bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180)
+
+        # Low-level readers remain lossless and preserve [-180, 180) coordinates verbatim.
+        np.testing.assert_allclose(read_netcdf(nc_path)["lon"], lon_180, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(read_grib(grb_path)["lon"], lon_180, rtol=1e-4, atol=1e-3)
+        np.testing.assert_allclose(from_xarray(ds)["lon"], lon_180, rtol=1e-12, atol=1e-12)
+
+        with DryLBM.from_netcdf(nc_path, truncation=10) as m_nc:
+            bs_nc = m_nc.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_nc[key], bs_ref[key], rtol=1e-10, atol=1e-10)
+
+        with DryLBM.from_xarray(ds, truncation=10) as m_xr:
+            bs_xr = m_xr.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_xr[key], bs_ref[key], rtol=1e-10, atol=1e-10)
+
+        with DryLBM.from_grib(grb_path, truncation=10) as m_grb:
+            bs_grb = m_grb.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                span = max(float(np.ptp(bs_ref[key])), 1.0)
+                max_err = float(np.max(np.abs(bs_grb[key] - bs_ref[key])))
+                assert max_err / span < 1e-4
+
+
+def test_orient_fields_and_read_forcing_preserve_peak_longitude(tmp_io_dir: Path) -> None:
+    """orient_fields and read_forcing keep tropical Pacific heating peak at 180.0 deg E."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        q_ref = make_gill_heating(model.lat, model.lon, model.sigma, lon0_deg=180.0, lat0_deg=0.0)
+        ref_peak_lon = float(model.lon[np.unravel_index(np.argmax(q_ref), q_ref.shape)[-1]])
+        assert ref_peak_lon == pytest.approx(180.0)
+
+        half = model.nlon // 2
+        lon_180 = np.roll(np.where(model.lon >= 180.0, model.lon - 360.0, model.lon), half)
+        q_180 = np.roll(q_ref, half, axis=-1)
+
+        # 1. orient_fields on [-180, 180) and arbitrary cyclic shifts
+        for shift, lon_in in (
+            (half, lon_180),
+            (7, np.roll(model.lon, 7)),
+            (23, np.roll(model.lon, 23) - 360.0),
+        ):
+            q_in = np.roll(q_ref, shift, axis=-1)
+            oriented = model.orient_fields(
+                {
+                    "fields": {"forcing_T": q_in.astype(np.float32)},
+                    "sigma": model.sigma,
+                    "lat": model.lat,
+                    "lon": lon_in,
+                }
+            )
+            q_out = oriented["forcing_T"]
+            assert q_out.dtype == np.float64 and q_out.flags["C_CONTIGUOUS"]
+            peak_lon = float(model.lon[np.unravel_index(np.argmax(q_out), q_out.shape)[-1]])
+            assert peak_lon == pytest.approx(180.0)
+            np.testing.assert_allclose(q_out, q_ref, rtol=1e-6, atol=1e-12)
+
+        # 2. read_forcing via NetCDF4 and GRIB2
+        nc_path = tmp_io_dir / "forcing_minus180.nc"
+        grb_path = tmp_io_dir / "forcing_minus180.grib2"
+        write_netcdf(nc_path, {"forcing_T": q_180}, sigma=model.sigma, lat=model.lat, lon=lon_180)
+        write_grib(
+            grb_path,
+            {"forcing_T": q_180},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=lon_180,
+            bits_per_value=24,
+        )
+
+        f_nc = model.read_forcing(nc_path)["forcing_T"]
+        assert f_nc is not None
+        peak_nc = float(model.lon[np.unravel_index(np.argmax(f_nc), f_nc.shape)[-1]])
+        assert peak_nc == pytest.approx(180.0)
+        np.testing.assert_allclose(f_nc, q_ref, rtol=1e-12, atol=1e-15)
+
+        f_grb = model.read_forcing(grb_path)["forcing_T"]
+        assert f_grb is not None
+        peak_grb = float(model.lon[np.unravel_index(np.argmax(f_grb), f_grb.shape)[-1]])
+        assert peak_grb == pytest.approx(180.0)
+        span = max(float(np.ptp(q_ref)), 1e-15)
+        assert float(np.max(np.abs(f_grb - q_ref))) / span < 1e-5
+
+
+def test_orient_fields_reversed_edge_wrapped_and_grib2_quantized_longitudes() -> None:
+    """orient_fields supports reversed E->W, (0, 360], -0.0, and GRIB2 microdegree-quantized longitudes."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=4) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        u_ref = bs_ref["u"]
+        ps_ref = bs_ref["ps"]
+
+        # 1. Reversed east-to-west [360 - dlon, ..., 0]
+        lon_rev_360 = model.lon[::-1].copy()
+        res_rev = model.orient_fields(
+            {
+                "fields": {"u": u_ref[:, :, ::-1], "ps": ps_ref[:, ::-1]},
+                "sigma": model.sigma,
+                "lat": model.lat,
+                "lon": lon_rev_360,
+            }
+        )
+        assert res_rev["u"].dtype == np.float64 and res_rev["u"].flags["C_CONTIGUOUS"]
+        assert res_rev["ps"].dtype == np.float64 and res_rev["ps"].flags["C_CONTIGUOUS"]
+        np.testing.assert_array_equal(res_rev["u"], u_ref)
+        np.testing.assert_array_equal(res_rev["ps"], ps_ref)
+
+        # 2. Reversed [-180, 180)
+        half = model.nlon // 2
+        lon_180 = np.roll(np.where(model.lon >= 180.0, model.lon - 360.0, model.lon), half)
+        lon_rev_180 = lon_180[::-1].copy()
+        u_rev_180 = np.roll(u_ref, half, axis=-1)[:, :, ::-1]
+        res_rev_180 = model.orient_fields(
+            {"fields": {"u": u_rev_180}, "sigma": model.sigma, "lat": model.lat, "lon": lon_rev_180}
+        )
+        np.testing.assert_array_equal(res_rev_180["u"], u_ref)
+
+        # 3. (0, 360] with 360.0 wrapping cleanly to 0.0 and -0.0 normalized
+        lon_0_360_closed = np.roll(model.lon, -1)
+        lon_0_360_closed[-1] = 360.0
+        res_closed = model.orient_fields(
+            {
+                "fields": {"u": np.roll(u_ref, -1, axis=-1)},
+                "sigma": model.sigma,
+                "lat": model.lat,
+                "lon": lon_0_360_closed,
+            }
+        )
+        np.testing.assert_array_equal(res_closed["u"], u_ref)
+
+        lon_neg_zero = model.lon.copy()
+        lon_neg_zero[0] = -0.0
+        res_neg_zero = model.orient_fields(
+            {"fields": {"u": u_ref}, "sigma": model.sigma, "lat": model.lat, "lon": lon_neg_zero}
+        )
+        np.testing.assert_array_equal(res_neg_zero["u"], u_ref)
+
+        # 4. GRIB2 quantization jitter (< 1e-3 deg), including -5e-4 wrapping near 0/360
+        jitter = np.linspace(-5e-4, 5e-4, model.nlon)
+        lon_quantized = np.roll(lon_180, 3) + jitter
+        u_quantized = np.roll(np.roll(u_ref, half, axis=-1), 3, axis=-1)
+        res_quantized = model.orient_fields(
+            {
+                "fields": {"u": u_quantized},
+                "sigma": model.sigma,
+                "lat": model.lat,
+                "lon": lon_quantized,
+            }
+        )
+        np.testing.assert_array_equal(res_quantized["u"], u_ref)
+
+
+def test_orient_fields_lon_none_is_noop_and_contiguous_float64() -> None:
+    """When lon is omitted or None, orient_fields leaves axis=-1 untouched and returns contiguous float64."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=4) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        u_rolled = np.roll(bs_ref["u"], 5, axis=-1).astype(np.float32)[:, :, ::-1]
+        ps_rolled = np.roll(bs_ref["ps"], 5, axis=-1).astype(np.float32)[:, ::-1]
+
+        out = model.orient_fields(
+            {"fields": {"u": u_rolled, "ps": ps_rolled}, "sigma": model.sigma, "lat": model.lat, "lon": None}
+        )
+        assert out["u"].dtype == np.float64 and out["u"].flags["C_CONTIGUOUS"]
+        assert out["ps"].dtype == np.float64 and out["ps"].flags["C_CONTIGUOUS"]
+        np.testing.assert_array_equal(out["u"], u_rolled.astype(np.float64))
+        np.testing.assert_array_equal(out["ps"], ps_rolled.astype(np.float64))
+
+
+def test_orient_fields_and_from_netcdf_reject_misaligned_and_invalid_longitudes(
+    tmp_io_dir: Path,
+) -> None:
+    """Misaligned, half-grid-shifted, non-finite, duplicate-seam, and wrong-shape longitudes raise ValueError."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=4) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        dlon = 360.0 / model.nlon
+        u = bs_ref["u"]
+
+        # Half-grid offset
+        lon_half = model.lon + 0.5 * dlon
+        with pytest.raises(ValueError, match="does not match model"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_half})
+
+        # Non-uniform / regional subset
+        lon_regional = np.linspace(-30.0, 30.0, model.nlon)
+        with pytest.raises(ValueError, match="does not match model"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_regional})
+
+        # Non-finite (NaN and Inf)
+        lon_nan = model.lon.copy()
+        lon_nan[3] = np.nan
+        with pytest.raises(ValueError, match="non-finite"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_nan})
+
+        lon_inf = model.lon.copy()
+        lon_inf[3] = np.inf
+        with pytest.raises(ValueError, match="non-finite"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_inf})
+
+        # Duplicate wrapped longitudes: -180 and +180 together
+        lon_dup_180 = np.linspace(-180.0, 180.0, model.nlon)
+        with pytest.raises(ValueError, match="duplicate wrapped longitudes"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_dup_180})
+
+        # Duplicate wrapped longitudes: 0 and 360 together
+        lon_dup_360 = np.linspace(0.0, 360.0, model.nlon)
+        with pytest.raises(ValueError, match="duplicate wrapped longitudes"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_dup_360})
+
+        # Length mismatch
+        with pytest.raises(ValueError, match="does not match model nlon"):
+            model.orient_fields({"fields": {"u": u}, "lon": model.lon[:-1]})
+
+        # Non-1D longitude array
+        with pytest.raises(ValueError, match="1D longitude coordinate"):
+            model.orient_fields({"fields": {"u": u}, "lon": model.lon.reshape(2, -1)})
+
+        # DryLBM.from_netcdf also fails fast on half-grid-offset files
+        bad_nc = tmp_io_dir / "half_grid_offset.nc"
+        write_netcdf(bad_nc, bs_ref, sigma=model.sigma, lat=model.lat, lon=lon_half)
+        with pytest.raises(ValueError, match="does not match model"):
+            DryLBM.from_netcdf(bad_nc, truncation=10)
 

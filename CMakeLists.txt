@@ -1,0 +1,265 @@
+cmake_minimum_required(VERSION 3.18...3.30)
+
+set(_openlbm_pyproject "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_openlbm_pyproject}")
+
+if(DEFINED SKBUILD_PROJECT_VERSION AND NOT "${SKBUILD_PROJECT_VERSION}" STREQUAL "")
+    set(OPENLBM_VERSION "${SKBUILD_PROJECT_VERSION}")
+else()
+    file(STRINGS "${_openlbm_pyproject}" _pyproject_lines ENCODING UTF-8)
+    set(_in_project_section FALSE)
+    set(OPENLBM_VERSION "")
+    foreach(_line IN LISTS _pyproject_lines)
+        if(_line MATCHES "^[ \t]*\\[project\\][ \t]*$")
+            set(_in_project_section TRUE)
+        elseif(_line MATCHES "^[ \t]*\\[")
+            set(_in_project_section FALSE)
+        elseif(_in_project_section AND _line MATCHES "^[ \t]*version[ \t]*=[ \t]*\"([^\"]+)\"")
+            set(OPENLBM_VERSION "${CMAKE_MATCH_1}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if("${OPENLBM_VERSION}" STREQUAL "")
+    message(FATAL_ERROR "Could not determine [project].version from ${_openlbm_pyproject}")
+endif()
+
+if(OPENLBM_VERSION MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?)")
+    set(_openlbm_cmake_version "${CMAKE_MATCH_1}")
+else()
+    message(FATAL_ERROR "OPENLBM_VERSION '${OPENLBM_VERSION}' does not start with a valid numeric version")
+endif()
+
+project(openlbm VERSION ${_openlbm_cmake_version} LANGUAGES CXX)
+
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
+endif()
+
+option(
+    OPENLBM_NATIVE_ARCH
+    "Enable native host CPU tuning (-march=native or -mcpu=native on GCC/Clang). Leave OFF for portable wheels."
+    OFF
+)
+
+option(
+    OPENLBM_BUILD_STATIC
+    "Build static library target openlbm_static (non-SKBUILD builds only)."
+    ON
+)
+
+find_package(OpenMP REQUIRED)
+
+set(_openlbm_sources
+    cpp/src/grid.cpp
+    cpp/src/spectral.cpp
+    cpp/src/operator.cpp
+    cpp/src/solver.cpp
+    cpp/src/c_api.cpp
+)
+
+set(_openlbm_version_header "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbm_version.hpp")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(_openlbm_version_content "#pragma once\n#ifndef OPENLBM_VERSION\n#define OPENLBM_VERSION \"${OPENLBM_VERSION}\"\n#endif\n")
+set(_openlbm_existing_version_content "")
+if(EXISTS "${_openlbm_version_header}")
+    file(READ "${_openlbm_version_header}" _openlbm_existing_version_content)
+endif()
+if(NOT "${_openlbm_existing_version_content}" STREQUAL "${_openlbm_version_content}")
+    file(WRITE "${_openlbm_version_header}" "${_openlbm_version_content}")
+endif()
+
+function(_openlbm_configure_library target_name)
+    target_compile_features(${target_name} PUBLIC cxx_std_20)
+    set_target_properties(${target_name} PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON
+    )
+
+    target_include_directories(${target_name}
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp/include>
+        PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    )
+
+    target_compile_definitions(${target_name}
+        PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
+            $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
+    )
+
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE
+            /W4
+            /fp:precise
+        )
+        if(OPENLBM_NATIVE_ARCH)
+            message(STATUS "OPENLBM_NATIVE_ARCH is ignored for MSVC; pass explicit /arch:* flags via CMAKE_CXX_FLAGS if desired.")
+        endif()
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(${target_name} PRIVATE
+            -Wall
+            -Wextra
+            -ffp-contract=fast
+            -fno-math-errno
+            -fno-trapping-math
+            $<$<CXX_COMPILER_ID:GNU>:-fcx-limited-range>
+        )
+        if(OPENLBM_NATIVE_ARCH)
+            string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_processor)
+            if(_openlbm_processor MATCHES "^(aarch64|arm64)")
+                target_compile_options(${target_name} PRIVATE -mcpu=native)
+            else()
+                target_compile_options(${target_name} PRIVATE -march=native)
+            endif()
+        endif()
+    endif()
+endfunction()
+
+add_library(openlbm SHARED ${_openlbm_sources})
+add_library(openlbm::openlbm ALIAS openlbm)
+_openlbm_configure_library(openlbm)
+target_compile_definitions(openlbm
+    PRIVATE
+        OPENLBM_EXPORTS
+        OPENLBM_BUILD_DLL
+)
+target_link_libraries(openlbm
+    PRIVATE
+        OpenMP::OpenMP_CXX
+)
+
+if(NOT SKBUILD AND OPENLBM_BUILD_STATIC)
+    add_library(openlbm_static STATIC ${_openlbm_sources})
+    add_library(openlbm::openlbm_static ALIAS openlbm_static)
+    _openlbm_configure_library(openlbm_static)
+    target_compile_definitions(openlbm_static
+        PUBLIC
+            OPENLBM_STATIC
+    )
+    target_link_libraries(openlbm_static
+        PUBLIC
+            OpenMP::OpenMP_CXX
+    )
+endif()
+
+if(SKBUILD)
+    install(TARGETS openlbm
+        LIBRARY DESTINATION openlbm
+        RUNTIME DESTINATION openlbm
+        ARCHIVE DESTINATION openlbm EXCLUDE_FROM_ALL
+    )
+else()
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    set(_openlbm_install_targets openlbm)
+    target_include_directories(openlbm
+        PUBLIC
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    )
+    if(TARGET openlbm_static)
+        list(APPEND _openlbm_install_targets openlbm_static)
+        target_include_directories(openlbm_static
+            PUBLIC
+                $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        )
+    endif()
+
+    install(TARGETS ${_openlbm_install_targets}
+        EXPORT openlbmTargets
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include/openlbm/"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/openlbm"
+        FILES_MATCHING PATTERN "*.hpp"
+    )
+
+    install(EXPORT openlbmTargets
+        FILE openlbmTargets.cmake
+        NAMESPACE openlbm::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/openlbm"
+    )
+
+    set(_openlbm_config_cmake "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbmConfig.cmake")
+    set(_openlbm_config_content
+        "include(CMakeFindDependencyMacro)\nfind_dependency(OpenMP)\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/openlbmTargets.cmake\")\n"
+    )
+    set(_openlbm_existing_config_content "")
+    if(EXISTS "${_openlbm_config_cmake}")
+        file(READ "${_openlbm_config_cmake}" _openlbm_existing_config_content)
+    endif()
+    if(NOT "${_openlbm_existing_config_content}" STREQUAL "${_openlbm_config_content}")
+        file(WRITE "${_openlbm_config_cmake}" "${_openlbm_config_content}")
+    endif()
+
+    set(_openlbm_config_version_cmake "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbmConfigVersion.cmake")
+    write_basic_package_version_file(
+        "${_openlbm_config_version_cmake}"
+        VERSION "${_openlbm_cmake_version}"
+        COMPATIBILITY SameMajorVersion
+    )
+
+    install(FILES
+        "${_openlbm_config_cmake}"
+        "${_openlbm_config_version_cmake}"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/openlbm"
+    )
+
+    include(CTest)
+    if(BUILD_TESTING)
+        function(_openlbm_add_cpp_test test_name source_file link_target)
+            if(NOT EXISTS "${source_file}")
+                return()
+            endif()
+            add_executable(${test_name} "${source_file}")
+            target_link_libraries(${test_name} PRIVATE ${link_target})
+            target_compile_features(${test_name} PRIVATE cxx_std_20)
+            set_target_properties(${test_name} PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+            )
+            if(MSVC)
+                target_compile_options(${test_name} PRIVATE /W4)
+            elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
+            endif()
+            if(WIN32 AND "${link_target}" STREQUAL "openlbm")
+                add_custom_command(TARGET ${test_name} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:openlbm>
+                        $<TARGET_FILE_DIR:${test_name}>
+                    COMMENT "Copying openlbm.dll to $<TARGET_FILE_DIR:${test_name}>"
+                )
+            endif()
+            add_test(NAME ${test_name} COMMAND ${test_name})
+        endfunction()
+
+        _openlbm_add_cpp_test(
+            cpp_grid_validation_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_grid_validation_test.cpp"
+            openlbm
+        )
+        _openlbm_add_cpp_test(
+            cpp_api_compat_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_api_compat_test.cpp"
+            openlbm
+        )
+        if(TARGET openlbm_static)
+            _openlbm_add_cpp_test(
+                cpp_api_compat_test_static
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_api_compat_test.cpp"
+                openlbm_static
+            )
+        endif()
+    endif()
+endif()
