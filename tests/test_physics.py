@@ -385,3 +385,107 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+@pytest.mark.parametrize("hdiff_order", [1, 2, 4])
+def test_momentum_hdiff_conserves_solid_body_rotation(hdiff_order: int) -> None:
+    """Verify n=1 solid-body rotation is undamped by momentum hdiff while n=T and scalar T are preserved."""
+    T_trunc = 21
+    nlev = 5
+    efold_sec = 86400.0
+    rate_T = 1.0 / efold_sec
+    zeros = np.zeros(nlev, dtype=np.float64)
+
+    with DryLBM(
+        truncation=T_trunc,
+        nlev=nlev,
+        hdiff_order=hdiff_order,
+        hdiff_efold_sec=efold_sec,
+        rayleigh_vor=zeros,
+        rayleigh_div=zeros,
+        newtonian_T=zeros,
+        pi_damping=0.0,
+    ) as model:
+        nm = model.nmodes
+        vor_off = 0
+        div_off = nlev * nm
+        T_off = 2 * nlev * nm
+
+        # Real-storage indices: m=0 has idx = n; m=1 has idx = (T+1) + 2*(n-1) for Re part
+        idx_m0_n1 = 1
+        idx_m0_n2 = 2
+        idx_m0_nT = T_trunc
+        idx_m1_n1_re = T_trunc + 1
+
+        ref_n2 = float(T_trunc * (T_trunc + 1))
+        ratio_1 = 2.0 / ref_n2
+        ratio_2 = 6.0 / ref_n2
+        expected_mom_n2 = rate_T * (ratio_2**hdiff_order - ratio_1**hdiff_order) / (1.0 - ratio_1**hdiff_order)
+        expected_T_n1 = rate_T * (ratio_1**hdiff_order)
+
+        def diag_rate(field_offset: int, mode_idx: int) -> float:
+            x = np.zeros(model.state_size, dtype=np.float64)
+            pos = field_offset + mode_idx  # level k = 0
+            x[pos] = 1.0
+            Lx = model.apply_operator(x)
+            return float(-Lx[pos])
+
+        # Check both resting fast-path (is_rest=True) and general 3D/zonal path (is_rest=False with zero wind)
+        for use_general_path in (False, True):
+            if use_general_path:
+                shape3 = (nlev, model.nlat, model.nlon)
+                shape2 = (model.nlat, model.nlon)
+                model.set_basic_state(
+                    u=np.zeros(shape3, dtype=np.float64),
+                    v=np.zeros(shape3, dtype=np.float64),
+                    T=np.full(shape3, 280.0, dtype=np.float64),
+                    ps=np.full(shape2, 101325.0, dtype=np.float64),
+                )
+            else:
+                model.set_basic_state_rest()
+
+            # Solid-body rotation (n=1, both m=0 and m=1) must have zero momentum hyper-diffusion
+            assert abs(diag_rate(vor_off, idx_m0_n1)) < 1e-18
+            assert abs(diag_rate(div_off, idx_m0_n1)) < 1e-18
+            assert abs(diag_rate(vor_off, idx_m1_n1_re)) < 1e-18
+            assert abs(diag_rate(div_off, idx_m1_n1_re)) < 1e-18
+
+            # n=2 momentum rate must match (ratio_2^p - ratio_1^p) / (1 - ratio_1^p) * rate_T
+            assert diag_rate(vor_off, idx_m0_n2) == pytest.approx(expected_mom_n2, rel=1e-11, abs=1e-18)
+            assert diag_rate(div_off, idx_m0_n2) == pytest.approx(expected_mom_n2, rel=1e-11, abs=1e-18)
+
+            # Truncation wavenumber n=T momentum rate must still equal rate_T = 1 / hdiff_efold_sec
+            assert diag_rate(vor_off, idx_m0_nT) == pytest.approx(rate_T, rel=1e-11, abs=1e-18)
+            assert diag_rate(div_off, idx_m0_nT) == pytest.approx(rate_T, rel=1e-11, abs=1e-18)
+
+            # Scalar temperature hyper-diffusion at n=1 and n=T must remain unchanged
+            assert diag_rate(T_off, idx_m0_n1) == pytest.approx(expected_T_n1, rel=1e-11, abs=1e-18)
+            assert diag_rate(T_off, idx_m0_nT) == pytest.approx(rate_T, rel=1e-11, abs=1e-18)
+
+
+@pytest.mark.parametrize("use_zonal_jet", [False, True])
+def test_preconditioner_stability_with_zero_rayleigh_vor(use_zonal_jet: bool) -> None:
+    """Verify preconditioner and steady solver stay finite and converge when rayleigh_vor is zero."""
+    nlev = 5
+    with DryLBM(
+        truncation=10,
+        nlev=nlev,
+        rayleigh_vor=np.zeros(nlev, dtype=np.float64),
+    ) as model:
+        if use_zonal_jet:
+            bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=15.0)
+            model.set_basic_state(**bs)
+        else:
+            model.set_basic_state_rest()
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-6, max_iter=400, restart=50, solver=SolverType.GMRES
+        )
+
+        assert np.all(np.isfinite(x_spec)), "Steady solution contains non-finite values with rayleigh_vor=0"
+        assert info.converged, f"GMRES with rayleigh_vor=0 (jet={use_zonal_jet}) did not converge: {info}"
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-5, f"Steady residual too high with rayleigh_vor=0: {true_res:.3e}"
+

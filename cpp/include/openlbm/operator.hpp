@@ -60,8 +60,15 @@ public:
      */
     void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
-    /** Precomputed hyper-diffusion rate [s^-1] for total wavenumber n = 0..T. */
+    /** Precomputed scalar hyper-diffusion rate [s^-1] for total wavenumber n = 0..T. */
     const std::vector<double>& hdiff_rate() const noexcept { return hdiff_rate_; }
+
+    /**
+     * Precomputed momentum (vorticity/divergence) hyper-diffusion rate [s^-1]
+     * for total wavenumber n = 0..T, with the n = 1 solid-body rotation eigenvalue
+     * (2/a^2)^p subtracted so solid-body rotation is undamped.
+     */
+    const std::vector<double>& hdiff_rate_mom() const noexcept { return hdiff_rate_mom_; }
 
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
@@ -77,8 +84,10 @@ private:
     Config cfg_;
     const BasicState* bs_ = nullptr;
 
-    // Hyper-diffusion damping rate nu * (n(n+1)/a^2)^p for n = 0..T [s^-1]
+    // Scalar hyper-diffusion damping rate nu * (n(n+1)/a^2)^p for n = 0..T [s^-1]
     std::vector<double> hdiff_rate_;
+    // Momentum (vor/div) hyper-diffusion rate with n=1 solid-body rotation eigenvalue subtracted [s^-1]
+    std::vector<double> hdiff_rate_mom_;
 
     // Linearized static-stability + adiabatic conversion matrix C_gw [nlev x nlev]
     // in user level order: (dT/dt)_gw = C_gw * D

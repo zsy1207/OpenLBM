@@ -33,6 +33,7 @@ LinearOperator::LinearOperator(
     pi0_damping_ = (cfg_.pi_damping > 1e-12) ? cfg_.pi_damping : 1e-6;
 
     hdiff_rate_.assign(static_cast<std::size_t>(T + 1), 0.0);
+    hdiff_rate_mom_.assign(static_cast<std::size_t>(T + 1), 0.0);
     if (cfg_.hdiff_efold_sec > 0.0 && cfg_.hdiff_order >= 1 && T >= 1) {
         const double ref_n2 = static_cast<double>(T) * static_cast<double>(T + 1);
         const double rate_T = 1.0 / cfg_.hdiff_efold_sec;
@@ -40,6 +41,17 @@ LinearOperator::LinearOperator(
             const double ratio =
                 (static_cast<double>(n) * static_cast<double>(n + 1)) / ref_n2;
             hdiff_rate_[n] = rate_T * std::pow(ratio, cfg_.hdiff_order);
+        }
+        if (T >= 2) {
+            const double ratio_1 = 2.0 / ref_n2;
+            const double pow_1 = std::pow(ratio_1, cfg_.hdiff_order);
+            const double inv_denom = 1.0 / (1.0 - pow_1);
+            for (int n = 2; n <= T; ++n) {
+                const double ratio =
+                    (static_cast<double>(n) * static_cast<double>(n + 1)) / ref_n2;
+                hdiff_rate_mom_[n] =
+                    rate_T * (std::pow(ratio, cfg_.hdiff_order) - pow_1) * inv_denom;
+            }
         }
     }
 
@@ -165,11 +177,12 @@ void LinearOperator::build_gw_matrices() {
     for (int n = 0; n <= T; ++n) {
         double* M = gw_mat_.data() + static_cast<std::size_t>(n) * dim * dim;
         const double lam = grid_.lap[n];  // -n*(n+1)/a^2 <= 0
-        const double hd = hdiff_rate_[n];
+        const double hd_mom = hdiff_rate_mom_[n];
+        const double hd_T = hdiff_rate_[n];
 
         // D_k rows (0..K-1)
         for (int k = 0; k < K; ++k) {
-            const double rate = cfg_.rayleigh_div[k] + hd;
+            const double rate = cfg_.rayleigh_div[k] + hd_mom;
             M[k * dim + k] = (n == 0) ? safe_neg_diag(rate) : -rate;
             if (n >= 1) {
                 for (int l = 0; l < K; ++l) {
@@ -182,7 +195,7 @@ void LinearOperator::build_gw_matrices() {
 
         // T_k rows (K..2K-1)
         for (int k = 0; k < K; ++k) {
-            const double rate = cfg_.newtonian_T[k] + hd;
+            const double rate = cfg_.newtonian_T[k] + hd_T;
             M[(K + k) * dim + (K + k)] = (n == 0) ? safe_neg_diag(rate) : -rate;
             if (n >= 1) {
                 for (int l = 0; l < K; ++l) {
@@ -448,7 +461,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double cm = cor_minus_[cidx];
                     const double cp = cor_plus_[cidx];
                     const double lam = grid_.lap[n];
-                    const double hd = hdiff_rate_[n];
+                    const double hd_mom = hdiff_rate_mom_[n];
+                    const double hd_T = hdiff_rate_[n];
                     const double pi_val = x_pi[n];
 
                     double dpi = -cfg_.pi_damping * pi_val;
@@ -458,8 +472,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                         const double xd = x_div[row + n];
                         dpi -= grid_.dsigma[k] * xd;
 
-                        double cv = -(cfg_.rayleigh_vor[k] + hd) * xv;
-                        double cd = -(cfg_.rayleigh_div[k] + hd) * xd;
+                        double cv = -(cfg_.rayleigh_vor[k] + hd_mom) * xv;
+                        double cd = -(cfg_.rayleigh_div[k] + hd_mom) * xd;
                         if (cm != 0.0) {
                             cv -= cm * x_div[row + (n - 1)];
                             cd += cm * x_vor[row + (n - 1)];
@@ -477,7 +491,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                         }
                         y_div[row + n] = cd - lam * (phi + grid_.r_gas * bs_->T0[k] * pi_val);
 
-                        double dT = -(cfg_.newtonian_T[k] + hd) * x_T[row + n];
+                        double dT = -(cfg_.newtonian_T[k] + hd_T) * x_T[row + n];
                         const double* __restrict__ Ck = C_gw_.data() + static_cast<std::size_t>(k) * K;
                         for (int l = 0; l < K; ++l) {
                             dT += Ck[l] * x_div[static_cast<std::size_t>(l) * nmodes + n];
@@ -494,7 +508,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double cm = cor_minus_[cidx];
                     const double cp = cor_plus_[cidx];
                     const double lam = grid_.lap[n];
-                    const double hd = hdiff_rate_[n];
+                    const double hd_mom = hdiff_rate_mom_[n];
+                    const double hd_T = hdiff_rate_[n];
                     const double pi_r = x_pi[ridx];
                     const double pi_i = x_pi[ridx + 1];
 
@@ -510,8 +525,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                         dpi_r -= grid_.dsigma[k] * xdr;
                         dpi_i -= grid_.dsigma[k] * xdi;
 
-                        const double rv = -(cfg_.rayleigh_vor[k] + hd);
-                        const double rd = -(cfg_.rayleigh_div[k] + hd);
+                        const double rv = -(cfg_.rayleigh_vor[k] + hd_mom);
+                        const double rd = -(cfg_.rayleigh_div[k] + hd_mom);
                         double cvr = rv * xvr - beta * xvi;
                         double cvi = rv * xvi + beta * xvr;
                         double cdr = rd * xdr - beta * xdi;
@@ -546,7 +561,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                         y_div[row + ridx] = cdr - lam * (phi_r + rT0 * pi_r);
                         y_div[row + ridx + 1] = cdi - lam * (phi_i + rT0 * pi_i);
 
-                        const double rt = -(cfg_.newtonian_T[k] + hd);
+                        const double rt = -(cfg_.newtonian_T[k] + hd_T);
                         double dTr = rt * x_T[row + ridx];
                         double dTi = rt * x_T[row + ridx + 1];
                         const double* __restrict__ Ck = C_gw_.data() + static_cast<std::size_t>(k) * K;
@@ -811,7 +826,8 @@ void LinearOperator::apply(const double* x, double* y) const {
             for (int n = m; n <= T; ++n) {
                 const int ridx0 = grid_.real_idx(m, n);
                 const double lam = grid_.lap[n];
-                const double hd = hdiff_rate_[n];
+                const double hd_mom = hdiff_rate_mom_[n];
+                const double hd_T = hdiff_rate_[n];
 
                 for (int c = 0; c < ncomp; ++c) {
                     const int idx = ridx0 + c;
@@ -822,7 +838,7 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                     for (int k = 0; k < K; ++k) {
                         const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
-                        y_vor[off] -= (cfg_.rayleigh_vor[k] + hd) * x_vor[off];
+                        y_vor[off] -= (cfg_.rayleigh_vor[k] + hd_mom) * x_vor[off];
 
                         double phi = 0.0;
                         const double* __restrict__ Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
@@ -830,9 +846,9 @@ void LinearOperator::apply(const double* x, double* y) const {
                             phi += Gk[l] * x_T[static_cast<std::size_t>(l) * nmodes + idx];
                         }
                         y_div[off] += -lam * (ke_spec[off] + phi + grid_.r_gas * bs_->T0[k] * pi_val)
-                                      - (cfg_.rayleigh_div[k] + hd) * x_div[off];
+                                      - (cfg_.rayleigh_div[k] + hd_mom) * x_div[off];
 
-                        y_T[off] -= (cfg_.newtonian_T[k] + hd) * x_T[off];
+                        y_T[off] -= (cfg_.newtonian_T[k] + hd_T) * x_T[off];
                     }
                 }
             }
@@ -875,7 +891,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
             const int ncomp = (m == 0) ? 1 : 2;
             for (int n = m; n <= T; ++n) {
                 const int ridx0 = grid_.real_idx(m, n);
-                const double hd = hdiff_rate_[n];
+                const double hd_mom = hdiff_rate_mom_[n];
                 const double* M = gw_mat_.data() + static_cast<std::size_t>(n) * dim * dim;
 
                 for (int c = 0; c < ncomp; ++c) {
@@ -884,7 +900,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                         const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
                         y_vor[off] = (n == 0)
                             ? (safe_neg_diag(cfg_.rayleigh_vor[k]) * x_vor[off])
-                            : (-(cfg_.rayleigh_vor[k] + hd) * x_vor[off]);
+                            : (-(cfg_.rayleigh_vor[k] + hd_mom) * x_vor[off]);
                         xv[k] = x_div[off];
                         xv[K + k] = x_T[off];
                     }
@@ -1045,14 +1061,15 @@ void LinearOperator::build_coriolis_preconditioner() {
     }
 
     auto vor_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.rayleigh_vor[k] + hdiff_rate_[n]);
+        const double rate = cfg_.rayleigh_vor[k] + hdiff_rate_mom_[n];
+        const double re = (m == 0) ? safe_neg_diag(rate) : -rate;
         const double im = (m > 0)
             ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
             : 0.0;
         return cdouble(re, im);
     };
     auto div_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.rayleigh_div[k] + hdiff_rate_[n]);
+        const double re = -(cfg_.rayleigh_div[k] + hdiff_rate_mom_[n]);
         const double im = (m > 0)
             ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
             : 0.0;
@@ -1134,7 +1151,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                         const int nj = m + j;
                         const double om_ij = M_om[i * Nm + j];
                         const double be_ij = M_be[i * Nm + j];
-                        const double re_v = (i == j) ? -(cfg_.rayleigh_vor[k] + hdiff_rate_[ni]) : 0.0;
+                        const double re_v = (i == j) ? -(cfg_.rayleigh_vor[k] + hdiff_rate_mom_[ni]) : 0.0;
                         const double im_v = -md * (om_ij + be_ij * grid_.inv_lap[nj]);
                         Lvor[i * Nm + j] = cdouble(re_v, im_v);
 
@@ -1183,7 +1200,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                             const double cmj = cor_minus_[cj];
                             const double cpj = cor_plus_[cj];
                             cdouble val(
-                                (i == j) ? -(cfg_.rayleigh_div[k] + hdiff_rate_[ni]) : 0.0,
+                                (i == j) ? -(cfg_.rayleigh_div[k] + hdiff_rate_mom_[ni]) : 0.0,
                                 ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm + j]
                             );
                             // (C_dv * V_inv * C_vd)[i, j]:
@@ -1318,7 +1335,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                 //   D_n block: diag(div_diag) + lam * G * diag(inv_T) * C_gw
                 for (int k = 0; k < K; ++k) {
                     if (use_zonal_adv_precond_ && m >= 1) {
-                        const double re = -(cfg_.rayleigh_div[k] + hdiff_rate_[n]);
+                        const double re = -(cfg_.rayleigh_div[k] + hdiff_rate_mom_[n]);
                         const double im = cor_beta_[cidx]
                             - static_cast<double>(m) * div_omega_diag[static_cast<std::size_t>(k) * Nm + (n - m)];
                         Bmat[k * B + k] = cdouble(re, im);
@@ -1451,7 +1468,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     z_pi[0] = r_pi[0] / (-pi0_damping_);
 
     auto vor_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.rayleigh_vor[k] + hdiff_rate_[n]);
+        const double rate = cfg_.rayleigh_vor[k] + hdiff_rate_mom_[n];
+        const double re = (m == 0) ? safe_neg_diag(rate) : -rate;
         const double im = (m > 0)
             ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
             : 0.0;
@@ -1784,7 +1802,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
         for (int m = 0; m <= T; ++m) {
             for (int n = m; n <= T; ++n) {
                 const int ridx0 = grid_.real_idx(m, n);
-                const double hd = hdiff_rate_[n];
+                const double hd_mom = hdiff_rate_mom_[n];
                 const double* LU = imex_lu_.data() + static_cast<std::size_t>(n) * dim * dim;
                 const int* piv = imex_piv_.data() + static_cast<std::size_t>(n) * dim;
                 const int ncomp = (m == 0) ? 1 : 2;
@@ -1795,7 +1813,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                         const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
                         const double rate = (n == 0)
                             ? -safe_neg_diag(cfg_.rayleigh_vor[k])
-                            : (cfg_.rayleigh_vor[k] + hd);
+                            : (cfg_.rayleigh_vor[k] + hd_mom);
                         x_vor[off] = r_vor[off] / (1.0 + alpha * rate);
 
                         buf[k] = r_div[off];
@@ -1822,7 +1840,7 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
     std::size_t bytes = sizeof(*this)
-        + vbytes(hdiff_rate_) + vbytes(C_gw_)
+        + vbytes(hdiff_rate_) + vbytes(hdiff_rate_mom_) + vbytes(C_gw_)
         + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_)
         + vbytes(gw_mat_) + vbytes(imex_lu_) + vbytes(imex_piv_)
         + vbytes(btd_lu_) + vbytes(btd_piv_) + vbytes(btd_sub_) + vbytes(btd_sup_)
