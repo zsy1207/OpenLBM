@@ -13,6 +13,10 @@ Covers:
 
 from __future__ import annotations
 
+from pathlib import Path
+import shutil
+import subprocess
+
 import numpy as np
 import pytest
 
@@ -387,8 +391,87 @@ def test_openmp_thread_determinism() -> None:
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
 
 
+@pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf])
+def test_nonfinite_inputs_rejected_with_field_name_and_count(bad_val: float) -> None:
+    """Reject NaN/Inf inputs early in solve_steady, integrate, set_basic_state, and init."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+
+        # 1 non-finite entry in solve_steady forcing_T
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        Q[0, 0, 0] = bad_val
+        with pytest.raises(ValueError, match=r"forcing_T.*1 non-finite"):
+            model.solve_steady(forcing_T=Q, max_iter=5)
+
+        # 3 non-finite entries in integrate forcing_T
+        Q_multi = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        Q_multi[0, 0, 0] = bad_val
+        Q_multi[1, 2, 3] = np.nan
+        Q_multi[2, 1, 0] = np.inf
+        with pytest.raises(ValueError, match=r"forcing_T.*3 non-finite"):
+            model.integrate(forcing_T=Q_multi, dt=1800.0, nsteps=3)
+
+        # Non-finite entry in set_basic_state
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        bs["u"][0, 1, 2] = bad_val
+        with pytest.raises(ValueError, match=r"'u'.*1 non-finite"):
+            model.set_basic_state(**bs)
+
+        # Non-finite entry in integrate_spec x0_spec
+        x0 = np.zeros(model.state_size, dtype=np.float64)
+        x0[0] = bad_val
+        x0[5] = bad_val
+        with pytest.raises(ValueError, match=r"x0_spec.*2 non-finite"):
+            model.integrate_spec(x0_spec=x0, dt=1800.0, nsteps=2)
+
+    # Non-finite entry in DryLBM.__init__ sigma
+    bad_sigma = np.linspace(0.9, 0.1, 5)
+    bad_sigma[2] = bad_val
+    with pytest.raises(ValueError, match=r"sigma.*1 non-finite"):
+        DryLBM(truncation=10, nlev=5, sigma=bad_sigma)
+
+
+def test_shape_mismatch_names_offending_field() -> None:
+    """Shape validation errors identify the offending argument name."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        with pytest.raises(ValueError, match=r"forcing_T"):
+            model.solve_steady(forcing_T=np.zeros((2, 2), dtype=np.float64))
+
+
+@pytest.mark.parametrize("bad_dt", [np.nan, np.inf, -np.inf])
+def test_integrate_rejects_nonfinite_dt(bad_dt: float) -> None:
+    """C++ integrate_time rejects NaN and Inf time steps."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        with pytest.raises(RuntimeError, match=r"dt must be finite"):
+            model.integrate(forcing_T=Q, dt=bad_dt, nsteps=2)
+
+
+def test_unstable_time_integration_reports_not_converged() -> None:
+    """Unstable RK4 integration that blows up to NaN/Inf must report info.converged is False."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_spec = model.state_grid_to_spec(T=Q)
+
+        # Violate explicit RK4 CFL severely so state overflows to Inf/NaN from finite inputs
+        x_spec, info_spec = model.integrate_spec(
+            f_spec=f_spec, dt=1e6, nsteps=40, scheme=TimeScheme.RK4
+        )
+        assert not np.all(np.isfinite(x_spec)) or not np.isfinite(info_spec.rel_residual)
+        assert info_spec.converged is False
+
+        res_grid = model.integrate(
+            forcing_T=Q, dt=1e6, nsteps=40, scheme=TimeScheme.RK4
+        )
+        assert not np.all(np.isfinite(res_grid["T"])) or not np.isfinite(res_grid["info"].rel_residual)
+        assert res_grid["info"].converged is False
+
+
 def test_preconditioner_memory_and_convergence_t42l20() -> None:
-    """Verify capped Schur cutoff + compact BTD memory footprint and GMRES convergence at T42L20."""
+    """Verify adaptive Schur cutoff + compact BTD memory footprint and GMRES convergence at T42L20."""
     mib = 1024 * 1024
     with DryLBM(truncation=42, nlev=20) as model:
         model.set_basic_state_rest()
@@ -399,7 +482,7 @@ def test_preconditioner_memory_and_convergence_t42l20() -> None:
         mem_nonrest = model.memory_bytes
 
         # Uncapped m_schur=T at T42L20 exceeds ~140 MiB total handle memory;
-        # capped m_schur=10 with compact BTD stays well under 115 MiB.
+        # adaptive cutoff (m_schur=10) with compact BTD stays well under 115 MiB.
         assert mem_nonrest > mem_rest
         assert mem_nonrest < 115 * mib, (
             f"T42L20 non-resting memory_bytes too large: {mem_nonrest / mib:.2f} MiB (expected < 115 MiB)"
@@ -422,4 +505,209 @@ def test_preconditioner_memory_and_convergence_t42l20() -> None:
             f"T42L20 resting memory_bytes did not shrink as expected: "
             f"{mem_nonrest / mib:.2f} MiB -> {mem_rest_after / mib:.2f} MiB"
         )
+
+
+@pytest.mark.parametrize("wavenumber_m", [11, 15])
+def test_high_m_strong_jet_convergence_t21l5(wavenumber_m: int) -> None:
+    """Adaptive cutoff keeps full Schur at T21L5 so high-m strong-jet forcings converge quickly."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=60.0)
+        model.set_basic_state(**bs)
+
+        lat_rad = np.deg2rad(model.lat)[:, None]
+        lon_rad = np.deg2rad(model.lon)[None, :]
+        vert = np.sin(np.pi * model.sigma)[:, None, None]
+        merid = np.exp(-((model.lat[:, None] - 30.0) / 18.0) ** 2) * (np.cos(lat_rad) ** 2)
+        Q = (1.5 / 86400.0) * vert * merid * np.cos(wavenumber_m * lon_rad)
+
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-8, max_iter=200, restart=50, solver=SolverType.GMRES
+        )
+        assert info.converged, f"T21L5 m={wavenumber_m} 60 m/s jet did not converge: {info}"
+        assert info.iterations <= 40, (
+            f"T21L5 m={wavenumber_m} 60 m/s jet took {info.iterations} iterations "
+            f"(expected <= 40 with adaptive full Schur)"
+        )
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-7, f"T21L5 m={wavenumber_m} true residual too high: {true_res:.3e}"
+
+
+def test_preconditioner_concurrent_host_threads_cpp(tmp_path: Path) -> None:
+    """Verify concurrent host std::threads on the same const LinearOperator do not alias scratch."""
+    cxx = shutil.which("g++")
+    if cxx is None:
+        pytest.skip("g++ not available")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    lib_path = repo_root / "build" / "libopenlbm.so"
+    if not lib_path.exists():
+        pytest.skip(f"shared library not found at {lib_path}")
+
+    src_path = tmp_path / "test_precond_concurrency.cpp"
+    bin_path = tmp_path / "test_precond_concurrency"
+    src_path.write_text(
+        r"""
+#include <atomic>
+#include <barrier>
+#include <cmath>
+#include <iostream>
+#include <random>
+#include <thread>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "openlbm/grid.hpp"
+#include "openlbm/operator.hpp"
+#include "openlbm/spectral.hpp"
+#include "openlbm/state.hpp"
+
+using namespace openlbm;
+
+static int run_case(int schur_max_m, int expected_cutoff) {
+    Config cfg = Config::make_default(21, 5);
+    cfg.precond_schur_max_m = schur_max_m;
+    Grid g = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.empty() ? nullptr : cfg.sigma.data(),
+        cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+    SpectralTransform spec(g);
+
+    BasicState bs;
+    bs.allocate(g);
+    bs.is_rest = false;
+    const int K = g.nlev, nlat = g.nlat, nlon = g.nlon, n2d = nlat * nlon;
+    for (int k = 0; k < K; ++k) {
+        bs.T0[k] = 250.0 + 30.0 * g.sigma[k];
+        const double vert = std::sin(M_PI * g.sigma[k]);
+        for (int j = 0; j < nlat; ++j) {
+            const double lat = g.lat_rad[j];
+            const double lat_deg = lat * 180.0 / M_PI;
+            const double uval = 40.0 * vert * std::exp(-std::pow((lat_deg - 35.0) / 15.0, 2)) * std::cos(lat);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(k) * n2d + j * nlon + i;
+                bs.u[idx] = uval;
+                bs.v[idx] = 0.0;
+                bs.T[idx] = bs.T0[k];
+                bs.T_anom[idx] = 0.0;
+            }
+        }
+    }
+    std::fill(bs.ps.begin(), bs.ps.end(), 100000.0);
+    std::fill(bs.pi.begin(), bs.pi.end(), 0.0);
+    bs.ps0 = 100000.0;
+    std::vector<double> vor_s(g.nmodes), div_s(g.nmodes);
+    for (int k = 0; k < K; ++k) {
+        double om_sum = 0.0;
+        for (int j = 0; j < nlat; ++j) {
+            om_sum += 0.5 * g.weights[j] * bs.u[static_cast<std::size_t>(k) * n2d + j * nlon]
+                      / (g.radius * std::cos(g.lat_rad[j]));
+        }
+        bs.omega_bar[k] = om_sum;
+        spec.uv_to_vordiv_2d(
+            bs.u.data() + static_cast<std::size_t>(k) * n2d,
+            bs.v.data() + static_cast<std::size_t>(k) * n2d,
+            vor_s.data(), div_s.data()
+        );
+        spec.s2g_2d(vor_s.data(), bs.vor.data() + static_cast<std::size_t>(k) * n2d);
+        spec.s2g_2d(div_s.data(), bs.div.data() + static_cast<std::size_t>(k) * n2d);
+        for (int j = 0; j < nlat; ++j) {
+            const double f = 2.0 * g.omega * std::sin(g.lat_rad[j]);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(k) * n2d + j * nlon + i;
+                bs.abs_vor[idx] = f + bs.vor[idx];
+            }
+        }
+    }
+
+    LinearOperator op(g, spec, cfg);
+    op.set_basic_state(bs);
+    if (op.schur_cutoff() != expected_cutoff) {
+        std::cerr << "Unexpected schur_cutoff: " << op.schur_cutoff()
+                  << " != " << expected_cutoff << "\n";
+        return 1;
+    }
+
+    constexpr int n_threads = 2;
+    constexpr int n_iters = 60;
+    std::vector<State> rhs_list(n_threads, State(g));
+    std::vector<State> ref_list(n_threads, State(g));
+    for (int t = 0; t < n_threads; ++t) {
+        std::mt19937_64 rng(12345 + t * 997);
+        std::uniform_real_distribution<double> dist(-1.0, 1.0);
+        for (double& v : rhs_list[t].data) v = dist(rng);
+#ifdef _OPENMP
+        omp_set_num_threads(1);
+#endif
+        op.apply_preconditioner(rhs_list[t], ref_list[t]);
+    }
+
+    std::barrier sync_point(n_threads);
+    std::atomic<int> mismatches{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < n_threads; ++t) {
+        workers.emplace_back([&, t]() {
+#ifdef _OPENMP
+            omp_set_num_threads(1);
+#endif
+            State out(g);
+            double ref_norm = 0.0;
+            for (double v : ref_list[t].data) ref_norm += v * v;
+            ref_norm = std::sqrt(ref_norm);
+
+            for (int iter = 0; iter < n_iters; ++iter) {
+                sync_point.arrive_and_wait();
+                op.apply_preconditioner(rhs_list[t], out);
+                double diff2 = 0.0;
+                for (std::size_t i = 0; i < out.size(); ++i) {
+                    const double d = out.data[i] - ref_list[t].data[i];
+                    diff2 += d * d;
+                }
+                const double rel = std::sqrt(diff2) / (ref_norm + 1e-30);
+                if (rel > 1e-13 || !std::isfinite(rel)) {
+                    mismatches.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    if (mismatches.load() != 0) {
+        std::cerr << "Concurrency mismatches for schur_max_m=" << schur_max_m
+                  << ": " << mismatches.load() << "/120\n";
+        return 1;
+    }
+    return 0;
+}
+
+int main() {
+    if (run_case(-1, 21) != 0) return 1;
+    if (run_case(10, 10) != 0) return 1;
+    if (run_case(0, 0) != 0) return 1;
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        "-pthread",
+        f"-I{repo_root / 'cpp' / 'include'}",
+        str(src_path),
+        str(lib_path),
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(bin_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Failed to compile C++ concurrency test:\n{comp.stderr}"
+
+    run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False, timeout=60)
+    assert run.returncode == 0, f"C++ concurrency test failed:\n{run.stdout}\n{run.stderr}"
 

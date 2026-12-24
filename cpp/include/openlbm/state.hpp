@@ -33,6 +33,12 @@ struct Config {
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
 
+    // Preconditioner Schur-complement wavenumber cutoff for non-resting basic states:
+    //   < 0 : adaptive (full Schur when full Schur LU fits in default budget, else capped at min(T, 10))
+    //   = 0 : disable Schur LU (use Thomas block-tridiagonal for all m)
+    //   > 0 : explicit cutoff min(T, precond_schur_max_m) (set >= T for forced full Schur)
+    int precond_schur_max_m = -1;
+
     static Config make_default(int truncation, int nlev);
 };
 

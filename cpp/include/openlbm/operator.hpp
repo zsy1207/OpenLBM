@@ -3,6 +3,8 @@
 
 #include <complex>
 #include <cstddef>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "openlbm/grid.hpp"
@@ -44,6 +46,10 @@ public:
     /**
      * Apply exact Coriolis-coupled block-tridiagonal spectral preconditioner z = M^{-1} r
      * for the matrix-free Krylov steady solver (L(x) = -f).
+     *
+     * Thread-safety: safe for concurrent calls from multiple host threads on the same
+     * const LinearOperator (each invocation leases an exclusive scratch workspace from
+     * an internal pool). Callers must not invoke set_basic_state() concurrently.
      */
     void apply_preconditioner(const double* r, double* z) const;
     void apply_preconditioner(const State& r, State& z) const;
@@ -65,6 +71,9 @@ public:
 
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
+
+    /** Active Schur-complement wavenumber cutoff m_schur_ (0 for resting or pure Thomas). */
+    int schur_cutoff() const noexcept { return m_schur_; }
 
     /** Approximate heap memory footprint in bytes. */
     std::size_t memory_bytes() const noexcept;
@@ -94,7 +103,6 @@ private:
 
     // Non-singular gauge damping rate for n=0 mode of pi (and safe fallback for vor/div n=0)
     double pi0_damping_ = 1e-6;
-    double omega_bar_mean_ = 0.0;
 
     // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
     // used by apply_linear_gw and solve_imex_step.
@@ -140,10 +148,14 @@ private:
     // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
     std::vector<double> CTv_im_;
 
-    // Exact (D, pi) Schur-complement LU in complex<float> for low planetary wavenumbers
-    // m = 1..m_schur_ (capped at std::min(T, 10) for non-resting basic states; 0 for resting).
+    // Exact (D, pi) Schur-complement LU in complex<float> for zonal wavenumbers m = 1..m_schur_
+    // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
+    // When cfg_.precond_schur_max_m < 0 (adaptive default), uses full Schur (m_schur_ = T)
+    // whenever total Schur LU storage fits within kDefaultSchurFullBudgetBytes, and caps
+    // at std::min(T, kDefaultCappedSchurM) at high resolutions (e.g., T42L20, T63L20).
     using cfloat = std::complex<float>;
-    static constexpr int kMaxSchurM = 10;
+    static constexpr int kDefaultCappedSchurM = 10;
+    static constexpr std::size_t kDefaultSchurFullBudgetBytes = 48ULL * 1024ULL * 1024ULL;
     int m_schur_ = 0;
     std::vector<std::size_t> schur_mat_offset_;  // length m_schur_ + 2 (in units of cfloat, per m)
     std::vector<std::size_t> schur_piv_offset_;  // length m_schur_ + 2 (in units of int, per m)
@@ -162,8 +174,10 @@ private:
     };
     mutable ApplyWorkspace ws_;
 
-    // Preallocated per-thread scratch workspace for apply_preconditioner()
-    // (zero heap allocations inside #pragma omp parallel after initialization)
+    // Reusable per-invocation scratch workspaces for apply_preconditioner().
+    // Each call leases an exclusive PrecondWorkspace from precond_ws_pool_ so concurrent
+    // host threads never alias scratch buffers, while steady-state calls perform zero
+    // heap allocations inside #pragma omp parallel.
     struct PrecondThreadWorkspace {
         std::vector<cdouble> y_chain;
         std::vector<cdouble> tmp_x;
@@ -181,20 +195,16 @@ private:
         bool with_zonal = false;
         bool with_schur = false;
     };
-    mutable PrecondWorkspace precond_ws_;
+    mutable std::mutex precond_ws_pool_mutex_;
+    mutable std::vector<std::unique_ptr<PrecondWorkspace>> precond_ws_pool_;
 
     void ensure_apply_workspace() const;
-    void ensure_precond_workspace() const;
+    std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
+    void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
+    void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;
-
-    static void lu_factor_real(int n, double* A, int* piv);
-    static void lu_solve_real(int n, const double* LU, const int* piv, double* b, double* x_tmp);
-    static void lu_factor_cplx(int n, cdouble* A, int* piv);
-    static void lu_solve_cplx(int n, const cdouble* LU, const int* piv, cdouble* b, cdouble* x_tmp);
-    static void lu_factor_cfloat(int n, cfloat* A, int* piv);
-    static void lu_solve_cfloat(int n, const cfloat* LU, const int* piv, cfloat* b, cfloat* x_tmp);
 };
 
 }  // namespace openlbm
