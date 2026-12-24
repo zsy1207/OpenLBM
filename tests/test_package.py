@@ -2,16 +2,37 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import re
+
 import numpy as np
 import pytest
 
 import openlbm
-from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm import DryLBM
+
+
+def _pyproject_version() -> str:
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        version = tomllib.loads(text).get("project", {}).get("version")
+    except ModuleNotFoundError:
+        match = re.search(
+            r'(?ms)^\[project\]\s.*?^version\s*=\s*"([^"]+)"',
+            text,
+        )
+        version = match.group(1) if match else None
+    assert isinstance(version, str) and version, "Missing [project].version in pyproject.toml"
+    return version
 
 
 def test_package_exports() -> None:
+    expected_version = _pyproject_version()
     assert hasattr(openlbm, "__version__")
-    assert openlbm.__version__ == "0.1.0"
+    assert openlbm.__version__ == expected_version
     for sym in (
         "DryLBM",
         "SolveInfo",
@@ -66,7 +87,7 @@ def test_drylbm_dimensions_and_grid(
         # Memory footprint must stay well below 50 MiB even at T42L20 (vs 101.7 GB legacy!)
         mem_mb = model.memory_bytes / (1024.0 * 1024.0)
         assert 0.0 < mem_mb < 50.0, f"Unexpectedly large handle memory: {mem_mb:.2f} MiB"
-        assert model.version
+        assert model.version == openlbm.__version__
 
 
 def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
@@ -203,7 +224,11 @@ def test_package_installed_metadata_and_cli() -> None:
     import shutil
     import subprocess
 
-    assert importlib.metadata.version("openlbm") == "0.1.0"
+    expected_version = _pyproject_version()
+    installed_version = importlib.metadata.version("openlbm")
+    assert installed_version == expected_version == openlbm.__version__
+    with DryLBM(truncation=7, nlev=5) as model:
+        assert model.version == installed_version
     cli = shutil.which("openlbm")
     assert cli is not None, "openlbm CLI script not found on PATH"
     proc = subprocess.run([cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
@@ -220,7 +245,7 @@ def test_package_installed_metadata_and_cli() -> None:
         text=True,
     )
     assert imp.returncode == 0, f"import openlbm from /tmp failed: {imp.stderr}"
-    assert "0.1.0" in imp.stdout
+    assert imp.stdout.strip() == installed_version
 
     # Verify CLI --help
     help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True)
@@ -633,6 +658,134 @@ def test_experimental_weak_ft_damping_profiles_nlev_bounds_and_sentinels() -> No
             damping_preset="experimental_weak_ft",
             lib_path="/nonexistent/libopenlbm.so",
         )
+
+
+def test_experimental_weak_ft_lazy_binding_thread_safety(monkeypatch) -> None:
+    """Simultaneous first-use must never observe a false missing symbol while another thread binds."""
+    import ctypes
+    import threading
+    from openlbm.core import OpenLBMLib, find_library
+
+    real_cdll = ctypes.CDLL
+    real_path = find_library()
+
+    entered_getattr = threading.Event()
+    release_getattr = threading.Event()
+    lookup_count = 0
+    lookup_lock = threading.Lock()
+
+    class _SlowBindLibProxy:
+        """Proxy over the real libopenlbm.so that pauses first lookup of the preset symbol."""
+
+        def __init__(self, path: str) -> None:
+            self._real = real_cdll(path)
+
+        def __getattr__(self, name: str):
+            nonlocal lookup_count
+            if name == "openlbm_experimental_weak_ft_damping_profiles":
+                with lookup_lock:
+                    lookup_count += 1
+                entered_getattr.set()
+                assert release_getattr.wait(timeout=5.0), "timed out waiting to release getattr"
+            return getattr(self._real, name)
+
+    monkeypatch.setattr("openlbm.core.ctypes.CDLL", _SlowBindLibProxy)
+
+    core = OpenLBMLib(real_path)
+
+    results: dict[str, tuple[bool, object]] = {}
+    errors: list[BaseException] = []
+
+    def worker(label: str) -> None:
+        try:
+            fn = core.get_experimental_weak_ft_damping_profiles_fn()
+            has_sym = core.has_experimental_weak_ft_damping
+            results[label] = (has_sym, fn)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=("t1",))
+    t2 = threading.Thread(target=worker, args=("t2",))
+    t3 = threading.Thread(target=worker, args=("t3",))
+
+    t1.start()
+    assert entered_getattr.wait(timeout=5.0), "t1 did not reach getattr"
+
+    # Start concurrent callers while t1 is paused inside getattr
+    t2.start()
+    t3.start()
+
+    # Neither t2 nor t3 may prematurely finish with False / None while t1 is still binding
+    t2.join(timeout=0.1)
+    t3.join(timeout=0.1)
+    assert t2.is_alive() and t3.is_alive()
+    assert "t2" not in results and "t3" not in results
+
+    release_getattr.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    t3.join(timeout=5.0)
+
+    assert not errors
+    assert lookup_count == 1
+    assert set(results.keys()) == {"t1", "t2", "t3"}
+    fn_ref = results["t1"][1]
+    assert fn_ref is not None
+    assert fn_ref.restype == ctypes.c_int
+    assert fn_ref.argtypes is not None and len(fn_ref.argtypes) == 6
+    for label in ("t1", "t2", "t3"):
+        has_sym, fn = results[label]
+        assert has_sym is True
+        assert fn is fn_ref
+
+
+def test_cli_integrate_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and dispatches NetCDF4 and GRIB2 output."""
+    import shutil
+    import subprocess
+    from conftest import make_gill_heating
+    from openlbm.io import read_grib, read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_t10l5.nc"
+        out_nc = tmp_io_dir / "integrated_t10l5.nc"
+        out_grib = tmp_io_dir / "integrated_t10l5.grib2"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    for out_path, reader in ((out_nc, read_netcdf), (out_grib, read_grib)):
+        proc = subprocess.run(
+            [
+                cli,
+                "integrate",
+                "-T",
+                "10",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                "--scheme",
+                "semi_implicit",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
+        assert "Integrated T10L5 (semi_implicit" in proc.stdout
+        assert out_path.exists() and out_path.stat().st_size > 0
+        out_data = reader(out_path)
+        for var in ("u", "v", "T", "ps"):
+            assert var in out_data["fields"]
+            assert np.all(np.isfinite(out_data["fields"][var]))
 
 
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:

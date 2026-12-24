@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import threading
 from enum import IntEnum
 from pathlib import Path
 
@@ -109,21 +110,25 @@ class OpenLBMLib:
         path = Path(lib_path) if lib_path is not None else find_library()
         self.path = path
         self.lib = ctypes.CDLL(str(path))
+        self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
         self._bind()
 
     def get_experimental_weak_ft_damping_profiles_fn(self):
         """Lazily bind ``openlbm_experimental_weak_ft_damping_profiles`` if exported."""
-        if not self._experimental_weak_ft_checked:
-            self._experimental_weak_ft_checked = True
-            fn = getattr(self.lib, "openlbm_experimental_weak_ft_damping_profiles", None)
-            if fn is not None:
-                c_i = ctypes.c_int
-                c_dp = ctypes.POINTER(ctypes.c_double)
-                fn.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp]
-                fn.restype = c_i
-            self._experimental_weak_ft_fn = fn
+        if self._experimental_weak_ft_checked:
+            return self._experimental_weak_ft_fn
+        with self._experimental_weak_ft_lock:
+            if not self._experimental_weak_ft_checked:
+                fn = getattr(self.lib, "openlbm_experimental_weak_ft_damping_profiles", None)
+                if fn is not None:
+                    c_i = ctypes.c_int
+                    c_dp = ctypes.POINTER(ctypes.c_double)
+                    fn.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp]
+                    fn.restype = c_i
+                self._experimental_weak_ft_fn = fn
+                self._experimental_weak_ft_checked = True
         return self._experimental_weak_ft_fn
 
     @property
