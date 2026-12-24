@@ -117,8 +117,15 @@ _GRIB_SHORTNAME_TO_NAME: dict[str, str] = {
     "pres": "ps",
 }
 
+GRIB_SUFFIXES = frozenset({".grib", ".grib2", ".grb", ".grb2"})
+
 _GRIB2_MIN_SCALE_FACTOR = -300
 _GRIB2_MAX_SCALE_FACTOR = 300
+
+
+def is_grib_path(path: str | Path) -> bool:
+    """Return True if ``path`` has a recognized GRIB file extension."""
+    return Path(path).suffix.lower() in GRIB_SUFFIXES
 
 
 def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
