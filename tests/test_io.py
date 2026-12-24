@@ -1085,3 +1085,287 @@ def test_read_grib_rejects_real_missing_sigma_metadata(
 
     with pytest.raises(ValueError, match="missing sigma level metadata"):
         read_grib(grib_path)
+
+
+def _make_wave1_basic_state(
+    lat_deg: np.ndarray, lon_deg: np.ndarray, sigma: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Create a zonally asymmetric basic state with strong wave-1 eddies."""
+    from conftest import make_zonal_basic_state
+
+    bs = make_zonal_basic_state(lat_deg, lon_deg, sigma)
+    lat_rad = np.deg2rad(lat_deg)
+    lon_rad = np.deg2rad(lon_deg)
+    vert_u = np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None]
+    vert_t = np.sin(np.pi * np.clip(sigma, 0.0, 1.0))[:, None, None]
+    cos_lat2 = (np.cos(lat_rad) ** 2)[None, :, None]
+
+    bs["u"] = np.ascontiguousarray(bs["u"] + 8.0 * vert_u * cos_lat2 * np.cos(lon_rad)[None, None, :])
+    bs["v"] = np.ascontiguousarray(bs["v"] + 4.0 * vert_u * cos_lat2 * np.sin(lon_rad)[None, None, :])
+    bs["T"] = np.ascontiguousarray(
+        bs["T"] + 10.0 * vert_t * cos_lat2 * np.cos(lon_rad - 0.5)[None, None, :]
+    )
+    bs["ps"] = np.ascontiguousarray(
+        bs["ps"] + 400.0 * (np.cos(lat_rad)[:, None] ** 2) * np.cos(lon_rad)[None, :]
+    )
+    return bs
+
+
+def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
+    tmp_io_dir: Path,
+) -> None:
+    """DryLBM.from_netcdf/from_grib/from_xarray align [-180, 180) with flipped sigma/lat while raw I/O stays lossless."""
+    from openlbm import DryLBM
+    from openlbm.io import from_xarray
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs_ref = _make_wave1_basic_state(ref.lat, ref.lon, ref.sigma)
+        half = ref.nlon // 2
+        lon_180 = np.where(ref.lon >= 180.0, ref.lon - 360.0, ref.lon)
+        lon_180 = np.roll(lon_180, half)
+        assert lon_180[0] == pytest.approx(-180.0)
+        assert lon_180[-1] == pytest.approx(180.0 - 360.0 / ref.nlon)
+
+        sigma_asc = ref.sigma[::-1].copy()
+        lat_ns = ref.lat[::-1].copy()
+        bs_shifted = {
+            "u": np.roll(np.flip(bs_ref["u"], axis=(0, 1)), half, axis=-1).copy(),
+            "v": np.roll(np.flip(bs_ref["v"], axis=(0, 1)), half, axis=-1).copy(),
+            "T": np.roll(np.flip(bs_ref["T"], axis=(0, 1)), half, axis=-1).copy(),
+            "ps": np.roll(np.flip(bs_ref["ps"], axis=0), half, axis=-1).copy(),
+        }
+
+        nc_path = tmp_io_dir / "basic_minus180.nc"
+        grb_path = tmp_io_dir / "basic_minus180.grib2"
+        write_netcdf(nc_path, bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180)
+        write_grib(grb_path, bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180, bits_per_value=24)
+        ds = to_xarray(bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180)
+
+        # Low-level readers remain lossless and preserve [-180, 180) coordinates verbatim.
+        np.testing.assert_allclose(read_netcdf(nc_path)["lon"], lon_180, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(read_grib(grb_path)["lon"], lon_180, rtol=1e-4, atol=1e-3)
+        np.testing.assert_allclose(from_xarray(ds)["lon"], lon_180, rtol=1e-12, atol=1e-12)
+
+        with DryLBM.from_netcdf(nc_path, truncation=10) as m_nc:
+            bs_nc = m_nc.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_nc[key], bs_ref[key], rtol=1e-10, atol=1e-10)
+
+        with DryLBM.from_xarray(ds, truncation=10) as m_xr:
+            bs_xr = m_xr.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_xr[key], bs_ref[key], rtol=1e-10, atol=1e-10)
+
+        with DryLBM.from_grib(grb_path, truncation=10) as m_grb:
+            bs_grb = m_grb.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                span = max(float(np.ptp(bs_ref[key])), 1.0)
+                max_err = float(np.max(np.abs(bs_grb[key] - bs_ref[key])))
+                assert max_err / span < 1e-4
+
+
+def test_orient_fields_and_read_forcing_preserve_peak_longitude(tmp_io_dir: Path) -> None:
+    """orient_fields and read_forcing keep tropical Pacific heating peak at 180.0 deg E."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        q_ref = make_gill_heating(model.lat, model.lon, model.sigma, lon0_deg=180.0, lat0_deg=0.0)
+        ref_peak_lon = float(model.lon[np.unravel_index(np.argmax(q_ref), q_ref.shape)[-1]])
+        assert ref_peak_lon == pytest.approx(180.0)
+
+        half = model.nlon // 2
+        lon_180 = np.roll(np.where(model.lon >= 180.0, model.lon - 360.0, model.lon), half)
+        q_180 = np.roll(q_ref, half, axis=-1)
+
+        # 1. orient_fields on [-180, 180) and arbitrary cyclic shifts
+        for shift, lon_in in (
+            (half, lon_180),
+            (7, np.roll(model.lon, 7)),
+            (23, np.roll(model.lon, 23) - 360.0),
+        ):
+            q_in = np.roll(q_ref, shift, axis=-1)
+            oriented = model.orient_fields(
+                {
+                    "fields": {"forcing_T": q_in.astype(np.float32)},
+                    "sigma": model.sigma,
+                    "lat": model.lat,
+                    "lon": lon_in,
+                }
+            )
+            q_out = oriented["forcing_T"]
+            assert q_out.dtype == np.float64 and q_out.flags["C_CONTIGUOUS"]
+            peak_lon = float(model.lon[np.unravel_index(np.argmax(q_out), q_out.shape)[-1]])
+            assert peak_lon == pytest.approx(180.0)
+            np.testing.assert_allclose(q_out, q_ref, rtol=1e-6, atol=1e-12)
+
+        # 2. read_forcing via NetCDF4 and GRIB2
+        nc_path = tmp_io_dir / "forcing_minus180.nc"
+        grb_path = tmp_io_dir / "forcing_minus180.grib2"
+        write_netcdf(nc_path, {"forcing_T": q_180}, sigma=model.sigma, lat=model.lat, lon=lon_180)
+        write_grib(
+            grb_path,
+            {"forcing_T": q_180},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=lon_180,
+            bits_per_value=24,
+        )
+
+        f_nc = model.read_forcing(nc_path)["forcing_T"]
+        assert f_nc is not None
+        peak_nc = float(model.lon[np.unravel_index(np.argmax(f_nc), f_nc.shape)[-1]])
+        assert peak_nc == pytest.approx(180.0)
+        np.testing.assert_allclose(f_nc, q_ref, rtol=1e-12, atol=1e-15)
+
+        f_grb = model.read_forcing(grb_path)["forcing_T"]
+        assert f_grb is not None
+        peak_grb = float(model.lon[np.unravel_index(np.argmax(f_grb), f_grb.shape)[-1]])
+        assert peak_grb == pytest.approx(180.0)
+        span = max(float(np.ptp(q_ref)), 1e-15)
+        assert float(np.max(np.abs(f_grb - q_ref))) / span < 1e-5
+
+
+def test_orient_fields_reversed_edge_wrapped_and_grib2_quantized_longitudes() -> None:
+    """orient_fields supports reversed E->W, (0, 360], -0.0, and GRIB2 microdegree-quantized longitudes."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=4) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        u_ref = bs_ref["u"]
+        ps_ref = bs_ref["ps"]
+
+        # 1. Reversed east-to-west [360 - dlon, ..., 0]
+        lon_rev_360 = model.lon[::-1].copy()
+        res_rev = model.orient_fields(
+            {
+                "fields": {"u": u_ref[:, :, ::-1], "ps": ps_ref[:, ::-1]},
+                "sigma": model.sigma,
+                "lat": model.lat,
+                "lon": lon_rev_360,
+            }
+        )
+        assert res_rev["u"].dtype == np.float64 and res_rev["u"].flags["C_CONTIGUOUS"]
+        assert res_rev["ps"].dtype == np.float64 and res_rev["ps"].flags["C_CONTIGUOUS"]
+        np.testing.assert_array_equal(res_rev["u"], u_ref)
+        np.testing.assert_array_equal(res_rev["ps"], ps_ref)
+
+        # 2. Reversed [-180, 180)
+        half = model.nlon // 2
+        lon_180 = np.roll(np.where(model.lon >= 180.0, model.lon - 360.0, model.lon), half)
+        lon_rev_180 = lon_180[::-1].copy()
+        u_rev_180 = np.roll(u_ref, half, axis=-1)[:, :, ::-1]
+        res_rev_180 = model.orient_fields(
+            {"fields": {"u": u_rev_180}, "sigma": model.sigma, "lat": model.lat, "lon": lon_rev_180}
+        )
+        np.testing.assert_array_equal(res_rev_180["u"], u_ref)
+
+        # 3. (0, 360] with 360.0 wrapping cleanly to 0.0 and -0.0 normalized
+        lon_0_360_closed = np.roll(model.lon, -1)
+        lon_0_360_closed[-1] = 360.0
+        res_closed = model.orient_fields(
+            {
+                "fields": {"u": np.roll(u_ref, -1, axis=-1)},
+                "sigma": model.sigma,
+                "lat": model.lat,
+                "lon": lon_0_360_closed,
+            }
+        )
+        np.testing.assert_array_equal(res_closed["u"], u_ref)
+
+        lon_neg_zero = model.lon.copy()
+        lon_neg_zero[0] = -0.0
+        res_neg_zero = model.orient_fields(
+            {"fields": {"u": u_ref}, "sigma": model.sigma, "lat": model.lat, "lon": lon_neg_zero}
+        )
+        np.testing.assert_array_equal(res_neg_zero["u"], u_ref)
+
+        # 4. GRIB2 quantization jitter (< 1e-3 deg), including -5e-4 wrapping near 0/360
+        jitter = np.linspace(-5e-4, 5e-4, model.nlon)
+        lon_quantized = np.roll(lon_180, 3) + jitter
+        u_quantized = np.roll(np.roll(u_ref, half, axis=-1), 3, axis=-1)
+        res_quantized = model.orient_fields(
+            {
+                "fields": {"u": u_quantized},
+                "sigma": model.sigma,
+                "lat": model.lat,
+                "lon": lon_quantized,
+            }
+        )
+        np.testing.assert_array_equal(res_quantized["u"], u_ref)
+
+
+def test_orient_fields_lon_none_is_noop_and_contiguous_float64() -> None:
+    """When lon is omitted or None, orient_fields leaves axis=-1 untouched and returns contiguous float64."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=4) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        u_rolled = np.roll(bs_ref["u"], 5, axis=-1).astype(np.float32)[:, :, ::-1]
+        ps_rolled = np.roll(bs_ref["ps"], 5, axis=-1).astype(np.float32)[:, ::-1]
+
+        out = model.orient_fields(
+            {"fields": {"u": u_rolled, "ps": ps_rolled}, "sigma": model.sigma, "lat": model.lat, "lon": None}
+        )
+        assert out["u"].dtype == np.float64 and out["u"].flags["C_CONTIGUOUS"]
+        assert out["ps"].dtype == np.float64 and out["ps"].flags["C_CONTIGUOUS"]
+        np.testing.assert_array_equal(out["u"], u_rolled.astype(np.float64))
+        np.testing.assert_array_equal(out["ps"], ps_rolled.astype(np.float64))
+
+
+def test_orient_fields_and_from_netcdf_reject_misaligned_and_invalid_longitudes(
+    tmp_io_dir: Path,
+) -> None:
+    """Misaligned, half-grid-shifted, non-finite, duplicate-seam, and wrong-shape longitudes raise ValueError."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=4) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        dlon = 360.0 / model.nlon
+        u = bs_ref["u"]
+
+        # Half-grid offset
+        lon_half = model.lon + 0.5 * dlon
+        with pytest.raises(ValueError, match="does not match model"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_half})
+
+        # Non-uniform / regional subset
+        lon_regional = np.linspace(-30.0, 30.0, model.nlon)
+        with pytest.raises(ValueError, match="does not match model"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_regional})
+
+        # Non-finite (NaN and Inf)
+        lon_nan = model.lon.copy()
+        lon_nan[3] = np.nan
+        with pytest.raises(ValueError, match="non-finite"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_nan})
+
+        lon_inf = model.lon.copy()
+        lon_inf[3] = np.inf
+        with pytest.raises(ValueError, match="non-finite"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_inf})
+
+        # Duplicate wrapped longitudes: -180 and +180 together
+        lon_dup_180 = np.linspace(-180.0, 180.0, model.nlon)
+        with pytest.raises(ValueError, match="duplicate wrapped longitudes"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_dup_180})
+
+        # Duplicate wrapped longitudes: 0 and 360 together
+        lon_dup_360 = np.linspace(0.0, 360.0, model.nlon)
+        with pytest.raises(ValueError, match="duplicate wrapped longitudes"):
+            model.orient_fields({"fields": {"u": u}, "lon": lon_dup_360})
+
+        # Length mismatch
+        with pytest.raises(ValueError, match="does not match model nlon"):
+            model.orient_fields({"fields": {"u": u}, "lon": model.lon[:-1]})
+
+        # Non-1D longitude array
+        with pytest.raises(ValueError, match="1D longitude coordinate"):
+            model.orient_fields({"fields": {"u": u}, "lon": model.lon.reshape(2, -1)})
+
+        # DryLBM.from_netcdf also fails fast on half-grid-offset files
+        bad_nc = tmp_io_dir / "half_grid_offset.nc"
+        write_netcdf(bad_nc, bs_ref, sigma=model.sigma, lat=model.lat, lon=lon_half)
+        with pytest.raises(ValueError, match="does not match model"):
+            DryLBM.from_netcdf(bad_nc, truncation=10)
+
