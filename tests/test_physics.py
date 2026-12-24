@@ -385,3 +385,63 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_basic_state_spectral_truncation_eliminates_spurious_heating() -> None:
+    """Verify projecting basic state to T21 eliminates spurious heating from m=25 wind.
+
+    An untruncated wavenumber-25 basic-state wind beats with a wavenumber-5 temperature
+    perturbation into m=20 (<= 21) via flux-form advection when D_b != div(v_b).
+    With default spectral_truncate=True, the spurious temperature tendency must be
+    below 1e-12 K/day. With spectral_truncate=False, raw grid values are preserved.
+    """
+    nlev = 5
+    zeros = np.zeros(nlev, dtype=np.float64)
+    with DryLBM(
+        truncation=21,
+        nlev=nlev,
+        hdiff_efold_sec=0.0,
+        rayleigh_vor=zeros,
+        rayleigh_div=zeros,
+        newtonian_T=zeros,
+    ) as model:
+        phi = np.deg2rad(model.lat)
+        lam = np.deg2rad(model.lon)
+
+        # Wavenumber m=25 basic-state zonal wind (strictly above T=21)
+        u_hi = 10.0 * np.cos(phi)[None, :, None] * np.cos(25.0 * lam)[None, None, :]
+        u_hi = np.broadcast_to(u_hi, (nlev, model.nlat, model.nlon)).copy()
+        v_zero = np.zeros_like(u_hi)
+        T_unif = np.full((nlev, model.nlat, model.nlon), 250.0, dtype=np.float64)
+        ps_unif = np.full((model.nlat, model.nlon), 100000.0, dtype=np.float64)
+
+        # Wavenumber m=5 temperature perturbation (Y_5^5 proportional to cos^5(phi) cos(5*lam))
+        T_pert = (np.cos(phi) ** 5)[None, :, None] * np.cos(5.0 * lam)[None, None, :]
+        T_pert = np.broadcast_to(T_pert, (nlev, model.nlat, model.nlon)).copy()
+        x_spec = model.state_grid_to_spec(T=T_pert)
+
+        # Default spectral_truncate=True: m=25 wind projects to zero -> < 1e-12 K/day tendency
+        model.set_basic_state(u=u_hi, v=v_zero, T=T_unif, ps=ps_unif)
+        bs_trunc = model.get_basic_state()
+        assert float(np.max(np.abs(bs_trunc["u"]))) < 1e-12
+        y_trunc = model.apply_operator(x_spec)
+        dT_dt_trunc_k_day = model.state_spec_to_grid(y_trunc)["T"] * 86400.0
+        max_spurious_trunc = float(np.max(np.abs(dT_dt_trunc_k_day)))
+        assert max_spurious_trunc < 1e-12, (
+            f"Expected < 1e-12 K/day spurious heating with spectral_truncate=True, "
+            f"got {max_spurious_trunc:.3e} K/day"
+        )
+
+        # Legacy opt-out spectral_truncate=False: preserves raw grid values and exhibits beating
+        model.set_basic_state(
+            u=u_hi, v=v_zero, T=T_unif, ps=ps_unif, spectral_truncate=False
+        )
+        bs_raw = model.get_basic_state()
+        np.testing.assert_allclose(bs_raw["u"], u_hi, rtol=1e-12, atol=1e-12)
+        y_raw = model.apply_operator(x_spec)
+        dT_dt_raw_k_day = model.state_spec_to_grid(y_raw)["T"] * 86400.0
+        max_spurious_raw = float(np.max(np.abs(dT_dt_raw_k_day)))
+        assert max_spurious_raw > 1.0, (
+            f"Expected > 1 K/day spurious heating with spectral_truncate=False, "
+            f"got {max_spurious_raw:.3e} K/day"
+        )

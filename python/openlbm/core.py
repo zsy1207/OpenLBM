@@ -46,6 +46,7 @@ class OpenLBMConfig(ctypes.Structure):
         ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
         ("pi_damping", ctypes.c_double),
         ("num_threads", ctypes.c_int),
+        ("allow_aliased_grid", ctypes.c_int),
     ]
 
 
@@ -166,6 +167,9 @@ class OpenLBMLib:
 
         lib.openlbm_set_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_set_basic_state_grid.restype = c_i
+
+        lib.openlbm_set_basic_state_grid_ex.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp, c_i]
+        lib.openlbm_set_basic_state_grid_ex.restype = c_i
 
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_basic_state_grid.restype = c_i

@@ -201,6 +201,9 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
             "ps": np.flip(bs["ps"], axis=0).copy(),
         }
 
+        ref.set_basic_state(**bs)
+        bs_trunc = ref.get_basic_state()
+
         nc_path = tmp_io_dir / "flipped.nc"
         grb_path = tmp_io_dir / "flipped.grib2"
         write_netcdf(nc_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
@@ -210,12 +213,18 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
             np.testing.assert_allclose(m_nc.sigma, ref.sigma, rtol=1e-12)
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_nc[key], bs_trunc[key], rtol=1e-10, atol=1e-10)
+
+        with DryLBM.from_netcdf(nc_path, truncation=21, spectral_truncate=False) as m_nc_raw:
+            np.testing.assert_allclose(m_nc_raw.sigma, ref.sigma, rtol=1e-12)
+            bs_nc_raw = m_nc_raw.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_nc_raw[key], bs[key], rtol=1e-10, atol=1e-10)
 
         with DryLBM.from_grib(grb_path, truncation=21) as m_grb:
             np.testing.assert_allclose(m_grb.sigma, ref.sigma, rtol=1e-5, atol=1e-6)
             bs_grb = m_grb.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                span = max(float(np.ptp(bs[key])), 1.0)
-                max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
+                span = max(float(np.ptp(bs_trunc[key])), 1.0)
+                max_err = float(np.max(np.abs(bs_grb[key] - bs_trunc[key])))
                 assert max_err / span < 1e-4

@@ -75,6 +75,7 @@ def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
     with DryLBM(truncation=21, nlev=10) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
         model.set_basic_state(**bs)
+        bs_trunc = model.get_basic_state()
 
         nc_path = tmp_io_dir / "basic_state.nc"
         grib_path = tmp_io_dir / "basic_state.grib2"
@@ -84,14 +85,73 @@ def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
         with DryLBM.from_netcdf(nc_path, truncation=21) as m_nc:
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_nc[key], bs_trunc[key], rtol=1e-10, atol=1e-10)
 
         with DryLBM.from_grib(grib_path, truncation=21) as m_grb:
             bs_grb = m_grb.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                span = max(float(np.ptp(bs[key])), 1.0)
-                max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
+                span = max(float(np.ptp(bs_trunc[key])), 1.0)
+                max_err = float(np.max(np.abs(bs_grb[key] - bs_trunc[key])))
                 assert max_err / span < 1e-4
+
+        # Raw mode (spectral_truncate=False) preserves exact grid inputs
+        model.set_basic_state(**bs, spectral_truncate=False)
+        bs_raw = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_allclose(bs_raw[key], bs[key], rtol=1e-12, atol=1e-12)
+
+        raw_nc_path = tmp_io_dir / "basic_state_raw.nc"
+        model.to_netcdf(raw_nc_path)
+        with DryLBM.from_netcdf(raw_nc_path, truncation=21, spectral_truncate=False) as m_raw:
+            bs_nc_raw = m_raw.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_nc_raw[key], bs[key], rtol=1e-10, atol=1e-10)
+
+
+def test_quadratic_grid_enforcement_and_aliased_opt_in(tmp_io_dir) -> None:
+    import warnings
+    from conftest import make_zonal_basic_state
+    from openlbm.io import write_netcdf
+
+    # T14 requires nlat >= 22 (2*nlat >= 43, even) and nlon >= 64 (power of 2 >= 43)
+    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
+        DryLBM(truncation=14, nlev=5, nlat=16, nlon=32)
+
+    # Explicit opt-in succeeds and emits a UserWarning about quadratic aliasing
+    with pytest.warns(UserWarning, match=r"(?i)aliasing.*22.*64"):
+        with DryLBM(
+            truncation=14, nlev=5, nlat=16, nlon=32, allow_aliased_grid=True
+        ) as aliased:
+            assert aliased.truncation == 14
+            assert aliased.nlat == 16
+            assert aliased.nlon == 32
+
+            # Also verify _from_io_dict (via from_netcdf) rejects by default and warns on opt-in
+            bs = make_zonal_basic_state(aliased.lat, aliased.lon, aliased.sigma)
+            nc_path = tmp_io_dir / "aliased_t14.nc"
+            write_netcdf(
+                nc_path, bs, sigma=aliased.sigma, lat=aliased.lat, lon=aliased.lon
+            )
+
+    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
+        DryLBM.from_netcdf(nc_path, truncation=14)
+
+    with pytest.warns(UserWarning, match=r"(?i)aliasing.*22.*64"):
+        with DryLBM.from_netcdf(
+            nc_path, truncation=14, allow_aliased_grid=True
+        ) as m_aliased:
+            assert m_aliased.nlat == 16
+            assert m_aliased.nlon == 32
+
+    # A quadratic grid with allow_aliased_grid=True should NOT emit an aliasing warning
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM(
+            truncation=14, nlev=5, nlat=22, nlon=64, allow_aliased_grid=True
+        ) as quad:
+            assert quad.nlat == 22
+            assert quad.nlon == 64
+    assert not any(issubclass(w.category, UserWarning) for w in caught)
 
 
 def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:

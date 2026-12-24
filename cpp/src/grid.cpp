@@ -125,7 +125,8 @@ Grid Grid::create(
     double gravity,
     double r_gas,
     double cp,
-    double p_ref
+    double p_ref,
+    bool allow_aliased_grid
 ) {
     if (truncation < 1) {
         throw std::invalid_argument("truncation must be >= 1");
@@ -149,12 +150,22 @@ Grid Grid::create(
     g.p_ref = p_ref;
 
     // Horizontal grid sizes (quadratic aliasing-free Gaussian grid defaults)
+    const int min_quad_nlon = next_power_of_two(3 * g.T + 1);
+    int min_quad_nlat = (3 * g.T + 2) / 2;
+    if ((min_quad_nlat % 2) != 0) {
+        ++min_quad_nlat;
+    }
+
     if (nlon_in <= 0) {
-        g.nlon = next_power_of_two(3 * g.T + 1);
+        g.nlon = min_quad_nlon;
         if (g.nlon < 8) g.nlon = 8;
     } else {
         if (!is_power_of_two(nlon_in) || nlon_in < 2 * g.T + 2) {
-            throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
+            throw std::invalid_argument(
+                "nlon must be a power of 2 and >= 2*T + 2 (minimum quadratic grid for T" +
+                std::to_string(g.T) + ": nlat >= " + std::to_string(min_quad_nlat) +
+                ", nlon >= " + std::to_string(min_quad_nlon) + ")"
+            );
         }
         g.nlon = nlon_in;
     }
@@ -166,9 +177,23 @@ Grid Grid::create(
         }
     } else {
         if (nlat_in < g.T + 1 || (nlat_in % 2) != 0) {
-            throw std::invalid_argument("nlat must be even and >= T + 1");
+            throw std::invalid_argument(
+                "nlat must be even and >= T + 1 (minimum quadratic grid for T" +
+                std::to_string(g.T) + ": nlat >= " + std::to_string(min_quad_nlat) +
+                ", nlon >= " + std::to_string(min_quad_nlon) + ")"
+            );
         }
         g.nlat = nlat_in;
+    }
+
+    if (!allow_aliased_grid && (g.nlon < 3 * g.T + 1 || 2 * g.nlat < 3 * g.T + 1)) {
+        throw std::invalid_argument(
+            "Grid (" + std::to_string(g.nlat) + "x" + std::to_string(g.nlon) +
+            ") is smaller than the quadratic aliasing-free bound for T" + std::to_string(g.T) +
+            " (requires nlat >= " + std::to_string(min_quad_nlat) +
+            " [even, 2*nlat >= 3*T+1] and nlon >= " + std::to_string(min_quad_nlon) +
+            " [power of 2, nlon >= 3*T+1]). Pass allow_aliased_grid=True to opt in to a linear/aliased grid."
+        );
     }
 
     // Spectral mode counts & indexing

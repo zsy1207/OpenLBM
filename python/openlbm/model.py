@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -29,6 +30,18 @@ def _as_c_double(arr: Optional[np.ndarray], expected_shape: Optional[Tuple[int, 
     if expected_shape is not None and a.shape != expected_shape:
         raise ValueError(f"Expected array shape {expected_shape}, got {a.shape}")
     return a, a.ctypes.data_as(_DOUBLE_P)
+
+
+def _min_quadratic_grid(truncation: int) -> Tuple[int, int]:
+    """Return minimum ``(nlat, nlon)`` satisfying Orszag quadratic dealiasing bounds."""
+    target = 3 * truncation + 1
+    min_nlon = 1
+    while min_nlon < target:
+        min_nlon <<= 1
+    min_nlat = (3 * truncation + 2) // 2
+    if min_nlat % 2 != 0:
+        min_nlat += 1
+    return min_nlat, min_nlon
 
 
 @dataclass
@@ -79,6 +92,11 @@ class DryLBM:
         Extra ``ln(ps)`` damping [s^-1] for ``n >= 1``.
     num_threads : int, default 0
         OpenMP thread count (0 = all available cores).
+    allow_aliased_grid : bool, default False
+        If False (default), enforce quadratic aliasing-free Gaussian grid bounds
+        (``nlon >= 3*T + 1`` and ``2*nlat >= 3*T + 1``). If True, allow smaller
+        linear grids (down to ``nlon >= 2*T + 2``, ``nlat >= T + 1``) and emit
+        a :class:`UserWarning` about quadratic aliasing.
     """
 
     def __init__(
@@ -96,6 +114,7 @@ class DryLBM:
         newtonian_T: Optional[np.ndarray] = None,
         pi_damping: Optional[float] = None,
         num_threads: int = 0,
+        allow_aliased_grid: bool = False,
         lib_path: Optional[str | Path] = None,
     ) -> None:
         self._core: OpenLBMLib = get_lib(lib_path)
@@ -134,12 +153,18 @@ class DryLBM:
         if pi_damping is not None:
             cfg.pi_damping = float(pi_damping)
         cfg.num_threads = int(num_threads)
+        cfg.allow_aliased_grid = int(bool(allow_aliased_grid))
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
-            raise RuntimeError(
-                f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
-            )
+            detail = ""
+            raw = self._lib.openlbm_last_error(None)
+            if raw:
+                detail = raw.decode("utf-8", errors="replace")
+            msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
+            if detail and detail != "null handle":
+                msg = f"{msg}: {detail}"
+            raise RuntimeError(msg)
         self._handle = handle
 
         self.truncation = int(self._lib.openlbm_get_truncation(self._handle))
@@ -149,6 +174,19 @@ class DryLBM:
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
         self.num_threads = int(num_threads)
+        self.allow_aliased_grid = bool(allow_aliased_grid)
+
+        if self.allow_aliased_grid and (
+            self.nlon < 3 * self.truncation + 1 or 2 * self.nlat < 3 * self.truncation + 1
+        ):
+            min_nlat, min_nlon = _min_quadratic_grid(self.truncation)
+            warnings.warn(
+                f"Using aliased linear grid ({self.nlat}x{self.nlon}) for T{self.truncation}; "
+                f"quadratic products may suffer aliasing error. Minimum quadratic aliasing-free "
+                f"grid is nlat >= {min_nlat}, nlon >= {min_nlon}.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         self.lat = np.empty(self.nlat, dtype=np.float64)
         self.lon = np.empty(self.nlon, dtype=np.float64)
@@ -235,6 +273,7 @@ class DryLBM:
         v: Optional[np.ndarray] = None,
         T: Optional[np.ndarray] = None,
         ps: Optional[np.ndarray] = None,
+        spectral_truncate: bool = True,
     ) -> None:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
@@ -243,7 +282,11 @@ class DryLBM:
         v_a, v_p = _as_c_double(v, shape3)
         t_a, t_p = _as_c_double(T, shape3)
         ps_a, ps_p = _as_c_double(ps, shape2)
-        self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
+        self._check(
+            self._lib.openlbm_set_basic_state_grid_ex(
+                h, u_p, v_p, t_p, ps_p, int(bool(spectral_truncate))
+            )
+        )
 
     def get_basic_state(self) -> Dict[str, np.ndarray]:
         h = self._require_handle()
@@ -548,6 +591,7 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: Optional[int] = None,
+        spectral_truncate: bool = True,
         **kwargs: Any,
     ) -> "DryLBM":
         fields = data["fields"]
@@ -613,7 +657,9 @@ class DryLBM:
         T = _pick("T", "t", "temp", "temperature")
         ps = _pick("ps", "sp", "pres", "surface_pressure")
         if any(x is not None for x in (u, v, T, ps)):
-            model.set_basic_state(u=u, v=v, T=T, ps=ps)
+            model.set_basic_state(
+                u=u, v=v, T=T, ps=ps, spectral_truncate=spectral_truncate
+            )
         return model
 
     @classmethod

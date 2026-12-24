@@ -54,6 +54,7 @@ typedef struct OpenLBMConfig {
     double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
+    int allow_aliased_grid;      /* 0 = enforce quadratic grid (default), 1 = allow linear/aliased grid */
 } OpenLBMConfig;
 
 /** Diagnostic summary returned by steady and time-integration solvers. */
@@ -143,6 +144,8 @@ int openlbm_set_basic_state_rest(
 
 /**
  * Set a general 3D (or zonal-mean) basic state on the Gaussian grid.
+ * Spectrally truncates (u, v, T, pi) to truncation T by default so that
+ * flux-form advection satisfies D_b == div(v_b) without spurious heating.
  * All arrays are C-contiguous float64:
  * - u[nlev, nlat, nlon]  [m s^-1] (NULL = 0)
  * - v[nlev, nlat, nlon]  [m s^-1] (NULL = 0)
@@ -155,6 +158,21 @@ int openlbm_set_basic_state_grid(
     const double* v,
     const double* T,
     const double* ps
+);
+
+/**
+ * Extended variant of openlbm_set_basic_state_grid with explicit spectral
+ * truncation control:
+ * - truncate_spectral != 0: project (u, v, T, pi) onto truncation T (recommended)
+ * - truncate_spectral == 0: preserve raw grid-space basic-state arrays
+ */
+int openlbm_set_basic_state_grid_ex(
+    OpenLBMHandle* handle,
+    const double* u,
+    const double* v,
+    const double* T,
+    const double* ps,
+    int truncate_spectral
 );
 
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */

@@ -103,7 +103,8 @@ struct Grid {
         double gravity,
         double r_gas,
         double cp,
-        double p_ref
+        double p_ref,
+        bool allow_aliased_grid = false
     );
 
     inline int complex_idx(int m, int n) const noexcept {
