@@ -40,6 +40,25 @@ enum OpenLBMTimeScheme {
 };
 
 /**
+ * Momentum (vorticity/divergence) horizontal hyper-diffusion convention.
+ *
+ * Migration policy (v0.1 -> current):
+ * - OPENLBM_HDIFF_MOMENTUM_SHIFTED (0, default): Subtracts the n = 1 solid-body
+ *   rotation eigenvalue (2/a^2)^p from vorticity and divergence hyper-diffusion
+ *   so solid-body rotation (n = 1) is undamped and angular momentum is conserved
+ *   (in the T = 1 limit, momentum hyper-diffusion is identically zero).
+ * - OPENLBM_HDIFF_MOMENTUM_LEGACY (1): Restores the v0.1 unshifted power law
+ *   -nu * (n(n+1)/a^2)^p for vorticity and divergence (matching scalar T across
+ *   all n = 1..T, including non-zero n = 1 damping at T = 1). Existing
+ *   configurations requiring exact v0.1 divergence/vorticity damping should
+ *   explicitly select OPENLBM_HDIFF_MOMENTUM_LEGACY.
+ */
+enum OpenLBMHdiffMomentumMode {
+    OPENLBM_HDIFF_MOMENTUM_SHIFTED = 0,
+    OPENLBM_HDIFF_MOMENTUM_LEGACY  = 1
+};
+
+/**
  * Model configuration passed to openlbm_create().
  * Always initialize via openlbm_default_config() first so defaults are populated.
  */
@@ -59,12 +78,14 @@ typedef struct OpenLBMConfig {
     double p_ref;                /* Reference surface pressure [Pa], default 100000.0 */
 
     /* Linear damping and hyper-diffusion
-     * Scalar temperature uses the unshifted form -nu_T * (n(n+1)/a^2)^p (matching
-     * the published default), normalized to 1/hdiff_efold_sec at n = T (T >= 1).
-     * Momentum (vor/div) uses the solid-body-preserving shifted form
-     * -nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p) for n >= 2 (zero for n = 0, 1),
-     * normalized to 1/hdiff_efold_sec at n = T for T >= 2; in the T = 1 limit,
-     * momentum hyper-diffusion is identically 0 while scalar T damps at 1/hdiff_efold_sec. */
+     * Scalar temperature always uses the unshifted form -nu_T * (n(n+1)/a^2)^p,
+     * normalized to 1/hdiff_efold_sec at n = T (T >= 1).
+     * Momentum (vor/div) convention is controlled by hdiff_momentum_mode:
+     * - OPENLBM_HDIFF_MOMENTUM_SHIFTED (0, default): solid-body-preserving
+     *   -nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p) for n >= 2 (zero for n = 0, 1;
+     *   identically 0 at T = 1).
+     * - OPENLBM_HDIFF_MOMENTUM_LEGACY (1): v0.1 unshifted power law
+     *   -nu * (n(n+1)/a^2)^p for n = 1..T (identical to scalar T). */
     int hdiff_order;             /* Hyper-diffusion order p (default 2, nabla^4) */
     double hdiff_efold_sec;      /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
     const double* rayleigh_vor;  /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
@@ -73,6 +94,7 @@ typedef struct OpenLBMConfig {
     double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
+    int hdiff_momentum_mode;     /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (default), 1 = LEGACY (v0.1 unshifted) */
 } OpenLBMConfig;
 
 /** Diagnostic summary returned by steady and time-integration solvers. */

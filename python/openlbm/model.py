@@ -12,7 +12,15 @@ from typing import Any
 
 import numpy as np
 
-from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
+from .core import (
+    HdiffMomentumMode,
+    OpenLBMConfig,
+    OpenLBMLib,
+    OpenLBMSolveInfo,
+    SolverType,
+    TimeScheme,
+    get_lib,
+)
 from .io import (
     from_xarray as _from_xarray,
     is_grib_path,
@@ -156,17 +164,32 @@ class DryLBM:
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
     hdiff_order : int, optional
         Hyper-diffusion order ``p`` (default 2, i.e. ``nabla^4``). Scalar
-        temperature retains the unshifted power-law form
-        ``-nu_T * (n(n+1)/a^2)^p`` (the previously published default), whereas
-        momentum (vorticity and divergence) uses the solid-body-preserving
-        shifted form ``-nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p)`` for ``n >= 2``
-        (zero for ``n = 0, 1`` so solid-body rotation is undamped).
+        temperature always uses the unshifted power-law form
+        ``-nu_T * (n(n+1)/a^2)^p``. Momentum (vorticity and divergence)
+        behavior is controlled by ``hdiff_momentum_mode``.
     hdiff_efold_sec : float, optional
         Hyper-diffusion e-folding time [s] at wavenumber ``T`` (``<= 0``
         disables). Scalar temperature damps at ``1 / hdiff_efold_sec`` at
-        ``n = T`` for all ``T >= 1``; momentum damps at ``1 / hdiff_efold_sec``
-        at ``n = T`` for ``T >= 2``, and in the ``T = 1`` limit momentum
-        hyper-diffusion is identically zero (only ``n <= 1`` modes exist).
+        ``n = T`` for all ``T >= 1``; under the default ``SHIFTED`` momentum
+        mode, momentum damps at ``1 / hdiff_efold_sec`` at ``n = T`` for
+        ``T >= 2`` and is identically zero at ``T = 1``.
+    hdiff_momentum_mode : HdiffMomentumMode or str, default HdiffMomentumMode.SHIFTED
+        Momentum (vorticity/divergence) horizontal hyper-diffusion convention:
+
+        - ``HdiffMomentumMode.SHIFTED`` (``"shifted"``, default): subtracts
+          the ``n = 1`` solid-body rotation eigenvalue ``(2/a^2)^p``, giving
+          ``-nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p)`` for ``n >= 2`` and zero for
+          ``n = 0, 1`` (identically zero at ``T = 1``) so global angular
+          momentum is conserved.
+        - ``HdiffMomentumMode.LEGACY`` (``"legacy"``): restores the v0.1
+          unshifted power-law form ``-nu * (n(n+1)/a^2)^p`` for vorticity and
+          divergence (identical to scalar temperature for all ``n = 1..T``,
+          including non-zero ``n = 1`` damping at ``T = 1``).
+
+        *Migration policy*: existing configurations that depend on v0.1
+        unshifted divergence/vorticity damping (e.g. ``T = 1`` testbeds or
+        bit-exact regression baselines) should pass
+        ``hdiff_momentum_mode=HdiffMomentumMode.LEGACY`` (or ``"legacy"``).
     rayleigh_vor, rayleigh_div, newtonian_T : np.ndarray, optional
         Custom 1D damping profiles [s^-1] of length ``nlev``.
     pi_damping : float, optional
@@ -185,6 +208,7 @@ class DryLBM:
         sigma: np.ndarray | None = None,
         hdiff_order: int | None = None,
         hdiff_efold_sec: float | None = None,
+        hdiff_momentum_mode: HdiffMomentumMode | str = HdiffMomentumMode.SHIFTED,
         rayleigh_vor: np.ndarray | None = None,
         rayleigh_div: np.ndarray | None = None,
         newtonian_T: np.ndarray | None = None,
@@ -196,6 +220,25 @@ class DryLBM:
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
         if hdiff_order is not None:
             hdiff_order = _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
+
+        if isinstance(hdiff_momentum_mode, str):
+            mode_key = hdiff_momentum_mode.strip().upper()
+            if mode_key not in HdiffMomentumMode.__members__:
+                valid = ", ".join(m.name.lower() for m in HdiffMomentumMode)
+                raise ValueError(
+                    f"Unknown hdiff_momentum_mode={hdiff_momentum_mode!r}; expected one of: {valid}"
+                )
+            hdiff_mom_enum = HdiffMomentumMode[mode_key]
+        else:
+            if isinstance(hdiff_momentum_mode, bool):
+                raise ValueError("hdiff_momentum_mode must be a HdiffMomentumMode or str, not bool")
+            try:
+                hdiff_mom_enum = HdiffMomentumMode(hdiff_momentum_mode)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid hdiff_momentum_mode={hdiff_momentum_mode!r}; "
+                    "expected HdiffMomentumMode.SHIFTED (0) or HdiffMomentumMode.LEGACY (1)"
+                ) from exc
 
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
@@ -245,6 +288,7 @@ class DryLBM:
                 raise ValueError(f"pi_damping must be finite and >= 0, got {pi_damping!r}")
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
+        cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
@@ -263,6 +307,7 @@ class DryLBM:
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
         self.num_threads = int(num_threads)
+        self.hdiff_momentum_mode = hdiff_mom_enum
 
         self.lat = np.empty(self.nlat, dtype=np.float64)
         self.lon = np.empty(self.nlon, dtype=np.float64)

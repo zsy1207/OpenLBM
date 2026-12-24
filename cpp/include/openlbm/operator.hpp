@@ -69,11 +69,13 @@ public:
 
     /**
      * Precomputed momentum (vorticity/divergence) hyper-diffusion rate [s^-1]
-     * for total wavenumber n = 0..T, with the n = 1 solid-body rotation eigenvalue
-     * (2/a^2)^p subtracted so solid-body rotation is undamped:
-     * rate_T * ((r_n^p - r_1^p) / (1 - r_1^p)) for n = 2..T when T >= 2, and 0
-     * for n = 0, 1. In the T <= 1 limit (including T = 1), all entries are 0
-     * (unlike the unshifted scalar rate, which damps n = 1 at rate_T).
+     * for total wavenumber n = 0..T.
+     * - When cfg.hdiff_momentum_mode == 0 (SHIFTED, default): the n = 1
+     *   solid-body rotation eigenvalue (2/a^2)^p is subtracted, giving
+     *   rate_T * ((r_n^p - r_1^p) / (1 - r_1^p)) for n = 2..T when T >= 2, and
+     *   0 for n = 0, 1 (identically 0 for all modes in the T <= 1 limit).
+     * - When cfg.hdiff_momentum_mode == 1 (LEGACY): matches the v0.1 unshifted
+     *   scalar rate hdiff_rate()[n] for all n = 0..T (including n = 1 at T = 1).
      */
     const std::vector<double>& hdiff_rate_mom() const noexcept { return hdiff_rate_mom_; }
 

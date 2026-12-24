@@ -142,6 +142,11 @@ LinearOperator::LinearOperator(
     if (!std::isfinite(cfg_.hdiff_efold_sec)) {
         throw std::invalid_argument("hdiff_efold_sec must be finite");
     }
+    if (cfg_.hdiff_momentum_mode != 0 && cfg_.hdiff_momentum_mode != 1) {
+        throw std::invalid_argument(
+            "hdiff_momentum_mode must be 0 (SHIFTED) or 1 (LEGACY)"
+        );
+    }
     validate_nonneg_finite(cfg_.pi_damping, "pi_damping");
     for (double v : cfg_.rayleigh_vor) validate_nonneg_finite(v, "rayleigh_vor");
     for (double v : cfg_.rayleigh_div) validate_nonneg_finite(v, "rayleigh_div");
@@ -160,7 +165,10 @@ LinearOperator::LinearOperator(
                 (static_cast<double>(n) * static_cast<double>(n + 1)) / ref_n2;
             hdiff_rate_[n] = rate_T * std::pow(ratio, cfg_.hdiff_order);
         }
-        if (T >= 2) {
+        if (cfg_.hdiff_momentum_mode == 1) {
+            // Legacy v0.1 unshifted power law for vorticity and divergence
+            hdiff_rate_mom_ = hdiff_rate_;
+        } else if (T >= 2) {
             const double ratio_1 = 2.0 / ref_n2;
             const double pow_1 = std::pow(ratio_1, cfg_.hdiff_order);
             const double inv_denom = 1.0 / (1.0 - pow_1);

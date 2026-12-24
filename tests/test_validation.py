@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from conftest import make_gill_heating, make_zonal_basic_state
-from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme
 from openlbm.core import OpenLBMConfig, OpenLBMSolveInfo, get_lib
 from openlbm.io import write_netcdf
 
@@ -136,6 +136,25 @@ def test_drylbm_allows_zero_damping_values() -> None:
     ) as model:
         assert model.truncation == 4
         assert model.nlev == 2
+
+
+@pytest.mark.parametrize("bad_mode", [-1, 2, 99, "unknown", "", True, False])
+def test_drylbm_rejects_invalid_hdiff_momentum_mode(bad_mode: object) -> None:
+    with pytest.raises(ValueError, match="hdiff_momentum_mode"):
+        DryLBM(truncation=4, nlev=2, hdiff_momentum_mode=bad_mode)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_mode", [-1, 2, 99])
+def test_c_api_rejects_invalid_hdiff_momentum_mode(bad_mode: int) -> None:
+    lib = get_lib().lib
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 4, 2)
+    assert cfg.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
+    cfg.hdiff_momentum_mode = bad_mode
+    handle = lib.openlbm_create(ctypes.byref(cfg))
+    assert not handle, f"C ABI openlbm_create must reject hdiff_momentum_mode={bad_mode!r}"
+    err = lib.openlbm_last_error(None).decode("utf-8", errors="replace")
+    assert "hdiff_momentum_mode" in err
 
 
 # ---------------------------------------------------------------------------

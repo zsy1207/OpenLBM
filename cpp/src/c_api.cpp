@@ -230,6 +230,7 @@ void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     cfg->newtonian_T = nullptr;
     cfg->pi_damping = 0.0;
     cfg->num_threads = 0;
+    cfg->hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_SHIFTED;
 }
 
 OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
@@ -257,6 +258,13 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         h->cfg.p_ref = cfg_in->p_ref;
         h->cfg.hdiff_order = cfg_in->hdiff_order;
         h->cfg.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
+        if (cfg_in->hdiff_momentum_mode != OPENLBM_HDIFF_MOMENTUM_SHIFTED &&
+            cfg_in->hdiff_momentum_mode != OPENLBM_HDIFF_MOMENTUM_LEGACY) {
+            throw std::invalid_argument(
+                "hdiff_momentum_mode must be OPENLBM_HDIFF_MOMENTUM_SHIFTED (0) or OPENLBM_HDIFF_MOMENTUM_LEGACY (1)"
+            );
+        }
+        h->cfg.hdiff_momentum_mode = cfg_in->hdiff_momentum_mode;
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
 

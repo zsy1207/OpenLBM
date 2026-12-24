@@ -25,6 +25,13 @@ class TimeScheme(IntEnum):
     RK4 = 1
 
 
+class HdiffMomentumMode(IntEnum):
+    """Momentum (vorticity/divergence) horizontal hyper-diffusion convention."""
+
+    SHIFTED = 0
+    LEGACY = 1
+
+
 class OpenLBMConfig(ctypes.Structure):
     """C ABI mirror of ``struct OpenLBMConfig`` in ``c_api.hpp``."""
 
@@ -47,6 +54,7 @@ class OpenLBMConfig(ctypes.Structure):
         ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
         ("pi_damping", ctypes.c_double),
         ("num_threads", ctypes.c_int),
+        ("hdiff_momentum_mode", ctypes.c_int),
     ]
 
 
