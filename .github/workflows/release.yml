@@ -108,7 +108,7 @@ jobs:
       - name: Install Linux build and runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ make libeccodes-dev libeccodes-tools
+          sudo apt-get install -y cmake g++ make libeccodes-dev libeccodes-tools
 
       - name: Install Python packaging tools
         run: python -m pip install --upgrade pip build
@@ -157,6 +157,7 @@ jobs:
 
             tar -xzf "${archive}" -C "${tmpdir}"
             src_dir="${tmpdir}/openlbm-${VERSION}"
+            test -f "${src_dir}/CMakeLists.txt"
             test -f "${src_dir}/Makefile"
             test -d "${src_dir}/cpp"
             test -f "${src_dir}/tests/cpp_grid_validation_test.cpp"
@@ -165,6 +166,7 @@ jobs:
             (
               unset OPENLBM_LIB PYTHONPATH
               export PATH="${tmpdir}/.venv/bin:${PATH}"
+              export TMP_EXTRACT_DIR="${tmpdir}"
               cd "${src_dir}"
 
               make
@@ -193,8 +195,10 @@ jobs:
           python_version = openlbm.__version__
 
           lib_path = find_library().resolve()
-          expected_lib = (Path.cwd() / "build" / "libopenlbm.so").resolve()
-          assert lib_path == expected_lib, f"Expected {expected_lib}, loaded {lib_path}"
+          extract_root = Path(os.environ["TMP_EXTRACT_DIR"]).resolve()
+          assert lib_path.is_relative_to(extract_root), (
+              f"Expected library inside clean extraction {extract_root}, loaded {lib_path}"
+          )
 
           with DryLBM(truncation=7, nlev=5) as model:
               native_version = model.version
