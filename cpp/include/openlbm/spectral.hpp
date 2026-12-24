@@ -21,6 +21,10 @@ namespace openlbm {
  */
 class SpectralTransform {
 public:
+    // Level-batched panel widths (bounded to avoid SIMD register spilling)
+    static constexpr int kVectorBatch = 4;
+    static constexpr int kScalarBatch = 8;
+
     OPENLBM_API explicit SpectralTransform(const Grid& grid);
     OPENLBM_API ~SpectralTransform();
 
@@ -28,6 +32,22 @@ public:
     //   grid[nlat * nlon] <-> spec[nmodes]
     OPENLBM_API void g2s_2d(const double* grid_in, double* spec_out) const;
     OPENLBM_API void s2g_2d(const double* spec_in, double* grid_out) const;
+
+    // Level-batched scalar transforms (single-threaded over `nlev` contiguous levels):
+    //   grid[nlev * grid_stride] <-> spec[nlev * nmodes]
+    //   If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void g2s_batch(
+        const double* grid_in,
+        double* spec_out,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
+    OPENLBM_API void s2g_batch(
+        const double* spec_in,
+        double* grid_out,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
 
     // 3D scalar transforms (OpenMP parallel across k = 0..nlev-1):
     //   grid[nlev * nlat * nlon] <-> spec[nlev * nmodes]
@@ -47,6 +67,17 @@ public:
         double* v_grid
     ) const;
 
+    // Level-batched vector synthesis (single-threaded over `nlev` contiguous levels):
+    //   If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void vordiv_to_uv_batch(
+        const double* vor_spec,
+        const double* div_spec,
+        double* u_grid,
+        double* v_grid,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
+
     // 3D vector synthesis (OpenMP parallel across levels)
     OPENLBM_API void vordiv_to_uv_3d(
         const double* vor_spec,
@@ -64,6 +95,18 @@ public:
         const double* B_grid,
         double* curl_spec,
         double* div_spec
+    ) const;
+
+    // Level-batched vector analysis (single-threaded over `nlev` contiguous levels).
+    // Either curl_spec or div_spec may be nullptr if not needed.
+    // If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void curl_div_batch(
+        const double* A_grid,
+        const double* B_grid,
+        double* curl_spec,
+        double* div_spec,
+        int nlev,
+        std::size_t grid_stride = 0
     ) const;
 
     // 2D/3D (u, v) -> (vor, div) convenience wrappers
@@ -120,6 +163,9 @@ public:
     // Approximate heap memory footprint in bytes
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
+    // Pre-allocate at least `num_threads` base per-worker scratch slots in the pool.
+    OPENLBM_API void ensure_scratch_capacity(int num_threads) const;
+
     // Determine the active OpenMP team size for a parallel region with `work_items`
     // independent iterations (pass 0 to query the full active team size).
     OPENLBM_API static int active_team_size(int work_items = 0) noexcept;
@@ -140,16 +186,25 @@ public:
         OPENLBM_API TeamScratchLease(TeamScratchLease&& other) noexcept;
         OPENLBM_API TeamScratchLease& operator=(TeamScratchLease&& other) noexcept;
 
-        int num_slots() const noexcept { return static_cast<int>(slots_.size()); }
+        int num_slots() const noexcept { return static_cast<int>(num_slots_); }
 
     private:
         friend class SpectralTransform;
         friend class ScopedWorkerScratch;
+        static constexpr std::size_t kInlineSlots = 64;
         void release() noexcept;
         ThreadScratch& for_current_thread() const noexcept;
+        ThreadScratch** slot_data() noexcept {
+            return heap_slots_.empty() ? inline_slots_ : heap_slots_.data();
+        }
+        ThreadScratch* const* slot_data() const noexcept {
+            return heap_slots_.empty() ? inline_slots_ : heap_slots_.data();
+        }
 
         const SpectralTransform* spec_ = nullptr;
-        std::vector<ThreadScratch*> slots_;
+        std::size_t num_slots_ = 0;
+        ThreadScratch* inline_slots_[kInlineSlots] = {};
+        std::vector<ThreadScratch*> heap_slots_;
     };
 
     // Binds a worker thread inside an OpenMP parallel region to its pre-reserved slot
@@ -213,9 +268,23 @@ private:
     void init_scratch_base(ThreadScratch& sc) const;
     void init_scratch_batched(ThreadScratch& sc) const;
 
-    // Noexcept 2D transform implementations operating on a caller-supplied ThreadScratch
+    // Noexcept 2D and level-batched transform implementations operating on a caller-supplied ThreadScratch
     void g2s_2d_impl(const double* grid_in, double* spec_out, ThreadScratch& sc) const noexcept;
     void s2g_2d_impl(const double* spec_in, double* grid_out, ThreadScratch& sc) const noexcept;
+    void g2s_batch_impl(
+        const double* grid_in,
+        double* spec_out,
+        int nlev,
+        std::size_t grid_stride,
+        ThreadScratch& sc
+    ) const noexcept;
+    void s2g_batch_impl(
+        const double* spec_in,
+        double* grid_out,
+        int nlev,
+        std::size_t grid_stride,
+        ThreadScratch& sc
+    ) const noexcept;
     void grad_2d_impl(const double* f_spec, double* df_dx, double* df_dy, ThreadScratch& sc) const noexcept;
     void vordiv_to_uv_2d_impl(
         const double* vor_spec,
@@ -224,11 +293,29 @@ private:
         double* v_grid,
         ThreadScratch& sc
     ) const noexcept;
+    void vordiv_to_uv_batch_impl(
+        const double* vor_spec,
+        const double* div_spec,
+        double* u_grid,
+        double* v_grid,
+        int nlev,
+        std::size_t grid_stride,
+        ThreadScratch& sc
+    ) const noexcept;
     void curl_div_2d_impl(
         const double* A_grid,
         const double* B_grid,
         double* curl_spec,
         double* div_spec,
+        ThreadScratch& sc
+    ) const noexcept;
+    void curl_div_batch_impl(
+        const double* A_grid,
+        const double* B_grid,
+        double* curl_spec,
+        double* div_spec,
+        int nlev,
+        std::size_t grid_stride,
         ThreadScratch& sc
     ) const noexcept;
     void zonal_projection_matrix_impl(

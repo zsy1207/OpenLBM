@@ -497,9 +497,14 @@ int main() {
         cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref
     );
 
-    const std::size_t scratch_vec_bytes =
+    const std::size_t base_vec_bytes =
+        static_cast<std::size_t>(SpectralTransform::kVectorBatch) *
+        (static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) + 8) *
+        sizeof(double);
+    assert(base_vec_bytes == 11520);
+    const std::size_t batched_vec_bytes =
         static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) * sizeof(double);
-    assert(scratch_vec_bytes == 2816);
+    assert(batched_vec_bytes == 2816);
 
     const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     const std::size_t n3d = static_cast<std::size_t>(grid.nlev) * n2d;
@@ -517,7 +522,7 @@ int main() {
         ref_spec.g2s_3d(grid_ref.data(), spec_ref.data());
     }
 
-    // 1. Exact worker-only 2816-byte bad_alloc probe with OMP=2 on T21L4:
+    // 1. Exact worker-only bad_alloc probe with OMP=2 on T21L4:
     //    workspace is reserved on the calling thread before the parallel loop, so workers
     //    never allocate and g2s_3d / s2g_3d / batched LinearOperator::apply complete cleanly.
     {
@@ -527,7 +532,7 @@ int main() {
         std::vector<double> spec_out(nm3d, 0.0);
         std::vector<double> grid_out(n3d, 0.0);
 
-        arm_fault(scratch_vec_bytes, /*worker_only=*/true, /*countdown=*/-1);
+        arm_fault(base_vec_bytes, /*worker_only=*/true, /*countdown=*/-1);
         spec.g2s_3d(grid_ref.data(), spec_out.data());
         spec.s2g_3d(spec_out.data(), grid_out.data());
 
@@ -570,8 +575,8 @@ int main() {
         const std::size_t mem_init = spec.memory_bytes();
         std::vector<double> spec_out(nm3d, 0.0);
 
-        // Fail partway through base scratch allocation (3rd 2816-byte vector)
-        arm_fault(scratch_vec_bytes, /*worker_only=*/false, /*countdown=*/3);
+        // Fail partway through base scratch allocation (3rd 11520-byte panel vector)
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/3);
         bool caught_base = false;
         try {
             spec.g2s_3d(grid_ref.data(), spec_out.data());
@@ -591,7 +596,7 @@ int main() {
         // Now fail partway through batched scratch upgrade (5th 2816-byte vector)
         const std::size_t mem_after_base = spec.memory_bytes();
         std::vector<double> u(n2d), v(n2d), vor(n2d), div(n2d), T(n2d);
-        arm_fault(scratch_vec_bytes, /*worker_only=*/false, /*countdown=*/5);
+        arm_fault(batched_vec_bytes, /*worker_only=*/false, /*countdown=*/5);
         bool caught_batched = false;
         try {
             SpectralTransform::TeamScratchLease lease(spec, 2, /*need_batched=*/true);
@@ -808,9 +813,13 @@ void openlbm_downstream_spectral_signatures(
 ) {
     spec.g2s_2d(in, out);
     spec.s2g_2d(in, out);
+    spec.g2s_batch(in, out, 4);
+    spec.s2g_batch(in, out, 4);
     spec.grad_2d(in, out, out);
     spec.vordiv_to_uv_2d(in, in, out, out);
+    spec.vordiv_to_uv_batch(in, in, out, out, 4);
     spec.curl_div_2d(in, in, out, out);
+    spec.curl_div_batch(in, in, out, out, 4);
     spec.uv_to_vordiv_2d(in, in, out, out);
 }
 """.lstrip(),
@@ -861,6 +870,193 @@ static_assert(sizeof(openlbm::SpectralTransform) > 0);
         f"Downstream compile of openlbm/spectral.hpp failed without PRIVATE defs:\n"
         f"stdout:\n{bld.stdout}\nstderr:\n{bld.stderr}"
     )
+
+
+def _assert_batched_3d_matches_2d(
+    truncation: int,
+    nlev: int,
+    *,
+    nlat: int = 0,
+    nlon: int = 0,
+    seed: int = 4200,
+) -> None:
+    import ctypes
+
+    double_p = ctypes.POINTER(ctypes.c_double)
+    rng = np.random.default_rng(seed + truncation * 31 + nlev * 7 + nlon)
+
+    with (
+        DryLBM(truncation=truncation, nlev=nlev, nlat=nlat, nlon=nlon) as model,
+        DryLBM(truncation=truncation, nlev=1, nlat=nlat, nlon=nlon) as model_1l,
+    ):
+        # Scalar s2g_3d vs s2g_2d
+        spec_in = rng.standard_normal((nlev, model.nmodes))
+        grid_3d = model.spec_to_grid_3d(spec_in)
+        grid_2d = np.stack([model.spec_to_grid_2d(spec_in[k]) for k in range(nlev)], axis=0)
+        rel_s2g = float(np.linalg.norm(grid_3d - grid_2d) / np.linalg.norm(grid_2d))
+        assert rel_s2g < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} s2g_3d rel err {rel_s2g:.3e}"
+
+        # Scalar g2s_3d vs g2s_2d
+        spec_3d = model.grid_to_spec_3d(grid_2d)
+        spec_2d = np.stack([model.grid_to_spec_2d(grid_2d[k]) for k in range(nlev)], axis=0)
+        rel_g2s = float(np.linalg.norm(spec_3d - spec_2d) / np.linalg.norm(spec_2d))
+        assert rel_g2s < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} g2s_3d rel err {rel_g2s:.3e}"
+
+        # Vector vordiv_to_uv_3d vs single-level (nlev=1) reference
+        vor_in = rng.standard_normal((nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+
+        u_3d, v_3d = model.vordiv_to_uv(vor_in, div_in)
+        u_ref = np.empty_like(u_3d)
+        v_ref = np.empty_like(v_3d)
+        for k in range(nlev):
+            uk, vk = model_1l.vordiv_to_uv(vor_in[k : k + 1], div_in[k : k + 1])
+            u_ref[k] = uk[0]
+            v_ref[k] = vk[0]
+        rel_u = float(np.linalg.norm(u_3d - u_ref) / np.linalg.norm(u_ref))
+        rel_v = float(np.linalg.norm(v_3d - v_ref) / np.linalg.norm(v_ref))
+        assert rel_u < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} vordiv_to_uv u rel err {rel_u:.3e}"
+        assert rel_v < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} vordiv_to_uv v rel err {rel_v:.3e}"
+
+        # Vector uv_to_vordiv_3d vs single-level (nlev=1) reference
+        vor_3d, div_3d = model.uv_to_vordiv(u_ref, v_ref)
+        vor_ref = np.empty_like(vor_3d)
+        div_ref = np.empty_like(div_3d)
+        for k in range(nlev):
+            vk_s, dk_s = model_1l.uv_to_vordiv(u_ref[k : k + 1], v_ref[k : k + 1])
+            vor_ref[k] = vk_s[0]
+            div_ref[k] = dk_s[0]
+        rel_vor = float(np.linalg.norm(vor_3d - vor_ref) / np.linalg.norm(vor_ref))
+        rel_div = float(np.linalg.norm(div_3d - div_ref) / np.linalg.norm(div_ref))
+        assert rel_vor < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} uv_to_vordiv vor rel err {rel_vor:.3e}"
+        assert rel_div < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} uv_to_vordiv div rel err {rel_div:.3e}"
+
+        # Optional nullptr outputs on batched uv_to_vordiv
+        u_c = np.ascontiguousarray(u_ref, dtype=np.float64)
+        v_c = np.ascontiguousarray(v_ref, dtype=np.float64)
+        h = model._require_handle()
+        fn = model._lib.openlbm_uv_to_vordiv
+
+        div_only = np.full((nlev, model.nmodes), np.nan, dtype=np.float64)
+        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), None, div_only.ctypes.data_as(double_p)) == 0
+        rel_div_only = float(np.linalg.norm(div_only - div_ref) / np.linalg.norm(div_ref))
+        assert rel_div_only < 1e-13, f"K={nlev} div_only rel err {rel_div_only:.3e}"
+
+        vor_only = np.full((nlev, model.nmodes), np.nan, dtype=np.float64)
+        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), vor_only.ctypes.data_as(double_p), None) == 0
+        rel_vor_only = float(np.linalg.norm(vor_only - vor_ref) / np.linalg.norm(vor_ref))
+        assert rel_vor_only < 1e-13, f"K={nlev} vor_only rel err {rel_vor_only:.3e}"
+
+        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), None, None) == 0
+
+
+@pytest.mark.parametrize("nlev", [1, 2, 3, 4, 5, 7, 8, 9, 20])
+def test_batched_3d_matches_2d_single_level(nlev: int) -> None:
+    """Verify batched 3D scalar, vector, and nullptr-output transforms match 2D across panel boundaries."""
+    _assert_batched_3d_matches_2d(truncation=21, nlev=nlev)
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlat", "nlon"),
+    [
+        (7, 12, 32),    # odd T, odd log2(nlon) -> mixed radix-4 + radix-2
+        (10, 16, 32),   # even T, odd log2(nlon) -> mixed radix-4 + radix-2
+        (10, 16, 64),   # even T, even log2(nlon) -> pure radix-4
+        (21, 32, 64),   # odd T, even log2(nlon) -> pure radix-4
+    ],
+)
+def test_batched_3d_odd_even_truncation_and_fft_radices(
+    truncation: int,
+    nlat: int,
+    nlon: int,
+) -> None:
+    """Verify batched 3D transforms across odd/even T and both Stockham FFT radix paths."""
+    _assert_batched_3d_matches_2d(truncation=truncation, nlev=9, nlat=nlat, nlon=nlon)
+
+
+def test_batched_3d_one_and_four_threads(tmp_path: Path) -> None:
+    """Verify 1-thread and 4-thread batched 3D transforms and LinearOperator::apply agree within 1e-13."""
+    import os
+    import sys
+
+    script = tmp_path / "check_threads.py"
+    script.write_text(
+        r"""
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+out_path = sys.argv[1]
+rng = np.random.default_rng(12345)
+
+results = {}
+for tag, T, nlat, nlon, K in [
+    ("evenT_radix42", 10, 16, 32, 9),
+    ("oddT_radix4", 21, 32, 64, 20),
+]:
+    with DryLBM(truncation=T, nlev=K, nlat=nlat, nlon=nlon) as m:
+        s = rng.standard_normal((K, m.nmodes))
+        g = m.spec_to_grid_3d(s)
+        s_rt = m.grid_to_spec_3d(g)
+        vor = rng.standard_normal((K, m.nmodes)) * 1e-5
+        div = rng.standard_normal((K, m.nmodes)) * 1e-6
+        vor[:, 0] = 0.0
+        div[:, 0] = 0.0
+        u, v = m.vordiv_to_uv(vor, div)
+        vor_rt, div_rt = m.uv_to_vordiv(u, v)
+
+        # Also exercise LinearOperator::apply on a non-resting 3D basic state
+        u_bg = np.zeros((K, m.nlat, m.nlon))
+        v_bg = np.zeros((K, m.nlat, m.nlon))
+        T_bg = np.zeros((K, m.nlat, m.nlon))
+        coslat = np.cos(np.deg2rad(m.lat))[:, None]
+        lon = np.deg2rad(m.lon)[None, :]
+        for k in range(K):
+            u_bg[k] = 20.0 * coslat * (1.0 + 0.1 * np.cos(lon))
+            v_bg[k] = 2.0 * coslat * np.sin(lon)
+            T_bg[k] = 260.0 + 5.0 * coslat
+        ps_bg = np.full((m.nlat, m.nlon), 1e5)
+        m.set_basic_state(u_bg, v_bg, T_bg, ps_bg)
+        x = rng.standard_normal(m.state_size) * 1e-6
+        y = m.apply_operator(x)
+
+        results[f"{tag}_g"] = g
+        results[f"{tag}_s"] = s_rt
+        results[f"{tag}_u"] = u
+        results[f"{tag}_v"] = v
+        results[f"{tag}_vor"] = vor_rt
+        results[f"{tag}_div"] = div_rt
+        results[f"{tag}_y"] = y
+
+np.savez(out_path, **results)
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    out1 = tmp_path / "out_1t.npz"
+    out4 = tmp_path / "out_4t.npz"
+    for nthreads, out_file in (("1", out1), ("4", out4)):
+        env = os.environ.copy()
+        env["OMP_NUM_THREADS"] = nthreads
+        proc = subprocess.run(
+            [sys.executable, str(script), str(out_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"Thread check failed for OMP_NUM_THREADS={nthreads}:\n{proc.stderr}\n{proc.stdout}"
+
+    d1 = np.load(out1)
+    d4 = np.load(out4)
+    for key in d1.files:
+        a = d1[key]
+        b = d4[key]
+        rel = float(np.linalg.norm(a - b) / max(1e-30, float(np.linalg.norm(a))))
+        assert rel < 1e-13, f"1t vs 4t mismatch on {key}: rel err {rel:.3e}"
+
 
 
 
