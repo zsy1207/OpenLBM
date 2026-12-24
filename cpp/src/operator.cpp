@@ -1,4 +1,5 @@
 #include "openlbm/operator.hpp"
+#include "openlbm/portability.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -186,9 +187,9 @@ void lu_factor(int n, T* A, int* piv) {
             }
         }
         const T inv_diag = T(1) / diag;
-        const T* __restrict__ rk = A + static_cast<std::size_t>(k) * n;
+        const T* OPENLBM_RESTRICT rk = A + static_cast<std::size_t>(k) * n;
         for (int i = k + 1; i < n; ++i) {
-            T* __restrict__ ri = A + static_cast<std::size_t>(i) * n;
+            T* OPENLBM_RESTRICT ri = A + static_cast<std::size_t>(i) * n;
             const T mult = ri[k] * inv_diag;
             ri[k] = mult;
             for (int j = k + 1; j < n; ++j) {
@@ -200,8 +201,8 @@ void lu_factor(int n, T* A, int* piv) {
 
 template <typename T>
 void lu_solve(
-    int n, const T* __restrict__ LU, const int* __restrict__ piv,
-    T* __restrict__ b, T* __restrict__ x
+    int n, const T* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
+    T* OPENLBM_RESTRICT b, T* OPENLBM_RESTRICT x
 ) {
     [[maybe_unused]] const std::conditional_t<
         std::is_same_v<T, std::complex<float>>,
@@ -210,13 +211,13 @@ void lu_solve(
     for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
     for (int i = 0; i < n; ++i) {
         T sum = x[i];
-        const T* __restrict__ row = LU + static_cast<std::size_t>(i) * n;
+        const T* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
         for (int j = 0; j < i; ++j) sum -= row[j] * x[j];
         x[i] = sum;
     }
     for (int i = n - 1; i >= 0; --i) {
         T sum = x[i];
-        const T* __restrict__ row = LU + static_cast<std::size_t>(i) * n;
+        const T* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
         for (int j = i + 1; j < n; ++j) sum -= row[j] * x[j];
         x[i] = sum / row[i];
     }
@@ -227,8 +228,8 @@ inline void solve_zonal_vor_temp_level(
     int Nm, int k, std::size_t m_mat_off, std::size_t m_piv_off,
     const std::complex<double>* Lvor_lu, const int* Lvor_piv,
     const std::complex<double>* LT_lu, const int* LT_piv, const double* CTv_im,
-    std::complex<double>* __restrict__ vk, std::complex<double>* __restrict__ tk,
-    std::complex<double>* __restrict__ z_tmp
+    std::complex<double>* OPENLBM_RESTRICT vk, std::complex<double>* OPENLBM_RESTRICT tk,
+    std::complex<double>* OPENLBM_RESTRICT z_tmp
 ) {
     const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
     const std::size_t k_sz = static_cast<std::size_t>(k);
@@ -624,15 +625,15 @@ void LinearOperator::apply(const double* x, double* y) const {
     const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
     const int T = grid_.T;
 
-    const double* __restrict__ x_vor = x;
-    const double* __restrict__ x_div = x + K_sz * nmodes_sz;
-    const double* __restrict__ x_T = x + 2 * K_sz * nmodes_sz;
-    const double* __restrict__ x_pi = x + 3 * K_sz * nmodes_sz;
+    const double* OPENLBM_RESTRICT x_vor = x;
+    const double* OPENLBM_RESTRICT x_div = x + K_sz * nmodes_sz;
+    const double* OPENLBM_RESTRICT x_T = x + 2 * K_sz * nmodes_sz;
+    const double* OPENLBM_RESTRICT x_pi = x + 3 * K_sz * nmodes_sz;
 
-    double* __restrict__ y_vor = y;
-    double* __restrict__ y_div = y + K_sz * nmodes_sz;
-    double* __restrict__ y_T = y + 2 * K_sz * nmodes_sz;
-    double* __restrict__ y_pi = y + 3 * K_sz * nmodes_sz;
+    double* OPENLBM_RESTRICT y_vor = y;
+    double* OPENLBM_RESTRICT y_div = y + K_sz * nmodes_sz;
+    double* OPENLBM_RESTRICT y_T = y + 2 * K_sz * nmodes_sz;
+    double* OPENLBM_RESTRICT y_pi = y + 3 * K_sz * nmodes_sz;
 
     // -------------------------------------------------------------------------
     // Fast path: horizontally uniform resting basic state (pure spectral, 0 transforms!)
@@ -679,14 +680,14 @@ void LinearOperator::apply(const double* x, double* y) const {
                         y_vor[row + n] = cv;
 
                         double phi = 0.0;
-                        const double* __restrict__ Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
+                        const double* OPENLBM_RESTRICT Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
                         for (int l = 0; l < K; ++l) {
                             phi += Gk[l] * x_T[static_cast<std::size_t>(l) * nmodes + n];
                         }
                         y_div[row + n] = cd - lam * (phi + grid_.r_gas * bs_->T0[k] * pi_val);
 
                         double dT = -(cfg_.newtonian_T[k] + hd) * x_T[row + n];
-                        const double* __restrict__ Ck = C_gw_.data() + static_cast<std::size_t>(k) * K;
+                        const double* OPENLBM_RESTRICT Ck = C_gw_.data() + static_cast<std::size_t>(k) * K;
                         for (int l = 0; l < K; ++l) {
                             dT += Ck[l] * x_div[static_cast<std::size_t>(l) * nmodes + n];
                         }
@@ -743,7 +744,7 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                         double phi_r = 0.0;
                         double phi_i = 0.0;
-                        const double* __restrict__ Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
+                        const double* OPENLBM_RESTRICT Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
                         for (int l = 0; l < K; ++l) {
                             const std::size_t loff = static_cast<std::size_t>(l) * nmodes + ridx;
                             const double gkl = Gk[l];
@@ -757,7 +758,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                         const double rt = -(cfg_.newtonian_T[k] + hd);
                         double dTr = rt * x_T[row + ridx];
                         double dTi = rt * x_T[row + ridx + 1];
-                        const double* __restrict__ Ck = C_gw_.data() + static_cast<std::size_t>(k) * K;
+                        const double* OPENLBM_RESTRICT Ck = C_gw_.data() + static_cast<std::size_t>(k) * K;
                         for (int l = 0; l < K; ++l) {
                             const std::size_t loff = static_cast<std::size_t>(l) * nmodes + ridx;
                             const double ckl = Ck[l];
@@ -781,35 +782,35 @@ void LinearOperator::apply(const double* x, double* y) const {
     const int nthreads = omp_num_slots();
     spec_.ensure_scratch_capacity(nthreads);
     ensure_apply_workspace(nthreads);
-    double* __restrict__ u_p = ws_.u_p.data();
-    double* __restrict__ v_p = ws_.v_p.data();
-    double* __restrict__ vor_p = ws_.vor_p.data();
-    double* __restrict__ div_p = ws_.div_p.data();
-    double* __restrict__ T_p = ws_.T_p.data();
-    double* __restrict__ dpi_p_dx = ws_.dpi_p_dx.data();
-    double* __restrict__ dpi_p_dy = ws_.dpi_p_dy.data();
-    double* __restrict__ Fu = ws_.Fu.data();
-    double* __restrict__ Fv = ws_.Fv.data();
-    double* __restrict__ KE_p = ws_.KE_p.data();
-    double* __restrict__ T_flux_x = ws_.T_flux_x.data();
-    double* __restrict__ T_flux_y = ws_.T_flux_y.data();
-    double* __restrict__ T_src = ws_.T_src.data();
-    double* __restrict__ dpi_dt_grid = ws_.dpi_dt_grid.data();
-    double* __restrict__ ke_spec = ws_.ke_spec.data();
-    double* __restrict__ t_div_spec = ws_.t_div_spec.data();
+    double* OPENLBM_RESTRICT u_p = ws_.u_p.data();
+    double* OPENLBM_RESTRICT v_p = ws_.v_p.data();
+    double* OPENLBM_RESTRICT vor_p = ws_.vor_p.data();
+    double* OPENLBM_RESTRICT div_p = ws_.div_p.data();
+    double* OPENLBM_RESTRICT T_p = ws_.T_p.data();
+    double* OPENLBM_RESTRICT dpi_p_dx = ws_.dpi_p_dx.data();
+    double* OPENLBM_RESTRICT dpi_p_dy = ws_.dpi_p_dy.data();
+    double* OPENLBM_RESTRICT Fu = ws_.Fu.data();
+    double* OPENLBM_RESTRICT Fv = ws_.Fv.data();
+    double* OPENLBM_RESTRICT KE_p = ws_.KE_p.data();
+    double* OPENLBM_RESTRICT T_flux_x = ws_.T_flux_x.data();
+    double* OPENLBM_RESTRICT T_flux_y = ws_.T_flux_y.data();
+    double* OPENLBM_RESTRICT T_src = ws_.T_src.data();
+    double* OPENLBM_RESTRICT dpi_dt_grid = ws_.dpi_dt_grid.data();
+    double* OPENLBM_RESTRICT ke_spec = ws_.ke_spec.data();
+    double* OPENLBM_RESTRICT t_div_spec = ws_.t_div_spec.data();
 
     const std::size_t level_stride = ws_.level_stride;
 
-    const double* __restrict__ bs_u = ws_.bs_u.data();
-    const double* __restrict__ bs_v = ws_.bs_v.data();
-    const double* __restrict__ bs_abs_vor = ws_.bs_abs_vor.data();
-    const double* __restrict__ bs_div = ws_.bs_div.data();
-    const double* __restrict__ bs_T = ws_.bs_T.data();
-    const double* __restrict__ bs_T_anom = ws_.bs_T_anom.data();
-    const double* __restrict__ bs_dpx = bs_->dpi_dx.data();
-    const double* __restrict__ bs_dpy = bs_->dpi_dy.data();
-    const double* __restrict__ bs_sd = ws_.bs_sigdot_half_tb.data();
-    const double* __restrict__ bs_op = ws_.bs_omega_over_p.data();
+    const double* OPENLBM_RESTRICT bs_u = ws_.bs_u.data();
+    const double* OPENLBM_RESTRICT bs_v = ws_.bs_v.data();
+    const double* OPENLBM_RESTRICT bs_abs_vor = ws_.bs_abs_vor.data();
+    const double* OPENLBM_RESTRICT bs_div = ws_.bs_div.data();
+    const double* OPENLBM_RESTRICT bs_T = ws_.bs_T.data();
+    const double* OPENLBM_RESTRICT bs_T_anom = ws_.bs_T_anom.data();
+    const double* OPENLBM_RESTRICT bs_dpx = bs_->dpi_dx.data();
+    const double* OPENLBM_RESTRICT bs_dpy = bs_->dpi_dy.data();
+    const double* OPENLBM_RESTRICT bs_sd = ws_.bs_sigdot_half_tb.data();
+    const double* OPENLBM_RESTRICT bs_op = ws_.bs_omega_over_p.data();
 
     constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
     const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
@@ -842,10 +843,10 @@ void LinearOperator::apply(const double* x, double* y) const {
 
         // Phase 2: Tiled unit-stride NEON-friendly column physics kernel
         const std::size_t tid = static_cast<std::size_t>(omp_tid());
-        double* __restrict__ A_p_buf = ws_.A_p.data() + tid * tile_k;
-        double* __restrict__ DA_p_buf = ws_.DA_p.data() + tid * tile_k;
-        double* __restrict__ sigdot_p_tb_buf = ws_.sigdot_p_tb.data() + tid * tile_kp1;
-        double* __restrict__ omega_p_buf = ws_.omega_p.data() + tid * tile_k;
+        double* OPENLBM_RESTRICT A_p_buf = ws_.A_p.data() + tid * tile_k;
+        double* OPENLBM_RESTRICT DA_p_buf = ws_.DA_p.data() + tid * tile_k;
+        double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws_.sigdot_p_tb.data() + tid * tile_kp1;
+        double* OPENLBM_RESTRICT omega_p_buf = ws_.omega_p.data() + tid * tile_k;
         double S_p[TILE];
 
         const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);
@@ -856,20 +857,20 @@ void LinearOperator::apply(const double* x, double* y) const {
 
             for (int t = 0; t < len; ++t) S_p[t] = 0.0;
 
-            const double* __restrict__ dpx_b = bs_dpx + i0;
-            const double* __restrict__ dpy_b = bs_dpy + i0;
-            const double* __restrict__ dpx_p = dpi_p_dx + i0;
-            const double* __restrict__ dpy_p = dpi_p_dy + i0;
+            const double* OPENLBM_RESTRICT dpx_b = bs_dpx + i0;
+            const double* OPENLBM_RESTRICT dpy_b = bs_dpy + i0;
+            const double* OPENLBM_RESTRICT dpx_p = dpi_p_dx + i0;
+            const double* OPENLBM_RESTRICT dpy_p = dpi_p_dy + i0;
 
             for (int k = 0; k < K; ++k) {
                 const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
-                const double* __restrict__ ub = bs_u + base;
-                const double* __restrict__ vb = bs_v + base;
-                const double* __restrict__ up = u_p + base;
-                const double* __restrict__ vp = v_p + base;
-                const double* __restrict__ dp = div_p + base;
-                double* __restrict__ ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
+                const double* OPENLBM_RESTRICT ub = bs_u + base;
+                const double* OPENLBM_RESTRICT vb = bs_v + base;
+                const double* OPENLBM_RESTRICT up = u_p + base;
+                const double* OPENLBM_RESTRICT vp = v_p + base;
+                const double* OPENLBM_RESTRICT dp = div_p + base;
+                double* OPENLBM_RESTRICT ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* OPENLBM_RESTRICT dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
                 const double ds = grid_.dsigma[k];
                 for (int t = 0; t < len; ++t) {
                     const double a = ub[t] * dpx_p[t] + vb[t] * dpy_p[t]
@@ -881,12 +882,12 @@ void LinearOperator::apply(const double* x, double* y) const {
                 }
             }
 
-            double* __restrict__ dpi_out = dpi_dt_grid + i0;
+            double* OPENLBM_RESTRICT dpi_out = dpi_dt_grid + i0;
             for (int t = 0; t < len; ++t) dpi_out[t] = -S_p[t];
 
             // Half-level sigdot_p in canonical top-to-bottom order
-            double* __restrict__ sd0 = sigdot_p_tb_buf;
-            double* __restrict__ sdK = sigdot_p_tb_buf + static_cast<std::size_t>(K) * TILE;
+            double* OPENLBM_RESTRICT sd0 = sigdot_p_tb_buf;
+            double* OPENLBM_RESTRICT sdK = sigdot_p_tb_buf + static_cast<std::size_t>(K) * TILE;
             for (int t = 0; t < len; ++t) {
                 sd0[t] = 0.0;
                 sdK[t] = 0.0;
@@ -897,8 +898,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const int k = grid_.top_to_bot[p];
                 const double dsp = grid_.dsigma_tb[p];
                 const double sh = grid_.sigma_half_tb[p + 1];
-                const double* __restrict__ dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
+                const double* OPENLBM_RESTRICT dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* OPENLBM_RESTRICT sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                 for (int t = 0; t < len; ++t) {
                     cum[t] += dsp * dak[t];
                     sdn[t] = sh * S_p[t] - cum[t];
@@ -907,14 +908,14 @@ void LinearOperator::apply(const double* x, double* y) const {
 
             // Perturbation (omega / p)'
             for (int k = 0; k < K; ++k) {
-                const double* __restrict__ Wk = grid_.omega_W.data() + static_cast<std::size_t>(k) * K;
-                const double* __restrict__ ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
+                const double* OPENLBM_RESTRICT Wk = grid_.omega_W.data() + static_cast<std::size_t>(k) * K;
+                const double* OPENLBM_RESTRICT ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
                 for (int t = 0; t < len; ++t) ok[t] = ak[t];
                 for (int l = 0; l < K; ++l) {
                     const double wkl = Wk[l];
                     if (wkl == 0.0) continue;
-                    const double* __restrict__ dal = DA_p_buf + static_cast<std::size_t>(l) * TILE;
+                    const double* OPENLBM_RESTRICT dal = DA_p_buf + static_cast<std::size_t>(l) * TILE;
                     for (int t = 0; t < len; ++t) {
                         ok[t] -= wkl * dal[t];
                     }
@@ -929,20 +930,20 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
 
-                const double* __restrict__ ub = bs_u + base;
-                const double* __restrict__ vb = bs_v + base;
-                const double* __restrict__ etab = bs_abs_vor + base;
-                const double* __restrict__ db = bs_div + base;
-                const double* __restrict__ Tb = bs_T + base;
-                const double* __restrict__ Tab = bs_T_anom + base;
-                const double* __restrict__ opb = bs_op + base;
+                const double* OPENLBM_RESTRICT ub = bs_u + base;
+                const double* OPENLBM_RESTRICT vb = bs_v + base;
+                const double* OPENLBM_RESTRICT etab = bs_abs_vor + base;
+                const double* OPENLBM_RESTRICT db = bs_div + base;
+                const double* OPENLBM_RESTRICT Tb = bs_T + base;
+                const double* OPENLBM_RESTRICT Tab = bs_T_anom + base;
+                const double* OPENLBM_RESTRICT opb = bs_op + base;
 
-                const double* __restrict__ up = u_p + base;
-                const double* __restrict__ vp = v_p + base;
-                const double* __restrict__ zp = vor_p + base;
-                const double* __restrict__ dp = div_p + base;
-                const double* __restrict__ Tp = T_p + base;
-                const double* __restrict__ ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
+                const double* OPENLBM_RESTRICT up = u_p + base;
+                const double* OPENLBM_RESTRICT vp = v_p + base;
+                const double* OPENLBM_RESTRICT zp = vor_p + base;
+                const double* OPENLBM_RESTRICT dp = div_p + base;
+                const double* OPENLBM_RESTRICT Tp = T_p + base;
+                const double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
                 double vadv_u[TILE], vadv_v[TILE], vadv_T[TILE];
                 for (int t = 0; t < len; ++t) {
@@ -954,14 +955,14 @@ void LinearOperator::apply(const double* x, double* y) const {
                 if (p + 1 < K) {
                     const int k_dn = grid_.top_to_bot[p + 1];
                     const std::size_t bdn = static_cast<std::size_t>(k_dn) * level_stride + i0;
-                    const double* __restrict__ ubd = bs_u + bdn;
-                    const double* __restrict__ vbd = bs_v + bdn;
-                    const double* __restrict__ Tbd = bs_T + bdn;
-                    const double* __restrict__ upd = u_p + bdn;
-                    const double* __restrict__ vpd = v_p + bdn;
-                    const double* __restrict__ Tpd = T_p + bdn;
-                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
-                    const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
+                    const double* OPENLBM_RESTRICT ubd = bs_u + bdn;
+                    const double* OPENLBM_RESTRICT vbd = bs_v + bdn;
+                    const double* OPENLBM_RESTRICT Tbd = bs_T + bdn;
+                    const double* OPENLBM_RESTRICT upd = u_p + bdn;
+                    const double* OPENLBM_RESTRICT vpd = v_p + bdn;
+                    const double* OPENLBM_RESTRICT Tpd = T_p + bdn;
+                    const double* OPENLBM_RESTRICT sdb = bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
+                    const double* OPENLBM_RESTRICT sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ubd[t] - ub[t]) + sdb[t] * (upd[t] - up[t]);
                         vadv_v[t] += sdp[t] * (vbd[t] - vb[t]) + sdb[t] * (vpd[t] - vp[t]);
@@ -971,14 +972,14 @@ void LinearOperator::apply(const double* x, double* y) const {
                 if (p > 0) {
                     const int k_up = grid_.top_to_bot[p - 1];
                     const std::size_t bup = static_cast<std::size_t>(k_up) * level_stride + i0;
-                    const double* __restrict__ ubu = bs_u + bup;
-                    const double* __restrict__ vbu = bs_v + bup;
-                    const double* __restrict__ Tbu = bs_T + bup;
-                    const double* __restrict__ upu = u_p + bup;
-                    const double* __restrict__ vpu = v_p + bup;
-                    const double* __restrict__ Tpu = T_p + bup;
-                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p) * level_stride + i0;
-                    const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
+                    const double* OPENLBM_RESTRICT ubu = bs_u + bup;
+                    const double* OPENLBM_RESTRICT vbu = bs_v + bup;
+                    const double* OPENLBM_RESTRICT Tbu = bs_T + bup;
+                    const double* OPENLBM_RESTRICT upu = u_p + bup;
+                    const double* OPENLBM_RESTRICT vpu = v_p + bup;
+                    const double* OPENLBM_RESTRICT Tpu = T_p + bup;
+                    const double* OPENLBM_RESTRICT sdb = bs_sd + static_cast<std::size_t>(p) * level_stride + i0;
+                    const double* OPENLBM_RESTRICT sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ub[t] - ubu[t]) + sdb[t] * (up[t] - upu[t]);
                         vadv_v[t] += sdp[t] * (vb[t] - vbu[t]) + sdb[t] * (vp[t] - vpu[t]);
@@ -986,12 +987,12 @@ void LinearOperator::apply(const double* x, double* y) const {
                     }
                 }
 
-                double* __restrict__ Fu_k = Fu + base;
-                double* __restrict__ Fv_k = Fv + base;
-                double* __restrict__ KE_k = KE_p + base;
-                double* __restrict__ Tfx_k = T_flux_x + base;
-                double* __restrict__ Tfy_k = T_flux_y + base;
-                double* __restrict__ Tsr_k = T_src + base;
+                double* OPENLBM_RESTRICT Fu_k = Fu + base;
+                double* OPENLBM_RESTRICT Fv_k = Fv + base;
+                double* OPENLBM_RESTRICT KE_k = KE_p + base;
+                double* OPENLBM_RESTRICT Tfx_k = T_flux_x + base;
+                double* OPENLBM_RESTRICT Tfy_k = T_flux_y + base;
+                double* OPENLBM_RESTRICT Tsr_k = T_src + base;
 
                 for (int t = 0; t < len; ++t) {
                     Fu_k[t] = etab[t] * vp[t] + zp[t] * vb[t] - inv_2ds * vadv_u[t]
@@ -1018,8 +1019,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                 T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count, level_stride);
             spec_.g2s_batch(T_src + goff, y_T + soff, k_count, level_stride);
             const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
-            double* __restrict__ yTk = y_T + soff;
-            const double* __restrict__ tdk = t_div_spec + soff;
+            double* OPENLBM_RESTRICT yTk = y_T + soff;
+            const double* OPENLBM_RESTRICT tdk = t_div_spec + soff;
             for (std::size_t i = 0; i < total_modes; ++i) {
                 yTk[i] -= tdk[i];
             }
@@ -1050,7 +1051,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                         y_vor[off] -= (cfg_.rayleigh_vor[k] + hd) * x_vor[off];
 
                         double phi = 0.0;
-                        const double* __restrict__ Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
+                        const double* OPENLBM_RESTRICT Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
                         for (int l = 0; l < K; ++l) {
                             phi += Gk[l] * x_T[static_cast<std::size_t>(l) * nmodes + idx];
                         }
