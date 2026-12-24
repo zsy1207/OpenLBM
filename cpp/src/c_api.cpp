@@ -1096,7 +1096,7 @@ int openlbm_apply_operator(const OpenLBMHandle* h, const double* x_spec, double*
     });
 }
 
-int openlbm_solve_steady_spec(
+int openlbm_solve_steady_spec_with_norm(
     const OpenLBMHandle* h,
     const double* f_spec,
     double* x_spec,
@@ -1104,19 +1104,29 @@ int openlbm_solve_steady_spec(
     int max_iter,
     int restart,
     int solver_type,
-    OpenLBMSolveInfo* info
+    int residual_norm,
+    OpenLBMSolveInfoEx* info_ex
 ) {
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
+    if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
+        return set_err(
+            h, "openlbm_solve_steady_spec_with_norm: info_ex->struct_size must be >= sizeof(size_t)"
+        );
+    }
     return guard_call(h, [&]() -> int {
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0
         };
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info);
+            openlbm::solve_bicgstab_ex(
+                h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info, residual_norm
+            );
         } else {
-            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, &full_info);
+            openlbm::solve_gmres_ex(
+                h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, &full_info, residual_norm
+            );
         }
-        copy_solve_info_v1(full_info, info);
+        write_solve_info_ex(full_info, info_ex);
         return 0;
     });
 }
@@ -1137,18 +1147,94 @@ int openlbm_solve_steady_spec_ex(
             h, "openlbm_solve_steady_spec_ex: info_ex->struct_size must be >= sizeof(size_t)"
         );
     }
+    return openlbm_solve_steady_spec_with_norm(
+        h, f_spec, x_spec, tol, max_iter, restart, solver_type, OPENLBM_NORM_UNSCALED, info_ex
+    );
+}
+
+int openlbm_solve_steady_spec(
+    const OpenLBMHandle* h,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    OpenLBMSolveInfo* info
+) {
+    if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
     return guard_call(h, [&]() -> int {
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0
         };
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info);
+            openlbm::solve_bicgstab_ex(
+                h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info, OPENLBM_NORM_UNSCALED
+            );
         } else {
-            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, &full_info);
+            openlbm::solve_gmres_ex(
+                h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, &full_info, OPENLBM_NORM_UNSCALED
+            );
         }
-        write_solve_info_ex(full_info, info_ex);
+        copy_solve_info_v1(full_info, info);
         return 0;
     });
+}
+
+int openlbm_compute_residual_diagnostics(
+    const OpenLBMHandle* h,
+    const double* f_spec,
+    const double* x_spec,
+    OpenLBMResidualDiagnostics* diag
+) {
+    if (!h || !f_spec || !x_spec || !diag) return set_err(h, "null pointer");
+    return guard_call(h, [&]() -> int {
+        openlbm::compute_residual_diagnostics(h->grid, *h->op, f_spec, x_spec, diag);
+        return 0;
+    });
+}
+
+int openlbm_solve_steady_grid_with_norm(
+    const OpenLBMHandle* h,
+    const double* f_vor,
+    const double* f_div,
+    const double* f_T,
+    const double* f_ps,
+    int f_ps_is_pa,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    int residual_norm,
+    double* out_u,
+    double* out_v,
+    double* out_vor,
+    double* out_div,
+    double* out_T,
+    double* out_ps,
+    OpenLBMSolveInfoEx* info_ex,
+    OpenLBMResidualDiagnostics* diag
+) {
+    if (!h) return -1;
+    if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
+        return set_err(
+            h, "openlbm_solve_steady_grid_with_norm: info_ex->struct_size must be >= sizeof(size_t)"
+        );
+    }
+    return run_grid_spectral_pipeline(
+        h, f_vor, f_div, f_T, f_ps, f_ps_is_pa,
+        out_u, out_v, out_vor, out_div, out_T, out_ps,
+        [&](const double* f_spec, double* x_spec) {
+            int rc = openlbm_solve_steady_spec_with_norm(
+                h, f_spec, x_spec, tol, max_iter, restart, solver_type, residual_norm, info_ex
+            );
+            if (rc != 0) return rc;
+            if (diag) {
+                return openlbm_compute_residual_diagnostics(h, f_spec, x_spec, diag);
+            }
+            return 0;
+        }
+    );
 }
 
 int openlbm_solve_steady_grid(
@@ -1206,14 +1292,10 @@ int openlbm_solve_steady_grid_ex(
             h, "openlbm_solve_steady_grid_ex: info_ex->struct_size must be >= sizeof(size_t)"
         );
     }
-    return run_grid_spectral_pipeline(
+    return openlbm_solve_steady_grid_with_norm(
         h, f_vor, f_div, f_T, f_ps, f_ps_is_pa,
-        out_u, out_v, out_vor, out_div, out_T, out_ps,
-        [&](const double* f_spec, double* x_spec) {
-            return openlbm_solve_steady_spec_ex(
-                h, f_spec, x_spec, tol, max_iter, restart, solver_type, info_ex
-            );
-        }
+        tol, max_iter, restart, solver_type, OPENLBM_NORM_UNSCALED,
+        out_u, out_v, out_vor, out_div, out_T, out_ps, info_ex, nullptr
     );
 }
 
