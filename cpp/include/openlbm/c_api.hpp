@@ -51,19 +51,22 @@ typedef struct OpenLBMConfig {
     const double* rayleigh_vor;  /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
     const double* rayleigh_div;  /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */
     const double* newtonian_T;   /* Optional length-nlev Newtonian cooling [s^-1] for T; NULL = default */
-    double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
+    double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for all n>=0 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
 } OpenLBMConfig;
 
 /** Diagnostic summary returned by steady and time-integration solvers. */
 typedef struct OpenLBMSolveInfo {
-    int converged;               /* 1 if tolerance reached (or time integration completed), 0 otherwise */
+    int converged;               /* 1 if physical ||L(x) + f||_2 / ||f||_2 <= tol (or time integration completed cleanly), 0 otherwise */
     int iterations;              /* Krylov iterations or time steps executed */
     int matvecs;                 /* Number of linear operator L(x) evaluations */
-    double rel_residual;         /* ||L(x) + f||_2 / ||f||_2 */
-    double abs_residual;         /* ||L(x) + f||_2 */
+    double rel_residual;         /* Physical relative residual ||L(x) + f||_2 / ||f||_2 */
+    double abs_residual;         /* Physical absolute residual ||L(x) + f||_2 */
     double elapsed_sec;          /* Wall-clock duration [s] */
+    int pinned_converged;        /* 1 if gauge-pinned ||L_pinned(x) + f||_2 / ||f||_2 <= tol (equals converged when unpinned or time-integrated), 0 otherwise */
+    double pinned_rel_residual;  /* Gauge-pinned relative residual ||L_pinned(x) + f||_2 / ||f||_2 */
+    double pinned_abs_residual;  /* Gauge-pinned absolute residual ||L_pinned(x) + f||_2 */
 } OpenLBMSolveInfo;
 
 /* -------------------------------------------------------------------------
@@ -264,6 +267,12 @@ int openlbm_apply_operator(
 
 /**
  * Matrix-free steady-state solver for L(x) + f = 0 (i.e. L(x) = -f) in spectral space.
+ * When cfg.pi_damping <= 1e-12, the Krylov solver internally pins the singular n=0
+ * surface-pressure null mode (L_pinned(x) = L(x) - 1e-6 * x_pi[0] * e_pi0) to keep the
+ * iteration nonsingular, then evaluates both the physical residual ||L(x) + f||_2 and the
+ * gauge-pinned residual ||L_pinned(x) + f||_2. info->converged is 1 only when the physical
+ * relative residual meets tol; incompatible forcing (e.g. a net mass source with no physical
+ * steady solution) is distinguished by converged == 0 while pinned_converged == 1.
  * - f_spec[state_size]: forcing tendency vector.
  * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
  * - tol: relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).

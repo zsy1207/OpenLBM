@@ -59,6 +59,9 @@ class OpenLBMSolveInfo(ctypes.Structure):
         ("rel_residual", ctypes.c_double),
         ("abs_residual", ctypes.c_double),
         ("elapsed_sec", ctypes.c_double),
+        ("pinned_converged", ctypes.c_int),
+        ("pinned_rel_residual", ctypes.c_double),
+        ("pinned_abs_residual", ctypes.c_double),
     ]
 
 

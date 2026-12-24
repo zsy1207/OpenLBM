@@ -47,6 +47,14 @@ public:
     /** Apply steady-state gauge-pinned L(x) -> y (State wrapper). */
     void apply_steady(const State& x, State& y) const;
 
+    /**
+     * Effective additive n=0 surface-pressure gauge pinning rate [s^-1] used by apply_steady
+     * (pi0_damping_ when cfg_.pi_damping <= 1e-12, else 0.0).
+     */
+    double steady_pi0_pinning_rate() const noexcept {
+        return (cfg_.pi_damping <= 1e-12) ? pi0_damping_ : 0.0;
+    }
+
     /** Apply L(x) + f -> y (State wrapper). */
     void apply_with_forcing(const State& x, const State& f, State& y) const;
 

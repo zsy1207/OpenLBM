@@ -42,7 +42,32 @@ def _as_c_double(
 
 @dataclass
 class SolveInfo:
-    """Diagnostics returned by steady-state and time-integration solvers."""
+    """Diagnostics returned by steady-state and time-integration solvers.
+
+    Attributes
+    ----------
+    converged : bool
+        ``True`` if the physical residual ``||L(x) + f||_2 / ||f||_2 <= tol``
+        (or time integration completed with finite state), ``False`` otherwise.
+    iterations : int
+        Krylov iterations or time steps executed.
+    matvecs : int
+        Number of linear operator evaluations.
+    rel_residual : float
+        Physical relative residual ``||L(x) + f||_2 / ||f||_2``.
+    abs_residual : float
+        Physical absolute residual ``||L(x) + f||_2``.
+    elapsed_sec : float
+        Wall-clock duration [s].
+    pinned_converged : bool
+        ``True`` if the gauge-pinned steady system ``L_pinned(x) + f = 0``
+        reached ``pinned_rel_residual <= tol`` (equals ``converged`` when
+        ``pi_damping > 1e-12`` or for time integration).
+    pinned_rel_residual : float
+        Gauge-pinned relative residual ``||L_pinned(x) + f||_2 / ||f||_2``.
+    pinned_abs_residual : float
+        Gauge-pinned absolute residual ``||L_pinned(x) + f||_2``.
+    """
 
     converged: bool
     iterations: int
@@ -50,6 +75,9 @@ class SolveInfo:
     rel_residual: float
     abs_residual: float
     elapsed_sec: float
+    pinned_converged: bool = False
+    pinned_rel_residual: float = 0.0
+    pinned_abs_residual: float = 0.0
 
     @classmethod
     def from_c(cls, c_info: OpenLBMSolveInfo) -> "SolveInfo":
@@ -60,6 +88,9 @@ class SolveInfo:
             rel_residual=float(c_info.rel_residual),
             abs_residual=float(c_info.abs_residual),
             elapsed_sec=float(c_info.elapsed_sec),
+            pinned_converged=bool(c_info.pinned_converged),
+            pinned_rel_residual=float(c_info.pinned_rel_residual),
+            pinned_abs_residual=float(c_info.pinned_abs_residual),
         )
 
 
@@ -85,7 +116,7 @@ class DryLBM:
     rayleigh_vor, rayleigh_div, newtonian_T : np.ndarray, optional
         Custom 1D damping profiles [s^-1] of length ``nlev``.
     pi_damping : float, optional
-        Extra ``ln(ps)`` damping [s^-1] for ``n >= 1``.
+        Extra ``ln(ps)`` damping [s^-1] for all ``n >= 0``.
     num_threads : int, default 0
         OpenMP thread count (0 = all available cores).
     """
@@ -401,6 +432,16 @@ class DryLBM:
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
     ) -> Tuple[np.ndarray, SolveInfo]:
+        """Solve ``L(x) + f = 0`` in spectral space.
+
+        When ``pi_damping <= 1e-12``, the Krylov solver internally pins the singular
+        ``n = 0`` surface-pressure null mode (``L_pinned``), then evaluates both the
+        physical residual ``||L(x) + f||_2`` and the pinned residual
+        ``||L_pinned(x) + f||_2``. ``info.converged`` is ``True`` only when the
+        physical relative residual satisfies ``tol``; incompatible forcing (e.g., a
+        net global-mean mass source) yields ``info.converged is False`` while
+        ``info.pinned_converged is True``.
+        """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
@@ -428,7 +469,13 @@ class DryLBM:
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
     ) -> Dict[str, Any]:
-        """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
+        """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid.
+
+        ``result["info"].converged`` and ``rel_residual`` reflect the physical
+        operator ``L(x) + f = 0``; ``pinned_converged`` and ``pinned_rel_residual``
+        report convergence of the gauge-pinned steady operator used when
+        ``pi_damping <= 1e-12``.
+        """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         shape3 = (self.nlev, self.nlat, self.nlon)
@@ -717,6 +764,9 @@ class DryLBM:
                     "rel_residual": float(info.rel_residual),
                     "abs_residual": float(info.abs_residual),
                     "elapsed_sec": float(info.elapsed_sec),
+                    "pinned_converged": int(info.pinned_converged),
+                    "pinned_rel_residual": float(info.pinned_rel_residual),
+                    "pinned_abs_residual": float(info.pinned_abs_residual),
                 }
             )
         return meta

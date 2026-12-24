@@ -291,7 +291,7 @@ def test_direct_dense_matrix_t5l5(use_zonal_jet: bool) -> None:
 
 
 def test_steady_solver_3d_basic_state_t21l20() -> None:
-    """Verify steady-state convergence (< 1e-8) on T21L20 with a 3D zonally asymmetric basic state."""
+    """Verify physical vs gauge-pinned steady-state residuals on T21L20 with a 3D basic state."""
     with DryLBM(truncation=21, nlev=20) as model:
         bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
         model.set_basic_state(**bs)
@@ -301,20 +301,43 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
         x_spec, info = model.solve_steady_spec(
             f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
         )
-        assert info.converged, f"T21L20 3D basic state did not converge: {info}"
-        assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
-        # apply_operator returns unpinned physical tendencies (preserving non-zero 3D y_pi[0]),
-        # while solve_steady_spec applies additive n=0 surface-pressure gauge pinning (-1e-6 * x_pi[0]).
+        # With pi_damping=0 on a 3D basic state with grad(ps_bar) != 0, the gauge-pinned
+        # steady system converges tightly (< 1e-8) while the unregularized physical operator
+        # has a non-zero n=0 surface-pressure residual.
+        assert info.pinned_converged, f"T21L20 3D gauge-pinned solve did not converge: {info}"
+        assert info.pinned_rel_residual < 1e-8, (
+            f"T21L20 3D pinned residual too high: {info.pinned_rel_residual:.3e}"
+        )
         res = model.apply_operator(x_spec) + f_spec
+        f_norm = float(np.linalg.norm(f_spec))
+        phys_rel_res = float(np.linalg.norm(res) / f_norm)
+        np.testing.assert_allclose(info.rel_residual, phys_rel_res, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(info.abs_residual, float(np.linalg.norm(res)), rtol=1e-12, atol=0.0)
+        assert info.converged == (phys_rel_res <= 1e-9)
+
         pi0_idx = 3 * model.nlev * model.nmodes
         res_non_gauge = res.copy()
         res_non_gauge[pi0_idx] = 0.0
-        non_gauge_rel_res = float(np.linalg.norm(res_non_gauge) / np.linalg.norm(f_spec))
+        non_gauge_rel_res = float(np.linalg.norm(res_non_gauge) / f_norm)
         assert non_gauge_rel_res < 1e-8, f"T21L20 3D non-gauge residual too high: {non_gauge_rel_res:.3e}"
         res_pinned = res.copy()
         res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
-        pinned_rel_res = float(np.linalg.norm(res_pinned) / np.linalg.norm(f_spec))
+        pinned_rel_res = float(np.linalg.norm(res_pinned) / f_norm)
+        np.testing.assert_allclose(info.pinned_rel_residual, pinned_rel_res, rtol=1e-12, atol=0.0)
         assert pinned_rel_res < 1e-8, f"T21L20 3D gauge-pinned residual too high: {pinned_rel_res:.3e}"
+
+    # With explicit physical pi_damping > 0, physical and pinned operators coincide and both converge.
+    with DryLBM(truncation=21, nlev=20, pi_damping=1e-6) as model:
+        model.set_basic_state(**bs)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+        assert info.converged and info.pinned_converged, f"T21L20 3D damped solve failed: {info}"
+        assert info.rel_residual < 1e-8
+        np.testing.assert_allclose(info.rel_residual, info.pinned_rel_residual, rtol=1e-14, atol=0.0)
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        np.testing.assert_allclose(info.rel_residual, true_res, rtol=1e-12, atol=0.0)
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -493,6 +516,54 @@ def test_inviscid_mass_conservation_and_3d_pi0_tendency() -> None:
         y_3d_damped = model.apply_operator(x_with_pi0)
         expected_damped = expected_y_pi0 - pi_damp * x_with_pi0[pi0_idx]
         np.testing.assert_allclose(y_3d_damped[pi0_idx], expected_damped, rtol=1e-12, atol=0.0)
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_incompatible_mass_source_forcing_not_reported_converged(solver: SolverType) -> None:
+    """A net global-mean mass source at pi_damping=0 has no physical steady state.
+
+    Both GMRES and BiCGSTAB must report converged=False and rel_residual == 1.0 (matching
+    ||apply_operator(x) + f|| / ||f||), while exposing pinned_converged=True and
+    pinned_rel_residual == 0.0 for the gauge-pinned steady operator.
+    """
+    with DryLBM(truncation=3, nlev=2, pi_damping=0.0) as model:
+        model.set_basic_state_rest()
+        pi0_idx = 3 * model.nlev * model.nmodes
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[pi0_idx] = 1e-8
+
+        x_spec, info = model.solve_steady_spec(f_spec, tol=1e-8, max_iter=100, solver=solver)
+
+        # Gauge-pinned solve sets x_pi0 = f_pi0 / 1e-6 = 0.01 with zero pinned residual,
+        # but the physical operator L(x) + f has relative residual exactly 1.0.
+        np.testing.assert_allclose(x_spec[pi0_idx], 0.01, rtol=1e-12, atol=0.0)
+        phys_res_vec = model.apply_operator(x_spec) + f_spec
+        phys_rel_res = float(np.linalg.norm(phys_res_vec) / np.linalg.norm(f_spec))
+        np.testing.assert_allclose(phys_rel_res, 1.0, rtol=1e-14, atol=0.0)
+
+        assert info.converged is False, f"{solver.name} falsely reported physical convergence: {info}"
+        np.testing.assert_allclose(info.rel_residual, 1.0, rtol=1e-14, atol=0.0)
+        np.testing.assert_allclose(info.abs_residual, 1e-8, rtol=1e-14, atol=0.0)
+        assert info.pinned_converged is True, f"{solver.name} pinned solve should converge: {info}"
+        assert info.pinned_rel_residual < 1e-12, f"{solver.name} pinned_rel_residual too high: {info}"
+        assert info.pinned_abs_residual < 1e-20, f"{solver.name} pinned_abs_residual too high: {info}"
+
+    # When physical pi_damping > 0 is explicitly configured, the mass source has a true
+    # physical steady solution and both physical and pinned convergence hold.
+    with DryLBM(truncation=3, nlev=2, pi_damping=1e-6) as model:
+        model.set_basic_state_rest()
+        pi0_idx = 3 * model.nlev * model.nmodes
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[pi0_idx] = 1e-8
+
+        x_spec, info = model.solve_steady_spec(f_spec, tol=1e-8, max_iter=100, solver=solver)
+        np.testing.assert_allclose(x_spec[pi0_idx], 0.01, rtol=1e-12, atol=0.0)
+        assert info.converged is True, f"{solver.name} damped physical solve should converge: {info}"
+        assert info.pinned_converged is True
+        assert info.rel_residual < 1e-12
+        np.testing.assert_allclose(info.rel_residual, info.pinned_rel_residual, rtol=1e-14, atol=0.0)
+        phys_rel_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert phys_rel_res < 1e-12
 
 
 @pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf])

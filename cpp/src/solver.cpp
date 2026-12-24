@@ -207,6 +207,9 @@ void solve_gmres(
             info->rel_residual = 0.0;
             info->abs_residual = 0.0;
             info->elapsed_sec = 0.0;
+            info->pinned_converged = 1;
+            info->pinned_rel_residual = 0.0;
+            info->pinned_abs_residual = 0.0;
         }
         return;
     }
@@ -456,22 +459,37 @@ void solve_gmres(
         }
     }
 
-    // Final true residual check
-    op.apply_steady(x_spec, w.data());
+    // Final true residual check: evaluate physical operator L(x) once and derive
+    // both physical ||L(x) + f||_2 and gauge-pinned ||L_pinned(x) + f||_2 residuals.
+    const std::size_t pi0_off =
+        static_cast<std::size_t>(3 * grid.nlev) * static_cast<std::size_t>(grid.nmodes);
+    const double pin_rate = op.steady_pi0_pinning_rate();
+    op.apply(x_spec, w.data());
     ++matvecs;
     for (std::size_t i = 0; i < N; ++i) r[i] = b[i] - w[i];
-    abs_res = norm2(r.data(), N);
-    rel_res = abs_res / b_norm;
-    if (rel_res <= tol) converged = 1;
+    const double phys_abs_res = norm2(r.data(), N);
+    const double phys_rel_res = phys_abs_res / b_norm;
+    double pinned_abs_res = phys_abs_res;
+    double pinned_rel_res = phys_rel_res;
+    if (pin_rate > 0.0) {
+        r[pi0_off] += pin_rate * x_spec[pi0_off];
+        pinned_abs_res = norm2(r.data(), N);
+        pinned_rel_res = pinned_abs_res / b_norm;
+    }
+    const int pinned_converged = (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) ? 1 : 0;
+    const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
 
     const auto t1 = std::chrono::steady_clock::now();
     if (info) {
-        info->converged = converged;
+        info->converged = phys_converged;
         info->iterations = total_iter;
         info->matvecs = matvecs;
-        info->rel_residual = rel_res;
-        info->abs_residual = abs_res;
+        info->rel_residual = phys_rel_res;
+        info->abs_residual = phys_abs_res;
         info->elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+        info->pinned_converged = pinned_converged;
+        info->pinned_rel_residual = pinned_rel_res;
+        info->pinned_abs_residual = pinned_abs_res;
     }
 }
 
@@ -507,6 +525,9 @@ void solve_bicgstab(
             info->rel_residual = 0.0;
             info->abs_residual = 0.0;
             info->elapsed_sec = 0.0;
+            info->pinned_converged = 1;
+            info->pinned_rel_residual = 0.0;
+            info->pinned_abs_residual = 0.0;
         }
         return;
     }
@@ -521,12 +542,34 @@ void solve_bicgstab(
     std::vector<double> z(N, 0.0);
     std::vector<double> u_tmp(N, 0.0);
 
+    const std::size_t pi0_off =
+        static_cast<std::size_t>(3 * grid.nlev) * static_cast<std::size_t>(grid.nmodes);
+    const double pin_rate = op.steady_pi0_pinning_rate();
+
     double rho = 1.0, alpha = 1.0, omega = 1.0;
     int iter = 0;
     int matvecs = 0;
-    int converged = 0;
-    double abs_res = b_norm;
-    double rel_res = 1.0;
+    int pinned_converged = 0;
+    double phys_abs_res = b_norm;
+    double phys_rel_res = 1.0;
+    double pinned_abs_res = b_norm;
+    double pinned_rel_res = 1.0;
+
+    auto eval_residuals = [&]() {
+        op.apply(x_spec, u_tmp.data());
+        ++matvecs;
+        for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
+        phys_abs_res = norm2(u_tmp.data(), N);
+        phys_rel_res = phys_abs_res / b_norm;
+        if (pin_rate > 0.0) {
+            u_tmp[pi0_off] += pin_rate * x_spec[pi0_off];
+            pinned_abs_res = norm2(u_tmp.data(), N);
+            pinned_rel_res = pinned_abs_res / b_norm;
+        } else {
+            pinned_abs_res = phys_abs_res;
+            pinned_rel_res = phys_rel_res;
+        }
+    };
 
     for (iter = 1; iter <= max_iter; ++iter) {
         const double rho_new = dot(r_hat.data(), r.data(), N);
@@ -557,13 +600,9 @@ void solve_bicgstab(
         }
         if (norm2(s.data(), N) / b_sc_norm <= tol * 0.05) {
             axpy(alpha, y.data(), x_spec, N);
-            op.apply_steady(x_spec, u_tmp.data());
-            ++matvecs;
-            for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
-            abs_res = norm2(u_tmp.data(), N);
-            rel_res = abs_res / b_norm;
-            if (rel_res <= tol) {
-                converged = 1;
+            eval_residuals();
+            if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
+                pinned_converged = 1;
                 break;
             }
         }
@@ -584,36 +623,34 @@ void solve_bicgstab(
         }
 
         if (norm2(r.data(), N) / b_sc_norm <= tol * 0.05) {
-            op.apply_steady(x_spec, u_tmp.data());
-            ++matvecs;
-            for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
-            abs_res = norm2(u_tmp.data(), N);
-            rel_res = abs_res / b_norm;
-            if (rel_res <= tol) {
-                converged = 1;
+            eval_residuals();
+            if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
+                pinned_converged = 1;
                 break;
             }
         }
         if (std::abs(omega) < 1e-300) break;
     }
 
-    if (!converged) {
-        op.apply_steady(x_spec, u_tmp.data());
-        ++matvecs;
-        for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
-        abs_res = norm2(u_tmp.data(), N);
-        rel_res = abs_res / b_norm;
-        if (rel_res <= tol) converged = 1;
+    if (!pinned_converged) {
+        eval_residuals();
+        if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
+            pinned_converged = 1;
+        }
     }
+    const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
 
     const auto t1 = std::chrono::steady_clock::now();
     if (info) {
-        info->converged = converged;
+        info->converged = phys_converged;
         info->iterations = iter;
         info->matvecs = matvecs;
-        info->rel_residual = rel_res;
-        info->abs_residual = abs_res;
+        info->rel_residual = phys_rel_res;
+        info->abs_residual = phys_abs_res;
         info->elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+        info->pinned_converged = pinned_converged;
+        info->pinned_rel_residual = pinned_rel_res;
+        info->pinned_abs_residual = pinned_abs_res;
     }
 }
 
@@ -729,6 +766,9 @@ void integrate_time(
         info->rel_residual = rel_res;
         info->abs_residual = abs_res;
         info->elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+        info->pinned_converged = info->converged;
+        info->pinned_rel_residual = rel_res;
+        info->pinned_abs_residual = abs_res;
     }
 }
 

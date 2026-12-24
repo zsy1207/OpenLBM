@@ -143,9 +143,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
             )
             if not info.converged:
+                extra = (
+                    f", pinned_rel_res={info.pinned_rel_residual:.2e} "
+                    f"(gauge-pinned system converged; forcing may be physically incompatible)"
+                    if info.pinned_converged
+                    else ""
+                )
                 print(
                     f"Warning: {args.solver} did not converge after {info.iterations} iterations "
-                    f"(rel_res={info.rel_residual:.2e}).",
+                    f"(rel_res={info.rel_residual:.2e}{extra}).",
                     file=sys.stderr,
                 )
                 if not args.allow_nonconverged:
