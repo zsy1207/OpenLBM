@@ -61,16 +61,28 @@ set_target_properties(openlbm PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 
+set(_openlbm_version_header "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbm_version.hpp")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(_openlbm_version_content "#pragma once\n#ifndef OPENLBM_VERSION\n#define OPENLBM_VERSION \"${OPENLBM_VERSION}\"\n#endif\n")
+set(_openlbm_existing_version_content "")
+if(EXISTS "${_openlbm_version_header}")
+    file(READ "${_openlbm_version_header}" _openlbm_existing_version_content)
+endif()
+if(NOT "${_openlbm_existing_version_content}" STREQUAL "${_openlbm_version_content}")
+    file(WRITE "${_openlbm_version_header}" "${_openlbm_version_content}")
+endif()
+
 target_include_directories(openlbm
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp/include>
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 
 target_compile_definitions(openlbm
     PRIVATE
         OPENLBM_EXPORTS
         OPENLBM_BUILD_DLL
-        OPENLBM_VERSION="${OPENLBM_VERSION}"
         $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
         $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
 )
