@@ -147,6 +147,7 @@ private:
 
     void build_gw_matrices();
     void build_coriolis_preconditioner();
+    void swap_state(LinearOperator& other) noexcept;
     std::shared_ptr<const ImexCache> get_imex_lu(double alpha) const;
 };
 

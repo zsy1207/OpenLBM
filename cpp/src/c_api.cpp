@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef _OPENMP
@@ -24,6 +25,7 @@
 namespace openlbm::detail {
 
 struct ErrorTable {
+    std::uint64_t id = 0;
     std::mutex mutex;
     std::atomic<std::size_t> active_count{0};
     std::unordered_map<std::uint64_t, std::string> by_thread;
@@ -36,17 +38,20 @@ struct OpenLBMHandle {
     openlbm::Config cfg;
     openlbm::Grid grid;
     std::unique_ptr<openlbm::SpectralTransform> spec;
-    openlbm::BasicState bs;
+    std::unique_ptr<openlbm::BasicState> bs;
     std::unique_ptr<openlbm::LinearOperator> op;
 };
 
 namespace {
 
 std::atomic<std::uint64_t> g_next_thread_id{1};
+std::atomic<std::uint64_t> g_next_table_id{1};
 
 struct ThreadErrorRegistry {
     std::uint64_t thread_id = g_next_thread_id.fetch_add(1, std::memory_order_relaxed);
     std::vector<std::weak_ptr<openlbm::detail::ErrorTable>> tables_with_errors;
+    std::uint64_t fallback_table_id = 0;
+    char fallback_buf[256] = {};
 
     ~ThreadErrorRegistry() {
         for (auto& wp : tables_with_errors) {
@@ -108,33 +113,48 @@ void set_create_error(const char* msg) noexcept {
     g_create_error[len] = '\0';
 }
 
-int set_err(const OpenLBMHandle* h, const std::string& msg) {
+int set_err(const OpenLBMHandle* h, const char* msg) noexcept {
     if (!h || !h->error_table) return -1;
+    const char* text = (msg && msg[0] != '\0') ? msg : "unknown error";
+    auto& tbl = *h->error_table;
+    auto& reg = thread_error_registry();
     try {
-        auto& tbl = *h->error_table;
-        auto& reg = thread_error_registry();
         reg.track(h->error_table);
         {
             std::lock_guard<std::mutex> lock(tbl.mutex);
-            const auto [it, inserted] = tbl.by_thread.insert_or_assign(reg.thread_id, msg);
+            const auto [it, inserted] = tbl.by_thread.insert_or_assign(reg.thread_id, text);
             (void)it;
             if (inserted) {
                 tbl.active_count.fetch_add(1, std::memory_order_release);
             }
         }
+        if (reg.fallback_table_id == tbl.id) {
+            reg.fallback_table_id = 0;
+            reg.fallback_buf[0] = '\0';
+        }
     } catch (...) {
-        // Best-effort diagnostic storage; never throw across extern "C" boundary.
+        // Non-allocating fallback under OOM so openlbm_last_error(h) still reports the failure.
+        const std::size_t max_len = sizeof(reg.fallback_buf) - 1;
+        std::size_t len = std::strlen(text);
+        if (len > max_len) len = max_len;
+        std::memcpy(reg.fallback_buf, text, len);
+        reg.fallback_buf[len] = '\0';
+        reg.fallback_table_id = tbl.id;
     }
     return -1;
 }
 
-void clear_err(const OpenLBMHandle* h) {
+void clear_err(const OpenLBMHandle* h) noexcept {
     if (!h || !h->error_table) return;
     auto& tbl = *h->error_table;
+    auto& reg = thread_error_registry();
+    if (reg.fallback_table_id == tbl.id) {
+        reg.fallback_table_id = 0;
+        reg.fallback_buf[0] = '\0';
+    }
     if (tbl.active_count.load(std::memory_order_acquire) == 0) {
         return;
     }
-    auto& reg = thread_error_registry();
     if (reg.tables_with_errors.empty()) {
         return;
     }
@@ -151,9 +171,25 @@ void clear_err(const OpenLBMHandle* h) {
     }
 }
 
-void compute_basic_state_diagnostics(OpenLBMHandle* h) {
-    const auto& g = h->grid;
-    auto& bs = h->bs;
+template <typename Fn>
+int guard_call(const OpenLBMHandle* h, Fn&& fn) noexcept {
+    if (!h) return -1;
+    clear_err(h);
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        return set_err(h, e.what());
+    } catch (...) {
+        return set_err(h, "unknown C++ exception");
+    }
+}
+
+void compute_basic_state_diagnostics(
+    const openlbm::Grid& g,
+    const openlbm::SpectralTransform& spec,
+    openlbm::BasicState& bs,
+    openlbm::LinearOperator& op
+) {
     const int K = g.nlev;
     const int nlat = g.nlat;
     const int nlon = g.nlon;
@@ -209,16 +245,16 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
                 }
             }
         }
-        h->op->set_basic_state(bs);
+        op.set_basic_state(bs);
         return;
     }
 
     // Spectral vorticity, divergence, and grad(pi)
     std::vector<double> vor_s(static_cast<std::size_t>(K) * g.nmodes);
     std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
-    h->spec->uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
-    h->spec->s2g_3d(vor_s.data(), bs.vor.data());
-    h->spec->s2g_3d(div_s.data(), bs.div.data());
+    spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
+    spec.s2g_3d(vor_s.data(), bs.vor.data());
+    spec.s2g_3d(div_s.data(), bs.div.data());
 
     for (int k = 0; k < K; ++k) {
         for (int j = 0; j < nlat; ++j) {
@@ -231,8 +267,8 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
     }
 
     std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
-    h->spec->g2s_2d(bs.pi.data(), pi_s.data());
-    h->spec->grad_2d(pi_s.data(), bs.dpi_dx.data(), bs.dpi_dy.data());
+    spec.g2s_2d(bs.pi.data(), pi_s.data());
+    spec.grad_2d(pi_s.data(), bs.dpi_dx.data(), bs.dpi_dy.data());
 
     // Column-wise v_dot_grad_pi, sigdot_half_tb, omega_over_p
     std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
@@ -264,7 +300,7 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
         }
     }
 
-    h->op->set_basic_state(bs);
+    op.set_basic_state(bs);
 }
 
 }  // namespace
@@ -301,8 +337,12 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         return nullptr;
     }
     try {
+        (void)openlbm::validate_grid_dimensions(
+            cfg_in->truncation, cfg_in->nlat, cfg_in->nlon, cfg_in->nlev
+        );
         auto h = std::make_unique<OpenLBMHandle>();
         h->error_table.reset(new openlbm::detail::ErrorTable());
+        h->error_table->id = g_next_table_id.fetch_add(1, std::memory_order_relaxed);
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
         h->cfg.nlat = cfg_in->nlat;
         h->cfg.nlon = cfg_in->nlon;
@@ -317,15 +357,6 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         h->cfg.p_ref = cfg_in->p_ref;
         h->cfg.hdiff_order = cfg_in->hdiff_order;
         h->cfg.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
-        if (cfg_in->rayleigh_vor) {
-            h->cfg.rayleigh_vor.assign(cfg_in->rayleigh_vor, cfg_in->rayleigh_vor + cfg_in->nlev);
-        }
-        if (cfg_in->rayleigh_div) {
-            h->cfg.rayleigh_div.assign(cfg_in->rayleigh_div, cfg_in->rayleigh_div + cfg_in->nlev);
-        }
-        if (cfg_in->newtonian_T) {
-            h->cfg.newtonian_T.assign(cfg_in->newtonian_T, cfg_in->newtonian_T + cfg_in->nlev);
-        }
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
 
@@ -348,11 +379,25 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
             h->cfg.cp,
             h->cfg.p_ref
         );
+        if (cfg_in->sigma) {
+            h->cfg.sigma = h->grid.sigma;
+            h->cfg.populate_default_damping();
+        }
+        if (cfg_in->rayleigh_vor) {
+            h->cfg.rayleigh_vor.assign(cfg_in->rayleigh_vor, cfg_in->rayleigh_vor + h->grid.nlev);
+        }
+        if (cfg_in->rayleigh_div) {
+            h->cfg.rayleigh_div.assign(cfg_in->rayleigh_div, cfg_in->rayleigh_div + h->grid.nlev);
+        }
+        if (cfg_in->newtonian_T) {
+            h->cfg.newtonian_T.assign(cfg_in->newtonian_T, cfg_in->newtonian_T + h->grid.nlev);
+        }
         h->spec = std::make_unique<openlbm::SpectralTransform>(h->grid);
-        h->bs.allocate(h->grid);
-        h->op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
 
-        openlbm_set_basic_state_rest(h.get(), nullptr, h->cfg.p_ref);
+        if (openlbm_set_basic_state_rest(h.get(), nullptr, h->cfg.p_ref) != 0) {
+            set_create_error(openlbm_last_error(h.get()));
+            return nullptr;
+        }
         return h.release();
     } catch (const std::exception& e) {
         set_create_error(e.what());
@@ -376,10 +421,13 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
     }
     if (!handle->error_table) return "";
     auto& tbl = *handle->error_table;
+    auto& reg = thread_error_registry();
+    if (reg.fallback_table_id == tbl.id) {
+        return reg.fallback_buf;
+    }
     if (tbl.active_count.load(std::memory_order_acquire) == 0) {
         return "";
     }
-    auto& reg = thread_error_registry();
     if (reg.tables_with_errors.empty()) {
         return "";
     }
@@ -388,17 +436,21 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
     return (it != tbl.by_thread.end()) ? it->second.c_str() : "";
 }
 
+#ifndef OPENLBM_VERSION
+#define OPENLBM_VERSION "0.0.0+unknown"
+#endif
+
 const char* openlbm_version(void) {
-    return "0.1.0";
+    return OPENLBM_VERSION;
 }
 
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
     if (!handle) return 0;
     return sizeof(OpenLBMHandle)
         + handle->grid.memory_bytes()
-        + handle->spec->memory_bytes()
-        + handle->bs.memory_bytes()
-        + handle->op->memory_bytes();
+        + (handle->spec ? handle->spec->memory_bytes() : 0)
+        + (handle->bs ? handle->bs->memory_bytes() : 0)
+        + (handle->op ? handle->op->memory_bytes() : 0);
 }
 
 int openlbm_get_truncation(const OpenLBMHandle* h) { return h ? h->grid.T : 0; }
@@ -439,9 +491,7 @@ int openlbm_get_damping_profiles(
 }
 
 int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, double ps0) {
-    if (!h) return -1;
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         const auto& g = h->grid;
         if (!std::isfinite(ps0)) {
             throw std::invalid_argument("set_basic_state_rest: ps0 must be finite");
@@ -454,27 +504,32 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
             }
         }
 
-        auto& bs = h->bs;
-        bs.is_rest = true;
-        std::fill(bs.u.begin(), bs.u.end(), 0.0);
-        std::fill(bs.v.begin(), bs.v.end(), 0.0);
+        auto candidate_bs = std::make_unique<openlbm::BasicState>();
+        candidate_bs->allocate(g);
+        candidate_bs->is_rest = true;
+        std::fill(candidate_bs->u.begin(), candidate_bs->u.end(), 0.0);
+        std::fill(candidate_bs->v.begin(), candidate_bs->v.end(), 0.0);
         const double p_val = (ps0 > 0.0) ? ps0 : g.p_ref;
-        std::fill(bs.ps.begin(), bs.ps.end(), p_val);
+        std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), p_val);
 
         std::vector<double> T0 = T0_profile
             ? std::vector<double>(T0_profile, T0_profile + g.nlev)
             : openlbm::default_temperature_profile(g.sigma);
-        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
         for (int k = 0; k < g.nlev; ++k) {
-            std::fill(bs.T.begin() + static_cast<std::size_t>(k) * n2d,
-                      bs.T.begin() + static_cast<std::size_t>(k + 1) * n2d,
+            std::fill(candidate_bs->T.begin() + static_cast<std::size_t>(k) * n2d,
+                      candidate_bs->T.begin() + static_cast<std::size_t>(k + 1) * n2d,
                       T0[k]);
         }
-        compute_basic_state_diagnostics(h);
+
+        auto candidate_op = std::make_unique<openlbm::LinearOperator>(g, *h->spec, h->cfg);
+        compute_basic_state_diagnostics(g, *h->spec, *candidate_bs, *candidate_op);
+
+        // Strong exception safety: commit candidate state and operator atomically.
+        h->bs = std::move(candidate_bs);
+        h->op = std::move(candidate_op);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_set_basic_state_grid(
@@ -484,12 +539,9 @@ int openlbm_set_basic_state_grid(
     const double* T,
     const double* ps
 ) {
-    if (!h) return -1;
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         const auto& g = h->grid;
-        auto& bs = h->bs;
-        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
         const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
 
         if (u) {
@@ -523,32 +575,37 @@ int openlbm_set_basic_state_grid(
             }
         }
 
-        bs.is_rest = false;
-        if (u) std::copy(u, u + n3d, bs.u.begin());
-        else std::fill(bs.u.begin(), bs.u.end(), 0.0);
+        auto candidate_bs = std::make_unique<openlbm::BasicState>();
+        candidate_bs->allocate(g);
+        candidate_bs->is_rest = false;
+        if (u) std::copy(u, u + n3d, candidate_bs->u.begin());
+        else std::fill(candidate_bs->u.begin(), candidate_bs->u.end(), 0.0);
 
-        if (v) std::copy(v, v + n3d, bs.v.begin());
-        else std::fill(bs.v.begin(), bs.v.end(), 0.0);
+        if (v) std::copy(v, v + n3d, candidate_bs->v.begin());
+        else std::fill(candidate_bs->v.begin(), candidate_bs->v.end(), 0.0);
 
         if (T) {
-            std::copy(T, T + n3d, bs.T.begin());
+            std::copy(T, T + n3d, candidate_bs->T.begin());
         } else {
             auto T0 = openlbm::default_temperature_profile(g.sigma);
             for (int k = 0; k < g.nlev; ++k) {
-                std::fill(bs.T.begin() + static_cast<std::size_t>(k) * n2d,
-                          bs.T.begin() + static_cast<std::size_t>(k + 1) * n2d,
+                std::fill(candidate_bs->T.begin() + static_cast<std::size_t>(k) * n2d,
+                          candidate_bs->T.begin() + static_cast<std::size_t>(k + 1) * n2d,
                           T0[k]);
             }
         }
 
-        if (ps) std::copy(ps, ps + n2d, bs.ps.begin());
-        else std::fill(bs.ps.begin(), bs.ps.end(), g.p_ref);
+        if (ps) std::copy(ps, ps + n2d, candidate_bs->ps.begin());
+        else std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), g.p_ref);
 
-        compute_basic_state_diagnostics(h);
+        auto candidate_op = std::make_unique<openlbm::LinearOperator>(g, *h->spec, h->cfg);
+        compute_basic_state_diagnostics(g, *h->spec, *candidate_bs, *candidate_op);
+
+        // Strong exception safety: commit candidate state and operator atomically.
+        h->bs = std::move(candidate_bs);
+        h->op = std::move(candidate_op);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_get_basic_state_grid(
@@ -558,57 +615,45 @@ int openlbm_get_basic_state_grid(
     double* T,
     double* ps
 ) {
-    if (!h) return -1;
+    if (!h || !h->bs) return -1;
     clear_err(h);
-    if (u) std::copy(h->bs.u.begin(), h->bs.u.end(), u);
-    if (v) std::copy(h->bs.v.begin(), h->bs.v.end(), v);
-    if (T) std::copy(h->bs.T.begin(), h->bs.T.end(), T);
-    if (ps) std::copy(h->bs.ps.begin(), h->bs.ps.end(), ps);
+    if (u) std::copy(h->bs->u.begin(), h->bs->u.end(), u);
+    if (v) std::copy(h->bs->v.begin(), h->bs->v.end(), v);
+    if (T) std::copy(h->bs->T.begin(), h->bs->T.end(), T);
+    if (ps) std::copy(h->bs->ps.begin(), h->bs->ps.end(), ps);
     return 0;
 }
 
 int openlbm_grid_to_spec_2d(const OpenLBMHandle* h, const double* grid, double* spec) {
     if (!h || !grid || !spec) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         h->spec->g2s_2d(grid, spec);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_spec_to_grid_2d(const OpenLBMHandle* h, const double* spec, double* grid) {
     if (!h || !spec || !grid) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         h->spec->s2g_2d(spec, grid);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_grid_to_spec_3d(const OpenLBMHandle* h, const double* grid, double* spec) {
     if (!h || !grid || !spec) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         h->spec->g2s_3d(grid, spec);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_spec_to_grid_3d(const OpenLBMHandle* h, const double* spec, double* grid) {
     if (!h || !spec || !grid) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         h->spec->s2g_3d(spec, grid);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_uv_to_vordiv(
@@ -619,13 +664,10 @@ int openlbm_uv_to_vordiv(
     double* div_spec
 ) {
     if (!h || !u || !v) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         h->spec->uv_to_vordiv_3d(u, v, vor_spec, div_spec);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_vordiv_to_uv(
@@ -636,13 +678,10 @@ int openlbm_vordiv_to_uv(
     double* v
 ) {
     if (!h || !vor_spec || !div_spec || !u || !v) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         h->spec->vordiv_to_uv_3d(vor_spec, div_spec, u, v);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_state_grid_to_spec(
@@ -655,22 +694,21 @@ int openlbm_state_grid_to_spec(
     double* state_spec
 ) {
     if (!h || !state_spec) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         const auto& g = h->grid;
         const std::size_t nm = static_cast<std::size_t>(g.nmodes);
         const std::size_t K = static_cast<std::size_t>(g.nlev);
-        std::fill(state_spec, state_spec + g.state_size, 0.0);
+        std::fill(state_spec, state_spec + static_cast<std::size_t>(g.state_size), 0.0);
 
         if (vor) h->spec->g2s_3d(vor, state_spec);
         if (div) h->spec->g2s_3d(div, state_spec + K * nm);
         if (T) h->spec->g2s_3d(T, state_spec + 2 * K * nm);
         if (ps_or_pi) {
             if (ps_is_pa) {
-                const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+                const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
                 std::vector<double> pi_grid(n2d);
                 for (std::size_t i = 0; i < n2d; ++i) {
-                    const double ps_bar = h->bs.ps[i];
+                    const double ps_bar = h->bs->ps[i];
                     if (!std::isfinite(ps_bar) || ps_bar <= 0.0) {
                         return set_err(
                             h, "state_grid_to_spec: basic-state ps must be finite and strictly positive"
@@ -684,9 +722,7 @@ int openlbm_state_grid_to_spec(
             }
         }
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_state_spec_to_grid(
@@ -700,8 +736,7 @@ int openlbm_state_spec_to_grid(
     double* ps
 ) {
     if (!h || !state_spec) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         const auto& g = h->grid;
         const std::size_t nm = static_cast<std::size_t>(g.nmodes);
         const std::size_t K = static_cast<std::size_t>(g.nlev);
@@ -713,7 +748,7 @@ int openlbm_state_spec_to_grid(
 
         if (u || v) {
             std::vector<double> u_tmp, v_tmp;
-            const std::size_t n3d = K * static_cast<std::size_t>(g.nlat) * g.nlon;
+            const std::size_t n3d = K * static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
             if (!u) u_tmp.resize(n3d);
             if (!v) v_tmp.resize(n3d);
             h->spec->vordiv_to_uv_3d(s_vor, s_div, u ? u : u_tmp.data(), v ? v : v_tmp.data());
@@ -722,27 +757,22 @@ int openlbm_state_spec_to_grid(
         if (div) h->spec->s2g_3d(s_div, div);
         if (T) h->spec->s2g_3d(s_T, T);
         if (ps) {
-            const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+            const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
             h->spec->s2g_2d(s_pi, ps);
             for (std::size_t i = 0; i < n2d; ++i) {
-                ps[i] *= h->bs.ps[i];
+                ps[i] *= h->bs->ps[i];
             }
         }
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_apply_operator(const OpenLBMHandle* h, const double* x_spec, double* y_spec) {
     if (!h || !x_spec || !y_spec) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         h->op->apply(x_spec, y_spec);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_solve_steady_spec(
@@ -756,17 +786,14 @@ int openlbm_solve_steady_spec(
     OpenLBMSolveInfo* info
 ) {
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
             openlbm::solve_bicgstab(h->grid, *h->op, f_spec, x_spec, tol, max_iter, info);
         } else {
             openlbm::solve_gmres(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, info);
         }
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_solve_steady_grid(
@@ -788,9 +815,7 @@ int openlbm_solve_steady_grid(
     double* out_ps,
     OpenLBMSolveInfo* info
 ) {
-    if (!h) return -1;
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         std::vector<double> f_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
         std::vector<double> x_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
         int rc = openlbm_state_grid_to_spec(h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, f_spec.data());
@@ -798,9 +823,7 @@ int openlbm_solve_steady_grid(
         rc = openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), tol, max_iter, restart, solver_type, info);
         if (rc != 0) return rc;
         return openlbm_state_spec_to_grid(h, x_spec.data(), out_u, out_v, out_vor, out_div, out_T, out_ps);
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_integrate_spec(
@@ -814,13 +837,10 @@ int openlbm_integrate_spec(
     OpenLBMSolveInfo* info
 ) {
     if (!h || !x_out_spec) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         openlbm::integrate_time(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec, info);
         return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 int openlbm_integrate_grid(
@@ -841,9 +861,7 @@ int openlbm_integrate_grid(
     double* out_ps,
     OpenLBMSolveInfo* info
 ) {
-    if (!h) return -1;
-    clear_err(h);
-    try {
+    return guard_call(h, [&]() -> int {
         std::vector<double> f_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
         std::vector<double> x_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
         int rc = openlbm_state_grid_to_spec(h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, f_spec.data());
@@ -851,9 +869,7 @@ int openlbm_integrate_grid(
         rc = openlbm_integrate_spec(h, nullptr, f_spec.data(), dt, nsteps, scheme, x_spec.data(), info);
         if (rc != 0) return rc;
         return openlbm_state_spec_to_grid(h, x_spec.data(), out_u, out_v, out_vor, out_div, out_T, out_ps);
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    });
 }
 
 }  // extern "C"

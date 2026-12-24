@@ -1,7 +1,6 @@
 #ifndef OPENLBM_SPECTRAL_HPP
 #define OPENLBM_SPECTRAL_HPP
 
-#include <complex>
 #include <cstddef>
 #include <vector>
 
@@ -84,6 +83,11 @@ public:
     // where Nm = T - m + 1. M_out must have size Nm * Nm.
     void zonal_projection_matrix(int m, const double* g_lat, double* M_out) const;
 
+    // Pre-size the calling thread's thread-local scratch buffers for this transform's shape.
+    // Useful inside OpenMP parallel regions before entering worksharing loops so any
+    // std::bad_alloc can be caught on the worker thread and rethrown on the caller.
+    void reserve_thread_scratch() const { (void)get_scratch(); }
+
     // Approximate heap memory footprint in bytes
     std::size_t memory_bytes() const noexcept;
 
@@ -93,7 +97,6 @@ private:
     int nlat_ = 0;
     int nh_ = 0;      // nlat / 2 (Northern Hemisphere latitudes)
     int nlon_ = 0;
-    int log2_nlon_ = 0;
 
     // Precomputed FFT tables (radix-2)
     std::vector<int> bitrev_;
@@ -118,10 +121,7 @@ private:
     // Precomputed NH quadrature weights and geometric factors (length nh)
     std::vector<double> w_half_nh_;    // 0.5 * weights[jn]
     std::vector<double> w_vec_nh_;     // 0.5 * weights[jn] / (a * cos(lat[jn]))
-    std::vector<double> coslat_nh_;    // cos(lat[jn])
-    std::vector<double> inv_cos_nh_;   // 1 / cos(lat[jn])
     std::vector<double> inv_a_cos_nh_; // 1 / (a * cos(lat[jn]))
-    std::vector<double> inv_cos2_nh_;  // 1 / cos^2(lat[jn])
 
     // Thread-local scratch buffers (zero heap allocations in steady-state hot loops,
     // safe for concurrent calls on a shared const SpectralTransform across OS threads)
@@ -129,15 +129,28 @@ private:
         std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
         std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
         std::vector<double> tmp_re, tmp_im;              // [nlon]
+        std::vector<double> g_sym, g_asym;               // [nh]
     };
 
     ThreadScratch& get_scratch() const;
 
     // Paired NH+SH real FFTs (2x fewer FFTs than single-row complex FFT)
+    template <bool Inverse>
+    void fft_radix2_butterflies(double* tmp_re, double* tmp_im) const noexcept;
     void fft_forward_pair(const double* in_n, const double* in_s,
                           double* tmp_re, double* tmp_im) const noexcept;
     void fft_inverse_pair(double* tmp_re, double* tmp_im,
                           double* out_n, double* out_s) const noexcept;
+    void fft_forward_row(int jh, double w, const double* grid_in,
+                         double* tr, double* ti,
+                         double* s_re, double* s_im,
+                         double* a_re, double* a_im) const noexcept;
+    template <bool Scaled>
+    void fft_inverse_row(int jh, double scale,
+                         const double* s_re, const double* s_im,
+                         const double* a_re, const double* a_im,
+                         double* tr, double* ti,
+                         double* grid_out) const noexcept;
 };
 
 }  // namespace openlbm

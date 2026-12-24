@@ -483,3 +483,143 @@ with DryLBM(truncation=5, nlev=1, num_threads=1) as small_sp, \
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
 
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
+@pytest.mark.parametrize("headroom_kib", [64, 512, 1024])
+def test_multithreaded_spectral_scratch_allocation_failure_and_retry(headroom_kib: int) -> None:
+    """OpenMP worker get_scratch() bad_alloc returns C error instead of SIGABRT and recovers on retry."""
+    script = f"""
+import ctypes
+import resource
+import numpy as np
+from openlbm import DryLBM
+
+
+def current_vmsize_bytes() -> int:
+    with open("/proc/self/status", "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+rng = np.random.default_rng(6302)
+soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
+
+# Create T63/L2 (1024x128) with one worker, then warm a small T3/L2 two-worker OpenMP team.
+with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=1) as large, \\
+     DryLBM(truncation=3, nlev=2, num_threads=2) as small:
+    small_spec = rng.standard_normal((small.nlev, small.nmodes))
+    assert np.all(np.isfinite(small.spec_to_grid_3d(small_spec)))
+
+    spec_in = np.ascontiguousarray(
+        rng.standard_normal((large.nlev, large.nmodes)), dtype=np.float64
+    )
+    grid_out = np.empty((large.nlev, large.nlat, large.nlon), dtype=np.float64)
+    spec_ptr = spec_in.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    grid_ptr = grid_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    vm = current_vmsize_bytes()
+    cap = vm + {headroom_kib} * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+    try:
+        rc = large._lib.openlbm_spec_to_grid_3d(large._handle, spec_ptr, grid_ptr)
+        err = large._lib.openlbm_last_error(large._handle).decode("utf-8")
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+
+    assert rc != 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
+    assert "bad_alloc" in err, f"unexpected error under +{headroom_kib} KiB cap: {{err!r}}"
+
+    # Retry on the active 2-worker OpenMP team after restoring RLIMIT_AS.
+    grid_retry = large.spec_to_grid_3d(spec_in)
+    assert np.all(np.isfinite(grid_retry))
+    assert large._lib.openlbm_last_error(large._handle) == b""
+
+    # Verify exact agreement against 2D level-by-level reference.
+    ref = np.stack([large.spec_to_grid_2d(spec_in[k]) for k in range(large.nlev)], axis=0)
+    ref_norm = max(float(np.linalg.norm(ref)), 1e-30)
+    assert float(np.linalg.norm(grid_retry - ref)) / ref_norm < 1e-12
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Multithreaded ThreadScratch retry subprocess failed for +{headroom_kib} KiB "
+        f"(rc={proc.returncode})\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
+def test_handle_remains_valid_after_failed_set_basic_state() -> None:
+    """Failed set_basic_state under RLIMIT_AS preserves prior basic state and handle validity."""
+    script = r"""
+import resource
+import numpy as np
+from openlbm import DryLBM
+
+
+def current_vmsize_bytes() -> int:
+    with open("/proc/self/status", "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+rng = np.random.default_rng(708)
+soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
+
+with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
+    x = rng.standard_normal(model.state_size)
+    f = rng.standard_normal(model.state_size) * 1e-6
+    y_before = model.apply_operator(x)
+    assert np.all(np.isfinite(y_before))
+
+    u_jet = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    for k in range(model.nlev):
+        u_jet[k, :, :] = (25.0 * np.sin(np.pi * model.sigma[k])) * (
+            np.cos(np.deg2rad(model.lat))[:, None] ** 2
+        )
+
+    vm = current_vmsize_bytes()
+    cap = vm + 2 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+    caught = None
+    try:
+        model.set_basic_state(u=u_jet)
+    except RuntimeError as exc:
+        caught = str(exc)
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+
+    assert caught is not None and "bad_alloc" in caught, f"expected bad_alloc, got: {caught!r}"
+
+    # Prior basic state and operator must remain intact and usable.
+    y_after = model.apply_operator(x)
+    ref_norm = max(float(np.linalg.norm(y_before)), 1e-30)
+    assert float(np.linalg.norm(y_after - y_before)) / ref_norm < 1e-12
+
+    sol_rest, _ = model.solve_steady_spec(f, max_iter=1)
+    assert np.all(np.isfinite(sol_rest))
+
+    # Subsequent set_basic_state and solve succeed cleanly.
+    model.set_basic_state(u=u_jet)
+    y_jet = model.apply_operator(x)
+    assert np.all(np.isfinite(y_jet))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Handle-validity subprocess failed (rc={proc.returncode})\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
