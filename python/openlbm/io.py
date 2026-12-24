@@ -11,7 +11,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -116,6 +116,40 @@ _GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
     "pres": "ps",
 }
 
+_COORD_META: Dict[str, Dict[str, str]] = {
+    "sigma": {
+        "long_name": "sigma level",
+        "standard_name": "atmosphere_sigma_coordinate",
+        "units": "1",
+        "axis": "Z",
+        "positive": "down",
+    },
+    "lat": {
+        "long_name": "latitude",
+        "standard_name": "latitude",
+        "units": "degrees_north",
+        "axis": "Y",
+    },
+    "lon": {
+        "long_name": "longitude",
+        "standard_name": "longitude",
+        "units": "degrees_east",
+        "axis": "X",
+    },
+}
+
+_CF_FIELD_ATTR_KEYS: Tuple[str, ...] = ("long_name", "standard_name", "units")
+
+_COORD_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "sigma": ("sigma", "lev", "level"),
+    "lat": ("lat", "latitude"),
+    "lon": ("lon", "longitude"),
+}
+
+_ALL_COORD_NAMES = {
+    alias for aliases in _COORD_ALIASES.values() for alias in aliases
+} | {"time"}
+
 
 def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
     """Return True if ``lat_arr`` matches even-N Gauss-Legendre latitudes."""
@@ -161,30 +195,86 @@ def _validate_and_infer_dims(
                 nlev = k
             elif k != nlev:
                 raise ValueError(f"Field '{name}' has nlev={k}, expected {nlev}")
-            if nlat is None:
-                nlat = j
-            elif j != nlat:
-                raise ValueError(f"Field '{name}' has nlat={j}, expected {nlat}")
-            if nlon is None:
-                nlon = i
-            elif i != nlon:
-                raise ValueError(f"Field '{name}' has nlon={i}, expected {nlon}")
         elif a.ndim == 2:
             j, i = a.shape
-            if nlat is None:
-                nlat = j
-            elif j != nlat:
-                raise ValueError(f"Field '{name}' has nlat={j}, expected {nlat}")
-            if nlon is None:
-                nlon = i
-            elif i != nlon:
-                raise ValueError(f"Field '{name}' has nlon={i}, expected {nlon}")
         else:
             raise ValueError(f"Field '{name}' must be 2D or 3D, got shape {a.shape}")
+
+        if nlat is None:
+            nlat = j
+        elif j != nlat:
+            raise ValueError(f"Field '{name}' has nlat={j}, expected {nlat}")
+        if nlon is None:
+            nlon = i
+        elif i != nlon:
+            raise ValueError(f"Field '{name}' has nlon={i}, expected {nlon}")
 
     if nlat is None or nlon is None:
         raise ValueError("Cannot infer horizontal grid dimensions (lat, lon)")
     return nlev, nlat, nlon
+
+
+def _resolve_coords(
+    nlev: Optional[int],
+    nlat: int,
+    nlon: int,
+    sigma: Optional[np.ndarray],
+    lat: Optional[np.ndarray],
+    lon: Optional[np.ndarray],
+) -> Tuple[Optional[np.ndarray], np.ndarray, np.ndarray]:
+    """Return float64 ``(sigma, lat, lon)`` arrays, filling missing coords with defaults."""
+    sig_arr = (
+        np.asarray(sigma, dtype=np.float64)
+        if sigma is not None
+        else (np.linspace(0.05, 0.95, nlev) if nlev is not None else None)
+    )
+    lat_arr = (
+        np.asarray(lat, dtype=np.float64)
+        if lat is not None
+        else np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    )
+    lon_arr = (
+        np.asarray(lon, dtype=np.float64)
+        if lon is not None
+        else np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+    )
+    return sig_arr, lat_arr, lon_arr
+
+
+def _field_dims_and_attrs(name: str, ndim: int) -> Tuple[Tuple[str, ...], Dict[str, Any]]:
+    """Return CF-1.8 dimension tuple and variable attributes for a 2D/3D field."""
+    dims = ("sigma", "lat", "lon") if ndim == 3 else ("lat", "lon")
+    meta = FIELD_META.get(name, {})
+    vattrs = {k: meta[k] for k in _CF_FIELD_ATTR_KEYS if k in meta}
+    return dims, vattrs
+
+
+def _unmask_float64(raw: Any) -> np.ndarray:
+    """Convert an array or masked array to float64, filling masked values with NaN."""
+    data = np.ma.filled(raw, np.nan) if np.ma.isMaskedArray(raw) else raw
+    return np.asarray(data, dtype=np.float64)
+
+
+def _extract_coord_aliases(
+    container: Mapping[str, Any],
+    extractor: Callable[[Any], Any],
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Extract ``(sigma, lat, lon)`` from a container using standard coordinate aliases."""
+    found: Dict[str, Optional[np.ndarray]] = {}
+    for key, aliases in _COORD_ALIASES.items():
+        found[key] = None
+        for cname in aliases:
+            if cname in container:
+                found[key] = _unmask_float64(extractor(container[cname]))
+                break
+    return found["sigma"], found["lat"], found["lon"]
+
+
+def _squeeze_singleton_time(arr: np.ndarray, dims: Sequence[str]) -> np.ndarray:
+    """Squeeze a leading singleton ``time`` dimension from 3D/4D arrays."""
+    if arr.ndim in (3, 4) and dims and dims[0] == "time" and arr.shape[0] == 1:
+        arr = arr[0]
+    return np.ascontiguousarray(arr)
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +314,7 @@ def write_netcdf(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
+    sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
 
     with netCDF4.Dataset(str(out_path), "w", format="NETCDF4") as ds:
         ds.Conventions = "CF-1.8"
@@ -233,55 +324,21 @@ def write_netcdf(
                 if v is not None:
                     setattr(ds, k, _sanitize_nc_attr(v))
 
-        if nlev is not None:
-            ds.createDimension("sigma", nlev)
-            v_sig = ds.createVariable("sigma", "f8", ("sigma",))
-            v_sig.long_name = "sigma level"
-            v_sig.standard_name = "atmosphere_sigma_coordinate"
-            v_sig.units = "1"
-            v_sig.axis = "Z"
-            v_sig.positive = "down"
-            v_sig[:] = (
-                np.asarray(sigma, dtype=np.float64)
-                if sigma is not None
-                else np.linspace(0.05, 0.95, nlev)
-            )
-
-        ds.createDimension("lat", nlat)
-        v_lat = ds.createVariable("lat", "f8", ("lat",))
-        v_lat.long_name = "latitude"
-        v_lat.standard_name = "latitude"
-        v_lat.units = "degrees_north"
-        v_lat.axis = "Y"
-        v_lat[:] = (
-            np.asarray(lat, dtype=np.float64)
-            if lat is not None
-            else np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
-        )
-
-        ds.createDimension("lon", nlon)
-        v_lon = ds.createVariable("lon", "f8", ("lon",))
-        v_lon.long_name = "longitude"
-        v_lon.standard_name = "longitude"
-        v_lon.units = "degrees_east"
-        v_lon.axis = "X"
-        v_lon[:] = (
-            np.asarray(lon, dtype=np.float64)
-            if lon is not None
-            else np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
-        )
+        for cname, cvals in (("sigma", sig_arr), ("lat", lat_arr), ("lon", lon_arr)):
+            if cvals is None:
+                continue
+            ds.createDimension(cname, len(cvals))
+            cvar = ds.createVariable(cname, "f8", (cname,))
+            for attr_k, attr_v in _COORD_META[cname].items():
+                setattr(cvar, attr_k, attr_v)
+            cvar[:] = cvals
 
         for name, arr in fields.items():
             a = np.asarray(arr, dtype=np.float64)
-            dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
+            dims, vattrs = _field_dims_and_attrs(name, a.ndim)
             var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
-            meta = FIELD_META.get(name, {})
-            if "long_name" in meta:
-                var.long_name = meta["long_name"]
-            if "standard_name" in meta:
-                var.standard_name = meta["standard_name"]
-            if "units" in meta:
-                var.units = meta["units"]
+            for attr_k, attr_v in vattrs.items():
+                setattr(var, attr_k, attr_v)
             var[:] = a
 
     return out_path
@@ -307,44 +364,13 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
         for k in ds.ncattrs():
             attrs[k] = ds.getncattr(k)
 
-        coord_names = {"sigma", "lev", "level", "lat", "latitude", "lon", "longitude", "time"}
-        for cname in ("sigma", "lev", "level"):
-            if cname in ds.variables:
-                raw_c = ds.variables[cname][:]
-                sigma = np.asarray(
-                    np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
-                    dtype=np.float64,
-                )
-                break
-        for cname in ("lat", "latitude"):
-            if cname in ds.variables:
-                raw_c = ds.variables[cname][:]
-                lat = np.asarray(
-                    np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
-                    dtype=np.float64,
-                )
-                break
-        for cname in ("lon", "longitude"):
-            if cname in ds.variables:
-                raw_c = ds.variables[cname][:]
-                lon = np.asarray(
-                    np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
-                    dtype=np.float64,
-                )
-                break
+        sigma, lat, lon = _extract_coord_aliases(ds.variables, lambda v: v[:])
 
         for name, var in ds.variables.items():
-            if name in coord_names:
+            if name in _ALL_COORD_NAMES:
                 continue
-            raw_v = var[:]
-            arr = np.asarray(
-                np.ma.filled(raw_v, np.nan) if np.ma.isMaskedArray(raw_v) else raw_v,
-                dtype=np.float64,
-            )
-            # Squeeze leading singleton time dimension (e.g. (1, nlev, nlat, nlon))
-            if arr.ndim in (3, 4) and var.dimensions and var.dimensions[0] == "time" and arr.shape[0] == 1:
-                arr = arr[0]
-            fields[name] = np.ascontiguousarray(arr)
+            arr = _unmask_float64(var[:])
+            fields[name] = _squeeze_singleton_time(arr, var.dimensions)
 
     return {
         "fields": fields,
@@ -370,49 +396,18 @@ def to_xarray(
     _validate_and_infer_dims(fields, sigma, lat, lon)
 
     coords: Dict[str, Any] = {}
-    if sigma is not None:
-        coords["sigma"] = (
-            "sigma",
-            np.asarray(sigma, dtype=np.float64),
-            {
-                "long_name": "sigma level",
-                "standard_name": "atmosphere_sigma_coordinate",
-                "units": "1",
-                "axis": "Z",
-                "positive": "down",
-            },
-        )
-    if lat is not None:
-        coords["lat"] = (
-            "lat",
-            np.asarray(lat, dtype=np.float64),
-            {
-                "long_name": "latitude",
-                "standard_name": "latitude",
-                "units": "degrees_north",
-                "axis": "Y",
-            },
-        )
-    if lon is not None:
-        coords["lon"] = (
-            "lon",
-            np.asarray(lon, dtype=np.float64),
-            {
-                "long_name": "longitude",
-                "standard_name": "longitude",
-                "units": "degrees_east",
-                "axis": "X",
-            },
-        )
+    for cname, cvals in (("sigma", sigma), ("lat", lat), ("lon", lon)):
+        if cvals is not None:
+            coords[cname] = (
+                cname,
+                np.asarray(cvals, dtype=np.float64),
+                dict(_COORD_META[cname]),
+            )
 
     data_vars: Dict[str, Any] = {}
     for name, arr in fields.items():
         a = np.asarray(arr, dtype=np.float64)
-        dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
-        meta = FIELD_META.get(name, {})
-        vattrs = {
-            k: v for k, v in meta.items() if k in ("long_name", "standard_name", "units")
-        }
+        dims, vattrs = _field_dims_and_attrs(name, a.ndim)
         data_vars[name] = (dims, a, vattrs)
 
     ds_attrs = {"Conventions": "CF-1.8", "source": "OpenLBM"}
@@ -423,29 +418,12 @@ def to_xarray(
 
 def from_xarray(ds: Any) -> Dict[str, Any]:
     """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``."""
-    sigma: Optional[np.ndarray] = None
-    lat: Optional[np.ndarray] = None
-    lon: Optional[np.ndarray] = None
-
-    for cname in ("sigma", "lev", "level"):
-        if cname in ds.coords:
-            sigma = np.asarray(ds.coords[cname].values, dtype=np.float64)
-            break
-    for cname in ("lat", "latitude"):
-        if cname in ds.coords:
-            lat = np.asarray(ds.coords[cname].values, dtype=np.float64)
-            break
-    for cname in ("lon", "longitude"):
-        if cname in ds.coords:
-            lon = np.asarray(ds.coords[cname].values, dtype=np.float64)
-            break
+    sigma, lat, lon = _extract_coord_aliases(ds.coords, lambda c: c.values)
 
     fields: Dict[str, np.ndarray] = {}
     for name, da in ds.data_vars.items():
-        arr = np.asarray(da.values, dtype=np.float64)
-        if arr.ndim in (3, 4) and da.dims and da.dims[0] == "time" and arr.shape[0] == 1:
-            arr = arr[0]
-        fields[str(name)] = np.ascontiguousarray(arr)
+        arr = _unmask_float64(da.values)
+        fields[str(name)] = _squeeze_singleton_time(arr, da.dims)
 
     return {
         "fields": fields,
@@ -594,90 +572,64 @@ class _EccodesLib:
                 return f"{err} ({raw.decode('ascii', errors='replace')})"
         return str(err)
 
+    def _check(self, err: int, context: str) -> None:
+        if err != 0:
+            raise RuntimeError(f"eccodes {context} failed: {self._err_str(err)}")
+
     def set_long(self, h: int, key: str, val: int) -> None:
         err = self.lib.codes_set_long(h, key.encode("ascii"), int(val))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_set_long('{key}', {val}) failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_set_long('{key}', {val})")
 
     def set_double(self, h: int, key: str, val: float) -> None:
         err = self.lib.codes_set_double(h, key.encode("ascii"), float(val))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_set_double('{key}', {val}) failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_set_double('{key}', {val})")
 
     def set_string(self, h: int, key: str, val: str) -> None:
         b = val.encode("ascii")
         sz = ctypes.c_size_t(len(b))
         err = self.lib.codes_set_string(h, key.encode("ascii"), b, ctypes.byref(sz))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_set_string('{key}', '{val}') failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_set_string('{key}', '{val}')")
 
     def set_double_array(self, h: int, key: str, arr: np.ndarray) -> None:
         a = np.ascontiguousarray(arr, dtype=np.float64)
         ptr = a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         err = self.lib.codes_set_double_array(h, key.encode("ascii"), ptr, a.size)
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_set_double_array('{key}') failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_set_double_array('{key}')")
 
     def get_long(self, h: int, key: str) -> int:
         val = ctypes.c_long()
         err = self.lib.codes_get_long(h, key.encode("ascii"), ctypes.byref(val))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_get_long('{key}') failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_get_long('{key}')")
         return int(val.value)
 
     def get_double(self, h: int, key: str) -> float:
         val = ctypes.c_double()
         err = self.lib.codes_get_double(h, key.encode("ascii"), ctypes.byref(val))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_get_double('{key}') failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_get_double('{key}')")
         return float(val.value)
 
     def get_string(self, h: int, key: str, bufsize: int = 128) -> str:
         buf = ctypes.create_string_buffer(bufsize)
         sz = ctypes.c_size_t(bufsize)
         err = self.lib.codes_get_string(h, key.encode("ascii"), buf, ctypes.byref(sz))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_get_string('{key}') failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_get_string('{key}')")
         return buf.value.decode("ascii", errors="replace")
 
     def get_double_array(self, h: int, key: str) -> np.ndarray:
         sz = ctypes.c_size_t()
         err = self.lib.codes_get_size(h, key.encode("ascii"), ctypes.byref(sz))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_get_size('{key}') failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_get_size('{key}')")
         out = np.empty(sz.value, dtype=np.float64)
         ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         err = self.lib.codes_get_double_array(h, key.encode("ascii"), ptr, ctypes.byref(sz))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_get_double_array('{key}') failed: {self._err_str(err)}"
-            )
+        self._check(err, f"codes_get_double_array('{key}')")
         return out
 
     def get_message_bytes(self, h: int) -> bytes:
         buf_ptr = ctypes.c_void_p()
         buf_sz = ctypes.c_size_t()
         err = self.lib.codes_get_message(h, ctypes.byref(buf_ptr), ctypes.byref(buf_sz))
-        if err != 0:
-            raise RuntimeError(
-                f"eccodes codes_get_message failed: {self._err_str(err)}"
-            )
+        self._check(err, "codes_get_message")
         return ctypes.string_at(buf_ptr.value, buf_sz.value)
 
 
@@ -735,21 +687,7 @@ def write_grib(
             raise ValueError(f"GRIB2 field '{name}' contains NaN or Inf values")
         validated.append((name, a))
 
-    lat_arr = (
-        np.asarray(lat, dtype=np.float64)
-        if lat is not None
-        else np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
-    )
-    lon_arr = (
-        np.asarray(lon, dtype=np.float64)
-        if lon is not None
-        else np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
-    )
-    sig_arr = (
-        np.asarray(sigma, dtype=np.float64)
-        if sigma is not None
-        else (np.linspace(0.05, 0.95, nlev) if nlev is not None else None)
-    )
+    sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
 
     # Reuse a single configured GRIB2 handle template and stream encoded bytes
     # in one file open (avoids reloading GRIB2 samples and reopening per message).
@@ -854,10 +792,7 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
         while True:
             h = ec.lib.codes_handle_new_from_file(None, fp, PRODUCT_GRIB, ctypes.byref(err))
             if not h:
-                if err.value != 0:
-                    raise RuntimeError(
-                        f"eccodes codes_handle_new_from_file failed: {ec._err_str(err.value)}"
-                    )
+                ec._check(err.value, "codes_handle_new_from_file")
                 break
             try:
                 edition = ec.get_long(h, "edition")
