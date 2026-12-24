@@ -87,6 +87,59 @@ jobs:
         shell: bash
         run: python -m pytest tests/
 
+  cpp-tests:
+    name: C++ libraries and CTest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_MAXSIZE: "256M"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install C++ build dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache \
+            cmake \
+            g++
+
+      - name: Install ccache (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install ccache --no-progress -y
+
+      - name: Cache ccache compiler objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-cpp-ccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp') }}
+          restore-keys: |
+            ${{ runner.os }}-cpp-ccache-
+
+      - name: Configure and build C++ libraries and tests with CMake
+        shell: bash
+        run: |
+          ccache -z
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build --config Release --parallel
+          ccache -s
+
+      - name: Run C++ unit and API tests with CTest
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure
+
   build-wheels:
     name: Build and smoke-test wheels and sdist (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -118,6 +171,7 @@ jobs:
         run: |
           python - <<'PY'
           import os
+          import re
           import subprocess
           import sys
           import tempfile
@@ -130,7 +184,25 @@ jobs:
           expected_lib = "openlbm/openlbm.dll" if sys.platform == "win32" else "openlbm/libopenlbm.so"
           with zipfile.ZipFile(wheel) as zf:
               names = zf.namelist()
+              init_source = (
+                  zf.read("openlbm/__init__.py").decode("utf-8")
+                  if "openlbm/__init__.py" in names
+                  else ""
+              )
           assert expected_lib in names, f"Missing {expected_lib} in {wheel}: {names}"
+          if sys.platform == "win32":
+              bundled_vcomp = [
+                  name
+                  for name in names
+                  if name.startswith("openlbm.libs/")
+                  and re.fullmatch(r"vcomp140-[0-9a-f]+\.dll", Path(name).name.lower())
+              ]
+              assert bundled_vcomp, (
+                  f"Missing bundled name-mangled vcomp140-*.dll in openlbm.libs/ of {wheel}: {names}"
+              )
+              assert "# start delvewheel patch" in init_source, (
+                  f"Missing delvewheel DLL loader patch in openlbm/__init__.py of {wheel}"
+              )
 
           smoke_code = (
               "import numpy as np, openlbm\n"
