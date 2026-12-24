@@ -107,6 +107,19 @@ inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
 }
 
+inline double safe_imex_denom(double val) noexcept {
+    if (std::abs(val) < 1e-30) {
+        return (val >= 0.0) ? 1e-30 : -1e-30;
+    }
+    return val;
+}
+
+// Minimum magnitude of eliminated pivots 1 + alpha*(newtonian_T[k] + hd) and
+// 1 + alpha*pi_damping for using the K x K Schur complement. For alpha >= 0 all
+// eliminated pivots are >= 1.0, so this threshold only triggers for negative alpha
+// near or at a damping pole, switching that wavenumber to pivoted (2K+1)x(2K+1) LU.
+constexpr double kImexSchurPivotTol = 0.1;
+
 inline int omp_num_slots() noexcept {
 #ifdef _OPENMP
     constexpr int kMaxThreadScratchSlots = 256;
@@ -228,6 +241,53 @@ void lu_solve(
     for (int i = 0; i < n; ++i) b[i] = x[i];
 }
 
+// Solve LU * X = RHS for B contiguous right-hand sides stored in [n][B] row-major layout.
+// Writes solution directly to x (size n * B); rhs and x must not alias.
+void lu_solve_multi(
+    int n, int B,
+    const double* __restrict__ LU,
+    const int* __restrict__ piv,
+    const double* __restrict__ rhs,
+    double* __restrict__ x
+) {
+    const std::size_t n_sz = static_cast<std::size_t>(n);
+    const std::size_t B_sz = static_cast<std::size_t>(B);
+
+    for (int i = 0; i < n; ++i) {
+        const double* __restrict__ src = rhs + static_cast<std::size_t>(piv[i]) * B_sz;
+        double* __restrict__ dst = x + static_cast<std::size_t>(i) * B_sz;
+        for (int b = 0; b < B; ++b) {
+            dst[b] = src[b];
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        double* __restrict__ xi = x + static_cast<std::size_t>(i) * B_sz;
+        const double* __restrict__ row = LU + static_cast<std::size_t>(i) * n_sz;
+        for (int j = 0; j < i; ++j) {
+            const double lij = row[j];
+            const double* __restrict__ xj = x + static_cast<std::size_t>(j) * B_sz;
+            for (int b = 0; b < B; ++b) {
+                xi[b] -= lij * xj[b];
+            }
+        }
+    }
+    for (int i = n - 1; i >= 0; --i) {
+        double* __restrict__ xi = x + static_cast<std::size_t>(i) * B_sz;
+        const double* __restrict__ row = LU + static_cast<std::size_t>(i) * n_sz;
+        for (int j = i + 1; j < n; ++j) {
+            const double uij = row[j];
+            const double* __restrict__ xj = x + static_cast<std::size_t>(j) * B_sz;
+            for (int b = 0; b < B; ++b) {
+                xi[b] -= uij * xj[b];
+            }
+        }
+        const double inv_diag = 1.0 / row[i];
+        for (int b = 0; b < B; ++b) {
+            xi[b] *= inv_diag;
+        }
+    }
+}
+
 inline void solve_zonal_vor_temp_level(
     int Nm, int k, std::size_t m_mat_off, std::size_t m_piv_off,
     const std::complex<double>* Lvor_lu, const int* Lvor_piv,
@@ -264,7 +324,6 @@ LinearOperator::LinearOperator(
     : grid_(grid),
       spec_(spec),
       cfg_(cfg),
-      gw_dim_(2 * grid.nlev + 1),
       blk_dim_(grid.nlev + 1) {
     const auto validate_nonneg_finite = [](double val, const char* name) {
         if (!std::isfinite(val) || val < 0.0) {
@@ -322,10 +381,11 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
     std::swap(cfg_.precond_max_bytes, other.cfg_.precond_max_bytes);
     std::swap(bs_, other.bs_);
     C_gw_.swap(other.C_gw_);
-    gw_mat_.swap(other.gw_mat_);
-    std::swap(cached_alpha_, other.cached_alpha_);
-    imex_lu_.swap(other.imex_lu_);
-    imex_piv_.swap(other.imex_piv_);
+    {
+        std::scoped_lock lock(imex_lu_mutex_, imex_ws_mutex_);
+        imex_lu_cache_.swap(other.imex_lu_cache_);
+        imex_ws_pool_.swap(other.imex_ws_pool_);
+    }
     btd_lu_.swap(other.btd_lu_);
     btd_piv_.swap(other.btd_piv_);
     btd_sub_.swap(other.btd_sub_);
@@ -356,7 +416,10 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
 
     bs_ = &bs;
     try {
-        cached_alpha_ = -1.0;
+        {
+            std::lock_guard<std::mutex> lock(imex_lu_mutex_);
+            imex_lu_cache_.reset();
+        }
         build_gw_matrices();
         build_coriolis_preconditioner();
         if (!bs_->is_rest) {
@@ -365,7 +428,10 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
     } catch (...) {
         bs_ = nullptr;
-        cached_alpha_ = -1.0;
+        {
+            std::lock_guard<std::mutex> lock(imex_lu_mutex_);
+            imex_lu_cache_.reset();
+        }
         use_zonal_adv_precond_ = false;
         m_schur_ = 0;
         throw;
@@ -465,6 +531,47 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
     }
 }
 
+LinearOperator::ImexWorkspace LinearOperator::acquire_imex_workspace(int nthreads) const {
+    if (nthreads < 1) nthreads = 1;
+    ImexWorkspace ws;
+    {
+        std::lock_guard<std::mutex> lock(imex_ws_mutex_);
+        if (!imex_ws_pool_.empty()) {
+            ws = std::move(imex_ws_pool_.back());
+            imex_ws_pool_.pop_back();
+        }
+    }
+    if (ws.nthreads < nthreads) {
+        const std::size_t nt = static_cast<std::size_t>(nthreads);
+        const std::size_t K_sz = static_cast<std::size_t>(grid_.nlev);
+        const std::size_t tile = static_cast<std::size_t>(kImexBatchTile);
+        const std::size_t k_tile = K_sz * tile;
+        // Pad per-thread inv_a_t slice to a 64-byte cache line (8 doubles) to avoid false sharing
+        const std::size_t inv_stride = ((K_sz + 7u) / 8u) * 8u;
+
+        ImexWorkspace next;
+        next.buf_d.assign(nt * k_tile, 0.0);
+        next.buf_t.assign(nt * k_tile, 0.0);
+        next.buf_aux.assign(nt * k_tile, 0.0);
+        next.buf_pi.assign(nt * tile, 0.0);
+        next.inv_a_t.assign(nt * inv_stride, 0.0);
+        next.mode_idx.assign(nt * tile, 0);
+        next.inv_a_t_stride = inv_stride;
+        next.nthreads = nthreads;
+        ws = std::move(next);
+    }
+    return ws;
+}
+
+void LinearOperator::release_imex_workspace(ImexWorkspace&& ws) const noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(imex_ws_mutex_);
+        imex_ws_pool_.push_back(std::move(ws));
+    } catch (...) {
+        // Drop workspace on allocation/lock failure to keep lease destructor noexcept
+    }
+}
+
 void LinearOperator::pack_basic_state() {
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
     const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
@@ -499,12 +606,11 @@ void LinearOperator::build_gw_matrices() {
     }
 
     const int K = grid_.nlev;
-    const int T = grid_.T;
-    const int dim = gw_dim_;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
 
-    // 1. Build linearized static-stability + adiabatic conversion matrix C_gw [K x K]
-    //    in user level order: (dT/dt)_gw[k] = sum_l C_gw[k, l] * D[l]
-    C_gw_.assign(static_cast<std::size_t>(K * K), 0.0);
+    // Build linearized static-stability + adiabatic conversion matrix C_gw [K x K]
+    // in user level order: (dT/dt)_gw[k] = sum_l C_gw[k, l] * D[l]
+    C_gw_.assign(K_sz * K_sz, 0.0);
 
     // Adiabatic conversion: +kappa * T0[k] * (omega/p)_div[k]
     // where (omega/p)_div[k] = -sum_l omega_W[k, l] * D[l]
@@ -543,75 +649,124 @@ void LinearOperator::build_gw_matrices() {
             C_gw_[static_cast<std::size_t>(k * K + l)] += inv_2ds * contrib;
         }
     }
-
-    // 2. Build per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [dim x dim]
-    gw_mat_.assign(static_cast<std::size_t>(T + 1) * dim * dim, 0.0);
-
-    for (int n = 0; n <= T; ++n) {
-        double* M = gw_mat_.data() + static_cast<std::size_t>(n) * dim * dim;
-        const double lam = grid_.lap[n];  // -n*(n+1)/a^2 <= 0
-        const double hd = hdiff_rate_[n];
-
-        // D_k rows (0..K-1)
-        for (int k = 0; k < K; ++k) {
-            const double rate = cfg_.rayleigh_div[k] + hd;
-            M[k * dim + k] = (n == 0) ? safe_neg_diag(rate) : -rate;
-            if (n >= 1) {
-                for (int l = 0; l < K; ++l) {
-                    M[k * dim + (K + l)] =
-                        -lam * grid_.hydro_G[static_cast<std::size_t>(k * K + l)];
-                }
-                M[k * dim + (2 * K)] = -lam * grid_.r_gas * bs_->T0[k];
-            }
-        }
-
-        // T_k rows (K..2K-1)
-        for (int k = 0; k < K; ++k) {
-            const double rate = cfg_.newtonian_T[k] + hd;
-            M[(K + k) * dim + (K + k)] = (n == 0) ? safe_neg_diag(rate) : -rate;
-            if (n >= 1) {
-                for (int l = 0; l < K; ++l) {
-                    M[(K + k) * dim + l] = C_gw_[static_cast<std::size_t>(k * K + l)];
-                }
-            }
-        }
-
-        // pi row (2K)
-        if (n >= 1) {
-            for (int l = 0; l < K; ++l) {
-                M[(2 * K) * dim + l] = -grid_.dsigma[l];
-            }
-            M[(2 * K) * dim + (2 * K)] = -cfg_.pi_damping;
-        } else {
-            M[(2 * K) * dim + (2 * K)] = -pi0_damping_;
-        }
-    }
 }
 
-void LinearOperator::ensure_imex_lu(double alpha) const {
-    if (std::abs(alpha - cached_alpha_) <= 1e-15 * std::max(1.0, std::abs(alpha))) {
-        return;
+std::shared_ptr<const LinearOperator::ImexLuCache>
+LinearOperator::ensure_imex_lu(double alpha) const {
+    std::lock_guard<std::mutex> lock(imex_lu_mutex_);
+    if (imex_lu_cache_ &&
+        std::abs(alpha - imex_lu_cache_->alpha) <= 1e-15 * std::max(1.0, std::abs(alpha))) {
+        return imex_lu_cache_;
     }
     const int T = grid_.T;
-    const int dim = gw_dim_;
+    const int K = grid_.nlev;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    const int dim = 2 * K + 1;
     const std::size_t dim_sz = static_cast<std::size_t>(dim);
-    std::vector<double> next_lu(static_cast<std::size_t>(T + 1) * dim_sz * dim_sz);
-    std::vector<int> next_piv(static_cast<std::size_t>(T + 1) * dim_sz);
+    const std::size_t n_blocks = (T >= 1) ? static_cast<std::size_t>(T) : 0u;
 
-    for (int n = 0; n <= T; ++n) {
-        const double* M = gw_mat_.data() + static_cast<std::size_t>(n) * dim_sz * dim_sz;
-        double* LU = next_lu.data() + static_cast<std::size_t>(n) * dim_sz * dim_sz;
-        int* piv = next_piv.data() + static_cast<std::size_t>(n) * dim_sz;
-        for (int i = 0; i < dim; ++i) {
-            for (int j = 0; j < dim; ++j) {
-                LU[i * dim + j] = (i == j ? 1.0 : 0.0) - alpha * M[i * dim + j];
+    auto next = std::make_shared<ImexLuCache>();
+    next->alpha = alpha;
+    next->lu.assign(n_blocks * K_sz * K_sz, 0.0);
+    next->piv.assign(n_blocks * K_sz, 0);
+    next->fallback_idx.assign(n_blocks, -1);
+    std::vector<double> inv_a_T(K_sz, 0.0);
+
+    const double a_pi = 1.0 + alpha * cfg_.pi_damping;
+    const bool pi_near_pole = !(std::abs(a_pi) >= kImexSchurPivotTol);
+    const double inv_a_pi = pi_near_pole ? 0.0 : (1.0 / a_pi);
+    const double* __restrict__ G = grid_.hydro_G.data();
+    const double* __restrict__ C = C_gw_.data();
+    const double* __restrict__ dsigma = grid_.dsigma.data();
+    const double* __restrict__ T0 = bs_->T0.data();
+
+    for (int n = 1; n <= T; ++n) {
+        const double lam = grid_.lap[n];  // -n*(n+1)/a^2 < 0
+        const double hd = hdiff_rate_[n];
+        const double alpha2_lam = alpha * alpha * lam;
+
+        bool use_fallback = pi_near_pole;
+        for (int m = 0; m < K; ++m) {
+            const double a_T = 1.0 + alpha * (cfg_.newtonian_T[m] + hd);
+            if (!(std::abs(a_T) >= kImexSchurPivotTol)) {
+                use_fallback = true;
+            } else {
+                inv_a_T[m] = 1.0 / a_T;
             }
         }
-        lu_factor(dim, LU, piv);
+
+        if (use_fallback) {
+            const int fb_idx = static_cast<int>(next->full_piv.size() / dim_sz);
+            next->fallback_idx[static_cast<std::size_t>(n - 1)] = fb_idx;
+            const std::size_t mat_off = next->full_lu.size();
+            const std::size_t piv_off = next->full_piv.size();
+            next->full_lu.resize(mat_off + dim_sz * dim_sz, 0.0);
+            next->full_piv.resize(piv_off + dim_sz, 0);
+
+            double* LU = next->full_lu.data() + mat_off;
+            int* piv = next->full_piv.data() + piv_off;
+            const double alpha_lam = alpha * lam;
+
+            // Assemble full coupled (2K+1) x (2K+1) block (I - alpha * M_n)
+            for (int k = 0; k < K; ++k) {
+                const std::size_t ku = static_cast<std::size_t>(k);
+                double* d_row = LU + ku * dim_sz;
+                d_row[ku] = 1.0 + alpha * (cfg_.rayleigh_div[k] + hd);
+                for (int l = 0; l < K; ++l) {
+                    const std::size_t lu = static_cast<std::size_t>(l);
+                    d_row[K_sz + lu] = alpha_lam * G[ku * K_sz + lu];
+                }
+                d_row[2 * K_sz] = alpha_lam * grid_.r_gas * T0[k];
+
+                double* t_row = LU + (K_sz + ku) * dim_sz;
+                for (int l = 0; l < K; ++l) {
+                    const std::size_t lu = static_cast<std::size_t>(l);
+                    t_row[lu] = -alpha * C[ku * K_sz + lu];
+                }
+                t_row[K_sz + ku] = 1.0 + alpha * (cfg_.newtonian_T[k] + hd);
+            }
+            double* pi_row = LU + (2 * K_sz) * dim_sz;
+            for (int l = 0; l < K; ++l) {
+                pi_row[static_cast<std::size_t>(l)] = alpha * dsigma[l];
+            }
+            pi_row[2 * K_sz] = a_pi;
+
+            lu_factor(dim, LU, piv);
+            continue;
+        }
+
+        double* S = next->lu.data() + static_cast<std::size_t>(n - 1) * K_sz * K_sz;
+        int* piv = next->piv.data() + static_cast<std::size_t>(n - 1) * K_sz;
+
+        // S_n = diag(1 - alpha * d_D)
+        //     + (alpha^2 * lam) * (G * diag(inv_a_T) * C_gw - (r_gas * T0) * inv_a_pi * dsigma^T)
+        for (int k = 0; k < K; ++k) {
+            const std::size_t ku = static_cast<std::size_t>(k);
+            double* __restrict__ S_row = S + ku * K_sz;
+            const double* __restrict__ G_row = G + ku * K_sz;
+            const double pi_coeff = grid_.r_gas * T0[k] * inv_a_pi;
+
+            for (int l = 0; l < K; ++l) {
+                S_row[l] = -pi_coeff * dsigma[l];
+            }
+            for (int m = 0; m < K; ++m) {
+                const double gm = G_row[m] * inv_a_T[m];
+                const double* __restrict__ C_row = C + static_cast<std::size_t>(m) * K_sz;
+                for (int l = 0; l < K; ++l) {
+                    S_row[l] += gm * C_row[l];
+                }
+            }
+            for (int l = 0; l < K; ++l) {
+                S_row[l] *= alpha2_lam;
+            }
+            S_row[k] += 1.0 + alpha * (cfg_.rayleigh_div[k] + hd);
+        }
+
+        lu_factor(K, S, piv);
     }
-    imex_lu_.swap(next_lu);
-    imex_piv_.swap(next_piv);
-    cached_alpha_ = alpha;
+
+    imex_lu_cache_ = next;
+    return next;
 }
 
 void LinearOperator::apply(const State& x, State& y) const {
@@ -1097,7 +1252,6 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
     const int T = grid_.T;
-    const int dim = gw_dim_;
 
     const double* x_vor = x;
     const double* x_div = x + static_cast<std::size_t>(K) * nmodes;
@@ -1109,44 +1263,140 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     double* y_T = y + static_cast<std::size_t>(2 * K) * nmodes;
     double* y_pi = y + static_cast<std::size_t>(3 * K) * nmodes;
 
+    // n == 0 mode is purely diagonal (zero gravity-wave coupling)
+    for (int k = 0; k < K; ++k) {
+        const std::size_t off0 = static_cast<std::size_t>(k) * nmodes_sz;
+        y_vor[off0] = safe_neg_diag(cfg_.rayleigh_vor[k]) * x_vor[off0];
+        y_div[off0] = safe_neg_diag(cfg_.rayleigh_div[k]) * x_div[off0];
+        y_T[off0] = safe_neg_diag(cfg_.newtonian_T[k]) * x_T[off0];
+    }
+    y_pi[0] = -pi0_damping_ * x_pi[0];
+
+    if (T < 1) {
+        return;
+    }
+
     const int nthreads = omp_num_slots();
-    std::vector<double> xv_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
+    ImexWorkspaceLease ws_lease(*this, nthreads);
+    ImexWorkspace& imex_ws = ws_lease.ws;
+
+    const std::size_t tile = static_cast<std::size_t>(kImexBatchTile);
+    const std::size_t k_tile = K_sz * tile;
+    const double* __restrict__ G = grid_.hydro_G.data();
+    const double* __restrict__ C = C_gw_.data();
+    const double* __restrict__ dsigma = grid_.dsigma.data();
+    const double* __restrict__ T0 = bs_->T0.data();
+    const int* __restrict__ m_real_offset = grid_.m_real_offset.data();
+    const double r_gas = grid_.r_gas;
+    const double d_pi = -cfg_.pi_damping;
 
     #pragma omp parallel num_threads(nthreads)
     {
-        double* xv = xv_all.data() + static_cast<std::size_t>(omp_tid()) * static_cast<std::size_t>(dim);
+        const std::size_t tid = static_cast<std::size_t>(omp_tid());
+        double* __restrict__ D_buf = imex_ws.buf_d.data() + tid * k_tile;
+        double* __restrict__ T_buf = imex_ws.buf_t.data() + tid * k_tile;
+        double* __restrict__ out_buf = imex_ws.buf_aux.data() + tid * k_tile;
+        double* __restrict__ pi_buf = imex_ws.buf_pi.data() + tid * tile;
+        int* __restrict__ idx_buf = imex_ws.mode_idx.data() + tid * tile;
+
         #pragma omp for schedule(dynamic, 1)
-        for (int m = 0; m <= T; ++m) {
-            const int ncomp = (m == 0) ? 1 : 2;
-            for (int n = m; n <= T; ++n) {
-                const int ridx0 = grid_.real_idx(m, n);
-                const double hd = hdiff_rate_[n];
-                const double* M = gw_mat_.data() + static_cast<std::size_t>(n) * dim * dim;
+        for (int n = T; n >= 1; --n) {
+            const double neg_lam = -grid_.lap[n];  // +n*(n+1)/a^2 > 0
+            const double hd = hdiff_rate_[n];
+            const int total_comp = 2 * n + 1;
 
-                for (int c = 0; c < ncomp; ++c) {
-                    const int idx = ridx0 + c;
-                    for (int k = 0; k < K; ++k) {
-                        const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
-                        y_vor[off] = (n == 0)
-                            ? (safe_neg_diag(cfg_.rayleigh_vor[k]) * x_vor[off])
-                            : (-(cfg_.rayleigh_vor[k] + hd) * x_vor[off]);
-                        xv[k] = x_div[off];
-                        xv[K + k] = x_T[off];
+            for (int pos = 0; pos < total_comp; pos += kImexBatchTile) {
+                const int B = std::min(kImexBatchTile, total_comp - pos);
+                const std::size_t B_sz = static_cast<std::size_t>(B);
+
+                // Gather mode indices for this tile and pi
+                for (int b = 0; b < B; ++b) {
+                    const int p = pos + b;
+                    const int idx = (p == 0)
+                        ? n
+                        : (m_real_offset[(p + 1) >> 1] + 2 * (n - ((p + 1) >> 1)) + ((p - 1) & 1));
+                    idx_buf[b] = idx;
+                    pi_buf[b] = x_pi[idx];
+                }
+
+                // Scale vorticity directly and gather D and T into [K][B] scratch
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t k_off = static_cast<std::size_t>(k) * nmodes_sz;
+                    const double d_vor = -(cfg_.rayleigh_vor[k] + hd);
+                    const double* xv_k = x_vor + k_off;
+                    double* yv_k = y_vor + k_off;
+                    const double* xd_k = x_div + k_off;
+                    const double* xt_k = x_T + k_off;
+                    double* __restrict__ D_k = D_buf + static_cast<std::size_t>(k) * B_sz;
+                    double* __restrict__ T_k = T_buf + static_cast<std::size_t>(k) * B_sz;
+                    for (int b = 0; b < B; ++b) {
+                        const int idx = idx_buf[b];
+                        yv_k[idx] = d_vor * xv_k[idx];
+                        D_k[b] = xd_k[idx];
+                        T_k[b] = xt_k[idx];
                     }
-                    xv[2 * K] = x_pi[idx];
+                }
 
-                    for (int i = 0; i < dim; ++i) {
-                        double sum = 0.0;
-                        const double* row = M + static_cast<std::size_t>(i) * dim;
-                        for (int j = 0; j < dim; ++j) sum += row[j] * xv[j];
-                        if (i < K) {
-                            y_div[static_cast<std::size_t>(i) * nmodes + idx] = sum;
-                        } else if (i < 2 * K) {
-                            y_T[static_cast<std::size_t>(i - K) * nmodes + idx] = sum;
-                        } else {
-                            y_pi[idx] = sum;
+                // y_div[k, b] = d_D[k]*D[k, b] + neg_lam*(sum_l G[k, l]*T[l, b] + r_gas*T0[k]*pi[b])
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t ku = static_cast<std::size_t>(k);
+                    const double d_D = -(cfg_.rayleigh_div[k] + hd);
+                    const double c_pi = neg_lam * r_gas * T0[k];
+                    const double* __restrict__ D_k = D_buf + ku * B_sz;
+                    double* __restrict__ out_k = out_buf + ku * B_sz;
+                    for (int b = 0; b < B; ++b) {
+                        out_k[b] = d_D * D_k[b] + c_pi * pi_buf[b];
+                    }
+                    const double* __restrict__ G_row = G + ku * K_sz;
+                    for (int l = 0; l < K; ++l) {
+                        const double coef = neg_lam * G_row[l];
+                        const double* __restrict__ T_l = T_buf + static_cast<std::size_t>(l) * B_sz;
+                        for (int b = 0; b < B; ++b) {
+                            out_k[b] += coef * T_l[b];
                         }
                     }
+                    double* yd_k = y_div + ku * nmodes_sz;
+                    for (int b = 0; b < B; ++b) {
+                        yd_k[idx_buf[b]] = out_k[b];
+                    }
+                }
+
+                // y_T[k, b] = d_T[k]*T[k, b] + sum_l C_gw[k, l]*D[l, b]
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t ku = static_cast<std::size_t>(k);
+                    const double d_T = -(cfg_.newtonian_T[k] + hd);
+                    const double* __restrict__ T_k = T_buf + ku * B_sz;
+                    double* __restrict__ out_k = out_buf + ku * B_sz;
+                    for (int b = 0; b < B; ++b) {
+                        out_k[b] = d_T * T_k[b];
+                    }
+                    const double* __restrict__ C_row = C + ku * K_sz;
+                    for (int l = 0; l < K; ++l) {
+                        const double coef = C_row[l];
+                        const double* __restrict__ D_l = D_buf + static_cast<std::size_t>(l) * B_sz;
+                        for (int b = 0; b < B; ++b) {
+                            out_k[b] += coef * D_l[b];
+                        }
+                    }
+                    double* yt_k = y_T + ku * nmodes_sz;
+                    for (int b = 0; b < B; ++b) {
+                        yt_k[idx_buf[b]] = out_k[b];
+                    }
+                }
+
+                // y_pi[b] = d_pi*pi[b] - sum_l dsigma[l]*D[l, b]
+                for (int b = 0; b < B; ++b) {
+                    pi_buf[b] *= d_pi;
+                }
+                for (int l = 0; l < K; ++l) {
+                    const double neg_ds = -dsigma[l];
+                    const double* __restrict__ D_l = D_buf + static_cast<std::size_t>(l) * B_sz;
+                    for (int b = 0; b < B; ++b) {
+                        pi_buf[b] += neg_ds * D_l[b];
+                    }
+                }
+                for (int b = 0; b < B; ++b) {
+                    y_pi[idx_buf[b]] = pi_buf[b];
                 }
             }
         }
@@ -2120,12 +2370,11 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     if (!bs_) {
         throw std::runtime_error("LinearOperator::solve_imex_step: basic state not set");
     }
-    ensure_imex_lu(alpha);
+    const std::shared_ptr<const ImexLuCache> lu_cache = ensure_imex_lu(alpha);
 
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
     const int T = grid_.T;
-    const int dim = gw_dim_;
 
     const double* r_vor = rhs;
     const double* r_div = rhs + static_cast<std::size_t>(K) * nmodes;
@@ -2137,46 +2386,235 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     double* x_T = x_out + static_cast<std::size_t>(2 * K) * nmodes;
     double* x_pi = x_out + static_cast<std::size_t>(3 * K) * nmodes;
 
+    // n == 0 mode is purely diagonal (zero gravity-wave coupling)
+    for (int k = 0; k < K; ++k) {
+        const std::size_t off0 = static_cast<std::size_t>(k) * nmodes_sz;
+        const double a_vor = safe_imex_denom(1.0 - alpha * safe_neg_diag(cfg_.rayleigh_vor[k]));
+        const double a_div = safe_imex_denom(1.0 - alpha * safe_neg_diag(cfg_.rayleigh_div[k]));
+        const double a_T = safe_imex_denom(1.0 - alpha * safe_neg_diag(cfg_.newtonian_T[k]));
+        x_vor[off0] = r_vor[off0] / a_vor;
+        x_div[off0] = r_div[off0] / a_div;
+        x_T[off0] = r_T[off0] / a_T;
+    }
+    x_pi[0] = r_pi[0] / safe_imex_denom(1.0 + alpha * pi0_damping_);
+
+    if (T < 1) {
+        return;
+    }
+
     const int nthreads = omp_num_slots();
-    std::vector<double> buf_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
-    std::vector<double> xtmp_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
+    ImexWorkspaceLease ws_lease(*this, nthreads);
+    ImexWorkspace& imex_ws = ws_lease.ws;
+
+    const std::size_t tile = static_cast<std::size_t>(kImexBatchTile);
+    const std::size_t k_tile = K_sz * tile;
+    const std::size_t inv_stride = imex_ws.inv_a_t_stride;
+    const double* __restrict__ G = grid_.hydro_G.data();
+    const double* __restrict__ C = C_gw_.data();
+    const double* __restrict__ dsigma = grid_.dsigma.data();
+    const double* __restrict__ T0 = bs_->T0.data();
+    const int* __restrict__ m_real_offset = grid_.m_real_offset.data();
+    const double r_gas = grid_.r_gas;
+    const double inv_a_pi = 1.0 / safe_imex_denom(1.0 + alpha * cfg_.pi_damping);
+    const double alpha_inv_a_pi = alpha * inv_a_pi;
+
+    const int dim = 2 * K + 1;
+    const std::size_t dim_sz = static_cast<std::size_t>(dim);
+    const ImexLuCache& lu_data = *lu_cache;
 
     #pragma omp parallel num_threads(nthreads)
     {
         const std::size_t tid = static_cast<std::size_t>(omp_tid());
-        double* buf = buf_all.data() + tid * static_cast<std::size_t>(dim);
-        double* xtmp = xtmp_all.data() + tid * static_cast<std::size_t>(dim);
+        double* __restrict__ rD_buf = imex_ws.buf_d.data() + tid * k_tile;
+        double* __restrict__ rT_hat_buf = imex_ws.buf_t.data() + tid * k_tile;
+        double* __restrict__ D_sol_buf = imex_ws.buf_aux.data() + tid * k_tile;
+        double* __restrict__ rpi_hat_buf = imex_ws.buf_pi.data() + tid * tile;
+        double* __restrict__ inv_a_T = imex_ws.inv_a_t.data() + tid * inv_stride;
+        int* __restrict__ idx_buf = imex_ws.mode_idx.data() + tid * tile;
+        std::vector<double> fb_rhs;
+        std::vector<double> fb_sol;
+
         #pragma omp for schedule(dynamic, 1)
-        for (int m = 0; m <= T; ++m) {
-            for (int n = m; n <= T; ++n) {
-                const int ridx0 = grid_.real_idx(m, n);
-                const double hd = hdiff_rate_[n];
-                const double* LU = imex_lu_.data() + static_cast<std::size_t>(n) * dim * dim;
-                const int* piv = imex_piv_.data() + static_cast<std::size_t>(n) * dim;
-                const int ncomp = (m == 0) ? 1 : 2;
+        for (int n = T; n >= 1; --n) {
+            const double hd = hdiff_rate_[n];
+            const int total_comp = 2 * n + 1;
+            const int fb_idx = lu_data.fallback_idx[static_cast<std::size_t>(n - 1)];
 
-                for (int c = 0; c < ncomp; ++c) {
-                    const int idx = ridx0 + c;
-                    for (int k = 0; k < K; ++k) {
-                        const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
-                        const double rate = (n == 0)
-                            ? -safe_neg_diag(cfg_.rayleigh_vor[k])
-                            : (cfg_.rayleigh_vor[k] + hd);
-                        x_vor[off] = r_vor[off] / (1.0 + alpha * rate);
+            if (fb_idx >= 0) {
+                // Pivoted full (2K+1) x (2K+1) fallback for near/exact-pole eliminated pivots
+                if (fb_rhs.size() < dim_sz * tile) {
+                    fb_rhs.resize(dim_sz * tile);
+                    fb_sol.resize(dim_sz * tile);
+                }
+                const double* __restrict__ full_LU =
+                    lu_data.full_lu.data() + static_cast<std::size_t>(fb_idx) * dim_sz * dim_sz;
+                const int* __restrict__ full_piv =
+                    lu_data.full_piv.data() + static_cast<std::size_t>(fb_idx) * dim_sz;
 
-                        buf[k] = r_div[off];
-                        buf[K + k] = r_T[off];
+                for (int pos = 0; pos < total_comp; pos += kImexBatchTile) {
+                    const int B = std::min(kImexBatchTile, total_comp - pos);
+                    const std::size_t B_sz = static_cast<std::size_t>(B);
+
+                    double* __restrict__ rpi_row = fb_rhs.data() + (2 * K_sz) * B_sz;
+                    for (int b = 0; b < B; ++b) {
+                        const int p = pos + b;
+                        const int idx = (p == 0)
+                            ? n
+                            : (m_real_offset[(p + 1) >> 1] + 2 * (n - ((p + 1) >> 1)) + ((p - 1) & 1));
+                        idx_buf[b] = idx;
+                        rpi_row[b] = r_pi[idx];
                     }
-                    buf[2 * K] = r_pi[idx];
-
-                    lu_solve(dim, LU, piv, buf, xtmp);
 
                     for (int k = 0; k < K; ++k) {
-                        const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
-                        x_div[off] = buf[k];
-                        x_T[off] = buf[K + k];
+                        const std::size_t ku = static_cast<std::size_t>(k);
+                        const std::size_t k_off = ku * nmodes_sz;
+                        const double inv_a_vor =
+                            1.0 / safe_imex_denom(1.0 + alpha * (cfg_.rayleigh_vor[k] + hd));
+                        const double* rv_k = r_vor + k_off;
+                        double* xv_k = x_vor + k_off;
+                        const double* rd_k = r_div + k_off;
+                        const double* rt_k = r_T + k_off;
+                        double* __restrict__ rD_k = fb_rhs.data() + ku * B_sz;
+                        double* __restrict__ rT_k = fb_rhs.data() + (K_sz + ku) * B_sz;
+                        for (int b = 0; b < B; ++b) {
+                            const int idx = idx_buf[b];
+                            xv_k[idx] = inv_a_vor * rv_k[idx];
+                            rD_k[b] = rd_k[idx];
+                            rT_k[b] = rt_k[idx];
+                        }
                     }
-                    x_pi[idx] = buf[2 * K];
+
+                    lu_solve_multi(dim, B, full_LU, full_piv, fb_rhs.data(), fb_sol.data());
+
+                    for (int k = 0; k < K; ++k) {
+                        const std::size_t ku = static_cast<std::size_t>(k);
+                        const std::size_t k_off = ku * nmodes_sz;
+                        const double* __restrict__ D_k = fb_sol.data() + ku * B_sz;
+                        const double* __restrict__ T_k = fb_sol.data() + (K_sz + ku) * B_sz;
+                        double* xd_k = x_div + k_off;
+                        double* xt_k = x_T + k_off;
+                        for (int b = 0; b < B; ++b) {
+                            const int idx = idx_buf[b];
+                            xd_k[idx] = D_k[b];
+                            xt_k[idx] = T_k[b];
+                        }
+                    }
+                    const double* __restrict__ pi_sol = fb_sol.data() + (2 * K_sz) * B_sz;
+                    for (int b = 0; b < B; ++b) {
+                        x_pi[idx_buf[b]] = pi_sol[b];
+                    }
+                }
+                continue;
+            }
+
+            const double neg_alpha_lam = -alpha * grid_.lap[n];  // +alpha * n*(n+1)/a^2
+            const double* __restrict__ LU =
+                lu_data.lu.data() + static_cast<std::size_t>(n - 1) * K_sz * K_sz;
+            const int* __restrict__ piv =
+                lu_data.piv.data() + static_cast<std::size_t>(n - 1) * K_sz;
+
+            for (int k = 0; k < K; ++k) {
+                inv_a_T[k] = 1.0 / (1.0 + alpha * (cfg_.newtonian_T[k] + hd));
+            }
+
+            for (int pos = 0; pos < total_comp; pos += kImexBatchTile) {
+                const int B = std::min(kImexBatchTile, total_comp - pos);
+                const std::size_t B_sz = static_cast<std::size_t>(B);
+
+                // Gather mode indices for this tile and scaled r_pi
+                for (int b = 0; b < B; ++b) {
+                    const int p = pos + b;
+                    const int idx = (p == 0)
+                        ? n
+                        : (m_real_offset[(p + 1) >> 1] + 2 * (n - ((p + 1) >> 1)) + ((p - 1) & 1));
+                    idx_buf[b] = idx;
+                    rpi_hat_buf[b] = inv_a_pi * r_pi[idx];
+                }
+
+                // Solve vorticity directly and gather r_div and scaled r_T_hat = inv_a_T * r_T
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t ku = static_cast<std::size_t>(k);
+                    const std::size_t k_off = ku * nmodes_sz;
+                    const double inv_a_vor =
+                        1.0 / safe_imex_denom(1.0 + alpha * (cfg_.rayleigh_vor[k] + hd));
+                    const double inv_at_k = inv_a_T[k];
+                    const double* rv_k = r_vor + k_off;
+                    double* xv_k = x_vor + k_off;
+                    const double* rd_k = r_div + k_off;
+                    const double* rt_k = r_T + k_off;
+                    double* __restrict__ rD_k = rD_buf + ku * B_sz;
+                    double* __restrict__ rT_k = rT_hat_buf + ku * B_sz;
+                    for (int b = 0; b < B; ++b) {
+                        const int idx = idx_buf[b];
+                        xv_k[idx] = inv_a_vor * rv_k[idx];
+                        rD_k[b] = rd_k[idx];
+                        rT_k[b] = inv_at_k * rt_k[idx];
+                    }
+                }
+
+                // Form reduced divergence RHS:
+                // rD_tilde[k, b] = rD[k, b] + neg_alpha_lam * (sum_m G[k, m]*rT_hat[m, b] + r_gas*T0[k]*rpi_hat[b])
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t ku = static_cast<std::size_t>(k);
+                    double* __restrict__ rD_k = rD_buf + ku * B_sz;
+                    const double c_pi = neg_alpha_lam * r_gas * T0[k];
+                    for (int b = 0; b < B; ++b) {
+                        rD_k[b] += c_pi * rpi_hat_buf[b];
+                    }
+                    const double* __restrict__ G_row = G + ku * K_sz;
+                    for (int m = 0; m < K; ++m) {
+                        const double coef = neg_alpha_lam * G_row[m];
+                        const double* __restrict__ rT_m = rT_hat_buf + static_cast<std::size_t>(m) * B_sz;
+                        for (int b = 0; b < B; ++b) {
+                            rD_k[b] += coef * rT_m[b];
+                        }
+                    }
+                }
+
+                // Solve S_n * D_sol = rD_tilde for all B right-hand sides
+                lu_solve_multi(K, B, LU, piv, rD_buf, D_sol_buf);
+
+                // Scatter D_sol
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t ku = static_cast<std::size_t>(k);
+                    const double* __restrict__ D_k = D_sol_buf + ku * B_sz;
+                    double* xd_k = x_div + ku * nmodes_sz;
+                    for (int b = 0; b < B; ++b) {
+                        xd_k[idx_buf[b]] = D_k[b];
+                    }
+                }
+
+                // Back-substitute T:
+                // T[k, b] = rT_hat[k, b] + (alpha * inv_a_T[k]) * sum_l C_gw[k, l] * D_sol[l, b]
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t ku = static_cast<std::size_t>(k);
+                    const double alpha_inv_at = alpha * inv_a_T[k];
+                    double* __restrict__ T_k = rT_hat_buf + ku * B_sz;
+                    const double* __restrict__ C_row = C + ku * K_sz;
+                    for (int l = 0; l < K; ++l) {
+                        const double coef = alpha_inv_at * C_row[l];
+                        const double* __restrict__ D_l = D_sol_buf + static_cast<std::size_t>(l) * B_sz;
+                        for (int b = 0; b < B; ++b) {
+                            T_k[b] += coef * D_l[b];
+                        }
+                    }
+                    double* xt_k = x_T + ku * nmodes_sz;
+                    for (int b = 0; b < B; ++b) {
+                        xt_k[idx_buf[b]] = T_k[b];
+                    }
+                }
+
+                // Back-substitute pi:
+                // pi[b] = rpi_hat[b] - (alpha * inv_a_pi) * sum_l dsigma[l] * D_sol[l, b]
+                for (int l = 0; l < K; ++l) {
+                    const double coef = -alpha_inv_a_pi * dsigma[l];
+                    const double* __restrict__ D_l = D_sol_buf + static_cast<std::size_t>(l) * B_sz;
+                    for (int b = 0; b < B; ++b) {
+                        rpi_hat_buf[b] += coef * D_l[b];
+                    }
+                }
+                for (int b = 0; b < B; ++b) {
+                    x_pi[idx_buf[b]] = rpi_hat_buf[b];
                 }
             }
         }
@@ -2190,13 +2628,33 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
     std::size_t bytes = sizeof(*this)
         + vbytes(hdiff_rate_) + vbytes(C_gw_)
         + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_)
-        + vbytes(gw_mat_) + vbytes(imex_lu_) + vbytes(imex_piv_)
         + vbytes(btd_lu_) + vbytes(btd_piv_) + vbytes(btd_sub_) + vbytes(btd_sup_)
         + vbytes(zonal_mat_offset_) + vbytes(zonal_piv_offset_)
         + vbytes(Lvor_lu_) + vbytes(Lvor_piv_) + vbytes(LT_lu_) + vbytes(LT_piv_)
         + vbytes(CTv_im_)
         + vbytes(schur_mat_offset_) + vbytes(schur_piv_offset_)
         + vbytes(schur_lu_) + vbytes(schur_piv_);
+    try {
+        std::shared_ptr<const ImexLuCache> lu_cache;
+        {
+            std::lock_guard<std::mutex> lock(imex_lu_mutex_);
+            lu_cache = imex_lu_cache_;
+        }
+        if (lu_cache) {
+            bytes += sizeof(ImexLuCache)
+                   + vbytes(lu_cache->lu) + vbytes(lu_cache->piv)
+                   + vbytes(lu_cache->fallback_idx)
+                   + vbytes(lu_cache->full_lu) + vbytes(lu_cache->full_piv);
+        }
+        std::lock_guard<std::mutex> ws_lock(imex_ws_mutex_);
+        bytes += imex_ws_pool_.capacity() * sizeof(ImexWorkspace);
+        for (const auto& ws : imex_ws_pool_) {
+            bytes += vbytes(ws.buf_d) + vbytes(ws.buf_t) + vbytes(ws.buf_aux)
+                   + vbytes(ws.buf_pi) + vbytes(ws.inv_a_t) + vbytes(ws.mode_idx);
+        }
+    } catch (...) {
+        // Keep memory_bytes() noexcept even if mutex lock fails
+    }
     if (ws_.allocated) {
         bytes += ws_.u_p.capacity_bytes() + ws_.v_p.capacity_bytes()
                + ws_.vor_p.capacity_bytes() + ws_.div_p.capacity_bytes()
