@@ -228,6 +228,12 @@ class OpenLBMLib:
         lib.openlbm_get_precond_schur_cutoff.argtypes = [c_vp]
         lib.openlbm_get_precond_schur_cutoff.restype = c_i
 
+        lib.openlbm_set_precond_schur_auto_fallback.argtypes = [c_vp, c_i]
+        lib.openlbm_set_precond_schur_auto_fallback.restype = c_i
+
+        lib.openlbm_get_precond_schur_auto_fallback.argtypes = [c_vp]
+        lib.openlbm_get_precond_schur_auto_fallback.restype = c_i
+
         # Dimension & grid queries
         for fn in (
             "openlbm_get_truncation",

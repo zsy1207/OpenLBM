@@ -87,11 +87,31 @@ public:
     OPENLBM_API void set_precond_schur_max_m(int max_m);
 
     /**
-     * True when the adaptive default (< 0) capped m_schur_ below T for a non-resting basic state,
-     * indicating that a steady Krylov solver may safely fall back to full Schur on non-convergence.
+     * Whether explicit opt-in mid-solve full-Schur fallback is enabled when adaptive capping
+     * stagnates on high-m forcings (default false to strictly respect memory budgets).
+     */
+    bool precond_schur_auto_fallback() const noexcept { return cfg_.precond_schur_auto_fallback; }
+
+    /**
+     * Enable or disable opt-in mid-solve full-Schur fallback for adaptive capped solves.
+     * Note: when enabled, triggering the fallback temporarily allocates a full-Schur clone
+     * alongside this operator, increasing peak RSS during the solve.
+     */
+    OPENLBM_API void set_precond_schur_auto_fallback(bool enable) noexcept;
+
+    /**
+     * True when the adaptive default (< 0) capped m_schur_ below T for a non-resting basic state.
      */
     bool is_adaptive_schur_capped() const noexcept {
         return cfg_.precond_schur_max_m < 0 && use_zonal_adv_precond_ && m_schur_ < grid_.T;
+    }
+
+    /**
+     * True when both adaptive Schur capping is active AND the caller explicitly opted in to
+     * allocating a temporary full-Schur clone on high-m stagnation.
+     */
+    bool allow_adaptive_schur_fallback() const noexcept {
+        return cfg_.precond_schur_auto_fallback && is_adaptive_schur_capped();
     }
 
     /**

@@ -189,6 +189,7 @@ LinearOperator::LinearOperator(
 
 void LinearOperator::swap_state(LinearOperator& other) noexcept {
     std::swap(cfg_.precond_schur_max_m, other.cfg_.precond_schur_max_m);
+    std::swap(cfg_.precond_schur_auto_fallback, other.cfg_.precond_schur_auto_fallback);
     std::swap(bs_, other.bs_);
     C_gw_.swap(other.C_gw_);
     gw_mat_.swap(other.gw_mat_);
@@ -255,12 +256,17 @@ void LinearOperator::set_precond_schur_max_m(int max_m) {
     cfg_.precond_schur_max_m = max_m;
 }
 
+void LinearOperator::set_precond_schur_auto_fallback(bool enable) noexcept {
+    cfg_.precond_schur_auto_fallback = enable;
+}
+
 std::unique_ptr<LinearOperator> LinearOperator::make_full_schur_clone() const {
     if (!bs_) {
         throw std::runtime_error("LinearOperator::make_full_schur_clone: basic state not set");
     }
     Config full_cfg = cfg_;
     full_cfg.precond_schur_max_m = grid_.T;
+    full_cfg.precond_schur_auto_fallback = false;
     auto clone = std::make_unique<LinearOperator>(grid_, spec_, full_cfg);
     clone->set_basic_state(*bs_);
     return clone;

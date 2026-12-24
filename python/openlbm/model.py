@@ -166,10 +166,16 @@ class DryLBM:
         OpenMP thread count (0 = all available cores).
     precond_schur_max_m : int, default -1
         Schur-complement preconditioner wavenumber cutoff for non-resting basic states:
-        ``< 0`` = adaptive (full Schur within memory budget; capped above budget with
-        a single-budget early switch to full Schur on stagnating high-``m`` solves);
+        ``< 0`` = adaptive (full Schur within memory budget; capped at ``min(T, 10)`` above
+        budget without allocating a full-Schur clone unless ``precond_schur_auto_fallback=True``);
         ``0`` = pure Thomas block-tridiagonal for all ``m``; ``> 0`` = explicit cutoff
         ``min(T, precond_schur_max_m)`` (pass ``>= truncation`` to force full Schur directly).
+    precond_schur_auto_fallback : bool, default False
+        Explicit opt-in for mid-solve fallback to a temporary full-Schur clone when adaptive
+        capping stagnates on high-``m`` forcings. Disabled by default so steady Krylov solves
+        stay strictly within the memory budget. Enabling this temporarily increases peak RSS
+        while both operators coexist; for lower peak RSS on known high-``m`` forcings, prefer
+        ``precond_schur_max_m=truncation``.
     """
 
     def __init__(
@@ -188,6 +194,7 @@ class DryLBM:
         pi_damping: float | None = None,
         num_threads: int = 0,
         precond_schur_max_m: int = -1,
+        precond_schur_auto_fallback: bool = False,
         lib_path: str | Path | None = None,
     ) -> None:
         truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
@@ -256,6 +263,8 @@ class DryLBM:
         self._handle = handle
         if precond_schur_max_m != -1:
             self._check(self._lib.openlbm_set_precond_schur_max_m(self._handle, int(precond_schur_max_m)))
+        if precond_schur_auto_fallback:
+            self._check(self._lib.openlbm_set_precond_schur_auto_fallback(self._handle, 1))
 
         self.truncation = int(self._lib.openlbm_get_truncation(self._handle))
         self.nlat = int(self._lib.openlbm_get_nlat(self._handle))
@@ -320,6 +329,17 @@ class DryLBM:
         """Set Schur-complement preconditioner wavenumber cutoff and rebuild if basic state is active."""
         val = _validate_c_int(max_m, "precond_schur_max_m")
         self._check(self._lib.openlbm_set_precond_schur_max_m(self._require_handle(), int(val)))
+
+    @property
+    def precond_schur_auto_fallback(self) -> bool:
+        """Whether opt-in mid-solve full-Schur fallback is enabled for adaptive capped solves."""
+        return bool(self._lib.openlbm_get_precond_schur_auto_fallback(self._require_handle()))
+
+    def set_precond_schur_auto_fallback(self, enable: bool) -> None:
+        """Enable or disable opt-in mid-solve full-Schur fallback for adaptive capped solves."""
+        self._check(
+            self._lib.openlbm_set_precond_schur_auto_fallback(self._require_handle(), 1 if bool(enable) else 0)
+        )
 
     @property
     def version(self) -> str:

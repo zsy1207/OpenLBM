@@ -429,6 +429,23 @@ int openlbm_get_precond_schur_cutoff(const OpenLBMHandle* handle) {
     return handle->op->schur_cutoff();
 }
 
+int openlbm_set_precond_schur_auto_fallback(OpenLBMHandle* handle, int enable) {
+    return guard_call(handle, [&]() {
+        if (!handle->op) {
+            return set_err(handle, "operator not initialized");
+        }
+        const bool flag = (enable != 0);
+        handle->op->set_precond_schur_auto_fallback(flag);
+        handle->cfg.precond_schur_auto_fallback = flag;
+        return 0;
+    });
+}
+
+int openlbm_get_precond_schur_auto_fallback(const OpenLBMHandle* handle) {
+    if (!handle || !handle->op) return -1;
+    return handle->op->precond_schur_auto_fallback() ? 1 : 0;
+}
+
 int openlbm_get_truncation(const OpenLBMHandle* h) { return h ? h->grid.T : 0; }
 int openlbm_get_nlat(const OpenLBMHandle* h) { return h ? h->grid.nlat : 0; }
 int openlbm_get_nlon(const OpenLBMHandle* h) { return h ? h->grid.nlon : 0; }

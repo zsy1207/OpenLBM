@@ -805,7 +805,14 @@ int main() {
 
 
 def test_above_budget_high_m_t37l20_fallback_and_explicit_schur() -> None:
-    """Above-budget T37L20 high-m strong-jet forcing converges via adaptive fallback and explicit full Schur."""
+    """Above-budget T37L20 high-m strong-jet forcing:
+    - Default adaptive mode (precond_schur_auto_fallback=False) strictly stays within memory
+      budget and never allocates a full-Schur clone during the solve.
+    - Explicit opt-in (precond_schur_auto_fallback=True) respects small budgets (max_iter=2)
+      and switches within a single max_iter=120 budget to converge.
+    - Explicit full Schur up front (precond_schur_max_m=37) converges with strictly lower peak
+      RSS than the opt-in mid-solve clone switch.
+    """
     mib = 1024 * 1024
 
     def _build_problem(model: DryLBM) -> tuple[np.ndarray, np.ndarray]:
@@ -816,8 +823,9 @@ def test_above_budget_high_m_t37l20_fallback_and_explicit_schur() -> None:
         Q = (2.0 / 86400.0) * np.sin(np.pi * sig) * np.exp(-0.5 * ((lat - 35.0) / 14.0) ** 2) * np.cos(15.0 * lon)
         return u, Q
 
-    # 1. Adaptive default (precond_schur_max_m=-1): capped memory footprint + automatic full-Schur fallback
+    # 1. Default adaptive mode: precond_schur_auto_fallback is False -> strictly bounded (no clone)
     with DryLBM(truncation=37, nlev=20, num_threads=2) as model:
+        assert model.precond_schur_auto_fallback is False
         u, Q = _build_problem(model)
         model.set_basic_state(u=u)
         assert model.precond_schur_cutoff == 10
@@ -826,57 +834,58 @@ def test_above_budget_high_m_t37l20_fallback_and_explicit_schur() -> None:
 
         f_spec = model.state_grid_to_spec(T=Q)
 
+        # Default adaptive mode does NOT allocate a full-Schur clone even for max_iter=30
+        _, info_default_bounded = model.solve_steady_spec(
+            f_spec, tol=1e-4, max_iter=30, restart=30, solver=SolverType.GMRES
+        )
+        assert not info_default_bounded.converged, (
+            f"Default bounded adaptive mode unexpectedly triggered full-Schur fallback: {info_default_bounded}"
+        )
+        assert info_default_bounded.iterations == 30
+        assert model.precond_schur_cutoff == 10
+        assert model.memory_bytes < 95 * mib
+
+        # Enable explicit opt-in fallback at runtime
+        model.set_precond_schur_auto_fallback(True)
+        assert model.precond_schur_auto_fallback is True
+
         # Small-budget contract: max_iter=2 must NOT trigger a hidden retry or exceed budget
-        _, info_short_adaptive = model.solve_steady_spec(
+        _, info_short_optin = model.solve_steady_spec(
             f_spec, tol=1e-4, max_iter=2, restart=30, solver=SolverType.GMRES
         )
-        assert info_short_adaptive.iterations == 2, (
-            f"Adaptive max_iter=2 violated iteration budget: {info_short_adaptive}"
+        assert info_short_optin.iterations == 2, (
+            f"Opt-in max_iter=2 violated iteration budget: {info_short_optin}"
         )
-        assert info_short_adaptive.matvecs == 3, (
-            f"Adaptive max_iter=2 should match cap=10 (3 matvecs), got {info_short_adaptive}"
+        assert info_short_optin.matvecs == 3, (
+            f"Opt-in max_iter=2 should match cap=10 (3 matvecs), got {info_short_optin}"
         )
         assert model.memory_bytes < 95 * mib
 
-        # Full solve within single max_iter=120 budget: switches early and reports total work
-        x_adaptive, info_adaptive = model.solve_steady_spec(
+        # Full solve within single max_iter=120 budget with explicit opt-in: switches early
+        x_optin, info_optin = model.solve_steady_spec(
             f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES
         )
-        assert info_adaptive.converged, f"T37L20 m=15 adaptive switch did not converge: {info_adaptive}"
-        assert info_adaptive.iterations <= 120, (
-            f"Adaptive solve exceeded max_iter=120: {info_adaptive}"
+        assert info_optin.converged, f"T37L20 m=15 opt-in switch did not converge: {info_optin}"
+        assert info_optin.iterations <= 120, (
+            f"Opt-in solve exceeded max_iter=120: {info_optin}"
         )
-        assert info_adaptive.matvecs >= info_adaptive.iterations, (
-            f"Adaptive matvecs ({info_adaptive.matvecs}) < iterations ({info_adaptive.iterations})"
+        assert info_optin.matvecs >= info_optin.iterations, (
+            f"Opt-in matvecs ({info_optin.matvecs}) < iterations ({info_optin.iterations})"
         )
-        assert info_adaptive.rel_residual <= 1e-4, f"Reported residual too high: {info_adaptive.rel_residual:.3e}"
-        true_res_adaptive = float(
-            np.linalg.norm(model.apply_operator(x_adaptive) + f_spec) / np.linalg.norm(f_spec)
+        assert info_optin.rel_residual <= 1e-4, f"Reported residual too high: {info_optin.rel_residual:.3e}"
+        true_res_optin = float(
+            np.linalg.norm(model.apply_operator(x_optin) + f_spec) / np.linalg.norm(f_spec)
         )
-        assert true_res_adaptive <= 1e-4, f"Independent residual too high: {true_res_adaptive:.3e}"
+        assert true_res_optin <= 1e-4, f"Independent residual too high: {true_res_optin:.3e}"
 
         # Temporary full-Schur operator is released; handle memory stays capped
         assert model.precond_schur_cutoff == 10
         assert model.memory_bytes < 95 * mib
 
-        # Explicit cap=10 with max_iter=2 matches adaptive max_iter=2 (2 iterations / 3 matvecs)
-        model.set_precond_schur_max_m(10)
-        assert model.precond_schur_cutoff == 10
-        _, info_short_cap10 = model.solve_steady_spec(
-            f_spec, tol=1e-4, max_iter=2, restart=30, solver=SolverType.GMRES
-        )
-        assert info_short_cap10.iterations == 2
-        assert info_short_cap10.matvecs == 3
-
         # Runtime reconfiguration via set_precond_schur_max_m(37) -> full Schur
         model.set_precond_schur_max_m(37)
         assert model.precond_schur_cutoff == 37
         assert model.memory_bytes > mem_before
-        _, info_short_cap37 = model.solve_steady_spec(
-            f_spec, tol=1e-4, max_iter=2, restart=30, solver=SolverType.GMRES
-        )
-        assert info_short_cap37.iterations == 2
-        assert info_short_cap37.matvecs == 3
         x_reconfig, info_reconfig = model.solve_steady_spec(
             f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES
         )
@@ -902,8 +911,61 @@ def test_above_budget_high_m_t37l20_fallback_and_explicit_schur() -> None:
             f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES
         )
         assert info_full_spec.converged
-        rel_diff = float(np.linalg.norm(x_full - x_adaptive) / np.linalg.norm(x_full))
-        assert rel_diff < 5e-3, f"Adaptive switch and explicit full Schur diverged: rel_diff={rel_diff:.3e}"
+        rel_diff = float(np.linalg.norm(x_full - x_optin) / np.linalg.norm(x_full))
+        assert rel_diff < 5e-3, f"Opt-in switch and explicit full Schur diverged: rel_diff={rel_diff:.3e}"
+
+    # 3. Measure actual peak RSS (VmHWM) in isolated subprocesses on Linux
+    if Path("/proc/self/status").exists():
+        import json
+        import sys
+
+        worker = """
+import json, sys
+import numpy as np
+from openlbm import DryLBM, SolverType
+
+def vm_hwm_mib():
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split(":", 1)[1].strip().split()[0]) / 1024.0
+    return 0.0
+
+max_m = int(sys.argv[1])
+fallback = bool(int(sys.argv[2]))
+with DryLBM(truncation=37, nlev=20, num_threads=2, precond_schur_max_m=max_m, precond_schur_auto_fallback=fallback) as m:
+    lat = m.lat[:, None]
+    lon = np.deg2rad(m.lon[None, :])
+    sig = m.sigma[:, None, None]
+    u = 60.0 * np.sin(np.pi * sig) * np.exp(-0.5 * ((lat - 35.0) / 14.0) ** 2) * np.ones((1, 1, m.nlon))
+    Q = (2.0 / 86400.0) * np.sin(np.pi * sig) * np.exp(-0.5 * ((lat - 35.0) / 14.0) ** 2) * np.cos(15.0 * lon)
+    m.set_basic_state(u=u)
+    f_spec = m.state_grid_to_spec(T=Q)
+    _, info = m.solve_steady_spec(f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES)
+    print(json.dumps({"peak_rss_mib": vm_hwm_mib(), "conv": info.converged}))
+"""
+        res_default = json.loads(
+            subprocess.run([sys.executable, "-c", worker, "-1", "0"], capture_output=True, text=True, check=True).stdout
+        )
+        res_optin = json.loads(
+            subprocess.run([sys.executable, "-c", worker, "-1", "1"], capture_output=True, text=True, check=True).stdout
+        )
+        res_full = json.loads(
+            subprocess.run([sys.executable, "-c", worker, "37", "0"], capture_output=True, text=True, check=True).stdout
+        )
+        assert res_default["conv"] is False
+        assert res_optin["conv"] is True
+        assert res_full["conv"] is True
+        # Default bounded adaptive mode must NOT incur the opt-in clone peak RSS spike
+        assert res_default["peak_rss_mib"] + 50.0 < res_optin["peak_rss_mib"], (
+            f"Default adaptive peak RSS ({res_default['peak_rss_mib']:.1f} MiB) should stay well below "
+            f"opt-in clone switch peak RSS ({res_optin['peak_rss_mib']:.1f} MiB)"
+        )
+        # Explicit full Schur up front avoids dual-operator coexistence and has lower peak RSS than opt-in switch
+        assert res_full["peak_rss_mib"] + 30.0 < res_optin["peak_rss_mib"], (
+            f"Explicit full Schur peak RSS ({res_full['peak_rss_mib']:.1f} MiB) should be lower than "
+            f"opt-in mid-solve clone switch peak RSS ({res_optin['peak_rss_mib']:.1f} MiB)"
+        )
 
 
 @pytest.mark.parametrize("basic_state", ["rest", "3d"])

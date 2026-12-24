@@ -360,7 +360,7 @@ void solve_gmres(
     double abs_res = b_norm;
     double rel_res = 1.0;
 
-    bool can_switch = op.is_adaptive_schur_capped() && max_iter >= kMinBudgetForAdaptiveSwitch;
+    bool can_switch = op.allow_adaptive_schur_fallback() && max_iter >= kMinBudgetForAdaptiveSwitch;
     const int probe_iter = can_switch ? std::min(kMaxAdaptiveProbeIters, max_iter / 4) : 0;
     bool switched_to_full_schur = false;
 
@@ -555,6 +555,21 @@ void solve_gmres(
     }
 
     if (switched_to_full_schur) {
+        // Release outer Krylov basis and scratch vectors before allocating the temporary
+        // full-Schur operator and entering the recursive solve to reduce peak RSS.
+        V.clear(); V.shrink_to_fit();
+        Z_aug.clear(); Z_aug.shrink_to_fit();
+        W_aug.clear(); W_aug.shrink_to_fit();
+        H.clear(); H.shrink_to_fit();
+        r.clear(); r.shrink_to_fit();
+        r_prev.clear(); r_prev.shrink_to_fit();
+        z.clear(); z.shrink_to_fit();
+        dx.clear(); dx.shrink_to_fit();
+        u_tmp.clear(); u_tmp.shrink_to_fit();
+        w.clear(); w.shrink_to_fit();
+        b.clear(); b.shrink_to_fit();
+        b_sc.clear(); b_sc.shrink_to_fit();
+
         const int rem_iter = max_iter - total_iter;
         auto full_op = op.make_full_schur_clone();
         OpenLBMSolveInfo fb_info{};
@@ -622,7 +637,7 @@ void solve_bicgstab(
     double abs_res = b_norm;
     double rel_res = 1.0;
 
-    bool can_switch = op.is_adaptive_schur_capped() && max_iter >= kMinBudgetForAdaptiveSwitch;
+    bool can_switch = op.allow_adaptive_schur_fallback() && max_iter >= kMinBudgetForAdaptiveSwitch;
     const int probe_iter = can_switch ? std::min(kMaxAdaptiveProbeIters, max_iter / 4) : 0;
     bool switched_to_full_schur = false;
 
@@ -690,6 +705,18 @@ void solve_bicgstab(
     }
 
     if (switched_to_full_schur) {
+        r.clear(); r.shrink_to_fit();
+        r_hat.clear(); r_hat.shrink_to_fit();
+        p.clear(); p.shrink_to_fit();
+        v.clear(); v.shrink_to_fit();
+        s.clear(); s.shrink_to_fit();
+        t.clear(); t.shrink_to_fit();
+        y.clear(); y.shrink_to_fit();
+        z.clear(); z.shrink_to_fit();
+        u_tmp.clear(); u_tmp.shrink_to_fit();
+        b.clear(); b.shrink_to_fit();
+        b_sc.clear(); b_sc.shrink_to_fit();
+
         const int rem_iter = max_iter - iter;
         auto full_op = op.make_full_schur_clone();
         OpenLBMSolveInfo fb_info{};

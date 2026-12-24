@@ -65,21 +65,25 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 32, f"Expected 32 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 34, f"Expected 34 C API declarations, found {len(all_decls)}: {all_decls}"
     assert "openlbm_set_precond_schur_max_m" in annotated_decls
     assert "openlbm_get_precond_schur_cutoff" in annotated_decls
+    assert "openlbm_set_precond_schur_auto_fallback" in annotated_decls
+    assert "openlbm_get_precond_schur_auto_fallback" in annotated_decls
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )
 
 
 def test_precond_c_api_symbols_exported_under_hidden_visibility_and_windows(tmp_path: Path) -> None:
-    """Verify openlbm_set_precond_schur_max_m and openlbm_get_precond_schur_cutoff are exported
-    in the live library, under -fvisibility=hidden, and with Windows dllexport/dllimport."""
+    """Verify preconditioner C API symbols are exported in the live library, under
+    -fvisibility=hidden, and with Windows dllexport/dllimport."""
     target_symbols = (
         "openlbm_create",
         "openlbm_set_precond_schur_max_m",
         "openlbm_get_precond_schur_cutoff",
+        "openlbm_set_precond_schur_auto_fallback",
+        "openlbm_get_precond_schur_auto_fallback",
     )
 
     # 1. Live shared library / DLL exports both symbols (fails on Windows if dllexport is missing).

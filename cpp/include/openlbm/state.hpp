@@ -40,6 +40,11 @@ struct Config {
     //   > 0 : explicit cutoff min(T, precond_schur_max_m) (set >= T for forced full Schur)
     int precond_schur_max_m = -1;
 
+    // Explicit opt-in for automatic mid-solve fallback to a temporary full-Schur clone
+    // when adaptive capping stagnates on high-m forcings. Default false so steady Krylov
+    // solves never allocate a full-Schur clone outside the user's memory budget.
+    bool precond_schur_auto_fallback = false;
+
     OPENLBM_API void populate_default_damping();
     OPENLBM_API static Config make_default(int truncation, int nlev);
 };
