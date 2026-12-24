@@ -77,7 +77,7 @@ def test_concurrent_steady_solve_and_spectral_transforms() -> None:
     rng = np.random.default_rng(123)
     n_workers = 4
 
-    with DryLBM(truncation=15, nlev=4, num_threads=1) as model:
+    with DryLBM(truncation=15, nlev=4, pi_damping=1e-6, num_threads=1) as model:
         model.set_basic_state(u=_make_jet_u(model, amp=15.0))
 
         fs = [rng.standard_normal(model.state_size) * 1e-6 for _ in range(n_workers)]
