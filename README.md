@@ -9,7 +9,7 @@ OpenLBM applies its linear operator without assembling a dense matrix. It provid
 - Matrix-free steady solves with spectral preconditioning for resting, zonal and zonally asymmetric basic states.
 - A C++20 spectral dynamical core with OpenMP parallelism.
 - A Python `DryLBM` API and `openlbm` CLI (`info`, `solve`, `integrate`, `convert`).
-- NetCDF4 input/output, xarray conversion, and GRIB2 via the system ecCodes shared library.
+- NetCDF4 input/output, xarray conversion, and GRIB2 via the official `eccodes` Python package.
 - Synthetic forcing/response, spectral transform, dense-reference and I/O regression tests.
 
 ## Build and install from source
