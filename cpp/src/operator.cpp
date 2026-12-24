@@ -246,6 +246,11 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
             "LinearOperator::set_basic_state: BasicState::T0 size does not match grid.nlev"
         );
     }
+    if (bs.omega_bar.size() != K) {
+        throw std::invalid_argument(
+            "LinearOperator::set_basic_state: BasicState::omega_bar size does not match grid.nlev"
+        );
+    }
     if (!bs.is_rest) {
         const std::size_t n2d =
             static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);

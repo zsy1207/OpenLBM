@@ -238,8 +238,12 @@ int main() {
             CHECK(y_3d_after.data[i] == y_3d_ref.data[i]);
         }
 
-        // Enforce invariant: non-resting BasicState with empty 3D buffers must be rejected
-        // while preserving previous operator state (strong exception safety)
+        // Enforce invariant: non-resting BasicState with empty 3D buffers, or any BasicState
+        // with empty/mismatched T0 or omega_bar, must be rejected while preserving previous
+        // operator state (strong exception safety)
+        State z_3d_ref(grid);
+        op_trans.apply_preconditioner(f, z_3d_ref);
+
         BasicState bs_invalid;
         bs_invalid.allocate_rest(grid);
         bs_invalid.is_rest = false;
@@ -260,10 +264,57 @@ int main() {
         }
         CHECK(threw_empty_t0);
 
+        BasicState bs_empty_omega_rest = bs_rest;
+        bs_empty_omega_rest.omega_bar.clear();
+        bool threw_empty_omega_rest = false;
+        try {
+            op_trans.set_basic_state(bs_empty_omega_rest);
+        } catch (const std::invalid_argument&) {
+            threw_empty_omega_rest = true;
+        }
+        CHECK(threw_empty_omega_rest);
+
+        BasicState bs_empty_omega_3d = bs_3d;
+        bs_empty_omega_3d.omega_bar.clear();
+        bool threw_empty_omega_3d = false;
+        try {
+            op_trans.set_basic_state(bs_empty_omega_3d);
+        } catch (const std::invalid_argument&) {
+            threw_empty_omega_3d = true;
+        }
+        CHECK(threw_empty_omega_3d);
+
         State y_after_failed_set(grid);
         op_trans.apply(x, y_after_failed_set);
         for (std::size_t i = 0; i < y_after_failed_set.size(); ++i) {
             CHECK(y_after_failed_set.data[i] == y_3d_ref.data[i]);
+        }
+        State z_after_failed_set(grid);
+        op_trans.apply_preconditioner(f, z_after_failed_set);
+        for (std::size_t i = 0; i < z_after_failed_set.size(); ++i) {
+            CHECK(z_after_failed_set.data[i] == z_3d_ref.data[i]);
+        }
+
+        // Also verify a resting-bound operator remains usable (apply + BTD preconditioner)
+        // after rejecting a resting BasicState with cleared omega_bar
+        LinearOperator op_rest_guard(grid, spec, cfg);
+        op_rest_guard.set_basic_state(bs_rest);
+        State z_rest_ref(grid);
+        op_rest_guard.apply_preconditioner(f, z_rest_ref);
+        bool threw_rest_guard_omega = false;
+        try {
+            op_rest_guard.set_basic_state(bs_empty_omega_rest);
+        } catch (const std::invalid_argument&) {
+            threw_rest_guard_omega = true;
+        }
+        CHECK(threw_rest_guard_omega);
+        State y_rest_guard_after(grid);
+        op_rest_guard.apply(x, y_rest_guard_after);
+        State z_rest_guard_after(grid);
+        op_rest_guard.apply_preconditioner(f, z_rest_guard_after);
+        for (std::size_t i = 0; i < y_rest_guard_after.size(); ++i) {
+            CHECK(y_rest_guard_after.data[i] == y_rest_lean.data[i]);
+            CHECK(z_rest_guard_after.data[i] == z_rest_ref.data[i]);
         }
 
         // Concurrent apply() calls:
