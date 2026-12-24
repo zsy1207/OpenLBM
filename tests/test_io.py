@@ -219,3 +219,184 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 span = max(float(np.ptp(bs[key])), 1.0)
                 max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
                 assert max_err / span < 1e-4
+
+
+@pytest.mark.parametrize(
+    "fields,sigma,lat,lon",
+    [
+        ({"ps": np.empty((0, 4))}, None, None, None),
+        ({"ps": np.empty((4, 0))}, None, None, None),
+        ({"ps": np.empty((0, 0))}, None, None, None),
+        ({"u": np.empty((0, 4, 8))}, None, None, None),
+        ({"ps": np.zeros((4, 8))}, np.empty((0,)), None, None),
+    ],
+)
+def test_zero_length_dimensions_rejected(
+    tmp_io_dir: Path,
+    fields: dict[str, np.ndarray],
+    sigma: np.ndarray | None,
+    lat: np.ndarray | None,
+    lon: np.ndarray | None,
+) -> None:
+    nc_out = tmp_io_dir / "should_not_exist.nc"
+    grb_out = tmp_io_dir / "should_not_exist.grib2"
+
+    with pytest.raises(ValueError, match="must be positive"):
+        write_netcdf(nc_out, fields, sigma=sigma, lat=lat, lon=lon)
+    assert not nc_out.exists(), "write_netcdf must not create a truncated file on validation error"
+
+    with pytest.raises(ValueError, match="must be positive"):
+        write_grib(grb_out, fields, sigma=sigma, lat=lat, lon=lon)
+    assert not grb_out.exists()
+
+    with pytest.raises(ValueError, match="must be positive"):
+        to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+
+
+@pytest.mark.parametrize(
+    "coord_kwargs",
+    [
+        {"sigma": np.zeros((2, 2))},
+        {"lat": np.zeros((2, 2))},
+        {"lon": np.zeros((2, 2))},
+        {"lat": np.array(0.0)},
+    ],
+)
+def test_non_1d_coordinates_rejected(tmp_io_dir: Path, coord_kwargs: dict[str, np.ndarray]) -> None:
+    with pytest.raises(ValueError, match="must be 1D"):
+        write_netcdf(tmp_io_dir / "bad_coord.nc", {"ps": np.zeros((2, 2))}, **coord_kwargs)
+
+
+def test_cli_convert_rejects_zero_length_netcdf(tmp_io_dir: Path) -> None:
+    netCDF4 = pytest.importorskip("netCDF4")
+    from openlbm.cli import main as cli_main
+
+    zero_nc = tmp_io_dir / "zero_dim.nc"
+    out_nc = tmp_io_dir / "out.nc"
+    with netCDF4.Dataset(str(zero_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("lat", 0)
+        ds.createDimension("lon", 0)
+        ds.createVariable("ps", "f8", ("lat", "lon"))
+
+    with pytest.raises(ValueError, match="must be positive"):
+        cli_main(["convert", str(zero_nc), str(out_nc)])
+    assert not out_nc.exists()
+
+
+def test_single_point_grid_remains_valid(tmp_io_dir: Path) -> None:
+    fields = {"ps": np.array([[101325.0]], dtype=np.float64)}
+    nc_path = tmp_io_dir / "single_point.nc"
+    grb_path = tmp_io_dir / "single_point.grib2"
+
+    write_netcdf(nc_path, fields, lat=np.array([0.0]), lon=np.array([120.0]))
+    nc_data = read_netcdf(nc_path)
+    assert nc_data["fields"]["ps"].shape == (1, 1)
+
+    write_grib(grb_path, fields, lat=np.array([0.0]), lon=np.array([120.0]))
+    grb_data = read_grib(grb_path)
+    assert grb_data["fields"]["ps"].shape == (1, 1)
+    np.testing.assert_allclose(grb_data["fields"]["ps"], fields["ps"], rtol=1e-5)
+
+
+class _FakeEccodes:
+    """Minimal _EccodesLib stub for testing read_grib metadata validation."""
+
+    def __init__(self, longs: dict[str, int], values: np.ndarray) -> None:
+        self._longs = longs
+        self._values = values
+        self._consumed = False
+
+        class _FakeLibc:
+            @staticmethod
+            def fopen(_path: bytes, _mode: bytes) -> int:
+                return 1
+
+            @staticmethod
+            def fclose(_fp: int) -> int:
+                return 0
+
+        class _FakeLib:
+            def __init__(self, outer: _FakeEccodes) -> None:
+                self._outer = outer
+
+            def codes_handle_new_from_file(self, _ctx, _fp, _prod, _err_ref) -> int:
+                if self._outer._consumed:
+                    return 0
+                self._outer._consumed = True
+                return 1
+
+            @staticmethod
+            def codes_handle_delete(_h: int) -> int:
+                return 0
+
+        self.libc = _FakeLibc()
+        self.lib = _FakeLib(self)
+
+    def get_long(self, _h: int, key: str) -> int:
+        return self._longs[key]
+
+    def get_double(self, _h: int, key: str) -> float:
+        return {
+            "latitudeOfFirstGridPointInDegrees": 0.0,
+            "latitudeOfLastGridPointInDegrees": 0.0,
+            "longitudeOfFirstGridPointInDegrees": 0.0,
+            "longitudeOfLastGridPointInDegrees": 0.0,
+        }[key]
+
+    def get_double_array(self, _h: int, key: str) -> np.ndarray:
+        if key == "values":
+            return self._values
+        raise RuntimeError(f"unsupported key {key}")
+
+
+@pytest.mark.parametrize(
+    "overrides,values,match",
+    [
+        ({"Ni": 0, "Nj": 2}, np.zeros(0), "invalid grid dimensions"),
+        ({"Ni": 2, "Nj": 0}, np.zeros(0), "invalid grid dimensions"),
+        ({"Ni": -1, "Nj": 2}, np.zeros(2), "invalid grid dimensions"),
+        ({"Ni": 2147483647, "Nj": 2}, np.zeros(2), "invalid grid dimensions"),
+        ({"Ni": 2, "Nj": 2147483647}, np.zeros(2), "invalid grid dimensions"),
+        ({"Ni": 2, "Nj": 3}, np.zeros(4), "expected Ni\\*Nj=6"),
+        ({"scaleFactorOfFirstFixedSurface": 2147483647}, np.zeros(4), "missing sigma level metadata"),
+        ({"scaledValueOfFirstFixedSurface": 2147483647}, np.zeros(4), "missing sigma level metadata"),
+        ({"scaleFactorOfFirstFixedSurface": -400}, np.zeros(4), "out-of-range"),
+        ({"scaleFactorOfFirstFixedSurface": 400}, np.zeros(4), "out-of-range"),
+        (
+            {"scaleFactorOfFirstFixedSurface": -300, "scaledValueOfFirstFixedSurface": 10**10},
+            np.zeros(4),
+            "non-finite sigma level",
+        ),
+    ],
+)
+def test_read_grib_rejects_invalid_metadata(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, int],
+    values: np.ndarray,
+    match: str,
+) -> None:
+    import openlbm.io as io_mod
+
+    dummy = tmp_io_dir / "malformed.grib2"
+    dummy.write_bytes(b"GRIB")
+
+    longs = {
+        "edition": 2,
+        "discipline": 0,
+        "parameterCategory": 2,
+        "parameterNumber": 2,
+        "Ni": 2,
+        "Nj": 2,
+        "jScansPositively": 0,
+        "typeOfFirstFixedSurface": 104,
+        "scaleFactorOfFirstFixedSurface": 8,
+        "scaledValueOfFirstFixedSurface": 50_000_000,
+    }
+    longs.update(overrides)
+
+    monkeypatch.setattr(io_mod, "_get_eccodes", lambda: _FakeEccodes(longs, values))
+
+    with pytest.raises(ValueError, match=match):
+        read_grib(dummy)
+

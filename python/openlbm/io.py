@@ -116,6 +116,10 @@ _GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
     "pres": "ps",
 }
 
+_CODES_MISSING_LONG = 2147483647
+_GRIB2_MIN_SCALE_FACTOR = -300
+_GRIB2_MAX_SCALE_FACTOR = 300
+
 
 def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
     """Return True if ``lat_arr`` matches even-N Gauss-Legendre latitudes."""
@@ -149,9 +153,26 @@ def _validate_and_infer_dims(
     lon: Optional[np.ndarray],
 ) -> Tuple[Optional[int], int, int]:
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
-    nlev = len(sigma) if sigma is not None else None
-    nlat = len(lat) if lat is not None else None
-    nlon = len(lon) if lon is not None else None
+    nlev: Optional[int] = None
+    if sigma is not None:
+        sigma_arr = np.asarray(sigma, dtype=np.float64)
+        if sigma_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'sigma' must be 1D, got shape {sigma_arr.shape}")
+        nlev = int(sigma_arr.shape[0])
+
+    nlat: Optional[int] = None
+    if lat is not None:
+        lat_arr = np.asarray(lat, dtype=np.float64)
+        if lat_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'lat' must be 1D, got shape {lat_arr.shape}")
+        nlat = int(lat_arr.shape[0])
+
+    nlon: Optional[int] = None
+    if lon is not None:
+        lon_arr = np.asarray(lon, dtype=np.float64)
+        if lon_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'lon' must be 1D, got shape {lon_arr.shape}")
+        nlon = int(lon_arr.shape[0])
 
     for name, arr in fields.items():
         a = np.asarray(arr, dtype=np.float64)
@@ -184,6 +205,12 @@ def _validate_and_infer_dims(
 
     if nlat is None or nlon is None:
         raise ValueError("Cannot infer horizontal grid dimensions (lat, lon)")
+    if nlat <= 0 or nlon <= 0:
+        raise ValueError(
+            f"Horizontal grid dimensions must be positive, got nlat={nlat}, nlon={nlon}"
+        )
+    if nlev is not None and nlev <= 0:
+        raise ValueError(f"Vertical grid dimension must be positive, got nlev={nlev}")
     return nlev, nlat, nlon
 
 
@@ -880,7 +907,23 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
 
                 ni = ec.get_long(h, "Ni")
                 nj = ec.get_long(h, "Nj")
-                vals = ec.get_double_array(h, "values").reshape((nj, ni))
+                if (
+                    ni <= 0
+                    or nj <= 0
+                    or ni == _CODES_MISSING_LONG
+                    or nj == _CODES_MISSING_LONG
+                ):
+                    raise ValueError(
+                        f"GRIB message '{name}' has invalid grid dimensions Ni={ni}, Nj={nj}"
+                    )
+                raw_vals = ec.get_double_array(h, "values")
+                expected_size = ni * nj
+                if len(raw_vals) != expected_size:
+                    raise ValueError(
+                        f"GRIB message '{name}' has {len(raw_vals)} values, "
+                        f"expected Ni*Nj={expected_size} ({nj}x{ni})"
+                    )
+                vals = raw_vals.reshape((nj, ni))
 
                 try:
                     j_scans_pos = ec.get_long(h, "jScansPositively")
@@ -918,7 +961,25 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
                     if surf_type == 104:  # sigma level
                         sf = ec.get_long(h, "scaleFactorOfFirstFixedSurface")
                         sv = ec.get_long(h, "scaledValueOfFirstFixedSurface")
+                        if sf == _CODES_MISSING_LONG or sv == _CODES_MISSING_LONG:
+                            raise ValueError(
+                                f"GRIB2 message '{name}' has missing sigma level metadata "
+                                f"(scaleFactorOfFirstFixedSurface={sf}, "
+                                f"scaledValueOfFirstFixedSurface={sv})"
+                            )
+                        if not (_GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR):
+                            raise ValueError(
+                                f"GRIB2 message '{name}' has out-of-range "
+                                f"scaleFactorOfFirstFixedSurface={sf} "
+                                f"(expected [{_GRIB2_MIN_SCALE_FACTOR}, {_GRIB2_MAX_SCALE_FACTOR}])"
+                            )
                         sig_val = float(sv) / (10.0 ** sf)
+                        if not np.isfinite(sig_val):
+                            raise ValueError(
+                                f"GRIB2 message '{name}' produced non-finite sigma level "
+                                f"(scaleFactorOfFirstFixedSurface={sf}, "
+                                f"scaledValueOfFirstFixedSurface={sv})"
+                            )
                         raw_3d.setdefault(name, {})[sig_val] = vals
                     elif surf_type in (100, 105):  # pressure (Pa) or hybrid level
                         lvl_val = ec.get_double(h, "level")
