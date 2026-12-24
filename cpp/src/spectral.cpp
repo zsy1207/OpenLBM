@@ -363,6 +363,55 @@ inline void accumulate_curl_div_nonzonal_parity(
 }
 }  // namespace
 
+struct SpectralTransform::ThreadScratch {
+    std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
+    std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
+    std::vector<double> sC_re, sC_im, aC_re, aC_im;  // [(T+1) * nh] (batched only)
+    std::vector<double> sD_re, sD_im, aD_re, aD_im;  // [(T+1) * nh] (batched only)
+    std::vector<double> sE_re, sE_im, aE_re, aE_im;  // [(T+1) * nh] (batched only)
+    std::vector<double> tmp_re, tmp_im;              // [nlon]
+    std::vector<double> fft_work_re, fft_work_im;    // [nlon] Stockham ping-pong buffer
+    bool batched_ready = false;
+};
+
+namespace {
+thread_local const SpectralTransform* tl_bound_spec = nullptr;
+thread_local SpectralTransform::ThreadScratch* tl_bound_scratch = nullptr;
+
+inline SpectralTransform::ThreadScratch* get_bound_scratch(
+    const SpectralTransform* self,
+    bool need_batched
+) noexcept {
+    if (tl_bound_spec == self && tl_bound_scratch != nullptr) {
+        if (!need_batched || tl_bound_scratch->batched_ready) {
+            return tl_bound_scratch;
+        }
+    }
+    return nullptr;
+}
+}  // namespace
+
+SpectralTransform::~SpectralTransform() = default;
+
+int SpectralTransform::active_team_size(int work_items) noexcept {
+#ifdef _OPENMP
+    if (omp_in_parallel()) {
+        return 1;
+    }
+    int max_t = omp_get_max_threads();
+    if (max_t < 1) {
+        max_t = 1;
+    }
+    if (work_items > 0 && work_items < max_t) {
+        return work_items;
+    }
+    return max_t;
+#else
+    (void)work_items;
+    return 1;
+#endif
+}
+
 void SpectralTransform::init_scratch_base(ThreadScratch& sc) const {
     const std::size_t m_nh = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_);
     sc.sA_re.assign(m_nh, 0.0);
@@ -381,77 +430,154 @@ void SpectralTransform::init_scratch_base(ThreadScratch& sc) const {
 
 void SpectralTransform::init_scratch_batched(ThreadScratch& sc) const {
     const std::size_t m_nh = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_);
-    sc.sC_re.assign(m_nh, 0.0);
-    sc.sC_im.assign(m_nh, 0.0);
-    sc.aC_re.assign(m_nh, 0.0);
-    sc.aC_im.assign(m_nh, 0.0);
-    sc.sD_re.assign(m_nh, 0.0);
-    sc.sD_im.assign(m_nh, 0.0);
-    sc.aD_re.assign(m_nh, 0.0);
-    sc.aD_im.assign(m_nh, 0.0);
-    sc.sE_re.assign(m_nh, 0.0);
-    sc.sE_im.assign(m_nh, 0.0);
-    sc.aE_re.assign(m_nh, 0.0);
-    sc.aE_im.assign(m_nh, 0.0);
-    sc.batched_ready.store(true, std::memory_order_release);
+    // Allocate into local temporaries first so sc remains completely untouched if bad_alloc is thrown.
+    std::vector<double> sC_re(m_nh, 0.0), sC_im(m_nh, 0.0), aC_re(m_nh, 0.0), aC_im(m_nh, 0.0);
+    std::vector<double> sD_re(m_nh, 0.0), sD_im(m_nh, 0.0), aD_re(m_nh, 0.0), aD_im(m_nh, 0.0);
+    std::vector<double> sE_re(m_nh, 0.0), sE_im(m_nh, 0.0), aE_re(m_nh, 0.0), aE_im(m_nh, 0.0);
+    sc.sC_re.swap(sC_re);
+    sc.sC_im.swap(sC_im);
+    sc.aC_re.swap(aC_re);
+    sc.aC_im.swap(aC_im);
+    sc.sD_re.swap(sD_re);
+    sc.sD_im.swap(sD_im);
+    sc.aD_re.swap(aD_re);
+    sc.aD_im.swap(aD_im);
+    sc.sE_re.swap(sE_re);
+    sc.sE_im.swap(sE_im);
+    sc.aE_re.swap(aE_re);
+    sc.aE_im.swap(aE_im);
+    sc.batched_ready = true;
 }
 
-SpectralTransform::ThreadScratch& SpectralTransform::get_scratch(bool need_batched) const {
-    int tid = 0;
-#ifdef _OPENMP
-    tid = omp_get_thread_num();
-#endif
-    const std::size_t idx = (tid > 0) ? static_cast<std::size_t>(tid) : 0;
+SpectralTransform::TeamScratchLease::TeamScratchLease(
+    const SpectralTransform& spec,
+    int num_slots,
+    bool need_batched
+) : spec_(&spec) {
+    if (num_slots <= 0) {
+        return;
+    }
+    const std::size_t count = static_cast<std::size_t>(num_slots);
+    slots_.reserve(count);
 
-    if (idx < kFastScratchSlots) {
-        ThreadScratch* sc = fast_scratch_[idx].load(std::memory_order_acquire);
-        if (sc != nullptr) {
-            if (!need_batched || sc->batched_ready.load(std::memory_order_acquire)) {
-                return *sc;
-            }
-            std::lock_guard<std::mutex> lock(scratch_mutex_);
-            if (!sc->batched_ready.load(std::memory_order_relaxed)) {
-                init_scratch_batched(*sc);
-            }
-            return *sc;
-        }
-        std::lock_guard<std::mutex> lock(scratch_mutex_);
-        sc = fast_scratch_[idx].load(std::memory_order_relaxed);
-        if (sc == nullptr) {
-            auto ptr = std::make_unique<ThreadScratch>();
-            init_scratch_base(*ptr);
+    try {
+        // 1. Pop up to `count` idle slots from the pool, preferring already-batched
+        //    slots when `need_batched` is true so we avoid upgrading extra slots.
+        {
+            std::lock_guard<std::mutex> lock(spec_->scratch_mutex_);
             if (need_batched) {
-                init_scratch_batched(*ptr);
+                for (std::size_t i = spec_->free_scratch_.size(); i > 0 && slots_.size() < count; --i) {
+                    ThreadScratch* sc = spec_->free_scratch_[i - 1];
+                    if (sc->batched_ready) {
+                        slots_.push_back(sc);
+                        spec_->free_scratch_.erase(
+                            spec_->free_scratch_.begin() + static_cast<std::ptrdiff_t>(i - 1)
+                        );
+                    }
+                }
             }
-            sc = ptr.get();
-            owned_scratch_.push_back(std::move(ptr));
-            fast_scratch_[idx].store(sc, std::memory_order_release);
-        } else if (need_batched && !sc->batched_ready.load(std::memory_order_relaxed)) {
-            init_scratch_batched(*sc);
+            while (!spec_->free_scratch_.empty() && slots_.size() < count) {
+                slots_.push_back(spec_->free_scratch_.back());
+                spec_->free_scratch_.pop_back();
+            }
         }
-        return *sc;
-    }
 
-    // Overflow path for tid >= kFastScratchSlots
-    std::lock_guard<std::mutex> lock(scratch_mutex_);
-    const std::size_t ov_idx = idx - kFastScratchSlots;
-    if (ov_idx >= overflow_scratch_.size()) {
-        overflow_scratch_.resize(ov_idx + 1, nullptr);
-    }
-    ThreadScratch* sc = overflow_scratch_[ov_idx];
-    if (sc == nullptr) {
-        auto ptr = std::make_unique<ThreadScratch>();
-        init_scratch_base(*ptr);
+        // 2. Upgrade any checked-out slots that need batched buffers (outside mutex).
         if (need_batched) {
-            init_scratch_batched(*ptr);
+            for (ThreadScratch* sc : slots_) {
+                if (!sc->batched_ready) {
+                    spec_->init_scratch_batched(*sc);
+                }
+            }
         }
-        sc = ptr.get();
-        owned_scratch_.push_back(std::move(ptr));
-        overflow_scratch_[ov_idx] = sc;
-    } else if (need_batched && !sc->batched_ready.load(std::memory_order_relaxed)) {
-        init_scratch_batched(*sc);
+
+        // 3. Allocate any remaining slots needed for this active team (outside mutex).
+        while (slots_.size() < count) {
+            auto ptr = std::make_unique<ThreadScratch>();
+            spec_->init_scratch_base(*ptr);
+            if (need_batched) {
+                spec_->init_scratch_batched(*ptr);
+            }
+            ThreadScratch* raw = ptr.get();
+            {
+                std::lock_guard<std::mutex> lock(spec_->scratch_mutex_);
+                // Ensure free_scratch_ can always accept all owned slots without allocating in release().
+                spec_->free_scratch_.reserve(spec_->owned_scratch_.size() + 1);
+                spec_->owned_scratch_.push_back(std::move(ptr));
+            }
+            slots_.push_back(raw);
+        }
+    } catch (...) {
+        release();
+        throw;
     }
-    return *sc;
+}
+
+SpectralTransform::TeamScratchLease::~TeamScratchLease() noexcept {
+    release();
+}
+
+SpectralTransform::TeamScratchLease::TeamScratchLease(TeamScratchLease&& other) noexcept
+    : spec_(other.spec_), slots_(std::move(other.slots_)) {
+    other.spec_ = nullptr;
+    other.slots_.clear();
+}
+
+SpectralTransform::TeamScratchLease& SpectralTransform::TeamScratchLease::operator=(
+    TeamScratchLease&& other
+) noexcept {
+    if (this != &other) {
+        release();
+        spec_ = other.spec_;
+        slots_ = std::move(other.slots_);
+        other.spec_ = nullptr;
+        other.slots_.clear();
+    }
+    return *this;
+}
+
+void SpectralTransform::TeamScratchLease::release() noexcept {
+    if (spec_ == nullptr || slots_.empty()) {
+        slots_.clear();
+        spec_ = nullptr;
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(spec_->scratch_mutex_);
+        for (ThreadScratch* sc : slots_) {
+            spec_->free_scratch_.push_back(sc);
+        }
+    } catch (...) {
+        // free_scratch_ capacity is pre-reserved to >= owned_scratch_.size()
+    }
+    slots_.clear();
+    spec_ = nullptr;
+}
+
+SpectralTransform::ThreadScratch& SpectralTransform::TeamScratchLease::for_current_thread() const noexcept {
+    std::size_t idx = 0;
+#ifdef _OPENMP
+    if (slots_.size() > 1) {
+        const int tid = omp_get_thread_num();
+        if (tid > 0 && static_cast<std::size_t>(tid) < slots_.size()) {
+            idx = static_cast<std::size_t>(tid);
+        }
+    }
+#endif
+    return *slots_[idx];
+}
+
+SpectralTransform::ScopedWorkerScratch::ScopedWorkerScratch(const TeamScratchLease& lease) noexcept
+    : prev_spec_(tl_bound_spec), prev_scratch_(tl_bound_scratch) {
+    if (lease.spec_ != nullptr && !lease.slots_.empty()) {
+        tl_bound_spec = lease.spec_;
+        tl_bound_scratch = &lease.for_current_thread();
+    }
+}
+
+SpectralTransform::ScopedWorkerScratch::~ScopedWorkerScratch() noexcept {
+    tl_bound_spec = prev_spec_;
+    tl_bound_scratch = prev_scratch_;
 }
 
 SpectralTransform::SpectralTransform(const Grid& grid)
@@ -598,11 +724,9 @@ SpectralTransform::SpectralTransform(const Grid& grid)
         }
     }
 
-    // Per-thread scratch slots are allocated lazily on first use by each worker thread
-    // via get_scratch(), avoiding eager allocation for idle/unused visible CPUs.
-    for (auto& slot : fast_scratch_) {
-        slot.store(nullptr, std::memory_order_relaxed);
-    }
+    // Per-worker scratch slots are allocated lazily on the calling thread via
+    // TeamScratchLease before each active transform/team, avoiding eager allocation
+    // for idle/unused visible CPUs and preventing allocations inside OpenMP workers.
 }
 
 void SpectralTransform::fft_forward_pair(
@@ -721,7 +845,19 @@ void SpectralTransform::fft_inverse_pair(
 }
 
 void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
-    ThreadScratch& sc = get_scratch(false);
+    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+        g2s_2d_impl(grid_in, spec_out, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1, false);
+    g2s_2d_impl(grid_in, spec_out, lease.for_current_thread());
+}
+
+void SpectralTransform::g2s_2d_impl(
+    const double* __restrict__ grid_in,
+    double* __restrict__ spec_out,
+    ThreadScratch& sc
+) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -811,7 +947,19 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
 }
 
 void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __restrict__ grid_out) const {
-    ThreadScratch& sc = get_scratch(false);
+    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+        s2g_2d_impl(spec_in, grid_out, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1, false);
+    s2g_2d_impl(spec_in, grid_out, lease.for_current_thread());
+}
+
+void SpectralTransform::s2g_2d_impl(
+    const double* __restrict__ spec_in,
+    double* __restrict__ grid_out,
+    ThreadScratch& sc
+) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
 
@@ -898,23 +1046,35 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
 
 void SpectralTransform::g2s_3d(const double* grid_in, double* spec_out) const {
     const int K = grid_.nlev;
+    if (K <= 0) return;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+    const int nthreads = active_team_size(K);
+    TeamScratchLease lease(*this, nthreads, false);
+    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1)
     for (int k = 0; k < K; ++k) {
-        g2s_2d(grid_in + static_cast<std::size_t>(k) * n2d,
-               spec_out + static_cast<std::size_t>(k) * nm);
+        g2s_2d_impl(
+            grid_in + static_cast<std::size_t>(k) * n2d,
+            spec_out + static_cast<std::size_t>(k) * nm,
+            lease.for_current_thread()
+        );
     }
 }
 
 void SpectralTransform::s2g_3d(const double* spec_in, double* grid_out) const {
     const int K = grid_.nlev;
+    if (K <= 0) return;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+    const int nthreads = active_team_size(K);
+    TeamScratchLease lease(*this, nthreads, false);
+    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1)
     for (int k = 0; k < K; ++k) {
-        s2g_2d(spec_in + static_cast<std::size_t>(k) * nm,
-               grid_out + static_cast<std::size_t>(k) * n2d);
+        s2g_2d_impl(
+            spec_in + static_cast<std::size_t>(k) * nm,
+            grid_out + static_cast<std::size_t>(k) * n2d,
+            lease.for_current_thread()
+        );
     }
 }
 
@@ -924,7 +1084,20 @@ void SpectralTransform::grad_2d(
     double* __restrict__ df_dy
 ) const {
     if (!df_dx && !df_dy) return;
-    ThreadScratch& sc = get_scratch(false);
+    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+        grad_2d_impl(f_spec, df_dx, df_dy, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1, false);
+    grad_2d_impl(f_spec, df_dx, df_dy, lease.for_current_thread());
+}
+
+void SpectralTransform::grad_2d_impl(
+    const double* __restrict__ f_spec,
+    double* __restrict__ df_dx,
+    double* __restrict__ df_dy,
+    ThreadScratch& sc
+) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
 
@@ -1055,7 +1228,21 @@ void SpectralTransform::vordiv_to_uv_2d(
     double* __restrict__ u_grid,
     double* __restrict__ v_grid
 ) const {
-    ThreadScratch& sc = get_scratch(false);
+    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+        vordiv_to_uv_2d_impl(vor_spec, div_spec, u_grid, v_grid, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1, false);
+    vordiv_to_uv_2d_impl(vor_spec, div_spec, u_grid, v_grid, lease.for_current_thread());
+}
+
+void SpectralTransform::vordiv_to_uv_2d_impl(
+    const double* __restrict__ vor_spec,
+    const double* __restrict__ div_spec,
+    double* __restrict__ u_grid,
+    double* __restrict__ v_grid,
+    ThreadScratch& sc
+) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
 
@@ -1214,15 +1401,19 @@ void SpectralTransform::vordiv_to_uv_3d(
     double* v_grid
 ) const {
     const int K = grid_.nlev;
+    if (K <= 0) return;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+    const int nthreads = active_team_size(K);
+    TeamScratchLease lease(*this, nthreads, false);
+    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1)
     for (int k = 0; k < K; ++k) {
-        vordiv_to_uv_2d(
+        vordiv_to_uv_2d_impl(
             vor_spec + static_cast<std::size_t>(k) * nm,
             div_spec + static_cast<std::size_t>(k) * nm,
             u_grid + static_cast<std::size_t>(k) * n2d,
-            v_grid + static_cast<std::size_t>(k) * n2d
+            v_grid + static_cast<std::size_t>(k) * n2d,
+            lease.for_current_thread()
         );
     }
 }
@@ -1234,8 +1425,21 @@ void SpectralTransform::curl_div_2d(
     double* __restrict__ div_spec
 ) const {
     if (!curl_spec && !div_spec) return;
+    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+        curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1, false);
+    curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, lease.for_current_thread());
+}
 
-    ThreadScratch& sc = get_scratch(false);
+void SpectralTransform::curl_div_2d_impl(
+    const double* __restrict__ A_grid,
+    const double* __restrict__ B_grid,
+    double* __restrict__ curl_spec,
+    double* __restrict__ div_spec,
+    ThreadScratch& sc
+) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -1327,15 +1531,19 @@ void SpectralTransform::uv_to_vordiv_3d(
     double* div_spec
 ) const {
     const int K = grid_.nlev;
+    if (K <= 0 || (!vor_spec && !div_spec)) return;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+    const int nthreads = active_team_size(K);
+    TeamScratchLease lease(*this, nthreads, false);
+    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1)
     for (int k = 0; k < K; ++k) {
-        curl_div_2d(
+        curl_div_2d_impl(
             u_grid + static_cast<std::size_t>(k) * n2d,
             v_grid + static_cast<std::size_t>(k) * n2d,
             vor_spec ? (vor_spec + static_cast<std::size_t>(k) * nm) : nullptr,
-            div_spec ? (div_spec + static_cast<std::size_t>(k) * nm) : nullptr
+            div_spec ? (div_spec + static_cast<std::size_t>(k) * nm) : nullptr,
+            lease.for_current_thread()
         );
     }
 }
@@ -1411,7 +1619,30 @@ void SpectralTransform::apply_phase1_2d(
     double* __restrict__ div_grid,
     double* __restrict__ T_grid
 ) const {
-    ThreadScratch& sc = get_scratch(true);
+    if (ThreadScratch* bound = get_bound_scratch(this, true)) {
+        apply_phase1_2d_impl(
+            vor_spec, div_spec, T_spec, u_grid, v_grid, vor_grid, div_grid, T_grid, *bound
+        );
+        return;
+    }
+    TeamScratchLease lease(*this, 1, true);
+    apply_phase1_2d_impl(
+        vor_spec, div_spec, T_spec, u_grid, v_grid, vor_grid, div_grid, T_grid,
+        lease.for_current_thread()
+    );
+}
+
+void SpectralTransform::apply_phase1_2d_impl(
+    const double* __restrict__ vor_spec,
+    const double* __restrict__ div_spec,
+    const double* __restrict__ T_spec,
+    double* __restrict__ u_grid,
+    double* __restrict__ v_grid,
+    double* __restrict__ vor_grid,
+    double* __restrict__ div_grid,
+    double* __restrict__ T_grid,
+    ThreadScratch& sc
+) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
 
@@ -1650,7 +1881,33 @@ void SpectralTransform::apply_phase3_2d(
     double* __restrict__ ke_spec,
     double* __restrict__ y_T_spec
 ) const {
-    ThreadScratch& sc = get_scratch(true);
+    if (ThreadScratch* bound = get_bound_scratch(this, true)) {
+        apply_phase3_2d_impl(
+            Fu_grid, Fv_grid, KE_grid, T_flux_x_grid, T_flux_y_grid, T_src_grid,
+            y_vor_spec, y_div_spec, ke_spec, y_T_spec, *bound
+        );
+        return;
+    }
+    TeamScratchLease lease(*this, 1, true);
+    apply_phase3_2d_impl(
+        Fu_grid, Fv_grid, KE_grid, T_flux_x_grid, T_flux_y_grid, T_src_grid,
+        y_vor_spec, y_div_spec, ke_spec, y_T_spec, lease.for_current_thread()
+    );
+}
+
+void SpectralTransform::apply_phase3_2d_impl(
+    const double* __restrict__ Fu_grid,
+    const double* __restrict__ Fv_grid,
+    const double* __restrict__ KE_grid,
+    const double* __restrict__ T_flux_x_grid,
+    const double* __restrict__ T_flux_y_grid,
+    const double* __restrict__ T_src_grid,
+    double* __restrict__ y_vor_spec,
+    double* __restrict__ y_div_spec,
+    double* __restrict__ ke_spec,
+    double* __restrict__ y_T_spec,
+    ThreadScratch& sc
+) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -1881,7 +2138,7 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         + vbytes(inv_cos_nh_) + vbytes(inv_a_cos_nh_) + vbytes(inv_cos2_nh_);
     try {
         std::lock_guard<std::mutex> lock(scratch_mutex_);
-        bytes += vbytes(overflow_scratch_) + vbytes(owned_scratch_);
+        bytes += vbytes(free_scratch_) + vbytes(owned_scratch_);
         for (const auto& sc_ptr : owned_scratch_) {
             const ThreadScratch& sc = *sc_ptr;
             bytes += sizeof(ThreadScratch)

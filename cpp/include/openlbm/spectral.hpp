@@ -1,8 +1,6 @@
 #ifndef OPENLBM_SPECTRAL_HPP
 #define OPENLBM_SPECTRAL_HPP
 
-#include <array>
-#include <atomic>
 #include <complex>
 #include <cstddef>
 #include <memory>
@@ -24,6 +22,7 @@ namespace openlbm {
 class SpectralTransform {
 public:
     explicit SpectralTransform(const Grid& grid);
+    ~SpectralTransform();
 
     // 2D scalar transforms:
     //   grid[nlat * nlon] <-> spec[nmodes]
@@ -121,6 +120,52 @@ public:
     // Approximate heap memory footprint in bytes
     std::size_t memory_bytes() const noexcept;
 
+    // Determine the active OpenMP team size for a parallel region with `work_items`
+    // independent iterations (pass 0 to query the full active team size).
+    static int active_team_size(int work_items = 0) noexcept;
+
+    struct ThreadScratch;
+
+    // RAII checkout of disjoint per-worker scratch buffers reserved on the calling thread
+    // before entering an OpenMP parallel region. Prevents heap allocations/exceptions inside
+    // OpenMP workers and eliminates cross-team scratch aliasing when concurrent callers
+    // share a const SpectralTransform instance.
+    class TeamScratchLease {
+    public:
+        TeamScratchLease() = default;
+        TeamScratchLease(const SpectralTransform& spec, int num_slots, bool need_batched);
+        ~TeamScratchLease() noexcept;
+        TeamScratchLease(const TeamScratchLease&) = delete;
+        TeamScratchLease& operator=(const TeamScratchLease&) = delete;
+        TeamScratchLease(TeamScratchLease&& other) noexcept;
+        TeamScratchLease& operator=(TeamScratchLease&& other) noexcept;
+
+        int num_slots() const noexcept { return static_cast<int>(slots_.size()); }
+
+    private:
+        friend class SpectralTransform;
+        friend class ScopedWorkerScratch;
+        void release() noexcept;
+        ThreadScratch& for_current_thread() const noexcept;
+
+        const SpectralTransform* spec_ = nullptr;
+        std::vector<ThreadScratch*> slots_;
+    };
+
+    // Binds a worker thread inside an OpenMP parallel region to its pre-reserved slot
+    // from a TeamScratchLease so 2D transform calls require zero allocations or locks.
+    class ScopedWorkerScratch {
+    public:
+        explicit ScopedWorkerScratch(const TeamScratchLease& lease) noexcept;
+        ~ScopedWorkerScratch() noexcept;
+        ScopedWorkerScratch(const ScopedWorkerScratch&) = delete;
+        ScopedWorkerScratch& operator=(const ScopedWorkerScratch&) = delete;
+
+    private:
+        const SpectralTransform* prev_spec_ = nullptr;
+        ThreadScratch* prev_scratch_ = nullptr;
+    };
+
 private:
     const Grid& grid_;
     int T_ = 0;
@@ -164,28 +209,59 @@ private:
     std::vector<double> inv_a_cos_nh_; // 1 / (a * cos(lat[jn]))
     std::vector<double> inv_cos2_nh_;  // 1 / cos^2(lat[jn])
 
-    // Lazily allocated per-thread scratch buffers (zero heap allocations in hot loops;
-    // slots are only allocated for worker threads that actually execute transforms,
-    // and batched multi-field buffers C/D/E are only allocated when batched transforms run).
-    struct ThreadScratch {
-        std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
-        std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
-        std::vector<double> sC_re, sC_im, aC_re, aC_im;  // [(T+1) * nh] (batched only)
-        std::vector<double> sD_re, sD_im, aD_re, aD_im;  // [(T+1) * nh] (batched only)
-        std::vector<double> sE_re, sE_im, aE_re, aE_im;  // [(T+1) * nh] (batched only)
-        std::vector<double> tmp_re, tmp_im;              // [nlon]
-        std::vector<double> fft_work_re, fft_work_im;    // [nlon] Stockham ping-pong buffer
-        std::atomic<bool> batched_ready{false};
-    };
-    static constexpr std::size_t kFastScratchSlots = 256;
-    mutable std::array<std::atomic<ThreadScratch*>, kFastScratchSlots> fast_scratch_{};
-    mutable std::vector<ThreadScratch*> overflow_scratch_;
+    // Lazily allocated pool of reusable per-worker scratch buffers (zero heap allocations
+    // inside OpenMP worker loops; slots are reserved on the calling thread before parallel
+    // regions, and batched multi-field buffers C/D/E are only allocated when batched
+    // transforms run).
     mutable std::vector<std::unique_ptr<ThreadScratch>> owned_scratch_;
+    mutable std::vector<ThreadScratch*> free_scratch_;
     mutable std::mutex scratch_mutex_;
 
     void init_scratch_base(ThreadScratch& sc) const;
     void init_scratch_batched(ThreadScratch& sc) const;
-    ThreadScratch& get_scratch(bool need_batched = false) const;
+
+    // Noexcept 2D transform implementations operating on a caller-supplied ThreadScratch
+    void g2s_2d_impl(const double* grid_in, double* spec_out, ThreadScratch& sc) const noexcept;
+    void s2g_2d_impl(const double* spec_in, double* grid_out, ThreadScratch& sc) const noexcept;
+    void grad_2d_impl(const double* f_spec, double* df_dx, double* df_dy, ThreadScratch& sc) const noexcept;
+    void vordiv_to_uv_2d_impl(
+        const double* vor_spec,
+        const double* div_spec,
+        double* u_grid,
+        double* v_grid,
+        ThreadScratch& sc
+    ) const noexcept;
+    void curl_div_2d_impl(
+        const double* A_grid,
+        const double* B_grid,
+        double* curl_spec,
+        double* div_spec,
+        ThreadScratch& sc
+    ) const noexcept;
+    void apply_phase1_2d_impl(
+        const double* vor_spec,
+        const double* div_spec,
+        const double* T_spec,
+        double* u_grid,
+        double* v_grid,
+        double* vor_grid,
+        double* div_grid,
+        double* T_grid,
+        ThreadScratch& sc
+    ) const noexcept;
+    void apply_phase3_2d_impl(
+        const double* Fu_grid,
+        const double* Fv_grid,
+        const double* KE_grid,
+        const double* T_flux_x_grid,
+        const double* T_flux_y_grid,
+        const double* T_src_grid,
+        double* y_vor_spec,
+        double* y_div_spec,
+        double* ke_spec,
+        double* y_T_spec,
+        ThreadScratch& sc
+    ) const noexcept;
 
     // Paired NH+SH real Stockham FFTs (2x fewer FFTs than single-row complex FFT,
     // natural-order inputs and outputs with no bit-reversal permutation)
