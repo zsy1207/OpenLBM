@@ -224,7 +224,9 @@ else()
 
     include(CTest)
     if(BUILD_TESTING)
+        enable_language(C)
         find_package(Threads REQUIRED)
+
         function(_openlbm_add_cpp_test test_name source_file link_target)
             if(NOT EXISTS "${source_file}")
                 return()
@@ -253,6 +255,39 @@ else()
             add_test(NAME ${test_name} COMMAND ${test_name})
         endfunction()
 
+        function(_openlbm_add_c_test test_name link_target)
+            set(_sources ${ARGN})
+            foreach(_src IN LISTS _sources)
+                if(NOT EXISTS "${_src}")
+                    return()
+                endif()
+            endforeach()
+            add_executable(${test_name} ${_sources})
+            target_link_libraries(${test_name} PRIVATE ${link_target})
+            if(NOT WIN32)
+                target_link_libraries(${test_name} PRIVATE m)
+            endif()
+            set_target_properties(${test_name} PROPERTIES
+                C_STANDARD 11
+                C_STANDARD_REQUIRED ON
+                C_EXTENSIONS OFF
+            )
+            if(MSVC)
+                target_compile_options(${test_name} PRIVATE /W4)
+            elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID MATCHES "Clang")
+                target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
+            endif()
+            if(WIN32 AND "${link_target}" STREQUAL "openlbm")
+                add_custom_command(TARGET ${test_name} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:openlbm>
+                        $<TARGET_FILE_DIR:${test_name}>
+                    COMMENT "Copying openlbm.dll to $<TARGET_FILE_DIR:${test_name}>"
+                )
+            endif()
+            add_test(NAME ${test_name} COMMAND ${test_name})
+        endfunction()
+
         _openlbm_add_cpp_test(
             cpp_grid_validation_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_grid_validation_test.cpp"
@@ -261,6 +296,11 @@ else()
         _openlbm_add_cpp_test(
             cpp_api_compat_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_api_compat_test.cpp"
+            openlbm
+        )
+        _openlbm_add_cpp_test(
+            cpp_solver_compat_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_solver_compat_test.cpp"
             openlbm
         )
         _openlbm_add_cpp_test(
@@ -277,10 +317,20 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
             openlbm
         )
+        _openlbm_add_cpp_test(
+            c_api_basic_state_compat_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_basic_state_compat_test.cpp"
+            openlbm
+        )
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
                 cpp_api_compat_test_static
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_api_compat_test.cpp"
+                openlbm_static
+            )
+            _openlbm_add_cpp_test(
+                cpp_solver_compat_test_static
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_solver_compat_test.cpp"
                 openlbm_static
             )
             _openlbm_add_cpp_test(
@@ -289,6 +339,17 @@ else()
                 openlbm_static
             )
         endif()
+        _openlbm_add_c_test(
+            c_abi_v01_compat_test
+            openlbm
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_abi_v01_caller.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_abi_current_header.c"
+        )
+        _openlbm_add_c_test(
+            c_abi_size_neg_test
+            openlbm
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_abi_size_neg_test.c"
+        )
 
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
             add_executable(cpp_slab_basis_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
