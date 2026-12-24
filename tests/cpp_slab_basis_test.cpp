@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <new>
+#include <type_traits>
 
 #ifdef _MSC_VER
 #include <malloc.h>
@@ -187,22 +188,66 @@ void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
     aligned_free_impl(ptr);
 }
 
-int main() {
-    using openlbm::detail::SlabBasis;
+template <typename T>
+void run_slab_basis_tests() {
+    using openlbm::detail::SlabBasisT;
     using openlbm::detail::kCacheLineBytes;
+    using openlbm::detail::kMaxSlabCols;
 
     constexpr std::size_t kN = 100;
+    constexpr std::size_t kExpectedAlignElems = kCacheLineBytes / sizeof(T);
+
+    // 0. 64-byte alignment, chunk capping (<= kMaxSlabCols), and pointer stability across slabs.
+    {
+        ScopedTracker scope;
+        SlabBasisT<T> basis(kN, /*requested_slab_cols=*/128, /*max_cols=*/128);
+        const std::size_t col_bytes = basis.stride() * sizeof(T);
+
+        CHECK(basis.stride() >= kN);
+        CHECK(basis.stride() % kExpectedAlignElems == 0);
+        CHECK(col_bytes % kCacheLineBytes == 0);
+
+        T* col0 = basis.ensure_col(0);
+        T* col1 = basis.ensure_col(1);
+        T* col63 = basis.ensure_col(kMaxSlabCols - 1);
+        g_tracker.active = false;
+
+        CHECK(col0 != nullptr);
+        CHECK(reinterpret_cast<std::uintptr_t>(col0) % kCacheLineBytes == 0);
+        CHECK(reinterpret_cast<std::uintptr_t>(col1) % kCacheLineBytes == 0);
+        CHECK(reinterpret_cast<std::uintptr_t>(col63) % kCacheLineBytes == 0);
+        CHECK(col1 == col0 + basis.stride());
+        CHECK(col63 == col0 + (kMaxSlabCols - 1) * basis.stride());
+        CHECK(g_tracker.aligned_alloc_count == 1);
+        CHECK(g_tracker.aligned_alloc_sizes[0] == static_cast<std::size_t>(kMaxSlabCols) * col_bytes);
+        CHECK(basis.allocated_cols() == static_cast<std::size_t>(kMaxSlabCols));
+        CHECK(basis.allocated_bytes() == static_cast<std::size_t>(kMaxSlabCols) * col_bytes);
+
+        // Allocate into a second slab and verify earlier slab pointers are never invalidated.
+        col0[0] = static_cast<T>(3.5);
+        g_tracker.active = true;
+        T* col64 = basis.ensure_col(kMaxSlabCols);
+        g_tracker.active = false;
+
+        CHECK(col64 != nullptr);
+        CHECK(reinterpret_cast<std::uintptr_t>(col64) % kCacheLineBytes == 0);
+        CHECK(basis.col(0) == col0);
+        CHECK(basis.col(0)[0] == static_cast<T>(3.5));
+        CHECK(g_tracker.aligned_alloc_count == 2);
+        CHECK(g_tracker.aligned_alloc_sizes[1] == static_cast<std::size_t>(kMaxSlabCols) * col_bytes);
+    }
+    CHECK(g_tracker.live_aligned_bytes == 0);
 
     // 1. Metadata reserve failure on slabs_.reserve() must release the 16-col slab before retrying 8 cols.
     {
         ScopedTracker scope;
-        SlabBasis basis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);
-        const std::size_t col_bytes = basis.stride() * sizeof(double);
+        SlabBasisT<T> basis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);
+        const std::size_t col_bytes = basis.stride() * sizeof(T);
 
         g_tracker.fail_unaligned_start = 1;
         g_tracker.fail_unaligned_count = 1;
 
-        double* col0 = basis.ensure_col(0);
+        T* col0 = basis.ensure_col(0);
         g_tracker.active = false;
 
         CHECK(col0 != nullptr);
@@ -218,7 +263,7 @@ int main() {
         g_tracker.active = true;
         g_tracker.fail_unaligned_start = 0;
         g_tracker.fail_unaligned_count = 0;
-        double* col7 = basis.ensure_col(7);
+        T* col7 = basis.ensure_col(7);
         g_tracker.active = false;
         CHECK(col7 == col0 + 7 * basis.stride());
         CHECK(g_tracker.aligned_alloc_count == 2);
@@ -229,13 +274,13 @@ int main() {
     // must also release the 16-col slab before retrying 8 cols.
     {
         ScopedTracker scope;
-        SlabBasis basis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);
-        const std::size_t col_bytes = basis.stride() * sizeof(double);
+        SlabBasisT<T> basis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);
+        const std::size_t col_bytes = basis.stride() * sizeof(T);
 
         g_tracker.fail_unaligned_start = 2;
         g_tracker.fail_unaligned_count = 1;
 
-        double* col0 = basis.ensure_col(0);
+        T* col0 = basis.ensure_col(0);
         g_tracker.active = false;
 
         CHECK(col0 != nullptr);
@@ -253,8 +298,8 @@ int main() {
     // without leaking any slab or overlapping live slabs across retries.
     {
         ScopedTracker scope;
-        SlabBasis basis(kN, /*requested_slab_cols=*/8, /*max_cols=*/64);
-        const std::size_t col_bytes = basis.stride() * sizeof(double);
+        SlabBasisT<T> basis(kN, /*requested_slab_cols=*/8, /*max_cols=*/64);
+        const std::size_t col_bytes = basis.stride() * sizeof(T);
 
         g_tracker.fail_unaligned_start = 1;
         g_tracker.fail_unaligned_count = 100;
@@ -282,12 +327,12 @@ int main() {
     // 4. Direct aligned slab allocation failure falls back cleanly from 16 -> 8 cols.
     {
         ScopedTracker scope;
-        SlabBasis basis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);
-        const std::size_t col_bytes = basis.stride() * sizeof(double);
+        SlabBasisT<T> basis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);
+        const std::size_t col_bytes = basis.stride() * sizeof(T);
 
         g_tracker.fail_aligned_above_bytes = 8 * col_bytes;
 
-        double* col0 = basis.ensure_col(0);
+        T* col0 = basis.ensure_col(0);
         g_tracker.active = false;
 
         CHECK(col0 != nullptr);
@@ -297,6 +342,18 @@ int main() {
         CHECK(g_tracker.live_aligned_bytes == 8 * col_bytes);
     }
     CHECK(g_tracker.live_aligned_bytes == 0);
+}
+
+int main() {
+    static_assert(
+        std::is_same_v<openlbm::detail::SlabBasis, openlbm::detail::SlabBasisT<double>>,
+        "SlabBasis alias must remain SlabBasisT<double>"
+    );
+    static_assert(openlbm::detail::kAlignDoubles == 8, "64-byte alignment = 8 doubles");
+    static_assert(openlbm::detail::kAlignFloats == 16, "64-byte alignment = 16 floats");
+
+    run_slab_basis_tests<double>();
+    run_slab_basis_tests<float>();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
