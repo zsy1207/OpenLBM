@@ -36,6 +36,14 @@ inline int omp_tid() noexcept {
 #endif
 }
 
+inline int omp_num_threads() noexcept {
+#ifdef _OPENMP
+    return std::max(1, omp_get_num_threads());
+#else
+    return 1;
+#endif
+}
+
 template <typename T>
 void lu_factor(int n, T* A, int* piv) {
     static_assert(
@@ -637,15 +645,21 @@ void LinearOperator::apply(const double* x, double* y) const {
 
     #pragma omp parallel num_threads(nthreads)
     {
+        const int tid_int = omp_tid();
+        const int nthr = omp_num_threads();
+        const int k_base = K / nthr;
+        const int k_rem = K % nthr;
+        const int k_begin = tid_int * k_base + std::min(tid_int, k_rem);
+        const int k_count = k_base + (tid_int < k_rem ? 1 : 0);
+
         // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
-        #pragma omp for schedule(static) nowait
-        for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
-            const std::size_t soff = static_cast<std::size_t>(k) * nmodes_sz;
-            spec_.vordiv_to_uv_2d(x_vor + soff, x_div + soff, u_p + goff, v_p + goff);
-            spec_.s2g_2d(x_vor + soff, vor_p + goff);
-            spec_.s2g_2d(x_div + soff, div_p + goff);
-            spec_.s2g_2d(x_T + soff, T_p + goff);
+        if (k_count > 0) {
+            const std::size_t goff = static_cast<std::size_t>(k_begin) * ngrid2d;
+            const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+            spec_.vordiv_to_uv_batch(x_vor + soff, x_div + soff, u_p + goff, v_p + goff, k_count);
+            spec_.s2g_batch(x_vor + soff, vor_p + goff, k_count);
+            spec_.s2g_batch(x_div + soff, div_p + goff, k_count);
+            spec_.s2g_batch(x_T + soff, T_p + goff, k_count);
         }
         #pragma omp single
         {
@@ -820,17 +834,17 @@ void LinearOperator::apply(const double* x, double* y) const {
         }  // implicit barrier before Phase 3
 
         // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
-        #pragma omp for schedule(static) nowait
-        for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
-            const std::size_t soff = static_cast<std::size_t>(k) * nmodes;
-            spec_.curl_div_2d(Fu + goff, Fv + goff, y_vor + soff, y_div + soff);
-            spec_.g2s_2d(KE_p + goff, ke_spec + soff);
-            spec_.curl_div_2d(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff);
-            spec_.g2s_2d(T_src + goff, y_T + soff);
+        if (k_count > 0) {
+            const std::size_t goff = static_cast<std::size_t>(k_begin) * ngrid2d;
+            const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+            spec_.curl_div_batch(Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count);
+            spec_.g2s_batch(KE_p + goff, ke_spec + soff, k_count);
+            spec_.curl_div_batch(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count);
+            spec_.g2s_batch(T_src + goff, y_T + soff, k_count);
+            const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
             double* __restrict__ yTk = y_T + soff;
             const double* __restrict__ tdk = t_div_spec + soff;
-            for (int i = 0; i < nmodes; ++i) {
+            for (std::size_t i = 0; i < total_modes; ++i) {
                 yTk[i] -= tdk[i];
             }
         }

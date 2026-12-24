@@ -272,3 +272,75 @@ def test_curl_div_optional_output_pointers() -> None:
         )
         assert rc == 0
 
+
+@pytest.mark.parametrize("nlev", [1, 5, 20])
+def test_batched_3d_matches_2d_single_level(nlev: int) -> None:
+    """Verify batched 3D scalar and vector transforms match 2D single-level routines within 1e-13."""
+    import ctypes
+
+    double_p = ctypes.POINTER(ctypes.c_double)
+    rng = np.random.default_rng(4200 + nlev)
+    truncation = 21
+
+    with DryLBM(truncation=truncation, nlev=nlev) as model, DryLBM(truncation=truncation, nlev=1) as model_1l:
+        # Scalar s2g_3d vs s2g_2d
+        spec_in = rng.standard_normal((nlev, model.nmodes))
+        grid_3d = model.spec_to_grid_3d(spec_in)
+        grid_2d = np.stack([model.spec_to_grid_2d(spec_in[k]) for k in range(nlev)], axis=0)
+        rel_s2g = float(np.linalg.norm(grid_3d - grid_2d) / np.linalg.norm(grid_2d))
+        assert rel_s2g < 1e-13, f"K={nlev} s2g_3d vs s2g_2d rel err {rel_s2g:.3e}"
+
+        # Scalar g2s_3d vs g2s_2d
+        spec_3d = model.grid_to_spec_3d(grid_2d)
+        spec_2d = np.stack([model.grid_to_spec_2d(grid_2d[k]) for k in range(nlev)], axis=0)
+        rel_g2s = float(np.linalg.norm(spec_3d - spec_2d) / np.linalg.norm(spec_2d))
+        assert rel_g2s < 1e-13, f"K={nlev} g2s_3d vs g2s_2d rel err {rel_g2s:.3e}"
+
+        # Vector vordiv_to_uv_3d vs single-level (nlev=1) reference
+        vor_in = rng.standard_normal((nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+
+        u_3d, v_3d = model.vordiv_to_uv(vor_in, div_in)
+        u_ref = np.empty_like(u_3d)
+        v_ref = np.empty_like(v_3d)
+        for k in range(nlev):
+            uk, vk = model_1l.vordiv_to_uv(vor_in[k : k + 1], div_in[k : k + 1])
+            u_ref[k] = uk[0]
+            v_ref[k] = vk[0]
+        rel_u = float(np.linalg.norm(u_3d - u_ref) / np.linalg.norm(u_ref))
+        rel_v = float(np.linalg.norm(v_3d - v_ref) / np.linalg.norm(v_ref))
+        assert rel_u < 1e-13, f"K={nlev} vordiv_to_uv u rel err {rel_u:.3e}"
+        assert rel_v < 1e-13, f"K={nlev} vordiv_to_uv v rel err {rel_v:.3e}"
+
+        # Vector uv_to_vordiv_3d vs single-level (nlev=1) reference
+        vor_3d, div_3d = model.uv_to_vordiv(u_ref, v_ref)
+        vor_ref = np.empty_like(vor_3d)
+        div_ref = np.empty_like(div_3d)
+        for k in range(nlev):
+            vk_s, dk_s = model_1l.uv_to_vordiv(u_ref[k : k + 1], v_ref[k : k + 1])
+            vor_ref[k] = vk_s[0]
+            div_ref[k] = dk_s[0]
+        rel_vor = float(np.linalg.norm(vor_3d - vor_ref) / np.linalg.norm(vor_ref))
+        rel_div = float(np.linalg.norm(div_3d - div_ref) / np.linalg.norm(div_ref))
+        assert rel_vor < 1e-13, f"K={nlev} uv_to_vordiv vor rel err {rel_vor:.3e}"
+        assert rel_div < 1e-13, f"K={nlev} uv_to_vordiv div rel err {rel_div:.3e}"
+
+        # Optional nullptr outputs on batched uv_to_vordiv for odd/even K
+        u_c = np.ascontiguousarray(u_ref, dtype=np.float64)
+        v_c = np.ascontiguousarray(v_ref, dtype=np.float64)
+        h = model._require_handle()
+        fn = model._lib.openlbm_uv_to_vordiv
+
+        div_only = np.full((nlev, model.nmodes), np.nan, dtype=np.float64)
+        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), None, div_only.ctypes.data_as(double_p)) == 0
+        rel_div_only = float(np.linalg.norm(div_only - div_ref) / np.linalg.norm(div_ref))
+        assert rel_div_only < 1e-13, f"K={nlev} div_only rel err {rel_div_only:.3e}"
+
+        vor_only = np.full((nlev, model.nmodes), np.nan, dtype=np.float64)
+        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), vor_only.ctypes.data_as(double_p), None) == 0
+        rel_vor_only = float(np.linalg.norm(vor_only - vor_ref) / np.linalg.norm(vor_ref))
+        assert rel_vor_only < 1e-13, f"K={nlev} vor_only rel err {rel_vor_only:.3e}"
+
+
