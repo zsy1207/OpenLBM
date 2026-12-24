@@ -130,14 +130,14 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     if (nlon_ <= 0 || !std::has_single_bit(static_cast<unsigned int>(nlon_))) {
         throw std::invalid_argument("nlon must be a positive power of 2");
     }
-    log2_nlon_ = std::countr_zero(static_cast<unsigned int>(nlon_));
+    const int log2_nlon = std::countr_zero(static_cast<unsigned int>(nlon_));
 
     // Bit-reversal and twiddle tables for radix-2 Cooley-Tukey FFT
     bitrev_.resize(static_cast<std::size_t>(nlon_));
     for (int i = 0; i < nlon_; ++i) {
         int rev = 0;
         int x = i;
-        for (int b = 0; b < log2_nlon_; ++b) {
+        for (int b = 0; b < log2_nlon; ++b) {
             rev = (rev << 1) | (x & 1);
             x >>= 1;
         }
@@ -157,22 +157,15 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     const double inv_a = 1.0 / grid_.radius;
     w_half_nh_.resize(static_cast<std::size_t>(nh_));
     w_vec_nh_.resize(static_cast<std::size_t>(nh_));
-    coslat_nh_.resize(static_cast<std::size_t>(nh_));
-    inv_cos_nh_.resize(static_cast<std::size_t>(nh_));
     inv_a_cos_nh_.resize(static_cast<std::size_t>(nh_));
-    inv_cos2_nh_.resize(static_cast<std::size_t>(nh_));
     for (int jh = 0; jh < nh_; ++jh) {
         const std::size_t jhu = static_cast<std::size_t>(jh);
         const int jn = nlat_ - 1 - jh;
         const double wh = 0.5 * grid_.weights[static_cast<std::size_t>(jn)];
-        const double c = grid_.coslat[static_cast<std::size_t>(jn)];
-        const double ic = 1.0 / c;
+        const double ic = 1.0 / grid_.coslat[static_cast<std::size_t>(jn)];
         w_half_nh_[jhu] = wh;
-        coslat_nh_[jhu] = c;
-        inv_cos_nh_[jhu] = ic;
         inv_a_cos_nh_[jhu] = inv_a * ic;
         w_vec_nh_[jhu] = wh * inv_a * ic;
-        inv_cos2_nh_[jhu] = grid_.inv_cos2[static_cast<std::size_t>(jn)];
     }
 
     // Mode offsets for even (n - m even) and odd (n - m odd) Legendre tables
@@ -208,7 +201,7 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     for (int jh = 0; jh < nh_; ++jh) {
         const int jn = nlat_ - 1 - jh;
         const double mu = grid_.mu[static_cast<std::size_t>(jn)];
-        const double cos_phi = coslat_nh_[static_cast<std::size_t>(jh)];
+        const double cos_phi = grid_.coslat[static_cast<std::size_t>(jn)];
 
         double pmm = 1.0;  // P_0^0 = 1
         for (int m = 0; m <= T_; ++m) {
@@ -1014,6 +1007,7 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
     }
 
     // Even-even block (i = 2*ie, j = 2*je)
+    const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
     for (int ie = 0; ie < ne; ++ie) {
         const double* Pi = Pe + static_cast<std::size_t>(ie) * nh;
         for (int je = ie; je < ne; ++je) {
@@ -1022,8 +1016,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
             for (int jh = 0; jh < nh; ++jh) {
                 s += g_sym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
             }
-            M_out[(2 * ie) * Nm + (2 * je)] = s;
-            M_out[(2 * je) * Nm + (2 * ie)] = s;
+            const std::size_t ri = 2 * static_cast<std::size_t>(ie);
+            const std::size_t rj = 2 * static_cast<std::size_t>(je);
+            M_out[ri * Nm_sz + rj] = s;
+            M_out[rj * Nm_sz + ri] = s;
         }
     }
 
@@ -1036,8 +1032,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
             for (int jh = 0; jh < nh; ++jh) {
                 s += g_sym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
             }
-            M_out[(2 * io + 1) * Nm + (2 * jo + 1)] = s;
-            M_out[(2 * jo + 1) * Nm + (2 * io + 1)] = s;
+            const std::size_t ri = 2 * static_cast<std::size_t>(io) + 1;
+            const std::size_t rj = 2 * static_cast<std::size_t>(jo) + 1;
+            M_out[ri * Nm_sz + rj] = s;
+            M_out[rj * Nm_sz + ri] = s;
         }
     }
 
@@ -1050,8 +1048,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
             for (int jh = 0; jh < nh; ++jh) {
                 s += g_asym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
             }
-            M_out[(2 * ie) * Nm + (2 * jo + 1)] = s;
-            M_out[(2 * jo + 1) * Nm + (2 * ie)] = s;
+            const std::size_t ri = 2 * static_cast<std::size_t>(ie);
+            const std::size_t rj = 2 * static_cast<std::size_t>(jo) + 1;
+            M_out[ri * Nm_sz + rj] = s;
+            M_out[rj * Nm_sz + ri] = s;
         }
     }
 }
@@ -1064,8 +1064,7 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         + vbytes(bitrev_) + vbytes(twiddle_re_) + vbytes(twiddle_im_)
         + vbytes(even_offset_) + vbytes(odd_offset_) + vbytes(even_count_) + vbytes(odd_count_)
         + vbytes(P_even_) + vbytes(P_odd_) + vbytes(H_even_) + vbytes(H_odd_)
-        + vbytes(w_half_nh_) + vbytes(w_vec_nh_) + vbytes(coslat_nh_)
-        + vbytes(inv_cos_nh_) + vbytes(inv_a_cos_nh_) + vbytes(inv_cos2_nh_);
+        + vbytes(w_half_nh_) + vbytes(w_vec_nh_) + vbytes(inv_a_cos_nh_);
     for (const auto& sc : scratch_) {
         bytes += sizeof(ThreadScratch)
             + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)
