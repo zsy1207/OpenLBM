@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import math
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .io import is_grib_path, read_grib, read_netcdf, write_grib, write_netcdf
-from .model import DryLBM
+from .model import DryLBM, _INT32_MAX
 
 
 def _positive_finite_float(value: str) -> float:
@@ -22,6 +22,21 @@ def _positive_finite_float(value: str) -> float:
     if not math.isfinite(val) or val <= 0.0:
         raise argparse.ArgumentTypeError(f"must be a finite positive number, got {value!r}")
     return val
+
+
+def _c_int_range(min_value: int, max_value: int = _INT32_MAX) -> Callable[[str], int]:
+    def _parse(value: str) -> int:
+        try:
+            val = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+        if val < min_value or val > max_value:
+            raise argparse.ArgumentTypeError(
+                f"must be an integer in [{min_value}, {max_value}], got {value!r}"
+            )
+        return val
+
+    return _parse
 
 
 def _read_any(path: Path):
@@ -194,8 +209,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Convergence residual norm for --tol (default: energy_scaled; use unscaled for legacy Euclidean 2-norm)",
     )
     p_solve.add_argument("--tol", type=_positive_finite_float, default=1e-8)
-    p_solve.add_argument("--max-iter", type=int, default=200)
-    p_solve.add_argument("--restart", type=int, default=30, help="GMRES Krylov restart size")
+    p_solve.add_argument("--max-iter", type=_c_int_range(1), default=200)
+    p_solve.add_argument("--restart", type=_c_int_range(1), default=30, help="GMRES Krylov restart size")
     p_solve.add_argument(
         "--allow-nonconverged",
         action="store_true",
@@ -206,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
     _add_model_run_args(p_int)
     p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
-    p_int.add_argument("--nsteps", type=int, default=48, help="Number of time steps")
+    p_int.add_argument("--nsteps", type=_c_int_range(0), default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
 
     p_conv = sub.add_parser("convert", help="Convert between NetCDF4 and GRIB2")

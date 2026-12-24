@@ -70,7 +70,7 @@ double cgs2_orthogonalize(
     double* __restrict__ dh_tmp,
     std::size_t N
 ) noexcept {
-    const std::size_t nblk = (N + kBasisTileSize - 1) / kBasisTileSize;
+    const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
     double* __restrict__ wp = w.data();
     const double w_norm0 = norm2(wp, N);
 
@@ -83,8 +83,8 @@ double cgs2_orthogonalize(
         }
         // Pass 1 update: w -= sum_{i=0}^j h_col[i] * V[i]
         #pragma omp for schedule(static)
-        for (std::size_t blk = 0; blk < nblk; ++blk) {
-            update_basis_tile<true>(V, h_col, j + 1, wp, blk, N);
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            update_basis_tile<true>(V, h_col, j + 1, wp, static_cast<std::size_t>(blk), N);
         }
     }
 
@@ -100,8 +100,8 @@ double cgs2_orthogonalize(
                 h_col[i] += dh;
             }
             #pragma omp for schedule(static)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                update_basis_tile<true>(V, dh_tmp, j + 1, wp, blk, N);
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                update_basis_tile<true>(V, dh_tmp, j + 1, wp, static_cast<std::size_t>(blk), N);
             }
         }
         w_norm1 = norm2(wp, N);
@@ -492,11 +492,11 @@ void solve_gmres(
         const int j_arn = std::min(j, m_arnoldi);
         std::fill(w.begin(), w.end(), 0.0);
         {
-            const std::size_t nblk = (N + kBasisTileSize - 1) / kBasisTileSize;
+            const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
             double* __restrict__ wp = w.data();
             #pragma omp parallel for schedule(static) if (j_arn >= 4)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                update_basis_tile<false>(V, y_sol.data(), j_arn, wp, blk, N);
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                update_basis_tile<false>(V, y_sol.data(), j_arn, wp, static_cast<std::size_t>(blk), N);
             }
         }
         eq.unscale(w.data(), u_tmp.data(), N);
@@ -607,11 +607,12 @@ void solve_bicgstab(
     double abs_res = use_unscaled ? b_norm : b_sc_norm;
     double rel_res = 1.0;
 
-    for (iter = 1; iter <= max_iter; ++iter) {
+    for (int k = 1; k <= max_iter; ++k) {
+        iter = k;
         const double rho_new = dot(r_hat.data(), r.data(), N);
         if (std::abs(rho_new) < 1e-300) break;
 
-        if (iter == 1) {
+        if (k == 1) {
             p = r;
         } else {
             const double beta = (rho_new / rho) * (alpha / omega);
@@ -630,12 +631,11 @@ void solve_bicgstab(
         for (std::size_t i = 0; i < N; ++i) {
             s[i] = r[i] - alpha * v[i];
         }
+        axpy(alpha, y.data(), x_spec, N);
         if (norm2(s.data(), N) / b_sc_norm <= trigger_tol) {
-            for (std::size_t i = 0; i < N; ++i) t[i] = x_spec[i] + alpha * y[i];
             if (eval_true_residual(
-                    eq, op, t.data(), b.data(), b_norm, b_sc_norm, tol, use_unscaled,
+                    eq, op, x_spec, b.data(), b_norm, b_sc_norm, tol, use_unscaled,
                     u_tmp.data(), u_tmp.data(), use_unscaled ? nullptr : z.data(), N, matvecs, abs_res, rel_res)) {
-                std::copy(t.begin(), t.end(), x_spec);
                 converged = 1;
                 break;
             }
@@ -648,7 +648,7 @@ void solve_bicgstab(
         omega = dot(t.data(), s.data(), N) / tt;
 
         for (std::size_t i = 0; i < N; ++i) {
-            x_spec[i] += alpha * y[i] + omega * z[i];
+            x_spec[i] += omega * z[i];
             r[i] = s[i] - omega * t[i];
         }
 
