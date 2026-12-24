@@ -63,14 +63,15 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 41, (
-        f"Expected 41 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 42, (
+        f"Expected 42 C API declarations, found {len(all_decls)}: {all_decls}"
     )
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
         "openlbm_create_v2",
         "openlbm_get_vertical_grid",
+        "openlbm_get_hdiff_momentum_mode",
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
         "openlbm_truncate_basic_state",
@@ -604,6 +605,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
         "openlbm_default_config_v2",
         "openlbm_create_v2",
         "openlbm_get_vertical_grid",
+        "openlbm_get_hdiff_momentum_mode",
     }
 
     class _LegacyV1CDLL:
@@ -623,6 +625,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
     wrapper = core.OpenLBMLib(so_path)
     assert wrapper.has_config_v2 is False
     assert wrapper.has_vertical_grid is False
+    assert wrapper.has_hdiff_momentum_mode is False
 
 
 def test_drylbm_fallback_with_v01_library_without_v2_symbols(
@@ -630,11 +633,12 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
 ) -> None:
     """DryLBM falls back to v0.1 openlbm_create for LEGACY_MIDPOINT and rejects V2-only requests."""
     import numpy as np
-    from openlbm import DryLBM, VerticalScheme
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
 
     real_core = core.get_lib()
     assert real_core.has_config_v2 is True
     assert real_core.has_vertical_grid is True
+    assert real_core.has_hdiff_momentum_mode is True
 
     # Reference legacy midpoint vertical grid from the native library
     with DryLBM(truncation=7, nlev=20, vertical_scheme=VerticalScheme.LEGACY_MIDPOINT) as ref:
@@ -647,6 +651,7 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
         "openlbm_default_config_v2",
         "openlbm_create_v2",
         "openlbm_get_vertical_grid",
+        "openlbm_get_hdiff_momentum_mode",
     }
 
     class _LegacyLibProxy:
@@ -663,9 +668,11 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     fake_legacy_core.lib = _LegacyLibProxy(real_core.lib)
     fake_legacy_core.has_config_v2 = False
     fake_legacy_core.has_vertical_grid = False
+    fake_legacy_core.has_hdiff_momentum_mode = False
     fake_legacy_core._bind()
     assert fake_legacy_core.has_config_v2 is False
     assert fake_legacy_core.has_vertical_grid is False
+    assert fake_legacy_core.has_hdiff_momentum_mode is False
 
     import openlbm.model as model_mod
 
@@ -685,9 +692,16 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
             vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
         )
 
-    # Explicit LEGACY_MIDPOINT without custom sigma_half works end-to-end via v0.1 openlbm_create
-    with DryLBM(truncation=7, nlev=20, vertical_scheme=VerticalScheme.LEGACY_MIDPOINT) as m_old:
+    # Explicit LEGACY_MIDPOINT + LEGACY hdiff without custom sigma_half works end-to-end via v0.1
+    # openlbm_create
+    with DryLBM(
+        truncation=7,
+        nlev=20,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as m_old:
         assert m_old.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+        assert m_old.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
         assert np.max(np.abs(m_old.sigma_half - ref_sigma_half)) < 1e-14
         assert np.max(np.abs(m_old.dsigma - ref_dsigma)) < 1e-14
         assert np.max(np.abs(m_old.hydro_G - ref_hydro_g)) < 1e-13
@@ -714,3 +728,349 @@ def test_pyproject_configures_windows_delvewheel_repair() -> None:
     assert "--analyze-existing" in repair_cmd
     assert "{dest_dir}" in repair_cmd
     assert "{wheel}" in repair_cmd
+
+
+def test_openlbmlib_feature_detects_missing_v2_symbols_and_falls_back_for_legacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Older v0.1 shared libraries without V2 symbols bind cleanly and support LEGACY fallback."""
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+
+    so_path = _touch_with_mtime(tmp_path / "libopenlbm.so", 1_000_000_000)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    class _V1OnlyCDLL:
+        def __getattr__(self, name: str) -> object:
+            if name in (
+                "openlbm_default_config_v2",
+                "openlbm_create_v2",
+                "openlbm_get_hdiff_momentum_mode",
+            ):
+                raise AttributeError(name)
+            fn = MagicMock(name=name)
+            setattr(self, name, fn)
+            return fn
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: _V1OnlyCDLL())
+    wrapper = core.OpenLBMLib(so_path)
+    assert wrapper.has_config_v2 is False
+    assert wrapper.has_hdiff_momentum_mode is False
+
+    # Simulate a live library without V2 symbols: SHIFTED raises RuntimeError, LEGACY +
+    # LEGACY_MIDPOINT falls back to v0.1
+    real_core = core.get_lib()
+    monkeypatch.setattr(real_core, "has_config_v2", False)
+    monkeypatch.setattr(real_core, "has_hdiff_momentum_mode", False)
+    with pytest.raises(RuntimeError, match="openlbm_create_v2"):
+        DryLBM(
+            truncation=4,
+            nlev=2,
+            vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        )
+
+    with DryLBM(
+        truncation=4,
+        nlev=2,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as model:
+        assert model.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert model.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+        assert model.truncation == 4
+        assert model.nlev == 2
+
+
+def test_drylbm_compat_with_old_160_byte_v2_library(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Faithful proxy of the released 160-byte #34 V2 library without hdiff_momentum_mode.
+
+    The older #34 library exports openlbm_default_config_v2 / openlbm_create_v2 /
+    openlbm_get_vertical_grid, lacks openlbm_get_hdiff_momentum_mode, rejects
+    non-zero trailing bytes past its 160-byte struct, and silently accepts
+    all-zero trailing bytes while always applying LEGACY momentum hyper-diffusion.
+    """
+    import numpy as np
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+
+    real_core = core.get_lib()
+    real_lib = real_core.lib
+    legacy_v2_size = core.OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert legacy_v2_size == 160
+        assert ctypes.sizeof(core.OpenLBMConfigV2) == 168
+
+    class _Old160ByteV2Proxy:
+        """Proxy faithfully modeling the released 160-byte #34 V2 native library."""
+
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            self.default_v2_sizes: list[int] = []
+            self.create_v2_sizes: list[int] = []
+            self._last_create_err: bytes = b""
+
+            class _CallableSlot:
+                def __init__(self, fn) -> None:
+                    self._fn = fn
+                    self.argtypes = None
+                    self.restype = None
+
+                def __call__(self, *args):
+                    return self._fn(*args)
+
+            self.openlbm_default_config_v2 = _CallableSlot(self._default_config_v2)
+            self.openlbm_create_v2 = _CallableSlot(self._create_v2)
+            self.openlbm_last_error = _CallableSlot(self._last_error)
+
+        def _default_config_v2(self, cfg_ref, struct_size: int, truncation: int, nlev: int) -> int:
+            self.default_v2_sizes.append(int(struct_size))
+            self._last_create_err = b""
+            # Real #34 library zeroes struct_size bytes and populates through allow_aliased_grid
+            return int(
+                self._wrapped.openlbm_default_config_v2(cfg_ref, struct_size, truncation, nlev)
+            )
+
+        def _create_v2(self, cfg_ref):
+            cfg = cfg_ref._obj
+            self.create_v2_sizes.append(int(cfg.struct_size))
+            self._last_create_err = b""
+            # Exact #34 tail check: reject non-zero bytes past 160-byte prefix
+            if cfg.struct_size > legacy_v2_size:
+                raw = bytes(cfg)
+                if any(b != 0 for b in raw[legacy_v2_size : cfg.struct_size]):
+                    self._last_create_err = (
+                        b"unsupported non-zero trailing fields in OpenLBMConfigV2"
+                    )
+                    return None
+            # Old #34 library ignores unknown trailing zero bytes and always applies LEGACY hdiff
+            forwarded = core.OpenLBMConfigV2()
+            ctypes.memmove(
+                ctypes.byref(forwarded), ctypes.byref(cfg), min(cfg.struct_size, legacy_v2_size)
+            )
+            forwarded.struct_size = ctypes.sizeof(core.OpenLBMConfigV2)
+            forwarded.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
+            return self._wrapped.openlbm_create_v2(ctypes.byref(forwarded))
+
+        def _last_error(self, handle):
+            if not handle and self._last_create_err:
+                return self._last_create_err
+            return self._wrapped.openlbm_last_error(handle)
+
+        def __getattr__(self, name: str) -> object:
+            if name == "openlbm_get_hdiff_momentum_mode":
+                raise AttributeError(f"function '{name}' not found")
+            return getattr(self._wrapped, name)
+
+    proxy_lib = _Old160ByteV2Proxy(real_lib)
+
+    # First verify the proxy itself reproduces the exact #34 168-byte incompatibility:
+    # - 168-byte LEGACY=1 is rejected as non-zero trailing bytes
+    cfg_168_leg = core.OpenLBMConfigV2()
+    assert (
+        proxy_lib.openlbm_default_config_v2(
+            ctypes.byref(cfg_168_leg), ctypes.sizeof(cfg_168_leg), 1, 2
+        )
+        == 0
+    )
+    cfg_168_leg.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
+    assert proxy_lib.openlbm_create_v2(ctypes.byref(cfg_168_leg)) is None
+    assert b"trailing" in proxy_lib.openlbm_last_error(None)
+    proxy_lib.default_v2_sizes.clear()
+    proxy_lib.create_v2_sizes.clear()
+
+    fake_160_core = object.__new__(core.OpenLBMLib)
+    fake_160_core.path = real_core.path
+    fake_160_core.lib = proxy_lib
+    fake_160_core.has_config_v2 = False
+    fake_160_core.has_vertical_grid = False
+    fake_160_core.has_hdiff_momentum_mode = False
+    fake_160_core._bind()
+    assert fake_160_core.has_config_v2 is True
+    assert fake_160_core.has_vertical_grid is True
+    assert fake_160_core.has_hdiff_momentum_mode is False
+
+    import openlbm.model as model_mod
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: fake_160_core)
+
+    # 1. SHIFTED (default and explicit) must fail fast requiring an upgraded library,
+    #    never silently calling openlbm_create_v2 on the old 160-byte library.
+    with pytest.raises(RuntimeError, match="openlbm_get_hdiff_momentum_mode"):
+        DryLBM(truncation=1, nlev=2)
+    with pytest.raises(RuntimeError, match="openlbm_get_hdiff_momentum_mode"):
+        DryLBM(
+            truncation=7,
+            nlev=5,
+            vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        )
+    assert proxy_lib.create_v2_sizes == []
+
+    # 2. LEGACY sends the 160-byte prefix and preserves Simmons-Burridge L20 vertical scheme
+    with DryLBM(
+        truncation=7,
+        nlev=20,
+        vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as m_sb:
+        assert m_sb.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert m_sb.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+        assert abs(float(m_sb.dsigma[-1]) - 0.02) < 1e-12
+    assert proxy_lib.default_v2_sizes[-1] == legacy_v2_size
+    assert proxy_lib.create_v2_sizes[-1] == legacy_v2_size
+
+    # 3. LEGACY preserves custom sigma_half and LEGACY_MIDPOINT vertical scheme
+    sigma3 = np.array([0.85, 0.50, 0.15], dtype=np.float64)
+    sh3 = np.array([1.0, 0.70, 0.30, 0.0], dtype=np.float64)
+    with DryLBM(
+        truncation=7,
+        nlev=3,
+        sigma=sigma3,
+        sigma_half=sh3,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as m_custom:
+        assert m_custom.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert m_custom.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+        assert np.allclose(m_custom.sigma_half, sh3, atol=1e-12)
+    assert proxy_lib.default_v2_sizes[-1] == legacy_v2_size
+    assert proxy_lib.create_v2_sizes[-1] == legacy_v2_size
+
+    # 4. LEGACY on T=1, L=2 actually applies v0.1 unshifted momentum damping (rate = 1 / efold)
+    efold_sec = 86400.0
+    zeros = np.zeros(2, dtype=np.float64)
+    with DryLBM(
+        truncation=1,
+        nlev=2,
+        hdiff_order=2,
+        hdiff_efold_sec=efold_sec,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        rayleigh_vor=zeros,
+        rayleigh_div=zeros,
+        newtonian_T=zeros,
+        pi_damping=0.0,
+    ) as m_t1:
+        x = np.zeros(m_t1.state_size, dtype=np.float64)
+        vor_idx = 1
+        div_idx = m_t1.nlev * m_t1.nmodes + 1
+        x[vor_idx] = 1.0
+        vor_rate = -float(m_t1.apply_operator(x)[vor_idx])
+        x[vor_idx] = 0.0
+        x[div_idx] = 1.0
+        div_rate = -float(m_t1.apply_operator(x)[div_idx])
+        assert abs(vor_rate - 1.0 / efold_sec) < 1e-15
+        assert abs(div_rate - 1.0 / efold_sec) < 1e-15
+    assert proxy_lib.default_v2_sizes[-1] == legacy_v2_size
+    assert proxy_lib.create_v2_sizes[-1] == legacy_v2_size
+
+
+def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
+    """Old V2 C callers (base prefix or #34 160-byte prefix) on the new native library
+    omit hdiff_momentum_mode and must default to LEGACY (preserving prior scientific results),
+    verified via both openlbm_get_hdiff_momentum_mode and physical T=1 momentum damping.
+    """
+    import numpy as np
+    from openlbm import HdiffMomentumMode
+
+    real_core = core.get_lib()
+    lib = real_core.lib
+    assert real_core.has_config_v2 is True
+    assert real_core.has_hdiff_momentum_mode is True
+
+    # Base V2 prefix (up through num_threads) and #34 160-byte prefix (up through
+    # allow_aliased_grid)
+    base_fields = []
+    for name, ctype in core.OpenLBMConfigV2._fields_:
+        base_fields.append((name, ctype))
+        if name == "num_threads":
+            break
+
+    class _BaseV2Prefix(ctypes.Structure):
+        _fields_ = base_fields
+
+    base_size = ctypes.sizeof(_BaseV2Prefix)
+    coord160_size = core.OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+    full_size = ctypes.sizeof(core.OpenLBMConfigV2)
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert base_size == 144
+        assert coord160_size == 160
+        assert full_size == 168
+
+    efold_sec = 86400.0
+    expected_rate = 1.0 / efold_sec
+    zeros = np.zeros(2, dtype=np.float64)
+    zeros_p = zeros.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    def _measure_t1_rates(handle: int) -> tuple[float, float, float]:
+        nlev = lib.openlbm_get_nlev(handle)
+        nmodes = lib.openlbm_get_nmodes(handle)
+        state_size = lib.openlbm_get_state_size(handle)
+        x = np.zeros(state_size, dtype=np.float64)
+        y = np.zeros(state_size, dtype=np.float64)
+        xp = x.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        yp = y.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        vor_idx = 1
+        div_idx = nlev * nmodes + 1
+        T_idx = 2 * nlev * nmodes + 1
+
+        x[vor_idx] = 1.0
+        assert lib.openlbm_apply_operator(handle, xp, yp) == 0
+        vor_rate = -float(y[vor_idx])
+        x[vor_idx] = 0.0
+
+        x[div_idx] = 1.0
+        assert lib.openlbm_apply_operator(handle, xp, yp) == 0
+        div_rate = -float(y[div_idx])
+        x[div_idx] = 0.0
+
+        x[T_idx] = 1.0
+        assert lib.openlbm_apply_operator(handle, xp, yp) == 0
+        T_rate = -float(y[T_idx])
+        return vor_rate, div_rate, T_rate
+
+    for prefix_size in (base_size, coord160_size):
+        cfg = core.OpenLBMConfigV2()
+        assert lib.openlbm_default_config_v2(ctypes.byref(cfg), prefix_size, 1, 2) == 0
+        assert cfg.struct_size == prefix_size
+        cfg.hdiff_order = 2
+        cfg.hdiff_efold_sec = efold_sec
+        cfg.rayleigh_vor = zeros_p
+        cfg.rayleigh_div = zeros_p
+        cfg.newtonian_T = zeros_p
+        cfg.pi_damping = 0.0
+
+        handle = lib.openlbm_create_v2(ctypes.byref(cfg))
+        assert handle
+        try:
+            assert lib.openlbm_get_hdiff_momentum_mode(handle) == int(HdiffMomentumMode.LEGACY)
+            vor_rate, div_rate, T_rate = _measure_t1_rates(handle)
+            assert abs(vor_rate - expected_rate) < 1e-15
+            assert abs(div_rate - expected_rate) < 1e-15
+            assert abs(T_rate - expected_rate) < 1e-15
+        finally:
+            lib.openlbm_destroy(handle)
+
+    # Contrast: full 168-byte V2 config initialized by new callers defaults to SHIFTED
+    cfg_full = core.OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_full), full_size, 1, 2) == 0
+    assert cfg_full.struct_size == full_size
+    assert cfg_full.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
+    cfg_full.hdiff_order = 2
+    cfg_full.hdiff_efold_sec = efold_sec
+    cfg_full.rayleigh_vor = zeros_p
+    cfg_full.rayleigh_div = zeros_p
+    cfg_full.newtonian_T = zeros_p
+    cfg_full.pi_damping = 0.0
+
+    handle_full = lib.openlbm_create_v2(ctypes.byref(cfg_full))
+    assert handle_full
+    try:
+        assert lib.openlbm_get_hdiff_momentum_mode(handle_full) == int(HdiffMomentumMode.SHIFTED)
+        vor_rate, div_rate, T_rate = _measure_t1_rates(handle_full)
+        assert abs(vor_rate) < 1e-15
+        assert abs(div_rate) < 1e-15
+        assert abs(T_rate - expected_rate) < 1e-15
+    finally:
+        lib.openlbm_destroy(handle_full)

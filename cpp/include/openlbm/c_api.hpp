@@ -35,10 +35,36 @@ enum OpenLBMVerticalScheme {
 };
 
 /**
+ * Momentum (vorticity/divergence) horizontal hyper-diffusion convention.
+ *
+ * Migration policy (v0.1 -> current):
+ * - OPENLBM_HDIFF_MOMENTUM_SHIFTED (0, default): Subtracts the n = 1 solid-body
+ *   rotation eigenvalue (2/a^2)^p from vorticity and divergence hyper-diffusion
+ *   so solid-body rotation (n = 1) is undamped by horizontal hyper-diffusion
+ *   and the hyper-diffusion contribution conserves global angular momentum
+ *   (other damping such as Rayleigh friction or external forcing can still
+ *   alter angular momentum; in the T = 1 limit, momentum hyper-diffusion is
+ *   identically zero).
+ * - OPENLBM_HDIFF_MOMENTUM_LEGACY (1): Restores the v0.1 unshifted power law
+ *   -nu * (n(n+1)/a^2)^p for vorticity and divergence (matching scalar T across
+ *   all n = 1..T, including non-zero n = 1 damping at T = 1). Existing
+ *   configurations requiring exact v0.1 divergence/vorticity damping should
+ *   explicitly select OPENLBM_HDIFF_MOMENTUM_LEGACY.
+ */
+enum OpenLBMHdiffMomentumMode {
+    OPENLBM_HDIFF_MOMENTUM_SHIFTED = 0,
+    OPENLBM_HDIFF_MOMENTUM_LEGACY = 1
+};
+
+/**
  * v0.1 model configuration passed to openlbm_create().
  * Kept binary-compatible with v0.1 (128 bytes on LP64 / x86-64).
- * For new features (custom sigma_half, vertical_scheme selection, and
- * Simmons-Burridge defaults), use OpenLBMConfigV2 with openlbm_create_v2().
+ * Always initialize via openlbm_default_config() first so defaults are populated.
+ * openlbm_create() preserves v0.1 legacy behavior (legacy midpoint vertical
+ * discretization and legacy unshifted momentum hyper-diffusion). For new features
+ * (custom sigma_half, vertical_scheme selection, Simmons-Burridge defaults, and
+ * solid-body-preserving shifted/configurable hdiff_momentum_mode), use
+ * OpenLBMConfigV2 with openlbm_create_v2().
  */
 typedef struct OpenLBMConfig {
     int truncation;      /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
@@ -74,9 +100,9 @@ typedef struct OpenLBMConfig {
 
 /**
  * Versioned, prefix-sized, append-only model configuration passed to openlbm_create_v2().
- * Coordinated as a single V2 layout across PR #34 (sigma_half, vertical_scheme)
- * and PR #35 (allow_aliased_grid). New V2 fields may only be appended at the end
- * with zero representing the default/unused value.
+ * Coordinated as a single V2 layout across PR #34 (sigma_half, vertical_scheme),
+ * PR #35 (allow_aliased_grid), and PR #30 (hdiff_momentum_mode). New V2 fields may
+ * only be appended at the end with zero representing the default/unused value.
  * Always initialize via openlbm_default_config_v2(cfg, sizeof(*cfg), truncation, nlev)
  * so struct_size, abi_version, and defaults are populated.
  */
@@ -98,8 +124,16 @@ typedef struct OpenLBMConfigV2 {
     double cp;      /* Specific heat at const p [J kg^-1 K^-1], default 1004.64 */
     double p_ref;   /* Reference surface pressure [Pa], default 100000.0 */
 
-    /* Linear damping and hyper-diffusion */
-    int hdiff_order; /* Hyper-diffusion order p in -nu * (n(n+1)/a^2)^p, default 2 (nabla^4) */
+    /* Linear damping and hyper-diffusion
+     * Scalar temperature always uses the unshifted form -nu_T * (n(n+1)/a^2)^p,
+     * normalized to 1/hdiff_efold_sec at n = T (T >= 1).
+     * Momentum (vor/div) convention is controlled by hdiff_momentum_mode:
+     * - OPENLBM_HDIFF_MOMENTUM_SHIFTED (0, default): solid-body-preserving
+     *   -nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p) for n >= 2 (zero for n = 0, 1;
+     *   identically 0 at T = 1).
+     * - OPENLBM_HDIFF_MOMENTUM_LEGACY (1): v0.1 unshifted power law
+     *   -nu * (n(n+1)/a^2)^p for n = 1..T (identical to scalar T). */
+    int hdiff_order;        /* Hyper-diffusion order p (default 2, nabla^4) */
     double hdiff_efold_sec; /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
     const double*
         rayleigh_vor; /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
@@ -114,16 +148,22 @@ typedef struct OpenLBMConfigV2 {
     /* Append-only V2 extension fields (zero = default) */
     const double*
         sigma_half; /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
-    int vertical_scheme;    /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
-    int allow_aliased_grid; /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased
-                               grid */
+    int vertical_scheme;     /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
+    int allow_aliased_grid;  /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased
+                                grid */
+    int hdiff_momentum_mode; /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 =
+                                LEGACY (v0.1 unshifted; default when field is absent in older V2
+                                prefixes) */
 } OpenLBMConfigV2;
 
 /**
  * Minimum valid struct_size for OpenLBMConfigV2 (base fields up through num_threads).
  * Callers built against older or newer append-only V2 headers pass sizeof(*cfg);
- * omitted trailing fields take their V2 defaults, and unknown non-zero trailing
- * bytes beyond sizeof(OpenLBMConfigV2) are rejected.
+ * omitted trailing fields preserve older-client compatibility defaults (notably
+ * OPENLBM_HDIFF_MOMENTUM_LEGACY when hdiff_momentum_mode is absent), while full
+ * 168-byte configs initialized via openlbm_default_config_v2() default to
+ * OPENLBM_HDIFF_MOMENTUM_SHIFTED. Unknown non-zero trailing bytes beyond
+ * sizeof(OpenLBMConfigV2) are rejected.
  */
 #define OPENLBM_CONFIG_V2_MIN_SIZE (offsetof(OpenLBMConfigV2, num_threads) + sizeof(int))
 
@@ -168,14 +208,16 @@ typedef struct OpenLBMSolveInfoEx {
 OPENLBM_API void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev);
 
 /**
- * Create a dry-LBM handle using the v0.1 ABI configuration (preserves v0.1
- * legacy midpoint vertical discretization). Returns NULL on invalid configuration.
+ * Create a dry-LBM handle using the frozen v0.1 ABI configuration (preserves v0.1
+ * legacy midpoint vertical discretization and legacy unshifted momentum
+ * hyper-diffusion). Returns NULL on invalid configuration.
  */
 OPENLBM_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 
 /**
  * Populate a versioned/sized v2 config with standard dry-LBM defaults
- * (including Simmons-Burridge vertical discretization) for given (truncation, nlev).
+ * (including Simmons-Burridge vertical discretization and
+ * OPENLBM_HDIFF_MOMENTUM_SHIFTED) for given (truncation, nlev).
  * Zeroes all struct_size bytes and populates all fields fitting within struct_size.
  * Returns 0 on success, -1 if cfg is NULL or struct_size < OPENLBM_CONFIG_V2_MIN_SIZE.
  */
@@ -196,7 +238,8 @@ OPENLBM_API void openlbm_destroy(OpenLBMHandle* handle);
 /**
  * Return last error message for this handle (empty string if none).
  * When handle is NULL, returns the thread-local error from the most recent
- * failed openlbm_create() call on the calling thread, or "null handle" if none.
+ * failed openlbm_create() / openlbm_create_v2() call on the calling thread,
+ * or "null handle" if none.
  */
 OPENLBM_API const char* openlbm_last_error(const OpenLBMHandle* handle);
 
@@ -246,6 +289,16 @@ OPENLBM_API int openlbm_get_grid(const OpenLBMHandle* handle, double* lat_deg, d
  */
 OPENLBM_API int openlbm_get_vertical_grid(const OpenLBMHandle* handle, double* sigma_half,
                                           double* dsigma, double* hydro_G, double* omega_W);
+
+/**
+ * Return the active momentum hyper-diffusion mode for this handle
+ * (OPENLBM_HDIFF_MOMENTUM_SHIFTED = 0 or OPENLBM_HDIFF_MOMENTUM_LEGACY = 1),
+ * or -1 if handle is NULL.
+ * Exporting this symbol also advertises native support for
+ * OpenLBMConfigV2.hdiff_momentum_mode (distinguishing 168-byte V2 libraries
+ * from older 160-byte #34 V2 libraries).
+ */
+OPENLBM_API int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* handle);
 
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */
 OPENLBM_API int openlbm_get_damping_profiles(const OpenLBMHandle* handle, double* rayleigh_vor,

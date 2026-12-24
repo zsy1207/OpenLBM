@@ -2,6 +2,7 @@
 
 from .core import (
     OPENLBM_CONFIG_V2_ABI_VERSION,
+    HdiffMomentumMode,
     OpenLBMConfig,
     OpenLBMConfigV2,
     OpenLBMLib,
@@ -20,6 +21,7 @@ __version__ = "0.1.0"
 __all__ = [
     "OPENLBM_CONFIG_V2_ABI_VERSION",
     "DryLBM",
+    "HdiffMomentumMode",
     "OpenLBMConfig",
     "OpenLBMConfigV2",
     "OpenLBMLib",
