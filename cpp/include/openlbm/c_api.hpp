@@ -28,6 +28,12 @@ enum OpenLBMTimeScheme {
     OPENLBM_SCHEME_RK4           = 1   /* Explicit 4th-order Runge-Kutta */
 };
 
+/** Vertical sigma-coordinate discretization scheme selection. */
+enum OpenLBMVerticalScheme {
+    OPENLBM_VERTICAL_SIMMONS_BURRIDGE = 0,  /* Simmons & Burridge (1981) Eq. (3.11) (default) */
+    OPENLBM_VERTICAL_LEGACY_MIDPOINT  = 1   /* Legacy arithmetic midpoint + ln(sh_bot / s_full) */
+};
+
 /**
  * Momentum (vorticity/divergence) horizontal hyper-diffusion convention.
  *
@@ -51,10 +57,11 @@ enum OpenLBMHdiffMomentumMode {
  * v0.1 model configuration passed to openlbm_create().
  * Kept binary-compatible with v0.1 (128 bytes on LP64 / x86-64).
  * Always initialize via openlbm_default_config() first so defaults are populated.
- * openlbm_create() preserves v0.1 legacy momentum hyper-diffusion behavior
- * (OPENLBM_HDIFF_MOMENTUM_LEGACY). For solid-body-preserving shifted momentum
- * hyper-diffusion (default in V2) and explicit hdiff_momentum_mode selection,
- * use OpenLBMConfigV2 with openlbm_create_v2().
+ * openlbm_create() preserves v0.1 legacy behavior (legacy midpoint vertical
+ * discretization and legacy unshifted momentum hyper-diffusion). For new features
+ * (custom sigma_half, vertical_scheme selection, Simmons-Burridge defaults, and
+ * solid-body-preserving shifted/configurable hdiff_momentum_mode), use
+ * OpenLBMConfigV2 with openlbm_create_v2().
  */
 typedef struct OpenLBMConfig {
     int truncation;              /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
@@ -129,9 +136,9 @@ typedef struct OpenLBMConfigV2 {
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
 
     /* Append-only V2 extension fields (zero = default) */
-    const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto (#34) */
-    int vertical_scheme;         /* Vertical discretization scheme (0 = default; #34) */
-    int allow_aliased_grid;      /* 0 = default grid policy, 1 = allow linear/aliased grid (#35) */
+    const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
+    int vertical_scheme;         /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
+    int allow_aliased_grid;      /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased grid */
     int hdiff_momentum_mode;     /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (default), 1 = LEGACY (v0.1 unshifted) */
 } OpenLBMConfigV2;
 
@@ -162,13 +169,15 @@ OPENLBM_API void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int 
 
 /**
  * Create a dry-LBM handle using the frozen v0.1 ABI configuration (preserves v0.1
- * legacy unshifted momentum hyper-diffusion). Returns NULL on invalid configuration.
+ * legacy midpoint vertical discretization and legacy unshifted momentum
+ * hyper-diffusion). Returns NULL on invalid configuration.
  */
 OPENLBM_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 
 /**
  * Populate a versioned/sized v2 config with standard dry-LBM defaults
- * (including OPENLBM_HDIFF_MOMENTUM_SHIFTED) for given (truncation, nlev).
+ * (including Simmons-Burridge vertical discretization and
+ * OPENLBM_HDIFF_MOMENTUM_SHIFTED) for given (truncation, nlev).
  * Zeroes all struct_size bytes and populates all fields fitting within struct_size.
  * Returns 0 on success, -1 if cfg is NULL or struct_size < OPENLBM_CONFIG_V2_MIN_SIZE.
  */
@@ -232,6 +241,21 @@ OPENLBM_API int openlbm_get_grid(
     double* lon_deg,
     double* gauss_weights,
     double* sigma
+);
+
+/**
+ * Copy vertical discretization arrays into caller-provided buffers (any pointer may be NULL):
+ * - sigma_half[nlev + 1]: Half-level sigma interfaces in user orientation
+ * - dsigma[nlev]: Layer mass thicknesses in user level order (sum = 1.0)
+ * - hydro_G[nlev * nlev]: Hydrostatic matrix G (row-major, user order)
+ * - omega_W[nlev * nlev]: Adjoint adiabatic conversion matrix W (row-major, user order)
+ */
+OPENLBM_API int openlbm_get_vertical_grid(
+    const OpenLBMHandle* handle,
+    double* sigma_half,
+    double* dsigma,
+    double* hydro_G,
+    double* omega_W
 );
 
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */

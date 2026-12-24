@@ -296,7 +296,7 @@ static_assert(
          offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
          offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156 &&
          offsetof(OpenLBMConfigV2, hdiff_momentum_mode) == 160),
-    "OpenLBMConfigV2 unified layout must preserve coordinated extension offsets on 64-bit platforms"
+    "OpenLBMConfigV2 unified layout must remain 168 bytes with coordinated extension offsets on 64-bit platforms"
 );
 
 void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
@@ -362,7 +362,7 @@ int openlbm_default_config_v2(
         cfg->sigma_half = nullptr;
     }
     if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, vertical_scheme))) {
-        cfg->vertical_scheme = 0;
+        cfg->vertical_scheme = OPENLBM_VERTICAL_SIMMONS_BURRIDGE;
     }
     if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))) {
         cfg->allow_aliased_grid = 0;
@@ -403,7 +403,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
     const int vertical_scheme_val =
         has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, vertical_scheme))
             ? cfg_in->vertical_scheme
-            : 0;
+            : OPENLBM_VERTICAL_SIMMONS_BURRIDGE;
     const int allow_aliased_grid_val =
         has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))
             ? cfg_in->allow_aliased_grid
@@ -413,12 +413,6 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
             ? cfg_in->hdiff_momentum_mode
             : OPENLBM_HDIFF_MOMENTUM_SHIFTED;
     try {
-        if (sigma_half_ptr != nullptr) {
-            throw std::invalid_argument("sigma_half is not supported in this build");
-        }
-        if (vertical_scheme_val != 0) {
-            throw std::invalid_argument("vertical_scheme is not supported in this build");
-        }
         if (allow_aliased_grid_val != 0 && allow_aliased_grid_val != 1) {
             throw std::invalid_argument("allow_aliased_grid must be 0 or 1");
         }
@@ -449,6 +443,14 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         h->cfg.hdiff_momentum_mode = hdiff_momentum_mode_val;
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
+        if (vertical_scheme_val != OPENLBM_VERTICAL_SIMMONS_BURRIDGE &&
+            vertical_scheme_val != OPENLBM_VERTICAL_LEGACY_MIDPOINT) {
+            throw std::invalid_argument("invalid vertical_scheme");
+        }
+        h->cfg.vertical_scheme = static_cast<openlbm::VerticalScheme>(vertical_scheme_val);
+        if (sigma_half_ptr) {
+            h->cfg.sigma_half.assign(sigma_half_ptr, sigma_half_ptr + cfg_in->nlev + 1);
+        }
 
 #ifdef _OPENMP
         if (h->cfg.num_threads > 0) {
@@ -467,7 +469,9 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
             h->cfg.gravity,
             h->cfg.r_gas,
             h->cfg.cp,
-            h->cfg.p_ref
+            h->cfg.p_ref,
+            sigma_half_ptr ? h->cfg.sigma_half.data() : nullptr,
+            h->cfg.vertical_scheme
         );
         if (cfg_in->sigma) {
             h->cfg.sigma = h->grid.sigma;
@@ -526,7 +530,7 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
     v2.pi_damping = cfg_in->pi_damping;
     v2.num_threads = cfg_in->num_threads;
     v2.sigma_half = nullptr;
-    v2.vertical_scheme = 0;
+    v2.vertical_scheme = OPENLBM_VERTICAL_LEGACY_MIDPOINT;
     v2.allow_aliased_grid = 1;
     v2.hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_LEGACY;
     return openlbm_create_v2(&v2);
@@ -588,6 +592,22 @@ int openlbm_get_grid(
     if (lon_deg) std::copy(h->grid.lon_deg.begin(), h->grid.lon_deg.end(), lon_deg);
     if (gauss_weights) std::copy(h->grid.weights.begin(), h->grid.weights.end(), gauss_weights);
     if (sigma) std::copy(h->grid.sigma.begin(), h->grid.sigma.end(), sigma);
+    return 0;
+}
+
+int openlbm_get_vertical_grid(
+    const OpenLBMHandle* h,
+    double* sigma_half,
+    double* dsigma,
+    double* hydro_G,
+    double* omega_W
+) {
+    if (!h) return -1;
+    clear_err(h);
+    if (sigma_half) std::copy(h->grid.sigma_half.begin(), h->grid.sigma_half.end(), sigma_half);
+    if (dsigma) std::copy(h->grid.dsigma.begin(), h->grid.dsigma.end(), dsigma);
+    if (hydro_G) std::copy(h->grid.hydro_G.begin(), h->grid.hydro_G.end(), hydro_G);
+    if (omega_W) std::copy(h->grid.omega_W.begin(), h->grid.omega_W.end(), omega_W);
     return 0;
 }
 

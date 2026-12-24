@@ -175,48 +175,75 @@ void test_v1_header_caller_with_nonzero_tail_padding() {
     const double efold_sec = 86400.0;
     const double expected_rate = 1.0 / efold_sec;
 
-    struct GuardedV1 {
-        LegacyV1Config cfg;
-        unsigned char canary[16];
-    } guarded;
-    std::memset(&guarded, 0xAA, sizeof(guarded));
+    // 1. T=1, L=2 with explicitly poisoned nonzero tail padding and trailing canary bytes
+    {
+        struct GuardedV1 {
+            LegacyV1Config cfg;
+            unsigned char canary[16];
+        } guarded;
+        std::memset(&guarded, 0xAA, sizeof(guarded));
 
-    openlbm_default_config(reinterpret_cast<OpenLBMConfig*>(&guarded.cfg), 1, 2);
-    for (unsigned char b : guarded.canary) {
-        REQUIRE(b == 0xAA);
+        openlbm_default_config(reinterpret_cast<OpenLBMConfig*>(&guarded.cfg), 1, 2);
+        for (unsigned char b : guarded.canary) {
+            REQUIRE(b == 0xAA);
+        }
+
+        guarded.cfg.hdiff_order = 2;
+        guarded.cfg.hdiff_efold_sec = efold_sec;
+        guarded.cfg.rayleigh_vor = zeros;
+        guarded.cfg.rayleigh_div = zeros;
+        guarded.cfg.newtonian_T = zeros;
+        guarded.cfg.pi_damping = 0.0;
+
+        // Explicitly poison tail padding bytes inside LegacyV1Config (e.g. bytes [124..128) on LP64)
+        const std::size_t pad_start = offsetof(LegacyV1Config, num_threads) + sizeof(int);
+        auto* raw_cfg = reinterpret_cast<unsigned char*>(&guarded.cfg);
+        for (std::size_t i = pad_start; i < sizeof(LegacyV1Config); ++i) {
+            raw_cfg[i] = 0xAA;
+        }
+
+        OpenLBMHandle* h = openlbm_create(reinterpret_cast<const OpenLBMConfig*>(&guarded.cfg));
+        REQUIRE(h != nullptr);
+        for (unsigned char b : guarded.canary) {
+            REQUIRE(b == 0xAA);
+        }
+
+        // Frozen v0.1 openlbm_create must preserve legacy v0.1 unshifted momentum hyper-diffusion
+        double vor_rate = 0.0;
+        double div_rate = 0.0;
+        double T_rate = 0.0;
+        measure_t1_n1_rates(h, &vor_rate, &div_rate, &T_rate);
+        REQUIRE(std::abs(vor_rate - expected_rate) < 1e-15);
+        REQUIRE(std::abs(div_rate - expected_rate) < 1e-15);
+        REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
+
+        openlbm_destroy(h);
     }
 
-    guarded.cfg.hdiff_order = 2;
-    guarded.cfg.hdiff_efold_sec = efold_sec;
-    guarded.cfg.rayleigh_vor = zeros;
-    guarded.cfg.rayleigh_div = zeros;
-    guarded.cfg.newtonian_T = zeros;
-    guarded.cfg.pi_damping = 0.0;
+    // 2. T=7, L=20: v0.1 openlbm_create must also preserve legacy midpoint vertical discretization
+    {
+        struct GuardedV1 {
+            LegacyV1Config cfg;
+            unsigned char canary[16];
+        } guarded;
+        std::memset(&guarded, 0xAA, sizeof(guarded));
 
-    // Explicitly poison tail padding bytes inside LegacyV1Config (e.g. bytes [124..128) on LP64)
-    // to simulate an old-header caller passing indeterminate nonzero tail padding.
-    const std::size_t pad_start = offsetof(LegacyV1Config, num_threads) + sizeof(int);
-    auto* raw_cfg = reinterpret_cast<unsigned char*>(&guarded.cfg);
-    for (std::size_t i = pad_start; i < sizeof(LegacyV1Config); ++i) {
-        raw_cfg[i] = 0xAA;
+        openlbm_default_config(reinterpret_cast<OpenLBMConfig*>(&guarded.cfg), 7, 20);
+        for (unsigned char b : guarded.canary) {
+            REQUIRE(b == 0xAA);
+        }
+
+        OpenLBMHandle* h = openlbm_create(reinterpret_cast<const OpenLBMConfig*>(&guarded.cfg));
+        REQUIRE(h != nullptr);
+        REQUIRE(openlbm_get_truncation(h) == 7);
+        REQUIRE(openlbm_get_nlev(h) == 20);
+
+        std::vector<double> dsigma(20, 0.0);
+        REQUIRE(openlbm_get_vertical_grid(h, nullptr, dsigma.data(), nullptr, nullptr) == 0);
+        REQUIRE(std::abs(dsigma[19] - 0.02) > 1e-3);
+
+        openlbm_destroy(h);
     }
-
-    OpenLBMHandle* h = openlbm_create(reinterpret_cast<const OpenLBMConfig*>(&guarded.cfg));
-    REQUIRE(h != nullptr);
-    for (unsigned char b : guarded.canary) {
-        REQUIRE(b == 0xAA);
-    }
-
-    // Frozen v0.1 openlbm_create must preserve legacy v0.1 unshifted momentum hyper-diffusion
-    double vor_rate = 0.0;
-    double div_rate = 0.0;
-    double T_rate = 0.0;
-    measure_t1_n1_rates(h, &vor_rate, &div_rate, &T_rate);
-    REQUIRE(std::abs(vor_rate - expected_rate) < 1e-15);
-    REQUIRE(std::abs(div_rate - expected_rate) < 1e-15);
-    REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
-
-    openlbm_destroy(h);
 }
 
 void test_v2_base_prefix_header_caller() {
@@ -224,43 +251,74 @@ void test_v2_base_prefix_header_caller() {
     const double efold_sec = 86400.0;
     const double expected_rate = 1.0 / efold_sec;
 
-    struct GuardedBaseV2 {
-        V2BasePrefixConfig cfg;
-        unsigned char canary[32];
-    } guarded;
-    std::memset(&guarded, 0x5A, sizeof(guarded));
+    // 1. Minimal base V2 prefix defaults to SHIFTED momentum hyper-diffusion
+    {
+        struct GuardedBaseV2 {
+            V2BasePrefixConfig cfg;
+            unsigned char canary[32];
+        } guarded;
+        std::memset(&guarded, 0x5A, sizeof(guarded));
 
-    const int rc = openlbm_default_config_v2(
-        reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
-        sizeof(V2BasePrefixConfig),
-        1,
-        2
-    );
-    REQUIRE(rc == 0);
-    REQUIRE(guarded.cfg.struct_size == sizeof(V2BasePrefixConfig));
-    REQUIRE(guarded.cfg.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION);
-    for (unsigned char b : guarded.canary) {
-        REQUIRE(b == 0x5A);
+        const int rc = openlbm_default_config_v2(
+            reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
+            sizeof(V2BasePrefixConfig),
+            1,
+            2
+        );
+        REQUIRE(rc == 0);
+        REQUIRE(guarded.cfg.struct_size == sizeof(V2BasePrefixConfig));
+        REQUIRE(guarded.cfg.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION);
+        for (unsigned char b : guarded.canary) {
+            REQUIRE(b == 0x5A);
+        }
+
+        guarded.cfg.hdiff_order = 2;
+        guarded.cfg.hdiff_efold_sec = efold_sec;
+        guarded.cfg.rayleigh_vor = zeros;
+        guarded.cfg.rayleigh_div = zeros;
+        guarded.cfg.newtonian_T = zeros;
+
+        OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
+        REQUIRE(h != nullptr);
+
+        double vor_rate = 0.0;
+        double div_rate = 0.0;
+        double T_rate = 0.0;
+        measure_t1_n1_rates(h, &vor_rate, &div_rate, &T_rate);
+        REQUIRE(std::abs(vor_rate) < 1e-15);
+        REQUIRE(std::abs(div_rate) < 1e-15);
+        REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
+
+        openlbm_destroy(h);
     }
 
-    guarded.cfg.hdiff_order = 2;
-    guarded.cfg.hdiff_efold_sec = efold_sec;
-    guarded.cfg.rayleigh_vor = zeros;
-    guarded.cfg.rayleigh_div = zeros;
-    guarded.cfg.newtonian_T = zeros;
+    // 2. Minimal base V2 prefix also defaults to Simmons-Burridge L20 vertical discretization
+    {
+        struct GuardedBaseV2 {
+            V2BasePrefixConfig cfg;
+            unsigned char canary[32];
+        } guarded;
+        std::memset(&guarded, 0x5A, sizeof(guarded));
 
-    OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
-    REQUIRE(h != nullptr);
+        const int rc = openlbm_default_config_v2(
+            reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
+            sizeof(V2BasePrefixConfig),
+            7,
+            20
+        );
+        REQUIRE(rc == 0);
+        for (unsigned char b : guarded.canary) {
+            REQUIRE(b == 0x5A);
+        }
 
-    double vor_rate = 0.0;
-    double div_rate = 0.0;
-    double T_rate = 0.0;
-    measure_t1_n1_rates(h, &vor_rate, &div_rate, &T_rate);
-    REQUIRE(std::abs(vor_rate) < 1e-15);
-    REQUIRE(std::abs(div_rate) < 1e-15);
-    REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
+        OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
+        REQUIRE(h != nullptr);
+        std::vector<double> dsigma(20, 0.0);
+        REQUIRE(openlbm_get_vertical_grid(h, nullptr, dsigma.data(), nullptr, nullptr) == 0);
+        REQUIRE(std::abs(dsigma[19] - 0.02) < 1e-12);
 
-    openlbm_destroy(h);
+        openlbm_destroy(h);
+    }
 }
 
 void test_v2_coord160_prefix_header_caller() {
@@ -283,7 +341,7 @@ void test_v2_coord160_prefix_header_caller() {
     REQUIRE(rc == 0);
     REQUIRE(guarded.cfg.struct_size == sizeof(V2Coord160Config));
     REQUIRE(guarded.cfg.sigma_half == nullptr);
-    REQUIRE(guarded.cfg.vertical_scheme == 0);
+    REQUIRE(guarded.cfg.vertical_scheme == OPENLBM_VERTICAL_SIMMONS_BURRIDGE);
     REQUIRE(guarded.cfg.allow_aliased_grid == 0);
     for (unsigned char b : guarded.canary) {
         REQUIRE(b == 0x3C);
@@ -314,71 +372,115 @@ void test_v2_current_unified_header_caller() {
     const double efold_sec = 86400.0;
     const double expected_rate = 1.0 / efold_sec;
 
-    OpenLBMConfigV2 cfg;
-    std::memset(&cfg, 0xCC, sizeof(cfg));
-    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 1, 2) == 0);
-    REQUIRE(cfg.struct_size == sizeof(OpenLBMConfigV2));
-    REQUIRE(cfg.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION);
-    REQUIRE(cfg.sigma_half == nullptr);
-    REQUIRE(cfg.vertical_scheme == 0);
-    REQUIRE(cfg.allow_aliased_grid == 0);
-    REQUIRE(cfg.hdiff_momentum_mode == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
+    // 1. Momentum hyper-diffusion modes (SHIFTED default, LEGACY explicit, invalid rejected)
+    {
+        OpenLBMConfigV2 cfg;
+        std::memset(&cfg, 0xCC, sizeof(cfg));
+        REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 1, 2) == 0);
+        REQUIRE(cfg.struct_size == sizeof(OpenLBMConfigV2));
+        REQUIRE(cfg.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION);
+        REQUIRE(cfg.sigma_half == nullptr);
+        REQUIRE(cfg.vertical_scheme == OPENLBM_VERTICAL_SIMMONS_BURRIDGE);
+        REQUIRE(cfg.allow_aliased_grid == 0);
+        REQUIRE(cfg.hdiff_momentum_mode == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
 
-    cfg.hdiff_order = 2;
-    cfg.hdiff_efold_sec = efold_sec;
-    cfg.rayleigh_vor = zeros;
-    cfg.rayleigh_div = zeros;
-    cfg.newtonian_T = zeros;
+        cfg.hdiff_order = 2;
+        cfg.hdiff_efold_sec = efold_sec;
+        cfg.rayleigh_vor = zeros;
+        cfg.rayleigh_div = zeros;
+        cfg.newtonian_T = zeros;
 
-    // Default SHIFTED mode
-    OpenLBMHandle* h_shf = openlbm_create_v2(&cfg);
-    REQUIRE(h_shf != nullptr);
-    double vor_rate = 0.0;
-    double div_rate = 0.0;
-    double T_rate = 0.0;
-    measure_t1_n1_rates(h_shf, &vor_rate, &div_rate, &T_rate);
-    REQUIRE(std::abs(vor_rate) < 1e-15);
-    REQUIRE(std::abs(div_rate) < 1e-15);
-    REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
-    openlbm_destroy(h_shf);
+        // Default SHIFTED mode
+        OpenLBMHandle* h_shf = openlbm_create_v2(&cfg);
+        REQUIRE(h_shf != nullptr);
+        double vor_rate = 0.0;
+        double div_rate = 0.0;
+        double T_rate = 0.0;
+        measure_t1_n1_rates(h_shf, &vor_rate, &div_rate, &T_rate);
+        REQUIRE(std::abs(vor_rate) < 1e-15);
+        REQUIRE(std::abs(div_rate) < 1e-15);
+        REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
+        openlbm_destroy(h_shf);
 
-    // Explicit LEGACY mode
-    cfg.hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_LEGACY;
-    OpenLBMHandle* h_leg = openlbm_create_v2(&cfg);
-    REQUIRE(h_leg != nullptr);
-    measure_t1_n1_rates(h_leg, &vor_rate, &div_rate, &T_rate);
-    REQUIRE(std::abs(vor_rate - expected_rate) < 1e-15);
-    REQUIRE(std::abs(div_rate - expected_rate) < 1e-15);
-    REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
-    openlbm_destroy(h_leg);
+        // Explicit LEGACY mode
+        cfg.hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_LEGACY;
+        OpenLBMHandle* h_leg = openlbm_create_v2(&cfg);
+        REQUIRE(h_leg != nullptr);
+        measure_t1_n1_rates(h_leg, &vor_rate, &div_rate, &T_rate);
+        REQUIRE(std::abs(vor_rate - expected_rate) < 1e-15);
+        REQUIRE(std::abs(div_rate - expected_rate) < 1e-15);
+        REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
+        openlbm_destroy(h_leg);
 
-    // Invalid hdiff_momentum_mode rejected
-    cfg.hdiff_momentum_mode = 2;
-    REQUIRE(openlbm_create_v2(&cfg) == nullptr);
-    REQUIRE(std::string(openlbm_last_error(nullptr)).find("hdiff_momentum_mode") != std::string::npos);
+        // Invalid hdiff_momentum_mode rejected
+        cfg.hdiff_momentum_mode = 2;
+        REQUIRE(openlbm_create_v2(&cfg) == nullptr);
+        REQUIRE(std::string(openlbm_last_error(nullptr)).find("hdiff_momentum_mode") != std::string::npos);
+    }
 
-    // Unsupported vertical options from #34 rejected cleanly in this build
-    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 4, 2) == 0);
-    cfg.vertical_scheme = 1;
-    REQUIRE(openlbm_create_v2(&cfg) == nullptr);
-    REQUIRE(std::string(openlbm_last_error(nullptr)).find("vertical_scheme") != std::string::npos);
+    // 2. Vertical scheme modes (Simmons-Burridge L20, legacy midpoint, custom sigma_half, invalid rejected)
+    {
+        OpenLBMConfigV2 cfg;
+        std::memset(&cfg, 0xCC, sizeof(cfg));
+        REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 7, 20) == 0);
+        REQUIRE(cfg.struct_size == sizeof(OpenLBMConfigV2));
+        REQUIRE(cfg.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION);
+        REQUIRE(cfg.sigma_half == nullptr);
+        REQUIRE(cfg.vertical_scheme == OPENLBM_VERTICAL_SIMMONS_BURRIDGE);
+        REQUIRE(cfg.allow_aliased_grid == 0);
+        REQUIRE(cfg.hdiff_momentum_mode == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
 
-    const double dummy_sh[3] = {1.0, 0.5, 0.0};
-    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 4, 2) == 0);
-    cfg.sigma_half = dummy_sh;
-    REQUIRE(openlbm_create_v2(&cfg) == nullptr);
-    REQUIRE(std::string(openlbm_last_error(nullptr)).find("sigma_half") != std::string::npos);
+        // Default Simmons-Burridge L20
+        OpenLBMHandle* h_sb = openlbm_create_v2(&cfg);
+        REQUIRE(h_sb != nullptr);
+        std::vector<double> dsigma_sb(20, 0.0);
+        REQUIRE(openlbm_get_vertical_grid(h_sb, nullptr, dsigma_sb.data(), nullptr, nullptr) == 0);
+        REQUIRE(std::abs(dsigma_sb[19] - 0.02) < 1e-12);
+        openlbm_destroy(h_sb);
+
+        // Explicit legacy midpoint + allow_aliased_grid flag accepted in unified layout
+        cfg.vertical_scheme = OPENLBM_VERTICAL_LEGACY_MIDPOINT;
+        cfg.allow_aliased_grid = 1;
+        OpenLBMHandle* h_leg = openlbm_create_v2(&cfg);
+        REQUIRE(h_leg != nullptr);
+        std::vector<double> dsigma_leg(20, 0.0);
+        REQUIRE(openlbm_get_vertical_grid(h_leg, nullptr, dsigma_leg.data(), nullptr, nullptr) == 0);
+        REQUIRE(std::abs(dsigma_leg[19] - 0.02) > 1e-3);
+        openlbm_destroy(h_leg);
+
+        // Invalid vertical_scheme rejected
+        cfg.vertical_scheme = 99;
+        REQUIRE(openlbm_create_v2(&cfg) == nullptr);
+        REQUIRE(std::string(openlbm_last_error(nullptr)).find("vertical_scheme") != std::string::npos);
+
+        // Custom sigma_half
+        const double sigma3[3] = {0.85, 0.50, 0.15};
+        const double sh3[4] = {1.0, 0.70, 0.30, 0.0};
+        OpenLBMConfigV2 cfg_custom;
+        REQUIRE(openlbm_default_config_v2(&cfg_custom, sizeof(cfg_custom), 7, 3) == 0);
+        cfg_custom.sigma = sigma3;
+        cfg_custom.sigma_half = sh3;
+        OpenLBMHandle* h_custom = openlbm_create_v2(&cfg_custom);
+        REQUIRE(h_custom != nullptr);
+        std::vector<double> sh_out(4, 0.0);
+        REQUIRE(openlbm_get_vertical_grid(h_custom, sh_out.data(), nullptr, nullptr, nullptr) == 0);
+        for (int i = 0; i < 4; ++i) {
+            REQUIRE(std::abs(sh_out[static_cast<std::size_t>(i)] - sh3[i]) < 1e-12);
+        }
+        openlbm_destroy(h_custom);
+    }
 }
 
 void test_v2_future_extended_header_caller() {
     V2FutureExtendedConfig future_cfg;
     std::memset(&future_cfg, 0xFF, sizeof(future_cfg));
 
+    // openlbm_default_config_v2 must zero the entire larger buffer and preserve caller struct_size
     const int rc = openlbm_default_config_v2(
         reinterpret_cast<OpenLBMConfigV2*>(&future_cfg),
         sizeof(V2FutureExtendedConfig),
-        4,
-        2
+        7,
+        20
     );
     REQUIRE(rc == 0);
     REQUIRE(future_cfg.base.struct_size == sizeof(V2FutureExtendedConfig));
@@ -395,19 +497,20 @@ void test_v2_future_extended_header_caller() {
     future_cfg.future_flag = 1;
     OpenLBMHandle* h_bad = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&future_cfg));
     REQUIRE(h_bad == nullptr);
-    REQUIRE(std::string(openlbm_last_error(nullptr)).find("trailing") != std::string::npos);
+    const std::string err = openlbm_last_error(nullptr);
+    REQUIRE(err.find("trailing") != std::string::npos);
 }
 
 void test_v2_invalid_size_and_abi_version() {
     OpenLBMConfigV2 cfg;
-    REQUIRE(openlbm_default_config_v2(&cfg, OPENLBM_CONFIG_V2_MIN_SIZE - 1, 4, 2) == -1);
-    REQUIRE(openlbm_default_config_v2(&cfg, 0, 4, 2) == -1);
+    REQUIRE(openlbm_default_config_v2(&cfg, OPENLBM_CONFIG_V2_MIN_SIZE - 1, 7, 5) == -1);
+    REQUIRE(openlbm_default_config_v2(&cfg, 0, 7, 5) == -1);
 
-    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 4, 2) == 0);
+    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 7, 5) == 0);
     cfg.struct_size = OPENLBM_CONFIG_V2_MIN_SIZE - 1;
     REQUIRE(openlbm_create_v2(&cfg) == nullptr);
 
-    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 4, 2) == 0);
+    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 7, 5) == 0);
     cfg.abi_version = 999u;
     REQUIRE(openlbm_create_v2(&cfg) == nullptr);
 }

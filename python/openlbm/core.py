@@ -34,6 +34,13 @@ class HdiffMomentumMode(IntEnum):
     LEGACY = 1
 
 
+class VerticalScheme(IntEnum):
+    """Vertical sigma-coordinate discretization scheme selection."""
+
+    SIMMONS_BURRIDGE = 0
+    LEGACY_MIDPOINT = 1
+
+
 OPENLBM_CONFIG_V2_ABI_VERSION = 2
 
 
@@ -234,6 +241,7 @@ class OpenLBMLib:
     def __init__(self, lib_path: str | Path | None = None) -> None:
         self.path, self.lib = load_library(lib_path)
         self.has_config_v2: bool = False
+        self.has_vertical_grid: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
@@ -325,6 +333,10 @@ class OpenLBMLib:
 
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
+
+        self.has_vertical_grid = self._bind_optional(
+            "openlbm_get_vertical_grid", [c_vp, c_dp, c_dp, c_dp, c_dp], c_i
+        )
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i

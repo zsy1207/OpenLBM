@@ -39,7 +39,7 @@ def _touch_with_mtime(path: Path, mtime_ns: int) -> Path:
     return path
 
 
-def test_c_api_header_defines_openlbm_api_and_annotates_all_33_functions() -> None:
+def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
     export_text = EXPORT_HEADER.read_text(encoding="utf-8")
     assert "#ifndef OPENLBM_API" in export_text
     assert "OPENLBM_STATIC" in export_text
@@ -63,7 +63,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_33_functions() -> No
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 33, f"Expected 33 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 34, f"Expected 34 C API declarations, found {len(all_decls)}: {all_decls}"
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )
@@ -395,6 +395,116 @@ def test_openlbmlib_linux_does_not_call_add_dll_directory(
     add_mock.assert_not_called()
 
 
+def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Older v0.1 shared libraries lacking V2/vertical-grid symbols load cleanly."""
+    so_path = _touch_with_mtime(tmp_path / "libopenlbm.so", 1_000_000_000)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    missing_symbols = {
+        "openlbm_default_config_v2",
+        "openlbm_create_v2",
+        "openlbm_get_vertical_grid",
+    }
+
+    class _LegacyV1CDLL:
+        def __init__(self) -> None:
+            self._funcs: dict[str, MagicMock] = {}
+
+        def __getattr__(self, name: str) -> object:
+            if name in missing_symbols:
+                raise AttributeError(f"function '{name}' not found")
+            if name not in self._funcs:
+                self._funcs[name] = MagicMock(name=name)
+            return self._funcs[name]
+
+    legacy_cdll = _LegacyV1CDLL()
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: legacy_cdll)
+
+    wrapper = core.OpenLBMLib(so_path)
+    assert wrapper.has_config_v2 is False
+    assert wrapper.has_vertical_grid is False
+
+
+def test_drylbm_fallback_with_v01_library_without_v2_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DryLBM falls back to v0.1 openlbm_create for LEGACY_MIDPOINT and rejects V2-only requests."""
+    import numpy as np
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+
+    real_core = core.get_lib()
+    assert real_core.has_config_v2 is True
+    assert real_core.has_vertical_grid is True
+
+    # Reference legacy midpoint vertical grid from the native library
+    with DryLBM(truncation=7, nlev=20, vertical_scheme=VerticalScheme.LEGACY_MIDPOINT) as ref:
+        ref_sigma_half = ref.sigma_half.copy()
+        ref_dsigma = ref.dsigma.copy()
+        ref_hydro_g = ref.hydro_G.copy()
+        ref_omega_w = ref.omega_W.copy()
+
+    hidden_symbols = {
+        "openlbm_default_config_v2",
+        "openlbm_create_v2",
+        "openlbm_get_vertical_grid",
+    }
+
+    class _LegacyLibProxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+
+        def __getattr__(self, name: str) -> object:
+            if name in hidden_symbols:
+                raise AttributeError(f"function '{name}' not found")
+            return getattr(self._wrapped, name)
+
+    fake_legacy_core = object.__new__(core.OpenLBMLib)
+    fake_legacy_core.path = real_core.path
+    fake_legacy_core.lib = _LegacyLibProxy(real_core.lib)
+    fake_legacy_core.has_config_v2 = False
+    fake_legacy_core.has_vertical_grid = False
+    fake_legacy_core._bind()
+    assert fake_legacy_core.has_config_v2 is False
+    assert fake_legacy_core.has_vertical_grid is False
+
+    import openlbm.model as model_mod
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: fake_legacy_core)
+
+    # Default Simmons-Burridge requires openlbm_create_v2 -> actionable RuntimeError
+    with pytest.raises(RuntimeError, match="openlbm_create_v2"):
+        DryLBM(truncation=7, nlev=5)
+
+    # Custom sigma_half requires openlbm_create_v2 -> actionable RuntimeError
+    with pytest.raises(RuntimeError, match="openlbm_create_v2"):
+        DryLBM(
+            truncation=7,
+            nlev=2,
+            sigma=np.array([0.8, 0.2]),
+            sigma_half=np.array([1.0, 0.6, 0.0]),
+            vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        )
+
+    # Explicit LEGACY_MIDPOINT + LEGACY hdiff without custom sigma_half works end-to-end via v0.1 openlbm_create
+    with DryLBM(
+        truncation=7,
+        nlev=20,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as m_old:
+        assert m_old.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+        assert m_old.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert np.max(np.abs(m_old.sigma_half - ref_sigma_half)) < 1e-14
+        assert np.max(np.abs(m_old.dsigma - ref_dsigma)) < 1e-14
+        assert np.max(np.abs(m_old.hydro_G - ref_hydro_g)) < 1e-13
+        assert np.max(np.abs(m_old.omega_W - ref_omega_w)) < 1e-14
+        y = m_old.apply_operator(np.zeros(m_old.state_size, dtype=np.float64))
+        assert np.all(y == 0.0)
+
+
+
 def test_pyproject_configures_windows_delvewheel_repair() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     text = pyproject_path.read_text(encoding="utf-8")
@@ -419,7 +529,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_and_falls_back_for_legacy
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Older v0.1 shared libraries without V2 symbols bind cleanly and support LEGACY fallback."""
-    from openlbm import DryLBM, HdiffMomentumMode
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
 
     so_path = _touch_with_mtime(tmp_path / "libopenlbm.so", 1_000_000_000)
     monkeypatch.setattr(sys, "platform", "linux")
@@ -436,14 +546,25 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_and_falls_back_for_legacy
     wrapper = core.OpenLBMLib(so_path)
     assert wrapper.has_config_v2 is False
 
-    # Simulate a live library without V2 symbols: SHIFTED raises RuntimeError, LEGACY falls back to v0.1
+    # Simulate a live library without V2 symbols: SHIFTED raises RuntimeError, LEGACY + LEGACY_MIDPOINT falls back to v0.1
     real_core = core.get_lib()
     monkeypatch.setattr(real_core, "has_config_v2", False)
     with pytest.raises(RuntimeError, match="openlbm_create_v2"):
-        DryLBM(truncation=4, nlev=2, hdiff_momentum_mode=HdiffMomentumMode.SHIFTED)
+        DryLBM(
+            truncation=4,
+            nlev=2,
+            vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        )
 
-    with DryLBM(truncation=4, nlev=2, hdiff_momentum_mode=HdiffMomentumMode.LEGACY) as model:
+    with DryLBM(
+        truncation=4,
+        nlev=2,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as model:
         assert model.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert model.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
         assert model.truncation == 4
         assert model.nlev == 2
 

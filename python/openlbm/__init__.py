@@ -9,6 +9,7 @@ from .core import (
     OpenLBMSolveInfo,
     SolverType,
     TimeScheme,
+    VerticalScheme,
     find_library,
 )
 from .io import from_xarray, read_grib, read_netcdf, to_xarray, write_grib, write_netcdf
@@ -22,6 +23,7 @@ __all__ = [
     "SolverType",
     "TimeScheme",
     "HdiffMomentumMode",
+    "VerticalScheme",
     "OPENLBM_CONFIG_V2_ABI_VERSION",
     "OpenLBMConfig",
     "OpenLBMConfigV2",
