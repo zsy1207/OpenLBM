@@ -8,7 +8,7 @@ import os
 import sys
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 
 class SolverType(IntEnum):
@@ -126,7 +126,7 @@ def find_library() -> Path:
 class OpenLBMLib:
     """Bound ctypes interface to the native ``openlbm`` shared library."""
 
-    def __init__(self, lib_path: Optional[str | Path] = None) -> None:
+    def __init__(self, lib_path: str | Path | None = None) -> None:
         path = Path(lib_path) if lib_path is not None else find_library()
         self.path = path
         self._dll_dir_handles: list[Any] = []
@@ -244,10 +244,10 @@ class OpenLBMLib:
         lib.openlbm_integrate_grid.restype = c_i
 
 
-_LIB_SINGLETON: Optional[OpenLBMLib] = None
+_LIB_SINGLETON: OpenLBMLib | None = None
 
 
-def get_lib(lib_path: Optional[str | Path] = None) -> OpenLBMLib:
+def get_lib(lib_path: str | Path | None = None) -> OpenLBMLib:
     """Return a cached :class:`OpenLBMLib` instance."""
     global _LIB_SINGLETON
     if lib_path is not None:
