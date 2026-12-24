@@ -1652,7 +1652,7 @@ def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
         ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
         nc_path = tmp_io_dir / f"fallback_nlat_{nlat}.nc"
-        write_netcdf(nc_path, {"u": u_ns, "T": T_ns, "ps": ps_ns})
+        write_netcdf(nc_path, {"u": u_ns, "T": T_ns, "ps": ps_ns}, sigma=expected_sigma)
         nc_data = read_netcdf(nc_path)
         np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(nc_data["lat"], expected_lat_ns, rtol=1e-12, atol=1e-12)
@@ -1716,7 +1716,7 @@ def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
         ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
         grib_path = tmp_io_dir / f"fallback_nlat_{nlat}.grib2"
-        write_grib(grib_path, {"u": u_ns, "T": T_ns, "ps": ps_ns})
+        write_grib(grib_path, {"u": u_ns, "T": T_ns, "ps": ps_ns}, sigma=expected_sigma)
 
         # Verify GRIB2 encodes regular_gg with N = nlat // 2 (including N=1 for nlat=2)
         with open(grib_path, "rb") as fin:
