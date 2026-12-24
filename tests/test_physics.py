@@ -68,6 +68,56 @@ def test_steady_solver_residual_rest_basic_state(solver: SolverType) -> None:
         assert true_rel_res < 1e-6, f"Independent residual check failed: {true_rel_res:.3e}"
 
 
+@pytest.mark.parametrize(("u_jet_ms", "tol"), [(0.25, 1e-2), (5.0, 1e-1)])
+def test_bicgstab_zonal_jet_vorticity_forcing_matches_gmres(u_jet_ms: float, tol: float) -> None:
+    """Regression test for BiCGSTAB half-step residual check failure under zonal-jet vorticity forcing."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=u_jet_ms)
+        model.set_basic_state(**bs)
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        vor_forcing = np.ascontiguousarray(
+            1e-10
+            * np.sin(np.pi * model.sigma)[:, None, None]
+            * np.sin(2.0 * lat_rad)[None, :, None]
+            * np.cos(lon_rad)[None, None, :],
+            dtype=np.float64,
+        )
+
+        ref = model.solve_steady(
+            forcing_vor=vor_forcing, tol=1e-8, max_iter=200, solver=SolverType.GMRES
+        )
+        assert ref["info"].converged, f"GMRES reference did not converge: {ref['info']}"
+
+        max_iter = 50
+        res = model.solve_steady(
+            forcing_vor=vor_forcing, tol=tol, max_iter=max_iter, solver=SolverType.BICGSTAB
+        )
+        info = res["info"]
+        assert info.converged, f"BiCGSTAB did not converge: {info}"
+        assert info.iterations <= max_iter, f"Reported iterations exceeded max_iter: {info.iterations} > {max_iter}"
+        assert info.rel_residual <= tol, f"Reported residual exceeded tol: {info.rel_residual:.3e} > {tol:.3e}"
+
+        u_rel_err = float(np.linalg.norm(res["u"] - ref["u"]) / np.linalg.norm(ref["u"]))
+        assert u_rel_err < 1e-3, f"BiCGSTAB zonal wind diverged from GMRES reference: {u_rel_err:.3e}"
+
+
+def test_bicgstab_max_iter_caps_reported_iterations() -> None:
+    """Exhausting max_iter in BiCGSTAB must report iterations <= max_iter."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+
+        max_iter = 2
+        res = model.solve_steady(
+            forcing_T=Q, tol=1e-12, max_iter=max_iter, solver=SolverType.BICGSTAB
+        )
+        info = res["info"]
+        assert not info.converged, f"Expected non-convergence with max_iter={max_iter}: {info}"
+        assert info.iterations == max_iter, f"Expected iterations == {max_iter}, got {info.iterations}"
+
+
 def test_steady_solver_with_zonal_jet_basic_state() -> None:
     with DryLBM(truncation=21, nlev=20) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)

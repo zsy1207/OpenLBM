@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 #ifndef OPENLBM_API
-#  if defined(_WIN32)
-#    ifdef OPENLBM_BUILD_DLL
+#  if defined(_WIN32) || defined(__CYGWIN__)
+#    if defined(OPENLBM_EXPORTS) || defined(OPENLBM_BUILD_DLL)
 #      define OPENLBM_API __declspec(dllexport)
 #    else
 #      define OPENLBM_API __declspec(dllimport)

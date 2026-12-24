@@ -622,13 +622,15 @@ class DryLBM:
     ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_solve_steady_spec(
                 h, fp, x.ctypes.data_as(_DOUBLE_P),
-                float(tol), int(max_iter), int(restart), int(solver_enum),
+                float(tol), max_iter, restart, int(solver_enum),
                 ctypes.byref(c_info),
             )
         )
@@ -650,6 +652,8 @@ class DryLBM:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
@@ -660,7 +664,7 @@ class DryLBM:
             self._lib.openlbm_solve_steady_grid(
                 h,
                 fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                float(tol), int(max_iter), int(restart), int(solver_enum),
+                float(tol), max_iter, restart, int(solver_enum),
                 *out_ptrs,
                 ctypes.byref(c_info),
             )
@@ -678,13 +682,14 @@ class DryLBM:
     ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_integrate_spec(
-                h, x0p, fp, float(dt), int(nsteps), int(scheme_enum),
+                h, x0p, fp, float(dt), nsteps, int(scheme_enum),
                 x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info),
             )
         )
@@ -705,6 +710,7 @@ class DryLBM:
         """Integrate ``dx/dt = L(x) + f`` from zero initial perturbation on the grid."""
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
@@ -715,7 +721,7 @@ class DryLBM:
             self._lib.openlbm_integrate_grid(
                 h,
                 fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                float(dt), int(nsteps), int(scheme_enum),
+                float(dt), nsteps, int(scheme_enum),
                 *out_ptrs,
                 ctypes.byref(c_info),
             )
