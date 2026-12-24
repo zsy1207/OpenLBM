@@ -20,7 +20,7 @@ xarray = ["xarray>=2023.1"]
 # GRIB2 I/O binds system libeccodes.so directly via ctypes (libeccodes-dev / libeccodes0);
 # the Python eccodes wrapper is optional.
 grib = ["eccodes>=1.5"]
-dev = ["pytest>=7.0", "scipy>=1.10"]
+dev = ["pytest>=7.0", "scipy>=1.10", "setuptools>=64"]
 
 [project.scripts]
 openlbm = "openlbm.cli:main"

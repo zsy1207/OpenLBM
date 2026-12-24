@@ -385,9 +385,25 @@ def test_creation_error_thread_local_isolation() -> None:
     assert results["t2"] == b"nlat must be even and >= T + 1"
 
 
+def _has_module(name: str) -> bool:
+    """Return True if *name* can be found without failing on missing parent packages."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def _can_build_wheel_without_isolation() -> bool:
+    """Return True if setuptools + bdist_wheel support is available in this environment."""
+    return _has_module("setuptools") and (
+        _has_module("setuptools.command.bdist_wheel") or _has_module("wheel")
+    )
+
+
 def test_non_editable_install_bundles_library(tmp_path) -> None:
     """Verify `pip install --no-deps --target` bundles libopenlbm.so and works without OPENLBM_LIB."""
-    import importlib.util
     import os
     import subprocess
     import sys
@@ -407,7 +423,7 @@ def test_non_editable_install_bundles_library(tmp_path) -> None:
         str(target_dir),
         str(repo_root),
     ]
-    if importlib.util.find_spec("setuptools") is not None:
+    if _can_build_wheel_without_isolation():
         pip_cmd.insert(4, "--no-build-isolation")
 
     install_proc = subprocess.run(
@@ -459,7 +475,6 @@ def test_non_editable_install_bundles_library(tmp_path) -> None:
 def test_wheel_build_isolates_native_dir_and_honors_arch_flags(tmp_path) -> None:
     """Verify wheel builds ignore local `make` output, default to portable CPU baseline, and recompile on ARCH_FLAGS change."""
     import hashlib
-    import importlib.util
     import os
     import platform
     import shutil
@@ -513,17 +528,18 @@ def test_wheel_build_isolates_native_dir_and_honors_arch_flags(tmp_path) -> None
 
     def _build_wheel(outdir: Path, env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], Path]:
         outdir.mkdir(parents=True, exist_ok=True)
-        if importlib.util.find_spec("build") is not None:
+        if _has_module("build.__main__"):
             cmd = [
                 sys.executable,
                 "-m",
                 "build",
                 "--wheel",
-                "--no-isolation",
                 "--outdir",
                 str(outdir),
                 str(checkout),
             ]
+            if _can_build_wheel_without_isolation():
+                cmd.insert(4, "--no-isolation")
         else:
             cmd = [
                 sys.executable,
@@ -536,7 +552,7 @@ def test_wheel_build_isolates_native_dir_and_honors_arch_flags(tmp_path) -> None
                 str(outdir),
                 str(checkout),
             ]
-            if importlib.util.find_spec("setuptools") is not None:
+            if _can_build_wheel_without_isolation():
                 cmd.insert(4, "--no-build-isolation")
         proc = subprocess.run(cmd, cwd=str(checkout), env=env, capture_output=True, text=True)
         assert proc.returncode == 0, (
@@ -592,7 +608,6 @@ def test_wheel_build_isolates_native_dir_and_honors_arch_flags(tmp_path) -> None
 
 def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
     """Verify Makefile BUILD_DIR with spaces, space-containing checkout paths, and sdist-to-wheel builds."""
-    import importlib.util
     import shutil
     import subprocess
     import sys
@@ -660,7 +675,7 @@ def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
         str(wheel_outdir),
         str(spaced_checkout),
     ]
-    if importlib.util.find_spec("setuptools") is not None:
+    if _can_build_wheel_without_isolation():
         wheel_cmd.insert(4, "--no-build-isolation")
     wheel_proc = subprocess.run(
         wheel_cmd,
@@ -679,25 +694,30 @@ def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
     # 3. Verify building an sdist and then building a wheel from that sdist.
     sdist_outdir = tmp_path / "sdist out dir"
     sdist_outdir.mkdir()
-    if importlib.util.find_spec("build") is not None:
+    if _has_module("build.__main__"):
         sdist_cmd = [
             sys.executable,
             "-m",
             "build",
             "--sdist",
-            "--no-isolation",
             "--outdir",
             str(sdist_outdir),
             str(spaced_checkout),
         ]
-    else:
+        if _has_module("setuptools"):
+            sdist_cmd.insert(4, "--no-isolation")
+    elif _has_module("setuptools"):
         sdist_cmd = [
             sys.executable,
-            "setup.py",
-            "sdist",
-            "--dist-dir",
+            "-c",
+            "import sys; from setuptools import build_meta; build_meta.build_sdist(sys.argv[1])",
             str(sdist_outdir),
         ]
+    else:
+        pytest.fail(
+            "Building an sdist requires either 'build' or 'setuptools' "
+            "(install test extras with `python -m pip install -e '.[dev,xarray]'`)."
+        )
     sdist_proc = subprocess.run(
         sdist_cmd,
         cwd=str(spaced_checkout),
@@ -727,7 +747,7 @@ def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
         str(sdist_wheel_outdir),
         str(sdists[0]),
     ]
-    if importlib.util.find_spec("setuptools") is not None:
+    if _can_build_wheel_without_isolation():
         sdist_wheel_cmd.insert(4, "--no-build-isolation")
     sdist_wheel_proc = subprocess.run(
         sdist_wheel_cmd,
