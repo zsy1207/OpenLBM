@@ -1,6 +1,37 @@
 cmake_minimum_required(VERSION 3.18...3.30)
 
-project(openlbm VERSION 0.1.0 LANGUAGES CXX)
+set(_openlbm_pyproject "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_openlbm_pyproject}")
+
+if(DEFINED SKBUILD_PROJECT_VERSION AND NOT "${SKBUILD_PROJECT_VERSION}" STREQUAL "")
+    set(OPENLBM_VERSION "${SKBUILD_PROJECT_VERSION}")
+else()
+    file(STRINGS "${_openlbm_pyproject}" _pyproject_lines ENCODING UTF-8)
+    set(_in_project_section FALSE)
+    set(OPENLBM_VERSION "")
+    foreach(_line IN LISTS _pyproject_lines)
+        if(_line MATCHES "^[ \t]*\\[project\\][ \t]*$")
+            set(_in_project_section TRUE)
+        elseif(_line MATCHES "^[ \t]*\\[")
+            set(_in_project_section FALSE)
+        elseif(_in_project_section AND _line MATCHES "^[ \t]*version[ \t]*=[ \t]*\"([^\"]+)\"")
+            set(OPENLBM_VERSION "${CMAKE_MATCH_1}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if("${OPENLBM_VERSION}" STREQUAL "")
+    message(FATAL_ERROR "Could not determine [project].version from ${_openlbm_pyproject}")
+endif()
+
+if(OPENLBM_VERSION MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?)")
+    set(_openlbm_cmake_version "${CMAKE_MATCH_1}")
+else()
+    message(FATAL_ERROR "OPENLBM_VERSION '${OPENLBM_VERSION}' does not start with a valid numeric version")
+endif()
+
+project(openlbm VERSION ${_openlbm_cmake_version} LANGUAGES CXX)
 
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
@@ -38,6 +69,7 @@ target_include_directories(openlbm
 target_compile_definitions(openlbm
     PRIVATE
         OPENLBM_EXPORTS
+        OPENLBM_VERSION="${OPENLBM_VERSION}"
         $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
         $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
 )

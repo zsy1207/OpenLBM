@@ -47,9 +47,8 @@ Run the build, install, smoke-check, and test commands executed by `.github/work
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 
-# 2. Install the editable package with test and xarray extras
-#    (on Windows, install '.[dev,xarray,grib]' to include eccodeslib)
-python -m pip install -e '.[dev,xarray]'
+# 2. Install the editable package with test, xarray, and GRIB extras
+python -m pip install -e '.[dev,xarray,grib]'
 
 # 3. Verify CLI and package availability
 openlbm --help
@@ -70,6 +69,6 @@ python -m pip wheel --no-deps --wheel-dir wheelhouse dist/openlbm-*.tar.gz
 
 - **Rebuilding after C++ changes**: After modifying any file under `cpp/`, rerun `cmake --build build --config Release --parallel` (or `make` on Linux) before running tests.
 - **`PATH` consistency**: `tests/test_package.py` invokes `openlbm` and `sys.executable` as subprocesses (with `PYTHONPATH` unset). Ensure the active Python environment's `bin/` (or `Scripts/` on Windows) directory is on `PATH`.
-- **GRIB2 tests**: `tests/test_io.py`, `tests/test_package.py`, and `tests/test_benchmarks_and_readme.py` exercise GRIB2 read/write via `libeccodes` (`libeccodes-dev` on Linux or `pip install eccodes` on Windows).
+- **GRIB2 tests**: `tests/test_io.py`, `tests/test_package.py`, and `tests/test_benchmarks_and_readme.py` exercise GRIB2 read/write via the official `eccodes` Python package (`pip install -e '.[dev,xarray,grib]'`).
 - **Explicit library override**: Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll`) only when intentionally loading a library outside `build/` or the installed package.
 - **Keep generated artifacts untracked**: Do not commit `build/`, `dist/`, `wheelhouse/`, `.venv/`, `*.egg-info/`, `.pytest_cache/`, or temporary test outputs.

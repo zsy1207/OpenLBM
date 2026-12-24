@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import re
+
 import numpy as np
 import pytest
 
@@ -9,9 +12,27 @@ import openlbm
 from openlbm import DryLBM, SolverType, TimeScheme
 
 
+def _pyproject_version() -> str:
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        version = tomllib.loads(text).get("project", {}).get("version")
+    except ModuleNotFoundError:
+        match = re.search(
+            r'(?ms)^\[project\]\s.*?^version\s*=\s*"([^"]+)"',
+            text,
+        )
+        version = match.group(1) if match else None
+    assert isinstance(version, str) and version, "Missing [project].version in pyproject.toml"
+    return version
+
+
 def test_package_exports() -> None:
+    expected_version = _pyproject_version()
     assert hasattr(openlbm, "__version__")
-    assert openlbm.__version__ == "0.1.0"
+    assert openlbm.__version__ == expected_version
     for sym in (
         "DryLBM",
         "SolveInfo",
@@ -66,7 +87,7 @@ def test_drylbm_dimensions_and_grid(
         # Memory footprint must stay well below 50 MiB even at T42L20 (vs 101.7 GB legacy!)
         mem_mb = model.memory_bytes / (1024.0 * 1024.0)
         assert 0.0 < mem_mb < 50.0, f"Unexpectedly large handle memory: {mem_mb:.2f} MiB"
-        assert model.version
+        assert model.version == openlbm.__version__
 
 
 def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
@@ -113,7 +134,11 @@ def test_package_installed_metadata_and_cli() -> None:
     import sys
     import tempfile
 
-    assert importlib.metadata.version("openlbm") == "0.1.0"
+    expected_version = _pyproject_version()
+    installed_version = importlib.metadata.version("openlbm")
+    assert installed_version == expected_version == openlbm.__version__
+    with DryLBM(truncation=7, nlev=5) as model:
+        assert model.version == installed_version
     cli = shutil.which("openlbm")
     assert cli is not None, "openlbm CLI script not found on PATH"
     proc = subprocess.run([cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
@@ -130,7 +155,7 @@ def test_package_installed_metadata_and_cli() -> None:
         text=True,
     )
     assert imp.returncode == 0, f"import openlbm from temp dir failed: {imp.stderr}"
-    assert "0.1.0" in imp.stdout
+    assert imp.stdout.strip() == installed_version
 
     # Verify CLI --help
     help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True)
