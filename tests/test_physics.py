@@ -386,19 +386,10 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
         phys_abs_res_scaled = float(np.linalg.norm(weights * res))
         phys_rel_res_scaled = phys_abs_res_scaled / f_sc_norm
 
-        # Justified floating-point roundoff bound when comparing C++ serial sum-of-squares
-        # norm2 against NumPy's SIMD/pairwise np.linalg.norm across N = state_size elements:
-        # Higham reduction factor gamma_N = N*u / (1 - N*u) (~3.28e-12 at N=29,524).
-        u = 0.5 * float(np.finfo(np.float64).eps)
-        n_state = model.state_size
-        gamma_n = (n_state * u) / (1.0 - n_state * u)
-        norm_abs_rtol = 2.0 * gamma_n
-        norm_rel_rtol = 4.0 * gamma_n
-
-        np.testing.assert_allclose(info.rel_residual, phys_rel_res_scaled, rtol=norm_rel_rtol, atol=0.0)
-        np.testing.assert_allclose(info.abs_residual, phys_abs_res_scaled, rtol=norm_abs_rtol, atol=0.0)
+        np.testing.assert_allclose(info.rel_residual, phys_rel_res_scaled, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(info.abs_residual, phys_abs_res_scaled, rtol=1e-12, atol=0.0)
         np.testing.assert_allclose(
-            info.unscaled_rel_residual, phys_rel_res_unscaled, rtol=norm_rel_rtol, atol=0.0
+            info.unscaled_rel_residual, phys_rel_res_unscaled, rtol=1e-12, atol=0.0
         )
         assert info.converged == (phys_rel_res_scaled <= 1e-9)
 
@@ -412,19 +403,26 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
         res_pinned[pi0_idx] -= pin_term
         pinned_rel_res_scaled = float(np.linalg.norm(weights * res_pinned) / f_sc_norm)
         pinned_rel_res_unscaled = float(np.linalg.norm(res_pinned) / f_norm)
-        # Include the scale-aware pin-cancellation rounding bound at pi0_idx (where
-        # |w_pi0 * res_pi0| and |w_pi0 * pin_term| cancel by ~7 orders of magnitude).
-        pin_cancel_atol = (
-            4.0
-            * u
-            * (abs(weights[pi0_idx] * res[pi0_idx]) + abs(weights[pi0_idx] * pin_term))
+        # Justified binary64 roundoff bound for independent reductions (res.size state
+        # elements + nlat * nlon spectral-transform grid points) and weighted pi0 pin
+        # cancellation: u = eps / 2, gamma(n) = n * u / (1 - n * u).
+        u = 0.5 * float(np.finfo(float).eps)
+
+        def gamma(n: int) -> float:
+            return (n * u) / (1.0 - n * u)
+
+        pinned_rtol = 4.0 * (gamma(res.size + 3) + gamma(model.nlat * model.nlon + 3))
+        pinned_atol = (
+            gamma(8)
+            * abs(weights[pi0_idx])
+            * (abs(res[pi0_idx]) + abs(pin_term))
             / f_sc_norm
         )
         np.testing.assert_allclose(
             info.pinned_rel_residual,
             pinned_rel_res_scaled,
-            rtol=norm_rel_rtol,
-            atol=pin_cancel_atol,
+            rtol=pinned_rtol,
+            atol=pinned_atol,
         )
         assert pinned_rel_res_scaled <= 1e-9, (
             f"T21L20 3D independent gauge-pinned scaled residual too high: {pinned_rel_res_scaled:.3e}"
