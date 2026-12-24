@@ -139,14 +139,17 @@ typedef struct OpenLBMConfigV2 {
     const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
     int vertical_scheme;         /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
     int allow_aliased_grid;      /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased grid */
-    int hdiff_momentum_mode;     /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (default), 1 = LEGACY (v0.1 unshifted) */
+    int hdiff_momentum_mode;     /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 = LEGACY (v0.1 unshifted; default when field is absent in older V2 prefixes) */
 } OpenLBMConfigV2;
 
 /**
  * Minimum valid struct_size for OpenLBMConfigV2 (base fields up through num_threads).
  * Callers built against older or newer append-only V2 headers pass sizeof(*cfg);
- * omitted trailing fields take their V2 defaults, and unknown non-zero trailing
- * bytes beyond sizeof(OpenLBMConfigV2) are rejected.
+ * omitted trailing fields preserve older-client compatibility defaults (notably
+ * OPENLBM_HDIFF_MOMENTUM_LEGACY when hdiff_momentum_mode is absent), while full
+ * 168-byte configs initialized via openlbm_default_config_v2() default to
+ * OPENLBM_HDIFF_MOMENTUM_SHIFTED. Unknown non-zero trailing bytes beyond
+ * sizeof(OpenLBMConfigV2) are rejected.
  */
 #define OPENLBM_CONFIG_V2_MIN_SIZE (offsetof(OpenLBMConfigV2, num_threads) + sizeof(int))
 
@@ -227,6 +230,12 @@ OPENLBM_API int openlbm_get_nmodes(const OpenLBMHandle* handle);
 
 /** Total real state vector length: (3 * nlev + 1) * nmodes. */
 OPENLBM_API int openlbm_get_state_size(const OpenLBMHandle* handle);
+
+/**
+ * Return 1 if the configured Gaussian grid satisfies the quadratic dealiasing
+ * bound (nlon >= 3*T + 1 and 2*nlat >= 3*T + 1), and 0 otherwise (or if handle is NULL).
+ */
+OPENLBM_API int openlbm_is_grid_quadratic(const OpenLBMHandle* handle);
 
 /**
  * Copy grid coordinates into caller-provided buffers (any pointer may be NULL):
@@ -329,6 +338,22 @@ OPENLBM_API int openlbm_set_basic_state_grid(
     const double* ps
 );
 
+/**
+ * Extended variant of openlbm_set_basic_state_grid with explicit spectral
+ * truncation control in a single transactional commit:
+ * - truncate_spectral != 0: project (u, v, T, pi) onto truncation T and update
+ *   ps = p_ref * exp(pi) before committing basic state and operator
+ * - truncate_spectral == 0: preserve raw grid-space basic-state arrays
+ */
+OPENLBM_API int openlbm_set_basic_state_grid_ex(
+    OpenLBMHandle* handle,
+    const double* u,
+    const double* v,
+    const double* T,
+    const double* ps,
+    int truncate_spectral
+);
+
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */
 OPENLBM_API int openlbm_get_basic_state_grid(
     const OpenLBMHandle* handle,
@@ -337,6 +362,13 @@ OPENLBM_API int openlbm_get_basic_state_grid(
     double* T,
     double* ps
 );
+
+/**
+ * Spectrally truncate the current basic state (u, v, T, pi) to truncation T,
+ * update ps = p_ref * exp(pi), and recompute all basic-state diagnostics and
+ * linear operator preconditioners.
+ */
+OPENLBM_API int openlbm_truncate_basic_state(OpenLBMHandle* handle);
 
 /* -------------------------------------------------------------------------
  * Spectral transforms & state packing

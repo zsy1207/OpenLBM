@@ -63,7 +63,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 35, f"Expected 35 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 38, f"Expected 38 C API declarations, found {len(all_decls)}: {all_decls}"
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )
@@ -754,5 +754,115 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
         assert abs(div_rate - 1.0 / efold_sec) < 1e-15
     assert proxy_lib.default_v2_sizes[-1] == legacy_v2_size
     assert proxy_lib.create_v2_sizes[-1] == legacy_v2_size
+
+
+def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
+    """Old V2 C callers (base prefix or #34 160-byte prefix) on the new native library
+    omit hdiff_momentum_mode and must default to LEGACY (preserving prior scientific results),
+    verified via both openlbm_get_hdiff_momentum_mode and physical T=1 momentum damping.
+    """
+    import numpy as np
+    from openlbm import HdiffMomentumMode
+
+    real_core = core.get_lib()
+    lib = real_core.lib
+    assert real_core.has_config_v2 is True
+    assert real_core.has_hdiff_momentum_mode is True
+
+    # Base V2 prefix (up through num_threads) and #34 160-byte prefix (up through allow_aliased_grid)
+    base_fields = []
+    for name, ctype in core.OpenLBMConfigV2._fields_:
+        base_fields.append((name, ctype))
+        if name == "num_threads":
+            break
+
+    class _BaseV2Prefix(ctypes.Structure):
+        _fields_ = base_fields
+
+    base_size = ctypes.sizeof(_BaseV2Prefix)
+    coord160_size = core.OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+    full_size = ctypes.sizeof(core.OpenLBMConfigV2)
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert base_size == 144
+        assert coord160_size == 160
+        assert full_size == 168
+
+    efold_sec = 86400.0
+    expected_rate = 1.0 / efold_sec
+    zeros = np.zeros(2, dtype=np.float64)
+    zeros_p = zeros.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    def _measure_t1_rates(handle: int) -> tuple[float, float, float]:
+        nlev = lib.openlbm_get_nlev(handle)
+        nmodes = lib.openlbm_get_nmodes(handle)
+        state_size = lib.openlbm_get_state_size(handle)
+        x = np.zeros(state_size, dtype=np.float64)
+        y = np.zeros(state_size, dtype=np.float64)
+        xp = x.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        yp = y.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        vor_idx = 1
+        div_idx = nlev * nmodes + 1
+        T_idx = 2 * nlev * nmodes + 1
+
+        x[vor_idx] = 1.0
+        assert lib.openlbm_apply_operator(handle, xp, yp) == 0
+        vor_rate = -float(y[vor_idx])
+        x[vor_idx] = 0.0
+
+        x[div_idx] = 1.0
+        assert lib.openlbm_apply_operator(handle, xp, yp) == 0
+        div_rate = -float(y[div_idx])
+        x[div_idx] = 0.0
+
+        x[T_idx] = 1.0
+        assert lib.openlbm_apply_operator(handle, xp, yp) == 0
+        T_rate = -float(y[T_idx])
+        return vor_rate, div_rate, T_rate
+
+    for prefix_size in (base_size, coord160_size):
+        cfg = core.OpenLBMConfigV2()
+        assert lib.openlbm_default_config_v2(ctypes.byref(cfg), prefix_size, 1, 2) == 0
+        assert cfg.struct_size == prefix_size
+        cfg.hdiff_order = 2
+        cfg.hdiff_efold_sec = efold_sec
+        cfg.rayleigh_vor = zeros_p
+        cfg.rayleigh_div = zeros_p
+        cfg.newtonian_T = zeros_p
+        cfg.pi_damping = 0.0
+
+        handle = lib.openlbm_create_v2(ctypes.byref(cfg))
+        assert handle
+        try:
+            assert lib.openlbm_get_hdiff_momentum_mode(handle) == int(HdiffMomentumMode.LEGACY)
+            vor_rate, div_rate, T_rate = _measure_t1_rates(handle)
+            assert abs(vor_rate - expected_rate) < 1e-15
+            assert abs(div_rate - expected_rate) < 1e-15
+            assert abs(T_rate - expected_rate) < 1e-15
+        finally:
+            lib.openlbm_destroy(handle)
+
+    # Contrast: full 168-byte V2 config initialized by new callers defaults to SHIFTED
+    cfg_full = core.OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_full), full_size, 1, 2) == 0
+    assert cfg_full.struct_size == full_size
+    assert cfg_full.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
+    cfg_full.hdiff_order = 2
+    cfg_full.hdiff_efold_sec = efold_sec
+    cfg_full.rayleigh_vor = zeros_p
+    cfg_full.rayleigh_div = zeros_p
+    cfg_full.newtonian_T = zeros_p
+    cfg_full.pi_damping = 0.0
+
+    handle_full = lib.openlbm_create_v2(ctypes.byref(cfg_full))
+    assert handle_full
+    try:
+        assert lib.openlbm_get_hdiff_momentum_mode(handle_full) == int(HdiffMomentumMode.SHIFTED)
+        vor_rate, div_rate, T_rate = _measure_t1_rates(handle_full)
+        assert abs(vor_rate) < 1e-15
+        assert abs(div_rate) < 1e-15
+        assert abs(T_rate - expected_rate) < 1e-15
+    finally:
+        lib.openlbm_destroy(handle_full)
 
 

@@ -253,7 +253,7 @@ void test_v2_base_prefix_header_caller() {
     const double efold_sec = 86400.0;
     const double expected_rate = 1.0 / efold_sec;
 
-    // 1. Minimal base V2 prefix defaults to SHIFTED momentum hyper-diffusion
+    // 1. Minimal base V2 prefix (hdiff_momentum_mode absent) defaults to LEGACY momentum hyper-diffusion
     {
         struct GuardedBaseV2 {
             V2BasePrefixConfig cfg;
@@ -282,14 +282,14 @@ void test_v2_base_prefix_header_caller() {
 
         OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
         REQUIRE(h != nullptr);
-        REQUIRE(openlbm_get_hdiff_momentum_mode(h) == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(h) == OPENLBM_HDIFF_MOMENTUM_LEGACY);
 
         double vor_rate = 0.0;
         double div_rate = 0.0;
         double T_rate = 0.0;
         measure_t1_n1_rates(h, &vor_rate, &div_rate, &T_rate);
-        REQUIRE(std::abs(vor_rate) < 1e-15);
-        REQUIRE(std::abs(div_rate) < 1e-15);
+        REQUIRE(std::abs(vor_rate - expected_rate) < 1e-15);
+        REQUIRE(std::abs(div_rate - expected_rate) < 1e-15);
         REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
 
         openlbm_destroy(h);
@@ -356,16 +356,19 @@ void test_v2_coord160_prefix_header_caller() {
     guarded.cfg.rayleigh_div = zeros;
     guarded.cfg.newtonian_T = zeros;
 
+    // Already-compiled #34 160-byte V2 client has no hdiff_momentum_mode field:
+    // absent mode must default to OPENLBM_HDIFF_MOMENTUM_LEGACY so replacing the
+    // native library never silently changes scientific results.
     OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
     REQUIRE(h != nullptr);
-    REQUIRE(openlbm_get_hdiff_momentum_mode(h) == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
+    REQUIRE(openlbm_get_hdiff_momentum_mode(h) == OPENLBM_HDIFF_MOMENTUM_LEGACY);
 
     double vor_rate = 0.0;
     double div_rate = 0.0;
     double T_rate = 0.0;
     measure_t1_n1_rates(h, &vor_rate, &div_rate, &T_rate);
-    REQUIRE(std::abs(vor_rate) < 1e-15);
-    REQUIRE(std::abs(div_rate) < 1e-15);
+    REQUIRE(std::abs(vor_rate - expected_rate) < 1e-15);
+    REQUIRE(std::abs(div_rate - expected_rate) < 1e-15);
     REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
 
     openlbm_destroy(h);
@@ -497,6 +500,7 @@ void test_v2_future_extended_header_caller() {
     // Zero-valued unknown trailing fields are accepted for forward compatibility
     OpenLBMHandle* h_ok = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&future_cfg));
     REQUIRE(h_ok != nullptr);
+    REQUIRE(openlbm_get_hdiff_momentum_mode(h_ok) == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
     openlbm_destroy(h_ok);
 
     // Non-zero unknown trailing field must be rejected rather than silently ignored
