@@ -267,13 +267,14 @@ private:
         std::size_t level_stride = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
+        PaddedBuffer Fu, Fv, T_flux_x, T_flux_y;
         // Cached padded 3D basic-state buffers (re-packed on set_basic_state()).
-        // Adds (8 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
-        // non-rest working set (e.g. +712,288 B at T21L5, +2,727,520 B at T42L5), all
+        // Adds (7 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
+        // non-rest working set (T - T0[k] is computed inline, so bs_T_anom is omitted), all
         // accounted for in LinearOperator::memory_bytes().
         PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
-        PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
+        PaddedBuffer bs_T, bs_omega_over_p, bs_sigdot_half_tb;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
