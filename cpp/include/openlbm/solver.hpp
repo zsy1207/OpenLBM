@@ -1,8 +1,6 @@
 #ifndef OPENLBM_SOLVER_HPP
 #define OPENLBM_SOLVER_HPP
 
-#include <cstddef>
-
 #include "openlbm/c_api.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
