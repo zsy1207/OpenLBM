@@ -6,10 +6,6 @@
 
 #include "openlbm/export.hpp"
 
-#if defined(_MSC_VER) && !defined(__restrict__)
-#define __restrict__ __restrict
-#endif
-
 namespace openlbm {
 
 // Explicit upper bounds on grid dimensions to prevent 32-bit integer overflow

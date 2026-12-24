@@ -6,6 +6,7 @@
 
 #include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
+#include "openlbm/portability.hpp"
 
 namespace openlbm {
 
