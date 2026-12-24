@@ -32,3 +32,16 @@ wheel.py-api = "py3"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.cibuildwheel]
+# openlbm loads the native shared library via ctypes (py3-none-<platform> wheel),
+# so building once per OS produces a Python-ABI-independent wheel for Python 3.10+.
+build = "cp312-*"
+skip = "*-musllinux_* *-win32 pp*"
+archs = ["auto64"]
+test-command = "python -c \"import openlbm; print(openlbm.__version__)\" && openlbm --help && openlbm info -T 7 -L 5"
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+
