@@ -127,6 +127,10 @@ public:
         return col_ptrs_[static_cast<std::size_t>(idx)];
     }
 
+    const double* const* col_data() const noexcept {
+        return col_ptrs_.data();
+    }
+
     std::size_t stride() const noexcept { return stride_; }
     std::size_t n() const noexcept { return n_; }
 

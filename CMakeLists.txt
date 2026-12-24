@@ -51,6 +51,35 @@ option(
     OFF
 )
 
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_arch)
+set(_openlbm_is_x86_64 FALSE)
+if(_openlbm_arch MATCHES "^(x86_64|amd64|x64)$")
+    set(_openlbm_is_x86_64 TRUE)
+endif()
+if(APPLE AND DEFINED CMAKE_OSX_ARCHITECTURES AND NOT "${CMAKE_OSX_ARCHITECTURES}" STREQUAL "")
+    if(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+        set(_openlbm_is_x86_64 TRUE)
+    else()
+        set(_openlbm_is_x86_64 FALSE)
+    endif()
+endif()
+
+set(_openlbm_default_runtime_dispatch OFF)
+if(_openlbm_is_x86_64 AND NOT OPENLBM_NATIVE_ARCH)
+    set(_openlbm_default_runtime_dispatch ON)
+endif()
+
+option(
+    OPENLBM_RUNTIME_DISPATCH
+    "Enable split-TU runtime AVX2/FMA dispatch on portable x86-64 builds (defaults ON for portable x86-64, OFF on ARM64 or OPENLBM_NATIVE_ARCH=ON)."
+    ${_openlbm_default_runtime_dispatch}
+)
+
+set(_openlbm_use_runtime_avx2 OFF)
+if(OPENLBM_RUNTIME_DISPATCH AND _openlbm_is_x86_64 AND NOT OPENLBM_NATIVE_ARCH)
+    set(_openlbm_use_runtime_avx2 ON)
+endif()
+
 option(
     OPENLBM_BUILD_STATIC
     "Build static library target openlbm_static (non-SKBUILD builds only)."
@@ -61,11 +90,29 @@ find_package(OpenMP REQUIRED)
 
 set(_openlbm_sources
     cpp/src/grid.cpp
+    cpp/src/cpu_dispatch.cpp
     cpp/src/spectral.cpp
     cpp/src/operator.cpp
     cpp/src/solver.cpp
     cpp/src/c_api.cpp
+    cpp/src/kernels/spectral_kernels_baseline.cpp
+    cpp/src/kernels/operator_kernels_baseline.cpp
+    cpp/src/kernels/solver_kernels_baseline.cpp
 )
+
+if(_openlbm_use_runtime_avx2)
+    set(_openlbm_avx2_sources
+        cpp/src/kernels/spectral_kernels_avx2.cpp
+        cpp/src/kernels/operator_kernels_avx2.cpp
+        cpp/src/kernels/solver_kernels_avx2.cpp
+    )
+    list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
+    if(MSVC)
+        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    endif()
+endif()
 
 set(_openlbm_version_header "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbm_version.hpp")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -91,6 +138,7 @@ function(_openlbm_configure_library target_name)
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp/include>
         PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src"
             "${CMAKE_CURRENT_BINARY_DIR}/generated"
     )
 
@@ -99,6 +147,9 @@ function(_openlbm_configure_library target_name)
             $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
             $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
     )
+    if(_openlbm_use_runtime_avx2)
+        target_compile_definitions(${target_name} PRIVATE OPENLBM_ENABLE_RUNTIME_AVX2=1)
+    endif()
 
     if(MSVC)
         target_compile_options(${target_name} PRIVATE

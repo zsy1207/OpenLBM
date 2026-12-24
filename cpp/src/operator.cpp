@@ -1,5 +1,7 @@
 #include "openlbm/operator.hpp"
 #include "openlbm/portability.hpp"
+#include "cpu_dispatch.hpp"
+#include "kernels/operator_kernels.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -18,92 +20,9 @@
 #include <omp.h>
 #endif
 
-#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) || \
-    (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
-#define OPENLBM_HAS_X86_MXCSR 1
-#include <xmmintrin.h>
-#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE3__)
-#define OPENLBM_HAS_X86_DAZ 1
-#if defined(__SSE3__) || defined(_M_X64)
-#include <pmmintrin.h>
-#endif
-#else
-#define OPENLBM_HAS_X86_DAZ 0
-#endif
-#else
-#define OPENLBM_HAS_X86_MXCSR 0
-#define OPENLBM_HAS_X86_DAZ 0
-#endif
-
-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-#define OPENLBM_HAS_AARCH64_FPCR 1
-#else
-#define OPENLBM_HAS_AARCH64_FPCR 0
-#endif
-
 namespace openlbm {
 
 namespace {
-
-// Thread-local RAII guard that flushes subnormals inside float32 Schur LU routines
-// and restores the calling thread's FP control register on scope exit.
-//
-// Platform behavior:
-// - x86_64 (GCC/Clang __x86_64__, MSVC _M_X64) and SSE3+ (__SSE3__):
-//   enables both FTZ (_MM_FLUSH_ZERO_ON) and DAZ (MXCSR bit 6) in MXCSR.
-// - 32-bit x86 with SSE/SSE2 but without __SSE3__ (__SSE__ or MSVC _M_IX86_FP >= 1):
-//   enables FTZ only and intentionally omits DAZ, because pre-DAZ SSE/early-SSE2
-//   CPUs lack bit 6 in MXCSR_MASK and raise #GP on LDMXCSR if DAZ is set.
-// - AArch64 (__aarch64__ on GCC/Clang):
-//   sets FPCR bit 24 (FZ), which flushes both denormal inputs and outputs.
-// - Other targets (including MSVC ARM64 _M_ARM64 and non-SSE ISAs):
-//   compiles cleanly as a no-op with standard IEEE-754 gradual underflow.
-struct ScopedFlushDenormals {
-    ScopedFlushDenormals() noexcept {
-#if OPENLBM_HAS_X86_MXCSR
-        prev_mxcsr_ = _mm_getcsr();
-        unsigned int flush_bits = _MM_FLUSH_ZERO_ON;
-#if OPENLBM_HAS_X86_DAZ
-#ifdef _MM_DENORMALS_ZERO_ON
-        flush_bits |= _MM_DENORMALS_ZERO_ON;
-#else
-        // MXCSR bit 6 (DAZ): architecturally supported on all x86_64 CPUs
-        // even when compiling for baseline -march=x86-64 without -msse3.
-        flush_bits |= 0x0040U;
-#endif
-#endif
-        _mm_setcsr(prev_mxcsr_ | flush_bits);
-#elif OPENLBM_HAS_AARCH64_FPCR
-        std::uint64_t fpcr = 0;
-        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
-        prev_fpcr_ = fpcr;
-        const std::uint64_t next_fpcr = fpcr | (1ULL << 24);
-        asm volatile("msr fpcr, %0" : : "r"(next_fpcr));
-#endif
-    }
-
-    ~ScopedFlushDenormals() noexcept {
-#if OPENLBM_HAS_X86_MXCSR
-        _mm_setcsr(prev_mxcsr_);
-#elif OPENLBM_HAS_AARCH64_FPCR
-        asm volatile("msr fpcr, %0" : : "r"(prev_fpcr_));
-#endif
-    }
-
-    ScopedFlushDenormals(const ScopedFlushDenormals&) = delete;
-    ScopedFlushDenormals& operator=(const ScopedFlushDenormals&) = delete;
-
-private:
-#if OPENLBM_HAS_X86_MXCSR
-    unsigned int prev_mxcsr_ = 0;
-#elif OPENLBM_HAS_AARCH64_FPCR
-    std::uint64_t prev_fpcr_ = 0;
-#endif
-};
-
-struct NoOpGuard {
-    NoOpGuard() noexcept = default;
-};
 
 inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
@@ -172,135 +91,86 @@ inline int omp_num_threads() noexcept {
 #endif
 }
 
-template <typename T>
-void lu_factor(int n, T* A, int* piv) {
-    static_assert(
-        std::is_same_v<T, double> ||
-        std::is_same_v<T, std::complex<double>> ||
-        std::is_same_v<T, std::complex<float>>,
-        "lu_factor supports double, std::complex<double>, and std::complex<float>"
-    );
-    [[maybe_unused]] const std::conditional_t<
-        std::is_same_v<T, std::complex<float>>,
-        ScopedFlushDenormals,
-        NoOpGuard> flush_denormals;
-    auto pivot_mag = [](T v) noexcept {
-        if constexpr (std::is_same_v<T, double>) {
-            return std::abs(v);
-        } else {
-            return std::norm(v);
-        }
-    };
-
-    for (int i = 0; i < n; ++i) piv[i] = i;
-    for (int k = 0; k < n; ++k) {
-        int p = k;
-        auto max_val = pivot_mag(A[static_cast<std::size_t>(k) * n + k]);
-        for (int i = k + 1; i < n; ++i) {
-            const auto v = pivot_mag(A[static_cast<std::size_t>(i) * n + k]);
-            if (v > max_val) {
-                max_val = v;
-                p = i;
-            }
-        }
-        if (p != k) {
-            std::swap(piv[k], piv[p]);
-            T* rk = A + static_cast<std::size_t>(k) * n;
-            T* rp = A + static_cast<std::size_t>(p) * n;
-            for (int j = 0; j < n; ++j) {
-                std::swap(rk[j], rp[j]);
-            }
-        }
-        T diag = A[static_cast<std::size_t>(k) * n + k];
-        if constexpr (std::is_same_v<T, double>) {
-            if (std::abs(diag) < 1e-30) {
-                diag = (diag >= 0.0) ? 1e-30 : -1e-30;
-                A[static_cast<std::size_t>(k) * n + k] = diag;
-            }
-        } else if constexpr (std::is_same_v<T, std::complex<double>>) {
-            if (std::abs(diag) < 1e-30) {
-                diag = std::complex<double>(1e-30, 0.0);
-                A[static_cast<std::size_t>(k) * n + k] = diag;
-            }
-        } else {
-            if (std::abs(diag) < 1e-25f) {
-                diag = std::complex<float>(1e-25f, 0.0f);
-                A[static_cast<std::size_t>(k) * n + k] = diag;
-            }
-        }
-        const T inv_diag = T(1) / diag;
-        const T* OPENLBM_RESTRICT rk = A + static_cast<std::size_t>(k) * n;
-        for (int i = k + 1; i < n; ++i) {
-            T* OPENLBM_RESTRICT ri = A + static_cast<std::size_t>(i) * n;
-            const T mult = ri[k] * inv_diag;
-            ri[k] = mult;
-            for (int j = k + 1; j < n; ++j) {
-                ri[j] -= mult * rk[j];
-            }
-        }
+inline void lu_factor(int n, double* A, int* piv) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::lu_factor_double(n, A, piv);
+        return;
     }
+#endif
+    kernels::baseline::lu_factor_double(n, A, piv);
 }
 
-template <typename T>
-void lu_solve(
-    int n, const T* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
-    T* OPENLBM_RESTRICT b, T* OPENLBM_RESTRICT x
-) {
-    [[maybe_unused]] const std::conditional_t<
-        std::is_same_v<T, std::complex<float>>,
-        ScopedFlushDenormals,
-        NoOpGuard> flush_denormals;
-    for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
-    for (int i = 0; i < n; ++i) {
-        T sum = x[i];
-        const T* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
-        for (int j = 0; j < i; ++j) sum -= row[j] * x[j];
-        x[i] = sum;
+inline void lu_factor(int n, std::complex<double>* A, int* piv) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::lu_factor_cdouble(n, A, piv);
+        return;
     }
-    for (int i = n - 1; i >= 0; --i) {
-        T sum = x[i];
-        const T* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
-        for (int j = i + 1; j < n; ++j) sum -= row[j] * x[j];
-        x[i] = sum / row[i];
-    }
-    for (int i = 0; i < n; ++i) b[i] = x[i];
+#endif
+    kernels::baseline::lu_factor_cdouble(n, A, piv);
 }
 
-void lu_solve(
+inline void lu_factor(int n, std::complex<float>* A, int* piv) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::lu_factor_cfloat(n, A, piv);
+        return;
+    }
+#endif
+    kernels::baseline::lu_factor_cfloat(n, A, piv);
+}
+
+inline void lu_solve(
+    int n, const double* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
+    double* OPENLBM_RESTRICT b, double* OPENLBM_RESTRICT x
+) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::lu_solve_double(n, LU, piv, b, x);
+        return;
+    }
+#endif
+    kernels::baseline::lu_solve_double(n, LU, piv, b, x);
+}
+
+inline void lu_solve(
+    int n, const std::complex<double>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
+    std::complex<double>* OPENLBM_RESTRICT b, std::complex<double>* OPENLBM_RESTRICT x
+) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::lu_solve_cdouble(n, LU, piv, b, x);
+        return;
+    }
+#endif
+    kernels::baseline::lu_solve_cdouble(n, LU, piv, b, x);
+}
+
+inline void lu_solve(
+    int n, const std::complex<float>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
+    std::complex<float>* OPENLBM_RESTRICT b, std::complex<float>* OPENLBM_RESTRICT x
+) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::lu_solve_cfloat(n, LU, piv, b, x);
+        return;
+    }
+#endif
+    kernels::baseline::lu_solve_cfloat(n, LU, piv, b, x);
+}
+
+inline void lu_solve(
     int n, const std::complex<float>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
     std::complex<double>* OPENLBM_RESTRICT b, std::complex<double>* OPENLBM_RESTRICT x
-) {
-    using cdouble = std::complex<double>;
-    for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
-    for (int i = 0; i < n; ++i) {
-        cdouble sum = x[i];
-        const std::complex<float>* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
-        for (int j = 0; j < i; ++j) {
-            const cdouble a(
-                static_cast<double>(row[j].real()),
-                static_cast<double>(row[j].imag())
-            );
-            sum -= a * x[j];
-        }
-        x[i] = sum;
+) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::lu_solve_cfloat_to_cdouble(n, LU, piv, b, x);
+        return;
     }
-    for (int i = n - 1; i >= 0; --i) {
-        cdouble sum = x[i];
-        const std::complex<float>* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
-        for (int j = i + 1; j < n; ++j) {
-            const cdouble a(
-                static_cast<double>(row[j].real()),
-                static_cast<double>(row[j].imag())
-            );
-            sum -= a * x[j];
-        }
-        const cdouble diag(
-            static_cast<double>(row[i].real()),
-            static_cast<double>(row[i].imag())
-        );
-        x[i] = sum / diag;
-    }
-    for (int i = 0; i < n; ++i) b[i] = x[i];
+#endif
+    kernels::baseline::lu_solve_cfloat_to_cdouble(n, LU, piv, b, x);
 }
 
 inline float flush_subnormal_float(double v) noexcept {
@@ -315,51 +185,20 @@ inline std::complex<float> flush_subnormal_cfloat(std::complex<double> v) noexce
     );
 }
 
-// Solve LU * X = RHS for B contiguous right-hand sides stored in [n][B] row-major layout.
-// Writes solution directly to x (size n * B); rhs and x must not alias.
-void lu_solve_multi(
+inline void lu_solve_multi(
     int n, int B,
     const double* OPENLBM_RESTRICT LU,
     const int* OPENLBM_RESTRICT piv,
     const double* OPENLBM_RESTRICT rhs,
     double* OPENLBM_RESTRICT x
-) {
-    const std::size_t n_sz = static_cast<std::size_t>(n);
-    const std::size_t B_sz = static_cast<std::size_t>(B);
-
-    for (int i = 0; i < n; ++i) {
-        const double* OPENLBM_RESTRICT src = rhs + static_cast<std::size_t>(piv[i]) * B_sz;
-        double* OPENLBM_RESTRICT dst = x + static_cast<std::size_t>(i) * B_sz;
-        for (int b = 0; b < B; ++b) {
-            dst[b] = src[b];
-        }
+) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::lu_solve_multi_double(n, B, LU, piv, rhs, x);
+        return;
     }
-    for (int i = 0; i < n; ++i) {
-        double* OPENLBM_RESTRICT xi = x + static_cast<std::size_t>(i) * B_sz;
-        const double* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n_sz;
-        for (int j = 0; j < i; ++j) {
-            const double lij = row[j];
-            const double* OPENLBM_RESTRICT xj = x + static_cast<std::size_t>(j) * B_sz;
-            for (int b = 0; b < B; ++b) {
-                xi[b] -= lij * xj[b];
-            }
-        }
-    }
-    for (int i = n - 1; i >= 0; --i) {
-        double* OPENLBM_RESTRICT xi = x + static_cast<std::size_t>(i) * B_sz;
-        const double* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n_sz;
-        for (int j = i + 1; j < n; ++j) {
-            const double uij = row[j];
-            const double* OPENLBM_RESTRICT xj = x + static_cast<std::size_t>(j) * B_sz;
-            for (int b = 0; b < B; ++b) {
-                xi[b] -= uij * xj[b];
-            }
-        }
-        const double inv_diag = 1.0 / row[i];
-        for (int b = 0; b < B; ++b) {
-            xi[b] *= inv_diag;
-        }
-    }
+#endif
+    kernels::baseline::lu_solve_multi_double(n, B, LU, piv, rhs, x);
 }
 
 inline void solve_zonal_vor_temp_level(
@@ -368,24 +207,48 @@ inline void solve_zonal_vor_temp_level(
     const std::complex<float>* LT_lu, const int* LT_piv, const float* CTv_im,
     std::complex<double>* OPENLBM_RESTRICT vk, std::complex<double>* OPENLBM_RESTRICT tk,
     std::complex<double>* OPENLBM_RESTRICT z_tmp
-) {
-    const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
-    const std::size_t k_sz = static_cast<std::size_t>(k);
-    const std::size_t mat_off = m_mat_off + k_sz * Nm_sz * Nm_sz;
-    const std::size_t piv_off = m_piv_off + k_sz * Nm_sz;
-
-    lu_solve(Nm, Lvor_lu + mat_off, Lvor_piv + piv_off, vk, z_tmp);
-    const float* CTv = CTv_im + mat_off;
-    for (int i = 0; i < Nm; ++i) {
-        std::complex<double> rhs_t = tk[i];
-        const float* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
-        for (int j = 0; j < Nm; ++j) {
-            const double c_im = static_cast<double>(CTv_row[j]);
-            rhs_t -= std::complex<double>(-c_im * vk[j].imag(), c_im * vk[j].real());
-        }
-        tk[i] = rhs_t;
+) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::solve_zonal_vor_temp_level(
+            Nm, k, m_mat_off, m_piv_off, Lvor_lu, Lvor_piv, LT_lu, LT_piv, CTv_im, vk, tk, z_tmp
+        );
+        return;
     }
-    lu_solve(Nm, LT_lu + mat_off, LT_piv + piv_off, tk, z_tmp);
+#endif
+    kernels::baseline::solve_zonal_vor_temp_level(
+        Nm, k, m_mat_off, m_piv_off, Lvor_lu, Lvor_piv, LT_lu, LT_piv, CTv_im, vk, tk, z_tmp
+    );
+}
+
+inline void cfloat_gemm_sub(
+    int dc, int dn,
+    const std::complex<float>* OPENLBM_RESTRICT C,
+    const std::complex<float>* OPENLBM_RESTRICT W,
+    std::complex<float>* OPENLBM_RESTRICT B
+) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::cfloat_gemm_sub(dc, dn, C, W, B);
+        return;
+    }
+#endif
+    kernels::baseline::cfloat_gemm_sub(dc, dn, C, W, B);
+}
+
+inline void imex_row_tile_accum(
+    int K, int B, double row_scale,
+    const double* OPENLBM_RESTRICT M_row,
+    const double* OPENLBM_RESTRICT X,
+    double* OPENLBM_RESTRICT out_row
+) noexcept {
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::imex_row_tile_accum(K, B, row_scale, M_row, X, out_row);
+        return;
+    }
+#endif
+    kernels::baseline::imex_row_tile_accum(K, B, row_scale, M_row, X, out_row);
 }
 
 }  // namespace
@@ -1107,10 +970,52 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* OPENLBM_RESTRICT bs_sd = ws_.bs_sigdot_half_tb.data();
     const double* OPENLBM_RESTRICT bs_op = ws_.bs_omega_over_p.data();
 
+    static_assert(kApplyTile == kernels::kOperatorApplyTile, "Apply tile size mismatch");
     constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
     const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
     const std::size_t tile_k = K_sz * TILE;
     const std::size_t tile_kp1 = (K_sz + 1) * TILE;
+
+    kernels::ApplyPhase2Params phase2_params;
+    phase2_params.K = K;
+    phase2_params.level_stride = level_stride;
+    phase2_params.r_gas = grid_.r_gas;
+    phase2_params.kappa = grid_.kappa;
+    phase2_params.top_to_bot = grid_.top_to_bot.data();
+    phase2_params.dsigma = grid_.dsigma.data();
+    phase2_params.dsigma_tb = grid_.dsigma_tb.data();
+    phase2_params.sigma_half_tb = grid_.sigma_half_tb.data();
+    phase2_params.omega_W = grid_.omega_W.data();
+    phase2_params.T0 = bs_->T0.data();
+    phase2_params.bs_u = bs_u;
+    phase2_params.bs_v = bs_v;
+    phase2_params.bs_abs_vor = bs_abs_vor;
+    phase2_params.bs_div = bs_div;
+    phase2_params.bs_T = bs_T;
+    phase2_params.bs_dpx = bs_dpx;
+    phase2_params.bs_dpy = bs_dpy;
+    phase2_params.bs_sd = bs_sd;
+    phase2_params.bs_op = bs_op;
+    phase2_params.u_p = u_p;
+    phase2_params.v_p = v_p;
+    phase2_params.vor_p = vor_p;
+    phase2_params.div_p = div_p;
+    phase2_params.T_p = T_p;
+    phase2_params.dpi_p_dx = dpi_p_dx;
+    phase2_params.dpi_p_dy = dpi_p_dy;
+    phase2_params.dpi_dt_grid = dpi_dt_grid;
+    phase2_params.Fu = Fu;
+    phase2_params.Fv = Fv;
+    phase2_params.T_flux_x = T_flux_x;
+    phase2_params.T_flux_y = T_flux_y;
+
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    const auto phase2_tile_fn = detail::use_avx2_fma()
+        ? &kernels::avx2::apply_phase2_tile
+        : &kernels::baseline::apply_phase2_tile;
+#else
+    const auto phase2_tile_fn = &kernels::baseline::apply_phase2_tile;
+#endif
 
     #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
     {
@@ -1137,172 +1042,21 @@ void LinearOperator::apply(const double* x, double* y) const {
             spec_.grad_2d(x_pi, dpi_p_dx, dpi_p_dy);
         }  // implicit barrier before Phase 2
 
-        // Phase 2: Tiled unit-stride NEON-friendly column physics kernel
+        // Phase 2: Tiled unit-stride SIMD-friendly column physics kernel
         const std::size_t tid = static_cast<std::size_t>(tid_int);
         double* OPENLBM_RESTRICT A_p_buf = ws_.A_p.data() + tid * tile_k;
         double* OPENLBM_RESTRICT DA_p_buf = ws_.DA_p.data() + tid * tile_k;
         double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws_.sigdot_p_tb.data() + tid * tile_kp1;
         double* OPENLBM_RESTRICT omega_p_buf = ws_.omega_p.data() + tid * tile_k;
-        double S_p[TILE];
 
         const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);
         #pragma omp for schedule(static)
         for (std::ptrdiff_t tile_idx = 0; tile_idx < ntiles_omp; ++tile_idx) {
             const std::size_t i0 = static_cast<std::size_t>(tile_idx) * TILE;
             const int len = static_cast<int>(std::min(TILE, ngrid2d - i0));
-
-            for (int t = 0; t < len; ++t) S_p[t] = 0.0;
-
-            const double* OPENLBM_RESTRICT dpx_b = bs_dpx + i0;
-            const double* OPENLBM_RESTRICT dpy_b = bs_dpy + i0;
-            const double* OPENLBM_RESTRICT dpx_p = dpi_p_dx + i0;
-            const double* OPENLBM_RESTRICT dpy_p = dpi_p_dy + i0;
-
-            for (int k = 0; k < K; ++k) {
-                const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
-                const double* OPENLBM_RESTRICT ub = bs_u + base;
-                const double* OPENLBM_RESTRICT vb = bs_v + base;
-                const double* OPENLBM_RESTRICT up = u_p + base;
-                const double* OPENLBM_RESTRICT vp = v_p + base;
-                const double* OPENLBM_RESTRICT dp = div_p + base;
-                double* OPENLBM_RESTRICT ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
-                double* OPENLBM_RESTRICT dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
-                const double ds = grid_.dsigma[k];
-                for (int t = 0; t < len; ++t) {
-                    const double a = ub[t] * dpx_p[t] + vb[t] * dpy_p[t]
-                                   + up[t] * dpx_b[t] + vp[t] * dpy_b[t];
-                    const double da = dp[t] + a;
-                    ak[t] = a;
-                    dak[t] = da;
-                    S_p[t] += ds * da;
-                }
-            }
-
-            double* OPENLBM_RESTRICT dpi_out = dpi_dt_grid + i0;
-            for (int t = 0; t < len; ++t) dpi_out[t] = -S_p[t];
-
-            // Half-level sigdot_p in canonical top-to-bottom order
-            double* OPENLBM_RESTRICT sd0 = sigdot_p_tb_buf;
-            double* OPENLBM_RESTRICT sdK = sigdot_p_tb_buf + static_cast<std::size_t>(K) * TILE;
-            for (int t = 0; t < len; ++t) {
-                sd0[t] = 0.0;
-                sdK[t] = 0.0;
-            }
-            double cum[TILE];
-            for (int t = 0; t < len; ++t) cum[t] = 0.0;
-            for (int p = 0; p < K - 1; ++p) {
-                const int k = grid_.top_to_bot[p];
-                const double dsp = grid_.dsigma_tb[p];
-                const double sh = grid_.sigma_half_tb[p + 1];
-                const double* OPENLBM_RESTRICT dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
-                double* OPENLBM_RESTRICT sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
-                for (int t = 0; t < len; ++t) {
-                    cum[t] += dsp * dak[t];
-                    sdn[t] = sh * S_p[t] - cum[t];
-                }
-            }
-
-            // Perturbation (omega / p)'
-            for (int k = 0; k < K; ++k) {
-                const double* OPENLBM_RESTRICT Wk = grid_.omega_W.data() + static_cast<std::size_t>(k) * K;
-                const double* OPENLBM_RESTRICT ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
-                double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
-                for (int t = 0; t < len; ++t) ok[t] = ak[t];
-                for (int l = 0; l < K; ++l) {
-                    const double wkl = Wk[l];
-                    if (wkl == 0.0) continue;
-                    const double* OPENLBM_RESTRICT dal = DA_p_buf + static_cast<std::size_t>(l) * TILE;
-                    for (int t = 0; t < len; ++t) {
-                        ok[t] -= wkl * dal[t];
-                    }
-                }
-            }
-
-            // Vertical advection + momentum/thermodynamic grid tendencies
-            for (int p = 0; p < K; ++p) {
-                const int k = grid_.top_to_bot[p];
-                const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
-                const double inv_2ds = 0.5 / grid_.dsigma_tb[p];
-                const double r_gas = grid_.r_gas;
-                const double kappa = grid_.kappa;
-                const double T0_k = bs_->T0[k];
-
-                const double* OPENLBM_RESTRICT ub = bs_u + base;
-                const double* OPENLBM_RESTRICT vb = bs_v + base;
-                const double* OPENLBM_RESTRICT etab = bs_abs_vor + base;
-                const double* OPENLBM_RESTRICT db = bs_div + base;
-                const double* OPENLBM_RESTRICT Tb = bs_T + base;
-                const double* OPENLBM_RESTRICT opb = bs_op + base;
-
-                const double* OPENLBM_RESTRICT up = u_p + base;
-                const double* OPENLBM_RESTRICT vp = v_p + base;
-                double* OPENLBM_RESTRICT vor_ke = vor_p + base;
-                double* OPENLBM_RESTRICT div_tsr = div_p + base;
-                const double* OPENLBM_RESTRICT Tp = T_p + base;
-                const double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
-
-                double vadv_u[TILE], vadv_v[TILE], vadv_T[TILE];
-                for (int t = 0; t < len; ++t) {
-                    vadv_u[t] = 0.0;
-                    vadv_v[t] = 0.0;
-                    vadv_T[t] = 0.0;
-                }
-
-                if (p + 1 < K) {
-                    const int k_dn = grid_.top_to_bot[p + 1];
-                    const std::size_t bdn = static_cast<std::size_t>(k_dn) * level_stride + i0;
-                    const double* OPENLBM_RESTRICT ubd = bs_u + bdn;
-                    const double* OPENLBM_RESTRICT vbd = bs_v + bdn;
-                    const double* OPENLBM_RESTRICT Tbd = bs_T + bdn;
-                    const double* OPENLBM_RESTRICT upd = u_p + bdn;
-                    const double* OPENLBM_RESTRICT vpd = v_p + bdn;
-                    const double* OPENLBM_RESTRICT Tpd = T_p + bdn;
-                    const double* OPENLBM_RESTRICT sdb = bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
-                    const double* OPENLBM_RESTRICT sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
-                    for (int t = 0; t < len; ++t) {
-                        vadv_u[t] += sdp[t] * (ubd[t] - ub[t]) + sdb[t] * (upd[t] - up[t]);
-                        vadv_v[t] += sdp[t] * (vbd[t] - vb[t]) + sdb[t] * (vpd[t] - vp[t]);
-                        vadv_T[t] += sdp[t] * (Tbd[t] - Tb[t]) + sdb[t] * (Tpd[t] - Tp[t]);
-                    }
-                }
-                if (p > 0) {
-                    const int k_up = grid_.top_to_bot[p - 1];
-                    const std::size_t bup = static_cast<std::size_t>(k_up) * level_stride + i0;
-                    const double* OPENLBM_RESTRICT ubu = bs_u + bup;
-                    const double* OPENLBM_RESTRICT vbu = bs_v + bup;
-                    const double* OPENLBM_RESTRICT Tbu = bs_T + bup;
-                    const double* OPENLBM_RESTRICT upu = u_p + bup;
-                    const double* OPENLBM_RESTRICT vpu = v_p + bup;
-                    const double* OPENLBM_RESTRICT Tpu = T_p + bup;
-                    const double* OPENLBM_RESTRICT sdb = bs_sd + static_cast<std::size_t>(p) * level_stride + i0;
-                    const double* OPENLBM_RESTRICT sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
-                    for (int t = 0; t < len; ++t) {
-                        vadv_u[t] += sdp[t] * (ub[t] - ubu[t]) + sdb[t] * (up[t] - upu[t]);
-                        vadv_v[t] += sdp[t] * (vb[t] - vbu[t]) + sdb[t] * (vp[t] - vpu[t]);
-                        vadv_T[t] += sdp[t] * (Tb[t] - Tbu[t]) + sdb[t] * (Tp[t] - Tpu[t]);
-                    }
-                }
-
-                double* OPENLBM_RESTRICT Fu_k = Fu + base;
-                double* OPENLBM_RESTRICT Fv_k = Fv + base;
-                double* OPENLBM_RESTRICT Tfx_k = T_flux_x + base;
-                double* OPENLBM_RESTRICT Tfy_k = T_flux_y + base;
-
-                for (int t = 0; t < len; ++t) {
-                    const double zp_t = vor_ke[t];
-                    const double dp_t = div_tsr[t];
-                    const double tab = Tb[t] - T0_k;
-                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - inv_2ds * vadv_u[t]
-                            - r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
-                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - inv_2ds * vadv_v[t]
-                            - r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
-                    vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
-                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
-                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
-                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - inv_2ds * vadv_T[t]
-                               + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
-                }
-            }
+            phase2_tile_fn(
+                phase2_params, i0, len, A_p_buf, DA_p_buf, sigdot_p_tb_buf, omega_p_buf
+            );
         }  // implicit barrier before Phase 3
 
         // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
@@ -1477,13 +1231,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                         out_k[b] = d_D * D_k[b] + c_pi * pi_buf[b];
                     }
                     const double* __restrict__ G_row = G + ku * K_sz;
-                    for (int l = 0; l < K; ++l) {
-                        const double coef = neg_lam * G_row[l];
-                        const double* __restrict__ T_l = T_buf + static_cast<std::size_t>(l) * B_sz;
-                        for (int b = 0; b < B; ++b) {
-                            out_k[b] += coef * T_l[b];
-                        }
-                    }
+                    imex_row_tile_accum(K, B, neg_lam, G_row, T_buf, out_k);
                     double* yd_k = y_div + ku * nmodes_sz;
                     for (int b = 0; b < B; ++b) {
                         yd_k[idx_buf[b]] = out_k[b];
@@ -1500,13 +1248,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                         out_k[b] = d_T * T_k[b];
                     }
                     const double* __restrict__ C_row = C + ku * K_sz;
-                    for (int l = 0; l < K; ++l) {
-                        const double coef = C_row[l];
-                        const double* __restrict__ D_l = D_buf + static_cast<std::size_t>(l) * B_sz;
-                        for (int b = 0; b < B; ++b) {
-                            out_k[b] += coef * D_l[b];
-                        }
-                    }
+                    imex_row_tile_accum(K, B, 1.0, C_row, D_buf, out_k);
                     double* yt_k = y_T + ku * nmodes_sz;
                     for (int b = 0; b < B; ++b) {
                         yt_k[idx_buf[b]] = out_k[b];
@@ -2222,17 +1964,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                                 for (int r = 0; r < dn; ++r) p2_W[static_cast<std::size_t>(r) * dc + l] = p2_col[r];
                             }
                             // Blu -= Ccur * W
-                            for (int r = 0; r < dc; ++r) {
-                                const cfloat* Crow = Ccur + static_cast<std::size_t>(r) * dn;
-                                cfloat* Brow = Blu + static_cast<std::size_t>(r) * dc;
-                                for (int p = 0; p < dn; ++p) {
-                                    const cfloat c = Crow[p];
-                                    const cfloat* Wrow = p2_W.data() + static_cast<std::size_t>(p) * dc;
-                                    for (int l = 0; l < dc; ++l) {
-                                        Brow[l] -= c * Wrow[l];
-                                    }
-                                }
-                            }
+                            cfloat_gemm_sub(dc, dn, Ccur, p2_W.data(), Blu);
                         }
                         lu_factor(meta.dim, Blu, Bpiv);
                     }
@@ -3187,13 +2919,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                         rD_k[b] += c_pi * rpi_hat_buf[b];
                     }
                     const double* __restrict__ G_row = G + ku * K_sz;
-                    for (int m = 0; m < K; ++m) {
-                        const double coef = neg_alpha_lam * G_row[m];
-                        const double* __restrict__ rT_m = rT_hat_buf + static_cast<std::size_t>(m) * B_sz;
-                        for (int b = 0; b < B; ++b) {
-                            rD_k[b] += coef * rT_m[b];
-                        }
-                    }
+                    imex_row_tile_accum(K, B, neg_alpha_lam, G_row, rT_hat_buf, rD_k);
                 }
 
                 // Solve S_n * D_sol = rD_tilde for all B right-hand sides
@@ -3216,13 +2942,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                     const double alpha_inv_at = alpha * inv_a_T[k];
                     double* __restrict__ T_k = rT_hat_buf + ku * B_sz;
                     const double* __restrict__ C_row = C + ku * K_sz;
-                    for (int l = 0; l < K; ++l) {
-                        const double coef = alpha_inv_at * C_row[l];
-                        const double* __restrict__ D_l = D_sol_buf + static_cast<std::size_t>(l) * B_sz;
-                        for (int b = 0; b < B; ++b) {
-                            T_k[b] += coef * D_l[b];
-                        }
-                    }
+                    imex_row_tile_accum(K, B, alpha_inv_at, C_row, D_sol_buf, T_k);
                     double* xt_k = x_T + ku * nmodes_sz;
                     for (int b = 0; b < B; ++b) {
                         xt_k[idx_buf[b]] = T_k[b];
