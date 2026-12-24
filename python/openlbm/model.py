@@ -137,9 +137,12 @@ class DryLBM:
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
-            raise RuntimeError(
-                f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
-            )
+            raw = self._lib.openlbm_last_error(None)
+            detail = raw.decode("utf-8", errors="replace") if raw else ""
+            msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise RuntimeError(msg)
         self._handle = handle
 
         self.truncation = int(self._lib.openlbm_get_truncation(self._handle))

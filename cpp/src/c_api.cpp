@@ -28,6 +28,8 @@ struct OpenLBMHandle {
 
 namespace {
 
+thread_local std::string g_create_error;
+
 int set_err(const OpenLBMHandle* h, const std::string& msg) {
     if (h) h->last_error = msg;
     return -1;
@@ -181,7 +183,11 @@ void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
 }
 
 OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
-    if (!cfg_in) return nullptr;
+    g_create_error.clear();
+    if (!cfg_in) {
+        g_create_error = "null config";
+        return nullptr;
+    }
     try {
         auto h = std::make_unique<OpenLBMHandle>();
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
@@ -235,7 +241,11 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
 
         openlbm_set_basic_state_rest(h.get(), nullptr, h->cfg.p_ref);
         return h.release();
+    } catch (const std::exception& e) {
+        g_create_error = (e.what() && e.what()[0] != '\0') ? e.what() : "unknown error";
+        return nullptr;
     } catch (...) {
+        g_create_error = "unknown error";
         return nullptr;
     }
 }
@@ -245,7 +255,10 @@ void openlbm_destroy(OpenLBMHandle* handle) {
 }
 
 const char* openlbm_last_error(const OpenLBMHandle* handle) {
-    return handle ? handle->last_error.c_str() : "null handle";
+    if (handle) {
+        return handle->last_error.c_str();
+    }
+    return g_create_error.empty() ? "null handle" : g_create_error.c_str();
 }
 
 const char* openlbm_version(void) {
