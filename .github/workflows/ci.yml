@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools and ecCodes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make libeccodes-dev libeccodes-tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build C++ shared library
+        run: make
+
+      - name: Install OpenLBM and test dependencies
+        run: python -m pip install -e '.[dev,xarray]'
+
+      - name: Run test suite
+        env:
+          OPENLBM_REQUIRE_ECCODES: "1"
+        run: pytest -v -W error::pytest.PytestUnknownMarkWarning tests/

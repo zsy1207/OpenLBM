@@ -120,16 +120,31 @@ def test_package_installed_metadata_and_cli() -> None:
     import os
     import subprocess
     import sys
-    from conftest import resolve_openlbm_cli
+    from conftest import find_installed_openlbm_cli
 
     assert importlib.metadata.version("openlbm") == "0.1.0"
-    cli = resolve_openlbm_cli()
-    proc = subprocess.run([*cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
+    console_scripts = importlib.metadata.entry_points(group="console_scripts")
+    assert any(ep.name == "openlbm" for ep in console_scripts), (
+        "openlbm console_scripts entry point not registered in package metadata"
+    )
+
+    cli = find_installed_openlbm_cli()
+    assert cli is not None, (
+        f"Installed 'openlbm' console script not found for {sys.executable}"
+    )
+
+    # Verify installed console script and direct `import openlbm` work from /tmp without PYTHONPATH
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [str(cli), "info", "-T", "21", "-L", "10"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
     assert "T21L10" in proc.stdout
 
-    # Verify direct `import openlbm` works from /tmp without PYTHONPATH
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     imp = subprocess.run(
         [sys.executable, "-c", "import openlbm; print(openlbm.__version__)"],
         cwd="/tmp",
@@ -140,8 +155,14 @@ def test_package_installed_metadata_and_cli() -> None:
     assert imp.returncode == 0, f"import openlbm from /tmp failed: {imp.stderr}"
     assert "0.1.0" in imp.stdout
 
-    # Verify CLI --help
-    help_proc = subprocess.run([*cli, "--help"], capture_output=True, text=True)
+    # Verify installed console script --help
+    help_proc = subprocess.run(
+        [str(cli), "--help"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert help_proc.returncode == 0
     assert "solve" in help_proc.stdout and "integrate" in help_proc.stdout
 

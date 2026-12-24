@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import sysconfig
 from pathlib import Path
 
 import numpy as np
@@ -110,6 +111,28 @@ def make_3d_basic_state(
     return bs
 
 
+def find_installed_openlbm_cli() -> Path | None:
+    """Locate the installed ``openlbm`` console script for the active Python environment.
+
+    Checks the directory containing ``sys.executable`` first (covering unactivated virtualenvs),
+    then ``sysconfig.get_path("scripts")``. Returns ``None`` if no executable console script
+    is installed for the active interpreter.
+    """
+    names = ("openlbm.exe", "openlbm") if sys.platform == "win32" else ("openlbm",)
+    search_dirs: list[Path] = [Path(sys.executable).parent]
+    scripts_dir = sysconfig.get_path("scripts")
+    if scripts_dir:
+        scripts_path = Path(scripts_dir)
+        if scripts_path not in search_dirs:
+            search_dirs.append(scripts_path)
+    for directory in search_dirs:
+        for name in names:
+            cli_path = directory / name
+            if cli_path.is_file() and os.access(cli_path, os.X_OK):
+                return cli_path
+    return None
+
+
 def resolve_openlbm_cli() -> list[str]:
     """Return a command prefix to invoke the OpenLBM CLI using the active Python environment.
 
@@ -117,8 +140,8 @@ def resolve_openlbm_cli() -> list[str]:
     ``[sys.executable, "-m", "openlbm.cli"]`` when the script is not present (for example,
     in source-tree runs without an installed entry point).
     """
-    cli_path = Path(sys.executable).parent / "openlbm"
-    if cli_path.is_file() and os.access(cli_path, os.X_OK):
+    cli_path = find_installed_openlbm_cli()
+    if cli_path is not None:
         return [str(cli_path)]
     return [sys.executable, "-m", "openlbm.cli"]
 
