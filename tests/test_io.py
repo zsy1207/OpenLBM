@@ -377,8 +377,8 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 assert max_err / span < 1e-4
 
 
-def test_fallback_coordinates_netcdf_and_grib(tmp_io_dir: Path) -> None:
-    """Verify write_netcdf and write_grib share identical fallback coordinates."""
+def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
+    """Verify write_netcdf applies shared fallback coordinates and CF-1.8 metadata."""
     import netCDF4
 
     nlev, nlat, nlon = 4, 8, 16
@@ -401,6 +401,15 @@ def test_fallback_coordinates_netcdf_and_grib(tmp_io_dir: Path) -> None:
         assert ds.variables["lon"].units == "degrees_east"
         assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
         assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
+
+
+def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
+    """Verify write_grib applies the same fallback coordinates as write_netcdf."""
+    nlev, nlat, nlon = 4, 8, 16
+    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    expected_sigma = np.linspace(0.05, 0.95, nlev)
+    expected_lat = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
     grib_path = tmp_io_dir / "fallback.grib2"
     write_grib(grib_path, fields)
