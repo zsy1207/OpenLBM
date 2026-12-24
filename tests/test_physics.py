@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 
 from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
-from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm import DryLBM, SolverType, TimeScheme, VerticalScheme
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -440,6 +440,210 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_simmons_burridge_default_l20_vertical_discretization() -> None:
+    """Default L20 uses exact CCSR/NIES half-levels and Simmons-Burridge (1981) Eq. (3.11)."""
+    expected_sh_tb = np.array(
+        [
+            0.00, 0.02, 0.03, 0.04, 0.05, 0.07, 0.10, 0.15, 0.20, 0.26, 0.33,
+            0.41, 0.50, 0.60, 0.70, 0.79, 0.87, 0.93, 0.97, 0.99, 1.00,
+        ],
+        dtype=np.float64,
+    )
+    with DryLBM(truncation=21, nlev=20) as model:
+        assert model.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+        # Default L20 sigma is descending (surface to top), so sigma_half is reversed vs top-to-bottom
+        np.testing.assert_allclose(model.sigma_half, expected_sh_tb[::-1], atol=1e-15, rtol=0.0)
+        # Top-layer thickness dsigma_tb[0] is model.dsigma[-1] on descending L20
+        assert abs(float(model.dsigma[-1]) - 0.02) < 1e-15
+        np.testing.assert_allclose(np.sum(model.dsigma), 1.0, atol=1e-15)
+
+        # For uniform divergence D = 1, -(omega_W @ 1) must match -1.0 on all 19 interior levels
+        omega_over_p = -(model.omega_W @ np.ones(20, dtype=np.float64))
+        interior_err = float(np.max(np.abs(omega_over_p[:-1] - (-1.0))))
+        assert interior_err < 1e-12, f"Interior omega/p error too large: {interior_err:.3e}"
+        # Top level uses alpha_0 = ln(2)
+        assert abs(float(omega_over_p[-1]) - (-np.log(2.0))) < 1e-14
+
+
+@pytest.mark.parametrize(
+    "vertical_scheme",
+    [VerticalScheme.SIMMONS_BURRIDGE, VerticalScheme.LEGACY_MIDPOINT],
+)
+def test_isothermal_dry_energy_conservation(vertical_scheme: VerticalScheme) -> None:
+    """Isothermal dry-energy conservation holds to < 1e-13 in both default and legacy schemes."""
+    rng = np.random.default_rng(202601)
+    T0_val = 250.0
+    R = 287.05
+    cp = 1004.64
+    radius = 6.371e6
+    zeros = np.zeros(20, dtype=np.float64)
+
+    with DryLBM(
+        truncation=10,
+        nlev=20,
+        vertical_scheme=vertical_scheme,
+        hdiff_efold_sec=0.0,
+        rayleigh_vor=zeros,
+        rayleigh_div=zeros,
+        newtonian_T=zeros,
+        pi_damping=0.0,
+    ) as model:
+        # 1. Exact discrete adjoint identity between hydro_G and omega_W
+        D = rng.standard_normal(20)
+        T = rng.standard_normal(20)
+        lhs = float(np.sum(model.dsigma * D * (model.hydro_G @ T)))
+        rhs = float(np.sum(model.dsigma * R * T * (model.omega_W @ D)))
+        adj_rel_err = abs(lhs - rhs) / max(abs(lhs), abs(rhs))
+        assert adj_rel_err < 1e-13, f"Adjoint identity error ({vertical_scheme.name}): {adj_rel_err:.3e}"
+
+        # 2. Full inviscid operator dE/dt = <x, L(x)>_E == 0 on isothermal resting basic state
+        model.set_basic_state_rest(T0_profile=np.full(20, T0_val, dtype=np.float64))
+
+        # Build spectral energy weights per real DOF (n >= 1 modes only; n=0 modes are damped/fixed)
+        T_trunc = model.truncation
+        nmodes = model.nmodes
+        nlev = model.nlev
+        n_of_dof = np.zeros(nmodes, dtype=np.int64)
+        idx = 0
+        for n in range(T_trunc + 1):
+            n_of_dof[idx] = n
+            idx += 1
+        for m in range(1, T_trunc + 1):
+            for n in range(m, T_trunc + 1):
+                n_of_dof[idx] = n
+                n_of_dof[idx + 1] = n
+                idx += 2
+
+        # Real-storage factor: m==0 has weight 1, m>=1 Re/Im pairs have weight 2 in complex norm
+        # (equivalently each real DOF of m>=1 carries factor 2 relative to m=0 in Parseval's identity)
+        m_weight = np.ones(nmodes, dtype=np.float64)
+        m_weight[T_trunc + 1 :] = 2.0
+
+        inv_lap_pos = np.zeros(nmodes, dtype=np.float64)
+        nz = n_of_dof >= 1
+        inv_lap_pos[nz] = (radius * radius) / (n_of_dof[nz] * (n_of_dof[nz] + 1.0))
+
+        # Random state with n=0 zeroed out
+        x = rng.standard_normal(model.state_size)
+        for block in range(3 * nlev + 1):
+            x[block * nmodes] = 0.0  # zero (m=0, n=0)
+        Lx = model.apply_operator(x)
+
+        # Assemble quadratic energy weights W_E
+        W_E = np.zeros(model.state_size, dtype=np.float64)
+        for k in range(nlev):
+            ds = model.dsigma[k]
+            W_E[k * nmodes : (k + 1) * nmodes] = ds * m_weight * inv_lap_pos
+            W_E[(nlev + k) * nmodes : (nlev + k + 1) * nmodes] = ds * m_weight * inv_lap_pos
+            W_E[(2 * nlev + k) * nmodes : (2 * nlev + k + 1) * nmodes] = ds * m_weight * (cp / T0_val)
+        W_E[3 * nlev * nmodes :] = m_weight * (R * T0_val)
+
+        dE_dt = float(np.sum(W_E * x * Lx))
+        scale = float(np.sum(np.abs(W_E * x * Lx)))
+        rel_energy_err = abs(dE_dt) / scale
+        assert rel_energy_err < 1e-13, (
+            f"Isothermal dry-energy conservation error ({vertical_scheme.name}): {rel_energy_err:.3e}"
+        )
+
+
+def test_legacy_midpoint_reproduces_prefix_discretization() -> None:
+    """LEGACY_MIDPOINT reproduces pre-fix arithmetic-midpoint hydro_G, omega_W, and dsigma to < 1e-14."""
+    R = 287.05
+    with DryLBM(truncation=21, nlev=20, vertical_scheme=VerticalScheme.LEGACY_MIDPOINT) as m_leg:
+        sigma_desc = m_leg.sigma
+        sigma_tb = sigma_desc[::-1]
+        K = len(sigma_tb)
+
+        # Reference pre-fix arithmetic-midpoint discretization
+        sh_tb = np.empty(K + 1, dtype=np.float64)
+        sh_tb[0] = 0.0
+        sh_tb[1:-1] = 0.5 * (sigma_tb[:-1] + sigma_tb[1:])
+        sh_tb[-1] = 1.0
+        ds_tb = np.diff(sh_tb)
+        alpha_tb = np.log(sh_tb[1:] / sigma_tb)
+        beta_tb = np.zeros(K, dtype=np.float64)
+        beta_tb[1:] = np.log(sigma_tb[1:] / sh_tb[1:-1])
+
+        G_ref = np.zeros((K, K), dtype=np.float64)
+        W_ref = np.zeros((K, K), dtype=np.float64)
+        for p in range(K):
+            kp = K - 1 - p
+            for q in range(p, K):
+                kq = K - 1 - q
+                coeff = alpha_tb[p] if q == p else (alpha_tb[q] + beta_tb[q])
+                G_ref[kp, kq] = R * coeff
+                W_ref[kq, kp] = coeff * (ds_tb[p] / ds_tb[q])
+
+        np.testing.assert_allclose(m_leg.sigma_half, sh_tb[::-1], atol=1e-15, rtol=0.0)
+        np.testing.assert_allclose(m_leg.dsigma, ds_tb[::-1], atol=1e-15, rtol=0.0)
+        np.testing.assert_allclose(m_leg.hydro_G, G_ref, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(m_leg.omega_W, W_ref, rtol=1e-14, atol=1e-14)
+
+        # Confirm legacy top-layer thickness is the old ~0.01659 value, distinct from Simmons-Burridge 0.02
+        assert abs(float(m_leg.dsigma[-1]) - 0.016589505) < 1e-8
+
+        # Confirm steady-state solve in legacy mode converges cleanly
+        m_leg.set_basic_state_rest()
+        Q = make_gill_heating(m_leg.lat, m_leg.lon, m_leg.sigma, amplitude_k_per_day=2.0)
+        f_spec = m_leg.state_grid_to_spec(T=Q)
+        x_leg, info_leg = m_leg.solve_steady_spec(f_spec, tol=1e-8, max_iter=300, restart=40)
+        assert info_leg.converged
+
+    # Confirm default Simmons-Burridge produces distinct matrices from legacy mode
+    with DryLBM(truncation=21, nlev=20) as m_sb:
+        assert float(np.max(np.abs(m_sb.omega_W - W_ref))) > 1e-2
+
+
+def test_custom_sigma_half_ascending_and_descending() -> None:
+    """Custom sigma_half works in both ascending and descending order and gives identical physics."""
+    sigma_asc = np.array([0.05, 0.20, 0.45, 0.72, 0.92], dtype=np.float64)
+    sh_asc = np.array([0.0, 0.12, 0.32, 0.58, 0.84, 1.0], dtype=np.float64)
+    sigma_desc = sigma_asc[::-1].copy()
+    sh_desc = sh_asc[::-1].copy()
+
+    damp_asc = np.array([1.0 / (5.0 * 86400.0), 1.0 / (20.0 * 86400.0), 1.0 / (20.0 * 86400.0), 1.0 / (15.0 * 86400.0), 1.0 / (2.0 * 86400.0)], dtype=np.float64)
+    damp_desc = damp_asc[::-1].copy()
+
+    with DryLBM(
+        truncation=10,
+        nlev=5,
+        sigma=sigma_asc,
+        sigma_half=sh_asc,
+        rayleigh_vor=damp_asc,
+        rayleigh_div=damp_asc,
+        newtonian_T=damp_asc,
+    ) as m_asc, DryLBM(
+        truncation=10,
+        nlev=5,
+        sigma=sigma_desc,
+        sigma_half=sh_desc,
+        rayleigh_vor=damp_desc,
+        rayleigh_div=damp_desc,
+        newtonian_T=damp_desc,
+    ) as m_desc:
+        np.testing.assert_allclose(m_asc.sigma_half, sh_asc, atol=1e-15)
+        np.testing.assert_allclose(m_desc.sigma_half, sh_desc, atol=1e-15)
+        np.testing.assert_allclose(m_asc.dsigma, np.diff(sh_asc), atol=1e-15)
+        np.testing.assert_allclose(m_desc.dsigma, m_asc.dsigma[::-1], atol=1e-15)
+
+        # Interior -omega_W @ 1 == -1.0 for both orientations
+        w_asc = -(m_asc.omega_W @ np.ones(5))
+        w_desc = -(m_desc.omega_W @ np.ones(5))
+        np.testing.assert_allclose(w_asc[1:], -1.0, atol=1e-12)
+        np.testing.assert_allclose(w_desc[:-1], -1.0, atol=1e-12)
+
+        # Same physical steady-state response up to vertical axis reversal
+        Q_asc = make_gill_heating(m_asc.lat, m_asc.lon, m_asc.sigma, amplitude_k_per_day=1.5)
+        Q_desc = Q_asc[::-1].copy()
+        r_asc = m_asc.solve_steady(forcing_T=Q_asc, tol=1e-10, max_iter=300, restart=40)
+        r_desc = m_desc.solve_steady(forcing_T=Q_desc, tol=1e-10, max_iter=300, restart=40)
+        assert r_asc["info"].converged and r_desc["info"].converged
+
+        for field in ("u", "v", "T"):
+            np.testing.assert_allclose(r_desc[field], r_asc[field][::-1], rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(r_desc["ps"], r_asc["ps"], rtol=1e-8, atol=1e-8)
 
 
 def test_experimental_weak_ft_biharmonic_diffusion_and_damping_sensitivity() -> None:
