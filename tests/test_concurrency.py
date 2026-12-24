@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -320,3 +322,164 @@ def test_set_basic_state_invalidates_imex_cache() -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
             for fut in [executor.submit(worker, i) for i in range(4)]:
                 fut.result()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
+def test_apply_workspace_allocation_failure_and_retry() -> None:
+    """Mid-growth std::bad_alloc in ApplyWorkspace recovers cleanly on same and different handles."""
+    script = r"""
+import concurrent.futures
+import ctypes
+import resource
+import numpy as np
+from openlbm import DryLBM
+
+
+def current_vmsize_bytes() -> int:
+    with open("/proc/self/status", "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+def make_jet(model: DryLBM, amp: float = 20.0) -> np.ndarray:
+    u_bs = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    for k in range(model.nlev):
+        u_bs[k, :, :] = (amp * np.sin(np.pi * model.sigma[k])) * (
+            np.cos(np.deg2rad(model.lat))[:, None] ** 2
+        )
+    return u_bs
+
+
+rng = np.random.default_rng(314)
+soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
+
+with DryLBM(truncation=5, nlev=3, num_threads=1) as small_op, \
+     DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a, \
+     DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_b:
+    small_op.set_basic_state(u=make_jet(small_op))
+    x_small = rng.standard_normal(small_op.state_size)
+    assert np.all(np.isfinite(small_op.apply_operator(x_small)))
+
+    u_large = make_jet(large_a)
+    large_a.set_basic_state(u=u_large)
+    large_b.set_basic_state(u=u_large)
+    x_large = np.ascontiguousarray(rng.standard_normal(large_a.state_size), dtype=np.float64)
+    y_tmp = np.empty(large_a.state_size, dtype=np.float64)
+    x_ptr = x_large.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    y_ptr = y_tmp.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    # Each 3D ApplyWorkspace buffer is 32*128*256*8 = 8 MiB (11 buffers = 88 MiB).
+    # Capping AS at VmSize + 12 MiB lets u_p grow to 1048576 while forcing std::bad_alloc mid-group.
+    vm = current_vmsize_bytes()
+    cap = vm + 12 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+    try:
+        rc = large_a._lib.openlbm_apply_operator(large_a._handle, x_ptr, y_ptr)
+        err = large_a._lib.openlbm_last_error(large_a._handle).decode("utf-8")
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+    assert rc != 0, "expected std::bad_alloc under capped RLIMIT_AS"
+    assert "bad_alloc" in err, f"unexpected error: {err}"
+
+    # Retry on the SAME handle
+    y_same = large_a.apply_operator(x_large)
+    assert np.all(np.isfinite(y_same))
+
+    # Retry on a DIFFERENT handle of the same shape
+    y_diff = large_b.apply_operator(x_large)
+    assert np.all(np.isfinite(y_diff))
+
+    # Compare both against a separate thread with its own clean thread_local workspace.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        y_ref = pool.submit(large_a.apply_operator, x_large).result()
+    ref_norm = max(float(np.linalg.norm(y_ref)), 1e-30)
+    assert float(np.linalg.norm(y_same - y_ref)) / ref_norm < 1e-12
+    assert float(np.linalg.norm(y_diff - y_ref)) / ref_norm < 1e-12
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"ApplyWorkspace retry subprocess failed (rc={proc.returncode})\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
+def test_spectral_scratch_allocation_failure_and_retry() -> None:
+    """Mid-growth std::bad_alloc in SpectralTransform::ThreadScratch recovers cleanly on retry."""
+    script = r"""
+import concurrent.futures
+import ctypes
+import resource
+import numpy as np
+from openlbm import DryLBM
+
+
+def current_vmsize_bytes() -> int:
+    with open("/proc/self/status", "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+rng = np.random.default_rng(271)
+soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
+
+with DryLBM(truncation=5, nlev=1, num_threads=1) as small_sp, \
+     DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_a, \
+     DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_b:
+    g_small = rng.standard_normal((small_sp.nlat, small_sp.nlon))
+    assert np.all(np.isfinite(small_sp.grid_to_spec_2d(g_small)))
+
+    g_large = np.ascontiguousarray(
+        rng.standard_normal((spec_a.nlat, spec_a.nlon)), dtype=np.float64
+    )
+    sp_tmp = np.empty(spec_a.nmodes, dtype=np.float64)
+    g_ptr = g_large.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    sp_ptr = sp_tmp.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    # Each m_nh scratch buffer is 128*512*8 = 512 KiB (8 buffers = 4 MiB).
+    # Capping AS at VmSize + 2 MiB lets sA_re grow while forcing std::bad_alloc mid-group.
+    vm = current_vmsize_bytes()
+    cap = vm + 2 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+    try:
+        rc = spec_a._lib.openlbm_grid_to_spec_2d(spec_a._handle, g_ptr, sp_ptr)
+        err = spec_a._lib.openlbm_last_error(spec_a._handle).decode("utf-8")
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+    assert rc != 0, "expected std::bad_alloc under capped RLIMIT_AS for ThreadScratch"
+    assert "bad_alloc" in err, f"unexpected error: {err}"
+
+    # Retry on the SAME handle
+    sp_same = spec_a.grid_to_spec_2d(g_large)
+    assert np.all(np.isfinite(sp_same))
+
+    # Retry on a DIFFERENT handle of the same shape
+    sp_diff = spec_b.grid_to_spec_2d(g_large)
+    assert np.all(np.isfinite(sp_diff))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        sp_ref = pool.submit(spec_a.grid_to_spec_2d, g_large).result()
+    sp_norm = max(float(np.linalg.norm(sp_ref)), 1e-30)
+    assert float(np.linalg.norm(sp_same - sp_ref)) / sp_norm < 1e-12
+    assert float(np.linalg.norm(sp_diff - sp_ref)) / sp_norm < 1e-12
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"ThreadScratch retry subprocess failed (rc={proc.returncode})\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
