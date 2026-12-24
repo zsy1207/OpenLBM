@@ -32,6 +32,9 @@ wheel.py-api = "py3"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "grib: tests requiring ecCodes for GRIB2 I/O",
+]
 
 [tool.cibuildwheel]
 # openlbm loads the native shared library via ctypes (py3-none-<platform> wheel),

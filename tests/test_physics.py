@@ -13,6 +13,9 @@ Covers:
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -934,6 +937,61 @@ def test_unforced_integrate_none_matches_zero_forcing_and_operator(scheme: TimeS
         np.testing.assert_allclose(info_none.rel_residual, info_zero.rel_residual, rtol=1e-14, atol=1e-25)
 
 
+def test_experimental_weak_ft_biharmonic_diffusion_and_damping_sensitivity() -> None:
+    """Verify 6h biharmonic diffusion in operator and reduced free-tropospheric attenuation."""
+    day = 86400.0
+    T = 21
+    nlev = 20
+
+    # 1. Probe wavenumber n=T (m=0, n=T -> index T in vor block) on a resting basic state.
+    # For m=0, n=T vorticity on a resting state, L(vor)_{k,0,T} = -(rayleigh_vor[k] + 1/hdiff_efold_sec) * vor.
+    with DryLBM(truncation=T, nlev=nlev, damping_preset="default") as m_def, DryLBM(
+        truncation=T, nlev=nlev, damping_preset="experimental_weak_ft"
+    ) as m_exp:
+        m_def.set_basic_state_rest()
+        m_exp.set_basic_state_rest()
+
+        k_free = int(np.argmin(np.abs(m_exp.sigma - 0.30)))
+        mode_idx = k_free * m_exp.nmodes + T  # m=0, n=T vorticity mode at free-tropospheric level
+
+        x = np.zeros(m_exp.state_size, dtype=np.float64)
+        x[mode_idx] = 1.0
+
+        diag_def = -float(m_def.apply_operator(x)[mode_idx])
+        diag_exp = -float(m_exp.apply_operator(x)[mode_idx])
+
+        expected_def = 1.0 / (20.0 * day) + 1.0 / 86400.0
+        expected_exp = 1.0 / (30.0 * day) + 1.0 / 21600.0
+        assert diag_def == pytest.approx(expected_def, rel=1e-10)
+        assert diag_exp == pytest.approx(expected_exp, rel=1e-10)
+
+        # 2. Internal damping-sensitivity check (not a paper benchmark):
+        # Weaker free-tropospheric damping (30 d vs 20 d / 15 d) reduces attenuation
+        # of the upper-tropospheric response on a zonal jet forced by tropical heating.
+        bs = make_zonal_basic_state(m_def.lat, m_def.lon, m_def.sigma, u_jet_ms=35.0)
+        m_def.set_basic_state(**bs)
+        m_exp.set_basic_state(**bs)
+        Q = make_gill_heating(
+            m_def.lat, m_def.lon, m_def.sigma, lon0_deg=120.0, lat0_deg=0.0, amplitude_k_per_day=2.0
+        )
+
+        res_def = m_def.solve_steady(forcing_T=Q, tol=1e-7, max_iter=500, restart=60)
+        res_exp = m_exp.solve_steady(forcing_T=Q, tol=1e-7, max_iter=500, restart=60)
+        assert res_def["info"].converged, f"Default jet solve did not converge: {res_def['info']}"
+        assert res_exp["info"].converged, (
+            f"experimental_weak_ft jet solve did not converge: {res_exp['info']}"
+        )
+
+        k_295 = int(np.argmin(np.abs(m_def.sigma - 0.295)))
+        lat_mask = (m_def.lat >= 30.0) & (m_def.lat <= 70.0)
+        rms_def = float(np.sqrt(np.mean(res_def["vor"][k_295, lat_mask, :] ** 2)))
+        rms_exp = float(np.sqrt(np.mean(res_exp["vor"][k_295, lat_mask, :] ** 2)))
+        assert rms_exp > 1.2 * rms_def, (
+            f"Expected weaker free-tropospheric damping to yield >20% larger upper-tropospheric "
+            f"RMS vorticity, got experimental_weak_ft={rms_exp:.3e} vs default={rms_def:.3e}"
+        )
+
+
 @pytest.mark.parametrize(
     "sigma",
     [
@@ -1055,6 +1113,133 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         assert res_grid["info"].converged is False
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
+def test_gmres_bounded_slab_low_memory_and_fallback() -> None:
+    """Verify GMRES bounds slab allocation independently of large/INT_MAX restart and falls back under tight RLIMIT_AS."""
+    script = r"""
+import resource
+import numpy as np
+from openlbm import DryLBM, SolverType
+
+
+def get_vmsize_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as fp:
+        for line in fp:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+# 1. T3L2 resting solve with one mean-temperature coefficient and huge/INT_MAX restart
+with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
+    model.set_basic_state_rest()
+    f = np.zeros(model.state_size, dtype=np.float64)
+    nmodes = model.state_size // (3 * model.nlev + 1)
+    f[2 * model.nlev * nmodes] = 1e-6
+
+    # Cap virtual memory well below the ~854 MiB that an unbounded restart=1,000,000 slab would request
+    limit = max(128 * 1024 * 1024, get_vmsize_bytes() + 32 * 1024 * 1024)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    for restart in (30, 1_000_000, 2_147_483_647):
+        x, info = model.solve_steady_spec(
+            f, tol=1e-10, max_iter=restart, restart=restart, solver=SolverType.GMRES
+        )
+        assert info.converged, f"T3L2 restart={restart} did not converge: {info}"
+        assert info.iterations == 1, f"Expected 1 iteration for restart={restart}, got {info.iterations}"
+        rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
+        assert rel_res < 1e-12, f"T3L2 restart={restart} rel_res too high: {rel_res:.3e}"
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert proc.returncode == 0, f"T3L2 low-memory regression failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+    # 2. T42L20 resting solve under RLIMIT_AS tighter than a single 64-column (~55 MiB) slab,
+    # verifying SlabBasis falls back to smaller chunks on std::bad_alloc.
+    fallback_script = r"""
+import resource
+import numpy as np
+from openlbm import DryLBM, SolverType
+
+
+def get_vmsize_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as fp:
+        for line in fp:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
+    model.set_basic_state_rest()
+    f = np.zeros(model.state_size, dtype=np.float64)
+    nmodes = model.state_size // (3 * model.nlev + 1)
+    f[2 * model.nlev * nmodes] = 1e-6
+
+    # 32 MiB headroom is strictly less than a 64-col (~55 MiB) T42L20 slab, forcing fallback
+    limit = get_vmsize_bytes() + 32 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    x, info = model.solve_steady_spec(
+        f, tol=1e-10, max_iter=1_000_000, restart=1_000_000, solver=SolverType.GMRES
+    )
+    assert info.converged, f"T42L20 fallback solve did not converge: {info}"
+    assert info.iterations == 1, f"Expected 1 iteration, got {info.iterations}"
+    rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
+    assert rel_res < 1e-12, f"T42L20 fallback rel_res too high: {rel_res:.3e}"
+"""
+    proc_fb = subprocess.run([sys.executable, "-c", fallback_script], capture_output=True, text=True)
+    assert proc_fb.returncode == 0, (
+        f"T42L20 OOM chunk-fallback regression failed:\nstdout:\n{proc_fb.stdout}\nstderr:\n{proc_fb.stderr}"
+    )
+
+
+def test_gmres_restart_contract_convergence_3d_t16l8() -> None:
+    """Verify GMRES preserves convergence across low and high restart values on a nonzonal T16L8 3D basic state."""
+    with DryLBM(truncation=16, nlev=8, num_threads=1) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=45.0)
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        vert = np.exp(-0.5 * ((model.sigma - 0.30) / 0.20) ** 2)[:, None, None]
+        bs["u"] = np.ascontiguousarray(
+            bs["u"] + 12.0 * vert * (np.sin(2.0 * lat_rad)[None, :, None] ** 2) * np.cos(2.0 * lon_rad)[None, None, :],
+            dtype=np.float64,
+        )
+        bs["v"] = np.ascontiguousarray(
+            bs["v"] + 6.0 * vert * (np.cos(lat_rad)[None, :, None] ** 2) * np.sin(2.0 * lon_rad)[None, None, :],
+            dtype=np.float64,
+        )
+        model.set_basic_state(**bs)
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_spec = model.state_grid_to_spec(T=Q)
+        f_norm = float(np.linalg.norm(f_spec))
+
+        solutions: dict[int, np.ndarray] = {}
+        for restart in (5, 30, 60):
+            x_spec, info = model.solve_steady_spec(
+                f_spec, tol=1e-8, max_iter=300, restart=restart, solver=SolverType.GMRES
+            )
+            true_rel_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / f_norm)
+            assert info.converged, (
+                f"T16L8 3D GMRES with restart={restart} failed to converge: "
+                f"iters={info.iterations}, true_rel_res={true_rel_res:.3e}"
+            )
+            assert info.iterations <= 300
+            assert true_rel_res <= 1e-8, (
+                f"T16L8 3D GMRES direct residual too high for restart={restart}: {true_rel_res:.3e}"
+            )
+            solutions[restart] = x_spec
+
+        ref = solutions[60]
+        ref_norm = float(np.linalg.norm(ref))
+        for restart in (5, 30):
+            rel_diff = float(np.linalg.norm(solutions[restart] - ref) / ref_norm)
+            assert rel_diff < 1e-6, (
+                f"T16L8 3D GMRES solution mismatch between restart={restart} and restart=60: "
+                f"rel_diff={rel_diff:.3e}"
+            )
+
+
 @pytest.mark.parametrize("basic_state", ["rest", "3d"])
 @pytest.mark.parametrize("zero_field", ["newtonian_T", "rayleigh_vor", "rayleigh_div"])
 def test_solve_steady_zero_damping_no_hyperdiffusion(basic_state: str, zero_field: str) -> None:
@@ -1105,3 +1290,79 @@ def test_solve_steady_zero_damping_no_hyperdiffusion(basic_state: str, zero_fiel
             f"True physical residual too high for {basic_state}/{zero_field}: {true_res:.3e}"
         )
 
+
+def test_basic_state_update_repacks_workspace() -> None:
+    """Updating basic state on an existing operator must re-pack cached padded buffers."""
+    rng = np.random.default_rng(77)
+    with DryLBM(truncation=21, nlev=10) as m_reused, DryLBM(
+        truncation=21, nlev=10
+    ) as m_fresh:
+        assert (len(m_reused.lat) * len(m_reused.lon) * 8) % 4096 == 0
+
+        bs1 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=15.0)
+        bs2 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=28.0)
+        # Add 3D wave perturbation to bs2 so all 3D basic-state fields differ
+        lon_rad = np.deg2rad(m_reused.lon)
+        lat_rad = np.deg2rad(m_reused.lat)
+        bs2["u"] = np.ascontiguousarray(bs2["u"] + 3.0 * np.cos(2.0 * lon_rad)[None, None, :])
+        bs2["v"] = np.ascontiguousarray(bs2["v"] + 2.0 * np.sin(2.0 * lon_rad)[None, None, :])
+        bs2["ps"] = np.ascontiguousarray(
+            bs2["ps"] + 300.0 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+        )
+
+        x = rng.standard_normal(m_reused.state_size) * 1e-5
+
+        # Transition: rest -> bs1 -> rest -> bs2 on the same operator instance
+        m_reused.set_basic_state_rest()
+        mem_rest = m_reused.memory_bytes
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs1)
+        mem_non_rest = m_reused.memory_bytes
+        ngrid2d = len(m_reused.lat) * len(m_reused.lon)
+        level_stride = ngrid2d + 8 if (ngrid2d * 8) % 4096 == 0 else ngrid2d
+        # 11 scratch + 8 cached 3D basic-state buffers (one with K+1 half-levels)
+        min_ws_3d_bytes = (19 * m_reused.nlev + 1) * level_stride * 8
+        assert mem_non_rest - mem_rest >= min_ws_3d_bytes
+        out_bs1 = m_reused.apply_operator(x)
+        m_reused.set_basic_state_rest()
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs2)
+        out_reused = m_reused.apply_operator(x)
+
+        m_fresh.set_basic_state(**bs2)
+        out_fresh = m_fresh.apply_operator(x)
+
+        assert not np.array_equal(out_bs1, out_reused)
+        assert np.array_equal(out_reused, out_fresh)
+
+
+def test_non_power_of_two_grid_apply_solve_and_imex() -> None:
+    """Verify apply(), GMRES steady solve, and IMEX steps on a non-4KiB-multiple grid."""
+    rng = np.random.default_rng(99)
+    with DryLBM(truncation=12, nlev=10, nlat=20, nlon=64) as model:
+        ngrid2d = len(model.lat) * len(model.lon)
+        assert (ngrid2d * 8) % 4096 != 0, f"Expected non-4KiB-multiple grid, got ngrid2d={ngrid2d}"
+
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=18.0)
+        model.set_basic_state(**bs)
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        y = rng.standard_normal(model.state_size) * 1e-5
+        lhs = model.apply_operator(1.7 * x - 0.6 * y)
+        rhs = 1.7 * model.apply_operator(x) - 0.6 * model.apply_operator(y)
+        rel_lin = float(np.linalg.norm(lhs - rhs) / np.linalg.norm(rhs))
+        assert rel_lin < 1e-13, f"Linearity error on non-power-of-2 grid: {rel_lin:.3e}"
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(f_spec, tol=1e-9, max_iter=400, restart=50)
+        assert info.converged and info.rel_residual < 1e-8
+
+        integ = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=10,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        assert np.all(np.isfinite(integ["T"]))
+        assert float(np.max(np.abs(integ["T"]))) > 0.0
