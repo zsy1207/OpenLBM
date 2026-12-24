@@ -879,11 +879,12 @@ void solve_bicgstab(
     double abs_res = b_norm;
     double rel_res = 1.0;
 
-    for (iter = 1; iter <= max_iter; ++iter) {
+    for (int k = 1; k <= max_iter; ++k) {
+        iter = k;
         const double rho_new = dot(r_hat.data(), r.data(), N);
         if (std::abs(rho_new) < 1e-300) break;
 
-        if (iter == 1) {
+        if (k == 1) {
             p = r;
         } else {
             const double beta = (rho_new / rho) * (alpha / omega);
@@ -902,8 +903,8 @@ void solve_bicgstab(
         for (std::size_t i = 0; i < N; ++i) {
             s[i] = r[i] - alpha * v[i];
         }
+        axpy(alpha, y.data(), x_spec, N);
         if (norm2(s.data(), N) / b_sc_norm <= tol * 0.05) {
-            axpy(alpha, y.data(), x_spec, N);
             if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, u_tmp.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
                 converged = 1;
                 break;
@@ -917,7 +918,7 @@ void solve_bicgstab(
         omega = dot(t.data(), s.data(), N) / tt;
 
         for (std::size_t i = 0; i < N; ++i) {
-            x_spec[i] += alpha * y[i] + omega * z[i];
+            x_spec[i] += omega * z[i];
             r[i] = s[i] - omega * t[i];
         }
 
