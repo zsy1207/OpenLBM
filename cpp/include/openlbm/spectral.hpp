@@ -8,6 +8,7 @@
 
 #include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
+#include "openlbm/portability.hpp"
 
 namespace openlbm {
 
@@ -16,7 +17,7 @@ namespace openlbm {
  *  - Batched Stockham auto-sort mixed radix-4 / radix-2 FFT (power-of-2 nlon)
  *  - Hemisphere-folded Gauss-Legendre transforms (2x FLOP reduction)
  *  - Contiguous [mode][nh] table layout for NEON / AVX SIMD vectorization
- *  - Batched multi-field Legendre transforms for LinearOperator Phases 1 & 3
+ *  - Level-batched Legendre transforms for LinearOperator Phases 1 & 3
  *  - OpenMP parallelization across vertical levels (pool-leased per-worker scratch buffers)
  */
 class SpectralTransform {

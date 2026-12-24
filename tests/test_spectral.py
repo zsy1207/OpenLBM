@@ -616,6 +616,23 @@ int main() {
         assert(caught_grow);
         assert(spec.memory_bytes() == mem_after_one);
 
+        // 2c. Fail partway through ensure_scratch_capacity(4) (on the 2nd staged slot,
+        //     i.e. 12th 11520-byte panel allocation): verifies transactional rollback leaves
+        //     memory_bytes() completely unchanged and subsequent retry succeeds.
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/12);
+        bool caught_ensure = false;
+        try {
+            spec.ensure_scratch_capacity(4);
+        } catch (const std::bad_alloc&) {
+            caught_ensure = true;
+        }
+        disarm_fault();
+        assert(caught_ensure);
+        assert(spec.memory_bytes() == mem_after_one);
+
+        spec.ensure_scratch_capacity(4);
+        assert(spec.memory_bytes() > mem_after_one);
+
         // Retry multi-threaded 3D transform succeeds cleanly with exact output
         spec.g2s_3d(grid_ref.data(), spec_out.data());
         for (std::size_t i = 0; i < nm3d; ++i) {
