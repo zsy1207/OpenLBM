@@ -1,0 +1,289 @@
+"""Tests for cross-platform shared-library discovery, Windows DLL loading, and C ABI exports."""
+
+from __future__ import annotations
+
+import ast
+import ctypes
+import ctypes.util
+import os
+import re
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+import openlbm.core as core
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+C_API_HEADER = REPO_ROOT / "cpp" / "include" / "openlbm" / "c_api.hpp"
+
+
+def _make_fake_repo(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a fake repo_root/python/openlbm/core.py layout and return (repo_root, pkg_dir)."""
+    pkg_dir = tmp_path / "python" / "openlbm"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    fake_core = pkg_dir / "core.py"
+    fake_core.write_text("# fake core.py for testing\n", encoding="utf-8")
+    return tmp_path, pkg_dir
+
+
+def _touch_with_mtime(path: Path, mtime_ns: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"fake-lib")
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+    return path
+
+
+def test_c_api_header_defines_openlbm_api_and_annotates_all_31_functions() -> None:
+    text = C_API_HEADER.read_text(encoding="utf-8")
+    assert "#ifndef OPENLBM_API" in text
+    assert "__declspec(dllexport)" in text
+    assert "__declspec(dllimport)" in text
+    assert '__attribute__((visibility("default")))' in text
+    assert "OPENLBM_BUILD_DLL" in text
+
+    # Find all function declarations starting with a return type and openlbm_*
+    all_decls = re.findall(r"^[ \t]*(?:OPENLBM_API[ \t]+)?(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(", text, flags=re.MULTILINE)
+    annotated_decls = re.findall(r"^[ \t]*OPENLBM_API[ \t]+(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(", text, flags=re.MULTILINE)
+
+    assert len(all_decls) == 31, f"Expected 31 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert annotated_decls == all_decls, (
+        f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
+    )
+
+
+def test_find_library_linux_resolution_and_mtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    repo_root, pkg_dir = _make_fake_repo(tmp_path)
+    monkeypatch.delenv("OPENLBM_LIB", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(core, "__file__", str(pkg_dir / "core.py"))
+    monkeypatch.setattr(ctypes.util, "find_library", lambda _name: None)
+
+    older = _touch_with_mtime(pkg_dir / "libopenlbm.so", 1_000_000_000)
+    newer = _touch_with_mtime(repo_root / "build" / "libopenlbm.so", 2_000_000_000)
+
+    assert core.find_library() == newer
+
+    # Make pkg_dir copy newer and verify newest-mtime wins
+    os.utime(older, ns=(3_000_000_000, 3_000_000_000))
+    assert core.find_library() == older
+
+
+def test_find_library_windows_filenames_and_multiconfig_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo_root, pkg_dir = _make_fake_repo(tmp_path)
+    monkeypatch.delenv("OPENLBM_LIB", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(core, "__file__", str(pkg_dir / "core.py"))
+    monkeypatch.setattr(ctypes.util, "find_library", lambda _name: None)
+
+    # Multi-config build/Release/openlbm.dll is discovered
+    release_dll = _touch_with_mtime(repo_root / "build" / "Release" / "openlbm.dll", 1_000_000_000)
+    assert core.find_library() == release_dll
+
+    # Newer libopenlbm.dll in package dir wins by mtime
+    pkg_dll = _touch_with_mtime(pkg_dir / "libopenlbm.dll", 2_000_000_000)
+    assert core.find_library() == pkg_dll
+
+    # Newer cpp/build/Debug/openlbm.dll wins by mtime
+    cpp_debug_dll = _touch_with_mtime(repo_root / "cpp" / "build" / "Debug" / "openlbm.dll", 3_000_000_000)
+    assert core.find_library() == cpp_debug_dll
+
+    # Linux .so files are ignored on Windows
+    _touch_with_mtime(repo_root / "build" / "libopenlbm.so", 9_000_000_000)
+    assert core.find_library() == cpp_debug_dll
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_find_library_env_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str
+) -> None:
+    repo_root, pkg_dir = _make_fake_repo(tmp_path)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(core, "__file__", str(pkg_dir / "core.py"))
+
+    # Even if a newer local library exists, OPENLBM_LIB takes precedence
+    _touch_with_mtime(repo_root / "build" / ("openlbm.dll" if platform == "win32" else "libopenlbm.so"), 9_000_000_000)
+    custom = _touch_with_mtime(tmp_path / "custom" / "my_openlbm.bin", 1_000_000_000)
+    monkeypatch.setenv("OPENLBM_LIB", str(custom))
+    assert core.find_library() == custom
+
+    # Non-existent OPENLBM_LIB raises FileNotFoundError
+    missing = tmp_path / "custom" / "does_not_exist.dll"
+    monkeypatch.setenv("OPENLBM_LIB", str(missing))
+    with pytest.raises(FileNotFoundError, match="OPENLBM_LIB points to non-existent file"):
+        core.find_library()
+
+
+def _extract_searched_paths(message: str) -> list[Path]:
+    """Parse the ``Searched: [...]`` path list from a ``find_library()`` error message."""
+    _, searched_repr = message.split("Searched: ", 1)
+    return [Path(item) for item in ast.literal_eval(searched_repr)]
+
+
+def test_find_library_not_found_error_is_platform_accurate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _repo_root, pkg_dir = _make_fake_repo(tmp_path)
+    monkeypatch.delenv("OPENLBM_LIB", raising=False)
+    monkeypatch.setattr(core, "__file__", str(pkg_dir / "core.py"))
+    monkeypatch.setattr(ctypes.util, "find_library", lambda _name: None)
+
+    posix_usr_local = Path("/usr/local/lib")
+    posix_usr_lib = Path("/usr/lib")
+
+    # Windows error mentions openlbm.dll and libopenlbm.dll, and excludes POSIX system dirs
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(FileNotFoundError) as win_exc:
+        core.find_library()
+    win_msg = str(win_exc.value)
+    win_searched = _extract_searched_paths(win_msg)
+    win_parents = {p.parent for p in win_searched}
+    assert "openlbm.dll" in win_msg
+    assert "libopenlbm.dll" in win_msg
+    assert "Release" in win_msg
+    assert posix_usr_local not in win_parents
+    assert posix_usr_lib not in win_parents
+
+    # Linux error mentions libopenlbm.so and includes POSIX system paths
+    monkeypatch.setattr(sys, "platform", "linux")
+    original_exists = Path.exists
+
+    def _no_system_openlbm(self: Path) -> bool:
+        if self in {posix_usr_local / "libopenlbm.so", posix_usr_lib / "libopenlbm.so"}:
+            return False
+        return original_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _no_system_openlbm)
+    with pytest.raises(FileNotFoundError) as linux_exc:
+        core.find_library()
+    linux_msg = str(linux_exc.value)
+    linux_searched = _extract_searched_paths(linux_msg)
+    assert "libopenlbm.so" in linux_msg
+    assert posix_usr_local / "libopenlbm.so" in linux_searched
+    assert posix_usr_lib / "libopenlbm.so" in linux_searched
+    assert "openlbm.dll" not in linux_msg
+
+
+def test_find_library_ctypes_util_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _repo_root, pkg_dir = _make_fake_repo(tmp_path)
+    monkeypatch.delenv("OPENLBM_LIB", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(core, "__file__", str(pkg_dir / "core.py"))
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "C:/System/openlbm.dll" if name == "openlbm" else None)
+
+    assert core.find_library() == Path("C:/System/openlbm.dll")
+
+
+def test_openlbmlib_windows_registers_and_closes_dll_directory_around_cdll(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo_root, pkg_dir = _make_fake_repo(tmp_path)
+    dll_path = _touch_with_mtime(repo_root / "build" / "Release" / "openlbm.dll", 1_000_000_000)
+
+    monkeypatch.delenv("OPENLBM_LIB", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(core, "__file__", str(pkg_dir / "core.py"))
+
+    events: list[tuple[str, str]] = []
+    fake_cdll = MagicMock(name="cdll_instance")
+
+    class _FakeDllDirHandle:
+        def __init__(self, directory: str) -> None:
+            self.directory = directory
+
+        def close(self) -> None:
+            events.append(("close", self.directory))
+
+    def fake_add_dll_directory(directory: str) -> object:
+        events.append(("add_dll_directory", directory))
+        return _FakeDllDirHandle(directory)
+
+    def fake_cdll_ctor(path_str: str) -> object:
+        events.append(("CDLL", path_str))
+        return fake_cdll
+
+    monkeypatch.setattr(os, "add_dll_directory", fake_add_dll_directory, raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", fake_cdll_ctor)
+
+    wrapper = core.OpenLBMLib()
+
+    expected_dir = str(dll_path.resolve().parent)
+    assert wrapper.path == dll_path
+    assert wrapper.lib is fake_cdll
+    assert events == [
+        ("add_dll_directory", expected_dir),
+        ("CDLL", str(dll_path)),
+        ("close", expected_dir),
+    ]
+
+
+def test_openlbmlib_windows_repeated_explicit_loads_close_every_dll_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dll_path = _touch_with_mtime(tmp_path / "explicit" / "openlbm.dll", 1_000_000_000)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    opened = 0
+    closed = 0
+
+    class _CountingHandle:
+        def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    def fake_add_dll_directory(_directory: str) -> object:
+        nonlocal opened
+        opened += 1
+        return _CountingHandle()
+
+    monkeypatch.setattr(os, "add_dll_directory", fake_add_dll_directory, raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: MagicMock(name="cdll_instance"))
+
+    for _ in range(20):
+        wrapper = core.OpenLBMLib(dll_path)
+        assert wrapper.path == dll_path
+
+    assert opened == 20
+    assert closed == 20
+
+
+def test_load_library_windows_closes_dll_handle_on_cdll_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dll_path = _touch_with_mtime(tmp_path / "openlbm.dll", 1_000_000_000)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    fake_handle = MagicMock(name="dll_dir_handle")
+    monkeypatch.setattr(os, "add_dll_directory", lambda _dir: fake_handle, raising=False)
+
+    def failing_cdll(_path_str: str) -> object:
+        raise OSError("missing dependent DLL")
+
+    monkeypatch.setattr(ctypes, "CDLL", failing_cdll)
+
+    with pytest.raises(OSError, match="missing dependent DLL"):
+        core.load_library(dll_path)
+
+    fake_handle.close.assert_called_once()
+
+
+def test_openlbmlib_linux_does_not_call_add_dll_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    so_path = _touch_with_mtime(tmp_path / "libopenlbm.so", 1_000_000_000)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    add_mock = MagicMock(name="add_dll_directory")
+    fake_cdll = MagicMock(name="cdll_instance")
+    monkeypatch.setattr(os, "add_dll_directory", add_mock, raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: fake_cdll)
+
+    wrapper = core.OpenLBMLib(so_path)
+
+    assert wrapper.path == so_path
+    assert wrapper.lib is fake_cdll
+    add_mock.assert_not_called()
