@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import re
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -160,55 +161,43 @@ BASIC_STATE_ALIASES: Dict[str, Tuple[str, ...]] = {
 FORCING_ALIASES: Dict[str, Tuple[str, ...]] = {
     "forcing_vor": (
         "forcing_vor",
-        "vor",
-        "vo",
-        "vorticity",
-        "relative_vorticity",
-        "atmosphere_relative_vorticity",
         "f_vor",
         "vor_forcing",
         "vorticity_forcing",
+        "vorticity_tendency",
+        "tendency_of_atmosphere_relative_vorticity",
     ),
     "forcing_div": (
         "forcing_div",
-        "div",
-        "d",
-        "divergence",
-        "divergence_of_wind",
-        "horizontal_divergence",
         "f_div",
         "div_forcing",
         "divergence_forcing",
+        "divergence_tendency",
+        "tendency_of_divergence_of_wind",
     ),
     "forcing_T": (
         "forcing_T",
-        "T",
-        "ta",
-        "temp",
-        "temperature",
-        "air_temperature",
         "heating",
         "diabatic_heating",
+        "heating_rate",
+        "diabatic_heating_rate",
         "q",
         "q1",
         "f_t",
         "t_forcing",
         "temp_forcing",
         "temperature_forcing",
-        "heating_rate",
+        "temperature_tendency",
+        "tendency_of_air_temperature",
         "tendency_of_air_temperature_due_to_diabatic_heating",
     ),
     "forcing_ps": (
         "forcing_ps",
-        "ps",
-        "sp",
-        "pres",
-        "psfc",
-        "surface_pressure",
-        "surface_air_pressure",
         "f_ps",
         "ps_forcing",
         "surface_pressure_forcing",
+        "surface_pressure_tendency",
+        "tendency_of_surface_air_pressure",
     ),
 }
 
@@ -217,6 +206,223 @@ _STANDARD_NAME_TO_FIELD: Dict[str, str] = {
     for name, meta in FIELD_META.items()
     if "standard_name" in meta
 }
+
+# Compatible CF-1.8 standard_name and SI unit specifications per canonical role.
+# When a variable carries CF ``standard_name`` and/or ``units`` attributes,
+# ``resolve_fields`` rejects matches whose metadata contradicts the target role
+# (e.g. specific humidity ``q`` in ``kg kg-1`` or state ``air_temperature`` in
+# ``K`` must never be inferred as a ``K s-1`` temperature tendency).
+_ROLE_CF_SPECS: Dict[str, Dict[str, Any]] = {
+    "u": {
+        "standard_names": frozenset({"eastward_wind", "x_wind"}),
+        "standard_name_prefixes": (),
+        "units": frozenset(
+            {
+                "m s-1",
+                "m/s",
+                "m s^-1",
+                "m sec-1",
+                "m/sec",
+                "meter s-1",
+                "meters s-1",
+                "metre s-1",
+                "metres s-1",
+                "meter/s",
+                "meters/s",
+                "metre/s",
+                "metres/s",
+            }
+        ),
+        "expected_units": "m s-1",
+    },
+    "v": {
+        "standard_names": frozenset({"northward_wind", "y_wind"}),
+        "standard_name_prefixes": (),
+        "units": frozenset(
+            {
+                "m s-1",
+                "m/s",
+                "m s^-1",
+                "m sec-1",
+                "m/sec",
+                "meter s-1",
+                "meters s-1",
+                "metre s-1",
+                "metres s-1",
+                "meter/s",
+                "meters/s",
+                "metre/s",
+                "metres/s",
+            }
+        ),
+        "expected_units": "m s-1",
+    },
+    "T": {
+        "standard_names": frozenset({"air_temperature"}),
+        "standard_name_prefixes": (),
+        "units": frozenset({"k", "kelvin", "kelvins", "degk"}),
+        "expected_units": "K",
+    },
+    "ps": {
+        "standard_names": frozenset({"surface_air_pressure"}),
+        "standard_name_prefixes": (),
+        "units": frozenset({"pa", "pascal", "pascals", "n m-2", "n/m2", "n m^-2"}),
+        "expected_units": "Pa",
+    },
+    "forcing_vor": {
+        "standard_names": frozenset(
+            {
+                "tendency_of_atmosphere_relative_vorticity",
+                "tendency_of_relative_vorticity",
+            }
+        ),
+        "standard_name_prefixes": (
+            "tendency_of_atmosphere_relative_vorticity_",
+            "tendency_of_relative_vorticity_",
+        ),
+        "units": frozenset(
+            {
+                "s-2",
+                "s^-2",
+                "1/s2",
+                "1/s^2",
+                "1 s-2",
+                "1 s^-2",
+                "sec-2",
+                "sec^-2",
+                "second-2",
+                "second^-2",
+            }
+        ),
+        "expected_units": "s-2",
+    },
+    "forcing_div": {
+        "standard_names": frozenset(
+            {
+                "tendency_of_divergence_of_wind",
+                "tendency_of_horizontal_divergence",
+            }
+        ),
+        "standard_name_prefixes": (
+            "tendency_of_divergence_of_wind_",
+            "tendency_of_horizontal_divergence_",
+        ),
+        "units": frozenset(
+            {
+                "s-2",
+                "s^-2",
+                "1/s2",
+                "1/s^2",
+                "1 s-2",
+                "1 s^-2",
+                "sec-2",
+                "sec^-2",
+                "second-2",
+                "second^-2",
+            }
+        ),
+        "expected_units": "s-2",
+    },
+    "forcing_T": {
+        "standard_names": frozenset(
+            {
+                "tendency_of_air_temperature",
+                "tendency_of_air_temperature_due_to_diabatic_heating",
+            }
+        ),
+        "standard_name_prefixes": ("tendency_of_air_temperature_",),
+        "units": frozenset(
+            {
+                "k s-1",
+                "k/s",
+                "k s^-1",
+                "k sec-1",
+                "k/sec",
+                "kelvin s-1",
+                "kelvin/s",
+                "kelvin s^-1",
+                "kelvins s-1",
+                "kelvins/s",
+                "degk s-1",
+                "degk/s",
+                "degk s^-1",
+            }
+        ),
+        "expected_units": "K s-1",
+    },
+    "forcing_ps": {
+        "standard_names": frozenset({"tendency_of_surface_air_pressure"}),
+        "standard_name_prefixes": ("tendency_of_surface_air_pressure_",),
+        "units": frozenset(
+            {
+                "pa s-1",
+                "pa/s",
+                "pa s^-1",
+                "pa sec-1",
+                "pa/sec",
+                "pascal s-1",
+                "pascal/s",
+                "pascals s-1",
+                "pascals/s",
+            }
+        ),
+        "expected_units": "Pa s-1",
+    },
+}
+
+
+def _decode_str_attr(value: Any) -> Optional[str]:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        s = value.strip()
+        return s if s else None
+    return None
+
+
+def _normalize_unit(raw: str) -> str:
+    """Normalize whitespace and common UDUNITS separator/exponent variants."""
+    s = re.sub(r"\s+", " ", raw.strip())
+    s = re.sub(r"\s*/\s*", "/", s)
+    s = re.sub(r"\s*\*\*\s*", "^", s)
+    s = re.sub(r"\s*\^\s*", "^", s)
+    s = re.sub(r"\s*\*\s*", " ", s)
+    s = s.replace(".", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.lower()
+
+
+def _matches_role_standard_name(role: str, std_key: str) -> bool:
+    spec = _ROLE_CF_SPECS.get(role)
+    if spec is None:
+        return False
+    if std_key in spec["standard_names"]:
+        return True
+    return any(std_key.startswith(prefix) for prefix in spec["standard_name_prefixes"])
+
+
+def _cf_metadata_incompatibility_reason(
+    role: str, attrs: Optional[Mapping[str, Any]]
+) -> Optional[str]:
+    """Return a diagnostic message if CF metadata contradicts ``role``, else ``None``."""
+    if not attrs:
+        return None
+    spec = _ROLE_CF_SPECS.get(role)
+    if spec is None:
+        return None
+
+    issues: list[str] = []
+    raw_std = _decode_str_attr(attrs.get("standard_name"))
+    if raw_std is not None and not _matches_role_standard_name(role, raw_std.lower()):
+        issues.append(f"standard_name={raw_std!r}")
+
+    raw_units = _decode_str_attr(attrs.get("units"))
+    if raw_units is not None and _normalize_unit(raw_units) not in spec["units"]:
+        issues.append(f"units={raw_units!r} (expected {spec['expected_units']!r})")
+
+    if not issues:
+        return None
+    return f"incompatible CF metadata for role '{role}': {', '.join(issues)}"
 
 
 def _format_accepted_aliases(alias_table: Mapping[str, Tuple[str, ...]]) -> str:
@@ -236,14 +442,21 @@ def resolve_fields(
     allow_empty: bool = False,
     stacklevel: int = 2,
 ) -> Dict[str, Optional[str]]:
-    """Resolve input variable names to canonical roles using aliases and CF ``standard_name``.
+    """Resolve input variable names to canonical roles using aliases and CF metadata.
 
     Precedence for matching a variable:
     1. Exact canonical role name.
     2. Case-insensitive canonical role name.
     3. Case-insensitive alias in ``alias_table``.
     4. CF ``standard_name`` attribute matched against ``FIELD_META`` (and mapped
-       into ``alias_table``), or directly against ``alias_table``.
+       into ``alias_table``), directly against ``alias_table``, or against
+       role-specific CF ``standard_name`` specifications.
+
+    Whenever a variable carries CF ``standard_name`` and/or ``units`` attributes,
+    they are validated against the matched role's physical quantity and SI units.
+    Variables with incompatible CF metadata (such as specific humidity ``q`` in
+    ``kg kg-1`` or state ``air_temperature`` in ``K`` passed to a forcing reader)
+    are rejected rather than silently coerced into the wrong physical quantity.
 
     Raises ``ValueError`` if multiple variables match the same canonical role or
     if zero variables match while ``allow_empty`` is ``False``. Emits a
@@ -259,8 +472,10 @@ def resolve_fields(
 
     matches_by_role: Dict[str, list[str]] = {role: [] for role in alias_table}
     unrecognized: list[str] = []
+    rejected_metadata: Dict[str, str] = {}
 
     for var_name in fields:
+        attrs = var_attrs.get(var_name) if var_attrs else None
         role: Optional[str] = None
         if var_name in canonical_exact:
             role = canonical_exact[var_name]
@@ -268,25 +483,32 @@ def resolve_fields(
             role = canonical_lower[var_name.lower()]
         elif var_name.lower() in alias_lower:
             role = alias_lower[var_name.lower()]
-        elif var_attrs and var_name in var_attrs:
-            raw_std = var_attrs[var_name].get("standard_name")
-            if isinstance(raw_std, bytes):
-                raw_std = raw_std.decode("utf-8", errors="replace")
-            if isinstance(raw_std, str):
-                std_key = raw_std.strip().lower()
-                if std_key:
-                    meta_field = _STANDARD_NAME_TO_FIELD.get(std_key)
-                    if meta_field is not None:
-                        role = (
-                            canonical_exact.get(meta_field)
-                            or canonical_lower.get(meta_field.lower())
-                            or alias_lower.get(meta_field.lower())
-                        )
-                    if role is None:
-                        role = alias_lower.get(std_key)
+        elif attrs is not None:
+            raw_std = _decode_str_attr(attrs.get("standard_name"))
+            if raw_std is not None:
+                std_key = raw_std.lower()
+                meta_field = _STANDARD_NAME_TO_FIELD.get(std_key)
+                if meta_field is not None:
+                    role = (
+                        canonical_exact.get(meta_field)
+                        or canonical_lower.get(meta_field.lower())
+                        or alias_lower.get(meta_field.lower())
+                    )
+                if role is None:
+                    role = alias_lower.get(std_key)
+                if role is None:
+                    for candidate_role in alias_table:
+                        if _matches_role_standard_name(candidate_role, std_key):
+                            role = candidate_role
+                            break
 
         if role is not None:
-            matches_by_role[role].append(var_name)
+            incompat = _cf_metadata_incompatibility_reason(role, attrs)
+            if incompat is not None:
+                rejected_metadata[var_name] = incompat
+                unrecognized.append(var_name)
+            else:
+                matches_by_role[role].append(var_name)
         else:
             unrecognized.append(var_name)
 
@@ -311,9 +533,19 @@ def resolve_fields(
 
     if not matched:
         if not allow_empty:
+            rejected_block = ""
+            if rejected_metadata:
+                rej_lines = "\n".join(
+                    f"  {v}: {reason}" for v, reason in rejected_metadata.items()
+                )
+                rejected_block = (
+                    f"\nRejected variables due to incompatible CF metadata:\n"
+                    f"{rej_lines}"
+                )
             raise ValueError(
                 f"No recognized {kind} variables found "
-                f"(variables in input: {found_display}).\n"
+                f"(variables in input: {found_display})."
+                f"{rejected_block}\n"
                 f"Accepted names (case-insensitive, or matching CF standard_name):\n"
                 f"{accepted_text}\n"
                 f"Pass allow_empty=True to allow empty {kind} inputs."

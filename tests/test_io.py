@@ -250,7 +250,7 @@ def test_read_forcing_rejects_unrecognized_variables(tmp_io_dir: Path) -> None:
 
 
 def test_forcing_alias_matching(tmp_io_dir: Path) -> None:
-    """DryLBM.read_forcing resolves CF and climate forcing aliases case-insensitively."""
+    """DryLBM.read_forcing resolves CF and climate forcing/tendency aliases case-insensitively."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=10, nlev=5) as model:
@@ -266,9 +266,9 @@ def test_forcing_alias_matching(tmp_io_dir: Path) -> None:
             nc_path,
             {
                 "Q": q_arr,
-                "Vorticity": vor_arr,
-                "divergence": div_arr,
-                "surface_air_pressure": ps_arr,
+                "Vorticity_Forcing": vor_arr,
+                "divergence_tendency": div_arr,
+                "surface_pressure_forcing": ps_arr,
             },
             sigma=model.sigma,
             lat=model.lat,
@@ -281,8 +281,8 @@ def test_forcing_alias_matching(tmp_io_dir: Path) -> None:
         np.testing.assert_allclose(forcing["forcing_div"], div_arr)
         np.testing.assert_allclose(forcing["forcing_ps"], ps_arr)
 
-        # Also verify diabatic_heating, heating, and q1
-        for alias_name in ("heating", "diabatic_heating", "Q1"):
+        # Also verify diabatic_heating, heating, heating_rate, and q1
+        for alias_name in ("heating", "diabatic_heating", "heating_rate", "Q1"):
             alias_nc = tmp_io_dir / f"forcing_{alias_name}.nc"
             write_netcdf(
                 alias_nc,
@@ -426,11 +426,272 @@ def test_cf_standard_name_fallback_netcdf_and_xarray(tmp_io_dir: Path) -> None:
             ds.createVariable("lat", "f8", ("lat",))[:] = ref.lat
             ds.createVariable("lon", "f8", ("lon",))[:] = ref.lon
             v_f = ds.createVariable("my_vor_src", "f8", ("sigma", "lat", "lon"))
-            v_f.standard_name = "atmosphere_relative_vorticity"
+            v_f.standard_name = "tendency_of_atmosphere_relative_vorticity"
+            v_f.units = "s-2"
             v_f[:] = vor_f
 
         forcing = ref.read_forcing(nc_f)
         np.testing.assert_allclose(forcing["forcing_vor"], vor_f)
+
+
+def _write_cf_nc(
+    path: Path,
+    sigma: np.ndarray,
+    lat: np.ndarray,
+    lon: np.ndarray,
+    variables: dict[str, tuple[np.ndarray, dict[str, str]]],
+) -> Path:
+    """Create a NetCDF4 file on the given model grid with explicit per-variable CF attributes."""
+    import netCDF4
+
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        ds.Conventions = "CF-1.8"
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        for name, (arr, attrs) in variables.items():
+            dims = ("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon")
+            var = ds.createVariable(name, "f8", dims)
+            for k, v in attrs.items():
+                setattr(var, k, v)
+            var[:] = arr
+    return path
+
+
+def test_read_forcing_rejects_specific_humidity_q_with_incompatible_cf_metadata(
+    tmp_io_dir: Path,
+) -> None:
+    """Reanalysis specific humidity `q` (kg kg-1) must never be inferred as forcing_T (K s-1)."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        q_humidity = np.full(shape3, 0.01, dtype=np.float64)
+
+        # Full CF metadata: standard_name="specific_humidity", units="kg kg-1"
+        nc_full = _write_cf_nc(
+            tmp_io_dir / "specific_humidity_full.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (q_humidity, {"standard_name": "specific_humidity", "units": "kg kg-1"})},
+        )
+        with pytest.raises(ValueError) as exc_full:
+            model.read_forcing(nc_full)
+        msg = str(exc_full.value)
+        assert "specific_humidity" in msg
+        assert "kg kg-1" in msg
+
+        # Only standard_name="specific_humidity"
+        nc_std = _write_cf_nc(
+            tmp_io_dir / "specific_humidity_std_only.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (q_humidity, {"standard_name": "specific_humidity"})},
+        )
+        with pytest.raises(ValueError, match="specific_humidity"):
+            model.read_forcing(nc_std)
+
+        # Only units="kg kg-1"
+        nc_units = _write_cf_nc(
+            tmp_io_dir / "specific_humidity_units_only.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (q_humidity, {"units": "kg kg-1"})},
+        )
+        with pytest.raises(ValueError, match="kg kg-1"):
+            model.read_forcing(nc_units)
+
+        # When specific humidity `q` coexists with a real `forcing_T`, `q` is ignored (warned),
+        # not treated as an ambiguous match for `forcing_T`.
+        heating = np.full(shape3, 1.0 / 86400.0, dtype=np.float64)
+        nc_mixed = _write_cf_nc(
+            tmp_io_dir / "heating_plus_humidity.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "forcing_T": (
+                    heating,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                ),
+                "q": (q_humidity, {"standard_name": "specific_humidity", "units": "kg kg-1"}),
+            },
+        )
+        with pytest.warns(UserWarning, match="q"):
+            resolved_forcing = model.read_forcing(nc_mixed)
+        np.testing.assert_allclose(resolved_forcing["forcing_T"], heating)
+        assert resolved_forcing["forcing_vor"] is None
+
+
+def test_read_forcing_rejects_state_fields_and_non_tendency_units(tmp_io_dir: Path) -> None:
+    """State variables (air_temperature, relative_vorticity, divergence, ps) are rejected as forcing."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+
+        state_cases = [
+            (
+                "air_temperature_state.nc",
+                "air_temperature",
+                np.full(shape3, 270.0, dtype=np.float64),
+                {"standard_name": "air_temperature", "units": "K"},
+            ),
+            (
+                "T_state.nc",
+                "T",
+                np.full(shape3, 270.0, dtype=np.float64),
+                {"standard_name": "air_temperature", "units": "K"},
+            ),
+            (
+                "relative_vorticity_state.nc",
+                "relative_vorticity",
+                np.full(shape3, 1.0e-5, dtype=np.float64),
+                {"standard_name": "atmosphere_relative_vorticity", "units": "s-1"},
+            ),
+            (
+                "vor_state.nc",
+                "vor",
+                np.full(shape3, 1.0e-5, dtype=np.float64),
+                {"standard_name": "atmosphere_relative_vorticity", "units": "s-1"},
+            ),
+            (
+                "divergence_state.nc",
+                "divergence",
+                np.full(shape3, 1.0e-6, dtype=np.float64),
+                {"standard_name": "divergence_of_wind", "units": "s-1"},
+            ),
+            (
+                "surface_air_pressure_state.nc",
+                "surface_air_pressure",
+                np.full(shape2, 101325.0, dtype=np.float64),
+                {"standard_name": "surface_air_pressure", "units": "Pa"},
+            ),
+            (
+                "heating_wrong_units_K.nc",
+                "heating",
+                np.full(shape3, 2.0, dtype=np.float64),
+                {"units": "K"},
+            ),
+            (
+                "heating_wrong_units_K_per_day.nc",
+                "heating_rate",
+                np.full(shape3, 2.0, dtype=np.float64),
+                {
+                    "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                    "units": "K day-1",
+                },
+            ),
+        ]
+
+        for filename, var_name, arr, attrs in state_cases:
+            nc_path = _write_cf_nc(
+                tmp_io_dir / filename,
+                model.sigma,
+                model.lat,
+                model.lon,
+                {var_name: (arr, attrs)},
+            )
+            with pytest.raises(ValueError, match="No recognized forcing variables"):
+                model.read_forcing(nc_path)
+
+        # Symmetry check: a temperature tendency (K s-1) must not load as a basic-state T (K).
+        nc_tendency_as_bs = _write_cf_nc(
+            tmp_io_dir / "tendency_as_basic_state.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "T": (
+                    np.full(shape3, 1.0e-5, dtype=np.float64),
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="incompatible CF metadata"):
+            DryLBM.from_netcdf(nc_tendency_as_bs, truncation=7)
+
+
+def test_read_forcing_accepts_unambiguous_heating_rate(tmp_io_dir: Path) -> None:
+    """Unambiguous heating-rate variables with CF tendency metadata (K s-1) resolve to forcing_T."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        heating_k_per_s = np.full(shape3, 2.0 / 86400.0, dtype=np.float64)
+
+        # 1. Explicit heating_rate variable with CF standard_name and K s-1 units
+        nc_heating = _write_cf_nc(
+            tmp_io_dir / "unambiguous_heating_rate.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "heating_rate": (
+                    heating_k_per_s,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                )
+            },
+        )
+        forcing = model.read_forcing(nc_heating)
+        np.testing.assert_allclose(forcing["forcing_T"], heating_k_per_s)
+        assert forcing["forcing_vor"] is None
+        assert forcing["forcing_div"] is None
+        assert forcing["forcing_ps"] is None
+
+        # 2. Variable named `q` with compatible CF heating-rate metadata is accepted
+        nc_q_heating = _write_cf_nc(
+            tmp_io_dir / "q_heating_rate.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "q": (
+                    heating_k_per_s,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K/s",
+                    },
+                )
+            },
+        )
+        forcing_q = model.read_forcing(nc_q_heating)
+        np.testing.assert_allclose(forcing_q["forcing_T"], heating_k_per_s)
+
+        # 3. Custom variable name resolved purely via CF tendency_of_air_temperature_* standard_name
+        nc_rad = _write_cf_nc(
+            tmp_io_dir / "radiative_heating_rate.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "dTdt_rad": (
+                    heating_k_per_s,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_radiative_heating",
+                        "units": "K s^-1",
+                    },
+                )
+            },
+        )
+        forcing_rad = model.read_forcing(nc_rad)
+        np.testing.assert_allclose(forcing_rad["forcing_T"], heating_k_per_s)
 
 
 def test_ambiguous_role_matching_raises_value_error(tmp_io_dir: Path) -> None:
