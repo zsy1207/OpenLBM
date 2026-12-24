@@ -377,12 +377,17 @@ int main() {
         const std::size_t Km = static_cast<std::size_t>(grid_mem.nlev);
         const std::size_t Bm = Km + 1;
         const std::size_t Tm = static_cast<std::size_t>(grid_mem.T);
+        const std::size_t n_schur_m = std::min<std::size_t>(Tm, 20);
+        const std::size_t max_len_m = Tm / 2 + 2;
         for (int m = 1; m <= grid_mem.T; ++m) {
             const std::size_t Nm = static_cast<std::size_t>(grid_mem.T - m + 1);
             mat_tot_m += Km * Nm * Nm;
             piv_tot_m += Km * Nm;
-            smat_tot_m += (Bm * Nm) * (Bm * Nm);
-            spiv_tot_m += Bm * Nm;
+        }
+        for (std::size_t m = 1; m <= n_schur_m; ++m) {
+            const std::size_t Nm_s = n_schur_m - m + 1;
+            smat_tot_m += (Bm * Nm_s) * (Bm * Nm_s);
+            spiv_tot_m += Bm * Nm_s;
         }
         const std::size_t n2d_m = static_cast<std::size_t>(grid_mem.nlat) * grid_mem.nlon;
         const std::size_t stride_m =
@@ -396,12 +401,17 @@ int main() {
              + 2 * Km * static_cast<std::size_t>(grid_mem.nmodes)) * sizeof(double);
         const std::size_t per_thread_extra =
             (3 * Km * 64 + (Km + 1) * 64) * sizeof(double)
+            + (2 * max_len_m * Bm + 6 * Bm) * 8
             + (2 * Km * (Tm + 1) + (Tm + 1)) * 16
-            + 2 * Bm * (Tm + 1) * 8;
+            + 2 * Bm * n_schur_m * 8;
         const std::size_t max_threads_est = 16;
+        // Upper bound for paired-BTD tables at n = 21 (21 modes, at most 1 block + 1 seam block each)
+        const std::size_t p2_tables_upper =
+            Tm * (4 * Bm * Bm * 8 + 2 * Bm * sizeof(int) + 64);
         const std::size_t exact_float32_delta =
             20 * mat_tot_m + 2 * piv_tot_m * sizeof(int)
             + 8 * smat_tot_m + spiv_tot_m * sizeof(int)
+            + p2_tables_upper
             + 4 * (Tm + 2) * sizeof(std::size_t)
             + apply_ws_base
             + max_threads_est * per_thread_extra;
@@ -768,16 +778,16 @@ int main() {
 
     // 2. True residual verification near zero damping and on strong/high-m jets
     // Default Simmons-Burridge vertical scheme with default kDefaultSchurCutoff=20
-    // (n=21 uses paired BTD; takes 923 / 30 / 23 / 685 iterations at tol=1e-10, restart=40).
-    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1100, 1e-9, VerticalScheme::SimmonsBurridge);
+    // (n=21 uses paired BTD; takes ~894-923 / 30 / 23 / ~685-717 iterations at tol=1e-10, restart=40).
+    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1500, 1e-9, VerticalScheme::SimmonsBurridge);
     verify_true_residual(21, 5, 60.0, -1.0, -1.0, 11,  120, 1e-9, VerticalScheme::SimmonsBurridge);
     verify_true_residual(21, 5, 60.0, -1.0, -1.0, 15,  120, 1e-9, VerticalScheme::SimmonsBurridge);
-    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15,  850, 1e-9, VerticalScheme::SimmonsBurridge);
+    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15, 1100, 1e-9, VerticalScheme::SimmonsBurridge);
 
     // LegacyMidpoint vertical scheme with default kDefaultSchurCutoff=20
-    // (takes 577 / 238 iterations at tol=1e-10, restart=40).
-    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3,  700, 1e-9, VerticalScheme::LegacyMidpoint);
-    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15,  320, 1e-9, VerticalScheme::LegacyMidpoint);
+    // (takes ~577-740 / ~238-247 iterations at tol=1e-10, restart=40 depending on FP/thread ordering).
+    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1000, 1e-9, VerticalScheme::LegacyMidpoint);
+    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15,  500, 1e-9, VerticalScheme::LegacyMidpoint);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
@@ -957,7 +967,8 @@ void verify_growth_failure_recovery(
     openlbm::LinearOperator& op,
     const openlbm::BasicState& bs,
     const openlbm::Forcing& f,
-    std::size_t min_expected_allocs
+    std::size_t expected_allocs,
+    std::size_t expected_per_thread_bytes
 ) {
     using namespace openlbm;
     State z_ref(grid);
@@ -977,6 +988,7 @@ void verify_growth_failure_recovery(
         op.set_basic_state(bs);
         op.apply_preconditioner(f, z_warm);
         CHECK(states_equal(z_warm, z_ref));
+        const std::size_t mem_1t = op.memory_bytes();
 
         // 2. Grow to 2 threads with injected bad_alloc on allocation #fail_at
         omp_set_num_threads(2);
@@ -999,8 +1011,11 @@ void verify_growth_failure_recovery(
         }
         ++injected_failures;
 
-        // 3. Verify intact warm 1-thread workspace on one mid-growth failure point
-        if (fail_at == 2) {
+        // Transactional rollback: failed growth must leave the 1-thread workspace memory intact.
+        CHECK(op.memory_bytes() == mem_1t);
+
+        // 3. Verify intact warm 1-thread workspace on early and late (thread-1 p2_*/srhs) failure points
+        if (fail_at == 2 || fail_at == expected_allocs - 2) {
             omp_set_num_threads(1);
             g_alloc_count.store(0, std::memory_order_relaxed);
             g_track_allocs.store(true, std::memory_order_relaxed);
@@ -1011,10 +1026,12 @@ void verify_growth_failure_recovery(
             omp_set_num_threads(2);
         }
 
-        // 4. Same-size (2-thread) retry must succeed and match reference exactly
+        // 4. Same-size (2-thread) retry must succeed, match reference exactly, and account for 2-thread workspace
         std::fill(z_retry.data.begin(), z_retry.data.end(), 0.0);
         op.apply_preconditioner(f, z_retry);
         CHECK(states_equal(z_retry, z_ref));
+        const std::size_t mem_2t = op.memory_bytes();
+        CHECK(mem_2t >= mem_1t + expected_per_thread_bytes);
 
         // 5. Subsequent 2-thread call must perform zero heap allocations
         g_alloc_count.store(0, std::memory_order_relaxed);
@@ -1025,7 +1042,7 @@ void verify_growth_failure_recovery(
         CHECK(states_equal(z_retry, z_ref));
     }
 
-    CHECK(injected_failures >= min_expected_allocs);
+    CHECK(injected_failures == expected_allocs);
 }
 
 }  // namespace
@@ -1049,7 +1066,9 @@ int main() {
     }
     CHECK(team_seen == 2);
 
-    Config cfg = Config::make_default(15, 4);
+    // Use T=24 > kDefaultSchurCutoff=20 so both exact Schur (n<=20) and paired BTD + seam (n>20, m>20)
+    // paths and all 13 PrecondThreadWorkspace buffers (including p2_y/p2_rhs/p2_tmp/p2_seam) are exercised.
+    Config cfg = Config::make_default(24, 4);
     Grid grid = Grid::create(
         cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
         cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
@@ -1068,20 +1087,52 @@ int main() {
     Forcing f(grid);
     for (int k = 0; k < grid.nlev; ++k) {
         const double amp = 1e-5 * std::sin(3.14159265358979323846 * (k + 0.5) / grid.nlev);
+        // m=0 modes (Coriolis BTD: y_chain/tmp_x/rhs/n_list)
+        for (int n = 1; n <= 4; ++n) {
+            f.temp(k)[grid.real_idx(0, n)] = amp / static_cast<double>(n);
+        }
+        // 1<=m<=6, n<=20 (Schur + zonal: v0/t0/z_tmp/srhs/stmp) and n>20 (seam + paired BTD: p2_*)
         for (int m = 1; m <= 6; ++m) {
             const int ridx = grid.real_idx(m, m + 1);
             f.temp(k)[ridx] = amp / static_cast<double>(m);
             f.temp(k)[ridx + 1] = -0.5 * amp / static_cast<double>(m);
+            for (int n = 21; n <= grid.T; ++n) {
+                const int ridx_hi = grid.real_idx(m, n);
+                f.temp(k)[ridx_hi] = 0.25 * amp / static_cast<double>(m);
+                f.temp(k)[ridx_hi + 1] = -0.125 * amp / static_cast<double>(m);
+            }
+        }
+        // m>20 modes (pure paired BTD: p2_y/p2_rhs/p2_tmp/p2_seam)
+        for (int m = 21; m <= 23; ++m) {
+            for (int n = m; n <= grid.T; ++n) {
+                const int ridx_p2 = grid.real_idx(m, n);
+                f.temp(k)[ridx_p2] = 0.2 * amp / static_cast<double>(n - m + 1);
+                f.temp(k)[ridx_p2 + 1] = 0.1 * amp / static_cast<double>(n - m + 1);
+            }
         }
     }
 
     LinearOperator op(grid, spec, cfg);
 
-    // Resting: 1 threads vector + 2 * 4 per-thread vectors = 9 allocations
-    verify_growth_failure_recovery(grid, op, bs_rest, f, 8);
+    const std::size_t K_sz = static_cast<std::size_t>(grid.nlev);
+    const std::size_t B_sz = K_sz + 1;
+    const std::size_t T_sz = static_cast<std::size_t>(grid.T);
+    const std::size_t max_nm = T_sz + 1;
+    const std::size_t max_len = T_sz / 2 + 2;
+    const std::size_t n_schur = std::min<std::size_t>(T_sz, 20);
+    const std::size_t rest_per_thread_bytes =
+        (max_len * B_sz + 2 * B_sz) * 16 + max_len * sizeof(int);
+    const std::size_t zonal_per_thread_bytes =
+        rest_per_thread_bytes
+        + (2 * max_len * B_sz + 6 * B_sz) * 8
+        + (2 * K_sz * max_nm + max_nm) * 16
+        + (2 * B_sz * n_schur) * 8;
 
-    // Zonal-jet: 1 threads vector + 2 * 9 per-thread vectors = 19 allocations
-    verify_growth_failure_recovery(grid, op, bs_zonal, f, 18);
+    // Resting: 1 threads vector + 2 * 4 per-thread vectors = 9 allocations
+    verify_growth_failure_recovery(grid, op, bs_rest, f, 9, rest_per_thread_bytes);
+
+    // Zonal-jet: 1 threads vector + 2 * 13 per-thread vectors (incl. p2_y/p2_rhs/p2_tmp/p2_seam) = 27 allocations
+    verify_growth_failure_recovery(grid, op, bs_zonal, f, 27, zonal_per_thread_bytes);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
