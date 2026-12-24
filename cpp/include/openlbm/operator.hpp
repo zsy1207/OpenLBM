@@ -1,0 +1,171 @@
+#ifndef OPENLBM_OPERATOR_HPP
+#define OPENLBM_OPERATOR_HPP
+
+#include <complex>
+#include <cstddef>
+#include <vector>
+
+#include "openlbm/grid.hpp"
+#include "openlbm/spectral.hpp"
+#include "openlbm/state.hpp"
+
+namespace openlbm {
+
+/**
+ * Linearized dry primitive-equation tendency operator L(x) in sigma-coordinates,
+ * together with an exact Coriolis-coupled block-tridiagonal spectral preconditioner
+ * and semi-implicit (IMEX) gravity-wave solver.
+ *
+ * State layout (length grid.state_size = (3*nlev + 1) * nmodes):
+ *   [ vor (nlev * nmodes), div (nlev * nmodes), T (nlev * nmodes), pi (nmodes) ]
+ *
+ * Strictly linear: L(a*x + b*y) = a*L(x) + b*L(y).
+ */
+class LinearOperator {
+public:
+    LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
+
+    /**
+     * Bind a basic state and precompute linear gravity-wave matrices and
+     * Coriolis-coupled block-tridiagonal spectral preconditioner LU factorizations.
+     * The BasicState must remain alive while this operator is used.
+     */
+    void set_basic_state(const BasicState& bs);
+
+    /** Apply L(x) -> y (raw spectral state pointers, length grid.state_size). */
+    void apply(const double* x, double* y) const;
+
+    /** Apply L(x) -> y (State wrapper). */
+    void apply(const State& x, State& y) const;
+
+    /** Apply L(x) + f -> y (State wrapper). */
+    void apply_with_forcing(const State& x, const State& f, State& y) const;
+
+    /**
+     * Apply exact Coriolis-coupled block-tridiagonal spectral preconditioner z = M^{-1} r
+     * for the matrix-free Krylov steady solver (L(x) = -f).
+     */
+    void apply_preconditioner(const double* r, double* z) const;
+    void apply_preconditioner(const State& r, State& z) const;
+
+    /**
+     * Apply only the horizontally-uniform linear gravity-wave + damping
+     * reference operator L0(x) -> y (used by IMEX semi-implicit time stepping).
+     */
+    void apply_linear_gw(const double* x, double* y) const;
+
+    /**
+     * Solve (I - alpha * L0) x_out = rhs directly per spectral wavenumber
+     * (used by IMEX Crank-Nicolson semi-implicit time integration).
+     */
+    void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
+
+    /** Precomputed hyper-diffusion rate [s^-1] for total wavenumber n = 0..T. */
+    const std::vector<double>& hdiff_rate() const noexcept { return hdiff_rate_; }
+
+    /** Active basic state pointer (for scaling in Krylov solvers). */
+    const BasicState* basic_state() const noexcept { return bs_; }
+
+    /** Approximate heap memory footprint in bytes. */
+    std::size_t memory_bytes() const noexcept;
+
+private:
+    using cdouble = std::complex<double>;
+
+    const Grid& grid_;
+    const SpectralTransform& spec_;
+    Config cfg_;
+    const BasicState* bs_ = nullptr;
+
+    // Hyper-diffusion damping rate nu * (n(n+1)/a^2)^p for n = 0..T [s^-1]
+    std::vector<double> hdiff_rate_;
+
+    // Linearized static-stability + adiabatic conversion matrix C_gw [nlev x nlev]
+    // in user level order: (dT/dt)_gw = C_gw * D
+    std::vector<double> C_gw_;
+
+    // Precomputed spectral Coriolis coupling coefficients for each complex mode (m, n):
+    //   cor_minus[cidx] = 2 * Omega * ((n+1)/n) * eps(m, n)     (n > m, n >= 1)
+    //   cor_plus[cidx]  = 2 * Omega * (n/(n+1)) * eps(m, n+1)   (n < T, n >= 1)
+    //   cor_beta[cidx]  = 2 * Omega * m / (n*(n+1))             (n >= 1)
+    std::vector<double> cor_minus_;
+    std::vector<double> cor_plus_;
+    std::vector<double> cor_beta_;
+
+    // Non-singular gauge damping rate for n=0 mode of pi (and safe fallback for vor/div n=0)
+    double pi0_damping_ = 1e-6;
+    double omega_bar_mean_ = 0.0;
+
+    // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
+    // used by apply_linear_gw and solve_imex_step.
+    int gw_dim_ = 0;  // 2 * nlev + 1
+    std::vector<double> gw_mat_;      // [(T + 1) * gw_dim * gw_dim]
+
+    // Cached LU factorization for (I - alpha * M_n) in solve_imex_step
+    mutable double cached_alpha_ = -1.0;
+    mutable std::vector<double> imex_lu_;   // [(T + 1) * gw_dim * gw_dim]
+    mutable std::vector<int> imex_piv_;     // [(T + 1) * gw_dim]
+
+    // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
+    // For each complex mode cidx = (m, n) with n >= 1:
+    //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
+    //   btd_lu_[cidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
+    //   btd_piv_[cidx * blk_dim]:          pivot indices
+    //   btd_sub_[cidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
+    //   btd_sup_[cidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    int blk_dim_ = 0;  // nlev + 1
+    std::vector<cdouble> btd_lu_;
+    std::vector<int> btd_piv_;
+    std::vector<cdouble> btd_sub_;
+    std::vector<cdouble> btd_sup_;
+
+    // Zonal-mean advection + beta* block preconditioner for non-resting basic states (m >= 1):
+    // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores LU of Nm x Nm complex matrices
+    // L_vor(m, k) and L_T(m, k).
+    bool use_zonal_adv_precond_ = false;
+    std::vector<std::size_t> zonal_mat_offset_;  // length T + 2 (in units of cdouble, per m)
+    std::vector<std::size_t> zonal_piv_offset_;  // length T + 2 (in units of int, per m)
+    std::vector<cdouble> Lvor_lu_;
+    std::vector<int> Lvor_piv_;
+    std::vector<cdouble> LT_lu_;
+    std::vector<int> LT_piv_;
+    // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
+    std::vector<double> CTv_im_;
+
+    // Exact (D, pi) Schur-complement LU in complex<float> for low zonal wavenumbers m = 1..m_schur_
+    // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
+    using cfloat = std::complex<float>;
+    int m_schur_ = 0;
+    std::vector<std::size_t> schur_mat_offset_;  // length T + 2 (in units of cfloat, per m)
+    std::vector<std::size_t> schur_piv_offset_;  // length T + 2 (in units of int, per m)
+    std::vector<cfloat> schur_lu_;
+    std::vector<int> schur_piv_;
+
+    // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
+    struct ApplyWorkspace {
+        std::vector<double> u_p, v_p, vor_p, div_p, T_p;
+        std::vector<double> dpi_p_dx, dpi_p_dy;
+        std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        std::vector<double> dpi_dt_grid;
+        std::vector<double> ke_spec;
+        std::vector<double> t_div_spec;
+        bool allocated = false;
+    };
+    mutable ApplyWorkspace ws_;
+
+    void ensure_apply_workspace() const;
+    void build_gw_matrices();
+    void build_coriolis_preconditioner();
+    void ensure_imex_lu(double alpha) const;
+
+    static void lu_factor_real(int n, double* A, int* piv);
+    static void lu_solve_real(int n, const double* LU, const int* piv, double* b, double* x_tmp);
+    static void lu_factor_cplx(int n, cdouble* A, int* piv);
+    static void lu_solve_cplx(int n, const cdouble* LU, const int* piv, cdouble* b, cdouble* x_tmp);
+    static void lu_factor_cfloat(int n, cfloat* A, int* piv);
+    static void lu_solve_cfloat(int n, const cfloat* LU, const int* piv, cfloat* b, cfloat* x_tmp);
+};
+
+}  // namespace openlbm
+
+#endif  // OPENLBM_OPERATOR_HPP

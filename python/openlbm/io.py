@@ -1,0 +1,969 @@
+"""NetCDF4 and GRIB2 I/O for OpenLBM basic states, forcings, and dry-LBM outputs.
+
+Supports:
+- NetCDF4 (``.nc``) via ``netCDF4`` (and optional ``xarray`` conversion helpers).
+- GRIB2 (``.grib``, ``.grb``, ``.grib2``) via ``eccodes`` Python bindings or
+  direct ``ctypes`` bindings to ``libeccodes.so``.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+import numpy as np
+
+try:
+    import netCDF4
+except ImportError:  # pragma: no cover
+    netCDF4 = None  # type: ignore[assignment]
+
+try:
+    import xarray as xr
+except ImportError:  # pragma: no cover
+    xr = None  # type: ignore[assignment]
+
+
+# Standard dry-LBM variable metadata
+FIELD_META: Dict[str, Dict[str, Any]] = {
+    "u": {
+        "long_name": "zonal wind",
+        "standard_name": "eastward_wind",
+        "units": "m s-1",
+        "ndim": 3,
+        "grib2": (0, 2, 2),  # discipline, parameterCategory, parameterNumber
+    },
+    "v": {
+        "long_name": "meridional wind",
+        "standard_name": "northward_wind",
+        "units": "m s-1",
+        "ndim": 3,
+        "grib2": (0, 2, 3),
+    },
+    "T": {
+        "long_name": "temperature",
+        "standard_name": "air_temperature",
+        "units": "K",
+        "ndim": 3,
+        "grib2": (0, 0, 0),
+    },
+    "vor": {
+        "long_name": "relative vorticity",
+        "standard_name": "atmosphere_relative_vorticity",
+        "units": "s-1",
+        "ndim": 3,
+        "grib2": (0, 2, 12),
+    },
+    "div": {
+        "long_name": "horizontal divergence",
+        "standard_name": "divergence_of_wind",
+        "units": "s-1",
+        "ndim": 3,
+        "grib2": (0, 2, 13),
+    },
+    "ps": {
+        "long_name": "surface pressure",
+        "standard_name": "surface_air_pressure",
+        "units": "Pa",
+        "ndim": 2,
+        "grib2": (0, 3, 0),
+    },
+    "lnps": {
+        "long_name": "logarithm of surface pressure",
+        "units": "1",
+        "ndim": 2,
+        "grib2": (0, 3, 193),
+    },
+    "forcing_vor": {
+        "long_name": "vorticity forcing",
+        "units": "s-2",
+        "ndim": 3,
+        "grib2": (0, 2, 192),
+    },
+    "forcing_div": {
+        "long_name": "divergence forcing",
+        "units": "s-2",
+        "ndim": 3,
+        "grib2": (0, 2, 193),
+    },
+    "forcing_T": {
+        "long_name": "diabatic heating / temperature forcing",
+        "units": "K s-1",
+        "ndim": 3,
+        "grib2": (0, 0, 192),
+    },
+    "forcing_ps": {
+        "long_name": "surface pressure tendency forcing",
+        "units": "Pa s-1",
+        "ndim": 2,
+        "grib2": (0, 3, 192),
+    },
+}
+
+_GRIB2_TRIPLET_TO_NAME: Dict[Tuple[int, int, int], str] = {
+    meta["grib2"]: name for name, meta in FIELD_META.items()
+}
+
+_GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
+    "u": "u",
+    "v": "v",
+    "t": "T",
+    "vo": "vor",
+    "d": "div",
+    "sp": "ps",
+    "pres": "ps",
+}
+
+
+def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
+    """Return True if ``lat_arr`` matches even-N Gauss-Legendre latitudes."""
+    nlat = len(lat_arr)
+    if nlat < 4 or (nlat % 2) != 0:
+        return False
+    mu, _ = np.polynomial.legendre.leggauss(nlat)
+    lat_gauss = np.rad2deg(np.arcsin(mu))
+    if lat_arr[0] > lat_arr[-1]:
+        lat_gauss = lat_gauss[::-1]
+    return bool(np.max(np.abs(lat_arr - lat_gauss)) < tol_deg)
+
+
+def _sanitize_nc_attr(value: Any) -> Any:
+    """Convert Python values to netCDF4-compatible attribute types."""
+    if isinstance(value, (bool, np.bool_)):
+        return int(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    return value
+
+
+def _validate_and_infer_dims(
+    fields: Mapping[str, np.ndarray],
+    sigma: Optional[np.ndarray],
+    lat: Optional[np.ndarray],
+    lon: Optional[np.ndarray],
+) -> Tuple[Optional[int], int, int]:
+    """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
+    nlev = len(sigma) if sigma is not None else None
+    nlat = len(lat) if lat is not None else None
+    nlon = len(lon) if lon is not None else None
+
+    for name, arr in fields.items():
+        a = np.asarray(arr, dtype=np.float64)
+        if a.ndim == 3:
+            k, j, i = a.shape
+            if nlev is None:
+                nlev = k
+            elif k != nlev:
+                raise ValueError(f"Field '{name}' has nlev={k}, expected {nlev}")
+            if nlat is None:
+                nlat = j
+            elif j != nlat:
+                raise ValueError(f"Field '{name}' has nlat={j}, expected {nlat}")
+            if nlon is None:
+                nlon = i
+            elif i != nlon:
+                raise ValueError(f"Field '{name}' has nlon={i}, expected {nlon}")
+        elif a.ndim == 2:
+            j, i = a.shape
+            if nlat is None:
+                nlat = j
+            elif j != nlat:
+                raise ValueError(f"Field '{name}' has nlat={j}, expected {nlat}")
+            if nlon is None:
+                nlon = i
+            elif i != nlon:
+                raise ValueError(f"Field '{name}' has nlon={i}, expected {nlon}")
+        else:
+            raise ValueError(f"Field '{name}' must be 2D or 3D, got shape {a.shape}")
+
+    if nlat is None or nlon is None:
+        raise ValueError("Cannot infer horizontal grid dimensions (lat, lon)")
+    return nlev, nlat, nlon
+
+
+# ---------------------------------------------------------------------------
+# NetCDF4 I/O
+# ---------------------------------------------------------------------------
+
+def write_netcdf(
+    path: str | Path,
+    fields: Mapping[str, np.ndarray],
+    *,
+    sigma: Optional[np.ndarray] = None,
+    lat: Optional[np.ndarray] = None,
+    lon: Optional[np.ndarray] = None,
+    attrs: Optional[Mapping[str, Any]] = None,
+) -> Path:
+    """Write dry-LBM fields and coordinates to a NetCDF4 file.
+
+    Parameters
+    ----------
+    path : str or Path
+        Output ``.nc`` file path.
+    fields : Mapping[str, np.ndarray]
+        Dictionary of 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
+    sigma : np.ndarray, optional
+        1D vertical sigma coordinates of shape ``(nlev,)``.
+    lat : np.ndarray, optional
+        1D latitude coordinates in degrees of shape ``(nlat,)``.
+    lon : np.ndarray, optional
+        1D longitude coordinates in degrees of shape ``(nlon,)``.
+    attrs : Mapping[str, Any], optional
+        Global attributes to attach to the NetCDF dataset.
+    """
+    if netCDF4 is None:
+        raise ImportError("netCDF4 is required for NetCDF I/O")
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
+
+    with netCDF4.Dataset(str(out_path), "w", format="NETCDF4") as ds:
+        ds.Conventions = "CF-1.8"
+        ds.source = "OpenLBM"
+        if attrs:
+            for k, v in attrs.items():
+                if v is not None:
+                    setattr(ds, k, _sanitize_nc_attr(v))
+
+        if nlev is not None:
+            ds.createDimension("sigma", nlev)
+            v_sig = ds.createVariable("sigma", "f8", ("sigma",))
+            v_sig.long_name = "sigma level"
+            v_sig.standard_name = "atmosphere_sigma_coordinate"
+            v_sig.units = "1"
+            v_sig.axis = "Z"
+            v_sig.positive = "down"
+            v_sig[:] = (
+                np.asarray(sigma, dtype=np.float64)
+                if sigma is not None
+                else np.linspace(0.05, 0.95, nlev)
+            )
+
+        ds.createDimension("lat", nlat)
+        v_lat = ds.createVariable("lat", "f8", ("lat",))
+        v_lat.long_name = "latitude"
+        v_lat.standard_name = "latitude"
+        v_lat.units = "degrees_north"
+        v_lat.axis = "Y"
+        v_lat[:] = (
+            np.asarray(lat, dtype=np.float64)
+            if lat is not None
+            else np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+        )
+
+        ds.createDimension("lon", nlon)
+        v_lon = ds.createVariable("lon", "f8", ("lon",))
+        v_lon.long_name = "longitude"
+        v_lon.standard_name = "longitude"
+        v_lon.units = "degrees_east"
+        v_lon.axis = "X"
+        v_lon[:] = (
+            np.asarray(lon, dtype=np.float64)
+            if lon is not None
+            else np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+        )
+
+        for name, arr in fields.items():
+            a = np.asarray(arr, dtype=np.float64)
+            dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
+            var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
+            meta = FIELD_META.get(name, {})
+            if "long_name" in meta:
+                var.long_name = meta["long_name"]
+            if "standard_name" in meta:
+                var.standard_name = meta["standard_name"]
+            if "units" in meta:
+                var.units = meta["units"]
+            var[:] = a
+
+    return out_path
+
+
+def read_netcdf(path: str | Path) -> Dict[str, Any]:
+    """Read dry-LBM fields and coordinates from a NetCDF4 file.
+
+    Returns a dictionary containing ``fields`` (mapping variable name to
+    ``np.ndarray``), ``sigma``, ``lat``, ``lon``, and ``attrs``.
+    """
+    if netCDF4 is None:
+        raise ImportError("netCDF4 is required for NetCDF I/O")
+
+    in_path = Path(path)
+    fields: Dict[str, np.ndarray] = {}
+    sigma: Optional[np.ndarray] = None
+    lat: Optional[np.ndarray] = None
+    lon: Optional[np.ndarray] = None
+    attrs: Dict[str, Any] = {}
+
+    with netCDF4.Dataset(str(in_path), "r") as ds:
+        for k in ds.ncattrs():
+            attrs[k] = ds.getncattr(k)
+
+        coord_names = {"sigma", "lev", "level", "lat", "latitude", "lon", "longitude", "time"}
+        for cname in ("sigma", "lev", "level"):
+            if cname in ds.variables:
+                raw_c = ds.variables[cname][:]
+                sigma = np.asarray(
+                    np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
+                    dtype=np.float64,
+                )
+                break
+        for cname in ("lat", "latitude"):
+            if cname in ds.variables:
+                raw_c = ds.variables[cname][:]
+                lat = np.asarray(
+                    np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
+                    dtype=np.float64,
+                )
+                break
+        for cname in ("lon", "longitude"):
+            if cname in ds.variables:
+                raw_c = ds.variables[cname][:]
+                lon = np.asarray(
+                    np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
+                    dtype=np.float64,
+                )
+                break
+
+        for name, var in ds.variables.items():
+            if name in coord_names:
+                continue
+            raw_v = var[:]
+            arr = np.asarray(
+                np.ma.filled(raw_v, np.nan) if np.ma.isMaskedArray(raw_v) else raw_v,
+                dtype=np.float64,
+            )
+            # Squeeze leading singleton time dimension (e.g. (1, nlev, nlat, nlon))
+            if arr.ndim in (3, 4) and var.dimensions and var.dimensions[0] == "time" and arr.shape[0] == 1:
+                arr = arr[0]
+            fields[name] = np.ascontiguousarray(arr)
+
+    return {
+        "fields": fields,
+        "sigma": sigma,
+        "lat": lat,
+        "lon": lon,
+        "attrs": attrs,
+    }
+
+
+def to_xarray(
+    fields: Mapping[str, np.ndarray],
+    *,
+    sigma: Optional[np.ndarray] = None,
+    lat: Optional[np.ndarray] = None,
+    lon: Optional[np.ndarray] = None,
+    attrs: Optional[Mapping[str, Any]] = None,
+):
+    """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``."""
+    if xr is None:
+        raise ImportError("xarray is required for to_xarray()")
+
+    _validate_and_infer_dims(fields, sigma, lat, lon)
+
+    coords: Dict[str, Any] = {}
+    if sigma is not None:
+        coords["sigma"] = (
+            "sigma",
+            np.asarray(sigma, dtype=np.float64),
+            {
+                "long_name": "sigma level",
+                "standard_name": "atmosphere_sigma_coordinate",
+                "units": "1",
+                "axis": "Z",
+                "positive": "down",
+            },
+        )
+    if lat is not None:
+        coords["lat"] = (
+            "lat",
+            np.asarray(lat, dtype=np.float64),
+            {
+                "long_name": "latitude",
+                "standard_name": "latitude",
+                "units": "degrees_north",
+                "axis": "Y",
+            },
+        )
+    if lon is not None:
+        coords["lon"] = (
+            "lon",
+            np.asarray(lon, dtype=np.float64),
+            {
+                "long_name": "longitude",
+                "standard_name": "longitude",
+                "units": "degrees_east",
+                "axis": "X",
+            },
+        )
+
+    data_vars: Dict[str, Any] = {}
+    for name, arr in fields.items():
+        a = np.asarray(arr, dtype=np.float64)
+        dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
+        meta = FIELD_META.get(name, {})
+        vattrs = {
+            k: v for k, v in meta.items() if k in ("long_name", "standard_name", "units")
+        }
+        data_vars[name] = (dims, a, vattrs)
+
+    ds_attrs = {"Conventions": "CF-1.8", "source": "OpenLBM"}
+    if attrs:
+        ds_attrs.update(attrs)
+    return xr.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
+
+
+def from_xarray(ds: Any) -> Dict[str, Any]:
+    """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``."""
+    sigma: Optional[np.ndarray] = None
+    lat: Optional[np.ndarray] = None
+    lon: Optional[np.ndarray] = None
+
+    for cname in ("sigma", "lev", "level"):
+        if cname in ds.coords:
+            sigma = np.asarray(ds.coords[cname].values, dtype=np.float64)
+            break
+    for cname in ("lat", "latitude"):
+        if cname in ds.coords:
+            lat = np.asarray(ds.coords[cname].values, dtype=np.float64)
+            break
+    for cname in ("lon", "longitude"):
+        if cname in ds.coords:
+            lon = np.asarray(ds.coords[cname].values, dtype=np.float64)
+            break
+
+    fields: Dict[str, np.ndarray] = {}
+    for name, da in ds.data_vars.items():
+        arr = np.asarray(da.values, dtype=np.float64)
+        if arr.ndim in (3, 4) and da.dims and da.dims[0] == "time" and arr.shape[0] == 1:
+            arr = arr[0]
+        fields[str(name)] = np.ascontiguousarray(arr)
+
+    return {
+        "fields": fields,
+        "sigma": sigma,
+        "lat": lat,
+        "lon": lon,
+        "attrs": dict(ds.attrs),
+    }
+
+
+# ---------------------------------------------------------------------------
+# GRIB2 I/O via libeccodes (ctypes)
+# ---------------------------------------------------------------------------
+
+class _EccodesLib:
+    """Thin ctypes wrapper around ``libeccodes.so`` for GRIB2 read/write."""
+
+    def __init__(self) -> None:
+        lib = None
+        candidates: list[str] = []
+        found = ctypes.util.find_library("eccodes")
+        if found:
+            candidates.append(found)
+        candidates.extend(
+            [
+                "libeccodes.so",
+                "libeccodes.so.0",
+                "/lib/aarch64-linux-gnu/libeccodes.so",
+                "/lib/aarch64-linux-gnu/libeccodes.so.0",
+                "/usr/lib/aarch64-linux-gnu/libeccodes.so",
+                "/usr/lib/aarch64-linux-gnu/libeccodes.so.0",
+                "/lib/x86_64-linux-gnu/libeccodes.so",
+                "/lib/x86_64-linux-gnu/libeccodes.so.0",
+                "/usr/lib/x86_64-linux-gnu/libeccodes.so",
+                "/usr/lib/x86_64-linux-gnu/libeccodes.so.0",
+            ]
+        )
+        for candidate in candidates:
+            try:
+                lib = ctypes.CDLL(candidate)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            raise ImportError(
+                "libeccodes.so not found. Install libeccodes-dev / libeccodes0."
+            )
+
+        self.lib = lib
+        self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+
+        c_void_p = ctypes.c_void_p
+        c_char_p = ctypes.c_char_p
+        c_int = ctypes.c_int
+        c_long = ctypes.c_long
+        c_double = ctypes.c_double
+        c_size_t = ctypes.c_size_t
+
+        self.libc.fopen.argtypes = [c_char_p, c_char_p]
+        self.libc.fopen.restype = c_void_p
+        self.libc.fclose.argtypes = [c_void_p]
+        self.libc.fclose.restype = c_int
+
+        self.lib.codes_grib_handle_new_from_samples.argtypes = [c_void_p, c_char_p]
+        self.lib.codes_grib_handle_new_from_samples.restype = c_void_p
+
+        self.lib.codes_handle_new_from_file.argtypes = [
+            c_void_p,
+            c_void_p,
+            c_int,
+            ctypes.POINTER(c_int),
+        ]
+        self.lib.codes_handle_new_from_file.restype = c_void_p
+
+        self.lib.codes_handle_delete.argtypes = [c_void_p]
+        self.lib.codes_handle_delete.restype = c_int
+
+        self.lib.codes_set_long.argtypes = [c_void_p, c_char_p, c_long]
+        self.lib.codes_set_long.restype = c_int
+
+        self.lib.codes_set_double.argtypes = [c_void_p, c_char_p, c_double]
+        self.lib.codes_set_double.restype = c_int
+
+        self.lib.codes_set_string.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_char_p,
+            ctypes.POINTER(c_size_t),
+        ]
+        self.lib.codes_set_string.restype = c_int
+
+        self.lib.codes_set_double_array.argtypes = [
+            c_void_p,
+            c_char_p,
+            ctypes.POINTER(c_double),
+            c_size_t,
+        ]
+        self.lib.codes_set_double_array.restype = c_int
+
+        self.lib.codes_get_long.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_long)]
+        self.lib.codes_get_long.restype = c_int
+
+        self.lib.codes_get_double.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_double)]
+        self.lib.codes_get_double.restype = c_int
+
+        self.lib.codes_get_string.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_char_p,
+            ctypes.POINTER(c_size_t),
+        ]
+        self.lib.codes_get_string.restype = c_int
+
+        self.lib.codes_get_size.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_size_t)]
+        self.lib.codes_get_size.restype = c_int
+
+        self.lib.codes_get_double_array.argtypes = [
+            c_void_p,
+            c_char_p,
+            ctypes.POINTER(c_double),
+            ctypes.POINTER(c_size_t),
+        ]
+        self.lib.codes_get_double_array.restype = c_int
+
+        self.lib.codes_write_message.argtypes = [c_void_p, c_char_p, c_char_p]
+        self.lib.codes_write_message.restype = c_int
+
+        self.lib.codes_get_message.argtypes = [
+            c_void_p,
+            ctypes.POINTER(c_void_p),
+            ctypes.POINTER(c_size_t),
+        ]
+        self.lib.codes_get_message.restype = c_int
+
+        if hasattr(self.lib, "codes_get_error_message"):
+            self.lib.codes_get_error_message.argtypes = [c_int]
+            self.lib.codes_get_error_message.restype = c_char_p
+            self._has_err_msg = True
+        else:
+            self._has_err_msg = False
+
+    def _err_str(self, err: int) -> str:
+        if self._has_err_msg:
+            raw = self.lib.codes_get_error_message(int(err))
+            if raw:
+                return f"{err} ({raw.decode('ascii', errors='replace')})"
+        return str(err)
+
+    def set_long(self, h: int, key: str, val: int) -> None:
+        err = self.lib.codes_set_long(h, key.encode("ascii"), int(val))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_set_long('{key}', {val}) failed: {self._err_str(err)}"
+            )
+
+    def set_double(self, h: int, key: str, val: float) -> None:
+        err = self.lib.codes_set_double(h, key.encode("ascii"), float(val))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_set_double('{key}', {val}) failed: {self._err_str(err)}"
+            )
+
+    def set_string(self, h: int, key: str, val: str) -> None:
+        b = val.encode("ascii")
+        sz = ctypes.c_size_t(len(b))
+        err = self.lib.codes_set_string(h, key.encode("ascii"), b, ctypes.byref(sz))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_set_string('{key}', '{val}') failed: {self._err_str(err)}"
+            )
+
+    def set_double_array(self, h: int, key: str, arr: np.ndarray) -> None:
+        a = np.ascontiguousarray(arr, dtype=np.float64)
+        ptr = a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        err = self.lib.codes_set_double_array(h, key.encode("ascii"), ptr, a.size)
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_set_double_array('{key}') failed: {self._err_str(err)}"
+            )
+
+    def get_long(self, h: int, key: str) -> int:
+        val = ctypes.c_long()
+        err = self.lib.codes_get_long(h, key.encode("ascii"), ctypes.byref(val))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_get_long('{key}') failed: {self._err_str(err)}"
+            )
+        return int(val.value)
+
+    def get_double(self, h: int, key: str) -> float:
+        val = ctypes.c_double()
+        err = self.lib.codes_get_double(h, key.encode("ascii"), ctypes.byref(val))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_get_double('{key}') failed: {self._err_str(err)}"
+            )
+        return float(val.value)
+
+    def get_string(self, h: int, key: str, bufsize: int = 128) -> str:
+        buf = ctypes.create_string_buffer(bufsize)
+        sz = ctypes.c_size_t(bufsize)
+        err = self.lib.codes_get_string(h, key.encode("ascii"), buf, ctypes.byref(sz))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_get_string('{key}') failed: {self._err_str(err)}"
+            )
+        return buf.value.decode("ascii", errors="replace")
+
+    def get_double_array(self, h: int, key: str) -> np.ndarray:
+        sz = ctypes.c_size_t()
+        err = self.lib.codes_get_size(h, key.encode("ascii"), ctypes.byref(sz))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_get_size('{key}') failed: {self._err_str(err)}"
+            )
+        out = np.empty(sz.value, dtype=np.float64)
+        ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        err = self.lib.codes_get_double_array(h, key.encode("ascii"), ptr, ctypes.byref(sz))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_get_double_array('{key}') failed: {self._err_str(err)}"
+            )
+        return out
+
+    def get_message_bytes(self, h: int) -> bytes:
+        buf_ptr = ctypes.c_void_p()
+        buf_sz = ctypes.c_size_t()
+        err = self.lib.codes_get_message(h, ctypes.byref(buf_ptr), ctypes.byref(buf_sz))
+        if err != 0:
+            raise RuntimeError(
+                f"eccodes codes_get_message failed: {self._err_str(err)}"
+            )
+        return ctypes.string_at(buf_ptr.value, buf_sz.value)
+
+
+_ECCODES_SINGLETON: Optional[_EccodesLib] = None
+
+
+def _get_eccodes() -> _EccodesLib:
+    global _ECCODES_SINGLETON
+    if _ECCODES_SINGLETON is None:
+        _ECCODES_SINGLETON = _EccodesLib()
+    return _ECCODES_SINGLETON
+
+
+def write_grib(
+    path: str | Path,
+    fields: Mapping[str, np.ndarray],
+    *,
+    sigma: Optional[np.ndarray] = None,
+    lat: Optional[np.ndarray] = None,
+    lon: Optional[np.ndarray] = None,
+    bits_per_value: int = 24,
+) -> Path:
+    """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
+
+    Parameters
+    ----------
+    path : str or Path
+        Output ``.grib`` / ``.grib2`` / ``.grb`` file path.
+    fields : Mapping[str, np.ndarray]
+        Mapping of field names (e.g. ``u``, ``v``, ``T``, ``vor``, ``div``, ``ps``)
+        to 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
+    sigma : np.ndarray, optional
+        1D sigma levels of shape ``(nlev,)``.
+    lat : np.ndarray, optional
+        1D latitudes in degrees of shape ``(nlat,)``.
+    lon : np.ndarray, optional
+        1D longitudes in degrees of shape ``(nlon,)``.
+    bits_per_value : int, default 24
+        GRIB2 packing precision (bits per value).
+    """
+    ec = _get_eccodes()
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Validate field names, shapes, and finiteness before touching output file
+    nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
+    validated: list[Tuple[str, np.ndarray]] = []
+    for name, arr in fields.items():
+        if name not in FIELD_META:
+            raise ValueError(
+                f"Unknown GRIB2 field '{name}'. Supported: {sorted(FIELD_META)}"
+            )
+        a = np.ascontiguousarray(arr, dtype=np.float64)
+        if not np.all(np.isfinite(a)):
+            raise ValueError(f"GRIB2 field '{name}' contains NaN or Inf values")
+        validated.append((name, a))
+
+    lat_arr = (
+        np.asarray(lat, dtype=np.float64)
+        if lat is not None
+        else np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    )
+    lon_arr = (
+        np.asarray(lon, dtype=np.float64)
+        if lon is not None
+        else np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+    )
+    sig_arr = (
+        np.asarray(sigma, dtype=np.float64)
+        if sigma is not None
+        else (np.linspace(0.05, 0.95, nlev) if nlev is not None else None)
+    )
+
+    # Reuse a single configured GRIB2 handle template and stream encoded bytes
+    # in one file open (avoids reloading GRIB2 samples and reopening per message).
+    h = ec.lib.codes_grib_handle_new_from_samples(None, b"GRIB2")
+    if not h:
+        raise RuntimeError("Failed to create GRIB2 handle from samples")
+
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp")
+    try:
+        is_gauss = _is_gaussian_latitudes(lat_arr)
+        ec.set_string(h, "gridType", "regular_gg" if is_gauss else "regular_ll")
+        ec.set_long(h, "Ni", nlon)
+        ec.set_long(h, "Nj", nlat)
+        if is_gauss:
+            ec.set_long(h, "N", nlat // 2)
+        ec.set_double(h, "latitudeOfFirstGridPointInDegrees", float(lat_arr[0]))
+        ec.set_double(h, "latitudeOfLastGridPointInDegrees", float(lat_arr[-1]))
+        ec.set_double(h, "longitudeOfFirstGridPointInDegrees", float(lon_arr[0]))
+        ec.set_double(h, "longitudeOfLastGridPointInDegrees", float(lon_arr[-1]))
+        if not is_gauss:
+            if nlon > 1:
+                ec.set_double(
+                    h,
+                    "iDirectionIncrementInDegrees",
+                    float(abs(lon_arr[1] - lon_arr[0])),
+                )
+            if nlat > 1:
+                ec.set_double(
+                    h,
+                    "jDirectionIncrementInDegrees",
+                    float(abs(lat_arr[1] - lat_arr[0])),
+                )
+        ec.set_long(h, "jScansPositively", 1 if lat_arr[-1] > lat_arr[0] else 0)
+
+        with open(tmp_path, "wb") as fout:
+            for name, a in validated:
+                discipline, category, number = FIELD_META[name]["grib2"]
+                ec.set_long(h, "discipline", discipline)
+                ec.set_long(h, "parameterCategory", category)
+                ec.set_long(h, "parameterNumber", number)
+
+                if a.ndim == 3:
+                    if sig_arr is None or len(sig_arr) != a.shape[0]:
+                        raise ValueError(
+                            f"sigma length must match 3D field '{name}' first axis"
+                        )
+                    ec.set_long(h, "typeOfFirstFixedSurface", 104)  # Sigma level
+                    ec.set_long(h, "scaleFactorOfFirstFixedSurface", 8)
+                    for k in range(a.shape[0]):
+                        ec.set_long(
+                            h,
+                            "scaledValueOfFirstFixedSurface",
+                            int(round(float(sig_arr[k]) * 100_000_000)),
+                        )
+                        ec.set_long(h, "bitsPerValue", bits_per_value)
+                        ec.set_double_array(h, "values", a[k].reshape(-1))
+                        fout.write(ec.get_message_bytes(h))
+                else:
+                    ec.set_long(h, "typeOfFirstFixedSurface", 1)  # Ground/water surface
+                    ec.set_long(h, "scaleFactorOfFirstFixedSurface", 0)
+                    ec.set_long(h, "scaledValueOfFirstFixedSurface", 0)
+                    ec.set_long(h, "bitsPerValue", bits_per_value)
+                    ec.set_double_array(h, "values", a.reshape(-1))
+                    fout.write(ec.get_message_bytes(h))
+
+        tmp_path.replace(out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    finally:
+        ec.lib.codes_handle_delete(h)
+
+    return out_path
+
+
+def read_grib(path: str | Path) -> Dict[str, Any]:
+    """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
+
+    Returns a dictionary with ``fields``, ``sigma``, ``lat``, ``lon``, and ``attrs``.
+    """
+    ec = _get_eccodes()
+    in_path = Path(path)
+    if not in_path.exists():
+        raise FileNotFoundError(f"GRIB file not found: {in_path}")
+
+    fp = ec.libc.fopen(str(in_path).encode("utf-8"), b"rb")
+    if not fp:
+        raise OSError(f"Failed to open GRIB file: {in_path}")
+
+    # PRODUCT_GRIB = 0
+    PRODUCT_GRIB = 0
+    err = ctypes.c_int(0)
+
+    raw_3d: Dict[str, Dict[float, np.ndarray]] = {}
+    raw_2d: Dict[str, np.ndarray] = {}
+    lat_out: Optional[np.ndarray] = None
+    lon_out: Optional[np.ndarray] = None
+    first_j_scans_pos: Optional[int] = None
+
+    try:
+        while True:
+            h = ec.lib.codes_handle_new_from_file(None, fp, PRODUCT_GRIB, ctypes.byref(err))
+            if not h:
+                if err.value != 0:
+                    raise RuntimeError(
+                        f"eccodes codes_handle_new_from_file failed: {ec._err_str(err.value)}"
+                    )
+                break
+            try:
+                edition = ec.get_long(h, "edition")
+                if edition == 2:
+                    discipline = ec.get_long(h, "discipline")
+                    category = ec.get_long(h, "parameterCategory")
+                    number = ec.get_long(h, "parameterNumber")
+                    name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
+                    if name is None:
+                        try:
+                            sname = ec.get_string(h, "shortName").strip().lower()
+                            name = _GRIB_SHORTNAME_TO_NAME.get(
+                                sname, f"var_{discipline}_{category}_{number}"
+                            )
+                        except RuntimeError:
+                            name = f"var_{discipline}_{category}_{number}"
+                else:
+                    sname = ec.get_string(h, "shortName").strip().lower()
+                    name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
+
+                ni = ec.get_long(h, "Ni")
+                nj = ec.get_long(h, "Nj")
+                vals = ec.get_double_array(h, "values").reshape((nj, ni))
+
+                try:
+                    j_scans_pos = ec.get_long(h, "jScansPositively")
+                except RuntimeError:
+                    j_scans_pos = 0
+
+                if lat_out is None or lon_out is None:
+                    first_j_scans_pos = j_scans_pos
+                    try:
+                        dlat = ec.get_double_array(h, "distinctLatitudes")
+                        dlon = ec.get_double_array(h, "distinctLongitudes")
+                        if len(dlat) == nj and len(dlon) == ni:
+                            lat_out = dlat
+                            lon_out = dlon
+                    except RuntimeError:
+                        pass
+                else:
+                    if vals.shape != (len(lat_out), len(lon_out)):
+                        raise ValueError(
+                            f"GRIB message '{name}' grid shape {vals.shape} does not match "
+                            f"file grid shape {(len(lat_out), len(lon_out))}"
+                        )
+                    if first_j_scans_pos is not None and j_scans_pos != first_j_scans_pos:
+                        vals = np.ascontiguousarray(vals[::-1, :])
+                if lat_out is None or lon_out is None:
+                    lat0 = ec.get_double(h, "latitudeOfFirstGridPointInDegrees")
+                    lat1 = ec.get_double(h, "latitudeOfLastGridPointInDegrees")
+                    lon0 = ec.get_double(h, "longitudeOfFirstGridPointInDegrees")
+                    lon1 = ec.get_double(h, "longitudeOfLastGridPointInDegrees")
+                    lat_out = np.linspace(lat0, lat1, nj, dtype=np.float64)
+                    lon_out = np.linspace(lon0, lon1, ni, dtype=np.float64)
+
+                if edition == 2:
+                    surf_type = ec.get_long(h, "typeOfFirstFixedSurface")
+                    if surf_type == 104:  # sigma level
+                        sf = ec.get_long(h, "scaleFactorOfFirstFixedSurface")
+                        sv = ec.get_long(h, "scaledValueOfFirstFixedSurface")
+                        sig_val = float(sv) / (10.0 ** sf)
+                        raw_3d.setdefault(name, {})[sig_val] = vals
+                    elif surf_type in (100, 105):  # pressure (Pa) or hybrid level
+                        lvl_val = ec.get_double(h, "level")
+                        raw_3d.setdefault(name, {})[lvl_val] = vals
+                    else:
+                        raw_2d[name] = vals
+                else:
+                    lvl_type = ec.get_string(h, "typeOfLevel").strip()
+                    if lvl_type in ("sigma", "isobaricInhPa", "isobaricInPa", "hybrid"):
+                        lvl_val = ec.get_double(h, "level")
+                        raw_3d.setdefault(name, {})[lvl_val] = vals
+                    else:
+                        raw_2d[name] = vals
+            finally:
+                ec.lib.codes_handle_delete(h)
+    finally:
+        ec.libc.fclose(fp)
+
+    fields: Dict[str, np.ndarray] = dict(raw_2d)
+    sigma_out: Optional[np.ndarray] = None
+
+    if raw_3d:
+        # Preserve the level order encountered in the file (e.g. surface-to-top
+        # or top-to-surface) rather than forcing ascending sort.
+        seen_sigmas: list[float] = []
+        seen_set: set[float] = set()
+        for lvl_map in raw_3d.values():
+            for s in lvl_map:
+                if s not in seen_set:
+                    seen_set.add(s)
+                    seen_sigmas.append(s)
+        sigma_out = np.asarray(seen_sigmas, dtype=np.float64)
+        for name, lvl_map in raw_3d.items():
+            missing = [s for s in seen_sigmas if s not in lvl_map]
+            if missing:
+                raise ValueError(
+                    f"GRIB 3D variable '{name}' is missing levels {missing} "
+                    f"(expected {seen_sigmas})"
+                )
+            fields[name] = np.stack([lvl_map[s] for s in seen_sigmas], axis=0)
+
+    return {
+        "fields": fields,
+        "sigma": sigma_out,
+        "lat": lat_out,
+        "lon": lon_out,
+        "attrs": {"format": "GRIB2"},
+    }

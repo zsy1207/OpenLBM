@@ -1,0 +1,451 @@
+#include "openlbm/grid.hpp"
+#include "openlbm/state.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace openlbm {
+
+namespace {
+
+constexpr double kPi = 3.141592653589793238462643383279502884;
+
+bool is_power_of_two(int x) {
+    return x > 0 && (x & (x - 1)) == 0;
+}
+
+int next_power_of_two(int x) {
+    int p = 1;
+    while (p < x) p <<= 1;
+    return p;
+}
+
+// Compute Gauss-Legendre nodes mu in (-1, 1) (ascending south-to-north)
+// and weights summing to 2.0 to full IEEE-754 double precision.
+void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>& w) {
+    mu.assign(static_cast<std::size_t>(n), 0.0);
+    w.assign(static_cast<std::size_t>(n), 0.0);
+
+    const int half = (n + 1) / 2;
+    for (int i = 0; i < half; ++i) {
+        // Initial guess (Bogaert / Golub-Welsch asymptotic formula)
+        double z = std::cos(kPi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
+        double p1 = 0.0;
+        double pp = 0.0;
+        for (int iter = 0; iter < 50; ++iter) {
+            double p0 = 1.0;
+            p1 = z;
+            for (int k = 2; k <= n; ++k) {
+                double p2 = ((2.0 * k - 1.0) * z * p1 - (k - 1.0) * p0) / static_cast<double>(k);
+                p0 = p1;
+                p1 = p2;
+            }
+            pp = static_cast<double>(n) * (z * p1 - p0) / (z * z - 1.0);
+            double dz = p1 / pp;
+            z -= dz;
+            if (std::abs(dz) <= 1e-15 * (1.0 + std::abs(z))) {
+                break;
+            }
+        }
+        // z > 0 is the Northern Hemisphere root (largest first when i=0)
+        const double weight = 2.0 / ((1.0 - z * z) * pp * pp);
+        // Place south-to-north: index i gets -z, index (n - 1 - i) gets +z
+        mu[static_cast<std::size_t>(i)] = -z;
+        mu[static_cast<std::size_t>(n - 1 - i)] = z;
+        w[static_cast<std::size_t>(i)] = weight;
+        w[static_cast<std::size_t>(n - 1 - i)] = weight;
+    }
+}
+
+}  // namespace
+
+std::vector<double> default_sigma_levels(int nlev) {
+    if (nlev == 20) {
+        // Standard LBM 20-level sigma grid (surface to stratosphere)
+        return {
+            0.99500, 0.97999, 0.94995, 0.89988, 0.82977,
+            0.74468, 0.64954, 0.54946, 0.45447, 0.36948,
+            0.29450, 0.22953, 0.17457, 0.12440, 0.0846830,
+            0.0598005, 0.0449337, 0.0349146, 0.0248800, 0.00829901
+        };
+    }
+    if (nlev <= 0) {
+        throw std::invalid_argument("nlev must be positive");
+    }
+    if (nlev == 1) {
+        return {0.5};
+    }
+    // Smooth stretched surface-to-top profile in (0, 1)
+    std::vector<double> sig(static_cast<std::size_t>(nlev));
+    for (int k = 0; k < nlev; ++k) {
+        // s runs from ~0 (surface) to ~1 (top)
+        double s = (static_cast<double>(k) + 0.5) / static_cast<double>(nlev);
+        // Mildly stretched near surface and top: sigma in (0.01, 0.995)
+        double val = 1.0 - 0.99 * std::pow(s, 1.15);
+        sig[static_cast<std::size_t>(k)] = std::clamp(val, 1e-3, 0.999);
+    }
+    return sig;
+}
+
+std::vector<double> default_temperature_profile(const std::vector<double>& sigma) {
+    // US Standard Atmosphere-inspired dry profile on sigma levels (stable lapse rate)
+    // T(sigma) ~ 288 * sigma^(R*gamma/g) in troposphere (sigma >= 0.22),
+    // smoothly transitioning to ~216.65 K lower stratosphere and slight warming aloft.
+    std::vector<double> T0(sigma.size(), 250.0);
+    constexpr double kT_sfc = 288.15;
+    constexpr double kExp = 0.190263;  // R * 0.0065 / g
+    for (std::size_t k = 0; k < sigma.size(); ++k) {
+        double s = std::clamp(sigma[k], 1e-4, 1.0);
+        if (s >= 0.22) {
+            T0[k] = kT_sfc * std::pow(s, kExp);
+        } else if (s >= 0.05) {
+            // Isothermal lower stratosphere ~216.65 K
+            double t_trop = kT_sfc * std::pow(0.22, kExp);
+            double w = (0.22 - s) / (0.22 - 0.05);
+            T0[k] = t_trop * (1.0 - 0.0 * w);
+        } else {
+            // Gentle stratospheric warming above 50 hPa
+            double t_trop = kT_sfc * std::pow(0.22, kExp);
+            T0[k] = t_trop + 12.0 * std::log(0.05 / s);
+        }
+    }
+    return T0;
+}
+
+Grid Grid::create(
+    int truncation,
+    int nlat_in,
+    int nlon_in,
+    int nlev_in,
+    const double* custom_sigma,
+    double radius,
+    double omega,
+    double gravity,
+    double r_gas,
+    double cp,
+    double p_ref
+) {
+    if (truncation < 1) {
+        throw std::invalid_argument("truncation must be >= 1");
+    }
+    if (nlev_in < 1) {
+        throw std::invalid_argument("nlev must be >= 1");
+    }
+    if (radius <= 0.0 || gravity <= 0.0 || r_gas <= 0.0 || cp <= 0.0 || p_ref <= 0.0) {
+        throw std::invalid_argument("physical constants must be positive");
+    }
+
+    Grid g;
+    g.T = truncation;
+    g.nlev = nlev_in;
+    g.radius = radius;
+    g.omega = omega;
+    g.gravity = gravity;
+    g.r_gas = r_gas;
+    g.cp = cp;
+    g.kappa = r_gas / cp;
+    g.p_ref = p_ref;
+
+    // Horizontal grid sizes (quadratic aliasing-free Gaussian grid defaults)
+    if (nlon_in <= 0) {
+        g.nlon = next_power_of_two(3 * g.T + 1);
+        if (g.nlon < 8) g.nlon = 8;
+    } else {
+        if (!is_power_of_two(nlon_in) || nlon_in < 2 * g.T + 2) {
+            throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
+        }
+        g.nlon = nlon_in;
+    }
+
+    if (nlat_in <= 0) {
+        g.nlat = g.nlon / 2;
+        if (g.nlat < g.T + 2) {
+            g.nlat = ((g.T + 3) / 2) * 2;
+        }
+    } else {
+        if (nlat_in < g.T + 1 || (nlat_in % 2) != 0) {
+            throw std::invalid_argument("nlat must be even and >= T + 1");
+        }
+        g.nlat = nlat_in;
+    }
+
+    // Spectral mode counts & indexing
+    g.ncomplex = (g.T + 1) * (g.T + 2) / 2;
+    g.nmodes = (g.T + 1) * (g.T + 1);
+    g.state_size = (3 * g.nlev + 1) * g.nmodes;
+
+    g.m_complex_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
+    g.m_real_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
+    g.mode_m.resize(static_cast<std::size_t>(g.ncomplex), 0);
+    g.mode_n.resize(static_cast<std::size_t>(g.ncomplex), 0);
+
+    int c_off = 0;
+    int r_off = 0;
+    for (int m = 0; m <= g.T; ++m) {
+        g.m_complex_offset[static_cast<std::size_t>(m)] = c_off;
+        g.m_real_offset[static_cast<std::size_t>(m)] = r_off;
+        const int count = g.T - m + 1;
+        for (int i = 0; i < count; ++i) {
+            g.mode_m[static_cast<std::size_t>(c_off + i)] = m;
+            g.mode_n[static_cast<std::size_t>(c_off + i)] = m + i;
+        }
+        c_off += count;
+        r_off += (m == 0) ? count : (2 * count);
+    }
+    g.m_complex_offset[static_cast<std::size_t>(g.T + 1)] = c_off;
+    g.m_real_offset[static_cast<std::size_t>(g.T + 1)] = r_off;
+
+    // Laplacian eigenvalues
+    const double inv_a2 = 1.0 / (g.radius * g.radius);
+    const double a2 = g.radius * g.radius;
+    g.lap.resize(static_cast<std::size_t>(g.T + 1), 0.0);
+    g.inv_lap.resize(static_cast<std::size_t>(g.T + 1), 0.0);
+    g.n_np1.resize(static_cast<std::size_t>(g.T + 1), 0.0);
+    for (int n = 0; n <= g.T; ++n) {
+        double nn = static_cast<double>(n) * static_cast<double>(n + 1);
+        g.n_np1[static_cast<std::size_t>(n)] = nn;
+        g.lap[static_cast<std::size_t>(n)] = -nn * inv_a2;
+        g.inv_lap[static_cast<std::size_t>(n)] = (n > 0) ? (-a2 / nn) : 0.0;
+    }
+
+    // Precompute eps(m, n) = sqrt((n^2 - m^2) / (4*n^2 - 1)) for 0<=m<=T, m<=n<=T+1
+    g.eps_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
+    int e_off = 0;
+    for (int m = 0; m <= g.T; ++m) {
+        g.eps_offset[static_cast<std::size_t>(m)] = e_off;
+        e_off += (g.T + 1 - m + 1);
+    }
+    g.eps_offset[static_cast<std::size_t>(g.T + 1)] = e_off;
+    g.eps_table.assign(static_cast<std::size_t>(e_off), 0.0);
+    for (int m = 0; m <= g.T; ++m) {
+        for (int n = m; n <= g.T + 1; ++n) {
+            double val = 0.0;
+            if (n > m) {
+                double nd = static_cast<double>(n);
+                double md = static_cast<double>(m);
+                val = std::sqrt((nd * nd - md * md) / (4.0 * nd * nd - 1.0));
+            }
+            g.eps_table[static_cast<std::size_t>(g.eps_offset[static_cast<std::size_t>(m)] + (n - m))] = val;
+        }
+    }
+
+    // Gaussian latitudes & quadrature weights
+    compute_gauss_legendre(g.nlat, g.mu, g.weights);
+    g.coslat.resize(static_cast<std::size_t>(g.nlat));
+    g.inv_cos2.resize(static_cast<std::size_t>(g.nlat));
+    g.lat_rad.resize(static_cast<std::size_t>(g.nlat));
+    g.lat_deg.resize(static_cast<std::size_t>(g.nlat));
+    g.coriolis.resize(static_cast<std::size_t>(g.nlat));
+
+    for (int j = 0; j < g.nlat; ++j) {
+        const std::size_t ju = static_cast<std::size_t>(j);
+        const double m = g.mu[ju];
+        const double c2 = 1.0 - m * m;
+        g.coslat[ju] = std::sqrt(c2);
+        g.inv_cos2[ju] = 1.0 / c2;
+        g.lat_rad[ju] = std::asin(m);
+        g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / kPi);
+        g.coriolis[ju] = 2.0 * g.omega * m;
+    }
+
+    g.lon_rad.resize(static_cast<std::size_t>(g.nlon));
+    g.lon_deg.resize(static_cast<std::size_t>(g.nlon));
+    for (int i = 0; i < g.nlon; ++i) {
+        const std::size_t iu = static_cast<std::size_t>(i);
+        g.lon_rad[iu] = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(g.nlon);
+        g.lon_deg[iu] = (360.0 * static_cast<double>(i)) / static_cast<double>(g.nlon);
+    }
+
+    // Vertical sigma coordinates
+    if (custom_sigma != nullptr) {
+        g.sigma.assign(custom_sigma, custom_sigma + g.nlev);
+    } else {
+        g.sigma = default_sigma_levels(g.nlev);
+    }
+
+    for (int k = 0; k < g.nlev; ++k) {
+        double s = g.sigma[static_cast<std::size_t>(k)];
+        if (!(s > 0.0 && s < 1.0)) {
+            throw std::invalid_argument("all sigma levels must be strictly in (0, 1)");
+        }
+    }
+
+    if (g.nlev == 1) {
+        g.sigma_descending = true;
+    } else {
+        g.sigma_descending = (g.sigma[0] > g.sigma[static_cast<std::size_t>(g.nlev - 1)]);
+        for (int k = 0; k + 1 < g.nlev; ++k) {
+            double s0 = g.sigma[static_cast<std::size_t>(k)];
+            double s1 = g.sigma[static_cast<std::size_t>(k + 1)];
+            if (g.sigma_descending && !(s0 > s1)) {
+                throw std::invalid_argument("sigma levels must be strictly monotonic");
+            }
+            if (!g.sigma_descending && !(s0 < s1)) {
+                throw std::invalid_argument("sigma levels must be strictly monotonic");
+            }
+        }
+    }
+
+    const int K = g.nlev;
+    g.top_to_bot.resize(static_cast<std::size_t>(K));
+    g.bot_to_top.resize(static_cast<std::size_t>(K));
+    g.user_to_tb.resize(static_cast<std::size_t>(K));
+    g.sigma_tb.resize(static_cast<std::size_t>(K));
+
+    for (int p = 0; p < K; ++p) {
+        int k = g.sigma_descending ? (K - 1 - p) : p;
+        g.top_to_bot[static_cast<std::size_t>(p)] = k;
+        g.bot_to_top[static_cast<std::size_t>(K - 1 - p)] = k;
+        g.user_to_tb[static_cast<std::size_t>(k)] = p;
+        g.sigma_tb[static_cast<std::size_t>(p)] = g.sigma[static_cast<std::size_t>(k)];
+    }
+
+    // Half-level interfaces in canonical top-to-bottom order: 0 < s_half[1] < ... < 1
+    g.sigma_half_tb.resize(static_cast<std::size_t>(K + 1));
+    g.sigma_half_tb[0] = 0.0;
+    for (int p = 0; p + 1 < K; ++p) {
+        g.sigma_half_tb[static_cast<std::size_t>(p + 1)] =
+            0.5 * (g.sigma_tb[static_cast<std::size_t>(p)] + g.sigma_tb[static_cast<std::size_t>(p + 1)]);
+    }
+    g.sigma_half_tb[static_cast<std::size_t>(K)] = 1.0;
+
+    g.dsigma_tb.resize(static_cast<std::size_t>(K));
+    g.alpha_tb.resize(static_cast<std::size_t>(K));
+    g.beta_tb.resize(static_cast<std::size_t>(K), 0.0);
+    g.dsigma.resize(static_cast<std::size_t>(K));
+
+    for (int p = 0; p < K; ++p) {
+        const std::size_t pu = static_cast<std::size_t>(p);
+        const double sh_top = g.sigma_half_tb[pu];
+        const double sh_bot = g.sigma_half_tb[pu + 1];
+        const double s_full = g.sigma_tb[pu];
+        g.dsigma_tb[pu] = sh_bot - sh_top;
+        g.alpha_tb[pu] = std::log(sh_bot / s_full);
+        g.beta_tb[pu] = (p > 0) ? std::log(s_full / sh_top) : 0.0;
+        g.dsigma[static_cast<std::size_t>(g.top_to_bot[pu])] = g.dsigma_tb[pu];
+    }
+
+    // Energy-conserving hydrostatic matrix G and adjoint adiabatic matrix W (in user order)
+    // In canonical top-to-bottom order:
+    //   Phi_p = R_d * [ alpha_p * T_p + sum_{q = p+1}^{K-1} (alpha_q + beta_q) * T_q ]
+    //   W_{q, p} = (1 / (R_d * dsigma_q)) * G_{p, q} * dsigma_p
+    g.hydro_G.assign(static_cast<std::size_t>(K * K), 0.0);
+    g.omega_W.assign(static_cast<std::size_t>(K * K), 0.0);
+
+    for (int p = 0; p < K; ++p) {
+        const int kp = g.top_to_bot[static_cast<std::size_t>(p)];
+        const double dp = g.dsigma_tb[static_cast<std::size_t>(p)];
+        for (int q = p; q < K; ++q) {
+            const int kq = g.top_to_bot[static_cast<std::size_t>(q)];
+            const double dq = g.dsigma_tb[static_cast<std::size_t>(q)];
+            const double coeff = (q == p)
+                ? g.alpha_tb[static_cast<std::size_t>(p)]
+                : (g.alpha_tb[static_cast<std::size_t>(q)] + g.beta_tb[static_cast<std::size_t>(q)]);
+            const double G_pq = g.r_gas * coeff;
+            g.hydro_G[static_cast<std::size_t>(kp * K + kq)] = G_pq;
+            // Adjoint conversion: (omega / p)_div[kq] = - sum_kp W[kq, kp] * D[kp]
+            g.omega_W[static_cast<std::size_t>(kq * K + kp)] = coeff * (dp / dq);
+        }
+    }
+
+    return g;
+}
+
+std::size_t Grid::memory_bytes() const noexcept {
+    auto vbytes = [](const auto& v) {
+        return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
+    };
+    return sizeof(Grid)
+        + vbytes(mu) + vbytes(weights) + vbytes(coslat) + vbytes(inv_cos2)
+        + vbytes(lat_rad) + vbytes(lat_deg) + vbytes(coriolis)
+        + vbytes(lon_rad) + vbytes(lon_deg)
+        + vbytes(sigma) + vbytes(top_to_bot) + vbytes(bot_to_top) + vbytes(user_to_tb)
+        + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb)
+        + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma)
+        + vbytes(hydro_G) + vbytes(omega_W)
+        + vbytes(m_complex_offset) + vbytes(m_real_offset)
+        + vbytes(mode_m) + vbytes(mode_n)
+        + vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1)
+        + vbytes(eps_offset) + vbytes(eps_table);
+}
+
+Config Config::make_default(int truncation, int nlev) {
+    Config cfg;
+    cfg.truncation = truncation;
+    cfg.nlat = 0;
+    cfg.nlon = 0;
+    cfg.nlev = nlev;
+    cfg.sigma = default_sigma_levels(nlev);
+
+    // Textbook LBM linear damping profiles (Watanabe & Kimoto 2000):
+    // - Strong PBL friction & thermal damping near surface (sigma > 0.85, ~1 day)
+    // - Weak free-tropospheric damping (~20 days for momentum, ~15 days for T)
+    // - Upper stratospheric sponge layer (sigma < 0.05, ~2 days)
+    constexpr double kDay = 86400.0;
+    cfg.rayleigh_vor.resize(static_cast<std::size_t>(nlev));
+    cfg.rayleigh_div.resize(static_cast<std::size_t>(nlev));
+    cfg.newtonian_T.resize(static_cast<std::size_t>(nlev));
+
+    for (int k = 0; k < nlev; ++k) {
+        const double s = cfg.sigma[static_cast<std::size_t>(k)];
+        // Smooth boundary-layer ramp + free-troposphere baseline + top sponge
+        double pbl = (s > 0.70) ? std::pow((s - 0.70) / 0.30, 2.0) : 0.0;
+        double top = (s < 0.06) ? std::pow((0.06 - s) / 0.06, 2.0) : 0.0;
+
+        double rate_mom = (1.0 / (20.0 * kDay))
+            + pbl * (1.0 / (1.0 * kDay))
+            + top * (1.0 / (2.0 * kDay));
+        double rate_T = (1.0 / (15.0 * kDay))
+            + pbl * (1.0 / (1.0 * kDay))
+            + top * (1.0 / (2.0 * kDay));
+
+        cfg.rayleigh_vor[static_cast<std::size_t>(k)] = rate_mom;
+        cfg.rayleigh_div[static_cast<std::size_t>(k)] = rate_mom;
+        cfg.newtonian_T[static_cast<std::size_t>(k)] = rate_T;
+    }
+
+    return cfg;
+}
+
+void BasicState::allocate(const Grid& g) {
+    const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+    const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
+    const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;
+
+    T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
+    dT0_dsig.assign(static_cast<std::size_t>(g.nlev), 0.0);
+    omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
+    ps0 = g.p_ref;
+
+    u.assign(n3d, 0.0);
+    v.assign(n3d, 0.0);
+    vor.assign(n3d, 0.0);
+    abs_vor.assign(n3d, 0.0);
+    div.assign(n3d, 0.0);
+    T.assign(n3d, 250.0);
+    T_anom.assign(n3d, 0.0);
+    ps.assign(n2d, g.p_ref);
+    pi.assign(n2d, 0.0);
+    dpi_dx.assign(n2d, 0.0);
+    dpi_dy.assign(n2d, 0.0);
+
+    v_dot_grad_pi.assign(n3d, 0.0);
+    sigdot_half_tb.assign(n3d_half, 0.0);
+    omega_over_p.assign(n3d, 0.0);
+}
+
+std::size_t BasicState::memory_bytes() const noexcept {
+    auto vbytes = [](const auto& v) {
+        return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
+    };
+    return sizeof(BasicState)
+        + vbytes(T0) + vbytes(dT0_dsig) + vbytes(omega_bar)
+        + vbytes(u) + vbytes(v) + vbytes(vor) + vbytes(abs_vor) + vbytes(div)
+        + vbytes(T) + vbytes(T_anom) + vbytes(ps) + vbytes(pi)
+        + vbytes(dpi_dx) + vbytes(dpi_dy)
+        + vbytes(v_dot_grad_pi) + vbytes(sigdot_half_tb) + vbytes(omega_over_p);
+}
+
+}  // namespace openlbm

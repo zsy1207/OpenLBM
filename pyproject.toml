@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openlbm"
+version = "0.1.0"
+description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF/GRIB2 I/O"
+readme = "README.md"
+license = {file = "LICENSE"}
+classifiers = ["License :: OSI Approved :: MIT License"]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "netCDF4>=1.6",
+]
+
+[project.optional-dependencies]
+xarray = ["xarray>=2023.1"]
+# GRIB2 I/O binds system libeccodes.so directly via ctypes (libeccodes-dev / libeccodes0);
+# the Python eccodes wrapper is optional.
+grib = ["eccodes>=1.5"]
+dev = ["pytest>=7.0", "scipy>=1.10"]
+
+[project.scripts]
+openlbm = "openlbm.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+openlbm = ["*.so", "*.dylib", "*.dll"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

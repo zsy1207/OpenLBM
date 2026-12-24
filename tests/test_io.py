@@ -1,0 +1,221 @@
+"""Tests for OpenLBM NetCDF4 (.nc) and GRIB2 (.grib2) I/O."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from openlbm.io import (
+    FIELD_META,
+    read_grib,
+    read_netcdf,
+    to_xarray,
+    write_grib,
+    write_netcdf,
+)
+
+
+def _sample_fields(nlev: int = 5, nlat: int = 16, nlon: int = 32):
+    rng = np.random.default_rng(12345)
+    sigma = np.linspace(0.05, 0.95, nlev, dtype=np.float64)
+    lat = np.linspace(84.375, -84.375, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+
+    fields = {
+        "u": rng.normal(5.0, 10.0, size=(nlev, nlat, nlon)),
+        "v": rng.normal(0.0, 5.0, size=(nlev, nlat, nlon)),
+        "T": rng.normal(250.0, 20.0, size=(nlev, nlat, nlon)),
+        "vor": rng.normal(0.0, 1e-5, size=(nlev, nlat, nlon)),
+        "div": rng.normal(0.0, 1e-6, size=(nlev, nlat, nlon)),
+        "ps": rng.normal(101325.0, 500.0, size=(nlat, nlon)),
+        "forcing_T": rng.normal(0.0, 2e-5, size=(nlev, nlat, nlon)),
+    }
+    return fields, sigma, lat, lon
+
+
+def test_netcdf_roundtrip(tmp_io_dir: Path) -> None:
+    fields, sigma, lat, lon = _sample_fields()
+    nc_path = tmp_io_dir / "state_roundtrip.nc"
+
+    written = write_netcdf(
+        nc_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        attrs={"experiment": "unit_test", "truncation": 21},
+    )
+    assert written == nc_path
+    assert nc_path.exists() and nc_path.stat().st_size > 0
+
+    data = read_netcdf(nc_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-12, atol=1e-12)
+    assert data["attrs"]["experiment"] == "unit_test"
+    assert int(data["attrs"]["truncation"]) == 21
+
+    for name, expected in fields.items():
+        assert name in data["fields"], f"Missing variable {name} in NetCDF"
+        np.testing.assert_allclose(data["fields"][name], expected, rtol=1e-12, atol=1e-15)
+
+
+def test_xarray_conversion() -> None:
+    fields, sigma, lat, lon = _sample_fields(nlev=4, nlat=8, nlon=16)
+    ds = to_xarray(fields, sigma=sigma, lat=lat, lon=lon, attrs={"model": "openlbm"})
+    assert ds.attrs["model"] == "openlbm"
+    assert tuple(ds["u"].dims) == ("sigma", "lat", "lon")
+    assert tuple(ds["ps"].dims) == ("lat", "lon")
+    np.testing.assert_allclose(ds["T"].values, fields["T"])
+    np.testing.assert_allclose(ds["ps"].values, fields["ps"])
+
+
+def test_grib2_roundtrip(tmp_io_dir: Path) -> None:
+    fields, sigma, lat, lon = _sample_fields(nlev=4, nlat=16, nlon=32)
+    grib_path = tmp_io_dir / "state_roundtrip.grib2"
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert grib_path.exists() and grib_path.stat().st_size > 0
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    for name, expected in fields.items():
+        assert name in data["fields"], f"Missing variable {name} in GRIB2"
+        actual = data["fields"][name]
+        assert actual.shape == expected.shape
+        # 24-bit GRIB2 simple packing gives ~1e-6 relative precision across the field range
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(actual - expected)))
+        assert max_err / span < 1e-5, (
+            f"GRIB2 round-trip error too large for {name}: {max_err:.3e} / {span:.3e}"
+        )
+
+    # Also verify with eccodes CLI tool `grib_ls` if available
+    grib_ls = shutil.which("grib_ls")
+    if grib_ls:
+        proc = subprocess.run(
+            [grib_ls, str(grib_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"grib_ls failed: {proc.stderr}"
+        assert "edition" in proc.stdout or "messages" in proc.stdout
+
+
+def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
+    with pytest.raises(ValueError, match="Unknown GRIB2 field"):
+        write_grib(
+            tmp_io_dir / "bad.grib2",
+            {"not_a_lbm_var": np.zeros((4, 8))},
+        )
+
+
+def test_field_metadata_covers_dry_lbm() -> None:
+    for required in ("u", "v", "T", "vor", "div", "ps", "forcing_T"):
+        assert required in FIELD_META
+
+
+def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify exact Gauss-Legendre latitudes round-trip via GRIB2 regular_gg."""
+    rng = np.random.default_rng(2026)
+    nlev, nlat, nlon = 5, 32, 64
+    mu, _ = np.polynomial.legendre.leggauss(nlat)
+    lat_gauss = np.rad2deg(np.arcsin(mu))  # south-to-north
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    sigma = np.linspace(0.05, 0.95, nlev, dtype=np.float64)
+
+    fields = {
+        "u": rng.normal(10.0, 8.0, size=(nlev, nlat, nlon)),
+        "v": np.zeros((nlev, nlat, nlon), dtype=np.float64),  # constant-zero edge case
+        "T": rng.normal(255.0, 15.0, size=(nlev, nlat, nlon)),
+        "ps": np.full((nlat, nlon), 101325.0, dtype=np.float64),  # constant field edge case
+    }
+    grib_path = tmp_io_dir / "gaussian.grib"
+    write_grib(grib_path, fields, sigma=sigma, lat=lat_gauss, lon=lon)
+    assert grib_path.exists()
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["lat"], lat_gauss, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["fields"]["v"], 0.0, atol=1e-15)
+    np.testing.assert_allclose(data["fields"]["ps"], 101325.0, atol=1e-6)
+
+    grib_ls = shutil.which("grib_ls")
+    if grib_ls:
+        proc = subprocess.run([grib_ls, str(grib_path)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0
+        assert "regular_gg" in proc.stdout
+
+
+def test_cli_convert_netcdf_grib_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify CLI `openlbm convert` converts NetCDF4 <-> GRIB2 cleanly."""
+    from openlbm.cli import main as cli_main
+
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=16, nlon=32)
+    nc_in = tmp_io_dir / "in.nc"
+    grb_mid = tmp_io_dir / "mid.grb"
+    nc_out = tmp_io_dir / "out.nc"
+
+    write_netcdf(nc_in, fields, sigma=sigma, lat=lat, lon=lon)
+    assert cli_main(["convert", str(nc_in), str(grb_mid)]) == 0
+    assert cli_main(["convert", str(grb_mid), str(nc_out)]) == 0
+
+    data = read_netcdf(nc_out)
+    for name, expected in fields.items():
+        assert name in data["fields"]
+        span = max(float(np.ptp(expected)), 1e-15)
+        assert float(np.max(np.abs(data["fields"][name] - expected))) / span < 1e-5
+
+
+def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> None:
+    """Verify DryLBM.from_netcdf / from_grib flips ascending sigma and N->S lat."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=21, nlev=6) as ref:
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        # Flip both vertical (top-to-surface) and latitude (north-to-south)
+        sigma_asc = ref.sigma[::-1].copy()
+        lat_ns = ref.lat[::-1].copy()
+        bs_flipped = {
+            "u": np.flip(bs["u"], axis=(0, 1)).copy(),
+            "v": np.flip(bs["v"], axis=(0, 1)).copy(),
+            "T": np.flip(bs["T"], axis=(0, 1)).copy(),
+            "ps": np.flip(bs["ps"], axis=0).copy(),
+        }
+
+        nc_path = tmp_io_dir / "flipped.nc"
+        grb_path = tmp_io_dir / "flipped.grib2"
+        write_netcdf(nc_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
+        write_grib(grb_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
+
+        with DryLBM.from_netcdf(nc_path, truncation=21) as m_nc:
+            np.testing.assert_allclose(m_nc.sigma, ref.sigma, rtol=1e-12)
+            bs_nc = m_nc.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
+
+        with DryLBM.from_grib(grb_path, truncation=21) as m_grb:
+            np.testing.assert_allclose(m_grb.sigma, ref.sigma, rtol=1e-5, atol=1e-6)
+            bs_grb = m_grb.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                span = max(float(np.ptp(bs[key])), 1.0)
+                max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
+                assert max_err / span < 1e-4
