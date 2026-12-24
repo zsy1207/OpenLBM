@@ -239,16 +239,16 @@ def test_from_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> Non
                 assert max_err / span < 1e-4
 
 
-@pytest.mark.parametrize(
-    "fields,sigma,lat,lon",
-    [
-        ({"ps": np.empty((0, 4))}, None, None, None),
-        ({"ps": np.empty((4, 0))}, None, None, None),
-        ({"ps": np.empty((0, 0))}, None, None, None),
-        ({"u": np.empty((0, 4, 8))}, None, None, None),
-        ({"ps": np.zeros((4, 8))}, np.empty((0,)), None, None),
-    ],
-)
+_ZERO_LENGTH_DIMENSION_CASES = [
+    ({"ps": np.empty((0, 4))}, None, None, None),
+    ({"ps": np.empty((4, 0))}, None, None, None),
+    ({"ps": np.empty((0, 0))}, None, None, None),
+    ({"u": np.empty((0, 4, 8))}, None, None, None),
+    ({"ps": np.zeros((4, 8))}, np.empty((0,)), None, None),
+]
+
+
+@pytest.mark.parametrize("fields,sigma,lat,lon", _ZERO_LENGTH_DIMENSION_CASES)
 def test_zero_length_dimensions_rejected(
     tmp_io_dir: Path,
     fields: dict[str, np.ndarray],
@@ -257,18 +257,29 @@ def test_zero_length_dimensions_rejected(
     lon: np.ndarray | None,
 ) -> None:
     nc_out = tmp_io_dir / "should_not_exist.nc"
-    grb_out = tmp_io_dir / "should_not_exist.grib2"
 
     with pytest.raises(ValueError, match="must be positive"):
         write_netcdf(nc_out, fields, sigma=sigma, lat=lat, lon=lon)
     assert not nc_out.exists(), "write_netcdf must not create a truncated file on validation error"
 
     with pytest.raises(ValueError, match="must be positive"):
-        write_grib(grb_out, fields, sigma=sigma, lat=lat, lon=lon)
-    assert not grb_out.exists()
+        to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+
+
+@pytest.mark.grib
+@pytest.mark.parametrize("fields,sigma,lat,lon", _ZERO_LENGTH_DIMENSION_CASES)
+def test_zero_length_dimensions_rejected_grib(
+    tmp_io_dir: Path,
+    fields: dict[str, np.ndarray],
+    sigma: np.ndarray | None,
+    lat: np.ndarray | None,
+    lon: np.ndarray | None,
+) -> None:
+    grb_out = tmp_io_dir / "should_not_exist.grib2"
 
     with pytest.raises(ValueError, match="must be positive"):
-        to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+        write_grib(grb_out, fields, sigma=sigma, lat=lat, lon=lon)
+    assert not grb_out.exists()
 
 
 @pytest.mark.parametrize(
@@ -301,14 +312,19 @@ def test_cli_convert_rejects_zero_length_netcdf(tmp_io_dir: Path) -> None:
     assert not out_nc.exists()
 
 
-def test_single_point_grid_remains_valid(tmp_io_dir: Path) -> None:
+def test_single_point_grid_netcdf_remains_valid(tmp_io_dir: Path) -> None:
     fields = {"ps": np.array([[101325.0]], dtype=np.float64)}
     nc_path = tmp_io_dir / "single_point.nc"
-    grb_path = tmp_io_dir / "single_point.grib2"
 
     write_netcdf(nc_path, fields, lat=np.array([0.0]), lon=np.array([120.0]))
     nc_data = read_netcdf(nc_path)
     assert nc_data["fields"]["ps"].shape == (1, 1)
+
+
+@pytest.mark.grib
+def test_single_point_grid_grib_remains_valid(tmp_io_dir: Path) -> None:
+    fields = {"ps": np.array([[101325.0]], dtype=np.float64)}
+    grb_path = tmp_io_dir / "single_point.grib2"
 
     write_grib(grb_path, fields, lat=np.array([0.0]), lon=np.array([120.0]))
     grb_data = read_grib(grb_path)
@@ -478,6 +494,7 @@ def _make_patched_sigma_grib2(
     return out_path
 
 
+@pytest.mark.grib
 def test_read_grib_accepts_present_int32_max_sigma_scaled_value(tmp_io_dir: Path) -> None:
     """Real GRIB2 message with scaleFactor=10 and 7f ff ff ff (sigma=0.2147483647) is valid."""
     grib_path = _make_patched_sigma_grib2(
@@ -497,6 +514,7 @@ def test_read_grib_accepts_present_int32_max_sigma_scaled_value(tmp_io_dir: Path
     )
 
 
+@pytest.mark.grib
 @pytest.mark.parametrize(
     "filename,scale_factor_byte,scaled_value_bytes",
     [
