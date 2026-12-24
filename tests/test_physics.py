@@ -489,3 +489,81 @@ def test_preconditioner_stability_with_zero_rayleigh_vor(use_zonal_jet: bool) ->
         true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
         assert true_res < 1e-5, f"Steady residual too high with rayleigh_vor=0: {true_res:.3e}"
 
+
+@pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf])
+def test_nonfinite_inputs_rejected_with_field_name_and_count(bad_val: float) -> None:
+    """Reject NaN/Inf inputs early in solve_steady, integrate, set_basic_state, and init."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+
+        # 1 non-finite entry in solve_steady forcing_T
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        Q[0, 0, 0] = bad_val
+        with pytest.raises(ValueError, match=r"forcing_T.*1 non-finite"):
+            model.solve_steady(forcing_T=Q, max_iter=5)
+
+        # 3 non-finite entries in integrate forcing_T
+        Q_multi = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        Q_multi[0, 0, 0] = bad_val
+        Q_multi[1, 2, 3] = np.nan
+        Q_multi[2, 1, 0] = np.inf
+        with pytest.raises(ValueError, match=r"forcing_T.*3 non-finite"):
+            model.integrate(forcing_T=Q_multi, dt=1800.0, nsteps=3)
+
+        # Non-finite entry in set_basic_state
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        bs["u"][0, 1, 2] = bad_val
+        with pytest.raises(ValueError, match=r"'u'.*1 non-finite"):
+            model.set_basic_state(**bs)
+
+        # Non-finite entry in integrate_spec x0_spec
+        x0 = np.zeros(model.state_size, dtype=np.float64)
+        x0[0] = bad_val
+        x0[5] = bad_val
+        with pytest.raises(ValueError, match=r"x0_spec.*2 non-finite"):
+            model.integrate_spec(x0_spec=x0, dt=1800.0, nsteps=2)
+
+    # Non-finite entry in DryLBM.__init__ sigma
+    bad_sigma = np.linspace(0.9, 0.1, 5)
+    bad_sigma[2] = bad_val
+    with pytest.raises(ValueError, match=r"sigma.*1 non-finite"):
+        DryLBM(truncation=10, nlev=5, sigma=bad_sigma)
+
+
+def test_shape_mismatch_names_offending_field() -> None:
+    """Shape validation errors identify the offending argument name."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        with pytest.raises(ValueError, match=r"forcing_T"):
+            model.solve_steady(forcing_T=np.zeros((2, 2), dtype=np.float64))
+
+
+@pytest.mark.parametrize("bad_dt", [np.nan, np.inf, -np.inf])
+def test_integrate_rejects_nonfinite_dt(bad_dt: float) -> None:
+    """C++ integrate_time rejects NaN and Inf time steps."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        with pytest.raises(RuntimeError, match=r"dt must be finite"):
+            model.integrate(forcing_T=Q, dt=bad_dt, nsteps=2)
+
+
+def test_unstable_time_integration_reports_not_converged() -> None:
+    """Unstable RK4 integration that blows up to NaN/Inf must report info.converged is False."""
+    with DryLBM(truncation=10, nlev=5) as model:
+        model.set_basic_state_rest()
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_spec = model.state_grid_to_spec(T=Q)
+
+        # Violate explicit RK4 CFL severely so state overflows to Inf/NaN from finite inputs
+        x_spec, info_spec = model.integrate_spec(
+            f_spec=f_spec, dt=1e6, nsteps=40, scheme=TimeScheme.RK4
+        )
+        assert not np.all(np.isfinite(x_spec)) or not np.isfinite(info_spec.rel_residual)
+        assert info_spec.converged is False
+
+        res_grid = model.integrate(
+            forcing_T=Q, dt=1e6, nsteps=40, scheme=TimeScheme.RK4
+        )
+        assert not np.all(np.isfinite(res_grid["T"])) or not np.isfinite(res_grid["info"].rel_residual)
+        assert res_grid["info"].converged is False
