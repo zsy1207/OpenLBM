@@ -18,7 +18,6 @@ from __future__ import annotations
 import dataclasses
 import resource
 import time
-from typing import Dict, List
 
 import numpy as np
 
@@ -56,7 +55,7 @@ class LegacySpec:
         return (2.0 / 3.0) * (n ** 3) + 2.0 * (n ** 2)
 
 
-LEGACY_SPECS: Dict[str, LegacySpec] = {
+LEGACY_SPECS: dict[str, LegacySpec] = {
     "T7L5": LegacySpec(
         name="T7L5",
         truncation=7,
@@ -121,7 +120,7 @@ class DenseLUProbeResult:
     residual_rel: float
 
 
-def run_dense_lu_probe(sizes: List[int] | None = None, seed: int = 42) -> List[DenseLUProbeResult]:
+def run_dense_lu_probe(sizes: list[int] | None = None, seed: int = 42) -> list[DenseLUProbeResult]:
     """Run live LAPACK DGESV (via numpy.linalg.solve) on scaled dense systems.
 
     Measures real host GFLOP/s and memory scaling so projected legacy DGESV times
@@ -131,7 +130,7 @@ def run_dense_lu_probe(sizes: List[int] | None = None, seed: int = 42) -> List[D
         sizes = [512, 1024, 2048, 3072]
 
     rng = np.random.default_rng(seed)
-    results: List[DenseLUProbeResult] = []
+    results: list[DenseLUProbeResult] = []
 
     # Warmup small solve so BLAS threadpool is initialized
     a_w = np.eye(128, dtype=np.float64) + 0.01 * rng.standard_normal((128, 128))
@@ -171,7 +170,7 @@ def project_legacy_dgesv(
     spec: LegacySpec,
     measured_gflops: float,
     column_apply_sec: float | None = None,
-) -> Dict[str, float]:
+) -> dict[str, float]:
     """Project legacy dense-matrix steady solve cost from measured host DGESV GFLOP/s.
 
     Note: This projection is conservative — it estimates ONLY the LAPACK DGESV
