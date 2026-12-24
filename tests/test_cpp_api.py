@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,8 @@ def _resolve_library_path() -> Path:
 
 def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
     """Verify downstream C++ translation units can use State, LinearOperator, Grid, and SpectralTransform wrappers."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX C++ shared-library linking test is not applicable to MSVC DLLs on Windows")
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
