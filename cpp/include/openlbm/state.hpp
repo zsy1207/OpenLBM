@@ -80,7 +80,6 @@ struct BasicState {
 
     // Reference horizontally uniform profiles (global area-weighted mean of basic state)
     std::vector<double> T0;        // [nlev] reference temperature T0(sigma) [K]
-    std::vector<double> dT0_dsig;  // [nlev] vertical static stability term (unused directly if explicit)
     std::vector<double> omega_bar; // [nlev] global-mean solid-body angular velocity [s^-1]
     double ps0 = 100000.0;         // Global-mean surface pressure [Pa]
 

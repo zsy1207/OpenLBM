@@ -273,8 +273,6 @@ Grid Grid::create(
 
     g.m_complex_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
     g.m_real_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
-    g.mode_m.resize(static_cast<std::size_t>(g.ncomplex), 0);
-    g.mode_n.resize(static_cast<std::size_t>(g.ncomplex), 0);
 
     int c_off = 0;
     int r_off = 0;
@@ -282,10 +280,6 @@ Grid Grid::create(
         g.m_complex_offset[static_cast<std::size_t>(m)] = c_off;
         g.m_real_offset[static_cast<std::size_t>(m)] = r_off;
         const int count = g.T - m + 1;
-        for (int i = 0; i < count; ++i) {
-            g.mode_m[static_cast<std::size_t>(c_off + i)] = m;
-            g.mode_n[static_cast<std::size_t>(c_off + i)] = m + i;
-        }
         c_off += count;
         r_off += (m == 0) ? count : (2 * count);
     }
@@ -329,7 +323,6 @@ Grid Grid::create(
     // Gaussian latitudes & quadrature weights
     compute_gauss_legendre(g.nlat, g.mu, g.weights);
     g.coslat.resize(static_cast<std::size_t>(g.nlat));
-    g.inv_cos2.resize(static_cast<std::size_t>(g.nlat));
     g.lat_rad.resize(static_cast<std::size_t>(g.nlat));
     g.lat_deg.resize(static_cast<std::size_t>(g.nlat));
     g.coriolis.resize(static_cast<std::size_t>(g.nlat));
@@ -339,7 +332,6 @@ Grid Grid::create(
         const double m = g.mu[ju];
         const double c2 = 1.0 - m * m;
         g.coslat[ju] = std::sqrt(c2);
-        g.inv_cos2[ju] = 1.0 / c2;
         g.lat_rad[ju] = std::asin(m);
         g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / std::numbers::pi);
         g.coriolis[ju] = 2.0 * g.omega * m;
@@ -385,15 +377,11 @@ Grid Grid::create(
 
     const int K = g.nlev;
     g.top_to_bot.resize(static_cast<std::size_t>(K));
-    g.bot_to_top.resize(static_cast<std::size_t>(K));
-    g.user_to_tb.resize(static_cast<std::size_t>(K));
     g.sigma_tb.resize(static_cast<std::size_t>(K));
 
     for (int p = 0; p < K; ++p) {
         int k = g.sigma_descending ? (K - 1 - p) : p;
         g.top_to_bot[static_cast<std::size_t>(p)] = k;
-        g.bot_to_top[static_cast<std::size_t>(K - 1 - p)] = k;
-        g.user_to_tb[static_cast<std::size_t>(k)] = p;
         g.sigma_tb[static_cast<std::size_t>(p)] = g.sigma[static_cast<std::size_t>(k)];
     }
 
@@ -454,15 +442,14 @@ std::size_t Grid::memory_bytes() const noexcept {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
     return sizeof(Grid)
-        + vbytes(mu) + vbytes(weights) + vbytes(coslat) + vbytes(inv_cos2)
+        + vbytes(mu) + vbytes(weights) + vbytes(coslat)
         + vbytes(lat_rad) + vbytes(lat_deg) + vbytes(coriolis)
         + vbytes(lon_rad) + vbytes(lon_deg)
-        + vbytes(sigma) + vbytes(top_to_bot) + vbytes(bot_to_top) + vbytes(user_to_tb)
+        + vbytes(sigma) + vbytes(top_to_bot)
         + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb)
         + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma)
         + vbytes(hydro_G) + vbytes(omega_W)
         + vbytes(m_complex_offset) + vbytes(m_real_offset)
-        + vbytes(mode_m) + vbytes(mode_n)
         + vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1)
         + vbytes(eps_offset) + vbytes(eps_table);
 }
@@ -515,7 +502,6 @@ void BasicState::allocate(const Grid& g) {
     const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;
 
     T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
-    dT0_dsig.assign(static_cast<std::size_t>(g.nlev), 0.0);
     omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
     ps0 = g.p_ref;
 
@@ -541,7 +527,7 @@ std::size_t BasicState::memory_bytes() const noexcept {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
     return sizeof(BasicState)
-        + vbytes(T0) + vbytes(dT0_dsig) + vbytes(omega_bar)
+        + vbytes(T0) + vbytes(omega_bar)
         + vbytes(u) + vbytes(v) + vbytes(vor) + vbytes(abs_vor) + vbytes(div)
         + vbytes(T) + vbytes(T_anom) + vbytes(ps) + vbytes(pi)
         + vbytes(dpi_dx) + vbytes(dpi_dy)
