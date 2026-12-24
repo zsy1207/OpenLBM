@@ -271,6 +271,22 @@ def test_runtime_dispatch_env_override_values(
     assert _rel_l2(got["y_apply"], default_res["y_apply"]) < 1e-13
 
 
+def _check_qemu_baseline_control(qemu_bin: str, qemu_cpu: str) -> tuple[bool, str]:
+    """Run baseline userspace controls (/bin/true and bare python) under qemu-x86_64."""
+    for label, cmd in (
+        ("/bin/true", [qemu_bin, "-cpu", qemu_cpu, "/bin/true"]),
+        ("python -c 'import sys'", [qemu_bin, "-cpu", qemu_cpu, sys.executable, "-c", "import sys"]),
+    ):
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            detail = (
+                f"Baseline userspace control {label!r} failed under qemu-x86_64 -cpu {qemu_cpu} "
+                f"(rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+            return False, detail
+    return True, ""
+
+
 @pytest.mark.parametrize(
     ("qemu_cpu", "expected_backend", "run_solve"),
     [
@@ -288,10 +304,18 @@ def test_runtime_dispatch_masked_cpu_execution(
     independently masked feature-bit, and AVX2+FMA CPUs via qemu-x86_64."""
     if sys.platform != "linux" or platform.machine().lower() != "x86_64":
         pytest.skip("qemu-x86_64 masked CPU test requires Linux x86-64")
-    if shutil.which("qemu-x86_64") is None:
-        if _is_truthy_env("OPENLBM_REQUIRE_QEMU_DISPATCH") is True:
+    require_qemu = _is_truthy_env("OPENLBM_REQUIRE_QEMU_DISPATCH") is True
+    qemu_bin = shutil.which("qemu-x86_64")
+    if qemu_bin is None:
+        if require_qemu:
             pytest.fail("qemu-x86_64 not found (required because OPENLBM_REQUIRE_QEMU_DISPATCH=1)")
         pytest.skip("qemu-x86_64 not installed")
+
+    ctrl_ok, ctrl_detail = _check_qemu_baseline_control(qemu_bin, qemu_cpu)
+    if not ctrl_ok:
+        if require_qemu:
+            pytest.fail(f"{ctrl_detail}\n(required because OPENLBM_REQUIRE_QEMU_DISPATCH=1)")
+        pytest.skip(ctrl_detail)
 
     dispatch_expected = _runtime_dispatch_expected()
     if expected_backend == "avx2" and not dispatch_expected:
