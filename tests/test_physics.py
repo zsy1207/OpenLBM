@@ -440,6 +440,61 @@ def test_openmp_thread_determinism() -> None:
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
 
 
+def test_experimental_weak_ft_biharmonic_diffusion_and_damping_sensitivity() -> None:
+    """Verify 6h biharmonic diffusion in operator and reduced free-tropospheric attenuation."""
+    day = 86400.0
+    T = 21
+    nlev = 20
+
+    # 1. Probe wavenumber n=T (m=0, n=T -> index T in vor block) on a resting basic state.
+    # For m=0, n=T vorticity on a resting state, L(vor)_{k,0,T} = -(rayleigh_vor[k] + 1/hdiff_efold_sec) * vor.
+    with DryLBM(truncation=T, nlev=nlev, damping_preset="default") as m_def, DryLBM(
+        truncation=T, nlev=nlev, damping_preset="experimental_weak_ft"
+    ) as m_exp:
+        m_def.set_basic_state_rest()
+        m_exp.set_basic_state_rest()
+
+        k_free = int(np.argmin(np.abs(m_exp.sigma - 0.30)))
+        mode_idx = k_free * m_exp.nmodes + T  # m=0, n=T vorticity mode at free-tropospheric level
+
+        x = np.zeros(m_exp.state_size, dtype=np.float64)
+        x[mode_idx] = 1.0
+
+        diag_def = -float(m_def.apply_operator(x)[mode_idx])
+        diag_exp = -float(m_exp.apply_operator(x)[mode_idx])
+
+        expected_def = 1.0 / (20.0 * day) + 1.0 / 86400.0
+        expected_exp = 1.0 / (30.0 * day) + 1.0 / 21600.0
+        assert diag_def == pytest.approx(expected_def, rel=1e-10)
+        assert diag_exp == pytest.approx(expected_exp, rel=1e-10)
+
+        # 2. Internal damping-sensitivity check (not a paper benchmark):
+        # Weaker free-tropospheric damping (30 d vs 20 d / 15 d) reduces attenuation
+        # of the upper-tropospheric response on a zonal jet forced by tropical heating.
+        bs = make_zonal_basic_state(m_def.lat, m_def.lon, m_def.sigma, u_jet_ms=35.0)
+        m_def.set_basic_state(**bs)
+        m_exp.set_basic_state(**bs)
+        Q = make_gill_heating(
+            m_def.lat, m_def.lon, m_def.sigma, lon0_deg=120.0, lat0_deg=0.0, amplitude_k_per_day=2.0
+        )
+
+        res_def = m_def.solve_steady(forcing_T=Q, tol=1e-7, max_iter=500, restart=60)
+        res_exp = m_exp.solve_steady(forcing_T=Q, tol=1e-7, max_iter=500, restart=60)
+        assert res_def["info"].converged, f"Default jet solve did not converge: {res_def['info']}"
+        assert res_exp["info"].converged, (
+            f"experimental_weak_ft jet solve did not converge: {res_exp['info']}"
+        )
+
+        k_295 = int(np.argmin(np.abs(m_def.sigma - 0.295)))
+        lat_mask = (m_def.lat >= 30.0) & (m_def.lat <= 70.0)
+        rms_def = float(np.sqrt(np.mean(res_def["vor"][k_295, lat_mask, :] ** 2)))
+        rms_exp = float(np.sqrt(np.mean(res_exp["vor"][k_295, lat_mask, :] ** 2)))
+        assert rms_exp > 1.2 * rms_def, (
+            f"Expected weaker free-tropospheric damping to yield >20% larger upper-tropospheric "
+            f"RMS vorticity, got experimental_weak_ft={rms_exp:.3e} vs default={rms_def:.3e}"
+        )
+
+
 @pytest.mark.parametrize(
     "sigma",
     [

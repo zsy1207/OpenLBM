@@ -163,6 +163,17 @@ class DryLBM:
         Number of longitudes, power of 2 (0 = automatic).
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
+    damping_preset : {"default", "experimental_weak_ft"}, default "default"
+        Named linear damping and biharmonic diffusion preset. ``"default"``
+        preserves OpenLBM's standard 20-day momentum / 15-day thermal / 24-hour
+        biharmonic defaults. ``"experimental_weak_ft"`` applies an experimental
+        weak free-tropospheric profile via piecewise-linear interpolation in
+        damping timescale ``tau(sigma)`` across explicit knots (0.5 d at
+        ``sigma <= 0.010``, 1/5/15 d stratospheric ramp, 30 d for
+        ``0.059 <= sigma <= 0.650``, 15 d at ``0.74468``, 5 d at ``0.82977``,
+        1 d for ``sigma >= 0.899``) with 6-hour (21600 s) biharmonic diffusion;
+        it does not claim equivalence with Watanabe & Kimoto (2000, Appendix B).
+        Explicit damping arguments override the selected preset.
     hdiff_order : int, optional
         Hyper-diffusion order ``p`` in ``-nu * (n(n+1)/a^2)^p``.
     hdiff_efold_sec : float, optional
@@ -183,6 +194,7 @@ class DryLBM:
         nlat: int = 0,
         nlon: int = 0,
         sigma: np.ndarray | None = None,
+        damping_preset: str = "default",
         hdiff_order: int | None = None,
         hdiff_efold_sec: float | None = None,
         rayleigh_vor: np.ndarray | None = None,
@@ -196,6 +208,17 @@ class DryLBM:
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
         if hdiff_order is not None:
             hdiff_order = _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
+        if not isinstance(damping_preset, str):
+            raise ValueError(
+                f"Unknown damping_preset {damping_preset!r}; "
+                "expected 'default' or 'experimental_weak_ft'"
+            )
+        preset = damping_preset.lower()
+        if preset not in ("default", "experimental_weak_ft"):
+            raise ValueError(
+                f"Unknown damping_preset {damping_preset!r}; "
+                "expected 'default' or 'experimental_weak_ft'"
+            )
 
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
@@ -210,10 +233,42 @@ class DryLBM:
 
         # Keep numpy buffers alive during openlbm_create
         _keep = []
+        sigma_ptr = _DOUBLE_P()
         if sigma is not None:
-            a, p = _as_c_double(sigma, (nlev,), "sigma")
+            a, sigma_ptr = _as_c_double(sigma, (nlev,), "sigma")
             _keep.append(a)
-            cfg.sigma = p
+            cfg.sigma = sigma_ptr
+
+        if preset == "experimental_weak_ft":
+            preset_fn = self._core.get_experimental_weak_ft_damping_profiles_fn()
+            if preset_fn is None:
+                raise RuntimeError(
+                    "damping_preset='experimental_weak_ft' requires a libopenlbm.so "
+                    "exporting 'openlbm_experimental_weak_ft_damping_profiles'; "
+                    "rebuild the native library (e.g. `make`) or use damping_preset='default'"
+                )
+            p_r_vor = np.empty(int(nlev), dtype=np.float64)
+            p_r_div = np.empty(int(nlev), dtype=np.float64)
+            p_n_T = np.empty(int(nlev), dtype=np.float64)
+            p_hdiff = ctypes.c_double(0.0)
+            rc = preset_fn(
+                int(nlev),
+                sigma_ptr,
+                p_r_vor.ctypes.data_as(_DOUBLE_P),
+                p_r_div.ctypes.data_as(_DOUBLE_P),
+                p_n_T.ctypes.data_as(_DOUBLE_P),
+                ctypes.byref(p_hdiff),
+            )
+            if rc != 0:
+                raise ValueError(
+                    f"Failed to build experimental_weak_ft damping profiles for nlev={nlev}"
+                )
+            _keep.extend([p_r_vor, p_r_div, p_n_T])
+            cfg.rayleigh_vor = p_r_vor.ctypes.data_as(_DOUBLE_P)
+            cfg.rayleigh_div = p_r_div.ctypes.data_as(_DOUBLE_P)
+            cfg.newtonian_T = p_n_T.ctypes.data_as(_DOUBLE_P)
+            cfg.hdiff_efold_sec = p_hdiff.value
+
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
@@ -263,6 +318,8 @@ class DryLBM:
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
         self.num_threads = int(num_threads)
+        self.damping_preset = preset
+        self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
 
         self.lat = np.empty(self.nlat, dtype=np.float64)
         self.lon = np.empty(self.nlon, dtype=np.float64)

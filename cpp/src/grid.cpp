@@ -468,10 +468,10 @@ std::size_t Grid::memory_bytes() const noexcept {
 }
 
 void Config::populate_default_damping() {
-    // Textbook LBM linear damping profiles (Watanabe & Kimoto 2000):
-    // - Strong PBL friction & thermal damping near surface (sigma > 0.85, ~1 day)
-    // - Weak free-tropospheric damping (~20 days for momentum, ~15 days for T)
-    // - Upper stratospheric sponge layer (sigma < 0.05, ~2 days)
+    // Default OpenLBM linear damping profiles (biharmonic e-folding time 24 h):
+    // - Strong PBL friction & thermal damping near surface (sigma > 0.70, ~1 day at surface)
+    // - Free-tropospheric baseline damping (20 days for momentum, 15 days for T)
+    // - Upper stratospheric sponge layer (sigma < 0.06, ~2 days at top)
     constexpr double kDay = 86400.0;
     const std::size_t n = sigma.size();
     rayleigh_vor.resize(n);
@@ -506,6 +506,101 @@ Config Config::make_default(int truncation, int nlev) {
     cfg.nlev = nlev;
     cfg.sigma = default_sigma_levels(nlev);
     cfg.populate_default_damping();
+    return cfg;
+}
+
+void fill_experimental_weak_ft_damping_profiles(
+    const std::vector<double>& sigma,
+    std::vector<double>& rayleigh_vor,
+    std::vector<double>& rayleigh_div,
+    std::vector<double>& newtonian_T,
+    double& hdiff_efold_sec
+) {
+    if (sigma.empty() || sigma.size() > static_cast<std::size_t>(kMaxNlev)) {
+        throw std::invalid_argument(
+            "sigma length must be in [1, " + std::to_string(kMaxNlev) + "]"
+        );
+    }
+
+    // Experimental weak free-tropospheric damping preset defined by explicit
+    // (sigma, tau_days) knots sorted from top-of-atmosphere to surface, with
+    // piecewise-linear interpolation in tau_days (clamped outside [0.010, 0.899])
+    // so any vertical grid (20-level or custom) is mapped smoothly by sigma value.
+    // Note: This is an experimental L20-style weak free-tropospheric profile and
+    // is NOT a reproduction of Watanabe & Kimoto (2000, QJRMS Appendix B p.3365,
+    // which uses a 5-level model and a 1-day truncation-scale biharmonic damping time).
+    //
+    // Knot table (sigma -> tau_days, applied identically to vor, div, and T):
+    //   sigma <= 0.010 :  0.5 d (stratospheric sponge top)
+    //   sigma  = 0.025 :  1.0 d
+    //   sigma  = 0.035 :  5.0 d
+    //   sigma  = 0.045 : 15.0 d
+    //   0.059 <= sigma <= 0.650 : 30.0 d (weak free-tropospheric damping)
+    //   sigma  = 0.74468 : 15.0 d (PBL transition)
+    //   sigma  = 0.82977 :  5.0 d (PBL transition)
+    //   sigma >= 0.899   :  1.0 d (surface PBL, covering L20's 0.89988..0.995)
+    // Biharmonic hyper-diffusion e-folding time at wavenumber T: 6 hours (21600 s).
+    constexpr double kDay = 86400.0;
+    constexpr double kExperimentalHdiffEfoldSec = 21600.0;
+    constexpr int kNumKnots = 9;
+    constexpr double kKnotSigma[kNumKnots] = {
+        0.010, 0.025, 0.035, 0.045, 0.059, 0.650, 0.74468, 0.82977, 0.899
+    };
+    constexpr double kKnotTauDays[kNumKnots] = {
+        0.5,   1.0,   5.0,   15.0,  30.0,  30.0,  15.0,    5.0,     1.0
+    };
+
+    const std::size_t nlev = sigma.size();
+    rayleigh_vor.resize(nlev);
+    rayleigh_div.resize(nlev);
+    newtonian_T.resize(nlev);
+
+    for (std::size_t k = 0; k < nlev; ++k) {
+        const double s = sigma[k];
+        if (!std::isfinite(s) || s <= 0.0 || s >= 1.0) {
+            throw std::invalid_argument("sigma values must be finite and in (0, 1)");
+        }
+
+        double tau_days = 0.0;
+        if (s <= kKnotSigma[0]) {
+            tau_days = kKnotTauDays[0];
+        } else if (s >= kKnotSigma[kNumKnots - 1]) {
+            tau_days = kKnotTauDays[kNumKnots - 1];
+        } else {
+            for (int i = 0; i < kNumKnots - 1; ++i) {
+                if (s <= kKnotSigma[i + 1]) {
+                    const double t = (s - kKnotSigma[i]) / (kKnotSigma[i + 1] - kKnotSigma[i]);
+                    tau_days = kKnotTauDays[i] + t * (kKnotTauDays[i + 1] - kKnotTauDays[i]);
+                    break;
+                }
+            }
+        }
+
+        const double rate = 1.0 / (tau_days * kDay);
+        rayleigh_vor[k] = rate;
+        rayleigh_div[k] = rate;
+        newtonian_T[k] = rate;
+    }
+
+    hdiff_efold_sec = kExperimentalHdiffEfoldSec;
+}
+
+void Config::apply_experimental_weak_ft_damping(Config& cfg) {
+    if (cfg.sigma.empty()) {
+        cfg.sigma = default_sigma_levels(cfg.nlev);
+    }
+    fill_experimental_weak_ft_damping_profiles(
+        cfg.sigma,
+        cfg.rayleigh_vor,
+        cfg.rayleigh_div,
+        cfg.newtonian_T,
+        cfg.hdiff_efold_sec
+    );
+}
+
+Config Config::make_experimental_weak_ft(int truncation, int nlev) {
+    Config cfg = make_default(truncation, nlev);
+    apply_experimental_weak_ft_damping(cfg);
     return cfg;
 }
 
