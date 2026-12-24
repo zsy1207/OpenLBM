@@ -190,8 +190,7 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
         pytest.skip("g++ not available")
 
     test_src = REPO_ROOT / "tests" / "cpp_grid_validation_test.cpp"
-    lib_path = find_library().resolve()
-    lib_dir = lib_path.parent
+    lib_dir = find_library().resolve().parent
     out_bin = tmp_path / "cpp_grid_validation_test"
 
     compile_cmd = [
