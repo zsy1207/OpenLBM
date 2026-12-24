@@ -2,25 +2,15 @@
 #include "openlbm/state.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 
 namespace openlbm {
 
 namespace {
-
-constexpr double kPi = 3.141592653589793238462643383279502884;
-
-bool is_power_of_two(int x) {
-    return x > 0 && (x & (x - 1)) == 0;
-}
-
-int next_power_of_two(int x) {
-    int p = 1;
-    while (p < x) p <<= 1;
-    return p;
-}
 
 // Compute Gauss-Legendre nodes mu in (-1, 1) (ascending south-to-north)
 // and weights summing to 2.0 to full IEEE-754 double precision.
@@ -31,7 +21,7 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     const int half = (n + 1) / 2;
     for (int i = 0; i < half; ++i) {
         // Initial guess (Bogaert / Golub-Welsch asymptotic formula)
-        double z = std::cos(kPi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
+        double z = std::cos(std::numbers::pi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
         double p1 = 0.0;
         double pp = 0.0;
         for (int iter = 0; iter < 50; ++iter) {
@@ -133,8 +123,13 @@ Grid Grid::create(
     if (nlev_in < 1) {
         throw std::invalid_argument("nlev must be >= 1");
     }
-    if (radius <= 0.0 || gravity <= 0.0 || r_gas <= 0.0 || cp <= 0.0 || p_ref <= 0.0) {
-        throw std::invalid_argument("physical constants must be positive");
+    const auto is_finite_pos = [](double v) noexcept { return std::isfinite(v) && v > 0.0; };
+    if (!is_finite_pos(radius) || !is_finite_pos(gravity) || !is_finite_pos(r_gas) ||
+        !is_finite_pos(cp) || !is_finite_pos(p_ref)) {
+        throw std::invalid_argument("physical constants must be finite and positive");
+    }
+    if (!std::isfinite(omega)) {
+        throw std::invalid_argument("omega must be finite");
     }
 
     Grid g;
@@ -150,10 +145,10 @@ Grid Grid::create(
 
     // Horizontal grid sizes (quadratic aliasing-free Gaussian grid defaults)
     if (nlon_in <= 0) {
-        g.nlon = next_power_of_two(3 * g.T + 1);
+        g.nlon = static_cast<int>(std::bit_ceil(static_cast<unsigned int>(3 * g.T + 1)));
         if (g.nlon < 8) g.nlon = 8;
     } else {
-        if (!is_power_of_two(nlon_in) || nlon_in < 2 * g.T + 2) {
+        if (!std::has_single_bit(static_cast<unsigned int>(nlon_in)) || nlon_in < 2 * g.T + 2) {
             throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
         }
         g.nlon = nlon_in;
@@ -246,7 +241,7 @@ Grid Grid::create(
         g.coslat[ju] = std::sqrt(c2);
         g.inv_cos2[ju] = 1.0 / c2;
         g.lat_rad[ju] = std::asin(m);
-        g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / kPi);
+        g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / std::numbers::pi);
         g.coriolis[ju] = 2.0 * g.omega * m;
     }
 
@@ -254,7 +249,7 @@ Grid Grid::create(
     g.lon_deg.resize(static_cast<std::size_t>(g.nlon));
     for (int i = 0; i < g.nlon; ++i) {
         const std::size_t iu = static_cast<std::size_t>(i);
-        g.lon_rad[iu] = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(g.nlon);
+        g.lon_rad[iu] = (2.0 * std::numbers::pi * static_cast<double>(i)) / static_cast<double>(g.nlon);
         g.lon_deg[iu] = (360.0 * static_cast<double>(i)) / static_cast<double>(g.nlon);
     }
 
@@ -371,25 +366,19 @@ std::size_t Grid::memory_bytes() const noexcept {
         + vbytes(eps_offset) + vbytes(eps_table);
 }
 
-Config Config::make_default(int truncation, int nlev) {
-    Config cfg;
-    cfg.truncation = truncation;
-    cfg.nlat = 0;
-    cfg.nlon = 0;
-    cfg.nlev = nlev;
-    cfg.sigma = default_sigma_levels(nlev);
-
+void Config::populate_default_damping() {
     // Textbook LBM linear damping profiles (Watanabe & Kimoto 2000):
     // - Strong PBL friction & thermal damping near surface (sigma > 0.85, ~1 day)
     // - Weak free-tropospheric damping (~20 days for momentum, ~15 days for T)
     // - Upper stratospheric sponge layer (sigma < 0.05, ~2 days)
     constexpr double kDay = 86400.0;
-    cfg.rayleigh_vor.resize(static_cast<std::size_t>(nlev));
-    cfg.rayleigh_div.resize(static_cast<std::size_t>(nlev));
-    cfg.newtonian_T.resize(static_cast<std::size_t>(nlev));
+    const std::size_t n = sigma.size();
+    rayleigh_vor.resize(n);
+    rayleigh_div.resize(n);
+    newtonian_T.resize(n);
 
-    for (int k = 0; k < nlev; ++k) {
-        const double s = cfg.sigma[static_cast<std::size_t>(k)];
+    for (std::size_t k = 0; k < n; ++k) {
+        const double s = sigma[k];
         // Smooth boundary-layer ramp + free-troposphere baseline + top sponge
         double pbl = (s > 0.70) ? std::pow((s - 0.70) / 0.30, 2.0) : 0.0;
         double top = (s < 0.06) ? std::pow((0.06 - s) / 0.06, 2.0) : 0.0;
@@ -401,11 +390,20 @@ Config Config::make_default(int truncation, int nlev) {
             + pbl * (1.0 / (1.0 * kDay))
             + top * (1.0 / (2.0 * kDay));
 
-        cfg.rayleigh_vor[static_cast<std::size_t>(k)] = rate_mom;
-        cfg.rayleigh_div[static_cast<std::size_t>(k)] = rate_mom;
-        cfg.newtonian_T[static_cast<std::size_t>(k)] = rate_T;
+        rayleigh_vor[k] = rate_mom;
+        rayleigh_div[k] = rate_mom;
+        newtonian_T[k] = rate_T;
     }
+}
 
+Config Config::make_default(int truncation, int nlev) {
+    Config cfg;
+    cfg.truncation = truncation;
+    cfg.nlat = 0;
+    cfg.nlon = 0;
+    cfg.nlev = nlev;
+    cfg.sigma = default_sigma_levels(nlev);
+    cfg.populate_default_damping();
     return cfg;
 }
 
