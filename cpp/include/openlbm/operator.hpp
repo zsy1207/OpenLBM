@@ -212,8 +212,8 @@ private:
     // tables above then cover every m.
     std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
 
-    // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec).
     static constexpr int kApplyTile = 64;
+    static constexpr std::size_t kMaxPooledScratches = 8;
 
     // Aligns data() to a 64-byte cache line plus a caller-supplied relative offset.
     // Note: because each PaddedBuffer owns an independently allocated std::vector, relative
@@ -232,33 +232,114 @@ private:
             offset = align_doubles + stagger_doubles;
         }
 
+        void clear() noexcept {
+            std::vector<double>().swap(storage);
+            offset = 0;
+        }
+
         double* data() noexcept { return storage.data() + offset; }
         const double* data() const noexcept { return storage.data() + offset; }
         std::size_t capacity_bytes() const noexcept {
             return storage.capacity() * sizeof(double);
         }
     };
-    struct ApplyWorkspace {
+    // Immutable padded 3D basic-state cache populated transactionally on set_basic_state()
+    // for non-resting states. Never mutated by const methods.
+    // Adds (7 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
+    // non-rest working set (T - T0[k] is computed inline, so bs_T_anom is omitted), all
+    // accounted for in LinearOperator::memory_bytes().
+    struct PaddedBasicStateCache {
         std::size_t level_stride = 0;
+        PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
+        PaddedBuffer bs_T, bs_omega_over_p, bs_sigdot_half_tb;
+
+        void clear() noexcept {
+            level_stride = 0;
+            bs_u.clear();
+            bs_v.clear();
+            bs_abs_vor.clear();
+            bs_div.clear();
+            bs_T.clear();
+            bs_omega_over_p.clear();
+            bs_sigdot_half_tb.clear();
+        }
+
+        std::size_t memory_bytes() const noexcept {
+            return bs_u.capacity_bytes() + bs_v.capacity_bytes()
+                 + bs_abs_vor.capacity_bytes() + bs_div.capacity_bytes()
+                 + bs_T.capacity_bytes()
+                 + bs_omega_over_p.capacity_bytes() + bs_sigdot_half_tb.capacity_bytes();
+        }
+    };
+    PaddedBasicStateCache bs_cache_;
+
+    // Caller-exclusive reusable padded scratch workspace leased during const apply().
+    struct ApplyScratch {
+        std::size_t level_stride = 0;
+        std::size_t tile_threads = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
         // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
         PaddedBuffer Fu, Fv, T_flux_x, T_flux_y;
-        // Cached padded 3D basic-state buffers (re-packed on set_basic_state()).
-        // Adds (7 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
-        // non-rest working set (T - T0[k] is computed inline, so bs_T_anom is omitted), all
-        // accounted for in LinearOperator::memory_bytes().
-        PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
-        PaddedBuffer bs_T, bs_omega_over_p, bs_sigdot_half_tb;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
-        // Per-thread tiled column-physics buffers (sized for tile_nthreads workers)
-        std::vector<double> A_p, DA_p, sigdot_p_tb, omega_p;
-        int tile_nthreads = 0;
-        bool allocated = false;
+        // Per-OpenMP-worker Phase 2 tile buffers: [tile_threads * K * kApplyTile]
+        // (and [tile_threads * (K + 1) * kApplyTile] for sigdot_p_tb).
+        std::vector<double> tile_A_p;
+        std::vector<double> tile_DA_p;
+        std::vector<double> tile_sigdot_p_tb;
+        std::vector<double> tile_omega_p;
+
+        void allocate(
+            std::size_t n2d,
+            std::size_t K,
+            std::size_t stride,
+            std::size_t k_nm,
+            std::size_t req_tile_threads
+        );
+        void ensure_tile_threads(std::size_t K, std::size_t req_threads);
+        std::size_t memory_bytes() const noexcept;
     };
-    mutable ApplyWorkspace ws_;
+
+    class ScratchLease {
+    public:
+        ScratchLease(
+            const LinearOperator& op,
+            std::unique_ptr<ApplyScratch> scratch,
+            std::size_t bytes
+        ) noexcept
+            : op_(op), scratch_(std::move(scratch)), bytes_(bytes) {}
+
+        ScratchLease(ScratchLease&& other) noexcept
+            : op_(other.op_), scratch_(std::move(other.scratch_)), bytes_(other.bytes_) {
+            other.bytes_ = 0;
+        }
+
+        ~ScratchLease() noexcept {
+            if (scratch_) {
+                op_.release_apply_scratch(std::move(scratch_), bytes_);
+            }
+        }
+
+        ScratchLease(const ScratchLease&) = delete;
+        ScratchLease& operator=(const ScratchLease&) = delete;
+        ScratchLease& operator=(ScratchLease&&) = delete;
+
+        ApplyScratch& get() noexcept { return *scratch_; }
+
+    private:
+        friend class LinearOperator;
+        void set_bytes(std::size_t bytes) noexcept { bytes_ = bytes; }
+
+        const LinearOperator& op_;
+        std::unique_ptr<ApplyScratch> scratch_;
+        std::size_t bytes_ = 0;
+    };
+
+    mutable std::mutex scratch_pool_mutex_;
+    mutable std::vector<std::unique_ptr<ApplyScratch>> scratch_pool_;
+    mutable std::size_t leased_scratch_bytes_ = 0;
 
     // Reusable per-invocation scratch workspaces for apply_preconditioner().
     // Each call leases an exclusive PrecondWorkspace from precond_ws_pool_ so concurrent
@@ -308,20 +389,21 @@ private:
     mutable std::mutex imex_ws_mutex_;
     mutable std::vector<ImexWorkspace> imex_ws_pool_;
 
-    void ensure_apply_workspace(int nthreads) const;
     std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
     void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
     void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
     void pack_basic_state();
+    ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
+    void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch, std::size_t bytes) const noexcept;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;
     std::shared_ptr<const ImexLuCache> ensure_imex_lu(double alpha) const;
-    void swap_state(LinearOperator& other) noexcept;
+    void swap_state(LinearOperator& other);
 };
 
 }  // namespace openlbm
