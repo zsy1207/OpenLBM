@@ -284,7 +284,13 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
 }
 
 #ifndef OPENLBM_VERSION
+#ifdef OPENLBM_VERSION_TOKEN
+#define OPENLBM_STRINGIFY_IMPL(x) #x
+#define OPENLBM_STRINGIFY(x) OPENLBM_STRINGIFY_IMPL(x)
+#define OPENLBM_VERSION OPENLBM_STRINGIFY(OPENLBM_VERSION_TOKEN)
+#else
 #define OPENLBM_VERSION "0.0.0+unknown"
+#endif
 #endif
 
 const char* openlbm_version(void) {

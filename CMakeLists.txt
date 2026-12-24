@@ -52,7 +52,7 @@ target_include_directories(openlbm
 target_compile_definitions(openlbm
     PRIVATE
         OPENLBM_EXPORTS
-        OPENLBM_VERSION="${OPENLBM_VERSION}"
+        OPENLBM_VERSION_TOKEN=${OPENLBM_VERSION}
         $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
         $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
 )
