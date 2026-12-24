@@ -133,13 +133,16 @@ private:
     std::vector<double> CTv_im_;
 
     // Exact (D, pi) Schur-complement LU in complex<float> for low zonal wavenumbers m = 1..m_schur_
-    // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
+    // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection),
+    // equilibrated with per-block diagonal row/column scales D_r * S * D_c.
     using cfloat = std::complex<float>;
     int m_schur_ = 0;
     std::vector<std::size_t> schur_mat_offset_;  // length T + 2 (in units of cfloat, per m)
     std::vector<std::size_t> schur_piv_offset_;  // length T + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
+    std::vector<double> schur_row_scale_;        // length spiv_tot (D_r per m)
+    std::vector<double> schur_col_scale_;        // length spiv_tot (D_c per m)
 
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
     struct ApplyWorkspace {

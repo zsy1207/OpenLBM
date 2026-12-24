@@ -13,6 +13,8 @@ Covers:
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 
@@ -385,3 +387,52 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_steady_solver_3d_basic_state_t42l20_equilibrated() -> None:
+    """Verify T42L20 3D basic-state initialization, sparse/zero preconditioner accuracy, and GMRES convergence."""
+    with DryLBM(truncation=42, nlev=20) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+
+        t0 = time.perf_counter()
+        model.set_basic_state(**bs)
+        init_sec = time.perf_counter() - t0
+        # Equilibrated float32 Schur factorization avoids x86_64 subnormal traps (~0.45s vs >5s unscaled)
+        assert init_sec < 5.0, f"T42L20 3D set_basic_state too slow (possible subnormal traps): {init_sec:.3f}s"
+
+        # 1. Exact zero forcing short-circuits cleanly and stays exact zero
+        f_zero = np.zeros(model.state_size, dtype=np.float64)
+        x_zero, info_zero = model.solve_steady_spec(
+            f_zero, tol=1e-9, max_iter=10, restart=10, solver=SolverType.GMRES
+        )
+        assert info_zero.converged
+        assert np.all(x_zero == 0.0), "Zero forcing must produce an exact zero solution"
+
+        # 2. Sparse single-mode forcing exercises both zero-RHS short-circuiting and equilibrated Schur solves
+        f_sparse = np.zeros(model.state_size, dtype=np.float64)
+        # Mid-troposphere temperature mode at m=1, n=1 (real component)
+        f_sparse[2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + 1] = 1e-5
+        t_sp0 = time.perf_counter()
+        x_sparse, info_sparse = model.solve_steady_spec(
+            f_sparse, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+        sparse_sec = time.perf_counter() - t_sp0
+        assert info_sparse.converged, f"T42L20 3D sparse forcing did not converge: {info_sparse}"
+        assert np.all(np.isfinite(x_sparse))
+        sparse_res = float(
+            np.linalg.norm(model.apply_operator(x_sparse) + f_sparse) / np.linalg.norm(f_sparse)
+        )
+        assert sparse_res < 1e-8, f"T42L20 3D sparse true residual too high: {sparse_res:.3e}"
+        assert sparse_sec < 30.0, f"T42L20 3D sparse solve too slow: {sparse_sec:.3f}s"
+
+        # 3. Full tropical Gill heating response on T42L20 3D basic state
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+        assert info.converged, f"T42L20 3D basic state did not converge: {info}"
+        assert info.rel_residual < 1e-8, f"T42L20 3D residual too high: {info.rel_residual:.3e}"
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-8, f"T42L20 3D true residual too high: {true_res:.3e}"
+

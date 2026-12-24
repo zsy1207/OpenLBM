@@ -338,9 +338,11 @@ void LinearOperator::lu_factor_cfloat(int n, cfloat* A, int* piv) {
     for (int i = 0; i < n; ++i) piv[i] = i;
     for (int k = 0; k < n; ++k) {
         int p = k;
-        float max_val = std::norm(A[static_cast<std::size_t>(k) * n + k]);
+        const cfloat a_kk = A[static_cast<std::size_t>(k) * n + k];
+        float max_val = std::abs(a_kk.real()) + std::abs(a_kk.imag());
         for (int i = k + 1; i < n; ++i) {
-            const float v = std::norm(A[static_cast<std::size_t>(i) * n + k]);
+            const cfloat a_ik = A[static_cast<std::size_t>(i) * n + k];
+            const float v = std::abs(a_ik.real()) + std::abs(a_ik.imag());
             if (v > max_val) {
                 max_val = v;
                 p = i;
@@ -355,7 +357,7 @@ void LinearOperator::lu_factor_cfloat(int n, cfloat* A, int* piv) {
             }
         }
         cfloat diag = A[static_cast<std::size_t>(k) * n + k];
-        if (std::abs(diag) < 1e-25f) {
+        if (std::abs(diag.real()) + std::abs(diag.imag()) < 1e-25f) {
             diag = cfloat(1e-25f, 0.0f);
             A[static_cast<std::size_t>(k) * n + k] = diag;
         }
@@ -364,6 +366,10 @@ void LinearOperator::lu_factor_cfloat(int n, cfloat* A, int* piv) {
         for (int i = k + 1; i < n; ++i) {
             cfloat* __restrict__ ri = A + static_cast<std::size_t>(i) * n;
             const cfloat mult = ri[k] * inv_diag;
+            if (std::abs(mult.real()) + std::abs(mult.imag()) < 1e-15f) {
+                ri[k] = cfloat(0.0f, 0.0f);
+                continue;
+            }
             ri[k] = mult;
             for (int j = k + 1; j < n; ++j) {
                 ri[j] -= mult * rk[j];
@@ -1029,6 +1035,8 @@ void LinearOperator::build_coriolis_preconditioner() {
         schur_piv_offset_[static_cast<std::size_t>(m_schur_ + 1)] = spiv_tot;
         schur_lu_.assign(smat_tot, cfloat(0.0f, 0.0f));
         schur_piv_.assign(spiv_tot, 0);
+        schur_row_scale_.assign(spiv_tot, 1.0);
+        schur_col_scale_.assign(spiv_tot, 1.0);
     } else {
         m_schur_ = 0;
         zonal_mat_offset_.clear();
@@ -1042,6 +1050,8 @@ void LinearOperator::build_coriolis_preconditioner() {
         schur_piv_offset_.clear();
         schur_lu_.clear();
         schur_piv_.clear();
+        schur_row_scale_.clear();
+        schur_col_scale_.clear();
     }
 
     auto vor_diag = [&](int m, int n, int k) -> cdouble {
@@ -1101,9 +1111,10 @@ void LinearOperator::build_coriolis_preconditioner() {
             int* Spiv = build_exact_schur
                 ? (schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)])
                 : nullptr;
+            std::vector<cdouble> Smat_d;
             std::vector<cdouble> T_inv_all;
             if (build_exact_schur) {
-                std::fill(Smat, Smat + static_cast<std::size_t>(Mdim) * Mdim, cfloat(0.0f, 0.0f));
+                Smat_d.assign(static_cast<std::size_t>(Mdim) * Mdim, cdouble(0.0, 0.0));
                 T_inv_all.assign(static_cast<std::size_t>(K) * Nm * Nm, cdouble(0.0, 0.0));
             }
             std::vector<cdouble> V_inv(build_exact_schur ? static_cast<std::size_t>(Nm * Nm) : 0);
@@ -1202,11 +1213,11 @@ void LinearOperator::build_coriolis_preconditioner() {
                                 if (c_to_jm1 != 0.0) val += (cpi * c_to_jm1) * V_inv[(i + 1) * Nm + (j - 1)];
                                 if (c_to_jp1 != 0.0) val += (cpi * c_to_jp1) * V_inv[(i + 1) * Nm + (j + 1)];
                             }
-                            Smat[row_off + j] += cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
+                            Smat_d[row_off + j] += val;
                         }
                         // -lam * R * T0[k] * pi_i
-                        const float pi_coef = static_cast<float>(-grid_.lap[ni] * grid_.r_gas * bs_->T0[k]);
-                        Smat[static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(K * Nm + i)] = cfloat(pi_coef, 0.0f);
+                        const double pi_coef = -grid_.lap[ni] * grid_.r_gas * bs_->T0[k];
+                        Smat_d[static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(K * Nm + i)] = cdouble(pi_coef, 0.0);
                     }
 
                     // Baroclinic Schur contribution from C_Tv(k):
@@ -1243,7 +1254,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                         for (int i = 0; i < Nm; ++i) {
                             const double coef = grid_.lap[m + i] * g_rk;
                             const cdouble* Qrow = Q_baroc.data() + static_cast<std::size_t>(i) * Nm;
-                            cfloat* Srow = Smat + static_cast<std::size_t>(k_row * Nm + i) * Mdim + static_cast<std::size_t>(k) * Nm;
+                            cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(k_row * Nm + i) * Mdim + static_cast<std::size_t>(k) * Nm;
                             for (int j = 0; j < Nm; ++j) {
                                 const int nj = m + j;
                                 cdouble val(0.0, 0.0);
@@ -1254,7 +1265,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                                     val += cor_minus_[grid_.complex_idx(m, nj + 1)] * Qrow[j + 1];
                                 }
                                 val *= coef;
-                                Srow[j] += cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
+                                Srow[j] += val;
                             }
                         }
                     }
@@ -1268,7 +1279,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                     for (int l = 0; l < K; ++l) {
                         for (int i = 0; i < Nm; ++i) {
                             const double lam_i = grid_.lap[m + i];
-                            cfloat* Srow = Smat + static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(l) * Nm;
+                            cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(l) * Nm;
                             for (int j = 0; j < Nm; ++j) {
                                 cdouble s(0.0, 0.0);
                                 for (int q = 0; q < K; ++q) {
@@ -1278,7 +1289,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                                     }
                                 }
                                 s *= lam_i;
-                                Srow[j] += cfloat(static_cast<float>(s.real()), static_cast<float>(s.imag()));
+                                Srow[j] += s;
                             }
                         }
                     }
@@ -1287,15 +1298,71 @@ void LinearOperator::build_coriolis_preconditioner() {
                 // pi rows: -dsigma[l] * D(l, i) + (-pi_damping * I - i*m*M_om_mean) * pi
                 spec_.zonal_projection_matrix(m, omega_z_mean.data(), M_om.data());
                 for (int i = 0; i < Nm; ++i) {
-                    cfloat* Srow = Smat + static_cast<std::size_t>(K * Nm + i) * Mdim;
+                    cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(K * Nm + i) * Mdim;
                     for (int l = 0; l < K; ++l) {
-                        Srow[l * Nm + i] = cfloat(static_cast<float>(-grid_.dsigma[l]), 0.0f);
+                        Srow[l * Nm + i] = cdouble(-grid_.dsigma[l], 0.0);
                     }
                     for (int j = 0; j < Nm; ++j) {
-                        const float re = (i == j) ? static_cast<float>(-cfg_.pi_damping) : 0.0f;
-                        const float im = static_cast<float>(-md * M_om[i * Nm + j]);
-                        Srow[K * Nm + j] = cfloat(re, im);
+                        const double re = (i == j) ? -cfg_.pi_damping : 0.0;
+                        const double im = -md * M_om[i * Nm + j];
+                        Srow[K * Nm + j] = cdouble(re, im);
                     }
+                }
+
+                // Two-pass row-then-column infinity-norm equilibration: S_scaled = D_r * S * D_c
+                const std::size_t spiv_off = schur_piv_offset_[static_cast<std::size_t>(m)];
+                double* Srow_scale = schur_row_scale_.data() + spiv_off;
+                double* Scol_scale = schur_col_scale_.data() + spiv_off;
+                std::fill(Srow_scale, Srow_scale + Mdim, 1.0);
+                std::fill(Scol_scale, Scol_scale + Mdim, 1.0);
+                std::vector<double> col_max(static_cast<std::size_t>(Mdim));
+                constexpr double kScaleFloor = 1e-300;
+
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int i = 0; i < Mdim; ++i) {
+                        cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(i) * Mdim;
+                        double rmax = 0.0;
+                        for (int j = 0; j < Mdim; ++j) {
+                            const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
+                            if (mag > rmax) rmax = mag;
+                        }
+                        if (rmax >= kScaleFloor) {
+                            const double dr = 1.0 / rmax;
+                            Srow_scale[i] *= dr;
+                            for (int j = 0; j < Mdim; ++j) {
+                                Srow[j] *= dr;
+                            }
+                        }
+                    }
+                    std::fill(col_max.begin(), col_max.end(), 0.0);
+                    for (int i = 0; i < Mdim; ++i) {
+                        const cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(i) * Mdim;
+                        for (int j = 0; j < Mdim; ++j) {
+                            const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
+                            if (mag > col_max[j]) col_max[j] = mag;
+                        }
+                    }
+                    for (int j = 0; j < Mdim; ++j) {
+                        col_max[j] = (col_max[j] >= kScaleFloor) ? (1.0 / col_max[j]) : 1.0;
+                        Scol_scale[j] *= col_max[j];
+                    }
+                    for (int i = 0; i < Mdim; ++i) {
+                        cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(i) * Mdim;
+                        for (int j = 0; j < Mdim; ++j) {
+                            Srow[j] *= col_max[j];
+                        }
+                    }
+                }
+
+                const std::size_t mdim_sq = static_cast<std::size_t>(Mdim) * Mdim;
+                constexpr double kNoiseFloor = 1e-15;
+                for (std::size_t idx = 0; idx < mdim_sq; ++idx) {
+                    const double re = Smat_d[idx].real();
+                    const double im = Smat_d[idx].imag();
+                    Smat[idx] = cfloat(
+                        (std::abs(re) >= kNoiseFloor) ? static_cast<float>(re) : 0.0f,
+                        (std::abs(im) >= kNoiseFloor) ? static_cast<float>(im) : 0.0f
+                    );
                 }
 
                 lu_factor_cfloat(Mdim, Smat, Spiv);
@@ -1495,6 +1562,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         std::vector<cdouble> v0(use_zonal_adv_precond_ ? static_cast<std::size_t>(K) * max_nm : 0);
         std::vector<cdouble> t0(use_zonal_adv_precond_ ? static_cast<std::size_t>(K) * max_nm : 0);
         std::vector<cdouble> z_tmp(use_zonal_adv_precond_ ? static_cast<std::size_t>(max_nm) : 0);
+        std::vector<cdouble> srhs_d((use_zonal_adv_precond_ && m_schur_ > 0) ? static_cast<std::size_t>(max_mdim) : 0);
         std::vector<cfloat> srhs((use_zonal_adv_precond_ && m_schur_ > 0) ? static_cast<std::size_t>(max_mdim) : 0);
         std::vector<cfloat> stmp((use_zonal_adv_precond_ && m_schur_ > 0) ? static_cast<std::size_t>(max_mdim) : 0);
 
@@ -1535,7 +1603,11 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         // 1. Solve for (D_n, pi_n): exact Schur LU for 1 <= m <= m_schur_, else Thomas block-tridiagonal
         if (use_zonal && m <= m_schur_) {
             const int Mdim = B * Nm;
+            const std::size_t spiv_off = schur_piv_offset_[static_cast<std::size_t>(m)];
+            const double* Srow_scale = schur_row_scale_.data() + spiv_off;
+            const double* Scol_scale = schur_col_scale_.data() + spiv_off;
 
+            double rhs_scale = 0.0;
             for (int k = 0; k < K; ++k) {
                 const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
                 for (int i = 0; i < Nm; ++i) {
@@ -1559,29 +1631,66 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     if (cp != 0.0 && i + 1 < Nm) {
                         val -= cp * v0[static_cast<std::size_t>(k) * Nm + (i + 1)];
                     }
-                    srhs[static_cast<std::size_t>(k * Nm + i)] =
-                        cfloat(static_cast<float>(val.real()), static_cast<float>(val.imag()));
+                    const std::size_t row_idx = static_cast<std::size_t>(k * Nm + i);
+                    const cdouble scaled = val * Srow_scale[row_idx];
+                    srhs_d[row_idx] = scaled;
+                    const double mag = std::max(std::abs(scaled.real()), std::abs(scaled.imag()));
+                    if (mag > rhs_scale) rhs_scale = mag;
                 }
             }
             for (int i = 0; i < Nm; ++i) {
-                const cdouble p = get_pi(r_pi, m, m + i);
-                srhs[static_cast<std::size_t>(K * Nm + i)] =
-                    cfloat(static_cast<float>(p.real()), static_cast<float>(p.imag()));
+                const std::size_t row_idx = static_cast<std::size_t>(K * Nm + i);
+                const cdouble scaled = get_pi(r_pi, m, m + i) * Srow_scale[row_idx];
+                srhs_d[row_idx] = scaled;
+                const double mag = std::max(std::abs(scaled.real()), std::abs(scaled.imag()));
+                if (mag > rhs_scale) rhs_scale = mag;
             }
 
-            const cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
-            const int* Spiv = schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)];
-            lu_solve_cfloat(Mdim, Smat, Spiv, srhs.data(), stmp.data());
-
-            for (int k = 0; k < K; ++k) {
+            if (rhs_scale == 0.0) {
+                for (int k = 0; k < K; ++k) {
+                    for (int i = 0; i < Nm; ++i) {
+                        set_c(z_div, m, m + i, k, cdouble(0.0, 0.0));
+                    }
+                }
                 for (int i = 0; i < Nm; ++i) {
-                    const cfloat v = srhs[static_cast<std::size_t>(k * Nm + i)];
-                    set_c(z_div, m, m + i, k, cdouble(v.real(), v.imag()));
+                    set_pi(z_pi, m, m + i, cdouble(0.0, 0.0));
                 }
-            }
-            for (int i = 0; i < Nm; ++i) {
-                const cfloat v = srhs[static_cast<std::size_t>(K * Nm + i)];
-                set_pi(z_pi, m, m + i, cdouble(v.real(), v.imag()));
+            } else {
+                constexpr double kNoiseFloor = 1e-15;
+                for (int idx = 0; idx < Mdim; ++idx) {
+                    const cdouble& v = srhs_d[static_cast<std::size_t>(idx)];
+                    const double re = v.real() / rhs_scale;
+                    const double im = v.imag() / rhs_scale;
+                    srhs[static_cast<std::size_t>(idx)] = cfloat(
+                        (std::abs(re) >= kNoiseFloor) ? static_cast<float>(re) : 0.0f,
+                        (std::abs(im) >= kNoiseFloor) ? static_cast<float>(im) : 0.0f
+                    );
+                }
+
+                const cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
+                const int* Spiv = schur_piv_.data() + spiv_off;
+                lu_solve_cfloat(Mdim, Smat, Spiv, srhs.data(), stmp.data());
+
+                for (int k = 0; k < K; ++k) {
+                    for (int i = 0; i < Nm; ++i) {
+                        const std::size_t col_idx = static_cast<std::size_t>(k * Nm + i);
+                        const cfloat v = srhs[col_idx];
+                        const double scale = rhs_scale * Scol_scale[col_idx];
+                        set_c(
+                            z_div, m, m + i, k,
+                            cdouble(scale * static_cast<double>(v.real()), scale * static_cast<double>(v.imag()))
+                        );
+                    }
+                }
+                for (int i = 0; i < Nm; ++i) {
+                    const std::size_t col_idx = static_cast<std::size_t>(K * Nm + i);
+                    const cfloat v = srhs[col_idx];
+                    const double scale = rhs_scale * Scol_scale[col_idx];
+                    set_pi(
+                        z_pi, m, m + i,
+                        cdouble(scale * static_cast<double>(v.real()), scale * static_cast<double>(v.imag()))
+                    );
+                }
             }
         } else for (int parity = 0; parity < 2; ++parity) {
             n_list.clear();
@@ -1830,7 +1939,8 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         + vbytes(Lvor_lu_) + vbytes(Lvor_piv_) + vbytes(LT_lu_) + vbytes(LT_piv_)
         + vbytes(CTv_im_)
         + vbytes(schur_mat_offset_) + vbytes(schur_piv_offset_)
-        + vbytes(schur_lu_) + vbytes(schur_piv_);
+        + vbytes(schur_lu_) + vbytes(schur_piv_)
+        + vbytes(schur_row_scale_) + vbytes(schur_col_scale_);
     if (ws_.allocated) {
         bytes += vbytes(ws_.u_p) + vbytes(ws_.v_p) + vbytes(ws_.vor_p) + vbytes(ws_.div_p)
                + vbytes(ws_.T_p) + vbytes(ws_.dpi_p_dx) + vbytes(ws_.dpi_p_dy)
