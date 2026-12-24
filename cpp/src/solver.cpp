@@ -183,6 +183,9 @@ void solve_gmres(
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
+    if (!std::isfinite(tol)) {
+        throw std::invalid_argument("solve_gmres: tol must be finite");
+    }
     if (tol <= 0.0) tol = 1e-8;
     if (max_iter <= 0) max_iter = 200;
     if (restart <= 0) restart = 30;
@@ -487,6 +490,9 @@ void solve_bicgstab(
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
+    if (!std::isfinite(tol)) {
+        throw std::invalid_argument("solve_bicgstab: tol must be finite");
+    }
     if (tol <= 0.0) tol = 1e-8;
     if (max_iter <= 0) max_iter = 200;
 
