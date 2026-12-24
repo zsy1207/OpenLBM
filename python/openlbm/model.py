@@ -161,10 +161,10 @@ class DryLBM:
         OpenMP thread count (0 = all available cores).
     precond_schur_max_m : int, default -1
         Schur-complement preconditioner wavenumber cutoff for non-resting basic states:
-        ``< 0`` = adaptive (full Schur within memory budget, capped above budget with
-        automatic full-Schur fallback on Krylov non-convergence); ``0`` = pure Thomas
-        block-tridiagonal for all ``m``; ``> 0`` = explicit cutoff ``min(T, precond_schur_max_m)``
-        (pass ``>= truncation`` to force full Schur directly).
+        ``< 0`` = adaptive (full Schur within memory budget; capped above budget with
+        a single-budget early switch to full Schur on stagnating high-``m`` solves);
+        ``0`` = pure Thomas block-tridiagonal for all ``m``; ``> 0`` = explicit cutoff
+        ``min(T, precond_schur_max_m)`` (pass ``>= truncation`` to force full Schur directly).
     """
 
     def __init__(

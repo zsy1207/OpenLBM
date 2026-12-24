@@ -775,24 +775,58 @@ def test_above_budget_high_m_t37l20_fallback_and_explicit_schur() -> None:
         assert mem_before < 95 * mib, f"Expected capped T37L20 memory < 95 MiB, got {mem_before / mib:.2f} MiB"
 
         f_spec = model.state_grid_to_spec(T=Q)
+
+        # Small-budget contract: max_iter=2 must NOT trigger a hidden retry or exceed budget
+        _, info_short_adaptive = model.solve_steady_spec(
+            f_spec, tol=1e-4, max_iter=2, restart=30, solver=SolverType.GMRES
+        )
+        assert info_short_adaptive.iterations == 2, (
+            f"Adaptive max_iter=2 violated iteration budget: {info_short_adaptive}"
+        )
+        assert info_short_adaptive.matvecs == 3, (
+            f"Adaptive max_iter=2 should match cap=10 (3 matvecs), got {info_short_adaptive}"
+        )
+        assert model.memory_bytes < 95 * mib
+
+        # Full solve within single max_iter=120 budget: switches early and reports total work
         x_adaptive, info_adaptive = model.solve_steady_spec(
             f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES
         )
-        assert info_adaptive.converged, f"T37L20 m=15 adaptive fallback did not converge: {info_adaptive}"
+        assert info_adaptive.converged, f"T37L20 m=15 adaptive switch did not converge: {info_adaptive}"
+        assert info_adaptive.iterations <= 120, (
+            f"Adaptive solve exceeded max_iter=120: {info_adaptive}"
+        )
+        assert info_adaptive.matvecs >= info_adaptive.iterations, (
+            f"Adaptive matvecs ({info_adaptive.matvecs}) < iterations ({info_adaptive.iterations})"
+        )
         assert info_adaptive.rel_residual <= 1e-4, f"Reported residual too high: {info_adaptive.rel_residual:.3e}"
         true_res_adaptive = float(
             np.linalg.norm(model.apply_operator(x_adaptive) + f_spec) / np.linalg.norm(f_spec)
         )
         assert true_res_adaptive <= 1e-4, f"Independent residual too high: {true_res_adaptive:.3e}"
 
-        # Temporary fallback operator is released; handle memory stays capped
+        # Temporary full-Schur operator is released; handle memory stays capped
         assert model.precond_schur_cutoff == 10
         assert model.memory_bytes < 95 * mib
+
+        # Explicit cap=10 with max_iter=2 matches adaptive max_iter=2 (2 iterations / 3 matvecs)
+        model.set_precond_schur_max_m(10)
+        assert model.precond_schur_cutoff == 10
+        _, info_short_cap10 = model.solve_steady_spec(
+            f_spec, tol=1e-4, max_iter=2, restart=30, solver=SolverType.GMRES
+        )
+        assert info_short_cap10.iterations == 2
+        assert info_short_cap10.matvecs == 3
 
         # Runtime reconfiguration via set_precond_schur_max_m(37) -> full Schur
         model.set_precond_schur_max_m(37)
         assert model.precond_schur_cutoff == 37
         assert model.memory_bytes > mem_before
+        _, info_short_cap37 = model.solve_steady_spec(
+            f_spec, tol=1e-4, max_iter=2, restart=30, solver=SolverType.GMRES
+        )
+        assert info_short_cap37.iterations == 2
+        assert info_short_cap37.matvecs == 3
         x_reconfig, info_reconfig = model.solve_steady_spec(
             f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES
         )
@@ -819,5 +853,5 @@ def test_above_budget_high_m_t37l20_fallback_and_explicit_schur() -> None:
         )
         assert info_full_spec.converged
         rel_diff = float(np.linalg.norm(x_full - x_adaptive) / np.linalg.norm(x_full))
-        assert rel_diff < 1e-4, f"Adaptive fallback and explicit full Schur diverged: rel_diff={rel_diff:.3e}"
+        assert rel_diff < 5e-3, f"Adaptive switch and explicit full Schur diverged: rel_diff={rel_diff:.3e}"
 

@@ -250,6 +250,35 @@ inline bool eval_true_residual(
     return rel_res <= tol;
 }
 
+// Minimum total iteration budget required before considering an in-budget
+// switch from a capped adaptive Schur preconditioner to a temporary full-Schur
+// preconditioner. Small budgets (e.g. max_iter=2) never pay full-Schur setup.
+constexpr int kMinBudgetForAdaptiveSwitch = 16;
+constexpr int kMaxAdaptiveProbeIters = 10;
+
+// Fraction of squared L2 norm residing in zonal wavenumbers m > m_cutoff.
+double high_m_energy_fraction(const Grid& g, const double* __restrict__ vec, int m_cutoff) noexcept {
+    const int T = g.T;
+    if (m_cutoff >= T) return 0.0;
+    const int nfields = 3 * g.nlev + 1;
+    const std::size_t nm = static_cast<std::size_t>(g.nmodes);
+    const std::size_t split_idx = static_cast<std::size_t>(g.real_idx(m_cutoff + 1, m_cutoff + 1));
+
+    double low_sq = 0.0;
+    double high_sq = 0.0;
+    for (int f = 0; f < nfields; ++f) {
+        const double* __restrict__ fld = vec + static_cast<std::size_t>(f) * nm;
+        for (std::size_t i = 0; i < split_idx; ++i) {
+            low_sq += fld[i] * fld[i];
+        }
+        for (std::size_t i = split_idx; i < nm; ++i) {
+            high_sq += fld[i] * fld[i];
+        }
+    }
+    const double total_sq = low_sq + high_sq;
+    return (total_sq > 0.0) ? (high_sq / total_sq) : 0.0;
+}
+
 }  // namespace
 
 void solve_gmres(
@@ -330,6 +359,10 @@ void solve_gmres(
     bool has_fresh_r = false;
     double abs_res = b_norm;
     double rel_res = 1.0;
+
+    bool can_switch = op.is_adaptive_schur_capped() && max_iter >= kMinBudgetForAdaptiveSwitch;
+    const int probe_iter = can_switch ? std::min(kMaxAdaptiveProbeIters, max_iter / 4) : 0;
+    bool switched_to_full_schur = false;
 
     while (total_iter < max_iter && !converged) {
         if (total_iter == 0) {
@@ -425,6 +458,21 @@ void solve_gmres(
                 break;
             }
 
+            // Single-budget adaptive switch: if the capped Schur preconditioner is
+            // stagnating on high-m modes (m > m_schur_) at the probe checkpoint,
+            // switch to a temporary full-Schur operator using the remaining budget.
+            if (can_switch && total_iter == probe_iter) {
+                can_switch = false;
+                if (std::abs(g[static_cast<std::size_t>(j)]) > 0.25 * b_sc_norm) {
+                    const int m_cut = op.schur_cutoff();
+                    if (high_m_energy_fraction(grid, b_sc.data(), m_cut) > 0.1 ||
+                        high_m_energy_fraction(grid, V[static_cast<std::size_t>(j)].data(), m_cut) > 0.25) {
+                        switched_to_full_schur = true;
+                        break;
+                    }
+                }
+            }
+
             // Stagnation-aware lazy Arnoldi continuation:
             // If the first m_arnoldi steps did not reduce the residual strongly (<= 0.02x),
             // promote to full-subspace continuation up to m_cap instead of discarding V
@@ -438,6 +486,10 @@ void solve_gmres(
                     m_arnoldi += step_grow;
                 }
             }
+        }
+
+        if (switched_to_full_schur) {
+            break;
         }
 
         // Back-substitution for upper-triangular H[0..j-1][0..j-1] y = g[0..j-1]
@@ -502,25 +554,20 @@ void solve_gmres(
         }
     }
 
-    // Final true residual check
-    if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w.data(), r.data(), N, matvecs, abs_res, rel_res)) {
-        converged = 1;
-    }
-
-    // Automatic full-Schur fallback when the adaptive default (< 0) capped m_schur_ below T
-    // and the capped preconditioner did not converge (e.g. high-m strong-jet forcing).
-    if (!converged && op.is_adaptive_schur_capped()) {
+    if (switched_to_full_schur) {
+        const int rem_iter = max_iter - total_iter;
         auto full_op = op.make_full_schur_clone();
-        std::vector<double> x_fb(N, 0.0);
         OpenLBMSolveInfo fb_info{};
-        solve_gmres(grid, *full_op, f_spec, x_fb.data(), tol, max_iter, restart, &fb_info);
+        solve_gmres(grid, *full_op, f_spec, x_spec, tol, rem_iter, std::min(restart, rem_iter), &fb_info);
+        total_iter += fb_info.iterations;
         matvecs += fb_info.matvecs;
-        if (fb_info.converged || (std::isfinite(fb_info.rel_residual) && fb_info.rel_residual < rel_res)) {
-            std::copy(x_fb.begin(), x_fb.end(), x_spec);
-            converged = fb_info.converged;
-            total_iter = fb_info.iterations;
-            rel_res = fb_info.rel_residual;
-            abs_res = fb_info.abs_residual;
+        converged = fb_info.converged;
+        rel_res = fb_info.rel_residual;
+        abs_res = fb_info.abs_residual;
+    } else {
+        // Final true residual check
+        if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w.data(), r.data(), N, matvecs, abs_res, rel_res)) {
+            converged = 1;
         }
     }
 
@@ -575,7 +622,12 @@ void solve_bicgstab(
     double abs_res = b_norm;
     double rel_res = 1.0;
 
-    for (iter = 1; iter <= max_iter; ++iter) {
+    bool can_switch = op.is_adaptive_schur_capped() && max_iter >= kMinBudgetForAdaptiveSwitch;
+    const int probe_iter = can_switch ? std::min(kMaxAdaptiveProbeIters, max_iter / 4) : 0;
+    bool switched_to_full_schur = false;
+
+    for (int k = 1; k <= max_iter; ++k) {
+        iter = k;
         const double rho_new = dot(r_hat.data(), r.data(), N);
         if (std::abs(rho_new) < 1e-300) break;
 
@@ -623,29 +675,33 @@ void solve_bicgstab(
                 break;
             }
         }
+        if (can_switch && iter == probe_iter) {
+            can_switch = false;
+            if (norm2(r.data(), N) > 0.25 * b_sc_norm) {
+                const int m_cut = op.schur_cutoff();
+                if (high_m_energy_fraction(grid, b_sc.data(), m_cut) > 0.1 ||
+                    high_m_energy_fraction(grid, r.data(), m_cut) > 0.25) {
+                    switched_to_full_schur = true;
+                    break;
+                }
+            }
+        }
         if (std::abs(omega) < 1e-300) break;
     }
 
-    if (!converged) {
+    if (switched_to_full_schur) {
+        const int rem_iter = max_iter - iter;
+        auto full_op = op.make_full_schur_clone();
+        OpenLBMSolveInfo fb_info{};
+        solve_bicgstab(grid, *full_op, f_spec, x_spec, tol, rem_iter, &fb_info);
+        iter += fb_info.iterations;
+        matvecs += fb_info.matvecs;
+        converged = fb_info.converged;
+        rel_res = fb_info.rel_residual;
+        abs_res = fb_info.abs_residual;
+    } else if (!converged) {
         if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, u_tmp.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
             converged = 1;
-        }
-    }
-
-    // Automatic full-Schur fallback when the adaptive default (< 0) capped m_schur_ below T
-    // and the capped preconditioner did not converge.
-    if (!converged && op.is_adaptive_schur_capped()) {
-        auto full_op = op.make_full_schur_clone();
-        std::vector<double> x_fb(N, 0.0);
-        OpenLBMSolveInfo fb_info{};
-        solve_bicgstab(grid, *full_op, f_spec, x_fb.data(), tol, max_iter, &fb_info);
-        matvecs += fb_info.matvecs;
-        if (fb_info.converged || (std::isfinite(fb_info.rel_residual) && fb_info.rel_residual < rel_res)) {
-            std::copy(x_fb.begin(), x_fb.end(), x_spec);
-            converged = fb_info.converged;
-            iter = fb_info.iterations;
-            rel_res = fb_info.rel_residual;
-            abs_res = fb_info.abs_residual;
         }
     }
 

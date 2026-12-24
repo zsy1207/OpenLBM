@@ -7,6 +7,8 @@ import ctypes
 import ctypes.util
 import os
 import re
+import shutil
+import subprocess
 import sys
 import sysconfig
 from pathlib import Path
@@ -38,7 +40,7 @@ def _touch_with_mtime(path: Path, mtime_ns: int) -> Path:
     return path
 
 
-def test_c_api_header_defines_openlbm_api_and_annotates_all_30_functions() -> None:
+def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
     text = C_API_HEADER.read_text(encoding="utf-8")
     assert "#ifndef OPENLBM_API" in text
     assert "__declspec(dllexport)" in text
@@ -59,10 +61,91 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_30_functions() -> No
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 30, f"Expected 30 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 32, f"Expected 32 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert "openlbm_set_precond_schur_max_m" in annotated_decls
+    assert "openlbm_get_precond_schur_cutoff" in annotated_decls
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )
+
+
+def test_precond_c_api_symbols_exported_under_hidden_visibility_and_windows(tmp_path: Path) -> None:
+    """Verify openlbm_set_precond_schur_max_m and openlbm_get_precond_schur_cutoff are exported
+    in the live library, under -fvisibility=hidden, and with Windows dllexport/dllimport."""
+    target_symbols = (
+        "openlbm_create",
+        "openlbm_set_precond_schur_max_m",
+        "openlbm_get_precond_schur_cutoff",
+    )
+
+    # 1. Live shared library / DLL exports both symbols (fails on Windows if dllexport is missing).
+    loaded = core.get_lib()
+    for sym in target_symbols:
+        assert hasattr(loaded.lib, sym), f"Loaded library is missing exported symbol {sym}"
+
+    # 2. Hidden-visibility compilation and Windows preprocessor expansion checks on GCC/Clang.
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if cxx is None or sys.platform == "win32":
+        return
+
+    inc_dir = REPO_ROOT / "cpp" / "include"
+    c_api_cpp = REPO_ROOT / "cpp" / "src" / "c_api.cpp"
+    obj_path = tmp_path / "c_api_hidden.o"
+
+    comp = subprocess.run(
+        [
+            cxx,
+            "-std=c++20",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-DOPENLBM_BUILD_DLL",
+            f"-I{inc_dir}",
+            "-c",
+            str(c_api_cpp),
+            "-o",
+            str(obj_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert comp.returncode == 0, f"Hidden-visibility compile of c_api.cpp failed:\n{comp.stderr}"
+
+    readelf = shutil.which("readelf")
+    if readelf is not None:
+        symtab = subprocess.run(
+            [readelf, "-Ws", str(obj_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for sym in target_symbols:
+            matches = [
+                line for line in symtab.splitlines()
+                if re.search(rf"\b{re.escape(sym)}\s*$", line)
+            ]
+            assert matches, f"Symbol {sym} not found in c_api_hidden.o"
+            assert any("GLOBAL" in line and "DEFAULT" in line for line in matches), (
+                f"Expected GLOBAL DEFAULT visibility for {sym} under -fvisibility=hidden, got:\n"
+                + "\n".join(matches)
+            )
+
+    # 3. Windows dllexport (building DLL) and dllimport (consumer) preprocessor expansion.
+    for extra_defs, expected_attr in [
+        (["-D_WIN32", "-DOPENLBM_BUILD_DLL"], "__declspec(dllexport)"),
+        (["-D_WIN32"], "__declspec(dllimport)"),
+    ]:
+        pre = subprocess.run(
+            [cxx, "-E", "-P", *extra_defs, f"-I{inc_dir}", str(C_API_HEADER)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for sym in target_symbols[1:]:
+            pattern = rf"{re.escape(expected_attr)}\s+int\s+{re.escape(sym)}\s*\("
+            assert re.search(pattern, pre), (
+                f"Expected {sym} to expand with {expected_attr} under {extra_defs}"
+            )
 
 
 def test_find_library_linux_resolution_and_mtime(
