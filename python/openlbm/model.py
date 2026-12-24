@@ -427,6 +427,38 @@ def _parse_vertical_scheme(value: VerticalScheme | int | str) -> VerticalScheme:
     raise ValueError(f"Invalid vertical_scheme: {value!r}")
 
 
+def _parse_hdiff_momentum_mode(
+    value: HdiffMomentumMode | int | str | bytes,
+) -> HdiffMomentumMode:
+    """Parse an HdiffMomentumMode enum, integer code, or case-insensitive name."""
+    if isinstance(value, HdiffMomentumMode):
+        return value
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        mode_key = value.strip().upper()
+        if mode_key not in HdiffMomentumMode.__members__:
+            valid = ", ".join(m.name.lower() for m in HdiffMomentumMode)
+            raise ValueError(
+                f"Unknown hdiff_momentum_mode={value!r}; expected one of: {valid}"
+            )
+        return HdiffMomentumMode[mode_key]
+    if isinstance(value, bool):
+        raise ValueError("hdiff_momentum_mode must be a HdiffMomentumMode or str, not bool")
+    if isinstance(value, (int, np.integer)):
+        try:
+            return HdiffMomentumMode(int(value))
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid hdiff_momentum_mode={value!r}; "
+                "expected HdiffMomentumMode.SHIFTED (0) or HdiffMomentumMode.LEGACY (1)"
+            ) from exc
+    raise ValueError(
+        f"Invalid hdiff_momentum_mode={value!r}; "
+        "expected HdiffMomentumMode.SHIFTED (0) or HdiffMomentumMode.LEGACY (1)"
+    )
+
+
 class DryLBM:
     """Dry Linear Baroclinic Model backed by the C++20 ``libopenlbm.so`` core.
 
@@ -479,8 +511,10 @@ class DryLBM:
         - ``HdiffMomentumMode.SHIFTED`` (``"shifted"``, default): subtracts
           the ``n = 1`` solid-body rotation eigenvalue ``(2/a^2)^p``, giving
           ``-nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p)`` for ``n >= 2`` and zero for
-          ``n = 0, 1`` (identically zero at ``T = 1``) so global angular
-          momentum is conserved.
+          ``n = 0, 1`` (identically zero at ``T = 1``) so the horizontal
+          hyper-diffusion contribution conserves global angular momentum
+          (other damping such as Rayleigh friction or external forcing can
+          still alter angular momentum).
         - ``HdiffMomentumMode.LEGACY`` (``"legacy"``): restores the v0.1
           unshifted power-law form ``-nu * (n(n+1)/a^2)^p`` for vorticity and
           divergence (identical to scalar temperature for all ``n = 1..T``,
@@ -535,24 +569,7 @@ class DryLBM:
                 "expected 'default' or 'experimental_weak_ft'"
             )
 
-        if isinstance(hdiff_momentum_mode, str):
-            mode_key = hdiff_momentum_mode.strip().upper()
-            if mode_key not in HdiffMomentumMode.__members__:
-                valid = ", ".join(m.name.lower() for m in HdiffMomentumMode)
-                raise ValueError(
-                    f"Unknown hdiff_momentum_mode={hdiff_momentum_mode!r}; expected one of: {valid}"
-                )
-            hdiff_mom_enum = HdiffMomentumMode[mode_key]
-        else:
-            if isinstance(hdiff_momentum_mode, bool):
-                raise ValueError("hdiff_momentum_mode must be a HdiffMomentumMode or str, not bool")
-            try:
-                hdiff_mom_enum = HdiffMomentumMode(hdiff_momentum_mode)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid hdiff_momentum_mode={hdiff_momentum_mode!r}; "
-                    "expected HdiffMomentumMode.SHIFTED (0) or HdiffMomentumMode.LEGACY (1)"
-                ) from exc
+        hdiff_mom_enum = _parse_hdiff_momentum_mode(hdiff_momentum_mode)
 
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
@@ -725,7 +742,11 @@ class DryLBM:
         else:
             self.is_quadratic_grid = _is_quadratic_grid(self.truncation, self.nlat, self.nlon)
         self.num_threads = int(num_threads)
-        self.hdiff_momentum_mode = hdiff_mom_enum
+        if self._core.has_hdiff_momentum_mode:
+            native_mode = int(self._lib.openlbm_get_hdiff_momentum_mode(self._handle))
+            self.hdiff_momentum_mode = HdiffMomentumMode(native_mode)
+        else:
+            self.hdiff_momentum_mode = hdiff_mom_enum
         self.vertical_scheme = vscheme_enum
         self.damping_preset = preset
         self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
@@ -1373,6 +1394,17 @@ class DryLBM:
                 # artifacts are never silently reinterpreted under Simmons-Burridge.
                 init_kwargs["vertical_scheme"] = VerticalScheme.LEGACY_MIDPOINT
 
+        if "hdiff_momentum_mode" not in init_kwargs:
+            if "hdiff_momentum_mode" in attrs:
+                init_kwargs["hdiff_momentum_mode"] = _parse_hdiff_momentum_mode(
+                    attrs["hdiff_momentum_mode"]
+                )
+            else:
+                # Older NetCDF/xarray files lacking hdiff_momentum_mode metadata
+                # and GRIB2 files default to LEGACY so existing artifacts are never
+                # silently reinterpreted under shifted momentum hyper-diffusion.
+                init_kwargs["hdiff_momentum_mode"] = HdiffMomentumMode.LEGACY
+
         model = cls(
             truncation=truncation,
             nlev=nlev,
@@ -1418,10 +1450,15 @@ class DryLBM:
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
 
-        Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
-        present. Files without a ``vertical_scheme`` attribute (e.g. legacy v0.1
-        NetCDF files) default to :attr:`VerticalScheme.LEGACY_MIDPOINT`; pass
-        ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE`` explicitly to migrate.
+        Restores persisted ``vertical_scheme``, ``sigma_half``, and
+        ``hdiff_momentum_mode`` metadata when present. Explicit keyword
+        arguments always override persisted file attributes. Files without a
+        ``vertical_scheme`` attribute default to
+        :attr:`VerticalScheme.LEGACY_MIDPOINT`, and files without an
+        ``hdiff_momentum_mode`` attribute (e.g. legacy v0.1 NetCDF files)
+        default to :attr:`HdiffMomentumMode.LEGACY`; pass
+        ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE`` and/or
+        ``hdiff_momentum_mode=HdiffMomentumMode.SHIFTED`` explicitly to migrate.
         """
         return cls._from_io_dict(
             read_netcdf(path), truncation=truncation, allow_empty=allow_empty, **kwargs
@@ -1438,11 +1475,13 @@ class DryLBM:
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
 
-        GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme`` or
-        ``sigma_half``), so imports default to :attr:`VerticalScheme.LEGACY_MIDPOINT`
-        with arithmetic-midpoint interfaces. Pass ``vertical_scheme=...`` and/or
-        ``sigma_half=...`` explicitly when importing non-legacy or custom-interface
-        models.
+        GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme``,
+        ``sigma_half``, or ``hdiff_momentum_mode``), so imports default to
+        :attr:`VerticalScheme.LEGACY_MIDPOINT` with arithmetic-midpoint
+        interfaces and :attr:`HdiffMomentumMode.LEGACY`. Pass
+        ``vertical_scheme=...``, ``sigma_half=...``, and/or
+        ``hdiff_momentum_mode=...`` explicitly when importing non-legacy or
+        custom-interface models.
         """
         return cls._from_io_dict(
             read_grib(path), truncation=truncation, allow_empty=allow_empty, **kwargs
@@ -1459,10 +1498,14 @@ class DryLBM:
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
 
-        Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
-        present. Datasets without a ``vertical_scheme`` attribute default to
-        :attr:`VerticalScheme.LEGACY_MIDPOINT`; pass ``vertical_scheme=...``
-        explicitly to override.
+        Restores persisted ``vertical_scheme``, ``sigma_half``, and
+        ``hdiff_momentum_mode`` metadata when present. Explicit keyword
+        arguments always override persisted dataset attributes. Datasets without
+        a ``vertical_scheme`` attribute default to
+        :attr:`VerticalScheme.LEGACY_MIDPOINT`, and datasets without an
+        ``hdiff_momentum_mode`` attribute default to
+        :attr:`HdiffMomentumMode.LEGACY`; pass ``vertical_scheme=...`` and/or
+        ``hdiff_momentum_mode=...`` explicitly to override.
         """
         return cls._from_io_dict(
             _from_xarray(dataset), truncation=truncation, allow_empty=allow_empty, **kwargs
@@ -1770,6 +1813,7 @@ class DryLBM:
             "truncation": self.truncation,
             "nlev": self.nlev,
             "vertical_scheme": self.vertical_scheme.name.lower(),
+            "hdiff_momentum_mode": self.hdiff_momentum_mode.name.lower(),
         }
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
@@ -1824,8 +1868,9 @@ class DryLBM:
             sh_tb, midpoint_tb, atol=1e-12, rtol=0.0
         )
         is_non_legacy_scheme = self.vertical_scheme != VerticalScheme.LEGACY_MIDPOINT
+        is_non_legacy_hdiff = self.hdiff_momentum_mode != HdiffMomentumMode.LEGACY
 
-        if has_non_midpoint_interfaces or is_non_legacy_scheme:
+        if has_non_midpoint_interfaces or is_non_legacy_scheme or is_non_legacy_hdiff:
             lost: list[str] = []
             reimport_args: list[str] = []
             if is_non_legacy_scheme:
@@ -1836,12 +1881,19 @@ class DryLBM:
             if has_non_midpoint_interfaces:
                 lost.append("non-midpoint sigma_half interfaces")
                 reimport_args.append("sigma_half=...")
+            if is_non_legacy_hdiff:
+                lost.append(
+                    f"hdiff_momentum_mode={self.hdiff_momentum_mode.name.lower()!r}"
+                )
+                reimport_args.append(
+                    f"hdiff_momentum_mode=HdiffMomentumMode.{self.hdiff_momentum_mode.name}"
+                )
             warnings.warn(
-                f"GRIB2 output does not store {' or '.join(lost)}; reloading via "
+                f"GRIB2 output does not store {', '.join(lost)}; reloading via "
                 f"DryLBM.from_grib() defaults to VerticalScheme.LEGACY_MIDPOINT with "
-                f"arithmetic-midpoint interfaces. Pass {', '.join(reimport_args)} "
-                f"explicitly on import, or use to_netcdf()/to_xarray() for lossless "
-                f"vertical-grid round-trips.",
+                f"arithmetic-midpoint interfaces and HdiffMomentumMode.LEGACY. Pass "
+                f"{', '.join(reimport_args)} explicitly on import, or use "
+                f"to_netcdf()/to_xarray() for lossless model configuration round-trips.",
                 UserWarning,
                 stacklevel=3,
             )
@@ -1856,9 +1908,10 @@ class DryLBM:
         """Write model output (or current basic state) to a GRIB2 file.
 
         Emits a :class:`UserWarning` when the model uses a non-legacy
-        ``vertical_scheme`` or non-midpoint ``sigma_half`` interfaces, since
-        GRIB2 stores only full-level ``sigma`` values. Pass ``vertical_scheme``
-        and/or ``sigma_half`` explicitly to :meth:`from_grib`, or use
+        ``vertical_scheme``, non-midpoint ``sigma_half`` interfaces, or a
+        non-legacy ``hdiff_momentum_mode``, since GRIB2 stores only full-level
+        ``sigma`` values. Pass ``vertical_scheme``, ``sigma_half``, and/or
+        ``hdiff_momentum_mode`` explicitly to :meth:`from_grib`, or use
         :meth:`to_netcdf` / :meth:`to_xarray` for lossless round-trips.
         """
         self._warn_if_grib_nonroundtrippable()

@@ -51,6 +51,10 @@ def _write_any(path: Path, data):
         attrs = data.get("attrs") or {}
         vscheme = attrs.get("vertical_scheme")
         is_non_legacy = vscheme is not None and str(vscheme).strip().lower() != "legacy_midpoint"
+        hdiff_mode = attrs.get("hdiff_momentum_mode")
+        is_non_legacy_hdiff = (
+            hdiff_mode is not None and str(hdiff_mode).strip().lower() != "legacy"
+        )
         sh = data.get("sigma_half")
         sigma = data.get("sigma")
         has_non_midpoint = False
@@ -60,11 +64,12 @@ def _write_any(path: Path, data):
             has_non_midpoint = not np.allclose(
                 sh_tb, _midpoint_sigma_half_tb(sigma), atol=1e-12, rtol=0.0
             )
-        if is_non_legacy or has_non_midpoint:
+        if is_non_legacy or has_non_midpoint or is_non_legacy_hdiff:
             warnings.warn(
-                "GRIB2 output does not store vertical_scheme or sigma_half interfaces; "
-                "pass vertical_scheme / sigma_half explicitly when importing from GRIB2, "
-                "or use NetCDF4 for lossless vertical-grid round-trips.",
+                "GRIB2 output does not store vertical_scheme, sigma_half interfaces, or "
+                "hdiff_momentum_mode; pass vertical_scheme / sigma_half / "
+                "hdiff_momentum_mode explicitly when importing from GRIB2, "
+                "or use NetCDF4 for lossless configuration round-trips.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -113,6 +118,17 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         default="default",
         help="Linear damping and hyper-diffusion preset (default or experimental_weak_ft)",
     )
+    subparser.add_argument(
+        "--hdiff-momentum-mode",
+        choices=["shifted", "legacy"],
+        default=None,
+        help=(
+            "Momentum (vor/div) horizontal hyper-diffusion mode: "
+            "'shifted' (default for fresh runs; subtracts n=1 solid-body eigenvalue) "
+            "or 'legacy' (v0.1 unshifted power law; preserved/defaulted from "
+            "--basic-state metadata when omitted)"
+        ),
+    )
 
 
 def _open_model(
@@ -121,7 +137,12 @@ def _open_model(
     nlev: int | None,
     num_threads: int,
     damping_preset: str = "default",
+    hdiff_momentum_mode: str | None = None,
 ) -> DryLBM:
+    extra_kwargs: dict[str, Any] = {}
+    if hdiff_momentum_mode is not None:
+        extra_kwargs["hdiff_momentum_mode"] = hdiff_momentum_mode
+
     if basic_state is not None:
         if nlev is not None:
             raise ValueError(
@@ -135,6 +156,7 @@ def _open_model(
                 num_threads=num_threads,
                 damping_preset=damping_preset,
                 warn_subtruncation=False,
+                **extra_kwargs,
             )
         return DryLBM.from_netcdf(
             basic_state,
@@ -142,12 +164,14 @@ def _open_model(
             num_threads=num_threads,
             damping_preset=damping_preset,
             warn_subtruncation=False,
+            **extra_kwargs,
         )
     return DryLBM(
         truncation=21 if truncation is None else truncation,
         nlev=20 if nlev is None else nlev,
         num_threads=num_threads,
         damping_preset=damping_preset,
+        **extra_kwargs,
     )
 
 
@@ -185,6 +209,7 @@ def _run_command(args: argparse.Namespace) -> int:
             args.nlev,
             args.threads,
             damping_preset=args.damping_preset,
+            hdiff_momentum_mode=args.hdiff_momentum_mode,
         ) as model:
             forcing = model.read_forcing(args.forcing)
             if args.cmd == "solve":

@@ -1710,3 +1710,195 @@ def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "REUSE_OK"),
         failure_context=f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse",
     )
+
+
+def test_cli_hdiff_momentum_mode_solve_integrate_and_basic_state_override(tmp_io_dir: Path) -> None:
+    """Verify CLI --hdiff-momentum-mode {shifted,legacy} across solve, integrate, and basic-state files."""
+    from conftest import resolve_openlbm_cli
+    from openlbm import HdiffMomentumMode
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    # Build a pure m=0, n=1 vorticity forcing (sin(lat)) on T3/L2 where shifted vs legacy differ cleanly
+    with DryLBM(truncation=3, nlev=2, hdiff_momentum_mode=HdiffMomentumMode.SHIFTED) as m_sh, DryLBM(
+        truncation=3, nlev=2, hdiff_momentum_mode=HdiffMomentumMode.LEGACY
+    ) as m_leg:
+        lat_rad = np.deg2rad(m_sh.lat)
+        f_vor = np.broadcast_to(1e-10 * np.sin(lat_rad)[None, :, None], (m_sh.nlev, m_sh.nlat, m_sh.nlon)).copy()
+        forcing_nc = tmp_io_dir / "forcing_n1_vor.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_vor": f_vor},
+            sigma=m_sh.sigma,
+            sigma_half=m_sh.sigma_half,
+            lat=m_sh.lat,
+            lon=m_sh.lon,
+        )
+
+        # Direct Python reference solves & integrations
+        ref_solve_sh = m_sh.solve_steady(forcing_vor=f_vor, tol=1e-10, max_iter=200)
+        ref_solve_leg = m_leg.solve_steady(forcing_vor=f_vor, tol=1e-10, max_iter=200)
+        ref_int_sh = m_sh.integrate(forcing_vor=f_vor, dt=3600.0, nsteps=4, scheme="semi_implicit")
+        ref_int_leg = m_leg.integrate(forcing_vor=f_vor, dt=3600.0, nsteps=4, scheme="semi_implicit")
+
+        # Save a LEGACY basic-state NetCDF file for persistence/override testing
+        bs_leg_nc = tmp_io_dir / "bs_legacy.nc"
+        m_leg.to_netcdf(bs_leg_nc)
+
+    # 1. `openlbm solve` with explicit --hdiff-momentum-mode shifted vs legacy
+    out_solve_sh = tmp_io_dir / "solve_shifted.nc"
+    out_solve_leg = tmp_io_dir / "solve_legacy.nc"
+    for mode, out_path, ref in (
+        ("shifted", out_solve_sh, ref_solve_sh),
+        ("legacy", out_solve_leg, ref_solve_leg),
+    ):
+        proc = subprocess.run(
+            [
+                *cli,
+                "solve",
+                "-T",
+                "3",
+                "-L",
+                "2",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--tol",
+                "1e-10",
+                "--max-iter",
+                "200",
+                "--hdiff-momentum-mode",
+                mode,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"solve --hdiff-momentum-mode {mode} failed: {proc.stderr}\n{proc.stdout}"
+        data = read_netcdf(out_path)
+        assert data["attrs"].get("hdiff_momentum_mode") == mode
+        np.testing.assert_allclose(data["fields"]["u"], ref["u"], rtol=1e-8, atol=1e-12)
+
+    u_sh = read_netcdf(out_solve_sh)["fields"]["u"]
+    u_leg = read_netcdf(out_solve_leg)["fields"]["u"]
+    assert float(np.max(np.abs(u_sh - u_leg))) > 1e-3 * float(np.max(np.abs(u_sh)))
+
+    # 2. `openlbm integrate` with explicit --hdiff-momentum-mode shifted vs legacy
+    out_int_sh = tmp_io_dir / "int_shifted.nc"
+    out_int_leg = tmp_io_dir / "int_legacy.nc"
+    for mode, out_path, ref in (
+        ("shifted", out_int_sh, ref_int_sh),
+        ("legacy", out_int_leg, ref_int_leg),
+    ):
+        proc = subprocess.run(
+            [
+                *cli,
+                "integrate",
+                "-T",
+                "3",
+                "-L",
+                "2",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--dt",
+                "3600",
+                "--nsteps",
+                "4",
+                "--scheme",
+                "semi_implicit",
+                "--hdiff-momentum-mode",
+                mode,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"integrate --hdiff-momentum-mode {mode} failed: {proc.stderr}\n{proc.stdout}"
+        data = read_netcdf(out_path)
+        assert data["attrs"].get("hdiff_momentum_mode") == mode
+        np.testing.assert_allclose(data["fields"]["u"], ref["u"], rtol=1e-10, atol=1e-12)
+
+    u_int_sh = read_netcdf(out_int_sh)["fields"]["u"]
+    u_int_leg = read_netcdf(out_int_leg)["fields"]["u"]
+    assert float(np.max(np.abs(u_int_sh - u_int_leg))) > 1e-4 * float(np.max(np.abs(u_int_sh)))
+
+    # 3. `--basic-state` with persisted LEGACY preserves legacy when CLI flag is omitted,
+    #    and respects explicit `--hdiff-momentum-mode shifted` override.
+    out_bs_keep = tmp_io_dir / "solve_bs_keep_legacy.nc"
+    proc_keep = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_leg_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_keep),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_keep.returncode == 0, f"solve --basic-state failed: {proc_keep.stderr}\n{proc_keep.stdout}"
+    data_keep = read_netcdf(out_bs_keep)
+    assert data_keep["attrs"].get("hdiff_momentum_mode") == "legacy"
+    np.testing.assert_allclose(data_keep["fields"]["u"], ref_solve_leg["u"], rtol=1e-8, atol=1e-12)
+
+    out_bs_override = tmp_io_dir / "solve_bs_override_shifted.nc"
+    proc_ov = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_leg_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_override),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--hdiff-momentum-mode",
+            "shifted",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ov.returncode == 0, f"solve --basic-state override failed: {proc_ov.stderr}\n{proc_ov.stdout}"
+    data_ov = read_netcdf(out_bs_override)
+    assert data_ov["attrs"].get("hdiff_momentum_mode") == "shifted"
+    np.testing.assert_allclose(data_ov["fields"]["u"], ref_solve_sh["u"], rtol=1e-8, atol=1e-12)
+
+    # 4. Invalid --hdiff-momentum-mode rejected by argparse
+    proc_bad = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "-L",
+            "2",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(tmp_io_dir / "bad.nc"),
+            "--hdiff-momentum-mode",
+            "invalid",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_bad.returncode != 0
+    assert "hdiff-momentum-mode" in proc_bad.stderr
+

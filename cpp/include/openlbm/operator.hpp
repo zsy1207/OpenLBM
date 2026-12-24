@@ -109,7 +109,10 @@ public:
      * - When cfg.hdiff_momentum_mode == 0 (SHIFTED, default): the n = 1
      *   solid-body rotation eigenvalue (2/a^2)^p is subtracted, giving
      *   rate_T * ((r_n^p - r_1^p) / (1 - r_1^p)) for n = 2..T when T >= 2, and
-     *   0 for n = 0, 1 (identically 0 for all modes in the T <= 1 limit).
+     *   0 for n = 0, 1 (identically 0 for all modes in the T <= 1 limit), so
+     *   the horizontal hyper-diffusion contribution conserves global angular
+     *   momentum (other damping such as Rayleigh friction or external forcing
+     *   can still alter angular momentum).
      * - When cfg.hdiff_momentum_mode == 1 (LEGACY): matches the v0.1 unshifted
      *   scalar rate hdiff_rate()[n] for all n = 0..T (including n = 1 at T = 1).
      */

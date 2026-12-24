@@ -40,8 +40,11 @@ enum OpenLBMVerticalScheme {
  * Migration policy (v0.1 -> current):
  * - OPENLBM_HDIFF_MOMENTUM_SHIFTED (0, default): Subtracts the n = 1 solid-body
  *   rotation eigenvalue (2/a^2)^p from vorticity and divergence hyper-diffusion
- *   so solid-body rotation (n = 1) is undamped and angular momentum is conserved
- *   (in the T = 1 limit, momentum hyper-diffusion is identically zero).
+ *   so solid-body rotation (n = 1) is undamped by horizontal hyper-diffusion
+ *   and the hyper-diffusion contribution conserves global angular momentum
+ *   (other damping such as Rayleigh friction or external forcing can still
+ *   alter angular momentum; in the T = 1 limit, momentum hyper-diffusion is
+ *   identically zero).
  * - OPENLBM_HDIFF_MOMENTUM_LEGACY (1): Restores the v0.1 unshifted power law
  *   -nu * (n(n+1)/a^2)^p for vorticity and divergence (matching scalar T across
  *   all n = 1..T, including non-zero n = 1 damping at T = 1). Existing
