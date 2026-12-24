@@ -285,3 +285,83 @@ def test_parse_args_and_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     rc = mod.main(["--wheel-dir", str(tmp_path), "--label", "Custom", "--check-delvewheel"])
     assert rc == 0
     assert called == [(tmp_path, "Custom", True)]
+
+
+def test_verify_wheel_windows_repaired_and_sdist_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify both Windows paths: repaired cibuildwheel (delvewheel) and raw sdist-to-wheel."""
+    mod = _load_smoke_module()
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    recorded: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> None:
+        recorded.append((list(cmd), dict(kwargs)))
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+    # 1. Raw sdist-to-wheel artifact (no delvewheel): fails with check_delvewheel=True before venv,
+    #    passes with check_delvewheel=False.
+    sdist_wheel_dir = tmp_path / "sdist-wheelhouse"
+    sdist_wheel_dir.mkdir()
+    _make_wheel(
+        sdist_wheel_dir / "openlbm-0.1.0-py3-none-win_amd64.whl",
+        {
+            "openlbm/__init__.py": "__version__ = '0.1.0'\n",
+            "openlbm/openlbm.dll": b"",
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="vcomp140-\\*\\.dll"):
+        mod.verify_wheel(sdist_wheel_dir, label="Wheel", check_delvewheel=True)
+    assert recorded == []
+
+    mod.verify_wheel(sdist_wheel_dir, label="Sdist-to-wheel", check_delvewheel=False)
+    assert len(recorded) == 6
+    assert recorded[3][0][3] == "Sdist-to-wheel"
+
+    # 2. Repaired cibuildwheel artifact (delvewheel): passes with check_delvewheel=True.
+    recorded.clear()
+    repaired_wheel_dir = tmp_path / "wheelhouse"
+    repaired_wheel_dir.mkdir()
+    _make_wheel(
+        repaired_wheel_dir / "openlbm-0.1.0-py3-none-win_amd64.whl",
+        {
+            "openlbm/__init__.py": "# start delvewheel patch\n__version__ = '0.1.0'\n",
+            "openlbm/openlbm.dll": b"",
+            "openlbm.libs/vcomp140-0123abcd.dll": b"",
+        },
+    )
+
+    mod.verify_wheel(repaired_wheel_dir, label="Wheel", check_delvewheel=True)
+    assert len(recorded) == 6
+    assert recorded[3][0][3] == "Wheel"
+
+
+def test_ci_workflow_enables_delvewheel_check_only_for_cibuildwheel() -> None:
+    """CI enables --check-delvewheel on cibuildwheel artifacts and omits it on raw sdist-to-wheel."""
+    ci_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+    text = ci_path.read_text(encoding="utf-8")
+    try:
+        import yaml
+
+        workflow = yaml.safe_load(text)
+        steps = workflow["jobs"]["build-wheels"]["steps"]
+        cibw_run = next(
+            step["run"] for step in steps if "cibuildwheel artifact" in step.get("name", "")
+        )
+        sdist_run = next(
+            step["run"] for step in steps if "sdist-to-wheel" in step.get("name", "")
+        )
+    except ModuleNotFoundError:
+        sections = text.split("- name: ")
+        cibw_run = next(s for s in sections if "cibuildwheel artifact" in s.splitlines()[0])
+        sdist_run = next(s for s in sections if "sdist-to-wheel" in s.splitlines()[0])
+
+    assert "smoke_test_wheel.py" in cibw_run
+    assert "--check-delvewheel" in cibw_run
+
+    assert "smoke_test_wheel.py" in sdist_run
+    assert "--check-delvewheel" not in sdist_run

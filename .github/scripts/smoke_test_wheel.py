@@ -48,14 +48,20 @@ def check_wheel_contents(
     *,
     check_delvewheel: bool = False,
 ) -> None:
-    """Verify that the wheel archive contains the expected native shared library."""
+    """Verify that the wheel archive contains the expected native shared library.
+
+    When ``check_delvewheel`` is True on Windows (``win32``), also verifies that
+    delvewheel bundled a name-mangled ``vcomp140-<hex>.dll`` under
+    ``openlbm.libs/`` and injected its DLL loader patch into
+    ``openlbm/__init__.py``.
+    """
     target_platform = sys.platform if platform is None else platform
     expected_lib = expected_shared_library(target_platform)
     with zipfile.ZipFile(wheel) as zf:
         names = zf.namelist()
         init_source = (
             zf.read("openlbm/__init__.py").decode("utf-8")
-            if "openlbm/__init__.py" in names
+            if check_delvewheel and target_platform == "win32" and "openlbm/__init__.py" in names
             else ""
         )
     if expected_lib not in names:
