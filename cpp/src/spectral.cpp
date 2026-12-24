@@ -21,6 +21,173 @@ inline int omp_num_slots() noexcept {
 #endif
 }
 
+template <typename Fn>
+inline void dispatch_levels_omp(const SpectralTransform& st, int nlev, Fn&& fn) {
+    const int nthreads = omp_num_slots();
+    st.ensure_scratch_capacity(nthreads);
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
+    for (int k = 0; k < nlev; ++k) {
+        fn(k);
+    }
+}
+
+inline void accumulate_grad_zonal_parity(
+    const double* __restrict__ H_table,
+    int offset,
+    int count,
+    int nh,
+    int parity,
+    const double* __restrict__ f_spec,
+    double* __restrict__ yr
+) noexcept {
+    for (int i = 0; i < count; ++i) {
+        const double c = f_spec[2 * i + parity];
+        const double* __restrict__ H = H_table + static_cast<std::size_t>(offset + i) * nh;
+        for (int jh = 0; jh < nh; ++jh) {
+            yr[jh] += c * H[jh];
+        }
+    }
+}
+
+inline void accumulate_grad_nonzonal_parity(
+    const double* __restrict__ P_table,
+    const double* __restrict__ H_table,
+    int offset,
+    int count,
+    int nh,
+    int rbase,
+    int parity,
+    double md,
+    const double* __restrict__ f_spec,
+    double* __restrict__ xr,
+    double* __restrict__ xi,
+    double* __restrict__ yr,
+    double* __restrict__ yi
+) noexcept {
+    for (int i = 0; i < count; ++i) {
+        const int ridx = rbase + 2 * (2 * i + parity);
+        const double cr = f_spec[ridx];
+        const double ci = f_spec[ridx + 1];
+        const double mci = -md * ci;
+        const double mcr = md * cr;
+        const std::size_t row = static_cast<std::size_t>(offset + i) * nh;
+        const double* __restrict__ P = P_table + row;
+        const double* __restrict__ H = H_table + row;
+        for (int jh = 0; jh < nh; ++jh) {
+            const double p = P[jh];
+            const double h = H[jh];
+            xr[jh] += mci * p;
+            xi[jh] += mcr * p;
+            yr[jh] += cr * h;
+            yi[jh] += ci * h;
+        }
+    }
+}
+
+inline void accumulate_vordiv_to_uv_zonal_parity(
+    const double* __restrict__ H_table,
+    int offset,
+    int count,
+    int nh,
+    int parity,
+    const double* __restrict__ inv_lap,
+    const double* __restrict__ vor_spec,
+    const double* __restrict__ div_spec,
+    double* __restrict__ ur,
+    double* __restrict__ vr
+) noexcept {
+    for (int i = 0; i < count; ++i) {
+        const int n = 2 * i + parity;
+        const double ilap = inv_lap[static_cast<std::size_t>(n)];
+        const double psi = ilap * vor_spec[n];
+        const double chi = ilap * div_spec[n];
+        const double* __restrict__ H = H_table + static_cast<std::size_t>(offset + i) * nh;
+        for (int jh = 0; jh < nh; ++jh) {
+            const double h = H[jh];
+            ur[jh] -= psi * h;
+            vr[jh] += chi * h;
+        }
+    }
+}
+
+inline void accumulate_vordiv_to_uv_nonzonal_parity(
+    const double* __restrict__ P_table,
+    const double* __restrict__ H_table,
+    int offset,
+    int count,
+    int nh,
+    int m,
+    int rbase,
+    int parity,
+    double md,
+    const double* __restrict__ inv_lap,
+    const double* __restrict__ vor_spec,
+    const double* __restrict__ div_spec,
+    double* __restrict__ p_ur,
+    double* __restrict__ p_ui,
+    double* __restrict__ h_ur,
+    double* __restrict__ h_ui,
+    double* __restrict__ p_vr,
+    double* __restrict__ p_vi,
+    double* __restrict__ h_vr,
+    double* __restrict__ h_vi
+) noexcept {
+    for (int i = 0; i < count; ++i) {
+        const int n = m + 2 * i + parity;
+        const int ridx = rbase + 2 * (2 * i + parity);
+        const double ilap = inv_lap[static_cast<std::size_t>(n)];
+        const double psir = ilap * vor_spec[ridx];
+        const double psii = ilap * vor_spec[ridx + 1];
+        const double chir = ilap * div_spec[ridx];
+        const double chii = ilap * div_spec[ridx + 1];
+        const double m_chii = -md * chii;
+        const double m_chir = md * chir;
+        const double m_psii = -md * psii;
+        const double m_psir = md * psir;
+        const std::size_t row = static_cast<std::size_t>(offset + i) * nh;
+        const double* __restrict__ P = P_table + row;
+        const double* __restrict__ H = H_table + row;
+        for (int jh = 0; jh < nh; ++jh) {
+            const double p = P[jh];
+            const double h = H[jh];
+            p_ur[jh] += m_chii * p;
+            p_ui[jh] += m_chir * p;
+            h_ur[jh] -= psir * h;
+            h_ui[jh] -= psii * h;
+            p_vr[jh] += m_psii * p;
+            p_vi[jh] += m_psir * p;
+            h_vr[jh] += chir * h;
+            h_vi[jh] += chii * h;
+        }
+    }
+}
+
+inline void fill_zonal_projection_symmetric_block(
+    const double* __restrict__ P_block,
+    int count,
+    int nh,
+    int parity,
+    std::size_t Nm_sz,
+    const double* __restrict__ g_sym,
+    double* __restrict__ M_out
+) noexcept {
+    const std::size_t p_off = static_cast<std::size_t>(parity);
+    for (int i = 0; i < count; ++i) {
+        const double* Pi = P_block + static_cast<std::size_t>(i) * nh;
+        for (int j = i; j < count; ++j) {
+            const double* Pj = P_block + static_cast<std::size_t>(j) * nh;
+            double s = 0.0;
+            for (int jh = 0; jh < nh; ++jh) {
+                s += g_sym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
+            }
+            const std::size_t ri = 2 * static_cast<std::size_t>(i) + p_off;
+            const std::size_t rj = 2 * static_cast<std::size_t>(j) + p_off;
+            M_out[ri * Nm_sz + rj] = s;
+            M_out[rj * Nm_sz + ri] = s;
+        }
+    }
+}
+
 template <bool DoCurl, bool DoDiv>
 inline void accumulate_curl_div_zonal_parity(
     const double* __restrict__ H_table,
@@ -614,29 +781,21 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
 }
 
 void SpectralTransform::g2s_3d(const double* grid_in, double* spec_out) const {
-    const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    const int nthreads = omp_num_slots();
-    ensure_scratch_capacity(nthreads);
-    #pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int k = 0; k < K; ++k) {
+    dispatch_levels_omp(*this, grid_.nlev, [this, grid_in, spec_out, n2d, nm](int k) {
         g2s_2d(grid_in + static_cast<std::size_t>(k) * n2d,
                spec_out + static_cast<std::size_t>(k) * nm);
-    }
+    });
 }
 
 void SpectralTransform::s2g_3d(const double* spec_in, double* grid_out) const {
-    const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    const int nthreads = omp_num_slots();
-    ensure_scratch_capacity(nthreads);
-    #pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int k = 0; k < K; ++k) {
+    dispatch_levels_omp(*this, grid_.nlev, [this, spec_in, grid_out, n2d, nm](int k) {
         s2g_2d(spec_in + static_cast<std::size_t>(k) * nm,
                grid_out + static_cast<std::size_t>(k) * n2d);
-    }
+    });
 }
 
 void SpectralTransform::grad_2d(
@@ -673,20 +832,8 @@ void SpectralTransform::grad_2d(
         if (m == 0) {
             std::fill_n(sx_re + moff, static_cast<std::size_t>(nh), 0.0);
             std::fill_n(ax_re + moff, static_cast<std::size_t>(nh), 0.0);
-            for (int ie = 0; ie < ne; ++ie) {
-                const double c = f_spec[2 * ie];
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                for (int jh = 0; jh < nh; ++jh) {
-                    ayr[jh] += c * H[jh];
-                }
-            }
-            for (int io = 0; io < no; ++io) {
-                const double c = f_spec[2 * io + 1];
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                for (int jh = 0; jh < nh; ++jh) {
-                    syr[jh] += c * H[jh];
-                }
-            }
+            accumulate_grad_zonal_parity(H_even_.data(), eo, ne, nh, 0, f_spec, ayr);
+            accumulate_grad_zonal_parity(H_odd_.data(), oo, no, nh, 1, f_spec, syr);
         } else {
             double* __restrict__ sxr = sx_re + moff;
             double* __restrict__ sxi = sx_im + moff;
@@ -703,40 +850,12 @@ void SpectralTransform::grad_2d(
 
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
             const double md = static_cast<double>(m);
-            for (int ie = 0; ie < ne; ++ie) {
-                const int ridx = rbase + 2 * (2 * ie);
-                const double cr = f_spec[ridx];
-                const double ci = f_spec[ridx + 1];
-                const double mci = -md * ci;
-                const double mcr = md * cr;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    sxr[jh] += mci * p;
-                    sxi[jh] += mcr * p;
-                    ayr[jh] += cr * h;
-                    ayi[jh] += ci * h;
-                }
-            }
-            for (int io = 0; io < no; ++io) {
-                const int ridx = rbase + 2 * (2 * io + 1);
-                const double cr = f_spec[ridx];
-                const double ci = f_spec[ridx + 1];
-                const double mci = -md * ci;
-                const double mcr = md * cr;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    axr[jh] += mci * p;
-                    axi[jh] += mcr * p;
-                    syr[jh] += cr * h;
-                    syi[jh] += ci * h;
-                }
-            }
+            accumulate_grad_nonzonal_parity(
+                P_even_.data(), H_even_.data(), eo, ne, nh, rbase, 0, md,
+                f_spec, sxr, sxi, ayr, ayi);
+            accumulate_grad_nonzonal_parity(
+                P_odd_.data(), H_odd_.data(), oo, no, nh, rbase, 1, md,
+                f_spec, axr, axi, syr, syi);
         }
     }
 
@@ -792,30 +911,10 @@ void SpectralTransform::vordiv_to_uv_2d(
         std::fill_n(avr, static_cast<std::size_t>(nh), 0.0);
 
         if (m == 0) {
-            for (int ie = 0; ie < ne; ++ie) {
-                const int n = 2 * ie;
-                const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
-                const double psi = ilap * vor_spec[n];
-                const double chi = ilap * div_spec[n];
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double h = H[jh];
-                    aur[jh] -= psi * h;
-                    avr[jh] += chi * h;
-                }
-            }
-            for (int io = 0; io < no; ++io) {
-                const int n = 2 * io + 1;
-                const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
-                const double psi = ilap * vor_spec[n];
-                const double chi = ilap * div_spec[n];
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double h = H[jh];
-                    sur[jh] -= psi * h;
-                    svr[jh] += chi * h;
-                }
-            }
+            accumulate_vordiv_to_uv_zonal_parity(
+                H_even_.data(), eo, ne, nh, 0, grid_.inv_lap.data(), vor_spec, div_spec, aur, avr);
+            accumulate_vordiv_to_uv_zonal_parity(
+                H_odd_.data(), oo, no, nh, 1, grid_.inv_lap.data(), vor_spec, div_spec, sur, svr);
         } else {
             double* __restrict__ sui = su_im + moff;
             double* __restrict__ aui = au_im + moff;
@@ -829,60 +928,14 @@ void SpectralTransform::vordiv_to_uv_2d(
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
             const double md = static_cast<double>(m);
 
-            for (int ie = 0; ie < ne; ++ie) {
-                const int n = m + 2 * ie;
-                const int ridx = rbase + 2 * (2 * ie);
-                const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
-                const double psir = ilap * vor_spec[ridx];
-                const double psii = ilap * vor_spec[ridx + 1];
-                const double chir = ilap * div_spec[ridx];
-                const double chii = ilap * div_spec[ridx + 1];
-                const double m_chii = -md * chii;
-                const double m_chir = md * chir;
-                const double m_psii = -md * psii;
-                const double m_psir = md * psir;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    sur[jh] += m_chii * p;
-                    sui[jh] += m_chir * p;
-                    aur[jh] -= psir * h;
-                    aui[jh] -= psii * h;
-                    svr[jh] += m_psii * p;
-                    svi[jh] += m_psir * p;
-                    avr[jh] += chir * h;
-                    avi[jh] += chii * h;
-                }
-            }
-            for (int io = 0; io < no; ++io) {
-                const int n = m + 2 * io + 1;
-                const int ridx = rbase + 2 * (2 * io + 1);
-                const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
-                const double psir = ilap * vor_spec[ridx];
-                const double psii = ilap * vor_spec[ridx + 1];
-                const double chir = ilap * div_spec[ridx];
-                const double chii = ilap * div_spec[ridx + 1];
-                const double m_chii = -md * chii;
-                const double m_chir = md * chir;
-                const double m_psii = -md * psii;
-                const double m_psir = md * psir;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                for (int jh = 0; jh < nh; ++jh) {
-                    const double p = P[jh];
-                    const double h = H[jh];
-                    aur[jh] += m_chii * p;
-                    aui[jh] += m_chir * p;
-                    sur[jh] -= psir * h;
-                    sui[jh] -= psii * h;
-                    avr[jh] += m_psii * p;
-                    avi[jh] += m_psir * p;
-                    svr[jh] += chir * h;
-                    svi[jh] += chii * h;
-                }
-            }
+            accumulate_vordiv_to_uv_nonzonal_parity(
+                P_even_.data(), H_even_.data(), eo, ne, nh, m, rbase, 0, md,
+                grid_.inv_lap.data(), vor_spec, div_spec,
+                sur, sui, aur, aui, svr, svi, avr, avi);
+            accumulate_vordiv_to_uv_nonzonal_parity(
+                P_odd_.data(), H_odd_.data(), oo, no, nh, m, rbase, 1, md,
+                grid_.inv_lap.data(), vor_spec, div_spec,
+                aur, aui, sur, sui, avr, avi, svr, svi);
         }
     }
 
@@ -904,20 +957,16 @@ void SpectralTransform::vordiv_to_uv_3d(
     double* u_grid,
     double* v_grid
 ) const {
-    const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    const int nthreads = omp_num_slots();
-    ensure_scratch_capacity(nthreads);
-    #pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int k = 0; k < K; ++k) {
+    dispatch_levels_omp(*this, grid_.nlev, [this, vor_spec, div_spec, u_grid, v_grid, n2d, nm](int k) {
         vordiv_to_uv_2d(
             vor_spec + static_cast<std::size_t>(k) * nm,
             div_spec + static_cast<std::size_t>(k) * nm,
             u_grid + static_cast<std::size_t>(k) * n2d,
             v_grid + static_cast<std::size_t>(k) * n2d
         );
-    }
+    });
 }
 
 void SpectralTransform::curl_div_2d(
@@ -1004,20 +1053,16 @@ void SpectralTransform::uv_to_vordiv_3d(
     double* vor_spec,
     double* div_spec
 ) const {
-    const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    const int nthreads = omp_num_slots();
-    ensure_scratch_capacity(nthreads);
-    #pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int k = 0; k < K; ++k) {
+    dispatch_levels_omp(*this, grid_.nlev, [this, u_grid, v_grid, vor_spec, div_spec, n2d, nm](int k) {
         curl_div_2d(
             u_grid + static_cast<std::size_t>(k) * n2d,
             v_grid + static_cast<std::size_t>(k) * n2d,
             vor_spec ? (vor_spec + static_cast<std::size_t>(k) * nm) : nullptr,
             div_spec ? (div_spec + static_cast<std::size_t>(k) * nm) : nullptr
         );
-    }
+    });
 }
 
 void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, double* M_out) const {
@@ -1042,36 +1087,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
 
     // Even-even block (i = 2*ie, j = 2*je)
     const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
-    for (int ie = 0; ie < ne; ++ie) {
-        const double* Pi = Pe + static_cast<std::size_t>(ie) * nh;
-        for (int je = ie; je < ne; ++je) {
-            const double* Pj = Pe + static_cast<std::size_t>(je) * nh;
-            double s = 0.0;
-            for (int jh = 0; jh < nh; ++jh) {
-                s += g_sym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
-            }
-            const std::size_t ri = 2 * static_cast<std::size_t>(ie);
-            const std::size_t rj = 2 * static_cast<std::size_t>(je);
-            M_out[ri * Nm_sz + rj] = s;
-            M_out[rj * Nm_sz + ri] = s;
-        }
-    }
+    fill_zonal_projection_symmetric_block(Pe, ne, nh, 0, Nm_sz, g_sym, M_out);
 
     // Odd-odd block (i = 2*io + 1, j = 2*jo + 1)
-    for (int io = 0; io < no; ++io) {
-        const double* Pi = Po + static_cast<std::size_t>(io) * nh;
-        for (int jo = io; jo < no; ++jo) {
-            const double* Pj = Po + static_cast<std::size_t>(jo) * nh;
-            double s = 0.0;
-            for (int jh = 0; jh < nh; ++jh) {
-                s += g_sym[static_cast<std::size_t>(jh)] * Pi[jh] * Pj[jh];
-            }
-            const std::size_t ri = 2 * static_cast<std::size_t>(io) + 1;
-            const std::size_t rj = 2 * static_cast<std::size_t>(jo) + 1;
-            M_out[ri * Nm_sz + rj] = s;
-            M_out[rj * Nm_sz + ri] = s;
-        }
-    }
+    fill_zonal_projection_symmetric_block(Po, no, nh, 1, Nm_sz, g_sym, M_out);
 
     // Even-odd & odd-even blocks
     for (int ie = 0; ie < ne; ++ie) {
