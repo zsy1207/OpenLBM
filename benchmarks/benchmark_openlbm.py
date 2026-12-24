@@ -152,6 +152,16 @@ def _worker_measure_case(
         )
         int_wall_sec = time.perf_counter() - t_i0
         i_info = res_int["info"]
+        if (
+            not i_info.converged
+            or not np.isfinite([i_info.abs_residual, i_info.rel_residual]).all()
+            or not all(np.isfinite(res_int[name]).all() for name in ("u", "v", "vor", "div", "T", "ps"))
+        ):
+            model.close()
+            raise RuntimeError(
+                f"Integration benchmark {case_name} did not produce a finite state and residual; "
+                "refusing to report throughput"
+            )
         int_info_dict = {
             "dt_sec": integrate_dt,
             "nsteps": integrate_steps,
@@ -455,6 +465,22 @@ def collect_host_info() -> dict[str, Any]:
     }
 
 
+def _require_valid_full_case(result: dict[str, Any]) -> None:
+    """Require valid steady and transient benchmarks before reporting speed ratios."""
+    steady = result["steady"]
+    if not steady["converged"] or not 0.0 <= steady["rel_residual"] < REQUIRED_REL_RESIDUAL:
+        raise RuntimeError(
+            f"Benchmark {result['case']} failed physical steady convergence: "
+            f"converged={steady['converged']}, rel_residual={steady['rel_residual']:.3e}"
+        )
+    integration = result["integrate"]
+    if not integration.get("converged", False) or not all(
+        np.isfinite(integration[key]) and integration[key] > 0.0
+        for key in ("ms_per_step", "sim_days_per_sec")
+    ):
+        raise RuntimeError(f"Integration benchmark {result['case']} failed; refusing to report throughput")
+
+
 def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
     host = collect_host_info()
 
@@ -497,7 +523,9 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
         # without physical pressure damping. Keep the physical convergence
         # gate for every case and record the chosen damping in the output.
         pi_damping = 1e-6 if args[3] == "3d" else 0.0
-        openlbm_results.append(run_case_in_subprocess(*args, pi_damping=pi_damping))
+        result = run_case_in_subprocess(*args, pi_damping=pi_damping)
+        _require_valid_full_case(result)
+        openlbm_results.append(result)
 
     # 4. OpenMP thread scaling (1 vs 2 vs 4 threads) on T42L20_zonal_jet
     thread_counts = sorted({t for t in (1, 2, 4) if t <= host["cpu_count"]})
@@ -515,6 +543,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
             integrate_dt=1800.0,
             omp_threads=nt,
         )
+        _require_valid_full_case(r)
         omp_scaling.append(
             {
                 "threads": nt,
