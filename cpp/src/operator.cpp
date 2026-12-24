@@ -966,8 +966,8 @@ void LinearOperator::apply(const double* x, double* y) const {
     // -------------------------------------------------------------------------
     // General 3D (or zonal-mean) basic state path (zero-alloc, single OMP region, tiled SIMD)
     // -------------------------------------------------------------------------
-    const int nthreads = omp_num_slots();
-    spec_.ensure_scratch_capacity(nthreads);
+    const int nthreads = SpectralTransform::active_team_size(0);
+    SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
     ensure_apply_workspace(nthreads);
     double* OPENLBM_RESTRICT u_p = ws_.u_p.data();
     double* OPENLBM_RESTRICT v_p = ws_.v_p.data();
@@ -1004,10 +1004,11 @@ void LinearOperator::apply(const double* x, double* y) const {
     const std::size_t tile_k = K_sz * TILE;
     const std::size_t tile_kp1 = (K_sz + 1) * TILE;
 
-    #pragma omp parallel num_threads(nthreads)
+    #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
     {
-        const int tid_int = omp_tid();
-        const int nthr = omp_num_threads();
+        SpectralTransform::ScopedWorkerScratch worker_scratch(scratch_lease);
+        const int tid_int = (nthreads > 1) ? omp_tid() : 0;
+        const int nthr = (nthreads > 1) ? omp_num_threads() : 1;
         const int k_base = K / nthr;
         const int k_rem = K % nthr;
         const int k_begin = tid_int * k_base + std::min(tid_int, k_rem);
@@ -1029,7 +1030,7 @@ void LinearOperator::apply(const double* x, double* y) const {
         }  // implicit barrier before Phase 2
 
         // Phase 2: Tiled unit-stride NEON-friendly column physics kernel
-        const std::size_t tid = static_cast<std::size_t>(omp_tid());
+        const std::size_t tid = static_cast<std::size_t>(tid_int);
         double* OPENLBM_RESTRICT A_p_buf = ws_.A_p.data() + tid * tile_k;
         double* OPENLBM_RESTRICT DA_p_buf = ws_.DA_p.data() + tid * tile_k;
         double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws_.sigdot_p_tb.data() + tid * tile_kp1;
@@ -1546,17 +1547,18 @@ void LinearOperator::build_coriolis_preconditioner() {
         const double inv_nlon = 1.0 / static_cast<double>(nlon);
         const double inv_a = 1.0 / grid_.radius;
 
-        const int nthreads = omp_num_slots();
-        spec_.ensure_scratch_capacity(nthreads);
+        const int nthreads = SpectralTransform::active_team_size(K);
+        SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
         const std::size_t nm_sz = static_cast<std::size_t>(grid_.nmodes);
         const std::size_t n2d_sz = static_cast<std::size_t>(n2d);
         std::vector<double> tmp_spec_all(static_cast<std::size_t>(nthreads) * nm_sz, 0.0);
         std::vector<double> deta_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
         std::vector<double> dT_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
 
-        #pragma omp parallel num_threads(nthreads)
+        #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
         {
-            const std::size_t tid = static_cast<std::size_t>(omp_tid());
+            SpectralTransform::ScopedWorkerScratch worker_scratch(scratch_lease);
+            const std::size_t tid = (nthreads > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
             double* tmp_spec = tmp_spec_all.data() + tid * nm_sz;
             double* deta_dy = deta_dy_all.data() + tid * n2d_sz;
             double* dT_dy = dT_dy_all.data() + tid * n2d_sz;
@@ -1676,8 +1678,8 @@ void LinearOperator::build_coriolis_preconditioner() {
         std::vector<cfloat> p2_W;
     };
 
-    const int nthreads_build = omp_num_slots();
-    spec_.ensure_scratch_capacity(nthreads_build);
+    const int nthreads_build = SpectralTransform::active_team_size(T + 1);
+    SpectralTransform::TeamScratchLease build_scratch_lease(spec_, nthreads_build);
     const std::size_t max_nm = static_cast<std::size_t>(T + 1);
     std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
     for (int t = 0; t < nthreads_build; ++t) {
@@ -1702,9 +1704,11 @@ void LinearOperator::build_coriolis_preconditioner() {
         }
     }
 
-    #pragma omp parallel num_threads(nthreads_build)
+    #pragma omp parallel num_threads(nthreads_build) if(nthreads_build > 1)
     {
-        auto& sc = build_scratch[static_cast<std::size_t>(omp_tid())];
+        SpectralTransform::ScopedWorkerScratch worker_scratch(build_scratch_lease);
+        const std::size_t tid = (nthreads_build > 1) ? static_cast<std::size_t>(omp_tid()) : std::size_t{0};
+        auto& sc = build_scratch[tid];
         auto& Bmat = sc.Bmat;
         auto& tmp_col = sc.tmp_col;
         auto& tmp_x = sc.tmp_x;
