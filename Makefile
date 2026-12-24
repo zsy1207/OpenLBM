@@ -15,6 +15,12 @@ endif
 CXXFLAGS := -std=c++20 -O3 $(ARCH_FLAGS) -fopenmp -fPIC -Wall -Wextra \
             -ffp-contract=fast -fno-math-errno -fno-trapping-math -fcx-limited-range \
             -DOPENLBM_BUILD_DLL -Icpp/include
+
+OPENLBM_VERSION ?= $(shell awk '/^\[project\]/{in_proj=1; next} /^\[/{in_proj=0} in_proj && /^version[[:space:]]*=/{gsub(/^[^"]*"|".*$$/, ""); print; exit}' pyproject.toml)
+ifneq ($(strip $(OPENLBM_VERSION)),)
+  CXXFLAGS += -DOPENLBM_VERSION=\"$(OPENLBM_VERSION)\"
+endif
+
 LDFLAGS  := -shared -fopenmp
 
 BUILD_DIR := build
@@ -35,6 +41,8 @@ all: $(TARGET)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/c_api.o: pyproject.toml
 
 $(BUILD_DIR)/%.o: cpp/src/%.cpp $(HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

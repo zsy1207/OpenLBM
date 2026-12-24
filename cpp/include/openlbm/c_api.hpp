@@ -2,7 +2,6 @@
 #define OPENLBM_C_API_HPP
 
 #include <stddef.h>
-#include <stdint.h>
 
 #ifndef OPENLBM_API
 #  if defined(_WIN32)
