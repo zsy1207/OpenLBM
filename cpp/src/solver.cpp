@@ -578,6 +578,8 @@ void solve_gmres_ex(
     // Flexible GMRES: the preconditioner works in single precision, so M^{-1}(V y) differs
     // from the combination of the stored vectors M^{-1} v_j by O(1e-7) relative errors that
     // would decouple the true residual from its Arnoldi estimate. Z keeps those vectors.
+    // The preconditioner of a resting state works in double precision and needs no Z.
+    const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
     FloatBasis Z(N, m_init, m_cap);
 
     std::vector<std::vector<double>> Z_aug;
@@ -637,13 +639,15 @@ void solve_gmres_ex(
                 const double* vj = V.col(j);
                 eq.unscale(vj, u_tmp.data(), N);
                 op.apply_preconditioner(u_tmp.data(), z.data());
-                // Round before applying L so that column j of L Z matches the stored vector
-                float* zj = Z.ensure_col(j);
-                double* zd = z.data();
-                #pragma omp parallel for schedule(static) if (N >= 16384)
-                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
-                    zj[i] = static_cast<float>(zd[i]);
-                    zd[i] = zj[i];
+                if (flexible) {
+                    // Round before applying L so that column j of L Z matches the stored vector
+                    float* zj = Z.ensure_col(j);
+                    double* zd = z.data();
+                    #pragma omp parallel for schedule(static) if (N >= 16384)
+                    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
+                        zj[i] = static_cast<float>(zd[i]);
+                        zd[i] = zj[i];
+                    }
                 }
                 op.apply_steady(z.data(), u_tmp.data());
                 eq.scale(u_tmp.data(), w, N);
@@ -712,13 +716,22 @@ void solve_gmres_ex(
             y_sol[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
         }
 
-        // Accumulate dx = Z[:, 0..j_arn-1] * y + sum_p y[m_arn+p] * Z_aug[p]
+        // Accumulate dx = M^{-1} V[:, 0..j_arn-1] * y + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
-        #pragma omp parallel for schedule(static) if (N >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
-            const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, N - b0);
-            Z.combine_tile(y_sol.data(), j_arn, b0, len, dx.data() + b0);
+        if (flexible) {
+            #pragma omp parallel for schedule(static) if (N >= 4096)
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
+                const std::size_t len = std::min(kBasisTileSize, N - b0);
+                Z.combine_tile(y_sol.data(), j_arn, b0, len, dx.data() + b0);
+            }
+        } else {
+            std::fill(z.begin(), z.end(), 0.0);
+            for (int i = 0; i < j_arn; ++i) {
+                axpy(y_sol[static_cast<std::size_t>(i)], V.col(i), z.data(), N);
+            }
+            eq.unscale(z.data(), u_tmp.data(), N);
+            op.apply_preconditioner(u_tmp.data(), dx.data());
         }
         for (int i = m_arnoldi; i < j; ++i) {
             const int p = i - m_arnoldi;

@@ -19,6 +19,9 @@ namespace {
 
 inline std::size_t usz(int v) noexcept { return static_cast<std::size_t>(v); }
 
+// Limit for the dense double-precision work matrices of all build threads together.
+constexpr std::size_t kMaxBuildScratchBytes = std::size_t{256} << 20;
+
 // out[i] += c[0..count) . x[q * stride + i], four sources per sweep, zero groups skipped.
 template <typename R>
 inline void accumulate_sources(
@@ -68,7 +71,6 @@ struct ZonalPreconditioner::BuildScratch {
     std::vector<double> baroc, div_entry;                  // split complex for all levels
     std::vector<double> work;
     std::vector<double> dense, row_scale, col_scale;
-    std::vector<float> dense_f;
     std::vector<double> coef;
     std::vector<double> blk_diag, blk_upper, blk_lower, blk_prev_lower, blk_seam, blk_tmp;
     std::vector<int> perm;
@@ -137,7 +139,16 @@ ZonalPreconditioner::ZonalPreconditioner(
     schur_perm_.assign(scale_offset_[usz(T_ + 1)], 0);
     layout_tail();
 
-    const int nthreads = SpectralTransform::active_team_size(T_);
+    // Every buffer is sized here: an exception must not leave the parallel region below. Each
+    // worker needs one dense double-precision block of the largest m, so large grids use fewer
+    // workers.
+    const std::size_t dim_max = usz(B_) * usz(n_schur_);
+    const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
+    const std::size_t max_workers =
+        std::max<std::size_t>(1, kMaxBuildScratchBytes / std::max<std::size_t>(1, dense_max * sizeof(double)));
+    const int nthreads = static_cast<int>(
+        std::min<std::size_t>(max_workers, usz(SpectralTransform::active_team_size(T_)))
+    );
     SpectralTransform::TeamScratchLease lease(spec, nthreads);
     std::vector<BuildScratch> scratch(usz(nthreads));
     const std::size_t ld = usz(split_ld(T_));
@@ -156,6 +167,9 @@ ZonalPreconditioner::ZonalPreconditioner(
         sc.work.resize(std::max(4 * ld, 4 * usz(split_ld(2 * B_))));
         sc.coef.resize(usz(K_) * usz(K_));
         sc.perm.resize(usz(std::max(T_, 2 * B_)));
+        sc.dense.reserve(dense_max);
+        sc.row_scale.reserve(dim_max);
+        sc.col_scale.reserve(dim_max);
         for (auto* v : {&sc.blk_diag, &sc.blk_upper, &sc.blk_lower, &sc.blk_prev_lower,
                         &sc.blk_seam, &sc.blk_tmp}) {
             v->resize(blk);
@@ -563,7 +577,7 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
         }
     }
     for (double& v : sc.row_scale) v = (v > 0.0) ? 1.0 / v : 1.0;
-    sc.dense_f.assign(sc.dense.size(), 0.0f);
+    float* lu = schur_lu_.data() + schur_offset_[usz(m)];  // zero-initialized, padding stays zero
     for (std::size_t j = 0; j < usz(dim); ++j) {
         const double* re = sc.dense.data() + 2 * j * lds;
         const double* im = re + lds;
@@ -573,7 +587,7 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
         }
         const double scale = (peak > 0.0) ? 1.0 / peak : 1.0;
         sc.col_scale[j] = scale;
-        float* dst = sc.dense_f.data() + 2 * j * lds;
+        float* dst = lu + 2 * j * lds;
         for (std::size_t i = 0; i < usz(dim); ++i) {
             dst[i] = static_cast<float>(re[i] * sc.row_scale[i] * scale);
             dst[lds + i] = static_cast<float>(im[i] * sc.row_scale[i] * scale);
@@ -584,8 +598,6 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
         schur_row_[scale_off + i] = static_cast<float>(sc.row_scale[i]);
         schur_col_[scale_off + i] = static_cast<float>(sc.col_scale[i]);
     }
-    float* lu = schur_lu_.data() + schur_offset_[usz(m)];
-    std::copy(sc.dense_f.begin(), sc.dense_f.end(), lu);
     split_lu_factor(dim, lu, lds, schur_perm_.data() + scale_off);
 }
 
@@ -658,17 +670,29 @@ void ZonalPreconditioner::apply(int m, const double* r, double* z, float* scratc
     float* pi = take(2 * ld);
     float* tmp = take(2 * ld);
 
+    // Narrow r / 2^e with 2^e close to max|r|, so that the magnitude of r does not matter
+    double peak = 0.0;
+    for (int f = 0; f <= 3 * K; ++f) {
+        const double* src = r + usz(f) * nmodes + ridx;
+        for (int i = 0; i < 2 * Nm; ++i) peak = std::max(peak, std::abs(src[i]));
+    }
+    int exponent = 0;
+    if (std::isfinite(peak)) std::frexp(peak, &exponent);
+    exponent = std::clamp(exponent, -1000, 1000);
+    const double shrink = std::ldexp(1.0, -exponent);
+    const double grow = std::ldexp(1.0, exponent);
+
     const auto load = [&](const double* src, float* dst) noexcept {
         for (int i = 0; i < Nm; ++i) {
-            dst[i] = static_cast<float>(src[2 * i]);
-            dst[ld_i + i] = static_cast<float>(src[2 * i + 1]);
+            dst[i] = static_cast<float>(src[2 * i] * shrink);
+            dst[ld_i + i] = static_cast<float>(src[2 * i + 1] * shrink);
         }
         for (int i = Nm; i < ld_i; ++i) dst[i] = dst[ld_i + i] = 0.0f;
     };
     const auto save = [&](const float* src, double* dst) noexcept {
         for (int i = 0; i < Nm; ++i) {
-            dst[2 * i] = src[i];
-            dst[2 * i + 1] = src[ld_i + i];
+            dst[2 * i] = grow * src[i];
+            dst[2 * i + 1] = grow * src[ld_i + i];
         }
     };
     for (int k = 0; k < K; ++k) {

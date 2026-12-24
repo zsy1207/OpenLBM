@@ -1145,6 +1145,43 @@ void verify_growth_failure_recovery(
     CHECK(injected_failures == expected_allocs);
 }
 
+// Every allocation failure during set_basic_state() must surface as bad_alloc and keep the old state.
+void verify_set_basic_state_failure_recovery(
+    const openlbm::Grid& grid,
+    openlbm::LinearOperator& op,
+    const openlbm::BasicState& bs_old,
+    const openlbm::BasicState& bs_new,
+    const openlbm::Forcing& f
+) {
+    using namespace openlbm;
+    omp_set_num_threads(2);
+    State z_ref(grid);
+    State z(grid);
+    op.set_basic_state(bs_old);
+    op.apply_preconditioner(f, z_ref);
+    bool completed = false;
+    for (std::size_t fail_at = 1; fail_at <= 400 && !completed; ++fail_at) {
+        bool caught_bad_alloc = false;
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_fail_on_alloc.store(fail_at, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+        try {
+            op.set_basic_state(bs_new);
+        } catch (const std::bad_alloc&) {
+            caught_bad_alloc = true;
+        }
+        g_track_allocs.store(false, std::memory_order_relaxed);
+        g_fail_on_alloc.store(0, std::memory_order_relaxed);
+        if (caught_bad_alloc) {
+            op.apply_preconditioner(f, z);
+            CHECK(states_equal(z, z_ref));
+        } else {
+            completed = true;
+        }
+    }
+    CHECK(completed);
+}
+
 }  // namespace
 
 void* operator new(std::size_t sz) { return tracked_alloc(sz); }
@@ -1234,6 +1271,8 @@ int main() {
 
     // Zonal-jet: 1 threads vector + 2 * 5 per-thread vectors (incl. the zonal scratch) = 11 allocations
     verify_growth_failure_recovery(grid, op, bs_zonal, f, 11, zonal_per_thread_bytes);
+
+    verify_set_basic_state_failure_recovery(grid, op, make_zonal_jet(grid, spec, 20.0), bs_zonal, f);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
