@@ -8,7 +8,7 @@ workers so Python/NumPy OpenBLAS scratch buffers do not inflate OpenLBM RSS):
      multi-threaded BLAS) to calibrate host GFLOP/s for legacy `ln_solver2.2`.
   3. OpenLBM steady-state matrix-free Krylov solve (T21L20 & T42L20 across
      rest, zonal_jet, and 3d basic states). Hard-fails if any case does not
-     converge to rel_residual < 1e-8.
+     converge to an unscaled physical relative residual < 1e-8.
   4. OpenLBM semi-implicit time integration throughput.
   5. OpenMP thread scaling (1 vs 2 vs 4 threads).
   6. NetCDF4 and GRIB2 I/O throughput at T42L20.
@@ -50,6 +50,9 @@ from legacy_baseline import (
 )
 from synthetic_atmosphere import make_gill_heating, make_zonal_basic_state
 
+# Match the Euclidean residual used by NumPy's dense reference and the
+# historical benchmarks for both physical and gauge-pinned equations.
+BENCHMARK_RESIDUAL_NORM = "unscaled"
 REQUIRED_REL_RESIDUAL = 1e-8
 
 
@@ -132,6 +135,7 @@ def _worker_measure_case(
         max_iter=max_iter,
         restart=restart,
         solver=SolverType.GMRES,
+        residual_norm=BENCHMARK_RESIDUAL_NORM,
     )
     steady_wall_sec = time.perf_counter() - t_s0
     s_info = res_steady["info"]
@@ -180,6 +184,7 @@ def _worker_measure_case(
             "converged": bool(s_info.converged),
             "iterations": int(s_info.iterations),
             "matvecs": int(s_info.matvecs),
+            "residual_norm": s_info.residual_norm,
             "rel_residual": float(s_info.rel_residual),
             "pinned_converged": s_info.pinned_converged,
             "pinned_rel_residual": s_info.pinned_rel_residual,
@@ -208,7 +213,8 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
     # 1. OpenLBM matrix-free steady solve (L(x) + f = 0)
     t0 = time.perf_counter()
     x_openlbm, s_info = model.solve_steady_spec(
-        f_spec, tol=1e-10, max_iter=500, restart=60, solver=SolverType.GMRES
+        f_spec, tol=1e-10, max_iter=500, restart=60, solver=SolverType.GMRES,
+        residual_norm=BENCHMARK_RESIDUAL_NORM,
     )
     openlbm_sec = time.perf_counter() - t0
     openlbm_handle_mib = model.memory_bytes / (1024.0 * 1024.0)
@@ -250,8 +256,11 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
         "dense_matrix_mib": dense_matrix_mib,
         "openlbm_handle_mib": openlbm_handle_mib,
         "openlbm_steady_sec": openlbm_sec,
+        "residual_norm": s_info.residual_norm,
         "openlbm_converged": bool(s_info.converged),
         "openlbm_rel_residual": float(s_info.rel_residual),
+        "openlbm_pinned_converged": s_info.pinned_converged,
+        "openlbm_pinned_rel_residual": s_info.pinned_rel_residual,
         "openlbm_iterations": int(s_info.iterations),
         "dense_assembly_sec": assembly_sec,
         "dense_dgesv_sec": dgesv_sec,
@@ -512,6 +521,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
                 "matvec_ms": r["matvec_ms"],
                 "steady_wall_sec": r["steady"]["wall_sec"],
                 "steady_converged": r["steady"]["converged"],
+                "residual_norm": r["steady"]["residual_norm"],
                 "steady_rel_residual": r["steady"]["rel_residual"],
                 "integrate_ms_per_step": r["integrate"]["ms_per_step"],
             }
@@ -566,6 +576,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
             "resolution": res_key,
             "basic_state": res["basic_state"],
             "converged_strict": conv_ok,
+            "residual_norm": res["steady"]["residual_norm"],
             "rel_residual": res["steady"]["rel_residual"],
             "legacy_matrix_mib": proj["dense_matrix_mib"],
             "legacy_matrix_gb": proj["dense_matrix_gb"],
@@ -613,6 +624,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
         f"{host['mem_total_gib']} GiB RAM)"
     )
     print(f"Live LAPACK DGESV peak throughput on host: {peak_gflops:.2f} GFLOP/s")
+    print(f"Steady convergence uses the {BENCHMARK_RESIDUAL_NORM} physical residual.")
     print("=" * 98)
     print(
         f"{'Case':<18} {'Conv':>5} {'Steady(s)':>10} {'Iters':>6} {'RelRes':>10} "

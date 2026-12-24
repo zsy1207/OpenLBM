@@ -80,31 +80,51 @@ def test_steady_solver_residual_rest_basic_state(solver: SolverType) -> None:
         assert true_rel_res < 1e-6, f"Independent residual check failed: {true_rel_res:.3e}"
 
 
+def _steady_residual_norms(
+    model: DryLBM, x: np.ndarray, forcing: np.ndarray, residual_norm: str
+) -> tuple[float, float]:
+    """Recompute physical residuals with hypot to avoid squaring extreme amplitudes."""
+    residual = model.apply_operator(x) + forcing
+    if residual_norm == "energy_scaled":
+        weights = _build_equation_scale_weights(model)
+        residual = weights * residual
+        forcing = weights * forcing
+    absolute = math.hypot(*residual)
+    return absolute, absolute / math.hypot(*forcing)
+
+
 @pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+@pytest.mark.parametrize("residual_norm", ["energy_scaled", "unscaled"])
 @pytest.mark.parametrize("amplitude", [1e-310, 1e-200, 1.6e-162, 1e180])
-def test_extreme_finite_forcing_norm(solver: SolverType, amplitude: float) -> None:
-    """Squaring the forcing under/overflows, but the solution is representable."""
+def test_extreme_finite_forcing_norm(solver: SolverType, residual_norm: str, amplitude: float) -> None:
+    """At 1e-310 even the reciprocal norm overflows, while the solution is representable."""
     with DryLBM(3, 2, newtonian_T=np.full(2, 1e-5)) as m:
         f = np.zeros(m.state_size)
         index = 2 * m.nlev * m.nmodes  # uniform temperature, pure Newtonian damping
         f[index] = amplitude
-        x, info = m.solve_steady_spec(f, solver=solver)
-        assert info.converged and info.iterations > 0
+        x, info = m.solve_steady_spec(f, solver=solver, residual_norm=residual_norm)
+        assert info.residual_norm == residual_norm
+        assert info.converged and info.pinned_converged and info.iterations > 0
         assert x[index] == pytest.approx(amplitude / 1e-5, rel=1e-12, abs=0)
-        relative = np.linalg.norm((m.apply_operator(x) + f) / amplitude)
+        absolute, relative = _steady_residual_norms(m, x, f, residual_norm)
         assert relative < 1e-12
+        assert info.abs_residual == pytest.approx(absolute, rel=1e-12, abs=0)
         assert info.rel_residual == pytest.approx(relative, rel=1e-12, abs=0)
 
 
-def test_gmres_reuses_final_residual() -> None:
+@pytest.mark.parametrize("residual_norm", ["energy_scaled", "unscaled"])
+def test_gmres_reuses_final_residual(residual_norm: str) -> None:
     """A one-column solve needs one Arnoldi product and one true residual."""
     with DryLBM(7, 5) as model:
         forcing = model.state_grid_to_spec(T=make_gill_heating(model.lat, model.lon, model.sigma))
-        x, info = model.solve_steady_spec(forcing, tol=1e-9)
+        x, info = model.solve_steady_spec(forcing, tol=1e-9, residual_norm=residual_norm)
+        assert info.residual_norm == residual_norm
         assert info.converged and info.pinned_converged
         assert info.iterations == 1 and info.matvecs == 2
-        residual = np.linalg.norm(model.apply_operator(x) + forcing)
-        assert info.abs_residual == pytest.approx(residual, rel=1e-12, abs=0)
+        absolute, relative = _steady_residual_norms(model, x, forcing, residual_norm)
+        assert relative <= 1e-9
+        assert info.abs_residual == pytest.approx(absolute, rel=1e-12, abs=0)
+        assert info.rel_residual == pytest.approx(relative, rel=1e-12, abs=0)
 
 
 @pytest.mark.parametrize(("u_jet_ms", "tol"), [(0.25, 1e-2), (5.0, 1e-1)])

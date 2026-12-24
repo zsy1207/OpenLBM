@@ -94,7 +94,10 @@ def test_live_dense_reference() -> None:
     """The physical operator has a zero column for constant log-pressure."""
     _, driver = _import_benchmark_modules()
     result = driver._worker_head_to_head(5, 3, "zonal_jet")
+    assert result["residual_norm"] == "unscaled"
     assert result["openlbm_converged"]
+    assert result["openlbm_pinned_converged"]
+    assert result["openlbm_pinned_rel_residual"] < 1e-10
     assert result["dgesv_rel_residual"] < 1e-10
     assert result["openlbm_rel_residual"] < 1e-10
     assert result["solution_rel_diff"] < 1e-7
@@ -108,6 +111,7 @@ def test_live_3d_physical_and_pinned_residuals(pi_damping: float) -> None:
     )
     assert result["pi_damping"] == pi_damping
     steady = result["steady"]
+    assert steady["residual_norm"] == "unscaled"
     assert steady["pinned_converged"] and steady["pinned_rel_residual"] < 1e-9
     assert result["integrate"]["converged"]
     if pi_damping == 0.0:
