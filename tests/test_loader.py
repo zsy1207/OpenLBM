@@ -141,6 +141,7 @@ def test_find_library_scikit_build_editable_redirect_and_platlib_fallback(
     assert core.find_library() == installed_so
 
 
+
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_find_library_env_override(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str

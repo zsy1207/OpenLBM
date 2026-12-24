@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings to the C++20 ``libopenlbm.so`` shared library."""
+"""Low-level ctypes bindings to the C++20 OpenLBM shared library."""
 
 from __future__ import annotations
 
@@ -63,11 +63,18 @@ class OpenLBMSolveInfo(ctypes.Structure):
     ]
 
 
-def _platform_library_names() -> tuple[str, ...]:
-    """Return candidate shared-library filenames for the current platform."""
-    if sys.platform == "win32":
+def _is_windows(platform: str | None = None) -> bool:
+    """Return True when targeting Windows."""
+    plat = sys.platform if platform is None else platform
+    return plat == "win32"
+
+
+def _library_filenames(platform: str | None = None) -> tuple[str, ...]:
+    """Map ``sys.platform`` to platform-specific OpenLBM shared-library filenames."""
+    plat = sys.platform if platform is None else platform
+    if _is_windows(plat):
         return ("openlbm.dll", "libopenlbm.dll")
-    if sys.platform == "darwin":
+    if plat == "darwin":
         return ("libopenlbm.dylib",)
     return ("libopenlbm.so",)
 
@@ -81,7 +88,7 @@ def find_library() -> Path:
             return p
         raise FileNotFoundError(f"OPENLBM_LIB points to non-existent file: {p}")
 
-    lib_names = _platform_library_names()
+    lib_names = _library_filenames()
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent.parent
 
@@ -128,7 +135,7 @@ def find_library() -> Path:
             return path
 
     system_candidates: list[Path] = []
-    if sys.platform != "win32":
+    if not _is_windows():
         system_candidates = [
             Path("/usr/local/lib") / name for name in lib_names
         ] + [
@@ -137,6 +144,7 @@ def find_library() -> Path:
     for path in system_candidates:
         if path.exists():
             return path
+
     found = ctypes.util.find_library("openlbm")
     if found:
         return Path(found)
@@ -161,7 +169,7 @@ def load_library(
     """
     path = Path(lib_path) if lib_path is not None else find_library()
     dll_dir_handle = None
-    if sys.platform == "win32":
+    if _is_windows():
         add_dll_directory = getattr(os, "add_dll_directory", None)
         if add_dll_directory is not None:
             parent_dir = path.resolve().parent
