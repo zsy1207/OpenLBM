@@ -34,8 +34,11 @@ from typing import Any
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+BENCHMARKS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BENCHMARKS_DIR.parent
 PYTHON_DIR = REPO_ROOT / "python"
+if str(BENCHMARKS_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCHMARKS_DIR))
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
@@ -45,39 +48,16 @@ from legacy_baseline import (
     project_legacy_dgesv,
     run_dense_lu_probe,
 )
+from synthetic_atmosphere import make_gill_heating, make_zonal_basic_state
 
 REQUIRED_REL_RESIDUAL = 1e-8
-
-
-def _make_gill_forcing(lat: np.ndarray, lon: np.ndarray, sigma: np.ndarray) -> np.ndarray:
-    dlon = ((lon - 120.0 + 180.0) % 360.0) - 180.0
-    horiz = np.exp(-0.5 * (lat[:, None] / 10.0) ** 2 - 0.5 * (dlon[None, :] / 25.0) ** 2)
-    vert = np.sin(np.pi * np.clip(sigma, 0.0, 1.0))
-    return np.ascontiguousarray(
-        (2.0 / 86400.0) * vert[:, None, None] * horiz[None, :, :], dtype=np.float64
-    )
-
-
-def _make_zonal_jet(lat: np.ndarray, lon: np.ndarray, sigma: np.ndarray) -> dict[str, np.ndarray]:
-    nlev, nlat, nlon = len(sigma), len(lat), len(lon)
-    lat_rad = np.deg2rad(lat)
-    vert_jet = np.exp(-0.5 * ((sigma - 0.25) / 0.18) ** 2)
-    lat_jet = np.sin(2.0 * lat_rad) ** 2
-    u_2d = 20.0 * vert_jet[:, None] * lat_jet[None, :]
-    u = np.broadcast_to(u_2d[:, :, None], (nlev, nlat, nlon)).copy()
-    v = np.zeros((nlev, nlat, nlon), dtype=np.float64)
-    t_vert = 288.0 * (np.clip(sigma, 0.01, 1.0) ** 0.19)
-    T_2d = t_vert[:, None] - 20.0 * (np.sin(lat_rad) ** 2)[None, :]
-    T = np.broadcast_to(T_2d[:, :, None], (nlev, nlat, nlon)).copy()
-    ps = np.full((nlat, nlon), 101325.0, dtype=np.float64)
-    return {"u": u, "v": v, "T": T, "ps": ps}
 
 
 def _make_3d_basic_state(
     lat: np.ndarray, lon: np.ndarray, sigma: np.ndarray
 ) -> dict[str, np.ndarray]:
     """Zonal jet + stationary planetary wave (wavenumbers 1 & 2) 3D basic state."""
-    bs = _make_zonal_jet(lat, lon, sigma)
+    bs = make_zonal_basic_state(lat, lon, sigma, u_jet_ms=20.0)
     lat_rad = np.deg2rad(lat)
     lon_rad = np.deg2rad(lon)
     vert = np.exp(-0.5 * ((sigma - 0.3) / 0.22) ** 2)
@@ -102,7 +82,9 @@ def _make_3d_basic_state(
 
 def _apply_basic_state(model: Any, mode: str) -> None:
     if mode == "zonal_jet":
-        model.set_basic_state(**_make_zonal_jet(model.lat, model.lon, model.sigma))
+        model.set_basic_state(
+            **make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        )
     elif mode == "3d":
         model.set_basic_state(**_make_3d_basic_state(model.lat, model.lon, model.sigma))
     else:
@@ -130,7 +112,7 @@ def _worker_measure_case(
     _apply_basic_state(model, basic_state_mode)
     t_init = time.perf_counter() - t_init0
 
-    Q = _make_gill_forcing(model.lat, model.lon, model.sigma)
+    Q = make_gill_heating(model.lat, model.lon, model.sigma)
     f_spec = model.state_grid_to_spec(T=Q)
 
     # Measure single operator matvec timing (average of 10 calls after warmup)
@@ -216,7 +198,7 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
     model = DryLBM(truncation=truncation, nlev=nlev)
     _apply_basic_state(model, basic_state_mode)
     N = model.state_size
-    Q = _make_gill_forcing(model.lat, model.lon, model.sigma)
+    Q = make_gill_heating(model.lat, model.lon, model.sigma)
     f_spec = model.state_grid_to_spec(T=Q)
 
     # 1. OpenLBM matrix-free steady solve (L(x) + f = 0)
@@ -277,7 +259,7 @@ def _worker_io_benchmark(truncation: int, nlev: int) -> dict[str, Any]:
     from openlbm.io import read_grib, read_netcdf, write_grib, write_netcdf
 
     model = DryLBM(truncation=truncation, nlev=nlev)
-    bs = _make_zonal_jet(model.lat, model.lon, model.sigma)
+    bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
     fields = {
         "u": bs["u"],
         "v": bs["v"],
