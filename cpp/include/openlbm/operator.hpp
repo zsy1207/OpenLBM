@@ -142,7 +142,11 @@ private:
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
 
-    // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
+    // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec).
+    // Aligns data() to a 64-byte cache line plus a caller-supplied relative offset.
+    // Note: because each PaddedBuffer owns an independently allocated std::vector, relative
+    // stagger offsets are best-effort and do not guarantee cross-array L1d cache-set separation;
+    // inter-level 4 KiB aliasing within each 3D buffer is eliminated by level_stride.
     struct PaddedBuffer {
         std::vector<double> storage;
         std::size_t offset = 0;
@@ -168,7 +172,10 @@ private:
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
         PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
-        // Cached padded 3D basic-state buffers (re-packed on set_basic_state())
+        // Cached padded 3D basic-state buffers (re-packed on set_basic_state()).
+        // Adds (8 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
+        // non-rest working set (e.g. +712,288 B at T21L5, +2,727,520 B at T42L5), all
+        // accounted for in LinearOperator::memory_bytes().
         PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
         PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
         std::vector<double> dpi_dt_grid;

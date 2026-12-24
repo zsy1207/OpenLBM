@@ -195,8 +195,10 @@ void LinearOperator::ensure_apply_workspace() const {
     const std::size_t n3d_half = (K + 1) * level_stride;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
 
-    // Stagger each 3D buffer's 64-byte-aligned base address across distinct L1d cache sets
-    // (3 sets = 24 doubles apart, coprime to 64 sets) to eliminate same-level set conflicts.
+    // Best-effort relative base offset (3 cache lines = 24 doubles apart, coprime to 64 sets)
+    // to reduce same-level conflicts when large allocations share a common page offset (e.g. mmap).
+    // Does not guarantee cache-set separation across independently heap-allocated buffers;
+    // inter-level 4 KiB aliasing within each 3D array is broken by level_stride above.
     auto stagger = [](std::size_t idx) noexcept -> std::size_t {
         return ((idx * 3u) % 64u) * 8u;
     };
