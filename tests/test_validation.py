@@ -428,7 +428,122 @@ def test_cli_integrate_rejects_invalid_dt(tmp_path: Path, bad_dt: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. NetCDF4 & xarray coordinate and field dimensionality validation
+# 6. Signed 32-bit integer validation for solver and integrator parameters
+# ---------------------------------------------------------------------------
+
+INVALID_C_INT_PARAMS = [2**31, 2**32, 2**32 + 1, -1, True, False, 1.5]
+INVALID_CLI_POSITIVE_INTS = ["2147483648", "4294967296", "4294967297", "-1", "0"]
+INVALID_CLI_NONNEG_INTS = ["2147483648", "4294967296", "4294967297", "-1"]
+
+
+@pytest.mark.parametrize("param", ["max_iter", "restart"])
+@pytest.mark.parametrize("bad_val", INVALID_C_INT_PARAMS)
+def test_solve_steady_rejects_invalid_int_params(param: str, bad_val: object) -> None:
+    with DryLBM(truncation=4, nlev=2) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[0] = 1e-6
+        with pytest.raises(ValueError, match=param):
+            model.solve_steady_spec(f_spec, **{param: bad_val})
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        with pytest.raises(ValueError, match=param):
+            model.solve_steady(forcing_T=Q, **{param: bad_val})
+
+
+@pytest.mark.parametrize("bad_val", INVALID_C_INT_PARAMS)
+def test_integrate_rejects_invalid_nsteps(bad_val: object) -> None:
+    with DryLBM(truncation=4, nlev=2) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[0] = 1e-6
+        with pytest.raises(ValueError, match="nsteps"):
+            model.integrate_spec(f_spec=f_spec, dt=600.0, nsteps=bad_val)
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        with pytest.raises(ValueError, match="nsteps"):
+            model.integrate(forcing_T=Q, dt=600.0, nsteps=bad_val)
+
+
+def test_integrate_grid_allows_zero_nsteps() -> None:
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        res = model.integrate(forcing_T=Q, dt=600.0, nsteps=0)
+        assert res["info"].iterations == 0
+        assert np.all(res["T"] == 0.0)
+
+
+@pytest.mark.parametrize("flag", ["--max-iter", "--restart"])
+@pytest.mark.parametrize("bad_val", INVALID_CLI_POSITIVE_INTS)
+def test_cli_solve_rejects_invalid_int_params(tmp_path: Path, flag: str, bad_val: str) -> None:
+    cli = shutil.which("openlbm")
+    assert cli is not None, "openlbm CLI script not found on PATH"
+
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_path / "forcing.nc"
+        out_nc = tmp_path / "out.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    flag_args = [f"{flag}={bad_val}"] if bad_val.startswith("-") else [flag, bad_val]
+    proc = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "4",
+            "-L",
+            "2",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_nc),
+            *flag_args,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0, f"Expected non-zero exit for {flag} {bad_val}, got 0: {proc.stdout}"
+    assert "integer in" in proc.stderr.lower()
+    assert not out_nc.exists(), f"Output file must not be written when {flag} is invalid"
+
+
+@pytest.mark.parametrize("bad_val", INVALID_CLI_NONNEG_INTS)
+def test_cli_integrate_rejects_invalid_nsteps(tmp_path: Path, bad_val: str) -> None:
+    cli = shutil.which("openlbm")
+    assert cli is not None, "openlbm CLI script not found on PATH"
+
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_path / "forcing.nc"
+        out_nc = tmp_path / "out.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    flag_args = [f"--nsteps={bad_val}"] if bad_val.startswith("-") else ["--nsteps", bad_val]
+    proc = subprocess.run(
+        [
+            cli,
+            "integrate",
+            "-T",
+            "4",
+            "-L",
+            "2",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_nc),
+            "--dt",
+            "600",
+            *flag_args,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0, f"Expected non-zero exit for --nsteps {bad_val}, got 0: {proc.stdout}"
+    assert "integer in" in proc.stderr.lower()
+    assert not out_nc.exists(), "Output file must not be written when --nsteps is invalid"
+
+
+# ---------------------------------------------------------------------------
+# 7. NetCDF4 & xarray coordinate and field dimensionality validation
 # ---------------------------------------------------------------------------
 
 
@@ -609,4 +724,3 @@ def test_cli_solve_handles_malformed_netcdf_cleanly(
     assert "openlbm: error:" in proc.stderr
     assert "Traceback" not in proc.stderr
     assert not out_nc.exists()
-
