@@ -2,6 +2,8 @@
 #define OPENLBM_SPECTRAL_HPP
 
 #include <cstddef>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "openlbm/export.hpp"
@@ -18,12 +20,32 @@ namespace openlbm {
  */
 class SpectralTransform {
 public:
+    // Level-batched panel widths (bounded to avoid SIMD register spilling)
+    static constexpr int kVectorBatch = 4;
+    static constexpr int kScalarBatch = 8;
+
     OPENLBM_API explicit SpectralTransform(const Grid& grid);
 
     // 2D scalar transforms:
     //   grid[nlat * nlon] <-> spec[nmodes]
     OPENLBM_API void g2s_2d(const double* grid_in, double* spec_out) const;
     OPENLBM_API void s2g_2d(const double* spec_in, double* grid_out) const;
+
+    // Level-batched scalar transforms (single-threaded over `nlev` contiguous levels):
+    //   grid[nlev * grid_stride] <-> spec[nlev * nmodes]
+    //   If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void g2s_batch(
+        const double* grid_in,
+        double* spec_out,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
+    OPENLBM_API void s2g_batch(
+        const double* spec_in,
+        double* grid_out,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
 
     // 3D scalar transforms (OpenMP parallel across k = 0..nlev-1):
     //   grid[nlev * nlat * nlon] <-> spec[nlev * nmodes]
@@ -43,6 +65,17 @@ public:
         double* v_grid
     ) const;
 
+    // Level-batched vector synthesis (single-threaded over `nlev` contiguous levels):
+    //   If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void vordiv_to_uv_batch(
+        const double* vor_spec,
+        const double* div_spec,
+        double* u_grid,
+        double* v_grid,
+        int nlev,
+        std::size_t grid_stride = 0
+    ) const;
+
     // 3D vector synthesis (OpenMP parallel across levels)
     OPENLBM_API void vordiv_to_uv_3d(
         const double* vor_spec,
@@ -60,6 +93,18 @@ public:
         const double* B_grid,
         double* curl_spec,
         double* div_spec
+    ) const;
+
+    // Level-batched vector analysis (single-threaded over `nlev` contiguous levels).
+    // Either curl_spec or div_spec may be nullptr if not needed.
+    // If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void curl_div_batch(
+        const double* A_grid,
+        const double* B_grid,
+        double* curl_spec,
+        double* div_spec,
+        int nlev,
+        std::size_t grid_stride = 0
     ) const;
 
     // 2D/3D (u, v) -> (vor, div) convenience wrappers
@@ -84,13 +129,13 @@ public:
     // where Nm = T - m + 1. M_out must have size Nm * Nm.
     OPENLBM_API void zonal_projection_matrix(int m, const double* g_lat, double* M_out) const;
 
-    // Pre-size the calling thread's thread-local scratch buffers for this transform's shape.
-    // Useful inside OpenMP parallel regions before entering worksharing loops so any
-    // std::bad_alloc can be caught on the worker thread and rethrown on the caller.
-    OPENLBM_API void reserve_thread_scratch() const;
-
     // Approximate heap memory footprint in bytes
     OPENLBM_API std::size_t memory_bytes() const noexcept;
+
+    // Ensure at least `nthreads` reusable scratch slots are preallocated so
+    // warmed OpenMP parallel regions perform zero heap allocations.
+    // Thread-safe for concurrent const callers and transactional on std::bad_alloc.
+    OPENLBM_API void ensure_scratch_capacity(int nthreads) const;
 
 private:
     const Grid& grid_;
@@ -128,17 +173,65 @@ private:
     std::vector<double> w_vec_nh_;     // 0.5 * weights[jn] / (a * cos(lat[jn]))
     std::vector<double> inv_a_cos_nh_; // 1 / (a * cos(lat[jn]))
 
-    // Thread-local scratch buffers (zero heap allocations in steady-state hot loops,
-    // safe for concurrent calls on a shared const SpectralTransform across OS threads)
+    static constexpr std::size_t kDefaultMaxPooledScratches = 16;
+
+    // Caller-exclusive reusable scratch buffers (zero heap allocations in warmed hot loops,
+    // safe for concurrent calls on a shared const SpectralTransform across OS threads).
+    // sA_*, aA_*, sB_*, aB_* each hold kVectorBatch * ((T+1) * nh + 8) doubles:
+    //   - 2D methods use slot 0
+    //   - vector batched methods store field A in sA_*/aA_* and field B in sB_*/aB_* (up to 4 levels)
+    //   - scalar batched methods store levels 0..3 in sA_*/aA_* and levels 4..7 in sB_*/aB_* (up to 8 levels)
     struct ThreadScratch {
-        std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
-        std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
+        std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [kVectorBatch * ((T+1) * nh + 8)]
+        std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [kVectorBatch * ((T+1) * nh + 8)]
         std::vector<double> fft_buf0_re, fft_buf0_im;    // [nlon * kFftBatch]
         std::vector<double> fft_buf1_re, fft_buf1_im;    // [nlon * kFftBatch]
         std::vector<double> g_sym, g_asym;               // [nh]
+        std::vector<double> c_pack;                      // [8 * ((T+2)/2 + 1) * kVectorBatch]
+
+        std::size_t memory_bytes() const noexcept;
     };
 
-    ThreadScratch& get_scratch() const;
+    class ScratchLease {
+    public:
+        ScratchLease(
+            const SpectralTransform& st,
+            std::unique_ptr<ThreadScratch> scratch,
+            std::size_t bytes
+        ) noexcept
+            : st_(st), scratch_(std::move(scratch)), bytes_(bytes) {}
+
+        ScratchLease(ScratchLease&& other) noexcept
+            : st_(other.st_), scratch_(std::move(other.scratch_)), bytes_(other.bytes_) {
+            other.bytes_ = 0;
+        }
+
+        ~ScratchLease() noexcept {
+            if (scratch_) {
+                st_.release_scratch(std::move(scratch_), bytes_);
+            }
+        }
+
+        ScratchLease(const ScratchLease&) = delete;
+        ScratchLease& operator=(const ScratchLease&) = delete;
+        ScratchLease& operator=(ScratchLease&&) = delete;
+
+        ThreadScratch& get() noexcept { return *scratch_; }
+
+    private:
+        const SpectralTransform& st_;
+        std::unique_ptr<ThreadScratch> scratch_;
+        std::size_t bytes_ = 0;
+    };
+
+    mutable std::mutex scratch_pool_mutex_;
+    mutable std::vector<std::unique_ptr<ThreadScratch>> scratch_pool_;
+    mutable std::size_t leased_scratch_count_ = 0;
+    mutable std::size_t leased_scratch_bytes_ = 0;
+
+    void init_scratch(ThreadScratch& sc) const;
+    ScratchLease lease_scratch() const;
+    void release_scratch(std::unique_ptr<ThreadScratch> scratch, std::size_t bytes) const noexcept;
 
     // Batched Stockham auto-sort mixed radix-4 / radix-2 FFT helpers across hemisphere pairs
     template <bool Inverse, int B>

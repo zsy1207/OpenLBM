@@ -751,8 +751,9 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
 
     # Pre-create the worker pool before capping RLIMIT_AS so thread stack mmap succeeds.
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        # Warm both worker threads.
-        f_warm = [pool.submit(lambda: None) for _ in range(2)]
+        # Warm both worker threads concurrently so both OS threads exist before RLIMIT_AS.
+        warm_barrier = threading.Barrier(2, timeout=5.0)
+        f_warm = [pool.submit(warm_barrier.wait) for _ in range(2)]
         for f in f_warm:
             f.result()
 
@@ -784,6 +785,7 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
 """
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
+    env["MALLOC_ARENA_MAX"] = "1"
     proc = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
@@ -849,11 +851,12 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
 def test_spectral_scratch_allocation_failure_and_retry() -> None:
-    """Mid-growth std::bad_alloc in SpectralTransform::ThreadScratch recovers cleanly on retry."""
+    """Concurrent leased SpectralTransform::ThreadScratch bad_alloc recovers with exact memory accounting."""
     script = r"""
 import concurrent.futures
 import ctypes
 import resource
+import threading
 import numpy as np
 from openlbm import DryLBM
 
@@ -869,50 +872,73 @@ def current_vmsize_bytes() -> int:
 rng = np.random.default_rng(271)
 soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
-with DryLBM(truncation=5, nlev=1, num_threads=1) as small_sp, \
-     DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_a, \
+with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_a, \
      DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_b:
-    g_small = rng.standard_normal((small_sp.nlat, small_sp.nlon))
-    assert np.all(np.isfinite(small_sp.grid_to_spec_2d(g_small)))
-
     g_large = np.ascontiguousarray(
         rng.standard_normal((spec_a.nlat, spec_a.nlon)), dtype=np.float64
     )
-    sp_tmp = np.empty(spec_a.nmodes, dtype=np.float64)
+    sp_ref = spec_a.grid_to_spec_2d(g_large)
+    assert np.all(np.isfinite(sp_ref))
+    mem_before = spec_a.memory_bytes
+
+    sp_tmp1 = np.empty(spec_a.nmodes, dtype=np.float64)
+    sp_tmp2 = np.empty(spec_a.nmodes, dtype=np.float64)
     g_ptr = g_large.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    sp_ptr = sp_tmp.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    sp1_ptr = sp_tmp1.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    sp2_ptr = sp_tmp2.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-    # Each m_nh scratch buffer is 128*512*8 = 512 KiB (8 buffers = 4 MiB).
-    # Capping AS at VmSize + 2 MiB lets sA_re grow while forcing std::bad_alloc mid-group.
-    vm = current_vmsize_bytes()
-    cap = vm + 2 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
-    try:
-        rc = spec_a._lib.openlbm_grid_to_spec_2d(spec_a._handle, g_ptr, sp_ptr)
-        err = spec_a._lib.openlbm_last_error(spec_a._handle).decode("utf-8")
-    finally:
-        resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
-    assert rc != 0, "expected std::bad_alloc under capped RLIMIT_AS for ThreadScratch"
-    assert "bad_alloc" in err, f"unexpected error: {err}"
+    # SpectralTransform pre-seeds 1 ThreadScratch (~16 MiB at T127/1024x2048).
+    # Two concurrent callers force a second ThreadScratch allocation which fails under +2 MiB.
+    barrier = threading.Barrier(2, timeout=5.0)
 
-    # Retry on the SAME handle
+    def caller(sp_ptr, reps: int) -> list[tuple[int, str]]:
+        barrier.wait()
+        out = []
+        for _ in range(reps):
+            rc = spec_a._lib.openlbm_grid_to_spec_2d(spec_a._handle, g_ptr, sp_ptr)
+            err = spec_a._lib.openlbm_last_error(spec_a._handle).decode("utf-8")
+            out.append((rc, err))
+        return out
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        warm_barrier = threading.Barrier(2, timeout=5.0)
+        for f in [pool.submit(warm_barrier.wait) for _ in range(2)]:
+            f.result()
+
+        vm = current_vmsize_bytes()
+        cap = vm + 2 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+        try:
+            f1 = pool.submit(caller, sp1_ptr, 6)
+            f2 = pool.submit(caller, sp2_ptr, 6)
+            res = f1.result() + f2.result()
+        finally:
+            resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+
+    failed = [(rc, err) for rc, err in res if rc != 0]
+    assert len(failed) > 0, "expected concurrent ThreadScratch overflow std::bad_alloc under capped RLIMIT_AS"
+    assert all("bad_alloc" in err for _, err in failed), f"unexpected errors: {failed}"
+
+    # Pool and memory accounting remain intact after failed overflow allocation.
+    assert spec_a.memory_bytes == mem_before
+
+    # Retry on the SAME handle and on a DIFFERENT handle of the same shape.
     sp_same = spec_a.grid_to_spec_2d(g_large)
-    assert np.all(np.isfinite(sp_same))
-
-    # Retry on a DIFFERENT handle of the same shape
     sp_diff = spec_b.grid_to_spec_2d(g_large)
+    assert np.all(np.isfinite(sp_same))
     assert np.all(np.isfinite(sp_diff))
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        sp_ref = pool.submit(spec_a.grid_to_spec_2d, g_large).result()
     sp_norm = max(float(np.linalg.norm(sp_ref)), 1e-30)
     assert float(np.linalg.norm(sp_same - sp_ref)) / sp_norm < 1e-12
     assert float(np.linalg.norm(sp_diff - sp_ref)) / sp_norm < 1e-12
 """
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
+    env["MALLOC_ARENA_MAX"] = "1"
     proc = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert proc.returncode == 0, (
@@ -1058,5 +1084,238 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
         f"Handle-validity subprocess failed (rc={proc.returncode})\n"
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
+
+
+def test_warmed_3d_apply_zero_alloc_and_tile_scratch_oom_retry(tmp_path: pathlib.Path) -> None:
+    """Warmed 3D apply() performs zero heap allocations and grows tile scratch transactionally on OOM."""
+    cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    if cxx is None:
+        pytest.skip("No C++ compiler found on PATH")
+
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    include_dir = repo_root / "cpp" / "include"
+    lib_path = find_library().resolve()
+
+    cpp_src = tmp_path / "tile_scratch_zero_alloc_oom_test.cpp"
+    exe_path = tmp_path / "tile_scratch_zero_alloc_oom_test"
+    cpp_src.write_text(
+        r"""
+#include "openlbm/grid.hpp"
+#include "openlbm/operator.hpp"
+#include "openlbm/spectral.hpp"
+#include "openlbm/state.hpp"
+
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <new>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace {
+std::atomic<bool> g_count_allocs{false};
+std::atomic<std::size_t> g_alloc_count{0};
+// When >= 0, fail the (g_fail_countdown == 0)-th allocation on any thread.
+std::atomic<int> g_fail_countdown{-1};
+}  // namespace
+
+void* operator new(std::size_t sz) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) {
+        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    int cur = g_fail_countdown.load(std::memory_order_relaxed);
+    while (cur >= 0) {
+        if (g_fail_countdown.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+            if (cur == 0) {
+                throw std::bad_alloc();
+            }
+            break;
+        }
+    }
+    if (sz == 0) sz = 1;
+    void* p = std::malloc(sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void* operator new[](std::size_t sz) {
+    return ::operator new(sz);
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+static bool require(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        return false;
+    }
+    return true;
+}
+
+static double rel_l2(const std::vector<double>& a, const std::vector<double>& b) {
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double d = a[i] - b[i];
+        num += d * d;
+        den += b[i] * b[i];
+    }
+    return std::sqrt(num) / std::max(1e-30, std::sqrt(den));
+}
+
+int main() {
+    using namespace openlbm;
+    bool ok = true;
+
+#ifdef _OPENMP
+    omp_set_num_threads(1);
+#endif
+
+    Config cfg = Config::make_default(15, 8);
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega,
+        cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+
+    BasicState bs;
+    bs.allocate(grid);
+    bs.is_rest = false;
+    bs.T0 = default_temperature_profile(grid.sigma);
+    bs.ps0 = grid.p_ref;
+    const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
+    for (int k = 0; k < grid.nlev; ++k) {
+        for (int j = 0; j < grid.nlat; ++j) {
+            const double c = grid.coslat[static_cast<std::size_t>(j)];
+            for (int i = 0; i < grid.nlon; ++i) {
+                const std::size_t idx =
+                    static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * grid.nlon + i;
+                bs.u[idx] = 20.0 * c * (1.0 + 0.1 * std::cos(grid.lon_rad[static_cast<std::size_t>(i)]));
+                bs.v[idx] = 2.0 * c * std::sin(grid.lon_rad[static_cast<std::size_t>(i)]);
+                bs.T[idx] = bs.T0[static_cast<std::size_t>(k)] + 5.0 * c;
+            }
+        }
+    }
+    for (std::size_t idx = 0; idx < n2d; ++idx) {
+        bs.ps[idx] = bs.ps0;
+    }
+
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs);
+
+    State x(grid), y_ref(grid), y(grid);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        x.data[i] = 1e-6 * std::sin(0.07 * static_cast<double>(i + 1));
+    }
+
+    // 1. Warmed 1-thread 3D apply() performs zero dynamic allocations.
+    op.apply(x, y_ref);
+    g_alloc_count.store(0, std::memory_order_seq_cst);
+    g_count_allocs.store(true, std::memory_order_seq_cst);
+    for (int iter = 0; iter < 5; ++iter) {
+        op.apply(x, y);
+    }
+    g_count_allocs.store(false, std::memory_order_seq_cst);
+    ok &= require(g_alloc_count.load(std::memory_order_seq_cst) == 0, "1-thread warmed apply zero allocs");
+    ok &= require(rel_l2(y.data, y_ref.data) < 1e-12, "1-thread warmed apply matches ref");
+
+    // 2. Transactional OOM rollback during SpectralTransform::ensure_scratch_capacity(16).
+    const std::size_t spec_mem_before = spec.memory_bytes();
+    bool spec_threw = false;
+    g_fail_countdown.store(3, std::memory_order_seq_cst);
+    try {
+        spec.ensure_scratch_capacity(16);
+    } catch (const std::bad_alloc&) {
+        spec_threw = true;
+    }
+    g_fail_countdown.store(-1, std::memory_order_seq_cst);
+    ok &= require(spec_threw, "ensure_scratch_capacity threw bad_alloc under fault injection");
+    ok &= require(spec.memory_bytes() == spec_mem_before, "spec.memory_bytes unchanged on transactional OOM");
+    spec.ensure_scratch_capacity(4);
+    ok &= require(spec.memory_bytes() > spec_mem_before, "spec.memory_bytes grew after retry");
+
+#ifdef _OPENMP
+    // 3. Raise thread count 1 -> 4 and inject OOM on each of the 4 tile vectors in ensure_tile_threads().
+    const std::size_t op_mem_1thr = op.memory_bytes();
+    for (int fail_idx = 0; fail_idx < 4; ++fail_idx) {
+        omp_set_num_threads(4);
+        bool threw = false;
+        g_fail_countdown.store(fail_idx, std::memory_order_seq_cst);
+        try {
+            op.apply(x, y);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        g_fail_countdown.store(-1, std::memory_order_seq_cst);
+        ok &= require(threw, "ensure_tile_threads threw bad_alloc on injected failure");
+        ok &= require(op.memory_bytes() == op_mem_1thr, "op.memory_bytes exact after transactional rollback");
+
+        // Existing 1-thread scratch must remain usable with zero allocations.
+        omp_set_num_threads(1);
+        g_alloc_count.store(0, std::memory_order_seq_cst);
+        g_count_allocs.store(true, std::memory_order_seq_cst);
+        op.apply(x, y);
+        g_count_allocs.store(false, std::memory_order_seq_cst);
+        ok &= require(g_alloc_count.load(std::memory_order_seq_cst) == 0, "post-rollback 1-thread apply zero allocs");
+        ok &= require(rel_l2(y.data, y_ref.data) < 1e-12, "post-rollback 1-thread apply matches ref");
+    }
+
+    // 4. Retry at 4 threads succeeds, accounts for all 4 tile buffers in memory_bytes(),
+    //    and subsequent warmed 4-thread apply() calls perform zero heap allocations.
+    omp_set_num_threads(4);
+    op.apply(x, y);
+    ok &= require(rel_l2(y.data, y_ref.data) < 1e-12, "4-thread retry apply matches ref");
+    const std::size_t K_sz = static_cast<std::size_t>(grid.nlev);
+    const std::size_t expected_tile_delta =
+        (4U - 1U) * (3U * K_sz + (K_sz + 1U)) * 64U * sizeof(double);
+    ok &= require(
+        op.memory_bytes() >= op_mem_1thr + expected_tile_delta,
+        "op.memory_bytes accounts for grown per-worker tile scratch"
+    );
+
+    g_alloc_count.store(0, std::memory_order_seq_cst);
+    g_count_allocs.store(true, std::memory_order_seq_cst);
+    for (int iter = 0; iter < 5; ++iter) {
+        op.apply(x, y);
+    }
+    g_count_allocs.store(false, std::memory_order_seq_cst);
+    ok &= require(g_alloc_count.load(std::memory_order_seq_cst) == 0, "4-thread warmed apply zero allocs");
+    ok &= require(rel_l2(y.data, y_ref.data) < 1e-12, "4-thread warmed apply matches ref");
+#endif
+
+    return ok ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        f"-I{include_dir}",
+        str(cpp_src),
+        str(lib_path),
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
+
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
+    assert run.returncode == 0, (
+        f"Tile-scratch zero-alloc/OOM test failed (rc={run.returncode})\n"
+        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
 
 

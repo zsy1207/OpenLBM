@@ -213,14 +213,28 @@ private:
     // Caller-exclusive reusable padded scratch workspace leased during const apply().
     struct ApplyScratch {
         std::size_t level_stride = 0;
+        std::size_t tile_threads = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
         PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
+        // Per-OpenMP-worker Phase 2 tile buffers: [tile_threads * K * kApplyTile]
+        // (and [tile_threads * (K + 1) * kApplyTile] for sigdot_p_tb).
+        std::vector<double> tile_A_p;
+        std::vector<double> tile_DA_p;
+        std::vector<double> tile_sigdot_p_tb;
+        std::vector<double> tile_omega_p;
 
-        void allocate(std::size_t n2d, std::size_t K, std::size_t stride, std::size_t k_nm);
+        void allocate(
+            std::size_t n2d,
+            std::size_t K,
+            std::size_t stride,
+            std::size_t k_nm,
+            std::size_t req_tile_threads
+        );
+        void ensure_tile_threads(std::size_t K, std::size_t req_threads);
         std::size_t memory_bytes() const noexcept;
     };
 
@@ -233,6 +247,11 @@ private:
         ) noexcept
             : op_(op), scratch_(std::move(scratch)), bytes_(bytes) {}
 
+        ScratchLease(ScratchLease&& other) noexcept
+            : op_(other.op_), scratch_(std::move(other.scratch_)), bytes_(other.bytes_) {
+            other.bytes_ = 0;
+        }
+
         ~ScratchLease() noexcept {
             if (scratch_) {
                 op_.release_apply_scratch(std::move(scratch_), bytes_);
@@ -241,10 +260,14 @@ private:
 
         ScratchLease(const ScratchLease&) = delete;
         ScratchLease& operator=(const ScratchLease&) = delete;
+        ScratchLease& operator=(ScratchLease&&) = delete;
 
         ApplyScratch& get() noexcept { return *scratch_; }
 
     private:
+        friend class LinearOperator;
+        void set_bytes(std::size_t bytes) noexcept { bytes_ = bytes; }
+
         const LinearOperator& op_;
         std::unique_ptr<ApplyScratch> scratch_;
         std::size_t bytes_ = 0;
@@ -255,7 +278,7 @@ private:
     mutable std::size_t leased_scratch_bytes_ = 0;
 
     void pack_basic_state();
-    ScratchLease lease_apply_scratch() const;
+    ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch, std::size_t bytes) const noexcept;
     void build_gw_matrices();
     void build_coriolis_preconditioner();

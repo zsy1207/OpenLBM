@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -16,9 +17,92 @@
 #include <omp.h>
 #endif
 
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#define OPENLBM_HAS_X86_MXCSR 1
+#include <xmmintrin.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE3__)
+#define OPENLBM_HAS_X86_DAZ 1
+#if defined(__SSE3__) || defined(_M_X64)
+#include <pmmintrin.h>
+#endif
+#else
+#define OPENLBM_HAS_X86_DAZ 0
+#endif
+#else
+#define OPENLBM_HAS_X86_MXCSR 0
+#define OPENLBM_HAS_X86_DAZ 0
+#endif
+
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#define OPENLBM_HAS_AARCH64_FPCR 1
+#else
+#define OPENLBM_HAS_AARCH64_FPCR 0
+#endif
+
 namespace openlbm {
 
 namespace {
+
+// Thread-local RAII guard that flushes subnormals inside float32 Schur LU routines
+// and restores the calling thread's FP control register on scope exit.
+//
+// Platform behavior:
+// - x86_64 (GCC/Clang __x86_64__, MSVC _M_X64) and SSE3+ (__SSE3__):
+//   enables both FTZ (_MM_FLUSH_ZERO_ON) and DAZ (MXCSR bit 6) in MXCSR.
+// - 32-bit x86 with SSE/SSE2 but without __SSE3__ (__SSE__ or MSVC _M_IX86_FP >= 1):
+//   enables FTZ only and intentionally omits DAZ, because pre-DAZ SSE/early-SSE2
+//   CPUs lack bit 6 in MXCSR_MASK and raise #GP on LDMXCSR if DAZ is set.
+// - AArch64 (__aarch64__ on GCC/Clang):
+//   sets FPCR bit 24 (FZ), which flushes both denormal inputs and outputs.
+// - Other targets (including MSVC ARM64 _M_ARM64 and non-SSE ISAs):
+//   compiles cleanly as a no-op with standard IEEE-754 gradual underflow.
+struct ScopedFlushDenormals {
+    ScopedFlushDenormals() noexcept {
+#if OPENLBM_HAS_X86_MXCSR
+        prev_mxcsr_ = _mm_getcsr();
+        unsigned int flush_bits = _MM_FLUSH_ZERO_ON;
+#if OPENLBM_HAS_X86_DAZ
+#ifdef _MM_DENORMALS_ZERO_ON
+        flush_bits |= _MM_DENORMALS_ZERO_ON;
+#else
+        // MXCSR bit 6 (DAZ): architecturally supported on all x86_64 CPUs
+        // even when compiling for baseline -march=x86-64 without -msse3.
+        flush_bits |= 0x0040U;
+#endif
+#endif
+        _mm_setcsr(prev_mxcsr_ | flush_bits);
+#elif OPENLBM_HAS_AARCH64_FPCR
+        std::uint64_t fpcr = 0;
+        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+        prev_fpcr_ = fpcr;
+        const std::uint64_t next_fpcr = fpcr | (1ULL << 24);
+        asm volatile("msr fpcr, %0" : : "r"(next_fpcr));
+#endif
+    }
+
+    ~ScopedFlushDenormals() noexcept {
+#if OPENLBM_HAS_X86_MXCSR
+        _mm_setcsr(prev_mxcsr_);
+#elif OPENLBM_HAS_AARCH64_FPCR
+        asm volatile("msr fpcr, %0" : : "r"(prev_fpcr_));
+#endif
+    }
+
+    ScopedFlushDenormals(const ScopedFlushDenormals&) = delete;
+    ScopedFlushDenormals& operator=(const ScopedFlushDenormals&) = delete;
+
+private:
+#if OPENLBM_HAS_X86_MXCSR
+    unsigned int prev_mxcsr_ = 0;
+#elif OPENLBM_HAS_AARCH64_FPCR
+    std::uint64_t prev_fpcr_ = 0;
+#endif
+};
+
+struct NoOpGuard {
+    NoOpGuard() noexcept = default;
+};
 
 inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
@@ -58,6 +142,14 @@ inline int omp_tid() noexcept {
 #endif
 }
 
+inline int omp_num_threads() noexcept {
+#ifdef _OPENMP
+    return std::max(1, omp_get_num_threads());
+#else
+    return 1;
+#endif
+}
+
 template <typename T>
 void lu_factor(int n, T* A, int* piv) {
     static_assert(
@@ -66,6 +158,10 @@ void lu_factor(int n, T* A, int* piv) {
         std::is_same_v<T, std::complex<float>>,
         "lu_factor supports double, std::complex<double>, and std::complex<float>"
     );
+    [[maybe_unused]] const std::conditional_t<
+        std::is_same_v<T, std::complex<float>>,
+        ScopedFlushDenormals,
+        NoOpGuard> flush_denormals;
     auto pivot_mag = [](T v) noexcept {
         if constexpr (std::is_same_v<T, double>) {
             return std::abs(v);
@@ -128,6 +224,10 @@ void lu_solve(
     int n, const T* __restrict__ LU, const int* __restrict__ piv,
     T* __restrict__ b, T* __restrict__ x
 ) {
+    [[maybe_unused]] const std::conditional_t<
+        std::is_same_v<T, std::complex<float>>,
+        ScopedFlushDenormals,
+        NoOpGuard> flush_denormals;
     for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
     for (int i = 0; i < n; ++i) {
         T sum = x[i];
@@ -238,7 +338,8 @@ void LinearOperator::ApplyScratch::allocate(
     std::size_t n2d,
     std::size_t K,
     std::size_t stride,
-    std::size_t k_nm
+    std::size_t k_nm,
+    std::size_t req_tile_threads
 ) {
     const std::size_t n3d = K * stride;
     level_stride = stride;
@@ -258,6 +359,27 @@ void LinearOperator::ApplyScratch::allocate(
     dpi_dt_grid.assign(n2d, 0.0);
     ke_spec.assign(k_nm, 0.0);
     t_div_spec.assign(k_nm, 0.0);
+    ensure_tile_threads(K, req_tile_threads);
+}
+
+void LinearOperator::ApplyScratch::ensure_tile_threads(
+    std::size_t K,
+    std::size_t req_threads
+) {
+    if (req_threads < 1) req_threads = 1;
+    if (tile_threads >= req_threads) return;
+    const std::size_t tile_k = K * static_cast<std::size_t>(kApplyTile);
+    const std::size_t tile_kp1 = (K + 1) * static_cast<std::size_t>(kApplyTile);
+    std::vector<double> next_A_p(req_threads * tile_k, 0.0);
+    std::vector<double> next_DA_p(req_threads * tile_k, 0.0);
+    std::vector<double> next_sigdot_p_tb(req_threads * tile_kp1, 0.0);
+    std::vector<double> next_omega_p(req_threads * tile_k, 0.0);
+    // Commit transactionally via noexcept swaps so OOM leaves prior state intact.
+    tile_A_p.swap(next_A_p);
+    tile_DA_p.swap(next_DA_p);
+    tile_sigdot_p_tb.swap(next_sigdot_p_tb);
+    tile_omega_p.swap(next_omega_p);
+    tile_threads = req_threads;
 }
 
 std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
@@ -271,7 +393,9 @@ std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
          + vbytes(dpi_p_dx) + vbytes(dpi_p_dy)
          + Fu.capacity_bytes() + Fv.capacity_bytes() + KE_p.capacity_bytes()
          + T_flux_x.capacity_bytes() + T_flux_y.capacity_bytes() + T_src.capacity_bytes()
-         + vbytes(dpi_dt_grid) + vbytes(ke_spec) + vbytes(t_div_spec);
+         + vbytes(dpi_dt_grid) + vbytes(ke_spec) + vbytes(t_div_spec)
+         + vbytes(tile_A_p) + vbytes(tile_DA_p)
+         + vbytes(tile_sigdot_p_tb) + vbytes(tile_omega_p);
 }
 
 void LinearOperator::pack_basic_state() {
@@ -317,26 +441,51 @@ void LinearOperator::pack_basic_state() {
     bs_cache_ = std::move(next);
 }
 
-LinearOperator::ScratchLease LinearOperator::lease_apply_scratch() const {
+LinearOperator::ScratchLease LinearOperator::lease_apply_scratch(
+    std::size_t req_tile_threads
+) const {
+    if (req_tile_threads < 1) req_tile_threads = 1;
+    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+
     std::unique_ptr<ApplyScratch> scratch;
-    std::size_t bytes = 0;
+    std::size_t old_bytes = 0;
     {
         std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
         if (!scratch_pool_.empty()) {
             scratch = std::move(scratch_pool_.back());
             scratch_pool_.pop_back();
-            bytes = scratch->memory_bytes();
-            leased_scratch_bytes_ += bytes;
-            return ScratchLease(*this, std::move(scratch), bytes);
+            old_bytes = scratch->memory_bytes();
+            leased_scratch_bytes_ += old_bytes;
         }
     }
 
-    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+    if (scratch) {
+        ScratchLease lease(*this, std::move(scratch), old_bytes);
+        if (lease.get().tile_threads < req_tile_threads) {
+            // Transactional growth: if ensure_tile_threads throws std::bad_alloc,
+            // lease.get() is untouched and ~ScratchLease() returns it with exact old_bytes.
+            lease.get().ensure_tile_threads(K, req_tile_threads);
+            const std::size_t new_bytes = lease.get().memory_bytes();
+            {
+                std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+                if (new_bytes >= old_bytes) {
+                    leased_scratch_bytes_ += (new_bytes - old_bytes);
+                } else {
+                    const std::size_t diff = old_bytes - new_bytes;
+                    leased_scratch_bytes_ =
+                        (leased_scratch_bytes_ >= diff) ? (leased_scratch_bytes_ - diff) : 0;
+                }
+            }
+            lease.set_bytes(new_bytes);
+        }
+        return lease;
+    }
+
     const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
     const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
     scratch = std::make_unique<ApplyScratch>();
-    scratch->allocate(n2d, K, bs_cache_.level_stride, k_nm);
-    bytes = scratch->memory_bytes();
+    scratch->allocate(n2d, K, bs_cache_.level_stride, k_nm, req_tile_threads);
+    const std::size_t bytes = scratch->memory_bytes();
     {
         std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
         leased_scratch_bytes_ += bytes;
@@ -414,7 +563,8 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
                 static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
             const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
             auto initial_scratch = std::make_unique<ApplyScratch>();
-            initial_scratch->allocate(n2d, K, bs_cache_.level_stride, k_nm);
+            initial_scratch->allocate(
+                n2d, K, bs_cache_.level_stride, k_nm, static_cast<std::size_t>(omp_num_slots()));
             std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
             scratch_pool_.clear();
             scratch_pool_.reserve(kMaxPooledScratches);
@@ -772,7 +922,9 @@ void LinearOperator::apply(const double* x, double* y) const {
     // General 3D (or zonal-mean) basic state path (zero-alloc in steady state,
     // caller-exclusive leased padded scratch, immutable padded basic-state cache)
     // -------------------------------------------------------------------------
-    ScratchLease lease = lease_apply_scratch();
+    const int nthreads = omp_num_slots();
+    spec_.ensure_scratch_capacity(nthreads);
+    ScratchLease lease = lease_apply_scratch(static_cast<std::size_t>(nthreads));
     ApplyScratch& ws = lease.get();
     double* __restrict__ u_p = ws.u_p.data();
     double* __restrict__ v_p = ws.v_p.data();
@@ -812,45 +964,51 @@ void LinearOperator::apply(const double* x, double* y) const {
     std::exception_ptr eptr = nullptr;
     std::atomic<bool> failed{false};
     std::mutex err_mtx;
-    #pragma omp parallel
+    #pragma omp parallel num_threads(nthreads)
     {
-        std::vector<double> A_p;
-        std::vector<double> DA_p;
-        std::vector<double> sigdot_p_tb;
-        std::vector<double> omega_p;
-        try {
-            spec_.reserve_thread_scratch();
-            A_p.resize(tile_k);
-            DA_p.resize(tile_k);
-            sigdot_p_tb.assign(tile_kp1, 0.0);
-            omega_p.resize(tile_k);
-        } catch (...) {
-            failed.store(true, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(err_mtx);
-            if (!eptr) eptr = std::current_exception();
-        }
-        #pragma omp barrier
-        if (!failed.load(std::memory_order_relaxed)) {
+        const int tid_int = omp_tid();
+        const int nthr = omp_num_threads();
+        const int k_base = K / nthr;
+        const int k_rem = K % nthr;
+        const int k_begin = tid_int * k_base + std::min(tid_int, k_rem);
+        const int k_count = k_base + (tid_int < k_rem ? 1 : 0);
+
         // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
-        #pragma omp for schedule(static) nowait
-        for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * level_stride;
-            const std::size_t soff = static_cast<std::size_t>(k) * nmodes_sz;
-            spec_.vordiv_to_uv_2d(x_vor + soff, x_div + soff, u_p + goff, v_p + goff);
-            spec_.s2g_2d(x_vor + soff, vor_p + goff);
-            spec_.s2g_2d(x_div + soff, div_p + goff);
-            spec_.s2g_2d(x_T + soff, T_p + goff);
+        if (k_count > 0) {
+            try {
+                const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
+                const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+                spec_.vordiv_to_uv_batch(
+                    x_vor + soff, x_div + soff, u_p + goff, v_p + goff, k_count, level_stride);
+                spec_.s2g_batch(x_vor + soff, vor_p + goff, k_count, level_stride);
+                spec_.s2g_batch(x_div + soff, div_p + goff, k_count, level_stride);
+                spec_.s2g_batch(x_T + soff, T_p + goff, k_count, level_stride);
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(err_mtx);
+                if (!eptr) eptr = std::current_exception();
+            }
         }
         #pragma omp single
         {
-            spec_.grad_2d(x_pi, dpi_p_dx, dpi_p_dy);
+            if (!failed.load(std::memory_order_relaxed)) {
+                try {
+                    spec_.grad_2d(x_pi, dpi_p_dx, dpi_p_dy);
+                } catch (...) {
+                    failed.store(true, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(err_mtx);
+                    if (!eptr) eptr = std::current_exception();
+                }
+            }
         }  // implicit barrier before Phase 2
 
-        // Phase 2: Tiled unit-stride NEON-friendly column physics kernel
-        double* __restrict__ A_p_buf = A_p.data();
-        double* __restrict__ DA_p_buf = DA_p.data();
-        double* __restrict__ sigdot_p_tb_buf = sigdot_p_tb.data();
-        double* __restrict__ omega_p_buf = omega_p.data();
+        if (!failed.load(std::memory_order_relaxed)) {
+        // Phase 2: Tiled unit-stride NEON-friendly column physics kernel (zero allocations)
+        const std::size_t tid_sz = static_cast<std::size_t>(tid_int);
+        double* __restrict__ A_p_buf = ws.tile_A_p.data() + tid_sz * tile_k;
+        double* __restrict__ DA_p_buf = ws.tile_DA_p.data() + tid_sz * tile_k;
+        double* __restrict__ sigdot_p_tb_buf = ws.tile_sigdot_p_tb.data() + tid_sz * tile_kp1;
+        double* __restrict__ omega_p_buf = ws.tile_omega_p.data() + tid_sz * tile_k;
         double S_p[TILE];
 
         const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);
@@ -1013,25 +1171,42 @@ void LinearOperator::apply(const double* x, double* y) const {
         }  // implicit barrier before Phase 3
 
         // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
-        #pragma omp for schedule(static) nowait
-        for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * level_stride;
-            const std::size_t soff = static_cast<std::size_t>(k) * nmodes;
-            spec_.curl_div_2d(Fu + goff, Fv + goff, y_vor + soff, y_div + soff);
-            spec_.g2s_2d(KE_p + goff, ke_spec + soff);
-            spec_.curl_div_2d(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff);
-            spec_.g2s_2d(T_src + goff, y_T + soff);
-            double* __restrict__ yTk = y_T + soff;
-            const double* __restrict__ tdk = t_div_spec + soff;
-            for (int i = 0; i < nmodes; ++i) {
-                yTk[i] -= tdk[i];
+        if (k_count > 0) {
+            try {
+                const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
+                const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
+                spec_.curl_div_batch(
+                    Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count, level_stride);
+                spec_.g2s_batch(KE_p + goff, ke_spec + soff, k_count, level_stride);
+                spec_.curl_div_batch(
+                    T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count, level_stride);
+                spec_.g2s_batch(T_src + goff, y_T + soff, k_count, level_stride);
+                const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
+                double* __restrict__ yTk = y_T + soff;
+                const double* __restrict__ tdk = t_div_spec + soff;
+                for (std::size_t i = 0; i < total_modes; ++i) {
+                    yTk[i] -= tdk[i];
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(err_mtx);
+                if (!eptr) eptr = std::current_exception();
             }
         }
         #pragma omp single
         {
-            spec_.g2s_2d(dpi_dt_grid, y_pi);
+            if (!failed.load(std::memory_order_relaxed)) {
+                try {
+                    spec_.g2s_2d(dpi_dt_grid, y_pi);
+                } catch (...) {
+                    failed.store(true, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(err_mtx);
+                    if (!eptr) eptr = std::current_exception();
+                }
+            }
         }  // implicit barrier before Phase 4
 
+        if (!failed.load(std::memory_order_relaxed)) {
         // Phase 4: Spectral geopotential, KE Laplacian, and linear damping
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
@@ -1064,6 +1239,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                     }
                 }
             }
+        }
         }
         }
     }
@@ -1188,6 +1364,8 @@ void LinearOperator::build_coriolis_preconditioner() {
         std::vector<double> deta_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
         std::vector<double> dT_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
 
+        spec_.ensure_scratch_capacity(nthreads);
+
         std::exception_ptr eptr1 = nullptr;
         std::atomic<bool> failed1{false};
         std::mutex err_mtx1;
@@ -1197,17 +1375,10 @@ void LinearOperator::build_coriolis_preconditioner() {
             double* tmp_spec = tmp_spec_all.data() + tid * nm_sz;
             double* deta_dy = deta_dy_all.data() + tid * n2d_sz;
             double* dT_dy = dT_dy_all.data() + tid * n2d_sz;
-            try {
-                spec_.reserve_thread_scratch();
-            } catch (...) {
-                failed1.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(err_mtx1);
-                if (!eptr1) eptr1 = std::current_exception();
-            }
-            #pragma omp barrier
-            if (!failed1.load(std::memory_order_relaxed)) {
             #pragma omp for schedule(static)
             for (int k = 0; k < K; ++k) {
+                if (failed1.load(std::memory_order_relaxed)) continue;
+                try {
                 const double* uk = bs_->u.data() + static_cast<std::size_t>(k) * n2d;
                 const double* etak = bs_->abs_vor.data() + static_cast<std::size_t>(k) * n2d;
                 const double* Tk = bs_->T.data() + static_cast<std::size_t>(k) * n2d;
@@ -1236,7 +1407,11 @@ void LinearOperator::build_coriolis_preconditioner() {
                     be[j] = (dsum * inv_nlon) * inv_a_cos;
                     dt[j] = (tsum * inv_nlon) * inv_a_cos;
                 }
-            }
+                } catch (...) {
+                    failed1.store(true, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(err_mtx1);
+                    if (!eptr1) eptr1 = std::current_exception();
+                }
             }
         }
         if (eptr1) std::rethrow_exception(eptr1);
@@ -1337,6 +1512,10 @@ void LinearOperator::build_coriolis_preconditioner() {
         }
     }
 
+    if (use_zonal_adv_precond_) {
+        spec_.ensure_scratch_capacity(nthreads_build);
+    }
+
     std::exception_ptr eptr2 = nullptr;
     std::atomic<bool> failed2{false};
     std::mutex err_mtx2;
@@ -1357,19 +1536,10 @@ void LinearOperator::build_coriolis_preconditioner() {
         auto& CV_tmp = sc.CV_tmp;
         auto& Q_baroc = sc.Q_baroc;
 
-        if (use_zonal_adv_precond_) {
-            try {
-                spec_.reserve_thread_scratch();
-            } catch (...) {
-                failed2.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(err_mtx2);
-                if (!eptr2) eptr2 = std::current_exception();
-            }
-        }
-        #pragma omp barrier
-        if (!failed2.load(std::memory_order_relaxed)) {
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
+        if (failed2.load(std::memory_order_relaxed)) continue;
+        try {
         const int n_min = std::max(1, m);
         const int Nm = T - m + 1;
         const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
@@ -1667,6 +1837,10 @@ void LinearOperator::build_coriolis_preconditioner() {
                 n_prev = n;
             }
         }
+        } catch (...) {
+            failed2.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(err_mtx2);
+            if (!eptr2) eptr2 = std::current_exception();
         }
         }
     }
