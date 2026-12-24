@@ -313,3 +313,93 @@ def test_curl_div_optional_output_pointers() -> None:
         )
         assert rc == 0
 
+
+def test_single_worker_scratch_independent_of_visible_cpus() -> None:
+    """Regression: num_threads=1 must not eagerly allocate scratch for idle visible CPUs."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    T, nlat, nlon = 85, 128, 256
+    expected_batched_one_worker = 12 * (T + 1) * (nlat // 2) * 8
+
+    # 1. In-process check: batched C/D/E scratch grows by exactly 1 worker on apply_operator
+    rng = np.random.default_rng(1234)
+    with DryLBM(truncation=T, nlat=nlat, nlon=nlon, nlev=1, num_threads=1) as model:
+        u = rng.standard_normal((1, nlat, nlon)) * 5.0
+        v = rng.standard_normal((1, nlat, nlon)) * 2.0
+        temp = 270.0 + rng.standard_normal((1, nlat, nlon))
+        ps = np.full((nlat, nlon), 100000.0)
+        model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+        mem_before_apply = model.memory_bytes
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        _ = model.apply_operator(x)
+        mem_after_apply = model.memory_bytes
+
+    assert mem_after_apply - mem_before_apply == expected_batched_one_worker
+
+    # 2. Subprocess check (Linux with >1 visible CPUs): memory_bytes with num_threads=1
+    #    must be identical whether 1 CPU or all visible CPUs are in the affinity mask.
+    if hasattr(os, "sched_getaffinity"):
+        cpus = sorted(os.sched_getaffinity(0))
+        if len(cpus) > 1:
+            probe = (
+                "import json, numpy as np\n"
+                "from openlbm import DryLBM\n"
+                f"T, nlat, nlon = {T}, {nlat}, {nlon}\n"
+                "rng = np.random.default_rng(42)\n"
+                "with DryLBM(truncation=T, nlat=nlat, nlon=nlon, nlev=1, num_threads=1) as m:\n"
+                "    m_init = m.memory_bytes\n"
+                "    u = rng.standard_normal((1, nlat, nlon)) * 5.0\n"
+                "    v = rng.standard_normal((1, nlat, nlon)) * 2.0\n"
+                "    temp = 270.0 + rng.standard_normal((1, nlat, nlon))\n"
+                "    ps = np.full((nlat, nlon), 100000.0)\n"
+                "    m.set_basic_state(u=u, v=v, T=temp, ps=ps)\n"
+                "    m_bs = m.memory_bytes\n"
+                "    x = rng.standard_normal(m.state_size) * 1e-5\n"
+                "    _ = m.apply_operator(x)\n"
+                "    m_apply = m.memory_bytes\n"
+                "print(json.dumps({'init': m_init, 'bs': m_bs, 'apply': m_apply}))\n"
+            )
+            r_all = json.loads(subprocess.check_output([sys.executable, "-c", probe], text=True))
+            r_one = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-c", f"import os; os.sched_setaffinity(0, {{{cpus[0]}}})\n" + probe],
+                    text=True,
+                )
+            )
+            assert r_all["init"] == r_one["init"]
+            assert r_all["bs"] == r_one["bs"]
+            assert r_all["apply"] == r_one["apply"]
+            assert r_all["apply"] - r_all["bs"] == expected_batched_one_worker
+
+
+def test_lazy_scratch_thread_safe_growth() -> None:
+    """Verify SpectralTransform lazily grows per-thread scratch safely when thread count increases."""
+    rng = np.random.default_rng(2027)
+    with DryLBM(truncation=21, nlev=8, num_threads=1) as model:
+        u = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 5.0
+        v = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 2.0
+        temp = 270.0 + rng.standard_normal((model.nlev, model.nlat, model.nlon))
+        ps = np.full((model.nlat, model.nlon), 100000.0)
+        model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        s_in = rng.standard_normal((model.nlev, model.nmodes))
+        y1 = model.apply_operator(x)
+        s1 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+        mem_1 = model.memory_bytes
+
+        # Raise OpenMP thread count via a second handle and exercise the original handle concurrently
+        with DryLBM(truncation=21, nlev=8, num_threads=4):
+            y4 = model.apply_operator(x)
+            s4 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+            mem_4 = model.memory_bytes
+
+        np.testing.assert_allclose(y4, y1, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(s4, s1, rtol=1e-12, atol=1e-14)
+        assert mem_4 >= mem_1
+
+

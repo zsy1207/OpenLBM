@@ -1,8 +1,12 @@
 #ifndef OPENLBM_SPECTRAL_HPP
 #define OPENLBM_SPECTRAL_HPP
 
+#include <array>
+#include <atomic>
 #include <complex>
 #include <cstddef>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "openlbm/grid.hpp"
@@ -160,20 +164,28 @@ private:
     std::vector<double> inv_a_cos_nh_; // 1 / (a * cos(lat[jn]))
     std::vector<double> inv_cos2_nh_;  // 1 / cos^2(lat[jn])
 
-    // Preallocated per-thread scratch buffers (zero heap allocations in hot loops)
+    // Lazily allocated per-thread scratch buffers (zero heap allocations in hot loops;
+    // slots are only allocated for worker threads that actually execute transforms,
+    // and batched multi-field buffers C/D/E are only allocated when batched transforms run).
     struct ThreadScratch {
         std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
         std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
-        std::vector<double> sC_re, sC_im, aC_re, aC_im;  // [(T+1) * nh]
-        std::vector<double> sD_re, sD_im, aD_re, aD_im;  // [(T+1) * nh]
-        std::vector<double> sE_re, sE_im, aE_re, aE_im;  // [(T+1) * nh]
+        std::vector<double> sC_re, sC_im, aC_re, aC_im;  // [(T+1) * nh] (batched only)
+        std::vector<double> sD_re, sD_im, aD_re, aD_im;  // [(T+1) * nh] (batched only)
+        std::vector<double> sE_re, sE_im, aE_re, aE_im;  // [(T+1) * nh] (batched only)
         std::vector<double> tmp_re, tmp_im;              // [nlon]
         std::vector<double> fft_work_re, fft_work_im;    // [nlon] Stockham ping-pong buffer
+        std::atomic<bool> batched_ready{false};
     };
-    mutable std::vector<ThreadScratch> scratch_;
+    static constexpr std::size_t kFastScratchSlots = 256;
+    mutable std::array<std::atomic<ThreadScratch*>, kFastScratchSlots> fast_scratch_{};
+    mutable std::vector<ThreadScratch*> overflow_scratch_;
+    mutable std::vector<std::unique_ptr<ThreadScratch>> owned_scratch_;
+    mutable std::mutex scratch_mutex_;
 
-    void init_scratch(ThreadScratch& sc) const;
-    ThreadScratch& get_scratch(ThreadScratch& fallback) const;
+    void init_scratch_base(ThreadScratch& sc) const;
+    void init_scratch_batched(ThreadScratch& sc) const;
+    ThreadScratch& get_scratch(bool need_batched = false) const;
 
     // Paired NH+SH real Stockham FFTs (2x fewer FFTs than single-row complex FFT,
     // natural-order inputs and outputs with no bit-reversal permutation)

@@ -363,7 +363,7 @@ inline void accumulate_curl_div_nonzonal_parity(
 }
 }  // namespace
 
-void SpectralTransform::init_scratch(ThreadScratch& sc) const {
+void SpectralTransform::init_scratch_base(ThreadScratch& sc) const {
     const std::size_t m_nh = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_);
     sc.sA_re.assign(m_nh, 0.0);
     sc.sA_im.assign(m_nh, 0.0);
@@ -373,6 +373,14 @@ void SpectralTransform::init_scratch(ThreadScratch& sc) const {
     sc.sB_im.assign(m_nh, 0.0);
     sc.aB_re.assign(m_nh, 0.0);
     sc.aB_im.assign(m_nh, 0.0);
+    sc.tmp_re.assign(static_cast<std::size_t>(nlon_), 0.0);
+    sc.tmp_im.assign(static_cast<std::size_t>(nlon_), 0.0);
+    sc.fft_work_re.assign(static_cast<std::size_t>(nlon_), 0.0);
+    sc.fft_work_im.assign(static_cast<std::size_t>(nlon_), 0.0);
+}
+
+void SpectralTransform::init_scratch_batched(ThreadScratch& sc) const {
+    const std::size_t m_nh = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_);
     sc.sC_re.assign(m_nh, 0.0);
     sc.sC_im.assign(m_nh, 0.0);
     sc.aC_re.assign(m_nh, 0.0);
@@ -385,22 +393,65 @@ void SpectralTransform::init_scratch(ThreadScratch& sc) const {
     sc.sE_im.assign(m_nh, 0.0);
     sc.aE_re.assign(m_nh, 0.0);
     sc.aE_im.assign(m_nh, 0.0);
-    sc.tmp_re.assign(static_cast<std::size_t>(nlon_), 0.0);
-    sc.tmp_im.assign(static_cast<std::size_t>(nlon_), 0.0);
-    sc.fft_work_re.assign(static_cast<std::size_t>(nlon_), 0.0);
-    sc.fft_work_im.assign(static_cast<std::size_t>(nlon_), 0.0);
+    sc.batched_ready.store(true, std::memory_order_release);
 }
 
-SpectralTransform::ThreadScratch& SpectralTransform::get_scratch(ThreadScratch& fallback) const {
+SpectralTransform::ThreadScratch& SpectralTransform::get_scratch(bool need_batched) const {
     int tid = 0;
 #ifdef _OPENMP
     tid = omp_get_thread_num();
 #endif
-    if (tid >= 0 && static_cast<std::size_t>(tid) < scratch_.size()) {
-        return scratch_[static_cast<std::size_t>(tid)];
+    const std::size_t idx = (tid > 0) ? static_cast<std::size_t>(tid) : 0;
+
+    if (idx < kFastScratchSlots) {
+        ThreadScratch* sc = fast_scratch_[idx].load(std::memory_order_acquire);
+        if (sc != nullptr) {
+            if (!need_batched || sc->batched_ready.load(std::memory_order_acquire)) {
+                return *sc;
+            }
+            std::lock_guard<std::mutex> lock(scratch_mutex_);
+            if (!sc->batched_ready.load(std::memory_order_relaxed)) {
+                init_scratch_batched(*sc);
+            }
+            return *sc;
+        }
+        std::lock_guard<std::mutex> lock(scratch_mutex_);
+        sc = fast_scratch_[idx].load(std::memory_order_relaxed);
+        if (sc == nullptr) {
+            auto ptr = std::make_unique<ThreadScratch>();
+            init_scratch_base(*ptr);
+            if (need_batched) {
+                init_scratch_batched(*ptr);
+            }
+            sc = ptr.get();
+            owned_scratch_.push_back(std::move(ptr));
+            fast_scratch_[idx].store(sc, std::memory_order_release);
+        } else if (need_batched && !sc->batched_ready.load(std::memory_order_relaxed)) {
+            init_scratch_batched(*sc);
+        }
+        return *sc;
     }
-    init_scratch(fallback);
-    return fallback;
+
+    // Overflow path for tid >= kFastScratchSlots
+    std::lock_guard<std::mutex> lock(scratch_mutex_);
+    const std::size_t ov_idx = idx - kFastScratchSlots;
+    if (ov_idx >= overflow_scratch_.size()) {
+        overflow_scratch_.resize(ov_idx + 1, nullptr);
+    }
+    ThreadScratch* sc = overflow_scratch_[ov_idx];
+    if (sc == nullptr) {
+        auto ptr = std::make_unique<ThreadScratch>();
+        init_scratch_base(*ptr);
+        if (need_batched) {
+            init_scratch_batched(*ptr);
+        }
+        sc = ptr.get();
+        owned_scratch_.push_back(std::move(ptr));
+        overflow_scratch_[ov_idx] = sc;
+    } else if (need_batched && !sc->batched_ready.load(std::memory_order_relaxed)) {
+        init_scratch_batched(*sc);
+    }
+    return *sc;
 }
 
 SpectralTransform::SpectralTransform(const Grid& grid)
@@ -547,15 +598,10 @@ SpectralTransform::SpectralTransform(const Grid& grid)
         }
     }
 
-    // Preallocate per-thread scratch buffers so hot transforms perform zero heap allocations
-    int nslots = 1;
-#ifdef _OPENMP
-    nslots = std::max(omp_get_max_threads(), omp_get_num_procs());
-    if (nslots < 1) nslots = 1;
-#endif
-    scratch_.resize(static_cast<std::size_t>(nslots));
-    for (int t = 0; t < nslots; ++t) {
-        init_scratch(scratch_[static_cast<std::size_t>(t)]);
+    // Per-thread scratch slots are allocated lazily on first use by each worker thread
+    // via get_scratch(), avoiding eager allocation for idle/unused visible CPUs.
+    for (auto& slot : fast_scratch_) {
+        slot.store(nullptr, std::memory_order_relaxed);
     }
 }
 
@@ -675,8 +721,7 @@ void SpectralTransform::fft_inverse_pair(
 }
 
 void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch(false);
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -766,8 +811,7 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
 }
 
 void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __restrict__ grid_out) const {
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch(false);
     const int N = nlon_;
     const int nh = nh_;
 
@@ -880,8 +924,7 @@ void SpectralTransform::grad_2d(
     double* __restrict__ df_dy
 ) const {
     if (!df_dx && !df_dy) return;
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch(false);
     const int N = nlon_;
     const int nh = nh_;
 
@@ -1012,8 +1055,7 @@ void SpectralTransform::vordiv_to_uv_2d(
     double* __restrict__ u_grid,
     double* __restrict__ v_grid
 ) const {
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch(false);
     const int N = nlon_;
     const int nh = nh_;
 
@@ -1193,8 +1235,7 @@ void SpectralTransform::curl_div_2d(
 ) const {
     if (!curl_spec && !div_spec) return;
 
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch(false);
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -1370,8 +1411,7 @@ void SpectralTransform::apply_phase1_2d(
     double* __restrict__ div_grid,
     double* __restrict__ T_grid
 ) const {
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch(true);
     const int N = nlon_;
     const int nh = nh_;
 
@@ -1610,8 +1650,7 @@ void SpectralTransform::apply_phase3_2d(
     double* __restrict__ ke_spec,
     double* __restrict__ y_T_spec
 ) const {
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch(true);
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -1840,15 +1879,22 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         + vbytes(P_even_) + vbytes(P_odd_) + vbytes(H_even_) + vbytes(H_odd_)
         + vbytes(w_half_nh_) + vbytes(w_vec_nh_) + vbytes(coslat_nh_)
         + vbytes(inv_cos_nh_) + vbytes(inv_a_cos_nh_) + vbytes(inv_cos2_nh_);
-    for (const auto& sc : scratch_) {
-        bytes += sizeof(ThreadScratch)
-            + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)
-            + vbytes(sc.sB_re) + vbytes(sc.sB_im) + vbytes(sc.aB_re) + vbytes(sc.aB_im)
-            + vbytes(sc.sC_re) + vbytes(sc.sC_im) + vbytes(sc.aC_re) + vbytes(sc.aC_im)
-            + vbytes(sc.sD_re) + vbytes(sc.sD_im) + vbytes(sc.aD_re) + vbytes(sc.aD_im)
-            + vbytes(sc.sE_re) + vbytes(sc.sE_im) + vbytes(sc.aE_re) + vbytes(sc.aE_im)
-            + vbytes(sc.tmp_re) + vbytes(sc.tmp_im)
-            + vbytes(sc.fft_work_re) + vbytes(sc.fft_work_im);
+    try {
+        std::lock_guard<std::mutex> lock(scratch_mutex_);
+        bytes += vbytes(overflow_scratch_) + vbytes(owned_scratch_);
+        for (const auto& sc_ptr : owned_scratch_) {
+            const ThreadScratch& sc = *sc_ptr;
+            bytes += sizeof(ThreadScratch)
+                + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)
+                + vbytes(sc.sB_re) + vbytes(sc.sB_im) + vbytes(sc.aB_re) + vbytes(sc.aB_im)
+                + vbytes(sc.sC_re) + vbytes(sc.sC_im) + vbytes(sc.aC_re) + vbytes(sc.aC_im)
+                + vbytes(sc.sD_re) + vbytes(sc.sD_im) + vbytes(sc.aD_re) + vbytes(sc.aD_im)
+                + vbytes(sc.sE_re) + vbytes(sc.sE_im) + vbytes(sc.aE_re) + vbytes(sc.aE_im)
+                + vbytes(sc.tmp_re) + vbytes(sc.tmp_im)
+                + vbytes(sc.fft_work_re) + vbytes(sc.fft_work_im);
+        }
+    } catch (...) {
+        // Maintain noexcept guarantee
     }
     return bytes;
 }
