@@ -39,7 +39,7 @@ PYTHON_DIR = REPO_ROOT / "python"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
-from legacy_baseline import (  # noqa: E402
+from legacy_baseline import (
     LEGACY_SPECS,
     get_peak_rss_mb,
     project_legacy_dgesv,
