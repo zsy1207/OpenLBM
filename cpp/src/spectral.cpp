@@ -1,4 +1,5 @@
 #include "openlbm/spectral.hpp"
+#include "openlbm/portability.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -189,21 +190,21 @@ SpectralTransform::SpectralTransform(const Grid& grid)
 }
 
 void SpectralTransform::fft_forward_pair(
-    const double* __restrict__ in_n,
-    const double* __restrict__ in_s,
-    double* __restrict__ tmp_re,
-    double* __restrict__ tmp_im
+    const double* OPENLBM_RESTRICT in_n,
+    const double* OPENLBM_RESTRICT in_s,
+    double* OPENLBM_RESTRICT tmp_re,
+    double* OPENLBM_RESTRICT tmp_im
 ) const noexcept {
     const int N = nlon_;
-    const int* __restrict__ br = bitrev_.data();
+    const int* OPENLBM_RESTRICT br = bitrev_.data();
     for (int i = 0; i < N; ++i) {
         const int r = br[i];
         tmp_re[i] = in_n[r];
         tmp_im[i] = in_s[r];
     }
 
-    const double* __restrict__ tw_re = twiddle_re_.data();
-    const double* __restrict__ tw_im = twiddle_im_.data();
+    const double* OPENLBM_RESTRICT tw_re = twiddle_re_.data();
+    const double* OPENLBM_RESTRICT tw_im = twiddle_im_.data();
     for (int len = 2; len <= N; len <<= 1) {
         const int half = len >> 1;
         const int step = N / len;
@@ -226,14 +227,14 @@ void SpectralTransform::fft_forward_pair(
 }
 
 void SpectralTransform::fft_inverse_pair(
-    double* __restrict__ tmp_re,
-    double* __restrict__ tmp_im,
-    double* __restrict__ out_n,
-    double* __restrict__ out_s
+    double* OPENLBM_RESTRICT tmp_re,
+    double* OPENLBM_RESTRICT tmp_im,
+    double* OPENLBM_RESTRICT out_n,
+    double* OPENLBM_RESTRICT out_s
 ) const noexcept {
     const int N = nlon_;
-    const double* __restrict__ tw_re = twiddle_re_.data();
-    const double* __restrict__ tw_im = twiddle_im_.data();
+    const double* OPENLBM_RESTRICT tw_re = twiddle_re_.data();
+    const double* OPENLBM_RESTRICT tw_im = twiddle_im_.data();
     for (int len = 2; len <= N; len <<= 1) {
         const int half = len >> 1;
         const int step = N / len;
@@ -262,19 +263,19 @@ void SpectralTransform::fft_inverse_pair(
     }
 }
 
-void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
+void SpectralTransform::g2s_2d(const double* OPENLBM_RESTRICT grid_in, double* OPENLBM_RESTRICT spec_out) const {
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
 
-    double* __restrict__ s_re = sc.sA_re.data();
-    double* __restrict__ s_im = sc.sA_im.data();
-    double* __restrict__ a_re = sc.aA_re.data();
-    double* __restrict__ a_im = sc.aA_im.data();
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
+    double* OPENLBM_RESTRICT s_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT s_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT a_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT a_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT tr = sc.tmp_re.data();
+    double* OPENLBM_RESTRICT ti = sc.tmp_im.data();
 
     // Paired NH+SH forward FFT -> directly populate weighted symmetric/antisymmetric arrays [m * nh + jh]
     for (int jh = 0; jh < nh; ++jh) {
@@ -318,12 +319,12 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        const double* __restrict__ sr = s_re + moff;
-        const double* __restrict__ ar = a_re + moff;
+        const double* OPENLBM_RESTRICT sr = s_re + moff;
+        const double* OPENLBM_RESTRICT ar = a_re + moff;
 
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 double s = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
                     s += P[jh] * sr[jh];
@@ -331,7 +332,7 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
                 spec_out[2 * ie] = s;
             }
             for (int io = 0; io < no; ++io) {
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 double s = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
                     s += P[jh] * ar[jh];
@@ -339,11 +340,11 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
                 spec_out[2 * io + 1] = s;
             }
         } else {
-            const double* __restrict__ si = s_im + moff;
-            const double* __restrict__ ai = a_im + moff;
+            const double* OPENLBM_RESTRICT si = s_im + moff;
+            const double* OPENLBM_RESTRICT ai = a_im + moff;
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
             for (int ie = 0; ie < ne; ++ie) {
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 double vr = 0.0;
                 double vi = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
@@ -356,7 +357,7 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
                 spec_out[ridx + 1] = vi;
             }
             for (int io = 0; io < no; ++io) {
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 double vr = 0.0;
                 double vi = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
@@ -372,16 +373,16 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
     }
 }
 
-void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __restrict__ grid_out) const {
+void SpectralTransform::s2g_2d(const double* OPENLBM_RESTRICT spec_in, double* OPENLBM_RESTRICT grid_out) const {
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
     const int N = nlon_;
     const int nh = nh_;
 
-    double* __restrict__ s_re = sc.sA_re.data();
-    double* __restrict__ s_im = sc.sA_im.data();
-    double* __restrict__ a_re = sc.aA_re.data();
-    double* __restrict__ a_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT s_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT s_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT a_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT a_im = sc.aA_im.data();
 
     for (int m = 0; m <= T_; ++m) {
         const int eo = even_offset_[static_cast<std::size_t>(m)];
@@ -390,29 +391,29 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        double* __restrict__ sr = s_re + moff;
-        double* __restrict__ ar = a_re + moff;
+        double* OPENLBM_RESTRICT sr = s_re + moff;
+        double* OPENLBM_RESTRICT ar = a_re + moff;
         std::memset(sr, 0, static_cast<std::size_t>(nh) * sizeof(double));
         std::memset(ar, 0, static_cast<std::size_t>(nh) * sizeof(double));
 
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
                 const double c = spec_in[2 * ie];
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     sr[jh] += c * P[jh];
                 }
             }
             for (int io = 0; io < no; ++io) {
                 const double c = spec_in[2 * io + 1];
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     ar[jh] += c * P[jh];
                 }
             }
         } else {
-            double* __restrict__ si = s_im + moff;
-            double* __restrict__ ai = a_im + moff;
+            double* OPENLBM_RESTRICT si = s_im + moff;
+            double* OPENLBM_RESTRICT ai = a_im + moff;
             std::memset(si, 0, static_cast<std::size_t>(nh) * sizeof(double));
             std::memset(ai, 0, static_cast<std::size_t>(nh) * sizeof(double));
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
@@ -421,7 +422,7 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
                 const int ridx = rbase + 2 * (2 * ie);
                 const double cr = spec_in[ridx];
                 const double ci = spec_in[ridx + 1];
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     sr[jh] += cr * p;
@@ -432,7 +433,7 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
                 const int ridx = rbase + 2 * (2 * io + 1);
                 const double cr = spec_in[ridx];
                 const double ci = spec_in[ridx + 1];
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     ar[jh] += cr * p;
@@ -442,9 +443,9 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
         }
     }
 
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
-    const int* __restrict__ br = bitrev_.data();
+    double* OPENLBM_RESTRICT tr = sc.tmp_re.data();
+    double* OPENLBM_RESTRICT ti = sc.tmp_im.data();
+    const int* OPENLBM_RESTRICT br = bitrev_.data();
 
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
@@ -499,9 +500,9 @@ void SpectralTransform::s2g_3d(const double* spec_in, double* grid_out) const {
 }
 
 void SpectralTransform::grad_2d(
-    const double* __restrict__ f_spec,
-    double* __restrict__ df_dx,
-    double* __restrict__ df_dy
+    const double* OPENLBM_RESTRICT f_spec,
+    double* OPENLBM_RESTRICT df_dx,
+    double* OPENLBM_RESTRICT df_dy
 ) const {
     if (!df_dx && !df_dy) return;
     ThreadScratch fallback;
@@ -509,14 +510,14 @@ void SpectralTransform::grad_2d(
     const int N = nlon_;
     const int nh = nh_;
 
-    double* __restrict__ sx_re = sc.sA_re.data();
-    double* __restrict__ sx_im = sc.sA_im.data();
-    double* __restrict__ ax_re = sc.aA_re.data();
-    double* __restrict__ ax_im = sc.aA_im.data();
-    double* __restrict__ sy_re = sc.sB_re.data();
-    double* __restrict__ sy_im = sc.sB_im.data();
-    double* __restrict__ ay_re = sc.aB_re.data();
-    double* __restrict__ ay_im = sc.aB_im.data();
+    double* OPENLBM_RESTRICT sx_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT sx_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT ax_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT ax_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT sy_re = sc.sB_re.data();
+    double* OPENLBM_RESTRICT sy_im = sc.sB_im.data();
+    double* OPENLBM_RESTRICT ay_re = sc.aB_re.data();
+    double* OPENLBM_RESTRICT ay_im = sc.aB_im.data();
 
     for (int m = 0; m <= T_; ++m) {
         const int eo = even_offset_[static_cast<std::size_t>(m)];
@@ -525,8 +526,8 @@ void SpectralTransform::grad_2d(
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        double* __restrict__ syr = sy_re + moff;
-        double* __restrict__ ayr = ay_re + moff;
+        double* OPENLBM_RESTRICT syr = sy_re + moff;
+        double* OPENLBM_RESTRICT ayr = ay_re + moff;
         std::memset(syr, 0, static_cast<std::size_t>(nh) * sizeof(double));
         std::memset(ayr, 0, static_cast<std::size_t>(nh) * sizeof(double));
 
@@ -535,25 +536,25 @@ void SpectralTransform::grad_2d(
             std::memset(ax_re + moff, 0, static_cast<std::size_t>(nh) * sizeof(double));
             for (int ie = 0; ie < ne; ++ie) {
                 const double c = f_spec[2 * ie];
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     ayr[jh] += c * H[jh];
                 }
             }
             for (int io = 0; io < no; ++io) {
                 const double c = f_spec[2 * io + 1];
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     syr[jh] += c * H[jh];
                 }
             }
         } else {
-            double* __restrict__ sxr = sx_re + moff;
-            double* __restrict__ sxi = sx_im + moff;
-            double* __restrict__ axr = ax_re + moff;
-            double* __restrict__ axi = ax_im + moff;
-            double* __restrict__ syi = sy_im + moff;
-            double* __restrict__ ayi = ay_im + moff;
+            double* OPENLBM_RESTRICT sxr = sx_re + moff;
+            double* OPENLBM_RESTRICT sxi = sx_im + moff;
+            double* OPENLBM_RESTRICT axr = ax_re + moff;
+            double* OPENLBM_RESTRICT axi = ax_im + moff;
+            double* OPENLBM_RESTRICT syi = sy_im + moff;
+            double* OPENLBM_RESTRICT ayi = ay_im + moff;
             std::memset(sxr, 0, static_cast<std::size_t>(nh) * sizeof(double));
             std::memset(sxi, 0, static_cast<std::size_t>(nh) * sizeof(double));
             std::memset(axr, 0, static_cast<std::size_t>(nh) * sizeof(double));
@@ -569,8 +570,8 @@ void SpectralTransform::grad_2d(
                 const double ci = f_spec[ridx + 1];
                 const double mci = -md * ci;
                 const double mcr = md * cr;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     const double h = H[jh];
@@ -586,8 +587,8 @@ void SpectralTransform::grad_2d(
                 const double ci = f_spec[ridx + 1];
                 const double mci = -md * ci;
                 const double mcr = md * cr;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     const double h = H[jh];
@@ -600,9 +601,9 @@ void SpectralTransform::grad_2d(
         }
     }
 
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
-    const int* __restrict__ br = bitrev_.data();
+    double* OPENLBM_RESTRICT tr = sc.tmp_re.data();
+    double* OPENLBM_RESTRICT ti = sc.tmp_im.data();
+    const int* OPENLBM_RESTRICT br = bitrev_.data();
 
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
@@ -662,24 +663,24 @@ void SpectralTransform::grad_2d(
 }
 
 void SpectralTransform::vordiv_to_uv_2d(
-    const double* __restrict__ vor_spec,
-    const double* __restrict__ div_spec,
-    double* __restrict__ u_grid,
-    double* __restrict__ v_grid
+    const double* OPENLBM_RESTRICT vor_spec,
+    const double* OPENLBM_RESTRICT div_spec,
+    double* OPENLBM_RESTRICT u_grid,
+    double* OPENLBM_RESTRICT v_grid
 ) const {
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
     const int N = nlon_;
     const int nh = nh_;
 
-    double* __restrict__ su_re = sc.sA_re.data();
-    double* __restrict__ su_im = sc.sA_im.data();
-    double* __restrict__ au_re = sc.aA_re.data();
-    double* __restrict__ au_im = sc.aA_im.data();
-    double* __restrict__ sv_re = sc.sB_re.data();
-    double* __restrict__ sv_im = sc.sB_im.data();
-    double* __restrict__ av_re = sc.aB_re.data();
-    double* __restrict__ av_im = sc.aB_im.data();
+    double* OPENLBM_RESTRICT su_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT su_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT au_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT au_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT sv_re = sc.sB_re.data();
+    double* OPENLBM_RESTRICT sv_im = sc.sB_im.data();
+    double* OPENLBM_RESTRICT av_re = sc.aB_re.data();
+    double* OPENLBM_RESTRICT av_im = sc.aB_im.data();
 
     for (int m = 0; m <= T_; ++m) {
         const int eo = even_offset_[static_cast<std::size_t>(m)];
@@ -688,10 +689,10 @@ void SpectralTransform::vordiv_to_uv_2d(
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        double* __restrict__ sur = su_re + moff;
-        double* __restrict__ aur = au_re + moff;
-        double* __restrict__ svr = sv_re + moff;
-        double* __restrict__ avr = av_re + moff;
+        double* OPENLBM_RESTRICT sur = su_re + moff;
+        double* OPENLBM_RESTRICT aur = au_re + moff;
+        double* OPENLBM_RESTRICT svr = sv_re + moff;
+        double* OPENLBM_RESTRICT avr = av_re + moff;
         std::memset(sur, 0, static_cast<std::size_t>(nh) * sizeof(double));
         std::memset(aur, 0, static_cast<std::size_t>(nh) * sizeof(double));
         std::memset(svr, 0, static_cast<std::size_t>(nh) * sizeof(double));
@@ -703,7 +704,7 @@ void SpectralTransform::vordiv_to_uv_2d(
                 const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
                 const double psi = ilap * vor_spec[n];
                 const double chi = ilap * div_spec[n];
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double h = H[jh];
                     aur[jh] -= psi * h;
@@ -715,7 +716,7 @@ void SpectralTransform::vordiv_to_uv_2d(
                 const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
                 const double psi = ilap * vor_spec[n];
                 const double chi = ilap * div_spec[n];
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double h = H[jh];
                     sur[jh] -= psi * h;
@@ -723,10 +724,10 @@ void SpectralTransform::vordiv_to_uv_2d(
                 }
             }
         } else {
-            double* __restrict__ sui = su_im + moff;
-            double* __restrict__ aui = au_im + moff;
-            double* __restrict__ svi = sv_im + moff;
-            double* __restrict__ avi = av_im + moff;
+            double* OPENLBM_RESTRICT sui = su_im + moff;
+            double* OPENLBM_RESTRICT aui = au_im + moff;
+            double* OPENLBM_RESTRICT svi = sv_im + moff;
+            double* OPENLBM_RESTRICT avi = av_im + moff;
             std::memset(sui, 0, static_cast<std::size_t>(nh) * sizeof(double));
             std::memset(aui, 0, static_cast<std::size_t>(nh) * sizeof(double));
             std::memset(svi, 0, static_cast<std::size_t>(nh) * sizeof(double));
@@ -747,8 +748,8 @@ void SpectralTransform::vordiv_to_uv_2d(
                 const double m_chir = md * chir;
                 const double m_psii = -md * psii;
                 const double m_psir = md * psir;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     const double h = H[jh];
@@ -774,8 +775,8 @@ void SpectralTransform::vordiv_to_uv_2d(
                 const double m_chir = md * chir;
                 const double m_psii = -md * psii;
                 const double m_psir = md * psir;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     const double h = H[jh];
@@ -792,9 +793,9 @@ void SpectralTransform::vordiv_to_uv_2d(
         }
     }
 
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
-    const int* __restrict__ br = bitrev_.data();
+    double* OPENLBM_RESTRICT tr = sc.tmp_re.data();
+    double* OPENLBM_RESTRICT ti = sc.tmp_im.data();
+    const int* OPENLBM_RESTRICT br = bitrev_.data();
 
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
@@ -874,10 +875,10 @@ void SpectralTransform::vordiv_to_uv_3d(
 }
 
 void SpectralTransform::curl_div_2d(
-    const double* __restrict__ A_grid,
-    const double* __restrict__ B_grid,
-    double* __restrict__ curl_spec,
-    double* __restrict__ div_spec
+    const double* OPENLBM_RESTRICT A_grid,
+    const double* OPENLBM_RESTRICT B_grid,
+    double* OPENLBM_RESTRICT curl_spec,
+    double* OPENLBM_RESTRICT div_spec
 ) const {
     if (!curl_spec && !div_spec) return;
 
@@ -887,16 +888,16 @@ void SpectralTransform::curl_div_2d(
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
 
-    double* __restrict__ sA_re = sc.sA_re.data();
-    double* __restrict__ sA_im = sc.sA_im.data();
-    double* __restrict__ aA_re = sc.aA_re.data();
-    double* __restrict__ aA_im = sc.aA_im.data();
-    double* __restrict__ sB_re = sc.sB_re.data();
-    double* __restrict__ sB_im = sc.sB_im.data();
-    double* __restrict__ aB_re = sc.aB_re.data();
-    double* __restrict__ aB_im = sc.aB_im.data();
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
+    double* OPENLBM_RESTRICT sA_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT sA_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT aA_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT aA_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT sB_re = sc.sB_re.data();
+    double* OPENLBM_RESTRICT sB_im = sc.sB_im.data();
+    double* OPENLBM_RESTRICT aB_re = sc.aB_re.data();
+    double* OPENLBM_RESTRICT aB_im = sc.aB_im.data();
+    double* OPENLBM_RESTRICT tr = sc.tmp_re.data();
+    double* OPENLBM_RESTRICT ti = sc.tmp_im.data();
 
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
@@ -965,15 +966,15 @@ void SpectralTransform::curl_div_2d(
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        const double* __restrict__ sAr = sA_re + moff;
-        const double* __restrict__ aAr = aA_re + moff;
-        const double* __restrict__ sBr = sB_re + moff;
-        const double* __restrict__ aBr = aB_re + moff;
+        const double* OPENLBM_RESTRICT sAr = sA_re + moff;
+        const double* OPENLBM_RESTRICT aAr = aA_re + moff;
+        const double* OPENLBM_RESTRICT sBr = sB_re + moff;
+        const double* OPENLBM_RESTRICT aBr = aB_re + moff;
 
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
                 const int n = 2 * ie;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 if (do_curl && do_div) {
                     double c_val = 0.0, d_val = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
@@ -995,7 +996,7 @@ void SpectralTransform::curl_div_2d(
             }
             for (int io = 0; io < no; ++io) {
                 const int n = 2 * io + 1;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 if (do_curl && do_div) {
                     double c_val = 0.0, d_val = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
@@ -1016,17 +1017,17 @@ void SpectralTransform::curl_div_2d(
                 }
             }
         } else {
-            const double* __restrict__ sAi = sA_im + moff;
-            const double* __restrict__ aAi = aA_im + moff;
-            const double* __restrict__ sBi = sB_im + moff;
-            const double* __restrict__ aBi = aB_im + moff;
+            const double* OPENLBM_RESTRICT sAi = sA_im + moff;
+            const double* OPENLBM_RESTRICT aAi = aA_im + moff;
+            const double* OPENLBM_RESTRICT sBi = sB_im + moff;
+            const double* OPENLBM_RESTRICT aBi = aB_im + moff;
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
             const double md = static_cast<double>(m);
 
             if (do_curl && do_div) {
                 for (int ie = 0; ie < ne; ++ie) {
-                    const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                    const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* OPENLBM_RESTRICT H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                     double cr = 0.0, ci = 0.0, dr = 0.0, di = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1043,8 +1044,8 @@ void SpectralTransform::curl_div_2d(
                     div_spec[ridx + 1] = di;
                 }
                 for (int io = 0; io < no; ++io) {
-                    const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                    const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* OPENLBM_RESTRICT H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                     double cr = 0.0, ci = 0.0, dr = 0.0, di = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1062,8 +1063,8 @@ void SpectralTransform::curl_div_2d(
                 }
             } else if (do_div) {
                 for (int ie = 0; ie < ne; ++ie) {
-                    const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                    const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* OPENLBM_RESTRICT H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                     double dr = 0.0, di = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1076,8 +1077,8 @@ void SpectralTransform::curl_div_2d(
                     div_spec[ridx + 1] = di;
                 }
                 for (int io = 0; io < no; ++io) {
-                    const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                    const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* OPENLBM_RESTRICT H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                     double dr = 0.0, di = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1091,8 +1092,8 @@ void SpectralTransform::curl_div_2d(
                 }
             } else {
                 for (int ie = 0; ie < ne; ++ie) {
-                    const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                    const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* OPENLBM_RESTRICT H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                     double cr = 0.0, ci = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1105,8 +1106,8 @@ void SpectralTransform::curl_div_2d(
                     curl_spec[ridx + 1] = ci;
                 }
                 for (int io = 0; io < no; ++io) {
-                    const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                    const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* OPENLBM_RESTRICT H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                     double cr = 0.0, ci = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];

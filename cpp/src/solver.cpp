@@ -1,8 +1,10 @@
 #include "openlbm/solver.hpp"
+#include "openlbm/portability.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -15,7 +17,7 @@ namespace openlbm {
 
 namespace {
 
-inline double dot(const double* __restrict__ a, const double* __restrict__ b, std::size_t n) noexcept {
+inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b, std::size_t n) noexcept {
     double s = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         s += a[i] * b[i];
@@ -27,7 +29,7 @@ inline double norm2(const double* a, std::size_t n) noexcept {
     return std::sqrt(dot(a, a, n));
 }
 
-inline void axpy(double alpha, const double* __restrict__ x, double* __restrict__ y, std::size_t n) noexcept {
+inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y, std::size_t n) noexcept {
     for (std::size_t i = 0; i < n; ++i) {
         y[i] += alpha * x[i];
     }
@@ -40,13 +42,13 @@ double cgs2_orthogonalize(
     const std::vector<std::vector<double>>& V,
     int j,
     std::vector<double>& w,
-    double* __restrict__ h_col,
-    double* __restrict__ dh_tmp,
+    double* OPENLBM_RESTRICT h_col,
+    double* OPENLBM_RESTRICT dh_tmp,
     std::size_t N
 ) noexcept {
     constexpr std::size_t BLK = 256;
-    const std::size_t nblk = (N + BLK - 1) / BLK;
-    double* __restrict__ wp = w.data();
+    const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N + BLK - 1) / BLK);
+    double* OPENLBM_RESTRICT wp = w.data();
     const double w_norm0 = norm2(wp, N);
 
     #pragma omp parallel if (j >= 3)
@@ -58,13 +60,13 @@ double cgs2_orthogonalize(
         }
         // Pass 1 update: w -= sum_{i=0}^j h_col[i] * V[i]
         #pragma omp for schedule(static)
-        for (std::size_t blk = 0; blk < nblk; ++blk) {
-            const std::size_t b = blk * BLK;
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t b = static_cast<std::size_t>(blk) * BLK;
             const std::size_t len = std::min(BLK, N - b);
-            double* __restrict__ wb = wp + b;
+            double* OPENLBM_RESTRICT wb = wp + b;
             for (int i = 0; i <= j; ++i) {
                 const double hi = h_col[i];
-                const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
+                const double* OPENLBM_RESTRICT vi = V[static_cast<std::size_t>(i)].data() + b;
                 for (std::size_t t = 0; t < len; ++t) {
                     wb[t] -= hi * vi[t];
                 }
@@ -84,13 +86,13 @@ double cgs2_orthogonalize(
                 h_col[i] += dh;
             }
             #pragma omp for schedule(static)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b = static_cast<std::size_t>(blk) * BLK;
                 const std::size_t len = std::min(BLK, N - b);
-                double* __restrict__ wb = wp + b;
+                double* OPENLBM_RESTRICT wb = wp + b;
                 for (int i = 0; i <= j; ++i) {
                     const double dhi = dh_tmp[i];
-                    const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
+                    const double* OPENLBM_RESTRICT vi = V[static_cast<std::size_t>(i)].data() + b;
                     for (std::size_t t = 0; t < len; ++t) {
                         wb[t] -= dhi * vi[t];
                     }
@@ -157,13 +159,13 @@ struct EquationScale {
         }
     }
 
-    void scale(const double* __restrict__ in, double* __restrict__ out, std::size_t N) const noexcept {
-        const double* __restrict__ wp = w.data();
+    void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out, std::size_t N) const noexcept {
+        const double* OPENLBM_RESTRICT wp = w.data();
         for (std::size_t i = 0; i < N; ++i) out[i] = in[i] * wp[i];
     }
 
-    void unscale(const double* __restrict__ in, double* __restrict__ out, std::size_t N) const noexcept {
-        const double* __restrict__ iwp = inv_w.data();
+    void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out, std::size_t N) const noexcept {
+        const double* OPENLBM_RESTRICT iwp = inv_w.data();
         for (std::size_t i = 0; i < N; ++i) out[i] = in[i] * iwp[i];
     }
 };
@@ -395,16 +397,16 @@ void solve_gmres(
         std::fill(w.begin(), w.end(), 0.0);
         {
             constexpr std::size_t BLK = 256;
-            const std::size_t nblk = (N + BLK - 1) / BLK;
-            double* __restrict__ wp = w.data();
+            const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N + BLK - 1) / BLK);
+            double* OPENLBM_RESTRICT wp = w.data();
             #pragma omp parallel for schedule(static) if (j_arn >= 4)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b = static_cast<std::size_t>(blk) * BLK;
                 const std::size_t len = std::min(BLK, N - b);
-                double* __restrict__ wb = wp + b;
+                double* OPENLBM_RESTRICT wb = wp + b;
                 for (int i = 0; i < j_arn; ++i) {
                     const double yi = y_sol[static_cast<std::size_t>(i)];
-                    const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
+                    const double* OPENLBM_RESTRICT vi = V[static_cast<std::size_t>(i)].data() + b;
                     for (std::size_t t = 0; t < len; ++t) {
                         wb[t] += yi * vi[t];
                     }
