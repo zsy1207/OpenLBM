@@ -183,13 +183,6 @@ private:
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;
-
-    static void lu_factor_real(int n, double* A, int* piv);
-    static void lu_solve_real(int n, const double* LU, const int* piv, double* b, double* x_tmp);
-    static void lu_factor_cplx(int n, cdouble* A, int* piv);
-    static void lu_solve_cplx(int n, const cdouble* LU, const int* piv, cdouble* b, cdouble* x_tmp);
-    static void lu_factor_cfloat(int n, cfloat* A, int* piv);
-    static void lu_solve_cfloat(int n, const cfloat* LU, const int* piv, cfloat* b, cfloat* x_tmp);
 };
 
 }  // namespace openlbm
