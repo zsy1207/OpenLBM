@@ -1,4 +1,5 @@
 #include "openlbm/spectral.hpp"
+#include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 
 #include <algorithm>
@@ -794,10 +795,7 @@ int SpectralTransform::active_team_size(int work_items) noexcept {
     if (omp_in_parallel()) {
         return 1;
     }
-    int max_t = omp_get_max_threads();
-    if (max_t < 1) {
-        max_t = 1;
-    }
+    int max_t = detail::omp_capped_team_size();
     if (work_items > 0 && work_items < max_t) {
         return work_items;
     }
@@ -2613,7 +2611,10 @@ void SpectralTransform::curl_div_batch(
     std::size_t grid_stride
 ) const {
     if (nlev <= 0 || (!curl_spec && !div_spec)) return;
-    if (nlev == 1) {
+    // A worker may own just one level of a multi-level field. Keep the
+    // batched P and H reductions in that case, so changing the OpenMP
+    // team size does not change their summation order.
+    if (nlev == 1 && grid_.nlev == 1) {
         curl_div_2d(A_grid, B_grid, curl_spec, div_spec);
         return;
     }
@@ -2635,10 +2636,6 @@ void SpectralTransform::curl_div_batch_impl(
     ThreadScratch& sc
 ) const noexcept {
     if (nlev <= 0 || (!curl_spec && !div_spec)) return;
-    if (nlev == 1) {
-        curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, sc);
-        return;
-    }
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);

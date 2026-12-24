@@ -475,6 +475,7 @@ Grid Grid::create(
     }
 
     g.dsigma_tb.resize(static_cast<std::size_t>(K));
+    g.mass_flux_tb.resize(static_cast<std::size_t>(K));
     g.alpha_tb.resize(static_cast<std::size_t>(K));
     g.beta_tb.resize(static_cast<std::size_t>(K), 0.0);
     g.dsigma.resize(static_cast<std::size_t>(K));
@@ -490,15 +491,33 @@ Grid Grid::create(
                 g.alpha_tb[pu] = std::log(2.0);
                 g.beta_tb[pu] = 0.0;
             } else {
-                const double ln_ratio = std::log(sh_bot / sh_top);
-                g.alpha_tb[pu] = 1.0 - (sh_top / g.dsigma_tb[pu]) * ln_ratio;
+                // For thin layers both sh_bot / sh_top and 1 - log(1+x)/x
+                // lose significant digits. Evaluate the latter by its series
+                // near zero (first omitted term <= x^9 / 10).
+                const double x = g.dsigma_tb[pu] / sh_top;
+                const double ln_ratio = std::isfinite(x)
+                    ? std::log1p(x) : std::log(sh_bot) - std::log(sh_top);
+                if (x < 0.01) {
+                    double sum = 0.0;
+                    for (int i = 8; i >= 1; --i) {
+                        sum = x * (1.0 / (i + 1) - sum);
+                    }
+                    g.alpha_tb[pu] = sum;
+                } else {
+                    g.alpha_tb[pu] = 1.0 - ln_ratio / x;
+                }
                 g.beta_tb[pu] = ln_ratio - g.alpha_tb[pu];
             }
         } else {
             g.alpha_tb[pu] = std::log(sh_bot / s_full);
             g.beta_tb[pu] = (p > 0) ? std::log(s_full / sh_top) : 0.0;
         }
-        g.dsigma[static_cast<std::size_t>(g.top_to_bot[pu])] = g.dsigma_tb[pu];
+        const double ds = g.dsigma_tb[pu];
+        g.dsigma[static_cast<std::size_t>(g.top_to_bot[pu])] = ds;
+        const double upper = sh_top / ds;
+        g.mass_flux_tb[pu] = {
+            sh_top / sh_bot, ds / sh_bot, g.full_log_interval(p) * upper, upper, sh_bot / ds
+        };
     }
 
     // Energy-conserving hydrostatic matrix G and adjoint adiabatic matrix W (in user order)
@@ -538,7 +557,7 @@ std::size_t Grid::memory_bytes() const noexcept {
         + vbytes(lon_rad) + vbytes(lon_deg)
         + vbytes(sigma) + vbytes(sigma_half) + vbytes(top_to_bot)
         + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb)
-        + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma)
+        + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma) + vbytes(mass_flux_tb)
         + vbytes(hydro_G) + vbytes(omega_W)
         + vbytes(m_complex_offset) + vbytes(m_real_offset)
         + vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1)
@@ -683,6 +702,7 @@ Config Config::make_experimental_weak_ft(int truncation, int nlev) {
 }
 
 void BasicState::allocate(const Grid& g) {
+    sigdot_over_sigma = false;
     const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
     const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
     const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;
@@ -709,6 +729,7 @@ void BasicState::allocate(const Grid& g) {
 }
 
 void BasicState::allocate_rest(const Grid& g) {
+    sigdot_over_sigma = false;
     is_rest = true;
     T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
     omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
@@ -734,6 +755,7 @@ void BasicState::allocate_rest(const Grid& g) {
 }
 
 void BasicState::allocate_3d(const Grid& g) {
+    sigdot_over_sigma = false;
     const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
     const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
     const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;

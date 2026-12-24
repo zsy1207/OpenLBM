@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import operator
 import os
 import sys
 import sysconfig
@@ -11,6 +12,24 @@ import threading
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
+_SIZE_T_MAX: int = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
+
+
+def _validate_size_t(value: Any, name: str, *, min_value: int = 0) -> int:
+    np_mod = sys.modules.get("numpy")
+    if isinstance(value, bool) or (
+        np_mod is not None and isinstance(value, np_mod.bool_)
+    ):
+        raise ValueError(f"{name} must be an integer, not bool")
+    try:
+        iv = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}") from exc
+    if iv < min_value or iv > _SIZE_T_MAX:
+        raise ValueError(
+            f"{name} must be an integer in [{min_value}, {_SIZE_T_MAX}], got {iv}"
+        )
+    return iv
 
 
 class SolverType(IntEnum):
@@ -292,6 +311,8 @@ class OpenLBMLib:
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
         self.path, self.lib = load_library(lib_path)
+        self._set_precond_max_bytes: Any = None
+        self._get_precond_max_bytes: Any = None
         self.has_config_v2: bool = False
         self.has_vertical_grid: bool = False
         self.has_hdiff_momentum_mode: bool = False
@@ -324,6 +345,58 @@ class OpenLBMLib:
         fn.argtypes = argtypes
         fn.restype = restype
         return True
+
+    def set_precond_max_bytes(self, handle: int, max_bytes: int) -> int:
+        """Lazily bind and call ``openlbm_set_precond_max_bytes``.
+
+        ``max_bytes`` must be an integer in ``[0, SIZE_MAX]`` (``0`` resets to
+        the native 256 MiB default). The cap bounds persistent non-resting
+        single-precision (``cfloat``/``float``) zonal-advection tables
+        (``Lvor_lu_``, ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``,
+        ``zonal_*_offset_``), Schur-complement LU and equilibration scale
+        tables (``schur_lu_``, ``schur_piv_``, ``schur_*_offset_``,
+        ``schur_row_scale_``, ``schur_col_scale_``), and paired ``2B x 2B``
+        block-tridiagonal tail tables (``p2_chain_off_``, ``p2_meta_``,
+        ``p2_lu_``, ``p2_piv_``, ``p2_sub_``, ``p2_sup_``, ``p2_seam_up_``);
+        it does not bound baseline Thomas block-tridiagonal tables,
+        gravity-wave/IMEX matrices, persistent/transient per-thread workspaces
+        or peak build/apply/transform/preconditioner scratch (``ws_``,
+        ``precond_ws_pool_``, ``TeamScratchLease``), transactional rebuild
+        candidates, grid/basic-state buffers, or GMRES Arnoldi basis vectors.
+        """
+        validated = _validate_size_t(max_bytes, "max_bytes", min_value=0)
+        fn = self._set_precond_max_bytes
+        if fn is None:
+            if not self._bind_optional(
+                "openlbm_set_precond_max_bytes",
+                [ctypes.c_void_p, ctypes.c_size_t],
+                ctypes.c_int,
+            ):
+                raise RuntimeError(
+                    f"Loaded OpenLBM native library ({self.path}) does not export "
+                    "'openlbm_set_precond_max_bytes'; rebuild or upgrade libopenlbm.so "
+                    "to configure precond_max_bytes."
+                )
+            fn = getattr(self.lib, "openlbm_set_precond_max_bytes")
+            self._set_precond_max_bytes = fn
+        return int(fn(handle, validated))
+
+    def get_precond_max_bytes(self, handle: int) -> int:
+        """Lazily bind and call ``openlbm_get_precond_max_bytes``."""
+        fn = self._get_precond_max_bytes
+        if fn is None:
+            if not self._bind_optional(
+                "openlbm_get_precond_max_bytes",
+                [ctypes.c_void_p],
+                ctypes.c_size_t,
+            ):
+                raise RuntimeError(
+                    f"Loaded OpenLBM native library ({self.path}) does not export "
+                    "'openlbm_get_precond_max_bytes'; rebuild or upgrade libopenlbm.so."
+                )
+            fn = getattr(self.lib, "openlbm_get_precond_max_bytes")
+            self._get_precond_max_bytes = fn
+        return int(fn(handle))
 
     def get_experimental_weak_ft_damping_profiles_fn(self):
         """Lazily bind ``openlbm_experimental_weak_ft_damping_profiles`` if exported."""
