@@ -9,7 +9,6 @@ import sys
 import sysconfig
 from enum import IntEnum
 from pathlib import Path
-from typing import Any
 
 
 class SolverType(IntEnum):
@@ -90,10 +89,11 @@ def find_library() -> Path:
     pkg_dirs: list[Path] = [pkg_dir]
     pkg_mod = sys.modules.get(__package__ or "openlbm")
     if pkg_mod is not None and hasattr(pkg_mod, "__path__"):
-        for entry in pkg_mod.__path__:
-            entry_path = Path(entry).resolve()
-            if entry_path not in pkg_dirs:
-                pkg_dirs.append(entry_path)
+        mod_paths = [Path(entry).resolve() for entry in pkg_mod.__path__]
+        if pkg_dir in mod_paths:
+            for entry_path in mod_paths:
+                if entry_path not in pkg_dirs:
+                    pkg_dirs.append(entry_path)
 
     local_dirs = [
         repo_root / "build",
@@ -103,6 +103,8 @@ def find_library() -> Path:
         *pkg_dirs,
         repo_root / "cpp" / "build",
         repo_root / "cpp" / "build" / "Release",
+        repo_root / "cpp" / "build" / "RelWithDebInfo",
+        repo_root / "cpp" / "build" / "Debug",
         repo_root / "cpp",
         repo_root,
     ]
@@ -139,24 +141,47 @@ def find_library() -> Path:
     if found:
         return Path(found)
     searched = [str(p) for p in (*local_candidates, *installed_candidates, *system_candidates)]
-    primary_name = lib_names[0]
+    expected = " or ".join(lib_names)
     raise FileNotFoundError(
-        f"Could not locate {primary_name}. Build/install OpenLBM "
+        f"Could not locate {expected}. Build/install OpenLBM "
         "(e.g. `pip install .` or `cmake -S . -B build && cmake --build build --config Release`) "
         f"or set OPENLBM_LIB. Searched: {searched}"
     )
+
+
+def load_library(
+    lib_path: str | Path | None = None,
+) -> tuple[Path, ctypes.CDLL]:
+    """Resolve and load the OpenLBM shared library for the current platform.
+
+    On Windows, temporarily registers the resolved DLL's parent directory via
+    :func:`os.add_dll_directory` while calling :class:`ctypes.CDLL` so
+    dependent runtime DLLs are discoverable without mutating ``PATH`` or
+    leaking process-wide DLL search directories.
+    """
+    path = Path(lib_path) if lib_path is not None else find_library()
+    dll_dir_handle = None
+    if sys.platform == "win32":
+        add_dll_directory = getattr(os, "add_dll_directory", None)
+        if add_dll_directory is not None:
+            parent_dir = path.resolve().parent
+            if parent_dir.exists():
+                dll_dir_handle = add_dll_directory(str(parent_dir))
+    try:
+        lib = ctypes.CDLL(str(path))
+    finally:
+        if dll_dir_handle is not None:
+            close = getattr(dll_dir_handle, "close", None)
+            if callable(close):
+                close()
+    return path, lib
 
 
 class OpenLBMLib:
     """Bound ctypes interface to the native ``openlbm`` shared library."""
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
-        path = Path(lib_path) if lib_path is not None else find_library()
-        self.path = path
-        self._dll_dir_handles: list[Any] = []
-        if sys.platform == "win32" and hasattr(os, "add_dll_directory") and path.parent.exists():
-            self._dll_dir_handles.append(os.add_dll_directory(str(path.parent)))
-        self.lib = ctypes.CDLL(str(path))
+        self.path, self.lib = load_library(lib_path)
         self._bind()
 
     def _bind(self) -> None:
