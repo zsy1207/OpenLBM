@@ -28,12 +28,19 @@ enum OpenLBMTimeScheme {
     OPENLBM_SCHEME_RK4           = 1   /* Explicit 4th-order Runge-Kutta */
 };
 
+/** Vertical sigma-coordinate discretization scheme selection. */
+enum OpenLBMVerticalScheme {
+    OPENLBM_VERTICAL_SIMMONS_BURRIDGE = 0,  /* Simmons & Burridge (1981) Eq. (3.11) (default) */
+    OPENLBM_VERTICAL_LEGACY_MIDPOINT  = 1   /* Legacy arithmetic midpoint + ln(sh_bot / s_full) */
+};
+
 /**
  * v0.1 model configuration passed to openlbm_create().
  * Kept binary-compatible with v0.1 (128 bytes on LP64 / x86-64).
  * Always initialize via openlbm_default_config() first so defaults are populated.
- * For stricter quadratic grid validation by default and explicit allow_aliased_grid
- * control, use OpenLBMConfigV2 with openlbm_create_v2().
+ * For new features (custom sigma_half, vertical_scheme selection with
+ * Simmons-Burridge defaults, stricter quadratic grid validation by default,
+ * and explicit allow_aliased_grid control), use OpenLBMConfigV2 with openlbm_create_v2().
  */
 typedef struct OpenLBMConfig {
     int truncation;              /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
@@ -100,8 +107,8 @@ typedef struct OpenLBMConfigV2 {
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
 
     /* Append-only V2 extension fields (zero = default) */
-    const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto (reserved for #34) */
-    int vertical_scheme;         /* Vertical discretization scheme (0 = default; reserved for #34) */
+    const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
+    int vertical_scheme;         /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
     int allow_aliased_grid;      /* 0 = enforce quadratic grid (default), 1 = allow linear/aliased grid */
 } OpenLBMConfigV2;
 
@@ -132,13 +139,15 @@ OPENLBM_API void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int 
 
 /**
  * Create a dry-LBM handle using the v0.1 ABI configuration (preserves v0.1
- * linear/aliased grid acceptance). Returns NULL on invalid configuration.
+ * legacy midpoint vertical discretization and linear/aliased grid acceptance).
+ * Returns NULL on invalid configuration.
  */
 OPENLBM_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 
 /**
  * Populate a versioned/sized v2 config with standard dry-LBM defaults
- * (enforcing quadratic aliasing-free grids by default) for given (truncation, nlev).
+ * (Simmons-Burridge vertical discretization and quadratic aliasing-free grids
+ * by default) for given (truncation, nlev).
  * Zeroes all struct_size bytes and populates all fields fitting within struct_size.
  * Returns 0 on success, -1 if cfg is NULL or struct_size < OPENLBM_CONFIG_V2_MIN_SIZE.
  */
@@ -202,6 +211,21 @@ OPENLBM_API int openlbm_get_grid(
     double* lon_deg,
     double* gauss_weights,
     double* sigma
+);
+
+/**
+ * Copy vertical discretization arrays into caller-provided buffers (any pointer may be NULL):
+ * - sigma_half[nlev + 1]: Half-level sigma interfaces in user orientation
+ * - dsigma[nlev]: Layer mass thicknesses in user level order (sum = 1.0)
+ * - hydro_G[nlev * nlev]: Hydrostatic matrix G (row-major, user order)
+ * - omega_W[nlev * nlev]: Adjoint adiabatic conversion matrix W (row-major, user order)
+ */
+OPENLBM_API int openlbm_get_vertical_grid(
+    const OpenLBMHandle* handle,
+    double* sigma_half,
+    double* dsigma,
+    double* hydro_G,
+    double* omega_W
 );
 
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */

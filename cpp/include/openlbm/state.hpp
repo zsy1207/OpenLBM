@@ -18,6 +18,8 @@ struct Config {
     int nlon = 0;
     int nlev = 20;
     std::vector<double> sigma;
+    std::vector<double> sigma_half;
+    VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge;
 
     double radius = 6.371e6;
     double omega = 7.292115e-5;

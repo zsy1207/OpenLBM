@@ -14,7 +14,16 @@ import numpy as np
 import pytest
 
 import openlbm
-from openlbm import DryLBM
+from openlbm import (
+    OPENLBM_CONFIG_V2_ABI_VERSION,
+    DryLBM,
+    OpenLBMConfig,
+    OpenLBMConfigV2,
+    SolverType,
+    TimeScheme,
+    VerticalScheme,
+)
+from openlbm.core import get_lib
 
 
 _RLIMIT_AS_PRELUDE = """\
@@ -108,12 +117,18 @@ def test_package_exports() -> None:
         "SolveInfo",
         "SolverType",
         "TimeScheme",
+        "VerticalScheme",
+        "OPENLBM_CONFIG_V2_ABI_VERSION",
+        "OpenLBMConfig",
+        "OpenLBMConfigV2",
         "read_netcdf",
         "write_netcdf",
         "read_grib",
         "write_grib",
     ):
         assert hasattr(openlbm, sym), f"Missing public symbol {sym}"
+    assert int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
 
 
 @pytest.mark.parametrize(
@@ -308,14 +323,22 @@ def test_c_abi_v1_config_legacy_and_v2_config_quadratic() -> None:
     finally:
         lib.openlbm_destroy(h_v2)
 
-    # Unsupported PR #34 fields are explicitly rejected rather than silently ignored
-    dummy_sh = (ctypes.c_double * 3)(1.0, 0.5, 0.0)
-    cfg_v2.sigma_half = dummy_sh
+    # Valid PR #34 fields are accepted; invalid sigma_half / vertical_scheme are rejected
+    valid_sh = (ctypes.c_double * 3)(1.0, 0.5, 0.0)
+    cfg_v2.sigma_half = valid_sh
+    cfg_v2.vertical_scheme = 1
+    h_v2_leg = lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+    assert h_v2_leg
+    lib.openlbm_destroy(h_v2_leg)
+
+    bad_sh = (ctypes.c_double * 3)(1.0, 0.99, 0.0)
+    cfg_v2.sigma_half = bad_sh
+    cfg_v2.vertical_scheme = 0
     assert not lib.openlbm_create_v2(ctypes.byref(cfg_v2))
     assert b"sigma_half" in lib.openlbm_last_error(None)
     cfg_v2.sigma_half = ctypes.POINTER(ctypes.c_double)()
 
-    cfg_v2.vertical_scheme = 1
+    cfg_v2.vertical_scheme = 99
     assert not lib.openlbm_create_v2(ctypes.byref(cfg_v2))
     assert b"vertical_scheme" in lib.openlbm_last_error(None)
     cfg_v2.vertical_scheme = 0
@@ -610,6 +633,123 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
     for var in ("u", "v", "T", "ps"):
         assert var in out_data["fields"]
         assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+def test_vertical_config_defaults_and_validation() -> None:
+    """Verify v0.1 ABI preservation, v2 versioned/sized config defaults, and validation."""
+    import ctypes
+
+    lib = get_lib().lib
+
+    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) and unified V2 layout (160 bytes)
+    if ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_int) == 4:
+        assert ctypes.sizeof(OpenLBMConfig) == 128
+        assert ctypes.sizeof(OpenLBMConfigV2) == 160
+
+    cfg_v1 = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_v1), 3, 20)
+    h_v1 = lib.openlbm_create(ctypes.byref(cfg_v1))
+    assert h_v1, "v0.1 openlbm_create must succeed"
+    try:
+        dsigma_v1 = np.empty(20, dtype=np.float64)
+        assert lib.openlbm_get_vertical_grid(
+            h_v1, None, dsigma_v1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None, None
+        ) == 0
+        # v0.1 entry point preserves legacy midpoint top-layer thickness (~0.016589505)
+        assert abs(float(dsigma_v1[-1]) - 0.016589505) < 1e-8
+    finally:
+        lib.openlbm_destroy(h_v1)
+
+    # 2. v2 versioned/sized config defaults to Simmons-Burridge and validates struct_size/abi_version
+    cfg_zero = OpenLBMConfigV2()
+    assert cfg_zero.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert cfg_zero.allow_aliased_grid == 0
+    assert not bool(cfg_zero.sigma_half)
+
+    # Reject struct_size smaller than OPENLBM_CONFIG_V2_MIN_SIZE or NULL cfg
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_zero), 128, 21, 20) == -1
+    assert lib.openlbm_default_config_v2(None, ctypes.sizeof(OpenLBMConfigV2), 21, 20) == -1
+
+    cfg_def = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_def), ctypes.sizeof(cfg_def), 3, 20) == 0
+    assert cfg_def.struct_size == ctypes.sizeof(OpenLBMConfigV2)
+    assert cfg_def.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION
+    assert cfg_def.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert cfg_def.allow_aliased_grid == 0
+    assert not bool(cfg_def.sigma_half)
+
+    h_v2 = lib.openlbm_create_v2(ctypes.byref(cfg_def))
+    assert h_v2, "v2 openlbm_create_v2 must succeed"
+    try:
+        dsigma_v2 = np.empty(20, dtype=np.float64)
+        assert lib.openlbm_get_vertical_grid(
+            h_v2, None, dsigma_v2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None, None
+        ) == 0
+        # v2 entry point defaults to Simmons-Burridge with exact CCSR/NIES L20 top-layer thickness 0.02
+        assert abs(float(dsigma_v2[-1]) - 0.02) < 1e-15
+    finally:
+        lib.openlbm_destroy(h_v2)
+
+    cfg_bad_size = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_bad_size), ctypes.sizeof(cfg_bad_size), 3, 20) == 0
+    cfg_bad_size.struct_size = 128
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_bad_size))
+    assert b"struct_size" in (lib.openlbm_last_error(None) or b"")
+
+    cfg_bad_ver = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_bad_ver), ctypes.sizeof(cfg_bad_ver), 3, 20) == 0
+    cfg_bad_ver.abi_version = 999
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_bad_ver))
+    assert b"abi_version" in (lib.openlbm_last_error(None) or b"")
+
+    sigma_5 = np.array([0.9, 0.7, 0.5, 0.3, 0.1], dtype=np.float64)
+
+    # Wrong length -> ValueError
+    with pytest.raises(ValueError, match="shape"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=np.array([1.0, 0.8, 0.6, 0.4, 0.0]))
+
+    # Non-monotonic -> ValueError in Python, NULL from C API
+    sh_nonmono = np.array([1.0, 0.8, 0.85, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="monotonic"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_nonmono)
+
+    # Duplicate value -> ValueError
+    sh_dup = np.array([1.0, 0.8, 0.6, 0.6, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="monotonic"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_dup)
+
+    # Bad endpoints -> ValueError
+    sh_bad_end = np.array([0.98, 0.8, 0.6, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="endpoints"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_bad_end)
+
+    # Unbracketed full level -> ValueError
+    sh_unbracketed = np.array([1.0, 0.95, 0.6, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="bracket"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_unbracketed)
+
+    # Non-finite value -> ValueError
+    sh_nan = np.array([1.0, 0.8, np.nan, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="finite"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_nan)
+
+    # Invalid vertical_scheme -> ValueError
+    with pytest.raises(ValueError, match="vertical_scheme"):
+        DryLBM(truncation=10, nlev=5, vertical_scheme=99)
+
+    # Direct C API openlbm_create_v2 must return NULL for invalid sigma_half and vertical_scheme
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    for bad_sh in (sh_nonmono, sh_bad_end, sh_unbracketed, sh_nan):
+        cfg = OpenLBMConfigV2()
+        assert lib.openlbm_default_config_v2(ctypes.byref(cfg), ctypes.sizeof(cfg), 10, 5) == 0
+        cfg.sigma = sigma_5.ctypes.data_as(c_dp)
+        cfg.sigma_half = bad_sh.ctypes.data_as(c_dp)
+        assert not lib.openlbm_create_v2(ctypes.byref(cfg))
+
+    cfg_bad_scheme = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_bad_scheme), ctypes.sizeof(cfg_bad_scheme), 10, 5) == 0
+    cfg_bad_scheme.vertical_scheme = 99
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_bad_scheme))
 
 
 def test_experimental_weak_ft_damping_preset_and_default_compatibility() -> None:

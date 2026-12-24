@@ -132,6 +132,11 @@ _COORD_META: dict[str, dict[str, str]] = {
         "axis": "Z",
         "positive": "down",
     },
+    "sigma_half": {
+        "long_name": "sigma half-level interface",
+        "units": "1",
+        "positive": "down",
+    },
     "lat": {
         "long_name": "latitude",
         "standard_name": "latitude",
@@ -156,7 +161,7 @@ _COORD_ALIASES: dict[str, tuple[str, ...]] = {
 
 _ALL_COORD_NAMES = {
     alias for aliases in _COORD_ALIASES.values() for alias in aliases
-} | {"time"}
+} | {"sigma_half", "time"}
 
 
 def is_grib_path(path: str | Path) -> bool:
@@ -218,12 +223,24 @@ def _validate_and_infer_dims(
     sigma: np.ndarray | None,
     lat: np.ndarray | None,
     lon: np.ndarray | None,
+    sigma_half: np.ndarray | None = None,
 ) -> tuple[int | None, int, int]:
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
     nlev: int | None = None
     if sigma is not None:
         sigma_arr = _validate_1d_coord(sigma, "sigma")
         nlev = int(sigma_arr.shape[0])
+
+    sigma_half_len: int | None = None
+    if sigma_half is not None:
+        sh_arr = np.asarray(sigma_half, dtype=np.float64)
+        if sh_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'sigma_half' must be 1D, got shape {sh_arr.shape}")
+        sigma_half_len = int(sh_arr.shape[0])
+        if sigma_half_len < 2:
+            raise ValueError(
+                f"Coordinate 'sigma_half' must have length >= 2, got {sigma_half_len}"
+            )
 
     nlat: int | None = None
     if lat is not None:
@@ -265,6 +282,10 @@ def _validate_and_infer_dims(
         )
     if nlev is not None and nlev <= 0:
         raise ValueError(f"Vertical grid dimension must be positive, got nlev={nlev}")
+    if sigma_half_len is not None and nlev is not None and sigma_half_len != nlev + 1:
+        raise ValueError(
+            f"Coordinate 'sigma_half' has length {sigma_half_len}, expected nlev + 1 = {nlev + 1}"
+        )
     return nlev, nlat, nlon
 
 
@@ -342,6 +363,7 @@ def write_netcdf(
     fields: Mapping[str, np.ndarray],
     *,
     sigma: np.ndarray | None = None,
+    sigma_half: np.ndarray | None = None,
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
@@ -356,6 +378,8 @@ def write_netcdf(
         Dictionary of 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
     sigma : np.ndarray, optional
         1D vertical sigma coordinates of shape ``(nlev,)``.
+    sigma_half : np.ndarray, optional
+        1D vertical half-level sigma interfaces of shape ``(nlev + 1,)``.
     lat : np.ndarray, optional
         1D latitude coordinates in degrees of shape ``(nlat,)``.
     lon : np.ndarray, optional
@@ -369,8 +393,11 @@ def write_netcdf(
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
+    nlev, nlat, nlon = _validate_and_infer_dims(
+        fields, sigma, lat, lon, sigma_half=sigma_half
+    )
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
+    sh_arr = np.asarray(sigma_half, dtype=np.float64) if sigma_half is not None else None
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
         with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
@@ -381,7 +408,12 @@ def write_netcdf(
                     if v is not None:
                         ds.setncattr(k, _sanitize_nc_attr(v))
 
-            for cname, cvals in (("sigma", sig_arr), ("lat", lat_arr), ("lon", lon_arr)):
+            for cname, cvals in (
+                ("sigma", sig_arr),
+                ("sigma_half", sh_arr),
+                ("lat", lat_arr),
+                ("lon", lon_arr),
+            ):
                 if cvals is None:
                     continue
                 ds.createDimension(cname, len(cvals))
@@ -413,6 +445,7 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
     in_path = Path(path)
     fields: dict[str, np.ndarray] = {}
     sigma: np.ndarray | None = None
+    sigma_half: np.ndarray | None = None
     lat: np.ndarray | None = None
     lon: np.ndarray | None = None
     attrs: dict[str, Any] = {}
@@ -422,6 +455,8 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
             attrs[k] = ds.getncattr(k)
 
         sigma, lat, lon = _extract_coord_aliases(ds.variables, lambda v: v[:])
+        if "sigma_half" in ds.variables:
+            sigma_half = _unmask_float64(ds.variables["sigma_half"][:])
 
         for name, var in ds.variables.items():
             if name in _ALL_COORD_NAMES:
@@ -432,6 +467,7 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
     return {
         "fields": fields,
         "sigma": sigma,
+        "sigma_half": sigma_half,
         "lat": lat,
         "lon": lon,
         "attrs": attrs,
@@ -442,6 +478,7 @@ def to_xarray(
     fields: Mapping[str, np.ndarray],
     *,
     sigma: np.ndarray | None = None,
+    sigma_half: np.ndarray | None = None,
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
@@ -450,10 +487,15 @@ def to_xarray(
     if xr is None:
         raise ImportError("xarray is required for to_xarray()")
 
-    _validate_and_infer_dims(fields, sigma, lat, lon)
+    _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
 
     coords: dict[str, Any] = {}
-    for cname, cvals in (("sigma", sigma), ("lat", lat), ("lon", lon)):
+    for cname, cvals in (
+        ("sigma", sigma),
+        ("sigma_half", sigma_half),
+        ("lat", lat),
+        ("lon", lon),
+    ):
         if cvals is not None:
             coords[cname] = (
                 cname,
@@ -476,15 +518,23 @@ def to_xarray(
 def from_xarray(ds: Any) -> dict[str, Any]:
     """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``."""
     sigma, lat, lon = _extract_coord_aliases(ds.coords, lambda c: c.values)
+    sigma_half: np.ndarray | None = None
+    if "sigma_half" in ds.coords:
+        sigma_half = _unmask_float64(ds.coords["sigma_half"].values)
+    elif "sigma_half" in ds.data_vars:
+        sigma_half = _unmask_float64(ds.data_vars["sigma_half"].values)
 
     fields: dict[str, np.ndarray] = {}
     for name, da in ds.data_vars.items():
+        if str(name) == "sigma_half":
+            continue
         arr = _unmask_float64(da.values)
         fields[str(name)] = _squeeze_singleton_time(arr, da.dims)
 
     return {
         "fields": fields,
         "sigma": sigma,
+        "sigma_half": sigma_half,
         "lat": lat,
         "lon": lon,
         "attrs": dict(ds.attrs),
@@ -810,6 +860,12 @@ def write_grib(
     bits_per_value: int = 24,
 ) -> Path:
     """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
+
+    Note that GRIB2 encodes full-level ``sigma`` coordinates only and does not
+    store ``sigma_half`` interfaces or ``vertical_scheme`` metadata. Use
+    :func:`write_netcdf` or :func:`to_xarray` for lossless vertical-grid
+    round-trips, or pass ``vertical_scheme`` / ``sigma_half`` explicitly when
+    loading via :meth:`DryLBM.from_grib`.
 
     Parameters
     ----------

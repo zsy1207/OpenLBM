@@ -134,15 +134,23 @@ int main() {
         openlbm_destroy(h_ok);
     }
 
-    // 4. Unsupported PR #34 fields are explicitly rejected rather than silently ignored
+    // 4. Valid PR #34 fields are accepted; invalid sigma_half / vertical_scheme are rejected
+    OpenLBMConfigV2 valid_v2 = cfg2;
+    const double valid_sh[3] = {1.0, 0.5, 0.0};
+    valid_v2.sigma_half = valid_sh;
+    valid_v2.vertical_scheme = OPENLBM_VERTICAL_LEGACY_MIDPOINT;
+    OpenLBMHandle* h_v2_leg = openlbm_create_v2(&valid_v2);
+    CHECK(h_v2_leg != nullptr);
+    if (h_v2_leg) openlbm_destroy(h_v2_leg);
+
     OpenLBMConfigV2 bad_sh = cfg2;
-    const double dummy_sh[3] = {1.0, 0.5, 0.0};
-    bad_sh.sigma_half = dummy_sh;
+    const double invalid_sh[3] = {1.0, 0.99, 0.0};  // fails to bracket default L2 sigma
+    bad_sh.sigma_half = invalid_sh;
     CHECK(openlbm_create_v2(&bad_sh) == nullptr);
     CHECK(std::string(openlbm_last_error(nullptr)).find("sigma_half") != std::string::npos);
 
     OpenLBMConfigV2 bad_vs = cfg2;
-    bad_vs.vertical_scheme = 1;
+    bad_vs.vertical_scheme = 99;
     CHECK(openlbm_create_v2(&bad_vs) == nullptr);
     CHECK(std::string(openlbm_last_error(nullptr)).find("vertical_scheme") != std::string::npos);
 

@@ -65,6 +65,25 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     }
 }
 
+bool is_default_l20_sigma_tb(const std::vector<double>& sigma_tb) {
+    if (sigma_tb.size() != 20) {
+        return false;
+    }
+    static constexpr double kDefaultL20TB[20] = {
+        0.00829901, 0.0248800, 0.0349146, 0.0449337, 0.0598005,
+        0.0846830,  0.12440,   0.17457,   0.22953,   0.29450,
+        0.36948,    0.45447,   0.54946,   0.64954,   0.74468,
+        0.82977,    0.89988,   0.94995,   0.97999,   0.99500
+    };
+    constexpr double kTol = 1e-9;
+    for (std::size_t p = 0; p < 20; ++p) {
+        if (std::abs(sigma_tb[p] - kDefaultL20TB[p]) > kTol) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* context) {
@@ -242,6 +261,8 @@ Grid Grid::create(
     double r_gas,
     double cp,
     double p_ref,
+    const double* custom_sigma_half,
+    VerticalScheme vertical_scheme,
     bool allow_aliased_grid
 ) {
     const ValidatedGridDimensions dims = validate_grid_dimensions(
@@ -256,6 +277,11 @@ Grid Grid::create(
         throw std::invalid_argument("omega must be finite");
     }
 
+    if (vertical_scheme != VerticalScheme::SimmonsBurridge &&
+        vertical_scheme != VerticalScheme::LegacyMidpoint) {
+        throw std::invalid_argument("invalid vertical_scheme");
+    }
+
     Grid g;
     g.T = dims.T;
     g.nlat = dims.nlat;
@@ -264,6 +290,7 @@ Grid Grid::create(
     g.ncomplex = dims.ncomplex;
     g.nmodes = dims.nmodes;
     g.state_size = dims.state_size;
+    g.vertical_scheme = vertical_scheme;
     g.radius = radius;
     g.omega = omega;
     g.gravity = gravity;
@@ -405,12 +432,65 @@ Grid Grid::create(
 
     // Half-level interfaces in canonical top-to-bottom order: 0 < s_half[1] < ... < 1
     g.sigma_half_tb.resize(static_cast<std::size_t>(K + 1));
-    g.sigma_half_tb[0] = 0.0;
-    for (int p = 0; p + 1 < K; ++p) {
-        g.sigma_half_tb[static_cast<std::size_t>(p + 1)] =
-            0.5 * (g.sigma_tb[static_cast<std::size_t>(p)] + g.sigma_tb[static_cast<std::size_t>(p + 1)]);
+    if (custom_sigma_half != nullptr) {
+        std::vector<double> sh_in(custom_sigma_half, custom_sigma_half + (K + 1));
+        for (int p = 0; p <= K; ++p) {
+            if (!std::isfinite(sh_in[static_cast<std::size_t>(p)])) {
+                throw std::invalid_argument("sigma_half values must be finite");
+            }
+        }
+        const bool sh_descending = (sh_in[0] > sh_in[static_cast<std::size_t>(K)]);
+        for (int p = 0; p < K; ++p) {
+            const double a = sh_in[static_cast<std::size_t>(p)];
+            const double b = sh_in[static_cast<std::size_t>(p + 1)];
+            if (sh_descending && !(a > b)) {
+                throw std::invalid_argument("sigma_half must be strictly monotonic");
+            }
+            if (!sh_descending && !(a < b)) {
+                throw std::invalid_argument("sigma_half must be strictly monotonic");
+            }
+        }
+        for (int p = 0; p <= K; ++p) {
+            const int src = sh_descending ? (K - p) : p;
+            g.sigma_half_tb[static_cast<std::size_t>(p)] = sh_in[static_cast<std::size_t>(src)];
+        }
+        constexpr double kEndpointTol = 1e-12;
+        if (std::abs(g.sigma_half_tb[0] - 0.0) > kEndpointTol ||
+            std::abs(g.sigma_half_tb[static_cast<std::size_t>(K)] - 1.0) > kEndpointTol) {
+            throw std::invalid_argument("sigma_half endpoints must be 0.0 and 1.0");
+        }
+        g.sigma_half_tb[0] = 0.0;
+        g.sigma_half_tb[static_cast<std::size_t>(K)] = 1.0;
+
+        for (int p = 0; p < K; ++p) {
+            const std::size_t pu = static_cast<std::size_t>(p);
+            const double s_full = g.sigma_tb[pu];
+            if (!(g.sigma_half_tb[pu] < s_full && s_full < g.sigma_half_tb[pu + 1])) {
+                throw std::invalid_argument("sigma_half must strictly bracket every full sigma level");
+            }
+        }
+    } else if (vertical_scheme == VerticalScheme::SimmonsBurridge &&
+               is_default_l20_sigma_tb(g.sigma_tb)) {
+        // Exact CCSR/NIES L20 half-level interfaces (top to surface)
+        g.sigma_half_tb = {
+            0.00, 0.02, 0.03, 0.04, 0.05, 0.07, 0.10, 0.15, 0.20, 0.26, 0.33,
+            0.41, 0.50, 0.60, 0.70, 0.79, 0.87, 0.93, 0.97, 0.99, 1.00
+        };
+    } else {
+        g.sigma_half_tb[0] = 0.0;
+        for (int p = 0; p + 1 < K; ++p) {
+            g.sigma_half_tb[static_cast<std::size_t>(p + 1)] =
+                0.5 * (g.sigma_tb[static_cast<std::size_t>(p)] + g.sigma_tb[static_cast<std::size_t>(p + 1)]);
+        }
+        g.sigma_half_tb[static_cast<std::size_t>(K)] = 1.0;
     }
-    g.sigma_half_tb[static_cast<std::size_t>(K)] = 1.0;
+
+    // Store half-level interfaces in user orientation (matching sigma_descending)
+    g.sigma_half.resize(static_cast<std::size_t>(K + 1));
+    for (int p = 0; p <= K; ++p) {
+        const int dst = g.sigma_descending ? (K - p) : p;
+        g.sigma_half[static_cast<std::size_t>(dst)] = g.sigma_half_tb[static_cast<std::size_t>(p)];
+    }
 
     g.dsigma_tb.resize(static_cast<std::size_t>(K));
     g.alpha_tb.resize(static_cast<std::size_t>(K));
@@ -423,8 +503,19 @@ Grid Grid::create(
         const double sh_bot = g.sigma_half_tb[pu + 1];
         const double s_full = g.sigma_tb[pu];
         g.dsigma_tb[pu] = sh_bot - sh_top;
-        g.alpha_tb[pu] = std::log(sh_bot / s_full);
-        g.beta_tb[pu] = (p > 0) ? std::log(s_full / sh_top) : 0.0;
+        if (vertical_scheme == VerticalScheme::SimmonsBurridge) {
+            if (p == 0) {
+                g.alpha_tb[pu] = std::log(2.0);
+                g.beta_tb[pu] = 0.0;
+            } else {
+                const double ln_ratio = std::log(sh_bot / sh_top);
+                g.alpha_tb[pu] = 1.0 - (sh_top / g.dsigma_tb[pu]) * ln_ratio;
+                g.beta_tb[pu] = ln_ratio - g.alpha_tb[pu];
+            }
+        } else {
+            g.alpha_tb[pu] = std::log(sh_bot / s_full);
+            g.beta_tb[pu] = (p > 0) ? std::log(s_full / sh_top) : 0.0;
+        }
         g.dsigma[static_cast<std::size_t>(g.top_to_bot[pu])] = g.dsigma_tb[pu];
     }
 
@@ -463,7 +554,7 @@ std::size_t Grid::memory_bytes() const noexcept {
         + vbytes(mu) + vbytes(weights) + vbytes(coslat)
         + vbytes(lat_rad) + vbytes(lat_deg) + vbytes(coriolis)
         + vbytes(lon_rad) + vbytes(lon_deg)
-        + vbytes(sigma) + vbytes(top_to_bot)
+        + vbytes(sigma) + vbytes(sigma_half) + vbytes(top_to_bot)
         + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb)
         + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma)
         + vbytes(hydro_G) + vbytes(omega_W)
