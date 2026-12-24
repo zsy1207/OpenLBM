@@ -70,7 +70,7 @@ double cgs2_orthogonalize(
     double* __restrict__ dh_tmp,
     std::size_t N
 ) noexcept {
-    const std::size_t nblk = (N + kBasisTileSize - 1) / kBasisTileSize;
+    const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
     double* __restrict__ wp = w.data();
     const double w_norm0 = norm2(wp, N);
 
@@ -83,8 +83,8 @@ double cgs2_orthogonalize(
         }
         // Pass 1 update: w -= sum_{i=0}^j h_col[i] * V[i]
         #pragma omp for schedule(static)
-        for (std::size_t blk = 0; blk < nblk; ++blk) {
-            update_basis_tile<true>(V, h_col, j + 1, wp, blk, N);
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            update_basis_tile<true>(V, h_col, j + 1, wp, static_cast<std::size_t>(blk), N);
         }
     }
 
@@ -100,8 +100,8 @@ double cgs2_orthogonalize(
                 h_col[i] += dh;
             }
             #pragma omp for schedule(static)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                update_basis_tile<true>(V, dh_tmp, j + 1, wp, blk, N);
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                update_basis_tile<true>(V, dh_tmp, j + 1, wp, static_cast<std::size_t>(blk), N);
             }
         }
         w_norm1 = norm2(wp, N);
@@ -455,11 +455,11 @@ void solve_gmres(
         const int j_arn = std::min(j, m_arnoldi);
         std::fill(w.begin(), w.end(), 0.0);
         {
-            const std::size_t nblk = (N + kBasisTileSize - 1) / kBasisTileSize;
+            const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
             double* __restrict__ wp = w.data();
             #pragma omp parallel for schedule(static) if (j_arn >= 4)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                update_basis_tile<false>(V, y_sol.data(), j_arn, wp, blk, N);
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                update_basis_tile<false>(V, y_sol.data(), j_arn, wp, static_cast<std::size_t>(blk), N);
             }
         }
         eq.unscale(w.data(), u_tmp.data(), N);
