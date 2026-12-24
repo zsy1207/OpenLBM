@@ -8,15 +8,10 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
-#include <string>
 
 namespace openlbm {
 
 namespace {
-
-bool is_power_of_two(int x) {
-    return x > 0 && std::has_single_bit(static_cast<unsigned int>(x));
-}
 
 int next_power_of_two(std::uint64_t x) {
     constexpr std::uint64_t kMaxNlonU64 = static_cast<std::uint64_t>(kMaxNlon);
@@ -43,11 +38,10 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     for (int i = 0; i < half; ++i) {
         // Initial guess (Bogaert / Golub-Welsch asymptotic formula)
         double z = std::cos(std::numbers::pi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
-        double p1 = 0.0;
         double pp = 0.0;
         for (int iter = 0; iter < 50; ++iter) {
             double p0 = 1.0;
-            p1 = z;
+            double p1 = z;
             for (int k = 2; k <= n; ++k) {
                 double p2 = ((2.0 * k - 1.0) * z * p1 - (k - 1.0) * p0) / static_cast<double>(k);
                 p0 = p1;
@@ -93,18 +87,12 @@ ValidatedGridDimensions validate_grid_dimensions(
     int nlon_in,
     int nlev_in
 ) {
-    if (truncation < 1) {
-        throw std::invalid_argument("truncation must be >= 1");
-    }
-    if (truncation > kMaxTruncation) {
+    if (truncation < 1 || truncation > kMaxTruncation) {
         throw std::invalid_argument(
             "truncation must be in [1, " + std::to_string(kMaxTruncation) + "]"
         );
     }
-    if (nlev_in < 1) {
-        throw std::invalid_argument("nlev must be >= 1");
-    }
-    if (nlev_in > kMaxNlev) {
+    if (nlev_in < 1 || nlev_in > kMaxNlev) {
         throw std::invalid_argument(
             "nlev must be in [1, " + std::to_string(kMaxNlev) + "]"
         );
@@ -124,7 +112,7 @@ ValidatedGridDimensions validate_grid_dimensions(
                 "nlon must be <= " + std::to_string(kMaxNlon)
             );
         }
-        if (!is_power_of_two(nlon_in) ||
+        if (!std::has_single_bit(static_cast<unsigned int>(nlon_in)) ||
             static_cast<std::uint64_t>(nlon_in) < 2ULL * T64 + 2ULL) {
             throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
         }
@@ -231,8 +219,7 @@ std::vector<double> default_temperature_profile(const std::vector<double>& sigma
         } else if (s >= 0.05) {
             // Isothermal lower stratosphere ~216.65 K
             double t_trop = kT_sfc * std::pow(0.22, kExp);
-            double w = (0.22 - s) / (0.22 - 0.05);
-            T0[k] = t_trop * (1.0 - 0.0 * w);
+            T0[k] = t_trop;
         } else {
             // Gentle stratospheric warming above 50 hPa
             double t_trop = kT_sfc * std::pow(0.22, kExp);

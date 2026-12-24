@@ -156,8 +156,15 @@ _GRIB_SHORTNAME_TO_NAME: dict[str, str] = {
     "pres": "ps",
 }
 
+GRIB_SUFFIXES = frozenset({".grib", ".grib2", ".grb", ".grb2"})
+
 _GRIB2_MIN_SCALE_FACTOR = -300
 _GRIB2_MAX_SCALE_FACTOR = 300
+
+
+def is_grib_path(path: str | Path) -> bool:
+    """Return True if ``path`` has a recognized GRIB file extension."""
+    return Path(path).suffix.lower() in GRIB_SUFFIXES
 
 
 def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
@@ -721,9 +728,6 @@ class _EccodesLib:
             ctypes.POINTER(c_size_t),
         ]
         self.lib.codes_get_double_array.restype = c_int
-
-        self.lib.codes_write_message.argtypes = [c_void_p, c_char_p, c_char_p]
-        self.lib.codes_write_message.restype = c_int
 
         self.lib.codes_get_message.argtypes = [
             c_void_p,
