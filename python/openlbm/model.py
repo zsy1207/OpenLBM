@@ -686,14 +686,15 @@ class DryLBM:
                     )
                 selected[target_name] = arr
 
+        infer_arrays = tuple(selected.values()) if selected else tuple(fields.values())
         nlev = int(sigma.shape[0]) if sigma is not None else next(
-            (int(a.shape[0]) for a in fields.values() if getattr(a, "ndim", None) == 3), 20
+            (int(a.shape[0]) for a in infer_arrays if getattr(a, "ndim", None) == 3), 20
         )
         nlat = int(lat.shape[0]) if lat is not None else next(
-            (int(a.shape[-2]) for a in fields.values() if getattr(a, "ndim", None) in (2, 3)), 32
+            (int(a.shape[-2]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 32
         )
         nlon = int(lon.shape[0]) if lon is not None else next(
-            (int(a.shape[-1]) for a in fields.values() if getattr(a, "ndim", None) in (2, 3)), 64
+            (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
         )
         if truncation is None:
             # Standard Gaussian grid rule: T21 -> 32x64, T42 -> 64x128

@@ -673,6 +673,58 @@ def test_from_netcdf_allows_auxiliary_1d_variable_alongside_valid_fields(tmp_pat
         np.testing.assert_allclose(loaded.get_basic_state()["T"], bs["T"])
 
 
+def test_from_netcdf_and_io_dict_prefer_model_fields_over_preceding_auxiliary_arrays(
+    tmp_path: Path,
+) -> None:
+    netCDF4 = pytest.importorskip("netCDF4")
+    nc_path = tmp_path / "with_preceding_aux_2d.nc"
+    with DryLBM(truncation=4, nlev=2) as ref:
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        # Auxiliary arrays with different shapes appearing before model fields
+        # and with sigma/lat/lon coordinate variables omitted.
+        with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+            ds.createDimension("aux_k", 7)
+            ds.createDimension("aux_y", 3)
+            ds.createDimension("aux_x", 5)
+            ds.createDimension("sigma", ref.nlev)
+            ds.createDimension("lat", ref.nlat)
+            ds.createDimension("lon", ref.nlon)
+            aux_2d = ds.createVariable("sigma_bnds", "f8", ("aux_y", "aux_x"))
+            aux_2d[:] = np.zeros((3, 5))
+            aux_3d = ds.createVariable("aux_3d", "f8", ("aux_k", "aux_y", "aux_x"))
+            aux_3d[:] = np.zeros((7, 3, 5))
+            for name in ("u", "v", "T"):
+                v = ds.createVariable(name, "f8", ("sigma", "lat", "lon"))
+                v[:] = bs[name]
+            v_ps = ds.createVariable("ps", "f8", ("lat", "lon"))
+            v_ps[:] = bs["ps"]
+
+        with DryLBM.from_netcdf(nc_path, truncation=4) as loaded:
+            assert loaded.nlev == ref.nlev
+            assert loaded.nlat == ref.nlat
+            assert loaded.nlon == ref.nlon
+            np.testing.assert_allclose(loaded.get_basic_state()["T"], bs["T"])
+
+        # Also verify DryLBM._from_io_dict directly with a preceding 2D auxiliary array
+        data = {
+            "fields": {
+                "sigma_bnds": np.zeros((3, 5)),
+                "u": bs["u"],
+                "v": bs["v"],
+                "T": bs["T"],
+                "ps": bs["ps"],
+            },
+            "sigma": None,
+            "lat": None,
+            "lon": None,
+        }
+        with DryLBM._from_io_dict(data, truncation=4) as loaded_direct:
+            assert loaded_direct.nlev == ref.nlev
+            assert loaded_direct.nlat == ref.nlat
+            assert loaded_direct.nlon == ref.nlon
+            np.testing.assert_allclose(loaded_direct.get_basic_state()["T"], bs["T"])
+
+
 @pytest.mark.parametrize(
     ("kind", "mode"),
     [
