@@ -1,10 +1,11 @@
-"""Low-level ctypes bindings to the C++20 ``libopenlbm.so`` shared library."""
+"""Low-level ctypes bindings to the C++20 OpenLBM shared library."""
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.util
 import os
+import sys
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -62,8 +63,27 @@ class OpenLBMSolveInfo(ctypes.Structure):
     ]
 
 
+def _is_windows(platform: str | None = None) -> bool:
+    """Return True when targeting Windows."""
+    plat = sys.platform if platform is None else platform
+    return plat == "win32"
+
+
+def _is_linux(platform: str | None = None) -> bool:
+    """Return True when targeting Linux."""
+    plat = sys.platform if platform is None else platform
+    return plat.startswith("linux")
+
+
+def _library_filenames(platform: str | None = None) -> tuple[str, ...]:
+    """Map ``sys.platform`` to platform-specific OpenLBM shared-library filenames."""
+    if _is_windows(platform):
+        return ("openlbm.dll", "libopenlbm.dll")
+    return ("libopenlbm.so",)
+
+
 def find_library() -> Path:
-    """Locate ``libopenlbm.so`` via ``OPENLBM_LIB``, build dir, or package dir."""
+    """Locate the OpenLBM shared library via ``OPENLBM_LIB``, build dir, or package dir."""
     env_lib = os.environ.get("OPENLBM_LIB")
     if env_lib:
         p = Path(env_lib)
@@ -71,45 +91,99 @@ def find_library() -> Path:
             return p
         raise FileNotFoundError(f"OPENLBM_LIB points to non-existent file: {p}")
 
+    filenames = _library_filenames()
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent.parent
-    local_candidates = [
-        repo_root / "build" / "libopenlbm.so",
-        pkg_dir / "libopenlbm.so",
-        repo_root / "cpp" / "build" / "libopenlbm.so",
-        repo_root / "cpp" / "libopenlbm.so",
-        repo_root / "libopenlbm.so",
-    ]
+
+    local_dirs = [repo_root / "build"]
+    if _is_windows():
+        local_dirs.extend(
+            [
+                repo_root / "build" / "Release",
+                repo_root / "build" / "Debug",
+            ]
+        )
+    local_dirs.extend(
+        [
+            pkg_dir,
+            repo_root / "cpp" / "build",
+        ]
+    )
+    if _is_windows():
+        local_dirs.extend(
+            [
+                repo_root / "cpp" / "build" / "Release",
+                repo_root / "cpp" / "build" / "Debug",
+            ]
+        )
+    local_dirs.extend(
+        [
+            repo_root / "cpp",
+            repo_root,
+        ]
+    )
+
+    local_candidates = [directory / name for directory in local_dirs for name in filenames]
     existing_local = [p for p in local_candidates if p.exists()]
     if existing_local:
         # In editable installs, prefer the most recently built shared library
-        # so a fresh `make` into build/libopenlbm.so is never shadowed by a stale copy.
+        # so a fresh build is never shadowed by a stale copy.
         return max(existing_local, key=lambda p: p.stat().st_mtime_ns)
 
-    system_candidates = [
-        Path("/usr/local/lib/libopenlbm.so"),
-        Path("/usr/lib/libopenlbm.so"),
-    ]
+    system_candidates: list[Path] = []
+    if _is_linux():
+        system_candidates = [
+            Path("/usr/local/lib") / name for name in filenames
+        ] + [
+            Path("/usr/lib") / name for name in filenames
+        ]
     for path in system_candidates:
         if path.exists():
             return path
+
     found = ctypes.util.find_library("openlbm")
     if found:
         return Path(found)
+
+    expected = " or ".join(filenames)
     searched = [str(p) for p in (*local_candidates, *system_candidates)]
     raise FileNotFoundError(
-        "Could not locate libopenlbm.so. Build the C++ core (e.g. `make` at the project root) "
+        f"Could not locate {expected}. Build the C++ core "
         f"or set OPENLBM_LIB. Searched: {searched}"
     )
 
 
+def load_library(
+    lib_path: str | Path | None = None,
+) -> tuple[Path, ctypes.CDLL]:
+    """Resolve and load the OpenLBM shared library for the current platform.
+
+    On Windows, temporarily registers the resolved DLL's parent directory via
+    :func:`os.add_dll_directory` while calling :class:`ctypes.CDLL` so
+    dependent runtime DLLs are discoverable without mutating ``PATH`` or
+    leaking process-wide DLL search directories.
+    """
+    path = Path(lib_path) if lib_path is not None else find_library()
+    dll_dir_handle = None
+    if _is_windows():
+        add_dll_directory = getattr(os, "add_dll_directory", None)
+        if add_dll_directory is not None:
+            dll_dir_handle = add_dll_directory(str(path.resolve().parent))
+    try:
+        lib = ctypes.CDLL(str(path))
+    finally:
+        if dll_dir_handle is not None:
+            close = getattr(dll_dir_handle, "close", None)
+            if callable(close):
+                close()
+    return path, lib
+
+
 class OpenLBMLib:
-    """Bound ctypes interface to ``libopenlbm.so``."""
+    """Bound ctypes interface to the OpenLBM shared library."""
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
-        path = Path(lib_path) if lib_path is not None else find_library()
-        self.path = path
-        self.lib = ctypes.CDLL(str(path))
+        self.path, self.lib = load_library(lib_path)
         self._set_precond_max_bytes: Any = None
         self._get_precond_max_bytes: Any = None
         self._bind()

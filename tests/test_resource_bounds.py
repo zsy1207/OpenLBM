@@ -648,3 +648,125 @@ def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
         assert model.nlon == 8
     assert reads == ["T"]
 
+
+@pytest.mark.parametrize("headroom_mib", [1, 4, 8])
+def test_set_precond_max_bytes_strong_exception_safety_and_reuse(headroom_mib: int) -> None:
+    """If openlbm_set_precond_max_bytes fails during rebuild (e.g. OOM), the prior
+    budget, basic state, and operator must remain valid and reusable, and subsequent
+    successful calls must clear last_error and commit the new budget cleanly.
+    """
+    import os
+    import subprocess
+    import sys
+
+    try:
+        import resource
+    except ImportError:
+        pytest.skip("resource module not available on this platform")
+
+    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_python
+    )
+
+    script = f"""
+import resource
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+initial_budget = 1024
+target_budget = 256 * 1024 * 1024
+
+with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_budget) as model:
+    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+    v = np.zeros_like(u)
+    T = np.full_like(u, 250.0)
+    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+
+    probe = np.zeros(model.state_size, dtype=np.float64)
+    probe[0] = 1e-4
+    probe[model.nlev * model.nmodes + 1] = 1e-6
+    y_before = model.apply_operator(probe).copy()
+    bs_before = {{k: val.copy() for k, val in model.get_basic_state().items()}}
+    mem_before = model.memory_bytes
+    assert model._core.get_precond_max_bytes(model._handle) == initial_budget
+
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_now + {headroom_mib} * 1024 * 1024
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+    # Raising the budget to default 256 MiB triggers a ~105 MiB Schur rebuild and must fail cleanly.
+    rc = model._core.set_precond_max_bytes(model._handle, 0)
+    err = model._lib.openlbm_last_error(model._handle).decode("utf-8", errors="replace")
+    budget_after_fail = model._core.get_precond_max_bytes(model._handle)
+
+    # Restore RLIMIT_AS before running reuse assertions.
+    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+    assert rc == -1, f"Expected rc=-1 on OOM rebuild, got {{rc}}"
+    assert "bad_alloc" in err, f"Expected bad_alloc diagnostic in last_error, got {{err!r}}"
+    assert budget_after_fail == initial_budget, (
+        f"Budget was mutated on failed rebuild: expected {{initial_budget}}, got {{budget_after_fail}}"
+    )
+    print(f"CAUGHT_SETTER_OOM: {{err}}", flush=True)
+
+    # Prior basic state and operator must remain intact and usable.
+    bs_after = model.get_basic_state()
+    for key in ("u", "v", "T", "ps"):
+        assert np.array_equal(bs_after[key], bs_before[key]), f"basic state {{key}} mutated on OOM"
+
+    # A subsequent successful call to the setter must clear last_error.
+    assert model._core.set_precond_max_bytes(model._handle, initial_budget) == 0
+    assert model._lib.openlbm_last_error(model._handle) == b""
+
+    y_after = model.apply_operator(probe)
+    assert np.array_equal(y_after, y_before), "operator output changed after failed setter rebuild"
+
+    f_spec = np.zeros(model.state_size, dtype=np.float64)
+    f_spec[0] = 1e-5
+    x_spec, _ = model.solve_steady_spec(f_spec, max_iter=1)
+    assert np.all(np.isfinite(x_spec)), "solve_steady_spec returned non-finite values after OOM"
+
+    # With memory restored, raising the budget must now commit cleanly and expand the preconditioner.
+    assert model._core.set_precond_max_bytes(model._handle, target_budget) == 0
+    assert model._lib.openlbm_last_error(model._handle) == b""
+    assert model._core.get_precond_max_bytes(model._handle) == target_budget
+    assert model.memory_bytes > mem_before, (
+        f"Expected preconditioner memory to grow after raising budget: {{model.memory_bytes}} <= {{mem_before}}"
+    )
+    assert np.array_equal(model.apply_operator(probe), y_before)
+    x_spec2, _ = model.solve_steady_spec(f_spec, max_iter=1)
+    assert np.all(np.isfinite(x_spec2)), "solve_steady_spec failed after successful budget raise"
+    print("SETTER_REUSE_OK", flush=True)
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"headroom=+{headroom_mib} MiB: expected exit 0 after failed set_precond_max_bytes reuse, "
+        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "CAUGHT_SETTER_OOM:" in proc.stdout
+    assert "SETTER_REUSE_OK" in proc.stdout
