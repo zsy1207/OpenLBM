@@ -321,6 +321,11 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
             openlbm
         )
+        _openlbm_add_cpp_test(
+            c_api_basic_state_compat_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_basic_state_compat_test.cpp"
+            openlbm
+        )
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
                 cpp_api_compat_test_static

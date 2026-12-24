@@ -386,3 +386,122 @@ def test_smoke_code_verifies_metadata_python_native_version_parity(
     with pytest.raises(AssertionError, match="0.0.0-mismatch"):
         exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
 
+
+def test_clean_env_strips_openlbm_lib_case_insensitively() -> None:
+    mod = _load_smoke_module()
+    cleaned = mod.clean_env(
+        {
+            "PATH": "/usr/bin",
+            "OPENLBM_LIB": "/tmp/custom/libopenlbm.so",
+            "openlbm_lib": "/tmp/other/openlbm.dll",
+            "OPENLBM_TEST": "1",
+        }
+    )
+    assert cleaned == {"PATH": "/usr/bin", "OPENLBM_TEST": "1"}
+
+
+@pytest.mark.parametrize(
+    ("platform", "good_name", "bad_name"),
+    [
+        (
+            "linux",
+            "openlbm-0.1.0-py3-none-manylinux_2_28_x86_64.whl",
+            "openlbm-0.2.0-py3-none-manylinux_2_28_x86_64.whl",
+        ),
+        (
+            "win32",
+            "openlbm-0.1.0-py3-none-win_amd64.whl",
+            "openlbm-0.1.0-py3-none-win32.whl",
+        ),
+    ],
+)
+def test_check_wheel_filename_validates_version_and_platform(
+    platform: str,
+    good_name: str,
+    bad_name: str,
+) -> None:
+    mod = _load_smoke_module()
+    mod.check_wheel_filename(Path(good_name), "0.1.0", platform=platform)
+    with pytest.raises(RuntimeError, match="Expected"):
+        mod.check_wheel_filename(Path(bad_name), "0.1.0", platform=platform)
+
+
+def test_verify_wheel_expected_version_and_windows_runtime_omp_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_smoke_module()
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    recorded: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> None:
+        recorded.append((list(cmd), dict(kwargs)))
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+    wheel_dir = tmp_path / "wheelhouse"
+    wheel_dir.mkdir()
+    _make_wheel(
+        wheel_dir / "openlbm-0.1.0-py3-none-win_amd64.whl",
+        {
+            "openlbm/__init__.py": "# start delvewheel patch\n__version__ = '0.1.0'\n",
+            "openlbm/openlbm.dll": b"",
+            "openlbm.libs/vcomp140-deadbeef.dll": b"",
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="Expected openlbm-9.9.9-py3-none-win_amd64.whl"):
+        mod.verify_wheel(
+            wheel_dir,
+            label="Release wheel",
+            check_delvewheel=True,
+            expected_version="9.9.9",
+        )
+    assert recorded == []
+
+    mod.verify_wheel(
+        wheel_dir,
+        label="Release wheel",
+        check_delvewheel=True,
+        expected_version="0.1.0",
+    )
+    assert len(recorded) == 6
+    smoke_env = recorded[3][1]["env"]
+    assert isinstance(smoke_env, dict)
+    assert smoke_env["OPENLBM_SMOKE_EXPECTED_VERSION"] == "0.1.0"
+    assert smoke_env["OPENLBM_SMOKE_EXPECTED_LIB_NAME"] == "openlbm.dll"
+    assert smoke_env["OPENLBM_SMOKE_EXPECTED_OPENMP_DLL"] == "vcomp140-deadbeef.dll"
+    assert smoke_env["OPENLBM_SMOKE_VENV_ROOT"]
+
+
+def test_smoke_code_enforces_expected_version_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_smoke_module()
+    monkeypatch.setattr(sys, "argv", ["smoke_test_wheel", "ReleaseCheck"])
+    monkeypatch.setenv("OPENLBM_SMOKE_EXPECTED_VERSION", "9.9.9-mismatch")
+    with pytest.raises(AssertionError, match="9.9.9-mismatch"):
+        exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
+
+
+def test_release_workflow_uses_shared_smoke_helper() -> None:
+    release_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml"
+    text = release_path.read_text(encoding="utf-8")
+    try:
+        import yaml
+
+        workflow = yaml.safe_load(text)
+        steps = workflow["jobs"]["build-wheels"]["steps"]
+        smoke_run = next(
+            step["run"] for step in steps if "Smoke-test built wheel" in step.get("name", "")
+        )
+    except ModuleNotFoundError:
+        sections = text.split("- name: ")
+        smoke_run = next(s for s in sections if "Smoke-test built wheel" in s.splitlines()[0])
+
+    assert ".github/scripts/smoke_test_wheel.py" in smoke_run
+    assert "--check-delvewheel" in smoke_run
+    assert "--expected-version" in smoke_run
+
+
