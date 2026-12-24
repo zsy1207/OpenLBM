@@ -65,11 +65,12 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 34, f"Expected 34 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 35, f"Expected 35 C API declarations, found {len(all_decls)}: {all_decls}"
     assert "openlbm_set_precond_schur_max_m" in annotated_decls
     assert "openlbm_get_precond_schur_cutoff" in annotated_decls
     assert "openlbm_set_precond_schur_auto_fallback" in annotated_decls
     assert "openlbm_get_precond_schur_auto_fallback" in annotated_decls
+    assert "openlbm_experimental_weak_ft_damping_profiles" in annotated_decls
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )
