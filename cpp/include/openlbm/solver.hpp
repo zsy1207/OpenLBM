@@ -2,6 +2,7 @@
 #define OPENLBM_SOLVER_HPP
 
 #include "openlbm/c_api.hpp"
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
 
@@ -11,7 +12,7 @@ namespace openlbm {
  * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
  * Retains the v0.1 OpenLBMSolveInfo* signature; see solve_gmres_ex() for extended diagnostics.
  */
-void solve_gmres(
+OPENLBM_API void solve_gmres(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
@@ -26,7 +27,7 @@ void solve_gmres(
  * Extended right-preconditioned restarted GMRES(restart) populating OpenLBMSolveInfoEx
  * (including physical vs. gauge-pinned residual diagnostics).
  */
-void solve_gmres_ex(
+OPENLBM_API void solve_gmres_ex(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
@@ -41,7 +42,7 @@ void solve_gmres_ex(
  * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).
  * Retains the v0.1 OpenLBMSolveInfo* signature; see solve_bicgstab_ex() for extended diagnostics.
  */
-void solve_bicgstab(
+OPENLBM_API void solve_bicgstab(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
@@ -55,7 +56,7 @@ void solve_bicgstab(
  * Extended right-preconditioned BiCGSTAB populating OpenLBMSolveInfoEx
  * (including physical vs. gauge-pinned residual diagnostics).
  */
-void solve_bicgstab_ex(
+OPENLBM_API void solve_bicgstab_ex(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
@@ -70,7 +71,7 @@ void solve_bicgstab_ex(
  * Supports OPENLBM_SCHEME_SEMI_IMPLICIT (IMEX Crank-Nicolson) and OPENLBM_SCHEME_RK4.
  * Retains the v0.1 OpenLBMSolveInfo* signature; see integrate_time_ex() for extended diagnostics.
  */
-void integrate_time(
+OPENLBM_API void integrate_time(
     const Grid& grid,
     const LinearOperator& op,
     const double* x0_spec,
@@ -85,7 +86,7 @@ void integrate_time(
 /**
  * Extended time integration for dx/dt = L(x) + f populating OpenLBMSolveInfoEx.
  */
-void integrate_time_ex(
+OPENLBM_API void integrate_time_ex(
     const Grid& grid,
     const LinearOperator& op,
     const double* x0_spec,

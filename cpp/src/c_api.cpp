@@ -218,6 +218,75 @@ void compute_basic_state_diagnostics(
     op.set_basic_state(bs);
 }
 
+void validate_finite_array(
+    const double* data,
+    std::size_t count,
+    const char* error_msg,
+    bool require_positive = false
+) {
+    if (!data) return;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(data[i]) || (require_positive && data[i] <= 0.0)) {
+            throw std::invalid_argument(error_msg);
+        }
+    }
+}
+
+void fill_temperature_from_profile(
+    const openlbm::Grid& g,
+    openlbm::BasicState& bs,
+    const std::vector<double>& T0
+) {
+    const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+    for (int k = 0; k < g.nlev; ++k) {
+        std::fill(
+            bs.T.begin() + static_cast<std::size_t>(k) * n2d,
+            bs.T.begin() + static_cast<std::size_t>(k + 1) * n2d,
+            T0[static_cast<std::size_t>(k)]
+        );
+    }
+}
+
+void commit_basic_state(
+    OpenLBMHandle* h,
+    std::unique_ptr<openlbm::BasicState> candidate_bs
+) {
+    auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
+    compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, *candidate_op);
+
+    // Strong exception safety: commit candidate state and operator atomically.
+    h->bs = std::move(candidate_bs);
+    h->op = std::move(candidate_op);
+}
+
+template <typename SpectralFn>
+int run_grid_spectral_pipeline(
+    const OpenLBMHandle* h,
+    const double* f_vor,
+    const double* f_div,
+    const double* f_T,
+    const double* f_ps,
+    int f_ps_is_pa,
+    double* out_u,
+    double* out_v,
+    double* out_vor,
+    double* out_div,
+    double* out_T,
+    double* out_ps,
+    SpectralFn&& spectral_fn
+) noexcept {
+    return guard_call(h, [&]() -> int {
+        const std::size_t state_size = static_cast<std::size_t>(h->grid.state_size);
+        std::vector<double> f_spec(state_size, 0.0);
+        std::vector<double> x_spec(state_size, 0.0);
+        int rc = openlbm_state_grid_to_spec(h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, f_spec.data());
+        if (rc != 0) return rc;
+        rc = spectral_fn(f_spec.data(), x_spec.data());
+        if (rc != 0) return rc;
+        return openlbm_state_spec_to_grid(h, x_spec.data(), out_u, out_v, out_vor, out_div, out_T, out_ps);
+    });
+}
+
 }  // namespace
 
 extern "C" {
@@ -400,13 +469,11 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
         if (!std::isfinite(ps0)) {
             throw std::invalid_argument("set_basic_state_rest: ps0 must be finite");
         }
-        if (T0_profile) {
-            for (int k = 0; k < g.nlev; ++k) {
-                if (!std::isfinite(T0_profile[k])) {
-                    throw std::invalid_argument("set_basic_state_rest: T0_profile entries must be finite");
-                }
-            }
-        }
+        validate_finite_array(
+            T0_profile,
+            static_cast<std::size_t>(g.nlev),
+            "set_basic_state_rest: T0_profile entries must be finite"
+        );
 
         auto candidate_bs = std::make_unique<openlbm::BasicState>();
         candidate_bs->allocate(g);
@@ -416,22 +483,12 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
         const double p_val = (ps0 > 0.0) ? ps0 : g.p_ref;
         std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), p_val);
 
-        std::vector<double> T0 = T0_profile
+        const std::vector<double> T0 = T0_profile
             ? std::vector<double>(T0_profile, T0_profile + g.nlev)
             : openlbm::default_temperature_profile(g.sigma);
-        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
-        for (int k = 0; k < g.nlev; ++k) {
-            std::fill(candidate_bs->T.begin() + static_cast<std::size_t>(k) * n2d,
-                      candidate_bs->T.begin() + static_cast<std::size_t>(k + 1) * n2d,
-                      T0[k]);
-        }
+        fill_temperature_from_profile(g, *candidate_bs, T0);
 
-        auto candidate_op = std::make_unique<openlbm::LinearOperator>(g, *h->spec, h->cfg);
-        compute_basic_state_diagnostics(g, *h->spec, *candidate_bs, *candidate_op);
-
-        // Strong exception safety: commit candidate state and operator atomically.
-        h->bs = std::move(candidate_bs);
-        h->op = std::move(candidate_op);
+        commit_basic_state(h, std::move(candidate_bs));
         return 0;
     });
 }
@@ -448,36 +505,12 @@ int openlbm_set_basic_state_grid(
         const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
         const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
 
-        if (u) {
-            for (std::size_t i = 0; i < n3d; ++i) {
-                if (!std::isfinite(u[i])) {
-                    throw std::invalid_argument("set_basic_state_grid: u contains non-finite value");
-                }
-            }
-        }
-        if (v) {
-            for (std::size_t i = 0; i < n3d; ++i) {
-                if (!std::isfinite(v[i])) {
-                    throw std::invalid_argument("set_basic_state_grid: v contains non-finite value");
-                }
-            }
-        }
-        if (T) {
-            for (std::size_t i = 0; i < n3d; ++i) {
-                if (!std::isfinite(T[i])) {
-                    throw std::invalid_argument("set_basic_state_grid: T contains non-finite value");
-                }
-            }
-        }
-        if (ps) {
-            for (std::size_t i = 0; i < n2d; ++i) {
-                if (!std::isfinite(ps[i]) || ps[i] <= 0.0) {
-                    throw std::invalid_argument(
-                        "set_basic_state_grid: ps must be finite and strictly positive"
-                    );
-                }
-            }
-        }
+        validate_finite_array(u, n3d, "set_basic_state_grid: u contains non-finite value");
+        validate_finite_array(v, n3d, "set_basic_state_grid: v contains non-finite value");
+        validate_finite_array(T, n3d, "set_basic_state_grid: T contains non-finite value");
+        validate_finite_array(
+            ps, n2d, "set_basic_state_grid: ps must be finite and strictly positive", true
+        );
 
         auto candidate_bs = std::make_unique<openlbm::BasicState>();
         candidate_bs->allocate(g);
@@ -491,23 +524,13 @@ int openlbm_set_basic_state_grid(
         if (T) {
             std::copy(T, T + n3d, candidate_bs->T.begin());
         } else {
-            auto T0 = openlbm::default_temperature_profile(g.sigma);
-            for (int k = 0; k < g.nlev; ++k) {
-                std::fill(candidate_bs->T.begin() + static_cast<std::size_t>(k) * n2d,
-                          candidate_bs->T.begin() + static_cast<std::size_t>(k + 1) * n2d,
-                          T0[k]);
-            }
+            fill_temperature_from_profile(g, *candidate_bs, openlbm::default_temperature_profile(g.sigma));
         }
 
         if (ps) std::copy(ps, ps + n2d, candidate_bs->ps.begin());
         else std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), g.p_ref);
 
-        auto candidate_op = std::make_unique<openlbm::LinearOperator>(g, *h->spec, h->cfg);
-        compute_basic_state_diagnostics(g, *h->spec, *candidate_bs, *candidate_op);
-
-        // Strong exception safety: commit candidate state and operator atomically.
-        h->bs = std::move(candidate_bs);
-        h->op = std::move(candidate_op);
+        commit_basic_state(h, std::move(candidate_bs));
         return 0;
     });
 }
@@ -724,15 +747,15 @@ int openlbm_solve_steady_grid(
     double* out_ps,
     OpenLBMSolveInfo* info
 ) {
-    return guard_call(h, [&]() -> int {
-        std::vector<double> f_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
-        std::vector<double> x_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
-        int rc = openlbm_state_grid_to_spec(h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, f_spec.data());
-        if (rc != 0) return rc;
-        rc = openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), tol, max_iter, restart, solver_type, info);
-        if (rc != 0) return rc;
-        return openlbm_state_spec_to_grid(h, x_spec.data(), out_u, out_v, out_vor, out_div, out_T, out_ps);
-    });
+    return run_grid_spectral_pipeline(
+        h, f_vor, f_div, f_T, f_ps, f_ps_is_pa,
+        out_u, out_v, out_vor, out_div, out_T, out_ps,
+        [&](const double* f_spec, double* x_spec) {
+            return openlbm_solve_steady_spec(
+                h, f_spec, x_spec, tol, max_iter, restart, solver_type, info
+            );
+        }
+    );
 }
 
 int openlbm_integrate_spec(
@@ -775,15 +798,15 @@ int openlbm_integrate_grid(
     double* out_ps,
     OpenLBMSolveInfo* info
 ) {
-    return guard_call(h, [&]() -> int {
-        std::vector<double> f_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
-        std::vector<double> x_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
-        int rc = openlbm_state_grid_to_spec(h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, f_spec.data());
-        if (rc != 0) return rc;
-        rc = openlbm_integrate_spec(h, nullptr, f_spec.data(), dt, nsteps, scheme, x_spec.data(), info);
-        if (rc != 0) return rc;
-        return openlbm_state_spec_to_grid(h, x_spec.data(), out_u, out_v, out_vor, out_div, out_T, out_ps);
-    });
+    return run_grid_spectral_pipeline(
+        h, f_vor, f_div, f_T, f_ps, f_ps_is_pa,
+        out_u, out_v, out_vor, out_div, out_T, out_ps,
+        [&](const double* f_spec, double* x_spec) {
+            return openlbm_integrate_spec(
+                h, nullptr, f_spec, dt, nsteps, scheme, x_spec, info
+            );
+        }
+    );
 }
 
 int openlbm_get_last_solve_info(const OpenLBMHandle* h, OpenLBMSolveInfoEx* info_ex) {
