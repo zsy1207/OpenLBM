@@ -136,7 +136,7 @@ struct BasicState {
     std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
     std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
 
-    // Internal C API states on extreme grids store sigdot/h at interior
+    // Internal C API states store sigdot/h at interior
     // interfaces. User-provided C++ states default to physical sigdot.
     bool sigdot_over_sigma = false;
 

@@ -268,7 +268,7 @@ void compute_basic_state_diagnostics(
     spec.grad_2d(pi_s.data(), bs.dpi_dx.data(), bs.dpi_dy.data());
 
     // Column-wise v_dot_grad_pi, sigdot_half_tb, omega_over_p
-    bs.sigdot_over_sigma = g.normalize_mass_flux();
+    bs.sigdot_over_sigma = true;
     std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
     std::vector<double> DA(static_cast<std::size_t>(K));
     std::vector<double> v_dot_grad_pi(static_cast<std::size_t>(K));
@@ -283,17 +283,16 @@ void compute_basic_state_diagnostics(
             DA[k] = bs.div[gidx] + a;
             S += g.dsigma[k] * DA[k];
         }
-        double cum = 0.0;
+        double above = 0.0;
         for (int p = 0; p < K; ++p) {
             const int k = g.top_to_bot[p];
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
-            const auto layer = g.mass_flux_layer(p);
-            const double wd = layer.omega_weight * cum + g.alpha_tb[p] * DA[k];
+            const auto& layer = g.mass_flux_tb[p];
+            const double wd = layer.omega_weight * above + g.alpha_tb[p] * DA[k];
             bs.omega_over_p[gidx] = v_dot_grad_pi[k] - wd;
-            cum = layer.carry * cum + layer.local * DA[k];
+            above = layer.advance(above, DA[k]);
             if (p + 1 < K) {
-                bs.sigdot_half_tb[static_cast<std::size_t>(p + 1) * n2d + idx] =
-                    layer.column * S - cum;
+                bs.sigdot_half_tb[static_cast<std::size_t>(p + 1) * n2d + idx] = S - above;
             }
         }
     }

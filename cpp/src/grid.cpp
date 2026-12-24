@@ -475,6 +475,7 @@ Grid Grid::create(
     }
 
     g.dsigma_tb.resize(static_cast<std::size_t>(K));
+    g.mass_flux_tb.resize(static_cast<std::size_t>(K));
     g.alpha_tb.resize(static_cast<std::size_t>(K));
     g.beta_tb.resize(static_cast<std::size_t>(K), 0.0);
     g.dsigma.resize(static_cast<std::size_t>(K));
@@ -511,7 +512,12 @@ Grid Grid::create(
             g.alpha_tb[pu] = std::log(sh_bot / s_full);
             g.beta_tb[pu] = (p > 0) ? std::log(s_full / sh_top) : 0.0;
         }
-        g.dsigma[static_cast<std::size_t>(g.top_to_bot[pu])] = g.dsigma_tb[pu];
+        const double ds = g.dsigma_tb[pu];
+        g.dsigma[static_cast<std::size_t>(g.top_to_bot[pu])] = ds;
+        const double upper = sh_top / ds;
+        g.mass_flux_tb[pu] = {
+            sh_top / sh_bot, ds / sh_bot, g.full_log_interval(p) * upper, upper, sh_bot / ds
+        };
     }
 
     // Energy-conserving hydrostatic matrix G and adjoint adiabatic matrix W (in user order)
@@ -551,7 +557,7 @@ std::size_t Grid::memory_bytes() const noexcept {
         + vbytes(lon_rad) + vbytes(lon_deg)
         + vbytes(sigma) + vbytes(sigma_half) + vbytes(top_to_bot)
         + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb)
-        + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma)
+        + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma) + vbytes(mass_flux_tb)
         + vbytes(hydro_G) + vbytes(omega_W)
         + vbytes(m_complex_offset) + vbytes(m_real_offset)
         + vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1)

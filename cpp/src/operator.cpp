@@ -739,7 +739,7 @@ void LinearOperator::pack_basic_state() {
     pack_3d(bs_->T, ws_.bs_T, K);
     pack_3d(bs_->omega_over_p, ws_.bs_omega_over_p, K);
     pack_3d(bs_->sigdot_half_tb, ws_.bs_sigdot_half_tb, K + 1);
-    if (grid_.normalize_mass_flux() && !bs_->sigdot_over_sigma) {
+    if (!bs_->sigdot_over_sigma) {
         for (std::size_t p = 1; p < K; ++p) {
             double* face = ws_.bs_sigdot_half_tb.data() + p * stride;
             for (std::size_t i = 0; i < n2d; ++i) face[i] /= grid_.sigma_half_tb[p];
@@ -784,27 +784,14 @@ void LinearOperator::build_gw_matrices() {
         for (int q = 0; q < K; ++q) {
             const int l = grid_.top_to_bot[q];
             const double dsq = grid_.dsigma_tb[q];
-            const double ds = grid_.dsigma_tb[p];
-            double contrib = 0.0;
-            if (grid_.normalize_mass_flux()) {
-                // Compute ds[q] * (h[i] - I[q<i]) / ds[p] without a tiny
-                // intermediate mass product or an overflowing ds[q]/ds[p].
-                auto face = [&](int i) {
-                    const double h = grid_.sigma_half_tb[i];
-                    return q < i ? (dsq / ds) * (h - 1.0) : (h / ds) * dsq;
-                };
-                contrib = 0.5 * (face(p + 1) * dT_down + face(p) * dT_up);
-            } else {
-                if (p + 1 < K) {
-                    const double s_dn = grid_.sigma_half_tb[p + 1] - (q <= p ? 1.0 : 0.0);
-                    contrib += (dsq * s_dn) * dT_down;
-                }
-                if (p > 0) {
-                    const double s_up = grid_.sigma_half_tb[p] - (q < p ? 1.0 : 0.0);
-                    contrib += (dsq * s_up) * dT_up;
-                }
-                contrib *= 0.5 / ds;
-            }
+            // Form ds[q] * (h[i] - I[q<i]) / ds[p] without a tiny
+            // intermediate product or an overflowing ds[q]/ds[p].
+            const auto face = [&](int i) {
+                const double h = grid_.sigma_half_tb[i];
+                const double ds = grid_.dsigma_tb[p];
+                return q < i ? (dsq / ds) * (h - 1.0) : (h / ds) * dsq;
+            };
+            const double contrib = 0.5 * (face(p + 1) * dT_down + face(p) * dT_up);
             C_gw_[static_cast<std::size_t>(k) * K_sz + static_cast<std::size_t>(l)] -= contrib;
         }
     }
@@ -1055,42 +1042,24 @@ void LinearOperator::apply(const double* x, double* y) const {
                     y_pi[first + b] = -cfg_.pi_damping * x_pi[first + b] - column_div[b];
                 }
 
-                if (grid_.normalize_mass_flux()) {
-                    // C_gw already includes the layer ratios. On exceptional
-                    // grids apply it directly, before any small D is scaled.
-                    for (int k = 0; k < K; ++k) {
-                        const std::size_t off = static_cast<std::size_t>(k) * nmodes + first;
-                        for (int b = 0; b < B; ++b) {
-                            y_T[off + b] = -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[off + b];
-                        }
-                        for (int l = 0; l < K; ++l) {
-                            const double c = C_gw_[static_cast<std::size_t>(k) * K_sz + l];
-                            const std::size_t src = static_cast<std::size_t>(l) * nmodes + first;
-                            for (int b = 0; b < B; ++b) y_T[off + b] += c * x_div[src + b];
-                        }
-                    }
-                    continue;
-                }
-
-                // Apply C_gw in O(K) using the same cumulative mass flux
-                // for the adjoint conversion W and the two interface velocities.
+                // Apply C_gw in O(K). Use the same running mean for W
+                // and both normalized interface velocities.
                 double above[width] = {};
                 double previous_flux[width] = {};
                 for (int p = 0; p < K; ++p) {
                     const int k = grid_.top_to_bot[p];
                     const std::size_t off = static_cast<std::size_t>(k) * nmodes + first;
-                    const double ds = grid_.dsigma_tb[p];
-                    const double weight = grid_.full_log_interval(p) / ds;
-                    const double inv_2ds = 0.5 / ds;
+                    const auto& layer = grid_.mass_flux_tb[p];
                     const double dT = p + 1 < K ? bs_->T0[grid_.top_to_bot[p + 1]] - bs_->T0[k] : 0.0;
                     const double kT = grid_.kappa * bs_->T0[k];
                     for (int b = 0; b < B; ++b) {
                         const double div = x_div[off + b];
-                        const double wd = weight * above[b] + grid_.alpha_tb[p] * div;
-                        above[b] += ds * div;
-                        const double flux = dT * (grid_.sigma_half_tb[p + 1] * column_div[b] - above[b]);
+                        const double wd = layer.omega_weight * above[b] + grid_.alpha_tb[p] * div;
+                        above[b] = layer.advance(above[b], div);
+                        const double flux = dT * (column_div[b] - above[b]);
                         y_T[off + b] = -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[off + b]
-                                     - kT * wd - inv_2ds * (flux + previous_flux[b]);
+                                     - kT * wd - 0.5 * (layer.lower_scale * flux
+                                                       + layer.upper_scale * previous_flux[b]);
                         previous_flux[b] = flux;
                     }
                 }
@@ -1213,23 +1182,21 @@ void LinearOperator::apply(const double* x, double* y) const {
                 sd0[t] = 0.0;
                 sdK[t] = 0.0;
             }
-            double cum[TILE];
-            for (int t = 0; t < len; ++t) cum[t] = 0.0;
-            // W[p,q] = (alpha[p]+beta[p])*dsigma[q]/dsigma[p] above
-            // level p, with alpha[p] on the diagonal. Reuse the interface
-            // prefix before including the current layer in the mass flux.
+            double above[TILE] = {};
+            // The prefix mean gives W before adding the current layer
+            // and the normalized velocity at the next face afterwards.
             for (int p = 0; p < K; ++p) {
                 const int k = grid_.top_to_bot[p];
-                const auto layer = grid_.mass_flux_layer(p);
+                const auto& layer = grid_.mass_flux_tb[p];
                 const std::size_t off = static_cast<std::size_t>(k) * TILE;
                 const double* OPENLBM_RESTRICT dak = DA_p_buf + off;
                 const double* OPENLBM_RESTRICT ak = A_p_buf + off;
                 double* OPENLBM_RESTRICT ok = omega_p_buf + off;
                 double* OPENLBM_RESTRICT sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                 for (int t = 0; t < len; ++t) {
-                    ok[t] = ak[t] - (layer.omega_weight * cum[t] + grid_.alpha_tb[p] * dak[t]);
-                    cum[t] = layer.carry * cum[t] + layer.local * dak[t];
-                    if (p + 1 < K) sdn[t] = layer.column * S_p[t] - cum[t];
+                    ok[t] = ak[t] - (layer.omega_weight * above[t] + grid_.alpha_tb[p] * dak[t]);
+                    above[t] = layer.advance(above[t], dak[t]);
+                    if (p + 1 < K) sdn[t] = S_p[t] - above[t];
                 }
             }
 
@@ -1239,9 +1206,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
                 // Normalized interface velocities must be multiplied by
                 // h[i]/ds[p] for each face, never by h[i] in isolation.
-                const bool normalized = grid_.normalize_mass_flux();
-                const double ds = grid_.dsigma_tb[p];
-                const double inv_2ds = normalized ? 0.5 : 0.5 / ds;
+                const auto& layer = grid_.mass_flux_tb[p];
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
                 const double T0_k = bs_->T0[k];
@@ -1278,7 +1243,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double* OPENLBM_RESTRICT Tpd = T_p + bdn;
                     const double* OPENLBM_RESTRICT sdb = bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
                     const double* OPENLBM_RESTRICT sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
-                    const double scale = normalized ? grid_.sigma_half_tb[p + 1] / ds : 1.0;
+                    const double scale = layer.lower_scale;
                     for (int t = 0; t < len; ++t) {
                         const double dp = scale * sdp[t];
                         const double dbasic = scale * sdb[t];
@@ -1298,7 +1263,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double* OPENLBM_RESTRICT Tpu = T_p + bup;
                     const double* OPENLBM_RESTRICT sdb = bs_sd + static_cast<std::size_t>(p) * level_stride + i0;
                     const double* OPENLBM_RESTRICT sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
-                    const double scale = normalized ? grid_.sigma_half_tb[p] / ds : 1.0;
+                    const double scale = layer.upper_scale;
                     for (int t = 0; t < len; ++t) {
                         const double dp = scale * sdp[t];
                         const double dbasic = scale * sdb[t];
@@ -1317,14 +1282,14 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double zp_t = vor_ke[t];
                     const double dp_t = div_tsr[t];
                     const double tab = Tb[t] - T0_k;
-                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - inv_2ds * vadv_u[t]
+                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - 0.5 * vadv_u[t]
                             - r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
-                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - inv_2ds * vadv_v[t]
+                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - 0.5 * vadv_v[t]
                             - r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
                     vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
                     Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
                     Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
-                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - inv_2ds * vadv_T[t]
+                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - 0.5 * vadv_T[t]
                                + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
                 }
             }

@@ -20,7 +20,7 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-void test_subnormal_sigma_layers(bool descending, double ds) {
+void test_sigma_layer_linearity(bool descending, double ds) {
     constexpr int K = 3;
     std::vector<double> sigma{0.5 * ds, 1.5 * ds, 0.5};
     std::vector<double> half{0.0, ds, 2.0 * ds, 1.0};
@@ -43,7 +43,8 @@ void test_subnormal_sigma_layers(bool descending, double ds) {
     CHECK(h != nullptr);
     if (!h) return;
 
-    // W[1,top] = log(2) is finite even though log(2)/dsigma[1] overflows.
+    // Equal top-layer thicknesses give W[1,top] = log(2) for every ds,
+    // including subnormal values where log(2)/ds overflows.
     double G[K * K]{}, W[K * K]{};
     CHECK(openlbm_get_vertical_grid(h, nullptr, nullptr, G, W) == 0);
     const int top = descending ? K - 1 : 0;
@@ -109,7 +110,7 @@ void test_subnormal_sigma_layers(bool descending, double ds) {
             const double kappa = cfg.r_gas / cfg.cp;
             const double top_T = -kappa * profile[top] * W[top * K + top] + adv1;
             const double mid_T = -kappa * profile[1] * std::log(2.0) + adv1 + adv2;
-            for (double amplitude : {1e-100, 1e-20, 1e-12, 1e-6, 1.0}) {
+            for (double amplitude : {1e-200, 1e-100, 1e-20, 1e-12, 1e-6, 1.0}) {
                 x[(K + top) * modes + 1] = amplitude;
                 CHECK(openlbm_apply_operator(h, x.data(), y.data()) == 0);
                 for (double v : y) CHECK(std::isfinite(v));
@@ -126,10 +127,11 @@ void test_subnormal_sigma_layers(bool descending, double ds) {
 }  // namespace
 
 int main() {
-    // The smaller thickness also overflows the vertical advection weight 0.5/ds.
-    for (double ds : {3e-309, 2e-309}) {
-        test_subnormal_sigma_layers(false, ds);
-        test_subnormal_sigma_layers(true, ds);
+    // At ds=1e-150 and D=1e-200 both inputs are normal but ds * D rounds
+    // to zero. At ds=2e-309 the vertical advection weight 0.5/ds overflows.
+    for (double ds : {0.05, 1e-150, 3e-309, 2e-309}) {
+        test_sigma_layer_linearity(false, ds);
+        test_sigma_layer_linearity(true, ds);
     }
 
     OpenLBMConfig cfg;
