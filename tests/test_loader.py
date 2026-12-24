@@ -63,12 +63,15 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 38, f"Expected 38 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 41, f"Expected 41 C API declarations, found {len(all_decls)}: {all_decls}"
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
         "openlbm_create_v2",
         "openlbm_get_vertical_grid",
+        "openlbm_is_grid_quadratic",
+        "openlbm_set_basic_state_grid_ex",
+        "openlbm_truncate_basic_state",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
         "openlbm_integrate_spec_ex",

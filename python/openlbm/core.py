@@ -256,6 +256,9 @@ class OpenLBMLib:
         self.has_integrate_spec_ex: bool = False
         self.has_integrate_grid_ex: bool = False
         self.has_solve_info_ex: bool = False
+        self.has_is_grid_quadratic: bool = False
+        self.has_set_basic_state_grid_ex: bool = False
+        self.has_truncate_basic_state: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
@@ -346,6 +349,10 @@ class OpenLBMLib:
             getattr(lib, fn).argtypes = [c_vp]
             getattr(lib, fn).restype = c_i
 
+        self.has_is_grid_quadratic = self._bind_optional(
+            "openlbm_is_grid_quadratic", [c_vp], c_i
+        )
+
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
 
@@ -363,8 +370,16 @@ class OpenLBMLib:
         lib.openlbm_set_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_set_basic_state_grid.restype = c_i
 
+        self.has_set_basic_state_grid_ex = self._bind_optional(
+            "openlbm_set_basic_state_grid_ex", [c_vp, c_dp, c_dp, c_dp, c_dp, c_i], c_i
+        )
+
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_basic_state_grid.restype = c_i
+
+        self.has_truncate_basic_state = self._bind_optional(
+            "openlbm_truncate_basic_state", [c_vp], c_i
+        )
 
         # Spectral transforms & state packing
         for fn in (
