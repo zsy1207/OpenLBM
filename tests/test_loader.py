@@ -48,7 +48,6 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
     assert '__attribute__((visibility("default")))' in export_text
     assert "OPENLBM_EXPORTS" in export_text
     assert "OPENLBM_BUILD_DLL" in export_text
-
     text = C_API_HEADER.read_text(encoding="utf-8")
     assert '#include "openlbm/export.hpp"' in text
 
@@ -64,14 +63,15 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 34, f"Expected 34 C API declarations, found {len(all_decls)}: {all_decls}"
-    for expected_ex in (
+    assert len(all_decls) == 35, f"Expected 35 C API declarations, found {len(all_decls)}: {all_decls}"
+    for expected_fn in (
+        "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
         "openlbm_integrate_spec_ex",
         "openlbm_integrate_grid_ex",
     ):
-        assert expected_ex in annotated_decls
+        assert expected_fn in annotated_decls
     assert "openlbm_get_last_solve_info" not in all_decls
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
