@@ -160,7 +160,7 @@ def test_drylbm_dimensions_and_grid(
         assert model.version == openlbm.__version__
 
 
-def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
+def test_drylbm_basic_state_netcdf_roundtrip(tmp_io_dir) -> None:
     from conftest import make_zonal_basic_state
 
     with DryLBM(truncation=21, nlev=10) as model:
@@ -168,14 +168,24 @@ def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
         model.set_basic_state(**bs)
 
         nc_path = tmp_io_dir / "basic_state.nc"
-        grib_path = tmp_io_dir / "basic_state.grib2"
         model.to_netcdf(nc_path)
-        model.to_grib(grib_path)
 
         with DryLBM.from_netcdf(nc_path, truncation=21) as m_nc:
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
                 np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.grib
+def test_drylbm_basic_state_grib_roundtrip(tmp_io_dir) -> None:
+    from conftest import make_zonal_basic_state
+
+    with DryLBM(truncation=21, nlev=10) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**bs)
+
+        grib_path = tmp_io_dir / "basic_state.grib2"
+        model.to_grib(grib_path)
 
         with DryLBM.from_grib(grib_path, truncation=21) as m_grb:
             bs_grb = m_grb.get_basic_state()
@@ -291,23 +301,38 @@ def test_invalid_custom_sigma_fails_fast(
 def test_package_installed_metadata_and_cli(tmp_path) -> None:
     import importlib.metadata
     import os
-    import shutil
     import subprocess
     import sys
+    from conftest import find_installed_openlbm_cli
 
     expected_version = _pyproject_version()
     installed_version = importlib.metadata.version("openlbm")
     assert installed_version == expected_version == openlbm.__version__
     with DryLBM(truncation=7, nlev=5) as model:
         assert model.version == installed_version
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
-    proc = subprocess.run([cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
+
+    console_scripts = importlib.metadata.entry_points(group="console_scripts")
+    assert any(ep.name == "openlbm" for ep in console_scripts), (
+        "openlbm console_scripts entry point not registered in package metadata"
+    )
+
+    cli = find_installed_openlbm_cli()
+    assert cli is not None, (
+        f"Installed 'openlbm' console script not found for {sys.executable}"
+    )
+
+    # Verify installed console script and direct `import openlbm` work outside the repo without PYTHONPATH
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [str(cli), "info", "-T", "21", "-L", "10"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
     assert "T21L10" in proc.stdout
 
-    # Verify direct `import openlbm` works outside the repository without PYTHONPATH
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     imp = subprocess.run(
         [sys.executable, "-c", "import openlbm; print(openlbm.__version__)"],
         cwd=tmp_path,
@@ -318,21 +343,25 @@ def test_package_installed_metadata_and_cli(tmp_path) -> None:
     assert imp.returncode == 0, f"import openlbm from {tmp_path} failed: {imp.stderr}"
     assert imp.stdout.strip() == installed_version
 
-    # Verify CLI --help
-    help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True)
+    # Verify installed console script --help
+    help_proc = subprocess.run(
+        [str(cli), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert help_proc.returncode == 0
     assert "solve" in help_proc.stdout and "integrate" in help_proc.stdout
 
 
 def test_cli_solve_real_run(tmp_io_dir) -> None:
     """Verify `openlbm solve` runs end-to-end on a real forcing file and writes NetCDF4 output."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating
+    from conftest import make_gill_heating, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
@@ -342,7 +371,7 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
 
     proc = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",
@@ -811,52 +840,94 @@ def test_experimental_weak_ft_lazy_binding_thread_safety(monkeypatch) -> None:
 
 
 def test_cli_integrate_real_run(tmp_io_dir) -> None:
-    """Verify `openlbm integrate` runs end-to-end and dispatches NetCDF4 and GRIB2 output."""
-    import shutil
+    """Verify `openlbm integrate` runs end-to-end and writes NetCDF4 output."""
     import subprocess
-    from conftest import make_gill_heating
-    from openlbm.io import read_grib, read_netcdf, write_netcdf
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
         forcing_nc = tmp_io_dir / "forcing_int_t10l5.nc"
         out_nc = tmp_io_dir / "integrated_t10l5.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_nc),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--scheme",
+            "semi_implicit",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
+    assert "Integrated T10L5 (semi_implicit" in proc.stdout
+    assert out_nc.exists() and out_nc.stat().st_size > 0
+    out_data = read_netcdf(out_nc)
+    for var in ("u", "v", "T", "ps"):
+        assert var in out_data["fields"]
+        assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+@pytest.mark.grib
+def test_cli_integrate_grib_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and writes GRIB2 output."""
+    import subprocess
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_grib, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_grib_t10l5.nc"
         out_grib = tmp_io_dir / "integrated_t10l5.grib2"
         write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
 
-    for out_path, reader in ((out_nc, read_netcdf), (out_grib, read_grib)):
-        proc = subprocess.run(
-            [
-                cli,
-                "integrate",
-                "-T",
-                "10",
-                "-L",
-                "5",
-                "--forcing",
-                str(forcing_nc),
-                "--output",
-                str(out_path),
-                "--dt",
-                "1800",
-                "--nsteps",
-                "4",
-                "--scheme",
-                "semi_implicit",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
-        assert "Integrated T10L5 (semi_implicit" in proc.stdout
-        assert out_path.exists() and out_path.stat().st_size > 0
-        out_data = reader(out_path)
-        for var in ("u", "v", "T", "ps"):
-            assert var in out_data["fields"]
-            assert np.all(np.isfinite(out_data["fields"][var]))
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_grib),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--scheme",
+            "semi_implicit",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"openlbm integrate (GRIB2) failed: {proc.stderr}\n{proc.stdout}"
+    assert "Integrated T10L5 (semi_implicit" in proc.stdout
+    assert out_grib.exists() and out_grib.stat().st_size > 0
+    out_data = read_grib(out_grib)
+    for var in ("u", "v", "T", "ps"):
+        assert var in out_data["fields"]
+        assert np.all(np.isfinite(out_data["fields"][var]))
 
 
 def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
@@ -969,13 +1040,11 @@ def test_non_rest_multithreaded_bad_alloc_raises_runtime_error_not_sigabrt(case:
 
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     """Verify `openlbm solve` exit codes and stderr warnings on non-convergence and convergence."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating, make_zonal_basic_state
+    from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
@@ -989,7 +1058,7 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     nonconv_nc = tmp_io_dir / "nonconv_t10l5.nc"
     proc_nonconv = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",
@@ -1025,7 +1094,7 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     allowed_nc = tmp_io_dir / "nonconv_allowed_t10l5.nc"
     proc_allowed = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",
@@ -1056,7 +1125,7 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     conv_nc = tmp_io_dir / "conv_t10l5.nc"
     proc_conv = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",
@@ -1085,13 +1154,11 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
 
 def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
     """Verify -L/--nlev conflicts with --basic-state on solve and integrate, while omitting -L succeeds."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating, make_zonal_basic_state
+    from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
@@ -1105,7 +1172,7 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
     for subcmd in ("solve", "integrate"):
         proc = subprocess.run(
             [
-                cli,
+                *cli,
                 subcmd,
                 "--basic-state",
                 str(bs_nc),
@@ -1130,7 +1197,7 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
     out_ok = tmp_io_dir / "out_ok.nc"
     proc_ok = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "--basic-state",
             str(bs_nc),
@@ -1152,20 +1219,18 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
     assert len(out_data["sigma"]) == 5
 
 
-def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> None:
-    """Verify `openlbm convert` preserves custom NetCDF attrs and warns when GRIB2 drops them."""
-    import shutil
+def test_cli_convert_preserves_netcdf_attrs(tmp_io_dir) -> None:
+    """Verify `openlbm convert` preserves custom NetCDF attrs (including reserved names & scalar dtypes)."""
     import subprocess
     import netCDF4
+    from conftest import resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         bs = model.get_basic_state()
         in_nc = tmp_io_dir / "with_attrs.nc"
-        plain_nc = tmp_io_dir / "plain.nc"
         write_netcdf(
             in_nc,
             bs,
@@ -1181,11 +1246,10 @@ def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> No
             ds.setncattr("dimensions", "sigma_lat_lon")
             ds.setncattr("small_int", np.int16(12))
             ds.setncattr("single_float", np.float32(1.5))
-        write_netcdf(plain_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
 
     # NetCDF -> NetCDF preserves custom global attributes (including reserved names & dtypes)
     out_nc = tmp_io_dir / "out.nc"
-    proc_nc = subprocess.run([cli, "convert", str(in_nc), str(out_nc)], capture_output=True, text=True)
+    proc_nc = subprocess.run([*cli, "convert", str(in_nc), str(out_nc)], capture_output=True, text=True)
     assert proc_nc.returncode == 0, f"convert nc->nc failed: {proc_nc.stderr}"
     assert proc_nc.stderr == ""
     out_data = read_netcdf(out_nc)
@@ -1201,9 +1265,33 @@ def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> No
     assert isinstance(out_attrs["single_float"], np.float32)
     assert out_attrs["single_float"] == np.float32(1.5)
 
+
+@pytest.mark.grib
+def test_cli_convert_warns_on_grib2_dropped_attrs(tmp_io_dir) -> None:
+    """Verify `openlbm convert` warns on stderr when GRIB2 drops custom NetCDF attrs and stays silent otherwise."""
+    import subprocess
+    from conftest import resolve_openlbm_cli
+    from openlbm.io import write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = model.get_basic_state()
+        in_nc = tmp_io_dir / "with_attrs.nc"
+        plain_nc = tmp_io_dir / "plain.nc"
+        write_netcdf(
+            in_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"experiment": "gill_2026", "author": "alice"},
+        )
+        write_netcdf(plain_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
     # NetCDF (with custom attrs) -> GRIB2 succeeds and warns on stderr
     out_grib = tmp_io_dir / "out.grib2"
-    proc_grib = subprocess.run([cli, "convert", str(in_nc), str(out_grib)], capture_output=True, text=True)
+    proc_grib = subprocess.run([*cli, "convert", str(in_nc), str(out_grib)], capture_output=True, text=True)
     assert proc_grib.returncode == 0, f"convert nc->grib2 failed: {proc_grib.stderr}"
     assert "warning:" in proc_grib.stderr.lower()
     assert "author" in proc_grib.stderr and "experiment" in proc_grib.stderr
@@ -1211,7 +1299,7 @@ def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> No
     # NetCDF (without custom attrs beyond Conventions/source) -> GRIB2 emits no warning
     plain_grib = tmp_io_dir / "plain.grib2"
     proc_plain = subprocess.run(
-        [cli, "convert", str(plain_nc), str(plain_grib)], capture_output=True, text=True
+        [*cli, "convert", str(plain_nc), str(plain_grib)], capture_output=True, text=True
     )
     assert proc_plain.returncode == 0, f"convert plain nc->grib2 failed: {proc_plain.stderr}"
     assert proc_plain.stderr == ""
@@ -1219,14 +1307,12 @@ def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> No
 
 def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
     """Verify CLI prints concise error by default, full traceback with --debug, and does not mask TypeError."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating
+    from conftest import make_gill_heating, resolve_openlbm_cli
     from openlbm import cli as cli_mod
     from openlbm.io import write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     # Create a forcing file with T10L5 dimensions, then solve against default T21L20
     with DryLBM(truncation=10, nlev=5) as model:
@@ -1238,7 +1324,7 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
 
     out_nc = tmp_io_dir / "out.nc"
     proc = subprocess.run(
-        [cli, "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
+        [*cli, "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
         capture_output=True,
         text=True,
     )
@@ -1248,7 +1334,7 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
 
     # With --debug, full Python traceback is printed
     proc_dbg = subprocess.run(
-        [cli, "--debug", "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
+        [*cli, "--debug", "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
         capture_output=True,
         text=True,
     )
@@ -1257,7 +1343,7 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
 
     # Missing file (OSError) is formatted concisely without traceback
     proc_missing = subprocess.run(
-        [cli, "solve", "--forcing", str(tmp_io_dir / "does_not_exist.nc"), "--output", str(out_nc)],
+        [*cli, "solve", "--forcing", str(tmp_io_dir / "does_not_exist.nc"), "--output", str(out_nc)],
         capture_output=True,
         text=True,
     )

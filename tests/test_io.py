@@ -112,6 +112,7 @@ def test_xarray_conversion() -> None:
     np.testing.assert_allclose(ds["ps"].values, fields["ps"])
 
 
+@pytest.mark.grib
 def test_grib2_roundtrip(tmp_io_dir: Path) -> None:
     fields, sigma, lat, lon = _sample_fields(nlev=4, nlat=16, nlon=32)
     grib_path = tmp_io_dir / "state_roundtrip.grib2"
@@ -156,6 +157,7 @@ def test_grib2_roundtrip(tmp_io_dir: Path) -> None:
         assert "edition" in proc.stdout or "messages" in proc.stdout
 
 
+@pytest.mark.grib
 @pytest.mark.skipif(
     os.name == "nt",
     reason="Windows MAX_PATH limits full path length to 260 characters",
@@ -213,6 +215,7 @@ def _make_deep_parent_dir(base: Path, target_len: int) -> Path:
     return current
 
 
+@pytest.mark.grib
 @pytest.mark.skipif(
     os.name == "nt" or not hasattr(os, "pathconf"),
     reason="POSIX PATH_MAX deep-path test requires os.pathconf",
@@ -260,6 +263,7 @@ def test_grib2_deep_valid_parent_path_roundtrip(tmp_io_dir: Path) -> None:
         )
 
 
+@pytest.mark.grib
 def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
     with pytest.raises(ValueError, match="Unknown GRIB2 field"):
         write_grib(
@@ -287,6 +291,7 @@ def test_field_metadata_shape() -> None:
         assert all(isinstance(part, int) for part in grib2)
 
 
+@pytest.mark.grib
 def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
     """Verify exact Gauss-Legendre latitudes round-trip via GRIB2 regular_gg."""
     rng = np.random.default_rng(2026)
@@ -320,6 +325,7 @@ def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
         assert "regular_gg" in proc.stdout
 
 
+@pytest.mark.grib
 def test_cli_convert_netcdf_grib_roundtrip(tmp_io_dir: Path) -> None:
     """Verify CLI `openlbm convert` converts NetCDF4 <-> GRIB2 cleanly."""
     from openlbm.cli import main as cli_main
@@ -340,33 +346,47 @@ def test_cli_convert_netcdf_grib_roundtrip(tmp_io_dir: Path) -> None:
         assert float(np.max(np.abs(data["fields"][name] - expected))) / span < 1e-5
 
 
-def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> None:
-    """Verify DryLBM.from_netcdf / from_grib flips ascending sigma and N->S lat."""
+def _make_flipped_basic_state(ref):
     from conftest import make_zonal_basic_state
+
+    bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+    # Flip both vertical (top-to-surface) and latitude (north-to-south)
+    sigma_asc = ref.sigma[::-1].copy()
+    lat_ns = ref.lat[::-1].copy()
+    bs_flipped = {
+        "u": np.flip(bs["u"], axis=(0, 1)).copy(),
+        "v": np.flip(bs["v"], axis=(0, 1)).copy(),
+        "T": np.flip(bs["T"], axis=(0, 1)).copy(),
+        "ps": np.flip(bs["ps"], axis=0).copy(),
+    }
+    return bs, bs_flipped, sigma_asc, lat_ns
+
+
+def test_from_netcdf_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> None:
+    """Verify DryLBM.from_netcdf flips ascending sigma and N->S lat."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=21, nlev=6) as ref:
-        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
-        # Flip both vertical (top-to-surface) and latitude (north-to-south)
-        sigma_asc = ref.sigma[::-1].copy()
-        lat_ns = ref.lat[::-1].copy()
-        bs_flipped = {
-            "u": np.flip(bs["u"], axis=(0, 1)).copy(),
-            "v": np.flip(bs["v"], axis=(0, 1)).copy(),
-            "T": np.flip(bs["T"], axis=(0, 1)).copy(),
-            "ps": np.flip(bs["ps"], axis=0).copy(),
-        }
-
+        bs, bs_flipped, sigma_asc, lat_ns = _make_flipped_basic_state(ref)
         nc_path = tmp_io_dir / "flipped.nc"
-        grb_path = tmp_io_dir / "flipped.grib2"
         write_netcdf(nc_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
-        write_grib(grb_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
 
         with DryLBM.from_netcdf(nc_path, truncation=21) as m_nc:
             np.testing.assert_allclose(m_nc.sigma, ref.sigma, rtol=1e-12)
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
                 np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.grib
+def test_from_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> None:
+    """Verify DryLBM.from_grib flips ascending sigma and N->S lat."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=21, nlev=6) as ref:
+        bs, bs_flipped, sigma_asc, lat_ns = _make_flipped_basic_state(ref)
+        grb_path = tmp_io_dir / "flipped.grib2"
+        write_grib(grb_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
 
         with DryLBM.from_grib(grb_path, truncation=21) as m_grb:
             np.testing.assert_allclose(m_grb.sigma, ref.sigma, rtol=1e-5, atol=1e-6)
@@ -403,6 +423,7 @@ def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
         assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
 
 
+@pytest.mark.grib
 def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
     """Verify write_grib applies the same fallback coordinates as write_netcdf."""
     nlev, nlat, nlon = 4, 8, 16
@@ -917,6 +938,7 @@ def test_write_grib_portable_fallback_without_dir_fd(
     }
 
 
+@pytest.mark.grib
 def test_grib2_unicode_path_roundtrip(tmp_io_dir: Path) -> None:
     """Verify write_grib and read_grib round-trip files in non-ASCII Unicode paths."""
     fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=16, nlon=32)
@@ -984,16 +1006,16 @@ def test_grib2_missing_eccodes_raises_actionable_import_error(
         read_grib(grib_path)
 
 
-@pytest.mark.parametrize(
-    "fields,sigma,lat,lon",
-    [
-        ({"ps": np.empty((0, 4))}, None, None, None),
-        ({"ps": np.empty((4, 0))}, None, None, None),
-        ({"ps": np.empty((0, 0))}, None, None, None),
-        ({"u": np.empty((0, 4, 8))}, None, None, None),
-        ({"ps": np.zeros((4, 8))}, np.empty((0,)), None, None),
-    ],
-)
+_ZERO_LENGTH_DIMENSION_CASES = [
+    ({"ps": np.empty((0, 4))}, None, None, None),
+    ({"ps": np.empty((4, 0))}, None, None, None),
+    ({"ps": np.empty((0, 0))}, None, None, None),
+    ({"u": np.empty((0, 4, 8))}, None, None, None),
+    ({"ps": np.zeros((4, 8))}, np.empty((0,)), None, None),
+]
+
+
+@pytest.mark.parametrize("fields,sigma,lat,lon", _ZERO_LENGTH_DIMENSION_CASES)
 def test_zero_length_dimensions_rejected(
     tmp_io_dir: Path,
     fields: dict[str, np.ndarray],
@@ -1002,18 +1024,29 @@ def test_zero_length_dimensions_rejected(
     lon: np.ndarray | None,
 ) -> None:
     nc_out = tmp_io_dir / "should_not_exist.nc"
-    grb_out = tmp_io_dir / "should_not_exist.grib2"
 
     with pytest.raises(ValueError, match="must be positive"):
         write_netcdf(nc_out, fields, sigma=sigma, lat=lat, lon=lon)
     assert not nc_out.exists(), "write_netcdf must not create a truncated file on validation error"
 
     with pytest.raises(ValueError, match="must be positive"):
-        write_grib(grb_out, fields, sigma=sigma, lat=lat, lon=lon)
-    assert not grb_out.exists()
+        to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+
+
+@pytest.mark.grib
+@pytest.mark.parametrize("fields,sigma,lat,lon", _ZERO_LENGTH_DIMENSION_CASES)
+def test_zero_length_dimensions_rejected_grib(
+    tmp_io_dir: Path,
+    fields: dict[str, np.ndarray],
+    sigma: np.ndarray | None,
+    lat: np.ndarray | None,
+    lon: np.ndarray | None,
+) -> None:
+    grb_out = tmp_io_dir / "should_not_exist.grib2"
 
     with pytest.raises(ValueError, match="must be positive"):
-        to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+        write_grib(grb_out, fields, sigma=sigma, lat=lat, lon=lon)
+    assert not grb_out.exists()
 
 
 @pytest.mark.parametrize(
@@ -1053,14 +1086,19 @@ def test_cli_convert_rejects_zero_length_netcdf(
     assert not out_nc.exists()
 
 
-def test_single_point_grid_remains_valid(tmp_io_dir: Path) -> None:
+def test_single_point_grid_netcdf_remains_valid(tmp_io_dir: Path) -> None:
     fields = {"ps": np.array([[101325.0]], dtype=np.float64)}
     nc_path = tmp_io_dir / "single_point.nc"
-    grb_path = tmp_io_dir / "single_point.grib2"
 
     write_netcdf(nc_path, fields, lat=np.array([0.0]), lon=np.array([120.0]))
     nc_data = read_netcdf(nc_path)
     assert nc_data["fields"]["ps"].shape == (1, 1)
+
+
+@pytest.mark.grib
+def test_single_point_grid_grib_remains_valid(tmp_io_dir: Path) -> None:
+    fields = {"ps": np.array([[101325.0]], dtype=np.float64)}
+    grb_path = tmp_io_dir / "single_point.grib2"
 
     write_grib(grb_path, fields, lat=np.array([0.0]), lon=np.array([120.0]))
     grb_data = read_grib(grb_path)
@@ -1217,6 +1255,7 @@ def _make_patched_sigma_grib2(
     return out_path
 
 
+@pytest.mark.grib
 def test_read_grib_accepts_present_int32_max_sigma_scaled_value(tmp_io_dir: Path) -> None:
     """Real GRIB2 message with scaleFactor=10 and 7f ff ff ff (sigma=0.2147483647) is valid."""
     grib_path = _make_patched_sigma_grib2(
@@ -1236,6 +1275,7 @@ def test_read_grib_accepts_present_int32_max_sigma_scaled_value(tmp_io_dir: Path
     )
 
 
+@pytest.mark.grib
 @pytest.mark.parametrize(
     "filename,scale_factor_byte,scaled_value_bytes",
     [
@@ -1599,7 +1639,7 @@ def _make_wave1_basic_state(
 def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
     tmp_io_dir: Path,
 ) -> None:
-    """DryLBM.from_netcdf/from_grib/from_xarray align [-180, 180) with flipped sigma/lat while raw I/O stays lossless."""
+    """DryLBM.from_netcdf/from_xarray align [-180, 180) with flipped sigma/lat while raw I/O stays lossless."""
     from openlbm import DryLBM
     from openlbm.io import from_xarray
 
@@ -1621,14 +1661,11 @@ def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
         }
 
         nc_path = tmp_io_dir / "basic_minus180.nc"
-        grb_path = tmp_io_dir / "basic_minus180.grib2"
         write_netcdf(nc_path, bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180)
-        write_grib(grb_path, bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180, bits_per_value=24)
         ds = to_xarray(bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180)
 
         # Low-level readers remain lossless and preserve [-180, 180) coordinates verbatim.
         np.testing.assert_allclose(read_netcdf(nc_path)["lon"], lon_180, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(read_grib(grb_path)["lon"], lon_180, rtol=1e-4, atol=1e-3)
         np.testing.assert_allclose(from_xarray(ds)["lon"], lon_180, rtol=1e-12, atol=1e-12)
 
         with DryLBM.from_netcdf(nc_path, truncation=10) as m_nc:
@@ -1641,6 +1678,34 @@ def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
             for key in ("u", "v", "T", "ps"):
                 np.testing.assert_allclose(bs_xr[key], bs_ref[key], rtol=1e-10, atol=1e-10)
 
+
+@pytest.mark.grib
+def test_from_grib_normalizes_minus180_to_180_longitudes_and_combined_flips(
+    tmp_io_dir: Path,
+) -> None:
+    """DryLBM.from_grib aligns [-180, 180) with flipped sigma/lat while raw GRIB2 I/O stays lossless."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs_ref = _make_wave1_basic_state(ref.lat, ref.lon, ref.sigma)
+        half = ref.nlon // 2
+        lon_180 = np.where(ref.lon >= 180.0, ref.lon - 360.0, ref.lon)
+        lon_180 = np.roll(lon_180, half)
+
+        sigma_asc = ref.sigma[::-1].copy()
+        lat_ns = ref.lat[::-1].copy()
+        bs_shifted = {
+            "u": np.roll(np.flip(bs_ref["u"], axis=(0, 1)), half, axis=-1).copy(),
+            "v": np.roll(np.flip(bs_ref["v"], axis=(0, 1)), half, axis=-1).copy(),
+            "T": np.roll(np.flip(bs_ref["T"], axis=(0, 1)), half, axis=-1).copy(),
+            "ps": np.roll(np.flip(bs_ref["ps"], axis=0), half, axis=-1).copy(),
+        }
+
+        grb_path = tmp_io_dir / "basic_minus180.grib2"
+        write_grib(grb_path, bs_shifted, sigma=sigma_asc, lat=lat_ns, lon=lon_180, bits_per_value=24)
+
+        np.testing.assert_allclose(read_grib(grb_path)["lon"], lon_180, rtol=1e-4, atol=1e-3)
+
         with DryLBM.from_grib(grb_path, truncation=10) as m_grb:
             bs_grb = m_grb.get_basic_state()
             for key in ("u", "v", "T", "ps"):
@@ -1650,7 +1715,7 @@ def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
 
 
 def test_orient_fields_and_read_forcing_preserve_peak_longitude(tmp_io_dir: Path) -> None:
-    """orient_fields and read_forcing keep tropical Pacific heating peak at 180.0 deg E."""
+    """orient_fields and NetCDF read_forcing keep tropical Pacific heating peak at 180.0 deg E."""
     from conftest import make_gill_heating
     from openlbm import DryLBM
 
@@ -1684,10 +1749,30 @@ def test_orient_fields_and_read_forcing_preserve_peak_longitude(tmp_io_dir: Path
             assert peak_lon == pytest.approx(180.0)
             np.testing.assert_allclose(q_out, q_ref, rtol=1e-6, atol=1e-12)
 
-        # 2. read_forcing via NetCDF4 and GRIB2
+        # 2. read_forcing via NetCDF4
         nc_path = tmp_io_dir / "forcing_minus180.nc"
-        grb_path = tmp_io_dir / "forcing_minus180.grib2"
         write_netcdf(nc_path, {"forcing_T": q_180}, sigma=model.sigma, lat=model.lat, lon=lon_180)
+
+        f_nc = model.read_forcing(nc_path)["forcing_T"]
+        assert f_nc is not None
+        peak_nc = float(model.lon[np.unravel_index(np.argmax(f_nc), f_nc.shape)[-1]])
+        assert peak_nc == pytest.approx(180.0)
+        np.testing.assert_allclose(f_nc, q_ref, rtol=1e-12, atol=1e-15)
+
+
+@pytest.mark.grib
+def test_read_forcing_grib_preserves_peak_longitude(tmp_io_dir: Path) -> None:
+    """GRIB2 read_forcing keeps tropical Pacific heating peak at 180.0 deg E."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        q_ref = make_gill_heating(model.lat, model.lon, model.sigma, lon0_deg=180.0, lat0_deg=0.0)
+        half = model.nlon // 2
+        lon_180 = np.roll(np.where(model.lon >= 180.0, model.lon - 360.0, model.lon), half)
+        q_180 = np.roll(q_ref, half, axis=-1)
+
+        grb_path = tmp_io_dir / "forcing_minus180.grib2"
         write_grib(
             grb_path,
             {"forcing_T": q_180},
@@ -1696,12 +1781,6 @@ def test_orient_fields_and_read_forcing_preserve_peak_longitude(tmp_io_dir: Path
             lon=lon_180,
             bits_per_value=24,
         )
-
-        f_nc = model.read_forcing(nc_path)["forcing_T"]
-        assert f_nc is not None
-        peak_nc = float(model.lon[np.unravel_index(np.argmax(f_nc), f_nc.shape)[-1]])
-        assert peak_nc == pytest.approx(180.0)
-        np.testing.assert_allclose(f_nc, q_ref, rtol=1e-12, atol=1e-15)
 
         f_grb = model.read_forcing(grb_path)["forcing_T"]
         assert f_grb is not None

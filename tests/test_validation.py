@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import ctypes
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from conftest import make_gill_heating, make_zonal_basic_state
+from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
 from openlbm import DryLBM, SolverType, TimeScheme
 from openlbm.core import OpenLBMConfig, OpenLBMSolveInfo, get_lib
 from openlbm.io import write_netcdf
@@ -357,8 +356,7 @@ def test_from_netcdf_rejects_zero_surface_pressure(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("bad_tol", ["nan", "inf", "-inf", "0", "-1e-6"])
 def test_cli_solve_rejects_invalid_tol(tmp_path: Path, bad_tol: str) -> None:
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=4, nlev=2) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
@@ -369,7 +367,7 @@ def test_cli_solve_rejects_invalid_tol(tmp_path: Path, bad_tol: str) -> None:
     tol_args = [f"--tol={bad_tol}"] if bad_tol.startswith("-") else ["--tol", bad_tol]
     proc = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "4",
@@ -393,8 +391,7 @@ def test_cli_solve_rejects_invalid_tol(tmp_path: Path, bad_tol: str) -> None:
 
 @pytest.mark.parametrize("bad_dt", ["nan", "inf", "-inf", "0", "-60"])
 def test_cli_integrate_rejects_invalid_dt(tmp_path: Path, bad_dt: str) -> None:
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=4, nlev=2) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
@@ -405,7 +402,7 @@ def test_cli_integrate_rejects_invalid_dt(tmp_path: Path, bad_dt: str) -> None:
     dt_args = [f"--dt={bad_dt}"] if bad_dt.startswith("-") else ["--dt", bad_dt]
     proc = subprocess.run(
         [
-            cli,
+            *cli,
             "integrate",
             "-T",
             "4",
@@ -474,8 +471,7 @@ def test_integrate_grid_allows_zero_nsteps() -> None:
 @pytest.mark.parametrize("flag", ["--max-iter", "--restart"])
 @pytest.mark.parametrize("bad_val", INVALID_CLI_POSITIVE_INTS)
 def test_cli_solve_rejects_invalid_int_params(tmp_path: Path, flag: str, bad_val: str) -> None:
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
+    cli_cmd = resolve_openlbm_cli()
 
     with DryLBM(truncation=4, nlev=2) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
@@ -486,7 +482,7 @@ def test_cli_solve_rejects_invalid_int_params(tmp_path: Path, flag: str, bad_val
     flag_args = [f"{flag}={bad_val}"] if bad_val.startswith("-") else [flag, bad_val]
     proc = subprocess.run(
         [
-            cli,
+            *cli_cmd,
             "solve",
             "-T",
             "4",
@@ -508,8 +504,7 @@ def test_cli_solve_rejects_invalid_int_params(tmp_path: Path, flag: str, bad_val
 
 @pytest.mark.parametrize("bad_val", INVALID_CLI_NONNEG_INTS)
 def test_cli_integrate_rejects_invalid_nsteps(tmp_path: Path, bad_val: str) -> None:
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
+    cli_cmd = resolve_openlbm_cli()
 
     with DryLBM(truncation=4, nlev=2) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
@@ -520,7 +515,7 @@ def test_cli_integrate_rejects_invalid_nsteps(tmp_path: Path, bad_val: str) -> N
     flag_args = [f"--nsteps={bad_val}"] if bad_val.startswith("-") else ["--nsteps", bad_val]
     proc = subprocess.run(
         [
-            cli,
+            *cli_cmd,
             "integrate",
             "-T",
             "4",
