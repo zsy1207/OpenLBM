@@ -15,6 +15,7 @@ import numpy as np
 from .core import (
     HdiffMomentumMode,
     OpenLBMConfig,
+    OpenLBMConfigV2,
     OpenLBMLib,
     OpenLBMSolveInfo,
     SolverType,
@@ -276,8 +277,27 @@ class DryLBM:
         self._lib = self._core.lib
         self._handle: int | None = None
 
-        cfg = OpenLBMConfig()
-        self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
+        use_v2 = self._core.has_config_v2
+        if not use_v2 and hdiff_mom_enum != HdiffMomentumMode.LEGACY:
+            raise RuntimeError(
+                "hdiff_momentum_mode='shifted' requires a native openlbm library exporting "
+                "'openlbm_default_config_v2' and 'openlbm_create_v2'; rebuild the library "
+                "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY"
+            )
+
+        cfg: OpenLBMConfig | OpenLBMConfigV2
+        if use_v2:
+            cfg = OpenLBMConfigV2()
+            rc_cfg = self._lib.openlbm_default_config_v2(
+                ctypes.byref(cfg), ctypes.sizeof(cfg), int(truncation), int(nlev)
+            )
+            if rc_cfg != 0:
+                raw = self._lib.openlbm_last_error(None)
+                detail = raw.decode("utf-8", errors="replace") if raw else ""
+                raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
+        else:
+            cfg = OpenLBMConfig()
+            self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
         if nlat > 0:
             cfg.nlat = int(nlat)
         if nlon > 0:
@@ -352,9 +372,13 @@ class DryLBM:
                 raise ValueError(f"pi_damping must be finite and >= 0, got {pi_damping!r}")
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
-        cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
-
-        handle = self._lib.openlbm_create(ctypes.byref(cfg))
+        if use_v2:
+            assert isinstance(cfg, OpenLBMConfigV2)
+            cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
+            handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
+        else:
+            assert isinstance(cfg, OpenLBMConfig)
+            handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
             raw = self._lib.openlbm_last_error(None)
             detail = raw.decode("utf-8", errors="replace") if raw else ""

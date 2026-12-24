@@ -39,7 +39,7 @@ def _touch_with_mtime(path: Path, mtime_ns: int) -> Path:
     return path
 
 
-def test_c_api_header_defines_openlbm_api_and_annotates_all_31_functions() -> None:
+def test_c_api_header_defines_openlbm_api_and_annotates_all_33_functions() -> None:
     export_text = EXPORT_HEADER.read_text(encoding="utf-8")
     assert "#ifndef OPENLBM_API" in export_text
     assert "OPENLBM_STATIC" in export_text
@@ -63,7 +63,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_31_functions() -> No
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 31, f"Expected 31 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 33, f"Expected 33 C API declarations, found {len(all_decls)}: {all_decls}"
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )
@@ -413,4 +413,38 @@ def test_pyproject_configures_windows_delvewheel_repair() -> None:
     assert "--analyze-existing" in repair_cmd
     assert "{dest_dir}" in repair_cmd
     assert "{wheel}" in repair_cmd
+
+
+def test_openlbmlib_feature_detects_missing_v2_symbols_and_falls_back_for_legacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Older v0.1 shared libraries without V2 symbols bind cleanly and support LEGACY fallback."""
+    from openlbm import DryLBM, HdiffMomentumMode
+
+    so_path = _touch_with_mtime(tmp_path / "libopenlbm.so", 1_000_000_000)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    class _V1OnlyCDLL:
+        def __getattr__(self, name: str) -> object:
+            if name in ("openlbm_default_config_v2", "openlbm_create_v2"):
+                raise AttributeError(name)
+            fn = MagicMock(name=name)
+            setattr(self, name, fn)
+            return fn
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: _V1OnlyCDLL())
+    wrapper = core.OpenLBMLib(so_path)
+    assert wrapper.has_config_v2 is False
+
+    # Simulate a live library without V2 symbols: SHIFTED raises RuntimeError, LEGACY falls back to v0.1
+    real_core = core.get_lib()
+    monkeypatch.setattr(real_core, "has_config_v2", False)
+    with pytest.raises(RuntimeError, match="openlbm_create_v2"):
+        DryLBM(truncation=4, nlev=2, hdiff_momentum_mode=HdiffMomentumMode.SHIFTED)
+
+    with DryLBM(truncation=4, nlev=2, hdiff_momentum_mode=HdiffMomentumMode.LEGACY) as model:
+        assert model.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert model.truncation == 4
+        assert model.nlev == 2
+
 

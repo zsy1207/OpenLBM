@@ -22,7 +22,7 @@ import pytest
 
 from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
 from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme
-from openlbm.core import OpenLBMConfig, OpenLBMSolveInfo, get_lib
+from openlbm.core import OpenLBMConfig, OpenLBMConfigV2, OpenLBMSolveInfo, get_lib
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -442,7 +442,6 @@ def test_openmp_thread_determinism() -> None:
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
 
 
-<<<<<<< HEAD
 @pytest.mark.parametrize("hdiff_order", [1, 2, 4])
 def test_momentum_hdiff_conserves_solid_body_rotation(hdiff_order: int) -> None:
     """Verify n=1 solid-body rotation is undamped by momentum hdiff while n=T and scalar T are preserved."""
@@ -555,14 +554,14 @@ def test_degenerate_omega_zero_compatible_rhs(T_trunc: int, solver: SolverType) 
     zeros = np.zeros(nlev, dtype=np.float64)
     dbl_p = ctypes.POINTER(ctypes.c_double)
 
-    cfg = OpenLBMConfig()
-    lib.openlbm_default_config(ctypes.byref(cfg), T_trunc, nlev)
+    cfg = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg), ctypes.sizeof(cfg), T_trunc, nlev) == 0
     cfg.omega = 0.0
     cfg.rayleigh_vor = zeros.ctypes.data_as(dbl_p)
     cfg.rayleigh_div = zeros.ctypes.data_as(dbl_p)
 
-    handle = lib.openlbm_create(ctypes.byref(cfg))
-    assert handle, f"openlbm_create failed for T={T_trunc}, omega=0"
+    handle = lib.openlbm_create_v2(ctypes.byref(cfg))
+    assert handle, f"openlbm_create_v2 failed for T={T_trunc}, omega=0"
     try:
         nmodes = int(lib.openlbm_get_nmodes(handle))
         state_size = int(lib.openlbm_get_state_size(handle))
@@ -770,31 +769,75 @@ def test_legacy_momentum_hdiff_reference_regression(T_trunc: int, hdiff_order: i
             assert float(x_leg_end[vor_n1_pos]) == pytest.approx(cn_factor, rel=1e-12)
             assert float(x_shf_end[vor_n1_pos]) == pytest.approx(1.0, rel=1e-12)
 
-        # At T=1, verify C ABI OPENLBM_HDIFF_MOMENTUM_LEGACY=1 matches Python LEGACY and solves cleanly
+        # At T=1, verify frozen v0.1 openlbm_create (with nonzero tail padding) preserves LEGACY
+        # behavior and openlbm_create_v2 supports both SHIFTED (default) and LEGACY modes
         if T_trunc == 1 and hdiff_order == 2:
             lib = get_lib().lib
             dbl_p = ctypes.POINTER(ctypes.c_double)
-            cfg = OpenLBMConfig()
-            lib.openlbm_default_config(ctypes.byref(cfg), T_trunc, nlev)
-            assert cfg.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
-            cfg.hdiff_order = hdiff_order
-            cfg.hdiff_efold_sec = efold_sec
-            cfg.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
-            cfg.rayleigh_vor = zeros.ctypes.data_as(dbl_p)
-            cfg.rayleigh_div = zeros.ctypes.data_as(dbl_p)
-            cfg.newtonian_T = zeros.ctypes.data_as(dbl_p)
-            cfg.pi_damping = 0.0
-            handle = lib.openlbm_create(ctypes.byref(cfg))
-            assert handle
+
+            # 1. Frozen v0.1 OpenLBMConfig with explicitly poisoned nonzero tail padding
+            if ctypes.sizeof(ctypes.c_void_p) == 8:
+                assert ctypes.sizeof(OpenLBMConfig) == 128
+            cfg_v1_buf = (ctypes.c_ubyte * ctypes.sizeof(OpenLBMConfig))(*([0xAA] * ctypes.sizeof(OpenLBMConfig)))
+            cfg_v1 = OpenLBMConfig.from_buffer(cfg_v1_buf)
+            lib.openlbm_default_config(ctypes.byref(cfg_v1), T_trunc, nlev)
+            cfg_v1.hdiff_order = hdiff_order
+            cfg_v1.hdiff_efold_sec = efold_sec
+            cfg_v1.rayleigh_vor = zeros.ctypes.data_as(dbl_p)
+            cfg_v1.rayleigh_div = zeros.ctypes.data_as(dbl_p)
+            cfg_v1.newtonian_T = zeros.ctypes.data_as(dbl_p)
+            cfg_v1.pi_damping = 0.0
+            # Re-poison tail padding bytes after num_threads to simulate an old-header caller
+            pad_start = OpenLBMConfig.num_threads.offset + OpenLBMConfig.num_threads.size
+            for idx in range(pad_start, ctypes.sizeof(OpenLBMConfig)):
+                cfg_v1_buf[idx] = 0xAA
+            handle_v1 = lib.openlbm_create(ctypes.byref(cfg_v1))
+            assert handle_v1, "v0.1 openlbm_create must ignore nonzero tail padding"
             try:
-                y_c = np.zeros(model_legacy.state_size, dtype=np.float64)
+                y_v1 = np.zeros(model_legacy.state_size, dtype=np.float64)
                 rc = lib.openlbm_apply_operator(
-                    handle, x.ctypes.data_as(dbl_p), y_c.ctypes.data_as(dbl_p)
+                    handle_v1, x.ctypes.data_as(dbl_p), y_v1.ctypes.data_as(dbl_p)
                 )
                 assert rc == 0
-                np.testing.assert_array_equal(y_c, model_legacy.apply_operator(x))
+                np.testing.assert_array_equal(y_v1, model_legacy.apply_operator(x))
             finally:
-                lib.openlbm_destroy(handle)
+                lib.openlbm_destroy(handle_v1)
+
+            # 2. Coordinated OpenLBMConfigV2 (default SHIFTED and explicit LEGACY)
+            cfg_v2 = OpenLBMConfigV2()
+            assert lib.openlbm_default_config_v2(
+                ctypes.byref(cfg_v2), ctypes.sizeof(cfg_v2), T_trunc, nlev
+            ) == 0
+            assert cfg_v2.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
+            cfg_v2.hdiff_order = hdiff_order
+            cfg_v2.hdiff_efold_sec = efold_sec
+            cfg_v2.rayleigh_vor = zeros.ctypes.data_as(dbl_p)
+            cfg_v2.rayleigh_div = zeros.ctypes.data_as(dbl_p)
+            cfg_v2.newtonian_T = zeros.ctypes.data_as(dbl_p)
+            cfg_v2.pi_damping = 0.0
+
+            handle_v2_shf = lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+            assert handle_v2_shf
+            try:
+                y_v2_shf = np.zeros(model_shifted.state_size, dtype=np.float64)
+                assert lib.openlbm_apply_operator(
+                    handle_v2_shf, x.ctypes.data_as(dbl_p), y_v2_shf.ctypes.data_as(dbl_p)
+                ) == 0
+                np.testing.assert_array_equal(y_v2_shf, model_shifted.apply_operator(x))
+            finally:
+                lib.openlbm_destroy(handle_v2_shf)
+
+            cfg_v2.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
+            handle_v2_leg = lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+            assert handle_v2_leg
+            try:
+                y_v2_leg = np.zeros(model_legacy.state_size, dtype=np.float64)
+                assert lib.openlbm_apply_operator(
+                    handle_v2_leg, x.ctypes.data_as(dbl_p), y_v2_leg.ctypes.data_as(dbl_p)
+                ) == 0
+                np.testing.assert_array_equal(y_v2_leg, model_legacy.apply_operator(x))
+            finally:
+                lib.openlbm_destroy(handle_v2_leg)
 
             # Steady solve at T=1 in LEGACY mode with a compatible n=1 divergence forcing
             f_leg = -model_legacy.apply_operator(x_div1)

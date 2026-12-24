@@ -10,6 +10,7 @@ import sysconfig
 import threading
 from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
 
 class SolverType(IntEnum):
@@ -33,8 +34,11 @@ class HdiffMomentumMode(IntEnum):
     LEGACY = 1
 
 
+OPENLBM_CONFIG_V2_ABI_VERSION = 2
+
+
 class OpenLBMConfig(ctypes.Structure):
-    """C ABI mirror of ``struct OpenLBMConfig`` in ``c_api.hpp``."""
+    """C ABI mirror of frozen v0.1 ``struct OpenLBMConfig`` in ``c_api.hpp``."""
 
     _fields_ = [
         ("truncation", ctypes.c_int),
@@ -55,6 +59,36 @@ class OpenLBMConfig(ctypes.Structure):
         ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
         ("pi_damping", ctypes.c_double),
         ("num_threads", ctypes.c_int),
+    ]
+
+
+class OpenLBMConfigV2(ctypes.Structure):
+    """C ABI mirror of coordinated versioned/sized ``struct OpenLBMConfigV2`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("abi_version", ctypes.c_uint32),
+        ("truncation", ctypes.c_int),
+        ("nlat", ctypes.c_int),
+        ("nlon", ctypes.c_int),
+        ("nlev", ctypes.c_int),
+        ("sigma", ctypes.POINTER(ctypes.c_double)),
+        ("radius", ctypes.c_double),
+        ("omega", ctypes.c_double),
+        ("gravity", ctypes.c_double),
+        ("r_gas", ctypes.c_double),
+        ("cp", ctypes.c_double),
+        ("p_ref", ctypes.c_double),
+        ("hdiff_order", ctypes.c_int),
+        ("hdiff_efold_sec", ctypes.c_double),
+        ("rayleigh_vor", ctypes.POINTER(ctypes.c_double)),
+        ("rayleigh_div", ctypes.POINTER(ctypes.c_double)),
+        ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
+        ("pi_damping", ctypes.c_double),
+        ("num_threads", ctypes.c_int),
+        ("sigma_half", ctypes.POINTER(ctypes.c_double)),
+        ("vertical_scheme", ctypes.c_int),
+        ("allow_aliased_grid", ctypes.c_int),
         ("hdiff_momentum_mode", ctypes.c_int),
     ]
 
@@ -199,10 +233,25 @@ class OpenLBMLib:
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
         self.path, self.lib = load_library(lib_path)
+        self.has_config_v2: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
         self._bind()
+
+    def _bind_optional(
+        self,
+        name: str,
+        argtypes: list[Any],
+        restype: Any,
+    ) -> bool:
+        """Bind an optional symbol if exported by the loaded library."""
+        fn = getattr(self.lib, name, None)
+        if fn is None:
+            return False
+        fn.argtypes = argtypes
+        fn.restype = restype
+        return True
 
     def get_experimental_weak_ft_damping_profiles_fn(self):
         """Lazily bind ``openlbm_experimental_weak_ft_damping_profiles`` if exported."""
@@ -234,6 +283,7 @@ class OpenLBMLib:
         c_sz = ctypes.c_size_t
         c_cp = ctypes.c_char_p
         cfg_p = ctypes.POINTER(OpenLBMConfig)
+        cfg_v2_p = ctypes.POINTER(OpenLBMConfigV2)
         info_p = ctypes.POINTER(OpenLBMSolveInfo)
 
         # Lifecycle & metadata
@@ -242,6 +292,12 @@ class OpenLBMLib:
 
         lib.openlbm_create.argtypes = [cfg_p]
         lib.openlbm_create.restype = c_vp
+
+        has_default_v2 = self._bind_optional(
+            "openlbm_default_config_v2", [cfg_v2_p, c_sz, c_i, c_i], c_i
+        )
+        has_create_v2 = self._bind_optional("openlbm_create_v2", [cfg_v2_p], c_vp)
+        self.has_config_v2 = has_default_v2 and has_create_v2
 
         lib.openlbm_destroy.argtypes = [c_vp]
         lib.openlbm_destroy.restype = None
