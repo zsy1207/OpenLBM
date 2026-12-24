@@ -375,21 +375,38 @@ struct EquationScale {
 };
 
 inline void fill_solve_info(
-    OpenLBMSolveInfo* info,
+    OpenLBMSolveInfoEx* info,
     int converged,
     int iterations,
     int matvecs,
     double rel_residual,
     double abs_residual,
-    double elapsed_sec
+    double elapsed_sec,
+    int pinned_converged,
+    double pinned_rel_residual,
+    double pinned_abs_residual
 ) noexcept {
     if (!info) return;
+    info->struct_size = sizeof(OpenLBMSolveInfoEx);
     info->converged = converged;
     info->iterations = iterations;
     info->matvecs = matvecs;
     info->rel_residual = rel_residual;
     info->abs_residual = abs_residual;
     info->elapsed_sec = elapsed_sec;
+    info->pinned_converged = pinned_converged;
+    info->pinned_rel_residual = pinned_rel_residual;
+    info->pinned_abs_residual = pinned_abs_residual;
+}
+
+inline void copy_solve_info_v1(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfo* dst) noexcept {
+    if (!dst) return;
+    dst->converged = src.converged;
+    dst->iterations = src.iterations;
+    dst->matvecs = src.matvecs;
+    dst->rel_residual = src.rel_residual;
+    dst->abs_residual = src.abs_residual;
+    dst->elapsed_sec = src.elapsed_sec;
 }
 
 inline bool init_krylov_rhs(
@@ -420,13 +437,12 @@ inline void apply_scaled_precond(
 ) {
     eq.unscale(in, scratch, N);
     op.apply_preconditioner(scratch, precond_out);
-    op.apply(precond_out, scratch);
+    op.apply_steady(precond_out, scratch);
     eq.scale(scratch, out, N);
     ++matvecs;
 }
 
-// Note: work and res_out may alias (e.g., in-place u_tmp in solve_bicgstab).
-inline bool eval_true_residual(
+inline bool eval_steady_residual(
     const LinearOperator& op,
     const double* x,
     const double* b,
@@ -439,7 +455,7 @@ inline bool eval_true_residual(
     double& abs_res,
     double& rel_res
 ) {
-    op.apply(x, work);
+    op.apply_steady(x, work);
     ++matvecs;
     for (std::size_t i = 0; i < N; ++i) {
         res_out[i] = b[i] - work[i];
@@ -449,9 +465,43 @@ inline bool eval_true_residual(
     return rel_res <= tol;
 }
 
+// Note: work and res_out may alias (e.g., in-place u_tmp in solve_bicgstab).
+inline void eval_physical_and_pinned_residuals(
+    const LinearOperator& op,
+    const double* x,
+    const double* b,
+    double b_norm,
+    std::size_t pi0_off,
+    double pin_rate,
+    double* work,
+    double* res_out,
+    std::size_t N,
+    int& matvecs,
+    double& phys_abs_res,
+    double& phys_rel_res,
+    double& pinned_abs_res,
+    double& pinned_rel_res
+) {
+    op.apply(x, work);
+    ++matvecs;
+    for (std::size_t i = 0; i < N; ++i) {
+        res_out[i] = b[i] - work[i];
+    }
+    phys_abs_res = norm2(res_out, N);
+    phys_rel_res = phys_abs_res / b_norm;
+    if (pin_rate > 0.0) {
+        res_out[pi0_off] += pin_rate * x[pi0_off];
+        pinned_abs_res = norm2(res_out, N);
+        pinned_rel_res = pinned_abs_res / b_norm;
+    } else {
+        pinned_abs_res = phys_abs_res;
+        pinned_rel_res = phys_rel_res;
+    }
+}
+
 }  // namespace
 
-void solve_gmres(
+void solve_gmres_ex(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
@@ -459,7 +509,7 @@ void solve_gmres(
     double tol,
     int max_iter,
     int restart,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
@@ -481,7 +531,7 @@ void solve_gmres(
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
     if (!init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm)) {
-        fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0);
+        fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
     }
 
@@ -539,7 +589,7 @@ void solve_gmres(
         if (total_iter == 0) {
             std::copy(b_sc.begin(), b_sc.end(), r.begin());
         } else if (!has_fresh_r) {
-            if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
+            if (eval_steady_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
                 converged = 1;
                 break;
             }
@@ -549,7 +599,7 @@ void solve_gmres(
 
         double beta = norm2(r.data(), N);
         if (beta / b_sc_norm <= tol * 0.1) {
-            if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
+            if (eval_steady_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
                 converged = 1;
                 break;
             }
@@ -677,7 +727,7 @@ void solve_gmres(
             const double dx_norm = norm2(dx.data(), N);
             if (dx_norm > 1e-300) {
                 const double inv_dx = 1.0 / dx_norm;
-                if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
+                if (eval_steady_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
                     converged = 1;
                     break;
                 }
@@ -704,24 +754,53 @@ void solve_gmres(
         }
     }
 
-    // Final true residual check
-    if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w, r.data(), N, matvecs, abs_res, rel_res)) {
-        converged = 1;
-    }
+    // Final true residual check: evaluate physical operator L(x) once and derive
+    // both physical ||L(x) + f||_2 and gauge-pinned ||L_pinned(x) + f||_2 residuals.
+    const std::size_t pi0_off =
+        static_cast<std::size_t>(3 * grid.nlev) * static_cast<std::size_t>(grid.nmodes);
+    const double pin_rate = op.steady_pi0_pinning_rate();
+    double phys_abs_res = b_norm;
+    double phys_rel_res = 1.0;
+    double pinned_abs_res = b_norm;
+    double pinned_rel_res = 1.0;
+    eval_physical_and_pinned_residuals(
+        op, x_spec, b.data(), b_norm, pi0_off, pin_rate, w, r.data(), N, matvecs,
+        phys_abs_res, phys_rel_res, pinned_abs_res, pinned_rel_res
+    );
+    const int pinned_converged = (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) ? 1 : 0;
+    const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
 
     const auto t1 = std::chrono::steady_clock::now();
-    fill_solve_info(info, converged, total_iter, matvecs, rel_res, abs_res,
-                    std::chrono::duration<double>(t1 - t0).count());
+    fill_solve_info(
+        info, phys_converged, total_iter, matvecs, phys_rel_res, phys_abs_res,
+        std::chrono::duration<double>(t1 - t0).count(),
+        pinned_converged, pinned_rel_res, pinned_abs_res
+    );
 }
 
-void solve_bicgstab(
+void solve_gmres(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
     double* x_spec,
     double tol,
     int max_iter,
+    int restart,
     OpenLBMSolveInfo* info
+) {
+    OpenLBMSolveInfoEx full_info{};
+    solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr);
+    copy_solve_info_v1(full_info, info);
+}
+
+void solve_bicgstab_ex(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    OpenLBMSolveInfoEx* info
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
@@ -739,7 +818,7 @@ void solve_bicgstab(
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
     if (!init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm)) {
-        fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0);
+        fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
     }
 
@@ -753,12 +832,25 @@ void solve_bicgstab(
     std::vector<double> z(N, 0.0);
     std::vector<double> u_tmp(N, 0.0);
 
+    const std::size_t pi0_off =
+        static_cast<std::size_t>(3 * grid.nlev) * static_cast<std::size_t>(grid.nmodes);
+    const double pin_rate = op.steady_pi0_pinning_rate();
+
     double rho = 1.0, alpha = 1.0, omega = 1.0;
     int iter = 0;
     int matvecs = 0;
-    int converged = 0;
-    double abs_res = b_norm;
-    double rel_res = 1.0;
+    int pinned_converged = 0;
+    double phys_abs_res = b_norm;
+    double phys_rel_res = 1.0;
+    double pinned_abs_res = b_norm;
+    double pinned_rel_res = 1.0;
+
+    auto eval_residuals = [&]() {
+        eval_physical_and_pinned_residuals(
+            op, x_spec, b.data(), b_norm, pi0_off, pin_rate, u_tmp.data(), u_tmp.data(), N, matvecs,
+            phys_abs_res, phys_rel_res, pinned_abs_res, pinned_rel_res
+        );
+    };
 
     for (int k = 1; k <= max_iter; ++k) {
         iter = k;
@@ -786,8 +878,9 @@ void solve_bicgstab(
         }
         axpy(alpha, y.data(), x_spec, N);
         if (norm2(s.data(), N) / b_sc_norm <= tol * 0.05) {
-            if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, u_tmp.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
-                converged = 1;
+            eval_residuals();
+            if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
+                pinned_converged = 1;
                 break;
             }
         }
@@ -804,26 +897,46 @@ void solve_bicgstab(
         }
 
         if (norm2(r.data(), N) / b_sc_norm <= tol * 0.05) {
-            if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, u_tmp.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
-                converged = 1;
+            eval_residuals();
+            if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
+                pinned_converged = 1;
                 break;
             }
         }
         if (std::abs(omega) < 1e-300) break;
     }
 
-    if (!converged) {
-        if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, u_tmp.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
-            converged = 1;
+    if (!pinned_converged) {
+        eval_residuals();
+        if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
+            pinned_converged = 1;
         }
     }
+    const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
 
     const auto t1 = std::chrono::steady_clock::now();
-    fill_solve_info(info, converged, iter, matvecs, rel_res, abs_res,
-                    std::chrono::duration<double>(t1 - t0).count());
+    fill_solve_info(
+        info, phys_converged, iter, matvecs, phys_rel_res, phys_abs_res,
+        std::chrono::duration<double>(t1 - t0).count(),
+        pinned_converged, pinned_rel_res, pinned_abs_res
+    );
 }
 
-void integrate_time(
+void solve_bicgstab(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    OpenLBMSolveInfo* info
+) {
+    OpenLBMSolveInfoEx full_info{};
+    solve_bicgstab_ex(grid, op, f_spec, x_spec, tol, max_iter, info ? &full_info : nullptr);
+    copy_solve_info_v1(full_info, info);
+}
+
+void integrate_time_ex(
     const Grid& grid,
     const LinearOperator& op,
     const double* x0_spec,
@@ -832,7 +945,7 @@ void integrate_time(
     int nsteps,
     int scheme,
     double* x_out_spec,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info
 ) {
     if (!std::isfinite(dt) || dt <= 0.0 || nsteps < 0) {
         throw std::invalid_argument("integrate_time: dt must be finite and > 0, and nsteps >= 0");
@@ -946,9 +1059,29 @@ void integrate_time(
                 }
             }
         }
-        fill_solve_info(info, all_finite ? 1 : 0, nsteps, matvecs, rel_res, abs_res,
-                        std::chrono::duration<double>(t1 - t0).count());
+        const int conv = all_finite ? 1 : 0;
+        fill_solve_info(
+            info, conv, nsteps, matvecs, rel_res, abs_res,
+            std::chrono::duration<double>(t1 - t0).count(),
+            conv, rel_res, abs_res
+        );
     }
+}
+
+void integrate_time(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* x0_spec,
+    const double* f_spec,
+    double dt,
+    int nsteps,
+    int scheme,
+    double* x_out_spec,
+    OpenLBMSolveInfo* info
+) {
+    OpenLBMSolveInfoEx full_info{};
+    integrate_time_ex(grid, op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec, info ? &full_info : nullptr);
+    copy_solve_info_v1(full_info, info);
 }
 
 }  // namespace openlbm

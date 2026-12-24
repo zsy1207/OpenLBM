@@ -109,7 +109,7 @@ class OpenLBMConfigV2(ctypes.Structure):
 
 
 class OpenLBMSolveInfo(ctypes.Structure):
-    """C ABI mirror of ``struct OpenLBMSolveInfo`` in ``c_api.hpp``."""
+    """C ABI mirror of ``struct OpenLBMSolveInfo`` (v0.1 ABI) in ``c_api.hpp``."""
 
     _fields_ = [
         ("converged", ctypes.c_int),
@@ -118,6 +118,23 @@ class OpenLBMSolveInfo(ctypes.Structure):
         ("rel_residual", ctypes.c_double),
         ("abs_residual", ctypes.c_double),
         ("elapsed_sec", ctypes.c_double),
+    ]
+
+
+class OpenLBMSolveInfoEx(ctypes.Structure):
+    """C ABI mirror of sized ``struct OpenLBMSolveInfoEx`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("converged", ctypes.c_int),
+        ("iterations", ctypes.c_int),
+        ("matvecs", ctypes.c_int),
+        ("rel_residual", ctypes.c_double),
+        ("abs_residual", ctypes.c_double),
+        ("elapsed_sec", ctypes.c_double),
+        ("pinned_converged", ctypes.c_int),
+        ("pinned_rel_residual", ctypes.c_double),
+        ("pinned_abs_residual", ctypes.c_double),
     ]
 
 
@@ -252,6 +269,11 @@ class OpenLBMLib:
         self._get_precond_max_bytes: Any = None
         self.has_config_v2: bool = False
         self.has_vertical_grid: bool = False
+        self.has_solve_steady_spec_ex: bool = False
+        self.has_solve_steady_grid_ex: bool = False
+        self.has_integrate_spec_ex: bool = False
+        self.has_integrate_grid_ex: bool = False
+        self.has_solve_info_ex: bool = False
         self.has_is_grid_quadratic: bool = False
         self.has_set_basic_state_grid_ex: bool = False
         self.has_truncate_basic_state: bool = False
@@ -352,6 +374,7 @@ class OpenLBMLib:
         cfg_p = ctypes.POINTER(OpenLBMConfig)
         cfg_v2_p = ctypes.POINTER(OpenLBMConfigV2)
         info_p = ctypes.POINTER(OpenLBMSolveInfo)
+        info_ex_p = ctypes.POINTER(OpenLBMSolveInfoEx)
 
         # Lifecycle & metadata
         lib.openlbm_default_config.argtypes = [cfg_p, c_i, c_i]
@@ -451,6 +474,12 @@ class OpenLBMLib:
         lib.openlbm_solve_steady_spec.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_p]
         lib.openlbm_solve_steady_spec.restype = c_i
 
+        self.has_solve_steady_spec_ex = self._bind_optional(
+            "openlbm_solve_steady_spec_ex",
+            [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_ex_p],
+            c_i,
+        )
+
         lib.openlbm_solve_steady_grid.argtypes = [
             c_vp,
             c_dp, c_dp, c_dp, c_dp, c_i,
@@ -460,8 +489,26 @@ class OpenLBMLib:
         ]
         lib.openlbm_solve_steady_grid.restype = c_i
 
+        self.has_solve_steady_grid_ex = self._bind_optional(
+            "openlbm_solve_steady_grid_ex",
+            [
+                c_vp,
+                c_dp, c_dp, c_dp, c_dp, c_i,
+                c_d, c_i, c_i, c_i,
+                c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+                info_ex_p,
+            ],
+            c_i,
+        )
+
         lib.openlbm_integrate_spec.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_dp, info_p]
         lib.openlbm_integrate_spec.restype = c_i
+
+        self.has_integrate_spec_ex = self._bind_optional(
+            "openlbm_integrate_spec_ex",
+            [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_dp, info_ex_p],
+            c_i,
+        )
 
         lib.openlbm_integrate_grid.argtypes = [
             c_vp,
@@ -471,6 +518,25 @@ class OpenLBMLib:
             info_p,
         ]
         lib.openlbm_integrate_grid.restype = c_i
+
+        self.has_integrate_grid_ex = self._bind_optional(
+            "openlbm_integrate_grid_ex",
+            [
+                c_vp,
+                c_dp, c_dp, c_dp, c_dp, c_i,
+                c_d, c_i, c_i,
+                c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+                info_ex_p,
+            ],
+            c_i,
+        )
+
+        self.has_solve_info_ex = (
+            self.has_solve_steady_spec_ex
+            and self.has_solve_steady_grid_ex
+            and self.has_integrate_spec_ex
+            and self.has_integrate_grid_ex
+        )
 
 
 _LIB_SINGLETON: OpenLBMLib | None = None
