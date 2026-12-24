@@ -5,9 +5,10 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import sys
 from enum import IntEnum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 
 class SolverType(IntEnum):
@@ -62,8 +63,17 @@ class OpenLBMSolveInfo(ctypes.Structure):
     ]
 
 
+def _platform_library_names() -> tuple[str, ...]:
+    """Return candidate shared-library filenames for the current platform."""
+    if sys.platform == "win32":
+        return ("openlbm.dll", "libopenlbm.dll")
+    if sys.platform == "darwin":
+        return ("libopenlbm.dylib",)
+    return ("libopenlbm.so",)
+
+
 def find_library() -> Path:
-    """Locate ``libopenlbm.so`` via ``OPENLBM_LIB``, build dir, or package dir."""
+    """Locate the native ``openlbm`` shared library via ``OPENLBM_LIB``, build dir, or package dir."""
     env_lib = os.environ.get("OPENLBM_LIB")
     if env_lib:
         p = Path(env_lib)
@@ -71,25 +81,33 @@ def find_library() -> Path:
             return p
         raise FileNotFoundError(f"OPENLBM_LIB points to non-existent file: {p}")
 
+    lib_names = _platform_library_names()
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent.parent
-    local_candidates = [
-        repo_root / "build" / "libopenlbm.so",
-        pkg_dir / "libopenlbm.so",
-        repo_root / "cpp" / "build" / "libopenlbm.so",
-        repo_root / "cpp" / "libopenlbm.so",
-        repo_root / "libopenlbm.so",
+    local_dirs = [
+        repo_root / "build",
+        repo_root / "build" / "Release",
+        repo_root / "build" / "RelWithDebInfo",
+        pkg_dir,
+        repo_root / "cpp" / "build",
+        repo_root / "cpp" / "build" / "Release",
+        repo_root / "cpp",
+        repo_root,
     ]
+    local_candidates = [d / name for d in local_dirs for name in lib_names]
     existing_local = [p for p in local_candidates if p.exists()]
     if existing_local:
         # In editable installs, prefer the most recently built shared library
-        # so a fresh `make` into build/libopenlbm.so is never shadowed by a stale copy.
+        # so a fresh CMake/make build is never shadowed by a stale copy.
         return max(existing_local, key=lambda p: p.stat().st_mtime_ns)
 
-    system_candidates = [
-        Path("/usr/local/lib/libopenlbm.so"),
-        Path("/usr/lib/libopenlbm.so"),
-    ]
+    system_candidates: list[Path] = []
+    if sys.platform != "win32":
+        system_candidates = [
+            Path("/usr/local/lib") / name for name in lib_names
+        ] + [
+            Path("/usr/lib") / name for name in lib_names
+        ]
     for path in system_candidates:
         if path.exists():
             return path
@@ -97,18 +115,23 @@ def find_library() -> Path:
     if found:
         return Path(found)
     searched = [str(p) for p in (*local_candidates, *system_candidates)]
+    primary_name = lib_names[0]
     raise FileNotFoundError(
-        "Could not locate libopenlbm.so. Build the C++ core (e.g. `make` at the project root) "
+        f"Could not locate {primary_name}. Build the C++ core "
+        "(e.g. `cmake -S . -B build && cmake --build build --config Release` at the project root) "
         f"or set OPENLBM_LIB. Searched: {searched}"
     )
 
 
 class OpenLBMLib:
-    """Bound ctypes interface to ``libopenlbm.so``."""
+    """Bound ctypes interface to the native ``openlbm`` shared library."""
 
     def __init__(self, lib_path: Optional[str | Path] = None) -> None:
         path = Path(lib_path) if lib_path is not None else find_library()
         self.path = path
+        self._dll_dir_handles: list[Any] = []
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory") and path.parent.exists():
+            self._dll_dir_handles.append(os.add_dll_directory(str(path.parent)))
         self.lib = ctypes.CDLL(str(path))
         self._bind()
 

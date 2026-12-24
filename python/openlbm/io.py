@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
+import sys
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -461,41 +463,72 @@ def from_xarray(ds: Any) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 class _EccodesLib:
-    """Thin ctypes wrapper around ``libeccodes.so`` for GRIB2 read/write."""
+    """Thin ctypes wrapper around ``libeccodes`` for GRIB2 read/write."""
 
     def __init__(self) -> None:
         lib = None
+        self._dll_dir_handles: list[Any] = []
         candidates: list[str] = []
+
+        # If PyPI `eccodes` / `eccodeslib` / `findlibs` is installed (common on Windows),
+        # prefer its bundled shared library and definitions.
+        try:
+            import findlibs  # type: ignore[import-not-found]
+
+            fl_path = findlibs.find("eccodes")
+            if fl_path:
+                candidates.append(str(fl_path))
+        except Exception:
+            pass
+
         found = ctypes.util.find_library("eccodes")
         if found:
             candidates.append(found)
-        candidates.extend(
-            [
-                "libeccodes.so",
-                "libeccodes.so.0",
-                "/lib/aarch64-linux-gnu/libeccodes.so",
-                "/lib/aarch64-linux-gnu/libeccodes.so.0",
-                "/usr/lib/aarch64-linux-gnu/libeccodes.so",
-                "/usr/lib/aarch64-linux-gnu/libeccodes.so.0",
-                "/lib/x86_64-linux-gnu/libeccodes.so",
-                "/lib/x86_64-linux-gnu/libeccodes.so.0",
-                "/usr/lib/x86_64-linux-gnu/libeccodes.so",
-                "/usr/lib/x86_64-linux-gnu/libeccodes.so.0",
-            ]
-        )
+
+        if sys.platform == "win32":
+            candidates.extend(["eccodes.dll", "libeccodes.dll"])
+        elif sys.platform == "darwin":
+            candidates.extend(["libeccodes.dylib", "/opt/homebrew/lib/libeccodes.dylib", "/usr/local/lib/libeccodes.dylib"])
+        else:
+            candidates.extend(
+                [
+                    "libeccodes.so",
+                    "libeccodes.so.0",
+                    "/lib/aarch64-linux-gnu/libeccodes.so",
+                    "/lib/aarch64-linux-gnu/libeccodes.so.0",
+                    "/usr/lib/aarch64-linux-gnu/libeccodes.so",
+                    "/usr/lib/aarch64-linux-gnu/libeccodes.so.0",
+                    "/lib/x86_64-linux-gnu/libeccodes.so",
+                    "/lib/x86_64-linux-gnu/libeccodes.so.0",
+                    "/usr/lib/x86_64-linux-gnu/libeccodes.so",
+                    "/usr/lib/x86_64-linux-gnu/libeccodes.so.0",
+                ]
+            )
+
         for candidate in candidates:
             try:
+                cand_path = Path(candidate)
+                if (
+                    sys.platform == "win32"
+                    and hasattr(os, "add_dll_directory")
+                    and cand_path.parent.exists()
+                    and str(cand_path.parent) not in ("", ".")
+                ):
+                    self._dll_dir_handles.append(os.add_dll_directory(str(cand_path.parent)))
                 lib = ctypes.CDLL(candidate)
                 break
             except OSError:
                 continue
         if lib is None:
             raise ImportError(
-                "libeccodes.so not found. Install libeccodes-dev / libeccodes0."
+                "libeccodes not found. Install libeccodes-dev / libeccodes0 (Linux) "
+                "or `pip install eccodes` (Windows/macOS)."
             )
 
         self.lib = lib
-        self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+        self.libc: Optional[ctypes.CDLL] = None
+        if sys.platform != "win32":
+            self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
 
         c_void_p = ctypes.c_void_p
         c_char_p = ctypes.c_char_p
@@ -504,10 +537,11 @@ class _EccodesLib:
         c_double = ctypes.c_double
         c_size_t = ctypes.c_size_t
 
-        self.libc.fopen.argtypes = [c_char_p, c_char_p]
-        self.libc.fopen.restype = c_void_p
-        self.libc.fclose.argtypes = [c_void_p]
-        self.libc.fclose.restype = c_int
+        if self.libc is not None:
+            self.libc.fopen.argtypes = [c_char_p, c_char_p]
+            self.libc.fopen.restype = c_void_p
+            self.libc.fclose.argtypes = [c_void_p]
+            self.libc.fclose.restype = c_int
 
         self.lib.codes_grib_handle_new_from_samples.argtypes = [c_void_p, c_char_p]
         self.lib.codes_grib_handle_new_from_samples.restype = c_void_p
@@ -519,6 +553,14 @@ class _EccodesLib:
             ctypes.POINTER(c_int),
         ]
         self.lib.codes_handle_new_from_file.restype = c_void_p
+
+        if hasattr(self.lib, "codes_handle_new_from_message_copy"):
+            self.lib.codes_handle_new_from_message_copy.argtypes = [
+                c_void_p,
+                c_void_p,
+                c_size_t,
+            ]
+            self.lib.codes_handle_new_from_message_copy.restype = c_void_p
 
         self.lib.codes_handle_delete.argtypes = [c_void_p]
         self.lib.codes_handle_delete.restype = c_int
@@ -826,6 +868,62 @@ def write_grib(
     return out_path
 
 
+def _iter_grib_messages(data: bytes) -> Iterator[bytes]:
+    """Yield raw GRIB1/GRIB2 message byte slices from a concatenated GRIB byte stream."""
+    offset = 0
+    total = len(data)
+    while offset < total:
+        idx = data.find(b"GRIB", offset)
+        if idx < 0:
+            break
+        if idx + 8 > total:
+            raise ValueError("Truncated GRIB header encountered")
+        edition = data[idx + 7]
+        if edition == 2:
+            if idx + 16 > total:
+                raise ValueError("Truncated GRIB2 indicator section")
+            msg_len = int.from_bytes(data[idx + 8 : idx + 16], "big")
+        elif edition == 1:
+            msg_len = int.from_bytes(data[idx + 4 : idx + 7], "big")
+        else:
+            raise ValueError(f"Unsupported GRIB edition: {edition}")
+        if msg_len <= 0 or idx + msg_len > total:
+            raise ValueError(f"Invalid GRIB message length {msg_len} at offset {idx}")
+        yield data[idx : idx + msg_len]
+        offset = idx + msg_len
+
+
+def _iter_grib_handles(ec: _EccodesLib, in_path: Path) -> Iterator[int]:
+    """Yield ecCodes message handles from a GRIB file without CRT FILE* mismatches on Windows."""
+    if ec.libc is None:
+        raw = in_path.read_bytes()
+        for msg in _iter_grib_messages(raw):
+            h = ec.lib.codes_handle_new_from_message_copy(None, msg, len(msg))
+            if not h:
+                raise RuntimeError(f"eccodes codes_handle_new_from_message_copy failed for {in_path}")
+            yield h
+        return
+
+    fp = ec.libc.fopen(str(in_path).encode("utf-8"), b"rb")
+    if not fp:
+        raise OSError(f"Failed to open GRIB file: {in_path}")
+
+    PRODUCT_GRIB = 0
+    err = ctypes.c_int(0)
+    try:
+        while True:
+            h = ec.lib.codes_handle_new_from_file(None, fp, PRODUCT_GRIB, ctypes.byref(err))
+            if not h:
+                if err.value != 0:
+                    raise RuntimeError(
+                        f"eccodes codes_handle_new_from_file failed: {ec._err_str(err.value)}"
+                    )
+                break
+            yield h
+    finally:
+        ec.libc.fclose(fp)
+
+
 def read_grib(path: str | Path) -> Dict[str, Any]:
     """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
 
@@ -836,106 +934,88 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
     if not in_path.exists():
         raise FileNotFoundError(f"GRIB file not found: {in_path}")
 
-    fp = ec.libc.fopen(str(in_path).encode("utf-8"), b"rb")
-    if not fp:
-        raise OSError(f"Failed to open GRIB file: {in_path}")
-
-    # PRODUCT_GRIB = 0
-    PRODUCT_GRIB = 0
-    err = ctypes.c_int(0)
-
     raw_3d: Dict[str, Dict[float, np.ndarray]] = {}
     raw_2d: Dict[str, np.ndarray] = {}
     lat_out: Optional[np.ndarray] = None
     lon_out: Optional[np.ndarray] = None
     first_j_scans_pos: Optional[int] = None
 
-    try:
-        while True:
-            h = ec.lib.codes_handle_new_from_file(None, fp, PRODUCT_GRIB, ctypes.byref(err))
-            if not h:
-                if err.value != 0:
-                    raise RuntimeError(
-                        f"eccodes codes_handle_new_from_file failed: {ec._err_str(err.value)}"
-                    )
-                break
-            try:
-                edition = ec.get_long(h, "edition")
-                if edition == 2:
-                    discipline = ec.get_long(h, "discipline")
-                    category = ec.get_long(h, "parameterCategory")
-                    number = ec.get_long(h, "parameterNumber")
-                    name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
-                    if name is None:
-                        try:
-                            sname = ec.get_string(h, "shortName").strip().lower()
-                            name = _GRIB_SHORTNAME_TO_NAME.get(
-                                sname, f"var_{discipline}_{category}_{number}"
-                            )
-                        except RuntimeError:
-                            name = f"var_{discipline}_{category}_{number}"
-                else:
-                    sname = ec.get_string(h, "shortName").strip().lower()
-                    name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
-
-                ni = ec.get_long(h, "Ni")
-                nj = ec.get_long(h, "Nj")
-                vals = ec.get_double_array(h, "values").reshape((nj, ni))
-
-                try:
-                    j_scans_pos = ec.get_long(h, "jScansPositively")
-                except RuntimeError:
-                    j_scans_pos = 0
-
-                if lat_out is None or lon_out is None:
-                    first_j_scans_pos = j_scans_pos
+    for h in _iter_grib_handles(ec, in_path):
+        try:
+            edition = ec.get_long(h, "edition")
+            if edition == 2:
+                discipline = ec.get_long(h, "discipline")
+                category = ec.get_long(h, "parameterCategory")
+                number = ec.get_long(h, "parameterNumber")
+                name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
+                if name is None:
                     try:
-                        dlat = ec.get_double_array(h, "distinctLatitudes")
-                        dlon = ec.get_double_array(h, "distinctLongitudes")
-                        if len(dlat) == nj and len(dlon) == ni:
-                            lat_out = dlat
-                            lon_out = dlon
-                    except RuntimeError:
-                        pass
-                else:
-                    if vals.shape != (len(lat_out), len(lon_out)):
-                        raise ValueError(
-                            f"GRIB message '{name}' grid shape {vals.shape} does not match "
-                            f"file grid shape {(len(lat_out), len(lon_out))}"
+                        sname = ec.get_string(h, "shortName").strip().lower()
+                        name = _GRIB_SHORTNAME_TO_NAME.get(
+                            sname, f"var_{discipline}_{category}_{number}"
                         )
-                    if first_j_scans_pos is not None and j_scans_pos != first_j_scans_pos:
-                        vals = np.ascontiguousarray(vals[::-1, :])
-                if lat_out is None or lon_out is None:
-                    lat0 = ec.get_double(h, "latitudeOfFirstGridPointInDegrees")
-                    lat1 = ec.get_double(h, "latitudeOfLastGridPointInDegrees")
-                    lon0 = ec.get_double(h, "longitudeOfFirstGridPointInDegrees")
-                    lon1 = ec.get_double(h, "longitudeOfLastGridPointInDegrees")
-                    lat_out = np.linspace(lat0, lat1, nj, dtype=np.float64)
-                    lon_out = np.linspace(lon0, lon1, ni, dtype=np.float64)
+                    except RuntimeError:
+                        name = f"var_{discipline}_{category}_{number}"
+            else:
+                sname = ec.get_string(h, "shortName").strip().lower()
+                name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
 
-                if edition == 2:
-                    surf_type = ec.get_long(h, "typeOfFirstFixedSurface")
-                    if surf_type == 104:  # sigma level
-                        sf = ec.get_long(h, "scaleFactorOfFirstFixedSurface")
-                        sv = ec.get_long(h, "scaledValueOfFirstFixedSurface")
-                        sig_val = float(sv) / (10.0 ** sf)
-                        raw_3d.setdefault(name, {})[sig_val] = vals
-                    elif surf_type in (100, 105):  # pressure (Pa) or hybrid level
-                        lvl_val = ec.get_double(h, "level")
-                        raw_3d.setdefault(name, {})[lvl_val] = vals
-                    else:
-                        raw_2d[name] = vals
+            ni = ec.get_long(h, "Ni")
+            nj = ec.get_long(h, "Nj")
+            vals = ec.get_double_array(h, "values").reshape((nj, ni))
+
+            try:
+                j_scans_pos = ec.get_long(h, "jScansPositively")
+            except RuntimeError:
+                j_scans_pos = 0
+
+            if lat_out is None or lon_out is None:
+                first_j_scans_pos = j_scans_pos
+                try:
+                    dlat = ec.get_double_array(h, "distinctLatitudes")
+                    dlon = ec.get_double_array(h, "distinctLongitudes")
+                    if len(dlat) == nj and len(dlon) == ni:
+                        lat_out = dlat
+                        lon_out = dlon
+                except RuntimeError:
+                    pass
+            else:
+                if vals.shape != (len(lat_out), len(lon_out)):
+                    raise ValueError(
+                        f"GRIB message '{name}' grid shape {vals.shape} does not match "
+                        f"file grid shape {(len(lat_out), len(lon_out))}"
+                    )
+                if first_j_scans_pos is not None and j_scans_pos != first_j_scans_pos:
+                    vals = np.ascontiguousarray(vals[::-1, :])
+            if lat_out is None or lon_out is None:
+                lat0 = ec.get_double(h, "latitudeOfFirstGridPointInDegrees")
+                lat1 = ec.get_double(h, "latitudeOfLastGridPointInDegrees")
+                lon0 = ec.get_double(h, "longitudeOfFirstGridPointInDegrees")
+                lon1 = ec.get_double(h, "longitudeOfLastGridPointInDegrees")
+                lat_out = np.linspace(lat0, lat1, nj, dtype=np.float64)
+                lon_out = np.linspace(lon0, lon1, ni, dtype=np.float64)
+
+            if edition == 2:
+                surf_type = ec.get_long(h, "typeOfFirstFixedSurface")
+                if surf_type == 104:  # sigma level
+                    sf = ec.get_long(h, "scaleFactorOfFirstFixedSurface")
+                    sv = ec.get_long(h, "scaledValueOfFirstFixedSurface")
+                    sig_val = float(sv) / (10.0 ** sf)
+                    raw_3d.setdefault(name, {})[sig_val] = vals
+                elif surf_type in (100, 105):  # pressure (Pa) or hybrid level
+                    lvl_val = ec.get_double(h, "level")
+                    raw_3d.setdefault(name, {})[lvl_val] = vals
                 else:
-                    lvl_type = ec.get_string(h, "typeOfLevel").strip()
-                    if lvl_type in ("sigma", "isobaricInhPa", "isobaricInPa", "hybrid"):
-                        lvl_val = ec.get_double(h, "level")
-                        raw_3d.setdefault(name, {})[lvl_val] = vals
-                    else:
-                        raw_2d[name] = vals
-            finally:
-                ec.lib.codes_handle_delete(h)
-    finally:
-        ec.libc.fclose(fp)
+                    raw_2d[name] = vals
+            else:
+                lvl_type = ec.get_string(h, "typeOfLevel").strip()
+                if lvl_type in ("sigma", "isobaricInhPa", "isobaricInPa", "hybrid"):
+                    lvl_val = ec.get_double(h, "level")
+                    raw_3d.setdefault(name, {})[lvl_val] = vals
+                else:
+                    raw_2d[name] = vals
+        finally:
+            ec.lib.codes_handle_delete(h)
 
     fields: Dict[str, np.ndarray] = dict(raw_2d)
     sigma_out: Optional[np.ndarray] = None

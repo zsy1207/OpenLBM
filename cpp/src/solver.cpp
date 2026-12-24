@@ -45,7 +45,7 @@ double cgs2_orthogonalize(
     std::size_t N
 ) noexcept {
     constexpr std::size_t BLK = 256;
-    const std::size_t nblk = (N + BLK - 1) / BLK;
+    const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N + BLK - 1) / BLK);
     double* __restrict__ wp = w.data();
     const double w_norm0 = norm2(wp, N);
 
@@ -58,8 +58,8 @@ double cgs2_orthogonalize(
         }
         // Pass 1 update: w -= sum_{i=0}^j h_col[i] * V[i]
         #pragma omp for schedule(static)
-        for (std::size_t blk = 0; blk < nblk; ++blk) {
-            const std::size_t b = blk * BLK;
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t b = static_cast<std::size_t>(blk) * BLK;
             const std::size_t len = std::min(BLK, N - b);
             double* __restrict__ wb = wp + b;
             for (int i = 0; i <= j; ++i) {
@@ -84,8 +84,8 @@ double cgs2_orthogonalize(
                 h_col[i] += dh;
             }
             #pragma omp for schedule(static)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b = static_cast<std::size_t>(blk) * BLK;
                 const std::size_t len = std::min(BLK, N - b);
                 double* __restrict__ wb = wp + b;
                 for (int i = 0; i <= j; ++i) {
@@ -395,11 +395,11 @@ void solve_gmres(
         std::fill(w.begin(), w.end(), 0.0);
         {
             constexpr std::size_t BLK = 256;
-            const std::size_t nblk = (N + BLK - 1) / BLK;
+            const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N + BLK - 1) / BLK);
             double* __restrict__ wp = w.data();
             #pragma omp parallel for schedule(static) if (j_arn >= 4)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b = static_cast<std::size_t>(blk) * BLK;
                 const std::size_t len = std::min(BLK, N - b);
                 double* __restrict__ wb = wp + b;
                 for (int i = 0; i < j_arn; ++i) {
