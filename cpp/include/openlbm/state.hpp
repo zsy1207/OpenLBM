@@ -39,6 +39,7 @@ struct Config {
     //   > 0 : explicit cutoff min(T, precond_schur_max_m) (set >= T for forced full Schur)
     int precond_schur_max_m = -1;
 
+    void populate_default_damping();
     static Config make_default(int truncation, int nlev);
 };
 
