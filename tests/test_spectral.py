@@ -640,10 +640,13 @@ int main() {
         }
     }
 
-    // 3. Cross-team scratch isolation: 4 concurrent std::threads sharing one const SpectralTransform,
-    //    each running OpenMP-parallel 3D transforms and level-batched transforms on distinct inputs.
+    // 3. Cross-team scratch isolation & concurrent memory_bytes() during cold lazy growth:
+    //    4 concurrent std::threads sharing one cold const SpectralTransform (0 initial slots),
+    //    each running OpenMP-parallel 3D transforms and level-batched transforms on distinct inputs
+    //    while a concurrent observer polls memory_bytes() during first-time slot allocation.
     {
         const SpectralTransform shared_spec(grid);
+        const std::size_t shared_mem_init = shared_spec.memory_bytes();
         constexpr int kCallers = 4;
         std::vector<std::vector<double>> inputs(kCallers, std::vector<double>(n3d, 0.0));
         std::vector<std::vector<double>> refs(kCallers, std::vector<double>(nm3d, 0.0));
@@ -652,10 +655,27 @@ int main() {
             for (std::size_t i = 0; i < n3d; ++i) {
                 inputs[c][i] = scale * grid_ref[i];
             }
-            shared_spec.g2s_3d(inputs[c].data(), refs[c].data());
+            for (std::size_t i = 0; i < nm3d; ++i) {
+                refs[c][i] = scale * spec_ref[i];
+            }
         }
 
         std::atomic<bool> ok{true};
+        std::atomic<bool> workers_done{false};
+        std::atomic<std::size_t> mem_samples{0};
+        std::thread mem_reader([&]() {
+            std::size_t prev_mem = shared_mem_init;
+            while (!workers_done.load(std::memory_order_acquire)) {
+                const std::size_t cur_mem = shared_spec.memory_bytes();
+                if (cur_mem < prev_mem) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                prev_mem = cur_mem;
+                mem_samples.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
         std::vector<std::thread> threads;
         for (int c = 0; c < kCallers; ++c) {
             threads.emplace_back([&, c]() {
@@ -665,6 +685,13 @@ int main() {
                 std::vector<double> vor_rt(nm3d, 0.0), div_rt(nm3d, 0.0);
                 for (int iter = 0; iter < 15; ++iter) {
                     shared_spec.g2s_3d(inputs[c].data(), out.data());
+                    for (std::size_t i = 0; i < nm3d; ++i) {
+                        if (std::abs(out[i] - refs[c][i]) > 1e-12) {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    shared_spec.g2s_batch(inputs[c].data(), out.data(), grid.nlev);
                     for (std::size_t i = 0; i < nm3d; ++i) {
                         if (std::abs(out[i] - refs[c][i]) > 1e-12) {
                             ok.store(false, std::memory_order_relaxed);
@@ -694,7 +721,11 @@ int main() {
         for (auto& th : threads) {
             th.join();
         }
+        workers_done.store(true, std::memory_order_release);
+        mem_reader.join();
         assert(ok.load());
+        assert(mem_samples.load() > 0);
+        assert(shared_spec.memory_bytes() > shared_mem_init);
     }
 
     return 0;
