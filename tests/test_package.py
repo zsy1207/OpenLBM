@@ -2,14 +2,84 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+import textwrap
 
 import numpy as np
 import pytest
 
 import openlbm
 from openlbm import DryLBM
+
+
+_RLIMIT_AS_PRELUDE = """\
+import resource
+
+def _apply_rlimit_as(headroom_bytes: int) -> tuple[int, int]:
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_now + headroom_bytes
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    return soft, hard
+"""
+
+
+def _run_rlimit_as_subprocess(
+    script: str,
+    *,
+    expected_stdout: Sequence[str] = (),
+    failure_context: str = "Expected RLIMIT_AS subprocess to exit 0",
+) -> subprocess.CompletedProcess[str]:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    try:
+        import resource
+    except ImportError:
+        pytest.skip("resource module not available on this platform")
+
+    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_python
+    )
+
+    full_script = f"{_RLIMIT_AS_PRELUDE}\n{textwrap.dedent(script)}"
+    proc = subprocess.run(
+        [sys.executable, "-c", full_script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"{failure_context}, got exit {proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    for marker in expected_stdout:
+        assert marker in proc.stdout, (
+            f"Missing expected stdout marker {marker!r}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
 
 
 def _pyproject_version() -> str:
@@ -354,67 +424,31 @@ def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
     Must return -1 across the C ABI and raise a catchable Python RuntimeError
     rather than terminating the process with SIGABRT.
     """
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    if not Path("/proc/self/status").exists():
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
-        if env.get("PYTHONPATH")
-        else repo_python
-    )
-
     script = """
-import resource
-import sys
-import numpy as np
-from openlbm import DryLBM
+        import sys
+        import numpy as np
+        from openlbm import DryLBM
 
-with DryLBM(truncation=63, nlev=25, num_threads=1) as model:
-    f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
-    py_out_bytes = 5 * model.nlev * model.nlat * model.nlon * 8 + model.nlat * model.nlon * 8
-    cpp_vec_bytes = 2 * model.state_size * 8
+        with DryLBM(truncation=63, nlev=25, num_threads=1) as model:
+            f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+            py_out_bytes = 5 * model.nlev * model.nlat * model.nlon * 8 + model.nlat * model.nlon * 8
+            cpp_vec_bytes = 2 * model.state_size * 8
 
-    vm_now = 0
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                vm_now = int(line.split()[1]) * 1024
-                break
-    assert vm_now > 0
+            _apply_rlimit_as(py_out_bytes + cpp_vec_bytes // 2)
 
-    _, hard = resource.getrlimit(resource.RLIMIT_AS)
-    limit = vm_now + py_out_bytes + cpp_vec_bytes // 2
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
-
-    try:
-        model.solve_steady(forcing_T=f_T, max_iter=1)
-    except RuntimeError as exc:
-        print(f"CAUGHT_RUNTIME_ERROR: {exc}")
-        sys.exit(0)
-    print("UNEXPECTED_SUCCESS")
-    sys.exit(2)
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
+            try:
+                model.solve_steady(forcing_T=f_T, max_iter=1)
+            except RuntimeError as exc:
+                print(f"CAUGHT_RUNTIME_ERROR: {exc}")
+                sys.exit(0)
+            print("UNEXPECTED_SUCCESS")
+            sys.exit(2)
+    """
+    _run_rlimit_as_subprocess(
+        script,
+        expected_stdout=("CAUGHT_RUNTIME_ERROR:", "OpenLBM C API error (code=-1)"),
+        failure_context="Expected RuntimeError caught cleanly (exit 0)",
     )
-    assert proc.returncode == 0, (
-        f"Expected RuntimeError caught cleanly (exit 0), got exit {proc.returncode}\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert "CAUGHT_RUNTIME_ERROR:" in proc.stdout
-    assert "OpenLBM C API error (code=-1)" in proc.stdout
 
 
 @pytest.mark.parametrize("case", ["set_basic_state", "solve_steady_inner"])
@@ -427,118 +461,69 @@ def test_non_rest_multithreaded_bad_alloc_raises_runtime_error_not_sigabrt(case:
     Must return -1 across the C ABI and raise a catchable Python RuntimeError
     rather than terminating with SIGABRT.
     """
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    if not Path("/proc/self/status").exists():
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
-        if env.get("PYTHONPATH")
-        else repo_python
-    )
-
     if case == "set_basic_state":
         script = """
-import resource
-import sys
-import numpy as np
-from openlbm import DryLBM
+            import sys
+            import numpy as np
+            from openlbm import DryLBM
 
-with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
-    # Warm up OpenMP thread pool before applying RLIMIT_AS
-    _ = model.apply_operator(np.zeros(model.state_size, dtype=np.float64))
+            with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
+                # Warm up OpenMP thread pool before applying RLIMIT_AS
+                _ = model.apply_operator(np.zeros(model.state_size, dtype=np.float64))
 
-    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
-    v = np.zeros_like(u)
-    T = np.full_like(u, 250.0)
-    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+                u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+                v = np.zeros_like(u)
+                T = np.full_like(u, 250.0)
+                ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
 
-    vm_now = 0
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                vm_now = int(line.split()[1]) * 1024
-                break
-    assert vm_now > 0
+                _apply_rlimit_as(4 * 1024 * 1024)
 
-    _, hard = resource.getrlimit(resource.RLIMIT_AS)
-    limit = vm_now + 4 * 1024 * 1024
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
-
-    try:
-        model.set_basic_state(u=u, v=v, T=T, ps=ps)
-    except RuntimeError as exc:
-        print(f"CAUGHT_RUNTIME_ERROR: {exc}")
-        sys.exit(0)
-    print("UNEXPECTED_SUCCESS")
-    sys.exit(2)
-"""
+                try:
+                    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+                except RuntimeError as exc:
+                    print(f"CAUGHT_RUNTIME_ERROR: {exc}")
+                    sys.exit(0)
+                print("UNEXPECTED_SUCCESS")
+                sys.exit(2)
+        """
     else:
         script = """
-import resource
-import sys
-import numpy as np
-from openlbm import DryLBM
+            import sys
+            import numpy as np
+            from openlbm import DryLBM
 
-with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
-    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
-    v = np.zeros_like(u)
-    T = np.full_like(u, 250.0)
-    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
-    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+            with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
+                u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+                v = np.zeros_like(u)
+                T = np.full_like(u, 250.0)
+                ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+                model.set_basic_state(u=u, v=v, T=T, ps=ps)
 
-    # Warm up OpenMP thread pool on the non-rest apply path
-    _ = model.apply_operator(np.zeros(model.state_size, dtype=np.float64))
+                # Warm up OpenMP thread pool on the non-rest apply path
+                _ = model.apply_operator(np.zeros(model.state_size, dtype=np.float64))
 
-    f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
-    f_T[0, 0, 0] = 1e-5
-    py_out_bytes = 5 * model.nlev * model.nlat * model.nlon * 8 + model.nlat * model.nlon * 8
-    cpp_vec_bytes = 2 * model.state_size * 8
+                f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+                f_T[0, 0, 0] = 1e-5
+                py_out_bytes = 5 * model.nlev * model.nlat * model.nlon * 8 + model.nlat * model.nlon * 8
+                cpp_vec_bytes = 2 * model.state_size * 8
 
-    vm_now = 0
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                vm_now = int(line.split()[1]) * 1024
-                break
-    assert vm_now > 0
+                # Headroom allows outer grid-solver vectors (f_spec, x_spec) and fails inside solver/operator
+                _apply_rlimit_as(py_out_bytes + cpp_vec_bytes + 4 * 1024 * 1024)
 
-    _, hard = resource.getrlimit(resource.RLIMIT_AS)
-    # Headroom allows outer grid-solver vectors (f_spec, x_spec) and fails inside solver/operator
-    limit = vm_now + py_out_bytes + cpp_vec_bytes + 4 * 1024 * 1024
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+                try:
+                    model.solve_steady(forcing_T=f_T, max_iter=50, restart=50)
+                except RuntimeError as exc:
+                    print(f"CAUGHT_RUNTIME_ERROR: {exc}")
+                    sys.exit(0)
+                print("UNEXPECTED_SUCCESS")
+                sys.exit(2)
+        """
 
-    try:
-        model.solve_steady(forcing_T=f_T, max_iter=50, restart=50)
-    except RuntimeError as exc:
-        print(f"CAUGHT_RUNTIME_ERROR: {exc}")
-        sys.exit(0)
-    print("UNEXPECTED_SUCCESS")
-    sys.exit(2)
-"""
-
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
+    _run_rlimit_as_subprocess(
+        script,
+        expected_stdout=("CAUGHT_RUNTIME_ERROR:", "OpenLBM C API error (code=-1)"),
+        failure_context="Expected RuntimeError caught cleanly (exit 0)",
     )
-    assert proc.returncode == 0, (
-        f"Expected RuntimeError caught cleanly (exit 0), got exit {proc.returncode}\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert "CAUGHT_RUNTIME_ERROR:" in proc.stdout
-    assert "OpenLBM C API error (code=-1)" in proc.stdout
 
 
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
@@ -962,74 +947,39 @@ def test_create_rest_state_init_failure_exposes_last_error() -> None:
     """When initial rest-state setup fails inside openlbm_create, openlbm_last_error(nullptr)
     must expose the handle-level error copied into the thread-local creation-error buffer.
     """
-    import os
-    import subprocess
-    import sys
-
-    try:
-        import resource
-    except ImportError:
-        pytest.skip("resource module not available on this platform")
-
-    if not hasattr(resource, "RLIMIT_AS") or not os.path.exists("/proc/self/status"):
-        pytest.skip("RLIMIT_AS /proc/self/status check requires Linux")
-
-    env = os.environ.copy()
-    env.pop("PYTHONPATH", None)
-
     script = """
-import ctypes, resource, sys
-from openlbm.core import OpenLBMConfig, get_lib
+        import ctypes, sys
+        from openlbm.core import OpenLBMConfig, get_lib
 
-lib = get_lib().lib
-cfg = OpenLBMConfig()
-# For T=10, nlev=200 (nlat=16, nlon=32):
-# Grid + SpectralTransform + BasicState + LinearOperator ctor use ~9 MB,
-# while openlbm_set_basic_state_rest (gw_mat_ + Coriolis preconditioner) needs >50 MB.
-# A 30 MB headroom passes construction up to openlbm_set_basic_state_rest and triggers
-# std::bad_alloc inside initial rest-state setup.
-lib.openlbm_default_config(ctypes.byref(cfg), 10, 200)
-cfg.num_threads = 1
+        lib = get_lib().lib
+        cfg = OpenLBMConfig()
+        # For T=10, nlev=200 (nlat=16, nlon=32):
+        # Grid + SpectralTransform + BasicState + LinearOperator ctor use ~9 MB,
+        # while openlbm_set_basic_state_rest (gw_mat_ + Coriolis preconditioner) needs >50 MB.
+        # A 30 MB headroom passes construction up to openlbm_set_basic_state_rest and triggers
+        # std::bad_alloc inside initial rest-state setup.
+        lib.openlbm_default_config(ctypes.byref(cfg), 10, 200)
+        cfg.num_threads = 1
 
-vm_now = 0
-with open("/proc/self/status", encoding="utf-8") as fh:
-    for line in fh:
-        if line.startswith("VmSize:"):
-            vm_now = int(line.split()[1]) * 1024
-            break
-assert vm_now > 0
+        _apply_rlimit_as(30 * 1024 * 1024)
 
-_, hard = resource.getrlimit(resource.RLIMIT_AS)
-limit = vm_now + 30 * 1024 * 1024
-if hard != resource.RLIM_INFINITY:
-    limit = min(limit, hard)
-resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+        handle = lib.openlbm_create(ctypes.byref(cfg))
+        if handle:
+            lib.openlbm_destroy(handle)
+            print("UNEXPECTED_SUCCESS")
+            sys.exit(2)
 
-handle = lib.openlbm_create(ctypes.byref(cfg))
-if handle:
-    lib.openlbm_destroy(handle)
-    print("UNEXPECTED_SUCCESS")
-    sys.exit(2)
-
-err = lib.openlbm_last_error(None).decode("utf-8", errors="replace")
-print(f"CREATE_ERROR: {err}")
-assert err != "null handle", "creation error was lost instead of copied from handle"
-assert "bad_alloc" in err, f"expected bad_alloc diagnostic, got {err!r}"
-sys.exit(0)
-"""
-
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
+        err = lib.openlbm_last_error(None).decode("utf-8", errors="replace")
+        print(f"CREATE_ERROR: {err}")
+        assert err != "null handle", "creation error was lost instead of copied from handle"
+        assert "bad_alloc" in err, f"expected bad_alloc diagnostic, got {err!r}"
+        sys.exit(0)
+    """
+    _run_rlimit_as_subprocess(
+        script,
+        expected_stdout=("CREATE_ERROR:", "bad_alloc"),
+        failure_context="Expected openlbm_create to return nullptr with bad_alloc error (exit 0)",
     )
-    assert proc.returncode == 0, (
-        f"Expected openlbm_create to return nullptr with bad_alloc error (exit 0), "
-        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert "CREATE_ERROR:" in proc.stdout
-    assert "bad_alloc" in proc.stdout
 
 
 @pytest.mark.parametrize("headroom_mib", [1, 4, 8])
@@ -1041,108 +991,66 @@ def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
     then verifying prior state preservation, apply_operator, solve_steady_spec,
     and subsequent successful reinitialization on the same handle.
     """
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    try:
-        import resource
-    except ImportError:
-        pytest.skip("resource module not available on this platform")
-
-    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
-        if env.get("PYTHONPATH")
-        else repo_python
-    )
-
     script = f"""
-import resource
-import sys
-import numpy as np
-from openlbm import DryLBM
+        import resource
+        import numpy as np
+        from openlbm import DryLBM
 
-with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
-    zeros = np.zeros(model.state_size, dtype=np.float64)
-    _ = model.apply_operator(zeros)
+        with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
+            zeros = np.zeros(model.state_size, dtype=np.float64)
+            _ = model.apply_operator(zeros)
 
-    probe = np.zeros(model.state_size, dtype=np.float64)
-    probe[0] = 1e-4
-    probe[model.nlev * model.nmodes + 1] = 1e-6
-    y_before = model.apply_operator(probe).copy()
-    bs_before = {{k: v.copy() for k, v in model.get_basic_state().items()}}
+            probe = np.zeros(model.state_size, dtype=np.float64)
+            probe[0] = 1e-4
+            probe[model.nlev * model.nmodes + 1] = 1e-6
+            y_before = model.apply_operator(probe).copy()
+            bs_before = {{k: v.copy() for k, v in model.get_basic_state().items()}}
 
-    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
-    v = np.zeros_like(u)
-    T = np.full_like(u, 250.0)
-    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+            u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+            v = np.zeros_like(u)
+            T = np.full_like(u, 250.0)
+            ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
 
-    vm_now = 0
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                vm_now = int(line.split()[1]) * 1024
-                break
-    assert vm_now > 0
+            soft, hard = _apply_rlimit_as({headroom_mib} * 1024 * 1024)
 
-    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-    limit = vm_now + {headroom_mib} * 1024 * 1024
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+            caught = False
+            try:
+                model.set_basic_state(u=u, v=v, T=T, ps=ps)
+            except RuntimeError as exc:
+                caught = True
+                print(f"CAUGHT_RUNTIME_ERROR: {{exc}}", flush=True)
+            assert caught, "Expected RuntimeError under tight RLIMIT_AS"
 
-    caught = False
-    try:
-        model.set_basic_state(u=u, v=v, T=T, ps=ps)
-    except RuntimeError as exc:
-        caught = True
-        print(f"CAUGHT_RUNTIME_ERROR: {{exc}}", flush=True)
-    assert caught, "Expected RuntimeError under tight RLIMIT_AS"
+            # Restore RLIMIT_AS and reuse the same handle
+            resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
 
-    # Restore RLIMIT_AS and reuse the same handle
-    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+            bs_after = model.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                assert np.array_equal(bs_after[key], bs_before[key]), f"basic state {{key}} was mutated on OOM"
 
-    bs_after = model.get_basic_state()
-    for key in ("u", "v", "T", "ps"):
-        assert np.array_equal(bs_after[key], bs_before[key]), f"basic state {{key}} was mutated on OOM"
+            y_zero = model.apply_operator(zeros)
+            assert np.all(np.isfinite(y_zero)) and np.all(y_zero == 0.0)
 
-    y_zero = model.apply_operator(zeros)
-    assert np.all(np.isfinite(y_zero)) and np.all(y_zero == 0.0)
+            y_after = model.apply_operator(probe)
+            assert np.array_equal(y_after, y_before), "operator output changed after failed setup"
 
-    y_after = model.apply_operator(probe)
-    assert np.array_equal(y_after, y_before), "operator output changed after failed setup"
+            f_spec = np.zeros(model.state_size, dtype=np.float64)
+            f_spec[0] = 1e-5
+            x_spec, info = model.solve_steady_spec(f_spec, max_iter=1)
+            assert np.all(np.isfinite(x_spec)), "solve_steady_spec returned non-finite values"
 
-    f_spec = np.zeros(model.state_size, dtype=np.float64)
-    f_spec[0] = 1e-5
-    x_spec, info = model.solve_steady_spec(f_spec, max_iter=1)
-    assert np.all(np.isfinite(x_spec)), "solve_steady_spec returned non-finite values"
-
-    # Subsequent setup with restored memory must also succeed cleanly
-    model.set_basic_state(u=u, v=v, T=T, ps=ps)
-    assert np.allclose(model.get_basic_state()["u"], u)
-    x_spec2, info2 = model.solve_steady_spec(f_spec, max_iter=1)
-    assert np.all(np.isfinite(x_spec2)), "solve_steady_spec after re-setup returned non-finite values"
-    print("REUSE_OK", flush=True)
-"""
-
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
+            # Subsequent setup with restored memory must also succeed cleanly
+            model.set_basic_state(u=u, v=v, T=T, ps=ps)
+            assert np.allclose(model.get_basic_state()["u"], u)
+            x_spec2, info2 = model.solve_steady_spec(f_spec, max_iter=1)
+            assert np.all(np.isfinite(x_spec2)), "solve_steady_spec after re-setup returned non-finite values"
+            print("REUSE_OK", flush=True)
+    """
+    _run_rlimit_as_subprocess(
+        script,
+        expected_stdout=("CAUGHT_RUNTIME_ERROR:", "REUSE_OK"),
+        failure_context=f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse",
     )
-    assert proc.returncode == 0, (
-        f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse, "
-        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert "CAUGHT_RUNTIME_ERROR:" in proc.stdout
-    assert "REUSE_OK" in proc.stdout
 
 
 def _has_module(name: str) -> bool:
@@ -1155,20 +1063,21 @@ def _has_module(name: str) -> bool:
         return False
 
 
-def _can_build_wheel_without_isolation() -> bool:
-    """Return True if setuptools + bdist_wheel support is available in this environment."""
-    return _has_module("setuptools") and (
-        _has_module("setuptools.command.bdist_wheel") or _has_module("wheel")
-    )
+def _expected_native_lib_name() -> str:
+    if sys.platform == "win32":
+        return "openlbm.dll"
+    if sys.platform == "darwin":
+        return "libopenlbm.dylib"
+    return "libopenlbm.so"
+
+
+def _can_build_without_isolation() -> bool:
+    """Return True if scikit-build-core is available in this environment."""
+    return _has_module("scikit_build_core")
 
 
 def test_non_editable_install_bundles_library(tmp_path) -> None:
-    """Verify `pip install --no-deps --target` bundles libopenlbm.so and works without OPENLBM_LIB."""
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
+    """Verify `pip install --no-deps --target` bundles the native library and works without OPENLBM_LIB."""
     repo_root = Path(__file__).resolve().parent.parent
     target_dir = tmp_path / "isolated_install"
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1183,7 +1092,7 @@ def test_non_editable_install_bundles_library(tmp_path) -> None:
         str(target_dir),
         str(repo_root),
     ]
-    if _can_build_wheel_without_isolation():
+    if _can_build_without_isolation():
         pip_cmd.insert(4, "--no-build-isolation")
 
     install_proc = subprocess.run(
@@ -1196,7 +1105,8 @@ def test_non_editable_install_bundles_library(tmp_path) -> None:
         f"Non-editable pip install failed:\nSTDOUT:\n{install_proc.stdout}\nSTDERR:\n{install_proc.stderr}"
     )
 
-    bundled_lib = target_dir / "openlbm" / "libopenlbm.so"
+    lib_name = _expected_native_lib_name()
+    bundled_lib = target_dir / "openlbm" / lib_name
     assert bundled_lib.is_file(), f"Expected bundled library at {bundled_lib}"
 
     env = {k: v for k, v in os.environ.items() if k not in ("OPENLBM_LIB", "PYTHONPATH")}
@@ -1204,19 +1114,21 @@ def test_non_editable_install_bundles_library(tmp_path) -> None:
 
     verify_code = "\n".join(
         [
+            "import sys",
             "from pathlib import Path",
+            "sys.meta_path = [f for f in sys.meta_path if 'openlbm' not in type(f).__module__]",
             "import openlbm",
             "from openlbm import DryLBM, find_library",
             f"target = Path({str(target_dir)!r}).resolve()",
             "pkg_file = Path(openlbm.__file__).resolve()",
             "assert pkg_file.is_relative_to(target), f'Imported wrong package: {pkg_file}'",
             "lib_path = find_library().resolve()",
-            "expected_lib = (target / 'openlbm' / 'libopenlbm.so').resolve()",
+            f"expected_lib = (target / 'openlbm' / {lib_name!r}).resolve()",
             "assert lib_path == expected_lib, f'Expected {expected_lib}, got {lib_path}'",
             "with DryLBM(truncation=7, nlev=5) as model:",
             "    assert model.truncation == 7 and model.nlev == 5",
             "    assert model.nmodes == 64",
-            "    assert model.version",
+            "    assert model.version == openlbm.__version__",
             "print(lib_path)",
         ]
     )
@@ -1232,197 +1144,64 @@ def test_non_editable_install_bundles_library(tmp_path) -> None:
     )
 
 
-def test_wheel_build_isolates_native_dir_and_honors_arch_flags(tmp_path) -> None:
-    """Verify wheel builds ignore local `make` output, default to portable CPU baseline, and recompile on ARCH_FLAGS change."""
-    import hashlib
-    import os
-    import platform
-    import shutil
-    import subprocess
-    import sys
-    import zipfile
-    from pathlib import Path
-
-    repo_root = Path(__file__).resolve().parent.parent
-    checkout = tmp_path / "checkout"
-    checkout.mkdir()
-
-    for filename in ("Makefile", "setup.py", "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE"):
-        shutil.copy2(repo_root / filename, checkout / filename)
-    for dirname in ("cpp", "python"):
-        shutil.copytree(
-            repo_root / dirname,
-            checkout / dirname,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.o", "*.so"),
-        )
-
-    # 1. Perform a local `make` build (defaults to native CPU flags in checkout/build/libopenlbm.so).
-    base_env = {k: v for k, v in os.environ.items() if k != "ARCH_FLAGS"}
-    make_proc = subprocess.run(
-        ["make"],
-        cwd=str(checkout),
-        env=base_env,
-        capture_output=True,
-        text=True,
-    )
-    assert make_proc.returncode == 0, f"Local make failed:\n{make_proc.stdout}\n{make_proc.stderr}"
-    local_lib = checkout / "build" / "libopenlbm.so"
-    assert local_lib.is_file()
-    local_mtime_ns = local_lib.stat().st_mtime_ns
-    local_sha256 = hashlib.sha256(local_lib.read_bytes()).hexdigest()
-
-    machine = platform.machine().lower()
-    if machine in ("x86_64", "amd64"):
-        expected_baseline = "-march=x86-64"
-        native_flag = "-march=native"
-    elif machine in ("aarch64", "arm64"):
-        expected_baseline = "-march=armv8-a"
-        native_flag = "-mcpu=native"
-    else:
-        expected_baseline = "-mtune=generic"
-        native_flag = "-march=native"
-
-    assert native_flag in make_proc.stdout, (
-        f"Expected local make to use {native_flag}, got:\n{make_proc.stdout}"
-    )
-
-    def _build_wheel(outdir: Path, env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], Path]:
-        outdir.mkdir(parents=True, exist_ok=True)
-        if _has_module("build.__main__"):
-            cmd = [
-                sys.executable,
-                "-m",
-                "build",
-                "--wheel",
-                "--outdir",
-                str(outdir),
-                str(checkout),
-            ]
-            if _can_build_wheel_without_isolation():
-                cmd.insert(4, "--no-isolation")
-        else:
-            cmd = [
-                sys.executable,
-                "-m",
-                "pip",
-                "wheel",
-                "--no-deps",
-                "-v",
-                "-w",
-                str(outdir),
-                str(checkout),
-            ]
-            if _can_build_wheel_without_isolation():
-                cmd.insert(4, "--no-build-isolation")
-        proc = subprocess.run(cmd, cwd=str(checkout), env=env, capture_output=True, text=True)
-        assert proc.returncode == 0, (
-            f"Wheel build failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-        wheels = list(outdir.glob("openlbm-*.whl"))
-        assert len(wheels) == 1, f"Expected 1 wheel in {outdir}, found {wheels}"
-        return proc, wheels[0]
-
-    # 2. Build a wheel without ARCH_FLAGS: must recompile with the documented portable CPU baseline
-    #    rather than reusing the local `make` native binary.
-    baseline_proc, baseline_whl = _build_wheel(tmp_path / "dist_baseline", base_env)
-    baseline_log = baseline_proc.stdout + "\n" + baseline_proc.stderr
-    assert "Nothing to be done for 'all'" not in baseline_log, (
-        f"Wheel build reused stale local make output:\n{baseline_log}"
-    )
-    assert expected_baseline in baseline_log, (
-        f"Expected baseline flag {expected_baseline!r} in wheel build log:\n{baseline_log}"
-    )
-    assert native_flag not in baseline_log, (
-        f"Default wheel build unexpectedly used {native_flag!r}:\n{baseline_log}"
-    )
-    assert local_lib.stat().st_mtime_ns == local_mtime_ns
-    assert hashlib.sha256(local_lib.read_bytes()).hexdigest() == local_sha256
-
-    with zipfile.ZipFile(baseline_whl) as zf:
-        assert "openlbm/libopenlbm.so" in zf.namelist()
-        baseline_lib_bytes = zf.read("openlbm/libopenlbm.so")
-
-    # 3. Build another wheel with an explicit ARCH_FLAGS override: must recompile fresh into a
-    #    distinct isolated output directory and bundle the newly compiled binary.
-    override_flags = f"{expected_baseline} -O2"
-    override_env = dict(base_env)
-    override_env["ARCH_FLAGS"] = override_flags
-    override_proc, override_whl = _build_wheel(tmp_path / "dist_override", override_env)
-    override_log = override_proc.stdout + "\n" + override_proc.stderr
-    assert "Nothing to be done for 'all'" not in override_log, (
-        f"Wheel build with changed ARCH_FLAGS reused previous build:\n{override_log}"
-    )
-    assert override_flags in override_log, (
-        f"Expected override flags {override_flags!r} in wheel build log:\n{override_log}"
-    )
-
-    with zipfile.ZipFile(override_whl) as zf:
-        assert "openlbm/libopenlbm.so" in zf.namelist()
-        override_lib_bytes = zf.read("openlbm/libopenlbm.so")
-
-    assert override_lib_bytes != baseline_lib_bytes, (
-        "Expected wheel built with overridden ARCH_FLAGS to contain a freshly recompiled binary"
-    )
-    assert local_lib.stat().st_mtime_ns == local_mtime_ns
-
-
 def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
-    """Verify Makefile BUILD_DIR with spaces, space-containing checkout paths, and sdist-to-wheel builds."""
+    """Verify space-containing BUILD_DIR/checkout paths and sdist-to-wheel builds with scikit-build-core."""
     import shutil
-    import subprocess
-    import sys
     import tarfile
     import zipfile
-    from pathlib import Path
 
     repo_root = Path(__file__).resolve().parent.parent
     spaced_checkout = tmp_path / "openlbm space checkout"
     spaced_checkout.mkdir()
 
-    for filename in ("Makefile", "setup.py", "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE"):
+    for filename in ("CMakeLists.txt", "Makefile", "pyproject.toml", "README.md", "LICENSE"):
         shutil.copy2(repo_root / filename, spaced_checkout / filename)
     for dirname in ("cpp", "python"):
         shutil.copytree(
             repo_root / dirname,
             spaced_checkout / dirname,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.o", "*.so"),
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.o", "*.so", "*.dll", "*.dylib"),
         )
 
-    # 1. Verify `make -n`, `make`, and `make clean` with an external space-containing BUILD_DIR.
-    spaced_build_dir = tmp_path / "openlbm build probe"
-    dry_run = subprocess.run(
-        ["make", "-n", f"BUILD_DIR={spaced_build_dir}"],
-        cwd=str(spaced_checkout),
-        capture_output=True,
-        text=True,
-    )
-    assert dry_run.returncode == 0, (
-        f"make -n with space BUILD_DIR failed:\nSTDOUT:\n{dry_run.stdout}\nSTDERR:\n{dry_run.stderr}"
-    )
+    lib_name = _expected_native_lib_name()
+    expected_wheel_member = f"openlbm/{lib_name}"
 
-    make_run = subprocess.run(
-        ["make", f"BUILD_DIR={spaced_build_dir}"],
-        cwd=str(spaced_checkout),
-        capture_output=True,
-        text=True,
-    )
-    assert make_run.returncode == 0, (
-        f"make with space BUILD_DIR failed:\nSTDOUT:\n{make_run.stdout}\nSTDERR:\n{make_run.stderr}"
-    )
-    assert (spaced_build_dir / "libopenlbm.so").is_file()
+    # 1. Verify `make -n`, `make`, and `make clean` with an external space-containing BUILD_DIR on POSIX.
+    if sys.platform != "win32" and shutil.which("make") is not None:
+        spaced_build_dir = tmp_path / "openlbm build probe"
+        dry_run = subprocess.run(
+            ["make", "-n", f"BUILD_DIR={spaced_build_dir}"],
+            cwd=str(spaced_checkout),
+            capture_output=True,
+            text=True,
+        )
+        assert dry_run.returncode == 0, (
+            f"make -n with space BUILD_DIR failed:\nSTDOUT:\n{dry_run.stdout}\nSTDERR:\n{dry_run.stderr}"
+        )
 
-    clean_run = subprocess.run(
-        ["make", "clean", f"BUILD_DIR={spaced_build_dir}"],
-        cwd=str(spaced_checkout),
-        capture_output=True,
-        text=True,
-    )
-    assert clean_run.returncode == 0, (
-        f"make clean with space BUILD_DIR failed:\nSTDOUT:\n{clean_run.stdout}\nSTDERR:\n{clean_run.stderr}"
-    )
-    assert not spaced_build_dir.exists()
+        make_run = subprocess.run(
+            ["make", f"BUILD_DIR={spaced_build_dir}"],
+            cwd=str(spaced_checkout),
+            capture_output=True,
+            text=True,
+        )
+        assert make_run.returncode == 0, (
+            f"make with space BUILD_DIR failed:\nSTDOUT:\n{make_run.stdout}\nSTDERR:\n{make_run.stderr}"
+        )
+        assert (spaced_build_dir / lib_name).is_file()
 
-    # 2. Verify wheel build directly from a checkout path containing spaces (and with space-containing --build-temp).
+        clean_run = subprocess.run(
+            ["make", "clean", f"BUILD_DIR={spaced_build_dir}"],
+            cwd=str(spaced_checkout),
+            capture_output=True,
+            text=True,
+        )
+        assert clean_run.returncode == 0, (
+            f"make clean with space BUILD_DIR failed:\nSTDOUT:\n{clean_run.stdout}\nSTDERR:\n{clean_run.stderr}"
+        )
+        assert not spaced_build_dir.exists()
+
+    # 2. Verify wheel build directly from a checkout path containing spaces.
     wheel_outdir = tmp_path / "wheel out dir"
     wheel_outdir.mkdir()
     wheel_cmd = [
@@ -1435,7 +1214,7 @@ def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
         str(wheel_outdir),
         str(spaced_checkout),
     ]
-    if _can_build_wheel_without_isolation():
+    if _can_build_without_isolation():
         wheel_cmd.insert(4, "--no-build-isolation")
     wheel_proc = subprocess.run(
         wheel_cmd,
@@ -1446,79 +1225,75 @@ def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
     assert wheel_proc.returncode == 0, (
         f"Wheel build from space-containing checkout failed:\nSTDOUT:\n{wheel_proc.stdout}\nSTDERR:\n{wheel_proc.stderr}"
     )
-    spaced_wheels = list(wheel_outdir.glob("openlbm-*.whl"))
-    assert len(spaced_wheels) == 1
+    spaced_wheels = list(wheel_outdir.glob("openlbm-*-py3-none-*.whl"))
+    assert len(spaced_wheels) == 1, f"Expected 1 py3-none wheel in {wheel_outdir}, found {spaced_wheels}"
     with zipfile.ZipFile(spaced_wheels[0]) as zf:
-        assert "openlbm/libopenlbm.so" in zf.namelist()
+        assert expected_wheel_member in zf.namelist()
 
-    # 3. Verify building an sdist and then building a wheel from that sdist.
-    sdist_outdir = tmp_path / "sdist out dir"
-    sdist_outdir.mkdir()
-    if _has_module("build.__main__"):
-        sdist_cmd = [
+    # 3. Verify building an sdist and then building a wheel from that sdist when an sdist builder is available.
+    if _has_module("build.__main__") or _has_module("scikit_build_core.build"):
+        sdist_outdir = tmp_path / "sdist out dir"
+        sdist_outdir.mkdir()
+        if _has_module("build.__main__"):
+            sdist_cmd = [
+                sys.executable,
+                "-m",
+                "build",
+                "--sdist",
+                "--outdir",
+                str(sdist_outdir),
+                str(spaced_checkout),
+            ]
+            if _can_build_without_isolation():
+                sdist_cmd.insert(4, "--no-isolation")
+        else:
+            sdist_cmd = [
+                sys.executable,
+                "-c",
+                "import sys; from scikit_build_core import build; build.build_sdist(sys.argv[1])",
+                str(sdist_outdir),
+            ]
+        sdist_proc = subprocess.run(
+            sdist_cmd,
+            cwd=str(spaced_checkout),
+            capture_output=True,
+            text=True,
+        )
+        assert sdist_proc.returncode == 0, (
+            f"sdist build failed:\nSTDOUT:\n{sdist_proc.stdout}\nSTDERR:\n{sdist_proc.stderr}"
+        )
+        sdists = list(sdist_outdir.glob("openlbm-*.tar.gz"))
+        assert len(sdists) == 1
+        with tarfile.open(sdists[0], "r:gz") as tf:
+            names = tf.getnames()
+            assert any(n.endswith("/CMakeLists.txt") for n in names)
+            assert any(n.endswith("/cpp/src/c_api.cpp") for n in names)
+            assert not any(n.endswith((".so", ".o", ".dll", ".dylib")) for n in names)
+
+        sdist_wheel_outdir = tmp_path / "sdist wheel out"
+        sdist_wheel_outdir.mkdir()
+        sdist_wheel_cmd = [
             sys.executable,
             "-m",
-            "build",
-            "--sdist",
-            "--outdir",
-            str(sdist_outdir),
-            str(spaced_checkout),
+            "pip",
+            "wheel",
+            "--no-deps",
+            "-w",
+            str(sdist_wheel_outdir),
+            str(sdists[0]),
         ]
-        if _has_module("setuptools"):
-            sdist_cmd.insert(4, "--no-isolation")
-    elif _has_module("setuptools"):
-        sdist_cmd = [
-            sys.executable,
-            "-c",
-            "import sys; from setuptools import build_meta; build_meta.build_sdist(sys.argv[1])",
-            str(sdist_outdir),
-        ]
-    else:
-        pytest.fail(
-            "Building an sdist requires either 'build' or 'setuptools' "
-            "(install test extras with `python -m pip install -e '.[dev,xarray,grib]'`)."
+        if _can_build_without_isolation():
+            sdist_wheel_cmd.insert(4, "--no-build-isolation")
+        sdist_wheel_proc = subprocess.run(
+            sdist_wheel_cmd,
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
         )
-    sdist_proc = subprocess.run(
-        sdist_cmd,
-        cwd=str(spaced_checkout),
-        capture_output=True,
-        text=True,
-    )
-    assert sdist_proc.returncode == 0, (
-        f"sdist build failed:\nSTDOUT:\n{sdist_proc.stdout}\nSTDERR:\n{sdist_proc.stderr}"
-    )
-    sdists = list(sdist_outdir.glob("openlbm-*.tar.gz"))
-    assert len(sdists) == 1
-    with tarfile.open(sdists[0], "r:gz") as tf:
-        names = tf.getnames()
-        assert any(n.endswith("/Makefile") for n in names)
-        assert any(n.endswith("/cpp/src/c_api.cpp") for n in names)
-        assert not any(n.endswith((".so", ".o")) for n in names)
-
-    sdist_wheel_outdir = tmp_path / "sdist wheel out"
-    sdist_wheel_outdir.mkdir()
-    sdist_wheel_cmd = [
-        sys.executable,
-        "-m",
-        "pip",
-        "wheel",
-        "--no-deps",
-        "-w",
-        str(sdist_wheel_outdir),
-        str(sdists[0]),
-    ]
-    if _can_build_wheel_without_isolation():
-        sdist_wheel_cmd.insert(4, "--no-build-isolation")
-    sdist_wheel_proc = subprocess.run(
-        sdist_wheel_cmd,
-        cwd=str(tmp_path),
-        capture_output=True,
-        text=True,
-    )
-    assert sdist_wheel_proc.returncode == 0, (
-        f"Wheel build from sdist failed:\nSTDOUT:\n{sdist_wheel_proc.stdout}\nSTDERR:\n{sdist_wheel_proc.stderr}"
-    )
-    sdist_wheels = list(sdist_wheel_outdir.glob("openlbm-*.whl"))
-    assert len(sdist_wheels) == 1
-    with zipfile.ZipFile(sdist_wheels[0]) as zf:
-        assert "openlbm/libopenlbm.so" in zf.namelist()
+        assert sdist_wheel_proc.returncode == 0, (
+            f"Wheel build from sdist failed:\nSTDOUT:\n{sdist_wheel_proc.stdout}\nSTDERR:\n{sdist_wheel_proc.stderr}"
+        )
+        sdist_wheels = list(sdist_wheel_outdir.glob("openlbm-*-py3-none-*.whl"))
+        assert len(sdist_wheels) == 1
+        with zipfile.ZipFile(sdist_wheels[0]) as zf:
+            assert expected_wheel_member in zf.namelist()

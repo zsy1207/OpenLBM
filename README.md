@@ -14,16 +14,18 @@ OpenLBM applies its linear operator without assembling a dense matrix. It provid
 
 ## Build and install from source
 
-The supported build in this release targets **Linux** with GNU C++20, OpenMP, Make and Python 3.10+. Direct `make` and editable installs default to native CPU optimizations (`-march=native` on `x86_64`, `-mcpu=native` on `aarch64`), while non-editable package and wheel builds default to a portable CPU baseline (`-march=x86-64` on `x86_64`, `-march=armv8-a` on `aarch64`, `-mtune=generic` otherwise). The source release contains no precompiled library. Optional xarray/GRIB operations and the full test suite need their dependencies.
+OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP) and **Windows** (MSVC with C++20 and OpenMP) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Optional xarray/GRIB operations and the full test suite need their dependencies.
 
-On Debian/Ubuntu, install the build tools and system ecCodes runtime/tools:
+### Linux (GCC or Clang)
+
+On Debian/Ubuntu, install the C++20 compiler, CMake, Python, and optional system ecCodes runtime/tools (for GRIB2 I/O):
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y g++ make python3 python3-venv libeccodes-dev libeccodes-tools
+sudo apt-get install -y g++ cmake python3 python3-venv libeccodes-dev libeccodes-tools
 ```
 
-From the top level of the cloned or extracted project (the directory with the Makefile):
+From the repository root, create a virtual environment and install OpenLBM directly with `pip`:
 
 ```bash
 python3 -m venv .venv
@@ -32,15 +34,49 @@ python -m pip install .
 openlbm info -T 7 -L 5
 ```
 
-`pip install .` and wheel builds (`python -m build --wheel` / `python -m pip wheel --no-deps .`) automatically invoke `make` via the `setuptools` build hook in an isolated native build directory keyed on `CXX` and `ARCH_FLAGS`, defaulting to the portable CPU baseline (`-march=x86-64` on `x86_64`, `-march=armv8-a` on `aarch64`, `-mtune=generic` otherwise) and bundling `libopenlbm.so` inside the installed `openlbm` package. Override `ARCH_FLAGS` and/or `CXX` in the environment to target a specific CPU or enable host-tuned optimization (for example, `ARCH_FLAGS="-march=native" python -m pip install .` for local installs, or `ARCH_FLAGS="-march=x86-64" python -m build --wheel`).
-
-For editable development with the test, xarray, and GRIB extras:
+For editable development with test, xarray, and GRIB2 (`eccodes`) extras:
 
 ```bash
 python -m pip install -e '.[dev,xarray,grib]'
 ```
 
-In an editable install, subsequent `make` runs update `build/libopenlbm.so` in place and `openlbm` loads the most recently built library. You can also set `OPENLBM_LIB=/path/to/libopenlbm.so` to select an explicitly built library. Prebuilt wheels and a PyPI release are not assumed by these instructions.
+You can also invoke CMake directly (`cmake -S . -B build && cmake --build build --parallel`) or use the thin Linux `Makefile` wrapper (`make`, `make clean`, `make test`).
+
+### Windows (MSVC)
+
+Install **Visual Studio 2022** (or **Build Tools for Visual Studio** with the *Desktop development with C++* workload), **CMake**, and **Python 3.10+**, then run from a developer shell or PowerShell:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install .
+openlbm info -T 7 -L 5
+```
+
+For editable development on Windows (including the official `eccodes` extra for GRIB2 I/O):
+
+```powershell
+python -m pip install -e ".[dev,xarray,grib]"
+```
+
+### Portable wheels and native CPU tuning
+
+Wheel builds are portable by default (no `-march=native` / `-mcpu=native` flags):
+
+```bash
+python -m pip install build
+python -m build --wheel
+```
+
+To opt into native host CPU tuning on Linux (GCC/Clang), pass `OPENLBM_NATIVE_ARCH=ON`:
+
+```bash
+python -m pip install . -Ccmake.define.OPENLBM_NATIVE_ARCH=ON
+# or with the standalone CMake build / Makefile wrapper:
+cmake -S . -B build -DOPENLBM_NATIVE_ARCH=ON && cmake --build build --parallel
+```
+
+Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll` on Windows) at runtime to override library discovery with an explicitly built shared library.
 
 ### Verifying release downloads
 
