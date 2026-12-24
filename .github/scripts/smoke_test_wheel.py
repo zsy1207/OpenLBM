@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -41,13 +42,39 @@ def find_wheel(wheel_dir: Path) -> Path:
     return wheels[0]
 
 
-def check_wheel_contents(wheel: Path, platform: str | None = None) -> None:
+def check_wheel_contents(
+    wheel: Path,
+    platform: str | None = None,
+    *,
+    check_delvewheel: bool = False,
+) -> None:
     """Verify that the wheel archive contains the expected native shared library."""
-    expected_lib = expected_shared_library(platform)
+    target_platform = sys.platform if platform is None else platform
+    expected_lib = expected_shared_library(target_platform)
     with zipfile.ZipFile(wheel) as zf:
         names = zf.namelist()
+        init_source = (
+            zf.read("openlbm/__init__.py").decode("utf-8")
+            if "openlbm/__init__.py" in names
+            else ""
+        )
     if expected_lib not in names:
         raise RuntimeError(f"Missing {expected_lib} in {wheel}: {names}")
+    if check_delvewheel and target_platform == "win32":
+        bundled_vcomp = [
+            name
+            for name in names
+            if name.startswith("openlbm.libs/")
+            and re.fullmatch(r"vcomp140-[0-9a-f]+\.dll", Path(name).name.lower())
+        ]
+        if not bundled_vcomp:
+            raise RuntimeError(
+                f"Missing bundled name-mangled vcomp140-*.dll in openlbm.libs/ of {wheel}: {names}"
+            )
+        if "# start delvewheel patch" not in init_source:
+            raise RuntimeError(
+                f"Missing delvewheel DLL loader patch in openlbm/__init__.py of {wheel}"
+            )
 
 
 def clean_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -56,10 +83,15 @@ def clean_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     return {k: v for k, v in source.items() if k.upper() != "PYTHONPATH"}
 
 
-def verify_wheel(wheel_dir: Path, label: str = "Wheel") -> None:
+def verify_wheel(
+    wheel_dir: Path,
+    label: str = "Wheel",
+    *,
+    check_delvewheel: bool = False,
+) -> None:
     """Inspect a built OpenLBM wheel and smoke-test it inside an isolated venv."""
     wheel = find_wheel(wheel_dir)
-    check_wheel_contents(wheel)
+    check_wheel_contents(wheel, check_delvewheel=check_delvewheel)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -113,13 +145,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="Wheel",
         help="Label printed in the smoke-test pass message (default: Wheel).",
     )
+    parser.add_argument(
+        "--check-delvewheel",
+        action="store_true",
+        help="On Windows, also verify delvewheel bundled vcomp140-*.dll and patched openlbm/__init__.py.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     args = parse_args(argv)
-    verify_wheel(args.wheel_dir, label=args.label)
+    verify_wheel(args.wheel_dir, label=args.label, check_delvewheel=args.check_delvewheel)
     return 0
 
 

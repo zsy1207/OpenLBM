@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import zipfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 
@@ -21,10 +22,14 @@ def _load_smoke_module() -> ModuleType:
     return module
 
 
-def _make_wheel(path: Path, entries: list[str]) -> Path:
+def _make_wheel(path: Path, entries: Sequence[str] | Mapping[str, str | bytes]) -> Path:
     with zipfile.ZipFile(path, "w") as zf:
-        for entry in entries:
-            zf.writestr(entry, b"")
+        if isinstance(entries, Mapping):
+            for entry, data in entries.items():
+                zf.writestr(entry, data)
+        else:
+            for entry in entries:
+                zf.writestr(entry, b"")
     return path
 
 
@@ -92,6 +97,63 @@ def test_check_wheel_contents_platform_library(
     )
     with pytest.raises(RuntimeError, match=expected_lib):
         mod.check_wheel_contents(bad_wheel)
+
+
+def test_check_wheel_contents_delvewheel_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_smoke_module()
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    repaired_wheel = _make_wheel(
+        tmp_path / "openlbm-0.1.0-py3-none-win_amd64.whl",
+        {
+            "openlbm/__init__.py": "# start delvewheel patch\n__version__ = '0.1.0'\n",
+            "openlbm/openlbm.dll": b"",
+            "openlbm.libs/VCOMP140-a1b2c3d4.dll": b"",
+        },
+    )
+    mod.check_wheel_contents(repaired_wheel, check_delvewheel=True)
+
+    missing_vcomp_wheel = _make_wheel(
+        tmp_path / "openlbm-0.1.0-py3-none-win_amd64_novcomp.whl",
+        {
+            "openlbm/__init__.py": "# start delvewheel patch\n",
+            "openlbm/openlbm.dll": b"",
+            "openlbm.libs/vcomp140.dll": b"",
+        },
+    )
+    with pytest.raises(RuntimeError, match="vcomp140-\\*\\.dll"):
+        mod.check_wheel_contents(missing_vcomp_wheel, check_delvewheel=True)
+
+    missing_patch_wheel = _make_wheel(
+        tmp_path / "openlbm-0.1.0-py3-none-win_amd64_nopatch.whl",
+        {
+            "openlbm/__init__.py": "__version__ = '0.1.0'\n",
+            "openlbm/openlbm.dll": b"",
+            "openlbm.libs/vcomp140-deadbeef.dll": b"",
+        },
+    )
+    with pytest.raises(RuntimeError, match="delvewheel DLL loader patch"):
+        mod.check_wheel_contents(missing_patch_wheel, check_delvewheel=True)
+
+    # Without check_delvewheel (e.g. sdist-to-wheel), plain openlbm.dll is sufficient
+    mod.check_wheel_contents(missing_patch_wheel, check_delvewheel=False)
+
+
+def test_check_wheel_contents_delvewheel_ignored_on_linux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_smoke_module()
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    linux_wheel = _make_wheel(
+        tmp_path / "openlbm-0.1.0-py3-none-manylinux_2_28_x86_64.whl",
+        ["openlbm/__init__.py", "openlbm/libopenlbm.so"],
+    )
+    mod.check_wheel_contents(linux_wheel, check_delvewheel=True)
 
 
 def test_clean_env_strips_pythonpath_case_insensitively() -> None:
@@ -199,21 +261,27 @@ def test_parse_args_and_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     args_default = mod.parse_args(["--wheel-dir", str(tmp_path)])
     assert args_default.wheel_dir == tmp_path
     assert args_default.label == "Wheel"
+    assert args_default.check_delvewheel is False
 
-    args_custom = mod.parse_args(["--wheel-dir", str(tmp_path), "--label", "Sdist-to-wheel"])
+    args_custom = mod.parse_args(
+        ["--wheel-dir", str(tmp_path), "--label", "Sdist-to-wheel", "--check-delvewheel"]
+    )
     assert args_custom.wheel_dir == tmp_path
     assert args_custom.label == "Sdist-to-wheel"
+    assert args_custom.check_delvewheel is True
 
     with pytest.raises(SystemExit) as exc_info:
         mod.parse_args([])
     assert exc_info.value.code == 2
 
-    called: list[tuple[Path, str]] = []
+    called: list[tuple[Path, str, bool]] = []
     monkeypatch.setattr(
         mod,
         "verify_wheel",
-        lambda wheel_dir, label="Wheel": called.append((wheel_dir, label)),
+        lambda wheel_dir, label="Wheel", *, check_delvewheel=False: called.append(
+            (wheel_dir, label, check_delvewheel)
+        ),
     )
-    rc = mod.main(["--wheel-dir", str(tmp_path), "--label", "Custom"])
+    rc = mod.main(["--wheel-dir", str(tmp_path), "--label", "Custom", "--check-delvewheel"])
     assert rc == 0
-    assert called == [(tmp_path, "Custom")]
+    assert called == [(tmp_path, "Custom", True)]
