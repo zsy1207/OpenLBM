@@ -696,6 +696,7 @@ Config Config::make_experimental_weak_ft(int truncation, int nlev) {
 }
 
 void BasicState::allocate(const Grid& g) {
+    sigdot_over_sigma = false;
     const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
     const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
     const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;
@@ -722,6 +723,7 @@ void BasicState::allocate(const Grid& g) {
 }
 
 void BasicState::allocate_rest(const Grid& g) {
+    sigdot_over_sigma = false;
     is_rest = true;
     T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
     omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
@@ -747,6 +749,7 @@ void BasicState::allocate_rest(const Grid& g) {
 }
 
 void BasicState::allocate_3d(const Grid& g) {
+    sigdot_over_sigma = false;
     const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
     const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
     const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;

@@ -35,8 +35,10 @@ void test_subnormal_sigma_layers(bool descending, double ds) {
     cfg.sigma_half = half.data();
     cfg.omega = 0.0;
     cfg.hdiff_efold_sec = 0.0;
+    cfg.rayleigh_vor = zeros;
     cfg.rayleigh_div = zeros;
     cfg.newtonian_T = zeros;
+    cfg.pi_damping = 0.0;
     OpenLBMHandle* h = openlbm_create_v2(&cfg);
     CHECK(h != nullptr);
     if (!h) return;
@@ -45,17 +47,25 @@ void test_subnormal_sigma_layers(bool descending, double ds) {
     double G[K * K]{}, W[K * K]{};
     CHECK(openlbm_get_vertical_grid(h, nullptr, nullptr, G, W) == 0);
     const int top = descending ? K - 1 : 0;
+    const int bottom = descending ? 0 : K - 1;
     CHECK(std::abs(W[K + top] - std::log(2.0)) < 1e-14);
     const int modes = openlbm_get_nmodes(h);
-    const std::vector<double> profile(K, 250.0);
-    const std::vector<double> temp_grid(K * openlbm_get_nlat(h) * openlbm_get_nlon(h), 250.0);
+    const int nxy = openlbm_get_nlat(h) * openlbm_get_nlon(h);
     for (bool grid : {false, true}) {
-        if (grid) {
-            // Force the general diagnostics and operator paths with zero winds.
-            CHECK(openlbm_set_basic_state_grid(h, nullptr, nullptr, temp_grid.data(), nullptr) == 0);
-        } else {
-            CHECK(openlbm_set_basic_state_rest(h, profile.data(), cfg.p_ref) == 0);
-        }
+        std::vector<double> profile(K, 250.0);
+        auto set_profile = [&]() {
+            if (grid) {
+                // Force the general diagnostics and operator paths with zero winds.
+                std::vector<double> temp_grid(K * nxy);
+                for (int k = 0; k < K; ++k) {
+                    std::fill_n(temp_grid.begin() + k * nxy, nxy, profile[k]);
+                }
+                CHECK(openlbm_set_basic_state_grid(h, nullptr, nullptr, temp_grid.data(), nullptr) == 0);
+            } else {
+                CHECK(openlbm_set_basic_state_rest(h, profile.data(), cfg.p_ref) == 0);
+            }
+        };
+        set_profile();
         std::vector<double> x(openlbm_get_state_size(h), 0.0), y(x.size());
         CHECK(openlbm_apply_operator(h, x.data(), y.data()) == 0);
         for (double v : y) CHECK(v == 0.0);
@@ -79,8 +89,35 @@ void test_subnormal_sigma_layers(bool descending, double ds) {
             const double d_div = 2.0 * phi / (cfg.radius * cfg.radius);
             const double d_temp = -(cfg.r_gas / cfg.cp) * profile[k] * wd;
             CHECK(std::abs(y[(K + k) * modes + 1] - d_div) < 1e-12 * std::abs(d_div));
-            // The integrated divergence is subnormal (~3e-314) before division.
-            CHECK(std::abs(y[(2 * K + k) * modes + 1] - d_temp) < 1e-9 * std::abs(d_temp));
+            CHECK(std::abs(y[(2 * K + k) * modes + 1] - d_temp) < 1e-12 * std::abs(d_temp));
+        }
+
+        // Excite only the canonical top layer. Compare per unit divergence
+        // to detect underflow of ds * D even at the smallest amplitude.
+        std::fill(x.begin(), x.end(), 0.0);
+        for (bool stratified : {false, true}) {
+            if (stratified) {
+                profile[top] = 210.0;
+                profile[1] = 240.0;
+                profile[bottom] = 290.0;
+                set_profile();
+            }
+            // The top two layers each have thickness ds. At their lower
+            // interfaces, sigdot / (ds * D) = sigma_half - 1.
+            const double adv1 = 0.5 * (1.0 - ds) * (profile[1] - profile[top]);
+            const double adv2 = 0.5 * (1.0 - 2.0 * ds) * (profile[bottom] - profile[1]);
+            const double kappa = cfg.r_gas / cfg.cp;
+            const double top_T = -kappa * profile[top] * W[top * K + top] + adv1;
+            const double mid_T = -kappa * profile[1] * std::log(2.0) + adv1 + adv2;
+            for (double amplitude : {1e-100, 1e-20, 1e-12, 1e-6, 1.0}) {
+                x[(K + top) * modes + 1] = amplitude;
+                CHECK(openlbm_apply_operator(h, x.data(), y.data()) == 0);
+                for (double v : y) CHECK(std::isfinite(v));
+                const double actual_top = y[(2 * K + top) * modes + 1] / amplitude;
+                const double actual_mid = y[(2 * K + 1) * modes + 1] / amplitude;
+                CHECK(std::abs(actual_top - top_T) < 1e-12 * std::abs(top_T));
+                CHECK(std::abs(actual_mid - mid_T) < 1e-12 * std::abs(mid_T));
+            }
         }
     }
     openlbm_destroy(h);

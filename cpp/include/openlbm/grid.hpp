@@ -2,7 +2,6 @@
 #define OPENLBM_GRID_HPP
 
 #include <cstddef>
-#include <limits>
 #include <vector>
 
 #include "openlbm/export.hpp"
@@ -154,20 +153,29 @@ struct Grid {
         return p == 0 ? 0.0 : alpha_tb[p] + beta_tb[p];
     }
 
-    // Evaluate coefficient * integral / dsigma. Factor out the weight
-    // for ordinary layers, but never form an overflowing reciprocal for
-    // subnormal thicknesses. Both coefficients used here are nonnegative.
-    double scaled_layer_integral(int p, double coefficient, double integral) const noexcept {
-        const double ds = dsigma_tb[p];
-        if (coefficient >= ds * (std::numeric_limits<double>::max)()) {
-            return coefficient * (integral / ds);
-        }
-        return (coefficient / ds) * integral;
+    // Below sqrt(min_normal), multiplying a layer thickness by a small
+    // divergence can lose the entire prefix before dividing by thickness.
+    // All interfaces increase from the top, so only the first needs testing.
+    bool normalize_mass_flux() const noexcept {
+        return sigma_half_tb[1] < 0x1p-511;
     }
 
-    // The off-diagonal part of (W D)[p] uses the mass flux above p.
-    double omega_prefix_term(int p, double above) const noexcept {
-        return p == 0 ? 0.0 : scaled_layer_integral(p, full_log_interval(p), above);
+    struct MassFluxLayer {
+        double omega_weight, carry, local, column;
+    };
+
+    // Normally M[p] = sum_{q<p} ds[q]*D[q]. For extreme grids carry the
+    // mean M[p]/h[p] instead, where h[p] is the upper interface. Form
+    // ratios before multiplying by any state variable. The initial mean
+    // is zero, and interior interface velocities are then sigdot/h.
+    MassFluxLayer mass_flux_layer(int p) const noexcept {
+        const double ds = dsigma_tb[p];
+        const double hi = sigma_half_tb[p + 1];
+        if (normalize_mass_flux()) {
+            const double lo = sigma_half_tb[p];
+            return {full_log_interval(p) * (lo / ds), lo / hi, ds / hi, 1.0};
+        }
+        return {full_log_interval(p) / ds, 1.0, ds, hi};
     }
 
     inline int complex_idx(int m, int n) const noexcept {
