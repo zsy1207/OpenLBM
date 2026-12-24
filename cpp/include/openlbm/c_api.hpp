@@ -2,6 +2,7 @@
 #define OPENLBM_C_API_HPP
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "openlbm/export.hpp"
 
@@ -27,9 +28,17 @@ enum OpenLBMTimeScheme {
     OPENLBM_SCHEME_RK4 = 1            /* Explicit 4th-order Runge-Kutta */
 };
 
+/** Vertical sigma-coordinate discretization scheme selection. */
+enum OpenLBMVerticalScheme {
+    OPENLBM_VERTICAL_SIMMONS_BURRIDGE = 0, /* Simmons & Burridge (1981) Eq. (3.11) (default) */
+    OPENLBM_VERTICAL_LEGACY_MIDPOINT = 1   /* Legacy arithmetic midpoint + ln(sh_bot / s_full) */
+};
+
 /**
- * Model configuration passed to openlbm_create().
- * Always initialize via openlbm_default_config() first so defaults are populated.
+ * v0.1 model configuration passed to openlbm_create().
+ * Kept binary-compatible with v0.1 (128 bytes on LP64 / x86-64).
+ * For new features (custom sigma_half, vertical_scheme selection, and
+ * Simmons-Burridge defaults), use OpenLBMConfigV2 with openlbm_create_v2().
  */
 typedef struct OpenLBMConfig {
     int truncation;      /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
@@ -60,6 +69,64 @@ typedef struct OpenLBMConfig {
     int num_threads; /* OpenMP threads (0 = OpenMP default / all available cores) */
 } OpenLBMConfig;
 
+/** ABI version identifier for OpenLBMConfigV2. */
+#define OPENLBM_CONFIG_V2_ABI_VERSION 2u
+
+/**
+ * Versioned, prefix-sized, append-only model configuration passed to openlbm_create_v2().
+ * Coordinated as a single V2 layout across PR #34 (sigma_half, vertical_scheme)
+ * and PR #35 (allow_aliased_grid). New V2 fields may only be appended at the end
+ * with zero representing the default/unused value.
+ * Always initialize via openlbm_default_config_v2(cfg, sizeof(*cfg), truncation, nlev)
+ * so struct_size, abi_version, and defaults are populated.
+ */
+typedef struct OpenLBMConfigV2 {
+    size_t
+        struct_size; /* Caller's sizeof(OpenLBMConfigV2); must be >= OPENLBM_CONFIG_V2_MIN_SIZE */
+    uint32_t abi_version; /* Must be OPENLBM_CONFIG_V2_ABI_VERSION (2) */
+    int truncation;       /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
+    int nlat;             /* Gaussian latitudes (0 = auto: 32 for T21, 64 for T42) */
+    int nlon;             /* Longitudes, power of 2 (0 = auto: 64 for T21, 128 for T42) */
+    int nlev;             /* Number of vertical sigma levels (e.g., 20) */
+    const double* sigma;  /* Optional length-nlev sigma levels in (0,1); NULL = default */
+
+    /* Physical constants (SI units) */
+    double radius;  /* Earth radius [m], default 6.371e6 */
+    double omega;   /* Earth rotation rate [s^-1], default 7.292115e-5 */
+    double gravity; /* Gravity [m s^-2], default 9.80665 */
+    double r_gas;   /* Dry air gas constant [J kg^-1 K^-1], default 287.05 */
+    double cp;      /* Specific heat at const p [J kg^-1 K^-1], default 1004.64 */
+    double p_ref;   /* Reference surface pressure [Pa], default 100000.0 */
+
+    /* Linear damping and hyper-diffusion */
+    int hdiff_order; /* Hyper-diffusion order p in -nu * (n(n+1)/a^2)^p, default 2 (nabla^4) */
+    double hdiff_efold_sec; /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
+    const double*
+        rayleigh_vor; /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
+    const double*
+        rayleigh_div; /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */
+    const double*
+        newtonian_T;   /* Optional length-nlev Newtonian cooling [s^-1] for T; NULL = default */
+    double pi_damping; /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
+
+    int num_threads; /* OpenMP threads (0 = OpenMP default / all available cores) */
+
+    /* Append-only V2 extension fields (zero = default) */
+    const double*
+        sigma_half; /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
+    int vertical_scheme;    /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
+    int allow_aliased_grid; /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased
+                               grid */
+} OpenLBMConfigV2;
+
+/**
+ * Minimum valid struct_size for OpenLBMConfigV2 (base fields up through num_threads).
+ * Callers built against older or newer append-only V2 headers pass sizeof(*cfg);
+ * omitted trailing fields take their V2 defaults, and unknown non-zero trailing
+ * bytes beyond sizeof(OpenLBMConfigV2) are rejected.
+ */
+#define OPENLBM_CONFIG_V2_MIN_SIZE (offsetof(OpenLBMConfigV2, num_threads) + sizeof(int))
+
 /** Diagnostic summary returned by steady and time-integration solvers. */
 typedef struct OpenLBMSolveInfo {
     int converged;       /* 1 if tolerance reached (or time integration completed), 0 otherwise */
@@ -74,11 +141,31 @@ typedef struct OpenLBMSolveInfo {
  * Lifecycle and metadata
  * ------------------------------------------------------------------------- */
 
-/** Populate cfg with standard dry-LBM defaults for given (truncation, nlev). */
+/** Populate v0.1 cfg with standard dry-LBM defaults for given (truncation, nlev). */
 OPENLBM_API void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev);
 
-/** Create a dry-LBM handle. Returns NULL on invalid configuration. */
+/**
+ * Create a dry-LBM handle using the v0.1 ABI configuration (preserves v0.1
+ * legacy midpoint vertical discretization). Returns NULL on invalid configuration.
+ */
 OPENLBM_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
+
+/**
+ * Populate a versioned/sized v2 config with standard dry-LBM defaults
+ * (including Simmons-Burridge vertical discretization) for given (truncation, nlev).
+ * Zeroes all struct_size bytes and populates all fields fitting within struct_size.
+ * Returns 0 on success, -1 if cfg is NULL or struct_size < OPENLBM_CONFIG_V2_MIN_SIZE.
+ */
+OPENLBM_API int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_size, int truncation,
+                                          int nlev);
+
+/**
+ * Create a dry-LBM handle from a versioned/sized OpenLBMConfigV2.
+ * Validates cfg->struct_size (>= OPENLBM_CONFIG_V2_MIN_SIZE, with any unknown
+ * trailing bytes beyond sizeof(OpenLBMConfigV2) required to be zero) and
+ * cfg->abi_version (== OPENLBM_CONFIG_V2_ABI_VERSION). Returns NULL on invalid configuration.
+ */
+OPENLBM_API OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg);
 
 /** Destroy a dry-LBM handle and release all memory. */
 OPENLBM_API void openlbm_destroy(OpenLBMHandle* handle);
@@ -120,6 +207,16 @@ OPENLBM_API int openlbm_get_state_size(const OpenLBMHandle* handle);
  */
 OPENLBM_API int openlbm_get_grid(const OpenLBMHandle* handle, double* lat_deg, double* lon_deg,
                                  double* gauss_weights, double* sigma);
+
+/**
+ * Copy vertical discretization arrays into caller-provided buffers (any pointer may be NULL):
+ * - sigma_half[nlev + 1]: Half-level sigma interfaces in user orientation
+ * - dsigma[nlev]: Layer mass thicknesses in user level order (sum = 1.0)
+ * - hydro_G[nlev * nlev]: Hydrostatic matrix G (row-major, user order)
+ * - omega_W[nlev * nlev]: Adjoint adiabatic conversion matrix W (row-major, user order)
+ */
+OPENLBM_API int openlbm_get_vertical_grid(const OpenLBMHandle* handle, double* sigma_half,
+                                          double* dsigma, double* hydro_G, double* omega_W);
 
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */
 OPENLBM_API int openlbm_get_damping_profiles(const OpenLBMHandle* handle, double* rayleigh_vor,
