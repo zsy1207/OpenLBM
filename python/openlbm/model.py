@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import math
 import operator
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +92,16 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
             f"grid size {eff_nlat}x{eff_nlon}={eff_nlat * eff_nlon} exceeds 32-bit signed int limit"
         )
     return t_val, k_val, lat_val, lon_val
+
+
+def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
+    """Return the minimum valid Gaussian grid ``(nlat, nlon)`` satisfying quadratic dealiasing."""
+    min_quad = 3 * truncation + 1
+    min_nlat = (min_quad + 1) // 2
+    if min_nlat % 2 != 0:
+        min_nlat += 1
+    min_nlon = 1 << (min_quad - 1).bit_length()
+    return min_nlat, min_nlon
 
 
 def _as_c_double(
@@ -248,7 +259,19 @@ class DryLBM:
         self.nlev = int(self._lib.openlbm_get_nlev(self._handle))
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
+        self.is_quadratic_grid = bool(self._lib.openlbm_is_grid_quadratic(self._handle))
         self.num_threads = int(num_threads)
+
+        if not self.is_quadratic_grid:
+            min_nlat, min_nlon = _min_quadratic_grid(self.truncation)
+            warnings.warn(
+                f"Configured grid ({self.nlat}, {self.nlon}) for truncation T{self.truncation} "
+                f"is below the quadratic dealiasing bound (2*nlat >= 3*T+1, nlon >= 3*T+1); "
+                f"minimum quadratic Gaussian grid is ({min_nlat}, {min_nlon}). "
+                f"Non-quadratic grids may introduce aliasing errors.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         self.lat = np.empty(self.nlat, dtype=np.float64)
         self.lon = np.empty(self.nlon, dtype=np.float64)
@@ -335,6 +358,9 @@ class DryLBM:
         v: np.ndarray | None = None,
         T: np.ndarray | None = None,
         ps: np.ndarray | None = None,
+        *,
+        spectral_truncate: bool = False,
+        warn_subtruncation: bool = True,
     ) -> None:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
@@ -344,6 +370,31 @@ class DryLBM:
         t_a, t_p = _as_c_double(T, shape3, "T")
         ps_a, ps_p = _as_c_double(ps, shape2, "ps")
         self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
+        if spectral_truncate:
+            self.truncate_basic_state()
+        elif warn_subtruncation and (u_a is not None or v_a is not None):
+            u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
+            v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
+            vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
+            u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
+            u_norm = float(np.linalg.norm(u_raw))
+            v_norm = float(np.linalg.norm(v_raw))
+            rel_u = float(np.linalg.norm(u_raw - u_trunc)) / u_norm if u_norm > 0.0 else 0.0
+            rel_v = float(np.linalg.norm(v_raw - v_trunc)) / v_norm if v_norm > 0.0 else 0.0
+            if max(rel_u, rel_v) > 1e-6:
+                warnings.warn(
+                    f"Basic-state wind contains significant sub-truncation power beyond T{self.truncation} "
+                    f"(relative L2 difference: u={rel_u:.3e}, v={rel_v:.3e}). "
+                    f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "
+                    f"to project the basic state onto truncation T{self.truncation}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+    def truncate_basic_state(self) -> None:
+        """Project the current basic state ``(u, v, T, pi)`` to truncation ``T``."""
+        h = self._require_handle()
+        self._check(self._lib.openlbm_truncate_basic_state(h))
 
     def get_basic_state(self) -> dict[str, np.ndarray]:
         h = self._require_handle()
@@ -634,6 +685,8 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: int | None = None,
+        spectral_truncate: bool = False,
+        warn_subtruncation: bool = True,
         **kwargs: Any,
     ) -> DryLBM:
         fields = data["fields"]
@@ -701,6 +754,8 @@ class DryLBM:
                 v=oriented.get("v"),
                 T=oriented.get("T"),
                 ps=oriented.get("ps"),
+                spectral_truncate=spectral_truncate,
+                warn_subtruncation=warn_subtruncation,
             )
         return model
 

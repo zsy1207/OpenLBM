@@ -83,8 +83,18 @@ def _open_model(
                 "vertical levels are taken from the basic state file"
             )
         if is_grib_path(basic_state):
-            return DryLBM.from_grib(basic_state, truncation=truncation, num_threads=num_threads)
-        return DryLBM.from_netcdf(basic_state, truncation=truncation, num_threads=num_threads)
+            return DryLBM.from_grib(
+                basic_state,
+                truncation=truncation,
+                num_threads=num_threads,
+                warn_subtruncation=False,
+            )
+        return DryLBM.from_netcdf(
+            basic_state,
+            truncation=truncation,
+            num_threads=num_threads,
+            warn_subtruncation=False,
+        )
     return DryLBM(
         truncation=21 if truncation is None else truncation,
         nlev=20 if nlev is None else nlev,

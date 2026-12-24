@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -351,6 +352,14 @@ int openlbm_get_nlev(const OpenLBMHandle* h) { return h ? h->grid.nlev : 0; }
 int openlbm_get_nmodes(const OpenLBMHandle* h) { return h ? h->grid.nmodes : 0; }
 int openlbm_get_state_size(const OpenLBMHandle* h) { return h ? h->grid.state_size : 0; }
 
+int openlbm_is_grid_quadratic(const OpenLBMHandle* h) {
+    if (!h) return 0;
+    const std::int64_t quad_min = 3LL * static_cast<std::int64_t>(h->grid.T) + 1LL;
+    const std::int64_t nlon = static_cast<std::int64_t>(h->grid.nlon);
+    const std::int64_t nlat = static_cast<std::int64_t>(h->grid.nlat);
+    return (nlon >= quad_min && 2LL * nlat >= quad_min) ? 1 : 0;
+}
+
 int openlbm_get_grid(
     const OpenLBMHandle* h,
     double* lat_deg,
@@ -513,6 +522,59 @@ int openlbm_get_basic_state_grid(
     if (T) std::copy(h->bs->T.begin(), h->bs->T.end(), T);
     if (ps) std::copy(h->bs->ps.begin(), h->bs->ps.end(), ps);
     return 0;
+}
+
+int openlbm_truncate_basic_state(OpenLBMHandle* h) {
+    return guard_call(h, [&]() -> int {
+        if (!h->bs) {
+            throw std::runtime_error("truncate_basic_state: basic state not initialized");
+        }
+        if (h->bs->is_rest) {
+            return 0;
+        }
+
+        const auto& g = h->grid;
+        const int K = g.nlev;
+        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+        const std::size_t nm = static_cast<std::size_t>(g.nmodes);
+
+        auto candidate_bs = std::make_unique<openlbm::BasicState>();
+        candidate_bs->allocate(g);
+        candidate_bs->is_rest = false;
+
+        // Project (u, v) onto spectral truncation T via vector spherical harmonics
+        std::vector<double> vor_s(static_cast<std::size_t>(K) * nm);
+        std::vector<double> div_s(static_cast<std::size_t>(K) * nm);
+        h->spec->uv_to_vordiv_3d(h->bs->u.data(), h->bs->v.data(), vor_s.data(), div_s.data());
+        h->spec->vordiv_to_uv_3d(vor_s.data(), div_s.data(), candidate_bs->u.data(), candidate_bs->v.data());
+
+        // Project T onto spectral truncation T
+        std::vector<double> T_s(static_cast<std::size_t>(K) * nm);
+        h->spec->g2s_3d(h->bs->T.data(), T_s.data());
+        h->spec->s2g_3d(T_s.data(), candidate_bs->T.data());
+
+        // Project pi = ln(ps / p_ref) onto spectral truncation T and update ps = p_ref * exp(pi)
+        std::vector<double> pi_s(nm);
+        h->spec->g2s_2d(h->bs->pi.data(), pi_s.data());
+        h->spec->s2g_2d(pi_s.data(), candidate_bs->pi.data());
+        for (std::size_t i = 0; i < n2d; ++i) {
+            const double ps_val = g.p_ref * std::exp(candidate_bs->pi[i]);
+            if (!std::isfinite(ps_val) || ps_val <= 0.0) {
+                throw std::runtime_error(
+                    "truncate_basic_state: truncated surface pressure must be finite and positive"
+                );
+            }
+            candidate_bs->ps[i] = ps_val;
+        }
+
+        auto candidate_op = std::make_unique<openlbm::LinearOperator>(g, *h->spec, h->cfg);
+        compute_basic_state_diagnostics(g, *h->spec, *candidate_bs, *candidate_op);
+
+        // Strong exception safety: commit candidate state and operator atomically.
+        h->bs = std::move(candidate_bs);
+        h->op = std::move(candidate_op);
+        return 0;
+    });
 }
 
 int openlbm_grid_to_spec_2d(const OpenLBMHandle* h, const double* grid, double* spec) {

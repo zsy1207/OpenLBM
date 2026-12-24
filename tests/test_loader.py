@@ -59,7 +59,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_30_functions() -> No
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 30, f"Expected 30 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 32, f"Expected 32 C API declarations, found {len(all_decls)}: {all_decls}"
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )
