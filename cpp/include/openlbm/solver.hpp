@@ -2,6 +2,7 @@
 #define OPENLBM_SOLVER_HPP
 
 #include "openlbm/c_api.hpp"
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
 
@@ -11,7 +12,7 @@ namespace openlbm {
  * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
  * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED (legacy default).
  */
-void solve_gmres(
+OPENLBM_API void solve_gmres(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
@@ -27,7 +28,7 @@ void solve_gmres(
  * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).
  * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED (legacy default).
  */
-void solve_bicgstab(
+OPENLBM_API void solve_bicgstab(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
@@ -42,7 +43,7 @@ void solve_bicgstab(
  * Compute per-equation energy-scaled residuals (vor, div, T, pi) and unscaled
  * Euclidean 2-norm residuals for L(x) + f = 0.
  */
-void compute_residual_diagnostics(
+OPENLBM_API void compute_residual_diagnostics(
     const Grid& grid,
     const LinearOperator& op,
     const double* f_spec,
@@ -56,7 +57,7 @@ void compute_residual_diagnostics(
  * Note: trailing abs_residual and rel_residual in info use the raw (unscaled) Euclidean 2-norm
  * ||L(x) + f||_2 (with f = 0 when f_spec is nullptr, and rel_residual = abs_residual when ||f||_2 == 0).
  */
-void integrate_time(
+OPENLBM_API void integrate_time(
     const Grid& grid,
     const LinearOperator& op,
     const double* x0_spec,
