@@ -159,6 +159,7 @@ jobs:
             src_dir="${tmpdir}/openlbm-${VERSION}"
             test -f "${src_dir}/Makefile"
             test -d "${src_dir}/cpp"
+            test -f "${src_dir}/tests/cpp_grid_validation_test.cpp"
 
             python3 -m venv "${tmpdir}/.venv"
             (
