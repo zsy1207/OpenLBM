@@ -14,6 +14,13 @@
 namespace openlbm {
 
 namespace {
+inline int omp_num_slots() noexcept {
+#ifdef _OPENMP
+    return std::max(1, omp_get_max_threads());
+#else
+    return 1;
+#endif
+}
 
 template <bool DoCurl, bool DoDiv>
 inline void accumulate_curl_div_zonal_parity(
@@ -108,6 +115,23 @@ void SpectralTransform::init_scratch(ThreadScratch& sc) const {
     sc.aB_im.assign(m_nh, 0.0);
     sc.tmp_re.assign(static_cast<std::size_t>(nlon_), 0.0);
     sc.tmp_im.assign(static_cast<std::size_t>(nlon_), 0.0);
+    sc.g_sym.assign(static_cast<std::size_t>(nh_), 0.0);
+    sc.g_asym.assign(static_cast<std::size_t>(nh_), 0.0);
+}
+
+void SpectralTransform::ensure_scratch_capacity(int nthreads) const {
+    if (nthreads < 1) nthreads = 1;
+    const std::size_t target = static_cast<std::size_t>(nthreads);
+    if (target <= scratch_.size()) return;
+    const std::size_t add_count = target - scratch_.size();
+    std::vector<ThreadScratch> extra(add_count);
+    for (std::size_t i = 0; i < add_count; ++i) {
+        init_scratch(extra[i]);
+    }
+    scratch_.reserve(target);
+    for (std::size_t i = 0; i < add_count; ++i) {
+        scratch_.push_back(std::move(extra[i]));
+    }
 }
 
 SpectralTransform::ThreadScratch& SpectralTransform::get_scratch(ThreadScratch& fallback) const {
@@ -594,7 +618,9 @@ void SpectralTransform::g2s_3d(const double* grid_in, double* spec_out) const {
     const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+    const int nthreads = omp_num_slots();
+    ensure_scratch_capacity(nthreads);
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
     for (int k = 0; k < K; ++k) {
         g2s_2d(grid_in + static_cast<std::size_t>(k) * n2d,
                spec_out + static_cast<std::size_t>(k) * nm);
@@ -605,7 +631,9 @@ void SpectralTransform::s2g_3d(const double* spec_in, double* grid_out) const {
     const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+    const int nthreads = omp_num_slots();
+    ensure_scratch_capacity(nthreads);
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
     for (int k = 0; k < K; ++k) {
         s2g_2d(spec_in + static_cast<std::size_t>(k) * nm,
                grid_out + static_cast<std::size_t>(k) * n2d);
@@ -880,7 +908,9 @@ void SpectralTransform::vordiv_to_uv_3d(
     const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+    const int nthreads = omp_num_slots();
+    ensure_scratch_capacity(nthreads);
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
     for (int k = 0; k < K; ++k) {
         vordiv_to_uv_2d(
             vor_spec + static_cast<std::size_t>(k) * nm,
@@ -978,7 +1008,9 @@ void SpectralTransform::uv_to_vordiv_3d(
     const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+    const int nthreads = omp_num_slots();
+    ensure_scratch_capacity(nthreads);
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
     for (int k = 0; k < K; ++k) {
         curl_div_2d(
             u_grid + static_cast<std::size_t>(k) * n2d,
@@ -997,8 +1029,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
     const double* Pe = P_even_.data() + static_cast<std::size_t>(even_offset_[static_cast<std::size_t>(m)]) * nh;
     const double* Po = P_odd_.data() + static_cast<std::size_t>(odd_offset_[static_cast<std::size_t>(m)]) * nh;
 
-    std::vector<double> g_sym(static_cast<std::size_t>(nh));
-    std::vector<double> g_asym(static_cast<std::size_t>(nh));
+    ThreadScratch fallback;
+    ThreadScratch& sc = get_scratch(fallback);
+    double* OPENLBM_RESTRICT g_sym = sc.g_sym.data();
+    double* OPENLBM_RESTRICT g_asym = sc.g_asym.data();
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
         const int js = jh;
@@ -1070,7 +1104,8 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         bytes += sizeof(ThreadScratch)
             + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)
             + vbytes(sc.sB_re) + vbytes(sc.sB_im) + vbytes(sc.aB_re) + vbytes(sc.aB_im)
-            + vbytes(sc.tmp_re) + vbytes(sc.tmp_im);
+            + vbytes(sc.tmp_re) + vbytes(sc.tmp_im)
+            + vbytes(sc.g_sym) + vbytes(sc.g_asym);
     }
     return bytes;
 }
