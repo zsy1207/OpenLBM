@@ -6,6 +6,7 @@ import ctypes
 import ctypes.util
 import os
 import sys
+import sysconfig
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -84,11 +85,22 @@ def find_library() -> Path:
     lib_names = _platform_library_names()
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent.parent
+
+    # Collect package directories (including scikit-build-core editable redirect paths)
+    pkg_dirs: list[Path] = [pkg_dir]
+    pkg_mod = sys.modules.get(__package__ or "openlbm")
+    if pkg_mod is not None and hasattr(pkg_mod, "__path__"):
+        for entry in pkg_mod.__path__:
+            entry_path = Path(entry).resolve()
+            if entry_path not in pkg_dirs:
+                pkg_dirs.append(entry_path)
+
     local_dirs = [
         repo_root / "build",
         repo_root / "build" / "Release",
         repo_root / "build" / "RelWithDebInfo",
-        pkg_dir,
+        repo_root / "build" / "Debug",
+        *pkg_dirs,
         repo_root / "cpp" / "build",
         repo_root / "cpp" / "build" / "Release",
         repo_root / "cpp",
@@ -100,6 +112,18 @@ def find_library() -> Path:
         # In editable installs, prefer the most recently built shared library
         # so a fresh CMake/make build is never shadowed by a stale copy.
         return max(existing_local, key=lambda p: p.stat().st_mtime_ns)
+
+    installed_candidates: list[Path] = []
+    for scheme_key in ("platlib", "purelib"):
+        site_dir = sysconfig.get_path(scheme_key)
+        if site_dir:
+            for name in lib_names:
+                cand = Path(site_dir) / "openlbm" / name
+                if cand not in installed_candidates:
+                    installed_candidates.append(cand)
+    for path in installed_candidates:
+        if path.exists():
+            return path
 
     system_candidates: list[Path] = []
     if sys.platform != "win32":
@@ -114,11 +138,11 @@ def find_library() -> Path:
     found = ctypes.util.find_library("openlbm")
     if found:
         return Path(found)
-    searched = [str(p) for p in (*local_candidates, *system_candidates)]
+    searched = [str(p) for p in (*local_candidates, *installed_candidates, *system_candidates)]
     primary_name = lib_names[0]
     raise FileNotFoundError(
-        f"Could not locate {primary_name}. Build the C++ core "
-        "(e.g. `cmake -S . -B build && cmake --build build --config Release` at the project root) "
+        f"Could not locate {primary_name}. Build/install OpenLBM "
+        "(e.g. `pip install .` or `cmake -S . -B build && cmake --build build --config Release`) "
         f"or set OPENLBM_LIB. Searched: {searched}"
     )
 

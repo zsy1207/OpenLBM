@@ -5,7 +5,7 @@ Guide for contributors and coding agents working in `OpenLBM`.
 ## Repository layout
 
 - `cpp/` — C++20 + OpenMP spectral dynamical core and C ABI (`CMakeLists.txt` builds `libopenlbm.so` on Linux and `openlbm.dll` on Windows; `Makefile` remains available for local Linux builds).
-- `CMakeLists.txt` & `setup.py` — Cross-platform CMake build and setuptools wheel packaging hook.
+- `CMakeLists.txt` & `pyproject.toml` — Cross-platform CMake build and `scikit-build-core` PEP 517 packaging.
 - `python/openlbm/` — Python `DryLBM` API, NetCDF4/xarray/GRIB2 I/O, and `openlbm` CLI.
 - `tests/` — `pytest` verification suite covering spectral, physics, dense-reference, I/O, CLI, and packaging.
 - `.github/workflows/ci.yml` — Unified Linux (`ubuntu-latest`) and Windows (`windows-latest`) CI workflow (`build-and-test` across Python 3.10–3.12 and `build-wheels` via `cibuildwheel` with isolated wheel smoke tests).
@@ -49,7 +49,7 @@ cmake --build build --config Release --parallel
 
 # 2. Install the editable package with test and xarray extras
 #    (on Windows, install '.[dev,xarray,grib]' to include eccodeslib)
-OPENLBM_SKIP_CMAKE_BUILD=1 python -m pip install -e '.[dev,xarray]'
+python -m pip install -e '.[dev,xarray]'
 
 # 3. Verify CLI and package availability
 openlbm --help
@@ -59,10 +59,11 @@ openlbm info -T 7 -L 5
 python -m pytest tests/
 ```
 
-To verify wheel packaging and the isolated out-of-repo smoke test locally:
+To verify sdist and wheel packaging locally:
 
 ```bash
-python -m pip wheel --no-deps --wheel-dir wheelhouse .
+python -m build --sdist --outdir dist
+python -m pip wheel --no-deps --wheel-dir wheelhouse dist/openlbm-*.tar.gz
 ```
 
 ## Important notes for edits

@@ -1,9 +1,18 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.18...3.30)
+
 project(openlbm VERSION 0.1.0 LANGUAGES CXX)
 
-option(OPENLBM_NATIVE_ARCH "Enable -march=native or -mcpu=native for local non-portable builds" OFF)
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
+endif()
 
-find_package(OpenMP)
+option(
+    OPENLBM_NATIVE_ARCH
+    "Enable native host CPU tuning (-march=native or -mcpu=native on GCC/Clang). Leave OFF for portable wheels."
+    OFF
+)
+
+find_package(OpenMP REQUIRED)
 
 add_library(openlbm SHARED
     cpp/src/grid.cpp
@@ -15,41 +24,67 @@ add_library(openlbm SHARED
 
 target_compile_features(openlbm PUBLIC cxx_std_20)
 set_target_properties(openlbm PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
 )
 
-target_include_directories(openlbm PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
+target_include_directories(openlbm
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp/include>
 )
 
-target_compile_definitions(openlbm PRIVATE OPENLBM_EXPORTS)
+target_compile_definitions(openlbm
+    PRIVATE
+        OPENLBM_EXPORTS
+        $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
+        $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
+)
 
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(openlbm PUBLIC OpenMP::OpenMP_CXX)
-endif()
+target_link_libraries(openlbm
+    PRIVATE
+        OpenMP::OpenMP_CXX
+)
 
 if(MSVC)
     target_compile_options(openlbm PRIVATE
-        /O2
-        /W3
-        /fp:fast
+        /W4
+        /fp:contract
     )
-else()
+    if(OPENLBM_NATIVE_ARCH)
+        message(STATUS "OPENLBM_NATIVE_ARCH is ignored for MSVC; pass explicit /arch:* flags via CMAKE_CXX_FLAGS if desired.")
+    endif()
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(openlbm PRIVATE
-        -O3
         -Wall
         -Wextra
         -ffp-contract=fast
         -fno-math-errno
         -fno-trapping-math
-        -fcx-limited-range
+        $<$<CXX_COMPILER_ID:GNU>:-fcx-limited-range>
     )
     if(OPENLBM_NATIVE_ARCH)
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_processor)
+        if(_openlbm_processor MATCHES "^(aarch64|arm64)")
             target_compile_options(openlbm PRIVATE -mcpu=native)
         else()
             target_compile_options(openlbm PRIVATE -march=native)
         endif()
     endif()
+endif()
+
+if(SKBUILD)
+    install(TARGETS openlbm
+        LIBRARY DESTINATION openlbm
+        RUNTIME DESTINATION openlbm
+        ARCHIVE DESTINATION openlbm EXCLUDE_FROM_ALL
+    )
+else()
+    include(GNUInstallDirs)
+    install(TARGETS openlbm
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    )
 endif()
