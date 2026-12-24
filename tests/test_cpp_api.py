@@ -23,158 +23,104 @@ def _resolve_library_path() -> Path:
     return REPO_ROOT / "build" / "libopenlbm.so"
 
 
-def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
-    """Verify downstream C++ translation units can use State, LinearOperator, Grid, and SpectralTransform wrappers."""
+def _find_ctest_binary(target_name: str, build_dir: Path | None = None) -> Path | None:
+    root = build_dir if build_dir is not None else (REPO_ROOT / "build")
+    exe_name = f"{target_name}.exe" if sys.platform == "win32" else target_name
+    candidates = [
+        root / "Release" / exe_name,
+        root / exe_name,
+        root / "RelWithDebInfo" / exe_name,
+        root / "Debug" / exe_name,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _run_cpp_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
     if sys.platform == "win32":
-        pytest.skip("POSIX C++ shared-library linking test is not applicable to MSVC DLLs on Windows")
+        dll_dirs = [
+            str(exe_path.parent),
+            str(REPO_ROOT / "build" / "Release"),
+            str(REPO_ROOT / "build"),
+        ]
+        existing_path = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
+    return subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=30)
+
+
+def _build_ctest_target_with_cmake(target_name: str, tmp_path: Path) -> Path:
+    cmake = shutil.which("cmake")
+    assert cmake is not None, "cmake is required to build C++ tests when prebuilt CTest binaries are absent"
+    build_dir = tmp_path / "cmake_build"
+    cfg = subprocess.run(
+        [cmake, "-S", str(REPO_ROOT), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"],
+        capture_output=True,
+        text=True,
+    )
+    assert cfg.returncode == 0, f"CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
+    bld = subprocess.run(
+        [cmake, "--build", str(build_dir), "--config", "Release", "--target", target_name, "--parallel"],
+        capture_output=True,
+        text=True,
+    )
+    assert bld.returncode == 0, f"CMake build failed for {target_name}:\n{bld.stdout}\n{bld.stderr}"
+    exe_path = _find_ctest_binary(target_name, build_dir=build_dir)
+    assert exe_path is not None, f"Built target '{target_name}' not found under {build_dir}"
+    return exe_path
+
+
+def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
+    """Verify downstream C++ translation units can use State, LinearOperator, Grid, SpectralTransform, and solver APIs."""
+    prebuilt = _find_ctest_binary("cpp_api_compat_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt C++ compatibility test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ API compatibility tests passed." in run.stdout
+
+        prebuilt_static = _find_ctest_binary("cpp_api_compat_test_static")
+        if prebuilt_static is not None:
+            run_static = _run_cpp_binary(prebuilt_static)
+            assert run_static.returncode == 0, (
+                f"Prebuilt static C++ compatibility test binary failed ({prebuilt_static}):\n"
+                f"stderr:\n{run_static.stderr}\n"
+                f"stdout:\n{run_static.stdout}"
+            )
+            assert "All C++ API compatibility tests passed." in run_static.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake("cpp_api_compat_test", tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built C++ compatibility test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ API compatibility tests passed." in run.stdout
+        return
+
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake("cpp_api_compat_test", tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, f"CMake-built C++ test failed:\n{run.stdout}\n{run.stderr}"
+            assert "All C++ API compatibility tests passed." in run.stdout
+            return
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
 
     lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run `make` first."
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
 
-    cpp_src = tmp_path / "downstream_cpp_compat.cpp"
-    exe_path = tmp_path / "downstream_cpp_compat"
-
-    cpp_src.write_text(
-        r"""
-#include <cassert>
-#include <cmath>
-#include <cstddef>
-#include <iostream>
-#include <vector>
-
-#include "openlbm/operator.hpp"
-
-int main() {
-    using namespace openlbm;
-
-    Config cfg = Config::make_default(7, 5);
-    Grid grid = Grid::create(
-        cfg.truncation,
-        cfg.nlat,
-        cfg.nlon,
-        cfg.nlev,
-        cfg.sigma.data(),
-        cfg.radius,
-        cfg.omega,
-        cfg.gravity,
-        cfg.r_gas,
-        cfg.cp,
-        cfg.p_ref
-    );
-
-    SpectralTransform spec(grid);
-
-    BasicState bs;
-    bs.allocate(grid);
-    bs.is_rest = true;
-    bs.T0 = default_temperature_profile(grid.sigma);
-    bs.ps0 = grid.p_ref;
-
-    LinearOperator op(grid, spec, cfg);
-    op.set_basic_state(bs);
-
-    // State and Forcing wrappers + Grid offset helpers
-    State empty_state;
-    assert(empty_state.size() == 0);
-
-    State x(grid);
-    State y(grid);
-    Forcing f(grid);
-    assert(x.size() == static_cast<std::size_t>(grid.state_size));
-    assert(x.memory_bytes() >= x.size() * sizeof(double));
-
-    assert(grid.vor_offset(0) == 0);
-    assert(grid.div_offset(0) == grid.nlev * grid.nmodes);
-    assert(grid.temp_offset(0) == 2 * grid.nlev * grid.nmodes);
-    assert(grid.pi_offset() == 3 * grid.nlev * grid.nmodes);
-
-    assert(x.vor(0) == x.data.data() + grid.vor_offset(0));
-    assert(x.div(0) == x.data.data() + grid.div_offset(0));
-    assert(x.temp(0) == x.data.data() + grid.temp_offset(0));
-    assert(x.pi() == x.data.data() + grid.pi_offset());
-
-    const State& cx = x;
-    assert(cx.vor(0) == cx.data.data() + grid.vor_offset(0));
-    assert(cx.div(0) == cx.data.data() + grid.div_offset(0));
-    assert(cx.temp(0) == cx.data.data() + grid.temp_offset(0));
-    assert(cx.pi() == cx.data.data() + grid.pi_offset());
-
-    // Populate non-trivial perturbation and forcing
-    for (int k = 0; k < grid.nlev; ++k) {
-        x.vor(k)[1] = 1e-6 * (k + 1);
-        x.div(k)[1] = -5e-7 * (k + 1);
-        x.temp(k)[0] = 0.25 * (k + 1);
-        f.temp(k)[1] = 1e-5 * (k + 1);
-    }
-    x.pi()[1] = 1e-4;
-    f.pi()[1] = 2e-5;
-
-    // LinearOperator::apply(const State&, State&) matches raw-pointer apply()
-    op.apply(x, y);
-    std::vector<double> y_raw(static_cast<std::size_t>(grid.state_size), 0.0);
-    op.apply(x.data.data(), y_raw.data());
-    for (std::size_t i = 0; i < y.size(); ++i) {
-        assert(std::abs(y.data[i] - y_raw[i]) <= 1e-15);
-    }
-
-    // LinearOperator::apply_with_forcing(const State&, const State&, State&)
-    State y_forced(grid);
-    op.apply_with_forcing(x, f, y_forced);
-    for (std::size_t i = 0; i < y_forced.size(); ++i) {
-        assert(std::abs(y_forced.data[i] - (y.data[i] + f.data[i])) <= 1e-15);
-    }
-
-    // LinearOperator::apply_preconditioner(const State&, State&) matches raw-pointer overload
-    State z(grid);
-    op.apply_preconditioner(f, z);
-    std::vector<double> z_raw(static_cast<std::size_t>(grid.state_size), 0.0);
-    op.apply_preconditioner(f.data.data(), z_raw.data());
-    for (std::size_t i = 0; i < z.size(); ++i) {
-        assert(std::abs(z.data[i] - z_raw[i]) <= 1e-15);
-    }
-
-    // LinearOperator::hdiff_rate()
-    const auto& hdiff = op.hdiff_rate();
-    assert(hdiff.size() == static_cast<std::size_t>(grid.T + 1));
-    assert(hdiff[0] == 0.0);
-    assert(hdiff[static_cast<std::size_t>(grid.T)] > 0.0);
-
-    // State::zero()
-    y.zero();
-    for (double val : y.data) {
-        assert(val == 0.0);
-    }
-
-    // SpectralTransform::uv_to_vordiv_2d matches curl_div_2d
-    const std::size_t ngrid2d = static_cast<std::size_t>(grid.nlat) * grid.nlon;
-    std::vector<double> u_grid(ngrid2d, 0.0);
-    std::vector<double> v_grid(ngrid2d, 0.0);
-    for (int j = 0; j < grid.nlat; ++j) {
-        for (int i = 0; i < grid.nlon; ++i) {
-            const std::size_t idx = static_cast<std::size_t>(j) * grid.nlon + i;
-            u_grid[idx] = std::cos(grid.lat_rad[j]) * std::cos(grid.lon_rad[i]);
-            v_grid[idx] = std::cos(grid.lat_rad[j]) * std::sin(2.0 * grid.lon_rad[i]);
-        }
-    }
-    std::vector<double> vor1(static_cast<std::size_t>(grid.nmodes), 0.0);
-    std::vector<double> div1(static_cast<std::size_t>(grid.nmodes), 0.0);
-    std::vector<double> vor2(static_cast<std::size_t>(grid.nmodes), 0.0);
-    std::vector<double> div2(static_cast<std::size_t>(grid.nmodes), 0.0);
-    spec.uv_to_vordiv_2d(u_grid.data(), v_grid.data(), vor1.data(), div1.data());
-    spec.curl_div_2d(u_grid.data(), v_grid.data(), vor2.data(), div2.data());
-    for (std::size_t i = 0; i < vor1.size(); ++i) {
-        assert(std::abs(vor1[i] - vor2[i]) <= 1e-15);
-        assert(std::abs(div1[i] - div2[i]) <= 1e-15);
-    }
-
-    return 0;
-}
-""",
-        encoding="utf-8",
-    )
+    cpp_src = REPO_ROOT / "tests" / "cpp_api_compat_test.cpp"
+    exe_path = tmp_path / "cpp_api_compat_test"
 
     compile_cmd = [
         cxx,
@@ -198,9 +144,10 @@ int main() {
         f"stdout:\n{comp.stdout}"
     )
 
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True)
+    run = _run_cpp_binary(exe_path)
     assert run.returncode == 0, (
         f"Downstream C++ compatibility test binary failed:\n"
         f"stderr:\n{run.stderr}\n"
         f"stdout:\n{run.stdout}"
     )
+    assert "All C++ API compatibility tests passed." in run.stdout

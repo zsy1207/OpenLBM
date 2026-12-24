@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 
 namespace openlbm {
@@ -33,10 +34,10 @@ struct Config {
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
 
-    void populate_default_damping();
-    static Config make_default(int truncation, int nlev);
-    static void apply_experimental_weak_ft_damping(Config& cfg);
-    static Config make_experimental_weak_ft(int truncation, int nlev);
+    OPENLBM_API void populate_default_damping();
+    OPENLBM_API static Config make_default(int truncation, int nlev);
+    OPENLBM_API static void apply_experimental_weak_ft_damping(Config& cfg);
+    OPENLBM_API static Config make_experimental_weak_ft(int truncation, int nlev);
 };
 
 /**
@@ -48,7 +49,7 @@ struct Config {
  * stratospheric sponge). This is an experimental profile and does not claim
  * equivalence with Watanabe & Kimoto (2000, QJRMS Appendix B).
  */
-void fill_experimental_weak_ft_damping_profiles(
+OPENLBM_API void fill_experimental_weak_ft_damping_profiles(
     const std::vector<double>& sigma,
     std::vector<double>& rayleigh_vor,
     std::vector<double>& rayleigh_div,
@@ -129,8 +130,8 @@ struct BasicState {
     std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
     std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
 
-    void allocate(const Grid& g);
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API void allocate(const Grid& g);
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 };
 
 }  // namespace openlbm
