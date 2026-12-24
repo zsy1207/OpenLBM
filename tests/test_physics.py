@@ -13,6 +13,11 @@ Covers:
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
+import platform
+import struct
+
 import numpy as np
 import pytest
 
@@ -385,3 +390,72 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def _read_fp_control_register() -> int | None:
+    """Read caller MXCSR control bits (x86_64) or FPCR (AArch64) via glibc fegetenv."""
+    if platform.system() != "Linux":
+        return None
+    libm_name = ctypes.util.find_library("m") or "libm.so.6"
+    try:
+        libm = ctypes.CDLL(libm_name)
+    except OSError:
+        return None
+    buf = ctypes.create_string_buffer(64)
+    if libm.fegetenv(buf) != 0:
+        return None
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        # glibc x86_64 fenv_t stores __mxcsr (uint32) at byte offset 28;
+        # mask out sticky exception status bits [5:0] to compare control bits (incl. FTZ/DAZ).
+        mxcsr = struct.unpack_from("<I", buf.raw, 28)[0]
+        return mxcsr & ~0x3F
+    if arch in ("aarch64", "arm64"):
+        # glibc aarch64 fenv_t stores __fpcr (uint32) at byte offset 0 (bit 24 = FZ).
+        return struct.unpack_from("<I", buf.raw, 0)[0]
+    return None
+
+
+def test_3d_basic_state_preserves_caller_fp_state_and_parity() -> None:
+    """Verify 3D Schur LU FTZ/DAZ guard preserves caller MXCSR/FPCR and GMRES parity."""
+    fp_before = _read_fp_control_register()
+
+    # Subnormal inputs must remain non-zero in caller NumPy arithmetic before and after
+    sub_f32 = np.float32(1e-40)
+    sub_f64 = np.float64(1e-315)
+    assert float(sub_f32 * np.float32(1.0)) != 0.0
+    assert float(sub_f64 * np.float64(1.0)) != 0.0
+
+    with DryLBM(truncation=21, nlev=20, num_threads=4) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+
+        fp_after_setup = _read_fp_control_register()
+        if fp_before is not None:
+            assert fp_after_setup == fp_before, (
+                f"Caller FP control register mutated by set_basic_state: "
+                f"{hex(fp_before)} -> {hex(fp_after_setup)}"
+            )
+        assert float(sub_f32 * np.float32(1.0)) != 0.0
+        assert float(sub_f64 * np.float64(1.0)) != 0.0
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+
+        fp_after_solve = _read_fp_control_register()
+        if fp_before is not None:
+            assert fp_after_solve == fp_before, (
+                f"Caller FP control register mutated by solve_steady_spec: "
+                f"{hex(fp_before)} -> {hex(fp_after_solve)}"
+            )
+        assert float(sub_f32 * np.float32(1.0)) != 0.0
+        assert float(sub_f64 * np.float64(1.0)) != 0.0
+
+        assert info.converged, f"T21L20 3D GMRES did not converge: {info}"
+        assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-8, f"T21L20 3D true residual too high: {true_res:.3e}"
+

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
@@ -9,9 +10,47 @@
 #include <omp.h>
 #endif
 
+#if defined(__SSE__) || defined(__x86_64__)
+#include <pmmintrin.h>
+#include <xmmintrin.h>
+#endif
+
 namespace openlbm {
 
 namespace {
+
+struct ScopedFlushDenormals {
+    ScopedFlushDenormals() noexcept {
+#if defined(__SSE__) || defined(__x86_64__)
+        prev_mxcsr_ = _mm_getcsr();
+        _mm_setcsr(prev_mxcsr_ | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON);
+#elif defined(__aarch64__)
+        std::uint64_t fpcr = 0;
+        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+        prev_fpcr_ = fpcr;
+        const std::uint64_t next_fpcr = fpcr | (1ULL << 24);
+        asm volatile("msr fpcr, %0" : : "r"(next_fpcr));
+#endif
+    }
+
+    ~ScopedFlushDenormals() noexcept {
+#if defined(__SSE__) || defined(__x86_64__)
+        _mm_setcsr(prev_mxcsr_);
+#elif defined(__aarch64__)
+        asm volatile("msr fpcr, %0" : : "r"(prev_fpcr_));
+#endif
+    }
+
+    ScopedFlushDenormals(const ScopedFlushDenormals&) = delete;
+    ScopedFlushDenormals& operator=(const ScopedFlushDenormals&) = delete;
+
+private:
+#if defined(__SSE__) || defined(__x86_64__)
+    unsigned int prev_mxcsr_ = 0;
+#elif defined(__aarch64__)
+    std::uint64_t prev_fpcr_ = 0;
+#endif
+};
 
 inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
@@ -335,6 +374,7 @@ void LinearOperator::lu_solve_cplx(
 }
 
 void LinearOperator::lu_factor_cfloat(int n, cfloat* A, int* piv) {
+    const ScopedFlushDenormals flush_denormals;
     for (int i = 0; i < n; ++i) piv[i] = i;
     for (int k = 0; k < n; ++k) {
         int p = k;
@@ -376,6 +416,7 @@ void LinearOperator::lu_solve_cfloat(
     int n, const cfloat* __restrict__ LU, const int* __restrict__ piv,
     cfloat* __restrict__ b, cfloat* __restrict__ x
 ) {
+    const ScopedFlushDenormals flush_denormals;
     for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
     for (int i = 0; i < n; ++i) {
         cfloat sum = x[i];
