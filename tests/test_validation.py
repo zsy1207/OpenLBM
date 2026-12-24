@@ -12,7 +12,7 @@ import pytest
 
 from conftest import make_gill_heating, make_zonal_basic_state
 from openlbm import DryLBM, SolverType, TimeScheme
-from openlbm.core import OpenLBMConfig, get_lib
+from openlbm.core import OpenLBMConfig, OpenLBMSolveInfo, get_lib
 from openlbm.io import write_netcdf
 
 NON_FINITE_FLOATS = [float("nan"), float("inf"), float("-inf")]
@@ -61,18 +61,49 @@ def test_c_api_create_allows_zero_omega() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("param", ["hdiff_efold_sec", "pi_damping"])
-@pytest.mark.parametrize("bad_val", NEGATIVE_OR_NON_FINITE)
-def test_drylbm_and_c_api_reject_invalid_scalar_damping(param: str, bad_val: float) -> None:
+@pytest.mark.parametrize("bad_val", NON_FINITE_FLOATS)
+def test_drylbm_and_c_api_reject_non_finite_hdiff_efold_sec(bad_val: float) -> None:
     with pytest.raises(ValueError):
-        DryLBM(truncation=4, nlev=2, **{param: bad_val})
+        DryLBM(truncation=4, nlev=2, hdiff_efold_sec=bad_val)
 
     lib = get_lib().lib
     cfg = OpenLBMConfig()
     lib.openlbm_default_config(ctypes.byref(cfg), 4, 2)
-    setattr(cfg, param, bad_val)
+    cfg.hdiff_efold_sec = bad_val
     handle = lib.openlbm_create(ctypes.byref(cfg))
-    assert not handle, f"C ABI openlbm_create must reject {param}={bad_val!r}"
+    assert not handle, f"C ABI openlbm_create must reject hdiff_efold_sec={bad_val!r}"
+
+
+@pytest.mark.parametrize("sentinel", [0.0, -1.0])
+def test_v01_compat_hdiff_efold_sec_sentinel_disables_hdiff(sentinel: float) -> None:
+    """v0.1 C header promises hdiff_efold_sec <= 0 disables hyper-diffusion."""
+    lib = get_lib().lib
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 4, 2)
+    cfg.hdiff_efold_sec = sentinel
+    handle = lib.openlbm_create(ctypes.byref(cfg))
+    assert handle, f"C ABI openlbm_create must accept hdiff_efold_sec={sentinel!r}"
+    lib.openlbm_destroy(handle)
+
+    with (
+        DryLBM(truncation=4, nlev=2, hdiff_efold_sec=0.0) as ref,
+        DryLBM(truncation=4, nlev=2, hdiff_efold_sec=sentinel) as model,
+    ):
+        x = np.linspace(-1e-5, 1e-5, ref.state_size, dtype=np.float64)
+        np.testing.assert_array_equal(model.apply_operator(x), ref.apply_operator(x))
+
+
+@pytest.mark.parametrize("bad_val", NEGATIVE_OR_NON_FINITE)
+def test_drylbm_and_c_api_reject_invalid_pi_damping(bad_val: float) -> None:
+    with pytest.raises(ValueError):
+        DryLBM(truncation=4, nlev=2, pi_damping=bad_val)
+
+    lib = get_lib().lib
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 4, 2)
+    cfg.pi_damping = bad_val
+    handle = lib.openlbm_create(ctypes.byref(cfg))
+    assert not handle, f"C ABI openlbm_create must reject pi_damping={bad_val!r}"
 
 
 @pytest.mark.parametrize("param", ["rayleigh_vor", "rayleigh_div", "newtonian_T"])
@@ -112,8 +143,8 @@ def test_drylbm_allows_zero_damping_values() -> None:
 
 
 @pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
-@pytest.mark.parametrize("bad_tol", NON_POSITIVE_OR_NON_FINITE)
-def test_solve_steady_rejects_invalid_tol(solver: SolverType, bad_tol: float) -> None:
+@pytest.mark.parametrize("bad_tol", NON_FINITE_FLOATS)
+def test_solve_steady_rejects_non_finite_tol(solver: SolverType, bad_tol: float) -> None:
     with DryLBM(truncation=4, nlev=2) as model:
         f_spec = np.zeros(model.state_size, dtype=np.float64)
         f_spec[0] = 1e-6
@@ -123,6 +154,48 @@ def test_solve_steady_rejects_invalid_tol(solver: SolverType, bad_tol: float) ->
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
         with pytest.raises(RuntimeError, match="tol"):
             model.solve_steady(forcing_T=Q, tol=bad_tol, max_iter=5, solver=solver)
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+@pytest.mark.parametrize("sentinel_tol", [0.0, -1.0])
+def test_v01_compat_solve_steady_tol_sentinel_defaults_to_1e8(
+    solver: SolverType, sentinel_tol: float
+) -> None:
+    """v0.1 C header promises tol <= 0 defaults to 1e-8 for both GMRES and BiCGSTAB."""
+    lib = get_lib().lib
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 4, 2)
+    handle = lib.openlbm_create(ctypes.byref(cfg))
+    assert handle
+    try:
+        state_size = lib.openlbm_get_state_size(handle)
+        f_spec = np.zeros(state_size, dtype=np.float64)
+        f_spec[0] = 1e-6
+        x_spec = np.empty(state_size, dtype=np.float64)
+        c_info = OpenLBMSolveInfo()
+        rc = lib.openlbm_solve_steady_spec(
+            handle,
+            f_spec.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            x_spec.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sentinel_tol,
+            200,
+            30,
+            int(solver),
+            ctypes.byref(c_info),
+        )
+        assert rc == 0, f"Expected rc == 0 for tol={sentinel_tol!r}, solver={solver}"
+        assert c_info.converged == 1
+        assert c_info.rel_residual <= 1e-8
+    finally:
+        lib.openlbm_destroy(handle)
+
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        ref = model.solve_steady(forcing_T=Q, tol=1e-8, max_iter=200, solver=solver)
+        res = model.solve_steady(forcing_T=Q, tol=sentinel_tol, max_iter=200, solver=solver)
+        assert res["info"].converged
+        assert res["info"].rel_residual <= 1e-8
+        np.testing.assert_array_equal(res["T"], ref["T"])
 
 
 @pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
@@ -181,8 +254,8 @@ def test_set_basic_state_rejects_non_finite_3d_fields(field: str, bad_val: float
             model.set_basic_state(**bs)
 
 
-@pytest.mark.parametrize("bad_ps0", NEGATIVE_OR_NON_FINITE)
-def test_set_basic_state_rest_rejects_invalid_ps0(bad_ps0: float) -> None:
+@pytest.mark.parametrize("bad_ps0", NON_FINITE_FLOATS)
+def test_set_basic_state_rest_rejects_non_finite_ps0(bad_ps0: float) -> None:
     with DryLBM(truncation=4, nlev=2) as model:
         with pytest.raises(RuntimeError, match="ps0"):
             model.set_basic_state_rest(ps0=bad_ps0)
@@ -195,9 +268,22 @@ def test_set_basic_state_rest_rejects_non_finite_T0(bad_t: float) -> None:
             model.set_basic_state_rest(T0_profile=np.array([280.0, bad_t], dtype=np.float64))
 
 
-def test_set_basic_state_rest_allows_zero_ps0_default() -> None:
+@pytest.mark.parametrize("sentinel_ps0", [0.0, -1.0])
+def test_v01_compat_set_basic_state_rest_ps0_sentinel_uses_p_ref(sentinel_ps0: float) -> None:
+    """v0.1 C header promises ps0 <= 0 uses cfg.p_ref."""
+    lib = get_lib().lib
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 4, 2)
+    handle = lib.openlbm_create(ctypes.byref(cfg))
+    assert handle
+    try:
+        rc = lib.openlbm_set_basic_state_rest(handle, None, sentinel_ps0)
+        assert rc == 0, f"Expected rc == 0 for ps0={sentinel_ps0!r}"
+    finally:
+        lib.openlbm_destroy(handle)
+
     with DryLBM(truncation=4, nlev=2) as model:
-        model.set_basic_state_rest(ps0=0.0)
+        model.set_basic_state_rest(ps0=sentinel_ps0)
         bs = model.get_basic_state()
         np.testing.assert_allclose(bs["ps"], 100000.0)
 

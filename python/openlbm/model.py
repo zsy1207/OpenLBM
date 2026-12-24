@@ -120,8 +120,8 @@ class DryLBM:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
             val = float(hdiff_efold_sec)
-            if not math.isfinite(val) or val < 0.0:
-                raise ValueError(f"hdiff_efold_sec must be finite and >= 0, got {hdiff_efold_sec!r}")
+            if not math.isfinite(val):
+                raise ValueError(f"hdiff_efold_sec must be finite, got {hdiff_efold_sec!r}")
             cfg.hdiff_efold_sec = val
         if rayleigh_vor is not None:
             a, p = _as_c_double(rayleigh_vor, (nlev,))

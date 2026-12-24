@@ -35,7 +35,9 @@ LinearOperator::LinearOperator(
             throw std::invalid_argument(std::string(name) + " must be finite and >= 0");
         }
     };
-    validate_nonneg_finite(cfg_.hdiff_efold_sec, "hdiff_efold_sec");
+    if (!std::isfinite(cfg_.hdiff_efold_sec)) {
+        throw std::invalid_argument("hdiff_efold_sec must be finite");
+    }
     validate_nonneg_finite(cfg_.pi_damping, "pi_damping");
     for (double v : cfg_.rayleigh_vor) validate_nonneg_finite(v, "rayleigh_vor");
     for (double v : cfg_.rayleigh_div) validate_nonneg_finite(v, "rayleigh_div");

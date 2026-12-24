@@ -303,8 +303,8 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
     clear_err(h);
     try {
         const auto& g = h->grid;
-        if (!std::isfinite(ps0) || ps0 < 0.0) {
-            throw std::invalid_argument("set_basic_state_rest: ps0 must be finite and >= 0");
+        if (!std::isfinite(ps0)) {
+            throw std::invalid_argument("set_basic_state_rest: ps0 must be finite");
         }
         if (T0_profile) {
             for (int k = 0; k < g.nlev; ++k) {
