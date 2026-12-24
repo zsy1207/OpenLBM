@@ -385,3 +385,41 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_preconditioner_memory_and_convergence_t42l20() -> None:
+    """Verify capped Schur cutoff + compact BTD memory footprint and GMRES convergence at T42L20."""
+    mib = 1024 * 1024
+    with DryLBM(truncation=42, nlev=20) as model:
+        model.set_basic_state_rest()
+        mem_rest = model.memory_bytes
+
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+        mem_nonrest = model.memory_bytes
+
+        # Uncapped m_schur=T at T42L20 exceeds ~140 MiB total handle memory;
+        # capped m_schur=10 with compact BTD stays well under 115 MiB.
+        assert mem_nonrest > mem_rest
+        assert mem_nonrest < 115 * mib, (
+            f"T42L20 non-resting memory_bytes too large: {mem_nonrest / mib:.2f} MiB (expected < 115 MiB)"
+        )
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+        assert info.converged, f"T42L20 non-resting GMRES did not converge: {info}"
+        assert info.rel_residual < 1e-8, f"T42L20 reported residual too high: {info.rel_residual:.3e}"
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-8, f"T42L20 true residual too high: {true_res:.3e}"
+
+        # Switching back to resting state should release Schur and zonal preconditioner buffers
+        model.set_basic_state_rest()
+        mem_rest_after = model.memory_bytes
+        assert mem_rest_after < mem_nonrest - 50 * mib, (
+            f"T42L20 resting memory_bytes did not shrink as expected: "
+            f"{mem_nonrest / mib:.2f} MiB -> {mem_rest_after / mib:.2f} MiB"
+        )
+

@@ -107,17 +107,25 @@ private:
     mutable std::vector<int> imex_piv_;     // [(T + 1) * gw_dim]
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
-    // For each complex mode cidx = (m, n) with n >= 1:
+    // Stored compactly only for modes that use the Thomas solver:
+    //   m = 0 (n = 1..T) and m > m_schur_ (n = m..T).
+    // For each compact mode index bidx = btd_idx(m, n):
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
-    //   btd_lu_[cidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
-    //   btd_piv_[cidx * blk_dim]:          pivot indices
-    //   btd_sub_[cidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
-    //   btd_sup_[cidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    //   btd_lu_[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
+    //   btd_piv_[bidx * blk_dim]:          pivot indices
+    //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
+    //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
     int blk_dim_ = 0;  // nlev + 1
+    std::vector<int> btd_m_offset_;  // length T + 1; -1 for 1 <= m <= m_schur_
     std::vector<cdouble> btd_lu_;
     std::vector<int> btd_piv_;
     std::vector<cdouble> btd_sub_;
     std::vector<cdouble> btd_sup_;
+
+    inline int btd_idx(int m, int n) const noexcept {
+        const int n_min = (m == 0) ? 1 : m;
+        return btd_m_offset_[static_cast<std::size_t>(m)] + (n - n_min);
+    }
 
     // Zonal-mean advection + beta* block preconditioner for non-resting basic states (m >= 1):
     // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores LU of Nm x Nm complex matrices
@@ -132,12 +140,13 @@ private:
     // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
     std::vector<double> CTv_im_;
 
-    // Exact (D, pi) Schur-complement LU in complex<float> for low zonal wavenumbers m = 1..m_schur_
-    // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
+    // Exact (D, pi) Schur-complement LU in complex<float> for low planetary wavenumbers
+    // m = 1..m_schur_ (capped at std::min(T, 10) for non-resting basic states; 0 for resting).
     using cfloat = std::complex<float>;
+    static constexpr int kMaxSchurM = 10;
     int m_schur_ = 0;
-    std::vector<std::size_t> schur_mat_offset_;  // length T + 2 (in units of cfloat, per m)
-    std::vector<std::size_t> schur_piv_offset_;  // length T + 2 (in units of int, per m)
+    std::vector<std::size_t> schur_mat_offset_;  // length m_schur_ + 2 (in units of cfloat, per m)
+    std::vector<std::size_t> schur_piv_offset_;  // length m_schur_ + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
 
@@ -153,7 +162,29 @@ private:
     };
     mutable ApplyWorkspace ws_;
 
+    // Preallocated per-thread scratch workspace for apply_preconditioner()
+    // (zero heap allocations inside #pragma omp parallel after initialization)
+    struct PrecondThreadWorkspace {
+        std::vector<cdouble> y_chain;
+        std::vector<cdouble> tmp_x;
+        std::vector<cdouble> rhs;
+        std::vector<int> n_list;
+        std::vector<cdouble> v0;
+        std::vector<cdouble> t0;
+        std::vector<cdouble> z_tmp;
+        std::vector<cfloat> srhs;
+        std::vector<cfloat> stmp;
+    };
+    struct PrecondWorkspace {
+        std::vector<PrecondThreadWorkspace> threads;
+        bool allocated = false;
+        bool with_zonal = false;
+        bool with_schur = false;
+    };
+    mutable PrecondWorkspace precond_ws_;
+
     void ensure_apply_workspace() const;
+    void ensure_precond_workspace() const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;
