@@ -9,6 +9,7 @@ Guide for contributors and coding agents working in `OpenLBM`.
 - `python/openlbm/` — Python `DryLBM` API, NetCDF4/xarray/GRIB2 I/O, and `openlbm` CLI.
 - `tests/` — `pytest` verification suite covering spectral, physics, dense-reference, I/O, CLI, and packaging.
 - `.github/workflows/ci.yml` — Unified Linux (`ubuntu-latest`) and Windows (`windows-latest`) CI workflow (`build-and-test` across Python 3.10–3.12 and `build-wheels` via `cibuildwheel` with isolated wheel smoke tests).
+- `.github/workflows/release.yml` — Tagged release (`v*.*.*`) and `workflow_dispatch` dry-run pipeline that verifies version parity, builds and smoke-tests both source tarballs and cross-platform wheels (`ubuntu-latest` `manylinux_2_28` and `windows-latest` 64-bit via `cibuildwheel`), generates a unified `SHA256SUMS.txt` and SLSA build provenance attestations, and publishes all assets to GitHub Releases.
 
 ## Prerequisites
 
@@ -58,7 +59,7 @@ openlbm info -T 7 -L 5
 python -m pytest tests/
 ```
 
-To verify sdist and wheel packaging locally:
+To verify sdist and wheel packaging locally (matching `.github/workflows/ci.yml` and `.github/workflows/release.yml`):
 
 ```bash
 python -m build --sdist --outdir dist
