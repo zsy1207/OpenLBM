@@ -45,7 +45,18 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
     const int nlon = g.nlon;
     const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
 
-    // Global area-weighted mean T0(k) and solid-body omega_bar(k)
+    // Global area-weighted mean T0(k), ps0, and solid-body omega_bar(k)
+    double ps_sum = 0.0;
+    for (int j = 0; j < nlat; ++j) {
+        const double w = g.weights[j] / (2.0 * nlon);
+        for (int i = 0; i < nlon; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+            ps_sum += w * bs.ps[idx];
+            bs.pi[idx] = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+        }
+    }
+    bs.ps0 = ps_sum;
+
     for (int k = 0; k < K; ++k) {
         double t_sum = 0.0;
         double num = 0.0;
@@ -69,9 +80,11 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
     }
 
     if (bs.is_rest) {
+        std::fill(bs.vor.begin(), bs.vor.end(), 0.0);
         std::fill(bs.div.begin(), bs.div.end(), 0.0);
         std::fill(bs.dpi_dx.begin(), bs.dpi_dx.end(), 0.0);
         std::fill(bs.dpi_dy.begin(), bs.dpi_dy.end(), 0.0);
+        std::fill(bs.v_dot_grad_pi.begin(), bs.v_dot_grad_pi.end(), 0.0);
         std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
         std::fill(bs.omega_over_p.begin(), bs.omega_over_p.end(), 0.0);
         for (int k = 0; k < K; ++k) {
@@ -90,7 +103,7 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
     std::vector<double> vor_s(static_cast<std::size_t>(K) * g.nmodes);
     std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
     h->spec->uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
-    h->spec->s2g_3d(vor_s.data(), bs.abs_vor.data());
+    h->spec->s2g_3d(vor_s.data(), bs.vor.data());
     h->spec->s2g_3d(div_s.data(), bs.div.data());
 
     for (int k = 0; k < K; ++k) {
@@ -98,23 +111,18 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
             const double f = g.coriolis[j];
             for (int i = 0; i < nlon; ++i) {
                 const std::size_t gidx = static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * nlon + i;
-                bs.abs_vor[gidx] = f + bs.abs_vor[gidx];
+                bs.abs_vor[gidx] = f + bs.vor[gidx];
             }
         }
     }
 
-    std::vector<double> pi_g(n2d);
-    for (std::size_t idx = 0; idx < n2d; ++idx) {
-        pi_g[idx] = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
-    }
     std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
-    h->spec->g2s_2d(pi_g.data(), pi_s.data());
+    h->spec->g2s_2d(bs.pi.data(), pi_s.data());
     h->spec->grad_2d(pi_s.data(), bs.dpi_dx.data(), bs.dpi_dy.data());
 
     // Column-wise v_dot_grad_pi, sigdot_half_tb, omega_over_p
     std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
     std::vector<double> DA(static_cast<std::size_t>(K));
-    std::vector<double> v_dot_grad_pi(static_cast<std::size_t>(K));
     for (std::size_t idx = 0; idx < n2d; ++idx) {
         const double dpx = bs.dpi_dx[idx];
         const double dpy = bs.dpi_dy[idx];
@@ -122,7 +130,7 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
         for (int k = 0; k < K; ++k) {
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
             const double a = bs.u[gidx] * dpx + bs.v[gidx] * dpy;
-            v_dot_grad_pi[k] = a;
+            bs.v_dot_grad_pi[gidx] = a;
             DA[k] = bs.div[gidx] + a;
             S += g.dsigma[k] * DA[k];
         }
@@ -138,7 +146,7 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
             double wsum = 0.0;
             for (int l = 0; l < K; ++l) wsum += Wk[l] * DA[l];
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
-            bs.omega_over_p[gidx] = v_dot_grad_pi[k] - wsum;
+            bs.omega_over_p[gidx] = bs.v_dot_grad_pi[gidx] - wsum;
         }
     }
 

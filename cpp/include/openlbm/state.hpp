@@ -79,16 +79,20 @@ struct BasicState {
 
     // Reference horizontally uniform profiles (global area-weighted mean of basic state)
     std::vector<double> T0;        // [nlev] reference temperature T0(sigma) [K]
+    std::vector<double> dT0_dsig;  // [nlev] vertical static stability term (unused directly if explicit)
     std::vector<double> omega_bar; // [nlev] global-mean solid-body angular velocity [s^-1]
+    double ps0 = 100000.0;         // Global-mean surface pressure [Pa]
 
     // Grid-space basic state fields (SoA, C-contiguous)
     std::vector<double> u;         // [nlev * nlat * nlon] zonal wind [m s^-1]
     std::vector<double> v;         // [nlev * nlat * nlon] meridional wind [m s^-1]
+    std::vector<double> vor;       // [nlev * nlat * nlon] relative vorticity [s^-1]
     std::vector<double> abs_vor;   // [nlev * nlat * nlon] absolute vorticity f + vor_bar [s^-1]
     std::vector<double> div;       // [nlev * nlat * nlon] divergence [s^-1]
     std::vector<double> T;         // [nlev * nlat * nlon] temperature [K]
     std::vector<double> T_anom;    // [nlev * nlat * nlon] T_bar - T0(sigma) [K]
     std::vector<double> ps;        // [nlat * nlon] surface pressure [Pa]
+    std::vector<double> pi;        // [nlat * nlon] ln(ps / p_ref)
 
     // Horizontal gradients of pi_bar = ln(ps_bar / p_ref) on the sphere:
     //   dpi_dx = (1 / (a cos phi)) d(pi_bar)/d(lambda)
@@ -97,8 +101,11 @@ struct BasicState {
     std::vector<double> dpi_dy;    // [nlat * nlon] [m^-1]
 
     // Precomputed basic-state advective diagnostics:
+    //   v_dot_grad_pi[k, j, i] = u_bar * dpi_dx + v_bar * dpi_dy
     //   sigdot_half_tb[(nlev+1), j, i]: basic-state vertical sigma velocity on canonical half-levels
     //   omega_over_p[k, j, i]: basic-state (omega / p)_bar [s^-1]
+    //   d_u_dsig, d_v_dsig, d_T_dsig on canonical half-levels (jumps between adjacent levels)
+    std::vector<double> v_dot_grad_pi;    // [nlev * nlat * nlon]
     std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
     std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
 
