@@ -303,7 +303,6 @@ private:
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
     void pack_basic_state();
-    void apply_rest(const double* x, double* y) const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;

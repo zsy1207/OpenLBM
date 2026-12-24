@@ -2613,7 +2613,10 @@ void SpectralTransform::curl_div_batch(
     std::size_t grid_stride
 ) const {
     if (nlev <= 0 || (!curl_spec && !div_spec)) return;
-    if (nlev == 1) {
+    // A worker may own just one level of a multi-level field. Keep the
+    // batched P and H reductions in that case, so changing the OpenMP
+    // team size does not change their summation order.
+    if (nlev == 1 && grid_.nlev == 1) {
         curl_div_2d(A_grid, B_grid, curl_spec, div_spec);
         return;
     }
@@ -2635,10 +2638,6 @@ void SpectralTransform::curl_div_batch_impl(
     ThreadScratch& sc
 ) const noexcept {
     if (nlev <= 0 || (!curl_spec && !div_spec)) return;
-    if (nlev == 1) {
-        curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, sc);
-        return;
-    }
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);

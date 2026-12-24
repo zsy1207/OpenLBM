@@ -254,6 +254,8 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 openlbm convert response.nc response.grib2
 ```
 
+If integration produces a non-finite state, residual, or output field, `openlbm integrate` exits with status 2 before writing the output. Any existing output file is preserved. Try reducing `--dt`.
+
 ### Residual Norms, Migration & Stored Metadata
 
 - **New Python & CLI default (`energy_scaled`)**: Changed from v0.1's unscaled Euclidean 2-norm, `DryLBM.solve_steady`, `DryLBM.solve_steady_spec`, and `openlbm solve` now default to `residual_norm="energy_scaled"` (`ResidualNorm.ENERGY_SCALED`). Convergence against `--tol`/`tol` is gated on the orientation-independent physical energy-scaled residual $\|D_L(L x + f)\|_2 / \|D_L f\|_2$ (balancing vorticity/divergence, temperature, and surface-pressure equations in dimensionless energy units, with $c_{\text{ref}} = \sqrt{R\,T_{\text{ref}}(\sigma_{\max})}$ evaluated at the lowest / largest-$\sigma$ model level). Both physical (`L(x) + f`) and gauge-pinned (`L_pinned(x) + f`) residuals are scaled consistently in the selected norm, while `converged` requires the physical residual to satisfy `tol`.
@@ -283,13 +285,24 @@ openlbm convert response.nc response.grib2
 # Run full verification suite (spectral, physics, dense match, I/O, CLI, packaging)
 python -m pytest tests/
 
-# Run full benchmark suite and regenerate benchmarks/results.json
-python3 benchmarks/benchmark_openlbm.py --json-out benchmarks/results.json
+# Run the full benchmark suite and keep the historical measurements intact
+python3 benchmarks/benchmark_openlbm.py --json-out build/benchmark.json
+```
+
+The benchmark explicitly selects `residual_norm="unscaled"` for comparability with the dense Euclidean residual. The steady solver reports two residuals when the uniform log-pressure mode is undamped. Use `info.converged` and `info.rel_residual` to check the physical equations. The `pinned_*` fields describe the auxiliary system with a constraint on the mean mode. The dense T7L5 reference uses the same constraint for factorization and restores the physical matrix for the residual check.
+
+The synthetic 3D flow can leave a nonzero global-mean pressure tendency even after the constrained solve converges. The full driver now uses explicit `pi_damping=1e-6` s⁻¹ for **all pressure modes in the 3D cases only**, including time integration. This changes those benchmark equations. The model default remains zero. Each run records the damping and both steady residuals. To inspect the undamped case separately, run
+
+```bash
+python3 benchmarks/benchmark_openlbm.py --worker --case-name T21L20_3d_undamped \
+  --basic-state 3d --truncation 21 --nlev 20 --pi-damping 0 --integrate-steps 0
 ```
 
 ---
 
-## Benchmark report: measured OpenLBM runs and a projected dense baseline
+## Historical benchmark report and projected dense baseline
+
+The tables below predate separate physical and pinned diagnostics. The historical 3D residuals cannot establish physical convergence of the undamped system or serve as a like-for-like comparison with the current damped cases.
 
 The repository includes a recorded [benchmark dataset](benchmarks/results.json) and its [driver](benchmarks/benchmark_openlbm.py). OpenLBM timings, process RSS, the small dense comparison and the calibration runs are measurements from one host. **The T21/T42 legacy dense memory and runtime comparisons are estimates, not timings of the legacy executable.** Results depend on the workload, solver tolerance, CPU, compiler, BLAS and thread counts.
 
@@ -298,7 +311,7 @@ The separately distributed Fortran `ln_solver2.2` implementation, inputs and bin
 ### Hardware & Methodology
 
 - **Host**: 4-core ARM Neoverse-N1 (`aarch64`), 23.41 GiB RAM, Python 3.12.3, NumPy 1.26.4, GCC C++20 + OpenMP.
-- **Strict convergence gate**: Every steady-state case enforces `converged == True` and true unscaled relative residual $\|L x + f\|_2 / \|f\|_2 < 10^{-8}$ (`tol=1e-9`, `restart=60`).
+- **Historical convergence gate**: The recorded runs required `converged == True` and the then-reported relative residual $\|L x + f\|_2 / \|f\|_2 < 10^{-8}$ (`tol=1e-9`, `restart=60`).
 - **Isolated process memory measurement**: Every OpenLBM case runs in a fresh subprocess with `OPENBLAS_NUM_THREADS=1` (preventing NumPy's multi-threaded OpenBLAS scratch pool from inflating process RSS) and records true child peak RSS via Linux `/proc/self/status` `VmHWM` alongside C++ native `model.memory_bytes`.
 - **Projected dense baseline**: For T21L20/T42L20, `N = ((T+1)^2 - 1)(3K+1)` gives 29,463/112,728 legacy degrees of freedom. A single float64 dense matrix would occupy 6.945/101.66 GB. The large-system runtime estimates (6,233.5/349,110.4 seconds) divide a dense LU FLOP count by the highest measured small-system throughput (2.74 GFLOP/s at sizes 512 through 3,072); no large dense solve, disk I/O or legacy model run was timed. Ratios in the table compare these estimates with the recorded OpenLBM measurements and are not guaranteed speedups.
 
@@ -317,10 +330,10 @@ The table above and `results.json` were recorded with an earlier solver version.
 
 | Case | Iterations (before) | Iterations (now) | Solve (before, s) | Solve (now, s) | Native Mem (before / now, MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `T21L20_zonal_jet` | 41 | 19 | 0.078 | **0.041** | 20 / 22 |
-| `T21L20_3d` | 232 | 119 | 0.445 | **0.220** | 20 / 22 |
-| `T42L20_zonal_jet` | 304 | 19 | 3.55 | **0.170** | 65 / 131 |
-| `T42L20_3d` | 1238 | 408 | 36.6 | **9.50** | 65 / 131 |
+| `T21L20_zonal_jet` | 41 | 19 | 0.079 | **0.032** | 20 / 22 |
+| `T21L20_3d` | 234 | 119 | 0.53 | **0.27** | 20 / 22 |
+| `T42L20_zonal_jet` | 302 | 19 | 3.18 | **0.21** | 65 / 131 |
+| `T42L20_3d` | 1249 | 408 | 45.4 | **9.47** | 65 / 131 |
 
 The discretized equations are identical in both versions. In the two `3d` cases the gauge-pinned residual meets the tolerance, while the energy-scaled physical residual stays near `7e-3` in both versions because this basic state is not mass balanced (`info.converged` is `False`, `info.pinned_converged` is `True`).
 
