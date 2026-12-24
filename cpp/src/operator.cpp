@@ -413,6 +413,11 @@ LinearOperator::LinearOperator(
     if (!std::isfinite(cfg_.hdiff_efold_sec)) {
         throw std::invalid_argument("hdiff_efold_sec must be finite");
     }
+    if (cfg_.hdiff_momentum_mode != 0 && cfg_.hdiff_momentum_mode != 1) {
+        throw std::invalid_argument(
+            "hdiff_momentum_mode must be 0 (SHIFTED) or 1 (LEGACY)"
+        );
+    }
     validate_nonneg_finite(cfg_.pi_damping, "pi_damping");
     for (double v : cfg_.rayleigh_vor) validate_nonneg_finite(v, "rayleigh_vor");
     for (double v : cfg_.rayleigh_div) validate_nonneg_finite(v, "rayleigh_div");
@@ -422,6 +427,7 @@ LinearOperator::LinearOperator(
     pi0_damping_ = (cfg_.pi_damping > 1e-12) ? cfg_.pi_damping : 1e-6;
 
     hdiff_rate_.assign(static_cast<std::size_t>(T + 1), 0.0);
+    hdiff_rate_mom_.assign(static_cast<std::size_t>(T + 1), 0.0);
     if (cfg_.hdiff_efold_sec > 0.0 && cfg_.hdiff_order >= 1 && T >= 1) {
         const double ref_n2 = static_cast<double>(T) * static_cast<double>(T + 1);
         const double rate_T = 1.0 / cfg_.hdiff_efold_sec;
@@ -429,6 +435,20 @@ LinearOperator::LinearOperator(
             const double ratio =
                 (static_cast<double>(n) * static_cast<double>(n + 1)) / ref_n2;
             hdiff_rate_[n] = rate_T * std::pow(ratio, cfg_.hdiff_order);
+        }
+        if (cfg_.hdiff_momentum_mode == 1) {
+            // Legacy v0.1 unshifted power law for vorticity and divergence
+            hdiff_rate_mom_ = hdiff_rate_;
+        } else if (T >= 2) {
+            const double ratio_1 = 2.0 / ref_n2;
+            const double pow_1 = std::pow(ratio_1, cfg_.hdiff_order);
+            const double inv_denom = 1.0 / (1.0 - pow_1);
+            for (int n = 2; n <= T; ++n) {
+                const double ratio =
+                    (static_cast<double>(n) * static_cast<double>(n + 1)) / ref_n2;
+                hdiff_rate_mom_[n] =
+                    rate_T * (std::pow(ratio, cfg_.hdiff_order) - pow_1) * inv_denom;
+            }
         }
     }
 
@@ -758,12 +778,13 @@ LinearOperator::ensure_imex_lu(double alpha) const {
 
     for (int n = 1; n <= T; ++n) {
         const double lam = grid_.lap[n];  // -n*(n+1)/a^2 < 0
-        const double hd = hdiff_rate_[n];
+        const double hd_mom = hdiff_rate_mom_[n];
+        const double hd_T = hdiff_rate_[n];
         const double alpha2_lam = alpha * alpha * lam;
 
         bool use_fallback = pi_near_pole;
         for (int m = 0; m < K; ++m) {
-            const double a_T = 1.0 + alpha * (cfg_.newtonian_T[m] + hd);
+            const double a_T = 1.0 + alpha * (cfg_.newtonian_T[m] + hd_T);
             if (!(std::abs(a_T) >= kImexSchurPivotTol)) {
                 use_fallback = true;
             } else {
@@ -787,7 +808,7 @@ LinearOperator::ensure_imex_lu(double alpha) const {
             for (int k = 0; k < K; ++k) {
                 const std::size_t ku = static_cast<std::size_t>(k);
                 double* d_row = LU + ku * dim_sz;
-                d_row[ku] = 1.0 + alpha * (cfg_.rayleigh_div[k] + hd);
+                d_row[ku] = 1.0 + alpha * (cfg_.rayleigh_div[k] + hd_mom);
                 for (int l = 0; l < K; ++l) {
                     const std::size_t lu = static_cast<std::size_t>(l);
                     d_row[K_sz + lu] = alpha_lam * G[ku * K_sz + lu];
@@ -799,7 +820,7 @@ LinearOperator::ensure_imex_lu(double alpha) const {
                     const std::size_t lu = static_cast<std::size_t>(l);
                     t_row[lu] = -alpha * C[ku * K_sz + lu];
                 }
-                t_row[K_sz + ku] = 1.0 + alpha * (cfg_.newtonian_T[k] + hd);
+                t_row[K_sz + ku] = 1.0 + alpha * (cfg_.newtonian_T[k] + hd_T);
             }
             double* pi_row = LU + (2 * K_sz) * dim_sz;
             for (int l = 0; l < K; ++l) {
@@ -835,7 +856,7 @@ LinearOperator::ensure_imex_lu(double alpha) const {
             for (int l = 0; l < K; ++l) {
                 S_row[l] *= alpha2_lam;
             }
-            S_row[k] += 1.0 + alpha * (cfg_.rayleigh_div[k] + hd);
+            S_row[k] += 1.0 + alpha * (cfg_.rayleigh_div[k] + hd_mom);
         }
 
         lu_factor(K, S, piv);
@@ -917,7 +938,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double cm = cor_minus_[cidx];
                     const double cp = cor_plus_[cidx];
                     const double lam = grid_.lap[n];
-                    const double hd = hdiff_rate_[n];
+                    const double hd_mom = hdiff_rate_mom_[n];
+                    const double hd_T = hdiff_rate_[n];
                     const double pi_val = x_pi[n];
 
                     double dpi = -cfg_.pi_damping * pi_val;
@@ -927,8 +949,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                         const double xd = x_div[row + n];
                         dpi -= grid_.dsigma[k] * xd;
 
-                        double cv = -(cfg_.rayleigh_vor[k] + hd) * xv;
-                        double cd = -(cfg_.rayleigh_div[k] + hd) * xd;
+                        double cv = -(cfg_.rayleigh_vor[k] + hd_mom) * xv;
+                        double cd = -(cfg_.rayleigh_div[k] + hd_mom) * xd;
                         if (cm != 0.0) {
                             cv -= cm * x_div[row + (n - 1)];
                             cd += cm * x_vor[row + (n - 1)];
@@ -946,7 +968,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                         }
                         y_div[row + n] = cd - lam * (phi + grid_.r_gas * bs_->T0[k] * pi_val);
 
-                        double dT = -(cfg_.newtonian_T[k] + hd) * x_T[row + n];
+                        double dT = -(cfg_.newtonian_T[k] + hd_T) * x_T[row + n];
                         const double* OPENLBM_RESTRICT Ck = C_gw_.data() + static_cast<std::size_t>(k) * K;
                         for (int l = 0; l < K; ++l) {
                             dT += Ck[l] * x_div[static_cast<std::size_t>(l) * nmodes + n];
@@ -963,7 +985,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double cm = cor_minus_[cidx];
                     const double cp = cor_plus_[cidx];
                     const double lam = grid_.lap[n];
-                    const double hd = hdiff_rate_[n];
+                    const double hd_mom = hdiff_rate_mom_[n];
+                    const double hd_T = hdiff_rate_[n];
                     const double pi_r = x_pi[ridx];
                     const double pi_i = x_pi[ridx + 1];
 
@@ -979,8 +1002,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                         dpi_r -= grid_.dsigma[k] * xdr;
                         dpi_i -= grid_.dsigma[k] * xdi;
 
-                        const double rv = -(cfg_.rayleigh_vor[k] + hd);
-                        const double rd = -(cfg_.rayleigh_div[k] + hd);
+                        const double rv = -(cfg_.rayleigh_vor[k] + hd_mom);
+                        const double rd = -(cfg_.rayleigh_div[k] + hd_mom);
                         double cvr = rv * xvr - beta * xvi;
                         double cvi = rv * xvi + beta * xvr;
                         double cdr = rd * xdr - beta * xdi;
@@ -1015,7 +1038,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                         y_div[row + ridx] = cdr - lam * (phi_r + rT0 * pi_r);
                         y_div[row + ridx + 1] = cdi - lam * (phi_i + rT0 * pi_i);
 
-                        const double rt = -(cfg_.newtonian_T[k] + hd);
+                        const double rt = -(cfg_.newtonian_T[k] + hd_T);
                         double dTr = rt * x_T[row + ridx];
                         double dTi = rt * x_T[row + ridx + 1];
                         const double* OPENLBM_RESTRICT Ck = C_gw_.data() + static_cast<std::size_t>(k) * K;
@@ -1298,7 +1321,8 @@ void LinearOperator::apply(const double* x, double* y) const {
             for (int n = m; n <= T; ++n) {
                 const int ridx0 = grid_.real_idx(m, n);
                 const double lam = grid_.lap[n];
-                const double hd = hdiff_rate_[n];
+                const double hd_mom = hdiff_rate_mom_[n];
+                const double hd_T = hdiff_rate_[n];
 
                 for (int c = 0; c < ncomp; ++c) {
                     const int idx = ridx0 + c;
@@ -1309,7 +1333,7 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                     for (int k = 0; k < K; ++k) {
                         const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
-                        y_vor[off] -= (cfg_.rayleigh_vor[k] + hd) * x_vor[off];
+                        y_vor[off] -= (cfg_.rayleigh_vor[k] + hd_mom) * x_vor[off];
 
                         double phi = 0.0;
                         const double* OPENLBM_RESTRICT Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K;
@@ -1317,9 +1341,9 @@ void LinearOperator::apply(const double* x, double* y) const {
                             phi += Gk[l] * x_T[static_cast<std::size_t>(l) * nmodes + idx];
                         }
                         y_div[off] += -lam * (ke_spec[off] + phi + grid_.r_gas * bs_->T0[k] * pi_val)
-                                      - (cfg_.rayleigh_div[k] + hd) * x_div[off];
+                                      - (cfg_.rayleigh_div[k] + hd_mom) * x_div[off];
 
-                        y_T[off] -= (cfg_.newtonian_T[k] + hd) * x_T[off];
+                        y_T[off] -= (cfg_.newtonian_T[k] + hd_T) * x_T[off];
                     }
                 }
             }
@@ -1393,7 +1417,8 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
         #pragma omp for schedule(dynamic, 1)
         for (int n = T; n >= 1; --n) {
             const double neg_lam = -grid_.lap[n];  // +n*(n+1)/a^2 > 0
-            const double hd = hdiff_rate_[n];
+            const double hd_mom = hdiff_rate_mom_[n];
+            const double hd_T = hdiff_rate_[n];
             const int total_comp = 2 * n + 1;
 
             for (int pos = 0; pos < total_comp; pos += kImexBatchTile) {
@@ -1413,7 +1438,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                 // Scale vorticity directly and gather D and T into [K][B] scratch
                 for (int k = 0; k < K; ++k) {
                     const std::size_t k_off = static_cast<std::size_t>(k) * nmodes_sz;
-                    const double d_vor = -(cfg_.rayleigh_vor[k] + hd);
+                    const double d_vor = -(cfg_.rayleigh_vor[k] + hd_mom);
                     const double* xv_k = x_vor + k_off;
                     double* yv_k = y_vor + k_off;
                     const double* xd_k = x_div + k_off;
@@ -1431,7 +1456,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                 // y_div[k, b] = d_D[k]*D[k, b] + neg_lam*(sum_l G[k, l]*T[l, b] + r_gas*T0[k]*pi[b])
                 for (int k = 0; k < K; ++k) {
                     const std::size_t ku = static_cast<std::size_t>(k);
-                    const double d_D = -(cfg_.rayleigh_div[k] + hd);
+                    const double d_D = -(cfg_.rayleigh_div[k] + hd_mom);
                     const double c_pi = neg_lam * r_gas * T0[k];
                     const double* __restrict__ D_k = D_buf + ku * B_sz;
                     double* __restrict__ out_k = out_buf + ku * B_sz;
@@ -1455,7 +1480,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                 // y_T[k, b] = d_T[k]*T[k, b] + sum_l C_gw[k, l]*D[l, b]
                 for (int k = 0; k < K; ++k) {
                     const std::size_t ku = static_cast<std::size_t>(k);
-                    const double d_T = -(cfg_.newtonian_T[k] + hd);
+                    const double d_T = -(cfg_.newtonian_T[k] + hd_T);
                     const double* __restrict__ T_k = T_buf + ku * B_sz;
                     double* __restrict__ out_k = out_buf + ku * B_sz;
                     for (int b = 0; b < B; ++b) {
@@ -2098,19 +2123,31 @@ void LinearOperator::build_coriolis_preconditioner() {
 
                     for (int i = 0; i < Nm; ++i) {
                         const int ni = m + i;
+                        double v_row_norm2 = 0.0;
+                        double t_row_norm2 = 0.0;
                         for (int j = 0; j < Nm; ++j) {
                             const int nj = m + j;
                             const double om_ij = M_om[i * Nm_sz + j];
                             const double be_ij = M_be[i * Nm_sz + j];
-                            const double re_v = (i == j) ? safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_[ni]) : 0.0;
+                            const double re_v = (i == j) ? safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_mom_[ni]) : 0.0;
                             const double im_v = -md * (om_ij + be_ij * grid_.inv_lap[nj]);
-                            Lvor[i * Nm_sz + j] = cdouble(re_v, im_v);
+                            const cdouble lv(re_v, im_v);
+                            Lvor[i * Nm_sz + j] = lv;
+                            v_row_norm2 += std::norm(lv);
 
                             const double re_t = (i == j) ? safe_neg_diag(cfg_.newtonian_T[k] + hdiff_rate_[ni]) : 0.0;
                             const double im_t = -md * om_ij;
-                            LT[i * Nm_sz + j] = cdouble(re_t, im_t);
+                            const cdouble lt(re_t, im_t);
+                            LT[i * Nm_sz + j] = lt;
+                            t_row_norm2 += std::norm(lt);
 
                             CTv[i * Nm_sz + j] = -md * M_dT[i * Nm_sz + j] * grid_.inv_lap[nj];
+                        }
+                        if (v_row_norm2 <= 1e-24) {
+                            Lvor[i * Nm_sz + i] = cdouble(-1e-7, 0.0);
+                        }
+                        if (t_row_norm2 <= 1e-24) {
+                            LT[i * Nm_sz + i] = cdouble(-1e-7, 0.0);
                         }
                     }
 
@@ -2148,7 +2185,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                         const double cmi = cor_minus_[ci];
                         const double cpi = cor_plus_[ci];
                         cdouble val(
-                            (i == j) ? safe_neg_diag(cfg_.rayleigh_div[k] + hdiff_rate_[ni]) : 0.0,
+                            (i == j) ? safe_neg_diag(cfg_.rayleigh_div[k] + hdiff_rate_mom_[ni]) : 0.0,
                             ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm_sz + j]
                         );
                         const double c_to_jm1 = (j > 0) ? cor_plus_[grid_.complex_idx(m, nj - 1)] : 0.0;
@@ -2566,7 +2603,7 @@ void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthread
 }
 
 LinearOperator::cdouble LinearOperator::precond_vor_diag(int m, int n, int k) const noexcept {
-    const double re = safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_[n]);
+    const double re = safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_mom_[n]);
     const double im = (m > 0)
         ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
         : 0.0;
@@ -2574,7 +2611,7 @@ LinearOperator::cdouble LinearOperator::precond_vor_diag(int m, int n, int k) co
 }
 
 LinearOperator::cdouble LinearOperator::precond_div_diag(int m, int n, int k) const noexcept {
-    const double re = safe_neg_diag(cfg_.rayleigh_div[k] + hdiff_rate_[n]);
+    const double re = safe_neg_diag(cfg_.rayleigh_div[k] + hdiff_rate_mom_[n]);
     const double im = (m > 0)
         ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
         : 0.0;
@@ -3193,7 +3230,8 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
 
         #pragma omp for schedule(dynamic, 1)
         for (int n = T; n >= 1; --n) {
-            const double hd = hdiff_rate_[n];
+            const double hd_mom = hdiff_rate_mom_[n];
+            const double hd_T = hdiff_rate_[n];
             const int total_comp = 2 * n + 1;
             const int fb_idx = lu_data.fallback_idx[static_cast<std::size_t>(n - 1)];
 
@@ -3226,7 +3264,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                         const std::size_t ku = static_cast<std::size_t>(k);
                         const std::size_t k_off = ku * nmodes_sz;
                         const double inv_a_vor =
-                            1.0 / safe_imex_denom(1.0 + alpha * (cfg_.rayleigh_vor[k] + hd));
+                            1.0 / safe_imex_denom(1.0 + alpha * (cfg_.rayleigh_vor[k] + hd_mom));
                         const double* rv_k = r_vor + k_off;
                         double* xv_k = x_vor + k_off;
                         const double* rd_k = r_div + k_off;
@@ -3271,7 +3309,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                 lu_data.piv.data() + static_cast<std::size_t>(n - 1) * K_sz;
 
             for (int k = 0; k < K; ++k) {
-                inv_a_T[k] = 1.0 / (1.0 + alpha * (cfg_.newtonian_T[k] + hd));
+                inv_a_T[k] = 1.0 / (1.0 + alpha * (cfg_.newtonian_T[k] + hd_T));
             }
 
             for (int pos = 0; pos < total_comp; pos += kImexBatchTile) {
@@ -3293,7 +3331,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                     const std::size_t ku = static_cast<std::size_t>(k);
                     const std::size_t k_off = ku * nmodes_sz;
                     const double inv_a_vor =
-                        1.0 / safe_imex_denom(1.0 + alpha * (cfg_.rayleigh_vor[k] + hd));
+                        1.0 / safe_imex_denom(1.0 + alpha * (cfg_.rayleigh_vor[k] + hd_mom));
                     const double inv_at_k = inv_a_T[k];
                     const double* rv_k = r_vor + k_off;
                     double* xv_k = x_vor + k_off;
@@ -3383,7 +3421,7 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
     std::size_t bytes = sizeof(*this)
-        + vbytes(hdiff_rate_) + vbytes(C_gw_)
+        + vbytes(hdiff_rate_) + vbytes(hdiff_rate_mom_) + vbytes(C_gw_)
         + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_)
         + vbytes(btd_idx_) + vbytes(btd_lu_) + vbytes(btd_piv_) + vbytes(btd_sub_) + vbytes(btd_sup_)
         + vbytes(p2_chain_off_) + vbytes(p2_meta_) + vbytes(p2_lu_) + vbytes(p2_piv_)

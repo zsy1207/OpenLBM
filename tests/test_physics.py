@@ -27,7 +27,8 @@ import numpy as np
 import pytest
 
 from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
-from openlbm import DryLBM, SolverType, TimeScheme, VerticalScheme
+from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme, VerticalScheme
+from openlbm.core import OpenLBMConfig, OpenLBMConfigV2, OpenLBMSolveInfo, get_lib
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -664,27 +665,58 @@ with DryLBM(truncation=23, nlev=4) as model:
         )
         return np.load(case_dir / "x_m2.npy"), np.load(case_dir / "x_seam.npy")
 
+    def assert_field_parity(
+        tag: str,
+        label: str,
+        x: np.ndarray,
+        x_ref: np.ndarray,
+        nlev: int,
+        nmodes: int,
+    ) -> None:
+        assert np.all(np.isfinite(x)), f"{tag} {label} contains non-finite values"
+        global_rel = float(np.linalg.norm(x - x_ref) / np.linalg.norm(x_ref))
+        assert global_rel < 1e-11, f"{tag} {label} global relative L2 diff: {global_rel:.3e}"
+        # Compare each physical variable on its own scale: [vor, div, T, pi] span ~6 orders of
+        # magnitude (e.g. ||div||_inf ~ 1e-6 vs ||T||_inf ~ 1 K), so a flat scalar atol is both
+        # orders of magnitude too loose for vor/div and tighter than GMRES tol * ||T||_inf on T
+        # under O(eps) OpenMP batch-width SIMD variation in apply_operator.
+        field_slices = (
+            ("vor", 0, nlev * nmodes),
+            ("div", nlev * nmodes, 2 * nlev * nmodes),
+            ("T", 2 * nlev * nmodes, 3 * nlev * nmodes),
+            ("pi", 3 * nlev * nmodes, (3 * nlev + 1) * nmodes),
+        )
+        for fname, start, stop in field_slices:
+            xf = x[start:stop]
+            xf_ref = x_ref[start:stop]
+            df = xf - xf_ref
+            ref_l2 = float(np.linalg.norm(xf_ref))
+            ref_inf = float(np.max(np.abs(xf_ref)))
+            assert ref_l2 > 0.0 and ref_inf > 0.0, f"{label} reference field {fname} unexpectedly zero"
+            field_l2_rel = float(np.linalg.norm(df) / ref_l2)
+            field_inf_rel = float(np.max(np.abs(df)) / ref_inf)
+            assert field_l2_rel < 1e-11, (
+                f"{tag} {label} field {fname} relative L2 diff: {field_l2_rel:.3e}"
+            )
+            assert field_inf_rel < 1e-11, (
+                f"{tag} {label} field {fname} normalized Linf diff: {field_inf_rel:.3e}"
+            )
+            np.testing.assert_allclose(
+                xf,
+                xf_ref,
+                rtol=1e-11,
+                atol=1e-11 * ref_inf,
+                err_msg=f"{tag} {label} field {fname} componentwise parity mismatch",
+            )
+
     x_m2_ref, x_seam_ref = run_case("ref_1_1", omp_num_threads=1, omp_thread_limit=1)
     assert np.all(np.isfinite(x_m2_ref)) and np.linalg.norm(x_m2_ref) > 0.0
     assert np.all(np.isfinite(x_seam_ref)) and np.linalg.norm(x_seam_ref) > 0.0
 
-    for tag, req, lim in (("cap_4_1", 4, 1), ("cap_4_2", 4, 2)):
+    for tag, req, lim in (("cap_4_1", 4, 1), ("cap_4_2", 4, 2), ("full_4_4", 4, 4)):
         x_m2, x_seam = run_case(tag, omp_num_threads=req, omp_thread_limit=lim)
-        assert np.all(np.isfinite(x_m2))
-        assert np.all(np.isfinite(x_seam))
-
-        m2_rel_diff = float(np.linalg.norm(x_m2 - x_m2_ref) / np.linalg.norm(x_m2_ref))
-        assert m2_rel_diff < 1e-11, (
-            f"{tag} (OMP_NUM_THREADS={req}, OMP_THREAD_LIMIT={lim}) T7L4 m=2 parity diff: {m2_rel_diff:.3e}"
-        )
-        np.testing.assert_allclose(x_m2, x_m2_ref, rtol=1e-11, atol=1e-13)
-
-        seam_rel_diff = float(np.linalg.norm(x_seam - x_seam_ref) / np.linalg.norm(x_seam_ref))
-        assert seam_rel_diff < 1e-11, (
-            f"{tag} (OMP_NUM_THREADS={req}, OMP_THREAD_LIMIT={lim}) T23L4 paired-Schur seam parity diff: "
-            f"{seam_rel_diff:.3e}"
-        )
-        np.testing.assert_allclose(x_seam, x_seam_ref, rtol=1e-11, atol=1e-13)
+        assert_field_parity(tag, "T7L4 m=2", x_m2, x_m2_ref, nlev=4, nmodes=8 * 8)
+        assert_field_parity(tag, "T23L4 paired-Schur seam", x_seam, x_seam_ref, nlev=4, nmodes=24 * 24)
 
 
 @pytest.mark.skipif(
@@ -735,6 +767,426 @@ def test_benchmark_steady_solver_3d_basic_state_t42l20_equilibrated(
         res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
         pinned_res = float(np.linalg.norm(res_pinned) / np.linalg.norm(f_spec))
         assert pinned_res < 1e-8, f"T42L20 3D true gauge-pinned residual too high: {pinned_res:.3e}"
+
+
+@pytest.mark.parametrize("hdiff_order", [1, 2, 4])
+def test_momentum_hdiff_conserves_solid_body_rotation(hdiff_order: int) -> None:
+    """Verify n=1 solid-body rotation is undamped by momentum hdiff while n=T and scalar T are preserved."""
+    T_trunc = 21
+    nlev = 5
+    efold_sec = 86400.0
+    rate_T = 1.0 / efold_sec
+    zeros = np.zeros(nlev, dtype=np.float64)
+
+    with DryLBM(
+        truncation=T_trunc,
+        nlev=nlev,
+        hdiff_order=hdiff_order,
+        hdiff_efold_sec=efold_sec,
+        rayleigh_vor=zeros,
+        rayleigh_div=zeros,
+        newtonian_T=zeros,
+        pi_damping=0.0,
+    ) as model:
+        nm = model.nmodes
+        vor_off = 0
+        div_off = nlev * nm
+        T_off = 2 * nlev * nm
+
+        # Real-storage indices: m=0 has idx = n; m=1 has idx = (T+1) + 2*(n-1) for Re part
+        idx_m0_n1 = 1
+        idx_m0_n2 = 2
+        idx_m0_nT = T_trunc
+        idx_m1_n1_re = T_trunc + 1
+
+        ref_n2 = float(T_trunc * (T_trunc + 1))
+        ratio_1 = 2.0 / ref_n2
+        ratio_2 = 6.0 / ref_n2
+        expected_mom_n2 = rate_T * (ratio_2**hdiff_order - ratio_1**hdiff_order) / (1.0 - ratio_1**hdiff_order)
+        expected_T_n1 = rate_T * (ratio_1**hdiff_order)
+
+        def diag_rate(field_offset: int, mode_idx: int) -> float:
+            x = np.zeros(model.state_size, dtype=np.float64)
+            pos = field_offset + mode_idx  # level k = 0
+            x[pos] = 1.0
+            Lx = model.apply_operator(x)
+            return float(-Lx[pos])
+
+        # Check both resting fast-path (is_rest=True) and general 3D/zonal path (is_rest=False with zero wind)
+        for use_general_path in (False, True):
+            if use_general_path:
+                shape3 = (nlev, model.nlat, model.nlon)
+                shape2 = (model.nlat, model.nlon)
+                model.set_basic_state(
+                    u=np.zeros(shape3, dtype=np.float64),
+                    v=np.zeros(shape3, dtype=np.float64),
+                    T=np.full(shape3, 280.0, dtype=np.float64),
+                    ps=np.full(shape2, 101325.0, dtype=np.float64),
+                )
+            else:
+                model.set_basic_state_rest()
+
+            # Solid-body rotation (n=1, both m=0 and m=1) must have zero momentum hyper-diffusion
+            assert abs(diag_rate(vor_off, idx_m0_n1)) < 1e-18
+            assert abs(diag_rate(div_off, idx_m0_n1)) < 1e-18
+            assert abs(diag_rate(vor_off, idx_m1_n1_re)) < 1e-18
+            assert abs(diag_rate(div_off, idx_m1_n1_re)) < 1e-18
+
+            # n=2 momentum rate must match (ratio_2^p - ratio_1^p) / (1 - ratio_1^p) * rate_T
+            assert diag_rate(vor_off, idx_m0_n2) == pytest.approx(expected_mom_n2, rel=1e-11, abs=1e-18)
+            assert diag_rate(div_off, idx_m0_n2) == pytest.approx(expected_mom_n2, rel=1e-11, abs=1e-18)
+
+            # Truncation wavenumber n=T momentum rate must still equal rate_T = 1 / hdiff_efold_sec
+            assert diag_rate(vor_off, idx_m0_nT) == pytest.approx(rate_T, rel=1e-11, abs=1e-18)
+            assert diag_rate(div_off, idx_m0_nT) == pytest.approx(rate_T, rel=1e-11, abs=1e-18)
+
+            # Scalar temperature hyper-diffusion at n=1 and n=T must remain unchanged
+            assert diag_rate(T_off, idx_m0_n1) == pytest.approx(expected_T_n1, rel=1e-11, abs=1e-18)
+            assert diag_rate(T_off, idx_m0_nT) == pytest.approx(rate_T, rel=1e-11, abs=1e-18)
+
+
+@pytest.mark.parametrize("use_zonal_jet", [False, True])
+def test_preconditioner_stability_with_zero_rayleigh_vor(use_zonal_jet: bool) -> None:
+    """Verify preconditioner and steady solver stay finite and converge when rayleigh_vor is zero."""
+    nlev = 5
+    with DryLBM(
+        truncation=10,
+        nlev=nlev,
+        rayleigh_vor=np.zeros(nlev, dtype=np.float64),
+    ) as model:
+        if use_zonal_jet:
+            bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=15.0)
+            model.set_basic_state(**bs)
+        else:
+            model.set_basic_state_rest()
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-6, max_iter=400, restart=50, solver=SolverType.GMRES
+        )
+
+        assert np.all(np.isfinite(x_spec)), "Steady solution contains non-finite values with rayleigh_vor=0"
+        assert info.converged, f"GMRES with rayleigh_vor=0 (jet={use_zonal_jet}) did not converge: {info}"
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-5, f"Steady residual too high with rayleigh_vor=0: {true_res:.3e}"
+
+
+@pytest.mark.parametrize("T_trunc", [1, 2, 5])
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_degenerate_omega_zero_compatible_rhs(T_trunc: int, solver: SolverType) -> None:
+    """Handle degenerate m=1,n=1 vorticity block at omega=0 without altering L, with compatible RHS."""
+    lib = get_lib().lib
+    nlev = 2
+    zeros = np.zeros(nlev, dtype=np.float64)
+    dbl_p = ctypes.POINTER(ctypes.c_double)
+
+    cfg = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg), ctypes.sizeof(cfg), T_trunc, nlev) == 0
+    cfg.omega = 0.0
+    cfg.rayleigh_vor = zeros.ctypes.data_as(dbl_p)
+    cfg.rayleigh_div = zeros.ctypes.data_as(dbl_p)
+
+    handle = lib.openlbm_create_v2(ctypes.byref(cfg))
+    assert handle, f"openlbm_create_v2 failed for T={T_trunc}, omega=0"
+    try:
+        nmodes = int(lib.openlbm_get_nmodes(handle))
+        state_size = int(lib.openlbm_get_state_size(handle))
+
+        def apply_L(x_in: np.ndarray) -> np.ndarray:
+            y_out = np.zeros(state_size, dtype=np.float64)
+            rc = lib.openlbm_apply_operator(
+                handle, x_in.ctypes.data_as(dbl_p), y_out.ctypes.data_as(dbl_p)
+            )
+            assert rc == 0
+            return y_out
+
+        # 1. Physical operator must remain exact: n=1 vorticity (m=0 and m=1) has zero damping
+        for vor_idx in (1, T_trunc + 1):
+            x_v = np.zeros(state_size, dtype=np.float64)
+            x_v[vor_idx] = 1.0
+            assert float(np.linalg.norm(apply_L(x_v))) == 0.0
+
+        # At T=1, scalar T at n=1 still has unshifted hdiff rate 1/hdiff_efold_sec + newtonian_T
+        if T_trunc == 1:
+            T_off = 2 * nlev * nmodes
+            x_t0 = np.zeros(state_size, dtype=np.float64)
+            x_t0[T_off + 0] = 1.0
+            x_t1 = np.zeros(state_size, dtype=np.float64)
+            x_t1[T_off + 1] = 1.0
+            rate_t0 = float(-apply_L(x_t0)[T_off + 0])
+            rate_t1 = float(-apply_L(x_t1)[T_off + 1])
+            assert (rate_t1 - rate_t0) == pytest.approx(1.0 / cfg.hdiff_efold_sec, rel=1e-11)
+
+        # 2. Compatible RHS from first-layer (m, n) = (0, 0) temperature mode, plus general random compatible RHS
+        x_t00 = np.zeros(state_size, dtype=np.float64)
+        x_t00[2 * nlev * nmodes + 0] = 1.0
+        rng = np.random.default_rng(100 + T_trunc)
+        x_rand = rng.standard_normal(state_size)
+
+        for label, x_true in (("T_m0_n0", x_t00), ("random", x_rand)):
+            f = -apply_L(x_true)
+            f_norm = float(np.linalg.norm(f))
+            assert f_norm > 0.0
+
+            x_sol = np.zeros(state_size, dtype=np.float64)
+            info = OpenLBMSolveInfo()
+            rc = lib.openlbm_solve_steady_spec(
+                handle,
+                f.ctypes.data_as(dbl_p),
+                x_sol.ctypes.data_as(dbl_p),
+                1e-10,
+                200,
+                50,
+                int(solver),
+                ctypes.byref(info),
+            )
+            assert rc == 0
+            assert np.all(np.isfinite(x_sol)), f"Non-finite solution for T={T_trunc} {solver.name} ({label})"
+            assert bool(info.converged), f"Solver did not converge for T={T_trunc} {solver.name} ({label}): {info}"
+            assert np.isfinite(info.rel_residual)
+            true_res = float(np.linalg.norm(apply_L(x_sol) + f) / f_norm)
+            assert true_res < 1e-12, (
+                f"True residual too high for T={T_trunc} {solver.name} ({label}): {true_res:.3e}"
+            )
+    finally:
+        lib.openlbm_destroy(handle)
+
+
+@pytest.mark.parametrize("T_trunc", [1, 10])
+@pytest.mark.parametrize("hdiff_order", [1, 2, 4])
+def test_legacy_momentum_hdiff_reference_regression(T_trunc: int, hdiff_order: int) -> None:
+    """Verify HdiffMomentumMode.LEGACY matches the exact v0.1 unshifted momentum hyper-diffusion reference."""
+    nlev = 4
+    efold_sec = 86400.0
+    rate_T = 1.0 / efold_sec
+    zeros = np.zeros(nlev, dtype=np.float64)
+
+    with (
+        DryLBM(
+            truncation=T_trunc,
+            nlev=nlev,
+            hdiff_order=hdiff_order,
+            hdiff_efold_sec=0.0,
+            rayleigh_vor=zeros,
+            rayleigh_div=zeros,
+            newtonian_T=zeros,
+            pi_damping=0.0,
+        ) as model_nodiff,
+        DryLBM(
+            truncation=T_trunc,
+            nlev=nlev,
+            hdiff_order=hdiff_order,
+            hdiff_efold_sec=efold_sec,
+            hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+            rayleigh_vor=zeros,
+            rayleigh_div=zeros,
+            newtonian_T=zeros,
+            pi_damping=0.0,
+        ) as model_legacy,
+        DryLBM(
+            truncation=T_trunc,
+            nlev=nlev,
+            hdiff_order=hdiff_order,
+            hdiff_efold_sec=efold_sec,
+            hdiff_momentum_mode="legacy",
+            rayleigh_vor=zeros,
+            rayleigh_div=zeros,
+            newtonian_T=zeros,
+            pi_damping=0.0,
+        ) as model_legacy_str,
+        DryLBM(
+            truncation=T_trunc,
+            nlev=nlev,
+            hdiff_order=hdiff_order,
+            hdiff_efold_sec=efold_sec,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+            rayleigh_vor=zeros,
+            rayleigh_div=zeros,
+            newtonian_T=zeros,
+            pi_damping=0.0,
+        ) as model_shifted,
+    ):
+        assert model_legacy.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert model_legacy_str.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert model_shifted.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+
+        # Build the analytical v0.1 unshifted diagonal damping vector over [vor, div, T, pi]
+        nm = model_legacy.nmodes
+        ref_n2 = float(T_trunc * (T_trunc + 1))
+        mode_rates = np.zeros(nm, dtype=np.float64)
+        idx = 0
+        for m in range(T_trunc + 1):
+            ncomp = 1 if m == 0 else 2
+            for n in range(m, T_trunc + 1):
+                r = rate_T * ((n * (n + 1)) / ref_n2) ** hdiff_order if n >= 1 else 0.0
+                for c in range(ncomp):
+                    mode_rates[idx + c] = r
+                idx += ncomp
+        assert idx == nm
+
+        # v0.1 applied identical unshifted hyper-diffusion to vor, div, and T (0 on pi)
+        diag_legacy = np.zeros(model_legacy.state_size, dtype=np.float64)
+        for field_idx in range(3):
+            for k in range(nlev):
+                off = (field_idx * nlev + k) * nm
+                diag_legacy[off : off + nm] = mode_rates
+
+        rng = np.random.default_rng(2026 + 17 * T_trunc + hdiff_order)
+        x = rng.standard_normal(model_legacy.state_size)
+
+        # Verify exact operator identity on both resting and zonal-jet basic states
+        for use_jet in (False, True):
+            if use_jet:
+                bs = make_zonal_basic_state(
+                    model_legacy.lat, model_legacy.lon, model_legacy.sigma, u_jet_ms=15.0
+                )
+                for m_obj in (model_nodiff, model_legacy, model_legacy_str, model_shifted):
+                    m_obj.set_basic_state(**bs)
+            else:
+                for m_obj in (model_nodiff, model_legacy, model_legacy_str, model_shifted):
+                    m_obj.set_basic_state_rest()
+
+            y_nodiff = model_nodiff.apply_operator(x)
+            y_legacy = model_legacy.apply_operator(x)
+            y_legacy_str = model_legacy_str.apply_operator(x)
+
+            # String alias and enum must be bit-identical
+            np.testing.assert_array_equal(y_legacy, y_legacy_str)
+
+            # L_legacy(x) must match L_nodiff(x) - diag_legacy * x to machine precision
+            y_expected = y_nodiff - diag_legacy * x
+            np.testing.assert_allclose(y_legacy, y_expected, rtol=1e-12, atol=1e-15)
+
+        # Verify T=1 divergence/vorticity damping contrast and IMEX time-integration parity
+        model_legacy.set_basic_state_rest()
+        model_legacy_str.set_basic_state_rest()
+        model_shifted.set_basic_state_rest()
+        div_n1_pos = nlev * nm + 1  # level 0, (m=0, n=1) divergence
+        vor_n1_pos = 1  # level 0, (m=0, n=1) vorticity
+        expected_n1_rate = rate_T * (2.0 / ref_n2) ** hdiff_order
+
+        x_div1 = np.zeros(model_legacy.state_size, dtype=np.float64)
+        x_div1[div_n1_pos] = 1.0
+        assert float(-model_legacy.apply_operator(x_div1)[div_n1_pos]) == pytest.approx(
+            expected_n1_rate, rel=1e-12, abs=1e-18
+        )
+        assert abs(float(-model_shifted.apply_operator(x_div1)[div_n1_pos])) < 1e-18
+
+        # Semi-implicit IMEX integration of pure n=1 vorticity (m=0)
+        x_vor1 = np.zeros(model_legacy.state_size, dtype=np.float64)
+        x_vor1[vor_n1_pos] = 1.0
+        dt = 3600.0
+        nsteps = 6
+        x_leg_end, info_leg = model_legacy.integrate_spec(
+            x0_spec=x_vor1, dt=dt, nsteps=nsteps, scheme=TimeScheme.SEMI_IMPLICIT
+        )
+        x_leg_str_end, info_leg_str = model_legacy_str.integrate_spec(
+            x0_spec=x_vor1, dt=dt, nsteps=nsteps, scheme=TimeScheme.SEMI_IMPLICIT
+        )
+        x_shf_end, info_shf = model_shifted.integrate_spec(
+            x0_spec=x_vor1, dt=dt, nsteps=nsteps, scheme=TimeScheme.SEMI_IMPLICIT
+        )
+        assert info_leg.converged and info_leg_str.converged and info_shf.converged
+        np.testing.assert_array_equal(x_leg_end, x_leg_str_end)
+        if T_trunc == 1:
+            # At T=1 no n=2 mode exists, so (m=0, n=1) vorticity is uncoupled from Coriolis:
+            # LEGACY damps by exact Crank-Nicolson factor; SHIFTED preserves amplitude 1.0
+            cn_factor = ((1.0 - 0.5 * dt * expected_n1_rate) / (1.0 + 0.5 * dt * expected_n1_rate)) ** nsteps
+            assert float(x_leg_end[vor_n1_pos]) == pytest.approx(cn_factor, rel=1e-12)
+            assert float(x_shf_end[vor_n1_pos]) == pytest.approx(1.0, rel=1e-12)
+
+        # At T=1, verify frozen v0.1 openlbm_create (with nonzero tail padding) preserves LEGACY
+        # behavior and openlbm_create_v2 supports both SHIFTED (default) and LEGACY modes
+        if T_trunc == 1 and hdiff_order == 2:
+            lib = get_lib().lib
+            dbl_p = ctypes.POINTER(ctypes.c_double)
+
+            # 1. Frozen v0.1 OpenLBMConfig with explicitly poisoned nonzero tail padding
+            if ctypes.sizeof(ctypes.c_void_p) == 8:
+                assert ctypes.sizeof(OpenLBMConfig) == 128
+            cfg_v1_buf = (ctypes.c_ubyte * ctypes.sizeof(OpenLBMConfig))(*([0xAA] * ctypes.sizeof(OpenLBMConfig)))
+            cfg_v1 = OpenLBMConfig.from_buffer(cfg_v1_buf)
+            lib.openlbm_default_config(ctypes.byref(cfg_v1), T_trunc, nlev)
+            cfg_v1.hdiff_order = hdiff_order
+            cfg_v1.hdiff_efold_sec = efold_sec
+            cfg_v1.rayleigh_vor = zeros.ctypes.data_as(dbl_p)
+            cfg_v1.rayleigh_div = zeros.ctypes.data_as(dbl_p)
+            cfg_v1.newtonian_T = zeros.ctypes.data_as(dbl_p)
+            cfg_v1.pi_damping = 0.0
+            # Re-poison tail padding bytes after num_threads to simulate an old-header caller
+            pad_start = OpenLBMConfig.num_threads.offset + OpenLBMConfig.num_threads.size
+            for idx in range(pad_start, ctypes.sizeof(OpenLBMConfig)):
+                cfg_v1_buf[idx] = 0xAA
+            handle_v1 = lib.openlbm_create(ctypes.byref(cfg_v1))
+            assert handle_v1, "v0.1 openlbm_create must ignore nonzero tail padding"
+            try:
+                y_v1 = np.zeros(model_legacy.state_size, dtype=np.float64)
+                rc = lib.openlbm_apply_operator(
+                    handle_v1, x.ctypes.data_as(dbl_p), y_v1.ctypes.data_as(dbl_p)
+                )
+                assert rc == 0
+                with DryLBM(
+                    truncation=T_trunc,
+                    nlev=nlev,
+                    vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+                    hdiff_order=hdiff_order,
+                    hdiff_efold_sec=efold_sec,
+                    hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+                    rayleigh_vor=zeros,
+                    rayleigh_div=zeros,
+                    newtonian_T=zeros,
+                    pi_damping=0.0,
+                ) as model_v01_full:
+                    model_v01_full.set_basic_state_rest()
+                    np.testing.assert_array_equal(y_v1, model_v01_full.apply_operator(x))
+            finally:
+                lib.openlbm_destroy(handle_v1)
+
+            # 2. Coordinated OpenLBMConfigV2 (default SHIFTED and explicit LEGACY)
+            cfg_v2 = OpenLBMConfigV2()
+            assert lib.openlbm_default_config_v2(
+                ctypes.byref(cfg_v2), ctypes.sizeof(cfg_v2), T_trunc, nlev
+            ) == 0
+            assert cfg_v2.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
+            cfg_v2.hdiff_order = hdiff_order
+            cfg_v2.hdiff_efold_sec = efold_sec
+            cfg_v2.rayleigh_vor = zeros.ctypes.data_as(dbl_p)
+            cfg_v2.rayleigh_div = zeros.ctypes.data_as(dbl_p)
+            cfg_v2.newtonian_T = zeros.ctypes.data_as(dbl_p)
+            cfg_v2.pi_damping = 0.0
+
+            handle_v2_shf = lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+            assert handle_v2_shf
+            try:
+                y_v2_shf = np.zeros(model_shifted.state_size, dtype=np.float64)
+                assert lib.openlbm_apply_operator(
+                    handle_v2_shf, x.ctypes.data_as(dbl_p), y_v2_shf.ctypes.data_as(dbl_p)
+                ) == 0
+                np.testing.assert_array_equal(y_v2_shf, model_shifted.apply_operator(x))
+            finally:
+                lib.openlbm_destroy(handle_v2_shf)
+
+            cfg_v2.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
+            handle_v2_leg = lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+            assert handle_v2_leg
+            try:
+                y_v2_leg = np.zeros(model_legacy.state_size, dtype=np.float64)
+                assert lib.openlbm_apply_operator(
+                    handle_v2_leg, x.ctypes.data_as(dbl_p), y_v2_leg.ctypes.data_as(dbl_p)
+                ) == 0
+                np.testing.assert_array_equal(y_v2_leg, model_legacy.apply_operator(x))
+            finally:
+                lib.openlbm_destroy(handle_v2_leg)
+
+            # Steady solve at T=1 in LEGACY mode with a compatible n=1 divergence forcing
+            f_leg = -model_legacy.apply_operator(x_div1)
+            x_sol, s_info = model_legacy.solve_steady_spec(
+                f_leg, tol=1e-10, max_iter=100, restart=20, solver=SolverType.GMRES
+            )
+            assert s_info.converged
+            true_res = float(np.linalg.norm(model_legacy.apply_operator(x_sol) + f_leg) / np.linalg.norm(f_leg))
+            assert true_res < 1e-10
 
 
 def test_inviscid_mass_conservation_and_3d_pi0_tendency() -> None:
