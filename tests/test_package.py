@@ -175,6 +175,52 @@ def test_quadratic_grid_enforcement_and_aliased_opt_in(tmp_io_dir) -> None:
     assert not any(issubclass(w.category, UserWarning) for w in caught)
 
 
+def test_c_abi_v1_config_legacy_and_v2_config_quadratic() -> None:
+    import ctypes
+    from openlbm import OPENLBM_CONFIG_V2_ABI_VERSION, OpenLBMConfig, OpenLBMConfigV2
+    from openlbm.core import get_lib
+
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(OpenLBMConfig) == 128
+
+    lib = get_lib().lib
+
+    # Legacy v0.1 OpenLBMConfig + openlbm_create accepts T3L2 4x8 linear grid
+    cfg_v1 = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_v1), 3, 2)
+    cfg_v1.nlat = 4
+    cfg_v1.nlon = 8
+    cfg_v1.num_threads = 1
+    h_v1 = lib.openlbm_create(ctypes.byref(cfg_v1))
+    assert h_v1
+    try:
+        assert lib.openlbm_get_nlat(h_v1) == 4
+        assert lib.openlbm_get_nlon(h_v1) == 8
+    finally:
+        lib.openlbm_destroy(h_v1)
+
+    # Versioned/sized OpenLBMConfigV2 rejects T3L2 4x8 by default, accepts with allow_aliased_grid=1
+    cfg_v2 = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_v2), ctypes.sizeof(cfg_v2), 3, 2) == 0
+    assert cfg_v2.struct_size == ctypes.sizeof(OpenLBMConfigV2)
+    assert cfg_v2.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION
+    assert cfg_v2.allow_aliased_grid == 0
+
+    cfg_v2.nlat = 4
+    cfg_v2.nlon = 8
+    cfg_v2.num_threads = 1
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+
+    cfg_v2.allow_aliased_grid = 1
+    h_v2 = lib.openlbm_create_v2(ctypes.byref(cfg_v2))
+    assert h_v2
+    try:
+        assert lib.openlbm_get_nlat(h_v2) == 4
+        assert lib.openlbm_get_nlon(h_v2) == 8
+    finally:
+        lib.openlbm_destroy(h_v2)
+
+
 def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:
     model = DryLBM(truncation=21, nlev=10)
     damp = model.get_damping_profiles()

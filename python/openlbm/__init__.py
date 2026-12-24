@@ -1,6 +1,15 @@
 """OpenLBM: High-performance C++20/Python Dry Linear Baroclinic Model."""
 
-from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, find_library
+from .core import (
+    OPENLBM_CONFIG_V2_ABI_VERSION,
+    OpenLBMConfig,
+    OpenLBMConfigV2,
+    OpenLBMLib,
+    OpenLBMSolveInfo,
+    SolverType,
+    TimeScheme,
+    find_library,
+)
 from .io import from_xarray, read_grib, read_netcdf, to_xarray, write_grib, write_netcdf
 from .model import DryLBM, SolveInfo
 
@@ -11,7 +20,9 @@ __all__ = [
     "SolveInfo",
     "SolverType",
     "TimeScheme",
+    "OPENLBM_CONFIG_V2_ABI_VERSION",
     "OpenLBMConfig",
+    "OpenLBMConfigV2",
     "OpenLBMSolveInfo",
     "OpenLBMLib",
     "find_library",

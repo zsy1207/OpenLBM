@@ -48,7 +48,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
     all_decls = re.findall(r"^[ \t]*(?:OPENLBM_API[ \t]+)?(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(", text, flags=re.MULTILINE)
     annotated_decls = re.findall(r"^[ \t]*OPENLBM_API[ \t]+(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(", text, flags=re.MULTILINE)
 
-    assert len(all_decls) == 31, f"Expected 31 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 33, f"Expected 33 C API declarations, found {len(all_decls)}: {all_decls}"
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )

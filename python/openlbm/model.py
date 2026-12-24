@@ -13,7 +13,14 @@ from typing import Any
 
 import numpy as np
 
-from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
+from .core import (
+    OpenLBMConfigV2,
+    OpenLBMLib,
+    OpenLBMSolveInfo,
+    SolverType,
+    TimeScheme,
+    get_lib,
+)
 from .io import (
     from_xarray as _from_xarray,
     is_grib_path,
@@ -247,8 +254,17 @@ class DryLBM:
         self._lib = self._core.lib
         self._handle: int | None = None
 
-        cfg = OpenLBMConfig()
-        self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
+        cfg = OpenLBMConfigV2()
+        rc = self._lib.openlbm_default_config_v2(
+            ctypes.byref(cfg), ctypes.sizeof(cfg), int(truncation), int(nlev)
+        )
+        if rc != 0:
+            raw = self._lib.openlbm_last_error(None)
+            detail = raw.decode("utf-8", errors="replace") if raw else ""
+            msg = f"openlbm_default_config_v2 failed for T{truncation}L{nlev}"
+            if detail and detail != "null handle":
+                msg = f"{msg}: {detail}"
+            raise RuntimeError(msg)
         if nlat > 0:
             cfg.nlat = int(nlat)
         if nlon > 0:
@@ -293,7 +309,7 @@ class DryLBM:
         cfg.num_threads = int(num_threads)
         cfg.allow_aliased_grid = int(bool(allow_aliased_grid))
 
-        handle = self._lib.openlbm_create(ctypes.byref(cfg))
+        handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
         if not handle:
             raw = self._lib.openlbm_last_error(None)
             detail = raw.decode("utf-8", errors="replace") if raw else ""
