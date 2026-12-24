@@ -152,14 +152,18 @@ class SolveInfo:
         Physical absolute residual ``||L(x) + f||_2``.
     elapsed_sec : float
         Wall-clock duration [s].
-    pinned_converged : bool
+    pinned_converged : bool or None
         ``True`` if the gauge-pinned steady system ``L_pinned(x) + f = 0``
         reached ``pinned_rel_residual <= tol`` (equals ``converged`` when
-        ``pi_damping > 1e-12`` or for time integration).
-    pinned_rel_residual : float
-        Gauge-pinned relative residual ``||L_pinned(x) + f||_2 / ||f||_2``.
-    pinned_abs_residual : float
-        Gauge-pinned absolute residual ``||L_pinned(x) + f||_2``.
+        ``pi_damping > 1e-12`` or for time integration). ``None`` when the
+        loaded native library does not export the extended ``*_ex`` ABI
+        entry points and only legacy v0.1 diagnostics are available.
+    pinned_rel_residual : float or None
+        Gauge-pinned relative residual ``||L_pinned(x) + f||_2 / ||f||_2``,
+        or ``None`` when unavailable from an older native library.
+    pinned_abs_residual : float or None
+        Gauge-pinned absolute residual ``||L_pinned(x) + f||_2``,
+        or ``None`` when unavailable from an older native library.
     """
 
     converged: bool
@@ -168,9 +172,9 @@ class SolveInfo:
     rel_residual: float
     abs_residual: float
     elapsed_sec: float
-    pinned_converged: bool = False
-    pinned_rel_residual: float = 0.0
-    pinned_abs_residual: float = 0.0
+    pinned_converged: bool | None = None
+    pinned_rel_residual: float | None = None
+    pinned_abs_residual: float | None = None
 
     @classmethod
     def from_c(cls, c_info: OpenLBMSolveInfo) -> SolveInfo:
@@ -181,9 +185,9 @@ class SolveInfo:
             rel_residual=float(c_info.rel_residual),
             abs_residual=float(c_info.abs_residual),
             elapsed_sec=float(c_info.elapsed_sec),
-            pinned_converged=bool(c_info.converged),
-            pinned_rel_residual=float(c_info.rel_residual),
-            pinned_abs_residual=float(c_info.abs_residual),
+            pinned_converged=None,
+            pinned_rel_residual=None,
+            pinned_abs_residual=None,
         )
 
     @classmethod
@@ -662,15 +666,25 @@ class DryLBM:
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
-        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        if self._core.has_solve_steady_spec_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_solve_steady_spec_ex(
+                    h, fp, x.ctypes.data_as(_DOUBLE_P),
+                    float(tol), max_iter, restart, int(solver_enum),
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return x, SolveInfo.from_c_ex(c_info_ex)
+        c_info = OpenLBMSolveInfo()
         self._check(
-            self._lib.openlbm_solve_steady_spec_ex(
+            self._lib.openlbm_solve_steady_spec(
                 h, fp, x.ctypes.data_as(_DOUBLE_P),
                 float(tol), max_iter, restart, int(solver_enum),
-                ctypes.byref(c_info_ex),
+                ctypes.byref(c_info),
             )
         )
-        return x, SolveInfo.from_c_ex(c_info_ex)
+        return x, SolveInfo.from_c(c_info)
 
     def solve_steady(
         self,
@@ -700,18 +714,29 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
-        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-
+        if self._core.has_solve_steady_grid_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_solve_steady_grid_ex(
+                    h,
+                    fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
+                    float(tol), max_iter, restart, int(solver_enum),
+                    *out_ptrs,
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
+        c_info = OpenLBMSolveInfo()
         self._check(
-            self._lib.openlbm_solve_steady_grid_ex(
+            self._lib.openlbm_solve_steady_grid(
                 h,
                 fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
                 float(tol), max_iter, restart, int(solver_enum),
                 *out_ptrs,
-                ctypes.byref(c_info_ex),
+                ctypes.byref(c_info),
             )
         )
-        return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
+        return {**outputs, "info": SolveInfo.from_c(c_info)}
 
     def integrate_spec(
         self,
@@ -728,14 +753,23 @@ class DryLBM:
         x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
-        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        if self._core.has_integrate_spec_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_integrate_spec_ex(
+                    h, x0p, fp, float(dt), nsteps, int(scheme_enum),
+                    x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info_ex),
+                )
+            )
+            return x_out, SolveInfo.from_c_ex(c_info_ex)
+        c_info = OpenLBMSolveInfo()
         self._check(
-            self._lib.openlbm_integrate_spec_ex(
+            self._lib.openlbm_integrate_spec(
                 h, x0p, fp, float(dt), nsteps, int(scheme_enum),
-                x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info_ex),
+                x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info),
             )
         )
-        return x_out, SolveInfo.from_c_ex(c_info_ex)
+        return x_out, SolveInfo.from_c(c_info)
 
     def integrate(
         self,
@@ -757,18 +791,29 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
-        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-
+        if self._core.has_integrate_grid_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_integrate_grid_ex(
+                    h,
+                    fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
+                    float(dt), nsteps, int(scheme_enum),
+                    *out_ptrs,
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
+        c_info = OpenLBMSolveInfo()
         self._check(
-            self._lib.openlbm_integrate_grid_ex(
+            self._lib.openlbm_integrate_grid(
                 h,
                 fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
                 float(dt), nsteps, int(scheme_enum),
                 *out_ptrs,
-                ctypes.byref(c_info_ex),
+                ctypes.byref(c_info),
             )
         )
-        return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
+        return {**outputs, "info": SolveInfo.from_c(c_info)}
 
     # ------------------------------------------------------------------
     # NetCDF4 and GRIB2 I/O helpers
@@ -1039,11 +1084,14 @@ class DryLBM:
                     "rel_residual": float(info.rel_residual),
                     "abs_residual": float(info.abs_residual),
                     "elapsed_sec": float(info.elapsed_sec),
-                    "pinned_converged": int(info.pinned_converged),
-                    "pinned_rel_residual": float(info.pinned_rel_residual),
-                    "pinned_abs_residual": float(info.pinned_abs_residual),
                 }
             )
+            if info.pinned_converged is not None:
+                meta["pinned_converged"] = int(info.pinned_converged)
+            if info.pinned_rel_residual is not None:
+                meta["pinned_rel_residual"] = float(info.pinned_rel_residual)
+            if info.pinned_abs_residual is not None:
+                meta["pinned_abs_residual"] = float(info.pinned_abs_residual)
         return meta
 
     def to_netcdf(

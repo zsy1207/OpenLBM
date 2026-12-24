@@ -10,6 +10,7 @@ import sysconfig
 import threading
 from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
 
 class SolverType(IntEnum):
@@ -208,10 +209,29 @@ class OpenLBMLib:
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
         self.path, self.lib = load_library(lib_path)
+        self.has_solve_steady_spec_ex: bool = False
+        self.has_solve_steady_grid_ex: bool = False
+        self.has_integrate_spec_ex: bool = False
+        self.has_integrate_grid_ex: bool = False
+        self.has_solve_info_ex: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
         self._bind()
+
+    def _bind_optional(
+        self,
+        name: str,
+        argtypes: list[Any],
+        restype: Any,
+    ) -> bool:
+        """Bind an optional symbol if exported by the loaded library."""
+        fn = getattr(self.lib, name, None)
+        if fn is None:
+            return False
+        fn.argtypes = argtypes
+        fn.restype = restype
+        return True
 
     def get_experimental_weak_ft_damping_profiles_fn(self):
         """Lazily bind ``openlbm_experimental_weak_ft_damping_profiles`` if exported."""
@@ -322,8 +342,11 @@ class OpenLBMLib:
         lib.openlbm_solve_steady_spec.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_p]
         lib.openlbm_solve_steady_spec.restype = c_i
 
-        lib.openlbm_solve_steady_spec_ex.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_ex_p]
-        lib.openlbm_solve_steady_spec_ex.restype = c_i
+        self.has_solve_steady_spec_ex = self._bind_optional(
+            "openlbm_solve_steady_spec_ex",
+            [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_ex_p],
+            c_i,
+        )
 
         lib.openlbm_solve_steady_grid.argtypes = [
             c_vp,
@@ -334,20 +357,26 @@ class OpenLBMLib:
         ]
         lib.openlbm_solve_steady_grid.restype = c_i
 
-        lib.openlbm_solve_steady_grid_ex.argtypes = [
-            c_vp,
-            c_dp, c_dp, c_dp, c_dp, c_i,
-            c_d, c_i, c_i, c_i,
-            c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-            info_ex_p,
-        ]
-        lib.openlbm_solve_steady_grid_ex.restype = c_i
+        self.has_solve_steady_grid_ex = self._bind_optional(
+            "openlbm_solve_steady_grid_ex",
+            [
+                c_vp,
+                c_dp, c_dp, c_dp, c_dp, c_i,
+                c_d, c_i, c_i, c_i,
+                c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+                info_ex_p,
+            ],
+            c_i,
+        )
 
         lib.openlbm_integrate_spec.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_dp, info_p]
         lib.openlbm_integrate_spec.restype = c_i
 
-        lib.openlbm_integrate_spec_ex.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_dp, info_ex_p]
-        lib.openlbm_integrate_spec_ex.restype = c_i
+        self.has_integrate_spec_ex = self._bind_optional(
+            "openlbm_integrate_spec_ex",
+            [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_dp, info_ex_p],
+            c_i,
+        )
 
         lib.openlbm_integrate_grid.argtypes = [
             c_vp,
@@ -358,14 +387,24 @@ class OpenLBMLib:
         ]
         lib.openlbm_integrate_grid.restype = c_i
 
-        lib.openlbm_integrate_grid_ex.argtypes = [
-            c_vp,
-            c_dp, c_dp, c_dp, c_dp, c_i,
-            c_d, c_i, c_i,
-            c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-            info_ex_p,
-        ]
-        lib.openlbm_integrate_grid_ex.restype = c_i
+        self.has_integrate_grid_ex = self._bind_optional(
+            "openlbm_integrate_grid_ex",
+            [
+                c_vp,
+                c_dp, c_dp, c_dp, c_dp, c_i,
+                c_d, c_i, c_i,
+                c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+                info_ex_p,
+            ],
+            c_i,
+        )
+
+        self.has_solve_info_ex = (
+            self.has_solve_steady_spec_ex
+            and self.has_solve_steady_grid_ex
+            and self.has_integrate_spec_ex
+            and self.has_integrate_grid_ex
+        )
 
 
 _LIB_SINGLETON: OpenLBMLib | None = None

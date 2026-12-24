@@ -195,7 +195,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 extra = (
                     f", pinned_rel_res={info.pinned_rel_residual:.2e} "
                     f"(gauge-pinned system converged; forcing may be physically incompatible)"
-                    if info.pinned_converged
+                    if info.pinned_converged and info.pinned_rel_residual is not None
                     else ""
                 )
                 print(

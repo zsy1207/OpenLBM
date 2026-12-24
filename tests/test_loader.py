@@ -404,6 +404,183 @@ def test_openlbmlib_linux_does_not_call_add_dll_directory(
     add_mock.assert_not_called()
 
 
+def test_openlbmlib_feature_detects_missing_ex_symbols_on_older_library(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Older v0.1 shared libraries lacking openlbm_*_ex symbols load cleanly."""
+    so_path = _touch_with_mtime(tmp_path / "libopenlbm.so", 1_000_000_000)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    missing_symbols = {
+        "openlbm_solve_steady_spec_ex",
+        "openlbm_solve_steady_grid_ex",
+        "openlbm_integrate_spec_ex",
+        "openlbm_integrate_grid_ex",
+    }
+
+    class _LegacyV1CDLL:
+        def __init__(self) -> None:
+            self._funcs: dict[str, MagicMock] = {}
+
+        def __getattr__(self, name: str) -> object:
+            if name in missing_symbols:
+                raise AttributeError(f"function '{name}' not found")
+            if name not in self._funcs:
+                self._funcs[name] = MagicMock(name=name)
+            return self._funcs[name]
+
+    legacy_cdll = _LegacyV1CDLL()
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: legacy_cdll)
+
+    wrapper = core.OpenLBMLib(so_path)
+    assert wrapper.has_solve_steady_spec_ex is False
+    assert wrapper.has_solve_steady_grid_ex is False
+    assert wrapper.has_integrate_spec_ex is False
+    assert wrapper.has_integrate_grid_ex is False
+    assert wrapper.has_solve_info_ex is False
+
+
+def test_drylbm_fallback_with_v01_library_without_ex_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DryLBM loads and runs grid, solve, and integrate paths against a v0.1 library without *_ex symbols."""
+    import numpy as np
+    from openlbm import DryLBM, SolverType, TimeScheme
+    import openlbm.model as model_mod
+
+    real_core = core.get_lib()
+    assert real_core.has_solve_steady_spec_ex is True
+    assert real_core.has_solve_steady_grid_ex is True
+    assert real_core.has_integrate_spec_ex is True
+    assert real_core.has_integrate_grid_ex is True
+    assert real_core.has_solve_info_ex is True
+
+    hidden_symbols = {
+        "openlbm_solve_steady_spec_ex",
+        "openlbm_solve_steady_grid_ex",
+        "openlbm_integrate_spec_ex",
+        "openlbm_integrate_grid_ex",
+    }
+
+    class _LegacyLibProxy:
+        def __init__(self, wrapped: ctypes.CDLL, hidden: set[str]) -> None:
+            self._wrapped = wrapped
+            self._hidden = hidden
+
+        def __getattr__(self, name: str) -> object:
+            if name in self._hidden:
+                raise AttributeError(f"function '{name}' not found")
+            return getattr(self._wrapped, name)
+
+    fake_legacy_core = object.__new__(core.OpenLBMLib)
+    fake_legacy_core.path = real_core.path
+    fake_legacy_core.lib = _LegacyLibProxy(real_core.lib, hidden_symbols)
+    fake_legacy_core._bind()
+    assert fake_legacy_core.has_solve_steady_spec_ex is False
+    assert fake_legacy_core.has_solve_steady_grid_ex is False
+    assert fake_legacy_core.has_integrate_spec_ex is False
+    assert fake_legacy_core.has_integrate_grid_ex is False
+    assert fake_legacy_core.has_solve_info_ex is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: fake_legacy_core)
+
+    with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+        # 1. Grid-only and spectral/operator operations work cleanly
+        assert model.lat.shape == (model.nlat,)
+        assert model.lon.shape == (model.nlon,)
+        assert model.sigma.shape == (model.nlev,)
+        y0 = model.apply_operator(np.zeros(model.state_size, dtype=np.float64))
+        assert np.all(y0 == 0.0)
+
+        # 2. Legacy solve_steady_spec path: reports legacy diagnostics, pinned_* unavailable (None)
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+        x_spec, info_ss = model.solve_steady_spec(
+            f_spec, tol=1e-10, max_iter=100, solver=SolverType.GMRES
+        )
+        assert np.all(np.isfinite(x_spec))
+        assert info_ss.converged is True
+        assert info_ss.iterations >= 1
+        assert info_ss.matvecs >= 1
+        assert info_ss.rel_residual < 1e-10
+        assert info_ss.pinned_converged is None
+        assert info_ss.pinned_rel_residual is None
+        assert info_ss.pinned_abs_residual is None
+
+        # Incompatible forcing on legacy path also leaves pinned_* as None rather than fabricating
+        f_incompat = np.zeros(model.state_size, dtype=np.float64)
+        f_incompat[3 * model.nlev * model.nmodes] = 1e-8
+        _, info_incompat = model.solve_steady_spec(
+            f_incompat, tol=1e-10, max_iter=50, solver=SolverType.GMRES
+        )
+        assert info_incompat.converged is False
+        assert info_incompat.pinned_converged is None
+        assert info_incompat.pinned_rel_residual is None
+        assert info_incompat.pinned_abs_residual is None
+
+        # 3. Legacy solve_steady (grid) path
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        res_grid = model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES)
+        info_sg = res_grid["info"]
+        assert info_sg.converged is True
+        assert info_sg.pinned_converged is None
+        assert info_sg.pinned_rel_residual is None
+        assert info_sg.pinned_abs_residual is None
+
+        # Metadata extraction omits unavailable pinned_* attributes rather than fabricating or raising
+        attrs = model._extract_result_attrs(res_grid)
+        assert "converged" in attrs
+        assert "rel_residual" in attrs
+        assert "pinned_converged" not in attrs
+        assert "pinned_rel_residual" not in attrs
+        assert "pinned_abs_residual" not in attrs
+
+        # 4. Legacy integrate_spec path
+        x_int, info_is = model.integrate_spec(
+            f_spec=f_spec, dt=600.0, nsteps=3, scheme=TimeScheme.RK4
+        )
+        assert np.all(np.isfinite(x_int))
+        assert info_is.converged is True
+        assert info_is.iterations == 3
+        assert info_is.pinned_converged is None
+        assert info_is.pinned_rel_residual is None
+        assert info_is.pinned_abs_residual is None
+
+        # 5. Legacy integrate (grid) path
+        res_int = model.integrate(
+            forcing_T=f_T, dt=1800.0, nsteps=2, scheme=TimeScheme.SEMI_IMPLICIT
+        )
+        info_ig = res_int["info"]
+        assert info_ig.converged is True
+        assert info_ig.iterations == 2
+        assert info_ig.pinned_converged is None
+        assert info_ig.pinned_rel_residual is None
+        assert info_ig.pinned_abs_residual is None
+
+    # 6. Partial Ex availability: hiding only solve_steady_spec_ex still uses Ex for the other 3 calls
+    partial_core = object.__new__(core.OpenLBMLib)
+    partial_core.path = real_core.path
+    partial_core.lib = _LegacyLibProxy(real_core.lib, {"openlbm_solve_steady_spec_ex"})
+    partial_core._bind()
+    assert partial_core.has_solve_steady_spec_ex is False
+    assert partial_core.has_solve_steady_grid_ex is True
+    assert partial_core.has_integrate_spec_ex is True
+    assert partial_core.has_integrate_grid_ex is True
+    assert partial_core.has_solve_info_ex is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: partial_core)
+    with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+        _, info_legacy_spec = model.solve_steady_spec(f_spec, tol=1e-10, max_iter=100)
+        assert info_legacy_spec.pinned_converged is None
+        _, info_ex_int = model.integrate_spec(f_spec=f_spec, dt=600.0, nsteps=2, scheme=TimeScheme.RK4)
+        assert info_ex_int.pinned_converged is True
+        assert info_ex_int.pinned_rel_residual is not None
+        assert info_ex_int.pinned_abs_residual is not None
+
+
 def test_pyproject_configures_windows_delvewheel_repair() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     text = pyproject_path.read_text(encoding="utf-8")
