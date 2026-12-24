@@ -93,6 +93,15 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
     return t_val, k_val, lat_val, lon_val
 
 
+def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
+    if arr is None:
+        return None
+    a = np.asarray(arr, dtype=np.float64)
+    if a.ndim != 1:
+        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {a.shape}")
+    return a
+
+
 def _as_c_double(
     arr: np.ndarray | None,
     expected_shape: tuple[int, ...] | None = None,
@@ -637,17 +646,43 @@ class DryLBM:
         **kwargs: Any,
     ) -> DryLBM:
         fields = data["fields"]
-        sigma = data.get("sigma")
-        lat = data.get("lat")
-        lon = data.get("lon")
-        nlev = len(sigma) if sigma is not None else next(
-            (a.shape[0] for a in fields.values() if a.ndim == 3), 20
+        sigma = _validate_1d_coord(data.get("sigma"), "sigma")
+        lat = _validate_1d_coord(data.get("lat"), "lat")
+        lon = _validate_1d_coord(data.get("lon"), "lon")
+
+        lower_map = {k.lower(): k for k in fields}
+
+        def _select_key(*names: str) -> str | None:
+            for nm in names:
+                key = nm if nm in fields else lower_map.get(nm.lower())
+                if key is not None:
+                    return key
+            return None
+
+        selected: dict[str, np.ndarray] = {}
+        for target_name, aliases in (
+            ("u", ("u", "uwind", "uwnd")),
+            ("v", ("v", "vwind", "vwnd")),
+            ("T", ("T", "t", "temp", "temperature")),
+            ("ps", ("ps", "sp", "pres", "surface_pressure")),
+        ):
+            key = _select_key(*aliases)
+            if key is not None:
+                arr = np.asarray(fields[key], dtype=np.float64)
+                if arr.ndim not in (2, 3):
+                    raise ValueError(
+                        f"Field '{key}' must be 2D or 3D, got shape {arr.shape}"
+                    )
+                selected[target_name] = arr
+
+        nlev = int(sigma.shape[0]) if sigma is not None else next(
+            (int(a.shape[0]) for a in fields.values() if getattr(a, "ndim", None) == 3), 20
         )
-        nlat = len(lat) if lat is not None else next(
-            (a.shape[-2] for a in fields.values()), 32
+        nlat = int(lat.shape[0]) if lat is not None else next(
+            (int(a.shape[-2]) for a in fields.values() if getattr(a, "ndim", None) in (2, 3)), 32
         )
-        nlon = len(lon) if lon is not None else next(
-            (a.shape[-1] for a in fields.values()), 64
+        nlon = int(lon.shape[0]) if lon is not None else next(
+            (int(a.shape[-1]) for a in fields.values() if getattr(a, "ndim", None) in (2, 3)), 64
         )
         if truncation is None:
             # Standard Gaussian grid rule: T21 -> 32x64, T42 -> 64x128
@@ -656,11 +691,11 @@ class DryLBM:
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma_input = (
             sigma is not None
-            and len(sigma) >= 2
+            and sigma.shape[0] >= 2
             and float(sigma[0]) < float(sigma[-1])
         )
         sigma_ordered = (
-            np.ascontiguousarray(np.asarray(sigma, dtype=np.float64)[::-1])
+            np.ascontiguousarray(sigma[::-1])
             if flip_sigma_input
             else sigma
         )
@@ -674,34 +709,18 @@ class DryLBM:
             **kwargs,
         )
 
-        lower_map = {k.lower(): k for k in fields}
-
-        def _select_key(*names: str) -> str | None:
-            for nm in names:
-                key = nm if nm in fields else lower_map.get(nm.lower())
-                if key is not None:
-                    return key
-            return None
-
-        selected: dict[str, Any] = {}
-        for target_name, aliases in (
-            ("u", ("u", "uwind", "uwnd")),
-            ("v", ("v", "vwind", "vwnd")),
-            ("T", ("T", "t", "temp", "temperature")),
-            ("ps", ("ps", "sp", "pres", "surface_pressure")),
-        ):
-            key = _select_key(*aliases)
-            if key is not None:
-                selected[target_name] = fields[key]
-
         if selected:
-            oriented = model._orient_field_mapping(selected, sigma=sigma, lat=lat)
-            model.set_basic_state(
-                u=oriented.get("u"),
-                v=oriented.get("v"),
-                T=oriented.get("T"),
-                ps=oriented.get("ps"),
-            )
+            try:
+                oriented = model._orient_field_mapping(selected, sigma=sigma, lat=lat)
+                model.set_basic_state(
+                    u=oriented.get("u"),
+                    v=oriented.get("v"),
+                    T=oriented.get("T"),
+                    ps=oriented.get("ps"),
+                )
+            except BaseException:
+                model.close()
+                raise
         return model
 
     @classmethod
@@ -744,17 +763,21 @@ class DryLBM:
         sigma: np.ndarray | None,
         lat: np.ndarray | None,
     ) -> dict[str, np.ndarray]:
+        sigma_arr = _validate_1d_coord(sigma, "sigma")
+        lat_arr = _validate_1d_coord(lat, "lat")
         flip_sigma = (
-            sigma is not None
-            and len(sigma) >= 2
+            sigma_arr is not None
+            and sigma_arr.shape[0] >= 2
             and self.nlev >= 2
-            and (float(sigma[0]) < float(sigma[-1])) != (float(self.sigma[0]) < float(self.sigma[-1]))
+            and (float(sigma_arr[0]) < float(sigma_arr[-1]))
+            != (float(self.sigma[0]) < float(self.sigma[-1]))
         )
         flip_lat = (
-            lat is not None
-            and len(lat) >= 2
+            lat_arr is not None
+            and lat_arr.shape[0] >= 2
             and self.nlat >= 2
-            and (float(lat[0]) < float(lat[-1])) != (float(self.lat[0]) < float(self.lat[-1]))
+            and (float(lat_arr[0]) < float(lat_arr[-1]))
+            != (float(self.lat[0]) < float(self.lat[-1]))
         )
         oriented: dict[str, np.ndarray] = {}
         for name, val in fields.items():
@@ -779,12 +802,16 @@ class DryLBM:
         p = Path(path)
         data = read_grib(p) if is_grib_path(p) else read_netcdf(p)
         fields = self.orient_fields(data)
-        return {
+        result = {
             "forcing_vor": fields.get("forcing_vor", fields.get("vor")),
             "forcing_div": fields.get("forcing_div", fields.get("div")),
             "forcing_T": fields.get("forcing_T", fields.get("T")),
             "forcing_ps": fields.get("forcing_ps", fields.get("ps")),
         }
+        for name, arr in result.items():
+            if arr is not None and arr.ndim not in (2, 3):
+                raise ValueError(f"Field '{name}' must be 2D or 3D, got shape {arr.shape}")
+        return result
 
     def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()

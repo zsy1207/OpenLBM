@@ -425,3 +425,188 @@ def test_cli_integrate_rejects_invalid_dt(tmp_path: Path, bad_dt: str) -> None:
     assert proc.returncode != 0, f"Expected non-zero exit for --dt {bad_dt}, got 0: {proc.stdout}"
     assert "finite positive" in proc.stderr.lower()
     assert not out_nc.exists(), "Output file must not be written when --dt is invalid"
+
+
+# ---------------------------------------------------------------------------
+# 6. NetCDF4 & xarray coordinate and field dimensionality validation
+# ---------------------------------------------------------------------------
+
+
+def _write_malformed_nc(path: Path, kind: str) -> Path:
+    netCDF4 = pytest.importorskip("netCDF4")
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        if kind == "0d_sigma":
+            v = ds.createVariable("sigma", "f8", ())
+            v[:] = 0.5
+        elif kind == "2d_sigma":
+            ds.createDimension("a", 2)
+            ds.createDimension("b", 2)
+            v = ds.createVariable("sigma", "f8", ("a", "b"))
+            v[:] = np.array([[0.9, 0.7], [0.5, 0.3]])
+        elif kind == "0d_lat":
+            v = ds.createVariable("lat", "f8", ())
+            v[:] = 0.0
+        elif kind == "2d_lon":
+            ds.createDimension("a", 2)
+            ds.createDimension("b", 2)
+            v = ds.createVariable("lon", "f8", ("a", "b"))
+            v[:] = np.zeros((2, 2))
+        elif kind == "1d_u_no_coords":
+            ds.createDimension("x", 4)
+            v = ds.createVariable("u", "f8", ("x",))
+            v[:] = np.ones(4)
+        elif kind == "1d_forcing_T":
+            ds.createDimension("x", 4)
+            v = ds.createVariable("forcing_T", "f8", ("x",))
+            v[:] = np.ones(4)
+        else:
+            raise AssertionError(f"Unknown malformed kind: {kind}")
+    return path
+
+
+@pytest.mark.parametrize("kind", ["0d_sigma", "2d_sigma", "0d_lat", "2d_lon"])
+def test_read_netcdf_and_from_netcdf_reject_non_1d_coords(tmp_path: Path, kind: str) -> None:
+    from openlbm.io import read_netcdf
+
+    nc_path = _write_malformed_nc(tmp_path / f"bad_{kind}.nc", kind)
+    with pytest.raises(ValueError, match="must be 1D"):
+        read_netcdf(nc_path)
+    with pytest.raises(ValueError, match="must be 1D"):
+        DryLBM.from_netcdf(nc_path)
+
+
+def test_from_netcdf_rejects_1d_field_without_lat_lon(tmp_path: Path) -> None:
+    nc_path = _write_malformed_nc(tmp_path / "bad_1d_u.nc", "1d_u_no_coords")
+    with pytest.raises(ValueError, match="must be 2D or 3D"):
+        DryLBM.from_netcdf(nc_path)
+
+
+@pytest.mark.parametrize("kind", ["0d_sigma", "2d_sigma", "1d_forcing_T"])
+def test_read_forcing_rejects_malformed_netcdf(tmp_path: Path, kind: str) -> None:
+    nc_path = _write_malformed_nc(tmp_path / f"bad_forcing_{kind}.nc", kind)
+    with DryLBM(truncation=5, nlev=2) as model:
+        with pytest.raises(ValueError):
+            model.read_forcing(nc_path)
+
+
+def test_model_direct_io_dict_and_orient_fields_validate_ranks() -> None:
+    with pytest.raises(ValueError, match="Coordinate 'sigma' must be 1D"):
+        DryLBM._from_io_dict({"fields": {}, "sigma": np.array(0.5)})
+
+    with pytest.raises(ValueError, match="Coordinate 'sigma' must be 1D"):
+        DryLBM._from_io_dict({"fields": {}, "sigma": np.zeros((2, 2))})
+
+    with pytest.raises(ValueError, match="Coordinate 'lat' must be 1D"):
+        DryLBM._from_io_dict({"fields": {}, "lat": np.zeros((2, 2))})
+
+    with pytest.raises(ValueError, match="Coordinate 'lon' must be 1D"):
+        DryLBM._from_io_dict({"fields": {}, "lon": np.array(0.0)})
+
+    with pytest.raises(ValueError, match="Field 'u' must be 2D or 3D"):
+        DryLBM._from_io_dict({"fields": {"u": np.ones(4)}})
+
+    with DryLBM(truncation=4, nlev=2) as model:
+        with pytest.raises(ValueError, match="Coordinate 'sigma' must be 1D"):
+            model.orient_fields({"fields": {}, "sigma": np.array(0.5)})
+        with pytest.raises(ValueError, match="Coordinate 'lat' must be 1D"):
+            model.orient_fields({"fields": {}, "lat": np.zeros((2, 2))})
+
+
+def test_from_xarray_rejects_non_1d_coords() -> None:
+    xr = pytest.importorskip("xarray")
+    from openlbm.io import from_xarray
+
+    ds_0d_sigma = xr.Dataset(coords={"sigma": 0.5})
+    with pytest.raises(ValueError, match="Coordinate 'sigma' must be 1D"):
+        from_xarray(ds_0d_sigma)
+    with pytest.raises(ValueError, match="Coordinate 'sigma' must be 1D"):
+        DryLBM.from_xarray(ds_0d_sigma)
+
+    ds_2d_sigma = xr.Dataset(coords={"sigma": (("a", "b"), np.array([[0.9, 0.7], [0.5, 0.3]]))})
+    with pytest.raises(ValueError, match="Coordinate 'sigma' must be 1D"):
+        from_xarray(ds_2d_sigma)
+    with pytest.raises(ValueError, match="Coordinate 'sigma' must be 1D"):
+        DryLBM.from_xarray(ds_2d_sigma)
+
+    ds_2d_lat = xr.Dataset(coords={"lat": (("a", "b"), np.zeros((2, 2)))})
+    with pytest.raises(ValueError, match="Coordinate 'lat' must be 1D"):
+        from_xarray(ds_2d_lat)
+
+
+def test_from_netcdf_allows_auxiliary_1d_variable_alongside_valid_fields(tmp_path: Path) -> None:
+    netCDF4 = pytest.importorskip("netCDF4")
+    nc_path = tmp_path / "with_aux_1d.nc"
+    with DryLBM(truncation=4, nlev=2) as ref:
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+            ds.createDimension("sigma", ref.nlev)
+            ds.createDimension("lat", ref.nlat)
+            ds.createDimension("lon", ref.nlon)
+            ds.createDimension("bnds", 2)
+            aux = ds.createVariable("sigma_bnds_1d", "f8", ("bnds",))
+            aux[:] = [0.0, 1.0]
+            for name in ("u", "v", "T"):
+                v = ds.createVariable(name, "f8", ("sigma", "lat", "lon"))
+                v[:] = bs[name]
+            v_ps = ds.createVariable("ps", "f8", ("lat", "lon"))
+            v_ps[:] = bs["ps"]
+
+    with DryLBM.from_netcdf(nc_path, truncation=4) as loaded:
+        assert loaded.nlev == ref.nlev
+        assert loaded.nlat == ref.nlat
+        assert loaded.nlon == ref.nlon
+        np.testing.assert_allclose(loaded.get_basic_state()["T"], bs["T"])
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode"),
+    [
+        ("0d_sigma", "basic_state"),
+        ("2d_sigma", "basic_state"),
+        ("1d_u_no_coords", "basic_state"),
+        ("0d_sigma", "forcing"),
+    ],
+)
+def test_cli_solve_handles_malformed_netcdf_cleanly(
+    tmp_path: Path, kind: str, mode: str
+) -> None:
+    cli = shutil.which("openlbm")
+    assert cli is not None, "openlbm CLI script not found on PATH"
+
+    bad_nc = _write_malformed_nc(tmp_path / f"cli_bad_{mode}_{kind}.nc", kind)
+    out_nc = tmp_path / "out.nc"
+
+    if mode == "basic_state":
+        cmd = [
+            cli,
+            "solve",
+            "--basic-state",
+            str(bad_nc),
+            "--forcing",
+            str(bad_nc),
+            "--output",
+            str(out_nc),
+        ]
+    else:
+        cmd = [
+            cli,
+            "solve",
+            "-T",
+            "5",
+            "-L",
+            "2",
+            "--forcing",
+            str(bad_nc),
+            "--output",
+            str(out_nc),
+        ]
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 1, (
+        f"Expected exit code 1 for {mode}/{kind}, got {proc.returncode}: "
+        f"stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+    )
+    assert "openlbm: error:" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert not out_nc.exists()
+
