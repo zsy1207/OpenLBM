@@ -141,6 +141,51 @@ int main() {
         CHECK(openlbm_apply_operator(h_t1, x_spec.data(), y_after.data()) == 0);
         CHECK(y_after == y_before);
 
+        // 5. Sub-1 Pa constant ps must be preserved exactly under spectral projection
+        std::vector<double> ps_sub1(n2d_t1, 0.25);
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_sub1.data(), 1
+            ) == 0
+        );
+        std::vector<double> ps_sub1_out(n2d_t1, 0.0);
+        CHECK(openlbm_get_basic_state_grid(h_t1, nullptr, nullptr, nullptr, ps_sub1_out.data()) == 0);
+        double max_sub1_diff = 0.0;
+        for (std::size_t i = 0; i < n2d_t1; ++i) {
+            max_sub1_diff = std::max(max_sub1_diff, std::abs(ps_sub1_out[i] - 0.25));
+        }
+        CHECK(max_sub1_diff < 1e-12);
+
+        // 6. Large finite u / T overflowing FFT sums during projection must fail without mutation
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_init.data(), 0
+            ) == 0
+        );
+        std::vector<double> u_huge(n3d_t1, 1e308);
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_huge.data(), v_init.data(), T_init.data(), ps_init.data(), 1
+            ) == -1
+        );
+        std::vector<double> T_huge(n3d_t1, 1e308);
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_init.data(), v_init.data(), T_huge.data(), ps_init.data(), 1
+            ) == -1
+        );
+        CHECK(
+            openlbm_get_basic_state_grid(
+                h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
+            ) == 0
+        );
+        CHECK(u_after == u_init);
+        CHECK(v_after == v_init);
+        CHECK(T_after == T_init);
+        CHECK(ps_after == ps_init);
+        CHECK(openlbm_apply_operator(h_t1, x_spec.data(), y_after.data()) == 0);
+        CHECK(y_after == y_before);
+
         openlbm_destroy(h_t1);
     }
 

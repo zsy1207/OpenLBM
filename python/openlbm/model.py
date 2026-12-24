@@ -504,6 +504,28 @@ class DryLBM:
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
 
+        # Preflight quadratic grid enforcement in Python when allow_aliased_grid is False
+        # so older native libraries (e.g. PR #34's 160-byte V2 library, which ignores the
+        # reserved allow_aliased_grid field, or v0.1 libraries) cannot silently accept an
+        # aliased grid under strict Python defaults.
+        if not bool(allow_aliased_grid):
+            eff_nlon = max(8, 1 << (3 * truncation).bit_length()) if nlon == 0 else nlon
+            if nlat == 0:
+                eff_nlat = eff_nlon // 2
+                if eff_nlat < truncation + 2:
+                    eff_nlat = ((truncation + 3) // 2) * 2
+            else:
+                eff_nlat = nlat
+            if eff_nlon < 3 * truncation + 1 or 2 * eff_nlat < 3 * truncation + 1:
+                min_nlat, min_nlon = _min_quadratic_grid(truncation)
+                raise RuntimeError(
+                    f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon}): "
+                    f"Grid ({eff_nlat}x{eff_nlon}) is smaller than the quadratic aliasing-free bound "
+                    f"for T{truncation} (requires nlat >= {min_nlat} [even, 2*nlat >= 3*T+1] and "
+                    f"nlon >= {min_nlon} [power of 2, nlon >= 3*T+1]). "
+                    "Pass allow_aliased_grid=True to opt in to a linear/aliased grid."
+                )
+
         if use_v2:
             assert isinstance(cfg, OpenLBMConfigV2)
             cfg.allow_aliased_grid = int(bool(allow_aliased_grid))

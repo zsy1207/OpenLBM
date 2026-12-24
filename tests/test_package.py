@@ -271,6 +271,79 @@ def test_quadratic_grid_enforcement_and_aliased_opt_in(tmp_io_dir) -> None:
     assert not any(issubclass(w.category, UserWarning) for w in caught)
 
 
+def test_old_pr34_v2_library_preflight_enforces_quadratic_grid(monkeypatch) -> None:
+    """New Python must still reject aliased grids when loaded against the merged #34 V2 library."""
+    import ctypes
+    import warnings
+    import openlbm.model as model_mod
+    from openlbm import OpenLBMConfigV2, VerticalScheme
+    from openlbm.core import get_lib
+
+    real_core = get_lib()
+    create_v2_calls = 0
+
+    class _OldPR34LibProxy:
+        """Simulates the merged #34 160-byte V2 native library that ignores allow_aliased_grid."""
+
+        def __init__(self, wrapped_lib):
+            self._wrapped = wrapped_lib
+
+        def openlbm_create_v2(self, cfg_ptr):
+            nonlocal create_v2_calls
+            create_v2_calls += 1
+            # Copy the caller's 160-byte V2 config and ignore allow_aliased_grid (offset 156),
+            # matching the merged #34 library which never enforced quadratic bounds.
+            cfg_copy = OpenLBMConfigV2()
+            ctypes.memmove(ctypes.byref(cfg_copy), cfg_ptr, ctypes.sizeof(OpenLBMConfigV2))
+            cfg_copy.allow_aliased_grid = 1
+            return self._wrapped.openlbm_create_v2(ctypes.byref(cfg_copy))
+
+        def __getattr__(self, name: str):
+            return getattr(self._wrapped, name)
+
+    class _OldPR34CoreProxy:
+        has_config_v2 = True
+        has_vertical_grid = True
+        has_set_basic_state_grid_ex = False
+
+        def __init__(self, wrapped_core):
+            self._wrapped = wrapped_core
+            self.lib = _OldPR34LibProxy(wrapped_core.lib)
+
+        def __getattr__(self, name: str):
+            return getattr(self._wrapped, name)
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda lib_path=None: _OldPR34CoreProxy(real_core))
+
+    # Default allow_aliased_grid=False must reject T14 16x32 before calling openlbm_create_v2
+    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
+        DryLBM(truncation=14, nlev=5, nlat=16, nlon=32)
+    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
+        DryLBM(truncation=14, nlev=5, nlat=0, nlon=32)
+    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
+        DryLBM(truncation=14, nlev=5, nlat=16, nlon=0)
+    assert create_v2_calls == 0
+
+    # Explicit opt-in succeeds on the old #34 V2 path with a UserWarning and Simmons-Burridge
+    with pytest.warns(UserWarning, match=r"(?i)aliasing.*22.*64"):
+        with DryLBM(
+            truncation=14, nlev=5, nlat=16, nlon=32, allow_aliased_grid=True
+        ) as aliased:
+            assert aliased.nlat == 16
+            assert aliased.nlon == 32
+            assert aliased.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+    assert create_v2_calls == 1
+
+    # Quadratic grid succeeds without warning on the old #34 V2 path
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM(truncation=14, nlev=5, nlat=22, nlon=64) as quad:
+            assert quad.nlat == 22
+            assert quad.nlon == 64
+    assert not any(issubclass(w.category, UserWarning) for w in caught)
+    assert create_v2_calls == 2
+
+
 def test_c_abi_v1_config_legacy_and_v2_config_quadratic() -> None:
     import ctypes
     from openlbm import OPENLBM_CONFIG_V2_ABI_VERSION, OpenLBMConfig, OpenLBMConfigV2

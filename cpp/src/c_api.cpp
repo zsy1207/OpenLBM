@@ -87,6 +87,20 @@ int guard_call(const OpenLBMHandle* h, Fn&& fn) noexcept {
     }
 }
 
+void validate_finite_array(
+    const double* data,
+    std::size_t count,
+    const char* error_msg,
+    bool require_positive = false
+) {
+    if (!data) return;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(data[i]) || (require_positive && data[i] <= 0.0)) {
+            throw std::invalid_argument(error_msg);
+        }
+    }
+}
+
 void compute_basic_state_diagnostics(
     const openlbm::Grid& g,
     const openlbm::SpectralTransform& spec,
@@ -99,9 +113,15 @@ void compute_basic_state_diagnostics(
     const int nlon = g.nlon;
     const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
 
-    // Initialize pi = ln(ps / p_ref) from grid-space surface pressure
+    // Initialize pi = ln(ps) - ln(p_ref) from grid-space surface pressure without clamping sub-1 Pa values
+    const double log_p_ref = std::log(g.p_ref);
     for (std::size_t idx = 0; idx < n2d; ++idx) {
-        const double pi_val = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+        if (!std::isfinite(bs.ps[idx]) || bs.ps[idx] <= 0.0) {
+            throw std::invalid_argument(
+                "set_basic_state: surface pressure ps must be finite and strictly positive"
+            );
+        }
+        const double pi_val = std::log(bs.ps[idx]) - log_p_ref;
         if (!std::isfinite(pi_val)) {
             throw std::invalid_argument(
                 "set_basic_state: derived log-pressure pi must be finite"
@@ -174,14 +194,34 @@ void compute_basic_state_diagnostics(
     if (truncate_spectral) {
         // Project (u, v), T, and pi onto truncation T so D_b == div(v_b) identically
         spec.vordiv_to_uv_3d(vor_s.data(), div_s.data(), bs.u.data(), bs.v.data());
+        validate_finite_array(
+            bs.u.data(),
+            bs.u.size(),
+            "set_basic_state_grid: spectrally projected u must be finite"
+        );
+        validate_finite_array(
+            bs.v.data(),
+            bs.v.size(),
+            "set_basic_state_grid: spectrally projected v must be finite"
+        );
 
         std::vector<double> T_s(static_cast<std::size_t>(K) * g.nmodes);
         spec.g2s_3d(bs.T.data(), T_s.data());
         spec.s2g_3d(T_s.data(), bs.T.data());
+        validate_finite_array(
+            bs.T.data(),
+            bs.T.size(),
+            "set_basic_state_grid: spectrally projected T must be finite"
+        );
 
         spec.s2g_2d(pi_s.data(), bs.pi.data());
         for (std::size_t idx = 0; idx < n2d; ++idx) {
-            const double ps_reconstructed = g.p_ref * std::exp(bs.pi[idx]);
+            if (!std::isfinite(bs.pi[idx])) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid: spectrally projected pi must be finite"
+                );
+            }
+            const double ps_reconstructed = std::exp(bs.pi[idx] + log_p_ref);
             if (!std::isfinite(ps_reconstructed) || ps_reconstructed <= 0.0) {
                 throw std::invalid_argument(
                     "set_basic_state_grid: spectrally projected ps must be finite and strictly positive"
@@ -275,20 +315,6 @@ void compute_basic_state_diagnostics(
     }
 
     op.set_basic_state(bs);
-}
-
-void validate_finite_array(
-    const double* data,
-    std::size_t count,
-    const char* error_msg,
-    bool require_positive = false
-) {
-    if (!data) return;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (!std::isfinite(data[i]) || (require_positive && data[i] <= 0.0)) {
-            throw std::invalid_argument(error_msg);
-        }
-    }
 }
 
 void fill_temperature_from_profile(
