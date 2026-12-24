@@ -9,7 +9,7 @@ OpenLBM applies its linear operator without assembling a dense matrix. It provid
 - Matrix-free steady solves with spectral preconditioning for resting, zonal and zonally asymmetric basic states.
 - A C++20 spectral dynamical core with OpenMP parallelism.
 - A Python `DryLBM` API and `openlbm` CLI (`info`, `solve`, `integrate`, `convert`).
-- NetCDF4 input/output, xarray conversion, and GRIB2 via the system ecCodes shared library.
+- NetCDF4 input/output, xarray conversion, and GRIB2 via the official `eccodes` Python package.
 - Synthetic forcing/response, spectral transform, dense-reference and I/O regression tests.
 
 ## Build and install from source
@@ -29,11 +29,11 @@ From the top level of the cloned or extracted project (the directory with the Ma
 python3 -m venv .venv
 . .venv/bin/activate
 make
-python -m pip install -e '.[dev,xarray]'
+python -m pip install -e '.[dev,xarray,grib]'
 openlbm info -T 7 -L 5
 ```
 
-For core use without the test and xarray extras, install with `python -m pip install -e .`. Keep the checkout and `build/libopenlbm.so` together after editable installation. The Python package does **not** build the C++ core automatically; use `OPENLBM_LIB=/path/to/libopenlbm.so` to select an explicitly built library. Prebuilt wheels and a PyPI release are not assumed by these instructions.
+For core use without the test, xarray, and GRIB extras, install with `python -m pip install -e .`. Keep the checkout and `build/libopenlbm.so` together after editable installation. The Python package does **not** build the C++ core automatically; use `OPENLBM_LIB=/path/to/libopenlbm.so` to select an explicitly built library. Prebuilt wheels and a PyPI release are not assumed by these instructions.
 
 ## Quick Start (Python API)
 
