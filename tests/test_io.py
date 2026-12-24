@@ -160,6 +160,70 @@ def test_grib2_long_basename_roundtrip(tmp_io_dir: Path) -> None:
         )
 
 
+def _make_deep_parent_dir(base: Path, target_len: int) -> Path:
+    """Create nested directories under ``base`` whose UTF-8 path length equals ``target_len``."""
+    current = base
+    while True:
+        cur_len = len(str(current).encode("utf-8"))
+        remaining = target_len - cur_len - 1
+        if remaining <= 0:
+            break
+        if remaining <= 200:
+            current = current / ("d" * remaining)
+            break
+        seg_len = min(200, remaining - 2)
+        current = current / ("d" * seg_len)
+    current.mkdir(parents=True, exist_ok=True)
+    return current
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "pathconf"),
+    reason="POSIX PATH_MAX deep-path test requires os.pathconf",
+)
+def test_grib2_deep_valid_parent_path_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify real GRIB2 write/read round-trip succeeds when parent + temp basename exceeds PATH_MAX."""
+    path_max = os.pathconf(str(tmp_io_dir), "PC_PATH_MAX")
+    target_parent_len = path_max - 26  # 4070 bytes on Linux (PATH_MAX=4096)
+    if path_max <= 0 or len(str(tmp_io_dir).encode("utf-8")) >= target_parent_len - 4:
+        pytest.skip("PATH_MAX too small or base temp dir too deep for deep-path test")
+
+    deep_dir = _make_deep_parent_dir(tmp_io_dir, target_parent_len)
+    assert len(str(deep_dir).encode("utf-8")) == target_parent_len
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=16, nlon=32)
+    grib_path = deep_dir / "a.grib2"
+    assert len(str(grib_path).encode("utf-8")) == target_parent_len + 8
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert not grib_path.is_symlink() and grib_path.is_file()
+    assert grib_path.stat().st_size > 0
+    assert {p.name for p in deep_dir.iterdir()} == {"a.grib2"}
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    for name, expected in fields.items():
+        assert name in data["fields"], f"Missing variable {name} in GRIB2"
+        actual = data["fields"][name]
+        assert actual.shape == expected.shape
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(actual - expected)))
+        assert max_err / span < 1e-5, (
+            f"GRIB2 round-trip error too large for {name}: {max_err:.3e} / {span:.3e}"
+        )
+
+
 def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
     with pytest.raises(ValueError, match="Unknown GRIB2 field"):
         write_grib(
@@ -439,6 +503,112 @@ def test_write_grib_long_destination_basename(
     assert out_path.read_bytes() == stub.payload
     assert stub.deleted_handles == [1]
     assert {p.name for p in tmp_io_dir.iterdir()} == {basename}
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "pathconf"),
+    reason="POSIX PATH_MAX deep-path test requires os.pathconf",
+)
+def test_write_grib_deep_valid_parent_path(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib succeeds on a deep valid parent path where a full temp path exceeds PATH_MAX."""
+    path_max = os.pathconf(str(tmp_io_dir), "PC_PATH_MAX")
+    target_parent_len = path_max - 26  # 4070 bytes on Linux (PATH_MAX=4096)
+    if path_max <= 0 or len(str(tmp_io_dir).encode("utf-8")) >= target_parent_len - 4:
+        pytest.skip("PATH_MAX too small or base temp dir too deep for deep-path test")
+
+    deep_dir = _make_deep_parent_dir(tmp_io_dir, target_parent_len)
+    assert len(str(deep_dir).encode("utf-8")) == target_parent_len
+
+    stub = _StubEccodesLib()
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+
+    # Verify the full-path temp sibling would exceed PATH_MAX while destination fits
+    out_path = deep_dir / "a.grib2"
+    assert len(str(out_path).encode("utf-8")) == target_parent_len + 8 < path_max
+    assert len(str(deep_dir / ".openlbm-grib-0123456789abcdef.tmp").encode("utf-8")) >= path_max
+
+    # Preserve symlink safety even on the deep path (both predictable and colliding temp symlinks)
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    predictable_symlink = deep_dir / ".a.grib2.tmp"
+    os.symlink(canary, predictable_symlink)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+    dir_fd = os.open(deep_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.symlink(str(canary), ".openlbm-grib-deadbeefcafebabe.tmp", dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert {p.name for p in deep_dir.iterdir()} == {
+        "a.grib2",
+        ".a.grib2.tmp",
+        ".openlbm-grib-deadbeefcafebabe.tmp",
+    }
+
+    # Verify relative error cleanup on the deep path leaves no stray temp files
+    failing_stub = _StubEccodesLib(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: failing_stub)
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(deep_dir / "b.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert {p.name for p in deep_dir.iterdir()} == {
+        "a.grib2",
+        ".a.grib2.tmp",
+        ".openlbm-grib-deadbeefcafebabe.tmp",
+    }
+
+
+def test_write_grib_portable_fallback_without_dir_fd(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Portable path-based fallback preserves symlink safety, collision retry, and cleanup."""
+    monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+    stub = _StubEccodesLib()
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "fallback.grib2"
+    colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
+    os.symlink(canary, colliding_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+    failing_stub = _StubEccodesLib(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: failing_stub)
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(tmp_io_dir / "fallback_err.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
 
 
 @pytest.mark.parametrize(

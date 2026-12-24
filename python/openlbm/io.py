@@ -12,7 +12,8 @@ import ctypes
 import ctypes.util
 import os
 import secrets
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -737,19 +738,116 @@ _TEMP_PREFIX = ".openlbm-grib-"
 _TEMP_SUFFIX = ".tmp"
 
 
-def _open_exclusive_temp_file(out_path: Path) -> tuple[Path, BinaryIO]:
-    """Create a short, randomized sibling temp file exclusively with umask permissions."""
-    for _ in range(_MAX_TEMP_ATTEMPTS):
-        candidate = out_path.with_name(
-            f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
+def _supports_dir_fd() -> bool:
+    """Return True if the platform supports dir_fd for open, replace/rename, and unlink."""
+    return (
+        os.open in os.supports_dir_fd
+        and os.rename in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+
+
+@contextmanager
+def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
+    """Yield an exclusively created sibling temp file and atomically replace ``out_path``.
+
+    Uses an opened parent directory descriptor (``dir_fd``) when supported so
+    relative creation, atomic replace, and error cleanup avoid ``PATH_MAX``
+    failures on deep valid parent paths, with a portable path-based fallback
+    on platforms without ``dir_fd`` support.
+    """
+    dir_fd: int | None = None
+    if _supports_dir_fd() and out_path.name:
+        dir_open_flags = (
+            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
         )
         try:
-            return candidate, open(candidate, "xb")
-        except FileExistsError:
-            continue
-    raise FileExistsError(
-        f"Could not create an exclusive temporary file in {out_path.parent}"
-    )
+            dir_fd = os.open(out_path.parent, dir_open_flags)
+        except (NotImplementedError, OSError):
+            dir_fd = None
+
+    tmp_name: str | None = None
+    tmp_path: Path | None = None
+    try:
+        try:
+            if dir_fd is not None:
+                open_flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                fout: BinaryIO | None = None
+                for _ in range(_MAX_TEMP_ATTEMPTS):
+                    candidate_name = (
+                        f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
+                    )
+                    try:
+                        fd = os.open(candidate_name, open_flags, 0o666, dir_fd=dir_fd)
+                    except FileExistsError:
+                        continue
+                    tmp_name = candidate_name
+                    try:
+                        fout = os.fdopen(fd, "wb")
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    break
+                if fout is None:
+                    raise FileExistsError(
+                        f"Could not create an exclusive temporary file in {out_path.parent}"
+                    )
+            else:
+                fout = None
+                for _ in range(_MAX_TEMP_ATTEMPTS):
+                    candidate_path = out_path.with_name(
+                        f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
+                    )
+                    try:
+                        fout = open(candidate_path, "xb")
+                    except FileExistsError:
+                        continue
+                    tmp_path = candidate_path
+                    break
+                if fout is None:
+                    raise FileExistsError(
+                        f"Could not create an exclusive temporary file in {out_path.parent}"
+                    )
+
+            with fout:
+                yield fout
+
+            if dir_fd is not None:
+                assert tmp_name is not None
+                os.replace(
+                    tmp_name,
+                    out_path.name,
+                    src_dir_fd=dir_fd,
+                    dst_dir_fd=dir_fd,
+                )
+                tmp_name = None
+            else:
+                assert tmp_path is not None
+                os.replace(tmp_path, out_path)
+                tmp_path = None
+        except BaseException:
+            if dir_fd is not None and tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            elif tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def write_grib(
@@ -818,7 +916,6 @@ def write_grib(
     if not h:
         raise RuntimeError("Failed to create GRIB2 handle from samples")
 
-    tmp_path: Path | None = None
     try:
         is_gauss = _is_gaussian_latitudes(lat_arr)
         ec.set_string(h, "gridType", "regular_gg" if is_gauss else "regular_ll")
@@ -845,8 +942,7 @@ def write_grib(
                 )
         ec.set_long(h, "jScansPositively", 1 if lat_arr[-1] > lat_arr[0] else 0)
 
-        tmp_path, fout = _open_exclusive_temp_file(out_path)
-        with fout:
+        with _open_exclusive_temp_file(out_path) as fout:
             for name, a in validated:
                 discipline, category, number = FIELD_META[name]["grib2"]
                 ec.set_long(h, "discipline", discipline)
@@ -876,16 +972,6 @@ def write_grib(
                     ec.set_long(h, "bitsPerValue", bits_per_value)
                     ec.set_double_array(h, "values", a.reshape(-1))
                     fout.write(ec.get_message_bytes(h))
-
-        os.replace(tmp_path, out_path)
-        tmp_path = None
-    except Exception:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink()
-            except FileNotFoundError:
-                pass
-        raise
     finally:
         ec.lib.codes_handle_delete(h)
 
