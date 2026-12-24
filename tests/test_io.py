@@ -397,6 +397,1177 @@ def test_from_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> Non
                 assert max_err / span < 1e-4
 
 
+def test_read_forcing_rejects_unrecognized_variables(tmp_io_dir: Path) -> None:
+    """DryLBM.read_forcing fails fast on unrecognized variables and lists accepted names."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        nc_path = tmp_io_dir / "unknown_forcing.nc"
+        arr = np.ones((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        write_netcdf(
+            nc_path,
+            {"temp_heating_unknown": arr},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            model.read_forcing(nc_path)
+
+        msg = str(exc_info.value)
+        assert "temp_heating_unknown" in msg
+        for expected in (
+            "forcing_vor",
+            "forcing_div",
+            "forcing_T",
+            "forcing_ps",
+            "heating",
+            "diabatic_heating",
+        ):
+            assert expected in msg
+
+        # Opting in via allow_empty=True returns all-None forcing dictionary
+        empty_forcing = model.read_forcing(nc_path, allow_empty=True)
+        assert all(v is None for v in empty_forcing.values())
+
+
+def test_forcing_alias_matching(tmp_io_dir: Path) -> None:
+    """DryLBM.read_forcing resolves unambiguous CF/climate forcing aliases case-insensitively."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+        q_arr = np.full(shape3, 1.5e-5, dtype=np.float64)
+        vor_arr = np.full(shape3, 2.0e-10, dtype=np.float64)
+        div_arr = np.full(shape3, -1.0e-10, dtype=np.float64)
+        ps_arr = np.full(shape2, 0.5, dtype=np.float64)
+
+        nc_path = tmp_io_dir / "forcing_aliases.nc"
+        write_netcdf(
+            nc_path,
+            {
+                "Heating": q_arr,
+                "Vorticity_Forcing": vor_arr,
+                "divergence_tendency": div_arr,
+                "surface_pressure_forcing": ps_arr,
+            },
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+        )
+
+        forcing = model.read_forcing(nc_path)
+        np.testing.assert_allclose(forcing["forcing_T"], q_arr)
+        np.testing.assert_allclose(forcing["forcing_vor"], vor_arr)
+        np.testing.assert_allclose(forcing["forcing_div"], div_arr)
+        np.testing.assert_allclose(forcing["forcing_ps"], ps_arr)
+
+        # Also verify unambiguous heating aliases without extra attributes
+        for alias_name in (
+            "heating",
+            "diabatic_heating",
+            "heating_rate",
+            "temperature_tendency",
+        ):
+            alias_nc = tmp_io_dir / f"forcing_{alias_name}.nc"
+            write_netcdf(
+                alias_nc,
+                {alias_name: q_arr},
+                sigma=model.sigma,
+                lat=model.lat,
+                lon=model.lon,
+            )
+            f = model.read_forcing(alias_nc)
+            np.testing.assert_allclose(f["forcing_T"], q_arr)
+            assert f["forcing_vor"] is None
+
+
+def test_basic_state_alias_matching_produces_non_resting_state(tmp_io_dir: Path) -> None:
+    """DryLBM.from_netcdf loads u_wind and air_temperature aliases into a non-resting state."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs_rest = ref.get_basic_state()
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        nc_path = tmp_io_dir / "bs_aliases.nc"
+        write_netcdf(
+            nc_path,
+            {"u_wind": bs["u"], "air_temperature": bs["T"]},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+        )
+
+        with DryLBM.from_netcdf(nc_path, truncation=10) as loaded:
+            bs_loaded = loaded.get_basic_state()
+            np.testing.assert_allclose(bs_loaded["u"], bs["u"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_loaded["T"], bs["T"], rtol=1e-10, atol=1e-10)
+            assert np.max(np.abs(bs_loaded["u"] - bs_rest["u"])) > 1.0
+            assert np.max(np.abs(bs_loaded["T"] - bs_rest["T"])) > 1.0
+
+
+def test_basic_state_unrecognized_and_allow_empty(tmp_io_dir: Path) -> None:
+    """DryLBM.from_netcdf rejects unrecognized/empty files unless allow_empty=True."""
+    import netCDF4
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs_rest = ref.get_basic_state()
+        unknown_nc = tmp_io_dir / "unknown_bs.nc"
+        write_netcdf(
+            unknown_nc,
+            {"unknown_var": np.ones((ref.nlev, ref.nlat, ref.nlon), dtype=np.float64)},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            DryLBM.from_netcdf(unknown_nc, truncation=10)
+        msg = str(exc_info.value)
+        assert "unknown_var" in msg
+        assert "u_wind" in msg and "air_temperature" in msg
+
+        with DryLBM.from_netcdf(unknown_nc, truncation=10, allow_empty=True) as m_empty:
+            bs_loaded = m_empty.get_basic_state()
+            np.testing.assert_allclose(bs_loaded["T"], bs_rest["T"], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs_loaded["u"], 0.0, atol=1e-12)
+
+        # Grid-only file (coordinates only, no data variables)
+        grid_nc = tmp_io_dir / "grid_only.nc"
+        with netCDF4.Dataset(str(grid_nc), "w", format="NETCDF4") as ds:
+            ds.createDimension("sigma", ref.nlev)
+            ds.createDimension("lat", ref.nlat)
+            ds.createDimension("lon", ref.nlon)
+            ds.createVariable("sigma", "f8", ("sigma",))[:] = ref.sigma
+            ds.createVariable("lat", "f8", ("lat",))[:] = ref.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = ref.lon
+
+        with pytest.raises(ValueError, match="No recognized basic-state variables"):
+            DryLBM.from_netcdf(grid_nc, truncation=10)
+
+        with DryLBM.from_netcdf(grid_nc, truncation=10, allow_empty=True) as m_grid:
+            assert (m_grid.nlev, m_grid.nlat, m_grid.nlon) == (ref.nlev, ref.nlat, ref.nlon)
+
+
+def test_cf_standard_name_fallback_netcdf_and_xarray(tmp_io_dir: Path) -> None:
+    """Variables with custom names resolve via CF standard_name in NetCDF4 and xarray."""
+    import netCDF4
+    import xarray as xr
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+
+        # NetCDF4 basic state with custom names + CF standard_name attributes
+        nc_bs = tmp_io_dir / "stdname_bs.nc"
+        with netCDF4.Dataset(str(nc_bs), "w", format="NETCDF4") as ds:
+            ds.createDimension("sigma", ref.nlev)
+            ds.createDimension("lat", ref.nlat)
+            ds.createDimension("lon", ref.nlon)
+            ds.createVariable("sigma", "f8", ("sigma",))[:] = ref.sigma
+            ds.createVariable("lat", "f8", ("lat",))[:] = ref.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = ref.lon
+
+            v_u = ds.createVariable("custom_zonal", "f8", ("sigma", "lat", "lon"))
+            v_u.standard_name = "eastward_wind"
+            v_u[:] = bs["u"]
+
+            v_t = ds.createVariable("custom_temp", "f8", ("sigma", "lat", "lon"))
+            v_t.standard_name = "air_temperature"
+            v_t[:] = bs["T"]
+
+        data_nc = read_netcdf(nc_bs)
+        assert data_nc["var_attrs"]["custom_zonal"]["standard_name"] == "eastward_wind"
+        assert data_nc["var_attrs"]["custom_temp"]["standard_name"] == "air_temperature"
+
+        with DryLBM.from_netcdf(nc_bs, truncation=10) as m_nc:
+            bs_nc = m_nc.get_basic_state()
+            np.testing.assert_allclose(bs_nc["u"], bs["u"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_nc["T"], bs["T"], rtol=1e-10, atol=1e-10)
+
+        # xarray Dataset with custom names + CF standard_name attributes
+        ds_xr = xr.Dataset(
+            data_vars={
+                "custom_v": (("sigma", "lat", "lon"), bs["v"], {"standard_name": "northward_wind"}),
+                "custom_p": (("lat", "lon"), bs["ps"], {"standard_name": "surface_air_pressure"}),
+            },
+            coords={"sigma": ref.sigma, "lat": ref.lat, "lon": ref.lon},
+        )
+        with DryLBM.from_xarray(ds_xr, truncation=10) as m_xr:
+            bs_xr = m_xr.get_basic_state()
+            np.testing.assert_allclose(bs_xr["v"], bs["v"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_xr["ps"], bs["ps"], rtol=1e-10, atol=1e-10)
+
+        # NetCDF4 forcing with custom name + CF standard_name attribute
+        nc_f = tmp_io_dir / "stdname_forcing.nc"
+        vor_f = np.full((ref.nlev, ref.nlat, ref.nlon), 3.0e-10, dtype=np.float64)
+        with netCDF4.Dataset(str(nc_f), "w", format="NETCDF4") as ds:
+            ds.createDimension("sigma", ref.nlev)
+            ds.createDimension("lat", ref.nlat)
+            ds.createDimension("lon", ref.nlon)
+            ds.createVariable("sigma", "f8", ("sigma",))[:] = ref.sigma
+            ds.createVariable("lat", "f8", ("lat",))[:] = ref.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = ref.lon
+            v_f = ds.createVariable("my_vor_src", "f8", ("sigma", "lat", "lon"))
+            v_f.standard_name = "tendency_of_atmosphere_relative_vorticity"
+            v_f.units = "s-2"
+            v_f[:] = vor_f
+
+        forcing = ref.read_forcing(nc_f)
+        np.testing.assert_allclose(forcing["forcing_vor"], vor_f)
+
+
+def _write_cf_nc(
+    path: Path,
+    sigma: np.ndarray,
+    lat: np.ndarray,
+    lon: np.ndarray,
+    variables: dict[str, tuple[np.ndarray, dict[str, str]]],
+) -> Path:
+    """Create a NetCDF4 file on the given model grid with explicit per-variable CF attributes."""
+    import netCDF4
+
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        ds.Conventions = "CF-1.8"
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        for name, (arr, attrs) in variables.items():
+            dims = ("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon")
+            var = ds.createVariable(name, "f8", dims)
+            for k, v in attrs.items():
+                setattr(var, k, v)
+            var[:] = arr
+    return path
+
+
+def test_read_forcing_rejects_specific_humidity_q_with_incompatible_cf_metadata(
+    tmp_io_dir: Path,
+) -> None:
+    """Reanalysis specific humidity `q` (kg kg-1) must never be inferred as forcing_T (K s-1)."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        q_humidity = np.full(shape3, 0.01, dtype=np.float64)
+
+        # Full CF metadata: standard_name="specific_humidity", units="kg kg-1"
+        nc_full = _write_cf_nc(
+            tmp_io_dir / "specific_humidity_full.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (q_humidity, {"standard_name": "specific_humidity", "units": "kg kg-1"})},
+        )
+        with pytest.raises(ValueError) as exc_full:
+            model.read_forcing(nc_full)
+        msg = str(exc_full.value)
+        assert "specific_humidity" in msg
+        assert "kg kg-1" in msg
+
+        # Only standard_name="specific_humidity"
+        nc_std = _write_cf_nc(
+            tmp_io_dir / "specific_humidity_std_only.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (q_humidity, {"standard_name": "specific_humidity"})},
+        )
+        with pytest.raises(ValueError, match="specific_humidity"):
+            model.read_forcing(nc_std)
+
+        # Only units="kg kg-1"
+        nc_units = _write_cf_nc(
+            tmp_io_dir / "specific_humidity_units_only.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (q_humidity, {"units": "kg kg-1"})},
+        )
+        with pytest.raises(ValueError, match="kg kg-1"):
+            model.read_forcing(nc_units)
+
+        # When specific humidity `q` coexists with a real `forcing_T`, `q` is ignored (warned),
+        # not treated as an ambiguous match for `forcing_T`.
+        heating = np.full(shape3, 1.0 / 86400.0, dtype=np.float64)
+        nc_mixed = _write_cf_nc(
+            tmp_io_dir / "heating_plus_humidity.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "forcing_T": (
+                    heating,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                ),
+                "q": (q_humidity, {"standard_name": "specific_humidity", "units": "kg kg-1"}),
+            },
+        )
+        with pytest.warns(UserWarning, match="q"):
+            resolved_forcing = model.read_forcing(nc_mixed)
+        np.testing.assert_allclose(resolved_forcing["forcing_T"], heating)
+        assert resolved_forcing["forcing_vor"] is None
+
+
+def test_read_forcing_rejects_metadata_free_q_aliases(tmp_io_dir: Path) -> None:
+    """Metadata-free q/Q/q1/Q1 (e.g. stripped reanalysis humidity) must be rejected."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        q_humidity = np.full(shape3, 0.01, dtype=np.float64)
+
+        for var_name in ("q", "Q", "q1", "Q1"):
+            nc_bare = _write_cf_nc(
+                tmp_io_dir / f"metadata_free_{var_name}.nc",
+                model.sigma,
+                model.lat,
+                model.lon,
+                {var_name: (q_humidity, {})},
+            )
+            with pytest.raises(ValueError) as exc_info:
+                model.read_forcing(nc_bare)
+            msg = str(exc_info.value)
+            assert var_name in msg
+            assert "K s-1" in msg
+
+        # Non-CF free-form long_name alone is not positive CF tendency metadata/units
+        nc_long_only = _write_cf_nc(
+            tmp_io_dir / "q_long_name_only.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (q_humidity, {"long_name": "diabatic heating"})},
+        )
+        with pytest.raises(ValueError, match="requires explicit CF tendency"):
+            model.read_forcing(nc_long_only)
+
+        # Metadata-free q coexisting with forcing_T is ignored (warned), not ambiguous
+        heating = np.full(shape3, 1.0 / 86400.0, dtype=np.float64)
+        nc_mixed_bare = _write_cf_nc(
+            tmp_io_dir / "forcing_T_plus_bare_q.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "forcing_T": (heating, {"units": "K s-1"}),
+                "q": (q_humidity, {}),
+            },
+        )
+        with pytest.warns(UserWarning, match="q"):
+            resolved = model.read_forcing(nc_mixed_bare)
+        np.testing.assert_allclose(resolved["forcing_T"], heating)
+
+
+def test_read_forcing_legacy_bare_names_require_valid_tendency_metadata(
+    tmp_io_dir: Path,
+) -> None:
+    """Legacy bare T/vor/div/ps require migration to forcing_* or valid CF tendency metadata."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+        t_tend = np.full(shape3, 2.0 / 86400.0, dtype=np.float64)
+        vor_tend = np.full(shape3, 1.5e-10, dtype=np.float64)
+        div_tend = np.full(shape3, -2.5e-10, dtype=np.float64)
+        ps_tend = np.full(shape2, 0.25, dtype=np.float64)
+
+        # 1. Bare metadata-free T/vor/div/ps are rejected with migration guidance
+        for var_name, expected_target, arr in (
+            ("T", "forcing_T", t_tend),
+            ("vor", "forcing_vor", vor_tend),
+            ("div", "forcing_div", div_tend),
+            ("ps", "forcing_ps", ps_tend),
+        ):
+            nc_bare = _write_cf_nc(
+                tmp_io_dir / f"legacy_bare_{var_name}.nc",
+                model.sigma,
+                model.lat,
+                model.lon,
+                {var_name: (arr, {})},
+            )
+            with pytest.raises(ValueError) as exc_info:
+                model.read_forcing(nc_bare)
+            msg = str(exc_info.value)
+            assert "Migration note" in msg
+            assert expected_target in msg
+
+        # 2. Bare T/vor/div/ps WITH genuinely valid CF tendency metadata & SI units resolve cleanly
+        nc_valid_tend = _write_cf_nc(
+            tmp_io_dir / "legacy_bare_with_valid_tendency_metadata.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "T": (
+                    t_tend,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                ),
+                "vor": (
+                    vor_tend,
+                    {
+                        "standard_name": "tendency_of_atmosphere_relative_vorticity",
+                        "units": "s-2",
+                    },
+                ),
+                "div": (
+                    div_tend,
+                    {
+                        "standard_name": "tendency_of_divergence_of_wind",
+                        "units": "s-2",
+                    },
+                ),
+                "ps": (
+                    ps_tend,
+                    {
+                        "standard_name": "tendency_of_surface_air_pressure",
+                        "units": "Pa s-1",
+                    },
+                ),
+            },
+        )
+        forcing = model.read_forcing(nc_valid_tend)
+        np.testing.assert_allclose(forcing["forcing_T"], t_tend)
+        np.testing.assert_allclose(forcing["forcing_vor"], vor_tend)
+        np.testing.assert_allclose(forcing["forcing_div"], div_tend)
+        np.testing.assert_allclose(forcing["forcing_ps"], ps_tend)
+
+        # 3. Valid tendency standard_name with non-SI or state units is still rejected
+        nc_bad_units = _write_cf_nc(
+            tmp_io_dir / "legacy_bare_bad_tendency_units.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "T": (
+                    t_tend,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K day-1",
+                    },
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="K day-1"):
+            model.read_forcing(nc_bad_units)
+
+
+def test_read_forcing_rejects_state_fields_and_non_tendency_units(tmp_io_dir: Path) -> None:
+    """State variables (air_temperature, relative_vorticity, divergence, ps) are rejected as forcing."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+
+        state_cases = [
+            (
+                "air_temperature_state.nc",
+                "air_temperature",
+                np.full(shape3, 270.0, dtype=np.float64),
+                {"standard_name": "air_temperature", "units": "K"},
+            ),
+            (
+                "T_state.nc",
+                "T",
+                np.full(shape3, 270.0, dtype=np.float64),
+                {"standard_name": "air_temperature", "units": "K"},
+            ),
+            (
+                "relative_vorticity_state.nc",
+                "relative_vorticity",
+                np.full(shape3, 1.0e-5, dtype=np.float64),
+                {"standard_name": "atmosphere_relative_vorticity", "units": "s-1"},
+            ),
+            (
+                "vor_state.nc",
+                "vor",
+                np.full(shape3, 1.0e-5, dtype=np.float64),
+                {"standard_name": "atmosphere_relative_vorticity", "units": "s-1"},
+            ),
+            (
+                "divergence_state.nc",
+                "divergence",
+                np.full(shape3, 1.0e-6, dtype=np.float64),
+                {"standard_name": "divergence_of_wind", "units": "s-1"},
+            ),
+            (
+                "surface_air_pressure_state.nc",
+                "surface_air_pressure",
+                np.full(shape2, 101325.0, dtype=np.float64),
+                {"standard_name": "surface_air_pressure", "units": "Pa"},
+            ),
+            (
+                "heating_wrong_units_K.nc",
+                "heating",
+                np.full(shape3, 2.0, dtype=np.float64),
+                {"units": "K"},
+            ),
+            (
+                "heating_wrong_units_K_per_day.nc",
+                "heating_rate",
+                np.full(shape3, 2.0, dtype=np.float64),
+                {
+                    "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                    "units": "K day-1",
+                },
+            ),
+        ]
+
+        for filename, var_name, arr, attrs in state_cases:
+            nc_path = _write_cf_nc(
+                tmp_io_dir / filename,
+                model.sigma,
+                model.lat,
+                model.lon,
+                {var_name: (arr, attrs)},
+            )
+            with pytest.raises(ValueError, match="No recognized forcing variables"):
+                model.read_forcing(nc_path)
+
+        # Symmetry check: a temperature tendency (K s-1) must not load as a basic-state T (K).
+        nc_tendency_as_bs = _write_cf_nc(
+            tmp_io_dir / "tendency_as_basic_state.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "T": (
+                    np.full(shape3, 1.0e-5, dtype=np.float64),
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="incompatible CF metadata"):
+            DryLBM.from_netcdf(nc_tendency_as_bs, truncation=7)
+
+
+def test_read_forcing_accepts_unambiguous_heating_rate(tmp_io_dir: Path) -> None:
+    """Unambiguous heating-rate variables with CF tendency metadata (K s-1) resolve to forcing_T."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        heating_k_per_s = np.full(shape3, 2.0 / 86400.0, dtype=np.float64)
+
+        # 1. Explicit heating_rate variable with CF standard_name and K s-1 units
+        nc_heating = _write_cf_nc(
+            tmp_io_dir / "unambiguous_heating_rate.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "heating_rate": (
+                    heating_k_per_s,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                )
+            },
+        )
+        forcing = model.read_forcing(nc_heating)
+        np.testing.assert_allclose(forcing["forcing_T"], heating_k_per_s)
+        assert forcing["forcing_vor"] is None
+        assert forcing["forcing_div"] is None
+        assert forcing["forcing_ps"] is None
+
+        # 2. Variables named q/Q/Q1 with positive CF tendency metadata or SI units are accepted
+        for idx, (var_name, attrs) in enumerate(
+            [
+                (
+                    "q",
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K/s",
+                    },
+                ),
+                ("Q", {"units": "K s-1"}),
+                (
+                    "q",
+                    {"standard_name": "tendency_of_air_temperature_due_to_diabatic_heating"},
+                ),
+                ("Q1", {"units": "K s^-1"}),
+            ]
+        ):
+            nc_q_heating = _write_cf_nc(
+                tmp_io_dir / f"q_heating_rate_{idx}.nc",
+                model.sigma,
+                model.lat,
+                model.lon,
+                {var_name: (heating_k_per_s, attrs)},
+            )
+            forcing_q = model.read_forcing(nc_q_heating)
+            np.testing.assert_allclose(forcing_q["forcing_T"], heating_k_per_s)
+
+        # 3. Custom variable name resolved purely via CF tendency_of_air_temperature_* standard_name
+        nc_rad = _write_cf_nc(
+            tmp_io_dir / "radiative_heating_rate.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "dTdt_rad": (
+                    heating_k_per_s,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_radiative_heating",
+                        "units": "K s^-1",
+                    },
+                )
+            },
+        )
+        forcing_rad = model.read_forcing(nc_rad)
+        np.testing.assert_allclose(forcing_rad["forcing_T"], heating_k_per_s)
+
+
+def test_ambiguous_role_matching_raises_value_error(tmp_io_dir: Path) -> None:
+    """Multiple variables matching the same canonical role raise ValueError."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        arr = np.full((ref.nlev, ref.nlat, ref.nlon), 250.0, dtype=np.float64)
+
+        # Basic state with both T and air_temperature
+        nc_bs = tmp_io_dir / "ambiguous_bs.nc"
+        write_netcdf(
+            nc_bs,
+            {"T": arr, "air_temperature": arr + 1.0},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+        )
+        with pytest.raises(ValueError, match="Ambiguous") as exc_info:
+            DryLBM.from_netcdf(nc_bs, truncation=10)
+        msg = str(exc_info.value)
+        assert "T" in msg and "air_temperature" in msg
+
+        # Forcing with both forcing_T and Q (with valid tendency units)
+        nc_f = _write_cf_nc(
+            tmp_io_dir / "ambiguous_forcing.nc",
+            ref.sigma,
+            ref.lat,
+            ref.lon,
+            {
+                "forcing_T": (arr * 1e-7, {"units": "K s-1"}),
+                "Q": (
+                    arr * 2e-7,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                ),
+            },
+        )
+        with pytest.raises(ValueError, match="Ambiguous") as exc_info_f:
+            ref.read_forcing(nc_f)
+        msg_f = str(exc_info_f.value)
+        assert "forcing_T" in msg_f and "Q" in msg_f
+
+
+def test_partial_match_emits_user_warning(tmp_io_dir: Path) -> None:
+    """Loading recognized + unrecognized extra variables succeeds and emits UserWarning."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        shape3 = (ref.nlev, ref.nlat, ref.nlon)
+        q_arr = np.full(shape3, 1.0e-5, dtype=np.float64)
+        extra = np.ones(shape3, dtype=np.float64)
+
+        nc_f = tmp_io_dir / "partial_forcing.nc"
+        write_netcdf(
+            nc_f,
+            {"forcing_T": q_arr, "typo_var": extra},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+        )
+        with pytest.warns(UserWarning, match="typo_var"):
+            forcing = ref.read_forcing(nc_f)
+        np.testing.assert_allclose(forcing["forcing_T"], q_arr)
+
+        nc_bs = tmp_io_dir / "partial_bs.nc"
+        write_netcdf(
+            nc_bs,
+            {"u_wind": extra * 5.0, "extra_meta": extra},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+        )
+        with pytest.warns(UserWarning, match="extra_meta"):
+            with DryLBM.from_netcdf(nc_bs, truncation=10) as loaded:
+                np.testing.assert_allclose(loaded.get_basic_state()["u"], extra * 5.0)
+
+
+def test_cli_solve_and_integrate_fail_fast_on_unrecognized_variables(
+    tmp_io_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """openlbm solve and integrate exit non-zero and write no output on invalid files."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+    from openlbm.cli import main as cli_main
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        bad_forcing = tmp_io_dir / "bad_forcing.nc"
+        write_netcdf(
+            bad_forcing,
+            {"temp_heating_unknown": np.ones(shape3, dtype=np.float64)},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+        )
+
+        good_forcing = _write_cf_nc(
+            tmp_io_dir / "good_forcing_Q.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "Q": (
+                    make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0),
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                )
+            },
+        )
+
+        bare_q_forcing = _write_cf_nc(
+            tmp_io_dir / "bare_q_forcing.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (np.full(shape3, 0.01, dtype=np.float64), {})},
+        )
+
+        bad_bs = tmp_io_dir / "bad_bs.nc"
+        write_netcdf(
+            bad_bs,
+            {"unknown_bs_var": np.ones(shape3, dtype=np.float64)},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+        )
+
+    # solve with unrecognized forcing -> non-zero exit, no output file, error on stderr
+    out_solve_bad = tmp_io_dir / "should_not_exist_solve.nc"
+    rc = cli_main(
+        [
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(bad_forcing),
+            "--output",
+            str(out_solve_bad),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert not out_solve_bad.exists()
+    assert "temp_heating_unknown" in captured.err
+
+    # integrate with unrecognized forcing -> non-zero exit, no output file, error on stderr
+    out_int_bad = tmp_io_dir / "should_not_exist_int.nc"
+    rc_int = cli_main(
+        [
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(bad_forcing),
+            "--output",
+            str(out_int_bad),
+            "--nsteps",
+            "2",
+        ]
+    )
+    captured_int = capsys.readouterr()
+    assert rc_int != 0
+    assert not out_int_bad.exists()
+    assert "temp_heating_unknown" in captured_int.err
+
+    # solve with unrecognized basic state -> non-zero exit, no output file, error on stderr
+    # Omit -L when providing --basic-state so vertical levels come from the file
+    # and validation actually reaches unknown_bs_var.
+    out_bs_bad = tmp_io_dir / "should_not_exist_bs.nc"
+    rc_bs = cli_main(
+        [
+            "solve",
+            "-T",
+            "10",
+            "--basic-state",
+            str(bad_bs),
+            "--forcing",
+            str(good_forcing),
+            "--output",
+            str(out_bs_bad),
+        ]
+    )
+    captured_bs = capsys.readouterr()
+    assert rc_bs != 0
+    assert not out_bs_bad.exists()
+    assert "unknown_bs_var" in captured_bs.err
+
+    # --debug must propagate ValueError instead of swallowing it in solve/integrate
+    with pytest.raises(ValueError, match="temp_heating_unknown"):
+        cli_main(
+            [
+                "--debug",
+                "solve",
+                "-T",
+                "10",
+                "-L",
+                "5",
+                "--forcing",
+                str(bad_forcing),
+                "--output",
+                str(out_solve_bad),
+            ]
+        )
+    assert not out_solve_bad.exists()
+
+    with pytest.raises(ValueError, match="temp_heating_unknown"):
+        cli_main(
+            [
+                "--debug",
+                "integrate",
+                "-T",
+                "10",
+                "-L",
+                "5",
+                "--forcing",
+                str(bad_forcing),
+                "--output",
+                str(out_int_bad),
+                "--nsteps",
+                "2",
+            ]
+        )
+    assert not out_int_bad.exists()
+
+    with pytest.raises(ValueError, match="unknown_bs_var"):
+        cli_main(
+            [
+                "--debug",
+                "solve",
+                "-T",
+                "10",
+                "--basic-state",
+                str(bad_bs),
+                "--forcing",
+                str(good_forcing),
+                "--output",
+                str(out_bs_bad),
+            ]
+        )
+    assert not out_bs_bad.exists()
+
+    # solve with metadata-free q fails fast and writes no output file
+    out_bare_q = tmp_io_dir / "should_not_exist_bare_q.nc"
+    rc_bare_q = cli_main(
+        [
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(bare_q_forcing),
+            "--output",
+            str(out_bare_q),
+        ]
+    )
+    captured_bare_q = capsys.readouterr()
+    assert rc_bare_q != 0
+    assert not out_bare_q.exists()
+    assert "q" in captured_bare_q.err
+
+    # solve with Q carrying valid CF tendency metadata succeeds and produces non-zero physical response
+    out_q = tmp_io_dir / "response_Q.nc"
+    rc_q = cli_main(
+        [
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(good_forcing),
+            "--output",
+            str(out_q),
+        ]
+    )
+    assert rc_q == 0
+    assert out_q.exists()
+    res_data = read_netcdf(out_q)
+    assert float(np.max(np.abs(res_data["fields"]["T"]))) > 0.0
+
+
+def _write_rotated_pole_netcdf(
+    path: Path,
+    sigma: np.ndarray,
+    nlat: int,
+    nlon: int,
+    *,
+    include_T_and_ps: bool = False,
+    include_2d_aux_latlon: bool = True,
+) -> Path:
+    """Write a CF-1.8 rotated-pole NetCDF4 file with grid-relative x_wind/y_wind."""
+    import netCDF4
+
+    nlev = len(sigma)
+    rlat = np.linspace(-25.0, 25.0, nlat, dtype=np.float64)
+    rlon = np.linspace(-40.0, 40.0, nlon, dtype=np.float64)
+    # Synthetic 2D geographic auxiliary coordinates on the rotated grid
+    rlon_2d, rlat_2d = np.meshgrid(rlon, rlat)
+    lat_2d = 0.8 * rlat_2d + 0.2 * rlon_2d
+    lon_2d = (0.8 * rlon_2d - 0.2 * rlat_2d) % 360.0
+
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        ds.Conventions = "CF-1.8"
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("rlat", nlat)
+        ds.createDimension("rlon", nlon)
+
+        v_s = ds.createVariable("sigma", "f8", ("sigma",))
+        v_s[:] = sigma
+        v_rlat = ds.createVariable("rlat", "f8", ("rlat",))
+        v_rlat.standard_name = "grid_latitude"
+        v_rlat.units = "degrees"
+        v_rlat.axis = "Y"
+        v_rlat[:] = rlat
+        v_rlon = ds.createVariable("rlon", "f8", ("rlon",))
+        v_rlon.standard_name = "grid_longitude"
+        v_rlon.units = "degrees"
+        v_rlon.axis = "X"
+        v_rlon[:] = rlon
+
+        v_gm = ds.createVariable("rotated_pole", "i4")
+        v_gm.grid_mapping_name = "rotated_latitude_longitude"
+        v_gm.grid_north_pole_latitude = 39.25
+        v_gm.grid_north_pole_longitude = -162.0
+
+        if include_2d_aux_latlon:
+            v_lat = ds.createVariable("lat", "f8", ("rlat", "rlon"))
+            v_lat.standard_name = "latitude"
+            v_lat.units = "degrees_north"
+            v_lat[:] = lat_2d
+            v_lon = ds.createVariable("lon", "f8", ("rlat", "rlon"))
+            v_lon.standard_name = "longitude"
+            v_lon.units = "degrees_east"
+            v_lon[:] = lon_2d
+
+        v_u = ds.createVariable("u", "f8", ("sigma", "rlat", "rlon"))
+        v_u.standard_name = "x_wind"
+        v_u.units = "m s-1"
+        v_u.grid_mapping = "rotated_pole"
+        if include_2d_aux_latlon:
+            v_u.coordinates = "lat lon"
+        v_u[:] = np.full((nlev, nlat, nlon), 12.0, dtype=np.float64)
+
+        v_v = ds.createVariable("v", "f8", ("sigma", "rlat", "rlon"))
+        v_v.standard_name = "y_wind"
+        v_v.units = "m s-1"
+        v_v.grid_mapping = "rotated_pole"
+        if include_2d_aux_latlon:
+            v_v.coordinates = "lat lon"
+        v_v[:] = np.full((nlev, nlat, nlon), -4.0, dtype=np.float64)
+
+        if include_T_and_ps:
+            v_T = ds.createVariable("T", "f8", ("sigma", "rlat", "rlon"))
+            v_T.standard_name = "air_temperature"
+            v_T.units = "K"
+            v_T.grid_mapping = "rotated_pole"
+            v_T[:] = np.full((nlev, nlat, nlon), 260.0, dtype=np.float64)
+
+            v_ps = ds.createVariable("ps", "f8", ("rlat", "rlon"))
+            v_ps.standard_name = "surface_air_pressure"
+            v_ps.units = "Pa"
+            v_ps.grid_mapping = "rotated_pole"
+            v_ps[:] = np.full((nlat, nlon), 101325.0, dtype=np.float64)
+
+    return path
+
+
+def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
+    tmp_io_dir: Path,
+) -> None:
+    """Grid-relative CF x_wind/y_wind and 2D rotated-pole lat/lon are rejected with rotate/regrid diagnostics."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+    from openlbm.io import BASIC_STATE_ALIASES, read_netcdf, resolve_fields
+
+    with DryLBM(truncation=7, nlev=5) as ref:
+        # 1a. Rotated-pole NetCDF & xarray with 2D auxiliary lat/lon: rejected at
+        # coordinate rank validation with an actionable regrid/rotate diagnostic.
+        rot_2d_nc = _write_rotated_pole_netcdf(
+            tmp_io_dir / "rotated_2d_latlon.nc",
+            ref.sigma,
+            ref.nlat,
+            ref.nlon,
+            include_T_and_ps=True,
+            include_2d_aux_latlon=True,
+        )
+        for loader in (read_netcdf, lambda p: DryLBM.from_netcdf(p, truncation=7)):
+            with pytest.raises(ValueError) as exc_2d:
+                loader(rot_2d_nc)
+            msg_2d = str(exc_2d.value).lower()
+            assert "must be 1d" in msg_2d
+            assert "regrid" in msg_2d and "rotate" in msg_2d
+            assert "eastward_wind" in msg_2d and "northward_wind" in msg_2d
+
+        xr = pytest.importorskip("xarray")
+        from openlbm.io import from_xarray
+
+        ds_2d_latlon = xr.Dataset(
+            coords={
+                "lat": (("rlat", "rlon"), np.zeros((ref.nlat, ref.nlon))),
+                "lon": (("rlat", "rlon"), np.zeros((ref.nlat, ref.nlon))),
+            }
+        )
+        for xr_loader in (from_xarray, lambda ds: DryLBM.from_xarray(ds, truncation=7)):
+            with pytest.raises(ValueError) as exc_xr_2d:
+                xr_loader(ds_2d_latlon)
+            msg_xr_2d = str(exc_xr_2d.value).lower()
+            assert "must be 1d" in msg_xr_2d
+            assert "regrid" in msg_xr_2d and "rotate" in msg_xr_2d
+
+        # 1b. Rotated-pole NetCDF without 2D lat/lon (1D rlat/rlon only) with x_wind/y_wind:
+        # reaches resolve_fields and fails fast with x_wind/y_wind rotate/regrid diagnostic.
+        rot_nc = _write_rotated_pole_netcdf(
+            tmp_io_dir / "rotated_winds_only.nc",
+            ref.sigma,
+            ref.nlat,
+            ref.nlon,
+            include_T_and_ps=False,
+            include_2d_aux_latlon=False,
+        )
+        with pytest.raises(ValueError) as exc_info:
+            DryLBM.from_netcdf(rot_nc, truncation=7)
+        msg = str(exc_info.value).lower()
+        assert "x_wind" in msg and "y_wind" in msg
+        assert "grid-relative" in msg
+        assert "rotate" in msg and "regrid" in msg
+        assert "eastward_wind" in msg and "northward_wind" in msg
+
+        # 2. Rotated-pole NetCDF with x_wind/y_wind alongside valid T and ps (1D rlat/rlon):
+        # must still fail fast rather than silently dropping winds.
+        rot_full_nc = _write_rotated_pole_netcdf(
+            tmp_io_dir / "rotated_full_state.nc",
+            ref.sigma,
+            ref.nlat,
+            ref.nlon,
+            include_T_and_ps=True,
+            include_2d_aux_latlon=False,
+        )
+        with pytest.raises(ValueError) as exc_full:
+            DryLBM.from_netcdf(rot_full_nc, truncation=7)
+        msg_full = str(exc_full.value).lower()
+        assert "x_wind" in msg_full and "y_wind" in msg_full
+        assert "rotate" in msg_full and "regrid" in msg_full
+
+        # 3. Rotated-pole xarray.Dataset with non-canonical variable names relying on
+        # CF standard_name fallback (u_rot -> x_wind, v_rot -> y_wind)
+        xr = pytest.importorskip("xarray")
+        shape3 = (ref.nlev, ref.nlat, ref.nlon)
+        ds_rot = xr.Dataset(
+            data_vars={
+                "u_rot": (
+                    ("sigma", "rlat", "rlon"),
+                    np.full(shape3, 10.0),
+                    {
+                        "standard_name": "x_wind",
+                        "units": "m s-1",
+                        "grid_mapping": "rotated_pole",
+                    },
+                ),
+                "v_rot": (
+                    ("sigma", "rlat", "rlon"),
+                    np.full(shape3, 3.0),
+                    {
+                        "standard_name": "y_wind",
+                        "units": "m s-1",
+                        "grid_mapping": "rotated_pole",
+                    },
+                ),
+            },
+            coords={
+                "sigma": ("sigma", ref.sigma),
+                "rlat": ("rlat", np.linspace(-25.0, 25.0, ref.nlat)),
+                "rlon": ("rlon", np.linspace(-40.0, 40.0, ref.nlon)),
+            },
+        )
+        with pytest.raises(ValueError) as exc_xr:
+            DryLBM.from_xarray(ds_rot, truncation=7)
+        msg_xr = str(exc_xr.value).lower()
+        assert "x_wind" in msg_xr and "y_wind" in msg_xr
+        assert "rotate" in msg_xr and "regrid" in msg_xr
+
+        # 4. Bare x_wind/y_wind variable names without CF attributes also rejected with diagnostic
+        with pytest.raises(ValueError) as exc_bare:
+            resolve_fields(
+                {"x_wind": np.zeros(shape3), "y_wind": np.zeros(shape3)},
+                BASIC_STATE_ALIASES,
+                kind="basic-state",
+            )
+        msg_bare = str(exc_bare.value).lower()
+        assert "x_wind" in msg_bare and "y_wind" in msg_bare
+        assert "rotate" in msg_bare and "regrid" in msg_bare
+
+        # 5. Geographic eastward_wind/northward_wind on a regular lat/lon grid succeeds,
+        # and an extra grid-relative variable is ignored with a warning when geographic u exists.
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        ds_geo = xr.Dataset(
+            data_vars={
+                "u_geo": (
+                    ("sigma", "lat", "lon"),
+                    bs["u"],
+                    {"standard_name": "eastward_wind", "units": "m s-1"},
+                ),
+                "v_geo": (
+                    ("sigma", "lat", "lon"),
+                    bs["v"],
+                    {"standard_name": "northward_wind", "units": "m s-1"},
+                ),
+                "u_grid": (
+                    ("sigma", "lat", "lon"),
+                    np.zeros_like(bs["u"]),
+                    {"standard_name": "x_wind", "units": "m s-1"},
+                ),
+            },
+            coords={"sigma": ref.sigma, "lat": ref.lat, "lon": ref.lon},
+        )
+        with pytest.warns(UserWarning, match="u_grid"):
+            with DryLBM.from_xarray(ds_geo, truncation=7) as loaded:
+                bs_loaded = loaded.get_basic_state()
+                np.testing.assert_allclose(bs_loaded["u"], bs["u"], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_loaded["v"], bs["v"], rtol=1e-10, atol=1e-10)
+
+
 def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
     """Verify write_netcdf applies shared fallback coordinates and CF-1.8 metadata."""
     import netCDF4

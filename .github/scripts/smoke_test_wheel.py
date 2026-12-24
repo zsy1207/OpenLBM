@@ -15,15 +15,18 @@ from pathlib import Path
 WHEEL_GLOB = "openlbm-*-py3-none-*.whl"
 
 SMOKE_CODE = (
-    "import sys, numpy as np, openlbm\n"
+    "import importlib.metadata, sys, numpy as np, openlbm\n"
     "label = sys.argv[1]\n"
+    "metadata_version = importlib.metadata.version('openlbm')\n"
     "with openlbm.DryLBM(truncation=7, nlev=5) as m:\n"
-    "    assert m.version == openlbm.__version__, (m.version, openlbm.__version__)\n"
+    "    assert metadata_version == openlbm.__version__ == m.version, (\n"
+    "        metadata_version, openlbm.__version__, m.version\n"
+    "    )\n"
     "    q = np.zeros((m.nlev, m.nlat, m.nlon))\n"
     "    q[2] = 1e-5 * np.exp(-0.5 * (m.lat[:, None] / 15.0) ** 2)\n"
     "    res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)\n"
     "    assert res['info'].converged\n"
-    "    print(f'{label} smoke test passed:', openlbm.__version__, m.version)\n"
+    "    print(f'{label} smoke test passed:', metadata_version, openlbm.__version__, m.version)\n"
 )
 
 
