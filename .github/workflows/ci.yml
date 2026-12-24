@@ -74,11 +74,14 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
-          CMAKE_ARGS: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          CMAKE_ARGS: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
         run: |
           ccache -z
           python -m pip install -e ".[dev,xarray,grib]"
-          ccache -s
+          ccache -s -v
+          cacheable=$(ccache --print-stats | awk '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit|cache_miss)$/ { sum += $2 } END { print sum + 0 }')
+          echo "ccache cacheable calls: ${cacheable}"
+          test "${cacheable}" -gt 0
 
       - name: Install editable package and test extras (Windows)
         if: runner.os == 'Windows'
@@ -147,7 +150,7 @@ jobs:
           ccache -z
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --config Release --parallel
-          ccache -s
+          ccache -s -v
 
       - name: Configure and build C++ libraries and tests with CMake (Windows)
         if: runner.os == 'Windows'
