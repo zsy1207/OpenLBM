@@ -12,7 +12,7 @@ SRCS      := cpp/src/grid.cpp \
              cpp/src/solver.cpp \
              cpp/src/c_api.cpp
 HDRS      := $(wildcard cpp/include/openlbm/*.hpp cpp/src/*.hpp)
-TEST_SRCS := $(wildcard tests/*.cpp)
+TEST_SRCS := $(wildcard tests/*.cpp tests/*.c)
 CPP_FILES := $(HDRS) $(SRCS) $(TEST_SRCS)
 
 PY_DIRS      := python tests benchmarks .github/scripts

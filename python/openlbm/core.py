@@ -428,15 +428,14 @@ class OpenLBMLib:
         lib.openlbm_integrate_grid.restype = c_i
 
 
-_LIB_CACHE: dict[str, OpenLBMLib] = {}
+_LIB_SINGLETON: OpenLBMLib | None = None
 
 
 def get_lib(lib_path: str | Path | None = None) -> OpenLBMLib:
     """Return a cached :class:`OpenLBMLib` instance."""
+    global _LIB_SINGLETON  # noqa: PLW0603
     if lib_path is not None:
         return OpenLBMLib(lib_path)
-    lib = _LIB_CACHE.get("default")
-    if lib is None:
-        lib = OpenLBMLib()
-        _LIB_CACHE["default"] = lib
-    return lib
+    if _LIB_SINGLETON is None:
+        _LIB_SINGLETON = OpenLBMLib()
+    return _LIB_SINGLETON

@@ -20,7 +20,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import ctypes
 import json
 import os
@@ -387,11 +386,13 @@ def _get_windows_total_memory_gib() -> float:
     windll = getattr(ctypes, "windll", None)
     if windll is None:
         return 0.0
-    with contextlib.suppress(AttributeError, OSError, ValueError):
+    try:
         status = _MemoryStatusEx()
         status.dwLength = ctypes.sizeof(status)
         if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
             return float(status.ullTotalPhys) / (1024.0**3)
+    except Exception:  # noqa: BLE001, S110
+        pass
     return 0.0
 
 
@@ -399,30 +400,37 @@ def collect_host_info() -> dict[str, Any]:
     cpu_model = platform.processor() or platform.machine()
     lscpu_cmd = shutil.which("lscpu")
     if lscpu_cmd:
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
+        try:
             out = subprocess.check_output([lscpu_cmd], text=True, stderr=subprocess.DEVNULL)
             for line in out.splitlines():
                 if "Model name:" in line:
                     cpu_model = line.split(":", 1)[1].strip()
                     break
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     mem_total_gib = 0.0
     if sys.platform.startswith("linux"):
-        with contextlib.suppress(OSError, ValueError), open("/proc/meminfo", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    kb = float(line.split()[1])
-                    mem_total_gib = kb / (1024.0 * 1024.0)
-                    break
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        kb = float(line.split()[1])
+                        mem_total_gib = kb / (1024.0 * 1024.0)
+                        break
+        except Exception:  # noqa: BLE001, S110
+            pass
     elif sys.platform == "win32":
         mem_total_gib = _get_windows_total_memory_gib()
 
     if mem_total_gib == 0.0 and hasattr(os, "sysconf"):
-        with contextlib.suppress(OSError, ValueError, TypeError):
+        try:
             page_size = os.sysconf("SC_PAGE_SIZE")
             phys_pages = os.sysconf("SC_PHYS_PAGES")
             if page_size > 0 and phys_pages > 0:
                 mem_total_gib = (float(page_size) * float(phys_pages)) / (1024.0**3)
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     return {
         "architecture": platform.machine(),

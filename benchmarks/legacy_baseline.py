@@ -15,7 +15,6 @@ Dry-LBM problem dimensions (matching ln_solver2.2):
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import dataclasses
 import sys
@@ -118,7 +117,7 @@ def _get_windows_peak_rss_mb() -> float:
     windll = getattr(ctypes, "windll", None)
     if windll is None:
         return 0.0
-    with contextlib.suppress(AttributeError, OSError, ValueError):
+    try:
         counters = _ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(counters)
         kernel32 = windll.kernel32
@@ -126,6 +125,8 @@ def _get_windows_peak_rss_mb() -> float:
         handle = kernel32.GetCurrentProcess()
         if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
             return float(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)
+    except Exception:  # noqa: BLE001, S110
+        pass
     return 0.0
 
 

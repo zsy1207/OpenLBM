@@ -15,7 +15,7 @@ Guide for contributors and coding agents working in `OpenLBM`.
 
 ### Linux (Debian / Ubuntu)
 
-OpenLBM builds with CMake, a C++20 compiler (`g++`), OpenMP, Python 3.10+, `clang-format` (version 18 recommended, matching Ubuntu 24.04 CI), and system ecCodes libraries/tools (`libeccodes.so` and `grib_ls`) for GRIB2 I/O tests:
+OpenLBM builds with CMake, a C++20 compiler (`g++`), OpenMP, Python 3.10+, and system ecCodes libraries/tools (`libeccodes.so` and `grib_ls`) for GRIB2 I/O tests (`ruff==0.17.6` and `clang-format==18.1.8` are installed automatically via the `[dev]` extra to match CI and pre-commit):
 
 ```bash
 sudo apt-get update
@@ -23,7 +23,6 @@ sudo apt-get install -y --no-install-recommends \
   cmake \
   g++ \
   make \
-  clang-format \
   python3 \
   python3-venv \
   libeccodes-dev \
@@ -88,14 +87,16 @@ ruff format python tests benchmarks .github/scripts
 
 Ruff is configured in `pyproject.toml` (`[tool.ruff]` and `[tool.ruff.lint]`) with `target-version = "py310"`. Do not disable rule codes globally; only add targeted `per-file-ignores` when a rule conflicts with valid test or benchmark patterns.
 
-### C++ Formatting
+### C/C++ Formatting
 
 ```bash
-# Verify C++ formatting (included in `make format-check`)
-clang-format --dry-run --Werror cpp/include/openlbm/*.hpp cpp/src/*.hpp cpp/src/*.cpp tests/*.cpp
+# Verify C/C++ formatting (included in `make format-check`)
+shopt -s nullglob
+files=(cpp/include/openlbm/*.hpp cpp/src/*.hpp cpp/src/*.cpp tests/*.cpp tests/*.c)
+clang-format --dry-run --Werror "${files[@]}"
 
-# Auto-format C++ headers, sources, and C++ tests (included in `make format`)
-clang-format -i cpp/include/openlbm/*.hpp cpp/src/*.hpp cpp/src/*.cpp tests/*.cpp
+# Auto-format C/C++ headers, sources, and C/C++ tests (included in `make format`)
+clang-format -i "${files[@]}"
 ```
 
 C++ formatting rules are defined in `.clang-format` at the repository root.
