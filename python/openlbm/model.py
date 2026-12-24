@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from .core import (
+    _SIZE_T_MAX,
     OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE,
     HdiffMomentumMode,
     OpenLBMConfig,
@@ -30,9 +31,11 @@ from .core import (
 )
 from .io import (
     BASIC_STATE_ALIASES,
+    DEFAULT_MAX_IO_BYTES,
     FORCING_ALIASES,
     METADATA_REQUIRED_FORCING_ALIASES,
     _validate_1d_coord as _io_validate_1d_coord,
+    _validate_1d_coord_shape as _io_validate_1d_coord_shape,
     from_xarray as _from_xarray,
     is_grib_path,
     read_grib,
@@ -43,16 +46,19 @@ from .io import (
     write_netcdf,
 )
 
+DEFAULT_MAX_TRUNCATION: int = 128
+DEFAULT_MAX_NLEV: int = 128
+
 _DOUBLE_P = ctypes.POINTER(ctypes.c_double)
 
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
 
 # Must stay in sync with openlbm::kMax* constants in cpp/include/openlbm/grid.hpp
-MAX_TRUNCATION = 4096
-MAX_NLEV = 4096
-MAX_NLAT = 16384
-MAX_NLON = 32768
+MAX_TRUNCATION = 256
+MAX_NLEV = 256
+MAX_NLAT = 1024
+MAX_NLON = 2048
 
 # Maximum angular discrepancy (degrees) allowed when matching input longitudes
 # to the model's [0, 360) grid. Large enough for GRIB2 microdegree quantization
@@ -198,12 +204,21 @@ def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
 
 
 def _require_int(value: Any, name: str) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be an integer, not bool")
     try:
         return operator.index(value)
     except TypeError as exc:
         raise ValueError(f"{name} must be an integer, got {type(value).__name__}") from exc
+
+
+def _validate_positive_limit(value: Any, name: str) -> int | None:
+    if value is None:
+        return None
+    iv = _require_int(value, name)
+    if iv < 1:
+        raise ValueError(f"{name} must be a positive integer or None, got {iv}")
+    return iv
 
 
 def _validate_c_int(value: Any, name: str, *, min_value: int = _INT32_MIN, max_value: int = _INT32_MAX) -> int:
@@ -716,6 +731,29 @@ class DryLBM:
         Extra ``ln(ps)`` damping [s^-1] for all ``n >= 0``.
     num_threads : int, default 0
         OpenMP thread count (0 = all available cores).
+    precond_max_bytes : int, optional
+        Memory budget in bytes (integer in ``[1, SIZE_MAX]``; ``None`` uses
+        the native 256 MiB default) for the persistent non-resting
+        single-precision (``cfloat``/``float``) zonal-advection tables
+        (``Lvor_lu_``, ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``,
+        ``zonal_*_offset_``), exact ``(D, pi)`` Schur-complement LU and
+        equilibration scale tables (``schur_lu_``, ``schur_piv_``,
+        ``schur_*_offset_``, ``schur_row_scale_``, ``schur_col_scale_``), and
+        paired ``2B x 2B`` block-tridiagonal tail tables (``p2_chain_off_``,
+        ``p2_meta_``, ``p2_lu_``, ``p2_piv_``, ``p2_sub_``, ``p2_sup_``,
+        ``p2_seam_up_``). When the cap is exceeded, higher wavenumbers (or the
+        entire zonal-advection preconditioner) fall back to the lightweight
+        Thomas block-tridiagonal preconditioner.
+
+        This cap does **not** bound the baseline Thomas block-tridiagonal
+        tables (``btd_lu_``, ``btd_piv_``, ``btd_sub_``, ``btd_sup_``),
+        gravity-wave/IMEX matrices (``gw_mat_``, ``imex_lu_``, ``imex_piv_``),
+        persistent or transient per-thread workspaces and peak
+        build/apply/transform/preconditioner scratch (``ws_``,
+        ``precond_ws_pool_``, ``TeamScratchLease``), transient candidate
+        operators allocated during transactional rebuilds, grid or basic-state
+        buffers, or GMRES Arnoldi basis vectors (which have a separate
+        640 MiB cap).
     """
 
     def __init__(
@@ -737,12 +775,20 @@ class DryLBM:
         newtonian_T: np.ndarray | None = None,
         pi_damping: float | None = None,
         num_threads: int = 0,
+        precond_max_bytes: int | None = None,
         lib_path: str | Path | None = None,
     ) -> None:
         truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
         if hdiff_order is not None:
             hdiff_order = _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
+        pm_val: int | None = None
+        if precond_max_bytes is not None:
+            pm_val = _require_int(precond_max_bytes, "precond_max_bytes")
+            if pm_val < 1 or pm_val > _SIZE_T_MAX:
+                raise ValueError(
+                    f"precond_max_bytes must be a positive integer in [1, {_SIZE_T_MAX}], got {pm_val}"
+                )
         if not isinstance(damping_preset, str):
             raise ValueError(
                 f"Unknown damping_preset {damping_preset!r}; "
@@ -916,6 +962,12 @@ class DryLBM:
                 msg = f"{msg}: {detail}"
             raise RuntimeError(msg)
         self._handle = handle
+        if pm_val is not None:
+            try:
+                self._check(self._core.set_precond_max_bytes(self._handle, pm_val))
+            except Exception:
+                self.close()
+                raise
 
         self.truncation = int(self._lib.openlbm_get_truncation(self._handle))
         self.nlat = int(self._lib.openlbm_get_nlat(self._handle))
@@ -1625,6 +1677,8 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: int | None = None,
+        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
+        max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
         spectral_truncate: bool = False,
         warn_subtruncation: bool = True,
@@ -1689,10 +1743,28 @@ class DryLBM:
         nlon = int(lon.shape[0]) if lon is not None else next(
             (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
         )
-        attrs = data.get("attrs") or {}
+        if nlev < 1 or nlat < 2 or nlon < 4:
+            raise ValueError(
+                f"Invalid grid dimensions inferred from dataset: nlev={nlev}, nlat={nlat}, nlon={nlon}"
+            )
+        limit_nlev = _validate_positive_limit(max_nlev, "max_nlev")
+        limit_trunc = _validate_positive_limit(max_truncation, "max_truncation")
+        if limit_nlev is not None and nlev > limit_nlev:
+            raise ValueError(
+                f"Dataset nlev={nlev} exceeds max_nlev={limit_nlev}. "
+                "Pass a larger max_nlev (or max_nlev=None) to override."
+            )
         truncation, saved_truncation = _resolve_io_truncation(
             truncation, attrs, nlat, nlon
         )
+        if truncation < 1:
+            raise ValueError(f"truncation must be >= 1, got {truncation}")
+        if limit_trunc is not None and truncation > limit_trunc:
+            raise ValueError(
+                f"Inferred or requested truncation T={truncation} (from nlat={nlat}) "
+                f"exceeds max_truncation={limit_trunc}. "
+                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."
+            )
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma_input = False
@@ -1782,6 +1854,9 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: int | None = None,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
+        max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
@@ -1804,7 +1879,12 @@ class DryLBM:
         ``hdiff_momentum_mode=HdiffMomentumMode.SHIFTED`` explicitly to migrate.
         """
         return cls._from_io_dict(
-            read_netcdf(path), truncation=truncation, allow_empty=allow_empty, **kwargs
+            read_netcdf(path, max_bytes=max_bytes),
+            truncation=truncation,
+            max_truncation=max_truncation,
+            max_nlev=max_nlev,
+            allow_empty=allow_empty,
+            **kwargs,
         )
 
     @classmethod
@@ -1813,6 +1893,9 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: int | None = None,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
+        max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
@@ -1832,7 +1915,12 @@ class DryLBM:
         custom-interface models.
         """
         return cls._from_io_dict(
-            read_grib(path), truncation=truncation, allow_empty=allow_empty, **kwargs
+            read_grib(path, max_bytes=max_bytes),
+            truncation=truncation,
+            max_truncation=max_truncation,
+            max_nlev=max_nlev,
+            allow_empty=allow_empty,
+            **kwargs,
         )
 
     @classmethod
@@ -1841,6 +1929,9 @@ class DryLBM:
         dataset: Any,
         *,
         truncation: int | None = None,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
+        max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
@@ -1852,17 +1943,116 @@ class DryLBM:
         are loaded raw by default (``spectral_truncate=False``); pass
         ``spectral_truncate=True`` to project onto truncation ``T``.
 
-        Restores persisted ``vertical_scheme``, ``sigma_half``, and
-        ``hdiff_momentum_mode`` metadata when present. Explicit keyword
-        arguments always override persisted dataset attributes. Datasets without
-        a ``vertical_scheme`` attribute default to
+        Grid sizes, dimension limits (``max_nlev``, ``max_truncation``), and
+        cumulative uncompressed ``float64`` byte size (``max_bytes``) are
+        validated from dataset metadata before materializing any lazy
+        ``DataArray.values``. Restores persisted ``vertical_scheme``,
+        ``sigma_half``, and ``hdiff_momentum_mode`` metadata when present.
+        Explicit keyword arguments always override persisted dataset
+        attributes. Datasets without a ``vertical_scheme`` attribute default to
         :attr:`VerticalScheme.LEGACY_MIDPOINT`, and datasets without an
         ``hdiff_momentum_mode`` attribute default to
         :attr:`HdiffMomentumMode.LEGACY`; pass ``vertical_scheme=...`` and/or
         ``hdiff_momentum_mode=...`` explicitly to override.
         """
+        # Validate and inspect 1D coordinate shapes from metadata first (matching
+        # _from_io_dict order so 2D lat/lon diagnostics fire before field resolution).
+        coords = dataset.coords
+        data_vars = dataset.data_vars
+
+        def _coord_len(*names: str) -> int | None:
+            for cname in names:
+                if cname in coords:
+                    shape = tuple(int(d) for d in getattr(coords[cname], "shape", ()))
+                    _io_validate_1d_coord_shape(shape, cname)
+                    return shape[0]
+            return None
+
+        nlev_meta = _coord_len("sigma", "lev", "level")
+        nlat_meta = _coord_len("lat", "latitude")
+        nlon_meta = _coord_len("lon", "longitude")
+
+        # Resolve basic-state roles from metadata (names + attrs) only, without
+        # touching .values, so dimension inference matches _from_io_dict.
+        meta_shapes: dict[str, tuple[int, ...]] = {}
+        meta_attrs: dict[str, dict[str, Any]] = {}
+        for name, da in data_vars.items():
+            var_name = str(name)
+            if var_name == "sigma_half":
+                continue
+            shape = tuple(int(d) for d in getattr(da, "shape", ()))
+            dims = getattr(da, "dims", ())
+            if len(shape) in (3, 4) and dims and dims[0] == "time" and shape[0] == 1:
+                shape = shape[1:]
+            meta_shapes[var_name] = shape
+            meta_attrs[var_name] = dict(getattr(da, "attrs", {}))
+
+        resolved_meta = resolve_fields(
+            meta_shapes,
+            BASIC_STATE_ALIASES,
+            var_attrs=meta_attrs,
+            kind="basic-state",
+            allow_empty=allow_empty,
+            warn_unrecognized=False,
+            field_ndims={name: len(shape) for name, shape in meta_shapes.items()},
+        )
+
+        selected_shapes: list[tuple[int, ...]] = []
+        for key in resolved_meta.values():
+            if key is not None:
+                shape = meta_shapes[key]
+                if len(shape) not in (2, 3):
+                    raise ValueError(
+                        f"Field '{key}' must be 2D or 3D, got shape {shape}"
+                    )
+                selected_shapes.append(shape)
+
+        infer_shapes = (
+            tuple(selected_shapes)
+            if selected_shapes
+            else (tuple(meta_shapes.values()) if allow_empty else ())
+        )
+
+        if nlev_meta is None:
+            nlev_meta = next((s[0] for s in infer_shapes if len(s) == 3), 20)
+        if nlat_meta is None:
+            nlat_meta = next((s[-2] for s in infer_shapes if len(s) in (2, 3)), 32)
+        if nlon_meta is None:
+            nlon_meta = next((s[-1] for s in infer_shapes if len(s) in (2, 3)), 64)
+
+        if nlev_meta < 1 or nlat_meta < 2 or nlon_meta < 4:
+            raise ValueError(
+                f"Invalid grid dimensions inferred from dataset: "
+                f"nlev={nlev_meta}, nlat={nlat_meta}, nlon={nlon_meta}"
+            )
+        limit_nlev = _validate_positive_limit(max_nlev, "max_nlev")
+        limit_trunc = _validate_positive_limit(max_truncation, "max_truncation")
+        if limit_nlev is not None and nlev_meta > limit_nlev:
+            raise ValueError(
+                f"Dataset nlev={nlev_meta} exceeds max_nlev={limit_nlev}. "
+                "Pass a larger max_nlev (or max_nlev=None) to override."
+            )
+        attrs_meta = dict(getattr(dataset, "attrs", {}) or {})
+        eff_trunc, _ = _resolve_io_truncation(
+            truncation, attrs_meta, nlat_meta, nlon_meta
+        )
+        if eff_trunc < 1:
+            raise ValueError(f"truncation must be >= 1, got {eff_trunc}")
+        if limit_trunc is not None and eff_trunc > limit_trunc:
+            raise ValueError(
+                f"Inferred or requested truncation T={eff_trunc} (from nlat={nlat_meta}) "
+                f"exceeds max_truncation={limit_trunc}. "
+                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."
+            )
+        _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)
+
         return cls._from_io_dict(
-            _from_xarray(dataset), truncation=truncation, allow_empty=allow_empty, **kwargs
+            _from_xarray(dataset, max_bytes=max_bytes),
+            truncation=truncation,
+            max_truncation=max_truncation,
+            max_nlev=max_nlev,
+            allow_empty=allow_empty,
+            **kwargs,
         )
 
     def _resolve_longitude_permutation(
@@ -2082,6 +2272,8 @@ class DryLBM:
         self,
         path: str | Path,
         allow_empty: bool = False,
+        *,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     ) -> dict[str, np.ndarray | None]:
         """Read and orient forcing fields from a NetCDF4 or GRIB2 file.
 
@@ -2100,7 +2292,11 @@ class DryLBM:
             tendency ``standard_name`` and SI tendency ``units``).
         """
         p = Path(path)
-        data = read_grib(p) if is_grib_path(p) else read_netcdf(p)
+        data = (
+            read_grib(p, max_bytes=max_bytes)
+            if is_grib_path(p)
+            else read_netcdf(p, max_bytes=max_bytes)
+        )
         resolved = resolve_fields(
             data["fields"],
             FORCING_ALIASES,
