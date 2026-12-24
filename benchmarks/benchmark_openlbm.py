@@ -101,6 +101,7 @@ def _worker_measure_case(
     restart: int,
     integrate_steps: int,
     integrate_dt: float,
+    pi_damping: float = 0.0,
 ) -> dict[str, Any]:
     """Run one resolution/mode benchmark in an isolated process."""
     from openlbm import DryLBM, SolverType, TimeScheme
@@ -108,7 +109,7 @@ def _worker_measure_case(
     rss_before_mb = get_peak_rss_mb()
 
     t_init0 = time.perf_counter()
-    model = DryLBM(truncation=truncation, nlev=nlev)
+    model = DryLBM(truncation=truncation, nlev=nlev, pi_damping=pi_damping)
     _apply_basic_state(model, basic_state_mode)
     t_init = time.perf_counter() - t_init0
 
@@ -171,6 +172,7 @@ def _worker_measure_case(
         "nmodes": model.nmodes,
         "state_size": model.state_size,
         "basic_state": basic_state_mode,
+        "pi_damping": pi_damping,
         "omp_num_threads": int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1)),
         "init_sec": t_init,
         "matvec_ms": matvec_ms,
@@ -179,6 +181,8 @@ def _worker_measure_case(
             "iterations": int(s_info.iterations),
             "matvecs": int(s_info.matvecs),
             "rel_residual": float(s_info.rel_residual),
+            "pinned_converged": s_info.pinned_converged,
+            "pinned_rel_residual": s_info.pinned_rel_residual,
             "c_elapsed_sec": float(s_info.elapsed_sec),
             "wall_sec": steady_wall_sec,
         },
@@ -219,10 +223,16 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
         e[j] = 0.0
     assembly_sec = time.perf_counter() - t_asm0
 
-    # 3. Direct LAPACK DGESV solve for L x = -f
+    # Uniform log-pressure is a null vector of the undamped operator.
+    # Match LinearOperator::apply_steady during the solve only. Evaluate
+    # the result against the original, unregularized physical equations.
+    pi0 = 3 * nlev * model.nmodes
+    physical_diag = L[pi0, pi0]
+    L[pi0, pi0] -= 1e-6
     t_lu0 = time.perf_counter()
     x_dgesv = np.linalg.solve(L, -f_spec)
     dgesv_sec = time.perf_counter() - t_lu0
+    L[pi0, pi0] = physical_diag
 
     dense_matrix_mib = (N * N * 8) / (1024.0 * 1024.0)
     sol_rel_diff = float(
@@ -338,6 +348,7 @@ def run_case_in_subprocess(
     integrate_steps: int = 480,
     integrate_dt: float = 1800.0,
     omp_threads: int | None = None,
+    pi_damping: float = 0.0,
 ) -> dict[str, Any]:
     """Run benchmark case in a fresh subprocess with OPENBLAS_NUM_THREADS=1."""
     cmd = [
@@ -353,6 +364,7 @@ def run_case_in_subprocess(
         "--restart", str(restart),
         "--integrate-steps", str(integrate_steps),
         "--integrate-dt", str(integrate_dt),
+        "--pi-damping", str(pi_damping),
     ]
     env_overrides = {"OPENBLAS_NUM_THREADS": "1"}
     if omp_threads is not None:
@@ -453,6 +465,14 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
         ]
     )
 
+    if not (
+        head_to_head["openlbm_converged"]
+        and head_to_head["openlbm_rel_residual"] < REQUIRED_REL_RESIDUAL
+        and head_to_head["dgesv_rel_residual"] < REQUIRED_REL_RESIDUAL
+        and head_to_head["solution_rel_diff"] < 1e-7
+    ):
+        raise RuntimeError(f"Dense reference check failed: {head_to_head}")
+
     # 3. Isolated OpenLBM production benchmarks (T21L20 & T42L20: rest, zonal_jet, 3d)
     cases_spec = [
         ("T21L20_rest", 21, 20, "rest", 1e-9, 500, 60, 480, 1800.0),
@@ -464,7 +484,11 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
     ]
     openlbm_results: list[dict[str, Any]] = []
     for args in cases_spec:
-        openlbm_results.append(run_case_in_subprocess(*args))
+        # This synthetic 3D basic state has a nonzero mean mass residual
+        # without physical pressure damping. Keep the physical convergence
+        # gate for every case and record the chosen damping in the output.
+        pi_damping = 1e-6 if args[3] == "3d" else 0.0
+        openlbm_results.append(run_case_in_subprocess(*args, pi_damping=pi_damping))
 
     # 4. OpenMP thread scaling (1 vs 2 vs 4 threads) on T42L20_zonal_jet
     thread_counts = sorted({t for t in (1, 2, 4) if t <= host["cpu_count"]})
@@ -655,6 +679,7 @@ def main() -> None:
     parser.add_argument("--max-iter", type=int, default=500)
     parser.add_argument("--restart", type=int, default=60)
     parser.add_argument("--integrate-steps", type=int, default=480)
+    parser.add_argument("--pi-damping", type=float, default=0.0, help=argparse.SUPPRESS)
     parser.add_argument("--integrate-dt", type=float, default=1800.0)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
@@ -670,6 +695,7 @@ def main() -> None:
             restart=args.restart,
             integrate_steps=args.integrate_steps,
             integrate_dt=args.integrate_dt,
+            pi_damping=args.pi_damping,
         )
         print(json.dumps(res))
         return

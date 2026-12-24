@@ -90,6 +90,32 @@ def test_benchmark_results_converged_and_meet_targets() -> None:
     assert scaling[-1]["matvec_speedup"] > 2.0
 
 
+def test_live_dense_reference() -> None:
+    """The physical operator has a zero column for constant log-pressure."""
+    _, driver = _import_benchmark_modules()
+    result = driver._worker_head_to_head(5, 3, "zonal_jet")
+    assert result["openlbm_converged"]
+    assert result["dgesv_rel_residual"] < 1e-10
+    assert result["openlbm_rel_residual"] < 1e-10
+    assert result["solution_rel_diff"] < 1e-7
+
+
+@pytest.mark.parametrize("pi_damping", [0.0, 1e-6])
+def test_live_3d_physical_and_pinned_residuals(pi_damping: float) -> None:
+    _, driver = _import_benchmark_modules()
+    result = driver.run_case_in_subprocess(
+        "T7L5_3d", 7, 5, "3d", integrate_steps=2, omp_threads=1, pi_damping=pi_damping,
+    )
+    assert result["pi_damping"] == pi_damping
+    steady = result["steady"]
+    assert steady["pinned_converged"] and steady["pinned_rel_residual"] < 1e-9
+    assert result["integrate"]["converged"]
+    if pi_damping == 0.0:
+        assert not steady["converged"] and steady["rel_residual"] > 1e-8
+    else:
+        assert steady["converged"] and steady["rel_residual"] < 1e-9
+
+
 def _strip_grib_blocks(code: str) -> str:
     """Remove GRIB2-specific calls/blocks from a README Python snippet."""
     lines = code.splitlines()
