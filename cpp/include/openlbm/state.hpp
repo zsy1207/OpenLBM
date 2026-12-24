@@ -35,6 +35,7 @@ struct Config {
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
 
+    void populate_default_damping();
     static Config make_default(int truncation, int nlev);
 };
 
