@@ -257,3 +257,65 @@ int main() {
         f"C++ 128 MiB RLIMIT_AS GMRES regression test failed:\n"
         f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
+
+
+def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
+    """Verify SlabBasis::ensure_col releases failed slab attempts before retrying on metadata reserve OOM."""
+    prebuilt = _find_ctest_binary("cpp_slab_basis_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt SlabBasis OOM test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All SlabBasis OOM tests passed." in run.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake("cpp_slab_basis_test", tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built SlabBasis OOM test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All SlabBasis OOM tests passed." in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake("cpp_slab_basis_test", tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, f"CMake-built SlabBasis OOM test failed:\n{run.stdout}\n{run.stderr}"
+            assert "All SlabBasis OOM tests passed." in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    cpp_src = REPO_ROOT / "tests" / "cpp_slab_basis_test.cpp"
+    exe_path = tmp_path / "cpp_slab_basis_test"
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'src'}",
+        str(cpp_src),
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile SlabBasis OOM test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"SlabBasis OOM test binary failed:\n"
+        f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+    )
+    assert "All SlabBasis OOM tests passed." in run.stdout
