@@ -415,7 +415,8 @@ def _build_equation_scale_weights(model: DryLBM) -> np.ndarray:
     w_lat = model.gauss_weights / (2.0 * model.nlon)
     T0 = np.einsum("j,kji->k", w_lat, bs_T)
     T_ref = np.maximum(T0, 100.0)
-    c_ref = np.sqrt(r_gas * T_ref[0])
+    k_sfc = top_to_bot[-1]  # lowest (largest-sigma) model level, orientation-independent
+    c_ref = np.sqrt(r_gas * T_ref[k_sfc])
 
     weights = np.ones(model.state_size, dtype=np.float64)
     r_off = 0
@@ -574,6 +575,179 @@ def test_zero_forcing_returns_converged_zero_residuals(solver: SolverType) -> No
         assert info.unscaled_abs_residual == 0.0
         assert info.per_variable_residuals == {"vor": 0.0, "div": 0.0, "T": 0.0, "pi": 0.0}
         assert float(np.linalg.norm(x_spec)) == 0.0
+
+
+def test_energy_scaled_norm_vertical_storage_order_invariance() -> None:
+    """Energy-scaled diagnostics and steady solves are invariant to vertical storage order."""
+    # Exact T3L2 resting column check: sigma=[0.8, 0.2] vs [0.2, 0.8], T0=[300, 180] K,
+    # single surface-level temperature forcing coeff 1e-6 and x_pi0=0.01.
+    sigma_desc = np.array([0.8, 0.2], dtype=np.float64)
+    T0_desc = np.array([300.0, 180.0], dtype=np.float64)
+    sigma_asc = sigma_desc[::-1].copy()
+    T0_asc = T0_desc[::-1].copy()
+
+    with DryLBM(truncation=3, nlev=2, sigma=sigma_desc) as m_desc, DryLBM(
+        truncation=3, nlev=2, sigma=sigma_asc
+    ) as m_asc:
+        m_desc.set_basic_state_rest(T0_profile=T0_desc)
+        m_asc.set_basic_state_rest(T0_profile=T0_asc)
+
+        nm = m_desc.nmodes
+        K = m_desc.nlev
+
+        f_desc = np.zeros(m_desc.state_size, dtype=np.float64)
+        x_desc = np.zeros(m_desc.state_size, dtype=np.float64)
+        f_desc[(2 * K + 0) * nm + 0] = 1e-6  # surface level (sigma=0.8) is k=0
+        x_desc[3 * K * nm + 0] = 0.01
+
+        f_asc = np.zeros(m_asc.state_size, dtype=np.float64)
+        x_asc = np.zeros(m_asc.state_size, dtype=np.float64)
+        f_asc[(2 * K + 1) * nm + 0] = 1e-6   # surface level (sigma=0.8) is k=1
+        x_asc[3 * K * nm + 0] = 0.01
+
+        d_desc = m_desc.compute_residual_diagnostics(f_desc, x_desc)
+        d_asc = m_asc.compute_residual_diagnostics(f_asc, x_asc)
+
+        np.testing.assert_allclose(d_desc["rel_scaled"], 2.47851494075, rtol=1e-9)
+        np.testing.assert_allclose(d_desc["rel_unscaled"], 1.00004999875, rtol=1e-9)
+        np.testing.assert_allclose(d_desc["rel_scaled"], d_asc["rel_scaled"], rtol=1e-13, atol=1e-25)
+        np.testing.assert_allclose(d_desc["rel_unscaled"], d_asc["rel_unscaled"], rtol=1e-13, atol=1e-25)
+        for key in d_desc:
+            np.testing.assert_allclose(
+                d_desc[key], d_asc[key], rtol=1e-13, atol=1e-25,
+                err_msg=f"Diagnostic {key} differed across vertical storage orders",
+            )
+
+        # Verify against independent orientation-independent EquationScale calculation
+        w_desc = _build_equation_scale_weights(m_desc)
+        w_asc = _build_equation_scale_weights(m_asc)
+        np.testing.assert_allclose(w_desc[3 * K * nm :], w_asc[3 * K * nm :], rtol=1e-15)
+
+    # Multi-level diagnostic and steady-solve invariance for both GMRES and BiCGSTAB
+    sigma_ml_desc = np.array([0.95, 0.80, 0.60, 0.40, 0.20, 0.05], dtype=np.float64)
+    sigma_ml_asc = sigma_ml_desc[::-1].copy()
+    with DryLBM(truncation=10, nlev=6, sigma=sigma_ml_desc) as m_d:
+        damp_d = m_d.get_damping_profiles()
+        bs_d = make_zonal_basic_state(m_d.lat, m_d.lon, m_d.sigma, u_jet_ms=25.0)
+        m_d.set_basic_state(**bs_d)
+        Q_d = make_gill_heating(m_d.lat, m_d.lon, m_d.sigma, amplitude_k_per_day=2.0)
+        f_vor_d = _make_localized_vorticity_forcing(m_d.lat, m_d.lon, m_d.sigma, amplitude_s2=1e-11)
+
+        with DryLBM(
+            truncation=10,
+            nlev=6,
+            sigma=sigma_ml_asc,
+            rayleigh_vor=damp_d["rayleigh_vor"][::-1].copy(),
+            rayleigh_div=damp_d["rayleigh_div"][::-1].copy(),
+            newtonian_T=damp_d["newtonian_T"][::-1].copy(),
+        ) as m_a:
+            bs_a = {
+                "u": np.ascontiguousarray(bs_d["u"][::-1]),
+                "v": np.ascontiguousarray(bs_d["v"][::-1]),
+                "T": np.ascontiguousarray(bs_d["T"][::-1]),
+                "ps": bs_d["ps"].copy(),
+            }
+            m_a.set_basic_state(**bs_a)
+            Q_a = np.ascontiguousarray(Q_d[::-1])
+            f_vor_a = np.ascontiguousarray(f_vor_d[::-1])
+
+            # Exact diagnostic invariance for the same physical (f, x) state
+            K_ml, nm_ml = m_d.nlev, m_d.nmodes
+            f_spec_d = m_d.state_grid_to_spec(vor=f_vor_d, T=Q_d)
+            f_spec_a = m_a.state_grid_to_spec(vor=f_vor_a, T=Q_a)
+            rng = np.random.default_rng(42)
+            x_probe_d = rng.standard_normal(m_d.state_size) * 1e-4
+            x_probe_a = x_probe_d.copy()
+            for blk in range(3):
+                sl = slice(blk * K_ml * nm_ml, (blk + 1) * K_ml * nm_ml)
+                x_probe_a[sl] = x_probe_d[sl].reshape(K_ml, nm_ml)[::-1].ravel()
+            diag_ml_d = m_d.compute_residual_diagnostics(f_spec_d, x_probe_d)
+            diag_ml_a = m_a.compute_residual_diagnostics(f_spec_a, x_probe_a)
+            for key in diag_ml_d:
+                np.testing.assert_allclose(
+                    diag_ml_d[key], diag_ml_a[key], rtol=1e-13, atol=1e-25,
+                    err_msg=f"Multi-level diagnostic {key} differed across vertical storage orders",
+                )
+
+            # Converged steady-state solutions match across vertical storage orders
+            for solver in (SolverType.GMRES, SolverType.BICGSTAB):
+                res_d = m_d.solve_steady(
+                    forcing_vor=f_vor_d, forcing_T=Q_d, tol=1e-9, max_iter=300, restart=40, solver=solver
+                )
+                res_a = m_a.solve_steady(
+                    forcing_vor=f_vor_a, forcing_T=Q_a, tol=1e-9, max_iter=300, restart=40, solver=solver
+                )
+                assert res_d["info"].converged and res_a["info"].converged
+                assert res_d["info"].rel_residual <= 1e-9 and res_a["info"].rel_residual <= 1e-9
+                for field in ("u", "v", "T"):
+                    diff = float(np.linalg.norm(res_d[field] - res_a[field][::-1]))
+                    ref_n = float(np.linalg.norm(res_d[field]))
+                    assert diff / ref_n < 1e-8, f"{solver.name} {field} rel diff {diff / ref_n:.3e} >= 1e-8"
+                ps_diff = float(np.linalg.norm(res_d["ps"] - res_a["ps"]))
+                ps_ref = float(np.linalg.norm(res_d["ps"]))
+                assert ps_diff / ps_ref < 1e-8, f"{solver.name} ps rel diff {ps_diff / ps_ref:.3e} >= 1e-8"
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_unscaled_residual_norm_opt_in_contract(solver: SolverType) -> None:
+    """Opting into residual_norm='unscaled' preserves the legacy unscaled Euclidean tol contract."""
+    import ctypes
+    from openlbm import OpenLBMSolveInfo, ResidualNorm
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_spec = model.state_grid_to_spec(T=Q)
+
+        # Default (energy_scaled)
+        x_sc, info_sc = model.solve_steady_spec(f_spec, tol=1e-6, max_iter=200, restart=30, solver=solver)
+        assert info_sc.converged
+        assert info_sc.residual_norm == "energy_scaled"
+        assert info_sc.rel_residual <= 1e-6
+        np.testing.assert_allclose(info_sc.rel_residual, info_sc.scaled_rel_residual, rtol=1e-12)
+        np.testing.assert_allclose(info_sc.abs_residual, info_sc.scaled_abs_residual, rtol=1e-12)
+
+        # Opt-in legacy unscaled contract via string and enum
+        x_un, info_un = model.solve_steady_spec(
+            f_spec, tol=1e-6, max_iter=200, restart=30, solver=solver, residual_norm="unscaled"
+        )
+        assert info_un.converged
+        assert info_un.residual_norm == "unscaled"
+        assert info_un.rel_residual <= 1e-6
+        np.testing.assert_allclose(info_un.rel_residual, info_un.unscaled_rel_residual, rtol=1e-12)
+        np.testing.assert_allclose(info_un.abs_residual, info_un.unscaled_abs_residual, rtol=1e-12)
+        # Diagnostics still expose energy-scaled and per-variable residuals for migration visibility
+        diag_un = model.compute_residual_diagnostics(f_spec, x_un)
+        np.testing.assert_allclose(info_un.scaled_rel_residual, diag_un["rel_scaled"], rtol=1e-12)
+        assert info_un.per_variable_residuals is not None
+
+        res_grid = model.solve_steady(
+            forcing_T=Q, tol=1e-6, max_iter=200, restart=30, solver=solver, residual_norm=ResidualNorm.UNSCALED
+        )
+        assert res_grid["info"].converged
+        assert res_grid["info"].residual_norm == "unscaled"
+        assert res_grid["info"].rel_residual <= 1e-6
+
+        # Zero forcing under unscaled norm
+        f_zero = np.zeros(model.state_size, dtype=np.float64)
+        _, info_zero = model.solve_steady_spec(f_zero, tol=1e-8, solver=solver, residual_norm="unscaled")
+        assert info_zero.converged and info_zero.iterations == 0 and info_zero.rel_residual == 0.0
+        assert info_zero.residual_norm == "unscaled"
+
+        # Invalid residual_norm rejected in Python and C ABI
+        with pytest.raises(ValueError, match="residual_norm"):
+            model.solve_steady_spec(f_spec, tol=1e-6, solver=solver, residual_norm="bogus")
+
+        c_info = OpenLBMSolveInfo()
+        x_buf = np.zeros(model.state_size, dtype=np.float64)
+        rc = model._lib.openlbm_solve_steady_spec_with_norm(
+            model._handle,
+            f_spec.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            x_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            1e-6, 10, 10, int(solver), 99, ctypes.byref(c_info),
+        )
+        assert rc != 0
 
 
 def test_openlbm_solve_info_abi_layout_preserved() -> None:

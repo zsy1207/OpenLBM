@@ -235,6 +235,8 @@ def test_solve_steady_netcdf_and_xarray_residual_metadata(tmp_io_dir: Path) -> N
         expected_keys = {
             "rel_residual": info.rel_residual,
             "abs_residual": info.abs_residual,
+            "scaled_rel_residual": info.scaled_rel_residual,
+            "scaled_abs_residual": info.scaled_abs_residual,
             "unscaled_rel_residual": info.unscaled_rel_residual,
             "unscaled_abs_residual": info.unscaled_abs_residual,
             "vor_rel_residual": info.vor_rel_residual,
@@ -250,14 +252,35 @@ def test_solve_steady_netcdf_and_xarray_residual_metadata(tmp_io_dir: Path) -> N
         nc_path = tmp_io_dir / "steady_meta.nc"
         model.to_netcdf(nc_path, result)
         nc_data = read_netcdf(nc_path)
+        assert nc_data["attrs"].get("residual_norm") == "energy_scaled"
         for key, val in expected_keys.items():
             assert key in nc_data["attrs"], f"Missing NetCDF attr {key}"
             np.testing.assert_allclose(float(nc_data["attrs"][key]), val, rtol=1e-12, atol=1e-25)
 
         ds = model.to_xarray(result)
+        assert ds.attrs.get("residual_norm") == "energy_scaled"
         for key, val in expected_keys.items():
             assert key in ds.attrs, f"Missing xarray attr {key}"
             np.testing.assert_allclose(float(ds.attrs[key]), val, rtol=1e-12, atol=1e-25)
+
+        # CLI opt-in path for legacy unscaled residual norm
+        from openlbm.cli import main as cli_main
+
+        forcing_nc = tmp_io_dir / "forcing_unscaled.nc"
+        out_nc = tmp_io_dir / "out_unscaled.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        rc = cli_main([
+            "solve",
+            "-T", "10", "-L", "5",
+            "--forcing", str(forcing_nc),
+            "--output", str(out_nc),
+            "--residual-norm", "unscaled",
+            "--tol", "1e-6",
+        ])
+        assert rc == 0
+        out_data = read_netcdf(out_nc)
+        assert out_data["attrs"].get("residual_norm") == "unscaled"
+        assert float(out_data["attrs"]["rel_residual"]) <= 1e-6
 
 
 @pytest.mark.parametrize(

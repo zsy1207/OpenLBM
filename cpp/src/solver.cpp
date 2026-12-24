@@ -102,8 +102,13 @@ double cgs2_orthogonalize(
     return w_norm1;
 }
 
-// Physical nondimensionalization weights D_L for Krylov inner products:
-// Balances vor/div [s^-2], T [K s^-1], and pi [s^-1] equations to O(1) energy norm.
+// Physical nondimensionalization weights D_L for Krylov inner products and
+// energy-scaled convergence norms: balances vor/div [s^-2], T [K s^-1], and
+// pi [s^-1] equations to O(1) dry-energy units.
+// Orientation-independent: dsigma[k] and T_ref[k] follow each physical sigma level,
+// and the surface-pressure sound-speed scale c_ref = sqrt(R * T_ref(sigma_max))
+// uses the lowest (largest-sigma) model level g.bot_to_top[0] regardless of
+// whether sigma is stored surface-to-top or top-to-bottom.
 struct EquationScale {
     std::vector<double> w;
     std::vector<double> inv_w;
@@ -122,7 +127,8 @@ struct EquationScale {
                 T_ref[k] = std::max(bs->T0[k], 100.0);
             }
         }
-        const double c_ref = std::sqrt(g.r_gas * T_ref[0]);  // ~287 m/s
+        const int k_sfc = g.bot_to_top.empty() ? 0 : g.bot_to_top[0];
+        const double c_ref = std::sqrt(g.r_gas * T_ref[static_cast<std::size_t>(k_sfc)]);  // ~287 m/s at surface
 
         for (int m = 0; m <= T; ++m) {
             const int ncomp = (m == 0) ? 1 : 2;
@@ -178,7 +184,8 @@ void solve_gmres(
     double tol,
     int max_iter,
     int restart,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfo* info,
+    int residual_norm
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
@@ -186,6 +193,10 @@ void solve_gmres(
     if (!std::isfinite(tol)) {
         throw std::invalid_argument("solve_gmres: tol must be finite");
     }
+    if (residual_norm != OPENLBM_NORM_ENERGY_SCALED && residual_norm != OPENLBM_NORM_UNSCALED) {
+        throw std::invalid_argument("solve_gmres: invalid residual_norm");
+    }
+    const bool use_unscaled = (residual_norm == OPENLBM_NORM_UNSCALED);
     if (tol <= 0.0) tol = 1e-8;
     if (max_iter <= 0) max_iter = 200;
     if (restart <= 0) restart = 30;
@@ -198,10 +209,11 @@ void solve_gmres(
     std::vector<double> b(N);
     std::vector<double> b_sc(N);
     for (std::size_t i = 0; i < N; ++i) b[i] = -f_spec[i];
+    const double b_norm = norm2(b.data(), N);
     eq.scale(b.data(), b_sc.data(), N);
     const double b_sc_norm = norm2(b_sc.data(), N);
 
-    if (b_sc_norm == 0.0) {
+    if (b_norm == 0.0 || b_sc_norm == 0.0) {
         if (info) {
             info->converged = 1;
             info->iterations = 0;
@@ -212,6 +224,9 @@ void solve_gmres(
         }
         return;
     }
+
+    const double outer_trigger_tol = use_unscaled ? (tol * 0.1) : tol;
+    const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
     const int m_init = restart;
     // Memory-bounded maximum subspace for stagnation-aware lazy Arnoldi continuation
@@ -255,7 +270,7 @@ void solve_gmres(
     int matvecs = 0;
     int converged = 0;
     bool has_fresh_r = false;
-    double abs_res = b_sc_norm;
+    double abs_res = use_unscaled ? b_norm : b_sc_norm;
     double rel_res = 1.0;
 
     while (total_iter < max_iter && !converged) {
@@ -265,29 +280,50 @@ void solve_gmres(
             op.apply(x_spec, w.data());
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
-            eq.scale(u_tmp.data(), r.data(), N);
-            abs_res = norm2(r.data(), N);
-            rel_res = abs_res / b_sc_norm;
-            if (rel_res <= tol) {
-                converged = 1;
-                break;
+            if (use_unscaled) {
+                abs_res = norm2(u_tmp.data(), N);
+                rel_res = abs_res / b_norm;
+                if (rel_res <= tol) {
+                    converged = 1;
+                    break;
+                }
+                eq.scale(u_tmp.data(), r.data(), N);
+            } else {
+                eq.scale(u_tmp.data(), r.data(), N);
+                abs_res = norm2(r.data(), N);
+                rel_res = abs_res / b_sc_norm;
+                if (rel_res <= tol) {
+                    converged = 1;
+                    break;
+                }
             }
         }
         has_fresh_r = false;
 
         double beta = norm2(r.data(), N);
-        if (beta / b_sc_norm <= tol) {
+        if (beta / b_sc_norm <= outer_trigger_tol) {
             op.apply(x_spec, w.data());
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
-            eq.scale(u_tmp.data(), r.data(), N);
-            abs_res = norm2(r.data(), N);
-            rel_res = abs_res / b_sc_norm;
-            if (rel_res <= tol) {
-                converged = 1;
-                break;
+            if (use_unscaled) {
+                abs_res = norm2(u_tmp.data(), N);
+                rel_res = abs_res / b_norm;
+                if (rel_res <= tol) {
+                    converged = 1;
+                    break;
+                }
+                eq.scale(u_tmp.data(), r.data(), N);
+                beta = norm2(r.data(), N);
+            } else {
+                eq.scale(u_tmp.data(), r.data(), N);
+                abs_res = norm2(r.data(), N);
+                rel_res = abs_res / b_sc_norm;
+                if (rel_res <= tol) {
+                    converged = 1;
+                    break;
+                }
+                beta = abs_res;
             }
-            beta = abs_res;
         }
 
         std::copy(r.begin(), r.end(), r_prev.begin());
@@ -364,7 +400,7 @@ void solve_gmres(
             g.push_back(-sj * gj);
 
             ++j;
-            if (std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= tol) {
+            if (std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= inner_trigger_tol) {
                 break;
             }
 
@@ -431,12 +467,22 @@ void solve_gmres(
                 op.apply(x_spec, w.data());
                 ++matvecs;
                 for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
-                eq.scale(u_tmp.data(), r.data(), N);
-                abs_res = norm2(r.data(), N);
-                rel_res = abs_res / b_sc_norm;
-                if (rel_res <= tol) {
-                    converged = 1;
-                    break;
+                if (use_unscaled) {
+                    abs_res = norm2(u_tmp.data(), N);
+                    rel_res = abs_res / b_norm;
+                    if (rel_res <= tol) {
+                        converged = 1;
+                        break;
+                    }
+                    eq.scale(u_tmp.data(), r.data(), N);
+                } else {
+                    eq.scale(u_tmp.data(), r.data(), N);
+                    abs_res = norm2(r.data(), N);
+                    rel_res = abs_res / b_sc_norm;
+                    if (rel_res <= tol) {
+                        converged = 1;
+                        break;
+                    }
                 }
 
                 if (n_aug == k_aug) {
@@ -460,14 +506,19 @@ void solve_gmres(
         }
     }
 
-    // Final true energy-scaled residual check
+    // Final true residual check in the selected norm
     if (!converged) {
         op.apply(x_spec, w.data());
         ++matvecs;
         for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
-        eq.scale(u_tmp.data(), r.data(), N);
-        abs_res = norm2(r.data(), N);
-        rel_res = abs_res / b_sc_norm;
+        if (use_unscaled) {
+            abs_res = norm2(u_tmp.data(), N);
+            rel_res = abs_res / b_norm;
+        } else {
+            eq.scale(u_tmp.data(), r.data(), N);
+            abs_res = norm2(r.data(), N);
+            rel_res = abs_res / b_sc_norm;
+        }
         if (rel_res <= tol) converged = 1;
     }
 
@@ -489,7 +540,8 @@ void solve_bicgstab(
     double* x_spec,
     double tol,
     int max_iter,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfo* info,
+    int residual_norm
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
@@ -497,6 +549,10 @@ void solve_bicgstab(
     if (!std::isfinite(tol)) {
         throw std::invalid_argument("solve_bicgstab: tol must be finite");
     }
+    if (residual_norm != OPENLBM_NORM_ENERGY_SCALED && residual_norm != OPENLBM_NORM_UNSCALED) {
+        throw std::invalid_argument("solve_bicgstab: invalid residual_norm");
+    }
+    const bool use_unscaled = (residual_norm == OPENLBM_NORM_UNSCALED);
     if (tol <= 0.0) tol = 1e-8;
     if (max_iter <= 0) max_iter = 200;
 
@@ -505,10 +561,11 @@ void solve_bicgstab(
     std::vector<double> b(N);
     std::vector<double> b_sc(N);
     for (std::size_t i = 0; i < N; ++i) b[i] = -f_spec[i];
+    const double b_norm = norm2(b.data(), N);
     eq.scale(b.data(), b_sc.data(), N);
     const double b_sc_norm = norm2(b_sc.data(), N);
 
-    if (b_sc_norm == 0.0) {
+    if (b_norm == 0.0 || b_sc_norm == 0.0) {
         if (info) {
             info->converged = 1;
             info->iterations = 0;
@@ -519,6 +576,8 @@ void solve_bicgstab(
         }
         return;
     }
+
+    const double trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
     std::vector<double> r = b_sc;
     std::vector<double> r_hat = b_sc;
@@ -534,7 +593,7 @@ void solve_bicgstab(
     int iter = 0;
     int matvecs = 0;
     int converged = 0;
-    double abs_res = b_sc_norm;
+    double abs_res = use_unscaled ? b_norm : b_sc_norm;
     double rel_res = 1.0;
 
     for (iter = 1; iter <= max_iter; ++iter) {
@@ -564,14 +623,19 @@ void solve_bicgstab(
         for (std::size_t i = 0; i < N; ++i) {
             s[i] = r[i] - alpha * v[i];
         }
-        if (norm2(s.data(), N) / b_sc_norm <= tol) {
+        if (norm2(s.data(), N) / b_sc_norm <= trigger_tol) {
             for (std::size_t i = 0; i < N; ++i) t[i] = x_spec[i] + alpha * y[i];
             op.apply(t.data(), u_tmp.data());
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
-            eq.scale(u_tmp.data(), z.data(), N);
-            abs_res = norm2(z.data(), N);
-            rel_res = abs_res / b_sc_norm;
+            if (use_unscaled) {
+                abs_res = norm2(u_tmp.data(), N);
+                rel_res = abs_res / b_norm;
+            } else {
+                eq.scale(u_tmp.data(), z.data(), N);
+                abs_res = norm2(z.data(), N);
+                rel_res = abs_res / b_sc_norm;
+            }
             if (rel_res <= tol) {
                 std::copy(t.begin(), t.end(), x_spec);
                 converged = 1;
@@ -594,13 +658,18 @@ void solve_bicgstab(
             r[i] = s[i] - omega * t[i];
         }
 
-        if (norm2(r.data(), N) / b_sc_norm <= tol) {
+        if (norm2(r.data(), N) / b_sc_norm <= trigger_tol) {
             op.apply(x_spec, u_tmp.data());
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
-            eq.scale(u_tmp.data(), t.data(), N);
-            abs_res = norm2(t.data(), N);
-            rel_res = abs_res / b_sc_norm;
+            if (use_unscaled) {
+                abs_res = norm2(u_tmp.data(), N);
+                rel_res = abs_res / b_norm;
+            } else {
+                eq.scale(u_tmp.data(), t.data(), N);
+                abs_res = norm2(t.data(), N);
+                rel_res = abs_res / b_sc_norm;
+            }
             if (rel_res <= tol) {
                 converged = 1;
                 break;
@@ -613,9 +682,14 @@ void solve_bicgstab(
         op.apply(x_spec, u_tmp.data());
         ++matvecs;
         for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
-        eq.scale(u_tmp.data(), t.data(), N);
-        abs_res = norm2(t.data(), N);
-        rel_res = abs_res / b_sc_norm;
+        if (use_unscaled) {
+            abs_res = norm2(u_tmp.data(), N);
+            rel_res = abs_res / b_norm;
+        } else {
+            eq.scale(u_tmp.data(), t.data(), N);
+            abs_res = norm2(t.data(), N);
+            rel_res = abs_res / b_sc_norm;
+        }
         if (rel_res <= tol) converged = 1;
     }
 

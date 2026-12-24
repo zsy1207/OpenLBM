@@ -601,6 +601,31 @@ int openlbm_apply_operator(const OpenLBMHandle* h, const double* x_spec, double*
     }
 }
 
+int openlbm_solve_steady_spec_with_norm(
+    const OpenLBMHandle* h,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    int residual_norm,
+    OpenLBMSolveInfo* info
+) {
+    if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
+    clear_err(h);
+    try {
+        if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
+            openlbm::solve_bicgstab(h->grid, *h->op, f_spec, x_spec, tol, max_iter, info, residual_norm);
+        } else {
+            openlbm::solve_gmres(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, info, residual_norm);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        return set_err(h, e.what());
+    }
+}
+
 int openlbm_solve_steady_spec(
     const OpenLBMHandle* h,
     const double* f_spec,
@@ -611,18 +636,9 @@ int openlbm_solve_steady_spec(
     int solver_type,
     OpenLBMSolveInfo* info
 ) {
-    if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
-    clear_err(h);
-    try {
-        if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab(h->grid, *h->op, f_spec, x_spec, tol, max_iter, info);
-        } else {
-            openlbm::solve_gmres(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, info);
-        }
-        return 0;
-    } catch (const std::exception& e) {
-        return set_err(h, e.what());
-    }
+    return openlbm_solve_steady_spec_with_norm(
+        h, f_spec, x_spec, tol, max_iter, restart, solver_type, OPENLBM_NORM_ENERGY_SCALED, info
+    );
 }
 
 int openlbm_compute_residual_diagnostics(
@@ -639,6 +655,39 @@ int openlbm_compute_residual_diagnostics(
     } catch (const std::exception& e) {
         return set_err(h, e.what());
     }
+}
+
+int openlbm_solve_steady_grid_with_norm(
+    const OpenLBMHandle* h,
+    const double* f_vor,
+    const double* f_div,
+    const double* f_T,
+    const double* f_ps,
+    int f_ps_is_pa,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    int residual_norm,
+    double* out_u,
+    double* out_v,
+    double* out_vor,
+    double* out_div,
+    double* out_T,
+    double* out_ps,
+    OpenLBMSolveInfo* info
+) {
+    if (!h) return -1;
+    clear_err(h);
+    std::vector<double> f_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
+    std::vector<double> x_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
+    int rc = openlbm_state_grid_to_spec(h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, f_spec.data());
+    if (rc != 0) return rc;
+    rc = openlbm_solve_steady_spec_with_norm(
+        h, f_spec.data(), x_spec.data(), tol, max_iter, restart, solver_type, residual_norm, info
+    );
+    if (rc != 0) return rc;
+    return openlbm_state_spec_to_grid(h, x_spec.data(), out_u, out_v, out_vor, out_div, out_T, out_ps);
 }
 
 int openlbm_solve_steady_grid(
@@ -660,15 +709,11 @@ int openlbm_solve_steady_grid(
     double* out_ps,
     OpenLBMSolveInfo* info
 ) {
-    if (!h) return -1;
-    clear_err(h);
-    std::vector<double> f_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
-    std::vector<double> x_spec(static_cast<std::size_t>(h->grid.state_size), 0.0);
-    int rc = openlbm_state_grid_to_spec(h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, f_spec.data());
-    if (rc != 0) return rc;
-    rc = openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), tol, max_iter, restart, solver_type, info);
-    if (rc != 0) return rc;
-    return openlbm_state_spec_to_grid(h, x_spec.data(), out_u, out_v, out_vor, out_div, out_T, out_ps);
+    return openlbm_solve_steady_grid_with_norm(
+        h, f_vor, f_div, f_T, f_ps, f_ps_is_pa,
+        tol, max_iter, restart, solver_type, OPENLBM_NORM_ENERGY_SCALED,
+        out_u, out_v, out_vor, out_div, out_T, out_ps, info
+    );
 }
 
 int openlbm_integrate_spec(

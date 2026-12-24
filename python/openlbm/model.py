@@ -16,6 +16,7 @@ from .core import (
     OpenLBMLib,
     OpenLBMResidualDiagnostics,
     OpenLBMSolveInfo,
+    ResidualNorm,
     SolverType,
     TimeScheme,
     get_lib,
@@ -50,14 +51,45 @@ def _as_c_double(
     return a, a.ctypes.data_as(_DOUBLE_P)
 
 
+def _parse_residual_norm(residual_norm: ResidualNorm | str) -> ResidualNorm:
+    if isinstance(residual_norm, ResidualNorm):
+        return residual_norm
+    if isinstance(residual_norm, str):
+        key = residual_norm.strip().upper()
+        try:
+            return ResidualNorm[key]
+        except KeyError as exc:
+            valid = ", ".join(m.name.lower() for m in ResidualNorm)
+            raise ValueError(
+                f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
+            ) from exc
+    try:
+        return ResidualNorm(residual_norm)
+    except ValueError as exc:
+        valid = ", ".join(m.name.lower() for m in ResidualNorm)
+        raise ValueError(
+            f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
+        ) from exc
+
+
 @dataclass
 class SolveInfo:
     """Diagnostics returned by steady-state and time-integration solvers.
 
-    For steady solves, ``rel_residual`` and ``abs_residual`` report the
-    dimensionless physical energy-scaled residual ``||D_L (L(x) + f)||_2 / ||D_L f||_2``
-    and ``||D_L (L(x) + f)||_2``, accompanied by optional per-equation energy-scaled
-    residuals (``vor``, ``div``, ``T``, ``pi``) and unscaled Euclidean 2-norm residuals.
+    For steady solves, ``rel_residual`` and ``abs_residual`` report the residual in
+    the convergence-gating norm selected by ``residual_norm``:
+
+    - ``"energy_scaled"`` (default): dimensionless physical energy-scaled residual
+      ``||D_L (L(x) + f)||_2 / ||D_L f||_2`` and ``||D_L (L(x) + f)||_2``. All
+      ``EquationScale`` weights ``D_L`` are invariant under vertical storage-order
+      reversal (surface-to-top vs top-to-bottom), with surface-pressure sound-speed
+      scale ``c_ref = sqrt(R * T_ref(sigma_max))`` taken at the lowest (largest-sigma)
+      model level.
+    - ``"unscaled"`` (legacy opt-in): raw Euclidean 2-norm
+      ``||L(x) + f||_2 / ||f||_2`` and ``||L(x) + f||_2``.
+
+    In both steady modes, optional ``scaled_*``, ``unscaled_*``, and per-equation
+    energy-scaled residuals (``vor``, ``div``, ``T``, ``pi``) are populated.
     For time integration, ``rel_residual`` and ``abs_residual`` report the raw
     unscaled Euclidean 2-norm trailing tendency residual.
     """
@@ -78,6 +110,9 @@ class SolveInfo:
     div_abs_residual: float | None = None
     T_abs_residual: float | None = None
     pi_abs_residual: float | None = None
+    residual_norm: str | None = None
+    scaled_rel_residual: float | None = None
+    scaled_abs_residual: float | None = None
 
     @property
     def per_variable_residuals(self) -> dict[str, float] | None:
@@ -101,7 +136,13 @@ class SolveInfo:
         cls,
         c_info: OpenLBMSolveInfo,
         diag: OpenLBMResidualDiagnostics | None = None,
+        residual_norm: ResidualNorm | str | None = None,
     ) -> SolveInfo:
+        norm_name = (
+            residual_norm.name.lower()
+            if isinstance(residual_norm, ResidualNorm)
+            else residual_norm
+        )
         if diag is None:
             return cls(
                 converged=bool(c_info.converged),
@@ -110,6 +151,7 @@ class SolveInfo:
                 rel_residual=float(c_info.rel_residual),
                 abs_residual=float(c_info.abs_residual),
                 elapsed_sec=float(c_info.elapsed_sec),
+                residual_norm=norm_name,
             )
         return cls(
             converged=bool(c_info.converged),
@@ -128,6 +170,9 @@ class SolveInfo:
             div_abs_residual=float(diag.abs_scaled_div),
             T_abs_residual=float(diag.abs_scaled_T),
             pi_abs_residual=float(diag.abs_scaled_pi),
+            residual_norm=norm_name,
+            scaled_rel_residual=float(diag.rel_scaled),
+            scaled_abs_residual=float(diag.abs_scaled),
         )
 
 
@@ -521,21 +566,33 @@ class DryLBM:
         max_iter: int = 200,
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
+        residual_norm: ResidualNorm | str = ResidualNorm.ENERGY_SCALED,
     ) -> tuple[np.ndarray, SolveInfo]:
+        """Solve ``L(x) + f = 0`` in spectral space.
+
+        Parameters
+        ----------
+        residual_norm : ResidualNorm or {"energy_scaled", "unscaled"}, default "energy_scaled"
+            Norm used to gate convergence against ``tol``. ``"energy_scaled"`` uses the
+            orientation-independent physical energy norm ``||D_L(L(x)+f)||_2 / ||D_L f||_2``.
+            Pass ``"unscaled"`` (or ``ResidualNorm.UNSCALED``) to opt into the legacy raw
+            Euclidean 2-norm contract ``||L(x)+f||_2 / ||f||_2 <= tol``.
+        """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        norm_enum = _parse_residual_norm(residual_norm)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
         c_info = OpenLBMSolveInfo()
         self._check(
-            self._lib.openlbm_solve_steady_spec(
+            self._lib.openlbm_solve_steady_spec_with_norm(
                 h, fp, x.ctypes.data_as(_DOUBLE_P),
-                float(tol), int(max_iter), int(restart), int(solver_enum),
+                float(tol), int(max_iter), int(restart), int(solver_enum), int(norm_enum),
                 ctypes.byref(c_info),
             )
         )
         c_diag = self._compute_residual_diagnostics_c(fa, x)
-        return x, SolveInfo.from_c(c_info, c_diag)
+        return x, SolveInfo.from_c(c_info, c_diag, residual_norm=norm_enum)
 
     def solve_steady(
         self,
@@ -549,6 +606,7 @@ class DryLBM:
         max_iter: int = 200,
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
+        residual_norm: ResidualNorm | str = ResidualNorm.ENERGY_SCALED,
     ) -> dict[str, Any]:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
         h = self._require_handle()
@@ -571,6 +629,7 @@ class DryLBM:
             max_iter=max_iter,
             restart=restart,
             solver=solver,
+            residual_norm=residual_norm,
         )
         grid_out = self.state_spec_to_grid(x_spec)
         grid_out["info"] = info
@@ -825,7 +884,11 @@ class DryLBM:
                     "elapsed_sec": float(info.elapsed_sec),
                 }
             )
+            if info.residual_norm is not None:
+                meta["residual_norm"] = str(info.residual_norm)
             optional_residuals = {
+                "scaled_rel_residual": info.scaled_rel_residual,
+                "scaled_abs_residual": info.scaled_abs_residual,
                 "unscaled_rel_residual": info.unscaled_rel_residual,
                 "unscaled_abs_residual": info.unscaled_abs_residual,
                 "vor_rel_residual": info.vor_rel_residual,

@@ -20,6 +20,12 @@ enum OpenLBMSolverType {
     OPENLBM_SOLVER_BICGSTAB = 1   /* Right-preconditioned BiCGSTAB */
 };
 
+/** Convergence residual norm used to gate steady-state solves against tol. */
+enum OpenLBMResidualNorm {
+    OPENLBM_NORM_ENERGY_SCALED = 0,  /* Physical energy-scaled norm: ||D_L (L(x) + f)||_2 / ||D_L f||_2 */
+    OPENLBM_NORM_UNSCALED      = 1   /* Legacy raw Euclidean 2-norm: ||L(x) + f||_2 / ||f||_2 */
+};
+
 /** Time-integration scheme selection for dx/dt = L(x) + f. */
 enum OpenLBMTimeScheme {
     OPENLBM_SCHEME_SEMI_IMPLICIT = 0,  /* IMEX Crank-Nicolson (unconditionally GW-stable) */
@@ -60,9 +66,16 @@ typedef struct OpenLBMConfig {
  * Diagnostic summary returned by steady and time-integration solvers.
  *
  * For steady solves (openlbm_solve_steady_*), rel_residual and abs_residual
- * report the physical energy-scaled residual using EquationScale weights D_L:
- *   - abs_residual = ||D_L (L(x) + f)||_2
- *   - rel_residual = ||D_L (L(x) + f)||_2 / ||D_L f||_2
+ * report the convergence-gating residual norm:
+ *   - OPENLBM_NORM_ENERGY_SCALED (default): physical energy-scaled residual using
+ *     orientation-independent EquationScale weights D_L (with surface-pressure
+ *     sound-speed scale c_ref = sqrt(R * T_ref(sigma_max)) taken at the lowest /
+ *     largest-sigma model level, invariant under vertical storage-order reversal):
+ *       abs_residual = ||D_L (L(x) + f)||_2
+ *       rel_residual = ||D_L (L(x) + f)||_2 / ||D_L f||_2
+ *   - OPENLBM_NORM_UNSCALED (legacy opt-in via *_with_norm): raw Euclidean 2-norm:
+ *       abs_residual = ||L(x) + f||_2
+ *       rel_residual = ||L(x) + f||_2 / ||f||_2
  *
  * For time integration (openlbm_integrate_*), rel_residual and abs_residual
  * report the raw (unscaled) Euclidean 2-norm trailing tendency residual:
@@ -82,7 +95,11 @@ typedef struct OpenLBMSolveInfo {
  * Per-equation energy-scaled and unscaled residual diagnostics for L(x) + f = 0.
  *
  * Energy-scaled residuals apply the physical nondimensionalization weights D_L
- * (balancing vor/div, T, and pi equations to O(1) energy units):
+ * (balancing vor/div, T, and pi equations to O(1) energy units). All weights are
+ * invariant to vertical storage order (surface-to-top vs top-to-bottom): level
+ * thicknesses dsigma and temperatures T_ref follow the physical sigma level, and
+ * the surface-pressure weight uses c_ref = sqrt(R * T_ref(sigma_max)) at the
+ * lowest (largest-sigma) model level:
  *   - abs_scaled               = ||D_L (L(x) + f)||_2
  *   - rel_scaled               = ||D_L (L(x) + f)||_2 / ||D_L f||_2
  *   - abs_unscaled             = ||L(x) + f||_2
@@ -327,6 +344,23 @@ int openlbm_solve_steady_spec(
 );
 
 /**
+ * Same as openlbm_solve_steady_spec(), with explicit selection of the convergence
+ * residual norm: OPENLBM_NORM_ENERGY_SCALED (0, default) or OPENLBM_NORM_UNSCALED (1,
+ * legacy raw Euclidean 2-norm tol contract).
+ */
+int openlbm_solve_steady_spec_with_norm(
+    const OpenLBMHandle* handle,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    int residual_norm,
+    OpenLBMSolveInfo* info
+);
+
+/**
  * Compute per-equation energy-scaled residuals (vor, div, T, pi) and unscaled
  * Euclidean 2-norm residuals for any spectral (f_spec, x_spec) pair.
  * - f_spec[state_size]: forcing tendency vector.
@@ -359,6 +393,31 @@ int openlbm_solve_steady_grid(
     int max_iter,
     int restart,
     int solver_type,
+    double* out_u,
+    double* out_v,
+    double* out_vor,
+    double* out_div,
+    double* out_T,
+    double* out_ps,
+    OpenLBMSolveInfo* info
+);
+
+/**
+ * Same as openlbm_solve_steady_grid(), with explicit selection of the convergence
+ * residual norm: OPENLBM_NORM_ENERGY_SCALED (0) or OPENLBM_NORM_UNSCALED (1).
+ */
+int openlbm_solve_steady_grid_with_norm(
+    const OpenLBMHandle* handle,
+    const double* f_vor,
+    const double* f_div,
+    const double* f_T,
+    const double* f_ps,
+    int f_ps_is_pa,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    int residual_norm,
     double* out_u,
     double* out_v,
     double* out_vor,

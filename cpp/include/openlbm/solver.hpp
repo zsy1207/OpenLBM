@@ -11,6 +11,7 @@ namespace openlbm {
 
 /**
  * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
+ * residual_norm selects OPENLBM_NORM_ENERGY_SCALED (default) or OPENLBM_NORM_UNSCALED.
  */
 void solve_gmres(
     const Grid& grid,
@@ -20,11 +21,13 @@ void solve_gmres(
     double tol,
     int max_iter,
     int restart,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfo* info,
+    int residual_norm = OPENLBM_NORM_ENERGY_SCALED
 );
 
 /**
  * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).
+ * residual_norm selects OPENLBM_NORM_ENERGY_SCALED (default) or OPENLBM_NORM_UNSCALED.
  */
 void solve_bicgstab(
     const Grid& grid,
@@ -33,7 +36,8 @@ void solve_bicgstab(
     double* x_spec,
     double tol,
     int max_iter,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfo* info,
+    int residual_norm = OPENLBM_NORM_ENERGY_SCALED
 );
 
 /**

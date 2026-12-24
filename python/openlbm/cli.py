@@ -80,6 +80,12 @@ def main(argv: list[str] | None = None) -> int:
     p_solve.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     p_solve.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     p_solve.add_argument("--solver", choices=["gmres", "bicgstab"], default="gmres")
+    p_solve.add_argument(
+        "--residual-norm",
+        choices=["energy_scaled", "unscaled"],
+        default="energy_scaled",
+        help="Convergence residual norm for --tol (default: energy_scaled; use unscaled for legacy Euclidean 2-norm)",
+    )
     p_solve.add_argument("--tol", type=_positive_finite_float, default=1e-8)
     p_solve.add_argument("--max-iter", type=int, default=200)
     p_solve.add_argument("--restart", type=int, default=30, help="GMRES Krylov restart size")
@@ -141,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_iter=args.max_iter,
                 restart=args.restart,
                 solver=args.solver,
+                residual_norm=args.residual_norm,
             )
             if _is_grib(args.output):
                 model.to_grib(args.output, res)
