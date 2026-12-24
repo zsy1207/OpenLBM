@@ -233,6 +233,12 @@ private:
         double* div_spec,
         ThreadScratch& sc
     ) const noexcept;
+    void zonal_projection_matrix_impl(
+        int m,
+        const double* g_lat,
+        double* M_out,
+        ThreadScratch& sc
+    ) const noexcept;
     void apply_phase1_2d_impl(
         const double* vor_spec,
         const double* div_spec,

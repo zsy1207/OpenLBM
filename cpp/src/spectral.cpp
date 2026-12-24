@@ -371,6 +371,7 @@ struct SpectralTransform::ThreadScratch {
     std::vector<double> sE_re, sE_im, aE_re, aE_im;  // [(T+1) * nh] (batched only)
     std::vector<double> tmp_re, tmp_im;              // [nlon]
     std::vector<double> fft_work_re, fft_work_im;    // [nlon] Stockham ping-pong buffer
+    std::vector<double> g_sym, g_asym;               // [nh]
     bool batched_ready = false;
 };
 
@@ -426,6 +427,8 @@ void SpectralTransform::init_scratch_base(ThreadScratch& sc) const {
     sc.tmp_im.assign(static_cast<std::size_t>(nlon_), 0.0);
     sc.fft_work_re.assign(static_cast<std::size_t>(nlon_), 0.0);
     sc.fft_work_im.assign(static_cast<std::size_t>(nlon_), 0.0);
+    sc.g_sym.assign(static_cast<std::size_t>(nh_), 0.0);
+    sc.g_asym.assign(static_cast<std::size_t>(nh_), 0.0);
 }
 
 void SpectralTransform::init_scratch_batched(ThreadScratch& sc) const {
@@ -1540,6 +1543,20 @@ void SpectralTransform::uv_to_vordiv_3d(
 }
 
 void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, double* M_out) const {
+    if (ThreadScratch* bound = get_bound_scratch(this, false)) {
+        zonal_projection_matrix_impl(m, g_lat, M_out, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1, false);
+    zonal_projection_matrix_impl(m, g_lat, M_out, lease.for_current_thread());
+}
+
+void SpectralTransform::zonal_projection_matrix_impl(
+    int m,
+    const double* g_lat,
+    double* M_out,
+    ThreadScratch& sc
+) const noexcept {
     const int Nm = T_ - m + 1;
     const int nh = nh_;
     const int ne = even_count_[static_cast<std::size_t>(m)];
@@ -1547,8 +1564,8 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
     const double* Pe = P_even_.data() + static_cast<std::size_t>(even_offset_[static_cast<std::size_t>(m)]) * nh;
     const double* Po = P_odd_.data() + static_cast<std::size_t>(odd_offset_[static_cast<std::size_t>(m)]) * nh;
 
-    std::vector<double> g_sym(static_cast<std::size_t>(nh));
-    std::vector<double> g_asym(static_cast<std::size_t>(nh));
+    double* __restrict__ g_sym = sc.g_sym.data();
+    double* __restrict__ g_asym = sc.g_asym.data();
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
         const int js = jh;
@@ -2145,7 +2162,8 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
                 + vbytes(sc.sD_re) + vbytes(sc.sD_im) + vbytes(sc.aD_re) + vbytes(sc.aD_im)
                 + vbytes(sc.sE_re) + vbytes(sc.sE_im) + vbytes(sc.aE_re) + vbytes(sc.aE_im)
                 + vbytes(sc.tmp_re) + vbytes(sc.tmp_im)
-                + vbytes(sc.fft_work_re) + vbytes(sc.fft_work_im);
+                + vbytes(sc.fft_work_re) + vbytes(sc.fft_work_im)
+                + vbytes(sc.g_sym) + vbytes(sc.g_asym);
         }
     } catch (...) {
         // Maintain noexcept guarantee
