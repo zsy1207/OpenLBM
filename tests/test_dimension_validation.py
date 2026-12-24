@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import shutil
 import subprocess
 import sys
@@ -114,10 +115,75 @@ def test_from_netcdf_rejects_crafted_overflow_dimensions(tmp_path: Path) -> None
         DryLBM.from_netcdf(nc_path, truncation=40)
 
 
-def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
-    """Compile and execute the standalone C++ unit test suite for Grid/C ABI validation."""
+def _find_ctest_binary(target_name: str, build_dir: Path | None = None) -> Path | None:
+    root = build_dir if build_dir is not None else (REPO_ROOT / "build")
+    exe_name = f"{target_name}.exe" if sys.platform == "win32" else target_name
+    candidates = [
+        root / "Release" / exe_name,
+        root / exe_name,
+        root / "RelWithDebInfo" / exe_name,
+        root / "Debug" / exe_name,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _run_cpp_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
     if sys.platform == "win32":
-        pytest.skip("POSIX g++ shared-library linking test is not applicable to MSVC DLLs on Windows")
+        dll_dirs = [
+            str(exe_path.parent),
+            str(REPO_ROOT / "build" / "Release"),
+            str(REPO_ROOT / "build"),
+        ]
+        existing_path = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
+    return subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=30)
+
+
+def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
+    """Execute the standalone C++ unit test suite for Grid/C ABI validation."""
+    prebuilt = _find_ctest_binary("cpp_grid_validation_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, f"Prebuilt C++ test failed ({prebuilt}):\n{run.stdout}\n{run.stderr}"
+        assert "All C++ grid dimension validation tests passed." in run.stdout
+        return
+
+    if sys.platform == "win32":
+        cmake = shutil.which("cmake")
+        assert cmake is not None, "cmake is required to build cpp_grid_validation_test on Windows"
+        build_dir = tmp_path / "cmake_build"
+        cfg = subprocess.run(
+            [cmake, "-S", str(REPO_ROOT), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"],
+            capture_output=True,
+            text=True,
+        )
+        assert cfg.returncode == 0, f"CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
+        bld = subprocess.run(
+            [
+                cmake,
+                "--build",
+                str(build_dir),
+                "--config",
+                "Release",
+                "--target",
+                "cpp_grid_validation_test",
+                "--parallel",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert bld.returncode == 0, f"CMake build failed:\n{bld.stdout}\n{bld.stderr}"
+        out_bin = _find_ctest_binary("cpp_grid_validation_test", build_dir=build_dir)
+        assert out_bin is not None, f"Built cpp_grid_validation_test not found under {build_dir}"
+        run = _run_cpp_binary(out_bin)
+        assert run.returncode == 0, f"C++ test failed:\n{run.stdout}\n{run.stderr}"
+        assert "All C++ grid dimension validation tests passed." in run.stdout
+        return
+
     cxx = shutil.which("g++")
     if cxx is None:
         pytest.skip("g++ not available")
@@ -144,6 +210,6 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
     comp = subprocess.run(compile_cmd, capture_output=True, text=True)
     assert comp.returncode == 0, f"C++ test compile failed:\n{comp.stderr}"
 
-    run = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=10)
+    run = _run_cpp_binary(out_bin)
     assert run.returncode == 0, f"C++ test failed:\n{run.stdout}\n{run.stderr}"
     assert "All C++ grid dimension validation tests passed." in run.stdout
