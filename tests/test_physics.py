@@ -19,6 +19,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -505,6 +506,294 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_schur_preconditioner_equilibrated_blocks() -> None:
+    """Focused Schur-block test: m=1 equilibrated solve, m>=2 zero-RHS short-circuit, and extreme RHS scaling."""
+    # 1. Zonal-mean basic state decouples zonal wavenumbers m:
+    #    forcing only (m=1, n=1) real mode at offset T + 1 (not +1, which is (m=0, n=1))
+    #    ensures GMRES invokes apply_preconditioner with non-zero RHS on m=1 and exact zero RHS on m=2..T.
+    with DryLBM(truncation=15, nlev=10) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+
+        t_m1_n1_re = 2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + (model.truncation + 1)
+        f_unit = np.zeros(model.state_size, dtype=np.float64)
+        f_unit[t_m1_n1_re] = 1e-5
+
+        x_ref, info_ref = model.solve_steady_spec(
+            f_unit, tol=1e-11, max_iter=200, restart=40, solver=SolverType.GMRES
+        )
+        assert info_ref.converged, f"Zonal m=1 Schur solve did not converge: {info_ref}"
+        assert info_ref.iterations >= 1, "Non-zero forcing must invoke GMRES and preconditioner"
+        ref_res = float(np.linalg.norm(model.apply_operator(x_ref) + f_unit) / np.linalg.norm(f_unit))
+        assert ref_res < 1e-10, f"Zonal m=1 Schur true residual too high: {ref_res:.3e}"
+
+        # Verify m=1 block is active while m=0 (0..T) and m>=2 (3*T+1..nmodes-1) stay zero
+        m1_start = model.truncation + 1
+        m1_end = m1_start + 2 * model.truncation
+        x_fields = x_ref.reshape(3 * model.nlev + 1, model.nmodes)
+        m1_norm = float(np.linalg.norm(x_fields[:, m1_start:m1_end]))
+        m0_max = float(np.max(np.abs(x_fields[:, :m1_start])))
+        m2plus_max = float(np.max(np.abs(x_fields[:, m1_end:])))
+        assert m1_norm > 0.0, "Expected non-zero response on forced m=1 Schur block"
+        assert m0_max <= 1e-13 * m1_norm, f"Unexpected leakage into m=0 modes: {m0_max:.3e}"
+        assert m2plus_max <= 1e-13 * m1_norm, f"Unexpected leakage into zero-RHS m>=2 Schur blocks: {m2plus_max:.3e}"
+
+        # Extreme RHS scaling (1e-30 would underflow below float32 subnormals without rhs_scale normalization)
+        for alpha in (1e-30, 1e20):
+            f_scaled = alpha * f_unit
+            x_scaled, info_scaled = model.solve_steady_spec(
+                f_scaled, tol=1e-11, max_iter=200, restart=40, solver=SolverType.GMRES
+            )
+            assert info_scaled.converged, f"Scaled (alpha={alpha:.1e}) m=1 Schur solve failed: {info_scaled}"
+            assert np.all(np.isfinite(x_scaled))
+            scaled_res = float(
+                np.linalg.norm(model.apply_operator(x_scaled) + f_scaled) / np.linalg.norm(f_scaled)
+            )
+            assert scaled_res < 1e-10, f"Scaled (alpha={alpha:.1e}) true residual too high: {scaled_res:.3e}"
+            scale_diff = float(np.linalg.norm(x_scaled / alpha - x_ref) / np.linalg.norm(x_ref))
+            assert scale_diff < 1e-9, f"RHS equilibration linearity mismatch for alpha={alpha:.1e}: {scale_diff:.3e}"
+
+    # 2. Sparse (m=1, n=1) forcing on a 3D basic state (T21L10) couples across m and converges tightly
+    with DryLBM(truncation=21, nlev=10) as model:
+        bs_3d = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs_3d)
+        f_sparse = np.zeros(model.state_size, dtype=np.float64)
+        f_sparse[2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + (model.truncation + 1)] = 1e-5
+        x_sparse, info_sparse = model.solve_steady_spec(
+            f_sparse, tol=1e-9, max_iter=400, restart=60, solver=SolverType.GMRES
+        )
+        assert info_sparse.converged, f"3D sparse (m=1,n=1) forcing did not converge: {info_sparse}"
+        assert np.all(np.isfinite(x_sparse))
+        sparse_res = float(
+            np.linalg.norm(model.apply_operator(x_sparse) + f_sparse) / np.linalg.norm(f_sparse)
+        )
+        assert sparse_res < 1e-8, f"3D sparse (m=1,n=1) true residual too high: {sparse_res:.3e}"
+
+
+def test_schur_preconditioner_omp_thread_limit_below_requested(tmp_path: Path) -> None:
+    """Subprocess regression: OMP_THREAD_LIMIT < OMP_NUM_THREADS must assemble all m blocks with strict parity.
+
+    Covers both:
+      1. T7L4 non-resting zonal jet (35 m/s) with m=n=2 temperature forcing (skipped if cyclic stride
+         uses requested nthreads_asm=4 instead of actual omp_get_num_threads()=1 or 2).
+      2. T23L4 non-resting zonal jet (35 m/s) at the actual default paired-Schur seam (n_schur=20),
+         forcing m=2 across n=19..22 (seam) and m=22 (pure paired BTD tail, m > n_schur).
+    """
+    tests_dir = str(Path(__file__).resolve().parent)
+    worker_script = r"""
+import sys
+from pathlib import Path
+import numpy as np
+
+sys.path.insert(0, sys.argv[1])
+out_dir = Path(sys.argv[2])
+
+from conftest import make_zonal_basic_state
+from openlbm import DryLBM, SolverType
+
+
+def real_idx_table(T: int) -> list[int]:
+    m_real_off = [0] * (T + 2)
+    off = T + 1
+    for m in range(1, T + 1):
+        m_real_off[m] = off
+        off += 2 * (T - m + 1)
+    return m_real_off
+
+
+# Case 1: T7L4 non-resting zonal jet (35 m/s), m=n=2 temperature forcing
+with DryLBM(truncation=7, nlev=4) as model:
+    bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=35.0)
+    model.set_basic_state(**bs)
+    T = model.truncation
+    m2_n2_re = 3 * T + 1
+    f_m2 = np.zeros(model.state_size, dtype=np.float64)
+    f_m2[2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + m2_n2_re] = 1e-5
+
+    x_m2, info_m2 = model.solve_steady_spec(
+        f_m2, tol=1e-11, max_iter=200, restart=40, solver=SolverType.GMRES
+    )
+    assert info_m2.converged, f"T7L4 m=2 solve failed: {info_m2}"
+    assert info_m2.iterations >= 1
+    assert np.all(np.isfinite(x_m2)), f"Non-finite entries in T7L4 m=2 solution: {int(np.sum(~np.isfinite(x_m2)))}"
+    Lz_m2 = model.apply_operator(x_m2)
+    assert np.all(np.isfinite(Lz_m2)), f"Non-finite entries in L(x) for T7L4 m=2"
+    res_m2 = float(np.linalg.norm(Lz_m2 + f_m2) / np.linalg.norm(f_m2))
+    assert res_m2 < 1e-10, f"T7L4 m=2 true residual too high: {res_m2:.3e}"
+
+    # Verify m=2 block is active and no leakage into other m blocks
+    m2_start = 3 * T + 1
+    m2_end = m2_start + 2 * (T - 1)
+    x_fields = x_m2.reshape(3 * model.nlev + 1, model.nmodes)
+    m2_norm = float(np.linalg.norm(x_fields[:, m2_start:m2_end]))
+    assert m2_norm > 0.0
+    other_max = float(
+        max(
+            np.max(np.abs(x_fields[:, :m2_start])),
+            np.max(np.abs(x_fields[:, m2_end:])),
+        )
+    )
+    assert other_max <= 1e-13 * m2_norm, f"Unexpected cross-m leakage in T7L4 m=2: {other_max:.3e}"
+    np.save(out_dir / "x_m2.npy", x_m2)
+
+# Case 2: T23L4 non-resting zonal jet (35 m/s) at actual default paired-Schur seam (n_schur=20)
+with DryLBM(truncation=23, nlev=4) as model:
+    bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=35.0)
+    model.set_basic_state(**bs)
+    T = model.truncation
+    K = model.nlev
+    nmodes = model.nmodes
+    m_off = real_idx_table(T)
+    f_seam = np.zeros(model.state_size, dtype=np.float64)
+
+    # Force m=2 across the actual n_schur=20 seam (n=19, 20 in exact Schur; n=21, 22 in paired BTD)
+    for idx_n, n in enumerate((19, 20, 21, 22)):
+        ri = m_off[2] + 2 * (n - 2)
+        f_seam[(2 * K + (K // 2)) * nmodes + ri] = 1e-5 * (1.0 + 0.1 * idx_n)
+        f_seam[(2 * K + (K // 2)) * nmodes + ri + 1] = -0.5e-5 * (1.0 + 0.05 * idx_n)
+
+    # Force m=22 (pure paired BTD tail, m > n_schur=20, also m % 4 == 2)
+    for idx_n, n in enumerate((22, 23)):
+        ri = m_off[22] + 2 * (n - 22)
+        f_seam[(2 * K + (K // 2)) * nmodes + ri] = 0.8e-5 * (1.0 + 0.1 * idx_n)
+        f_seam[(2 * K + (K // 2)) * nmodes + ri + 1] = 0.4e-5 * (1.0 - 0.1 * idx_n)
+
+    x_seam, info_seam = model.solve_steady_spec(
+        f_seam, tol=1e-11, max_iter=200, restart=40, solver=SolverType.GMRES
+    )
+    assert info_seam.converged, f"T23L4 paired-Schur seam solve failed: {info_seam}"
+    assert info_seam.iterations >= 1
+    assert np.all(np.isfinite(x_seam)), f"Non-finite entries in T23L4 seam solution: {int(np.sum(~np.isfinite(x_seam)))}"
+    Lz_seam = model.apply_operator(x_seam)
+    assert np.all(np.isfinite(Lz_seam)), "Non-finite entries in L(x) for T23L4 seam"
+    res_seam = float(np.linalg.norm(Lz_seam + f_seam) / np.linalg.norm(f_seam))
+    assert res_seam < 1e-10, f"T23L4 paired-Schur seam true residual too high: {res_seam:.3e}"
+    np.save(out_dir / "x_seam.npy", x_seam)
+"""
+
+    def run_case(tag: str, omp_num_threads: int, omp_thread_limit: int) -> tuple[np.ndarray, np.ndarray]:
+        case_dir = tmp_path / tag
+        case_dir.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env.pop("OPENLBM_SCHUR_CUTOFF", None)
+        env["OMP_NUM_THREADS"] = str(omp_num_threads)
+        env["OMP_THREAD_LIMIT"] = str(omp_thread_limit)
+        proc = subprocess.run(
+            [sys.executable, "-c", worker_script, tests_dir, str(case_dir)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            f"Subprocess {tag} (OMP_NUM_THREADS={omp_num_threads}, OMP_THREAD_LIMIT={omp_thread_limit}) failed:\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+        return np.load(case_dir / "x_m2.npy"), np.load(case_dir / "x_seam.npy")
+
+    def assert_field_parity(
+        tag: str,
+        label: str,
+        x: np.ndarray,
+        x_ref: np.ndarray,
+        nlev: int,
+        nmodes: int,
+    ) -> None:
+        assert np.all(np.isfinite(x)), f"{tag} {label} contains non-finite values"
+        global_rel = float(np.linalg.norm(x - x_ref) / np.linalg.norm(x_ref))
+        assert global_rel < 1e-11, f"{tag} {label} global relative L2 diff: {global_rel:.3e}"
+        # Compare each physical variable on its own scale: [vor, div, T, pi] span ~6 orders of
+        # magnitude (e.g. ||div||_inf ~ 1e-6 vs ||T||_inf ~ 1 K), so a flat scalar atol is both
+        # orders of magnitude too loose for vor/div and tighter than GMRES tol * ||T||_inf on T
+        # under O(eps) OpenMP batch-width SIMD variation in apply_operator.
+        field_slices = (
+            ("vor", 0, nlev * nmodes),
+            ("div", nlev * nmodes, 2 * nlev * nmodes),
+            ("T", 2 * nlev * nmodes, 3 * nlev * nmodes),
+            ("pi", 3 * nlev * nmodes, (3 * nlev + 1) * nmodes),
+        )
+        for fname, start, stop in field_slices:
+            xf = x[start:stop]
+            xf_ref = x_ref[start:stop]
+            df = xf - xf_ref
+            ref_l2 = float(np.linalg.norm(xf_ref))
+            ref_inf = float(np.max(np.abs(xf_ref)))
+            assert ref_l2 > 0.0 and ref_inf > 0.0, f"{label} reference field {fname} unexpectedly zero"
+            field_l2_rel = float(np.linalg.norm(df) / ref_l2)
+            field_inf_rel = float(np.max(np.abs(df)) / ref_inf)
+            assert field_l2_rel < 1e-11, (
+                f"{tag} {label} field {fname} relative L2 diff: {field_l2_rel:.3e}"
+            )
+            assert field_inf_rel < 1e-11, (
+                f"{tag} {label} field {fname} normalized Linf diff: {field_inf_rel:.3e}"
+            )
+            np.testing.assert_allclose(
+                xf,
+                xf_ref,
+                rtol=1e-11,
+                atol=1e-11 * ref_inf,
+                err_msg=f"{tag} {label} field {fname} componentwise parity mismatch",
+            )
+
+    x_m2_ref, x_seam_ref = run_case("ref_1_1", omp_num_threads=1, omp_thread_limit=1)
+    assert np.all(np.isfinite(x_m2_ref)) and np.linalg.norm(x_m2_ref) > 0.0
+    assert np.all(np.isfinite(x_seam_ref)) and np.linalg.norm(x_seam_ref) > 0.0
+
+    for tag, req, lim in (("cap_4_1", 4, 1), ("cap_4_2", 4, 2), ("full_4_4", 4, 4)):
+        x_m2, x_seam = run_case(tag, omp_num_threads=req, omp_thread_limit=lim)
+        assert_field_parity(tag, "T7L4 m=2", x_m2, x_m2_ref, nlev=4, nmodes=8 * 8)
+        assert_field_parity(tag, "T23L4 paired-Schur seam", x_seam, x_seam_ref, nlev=4, nmodes=24 * 24)
+
+
+@pytest.mark.skipif(
+    os.environ.get("OPENLBM_RUN_BENCHMARKS") != "1",
+    reason="opt-in T42L20 3D timing benchmark; set OPENLBM_RUN_BENCHMARKS=1 to run",
+)
+def test_benchmark_steady_solver_3d_basic_state_t42l20_equilibrated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opt-in benchmark verifying T42L20 3D equilibrated full-Schur timing (<5s init, <30s sparse solve) and accuracy."""
+    monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "42")
+    with DryLBM(truncation=42, nlev=20) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+
+        t0 = time.perf_counter()
+        model.set_basic_state(**bs)
+        init_sec = time.perf_counter() - t0
+        # Equilibrated float32 Schur factorization avoids x86_64 subnormal traps (~0.45s vs >5s unscaled)
+        assert init_sec < 5.0, f"T42L20 3D set_basic_state too slow (possible subnormal traps): {init_sec:.3f}s"
+
+        # Sparse single-mode forcing at (m=1, n=1) real component (offset T + 1)
+        f_sparse = np.zeros(model.state_size, dtype=np.float64)
+        f_sparse[2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + (model.truncation + 1)] = 1e-5
+        t_sp0 = time.perf_counter()
+        x_sparse, info_sparse = model.solve_steady_spec(
+            f_sparse, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+        sparse_sec = time.perf_counter() - t_sp0
+        assert info_sparse.converged, f"T42L20 3D sparse forcing did not converge: {info_sparse}"
+        assert np.all(np.isfinite(x_sparse))
+        sparse_res = float(
+            np.linalg.norm(model.apply_operator(x_sparse) + f_sparse) / np.linalg.norm(f_sparse)
+        )
+        assert sparse_res < 1e-8, f"T42L20 3D sparse true residual too high: {sparse_res:.3e}"
+        assert sparse_sec < 30.0, f"T42L20 3D sparse solve too slow: {sparse_sec:.3f}s"
+
+        # Full tropical Gill heating response on T42L20 3D basic state
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+        assert info.pinned_converged, f"T42L20 3D gauge-pinned solve did not converge: {info}"
+        assert info.pinned_rel_residual < 1e-8, f"T42L20 3D pinned residual too high: {info.pinned_rel_residual:.3e}"
+        res = model.apply_operator(x_spec) + f_spec
+        pi0_idx = 3 * model.nlev * model.nmodes
+        res_pinned = res.copy()
+        res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
+        pinned_res = float(np.linalg.norm(res_pinned) / np.linalg.norm(f_spec))
+        assert pinned_res < 1e-8, f"T42L20 3D true gauge-pinned residual too high: {pinned_res:.3e}"
 
 
 @pytest.mark.parametrize("hdiff_order", [1, 2, 4])
