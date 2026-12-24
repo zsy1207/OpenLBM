@@ -41,8 +41,8 @@ Run the exact build, install, smoke-check, and test commands executed by `.githu
 # 1. Compile build/libopenlbm.so (use `make rebuild` for a clean rebuild)
 make
 
-# 2. Install the editable package with test and xarray extras
-python -m pip install -e '.[dev,xarray]'
+# 2. Install the editable package with test, xarray, and GRIB extras
+python -m pip install -e '.[dev,xarray,grib]'
 
 # 3. Verify CLI and Python availability on PATH
 which python3
@@ -57,6 +57,6 @@ python -m pytest tests/
 
 - **C++ core is not built by pip**: `python -m pip install -e ...` does not compile `cpp/`. After modifying any file under `cpp/`, run `make` (or `make rebuild`) to regenerate `build/libopenlbm.so` before running tests.
 - **`PATH` consistency**: `tests/test_package.py` invokes both `openlbm` and `python3` as subprocesses (with `PYTHONPATH` unset). Ensure the active Python environment's `bin/` directory is first on `PATH`.
-- **GRIB2 tests**: `tests/test_io.py` and `tests/test_package.py` bind system `libeccodes.so` via `ctypes` and invoke `grib_ls`. Missing `libeccodes-dev` or `libeccodes-tools` will cause GRIB2 test failures.
+- **GRIB2 tests**: `tests/test_io.py` and `tests/test_package.py` use the `eccodes` Python package (installed via the `grib` extra) and invoke `grib_ls`. Missing `eccodes`, `libeccodes-dev`, or `libeccodes-tools` will cause GRIB2 test failures.
 - **Explicit library override**: Set `OPENLBM_LIB=/path/to/libopenlbm.so` only when intentionally loading a library outside `build/libopenlbm.so`.
 - **Keep generated artifacts untracked**: Do not commit `build/`, `.venv/`, `*.egg-info/`, `.pytest_cache/`, or temporary test outputs.
