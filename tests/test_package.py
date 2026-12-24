@@ -234,24 +234,31 @@ def test_creation_error_thread_local_isolation() -> None:
     from openlbm.core import get_lib
 
     lib = get_lib().lib
-    barrier = threading.Barrier(2)
+    barrier = threading.Barrier(2, timeout=5.0)
     results: dict[str, bytes] = {}
+    errors: dict[str, BaseException] = {}
 
     def worker(name: str, kwargs: dict) -> None:
-        with pytest.raises(RuntimeError):
-            DryLBM(**kwargs)
-        barrier.wait()
-        results[name] = lib.openlbm_last_error(None)
-        with DryLBM(truncation=4, nlev=5):
-            pass
+        try:
+            with pytest.raises(RuntimeError):
+                DryLBM(**kwargs)
+            barrier.wait()
+            results[name] = lib.openlbm_last_error(None)
+            with DryLBM(truncation=4, nlev=5):
+                pass
+        except BaseException as exc:
+            errors[name] = exc
+            barrier.abort()
 
     t1 = threading.Thread(target=worker, args=("t1", {"truncation": 0, "nlev": 5}))
     t2 = threading.Thread(target=worker, args=("t2", {"truncation": 4, "nlev": 5, "nlat": 15}))
     t1.start()
     t2.start()
-    t1.join()
-    t2.join()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
 
+    assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
+    assert not errors, f"worker thread failed: {errors}"
     assert results["t1"] == b"truncation must be >= 1"
     assert results["t2"] == b"nlat must be even and >= T + 1"
 
