@@ -656,19 +656,19 @@ inline void fill_zonal_projection_symmetric_block(
 }
 template <bool DoCurl, bool DoDiv>
 inline void accumulate_curl_div_zonal_parity(
-    const double* __restrict__ H_table,
+    const double* OPENLBM_RESTRICT H_table,
     int offset,
     int count,
     int nh,
     int parity,
-    [[maybe_unused]] const double* __restrict__ Ar,
-    [[maybe_unused]] const double* __restrict__ Br,
-    [[maybe_unused]] double* __restrict__ curl_spec,
-    [[maybe_unused]] double* __restrict__ div_spec
+    [[maybe_unused]] const double* OPENLBM_RESTRICT Ar,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT Br,
+    [[maybe_unused]] double* OPENLBM_RESTRICT curl_spec,
+    [[maybe_unused]] double* OPENLBM_RESTRICT div_spec
 ) noexcept {
     for (int i = 0; i < count; ++i) {
         const int n = 2 * i + parity;
-        const double* __restrict__ H = H_table + static_cast<std::size_t>(offset + i) * nh;
+        const double* OPENLBM_RESTRICT H = H_table + static_cast<std::size_t>(offset + i) * nh;
         [[maybe_unused]] double c_val = 0.0;
         [[maybe_unused]] double d_val = 0.0;
         for (int jh = 0; jh < nh; ++jh) {
@@ -683,29 +683,29 @@ inline void accumulate_curl_div_zonal_parity(
 
 template <bool DoCurl, bool DoDiv>
 inline void accumulate_curl_div_nonzonal_parity(
-    const double* __restrict__ P_table,
-    const double* __restrict__ H_table,
+    const double* OPENLBM_RESTRICT P_table,
+    const double* OPENLBM_RESTRICT H_table,
     int offset,
     int count,
     int nh,
     int rbase,
     int parity,
     double md,
-    [[maybe_unused]] const double* __restrict__ pAr,
-    [[maybe_unused]] const double* __restrict__ pAi,
-    [[maybe_unused]] const double* __restrict__ hAr,
-    [[maybe_unused]] const double* __restrict__ hAi,
-    [[maybe_unused]] const double* __restrict__ pBr,
-    [[maybe_unused]] const double* __restrict__ pBi,
-    [[maybe_unused]] const double* __restrict__ hBr,
-    [[maybe_unused]] const double* __restrict__ hBi,
-    [[maybe_unused]] double* __restrict__ curl_spec,
-    [[maybe_unused]] double* __restrict__ div_spec
+    [[maybe_unused]] const double* OPENLBM_RESTRICT pAr,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT pAi,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT hAr,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT hAi,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT pBr,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT pBi,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT hBr,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT hBi,
+    [[maybe_unused]] double* OPENLBM_RESTRICT curl_spec,
+    [[maybe_unused]] double* OPENLBM_RESTRICT div_spec
 ) noexcept {
     for (int i = 0; i < count; ++i) {
         const std::size_t row = static_cast<std::size_t>(offset + i) * nh;
-        const double* __restrict__ P = P_table + row;
-        const double* __restrict__ H = H_table + row;
+        const double* OPENLBM_RESTRICT P = P_table + row;
+        const double* OPENLBM_RESTRICT H = H_table + row;
         [[maybe_unused]] double cr = 0.0;
         [[maybe_unused]] double ci = 0.0;
         [[maybe_unused]] double dr = 0.0;
@@ -1013,23 +1013,23 @@ SpectralTransform::SpectralTransform(const Grid& grid)
 
 template <bool Inverse, int B>
 void SpectralTransform::fft_stockham_from_s4(
-    double* __restrict__ in_re,
-    double* __restrict__ in_im,
-    double* __restrict__ alt_re,
-    double* __restrict__ alt_im,
+    double* OPENLBM_RESTRICT in_re,
+    double* OPENLBM_RESTRICT in_im,
+    double* OPENLBM_RESTRICT alt_re,
+    double* OPENLBM_RESTRICT alt_im,
     double*& out_re,
     double*& out_im
 ) const noexcept {
     const int N = nlon_;
     const std::size_t q_stride4 = static_cast<std::size_t>(N >> 2) * static_cast<std::size_t>(B);
     const std::size_t q_stride2 = static_cast<std::size_t>(N >> 1) * static_cast<std::size_t>(B);
-    const double* __restrict__ tw_r = stage_tw_re_.data();
-    const double* __restrict__ tw_i = stage_tw_im_.data();
+    const double* OPENLBM_RESTRICT tw_r = stage_tw_re_.data();
+    const double* OPENLBM_RESTRICT tw_i = stage_tw_im_.data();
 
-    double* __restrict__ src_re = in_re;
-    double* __restrict__ src_im = in_im;
-    double* __restrict__ dst_re = alt_re;
-    double* __restrict__ dst_im = alt_im;
+    double* OPENLBM_RESTRICT src_re = in_re;
+    double* OPENLBM_RESTRICT src_im = in_im;
+    double* OPENLBM_RESTRICT dst_re = alt_re;
+    double* OPENLBM_RESTRICT dst_im = alt_im;
 
     int s = 4;
     while (s * 4 <= N) {
@@ -1060,23 +1060,23 @@ void SpectralTransform::fft_stockham_from_s4(
                 const std::size_t o2 = o1 + sB;
                 const std::size_t o3 = o2 + sB;
 
-                const double* __restrict__ s0r = src_re + i0;
-                const double* __restrict__ s0i = src_im + i0;
-                const double* __restrict__ s1r = src_re + i1;
-                const double* __restrict__ s1i = src_im + i1;
-                const double* __restrict__ s2r = src_re + i2;
-                const double* __restrict__ s2i = src_im + i2;
-                const double* __restrict__ s3r = src_re + i3;
-                const double* __restrict__ s3i = src_im + i3;
+                const double* OPENLBM_RESTRICT s0r = src_re + i0;
+                const double* OPENLBM_RESTRICT s0i = src_im + i0;
+                const double* OPENLBM_RESTRICT s1r = src_re + i1;
+                const double* OPENLBM_RESTRICT s1i = src_im + i1;
+                const double* OPENLBM_RESTRICT s2r = src_re + i2;
+                const double* OPENLBM_RESTRICT s2i = src_im + i2;
+                const double* OPENLBM_RESTRICT s3r = src_re + i3;
+                const double* OPENLBM_RESTRICT s3i = src_im + i3;
 
-                double* __restrict__ d0r = dst_re + o0;
-                double* __restrict__ d0i = dst_im + o0;
-                double* __restrict__ d1r = dst_re + o1;
-                double* __restrict__ d1i = dst_im + o1;
-                double* __restrict__ d2r = dst_re + o2;
-                double* __restrict__ d2i = dst_im + o2;
-                double* __restrict__ d3r = dst_re + o3;
-                double* __restrict__ d3i = dst_im + o3;
+                double* OPENLBM_RESTRICT d0r = dst_re + o0;
+                double* OPENLBM_RESTRICT d0i = dst_im + o0;
+                double* OPENLBM_RESTRICT d1r = dst_re + o1;
+                double* OPENLBM_RESTRICT d1i = dst_im + o1;
+                double* OPENLBM_RESTRICT d2r = dst_re + o2;
+                double* OPENLBM_RESTRICT d2i = dst_im + o2;
+                double* OPENLBM_RESTRICT d3r = dst_re + o3;
+                double* OPENLBM_RESTRICT d3i = dst_im + o3;
 
                 for (int b = 0; b < B; ++b) {
                     const double b0r = s0r[b];
@@ -1140,15 +1140,15 @@ void SpectralTransform::fft_stockham_from_s4(
             const double wi = Inverse ? -tw_i[k] : tw_i[k];
 
             const std::size_t kB = static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-            const double* __restrict__ s0r = src_re + kB;
-            const double* __restrict__ s0i = src_im + kB;
-            const double* __restrict__ s1r = src_re + kB + q_stride2;
-            const double* __restrict__ s1i = src_im + kB + q_stride2;
+            const double* OPENLBM_RESTRICT s0r = src_re + kB;
+            const double* OPENLBM_RESTRICT s0i = src_im + kB;
+            const double* OPENLBM_RESTRICT s1r = src_re + kB + q_stride2;
+            const double* OPENLBM_RESTRICT s1i = src_im + kB + q_stride2;
 
-            double* __restrict__ d0r = dst_re + kB;
-            double* __restrict__ d0i = dst_im + kB;
-            double* __restrict__ d1r = dst_re + kB + sB;
-            double* __restrict__ d1i = dst_im + kB + sB;
+            double* OPENLBM_RESTRICT d0r = dst_re + kB;
+            double* OPENLBM_RESTRICT d0i = dst_im + kB;
+            double* OPENLBM_RESTRICT d1r = dst_re + kB + sB;
+            double* OPENLBM_RESTRICT d1i = dst_im + kB + sB;
 
             for (int b = 0; b < B; ++b) {
                 const double a0r = s0r[b];
@@ -1174,14 +1174,14 @@ void SpectralTransform::fft_stockham_from_s4(
 template <int B>
 void SpectralTransform::fft_forward_batch(
     int jh0,
-    const double* __restrict__ weights,
+    const double* OPENLBM_RESTRICT weights,
     double inv_n,
-    const double* __restrict__ grid_in,
+    const double* OPENLBM_RESTRICT grid_in,
     ThreadScratch& sc,
-    double* __restrict__ s_re,
-    double* __restrict__ s_im,
-    double* __restrict__ a_re,
-    double* __restrict__ a_im
+    double* OPENLBM_RESTRICT s_re,
+    double* OPENLBM_RESTRICT s_im,
+    double* OPENLBM_RESTRICT a_re,
+    double* OPENLBM_RESTRICT a_im
 ) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
@@ -1189,17 +1189,17 @@ void SpectralTransform::fft_forward_batch(
     const int q2 = q0 * 2;
     const int q3 = q0 * 3;
 
-    double* __restrict__ buf0_re = sc.fft_buf0_re.data();
-    double* __restrict__ buf0_im = sc.fft_buf0_im.data();
-    double* __restrict__ buf1_re = sc.fft_buf1_re.data();
-    double* __restrict__ buf1_im = sc.fft_buf1_im.data();
+    double* OPENLBM_RESTRICT buf0_re = sc.fft_buf0_re.data();
+    double* OPENLBM_RESTRICT buf0_im = sc.fft_buf0_im.data();
+    double* OPENLBM_RESTRICT buf1_re = sc.fft_buf1_re.data();
+    double* OPENLBM_RESTRICT buf1_im = sc.fft_buf1_im.data();
 
     // Fused load + twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4)
     for (int b = 0; b < B; ++b) {
         const int jh = jh0 + b;
         const int jn = nlat_ - 1 - jh;
-        const double* __restrict__ in_n = grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
-        const double* __restrict__ in_s = grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
+        const double* OPENLBM_RESTRICT in_n = grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
+        const double* OPENLBM_RESTRICT in_s = grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
         for (int p = 0; p < q0; ++p) {
             const double a0r = in_n[p];
             const double a0i = in_s[p];
@@ -1247,16 +1247,16 @@ void SpectralTransform::fft_forward_batch(
     }
 
     for (int m = 1; m <= T_; ++m) {
-        const double* __restrict__ rp = out_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        const double* __restrict__ ip = out_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        const double* __restrict__ rn = out_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
-        const double* __restrict__ in = out_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
+        const double* OPENLBM_RESTRICT rp = out_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
+        const double* OPENLBM_RESTRICT ip = out_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
+        const double* OPENLBM_RESTRICT rn = out_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
+        const double* OPENLBM_RESTRICT in = out_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
         const std::size_t off = static_cast<std::size_t>(m) * static_cast<std::size_t>(nh) + static_cast<std::size_t>(jh0);
 
-        double* __restrict__ sr = s_re + off;
-        double* __restrict__ si = s_im + off;
-        double* __restrict__ ar = a_re + off;
-        double* __restrict__ ai = a_im + off;
+        double* OPENLBM_RESTRICT sr = s_re + off;
+        double* OPENLBM_RESTRICT si = s_im + off;
+        double* OPENLBM_RESTRICT ar = a_re + off;
+        double* OPENLBM_RESTRICT ai = a_im + off;
 
         for (int b = 0; b < B; ++b) {
             const double w05 = w05_batch[b];
@@ -1277,14 +1277,14 @@ void SpectralTransform::fft_forward_batch(
 }
 
 void SpectralTransform::fft_forward_grid(
-    const double* __restrict__ grid_in,
-    const double* __restrict__ weights,
+    const double* OPENLBM_RESTRICT grid_in,
+    const double* OPENLBM_RESTRICT weights,
     double inv_n,
     ThreadScratch& sc,
-    double* __restrict__ s_re,
-    double* __restrict__ s_im,
-    double* __restrict__ a_re,
-    double* __restrict__ a_im
+    double* OPENLBM_RESTRICT s_re,
+    double* OPENLBM_RESTRICT s_im,
+    double* OPENLBM_RESTRICT a_re,
+    double* OPENLBM_RESTRICT a_im
 ) const noexcept {
     int jh = 0;
     for (; jh + kFftBatch <= nh_; jh += kFftBatch) {
@@ -1311,20 +1311,20 @@ void SpectralTransform::fft_forward_grid(
 template <bool Scaled, int B>
 void SpectralTransform::fft_inverse_batch(
     int jh0,
-    [[maybe_unused]] const double* __restrict__ scale,
-    const double* __restrict__ s_re,
-    const double* __restrict__ s_im,
-    const double* __restrict__ a_re,
-    const double* __restrict__ a_im,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT scale,
+    const double* OPENLBM_RESTRICT s_re,
+    const double* OPENLBM_RESTRICT s_im,
+    const double* OPENLBM_RESTRICT a_re,
+    const double* OPENLBM_RESTRICT a_im,
     ThreadScratch& sc,
-    double* __restrict__ grid_out
+    double* OPENLBM_RESTRICT grid_out
 ) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
-    double* __restrict__ buf0_re = sc.fft_buf0_re.data();
-    double* __restrict__ buf0_im = sc.fft_buf0_im.data();
-    double* __restrict__ buf1_re = sc.fft_buf1_re.data();
-    double* __restrict__ buf1_im = sc.fft_buf1_im.data();
+    double* OPENLBM_RESTRICT buf0_re = sc.fft_buf0_re.data();
+    double* OPENLBM_RESTRICT buf0_im = sc.fft_buf0_im.data();
+    double* OPENLBM_RESTRICT buf1_re = sc.fft_buf1_re.data();
+    double* OPENLBM_RESTRICT buf1_im = sc.fft_buf1_im.data();
 
     // Pack natural-order active modes m = 0 and m = 1..T (conjugate pair at N - m)
     for (int b = 0; b < B; ++b) {
@@ -1342,15 +1342,15 @@ void SpectralTransform::fft_inverse_batch(
 
     for (int m = 1; m <= T_; ++m) {
         const std::size_t off = static_cast<std::size_t>(m) * static_cast<std::size_t>(nh) + static_cast<std::size_t>(jh0);
-        const double* __restrict__ sr = s_re + off;
-        const double* __restrict__ si = s_im + off;
-        const double* __restrict__ ar = a_re + off;
-        const double* __restrict__ ai = a_im + off;
+        const double* OPENLBM_RESTRICT sr = s_re + off;
+        const double* OPENLBM_RESTRICT si = s_im + off;
+        const double* OPENLBM_RESTRICT ar = a_re + off;
+        const double* OPENLBM_RESTRICT ai = a_im + off;
 
-        double* __restrict__ rp = buf0_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        double* __restrict__ ip = buf0_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        double* __restrict__ rn = buf0_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
-        double* __restrict__ in = buf0_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
+        double* OPENLBM_RESTRICT rp = buf0_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
+        double* OPENLBM_RESTRICT ip = buf0_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
+        double* OPENLBM_RESTRICT rn = buf0_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
+        double* OPENLBM_RESTRICT in = buf0_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
 
         for (int b = 0; b < B; ++b) {
             double xnr = sr[b] + ar[b];
@@ -1391,23 +1391,23 @@ void SpectralTransform::fft_inverse_batch(
         const std::size_t o2 = o1 + static_cast<std::size_t>(B);
         const std::size_t o3 = o2 + static_cast<std::size_t>(B);
 
-        const double* __restrict__ s0r = buf0_re + i0;
-        const double* __restrict__ s0i = buf0_im + i0;
-        const double* __restrict__ s1r = buf0_re + i1;
-        const double* __restrict__ s1i = buf0_im + i1;
-        const double* __restrict__ s2r = buf0_re + i2;
-        const double* __restrict__ s2i = buf0_im + i2;
-        const double* __restrict__ s3r = buf0_re + i3;
-        const double* __restrict__ s3i = buf0_im + i3;
+        const double* OPENLBM_RESTRICT s0r = buf0_re + i0;
+        const double* OPENLBM_RESTRICT s0i = buf0_im + i0;
+        const double* OPENLBM_RESTRICT s1r = buf0_re + i1;
+        const double* OPENLBM_RESTRICT s1i = buf0_im + i1;
+        const double* OPENLBM_RESTRICT s2r = buf0_re + i2;
+        const double* OPENLBM_RESTRICT s2i = buf0_im + i2;
+        const double* OPENLBM_RESTRICT s3r = buf0_re + i3;
+        const double* OPENLBM_RESTRICT s3i = buf0_im + i3;
 
-        double* __restrict__ d0r = buf1_re + o0;
-        double* __restrict__ d0i = buf1_im + o0;
-        double* __restrict__ d1r = buf1_re + o1;
-        double* __restrict__ d1i = buf1_im + o1;
-        double* __restrict__ d2r = buf1_re + o2;
-        double* __restrict__ d2i = buf1_im + o2;
-        double* __restrict__ d3r = buf1_re + o3;
-        double* __restrict__ d3i = buf1_im + o3;
+        double* OPENLBM_RESTRICT d0r = buf1_re + o0;
+        double* OPENLBM_RESTRICT d0i = buf1_im + o0;
+        double* OPENLBM_RESTRICT d1r = buf1_re + o1;
+        double* OPENLBM_RESTRICT d1i = buf1_im + o1;
+        double* OPENLBM_RESTRICT d2r = buf1_re + o2;
+        double* OPENLBM_RESTRICT d2i = buf1_im + o2;
+        double* OPENLBM_RESTRICT d3r = buf1_re + o3;
+        double* OPENLBM_RESTRICT d3i = buf1_im + o3;
 
         for (int b = 0; b < B; ++b) {
             const double a0r = s0r[b];
@@ -1447,8 +1447,8 @@ void SpectralTransform::fft_inverse_batch(
     for (int b = 0; b < B; ++b) {
         const int jh = jh0 + b;
         const int jn = nlat_ - 1 - jh;
-        double* __restrict__ row_n = grid_out + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
-        double* __restrict__ row_s = grid_out + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
+        double* OPENLBM_RESTRICT row_n = grid_out + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
+        double* OPENLBM_RESTRICT row_s = grid_out + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
         for (int k = 0; k < N; ++k) {
             const std::size_t idx = static_cast<std::size_t>(k) * static_cast<std::size_t>(B) + static_cast<std::size_t>(b);
             row_n[k] = out_re[idx];
@@ -1459,13 +1459,13 @@ void SpectralTransform::fft_inverse_batch(
 
 template <bool Scaled>
 void SpectralTransform::fft_inverse_grid(
-    const double* __restrict__ scale,
-    const double* __restrict__ s_re,
-    const double* __restrict__ s_im,
-    const double* __restrict__ a_re,
-    const double* __restrict__ a_im,
+    const double* OPENLBM_RESTRICT scale,
+    const double* OPENLBM_RESTRICT s_re,
+    const double* OPENLBM_RESTRICT s_im,
+    const double* OPENLBM_RESTRICT a_re,
+    const double* OPENLBM_RESTRICT a_im,
     ThreadScratch& sc,
-    double* __restrict__ grid_out
+    double* OPENLBM_RESTRICT grid_out
 ) const noexcept {
     int jh = 0;
     for (; jh + kFftBatch <= nh_; jh += kFftBatch) {
@@ -1489,17 +1489,17 @@ void SpectralTransform::fft_inverse_grid(
     }
 }
 
-void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
+void SpectralTransform::g2s_2d(const double* OPENLBM_RESTRICT grid_in, double* OPENLBM_RESTRICT spec_out) const {
     ScratchLease lease = lease_scratch();
     ThreadScratch& sc = lease.get();
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
 
-    double* __restrict__ s_re = sc.sA_re.data();
-    double* __restrict__ s_im = sc.sA_im.data();
-    double* __restrict__ a_re = sc.aA_re.data();
-    double* __restrict__ a_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT s_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT s_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT a_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT a_im = sc.aA_im.data();
 
     // Batched NH+SH forward FFT -> directly populate weighted symmetric/antisymmetric arrays [m * nh + jh]
     fft_forward_grid(grid_in, w_half_nh_.data(), inv_n, sc, s_re, s_im, a_re, a_im);
@@ -1512,12 +1512,12 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        const double* __restrict__ sr = s_re + moff;
-        const double* __restrict__ ar = a_re + moff;
+        const double* OPENLBM_RESTRICT sr = s_re + moff;
+        const double* OPENLBM_RESTRICT ar = a_re + moff;
 
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 double s = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
                     s += P[jh] * sr[jh];
@@ -1525,7 +1525,7 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
                 spec_out[2 * ie] = s;
             }
             for (int io = 0; io < no; ++io) {
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 double s = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
                     s += P[jh] * ar[jh];
@@ -1533,11 +1533,11 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
                 spec_out[2 * io + 1] = s;
             }
         } else {
-            const double* __restrict__ si = s_im + moff;
-            const double* __restrict__ ai = a_im + moff;
+            const double* OPENLBM_RESTRICT si = s_im + moff;
+            const double* OPENLBM_RESTRICT ai = a_im + moff;
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
             for (int ie = 0; ie < ne; ++ie) {
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 double vr = 0.0;
                 double vi = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
@@ -1550,7 +1550,7 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
                 spec_out[ridx + 1] = vi;
             }
             for (int io = 0; io < no; ++io) {
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 double vr = 0.0;
                 double vi = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
@@ -1566,15 +1566,15 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
     }
 }
 
-void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __restrict__ grid_out) const {
+void SpectralTransform::s2g_2d(const double* OPENLBM_RESTRICT spec_in, double* OPENLBM_RESTRICT grid_out) const {
     ScratchLease lease = lease_scratch();
     ThreadScratch& sc = lease.get();
     const int nh = nh_;
 
-    double* __restrict__ s_re = sc.sA_re.data();
-    double* __restrict__ s_im = sc.sA_im.data();
-    double* __restrict__ a_re = sc.aA_re.data();
-    double* __restrict__ a_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT s_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT s_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT a_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT a_im = sc.aA_im.data();
 
     for (int m = 0; m <= T_; ++m) {
         const int eo = even_offset_[static_cast<std::size_t>(m)];
@@ -1583,29 +1583,29 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        double* __restrict__ sr = s_re + moff;
-        double* __restrict__ ar = a_re + moff;
+        double* OPENLBM_RESTRICT sr = s_re + moff;
+        double* OPENLBM_RESTRICT ar = a_re + moff;
         std::fill_n(sr, static_cast<std::size_t>(nh), 0.0);
         std::fill_n(ar, static_cast<std::size_t>(nh), 0.0);
 
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
                 const double c = spec_in[2 * ie];
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     sr[jh] += c * P[jh];
                 }
             }
             for (int io = 0; io < no; ++io) {
                 const double c = spec_in[2 * io + 1];
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     ar[jh] += c * P[jh];
                 }
             }
         } else {
-            double* __restrict__ si = s_im + moff;
-            double* __restrict__ ai = a_im + moff;
+            double* OPENLBM_RESTRICT si = s_im + moff;
+            double* OPENLBM_RESTRICT ai = a_im + moff;
             std::fill_n(si, static_cast<std::size_t>(nh), 0.0);
             std::fill_n(ai, static_cast<std::size_t>(nh), 0.0);
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
@@ -1614,7 +1614,7 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
                 const int ridx = rbase + 2 * (2 * ie);
                 const double cr = spec_in[ridx];
                 const double ci = spec_in[ridx + 1];
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* OPENLBM_RESTRICT P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     sr[jh] += cr * p;
@@ -1625,7 +1625,7 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
                 const int ridx = rbase + 2 * (2 * io + 1);
                 const double cr = spec_in[ridx];
                 const double ci = spec_in[ridx + 1];
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* OPENLBM_RESTRICT P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     ar[jh] += cr * p;
@@ -1911,23 +1911,23 @@ void SpectralTransform::s2g_3d(const double* spec_in, double* grid_out) const {
 }
 
 void SpectralTransform::grad_2d(
-    const double* __restrict__ f_spec,
-    double* __restrict__ df_dx,
-    double* __restrict__ df_dy
+    const double* OPENLBM_RESTRICT f_spec,
+    double* OPENLBM_RESTRICT df_dx,
+    double* OPENLBM_RESTRICT df_dy
 ) const {
     if (!df_dx && !df_dy) return;
     ScratchLease lease = lease_scratch();
     ThreadScratch& sc = lease.get();
     const int nh = nh_;
 
-    double* __restrict__ sx_re = sc.sA_re.data();
-    double* __restrict__ sx_im = sc.sA_im.data();
-    double* __restrict__ ax_re = sc.aA_re.data();
-    double* __restrict__ ax_im = sc.aA_im.data();
-    double* __restrict__ sy_re = sc.sB_re.data();
-    double* __restrict__ sy_im = sc.sB_im.data();
-    double* __restrict__ ay_re = sc.aB_re.data();
-    double* __restrict__ ay_im = sc.aB_im.data();
+    double* OPENLBM_RESTRICT sx_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT sx_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT ax_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT ax_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT sy_re = sc.sB_re.data();
+    double* OPENLBM_RESTRICT sy_im = sc.sB_im.data();
+    double* OPENLBM_RESTRICT ay_re = sc.aB_re.data();
+    double* OPENLBM_RESTRICT ay_im = sc.aB_im.data();
 
     for (int m = 0; m <= T_; ++m) {
         const int eo = even_offset_[static_cast<std::size_t>(m)];
@@ -1936,8 +1936,8 @@ void SpectralTransform::grad_2d(
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        double* __restrict__ syr = sy_re + moff;
-        double* __restrict__ ayr = ay_re + moff;
+        double* OPENLBM_RESTRICT syr = sy_re + moff;
+        double* OPENLBM_RESTRICT ayr = ay_re + moff;
         std::fill_n(syr, static_cast<std::size_t>(nh), 0.0);
         std::fill_n(ayr, static_cast<std::size_t>(nh), 0.0);
 
@@ -1947,12 +1947,12 @@ void SpectralTransform::grad_2d(
             accumulate_grad_zonal_parity(H_even_.data(), eo, ne, nh, 0, f_spec, ayr);
             accumulate_grad_zonal_parity(H_odd_.data(), oo, no, nh, 1, f_spec, syr);
         } else {
-            double* __restrict__ sxr = sx_re + moff;
-            double* __restrict__ sxi = sx_im + moff;
-            double* __restrict__ axr = ax_re + moff;
-            double* __restrict__ axi = ax_im + moff;
-            double* __restrict__ syi = sy_im + moff;
-            double* __restrict__ ayi = ay_im + moff;
+            double* OPENLBM_RESTRICT sxr = sx_re + moff;
+            double* OPENLBM_RESTRICT sxi = sx_im + moff;
+            double* OPENLBM_RESTRICT axr = ax_re + moff;
+            double* OPENLBM_RESTRICT axi = ax_im + moff;
+            double* OPENLBM_RESTRICT syi = sy_im + moff;
+            double* OPENLBM_RESTRICT ayi = ay_im + moff;
             std::fill_n(sxr, static_cast<std::size_t>(nh), 0.0);
             std::fill_n(sxi, static_cast<std::size_t>(nh), 0.0);
             std::fill_n(axr, static_cast<std::size_t>(nh), 0.0);
@@ -1981,23 +1981,23 @@ void SpectralTransform::grad_2d(
 }
 
 void SpectralTransform::vordiv_to_uv_2d(
-    const double* __restrict__ vor_spec,
-    const double* __restrict__ div_spec,
-    double* __restrict__ u_grid,
-    double* __restrict__ v_grid
+    const double* OPENLBM_RESTRICT vor_spec,
+    const double* OPENLBM_RESTRICT div_spec,
+    double* OPENLBM_RESTRICT u_grid,
+    double* OPENLBM_RESTRICT v_grid
 ) const {
     ScratchLease lease = lease_scratch();
     ThreadScratch& sc = lease.get();
     const int nh = nh_;
 
-    double* __restrict__ su_re = sc.sA_re.data();
-    double* __restrict__ su_im = sc.sA_im.data();
-    double* __restrict__ au_re = sc.aA_re.data();
-    double* __restrict__ au_im = sc.aA_im.data();
-    double* __restrict__ sv_re = sc.sB_re.data();
-    double* __restrict__ sv_im = sc.sB_im.data();
-    double* __restrict__ av_re = sc.aB_re.data();
-    double* __restrict__ av_im = sc.aB_im.data();
+    double* OPENLBM_RESTRICT su_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT su_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT au_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT au_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT sv_re = sc.sB_re.data();
+    double* OPENLBM_RESTRICT sv_im = sc.sB_im.data();
+    double* OPENLBM_RESTRICT av_re = sc.aB_re.data();
+    double* OPENLBM_RESTRICT av_im = sc.aB_im.data();
 
     for (int m = 0; m <= T_; ++m) {
         const int eo = even_offset_[static_cast<std::size_t>(m)];
@@ -2006,10 +2006,10 @@ void SpectralTransform::vordiv_to_uv_2d(
         const int no = odd_count_[static_cast<std::size_t>(m)];
         const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-        double* __restrict__ sur = su_re + moff;
-        double* __restrict__ aur = au_re + moff;
-        double* __restrict__ svr = sv_re + moff;
-        double* __restrict__ avr = av_re + moff;
+        double* OPENLBM_RESTRICT sur = su_re + moff;
+        double* OPENLBM_RESTRICT aur = au_re + moff;
+        double* OPENLBM_RESTRICT svr = sv_re + moff;
+        double* OPENLBM_RESTRICT avr = av_re + moff;
         std::fill_n(sur, static_cast<std::size_t>(nh), 0.0);
         std::fill_n(aur, static_cast<std::size_t>(nh), 0.0);
         std::fill_n(svr, static_cast<std::size_t>(nh), 0.0);
@@ -2021,10 +2021,10 @@ void SpectralTransform::vordiv_to_uv_2d(
             accumulate_vordiv_to_uv_zonal_parity(
                 H_odd_.data(), oo, no, nh, 1, grid_.inv_lap.data(), vor_spec, div_spec, sur, svr);
         } else {
-            double* __restrict__ sui = su_im + moff;
-            double* __restrict__ aui = au_im + moff;
-            double* __restrict__ svi = sv_im + moff;
-            double* __restrict__ avi = av_im + moff;
+            double* OPENLBM_RESTRICT sui = su_im + moff;
+            double* OPENLBM_RESTRICT aui = au_im + moff;
+            double* OPENLBM_RESTRICT svi = sv_im + moff;
+            double* OPENLBM_RESTRICT avi = av_im + moff;
             std::fill_n(sui, static_cast<std::size_t>(nh), 0.0);
             std::fill_n(aui, static_cast<std::size_t>(nh), 0.0);
             std::fill_n(svi, static_cast<std::size_t>(nh), 0.0);
@@ -2265,10 +2265,10 @@ void SpectralTransform::vordiv_to_uv_3d(
 }
 
 void SpectralTransform::curl_div_2d(
-    const double* __restrict__ A_grid,
-    const double* __restrict__ B_grid,
-    double* __restrict__ curl_spec,
-    double* __restrict__ div_spec
+    const double* OPENLBM_RESTRICT A_grid,
+    const double* OPENLBM_RESTRICT B_grid,
+    double* OPENLBM_RESTRICT curl_spec,
+    double* OPENLBM_RESTRICT div_spec
 ) const {
     if (!curl_spec && !div_spec) return;
 
@@ -2278,14 +2278,14 @@ void SpectralTransform::curl_div_2d(
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
 
-    double* __restrict__ sA_re = sc.sA_re.data();
-    double* __restrict__ sA_im = sc.sA_im.data();
-    double* __restrict__ aA_re = sc.aA_re.data();
-    double* __restrict__ aA_im = sc.aA_im.data();
-    double* __restrict__ sB_re = sc.sB_re.data();
-    double* __restrict__ sB_im = sc.sB_im.data();
-    double* __restrict__ aB_re = sc.aB_re.data();
-    double* __restrict__ aB_im = sc.aB_im.data();
+    double* OPENLBM_RESTRICT sA_re = sc.sA_re.data();
+    double* OPENLBM_RESTRICT sA_im = sc.sA_im.data();
+    double* OPENLBM_RESTRICT aA_re = sc.aA_re.data();
+    double* OPENLBM_RESTRICT aA_im = sc.aA_im.data();
+    double* OPENLBM_RESTRICT sB_re = sc.sB_re.data();
+    double* OPENLBM_RESTRICT sB_im = sc.sB_im.data();
+    double* OPENLBM_RESTRICT aB_re = sc.aB_re.data();
+    double* OPENLBM_RESTRICT aB_im = sc.aB_im.data();
 
     // Batched forward FFT for A and B
     fft_forward_grid(A_grid, w_vec_nh_.data(), inv_n, sc, sA_re, sA_im, aA_re, aA_im);
@@ -2299,10 +2299,10 @@ void SpectralTransform::curl_div_2d(
             const int no = odd_count_[static_cast<std::size_t>(m)];
             const std::size_t moff = static_cast<std::size_t>(m) * nh;
 
-            const double* __restrict__ sAr = sA_re + moff;
-            const double* __restrict__ aAr = aA_re + moff;
-            const double* __restrict__ sBr = sB_re + moff;
-            const double* __restrict__ aBr = aB_re + moff;
+            const double* OPENLBM_RESTRICT sAr = sA_re + moff;
+            const double* OPENLBM_RESTRICT aAr = aA_re + moff;
+            const double* OPENLBM_RESTRICT sBr = sB_re + moff;
+            const double* OPENLBM_RESTRICT aBr = aB_re + moff;
 
             if (m == 0) {
                 accumulate_curl_div_zonal_parity<DoCurl, DoDiv>(
@@ -2310,10 +2310,10 @@ void SpectralTransform::curl_div_2d(
                 accumulate_curl_div_zonal_parity<DoCurl, DoDiv>(
                     H_odd_.data(), oo, no, nh, 1, sAr, sBr, curl_spec, div_spec);
             } else {
-                const double* __restrict__ sAi = sA_im + moff;
-                const double* __restrict__ aAi = aA_im + moff;
-                const double* __restrict__ sBi = sB_im + moff;
-                const double* __restrict__ aBi = aB_im + moff;
+                const double* OPENLBM_RESTRICT sAi = sA_im + moff;
+                const double* OPENLBM_RESTRICT aAi = aA_im + moff;
+                const double* OPENLBM_RESTRICT sBi = sB_im + moff;
+                const double* OPENLBM_RESTRICT aBi = aB_im + moff;
                 const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
                 const double md = static_cast<double>(m);
 
@@ -2465,8 +2465,8 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
     const double* Pe = P_even_.data() + static_cast<std::size_t>(even_offset_[static_cast<std::size_t>(m)]) * nh;
     const double* Po = P_odd_.data() + static_cast<std::size_t>(odd_offset_[static_cast<std::size_t>(m)]) * nh;
 
-    double* __restrict__ g_sym = sc.g_sym.data();
-    double* __restrict__ g_asym = sc.g_asym.data();
+    double* OPENLBM_RESTRICT g_sym = sc.g_sym.data();
+    double* OPENLBM_RESTRICT g_asym = sc.g_asym.data();
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
         const int js = jh;
