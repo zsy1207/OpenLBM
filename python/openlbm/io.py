@@ -8,9 +8,12 @@ Supports:
 from __future__ import annotations
 
 import importlib
-from collections.abc import Mapping
+import os
+import secrets
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -138,12 +141,28 @@ def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
     return bool(np.max(np.abs(lat_arr - lat_gauss)) < tol_deg)
 
 
+_NETCDF_SCALAR_TYPES = (
+    np.int8,
+    np.uint8,
+    np.int16,
+    np.uint16,
+    np.int32,
+    np.uint32,
+    np.int64,
+    np.uint64,
+    np.float32,
+    np.float64,
+)
+
+
 def _sanitize_nc_attr(value: Any) -> Any:
     """Convert Python values to netCDF4-compatible attribute types."""
     if isinstance(value, (bool, np.bool_)):
         return int(value)
     if isinstance(value, Path):
         return str(value)
+    if isinstance(value, _NETCDF_SCALAR_TYPES):
+        return value
     if isinstance(value, (np.integer,)):
         return int(value)
     if isinstance(value, (np.floating,)):
@@ -258,12 +277,12 @@ def write_netcdf(
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
 
     with netCDF4.Dataset(str(out_path), "w", format="NETCDF4") as ds:
-        ds.Conventions = "CF-1.8"
-        ds.source = "OpenLBM"
+        ds.setncattr("Conventions", "CF-1.8")
+        ds.setncattr("source", "OpenLBM")
         if attrs:
             for k, v in attrs.items():
                 if v is not None:
-                    setattr(ds, k, _sanitize_nc_attr(v))
+                    ds.setncattr(k, _sanitize_nc_attr(v))
 
         if nlev is not None:
             ds.createDimension("sigma", nlev)
@@ -492,7 +511,6 @@ def from_xarray(ds: Any) -> dict[str, Any]:
 # GRIB2 I/O via official eccodes Python package
 # ---------------------------------------------------------------------------
 
-
 def _import_eccodes() -> Any:
     """Import and return the official ``eccodes`` Python package."""
     try:
@@ -500,9 +518,127 @@ def _import_eccodes() -> Any:
     except (ImportError, RuntimeError, OSError) as exc:
         raise ImportError(
             "GRIB2 I/O requires the 'eccodes' Python package and its native ecCodes "
-            "library. Install with `pip install openlbm[grib]` or install `eccodes` "
-            "(e.g. `conda install -c conda-forge python-eccodes`)."
+            "library. Install with `pip install openlbm[grib]` (or "
+            "`python -m pip install -e '.[grib]'` from a source checkout) "
+            "or install `eccodes` directly."
         ) from exc
+
+
+_MAX_TEMP_ATTEMPTS = 1000
+_TEMP_PREFIX = ".openlbm-grib-"
+_TEMP_SUFFIX = ".tmp"
+
+
+def _supports_dir_fd() -> bool:
+    """Return True if the platform supports dir_fd for open, replace/rename, and unlink."""
+    return (
+        os.open in os.supports_dir_fd
+        and os.rename in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+
+
+@contextmanager
+def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
+    """Yield an exclusively created sibling temp file and atomically replace ``out_path``.
+
+    Uses an opened parent directory descriptor (``dir_fd``) when supported so
+    relative creation, atomic replace, and error cleanup avoid ``PATH_MAX``
+    failures on deep valid parent paths, with a portable path-based fallback
+    on platforms without ``dir_fd`` support.
+    """
+    dir_fd: int | None = None
+    if _supports_dir_fd() and out_path.name:
+        dir_open_flags = (
+            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            dir_fd = os.open(out_path.parent, dir_open_flags)
+        except (NotImplementedError, OSError):
+            dir_fd = None
+
+    tmp_name: str | None = None
+    tmp_path: Path | None = None
+    try:
+        try:
+            if dir_fd is not None:
+                open_flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                fout: BinaryIO | None = None
+                for _ in range(_MAX_TEMP_ATTEMPTS):
+                    candidate_name = (
+                        f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
+                    )
+                    try:
+                        fd = os.open(candidate_name, open_flags, 0o666, dir_fd=dir_fd)
+                    except FileExistsError:
+                        continue
+                    tmp_name = candidate_name
+                    try:
+                        fout = os.fdopen(fd, "wb")
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    break
+                if fout is None:
+                    raise FileExistsError(
+                        f"Could not create an exclusive temporary file in {out_path.parent}"
+                    )
+            else:
+                fout = None
+                for _ in range(_MAX_TEMP_ATTEMPTS):
+                    candidate_path = out_path.with_name(
+                        f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
+                    )
+                    try:
+                        fout = open(candidate_path, "xb")
+                    except FileExistsError:
+                        continue
+                    tmp_path = candidate_path
+                    break
+                if fout is None:
+                    raise FileExistsError(
+                        f"Could not create an exclusive temporary file in {out_path.parent}"
+                    )
+
+            with fout:
+                yield fout
+
+            if dir_fd is not None:
+                assert tmp_name is not None
+                os.replace(
+                    tmp_name,
+                    out_path.name,
+                    src_dir_fd=dir_fd,
+                    dst_dir_fd=dir_fd,
+                )
+                tmp_name = None
+            else:
+                assert tmp_path is not None
+                os.replace(tmp_path, out_path)
+                tmp_path = None
+        except BaseException:
+            if dir_fd is not None and tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            elif tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def write_grib(
@@ -571,7 +707,6 @@ def write_grib(
     if h is None:
         raise RuntimeError("Failed to create GRIB2 handle from samples")
 
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp")
     try:
         is_gauss = _is_gaussian_latitudes(lat_arr)
         eccodes.codes_set_string(h, "gridType", "regular_gg" if is_gauss else "regular_ll")
@@ -599,7 +734,7 @@ def write_grib(
         eccodes.codes_set_long(h, "jScansPositively", 1 if lat_arr[-1] > lat_arr[0] else 0)
 
         bpv = int(bits_per_value)
-        with open(tmp_path, "wb") as fout:
+        with _open_exclusive_temp_file(out_path) as fout:
             for name, a in validated:
                 discipline, category, number = FIELD_META[name]["grib2"]
                 eccodes.codes_set_long(h, "discipline", int(discipline))
@@ -629,12 +764,6 @@ def write_grib(
                     eccodes.codes_set_long(h, "bitsPerValue", bpv)
                     eccodes.codes_set_values(h, a.reshape(-1))
                     fout.write(eccodes.codes_get_message(h))
-
-        tmp_path.replace(out_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
     finally:
         eccodes.codes_release(h)
 
