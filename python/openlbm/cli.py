@@ -32,7 +32,14 @@ def _write_any(path: Path, data):
     if is_grib_path(path):
         write_grib(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
     else:
-        write_netcdf(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
+        write_netcdf(
+            path,
+            data["fields"],
+            sigma=data["sigma"],
+            lat=data["lat"],
+            lon=data["lon"],
+            attrs=data.get("attrs"),
+        )
 
 
 def _write_model_output(model: DryLBM, path: Path, result: Mapping[str, Any]) -> None:
@@ -50,7 +57,13 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         default=None,
         help="Spectral truncation T (auto-inferred from --basic-state, else 21)",
     )
-    subparser.add_argument("-L", "--nlev", type=int, default=20)
+    subparser.add_argument(
+        "-L",
+        "--nlev",
+        type=int,
+        default=None,
+        help="Number of vertical sigma levels (taken from --basic-state, else 20)",
+    )
     subparser.add_argument("--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state")
     subparser.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
@@ -60,18 +73,96 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
 def _open_model(
     basic_state: Path | None,
     truncation: int | None,
-    nlev: int,
+    nlev: int | None,
     num_threads: int,
 ) -> DryLBM:
     if basic_state is not None:
+        if nlev is not None:
+            raise ValueError(
+                "Cannot specify -L/--nlev together with --basic-state; "
+                "vertical levels are taken from the basic state file"
+            )
         if is_grib_path(basic_state):
             return DryLBM.from_grib(basic_state, truncation=truncation, num_threads=num_threads)
         return DryLBM.from_netcdf(basic_state, truncation=truncation, num_threads=num_threads)
     return DryLBM(
         truncation=21 if truncation is None else truncation,
-        nlev=nlev,
+        nlev=20 if nlev is None else nlev,
         num_threads=num_threads,
     )
+
+
+def _run_command(args: argparse.Namespace) -> int:
+
+    if args.cmd == "info":
+        with DryLBM(truncation=args.truncation, nlev=args.nlev, num_threads=args.threads) as model:
+            print(
+                f"OpenLBM v{model.version} | T{model.truncation}L{model.nlev} "
+                f"({model.nlat}x{model.nlon} Gaussian grid, {model.nmodes} modes, "
+                f"state_size={model.state_size}, mem={model.memory_bytes / (1024**2):.2f} MB)"
+            )
+        return 0
+
+    if args.cmd == "convert":
+        data = _read_any(args.input)
+        _write_any(args.output, data)
+        if not is_grib_path(args.input) and is_grib_path(args.output):
+            custom_attrs = sorted(
+                k for k in (data.get("attrs") or {}) if k not in {"Conventions", "source"}
+            )
+            if custom_attrs:
+                print(
+                    f"openlbm: warning: GRIB2 format drops custom global attributes: "
+                    f"{', '.join(custom_attrs)}",
+                    file=sys.stderr,
+                )
+        print(f"Converted {args.input} -> {args.output}")
+        return 0
+
+    if args.cmd in ("solve", "integrate"):
+        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+            forcing = model.read_forcing(args.forcing)
+            if args.cmd == "solve":
+                res = model.solve_steady(
+                    **forcing,
+                    tol=args.tol,
+                    max_iter=args.max_iter,
+                    restart=args.restart,
+                    solver=args.solver,
+                )
+                info = res["info"]
+                summary = (
+                    f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
+                    f"converged={info.converged}, iters={info.iterations}, "
+                    f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
+                    f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
+                )
+            else:
+                res = model.integrate(
+                    **forcing,
+                    dt=args.dt,
+                    nsteps=args.nsteps,
+                    scheme=args.scheme,
+                )
+                info = res["info"]
+                summary = (
+                    f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
+                    f"dt={args.dt}s, nsteps={args.nsteps}): "
+                    f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
+                )
+            _write_model_output(model, args.output, res)
+            print(summary)
+            if args.cmd == "solve" and not info.converged:
+                print(
+                    f"Warning: {args.solver} did not converge after {info.iterations} iterations "
+                    f"(rel_res={info.rel_residual:.2e}).",
+                    file=sys.stderr,
+                )
+                if not args.allow_nonconverged:
+                    return 2
+        return 0
+
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -80,6 +171,11 @@ def main(argv: list[str] | None = None) -> int:
         description="OpenLBM Dry Linear Baroclinic Model CLI",
     )
     parser.add_argument("-V", "--version", action="version", version=f"openlbm {__version__}")
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print full Python traceback on error",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_info = sub.add_parser("info", help="Display model configuration and memory footprint")
@@ -112,69 +208,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.cmd == "info":
-        with DryLBM(truncation=args.truncation, nlev=args.nlev, num_threads=args.threads) as model:
-            print(
-                f"OpenLBM v{model.version} | T{model.truncation}L{model.nlev} "
-                f"({model.nlat}x{model.nlon} Gaussian grid, {model.nmodes} modes, "
-                f"state_size={model.state_size}, mem={model.memory_bytes / (1024**2):.2f} MB)"
-            )
-        return 0
-
-    if args.cmd == "convert":
-        data = _read_any(args.input)
-        _write_any(args.output, data)
-        print(f"Converted {args.input} -> {args.output}")
-        return 0
-
-    if args.cmd in ("solve", "integrate"):
-        try:
-            with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
-                forcing = model.read_forcing(args.forcing)
-                if args.cmd == "solve":
-                    res = model.solve_steady(
-                        **forcing,
-                        tol=args.tol,
-                        max_iter=args.max_iter,
-                        restart=args.restart,
-                        solver=args.solver,
-                    )
-                    info = res["info"]
-                    summary = (
-                        f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
-                        f"converged={info.converged}, iters={info.iterations}, "
-                        f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
-                        f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
-                    )
-                else:
-                    res = model.integrate(
-                        **forcing,
-                        dt=args.dt,
-                        nsteps=args.nsteps,
-                        scheme=args.scheme,
-                    )
-                    info = res["info"]
-                    summary = (
-                        f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
-                        f"dt={args.dt}s, nsteps={args.nsteps}): "
-                        f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
-                    )
-                _write_model_output(model, args.output, res)
-                print(summary)
-                if args.cmd == "solve" and not info.converged:
-                    print(
-                        f"Warning: {args.solver} did not converge after {info.iterations} iterations "
-                        f"(rel_res={info.rel_residual:.2e}).",
-                        file=sys.stderr,
-                    )
-                    if not args.allow_nonconverged:
-                        return 2
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        return 0
-
-    return 1
+    try:
+        return _run_command(args)
+    except (ValueError, OSError, RuntimeError, ImportError, KeyError) as exc:
+        if args.debug:
+            raise
+        print(f"openlbm: error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
