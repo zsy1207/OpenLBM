@@ -12,7 +12,6 @@ import threading
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
-
 _SIZE_T_MAX: int = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 
 
@@ -44,8 +43,18 @@ class TimeScheme(IntEnum):
     RK4 = 1
 
 
+class VerticalScheme(IntEnum):
+    """Vertical sigma-coordinate discretization scheme selection."""
+
+    SIMMONS_BURRIDGE = 0
+    LEGACY_MIDPOINT = 1
+
+
+OPENLBM_CONFIG_V2_ABI_VERSION = 2
+
+
 class OpenLBMConfig(ctypes.Structure):
-    """C ABI mirror of ``struct OpenLBMConfig`` in ``c_api.hpp``."""
+    """C ABI mirror of v0.1 ``struct OpenLBMConfig`` in ``c_api.hpp``."""
 
     _fields_ = [
         ("truncation", ctypes.c_int),
@@ -66,6 +75,36 @@ class OpenLBMConfig(ctypes.Structure):
         ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
         ("pi_damping", ctypes.c_double),
         ("num_threads", ctypes.c_int),
+    ]
+
+
+class OpenLBMConfigV2(ctypes.Structure):
+    """C ABI mirror of versioned/sized ``struct OpenLBMConfigV2`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("abi_version", ctypes.c_uint32),
+        ("truncation", ctypes.c_int),
+        ("nlat", ctypes.c_int),
+        ("nlon", ctypes.c_int),
+        ("nlev", ctypes.c_int),
+        ("sigma", ctypes.POINTER(ctypes.c_double)),
+        ("radius", ctypes.c_double),
+        ("omega", ctypes.c_double),
+        ("gravity", ctypes.c_double),
+        ("r_gas", ctypes.c_double),
+        ("cp", ctypes.c_double),
+        ("p_ref", ctypes.c_double),
+        ("hdiff_order", ctypes.c_int),
+        ("hdiff_efold_sec", ctypes.c_double),
+        ("rayleigh_vor", ctypes.POINTER(ctypes.c_double)),
+        ("rayleigh_div", ctypes.POINTER(ctypes.c_double)),
+        ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
+        ("pi_damping", ctypes.c_double),
+        ("num_threads", ctypes.c_int),
+        ("sigma_half", ctypes.POINTER(ctypes.c_double)),
+        ("vertical_scheme", ctypes.c_int),
+        ("allow_aliased_grid", ctypes.c_int),
     ]
 
 
@@ -211,18 +250,26 @@ class OpenLBMLib:
         self.path, self.lib = load_library(lib_path)
         self._set_precond_max_bytes: Any = None
         self._get_precond_max_bytes: Any = None
+        self.has_config_v2: bool = False
+        self.has_vertical_grid: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
         self._bind()
 
-    def _bind_optional(self, name: str, argtypes: list[Any], restype: Any) -> Any:
+    def _bind_optional(
+        self,
+        name: str,
+        argtypes: list[Any],
+        restype: Any,
+    ) -> bool:
+        """Bind an optional symbol if exported by the loaded library."""
         fn = getattr(self.lib, name, None)
         if fn is None:
-            return None
+            return False
         fn.argtypes = argtypes
         fn.restype = restype
-        return fn
+        return True
 
     def set_precond_max_bytes(self, handle: int, max_bytes: int) -> int:
         """Lazily bind and call ``openlbm_set_precond_max_bytes``.
@@ -239,17 +286,17 @@ class OpenLBMLib:
         validated = _validate_size_t(max_bytes, "max_bytes", min_value=0)
         fn = self._set_precond_max_bytes
         if fn is None:
-            fn = self._bind_optional(
+            if not self._bind_optional(
                 "openlbm_set_precond_max_bytes",
                 [ctypes.c_void_p, ctypes.c_size_t],
                 ctypes.c_int,
-            )
-            if fn is None:
+            ):
                 raise RuntimeError(
                     f"Loaded OpenLBM native library ({self.path}) does not export "
                     "'openlbm_set_precond_max_bytes'; rebuild or upgrade libopenlbm.so "
                     "to configure precond_max_bytes."
                 )
+            fn = getattr(self.lib, "openlbm_set_precond_max_bytes")
             self._set_precond_max_bytes = fn
         return int(fn(handle, validated))
 
@@ -257,16 +304,16 @@ class OpenLBMLib:
         """Lazily bind and call ``openlbm_get_precond_max_bytes``."""
         fn = self._get_precond_max_bytes
         if fn is None:
-            fn = self._bind_optional(
+            if not self._bind_optional(
                 "openlbm_get_precond_max_bytes",
                 [ctypes.c_void_p],
                 ctypes.c_size_t,
-            )
-            if fn is None:
+            ):
                 raise RuntimeError(
                     f"Loaded OpenLBM native library ({self.path}) does not export "
                     "'openlbm_get_precond_max_bytes'; rebuild or upgrade libopenlbm.so."
                 )
+            fn = getattr(self.lib, "openlbm_get_precond_max_bytes")
             self._get_precond_max_bytes = fn
         return int(fn(handle))
 
@@ -300,6 +347,7 @@ class OpenLBMLib:
         c_sz = ctypes.c_size_t
         c_cp = ctypes.c_char_p
         cfg_p = ctypes.POINTER(OpenLBMConfig)
+        cfg_v2_p = ctypes.POINTER(OpenLBMConfigV2)
         info_p = ctypes.POINTER(OpenLBMSolveInfo)
 
         # Lifecycle & metadata
@@ -308,6 +356,12 @@ class OpenLBMLib:
 
         lib.openlbm_create.argtypes = [cfg_p]
         lib.openlbm_create.restype = c_vp
+
+        has_default_v2 = self._bind_optional(
+            "openlbm_default_config_v2", [cfg_v2_p, c_sz, c_i, c_i], c_i
+        )
+        has_create_v2 = self._bind_optional("openlbm_create_v2", [cfg_v2_p], c_vp)
+        self.has_config_v2 = has_default_v2 and has_create_v2
 
         lib.openlbm_destroy.argtypes = [c_vp]
         lib.openlbm_destroy.restype = None
@@ -335,6 +389,10 @@ class OpenLBMLib:
 
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
+
+        self.has_vertical_grid = self._bind_optional(
+            "openlbm_get_vertical_grid", [c_vp, c_dp, c_dp, c_dp, c_dp], c_i
+        )
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i

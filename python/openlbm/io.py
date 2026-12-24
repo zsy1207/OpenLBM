@@ -10,8 +10,10 @@ from __future__ import annotations
 import importlib
 import operator
 import os
+import re
 import secrets
 import stat
+import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -174,6 +176,593 @@ _GRIB_SHORTNAME_TO_NAME: dict[str, str] = {
     "pres": "ps",
 }
 
+# Centralized case-insensitive alias tables (canonical name first, followed by
+# common CF-1.8 and reanalysis variable names).
+BASIC_STATE_ALIASES: dict[str, tuple[str, ...]] = {
+    "u": (
+        "u",
+        "ua",
+        "uwind",
+        "uwnd",
+        "u_wind",
+        "u_component_of_wind",
+        "eastward_wind",
+        "zonal_wind",
+    ),
+    "v": (
+        "v",
+        "va",
+        "vwind",
+        "vwnd",
+        "v_wind",
+        "v_component_of_wind",
+        "northward_wind",
+        "meridional_wind",
+    ),
+    "T": (
+        "T",
+        "ta",
+        "temp",
+        "temperature",
+        "air_temperature",
+    ),
+    "ps": (
+        "ps",
+        "sp",
+        "pres",
+        "psfc",
+        "surface_pressure",
+        "surface_air_pressure",
+    ),
+}
+
+FORCING_ALIASES: dict[str, tuple[str, ...]] = {
+    "forcing_vor": (
+        "forcing_vor",
+        "f_vor",
+        "vor_forcing",
+        "vorticity_forcing",
+        "vorticity_tendency",
+        "tendency_of_atmosphere_relative_vorticity",
+    ),
+    "forcing_div": (
+        "forcing_div",
+        "f_div",
+        "div_forcing",
+        "divergence_forcing",
+        "divergence_tendency",
+        "tendency_of_divergence_of_wind",
+    ),
+    "forcing_T": (
+        "forcing_T",
+        "heating",
+        "diabatic_heating",
+        "heating_rate",
+        "diabatic_heating_rate",
+        "f_t",
+        "t_forcing",
+        "temp_forcing",
+        "temperature_forcing",
+        "temperature_tendency",
+        "tendency_of_air_temperature",
+        "tendency_of_air_temperature_due_to_diabatic_heating",
+    ),
+    "forcing_ps": (
+        "forcing_ps",
+        "f_ps",
+        "ps_forcing",
+        "surface_pressure_forcing",
+        "surface_pressure_tendency",
+        "tendency_of_surface_air_pressure",
+    ),
+}
+
+# Short/ambiguous forcing aliases (such as ``q``/``Q``, which commonly denote
+# specific humidity in reanalysis datasets whose attributes may be stripped)
+# that require positive, unambiguous CF tendency ``standard_name`` and/or SI
+# tendency ``units`` matching the target role before resolving.
+METADATA_REQUIRED_FORCING_ALIASES: dict[str, tuple[str, ...]] = {
+    "forcing_T": ("q", "q1"),
+}
+
+_LEGACY_BARE_FORCING_NAMES: dict[str, str] = {
+    "t": "forcing_T",
+    "vor": "forcing_vor",
+    "div": "forcing_div",
+    "ps": "forcing_ps",
+}
+
+_STANDARD_NAME_TO_FIELD: dict[str, str] = {
+    meta["standard_name"].strip().lower(): name
+    for name, meta in FIELD_META.items()
+    if "standard_name" in meta
+}
+
+# Compatible CF-1.8 standard_name and SI unit specifications per canonical role.
+# When a variable carries CF ``standard_name`` and/or ``units`` attributes,
+# ``resolve_fields`` rejects matches whose metadata contradicts the target role
+# (e.g. specific humidity ``q`` in ``kg kg-1`` or state ``air_temperature`` in
+# ``K`` must never be inferred as a ``K s-1`` temperature tendency).
+_ROLE_CF_SPECS: dict[str, dict[str, Any]] = {
+    "u": {
+        "standard_names": frozenset({"eastward_wind"}),
+        "standard_name_prefixes": (),
+        "units": frozenset(
+            {
+                "m s-1",
+                "m/s",
+                "m s^-1",
+                "m sec-1",
+                "m/sec",
+                "meter s-1",
+                "meters s-1",
+                "metre s-1",
+                "metres s-1",
+                "meter/s",
+                "meters/s",
+                "metre/s",
+                "metres/s",
+            }
+        ),
+        "expected_units": "m s-1",
+    },
+    "v": {
+        "standard_names": frozenset({"northward_wind"}),
+        "standard_name_prefixes": (),
+        "units": frozenset(
+            {
+                "m s-1",
+                "m/s",
+                "m s^-1",
+                "m sec-1",
+                "m/sec",
+                "meter s-1",
+                "meters s-1",
+                "metre s-1",
+                "metres s-1",
+                "meter/s",
+                "meters/s",
+                "metre/s",
+                "metres/s",
+            }
+        ),
+        "expected_units": "m s-1",
+    },
+    "T": {
+        "standard_names": frozenset({"air_temperature"}),
+        "standard_name_prefixes": (),
+        "units": frozenset({"k", "kelvin", "kelvins", "degk"}),
+        "expected_units": "K",
+    },
+    "ps": {
+        "standard_names": frozenset({"surface_air_pressure"}),
+        "standard_name_prefixes": (),
+        "units": frozenset({"pa", "pascal", "pascals", "n m-2", "n/m2", "n m^-2"}),
+        "expected_units": "Pa",
+    },
+    "forcing_vor": {
+        "standard_names": frozenset(
+            {
+                "tendency_of_atmosphere_relative_vorticity",
+                "tendency_of_relative_vorticity",
+            }
+        ),
+        "standard_name_prefixes": (
+            "tendency_of_atmosphere_relative_vorticity_",
+            "tendency_of_relative_vorticity_",
+        ),
+        "units": frozenset(
+            {
+                "s-2",
+                "s^-2",
+                "1/s2",
+                "1/s^2",
+                "1 s-2",
+                "1 s^-2",
+                "sec-2",
+                "sec^-2",
+                "second-2",
+                "second^-2",
+            }
+        ),
+        "expected_units": "s-2",
+    },
+    "forcing_div": {
+        "standard_names": frozenset(
+            {
+                "tendency_of_divergence_of_wind",
+                "tendency_of_horizontal_divergence",
+            }
+        ),
+        "standard_name_prefixes": (
+            "tendency_of_divergence_of_wind_",
+            "tendency_of_horizontal_divergence_",
+        ),
+        "units": frozenset(
+            {
+                "s-2",
+                "s^-2",
+                "1/s2",
+                "1/s^2",
+                "1 s-2",
+                "1 s^-2",
+                "sec-2",
+                "sec^-2",
+                "second-2",
+                "second^-2",
+            }
+        ),
+        "expected_units": "s-2",
+    },
+    "forcing_T": {
+        "standard_names": frozenset(
+            {
+                "tendency_of_air_temperature",
+                "tendency_of_air_temperature_due_to_diabatic_heating",
+            }
+        ),
+        "standard_name_prefixes": ("tendency_of_air_temperature_",),
+        "units": frozenset(
+            {
+                "k s-1",
+                "k/s",
+                "k s^-1",
+                "k sec-1",
+                "k/sec",
+                "kelvin s-1",
+                "kelvin/s",
+                "kelvin s^-1",
+                "kelvins s-1",
+                "kelvins/s",
+                "degk s-1",
+                "degk/s",
+                "degk s^-1",
+            }
+        ),
+        "expected_units": "K s-1",
+    },
+    "forcing_ps": {
+        "standard_names": frozenset({"tendency_of_surface_air_pressure"}),
+        "standard_name_prefixes": ("tendency_of_surface_air_pressure_",),
+        "units": frozenset(
+            {
+                "pa s-1",
+                "pa/s",
+                "pa s^-1",
+                "pa sec-1",
+                "pa/sec",
+                "pascal s-1",
+                "pascal/s",
+                "pascals s-1",
+                "pascals/s",
+            }
+        ),
+        "expected_units": "Pa s-1",
+    },
+}
+
+
+def _decode_str_attr(value: Any) -> str | None:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        s = value.strip()
+        return s if s else None
+    return None
+
+
+def _normalize_unit(raw: str) -> str:
+    """Normalize whitespace and common UDUNITS separator/exponent variants."""
+    s = re.sub(r"\s+", " ", raw.strip())
+    s = re.sub(r"\s*/\s*", "/", s)
+    s = re.sub(r"\s*\*\*\s*", "^", s)
+    s = re.sub(r"\s*\^\s*", "^", s)
+    s = re.sub(r"\s*\*\s*", " ", s)
+    s = s.replace(".", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.lower()
+
+
+def _matches_role_standard_name(role: str, std_key: str) -> bool:
+    spec = _ROLE_CF_SPECS.get(role)
+    if spec is None:
+        return False
+    if std_key in spec["standard_names"]:
+        return True
+    return any(std_key.startswith(prefix) for prefix in spec["standard_name_prefixes"])
+
+
+_GRID_RELATIVE_WIND_STANDARD_NAMES: dict[str, tuple[str, str]] = {
+    "x_wind": ("u", "eastward_wind"),
+    "y_wind": ("v", "northward_wind"),
+}
+
+
+def _grid_relative_wind_reason(std_key: str) -> str:
+    """Return a rotate/regrid diagnostic for grid-relative CF wind standard_names."""
+    role, geo_std = _GRID_RELATIVE_WIND_STANDARD_NAMES[std_key]
+    return (
+        f"grid-relative CF wind '{std_key}' is defined along the grid axis and can "
+        f"differ from geographic '{geo_std}' ({role}) on rotated or projected grids; "
+        f"rotate wind vectors to geographic 'eastward_wind'/'northward_wind' and "
+        f"regrid onto a regular geographic lat/lon grid before loading into OpenLBM"
+    )
+
+
+def _cf_metadata_incompatibility_reason(
+    role: str, attrs: Mapping[str, Any] | None
+) -> str | None:
+    """Return a diagnostic message if CF metadata contradicts ``role``, else ``None``."""
+    if not attrs:
+        return None
+    spec = _ROLE_CF_SPECS.get(role)
+    if spec is None:
+        return None
+
+    issues: list[str] = []
+    raw_std = _decode_str_attr(attrs.get("standard_name"))
+    if raw_std is not None and not _matches_role_standard_name(role, raw_std.lower()):
+        std_key = raw_std.lower()
+        if std_key in _GRID_RELATIVE_WIND_STANDARD_NAMES:
+            issues.append(_grid_relative_wind_reason(std_key))
+        else:
+            issues.append(f"standard_name={raw_std!r}")
+
+    raw_units = _decode_str_attr(attrs.get("units"))
+    if raw_units is not None and _normalize_unit(raw_units) not in spec["units"]:
+        issues.append(f"units={raw_units!r} (expected {spec['expected_units']!r})")
+
+    if not issues:
+        return None
+    return f"incompatible CF metadata for role '{role}': {', '.join(issues)}"
+
+
+def _has_positive_cf_metadata(role: str, attrs: Mapping[str, Any] | None) -> bool:
+    """Return True if ``attrs`` provides positive CF ``standard_name`` or SI ``units`` for ``role``."""
+    if not attrs:
+        return False
+    spec = _ROLE_CF_SPECS.get(role)
+    if spec is None:
+        return False
+
+    raw_std = _decode_str_attr(attrs.get("standard_name"))
+    if raw_std is not None and _matches_role_standard_name(role, raw_std.lower()):
+        return True
+
+    raw_units = _decode_str_attr(attrs.get("units"))
+    if raw_units is not None and _normalize_unit(raw_units) in spec["units"]:
+        return True
+
+    return False
+
+
+def _format_accepted_aliases(alias_table: Mapping[str, tuple[str, ...]]) -> str:
+    lines = [
+        f"  {role}: {', '.join(aliases)}"
+        for role, aliases in alias_table.items()
+    ]
+    return "\n".join(lines)
+
+
+def resolve_fields(
+    fields: Mapping[str, Any],
+    alias_table: Mapping[str, tuple[str, ...]],
+    *,
+    var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    metadata_required_aliases: Mapping[str, tuple[str, ...]] | None = None,
+    kind: str = "field",
+    allow_empty: bool = False,
+    stacklevel: int = 2,
+) -> dict[str, str | None]:
+    """Resolve input variable names to canonical roles using aliases and CF metadata.
+
+    Precedence for matching a variable:
+    1. Exact canonical role name.
+    2. Case-insensitive canonical role name.
+    3. Case-insensitive alias in ``alias_table``.
+    4. Case-insensitive alias in ``metadata_required_aliases``, accepted ONLY
+       when the variable carries positive, unambiguous CF ``standard_name``
+       and/or SI ``units`` matching the target role (e.g. ``q``/``Q`` requires
+       temperature-tendency metadata or ``K s-1`` units so metadata-free
+       reanalysis specific humidity is never coerced into ``forcing_T``).
+    5. CF ``standard_name`` attribute matched against ``FIELD_META`` (and mapped
+       into ``alias_table``), directly against ``alias_table``, or against
+       role-specific CF ``standard_name`` specifications.
+
+    Whenever a variable carries CF ``standard_name`` and/or ``units`` attributes,
+    they are validated against the matched role's physical quantity and SI units.
+    Variables with incompatible CF metadata (such as specific humidity ``q`` in
+    ``kg kg-1`` or state ``air_temperature`` in ``K`` passed to a forcing reader)
+    are rejected rather than silently coerced into the wrong physical quantity.
+
+    Raises ``ValueError`` if multiple variables match the same canonical role or
+    if zero variables match while ``allow_empty`` is ``False``. Emits a
+    ``UserWarning`` if at least one variable matches alongside unrecognized
+    extra data variables.
+    """
+    canonical_exact: dict[str, str] = {role: role for role in alias_table}
+    canonical_lower: dict[str, str] = {role.lower(): role for role in alias_table}
+    alias_lower: dict[str, str] = {}
+    for role, aliases in alias_table.items():
+        for alias in aliases:
+            alias_lower.setdefault(alias.lower(), role)
+
+    meta_req_lower: dict[str, str] = {}
+    if metadata_required_aliases:
+        for role, aliases in metadata_required_aliases.items():
+            if role in alias_table:
+                for alias in aliases:
+                    meta_req_lower.setdefault(alias.lower(), role)
+
+    matches_by_role: dict[str, list[str]] = {role: [] for role in alias_table}
+    unrecognized: list[str] = []
+    rejected_metadata: dict[str, str] = {}
+    grid_relative_rejected: dict[str, tuple[str, str]] = {}
+
+    for var_name in fields:
+        attrs = var_attrs.get(var_name) if var_attrs else None
+        raw_std = _decode_str_attr(attrs.get("standard_name")) if attrs is not None else None
+        std_key = raw_std.lower() if raw_std is not None else None
+        role: str | None = None
+        requires_positive_metadata = False
+
+        if var_name in canonical_exact:
+            role = canonical_exact[var_name]
+        elif var_name.lower() in canonical_lower:
+            role = canonical_lower[var_name.lower()]
+        elif var_name.lower() in alias_lower:
+            role = alias_lower[var_name.lower()]
+        elif var_name.lower() in meta_req_lower:
+            role = meta_req_lower[var_name.lower()]
+            requires_positive_metadata = True
+        elif std_key is not None:
+            meta_field = _STANDARD_NAME_TO_FIELD.get(std_key)
+            if meta_field is not None:
+                role = (
+                    canonical_exact.get(meta_field)
+                    or canonical_lower.get(meta_field.lower())
+                    or alias_lower.get(meta_field.lower())
+                )
+            if role is None:
+                role = alias_lower.get(std_key)
+            if role is None:
+                for candidate_role in alias_table:
+                    if _matches_role_standard_name(candidate_role, std_key):
+                        role = candidate_role
+                        break
+
+        if role is not None:
+            incompat = _cf_metadata_incompatibility_reason(role, attrs)
+            if incompat is not None:
+                rejected_metadata[var_name] = incompat
+                if std_key in _GRID_RELATIVE_WIND_STANDARD_NAMES:
+                    target_role, _ = _GRID_RELATIVE_WIND_STANDARD_NAMES[std_key]
+                    if target_role in alias_table:
+                        grid_relative_rejected[var_name] = (target_role, incompat)
+                unrecognized.append(var_name)
+            elif requires_positive_metadata and not _has_positive_cf_metadata(role, attrs):
+                spec = _ROLE_CF_SPECS.get(role)
+                expected_units = spec["expected_units"] if spec else "expected SI units"
+                rejected_metadata[var_name] = (
+                    f"ambiguous alias for role '{role}' requires explicit CF tendency "
+                    f"standard_name or SI units ({expected_units!r})"
+                )
+                unrecognized.append(var_name)
+            else:
+                matches_by_role[role].append(var_name)
+        else:
+            grid_rel_key: str | None = None
+            if std_key in _GRID_RELATIVE_WIND_STANDARD_NAMES:
+                grid_rel_key = std_key
+            elif var_name.lower() in _GRID_RELATIVE_WIND_STANDARD_NAMES:
+                grid_rel_key = var_name.lower()
+            if grid_rel_key is not None:
+                target_role, _ = _GRID_RELATIVE_WIND_STANDARD_NAMES[grid_rel_key]
+                if target_role in alias_table:
+                    reason = _grid_relative_wind_reason(grid_rel_key)
+                    rejected_metadata[var_name] = reason
+                    grid_relative_rejected[var_name] = (target_role, reason)
+            unrecognized.append(var_name)
+
+    found_vars = list(fields.keys())
+    found_display = repr(found_vars) if found_vars else "<none>"
+    accepted_text = _format_accepted_aliases(alias_table)
+
+    ambiguous = {r: vs for r, vs in matches_by_role.items() if len(vs) > 1}
+    if ambiguous:
+        details = "; ".join(f"role '{r}' matched {vs}" for r, vs in ambiguous.items())
+        raise ValueError(
+            f"Ambiguous {kind} variables: {details} "
+            f"(variables in input: {found_display}).\n"
+            f"Accepted names (case-insensitive, or matching CF standard_name):\n"
+            f"{accepted_text}"
+        )
+
+    resolved: dict[str, str | None] = {
+        role: (vs[0] if vs else None) for role, vs in matches_by_role.items()
+    }
+    matched = {role: name for role, name in resolved.items() if name is not None}
+
+    blocking_grid_relative = {
+        v: reason
+        for v, (target_role, reason) in grid_relative_rejected.items()
+        if resolved.get(target_role) is None
+    }
+    if blocking_grid_relative and not allow_empty:
+        rej_lines = "\n".join(
+            f"  {v}: {reason}" for v, reason in blocking_grid_relative.items()
+        )
+        raise ValueError(
+            f"Grid-relative wind variable(s) cannot be mapped unconditionally to "
+            f"geographic {kind} u/v (variables in input: {found_display}):\n"
+            f"{rej_lines}\n"
+            f"Accepted names (case-insensitive, or matching CF standard_name):\n"
+            f"{accepted_text}"
+        )
+
+    if not matched:
+        if not allow_empty:
+            rejected_block = ""
+            if rejected_metadata:
+                rej_lines = "\n".join(
+                    f"  {v}: {reason}" for v, reason in rejected_metadata.items()
+                )
+                rejected_block = (
+                    f"\nRejected variables due to missing or incompatible CF metadata:\n"
+                    f"{rej_lines}"
+                )
+            migration_block = ""
+            if kind == "forcing":
+                legacy_hits = [
+                    f"{v!r} -> {_LEGACY_BARE_FORCING_NAMES[v.lower()]!r}"
+                    for v in unrecognized
+                    if v.lower() in _LEGACY_BARE_FORCING_NAMES
+                ]
+                if legacy_hits:
+                    migration_block = (
+                        f"\nMigration note: bare state names are no longer accepted "
+                        f"implicitly as forcings ({', '.join(legacy_hits)}). "
+                        f"Rename variables to 'forcing_*' or attach explicit CF "
+                        f"tendency standard_name and SI tendency units."
+                    )
+            meta_req_block = ""
+            if metadata_required_aliases:
+                meta_lines = "\n".join(
+                    f"  {role}: {', '.join(aliases)} "
+                    f"(requires CF tendency standard_name or SI units "
+                    f"{_ROLE_CF_SPECS[role]['expected_units']!r})"
+                    for role, aliases in metadata_required_aliases.items()
+                    if role in alias_table and role in _ROLE_CF_SPECS
+                )
+                if meta_lines:
+                    meta_req_block = (
+                        f"\nMetadata-gated aliases (only accepted with unambiguous CF metadata/units):\n"
+                        f"{meta_lines}"
+                    )
+            raise ValueError(
+                f"No recognized {kind} variables found "
+                f"(variables in input: {found_display})."
+                f"{rejected_block}"
+                f"{migration_block}\n"
+                f"Accepted names (case-insensitive, or matching CF standard_name):\n"
+                f"{accepted_text}"
+                f"{meta_req_block}\n"
+                f"Pass allow_empty=True to allow empty {kind} inputs."
+            )
+        return resolved
+
+    if unrecognized:
+        matched_summary = ", ".join(f"{r}='{n}'" for r, n in matched.items())
+        warnings.warn(
+            f"Ignoring unrecognized {kind} variable(s): {unrecognized}. "
+            f"Matched {kind} role(s): {matched_summary}.",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+
+    return resolved
+
+
 GRIB_SUFFIXES = frozenset({".grib", ".grib2", ".grb", ".grb2"})
 
 _GRIB2_MIN_SCALE_FACTOR = -300
@@ -185,6 +774,11 @@ _COORD_META: dict[str, dict[str, str]] = {
         "standard_name": "atmosphere_sigma_coordinate",
         "units": "1",
         "axis": "Z",
+        "positive": "down",
+    },
+    "sigma_half": {
+        "long_name": "sigma half-level interface",
+        "units": "1",
         "positive": "down",
     },
     "lat": {
@@ -211,7 +805,7 @@ _COORD_ALIASES: dict[str, tuple[str, ...]] = {
 
 _ALL_COORD_NAMES = {
     alias for aliases in _COORD_ALIASES.values() for alias in aliases
-} | {"time"}
+} | {"sigma_half", "time"}
 
 
 def is_grib_path(path: str | Path) -> bool:
@@ -260,11 +854,23 @@ def _sanitize_nc_attr(value: Any) -> Any:
     return value
 
 
+def _validate_1d_coord_shape(shape: tuple[int, ...], name: str) -> None:
+    """Validate that a coordinate shape is 1D without materializing lazy arrays."""
+    if len(shape) != 1:
+        if len(shape) >= 2 and name.lower() in ("lat", "latitude", "lon", "longitude"):
+            raise ValueError(
+                f"Coordinate '{name}' must be 1D, got shape {shape}. "
+                f"2D/curvilinear or rotated/projected grids are not directly supported; "
+                f"regrid fields onto a regular 1D geographic lat/lon grid (and rotate "
+                f"any grid-relative winds to geographic eastward_wind/northward_wind) first."
+            )
+        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {shape}")
+
+
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray:
     """Validate that a coordinate array is 1D and return it as float64."""
     a = np.asarray(arr, dtype=np.float64)
-    if a.ndim != 1:
-        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {a.shape}")
+    _validate_1d_coord_shape(a.shape, name)
     return a
 
 
@@ -273,12 +879,24 @@ def _validate_and_infer_dims(
     sigma: np.ndarray | None,
     lat: np.ndarray | None,
     lon: np.ndarray | None,
+    sigma_half: np.ndarray | None = None,
 ) -> tuple[int | None, int, int]:
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
     nlev: int | None = None
     if sigma is not None:
         sigma_arr = _validate_1d_coord(sigma, "sigma")
         nlev = int(sigma_arr.shape[0])
+
+    sigma_half_len: int | None = None
+    if sigma_half is not None:
+        sh_arr = np.asarray(sigma_half, dtype=np.float64)
+        if sh_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'sigma_half' must be 1D, got shape {sh_arr.shape}")
+        sigma_half_len = int(sh_arr.shape[0])
+        if sigma_half_len < 2:
+            raise ValueError(
+                f"Coordinate 'sigma_half' must have length >= 2, got {sigma_half_len}"
+            )
 
     nlat: int | None = None
     if lat is not None:
@@ -320,6 +938,10 @@ def _validate_and_infer_dims(
         )
     if nlev is not None and nlev <= 0:
         raise ValueError(f"Vertical grid dimension must be positive, got nlev={nlev}")
+    if sigma_half_len is not None and nlev is not None and sigma_half_len != nlev + 1:
+        raise ValueError(
+            f"Coordinate 'sigma_half' has length {sigma_half_len}, expected nlev + 1 = {nlev + 1}"
+        )
     return nlev, nlat, nlon
 
 
@@ -402,6 +1024,7 @@ def write_netcdf(
     fields: Mapping[str, np.ndarray],
     *,
     sigma: np.ndarray | None = None,
+    sigma_half: np.ndarray | None = None,
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
@@ -416,6 +1039,8 @@ def write_netcdf(
         Dictionary of 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
     sigma : np.ndarray, optional
         1D vertical sigma coordinates of shape ``(nlev,)``.
+    sigma_half : np.ndarray, optional
+        1D vertical half-level sigma interfaces of shape ``(nlev + 1,)``.
     lat : np.ndarray, optional
         1D latitude coordinates in degrees of shape ``(nlat,)``.
     lon : np.ndarray, optional
@@ -429,8 +1054,11 @@ def write_netcdf(
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
+    nlev, nlat, nlon = _validate_and_infer_dims(
+        fields, sigma, lat, lon, sigma_half=sigma_half
+    )
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
+    sh_arr = np.asarray(sigma_half, dtype=np.float64) if sigma_half is not None else None
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
         with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
@@ -441,7 +1069,12 @@ def write_netcdf(
                     if v is not None:
                         ds.setncattr(k, _sanitize_nc_attr(v))
 
-            for cname, cvals in (("sigma", sig_arr), ("lat", lat_arr), ("lon", lon_arr)):
+            for cname, cvals in (
+                ("sigma", sig_arr),
+                ("sigma_half", sh_arr),
+                ("lat", lat_arr),
+                ("lon", lon_arr),
+            ):
                 if cvals is None:
                     continue
                 ds.createDimension(cname, len(cvals))
@@ -486,7 +1119,9 @@ def read_netcdf(
     limit_bytes = _validate_max_bytes(max_bytes)
     in_path = Path(path)
     fields: dict[str, np.ndarray] = {}
+    var_attrs: dict[str, dict[str, Any]] = {}
     sigma: np.ndarray | None = None
+    sigma_half: np.ndarray | None = None
     lat: np.ndarray | None = None
     lon: np.ndarray | None = None
     attrs: dict[str, Any] = {}
@@ -512,6 +1147,9 @@ def read_netcdf(
         sigma, lat, lon = _extract_coord_aliases(
             ds.variables, lambda v: v[:], before_extract=_check_var_budget
         )
+        if "sigma_half" in ds.variables:
+            _check_var_budget("sigma_half", ds.variables["sigma_half"])
+            sigma_half = _unmask_float64(ds.variables["sigma_half"][:])
 
         for name, var in ds.variables.items():
             if name in _ALL_COORD_NAMES:
@@ -519,13 +1157,16 @@ def read_netcdf(
             _check_var_budget(name, var)
             arr = _unmask_float64(var[:])
             fields[name] = _squeeze_singleton_time(arr, var.dimensions)
+            var_attrs[name] = {attr_name: var.getncattr(attr_name) for attr_name in var.ncattrs()}
 
     return {
         "fields": fields,
         "sigma": sigma,
+        "sigma_half": sigma_half,
         "lat": lat,
         "lon": lon,
         "attrs": attrs,
+        "var_attrs": var_attrs,
     }
 
 
@@ -533,6 +1174,7 @@ def to_xarray(
     fields: Mapping[str, np.ndarray],
     *,
     sigma: np.ndarray | None = None,
+    sigma_half: np.ndarray | None = None,
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
@@ -541,10 +1183,15 @@ def to_xarray(
     if xr is None:
         raise ImportError("xarray is required for to_xarray()")
 
-    _validate_and_infer_dims(fields, sigma, lat, lon)
+    _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
 
     coords: dict[str, Any] = {}
-    for cname, cvals in (("sigma", sigma), ("lat", lat), ("lon", lon)):
+    for cname, cvals in (
+        ("sigma", sigma),
+        ("sigma_half", sigma_half),
+        ("lat", lat),
+        ("lon", lon),
+    ):
         if cvals is not None:
             coords[cname] = (
                 cname,
@@ -590,7 +1237,17 @@ def from_xarray(
                 coord_specs[key] = (cname, ds.coords[cname])
                 break
 
-    data_var_items = [(str(name), da) for name, da in ds.data_vars.items()]
+    sigma_half_da: Any = None
+    if "sigma_half" in ds.coords:
+        sigma_half_da = ds.coords["sigma_half"]
+    elif "sigma_half" in ds.data_vars:
+        sigma_half_da = ds.data_vars["sigma_half"]
+
+    data_var_items = [
+        (str(name), da)
+        for name, da in ds.data_vars.items()
+        if str(name) != "sigma_half"
+    ]
 
     # Validate individual and cumulative uncompressed float64 byte sizes from
     # shape metadata BEFORE materializing any lazy DataArray.values.
@@ -613,15 +1270,21 @@ def from_xarray(
         if key in coord_specs:
             cname, cda = coord_specs[key]
             cshape = tuple(int(d) for d in getattr(cda, "shape", ()))
-            if len(cshape) != 1:
-                raise ValueError(f"Coordinate '{cname}' must be 1D, got shape {cshape}")
+            _validate_1d_coord_shape(cshape, cname)
             _check_da_budget(cname, cda)
+    if sigma_half_da is not None:
+        _check_da_budget("sigma_half", sigma_half_da)
     for name, da in data_var_items:
         _check_da_budget(name, da)
 
     sigma = (
         _validate_1d_coord(_unmask_float64(coord_specs["sigma"][1].values), coord_specs["sigma"][0])
         if "sigma" in coord_specs
+        else None
+    )
+    sigma_half: np.ndarray | None = (
+        _unmask_float64(sigma_half_da.values)
+        if sigma_half_da is not None
         else None
     )
     lat = (
@@ -636,16 +1299,20 @@ def from_xarray(
     )
 
     fields: dict[str, np.ndarray] = {}
+    var_attrs: dict[str, dict[str, Any]] = {}
     for name, da in data_var_items:
         arr = _unmask_float64(da.values)
         fields[name] = _squeeze_singleton_time(arr, getattr(da, "dims", ()))
+        var_attrs[name] = dict(getattr(da, "attrs", {}))
 
     return {
         "fields": fields,
         "sigma": sigma,
+        "sigma_half": sigma_half,
         "lat": lat,
         "lon": lon,
         "attrs": dict(ds.attrs),
+        "var_attrs": var_attrs,
     }
 
 
@@ -968,6 +1635,12 @@ def write_grib(
     bits_per_value: int = 24,
 ) -> Path:
     """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
+
+    Note that GRIB2 encodes full-level ``sigma`` coordinates only and does not
+    store ``sigma_half`` interfaces or ``vertical_scheme`` metadata. Use
+    :func:`write_netcdf` or :func:`to_xarray` for lossless vertical-grid
+    round-trips, or pass ``vertical_scheme`` / ``sigma_half`` explicitly when
+    loading via :meth:`DryLBM.from_grib`.
 
     Parameters
     ----------
@@ -1340,4 +2013,5 @@ def read_grib(
         "lat": lat_out,
         "lon": lon_out,
         "attrs": {"format": "GRIB2"},
+        "var_attrs": {},
     }
