@@ -116,7 +116,6 @@ _GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
     "pres": "ps",
 }
 
-_CODES_MISSING_LONG = 2147483647
 _GRIB2_MIN_SCALE_FACTOR = -300
 _GRIB2_MAX_SCALE_FACTOR = 300
 
@@ -575,6 +574,9 @@ class _EccodesLib:
         self.lib.codes_get_long.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_long)]
         self.lib.codes_get_long.restype = c_int
 
+        self.lib.codes_is_missing.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_int)]
+        self.lib.codes_is_missing.restype = c_int
+
         self.lib.codes_get_double.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_double)]
         self.lib.codes_get_double.restype = c_int
 
@@ -661,6 +663,15 @@ class _EccodesLib:
                 f"eccodes codes_get_long('{key}') failed: {self._err_str(err)}"
             )
         return int(val.value)
+
+    def is_missing(self, h: int, key: str) -> bool:
+        err = ctypes.c_int(0)
+        res = self.lib.codes_is_missing(h, key.encode("ascii"), ctypes.byref(err))
+        if err.value != 0:
+            raise RuntimeError(
+                f"eccodes codes_is_missing('{key}') failed: {self._err_str(err.value)}"
+            )
+        return bool(res)
 
     def get_double(self, h: int, key: str) -> float:
         val = ctypes.c_double()
@@ -905,14 +916,13 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
                     sname = ec.get_string(h, "shortName").strip().lower()
                     name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
 
+                if ec.is_missing(h, "Ni") or ec.is_missing(h, "Nj"):
+                    raise ValueError(
+                        f"GRIB message '{name}' has invalid grid dimensions (missing Ni or Nj)"
+                    )
                 ni = ec.get_long(h, "Ni")
                 nj = ec.get_long(h, "Nj")
-                if (
-                    ni <= 0
-                    or nj <= 0
-                    or ni == _CODES_MISSING_LONG
-                    or nj == _CODES_MISSING_LONG
-                ):
+                if ni <= 0 or nj <= 0:
                     raise ValueError(
                         f"GRIB message '{name}' has invalid grid dimensions Ni={ni}, Nj={nj}"
                     )
@@ -959,14 +969,16 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
                 if edition == 2:
                     surf_type = ec.get_long(h, "typeOfFirstFixedSurface")
                     if surf_type == 104:  # sigma level
-                        sf = ec.get_long(h, "scaleFactorOfFirstFixedSurface")
-                        sv = ec.get_long(h, "scaledValueOfFirstFixedSurface")
-                        if sf == _CODES_MISSING_LONG or sv == _CODES_MISSING_LONG:
+                        if (
+                            ec.is_missing(h, "scaleFactorOfFirstFixedSurface")
+                            or ec.is_missing(h, "scaledValueOfFirstFixedSurface")
+                        ):
                             raise ValueError(
                                 f"GRIB2 message '{name}' has missing sigma level metadata "
-                                f"(scaleFactorOfFirstFixedSurface={sf}, "
-                                f"scaledValueOfFirstFixedSurface={sv})"
+                                f"(scaleFactorOfFirstFixedSurface or scaledValueOfFirstFixedSurface)"
                             )
+                        sf = ec.get_long(h, "scaleFactorOfFirstFixedSurface")
+                        sv = ec.get_long(h, "scaledValueOfFirstFixedSurface")
                         if not (_GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR):
                             raise ValueError(
                                 f"GRIB2 message '{name}' has out-of-range "
