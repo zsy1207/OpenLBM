@@ -544,6 +544,149 @@ def test_schur_preconditioner_equilibrated_blocks() -> None:
         assert sparse_res < 1e-8, f"3D sparse (m=1,n=1) true residual too high: {sparse_res:.3e}"
 
 
+def test_schur_preconditioner_omp_thread_limit_below_requested(tmp_path: Path) -> None:
+    """Subprocess regression: OMP_THREAD_LIMIT < OMP_NUM_THREADS must assemble all m blocks with strict parity.
+
+    Covers both:
+      1. T7L4 non-resting zonal jet (35 m/s) with m=n=2 temperature forcing (skipped if cyclic stride
+         uses requested nthreads_asm=4 instead of actual omp_get_num_threads()=1 or 2).
+      2. T23L4 non-resting zonal jet (35 m/s) at the actual default paired-Schur seam (n_schur=20),
+         forcing m=2 across n=19..22 (seam) and m=22 (pure paired BTD tail, m > n_schur).
+    """
+    tests_dir = str(Path(__file__).resolve().parent)
+    worker_script = r"""
+import sys
+from pathlib import Path
+import numpy as np
+
+sys.path.insert(0, sys.argv[1])
+out_dir = Path(sys.argv[2])
+
+from conftest import make_zonal_basic_state
+from openlbm import DryLBM, SolverType
+
+
+def real_idx_table(T: int) -> list[int]:
+    m_real_off = [0] * (T + 2)
+    off = T + 1
+    for m in range(1, T + 1):
+        m_real_off[m] = off
+        off += 2 * (T - m + 1)
+    return m_real_off
+
+
+# Case 1: T7L4 non-resting zonal jet (35 m/s), m=n=2 temperature forcing
+with DryLBM(truncation=7, nlev=4) as model:
+    bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=35.0)
+    model.set_basic_state(**bs)
+    T = model.truncation
+    m2_n2_re = 3 * T + 1
+    f_m2 = np.zeros(model.state_size, dtype=np.float64)
+    f_m2[2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + m2_n2_re] = 1e-5
+
+    x_m2, info_m2 = model.solve_steady_spec(
+        f_m2, tol=1e-11, max_iter=200, restart=40, solver=SolverType.GMRES
+    )
+    assert info_m2.converged, f"T7L4 m=2 solve failed: {info_m2}"
+    assert info_m2.iterations >= 1
+    assert np.all(np.isfinite(x_m2)), f"Non-finite entries in T7L4 m=2 solution: {int(np.sum(~np.isfinite(x_m2)))}"
+    Lz_m2 = model.apply_operator(x_m2)
+    assert np.all(np.isfinite(Lz_m2)), f"Non-finite entries in L(x) for T7L4 m=2"
+    res_m2 = float(np.linalg.norm(Lz_m2 + f_m2) / np.linalg.norm(f_m2))
+    assert res_m2 < 1e-10, f"T7L4 m=2 true residual too high: {res_m2:.3e}"
+
+    # Verify m=2 block is active and no leakage into other m blocks
+    m2_start = 3 * T + 1
+    m2_end = m2_start + 2 * (T - 1)
+    x_fields = x_m2.reshape(3 * model.nlev + 1, model.nmodes)
+    m2_norm = float(np.linalg.norm(x_fields[:, m2_start:m2_end]))
+    assert m2_norm > 0.0
+    other_max = float(
+        max(
+            np.max(np.abs(x_fields[:, :m2_start])),
+            np.max(np.abs(x_fields[:, m2_end:])),
+        )
+    )
+    assert other_max <= 1e-13 * m2_norm, f"Unexpected cross-m leakage in T7L4 m=2: {other_max:.3e}"
+    np.save(out_dir / "x_m2.npy", x_m2)
+
+# Case 2: T23L4 non-resting zonal jet (35 m/s) at actual default paired-Schur seam (n_schur=20)
+with DryLBM(truncation=23, nlev=4) as model:
+    bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=35.0)
+    model.set_basic_state(**bs)
+    T = model.truncation
+    K = model.nlev
+    nmodes = model.nmodes
+    m_off = real_idx_table(T)
+    f_seam = np.zeros(model.state_size, dtype=np.float64)
+
+    # Force m=2 across the actual n_schur=20 seam (n=19, 20 in exact Schur; n=21, 22 in paired BTD)
+    for idx_n, n in enumerate((19, 20, 21, 22)):
+        ri = m_off[2] + 2 * (n - 2)
+        f_seam[(2 * K + (K // 2)) * nmodes + ri] = 1e-5 * (1.0 + 0.1 * idx_n)
+        f_seam[(2 * K + (K // 2)) * nmodes + ri + 1] = -0.5e-5 * (1.0 + 0.05 * idx_n)
+
+    # Force m=22 (pure paired BTD tail, m > n_schur=20, also m % 4 == 2)
+    for idx_n, n in enumerate((22, 23)):
+        ri = m_off[22] + 2 * (n - 22)
+        f_seam[(2 * K + (K // 2)) * nmodes + ri] = 0.8e-5 * (1.0 + 0.1 * idx_n)
+        f_seam[(2 * K + (K // 2)) * nmodes + ri + 1] = 0.4e-5 * (1.0 - 0.1 * idx_n)
+
+    x_seam, info_seam = model.solve_steady_spec(
+        f_seam, tol=1e-11, max_iter=200, restart=40, solver=SolverType.GMRES
+    )
+    assert info_seam.converged, f"T23L4 paired-Schur seam solve failed: {info_seam}"
+    assert info_seam.iterations >= 1
+    assert np.all(np.isfinite(x_seam)), f"Non-finite entries in T23L4 seam solution: {int(np.sum(~np.isfinite(x_seam)))}"
+    Lz_seam = model.apply_operator(x_seam)
+    assert np.all(np.isfinite(Lz_seam)), "Non-finite entries in L(x) for T23L4 seam"
+    res_seam = float(np.linalg.norm(Lz_seam + f_seam) / np.linalg.norm(f_seam))
+    assert res_seam < 1e-10, f"T23L4 paired-Schur seam true residual too high: {res_seam:.3e}"
+    np.save(out_dir / "x_seam.npy", x_seam)
+"""
+
+    def run_case(tag: str, omp_num_threads: int, omp_thread_limit: int) -> tuple[np.ndarray, np.ndarray]:
+        case_dir = tmp_path / tag
+        case_dir.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env.pop("OPENLBM_SCHUR_CUTOFF", None)
+        env["OMP_NUM_THREADS"] = str(omp_num_threads)
+        env["OMP_THREAD_LIMIT"] = str(omp_thread_limit)
+        proc = subprocess.run(
+            [sys.executable, "-c", worker_script, tests_dir, str(case_dir)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            f"Subprocess {tag} (OMP_NUM_THREADS={omp_num_threads}, OMP_THREAD_LIMIT={omp_thread_limit}) failed:\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+        return np.load(case_dir / "x_m2.npy"), np.load(case_dir / "x_seam.npy")
+
+    x_m2_ref, x_seam_ref = run_case("ref_1_1", omp_num_threads=1, omp_thread_limit=1)
+    assert np.all(np.isfinite(x_m2_ref)) and np.linalg.norm(x_m2_ref) > 0.0
+    assert np.all(np.isfinite(x_seam_ref)) and np.linalg.norm(x_seam_ref) > 0.0
+
+    for tag, req, lim in (("cap_4_1", 4, 1), ("cap_4_2", 4, 2)):
+        x_m2, x_seam = run_case(tag, omp_num_threads=req, omp_thread_limit=lim)
+        assert np.all(np.isfinite(x_m2))
+        assert np.all(np.isfinite(x_seam))
+
+        m2_rel_diff = float(np.linalg.norm(x_m2 - x_m2_ref) / np.linalg.norm(x_m2_ref))
+        assert m2_rel_diff < 1e-11, (
+            f"{tag} (OMP_NUM_THREADS={req}, OMP_THREAD_LIMIT={lim}) T7L4 m=2 parity diff: {m2_rel_diff:.3e}"
+        )
+        np.testing.assert_allclose(x_m2, x_m2_ref, rtol=1e-11, atol=1e-13)
+
+        seam_rel_diff = float(np.linalg.norm(x_seam - x_seam_ref) / np.linalg.norm(x_seam_ref))
+        assert seam_rel_diff < 1e-11, (
+            f"{tag} (OMP_NUM_THREADS={req}, OMP_THREAD_LIMIT={lim}) T23L4 paired-Schur seam parity diff: "
+            f"{seam_rel_diff:.3e}"
+        )
+        np.testing.assert_allclose(x_seam, x_seam_ref, rtol=1e-11, atol=1e-13)
+
+
 @pytest.mark.skipif(
     os.environ.get("OPENLBM_RUN_BENCHMARKS") != "1",
     reason="opt-in T42L20 3D timing benchmark; set OPENLBM_RUN_BENCHMARKS=1 to run",

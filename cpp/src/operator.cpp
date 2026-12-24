@@ -1961,6 +1961,7 @@ void LinearOperator::build_coriolis_preconditioner() {
         {
             SpectralTransform::ScopedWorkerScratch worker_scratch(asm_scratch_lease);
             const int tid = (nthreads_asm > 1) ? omp_tid() : 0;
+            const int actual_threads = (nthreads_asm > 1) ? omp_num_threads() : 1;
             auto& sc = asm_scratch[static_cast<std::size_t>(tid)];
             auto& M_om = sc.M_om;
             auto& M_be = sc.M_be;
@@ -1980,9 +1981,11 @@ void LinearOperator::build_coriolis_preconditioner() {
             cdouble* Smat_d = sc.Smat_d.data();
             double* col_max = sc.col_max.data();
 
-            // Static cyclic assignment guarantees m >= 1 + tid, so Nm <= T - tid and
+            // Static cyclic assignment using the actual OpenMP team size guarantees every
+            // m in 1..T is visited once even when the runtime caps the team below nthreads_asm
+            // (e.g. OMP_THREAD_LIMIT < OMP_NUM_THREADS), while preserving m >= 1 + tid so
             // every block fits inside slot tid's preallocated actual-max-block scratch.
-            for (int m = 1 + tid; m <= T; m += nthreads_asm) {
+            for (int m = 1 + tid; m <= T; m += actual_threads) {
                 const int Nm = T - m + 1;
                 const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
                 const std::size_t nm2 = Nm_sz * Nm_sz;
