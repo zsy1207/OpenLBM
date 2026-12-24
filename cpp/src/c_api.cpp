@@ -23,18 +23,19 @@ struct OpenLBMHandle {
     std::unique_ptr<openlbm::SpectralTransform> spec;
     openlbm::BasicState bs;
     std::unique_ptr<openlbm::LinearOperator> op;
-    mutable std::string last_error;
 };
 
 namespace {
 
+thread_local std::string g_last_error;
+
 int set_err(const OpenLBMHandle* h, const std::string& msg) {
-    if (h) h->last_error = msg;
+    if (h) g_last_error = msg;
     return -1;
 }
 
 void clear_err(const OpenLBMHandle* h) {
-    if (h) h->last_error.clear();
+    if (h) g_last_error.clear();
 }
 
 void compute_basic_state_diagnostics(OpenLBMHandle* h) {
@@ -245,7 +246,7 @@ void openlbm_destroy(OpenLBMHandle* handle) {
 }
 
 const char* openlbm_last_error(const OpenLBMHandle* handle) {
-    return handle ? handle->last_error.c_str() : "null handle";
+    return handle ? g_last_error.c_str() : "null handle";
 }
 
 const char* openlbm_version(void) {

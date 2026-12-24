@@ -123,16 +123,15 @@ private:
     std::vector<double> inv_a_cos_nh_; // 1 / (a * cos(lat[jn]))
     std::vector<double> inv_cos2_nh_;  // 1 / cos^2(lat[jn])
 
-    // Preallocated per-thread scratch buffers (zero heap allocations in hot loops)
+    // Thread-local scratch buffers (zero heap allocations in steady-state hot loops,
+    // safe for concurrent calls on a shared const SpectralTransform across OS threads)
     struct ThreadScratch {
         std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
         std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
         std::vector<double> tmp_re, tmp_im;              // [nlon]
     };
-    mutable std::vector<ThreadScratch> scratch_;
 
-    void init_scratch(ThreadScratch& sc) const;
-    ThreadScratch& get_scratch(ThreadScratch& fallback) const;
+    ThreadScratch& get_scratch() const;
 
     // Paired NH+SH real FFTs (2x fewer FFTs than single-row complex FFT)
     void fft_forward_pair(const double* in_n, const double* in_s,

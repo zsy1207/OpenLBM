@@ -3,6 +3,8 @@
 
 #include <complex>
 #include <cstddef>
+#include <memory>
+#include <shared_mutex>
 #include <vector>
 
 #include "openlbm/grid.hpp"
@@ -101,10 +103,14 @@ private:
     int gw_dim_ = 0;  // 2 * nlev + 1
     std::vector<double> gw_mat_;      // [(T + 1) * gw_dim * gw_dim]
 
-    // Cached LU factorization for (I - alpha * M_n) in solve_imex_step
-    mutable double cached_alpha_ = -1.0;
-    mutable std::vector<double> imex_lu_;   // [(T + 1) * gw_dim * gw_dim]
-    mutable std::vector<int> imex_piv_;     // [(T + 1) * gw_dim]
+    // Thread-safe bounded cache of immutable LU factorizations for (I - alpha * M_n)
+    struct ImexCache {
+        double alpha = -1.0;
+        std::vector<double> lu;   // [(T + 1) * gw_dim * gw_dim]
+        std::vector<int> piv;     // [(T + 1) * gw_dim]
+    };
+    mutable std::shared_mutex imex_mutex_;
+    mutable std::vector<std::shared_ptr<const ImexCache>> imex_cache_;
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
     // For each complex mode cidx = (m, n) with n >= 1:
@@ -141,22 +147,9 @@ private:
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
 
-    // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
-    struct ApplyWorkspace {
-        std::vector<double> u_p, v_p, vor_p, div_p, T_p;
-        std::vector<double> dpi_p_dx, dpi_p_dy;
-        std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
-        std::vector<double> dpi_dt_grid;
-        std::vector<double> ke_spec;
-        std::vector<double> t_div_spec;
-        bool allocated = false;
-    };
-    mutable ApplyWorkspace ws_;
-
-    void ensure_apply_workspace() const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
-    void ensure_imex_lu(double alpha) const;
+    std::shared_ptr<const ImexCache> get_imex_lu(double alpha) const;
 
     static void lu_factor_real(int n, double* A, int* piv);
     static void lu_solve_real(int n, const double* LU, const int* piv, double* b, double* x_tmp);

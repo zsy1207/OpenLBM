@@ -15,30 +15,25 @@ namespace {
 constexpr double kPi = 3.141592653589793238462643383279502884;
 }  // namespace
 
-void SpectralTransform::init_scratch(ThreadScratch& sc) const {
+SpectralTransform::ThreadScratch& SpectralTransform::get_scratch() const {
+    thread_local ThreadScratch sc;
     const std::size_t m_nh = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_);
-    sc.sA_re.assign(m_nh, 0.0);
-    sc.sA_im.assign(m_nh, 0.0);
-    sc.aA_re.assign(m_nh, 0.0);
-    sc.aA_im.assign(m_nh, 0.0);
-    sc.sB_re.assign(m_nh, 0.0);
-    sc.sB_im.assign(m_nh, 0.0);
-    sc.aB_re.assign(m_nh, 0.0);
-    sc.aB_im.assign(m_nh, 0.0);
-    sc.tmp_re.assign(static_cast<std::size_t>(nlon_), 0.0);
-    sc.tmp_im.assign(static_cast<std::size_t>(nlon_), 0.0);
-}
-
-SpectralTransform::ThreadScratch& SpectralTransform::get_scratch(ThreadScratch& fallback) const {
-    int tid = 0;
-#ifdef _OPENMP
-    tid = omp_get_thread_num();
-#endif
-    if (tid >= 0 && static_cast<std::size_t>(tid) < scratch_.size()) {
-        return scratch_[static_cast<std::size_t>(tid)];
+    if (sc.sA_re.size() < m_nh) {
+        sc.sA_re.resize(m_nh, 0.0);
+        sc.sA_im.resize(m_nh, 0.0);
+        sc.aA_re.resize(m_nh, 0.0);
+        sc.aA_im.resize(m_nh, 0.0);
+        sc.sB_re.resize(m_nh, 0.0);
+        sc.sB_im.resize(m_nh, 0.0);
+        sc.aB_re.resize(m_nh, 0.0);
+        sc.aB_im.resize(m_nh, 0.0);
     }
-    init_scratch(fallback);
-    return fallback;
+    const std::size_t nlon = static_cast<std::size_t>(nlon_);
+    if (sc.tmp_re.size() < nlon) {
+        sc.tmp_re.resize(nlon, 0.0);
+        sc.tmp_im.resize(nlon, 0.0);
+    }
+    return sc;
 }
 
 SpectralTransform::SpectralTransform(const Grid& grid)
@@ -175,17 +170,6 @@ SpectralTransform::SpectralTransform(const Grid& grid)
             }
         }
     }
-
-    // Preallocate per-thread scratch buffers so hot transforms perform zero heap allocations
-    int nslots = 1;
-#ifdef _OPENMP
-    nslots = std::max(omp_get_max_threads(), omp_get_num_procs());
-    if (nslots < 1) nslots = 1;
-#endif
-    scratch_.resize(static_cast<std::size_t>(nslots));
-    for (int t = 0; t < nslots; ++t) {
-        init_scratch(scratch_[static_cast<std::size_t>(t)]);
-    }
 }
 
 void SpectralTransform::fft_forward_pair(
@@ -263,8 +247,7 @@ void SpectralTransform::fft_inverse_pair(
 }
 
 void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch();
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -373,8 +356,7 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
 }
 
 void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __restrict__ grid_out) const {
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch();
     const int N = nlon_;
     const int nh = nh_;
 
@@ -504,8 +486,7 @@ void SpectralTransform::grad_2d(
     double* __restrict__ df_dy
 ) const {
     if (!df_dx && !df_dy) return;
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch();
     const int N = nlon_;
     const int nh = nh_;
 
@@ -667,8 +648,7 @@ void SpectralTransform::vordiv_to_uv_2d(
     double* __restrict__ u_grid,
     double* __restrict__ v_grid
 ) const {
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch();
     const int N = nlon_;
     const int nh = nh_;
 
@@ -881,8 +861,7 @@ void SpectralTransform::curl_div_2d(
 ) const {
     if (!curl_spec && !div_spec) return;
 
-    ThreadScratch fallback;
-    ThreadScratch& sc = get_scratch(fallback);
+    ThreadScratch& sc = get_scratch();
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -1214,12 +1193,6 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         + vbytes(P_even_) + vbytes(P_odd_) + vbytes(H_even_) + vbytes(H_odd_)
         + vbytes(w_half_nh_) + vbytes(w_vec_nh_) + vbytes(coslat_nh_)
         + vbytes(inv_cos_nh_) + vbytes(inv_a_cos_nh_) + vbytes(inv_cos2_nh_);
-    for (const auto& sc : scratch_) {
-        bytes += sizeof(ThreadScratch)
-            + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)
-            + vbytes(sc.sB_re) + vbytes(sc.sB_im) + vbytes(sc.aB_re) + vbytes(sc.aB_im)
-            + vbytes(sc.tmp_re) + vbytes(sc.tmp_im);
-    }
     return bytes;
 }
 

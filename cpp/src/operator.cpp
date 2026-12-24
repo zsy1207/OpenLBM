@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -15,6 +16,51 @@ namespace {
 
 inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
+}
+
+// Per-calling-thread scratch workspace for general 3D LinearOperator::apply().
+// Each caller thread reuses its own buffers across matvecs (zero per-matvec heap
+// allocations in steady state, zero stale pointers on handle destruction, bounded memory).
+struct ApplyWorkspace {
+    std::vector<double> u_p, v_p, vor_p, div_p, T_p;
+    std::vector<double> dpi_p_dx, dpi_p_dy;
+    std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+    std::vector<double> dpi_dt_grid;
+    std::vector<double> ke_spec;
+    std::vector<double> t_div_spec;
+};
+
+ApplyWorkspace& get_apply_workspace(std::size_t n3d, std::size_t n2d, std::size_t k_nm) {
+    thread_local ApplyWorkspace ws;
+    if (ws.u_p.size() < n3d) {
+        ws.u_p.resize(n3d);
+        ws.v_p.resize(n3d);
+        ws.vor_p.resize(n3d);
+        ws.div_p.resize(n3d);
+        ws.T_p.resize(n3d);
+        ws.Fu.resize(n3d);
+        ws.Fv.resize(n3d);
+        ws.KE_p.resize(n3d);
+        ws.T_flux_x.resize(n3d);
+        ws.T_flux_y.resize(n3d);
+        ws.T_src.resize(n3d);
+    }
+    if (ws.dpi_p_dx.size() < n2d) {
+        ws.dpi_p_dx.resize(n2d);
+        ws.dpi_p_dy.resize(n2d);
+        ws.dpi_dt_grid.resize(n2d);
+    }
+    if (ws.ke_spec.size() < k_nm) {
+        ws.ke_spec.resize(k_nm);
+        ws.t_div_spec.resize(k_nm);
+    }
+    return ws;
+}
+
+constexpr std::size_t kMaxImexCacheEntries = 8;
+
+inline bool alpha_matches(double a, double b) noexcept {
+    return std::abs(a - b) <= 1e-15 * std::max(1.0, std::abs(a));
 }
 
 }  // namespace
@@ -70,42 +116,16 @@ LinearOperator::LinearOperator(
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
     bs_ = &bs;
-    cached_alpha_ = -1.0;
+    {
+        std::unique_lock<std::shared_mutex> lock(imex_mutex_);
+        imex_cache_.clear();
+    }
     omega_bar_mean_ = 0.0;
     for (int k = 0; k < grid_.nlev; ++k) {
         omega_bar_mean_ += grid_.dsigma[k] * bs_->omega_bar[k];
     }
     build_gw_matrices();
     build_coriolis_preconditioner();
-    if (!bs_->is_rest) {
-        ensure_apply_workspace();
-    }
-}
-
-void LinearOperator::ensure_apply_workspace() const {
-    if (ws_.allocated) return;
-    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
-    const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-    const std::size_t n3d = K * n2d;
-    const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-
-    ws_.u_p.assign(n3d, 0.0);
-    ws_.v_p.assign(n3d, 0.0);
-    ws_.vor_p.assign(n3d, 0.0);
-    ws_.div_p.assign(n3d, 0.0);
-    ws_.T_p.assign(n3d, 0.0);
-    ws_.dpi_p_dx.assign(n2d, 0.0);
-    ws_.dpi_p_dy.assign(n2d, 0.0);
-    ws_.Fu.assign(n3d, 0.0);
-    ws_.Fv.assign(n3d, 0.0);
-    ws_.KE_p.assign(n3d, 0.0);
-    ws_.T_flux_x.assign(n3d, 0.0);
-    ws_.T_flux_y.assign(n3d, 0.0);
-    ws_.T_src.assign(n3d, 0.0);
-    ws_.dpi_dt_grid.assign(n2d, 0.0);
-    ws_.ke_spec.assign(K * nm, 0.0);
-    ws_.t_div_spec.assign(K * nm, 0.0);
-    ws_.allocated = true;
 }
 
 void LinearOperator::build_gw_matrices() {
@@ -203,19 +223,27 @@ void LinearOperator::build_gw_matrices() {
     }
 }
 
-void LinearOperator::ensure_imex_lu(double alpha) const {
-    if (std::abs(alpha - cached_alpha_) <= 1e-15 * std::max(1.0, std::abs(alpha))) {
-        return;
+std::shared_ptr<const LinearOperator::ImexCache> LinearOperator::get_imex_lu(double alpha) const {
+    {
+        std::shared_lock<std::shared_mutex> lock(imex_mutex_);
+        for (const auto& entry : imex_cache_) {
+            if (alpha_matches(alpha, entry->alpha)) {
+                return entry;
+            }
+        }
     }
+
     const int T = grid_.T;
     const int dim = gw_dim_;
-    imex_lu_.resize(static_cast<std::size_t>(T + 1) * dim * dim);
-    imex_piv_.resize(static_cast<std::size_t>(T + 1) * dim);
+    auto fresh = std::make_shared<ImexCache>();
+    fresh->alpha = alpha;
+    fresh->lu.resize(static_cast<std::size_t>(T + 1) * dim * dim);
+    fresh->piv.resize(static_cast<std::size_t>(T + 1) * dim);
 
     for (int n = 0; n <= T; ++n) {
         const double* M = gw_mat_.data() + static_cast<std::size_t>(n) * dim * dim;
-        double* LU = imex_lu_.data() + static_cast<std::size_t>(n) * dim * dim;
-        int* piv = imex_piv_.data() + static_cast<std::size_t>(n) * dim;
+        double* LU = fresh->lu.data() + static_cast<std::size_t>(n) * dim * dim;
+        int* piv = fresh->piv.data() + static_cast<std::size_t>(n) * dim;
         for (int i = 0; i < dim; ++i) {
             for (int j = 0; j < dim; ++j) {
                 LU[i * dim + j] = (i == j ? 1.0 : 0.0) - alpha * M[i * dim + j];
@@ -223,7 +251,21 @@ void LinearOperator::ensure_imex_lu(double alpha) const {
         }
         lu_factor_real(dim, LU, piv);
     }
-    cached_alpha_ = alpha;
+
+    std::shared_ptr<const ImexCache> result = fresh;
+    {
+        std::unique_lock<std::shared_mutex> lock(imex_mutex_);
+        for (const auto& entry : imex_cache_) {
+            if (alpha_matches(alpha, entry->alpha)) {
+                return entry;
+            }
+        }
+        if (imex_cache_.size() >= kMaxImexCacheEntries) {
+            imex_cache_.erase(imex_cache_.begin());
+        }
+        imex_cache_.push_back(result);
+    }
+    return result;
 }
 
 void LinearOperator::lu_factor_real(int n, double* A, int* piv) {
@@ -570,23 +612,26 @@ void LinearOperator::apply(const double* x, double* y) const {
     // -------------------------------------------------------------------------
     // General 3D (or zonal-mean) basic state path (zero-alloc, single OMP region, tiled SIMD)
     // -------------------------------------------------------------------------
-    ensure_apply_workspace();
-    double* __restrict__ u_p = ws_.u_p.data();
-    double* __restrict__ v_p = ws_.v_p.data();
-    double* __restrict__ vor_p = ws_.vor_p.data();
-    double* __restrict__ div_p = ws_.div_p.data();
-    double* __restrict__ T_p = ws_.T_p.data();
-    double* __restrict__ dpi_p_dx = ws_.dpi_p_dx.data();
-    double* __restrict__ dpi_p_dy = ws_.dpi_p_dy.data();
-    double* __restrict__ Fu = ws_.Fu.data();
-    double* __restrict__ Fv = ws_.Fv.data();
-    double* __restrict__ KE_p = ws_.KE_p.data();
-    double* __restrict__ T_flux_x = ws_.T_flux_x.data();
-    double* __restrict__ T_flux_y = ws_.T_flux_y.data();
-    double* __restrict__ T_src = ws_.T_src.data();
-    double* __restrict__ dpi_dt_grid = ws_.dpi_dt_grid.data();
-    double* __restrict__ ke_spec = ws_.ke_spec.data();
-    double* __restrict__ t_div_spec = ws_.t_div_spec.data();
+    const std::size_t n2d = static_cast<std::size_t>(ngrid2d);
+    const std::size_t n3d = static_cast<std::size_t>(K) * n2d;
+    const std::size_t k_nm = static_cast<std::size_t>(K) * static_cast<std::size_t>(nmodes);
+    ApplyWorkspace& ws = get_apply_workspace(n3d, n2d, k_nm);
+    double* __restrict__ u_p = ws.u_p.data();
+    double* __restrict__ v_p = ws.v_p.data();
+    double* __restrict__ vor_p = ws.vor_p.data();
+    double* __restrict__ div_p = ws.div_p.data();
+    double* __restrict__ T_p = ws.T_p.data();
+    double* __restrict__ dpi_p_dx = ws.dpi_p_dx.data();
+    double* __restrict__ dpi_p_dy = ws.dpi_p_dy.data();
+    double* __restrict__ Fu = ws.Fu.data();
+    double* __restrict__ Fv = ws.Fv.data();
+    double* __restrict__ KE_p = ws.KE_p.data();
+    double* __restrict__ T_flux_x = ws.T_flux_x.data();
+    double* __restrict__ T_flux_y = ws.T_flux_y.data();
+    double* __restrict__ T_src = ws.T_src.data();
+    double* __restrict__ dpi_dt_grid = ws.dpi_dt_grid.data();
+    double* __restrict__ ke_spec = ws.ke_spec.data();
+    double* __restrict__ t_div_spec = ws.t_div_spec.data();
 
     const double* __restrict__ bs_u = bs_->u.data();
     const double* __restrict__ bs_v = bs_->v.data();
@@ -1759,7 +1804,9 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     if (!bs_) {
         throw std::runtime_error("LinearOperator::solve_imex_step: basic state not set");
     }
-    ensure_imex_lu(alpha);
+    const auto imex = get_imex_lu(alpha);
+    const double* imex_lu = imex->lu.data();
+    const int* imex_piv = imex->piv.data();
 
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
@@ -1785,8 +1832,8 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
             for (int n = m; n <= T; ++n) {
                 const int ridx0 = grid_.real_idx(m, n);
                 const double hd = hdiff_rate_[n];
-                const double* LU = imex_lu_.data() + static_cast<std::size_t>(n) * dim * dim;
-                const int* piv = imex_piv_.data() + static_cast<std::size_t>(n) * dim;
+                const double* LU = imex_lu + static_cast<std::size_t>(n) * dim * dim;
+                const int* piv = imex_piv + static_cast<std::size_t>(n) * dim;
                 const int ncomp = (m == 0) ? 1 : 2;
 
                 for (int c = 0; c < ncomp; ++c) {
@@ -1824,19 +1871,23 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
     std::size_t bytes = sizeof(*this)
         + vbytes(hdiff_rate_) + vbytes(C_gw_)
         + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_)
-        + vbytes(gw_mat_) + vbytes(imex_lu_) + vbytes(imex_piv_)
+        + vbytes(gw_mat_)
         + vbytes(btd_lu_) + vbytes(btd_piv_) + vbytes(btd_sub_) + vbytes(btd_sup_)
         + vbytes(zonal_mat_offset_) + vbytes(zonal_piv_offset_)
         + vbytes(Lvor_lu_) + vbytes(Lvor_piv_) + vbytes(LT_lu_) + vbytes(LT_piv_)
         + vbytes(CTv_im_)
         + vbytes(schur_mat_offset_) + vbytes(schur_piv_offset_)
         + vbytes(schur_lu_) + vbytes(schur_piv_);
-    if (ws_.allocated) {
-        bytes += vbytes(ws_.u_p) + vbytes(ws_.v_p) + vbytes(ws_.vor_p) + vbytes(ws_.div_p)
-               + vbytes(ws_.T_p) + vbytes(ws_.dpi_p_dx) + vbytes(ws_.dpi_p_dy)
-               + vbytes(ws_.Fu) + vbytes(ws_.Fv) + vbytes(ws_.KE_p)
-               + vbytes(ws_.T_flux_x) + vbytes(ws_.T_flux_y) + vbytes(ws_.T_src)
-               + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec);
+    try {
+        std::shared_lock<std::shared_mutex> lock(imex_mutex_);
+        bytes += vbytes(imex_cache_);
+        for (const auto& entry : imex_cache_) {
+            if (entry) {
+                bytes += sizeof(ImexCache) + vbytes(entry->lu) + vbytes(entry->piv);
+            }
+        }
+    } catch (...) {
+        // noexcept guarantee: ignore lock errors if any
     }
     return bytes;
 }
