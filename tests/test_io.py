@@ -241,7 +241,14 @@ def test_read_forcing_rejects_unrecognized_variables(tmp_io_dir: Path) -> None:
 
         msg = str(exc_info.value)
         assert "temp_heating_unknown" in msg
-        for expected in ("forcing_vor", "forcing_div", "forcing_T", "forcing_ps", "heating", "q"):
+        for expected in (
+            "forcing_vor",
+            "forcing_div",
+            "forcing_T",
+            "forcing_ps",
+            "heating",
+            "diabatic_heating",
+        ):
             assert expected in msg
 
         # Opting in via allow_empty=True returns all-None forcing dictionary
@@ -250,7 +257,7 @@ def test_read_forcing_rejects_unrecognized_variables(tmp_io_dir: Path) -> None:
 
 
 def test_forcing_alias_matching(tmp_io_dir: Path) -> None:
-    """DryLBM.read_forcing resolves CF and climate forcing/tendency aliases case-insensitively."""
+    """DryLBM.read_forcing resolves unambiguous CF/climate forcing aliases case-insensitively."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=10, nlev=5) as model:
@@ -265,7 +272,7 @@ def test_forcing_alias_matching(tmp_io_dir: Path) -> None:
         write_netcdf(
             nc_path,
             {
-                "Q": q_arr,
+                "Heating": q_arr,
                 "Vorticity_Forcing": vor_arr,
                 "divergence_tendency": div_arr,
                 "surface_pressure_forcing": ps_arr,
@@ -281,8 +288,13 @@ def test_forcing_alias_matching(tmp_io_dir: Path) -> None:
         np.testing.assert_allclose(forcing["forcing_div"], div_arr)
         np.testing.assert_allclose(forcing["forcing_ps"], ps_arr)
 
-        # Also verify diabatic_heating, heating, heating_rate, and q1
-        for alias_name in ("heating", "diabatic_heating", "heating_rate", "Q1"):
+        # Also verify unambiguous heating aliases without extra attributes
+        for alias_name in (
+            "heating",
+            "diabatic_heating",
+            "heating_rate",
+            "temperature_tendency",
+        ):
             alias_nc = tmp_io_dir / f"forcing_{alias_name}.nc"
             write_netcdf(
                 alias_nc,
@@ -532,6 +544,153 @@ def test_read_forcing_rejects_specific_humidity_q_with_incompatible_cf_metadata(
         assert resolved_forcing["forcing_vor"] is None
 
 
+def test_read_forcing_rejects_metadata_free_q_aliases(tmp_io_dir: Path) -> None:
+    """Metadata-free q/Q/q1/Q1 (e.g. stripped reanalysis humidity) must be rejected."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        q_humidity = np.full(shape3, 0.01, dtype=np.float64)
+
+        for var_name in ("q", "Q", "q1", "Q1"):
+            nc_bare = _write_cf_nc(
+                tmp_io_dir / f"metadata_free_{var_name}.nc",
+                model.sigma,
+                model.lat,
+                model.lon,
+                {var_name: (q_humidity, {})},
+            )
+            with pytest.raises(ValueError) as exc_info:
+                model.read_forcing(nc_bare)
+            msg = str(exc_info.value)
+            assert var_name in msg
+            assert "K s-1" in msg
+
+        # Non-CF free-form long_name alone is not positive CF tendency metadata/units
+        nc_long_only = _write_cf_nc(
+            tmp_io_dir / "q_long_name_only.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (q_humidity, {"long_name": "diabatic heating"})},
+        )
+        with pytest.raises(ValueError, match="requires explicit CF tendency"):
+            model.read_forcing(nc_long_only)
+
+        # Metadata-free q coexisting with forcing_T is ignored (warned), not ambiguous
+        heating = np.full(shape3, 1.0 / 86400.0, dtype=np.float64)
+        nc_mixed_bare = _write_cf_nc(
+            tmp_io_dir / "forcing_T_plus_bare_q.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "forcing_T": (heating, {"units": "K s-1"}),
+                "q": (q_humidity, {}),
+            },
+        )
+        with pytest.warns(UserWarning, match="q"):
+            resolved = model.read_forcing(nc_mixed_bare)
+        np.testing.assert_allclose(resolved["forcing_T"], heating)
+
+
+def test_read_forcing_legacy_bare_names_require_valid_tendency_metadata(
+    tmp_io_dir: Path,
+) -> None:
+    """Legacy bare T/vor/div/ps require migration to forcing_* or valid CF tendency metadata."""
+    from openlbm import DryLBM
+
+    with DryLBM(7, 5) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+        t_tend = np.full(shape3, 2.0 / 86400.0, dtype=np.float64)
+        vor_tend = np.full(shape3, 1.5e-10, dtype=np.float64)
+        div_tend = np.full(shape3, -2.5e-10, dtype=np.float64)
+        ps_tend = np.full(shape2, 0.25, dtype=np.float64)
+
+        # 1. Bare metadata-free T/vor/div/ps are rejected with migration guidance
+        for var_name, expected_target, arr in (
+            ("T", "forcing_T", t_tend),
+            ("vor", "forcing_vor", vor_tend),
+            ("div", "forcing_div", div_tend),
+            ("ps", "forcing_ps", ps_tend),
+        ):
+            nc_bare = _write_cf_nc(
+                tmp_io_dir / f"legacy_bare_{var_name}.nc",
+                model.sigma,
+                model.lat,
+                model.lon,
+                {var_name: (arr, {})},
+            )
+            with pytest.raises(ValueError) as exc_info:
+                model.read_forcing(nc_bare)
+            msg = str(exc_info.value)
+            assert "Migration note" in msg
+            assert expected_target in msg
+
+        # 2. Bare T/vor/div/ps WITH genuinely valid CF tendency metadata & SI units resolve cleanly
+        nc_valid_tend = _write_cf_nc(
+            tmp_io_dir / "legacy_bare_with_valid_tendency_metadata.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "T": (
+                    t_tend,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                ),
+                "vor": (
+                    vor_tend,
+                    {
+                        "standard_name": "tendency_of_atmosphere_relative_vorticity",
+                        "units": "s-2",
+                    },
+                ),
+                "div": (
+                    div_tend,
+                    {
+                        "standard_name": "tendency_of_divergence_of_wind",
+                        "units": "s-2",
+                    },
+                ),
+                "ps": (
+                    ps_tend,
+                    {
+                        "standard_name": "tendency_of_surface_air_pressure",
+                        "units": "Pa s-1",
+                    },
+                ),
+            },
+        )
+        forcing = model.read_forcing(nc_valid_tend)
+        np.testing.assert_allclose(forcing["forcing_T"], t_tend)
+        np.testing.assert_allclose(forcing["forcing_vor"], vor_tend)
+        np.testing.assert_allclose(forcing["forcing_div"], div_tend)
+        np.testing.assert_allclose(forcing["forcing_ps"], ps_tend)
+
+        # 3. Valid tendency standard_name with non-SI or state units is still rejected
+        nc_bad_units = _write_cf_nc(
+            tmp_io_dir / "legacy_bare_bad_tendency_units.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "T": (
+                    t_tend,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K day-1",
+                    },
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="K day-1"):
+            model.read_forcing(nc_bad_units)
+
+
 def test_read_forcing_rejects_state_fields_and_non_tendency_units(tmp_io_dir: Path) -> None:
     """State variables (air_temperature, relative_vorticity, divergence, ps) are rejected as forcing."""
     from openlbm import DryLBM
@@ -655,24 +814,33 @@ def test_read_forcing_accepts_unambiguous_heating_rate(tmp_io_dir: Path) -> None
         assert forcing["forcing_div"] is None
         assert forcing["forcing_ps"] is None
 
-        # 2. Variable named `q` with compatible CF heating-rate metadata is accepted
-        nc_q_heating = _write_cf_nc(
-            tmp_io_dir / "q_heating_rate.nc",
-            model.sigma,
-            model.lat,
-            model.lon,
-            {
-                "q": (
-                    heating_k_per_s,
+        # 2. Variables named q/Q/Q1 with positive CF tendency metadata or SI units are accepted
+        for idx, (var_name, attrs) in enumerate(
+            [
+                (
+                    "q",
                     {
                         "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
                         "units": "K/s",
                     },
-                )
-            },
-        )
-        forcing_q = model.read_forcing(nc_q_heating)
-        np.testing.assert_allclose(forcing_q["forcing_T"], heating_k_per_s)
+                ),
+                ("Q", {"units": "K s-1"}),
+                (
+                    "q",
+                    {"standard_name": "tendency_of_air_temperature_due_to_diabatic_heating"},
+                ),
+                ("Q1", {"units": "K s^-1"}),
+            ]
+        ):
+            nc_q_heating = _write_cf_nc(
+                tmp_io_dir / f"q_heating_rate_{idx}.nc",
+                model.sigma,
+                model.lat,
+                model.lon,
+                {var_name: (heating_k_per_s, attrs)},
+            )
+            forcing_q = model.read_forcing(nc_q_heating)
+            np.testing.assert_allclose(forcing_q["forcing_T"], heating_k_per_s)
 
         # 3. Custom variable name resolved purely via CF tendency_of_air_temperature_* standard_name
         nc_rad = _write_cf_nc(
@@ -715,14 +883,22 @@ def test_ambiguous_role_matching_raises_value_error(tmp_io_dir: Path) -> None:
         msg = str(exc_info.value)
         assert "T" in msg and "air_temperature" in msg
 
-        # Forcing with both forcing_T and Q
-        nc_f = tmp_io_dir / "ambiguous_forcing.nc"
-        write_netcdf(
-            nc_f,
-            {"forcing_T": arr * 1e-7, "Q": arr * 2e-7},
-            sigma=ref.sigma,
-            lat=ref.lat,
-            lon=ref.lon,
+        # Forcing with both forcing_T and Q (with valid tendency units)
+        nc_f = _write_cf_nc(
+            tmp_io_dir / "ambiguous_forcing.nc",
+            ref.sigma,
+            ref.lat,
+            ref.lon,
+            {
+                "forcing_T": (arr * 1e-7, {"units": "K s-1"}),
+                "Q": (
+                    arr * 2e-7,
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                ),
+            },
         )
         with pytest.raises(ValueError, match="Ambiguous") as exc_info_f:
             ref.read_forcing(nc_f)
@@ -783,14 +959,28 @@ def test_cli_solve_and_integrate_fail_fast_on_unrecognized_variables(
             lon=model.lon,
         )
 
-        good_forcing = tmp_io_dir / "good_forcing_Q.nc"
-        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
-        write_netcdf(
-            good_forcing,
-            {"Q": Q},
-            sigma=model.sigma,
-            lat=model.lat,
-            lon=model.lon,
+        good_forcing = _write_cf_nc(
+            tmp_io_dir / "good_forcing_Q.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {
+                "Q": (
+                    make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0),
+                    {
+                        "standard_name": "tendency_of_air_temperature_due_to_diabatic_heating",
+                        "units": "K s-1",
+                    },
+                )
+            },
+        )
+
+        bare_q_forcing = _write_cf_nc(
+            tmp_io_dir / "bare_q_forcing.nc",
+            model.sigma,
+            model.lat,
+            model.lon,
+            {"q": (np.full(shape3, 0.01, dtype=np.float64), {})},
         )
 
         bad_bs = tmp_io_dir / "bad_bs.nc"
@@ -866,7 +1056,27 @@ def test_cli_solve_and_integrate_fail_fast_on_unrecognized_variables(
     assert not out_bs_bad.exists()
     assert "unknown_bs_var" in captured_bs.err
 
-    # solve with Q forcing alias succeeds and produces non-zero physical response
+    # solve with metadata-free q fails fast and writes no output file
+    out_bare_q = tmp_io_dir / "should_not_exist_bare_q.nc"
+    rc_bare_q = cli_main(
+        [
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(bare_q_forcing),
+            "--output",
+            str(out_bare_q),
+        ]
+    )
+    captured_bare_q = capsys.readouterr()
+    assert rc_bare_q != 0
+    assert not out_bare_q.exists()
+    assert "q" in captured_bare_q.err
+
+    # solve with Q carrying valid CF tendency metadata succeeds and produces non-zero physical response
     out_q = tmp_io_dir / "response_Q.nc"
     rc_q = cli_main(
         [

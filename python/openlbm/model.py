@@ -15,6 +15,7 @@ from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeS
 from .io import (
     BASIC_STATE_ALIASES,
     FORCING_ALIASES,
+    METADATA_REQUIRED_FORCING_ALIASES,
     from_xarray as _from_xarray,
     read_grib,
     read_netcdf,
@@ -725,7 +726,22 @@ class DryLBM:
         path: str | Path,
         allow_empty: bool = False,
     ) -> dict[str, np.ndarray | None]:
-        """Read and orient forcing fields from a NetCDF4 or GRIB2 file."""
+        """Read and orient forcing fields from a NetCDF4 or GRIB2 file.
+
+        Resolves variables to ``forcing_vor``, ``forcing_div``, ``forcing_T``,
+        and ``forcing_ps`` using :data:`~openlbm.io.FORCING_ALIASES` and CF-1.8
+        tendency ``standard_name`` / SI ``units`` metadata. Short ambiguous
+        names such as ``q``/``Q`` or ``q1`` require explicit temperature-tendency
+        ``standard_name`` or SI ``units`` (``K s-1``) so metadata-free specific
+        humidity is never coerced into heating.
+
+        .. note::
+            Legacy forcing files that used bare state names (``T``, ``vor``,
+            ``div``, ``ps``) without tendency metadata are no longer accepted
+            implicitly; rename them to ``forcing_T``, ``forcing_vor``,
+            ``forcing_div``, and ``forcing_ps`` (or attach explicit CF-1.8
+            tendency ``standard_name`` and SI tendency ``units``).
+        """
         p = Path(path)
         data = (
             read_grib(p)
@@ -736,6 +752,7 @@ class DryLBM:
             data["fields"],
             FORCING_ALIASES,
             var_attrs=data.get("var_attrs"),
+            metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
             kind="forcing",
             allow_empty=allow_empty,
             stacklevel=3,

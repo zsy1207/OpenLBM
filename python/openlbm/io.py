@@ -182,8 +182,6 @@ FORCING_ALIASES: dict[str, tuple[str, ...]] = {
         "diabatic_heating",
         "heating_rate",
         "diabatic_heating_rate",
-        "q",
-        "q1",
         "f_t",
         "t_forcing",
         "temp_forcing",
@@ -200,6 +198,21 @@ FORCING_ALIASES: dict[str, tuple[str, ...]] = {
         "surface_pressure_tendency",
         "tendency_of_surface_air_pressure",
     ),
+}
+
+# Short/ambiguous forcing aliases (such as ``q``/``Q``, which commonly denote
+# specific humidity in reanalysis datasets whose attributes may be stripped)
+# that require positive, unambiguous CF tendency ``standard_name`` and/or SI
+# tendency ``units`` matching the target role before resolving.
+METADATA_REQUIRED_FORCING_ALIASES: dict[str, tuple[str, ...]] = {
+    "forcing_T": ("q", "q1"),
+}
+
+_LEGACY_BARE_FORCING_NAMES: dict[str, str] = {
+    "t": "forcing_T",
+    "vor": "forcing_vor",
+    "div": "forcing_div",
+    "ps": "forcing_ps",
 }
 
 _STANDARD_NAME_TO_FIELD: dict[str, str] = {
@@ -426,6 +439,25 @@ def _cf_metadata_incompatibility_reason(
     return f"incompatible CF metadata for role '{role}': {', '.join(issues)}"
 
 
+def _has_positive_cf_metadata(role: str, attrs: Mapping[str, Any] | None) -> bool:
+    """Return True if ``attrs`` provides positive CF ``standard_name`` or SI ``units`` for ``role``."""
+    if not attrs:
+        return False
+    spec = _ROLE_CF_SPECS.get(role)
+    if spec is None:
+        return False
+
+    raw_std = _decode_str_attr(attrs.get("standard_name"))
+    if raw_std is not None and _matches_role_standard_name(role, raw_std.lower()):
+        return True
+
+    raw_units = _decode_str_attr(attrs.get("units"))
+    if raw_units is not None and _normalize_unit(raw_units) in spec["units"]:
+        return True
+
+    return False
+
+
 def _format_accepted_aliases(alias_table: Mapping[str, tuple[str, ...]]) -> str:
     lines = [
         f"  {role}: {', '.join(aliases)}"
@@ -439,6 +471,7 @@ def resolve_fields(
     alias_table: Mapping[str, tuple[str, ...]],
     *,
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    metadata_required_aliases: Mapping[str, tuple[str, ...]] | None = None,
     kind: str = "field",
     allow_empty: bool = False,
     stacklevel: int = 2,
@@ -449,7 +482,12 @@ def resolve_fields(
     1. Exact canonical role name.
     2. Case-insensitive canonical role name.
     3. Case-insensitive alias in ``alias_table``.
-    4. CF ``standard_name`` attribute matched against ``FIELD_META`` (and mapped
+    4. Case-insensitive alias in ``metadata_required_aliases``, accepted ONLY
+       when the variable carries positive, unambiguous CF ``standard_name``
+       and/or SI ``units`` matching the target role (e.g. ``q``/``Q`` requires
+       temperature-tendency metadata or ``K s-1`` units so metadata-free
+       reanalysis specific humidity is never coerced into ``forcing_T``).
+    5. CF ``standard_name`` attribute matched against ``FIELD_META`` (and mapped
        into ``alias_table``), directly against ``alias_table``, or against
        role-specific CF ``standard_name`` specifications.
 
@@ -471,6 +509,13 @@ def resolve_fields(
         for alias in aliases:
             alias_lower.setdefault(alias.lower(), role)
 
+    meta_req_lower: dict[str, str] = {}
+    if metadata_required_aliases:
+        for role, aliases in metadata_required_aliases.items():
+            if role in alias_table:
+                for alias in aliases:
+                    meta_req_lower.setdefault(alias.lower(), role)
+
     matches_by_role: dict[str, list[str]] = {role: [] for role in alias_table}
     unrecognized: list[str] = []
     rejected_metadata: dict[str, str] = {}
@@ -478,12 +523,17 @@ def resolve_fields(
     for var_name in fields:
         attrs = var_attrs.get(var_name) if var_attrs else None
         role: str | None = None
+        requires_positive_metadata = False
+
         if var_name in canonical_exact:
             role = canonical_exact[var_name]
         elif var_name.lower() in canonical_lower:
             role = canonical_lower[var_name.lower()]
         elif var_name.lower() in alias_lower:
             role = alias_lower[var_name.lower()]
+        elif var_name.lower() in meta_req_lower:
+            role = meta_req_lower[var_name.lower()]
+            requires_positive_metadata = True
         elif attrs is not None:
             raw_std = _decode_str_attr(attrs.get("standard_name"))
             if raw_std is not None:
@@ -507,6 +557,14 @@ def resolve_fields(
             incompat = _cf_metadata_incompatibility_reason(role, attrs)
             if incompat is not None:
                 rejected_metadata[var_name] = incompat
+                unrecognized.append(var_name)
+            elif requires_positive_metadata and not _has_positive_cf_metadata(role, attrs):
+                spec = _ROLE_CF_SPECS.get(role)
+                expected_units = spec["expected_units"] if spec else "expected SI units"
+                rejected_metadata[var_name] = (
+                    f"ambiguous alias for role '{role}' requires explicit CF tendency "
+                    f"standard_name or SI units ({expected_units!r})"
+                )
                 unrecognized.append(var_name)
             else:
                 matches_by_role[role].append(var_name)
@@ -540,15 +598,45 @@ def resolve_fields(
                     f"  {v}: {reason}" for v, reason in rejected_metadata.items()
                 )
                 rejected_block = (
-                    f"\nRejected variables due to incompatible CF metadata:\n"
+                    f"\nRejected variables due to missing or incompatible CF metadata:\n"
                     f"{rej_lines}"
                 )
+            migration_block = ""
+            if kind == "forcing":
+                legacy_hits = [
+                    f"{v!r} -> {_LEGACY_BARE_FORCING_NAMES[v.lower()]!r}"
+                    for v in unrecognized
+                    if v.lower() in _LEGACY_BARE_FORCING_NAMES
+                ]
+                if legacy_hits:
+                    migration_block = (
+                        f"\nMigration note: bare state names are no longer accepted "
+                        f"implicitly as forcings ({', '.join(legacy_hits)}). "
+                        f"Rename variables to 'forcing_*' or attach explicit CF "
+                        f"tendency standard_name and SI tendency units."
+                    )
+            meta_req_block = ""
+            if metadata_required_aliases:
+                meta_lines = "\n".join(
+                    f"  {role}: {', '.join(aliases)} "
+                    f"(requires CF tendency standard_name or SI units "
+                    f"{_ROLE_CF_SPECS[role]['expected_units']!r})"
+                    for role, aliases in metadata_required_aliases.items()
+                    if role in alias_table and role in _ROLE_CF_SPECS
+                )
+                if meta_lines:
+                    meta_req_block = (
+                        f"\nMetadata-gated aliases (only accepted with unambiguous CF metadata/units):\n"
+                        f"{meta_lines}"
+                    )
             raise ValueError(
                 f"No recognized {kind} variables found "
                 f"(variables in input: {found_display})."
-                f"{rejected_block}\n"
+                f"{rejected_block}"
+                f"{migration_block}\n"
                 f"Accepted names (case-insensitive, or matching CF standard_name):\n"
-                f"{accepted_text}\n"
+                f"{accepted_text}"
+                f"{meta_req_block}\n"
                 f"Pass allow_empty=True to allow empty {kind} inputs."
             )
         return resolved
