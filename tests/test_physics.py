@@ -420,11 +420,12 @@ def test_3d_basic_state_preserves_caller_fp_state_and_parity() -> None:
     """Verify 3D Schur LU FTZ/DAZ guard preserves caller MXCSR/FPCR and GMRES parity."""
     fp_before = _read_fp_control_register()
 
-    # Subnormal inputs must remain non-zero in caller NumPy arithmetic before and after
+    # Record entry-state subnormal arithmetic results so the test preserves
+    # whatever FP mode (gradual underflow or FTZ/DAZ) the host started with.
     sub_f32 = np.float32(1e-40)
     sub_f64 = np.float64(1e-315)
-    assert float(sub_f32 * np.float32(1.0)) != 0.0
-    assert float(sub_f64 * np.float64(1.0)) != 0.0
+    sub_f32_before = float(sub_f32 * np.float32(1.0))
+    sub_f64_before = float(sub_f64 * np.float64(1.0))
 
     with DryLBM(truncation=21, nlev=20, num_threads=4) as model:
         bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
@@ -436,8 +437,8 @@ def test_3d_basic_state_preserves_caller_fp_state_and_parity() -> None:
                 f"Caller FP control register mutated by set_basic_state: "
                 f"{hex(fp_before)} -> {hex(fp_after_setup)}"
             )
-        assert float(sub_f32 * np.float32(1.0)) != 0.0
-        assert float(sub_f64 * np.float64(1.0)) != 0.0
+        assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
+        assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
 
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
         f_spec = model.state_grid_to_spec(T=Q)
@@ -451,8 +452,8 @@ def test_3d_basic_state_preserves_caller_fp_state_and_parity() -> None:
                 f"Caller FP control register mutated by solve_steady_spec: "
                 f"{hex(fp_before)} -> {hex(fp_after_solve)}"
             )
-        assert float(sub_f32 * np.float32(1.0)) != 0.0
-        assert float(sub_f64 * np.float64(1.0)) != 0.0
+        assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
+        assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
 
         assert info.converged, f"T21L20 3D GMRES did not converge: {info}"
         assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
