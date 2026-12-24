@@ -9,7 +9,7 @@ OpenLBM applies its linear operator without assembling a dense matrix. It provid
 - Matrix-free steady solves with spectral preconditioning for resting, zonal and zonally asymmetric basic states.
 - A C++20 spectral dynamical core with OpenMP parallelism.
 - A Python `DryLBM` API and `openlbm` CLI (`info`, `solve`, `integrate`, `convert`).
-- NetCDF4 input/output, xarray conversion, and GRIB2 via the system ecCodes shared library.
+- NetCDF4 input/output, xarray conversion, and GRIB2 via the official `eccodes` Python package.
 - Synthetic forcing/response, spectral transform, dense-reference and I/O regression tests.
 
 ## Build and install from source
@@ -34,10 +34,10 @@ openlbm info -T 7 -L 5
 
 `pip install .` and wheel builds (`python -m build --wheel` / `python -m pip wheel --no-deps .`) automatically invoke `make` via the `setuptools` build hook in an isolated native build directory keyed on `CXX` and `ARCH_FLAGS`, defaulting to the portable CPU baseline (`-march=x86-64` on `x86_64`, `-march=armv8-a` on `aarch64`, `-mtune=generic` otherwise) and bundling `libopenlbm.so` inside the installed `openlbm` package. Override `ARCH_FLAGS` and/or `CXX` in the environment to target a specific CPU or enable host-tuned optimization (for example, `ARCH_FLAGS="-march=native" python -m pip install .` for local installs, or `ARCH_FLAGS="-march=x86-64" python -m build --wheel`).
 
-For editable development with the test and xarray extras:
+For editable development with the test, xarray, and GRIB extras:
 
 ```bash
-python -m pip install -e '.[dev,xarray]'
+python -m pip install -e '.[dev,xarray,grib]'
 ```
 
 In an editable install, subsequent `make` runs update `build/libopenlbm.so` in place and `openlbm` loads the most recently built library. You can also set `OPENLBM_LIB=/path/to/libopenlbm.so` to select an explicitly built library. Prebuilt wheels and a PyPI release are not assumed by these instructions.
