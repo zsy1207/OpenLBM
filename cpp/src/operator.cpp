@@ -1,6 +1,7 @@
 #include "openlbm/operator.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -24,24 +25,26 @@ inline double safe_neg_diag(double rate) noexcept {
 
 int resolve_schur_cutoff(int T, int default_cutoff) noexcept {
     int cutoff = default_cutoff;
-    std::string env_str;
+    const char* env_val = nullptr;
 #if defined(_MSC_VER)
-    char* env_buf = nullptr;
+    char env_buf[64] = {};
     std::size_t env_len = 0;
-    if (_dupenv_s(&env_buf, &env_len, "OPENLBM_SCHUR_CUTOFF") == 0 && env_buf != nullptr) {
-        env_str.assign(env_buf);
-        std::free(env_buf);
+    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SCHUR_CUTOFF") == 0 && env_len > 1) {
+        env_val = env_buf;
     }
 #else
-    if (const char* env_val = std::getenv("OPENLBM_SCHUR_CUTOFF")) {
-        env_str.assign(env_val);
-    }
+    env_val = std::getenv("OPENLBM_SCHUR_CUTOFF");
 #endif
-    if (!env_str.empty()) {
+    if (env_val != nullptr && env_val[0] != '\0') {
+        errno = 0;
         char* end = nullptr;
-        const long parsed = std::strtol(env_str.c_str(), &end, 10);
-        if (end != env_str.c_str() && *end == '\0' && parsed >= 0) {
-            cutoff = (parsed > static_cast<long>(T)) ? T : static_cast<int>(parsed);
+        const long parsed = std::strtol(env_val, &end, 10);
+        if (end != env_val && *end == '\0' && parsed >= 0) {
+            if (errno == ERANGE || parsed > static_cast<long>(T)) {
+                cutoff = T;
+            } else {
+                cutoff = static_cast<int>(parsed);
+            }
         }
     }
     return std::clamp(cutoff, 0, T);
