@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from openlbm import DryLBM
-from openlbm.core import OpenLBMConfig, get_lib
+from openlbm.core import OpenLBMConfig, find_library, get_lib
 from openlbm.model import MAX_NLAT, MAX_NLEV, MAX_NLON, MAX_TRUNCATION
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -205,7 +205,7 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
         pytest.skip("g++ not available")
 
     test_src = REPO_ROOT / "tests" / "cpp_grid_validation_test.cpp"
-    lib_dir = REPO_ROOT / "build"
+    lib_dir = find_library().resolve().parent
     out_bin = tmp_path / "cpp_grid_validation_test"
 
     compile_cmd = [

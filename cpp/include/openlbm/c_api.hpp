@@ -199,6 +199,12 @@ OPENLBM_API int openlbm_get_nmodes(const OpenLBMHandle* handle);
 OPENLBM_API int openlbm_get_state_size(const OpenLBMHandle* handle);
 
 /**
+ * Return 1 if the configured Gaussian grid satisfies the quadratic dealiasing
+ * bound (nlon >= 3*T + 1 and 2*nlat >= 3*T + 1), and 0 otherwise (or if handle is NULL).
+ */
+OPENLBM_API int openlbm_is_grid_quadratic(const OpenLBMHandle* handle);
+
+/**
  * Copy grid coordinates into caller-provided buffers (any pointer may be NULL):
  * - lat_deg[nlat]: Gaussian latitudes [deg], south-to-north
  * - lon_deg[nlon]: Uniform longitudes [deg], 0 .. 360*(nlon-1)/nlon
@@ -264,9 +270,27 @@ OPENLBM_API int openlbm_set_basic_state_rest(OpenLBMHandle* handle, const double
 OPENLBM_API int openlbm_set_basic_state_grid(OpenLBMHandle* handle, const double* u,
                                              const double* v, const double* T, const double* ps);
 
+/**
+ * Extended variant of openlbm_set_basic_state_grid with explicit spectral
+ * truncation control in a single transactional commit:
+ * - truncate_spectral != 0: project (u, v, T, pi) onto truncation T and update
+ *   ps = p_ref * exp(pi) before committing basic state and operator
+ * - truncate_spectral == 0: preserve raw grid-space basic-state arrays
+ */
+OPENLBM_API int openlbm_set_basic_state_grid_ex(OpenLBMHandle* handle, const double* u,
+                                                const double* v, const double* T, const double* ps,
+                                                int truncate_spectral);
+
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */
 OPENLBM_API int openlbm_get_basic_state_grid(const OpenLBMHandle* handle, double* u, double* v,
                                              double* T, double* ps);
+
+/**
+ * Spectrally truncate the current basic state (u, v, T, pi) to truncation T,
+ * update ps = p_ref * exp(pi), and recompute all basic-state diagnostics and
+ * linear operator preconditioners.
+ */
+OPENLBM_API int openlbm_truncate_basic_state(OpenLBMHandle* handle);
 
 /* -------------------------------------------------------------------------
  * Spectral transforms & state packing

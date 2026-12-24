@@ -46,23 +46,21 @@ python3 -m venv .venv
 Run the build, install, smoke-check, and test commands executed by `.github/workflows/ci.yml`:
 
 ```bash
-# 1. Configure and compile the C++20 shared library with CMake
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release --parallel
-
-# 2. Install the editable package with dev (pytest, scipy, ruff, pre-commit), xarray, and GRIB extras
+# 1. Build the C++20 shared library and install the editable package with dev (pytest, scipy, ruff, pre-commit), xarray, and GRIB extras
 python -m pip install -e '.[dev,xarray,grib]'
 
-# 3. (Optional) Enable git pre-commit hooks
+# 2. (Optional) Enable git pre-commit hooks
 pre-commit install
 
-# 4. Verify CLI and package availability
+# 3. Verify CLI and package availability
 openlbm --help
 openlbm info -T 7 -L 5
 
-# 5. Run the full test suite
+# 4. Run the full test suite
 python -m pytest tests/
 ```
+
+Standalone CMake (`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --parallel`) or `make` (Linux) builds remain optional for C++-only iteration.
 
 To verify sdist and wheel packaging locally:
 
@@ -122,7 +120,7 @@ make test
 
 ## Important notes for edits
 
-- **Rebuilding after C++ changes**: After modifying any file under `cpp/`, rerun `cmake --build build --config Release --parallel` (or `make` on Linux) before running tests.
+- **Rebuilding after C++ changes**: After modifying any file under `cpp/`, rerun `python -m pip install -e '.[dev,xarray,grib]' --no-build-isolation --no-deps` (or `python -m pip install -e '.[dev,xarray,grib]'`) before running tests; standalone `cmake --build build --config Release --parallel` or `make` (Linux) also remain optional for C++-only iteration.
 - **`PATH` consistency**: `tests/test_package.py` invokes `openlbm` and `sys.executable` as subprocesses (with `PYTHONPATH` unset). Ensure the active Python environment's `bin/` (or `Scripts/` on Windows) directory is on `PATH`.
 - **GRIB2 tests**: `tests/test_io.py`, `tests/test_package.py`, and `tests/test_benchmarks_and_readme.py` exercise GRIB2 read/write via the official `eccodes` Python package (`pip install -e '.[dev,xarray,grib]'`).
 - **Explicit library override**: Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll`) only when intentionally loading a library outside `build/` or the installed package.

@@ -1,4 +1,5 @@
 #include "openlbm/solver.hpp"
+#include "openlbm/portability.hpp"
 #include "slab_basis.hpp"
 
 #include <algorithm>
@@ -23,7 +24,7 @@ using detail::checked_mul_size;
 using detail::kCacheLineBytes;
 using detail::SlabBasis;
 
-inline double dot(const double* __restrict__ a, const double* __restrict__ b,
+inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
                   std::size_t n) noexcept {
     double s = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -36,7 +37,7 @@ inline double norm2(const double* a, std::size_t n) noexcept {
     return std::sqrt(dot(a, a, n));
 }
 
-inline void axpy(double alpha, const double* __restrict__ x, double* __restrict__ y,
+inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y,
                  std::size_t n) noexcept {
     for (std::size_t i = 0; i < n; ++i) {
         y[i] += alpha * x[i];
@@ -46,8 +47,8 @@ inline void axpy(double alpha, const double* __restrict__ x, double* __restrict_
 constexpr std::size_t kBasisTileSize = 256;
 
 template <bool Subtract>
-inline void update_basis_tile_4way(const SlabBasis& V, const double* __restrict__ coeffs, int count,
-                                   double* __restrict__ wb, std::size_t b,
+inline void update_basis_tile_4way(const SlabBasis& V, const double* OPENLBM_RESTRICT coeffs,
+                                   int count, double* OPENLBM_RESTRICT wb, std::size_t b,
                                    std::size_t len) noexcept {
     wb = std::assume_aligned<kCacheLineBytes>(wb);
     const int n4 = count / 4;
@@ -57,10 +58,10 @@ inline void update_basis_tile_4way(const SlabBasis& V, const double* __restrict_
         const double c1 = coeffs[i0 + 1];
         const double c2 = coeffs[i0 + 2];
         const double c3 = coeffs[i0 + 3];
-        const double* __restrict__ v0 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 0) + b);
-        const double* __restrict__ v1 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 1) + b);
-        const double* __restrict__ v2 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 2) + b);
-        const double* __restrict__ v3 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 3) + b);
+        const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 0) + b);
+        const double* OPENLBM_RESTRICT v1 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 1) + b);
+        const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 2) + b);
+        const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 3) + b);
         for (std::size_t t = 0; t < len; ++t) {
             if constexpr (Subtract) {
                 wb[t] = wb[t] - c0 * v0[t] - c1 * v1[t] - c2 * v2[t] - c3 * v3[t];
@@ -71,7 +72,7 @@ inline void update_basis_tile_4way(const SlabBasis& V, const double* __restrict_
     }
     for (int i = n4 * 4; i < count; ++i) {
         const double ci = coeffs[i];
-        const double* __restrict__ vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
+        const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
         for (std::size_t t = 0; t < len; ++t) {
             if constexpr (Subtract) {
                 wb[t] -= ci * vi[t];
@@ -82,7 +83,7 @@ inline void update_basis_tile_4way(const SlabBasis& V, const double* __restrict_
     }
 }
 
-inline double dot1_simd(const double* __restrict__ a, const double* __restrict__ b,
+inline double dot1_simd(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
                         std::size_t n) noexcept {
     a = std::assume_aligned<kCacheLineBytes>(a);
     b = std::assume_aligned<kCacheLineBytes>(b);
@@ -96,9 +97,9 @@ inline double dot1_simd(const double* __restrict__ a, const double* __restrict__
     return s;
 }
 
-inline void dot4_simd(const double* __restrict__ w, const double* __restrict__ v0,
-                      const double* __restrict__ v1, const double* __restrict__ v2,
-                      const double* __restrict__ v3, std::size_t n, double& out0, double& out1,
+inline void dot4_simd(const double* OPENLBM_RESTRICT w, const double* OPENLBM_RESTRICT v0,
+                      const double* OPENLBM_RESTRICT v1, const double* OPENLBM_RESTRICT v2,
+                      const double* OPENLBM_RESTRICT v3, std::size_t n, double& out0, double& out1,
                       double& out2, double& out3) noexcept {
     w = std::assume_aligned<kCacheLineBytes>(w);
     v0 = std::assume_aligned<kCacheLineBytes>(v0);
@@ -126,10 +127,12 @@ inline void dot4_simd(const double* __restrict__ w, const double* __restrict__ v
 // reorthogonalization and fused vnext normalization.
 // Uses fixed-tile deterministic reductions and 4-way register-blocked dot/axpy kernels
 // over 64-byte aligned contiguous slabs, guaranteeing 1-vs-N thread bit-determinism.
-double cgs2_orthogonalize_and_normalize(const SlabBasis& V, int j, double* __restrict__ wp,
-                                        double* __restrict__ vnext, double* __restrict__ h_col,
-                                        double* __restrict__ dh_tmp, double* __restrict__ tile_sq0,
-                                        double* __restrict__ tile_sq, std::size_t N) noexcept {
+double cgs2_orthogonalize_and_normalize(const SlabBasis& V, int j, double* OPENLBM_RESTRICT wp,
+                                        double* OPENLBM_RESTRICT vnext,
+                                        double* OPENLBM_RESTRICT h_col,
+                                        double* OPENLBM_RESTRICT dh_tmp,
+                                        double* OPENLBM_RESTRICT tile_sq0,
+                                        double* OPENLBM_RESTRICT tile_sq, std::size_t N) noexcept {
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N == 0) ? 0 : (1 + (N - 1) / kBasisTileSize));
     const int ncols = j + 1;
@@ -147,7 +150,7 @@ double cgs2_orthogonalize_and_normalize(const SlabBasis& V, int j, double* __res
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, N - b);
-            const double* __restrict__ wb = wp + b;
+            const double* OPENLBM_RESTRICT wb = wp + b;
             tile_sq0[blk_u] = dot1_simd(wb, wb, len);
         }
 
@@ -193,7 +196,7 @@ double cgs2_orthogonalize_and_normalize(const SlabBasis& V, int j, double* __res
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, N - b);
-            double* __restrict__ wb = wp + b;
+            double* OPENLBM_RESTRICT wb = wp + b;
             update_basis_tile_4way<true>(V, h_col, ncols, wb, b, len);
             tile_sq[blk_u] = dot1_simd(wb, wb, len);
         }
@@ -249,7 +252,7 @@ double cgs2_orthogonalize_and_normalize(const SlabBasis& V, int j, double* __res
                 const std::size_t blk_u = static_cast<std::size_t>(blk);
                 const std::size_t b = blk_u * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b);
-                double* __restrict__ wb = wp + b;
+                double* OPENLBM_RESTRICT wb = wp + b;
                 update_basis_tile_4way<true>(V, dh_tmp, ncols, wb, b, len);
                 tile_sq[blk_u] = dot1_simd(wb, wb, len);
             }
@@ -272,8 +275,9 @@ double cgs2_orthogonalize_and_normalize(const SlabBasis& V, int j, double* __res
                 for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                     const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
                     const std::size_t len = std::min(kBasisTileSize, N - b);
-                    double* __restrict__ vn = std::assume_aligned<kCacheLineBytes>(vnext + b);
-                    const double* __restrict__ wb = std::assume_aligned<kCacheLineBytes>(wp + b);
+                    double* OPENLBM_RESTRICT vn = std::assume_aligned<kCacheLineBytes>(vnext + b);
+                    const double* OPENLBM_RESTRICT wb =
+                        std::assume_aligned<kCacheLineBytes>(wp + b);
                     for (std::size_t t = 0; t < len; ++t) {
                         vn[t] = wb[t] * inv_h;
                     }
@@ -283,7 +287,7 @@ double cgs2_orthogonalize_and_normalize(const SlabBasis& V, int j, double* __res
                 for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                     const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
                     const std::size_t len = std::min(kBasisTileSize, N - b);
-                    double* __restrict__ vn = std::assume_aligned<kCacheLineBytes>(vnext + b);
+                    double* OPENLBM_RESTRICT vn = std::assume_aligned<kCacheLineBytes>(vnext + b);
                     std::fill_n(vn, len, 0.0);
                 }
             }
@@ -355,16 +359,16 @@ struct EquationScale {
         }
     }
 
-    void scale(const double* __restrict__ in, double* __restrict__ out,
+    void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
                std::size_t N) const noexcept {
-        const double* __restrict__ wp = w.data();
+        const double* OPENLBM_RESTRICT wp = w.data();
         for (std::size_t i = 0; i < N; ++i)
             out[i] = in[i] * wp[i];
     }
 
-    void unscale(const double* __restrict__ in, double* __restrict__ out,
+    void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
                  std::size_t N) const noexcept {
-        const double* __restrict__ iwp = inv_w.data();
+        const double* OPENLBM_RESTRICT iwp = inv_w.data();
         for (std::size_t i = 0; i < N; ++i)
             out[i] = in[i] * iwp[i];
     }
@@ -381,9 +385,10 @@ inline void fill_solve_info(OpenLBMSolveInfo* info, int converged, int iteration
     info->elapsed_sec = elapsed_sec;
 }
 
-inline bool init_krylov_rhs(const double* __restrict__ f_spec, const EquationScale& eq,
-                            std::size_t N, double* __restrict__ b, double* __restrict__ b_sc,
-                            double& b_norm, double& b_sc_norm) noexcept {
+inline bool init_krylov_rhs(const double* OPENLBM_RESTRICT f_spec, const EquationScale& eq,
+                            std::size_t N, double* OPENLBM_RESTRICT b,
+                            double* OPENLBM_RESTRICT b_sc, double& b_norm,
+                            double& b_sc_norm) noexcept {
     for (std::size_t i = 0; i < N; ++i)
         b[i] = -f_spec[i];
     b_norm = norm2(b, N);
@@ -616,12 +621,12 @@ void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spe
         const int j_arn = std::min(j, m_arnoldi);
         {
             const std::ptrdiff_t nblk_omp = static_cast<std::ptrdiff_t>(nblk);
-            const double* __restrict__ ys = y_sol.data();
+            const double* OPENLBM_RESTRICT ys = y_sol.data();
 #pragma omp parallel for schedule(static) if (j_arn >= 4 || N >= 4096)
             for (std::ptrdiff_t blk = 0; blk < nblk_omp; ++blk) {
                 const std::size_t blk_start = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - blk_start);
-                double* __restrict__ wb = std::assume_aligned<kCacheLineBytes>(w + blk_start);
+                double* OPENLBM_RESTRICT wb = std::assume_aligned<kCacheLineBytes>(w + blk_start);
                 std::fill_n(wb, len, 0.0);
                 update_basis_tile_4way<false>(V, ys, j_arn, wb, blk_start, len);
             }
@@ -829,35 +834,53 @@ void integrate_time(const Grid& grid, const LinearOperator& op, const double* x0
         }
     } else {
         // IMEX Crank-Nicolson (predictor-corrector):
-        // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection)
+        // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection).
+        // Track half_dt_L0 = 0.5*dt*L0(x) directly from (I - 0.5*dt*L0) x_sol = rhs
+        // as x_sol - rhs to avoid dividing by half_dt (and amplifying cancellation at small dt).
         const double half_dt = 0.5 * dt;
-        std::vector<double> Lx(N), L0x(N), rhs(N), x_pred(N), Lx_pred(N), L0x_pred(N);
+        std::vector<double> Lx(N), half_dt_L0(N, 0.0), rhs(N), x_pred(N), Lx_pred(N);
+        if (nsteps > 0 && x0_spec) {
+            op.apply_linear_gw(x.data(), half_dt_L0.data());
+            for (std::size_t i = 0; i < N; ++i) {
+                half_dt_L0[i] *= half_dt;
+            }
+        }
         for (int step = 0; step < nsteps; ++step) {
             op.apply(x.data(), Lx.data());
-            op.apply_linear_gw(x.data(), L0x.data());
             ++matvecs;
 
             // Predictor: (I - 0.5*dt*L0) x_pred = x + dt*(L_exp(x) + f) + 0.5*dt*L0(x)
+            //                                   = x + dt*(L(x) + f) - 0.5*dt*L0(x)
             for (std::size_t i = 0; i < N; ++i) {
                 const double fi = f_spec ? f_spec[i] : 0.0;
-                const double lexp = Lx[i] - L0x[i];
-                rhs[i] = x[i] + dt * (lexp + fi) + half_dt * L0x[i];
+                rhs[i] = x[i] + dt * (Lx[i] + fi) - half_dt_L0[i];
             }
             op.solve_imex_step(half_dt, rhs.data(), x_pred.data());
 
+            // Recover 0.5*dt*L0(x_pred) algebraically from (I - 0.5*dt*L0) x_pred = rhs
+            for (std::size_t i = 0; i < N; ++i) {
+                half_dt_L0[i] = x_pred[i] - rhs[i];
+            }
+
             // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f +
             // 0.5*dt*L0(x)
+            //                                    = x + 0.5*dt*(L(x) + L(x_pred)) + dt*f -
+            //                                    0.5*dt*L0(x_pred)
             op.apply(x_pred.data(), Lx_pred.data());
-            op.apply_linear_gw(x_pred.data(), L0x_pred.data());
             ++matvecs;
 
             for (std::size_t i = 0; i < N; ++i) {
                 const double fi = f_spec ? f_spec[i] : 0.0;
-                const double lexp0 = Lx[i] - L0x[i];
-                const double lexp1 = Lx_pred[i] - L0x_pred[i];
-                rhs[i] = x[i] + half_dt * (lexp0 + lexp1) + dt * fi + half_dt * L0x[i];
+                rhs[i] = x[i] + half_dt * (Lx[i] + Lx_pred[i]) + dt * fi - half_dt_L0[i];
             }
             op.solve_imex_step(half_dt, rhs.data(), x.data());
+
+            // Recover 0.5*dt*L0(x_{n+1}) algebraically for the next step
+            if (step + 1 < nsteps) {
+                for (std::size_t i = 0; i < N; ++i) {
+                    half_dt_L0[i] = x[i] - rhs[i];
+                }
+            }
         }
     }
 
