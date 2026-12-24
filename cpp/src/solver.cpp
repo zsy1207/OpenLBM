@@ -1,9 +1,12 @@
 #include "openlbm/basis_slab.hpp"
 #include "openlbm/solver.hpp"
+#include "slab_basis.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -14,6 +17,9 @@
 namespace openlbm {
 
 namespace {
+
+using detail::AlignedPtr;
+using detail::alloc_aligned_doubles;
 
 inline double dot(const double* __restrict__ a, const double* __restrict__ b, std::size_t n) noexcept {
     double s = 0.0;
@@ -32,6 +38,7 @@ inline void axpy(double alpha, const double* __restrict__ x, double* __restrict_
         y[i] += alpha * x[i];
     }
 }
+
 
 // Physical nondimensionalization weights D_L for Krylov inner products:
 // Balances vor/div [s^-2], T [K s^-1], and pi [s^-1] equations to O(1) energy norm.
@@ -216,7 +223,10 @@ void solve_gmres(
     const std::size_t vec_bytes = std::max<std::size_t>(
         1, BasisSlabStorage::aligned_stride(N) * sizeof(double)
     );
-    const int m_mem_cap = static_cast<int>((640ULL << 20) / vec_bytes);
+    const std::size_t max_cols_640 = (640ULL << 20) / vec_bytes;
+    const int m_mem_cap = static_cast<int>(
+        std::min<std::size_t>(max_cols_640, static_cast<std::size_t>(max_iter))
+    );
     const int m_cap = std::min(max_iter, std::max(m_init, m_mem_cap));
 
     // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
@@ -227,12 +237,14 @@ void solve_gmres(
     std::vector<double> z(N);
     std::vector<double> dx(N);
     std::vector<double> u_tmp(N);
-    std::vector<double> w(N);
+    AlignedPtr w_buf = alloc_aligned_doubles(N);
+    double* w = w_buf.get();
 
     // Lazily allocated contiguous, cache-line-aligned Arnoldi basis slabs,
-    // capped by actual iteration demand (m_cap + 1) with fallback to smaller slabs.
-    BasisSlabStorage V(N, static_cast<std::size_t>(m_cap) + 1);
-    std::vector<double> tile_sq((N + CGS2_TILE_BLK - 1) / CGS2_TILE_BLK, 0.0);
+    // capped by actual iteration demand (m_cap) with fallback to smaller slabs.
+    BasisSlabStorage V(N, static_cast<std::size_t>(m_cap));
+    const std::size_t nblk = (N == 0) ? 0 : (1 + (N - 1) / CGS2_TILE_BLK);
+    std::vector<double> tile_sq(nblk, 0.0);
 
     std::vector<std::vector<double>> Z_aug;
     std::vector<std::vector<double>> W_aug;
@@ -257,7 +269,7 @@ void solve_gmres(
         if (total_iter == 0) {
             std::copy(b_sc.begin(), b_sc.end(), r.begin());
         } else if (!has_fresh_r) {
-            if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
+            if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
                 converged = 1;
                 break;
             }
@@ -267,7 +279,7 @@ void solve_gmres(
 
         double beta = norm2(r.data(), N);
         if (beta / b_sc_norm <= tol * 0.1) {
-            if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
+            if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
                 converged = 1;
                 break;
             }
@@ -291,28 +303,30 @@ void solve_gmres(
         while (j < m_cur && total_iter < max_iter) {
             if (j < m_arnoldi) {
                 const double* vj = V[static_cast<std::size_t>(j)];
-                apply_scaled_precond(eq, op, vj, z.data(), w.data(), u_tmp.data(), N, matvecs);
+                apply_scaled_precond(eq, op, vj, z.data(), w, u_tmp.data(), N, matvecs);
                 ++total_iter;
             } else {
                 const int p = j - m_arnoldi;
-                const double* wp = W_aug[static_cast<std::size_t>(p)].data();
-                std::copy(wp, wp + N, w.begin());
+                const double* wp_aug = W_aug[static_cast<std::size_t>(p)].data();
+                std::copy(wp_aug, wp_aug + N, w);
             }
 
-            H.emplace_back(static_cast<std::size_t>(j + 2), 0.0);
+            H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
             double* h_col = H[static_cast<std::size_t>(j)].data();
-            if (static_cast<int>(dh_tmp.size()) <= j) {
-                dh_tmp.resize(static_cast<std::size_t>(j + 1), 0.0);
+            if (dh_tmp.size() <= static_cast<std::size_t>(j)) {
+                dh_tmp.resize(static_cast<std::size_t>(j) + 1, 0.0);
             }
 
-            const double h_next = cgs2_orthogonalize(V, j, w.data(), h_col, dh_tmp.data(), tile_sq.data(), N);
+            const double h_next = cgs2_orthogonalize(V, j, w, h_col, dh_tmp.data(), tile_sq.data(), N);
             h_col[j + 1] = h_next;
-            double* vnext = V.ensure(static_cast<std::size_t>(j + 1));
-            if (h_next > 1e-300) {
-                const double inv_h = 1.0 / h_next;
-                for (std::size_t i = 0; i < N; ++i) vnext[i] = w[i] * inv_h;
-            } else {
-                std::fill(vnext, vnext + N, 0.0);
+            if (j + 1 < m_cap && total_iter < max_iter) {
+                double* vnext = V.ensure(static_cast<std::size_t>(j + 1));
+                if (h_next > 1e-300) {
+                    const double inv_h = 1.0 / h_next;
+                    for (std::size_t i = 0; i < N; ++i) vnext[i] = w[i] * inv_h;
+                } else {
+                    std::fill(vnext, vnext + N, 0.0);
+                }
             }
 
             // Apply previous Givens rotations to column j of H
@@ -374,8 +388,8 @@ void solve_gmres(
 
         // Accumulate dx = M^{-1} D_L^{-1} (V[:, 0..j_arn-1] * y) + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
-        accumulate_arnoldi_combination(V, y_sol.data(), j_arn, w.data(), N);
-        eq.unscale(w.data(), u_tmp.data(), N);
+        accumulate_arnoldi_combination(V, y_sol.data(), j_arn, w, N);
+        eq.unscale(w, u_tmp.data(), N);
         op.apply_preconditioner(u_tmp.data(), dx.data());
         for (int i = m_arnoldi; i < j; ++i) {
             const int p = i - m_arnoldi;
@@ -388,7 +402,7 @@ void solve_gmres(
             const double dx_norm = norm2(dx.data(), N);
             if (dx_norm > 1e-300) {
                 const double inv_dx = 1.0 / dx_norm;
-                if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
+                if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
                     converged = 1;
                     break;
                 }
@@ -416,7 +430,7 @@ void solve_gmres(
     }
 
     // Final true residual check
-    if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w.data(), r.data(), N, matvecs, abs_res, rel_res)) {
+    if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, w, r.data(), N, matvecs, abs_res, rel_res)) {
         converged = 1;
     }
 
@@ -471,11 +485,12 @@ void solve_bicgstab(
     double abs_res = b_norm;
     double rel_res = 1.0;
 
-    for (iter = 1; iter <= max_iter; ++iter) {
+    for (int k = 1; k <= max_iter; ++k) {
+        iter = k;
         const double rho_new = dot(r_hat.data(), r.data(), N);
         if (std::abs(rho_new) < 1e-300) break;
 
-        if (iter == 1) {
+        if (k == 1) {
             p = r;
         } else {
             const double beta = (rho_new / rho) * (alpha / omega);
@@ -494,8 +509,8 @@ void solve_bicgstab(
         for (std::size_t i = 0; i < N; ++i) {
             s[i] = r[i] - alpha * v[i];
         }
+        axpy(alpha, y.data(), x_spec, N);
         if (norm2(s.data(), N) / b_sc_norm <= tol * 0.05) {
-            axpy(alpha, y.data(), x_spec, N);
             if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, u_tmp.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
                 converged = 1;
                 break;
@@ -509,7 +524,7 @@ void solve_bicgstab(
         omega = dot(t.data(), s.data(), N) / tt;
 
         for (std::size_t i = 0; i < N; ++i) {
-            x_spec[i] += alpha * y[i] + omega * z[i];
+            x_spec[i] += omega * z[i];
             r[i] = s[i] - omega * t[i];
         }
 
