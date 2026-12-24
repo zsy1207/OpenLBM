@@ -400,3 +400,71 @@ def test_opt_in_projection_preserves_positive_sub_1pa_constant_pressure(ps_const
         np.testing.assert_allclose(model.get_basic_state()["ps"], ps_in, rtol=1e-11, atol=0.0)
 
 
+@pytest.mark.parametrize("overflow_field", ["u", "v", "T"])
+def test_opt_in_projection_large_finite_input_fft_overflow_rolls_back(overflow_field: str) -> None:
+    """Large finite u/v/T (~1e308) that overflow unnormalized FFT sums must fail and roll back state & operator."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+
+        u_prev = np.ascontiguousarray(
+            np.broadcast_to((12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+        )
+        v_prev = np.ascontiguousarray(
+            np.broadcast_to((2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :], (model.nlev, model.nlat, model.nlon))
+        )
+        T_prev = model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        ps_prev = 100000.0 * np.exp(0.005 * env * np.cos(lon_rad)[None, :])
+
+        model.set_basic_state(u=u_prev, v=v_prev, T=T_prev, ps=ps_prev, spectral_truncate=True)
+        bs_before = {k: v.copy() for k, v in model.get_basic_state().items()}
+
+        x_spec = _make_wavenumber4_temp_perturbation(model, amplitude_k=1.0)
+        y_before = model.apply_operator(x_spec)
+        assert np.all(np.isfinite(y_before))
+        assert float(np.linalg.norm(y_before)) > 0.0
+
+        huge = np.full((model.nlev, model.nlat, model.nlon), 1e308, dtype=np.float64)
+        kwargs = {
+            "u": u_prev.copy(),
+            "v": v_prev.copy(),
+            "T": T_prev.copy(),
+            "ps": ps_prev.copy(),
+        }
+        kwargs[overflow_field] = huge
+
+        expected_pattern = (
+            r"spectrally projected (u|v) must be finite"
+            if overflow_field in ("u", "v")
+            else r"spectrally projected T must be finite"
+        )
+
+        # 1. Single-commit set_basic_state(..., spectral_truncate=True) must reject and roll back
+        with pytest.raises(RuntimeError, match=expected_pattern):
+            model.set_basic_state(**kwargs, spectral_truncate=True)
+
+        bs_after = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 2. Standalone truncate_basic_state() on an already-set raw huge T field must also roll back
+        if overflow_field == "T":
+            model.set_basic_state(**kwargs, spectral_truncate=False, warn_subtruncation=False)
+            bs_raw = {k: v.copy() for k, v in model.get_basic_state().items()}
+            y_raw = model.apply_operator(x_spec)
+
+            with pytest.raises(RuntimeError, match=expected_pattern):
+                model.truncate_basic_state()
+
+            bs_after_trunc = model.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_array_equal(bs_after_trunc[key], bs_raw[key])
+            np.testing.assert_array_equal(
+                model.apply_operator(x_spec).view(np.uint64),
+                y_raw.view(np.uint64),
+            )
+
+
+
