@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 
 from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
-from openlbm import DryLBM, SolverType, TimeScheme
-from openlbm.core import OpenLBMConfig, OpenLBMSolveInfo, get_lib
+from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme
+from openlbm.core import OpenLBMConfig, OpenLBMConfigV2, OpenLBMSolveInfo, get_lib
 from openlbm.io import write_netcdf
 
 NON_FINITE_FLOATS = [float("nan"), float("inf"), float("-inf")]
@@ -137,6 +137,25 @@ def test_drylbm_allows_zero_damping_values() -> None:
         assert model.nlev == 2
 
 
+@pytest.mark.parametrize("bad_mode", [-1, 2, 99, "unknown", "", True, False])
+def test_drylbm_rejects_invalid_hdiff_momentum_mode(bad_mode: object) -> None:
+    with pytest.raises(ValueError, match="hdiff_momentum_mode"):
+        DryLBM(truncation=4, nlev=2, hdiff_momentum_mode=bad_mode)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_mode", [-1, 2, 99])
+def test_c_api_rejects_invalid_hdiff_momentum_mode(bad_mode: int) -> None:
+    lib = get_lib().lib
+    cfg = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg), ctypes.sizeof(cfg), 4, 2) == 0
+    assert cfg.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
+    cfg.hdiff_momentum_mode = bad_mode
+    handle = lib.openlbm_create_v2(ctypes.byref(cfg))
+    assert not handle, f"C ABI openlbm_create_v2 must reject hdiff_momentum_mode={bad_mode!r}"
+    err = lib.openlbm_last_error(None).decode("utf-8", errors="replace")
+    assert "hdiff_momentum_mode" in err
+
+
 # ---------------------------------------------------------------------------
 # 3. solve_gmres, solve_bicgstab, and integrate_time
 # ---------------------------------------------------------------------------
@@ -254,6 +273,103 @@ def test_set_basic_state_rejects_invalid_ps_and_preserves_state(bad_ps: float) -
             )
 
         _assert_basic_state_unchanged(model, valid_bs)
+
+
+def test_set_basic_state_derived_ps0_underflow_rejected_without_mutation() -> None:
+    """Subnormal surface pressure whose area-weighted mean ps0 underflows to 0 must be rejected."""
+    import ctypes
+
+    tiny_subnormal = np.nextafter(0.0, 1.0)
+    assert tiny_subnormal > 0.0 and np.isfinite(tiny_subnormal)
+
+    with DryLBM(truncation=1, nlev=2, nlat=4, nlon=4) as model:
+        valid_bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**valid_bs)
+        before = model.get_basic_state()
+        x_spec = np.linspace(-1e-5, 1e-5, model.state_size, dtype=np.float64)
+        y_before = model.apply_operator(x_spec)
+
+        # Raw grid path (uniform and nonuniform): ps is strictly positive, but w * ps underflows to 0 -> derived ps0 == 0.
+        tiny_ps = np.full((model.nlat, model.nlon), tiny_subnormal, dtype=np.float64)
+        with pytest.raises(RuntimeError, match="derived ps0 must be finite and strictly positive"):
+            model.set_basic_state(ps=tiny_ps, spectral_truncate=False)
+        _assert_basic_state_unchanged(model, before)
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        tiny_ps_nonuniform = tiny_ps.copy()
+        tiny_ps_nonuniform[:, ::2] = 2.0 * tiny_subnormal
+        with pytest.raises(RuntimeError, match="derived ps0 must be finite and strictly positive"):
+            model.set_basic_state(ps=tiny_ps_nonuniform, spectral_truncate=False)
+        _assert_basic_state_unchanged(model, before)
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # Direct C ABI openlbm_set_basic_state_grid_ex must also reject without mutating state.
+        lib, handle = model._lib, model._require_handle()
+        double_ptr = ctypes.POINTER(ctypes.c_double)
+        ps_c = np.ascontiguousarray(tiny_ps_nonuniform, dtype=np.float64)
+        rc = lib.openlbm_set_basic_state_grid_ex(
+            handle, None, None, None, ps_c.ctypes.data_as(double_ptr), 0
+        )
+        assert rc == -1
+        assert "derived ps0 must be finite and strictly positive" in (
+            lib.openlbm_last_error(handle).decode("utf-8")
+        )
+        _assert_basic_state_unchanged(model, before)
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # Resting-state path assigns the exact finite positive uniform ps0 directly
+        # without weighted-grid mean underflow; all resting getters and operators stay finite.
+        model.set_basic_state_rest(ps0=float(tiny_subnormal))
+        rest_bs = model.get_basic_state()
+        assert np.all(rest_bs["u"] == 0.0)
+        assert np.all(rest_bs["v"] == 0.0)
+        assert np.all(np.isfinite(rest_bs["T"]))
+        assert np.all(np.isfinite(rest_bs["ps"]))
+        np.testing.assert_array_equal(rest_bs["ps"], tiny_ps)
+
+        y_rest = model.apply_operator(x_spec)
+        assert np.all(np.isfinite(y_rest))
+        grid_pert = model.state_spec_to_grid(x_spec)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            assert np.all(np.isfinite(grid_pert[key]))
+
+        model.truncate_basic_state()
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], tiny_ps)
+
+        # Pa inverse conversion on resting path (ps0 = denorm_min):
+        # representable perturbation equal to ps0 succeeds and round-trips exactly;
+        # finite 1 Pa perturbation overflows ps'/ps0 and must be rejected.
+        spec_rep_rest = model.state_grid_to_spec(ps=tiny_ps, ps_is_pa=True)
+        assert np.all(np.isfinite(spec_rep_rest))
+        rt_rest = model.state_spec_to_grid(spec_rep_rest)
+        np.testing.assert_array_equal(rt_rest["ps"], tiny_ps)
+
+        one_pa = np.ones((model.nlat, model.nlon), dtype=np.float64)
+        with pytest.raises(RuntimeError, match="pressure ratio"):
+            model.state_grid_to_spec(ps=one_pa, ps_is_pa=True)
+
+        # Finite ratio (~1e308) whose spectral transform overflows must also be rejected (rest path).
+        tiny_normal = 1e-310
+        model.set_basic_state_rest(ps0=tiny_normal)
+        overflow_transform_ps = np.full((model.nlat, model.nlon), 1e-2, dtype=np.float64)
+        with pytest.raises(RuntimeError, match="transformed pressure spectral coefficients"):
+            model.state_grid_to_spec(ps=overflow_transform_ps, ps_is_pa=True)
+
+        # Same boundary on 3D grid path (ps = 1e-310 Pa):
+        # representable perturbation succeeds with finite round-trip;
+        # unrepresentable 1 Pa (ratio overflow) and 1e-2 Pa (transform overflow) are rejected.
+        tiny_normal_ps = np.full((model.nlat, model.nlon), tiny_normal, dtype=np.float64)
+        model.set_basic_state(ps=tiny_normal_ps, spectral_truncate=False)
+        spec_rep_3d = model.state_grid_to_spec(ps=tiny_normal_ps, ps_is_pa=True)
+        assert np.all(np.isfinite(spec_rep_3d))
+        rt_3d = model.state_spec_to_grid(spec_rep_3d)
+        assert np.all(np.isfinite(rt_3d["ps"]))
+        np.testing.assert_allclose(rt_3d["ps"], tiny_normal_ps, rtol=1e-12, atol=0.0)
+
+        with pytest.raises(RuntimeError, match="pressure ratio"):
+            model.state_grid_to_spec(ps=one_pa, ps_is_pa=True)
+        with pytest.raises(RuntimeError, match="transformed pressure spectral coefficients"):
+            model.state_grid_to_spec(ps=overflow_transform_ps, ps_is_pa=True)
 
 
 @pytest.mark.parametrize("field", ["u", "v", "T"])

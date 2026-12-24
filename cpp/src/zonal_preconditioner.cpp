@@ -285,7 +285,8 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
     const double* beta = in.op.cor_beta.data() + grid_.complex_idx(m, m);
     const double* lap = grid_.lap.data() + m;
     const double* inv_lap = grid_.inv_lap.data() + m;
-    const double* hdiff = in.op.hdiff_rate.data() + m;
+    const double* hdiff_T = in.op.hdiff_rate.data() + m;
+    const double* hdiff_mom = in.op.hdiff_rate_mom.data() + m;
     const double* G = grid_.hydro_G.data();
     const double* C = in.op.C_gw.data();
 
@@ -312,7 +313,7 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
                     if (vorticity) adv += sc.proj_beta[i * N + j] * inv_lap[j];
                     im[i] = -md * adv;
                 }
-                re[j] = safe_neg_diag(rate + hdiff[j]);
+                re[j] = safe_neg_diag(rate + (vorticity ? hdiff_mom : hdiff_T)[j]);
             }
             split_lu_factor(Nm, sc.lu.data(), ld, sc.perm.data());
             split_lu_inverse(Nm, sc.lu.data(), ld, sc.perm.data(), inv, sc.work.data());
@@ -388,7 +389,7 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
                 re[i] = a;
                 im[i] = b;
             }
-            re[j] += safe_neg_diag(in.cfg.rayleigh_div[usz(k)] + hdiff[j]);
+            re[j] += safe_neg_diag(in.cfg.rayleigh_div[usz(k)] + hdiff_mom[j]);
             im[j] += beta[j];
         }
     }
@@ -822,26 +823,6 @@ void ZonalPreconditioner::apply(int m, const double* r, double* z, float* scratc
         save(temp + usz(k) * 2 * ld, z + 2 * field + off);
     }
     save(pi, z + 3 * field + ridx);
-}
-
-void ZonalPreconditioner::apply_all(const double* r, double* z) const {
-    const int nthreads = SpectralTransform::active_team_size(T_);
-    const std::size_t stride = (scratch_size() + 31) / 16 * 16;
-    std::vector<float> scratch(usz(nthreads) * stride);
-
-    #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
-    {
-        const ScopedFlushDenormals flush_denormals;
-#ifdef _OPENMP
-        const std::size_t tid = (nthreads > 1) ? usz(omp_get_thread_num()) : 0;
-#else
-        const std::size_t tid = 0;
-#endif
-        #pragma omp for schedule(dynamic, 1)
-        for (int m = 1; m <= T_; ++m) {
-            apply(m, r, z, scratch.data() + tid * stride);
-        }
-    }
 }
 
 std::size_t ZonalPreconditioner::memory_bytes() const noexcept {

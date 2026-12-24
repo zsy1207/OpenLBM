@@ -22,13 +22,14 @@ namespace openlbm::detail {
  *     as a block-tridiagonal system that is eliminated into the dense block.
  *
  * All tables are stored in single precision; the operator is only a preconditioner.
- * Thread safety: apply_all() is const and safe for concurrent callers.
+ * Thread safety: apply() is const and safe for concurrent callers with separate scratch.
  */
 class ZonalPreconditioner {
 public:
     /** Couplings of the linear operator, owned by LinearOperator. */
     struct Couplings {
-        const std::vector<double>& hdiff_rate;  // [T + 1]
+        const std::vector<double>& hdiff_rate;      // temperature [T + 1]
+        const std::vector<double>& hdiff_rate_mom;  // vorticity and divergence [T + 1]
         const std::vector<double>& C_gw;        // [K * K]
         const std::vector<double>& cor_minus;   // [ncomplex]
         const std::vector<double>& cor_plus;    // [ncomplex]
@@ -49,8 +50,11 @@ public:
 
     int schur_cutoff() const noexcept { return n_schur_; }
 
-    /** Solve for all modes with m >= 1 of the state r into z (parallel over m). */
-    void apply_all(const double* r, double* z) const;
+    /** Number of floats of the scratch buffer passed to apply(). */
+    std::size_t scratch_size() const noexcept;
+
+    /** Solve for the modes (m, n = m..T) of the state r into z, 1 <= m <= T. */
+    void apply(int m, const double* r, double* z, float* scratch) const noexcept;
 
     std::size_t memory_bytes() const noexcept;
 
@@ -71,8 +75,6 @@ private:
     struct BuildInput;
     struct BuildScratch;
 
-    std::size_t scratch_size() const noexcept;
-    void apply(int m, const double* r, double* z, float* scratch) const noexcept;
     void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
     void layout_tail();
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc);
