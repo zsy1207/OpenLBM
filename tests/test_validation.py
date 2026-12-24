@@ -317,6 +317,41 @@ def test_set_basic_state_derived_ps0_underflow_rejected_without_mutation() -> No
         model.truncate_basic_state()
         np.testing.assert_array_equal(model.get_basic_state()["ps"], tiny_ps)
 
+        # Pa inverse conversion on resting path (ps0 = denorm_min):
+        # representable perturbation equal to ps0 succeeds and round-trips exactly;
+        # finite 1 Pa perturbation overflows ps'/ps0 and must be rejected.
+        spec_rep_rest = model.state_grid_to_spec(ps=tiny_ps, ps_is_pa=True)
+        assert np.all(np.isfinite(spec_rep_rest))
+        rt_rest = model.state_spec_to_grid(spec_rep_rest)
+        np.testing.assert_array_equal(rt_rest["ps"], tiny_ps)
+
+        one_pa = np.ones((model.nlat, model.nlon), dtype=np.float64)
+        with pytest.raises(RuntimeError, match="pressure ratio"):
+            model.state_grid_to_spec(ps=one_pa, ps_is_pa=True)
+
+        # Finite ratio (~1e308) whose spectral transform overflows must also be rejected (rest path).
+        tiny_normal = 1e-310
+        model.set_basic_state_rest(ps0=tiny_normal)
+        overflow_transform_ps = np.full((model.nlat, model.nlon), 1e-2, dtype=np.float64)
+        with pytest.raises(RuntimeError, match="transformed pressure spectral coefficients"):
+            model.state_grid_to_spec(ps=overflow_transform_ps, ps_is_pa=True)
+
+        # Same boundary on 3D grid path (ps = 1e-310 Pa):
+        # representable perturbation succeeds with finite round-trip;
+        # unrepresentable 1 Pa (ratio overflow) and 1e-2 Pa (transform overflow) are rejected.
+        tiny_normal_ps = np.full((model.nlat, model.nlon), tiny_normal, dtype=np.float64)
+        model.set_basic_state(ps=tiny_normal_ps, spectral_truncate=False)
+        spec_rep_3d = model.state_grid_to_spec(ps=tiny_normal_ps, ps_is_pa=True)
+        assert np.all(np.isfinite(spec_rep_3d))
+        rt_3d = model.state_spec_to_grid(spec_rep_3d)
+        assert np.all(np.isfinite(rt_3d["ps"]))
+        np.testing.assert_allclose(rt_3d["ps"], tiny_normal_ps, rtol=1e-12, atol=0.0)
+
+        with pytest.raises(RuntimeError, match="pressure ratio"):
+            model.state_grid_to_spec(ps=one_pa, ps_is_pa=True)
+        with pytest.raises(RuntimeError, match="transformed pressure spectral coefficients"):
+            model.state_grid_to_spec(ps=overflow_transform_ps, ps_is_pa=True)
+
 
 @pytest.mark.parametrize("field", ["u", "v", "T"])
 @pytest.mark.parametrize("bad_val", NON_FINITE_FLOATS)

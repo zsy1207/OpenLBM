@@ -266,6 +266,119 @@ int main() {
         }
         CHECK(ps_pert_finite);
 
+        // 9. Pa inverse conversion (openlbm_state_grid_to_spec with ps_is_pa=1) on resting path:
+        //    representable perturbation (ps' == ps0) succeeds with finite spectral output & round-trip;
+        //    unrepresentable ratio overflow (1 Pa / denorm_min) and transform overflow are rejected
+        //    without mutating caller output buffer.
+        std::vector<double> ps_rep_rest(n2d_t1, tiny_subnormal);
+        std::vector<double> spec_rep_rest(ss_t1, 0.0);
+        CHECK(
+            openlbm_state_grid_to_spec(
+                h_t1, nullptr, nullptr, nullptr, ps_rep_rest.data(), 1, spec_rep_rest.data()
+            ) == 0
+        );
+        bool spec_rep_rest_finite = true;
+        for (double val : spec_rep_rest) {
+            if (!std::isfinite(val)) {
+                spec_rep_rest_finite = false;
+                break;
+            }
+        }
+        CHECK(spec_rep_rest_finite);
+        std::vector<double> ps_rt_rest(n2d_t1, 0.0);
+        CHECK(
+            openlbm_state_spec_to_grid(
+                h_t1, spec_rep_rest.data(), nullptr, nullptr, nullptr, nullptr, nullptr, ps_rt_rest.data()
+            ) == 0
+        );
+        CHECK(ps_rt_rest == ps_rep_rest);
+
+        std::vector<double> ps_unrep_ratio(n2d_t1, 1.0);
+        std::vector<double> spec_sentinel(ss_t1, 42.0);
+        std::vector<double> spec_out = spec_sentinel;
+        CHECK(
+            openlbm_state_grid_to_spec(
+                h_t1, nullptr, nullptr, nullptr, ps_unrep_ratio.data(), 1, spec_out.data()
+            ) == -1
+        );
+        err = openlbm_last_error(h_t1);
+        CHECK(err != nullptr && err[0] != '\0');
+        CHECK(spec_out == spec_sentinel);
+
+        // Resting path with finite ratio (~1e308) that overflows g2s_2d summation
+        const double tiny_normal_ps = 1e-310;
+        CHECK(openlbm_set_basic_state_rest(h_t1, nullptr, tiny_normal_ps) == 0);
+        std::vector<double> ps_unrep_transform(n2d_t1, 1e-2);  // ratio = 1e308 (finite), FFT/Legendre sum overflows
+        spec_out = spec_sentinel;
+        CHECK(
+            openlbm_state_grid_to_spec(
+                h_t1, nullptr, nullptr, nullptr, ps_unrep_transform.data(), 1, spec_out.data()
+            ) == -1
+        );
+        err = openlbm_last_error(h_t1);
+        CHECK(err != nullptr && err[0] != '\0');
+        CHECK(spec_out == spec_sentinel);
+
+        // 10. Pa inverse conversion on 3D grid path (ps = 1e-310 Pa):
+        //     representable perturbation succeeds with finite round-trip;
+        //     unrepresentable ratio overflow (1 Pa) and transform overflow (1e-2 Pa) are rejected
+        //     without mutating caller output buffer.
+        std::vector<double> ps_3d_tiny(n2d_t1, tiny_normal_ps);
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_3d_tiny.data(), 0
+            ) == 0
+        );
+        std::vector<double> spec_rep_3d(ss_t1, 0.0);
+        CHECK(
+            openlbm_state_grid_to_spec(
+                h_t1, nullptr, nullptr, nullptr, ps_3d_tiny.data(), 1, spec_rep_3d.data()
+            ) == 0
+        );
+        bool spec_rep_3d_finite = true;
+        for (double val : spec_rep_3d) {
+            if (!std::isfinite(val)) {
+                spec_rep_3d_finite = false;
+                break;
+            }
+        }
+        CHECK(spec_rep_3d_finite);
+        std::vector<double> ps_rt_3d(n2d_t1, 0.0);
+        CHECK(
+            openlbm_state_spec_to_grid(
+                h_t1, spec_rep_3d.data(), nullptr, nullptr, nullptr, nullptr, nullptr, ps_rt_3d.data()
+            ) == 0
+        );
+        bool ps_rt_3d_ok = true;
+        for (std::size_t i = 0; i < n2d_t1; ++i) {
+            if (!std::isfinite(ps_rt_3d[i]) ||
+                std::abs(ps_rt_3d[i] - tiny_normal_ps) > 4.0 * std::abs(std::nextafter(tiny_normal_ps, 1.0) - tiny_normal_ps)) {
+                ps_rt_3d_ok = false;
+                break;
+            }
+        }
+        CHECK(ps_rt_3d_ok);
+
+        spec_out = spec_sentinel;
+        CHECK(
+            openlbm_state_grid_to_spec(
+                h_t1, nullptr, nullptr, nullptr, ps_unrep_ratio.data(), 1, spec_out.data()
+            ) == -1
+        );
+        err = openlbm_last_error(h_t1);
+        CHECK(err != nullptr && err[0] != '\0');
+        CHECK(spec_out == spec_sentinel);
+
+        spec_out = spec_sentinel;
+        CHECK(
+            openlbm_state_grid_to_spec(
+                h_t1, nullptr, nullptr, nullptr, ps_unrep_transform.data(), 1, spec_out.data()
+            ) == -1
+        );
+        err = openlbm_last_error(h_t1);
+        CHECK(err != nullptr && err[0] != '\0');
+        CHECK(spec_out == spec_sentinel);
+
         openlbm_destroy(h_t1);
     }
 

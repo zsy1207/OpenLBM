@@ -951,6 +951,55 @@ int openlbm_state_grid_to_spec(
         const auto& g = h->grid;
         const std::size_t nm = static_cast<std::size_t>(g.nmodes);
         const std::size_t K = static_cast<std::size_t>(g.nlev);
+
+        std::vector<double> pi_spec;
+        if (ps_or_pi && ps_is_pa) {
+            const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+            std::vector<double> pi_grid(n2d);
+            if (h->bs->ps.empty()) {
+                const double ps_bar = h->bs->ps0;
+                if (!std::isfinite(ps_bar) || ps_bar <= 0.0) {
+                    return set_err(
+                        h, "state_grid_to_spec: basic-state ps must be finite and strictly positive"
+                    );
+                }
+                for (std::size_t i = 0; i < n2d; ++i) {
+                    const double ratio = ps_or_pi[i] / ps_bar;
+                    if (!std::isfinite(ratio)) {
+                        return set_err(
+                            h, "state_grid_to_spec: pressure ratio ps'/ps_bar must be finite"
+                        );
+                    }
+                    pi_grid[i] = ratio;
+                }
+            } else {
+                for (std::size_t i = 0; i < n2d; ++i) {
+                    const double ps_bar = h->bs->ps[i];
+                    if (!std::isfinite(ps_bar) || ps_bar <= 0.0) {
+                        return set_err(
+                            h, "state_grid_to_spec: basic-state ps must be finite and strictly positive"
+                        );
+                    }
+                    const double ratio = ps_or_pi[i] / ps_bar;
+                    if (!std::isfinite(ratio)) {
+                        return set_err(
+                            h, "state_grid_to_spec: pressure ratio ps'/ps_bar must be finite"
+                        );
+                    }
+                    pi_grid[i] = ratio;
+                }
+            }
+            pi_spec.resize(nm);
+            h->spec->g2s_2d(pi_grid.data(), pi_spec.data());
+            for (std::size_t m = 0; m < nm; ++m) {
+                if (!std::isfinite(pi_spec[m])) {
+                    return set_err(
+                        h, "state_grid_to_spec: transformed pressure spectral coefficients must be finite"
+                    );
+                }
+            }
+        }
+
         std::fill(state_spec, state_spec + static_cast<std::size_t>(g.state_size), 0.0);
 
         if (vor) h->spec->g2s_3d(vor, state_spec);
@@ -958,30 +1007,7 @@ int openlbm_state_grid_to_spec(
         if (T) h->spec->g2s_3d(T, state_spec + 2 * K * nm);
         if (ps_or_pi) {
             if (ps_is_pa) {
-                const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
-                std::vector<double> pi_grid(n2d);
-                if (h->bs->ps.empty()) {
-                    const double ps_bar = h->bs->ps0;
-                    if (!std::isfinite(ps_bar) || ps_bar <= 0.0) {
-                        return set_err(
-                            h, "state_grid_to_spec: basic-state ps must be finite and strictly positive"
-                        );
-                    }
-                    for (std::size_t i = 0; i < n2d; ++i) {
-                        pi_grid[i] = ps_or_pi[i] / ps_bar;
-                    }
-                } else {
-                    for (std::size_t i = 0; i < n2d; ++i) {
-                        const double ps_bar = h->bs->ps[i];
-                        if (!std::isfinite(ps_bar) || ps_bar <= 0.0) {
-                            return set_err(
-                                h, "state_grid_to_spec: basic-state ps must be finite and strictly positive"
-                            );
-                        }
-                        pi_grid[i] = ps_or_pi[i] / ps_bar;
-                    }
-                }
-                h->spec->g2s_2d(pi_grid.data(), state_spec + 3 * K * nm);
+                std::copy(pi_spec.begin(), pi_spec.end(), state_spec + 3 * K * nm);
             } else {
                 h->spec->g2s_2d(ps_or_pi, state_spec + 3 * K * nm);
             }
