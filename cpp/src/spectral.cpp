@@ -13,7 +13,7 @@ namespace openlbm {
 
 namespace {
 constexpr double kPi = 3.141592653589793238462643383279502884;
-}  // namespace
+} // namespace
 
 void SpectralTransform::init_scratch(ThreadScratch& sc) const {
     const std::size_t m_nh = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_);
@@ -42,11 +42,7 @@ SpectralTransform::ThreadScratch& SpectralTransform::get_scratch(ThreadScratch& 
 }
 
 SpectralTransform::SpectralTransform(const Grid& grid)
-    : grid_(grid),
-      T_(grid.T),
-      nlat_(grid.nlat),
-      nh_(grid.nlat / 2),
-      nlon_(grid.nlon) {
+    : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon) {
     log2_nlon_ = 0;
     for (int n = nlon_; n > 1; n >>= 1) {
         ++log2_nlon_;
@@ -130,22 +126,23 @@ SpectralTransform::SpectralTransform(const Grid& grid)
         const double mu = grid_.mu[static_cast<std::size_t>(jn)];
         const double cos_phi = coslat_nh_[static_cast<std::size_t>(jh)];
 
-        double pmm = 1.0;  // P_0^0 = 1
+        double pmm = 1.0; // P_0^0 = 1
         for (int m = 0; m <= T_; ++m) {
             if (m > 0) {
-                pmm *= std::sqrt(static_cast<double>(2 * m + 1) / static_cast<double>(2 * m)) * cos_phi;
+                pmm *= std::sqrt(static_cast<double>(2 * m + 1) / static_cast<double>(2 * m)) *
+                       cos_phi;
             }
             P_col[static_cast<std::size_t>(m)] = pmm;
             if (m + 1 <= T_ + 1) {
-                P_col[static_cast<std::size_t>(m + 1)] =
-                    (mu * pmm) / grid_.eps(m, m + 1);
+                P_col[static_cast<std::size_t>(m + 1)] = (mu * pmm) / grid_.eps(m, m + 1);
             }
             for (int n = m + 2; n <= T_ + 1; ++n) {
                 const double e_n = grid_.eps(m, n);
                 const double e_nm1 = grid_.eps(m, n - 1);
                 P_col[static_cast<std::size_t>(n)] =
-                    (mu * P_col[static_cast<std::size_t>(n - 1)]
-                     - e_nm1 * P_col[static_cast<std::size_t>(n - 2)]) / e_n;
+                    (mu * P_col[static_cast<std::size_t>(n - 1)] -
+                     e_nm1 * P_col[static_cast<std::size_t>(n - 2)]) /
+                    e_n;
             }
 
             const int eo = even_offset_[static_cast<std::size_t>(m)];
@@ -156,19 +153,20 @@ SpectralTransform::SpectralTransform(const Grid& grid)
                 const double e_n = grid_.eps(m, n);
                 const double p_prev = (n > m) ? P_col[static_cast<std::size_t>(n - 1)] : 0.0;
                 const double p_next = P_col[static_cast<std::size_t>(n + 1)];
-                const double h_nm =
-                    static_cast<double>(n + 1) * e_n * p_prev
-                    - static_cast<double>(n) * e_np1 * p_next;
+                const double h_nm = static_cast<double>(n + 1) * e_n * p_prev -
+                                    static_cast<double>(n) * e_np1 * p_next;
 
                 const int diff = n - m;
                 if ((diff & 1) == 0) {
                     const std::size_t idx =
-                        static_cast<std::size_t>(eo + (diff >> 1)) * static_cast<std::size_t>(nh_) + jh;
+                        static_cast<std::size_t>(eo + (diff >> 1)) * static_cast<std::size_t>(nh_) +
+                        jh;
                     P_even_[idx] = p_nm;
                     H_even_[idx] = h_nm;
                 } else {
                     const std::size_t idx =
-                        static_cast<std::size_t>(oo + (diff >> 1)) * static_cast<std::size_t>(nh_) + jh;
+                        static_cast<std::size_t>(oo + (diff >> 1)) * static_cast<std::size_t>(nh_) +
+                        jh;
                     P_odd_[idx] = p_nm;
                     H_odd_[idx] = h_nm;
                 }
@@ -188,12 +186,10 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     }
 }
 
-void SpectralTransform::fft_forward_pair(
-    const double* __restrict__ in_n,
-    const double* __restrict__ in_s,
-    double* __restrict__ tmp_re,
-    double* __restrict__ tmp_im
-) const noexcept {
+void SpectralTransform::fft_forward_pair(const double* __restrict__ in_n,
+                                         const double* __restrict__ in_s,
+                                         double* __restrict__ tmp_re,
+                                         double* __restrict__ tmp_im) const noexcept {
     const int N = nlon_;
     const int* __restrict__ br = bitrev_.data();
     for (int i = 0; i < N; ++i) {
@@ -225,12 +221,9 @@ void SpectralTransform::fft_forward_pair(
     }
 }
 
-void SpectralTransform::fft_inverse_pair(
-    double* __restrict__ tmp_re,
-    double* __restrict__ tmp_im,
-    double* __restrict__ out_n,
-    double* __restrict__ out_s
-) const noexcept {
+void SpectralTransform::fft_inverse_pair(double* __restrict__ tmp_re, double* __restrict__ tmp_im,
+                                         double* __restrict__ out_n,
+                                         double* __restrict__ out_s) const noexcept {
     const int N = nlon_;
     const double* __restrict__ tw_re = twiddle_re_.data();
     const double* __restrict__ tw_im = twiddle_im_.data();
@@ -262,7 +255,8 @@ void SpectralTransform::fft_inverse_pair(
     }
 }
 
-void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
+void SpectralTransform::g2s_2d(const double* __restrict__ grid_in,
+                               double* __restrict__ spec_out) const {
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
     const int N = nlon_;
@@ -276,16 +270,13 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
     double* __restrict__ tr = sc.tmp_re.data();
     double* __restrict__ ti = sc.tmp_im.data();
 
-    // Paired NH+SH forward FFT -> directly populate weighted symmetric/antisymmetric arrays [m * nh + jh]
+    // Paired NH+SH forward FFT -> directly populate weighted symmetric/antisymmetric arrays [m * nh
+    // + jh]
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
         const int js = jh;
-        fft_forward_pair(
-            grid_in + static_cast<std::size_t>(jn) * N,
-            grid_in + static_cast<std::size_t>(js) * N,
-            tr,
-            ti
-        );
+        fft_forward_pair(grid_in + static_cast<std::size_t>(jn) * N,
+                         grid_in + static_cast<std::size_t>(js) * N, tr, ti);
         const double w = w_half_nh_[static_cast<std::size_t>(jh)] * inv_n;
         const double w05 = 0.5 * w;
 
@@ -323,7 +314,8 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
 
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ P =
+                    P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 double s = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
                     s += P[jh] * sr[jh];
@@ -331,7 +323,8 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
                 spec_out[2 * ie] = s;
             }
             for (int io = 0; io < no; ++io) {
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ P =
+                    P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 double s = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
                     s += P[jh] * ar[jh];
@@ -343,7 +336,8 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
             const double* __restrict__ ai = a_im + moff;
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
             for (int ie = 0; ie < ne; ++ie) {
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ P =
+                    P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 double vr = 0.0;
                 double vi = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
@@ -356,7 +350,8 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
                 spec_out[ridx + 1] = vi;
             }
             for (int io = 0; io < no; ++io) {
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ P =
+                    P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 double vr = 0.0;
                 double vi = 0.0;
                 for (int jh = 0; jh < nh; ++jh) {
@@ -372,7 +367,8 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
     }
 }
 
-void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __restrict__ grid_out) const {
+void SpectralTransform::s2g_2d(const double* __restrict__ spec_in,
+                               double* __restrict__ grid_out) const {
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
     const int N = nlon_;
@@ -398,14 +394,16 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
                 const double c = spec_in[2 * ie];
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ P =
+                    P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     sr[jh] += c * P[jh];
                 }
             }
             for (int io = 0; io < no; ++io) {
                 const double c = spec_in[2 * io + 1];
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ P =
+                    P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     ar[jh] += c * P[jh];
                 }
@@ -421,7 +419,8 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
                 const int ridx = rbase + 2 * (2 * ie);
                 const double cr = spec_in[ridx];
                 const double ci = spec_in[ridx + 1];
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ P =
+                    P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     sr[jh] += cr * p;
@@ -432,7 +431,8 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
                 const int ridx = rbase + 2 * (2 * io + 1);
                 const double cr = spec_in[ridx];
                 const double ci = spec_in[ridx + 1];
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ P =
+                    P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     ar[jh] += cr * p;
@@ -467,12 +467,8 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
             tr[bn] = xnr + xsi;
             ti[bn] = -xni + xsr;
         }
-        fft_inverse_pair(
-            tr,
-            ti,
-            grid_out + static_cast<std::size_t>(jn) * N,
-            grid_out + static_cast<std::size_t>(js) * N
-        );
+        fft_inverse_pair(tr, ti, grid_out + static_cast<std::size_t>(jn) * N,
+                         grid_out + static_cast<std::size_t>(js) * N);
     }
 }
 
@@ -480,7 +476,7 @@ void SpectralTransform::g2s_3d(const double* grid_in, double* spec_out) const {
     const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
     for (int k = 0; k < K; ++k) {
         g2s_2d(grid_in + static_cast<std::size_t>(k) * n2d,
                spec_out + static_cast<std::size_t>(k) * nm);
@@ -491,18 +487,15 @@ void SpectralTransform::s2g_3d(const double* spec_in, double* grid_out) const {
     const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
     for (int k = 0; k < K; ++k) {
         s2g_2d(spec_in + static_cast<std::size_t>(k) * nm,
                grid_out + static_cast<std::size_t>(k) * n2d);
     }
 }
 
-void SpectralTransform::grad_2d(
-    const double* __restrict__ f_spec,
-    double* __restrict__ df_dx,
-    double* __restrict__ df_dy
-) const {
+void SpectralTransform::grad_2d(const double* __restrict__ f_spec, double* __restrict__ df_dx,
+                                double* __restrict__ df_dy) const {
     if (!df_dx && !df_dy) return;
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
@@ -535,14 +528,16 @@ void SpectralTransform::grad_2d(
             std::memset(ax_re + moff, 0, static_cast<std::size_t>(nh) * sizeof(double));
             for (int ie = 0; ie < ne; ++ie) {
                 const double c = f_spec[2 * ie];
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ H =
+                    H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     ayr[jh] += c * H[jh];
                 }
             }
             for (int io = 0; io < no; ++io) {
                 const double c = f_spec[2 * io + 1];
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ H =
+                    H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     syr[jh] += c * H[jh];
                 }
@@ -569,8 +564,10 @@ void SpectralTransform::grad_2d(
                 const double ci = f_spec[ridx + 1];
                 const double mci = -md * ci;
                 const double mcr = md * cr;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ P =
+                    P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ H =
+                    H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     const double h = H[jh];
@@ -586,8 +583,10 @@ void SpectralTransform::grad_2d(
                 const double ci = f_spec[ridx + 1];
                 const double mci = -md * ci;
                 const double mcr = md * cr;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ P =
+                    P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ H =
+                    H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     const double h = H[jh];
@@ -625,12 +624,8 @@ void SpectralTransform::grad_2d(
                 tr[bn] = xnr + xsi;
                 ti[bn] = -xni + xsr;
             }
-            fft_inverse_pair(
-                tr,
-                ti,
-                df_dx + static_cast<std::size_t>(jn) * N,
-                df_dx + static_cast<std::size_t>(js) * N
-            );
+            fft_inverse_pair(tr, ti, df_dx + static_cast<std::size_t>(jn) * N,
+                             df_dx + static_cast<std::size_t>(js) * N);
         }
 
         if (df_dy) {
@@ -651,22 +646,16 @@ void SpectralTransform::grad_2d(
                 tr[bn] = xnr + xsi;
                 ti[bn] = -xni + xsr;
             }
-            fft_inverse_pair(
-                tr,
-                ti,
-                df_dy + static_cast<std::size_t>(jn) * N,
-                df_dy + static_cast<std::size_t>(js) * N
-            );
+            fft_inverse_pair(tr, ti, df_dy + static_cast<std::size_t>(jn) * N,
+                             df_dy + static_cast<std::size_t>(js) * N);
         }
     }
 }
 
-void SpectralTransform::vordiv_to_uv_2d(
-    const double* __restrict__ vor_spec,
-    const double* __restrict__ div_spec,
-    double* __restrict__ u_grid,
-    double* __restrict__ v_grid
-) const {
+void SpectralTransform::vordiv_to_uv_2d(const double* __restrict__ vor_spec,
+                                        const double* __restrict__ div_spec,
+                                        double* __restrict__ u_grid,
+                                        double* __restrict__ v_grid) const {
     ThreadScratch fallback;
     ThreadScratch& sc = get_scratch(fallback);
     const int N = nlon_;
@@ -703,7 +692,8 @@ void SpectralTransform::vordiv_to_uv_2d(
                 const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
                 const double psi = ilap * vor_spec[n];
                 const double chi = ilap * div_spec[n];
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ H =
+                    H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double h = H[jh];
                     aur[jh] -= psi * h;
@@ -715,7 +705,8 @@ void SpectralTransform::vordiv_to_uv_2d(
                 const double ilap = grid_.inv_lap[static_cast<std::size_t>(n)];
                 const double psi = ilap * vor_spec[n];
                 const double chi = ilap * div_spec[n];
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ H =
+                    H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double h = H[jh];
                     sur[jh] -= psi * h;
@@ -747,8 +738,10 @@ void SpectralTransform::vordiv_to_uv_2d(
                 const double m_chir = md * chir;
                 const double m_psii = -md * psii;
                 const double m_psir = md * psir;
-                const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ P =
+                    P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ H =
+                    H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     const double h = H[jh];
@@ -774,8 +767,10 @@ void SpectralTransform::vordiv_to_uv_2d(
                 const double m_chir = md * chir;
                 const double m_psii = -md * psii;
                 const double m_psir = md * psir;
-                const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ P =
+                    P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ H =
+                    H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 for (int jh = 0; jh < nh; ++jh) {
                     const double p = P[jh];
                     const double h = H[jh];
@@ -819,12 +814,8 @@ void SpectralTransform::vordiv_to_uv_2d(
             tr[bn] = xnr + xsi;
             ti[bn] = -xni + xsr;
         }
-        fft_inverse_pair(
-            tr,
-            ti,
-            u_grid + static_cast<std::size_t>(jn) * N,
-            u_grid + static_cast<std::size_t>(js) * N
-        );
+        fft_inverse_pair(tr, ti, u_grid + static_cast<std::size_t>(jn) * N,
+                         u_grid + static_cast<std::size_t>(js) * N);
 
         // Inverse paired FFT for v
         std::memset(tr, 0, static_cast<std::size_t>(N) * sizeof(double));
@@ -844,41 +835,29 @@ void SpectralTransform::vordiv_to_uv_2d(
             tr[bn] = xnr + xsi;
             ti[bn] = -xni + xsr;
         }
-        fft_inverse_pair(
-            tr,
-            ti,
-            v_grid + static_cast<std::size_t>(jn) * N,
-            v_grid + static_cast<std::size_t>(js) * N
-        );
+        fft_inverse_pair(tr, ti, v_grid + static_cast<std::size_t>(jn) * N,
+                         v_grid + static_cast<std::size_t>(js) * N);
     }
 }
 
-void SpectralTransform::vordiv_to_uv_3d(
-    const double* vor_spec,
-    const double* div_spec,
-    double* u_grid,
-    double* v_grid
-) const {
+void SpectralTransform::vordiv_to_uv_3d(const double* vor_spec, const double* div_spec,
+                                        double* u_grid, double* v_grid) const {
     const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
     for (int k = 0; k < K; ++k) {
-        vordiv_to_uv_2d(
-            vor_spec + static_cast<std::size_t>(k) * nm,
-            div_spec + static_cast<std::size_t>(k) * nm,
-            u_grid + static_cast<std::size_t>(k) * n2d,
-            v_grid + static_cast<std::size_t>(k) * n2d
-        );
+        vordiv_to_uv_2d(vor_spec + static_cast<std::size_t>(k) * nm,
+                        div_spec + static_cast<std::size_t>(k) * nm,
+                        u_grid + static_cast<std::size_t>(k) * n2d,
+                        v_grid + static_cast<std::size_t>(k) * n2d);
     }
 }
 
-void SpectralTransform::curl_div_2d(
-    const double* __restrict__ A_grid,
-    const double* __restrict__ B_grid,
-    double* __restrict__ curl_spec,
-    double* __restrict__ div_spec
-) const {
+void SpectralTransform::curl_div_2d(const double* __restrict__ A_grid,
+                                    const double* __restrict__ B_grid,
+                                    double* __restrict__ curl_spec,
+                                    double* __restrict__ div_spec) const {
     if (!curl_spec && !div_spec) return;
 
     ThreadScratch fallback;
@@ -905,12 +884,8 @@ void SpectralTransform::curl_div_2d(
         const double w05 = 0.5 * w;
 
         // Forward paired FFT for A
-        fft_forward_pair(
-            A_grid + static_cast<std::size_t>(jn) * N,
-            A_grid + static_cast<std::size_t>(js) * N,
-            tr,
-            ti
-        );
+        fft_forward_pair(A_grid + static_cast<std::size_t>(jn) * N,
+                         A_grid + static_cast<std::size_t>(js) * N, tr, ti);
         sA_re[jh] = w * (tr[0] + ti[0]);
         aA_re[jh] = w * (tr[0] - ti[0]);
         for (int m = 1; m <= T_; ++m) {
@@ -930,12 +905,8 @@ void SpectralTransform::curl_div_2d(
         }
 
         // Forward paired FFT for B
-        fft_forward_pair(
-            B_grid + static_cast<std::size_t>(jn) * N,
-            B_grid + static_cast<std::size_t>(js) * N,
-            tr,
-            ti
-        );
+        fft_forward_pair(B_grid + static_cast<std::size_t>(jn) * N,
+                         B_grid + static_cast<std::size_t>(js) * N, tr, ti);
         sB_re[jh] = w * (tr[0] + ti[0]);
         aB_re[jh] = w * (tr[0] - ti[0]);
         for (int m = 1; m <= T_; ++m) {
@@ -973,7 +944,8 @@ void SpectralTransform::curl_div_2d(
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
                 const int n = 2 * ie;
-                const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                const double* __restrict__ H =
+                    H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                 if (do_curl && do_div) {
                     double c_val = 0.0, d_val = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
@@ -985,17 +957,20 @@ void SpectralTransform::curl_div_2d(
                     div_spec[n] = d_val;
                 } else if (do_div) {
                     double d_val = 0.0;
-                    for (int jh = 0; jh < nh; ++jh) d_val -= H[jh] * aBr[jh];
+                    for (int jh = 0; jh < nh; ++jh)
+                        d_val -= H[jh] * aBr[jh];
                     div_spec[n] = d_val;
                 } else {
                     double c_val = 0.0;
-                    for (int jh = 0; jh < nh; ++jh) c_val += H[jh] * aAr[jh];
+                    for (int jh = 0; jh < nh; ++jh)
+                        c_val += H[jh] * aAr[jh];
                     curl_spec[n] = c_val;
                 }
             }
             for (int io = 0; io < no; ++io) {
                 const int n = 2 * io + 1;
-                const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                const double* __restrict__ H =
+                    H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                 if (do_curl && do_div) {
                     double c_val = 0.0, d_val = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
@@ -1007,11 +982,13 @@ void SpectralTransform::curl_div_2d(
                     div_spec[n] = d_val;
                 } else if (do_div) {
                     double d_val = 0.0;
-                    for (int jh = 0; jh < nh; ++jh) d_val -= H[jh] * sBr[jh];
+                    for (int jh = 0; jh < nh; ++jh)
+                        d_val -= H[jh] * sBr[jh];
                     div_spec[n] = d_val;
                 } else {
                     double c_val = 0.0;
-                    for (int jh = 0; jh < nh; ++jh) c_val += H[jh] * sAr[jh];
+                    for (int jh = 0; jh < nh; ++jh)
+                        c_val += H[jh] * sAr[jh];
                     curl_spec[n] = c_val;
                 }
             }
@@ -1025,8 +1002,10 @@ void SpectralTransform::curl_div_2d(
 
             if (do_curl && do_div) {
                 for (int ie = 0; ie < ne; ++ie) {
-                    const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                    const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* __restrict__ P =
+                        P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* __restrict__ H =
+                        H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                     double cr = 0.0, ci = 0.0, dr = 0.0, di = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1043,8 +1022,10 @@ void SpectralTransform::curl_div_2d(
                     div_spec[ridx + 1] = di;
                 }
                 for (int io = 0; io < no; ++io) {
-                    const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                    const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* __restrict__ P =
+                        P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* __restrict__ H =
+                        H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                     double cr = 0.0, ci = 0.0, dr = 0.0, di = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1062,8 +1043,10 @@ void SpectralTransform::curl_div_2d(
                 }
             } else if (do_div) {
                 for (int ie = 0; ie < ne; ++ie) {
-                    const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                    const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* __restrict__ P =
+                        P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* __restrict__ H =
+                        H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                     double dr = 0.0, di = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1076,8 +1059,10 @@ void SpectralTransform::curl_div_2d(
                     div_spec[ridx + 1] = di;
                 }
                 for (int io = 0; io < no; ++io) {
-                    const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                    const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* __restrict__ P =
+                        P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* __restrict__ H =
+                        H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                     double dr = 0.0, di = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1091,8 +1076,10 @@ void SpectralTransform::curl_div_2d(
                 }
             } else {
                 for (int ie = 0; ie < ne; ++ie) {
-                    const double* __restrict__ P = P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
-                    const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* __restrict__ P =
+                        P_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
+                    const double* __restrict__ H =
+                        H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
                     double cr = 0.0, ci = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1105,8 +1092,10 @@ void SpectralTransform::curl_div_2d(
                     curl_spec[ridx + 1] = ci;
                 }
                 for (int io = 0; io < no; ++io) {
-                    const double* __restrict__ P = P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
-                    const double* __restrict__ H = H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* __restrict__ P =
+                        P_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
+                    const double* __restrict__ H =
+                        H_odd_.data() + static_cast<std::size_t>(oo + io) * nh;
                     double cr = 0.0, ci = 0.0;
                     for (int jh = 0; jh < nh; ++jh) {
                         const double p = P[jh];
@@ -1123,23 +1112,17 @@ void SpectralTransform::curl_div_2d(
     }
 }
 
-void SpectralTransform::uv_to_vordiv_3d(
-    const double* u_grid,
-    const double* v_grid,
-    double* vor_spec,
-    double* div_spec
-) const {
+void SpectralTransform::uv_to_vordiv_3d(const double* u_grid, const double* v_grid,
+                                        double* vor_spec, double* div_spec) const {
     const int K = grid_.nlev;
     const std::size_t n2d = static_cast<std::size_t>(nlat_) * nlon_;
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
-    #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
     for (int k = 0; k < K; ++k) {
-        curl_div_2d(
-            u_grid + static_cast<std::size_t>(k) * n2d,
-            v_grid + static_cast<std::size_t>(k) * n2d,
-            vor_spec ? (vor_spec + static_cast<std::size_t>(k) * nm) : nullptr,
-            div_spec ? (div_spec + static_cast<std::size_t>(k) * nm) : nullptr
-        );
+        curl_div_2d(u_grid + static_cast<std::size_t>(k) * n2d,
+                    v_grid + static_cast<std::size_t>(k) * n2d,
+                    vor_spec ? (vor_spec + static_cast<std::size_t>(k) * nm) : nullptr,
+                    div_spec ? (div_spec + static_cast<std::size_t>(k) * nm) : nullptr);
     }
 }
 
@@ -1148,8 +1131,10 @@ void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, doub
     const int nh = nh_;
     const int ne = even_count_[static_cast<std::size_t>(m)];
     const int no = odd_count_[static_cast<std::size_t>(m)];
-    const double* Pe = P_even_.data() + static_cast<std::size_t>(even_offset_[static_cast<std::size_t>(m)]) * nh;
-    const double* Po = P_odd_.data() + static_cast<std::size_t>(odd_offset_[static_cast<std::size_t>(m)]) * nh;
+    const double* Pe =
+        P_even_.data() + static_cast<std::size_t>(even_offset_[static_cast<std::size_t>(m)]) * nh;
+    const double* Po =
+        P_odd_.data() + static_cast<std::size_t>(odd_offset_[static_cast<std::size_t>(m)]) * nh;
 
     std::vector<double> g_sym(static_cast<std::size_t>(nh));
     std::vector<double> g_asym(static_cast<std::size_t>(nh));
@@ -1208,19 +1193,18 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
     auto vbytes = [](const auto& v) {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
-    std::size_t bytes = sizeof(*this)
-        + vbytes(bitrev_) + vbytes(twiddle_re_) + vbytes(twiddle_im_)
-        + vbytes(even_offset_) + vbytes(odd_offset_) + vbytes(even_count_) + vbytes(odd_count_)
-        + vbytes(P_even_) + vbytes(P_odd_) + vbytes(H_even_) + vbytes(H_odd_)
-        + vbytes(w_half_nh_) + vbytes(w_vec_nh_) + vbytes(coslat_nh_)
-        + vbytes(inv_cos_nh_) + vbytes(inv_a_cos_nh_) + vbytes(inv_cos2_nh_);
+    std::size_t bytes = sizeof(*this) + vbytes(bitrev_) + vbytes(twiddle_re_) +
+                        vbytes(twiddle_im_) + vbytes(even_offset_) + vbytes(odd_offset_) +
+                        vbytes(even_count_) + vbytes(odd_count_) + vbytes(P_even_) +
+                        vbytes(P_odd_) + vbytes(H_even_) + vbytes(H_odd_) + vbytes(w_half_nh_) +
+                        vbytes(w_vec_nh_) + vbytes(coslat_nh_) + vbytes(inv_cos_nh_) +
+                        vbytes(inv_a_cos_nh_) + vbytes(inv_cos2_nh_);
     for (const auto& sc : scratch_) {
-        bytes += sizeof(ThreadScratch)
-            + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)
-            + vbytes(sc.sB_re) + vbytes(sc.sB_im) + vbytes(sc.aB_re) + vbytes(sc.aB_im)
-            + vbytes(sc.tmp_re) + vbytes(sc.tmp_im);
+        bytes += sizeof(ThreadScratch) + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) +
+                 vbytes(sc.aA_im) + vbytes(sc.sB_re) + vbytes(sc.sB_im) + vbytes(sc.aB_re) +
+                 vbytes(sc.aB_im) + vbytes(sc.tmp_re) + vbytes(sc.tmp_im);
     }
     return bytes;
 }
 
-}  // namespace openlbm
+} // namespace openlbm

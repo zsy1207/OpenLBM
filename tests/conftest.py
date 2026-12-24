@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -91,15 +90,24 @@ def make_3d_basic_state(
     bs = make_zonal_basic_state(lat_deg, lon_deg, sigma, u_jet_ms=u_jet_ms)
     lat_rad = np.deg2rad(lat_deg)
     lon_rad = np.deg2rad(lon_deg)
-    wave_u = 4.0 * np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None] * (
-        np.sin(2.0 * lat_rad)[None, :, None] ** 2
-    ) * np.cos(2.0 * lon_rad)[None, None, :]
-    wave_v = 2.0 * np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None] * (
-        np.cos(lat_rad)[None, :, None] ** 2
-    ) * np.sin(2.0 * lon_rad)[None, None, :]
-    wave_T = 3.0 * np.sin(np.pi * np.clip(sigma, 0.0, 1.0))[:, None, None] * (
-        np.cos(lat_rad)[None, :, None] ** 2
-    ) * np.cos(2.0 * lon_rad - 0.4)[None, None, :]
+    wave_u = (
+        4.0
+        * np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None]
+        * (np.sin(2.0 * lat_rad)[None, :, None] ** 2)
+        * np.cos(2.0 * lon_rad)[None, None, :]
+    )
+    wave_v = (
+        2.0
+        * np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None]
+        * (np.cos(lat_rad)[None, :, None] ** 2)
+        * np.sin(2.0 * lon_rad)[None, None, :]
+    )
+    wave_T = (
+        3.0
+        * np.sin(np.pi * np.clip(sigma, 0.0, 1.0))[:, None, None]
+        * (np.cos(lat_rad)[None, :, None] ** 2)
+        * np.cos(2.0 * lon_rad - 0.4)[None, None, :]
+    )
     wave_ps = 300.0 * (np.cos(lat_rad)[:, None] ** 2) * np.cos(2.0 * lon_rad)[None, :]
 
     bs["u"] = np.ascontiguousarray(bs["u"] + wave_u, dtype=np.float64)

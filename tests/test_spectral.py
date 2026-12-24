@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from openlbm import DryLBM
 
 
@@ -125,8 +124,8 @@ def test_parseval_energy_identity() -> None:
 
         # Global spherical mean of grid^2 using Gauss weights (sum(w)=2) and uniform lon
         # (1 / (4 pi)) \int f^2 dOmega = (1 / (2 * nlon)) * sum_j w_j sum_i grid[j, i]^2
-        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid ** 2))) / model.nlon
-        spec_energy = float(np.sum(weights * (spec ** 2)))
+        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid**2))) / model.nlon
+        spec_energy = float(np.sum(weights * (spec**2)))
         np.testing.assert_allclose(grid_energy, spec_energy, rtol=1e-12, atol=1e-14)
 
         # Also check inner product <f, g>_grid == <f_spec, g_spec>_w
@@ -148,7 +147,9 @@ def test_spherical_symmetry_and_div_vorticity_identities() -> None:
         # => div = (1 / (a cos phi)) d(v cos phi)/dphi = -(2 V0 / a) sin(phi), vor = 0
         v0 = 10.0
         u_div = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
-        v_div = np.broadcast_to((v0 * np.cos(phi))[None, :, None], (model.nlev, model.nlat, model.nlon)).copy()
+        v_div = np.broadcast_to(
+            (v0 * np.cos(phi))[None, :, None], (model.nlev, model.nlat, model.nlon)
+        ).copy()
 
         vor_s, div_s = model.uv_to_vordiv(u_div, v_div)
         vor_g = model.spec_to_grid_3d(vor_s)
@@ -171,13 +172,14 @@ def test_spherical_symmetry_and_div_vorticity_identities() -> None:
 
 
 def test_laplacian_and_gradient_identities() -> None:
-    """Verify spectral Laplacian eigenvalue -n(n+1)/a^2 and div(grad(phi)) == Lap(phi), curl(grad(phi)) == 0."""
+    """Verify Laplacian eigenvalue -n(n+1)/a^2, div(grad(phi)) == Lap(phi), curl(grad(phi)) == 0."""
     a = 6.371e6
     with DryLBM(truncation=21, nlev=2) as model:
         phi = np.deg2rad(model.lat)
         lam = np.deg2rad(model.lon)
 
-        # Spherical harmonic Y_2^1 proportional to sin(phi) cos(phi) cos(lam) (total wavenumber n=2, m=1)
+        # Spherical harmonic Y_2^1 proportional to sin(phi) cos(phi) cos(lam)
+        # (total wavenumber n=2, m=1)
         # Analytical surface gradient on sphere of radius a:
         #   u = (1 / (a cos phi)) dY/dlam = -(1 / a) sin(phi) sin(lam)
         #   v = (1 / a) dY/dphi           =  (1 / a) cos(2 phi) cos(lam)
@@ -193,12 +195,17 @@ def test_laplacian_and_gradient_identities() -> None:
         div_g = model.spec_to_grid_3d(div_s)
 
         # curl(grad(Y)) == 0
-        assert float(np.max(np.abs(vor_g))) < 1e-20, f"curl(grad(Y)) non-zero: {np.max(np.abs(vor_g)):.3e}"
+        assert float(np.max(np.abs(vor_g))) < 1e-20, (
+            f"curl(grad(Y)) non-zero: {np.max(np.abs(vor_g)):.3e}"
+        )
         # div(grad(Y)) == -6/a^2 * Y
-        lap_exact = np.broadcast_to((-6.0 / (a * a) * Y)[None, :, :], (model.nlev, model.nlat, model.nlon))
+        lap_exact = np.broadcast_to(
+            (-6.0 / (a * a) * Y)[None, :, :], (model.nlev, model.nlat, model.nlon)
+        )
         np.testing.assert_allclose(div_g, lap_exact, rtol=1e-11, atol=1e-22)
 
-        # Conversely, a pure streamfunction psi = Y gives u = -(1/a) dY/dphi, v = (1/(a cos phi)) dY/dlam
+        # Conversely, a pure streamfunction psi = Y gives
+        # u = -(1/a) dY/dphi, v = (1/(a cos phi)) dY/dlam
         # => div == 0 and vor == Lap(Y) = -6/a^2 * Y
         rot_u = np.broadcast_to((-grad_v)[None, :, :], (model.nlev, model.nlat, model.nlon)).copy()
         rot_v = np.broadcast_to(grad_u[None, :, :], (model.nlev, model.nlat, model.nlon)).copy()

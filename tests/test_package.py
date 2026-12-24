@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
-
 import openlbm
-from openlbm import DryLBM, SolverType, TimeScheme
+import pytest
+from openlbm import DryLBM
 
 
 def test_package_exports() -> None:
@@ -114,7 +113,9 @@ def test_package_installed_metadata_and_cli() -> None:
     assert importlib.metadata.version("openlbm") == "0.1.0"
     cli = shutil.which("openlbm")
     assert cli is not None, "openlbm CLI script not found on PATH"
-    proc = subprocess.run([cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
+    proc = subprocess.run(
+        [cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
     assert "T21L10" in proc.stdout
 
@@ -126,12 +127,13 @@ def test_package_installed_metadata_and_cli() -> None:
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert imp.returncode == 0, f"import openlbm from /tmp failed: {imp.stderr}"
     assert "0.1.0" in imp.stdout
 
     # Verify CLI --help
-    help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True)
+    help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True, check=False)
     assert help_proc.returncode == 0
     assert "solve" in help_proc.stdout and "integrate" in help_proc.stdout
 
@@ -140,6 +142,7 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
     """Verify `openlbm solve` runs end-to-end on a real forcing file and writes NetCDF4 output."""
     import shutil
     import subprocess
+
     from conftest import make_gill_heating
     from openlbm.io import read_netcdf, write_netcdf
 
@@ -171,6 +174,7 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
         ],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 0, f"openlbm solve failed: {proc.stderr}\n{proc.stdout}"
     assert "converged=True" in proc.stdout, f"CLI solve did not converge: {proc.stdout}"

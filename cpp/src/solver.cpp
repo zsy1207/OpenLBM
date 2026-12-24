@@ -15,7 +15,8 @@ namespace openlbm {
 
 namespace {
 
-inline double dot(const double* __restrict__ a, const double* __restrict__ b, std::size_t n) noexcept {
+inline double dot(const double* __restrict__ a, const double* __restrict__ b,
+                  std::size_t n) noexcept {
     double s = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         s += a[i] * b[i];
@@ -27,7 +28,8 @@ inline double norm2(const double* a, std::size_t n) noexcept {
     return std::sqrt(dot(a, a, n));
 }
 
-inline void axpy(double alpha, const double* __restrict__ x, double* __restrict__ y, std::size_t n) noexcept {
+inline void axpy(double alpha, const double* __restrict__ x, double* __restrict__ y,
+                 std::size_t n) noexcept {
     for (std::size_t i = 0; i < n; ++i) {
         y[i] += alpha * x[i];
     }
@@ -36,28 +38,23 @@ inline void axpy(double alpha, const double* __restrict__ x, double* __restrict_
 // Bit-deterministic OpenMP-parallel CGS2 with DGKS selective reorthogonalization.
 // Parallelizes dot products across basis index i and tiled updates across vector chunks,
 // preserving exact sequential FP accumulation order for 1-vs-N thread bit-determinism.
-double cgs2_orthogonalize(
-    const std::vector<std::vector<double>>& V,
-    int j,
-    std::vector<double>& w,
-    double* __restrict__ h_col,
-    double* __restrict__ dh_tmp,
-    std::size_t N
-) noexcept {
+double cgs2_orthogonalize(const std::vector<std::vector<double>>& V, int j, std::vector<double>& w,
+                          double* __restrict__ h_col, double* __restrict__ dh_tmp,
+                          std::size_t N) noexcept {
     constexpr std::size_t BLK = 256;
     const std::size_t nblk = (N + BLK - 1) / BLK;
     double* __restrict__ wp = w.data();
     const double w_norm0 = norm2(wp, N);
 
-    #pragma omp parallel if (j >= 3)
+#pragma omp parallel if (j >= 3)
     {
-        // Pass 1: h_col[i] = V[i]^T w
-        #pragma omp for schedule(static)
+// Pass 1: h_col[i] = V[i]^T w
+#pragma omp for schedule(static)
         for (int i = 0; i <= j; ++i) {
             h_col[i] = dot(wp, V[static_cast<std::size_t>(i)].data(), N);
         }
-        // Pass 1 update: w -= sum_{i=0}^j h_col[i] * V[i]
-        #pragma omp for schedule(static)
+// Pass 1 update: w -= sum_{i=0}^j h_col[i] * V[i]
+#pragma omp for schedule(static)
         for (std::size_t blk = 0; blk < nblk; ++blk) {
             const std::size_t b = blk * BLK;
             const std::size_t len = std::min(BLK, N - b);
@@ -75,15 +72,15 @@ double cgs2_orthogonalize(
     double w_norm1 = norm2(wp, N);
     // DGKS criterion: reorthogonalize only when significant cancellation occurred
     if (w_norm1 < 0.7 * w_norm0) {
-        #pragma omp parallel if (j >= 3)
+#pragma omp parallel if (j >= 3)
         {
-            #pragma omp for schedule(static)
+#pragma omp for schedule(static)
             for (int i = 0; i <= j; ++i) {
                 const double dh = dot(wp, V[static_cast<std::size_t>(i)].data(), N);
                 dh_tmp[i] = dh;
                 h_col[i] += dh;
             }
-            #pragma omp for schedule(static)
+#pragma omp for schedule(static)
             for (std::size_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b = blk * BLK;
                 const std::size_t len = std::min(BLK, N - b);
@@ -122,16 +119,14 @@ struct EquationScale {
                 T_ref[k] = std::max(bs->T0[k], 100.0);
             }
         }
-        const double c_ref = std::sqrt(g.r_gas * T_ref[0]);  // ~287 m/s
+        const double c_ref = std::sqrt(g.r_gas * T_ref[0]); // ~287 m/s
 
         for (int m = 0; m <= T; ++m) {
             const int ncomp = (m == 0) ? 1 : 2;
             const double m_wt = (m == 0) ? 1.0 : std::sqrt(2.0);
             for (int n = m; n <= T; ++n) {
                 const int ridx0 = g.real_idx(m, n);
-                const double inv_kn = (n >= 1)
-                    ? (g.radius / std::sqrt(g.n_np1[n]))
-                    : g.radius;
+                const double inv_kn = (n >= 1) ? (g.radius / std::sqrt(g.n_np1[n])) : g.radius;
                 for (int c = 0; c < ncomp; ++c) {
                     const int idx = ridx0 + c;
                     for (int k = 0; k < K; ++k) {
@@ -157,29 +152,25 @@ struct EquationScale {
         }
     }
 
-    void scale(const double* __restrict__ in, double* __restrict__ out, std::size_t N) const noexcept {
+    void scale(const double* __restrict__ in, double* __restrict__ out,
+               std::size_t N) const noexcept {
         const double* __restrict__ wp = w.data();
-        for (std::size_t i = 0; i < N; ++i) out[i] = in[i] * wp[i];
+        for (std::size_t i = 0; i < N; ++i)
+            out[i] = in[i] * wp[i];
     }
 
-    void unscale(const double* __restrict__ in, double* __restrict__ out, std::size_t N) const noexcept {
+    void unscale(const double* __restrict__ in, double* __restrict__ out,
+                 std::size_t N) const noexcept {
         const double* __restrict__ iwp = inv_w.data();
-        for (std::size_t i = 0; i < N; ++i) out[i] = in[i] * iwp[i];
+        for (std::size_t i = 0; i < N; ++i)
+            out[i] = in[i] * iwp[i];
     }
 };
 
-}  // namespace
+} // namespace
 
-void solve_gmres(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    OpenLBMSolveInfo* info
-) {
+void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
+                 double tol, int max_iter, int restart, OpenLBMSolveInfo* info) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
@@ -194,7 +185,8 @@ void solve_gmres(
     const EquationScale eq(grid, op);
     std::vector<double> b(N);
     std::vector<double> b_sc(N);
-    for (std::size_t i = 0; i < N; ++i) b[i] = -f_spec[i];
+    for (std::size_t i = 0; i < N; ++i)
+        b[i] = -f_spec[i];
     const double b_norm = norm2(b.data(), N);
     eq.scale(b.data(), b_sc.data(), N);
     const double b_sc_norm = norm2(b_sc.data(), N);
@@ -262,7 +254,8 @@ void solve_gmres(
         } else if (!has_fresh_r) {
             op.apply(x_spec, w.data());
             ++matvecs;
-            for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
+            for (std::size_t i = 0; i < N; ++i)
+                u_tmp[i] = b[i] - w[i];
             abs_res = norm2(u_tmp.data(), N);
             rel_res = abs_res / b_norm;
             if (rel_res <= tol) {
@@ -277,7 +270,8 @@ void solve_gmres(
         if (beta / b_sc_norm <= tol * 0.1) {
             op.apply(x_spec, w.data());
             ++matvecs;
-            for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
+            for (std::size_t i = 0; i < N; ++i)
+                u_tmp[i] = b[i] - w[i];
             abs_res = norm2(u_tmp.data(), N);
             rel_res = abs_res / b_norm;
             if (rel_res <= tol) {
@@ -289,7 +283,8 @@ void solve_gmres(
         std::copy(r.begin(), r.end(), r_prev.begin());
         const double inv_beta = 1.0 / beta;
         auto& v0 = ensure_V(0);
-        for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] * inv_beta;
+        for (std::size_t i = 0; i < N; ++i)
+            v0[i] = r[i] * inv_beta;
 
         int m_cur = m_init;
         int m_arnoldi = std::max(1, m_cur - n_aug);
@@ -327,7 +322,8 @@ void solve_gmres(
             if (h_next > 1e-300) {
                 auto& vnext = ensure_V(j + 1);
                 const double inv_h = 1.0 / h_next;
-                for (std::size_t i = 0; i < N; ++i) vnext[i] = w[i] * inv_h;
+                for (std::size_t i = 0; i < N; ++i)
+                    vnext[i] = w[i] * inv_h;
             } else {
                 auto& vnext = ensure_V(j + 1);
                 std::fill(vnext.begin(), vnext.end(), 0.0);
@@ -384,7 +380,8 @@ void solve_gmres(
         for (int i = j - 1; i >= 0; --i) {
             double s = g[static_cast<std::size_t>(i)];
             for (int k = i + 1; k < j; ++k) {
-                s -= H[static_cast<std::size_t>(k)][static_cast<std::size_t>(i)] * y_sol[static_cast<std::size_t>(k)];
+                s -= H[static_cast<std::size_t>(k)][static_cast<std::size_t>(i)] *
+                     y_sol[static_cast<std::size_t>(k)];
             }
             const double diag = H[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
             y_sol[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
@@ -397,14 +394,15 @@ void solve_gmres(
             constexpr std::size_t BLK = 256;
             const std::size_t nblk = (N + BLK - 1) / BLK;
             double* __restrict__ wp = w.data();
-            #pragma omp parallel for schedule(static) if (j_arn >= 4)
+#pragma omp parallel for schedule(static) if (j_arn >= 4)
             for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
-                const std::size_t len = std::min(BLK, N - b);
-                double* __restrict__ wb = wp + b;
+                const std::size_t blk_start = blk * BLK;
+                const std::size_t len = std::min(BLK, N - blk_start);
+                double* __restrict__ wb = wp + blk_start;
                 for (int i = 0; i < j_arn; ++i) {
                     const double yi = y_sol[static_cast<std::size_t>(i)];
-                    const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
+                    const double* __restrict__ vi =
+                        V[static_cast<std::size_t>(i)].data() + blk_start;
                     for (std::size_t t = 0; t < len; ++t) {
                         wb[t] += yi * vi[t];
                     }
@@ -415,7 +413,8 @@ void solve_gmres(
         op.apply_preconditioner(u_tmp.data(), dx.data());
         for (int i = m_arnoldi; i < j; ++i) {
             const int p = i - m_arnoldi;
-            axpy(y_sol[static_cast<std::size_t>(i)], Z_aug[static_cast<std::size_t>(p)].data(), dx.data(), N);
+            axpy(y_sol[static_cast<std::size_t>(i)], Z_aug[static_cast<std::size_t>(p)].data(),
+                 dx.data(), N);
         }
         axpy(1.0, dx.data(), x_spec, N);
 
@@ -426,7 +425,8 @@ void solve_gmres(
                 const double inv_dx = 1.0 / dx_norm;
                 op.apply(x_spec, w.data());
                 ++matvecs;
-                for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
+                for (std::size_t i = 0; i < N; ++i)
+                    u_tmp[i] = b[i] - w[i];
                 abs_res = norm2(u_tmp.data(), N);
                 rel_res = abs_res / b_norm;
                 if (rel_res <= tol) {
@@ -459,7 +459,8 @@ void solve_gmres(
     // Final true residual check
     op.apply(x_spec, w.data());
     ++matvecs;
-    for (std::size_t i = 0; i < N; ++i) r[i] = b[i] - w[i];
+    for (std::size_t i = 0; i < N; ++i)
+        r[i] = b[i] - w[i];
     abs_res = norm2(r.data(), N);
     rel_res = abs_res / b_norm;
     if (rel_res <= tol) converged = 1;
@@ -475,15 +476,8 @@ void solve_gmres(
     }
 }
 
-void solve_bicgstab(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    OpenLBMSolveInfo* info
-) {
+void solve_bicgstab(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                    double* x_spec, double tol, int max_iter, OpenLBMSolveInfo* info) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
@@ -494,7 +488,8 @@ void solve_bicgstab(
     const EquationScale eq(grid, op);
     std::vector<double> b(N);
     std::vector<double> b_sc(N);
-    for (std::size_t i = 0; i < N; ++i) b[i] = -f_spec[i];
+    for (std::size_t i = 0; i < N; ++i)
+        b[i] = -f_spec[i];
     const double b_norm = norm2(b.data(), N);
     eq.scale(b.data(), b_sc.data(), N);
     const double b_sc_norm = norm2(b_sc.data(), N);
@@ -559,7 +554,8 @@ void solve_bicgstab(
             axpy(alpha, y.data(), x_spec, N);
             op.apply(x_spec, u_tmp.data());
             ++matvecs;
-            for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
+            for (std::size_t i = 0; i < N; ++i)
+                u_tmp[i] = b[i] - u_tmp[i];
             abs_res = norm2(u_tmp.data(), N);
             rel_res = abs_res / b_norm;
             if (rel_res <= tol) {
@@ -586,7 +582,8 @@ void solve_bicgstab(
         if (norm2(r.data(), N) / b_sc_norm <= tol * 0.05) {
             op.apply(x_spec, u_tmp.data());
             ++matvecs;
-            for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
+            for (std::size_t i = 0; i < N; ++i)
+                u_tmp[i] = b[i] - u_tmp[i];
             abs_res = norm2(u_tmp.data(), N);
             rel_res = abs_res / b_norm;
             if (rel_res <= tol) {
@@ -600,7 +597,8 @@ void solve_bicgstab(
     if (!converged) {
         op.apply(x_spec, u_tmp.data());
         ++matvecs;
-        for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
+        for (std::size_t i = 0; i < N; ++i)
+            u_tmp[i] = b[i] - u_tmp[i];
         abs_res = norm2(u_tmp.data(), N);
         rel_res = abs_res / b_norm;
         if (rel_res <= tol) converged = 1;
@@ -617,17 +615,9 @@ void solve_bicgstab(
     }
 }
 
-void integrate_time(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* x0_spec,
-    const double* f_spec,
-    double dt,
-    int nsteps,
-    int scheme,
-    double* x_out_spec,
-    OpenLBMSolveInfo* info
-) {
+void integrate_time(const Grid& grid, const LinearOperator& op, const double* x0_spec,
+                    const double* f_spec, double dt, int nsteps, int scheme, double* x_out_spec,
+                    OpenLBMSolveInfo* info) {
     if (dt <= 0.0 || nsteps < 0) {
         throw std::invalid_argument("integrate_time: dt must be > 0 and nsteps >= 0");
     }
@@ -647,15 +637,18 @@ void integrate_time(
             op.apply(x.data(), k1.data());
             if (f_spec) axpy(1.0, f_spec, k1.data(), N);
 
-            for (std::size_t i = 0; i < N; ++i) tmp[i] = x[i] + 0.5 * dt * k1[i];
+            for (std::size_t i = 0; i < N; ++i)
+                tmp[i] = x[i] + 0.5 * dt * k1[i];
             op.apply(tmp.data(), k2.data());
             if (f_spec) axpy(1.0, f_spec, k2.data(), N);
 
-            for (std::size_t i = 0; i < N; ++i) tmp[i] = x[i] + 0.5 * dt * k2[i];
+            for (std::size_t i = 0; i < N; ++i)
+                tmp[i] = x[i] + 0.5 * dt * k2[i];
             op.apply(tmp.data(), k3.data());
             if (f_spec) axpy(1.0, f_spec, k3.data(), N);
 
-            for (std::size_t i = 0; i < N; ++i) tmp[i] = x[i] + dt * k3[i];
+            for (std::size_t i = 0; i < N; ++i)
+                tmp[i] = x[i] + dt * k3[i];
             op.apply(tmp.data(), k4.data());
             if (f_spec) axpy(1.0, f_spec, k4.data(), N);
 
@@ -683,7 +676,8 @@ void integrate_time(
             }
             op.solve_imex_step(half_dt, rhs.data(), x_pred.data());
 
-            // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f + 0.5*dt*L0(x)
+            // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f +
+            // 0.5*dt*L0(x)
             op.apply(x_pred.data(), Lx_pred.data());
             op.apply_linear_gw(x_pred.data(), L0x_pred.data());
             ++matvecs;
@@ -706,7 +700,8 @@ void integrate_time(
         std::vector<double> Lx(N);
         op.apply(x.data(), Lx.data());
         ++matvecs;
-        for (std::size_t i = 0; i < N; ++i) Lx[i] += f_spec[i];
+        for (std::size_t i = 0; i < N; ++i)
+            Lx[i] += f_spec[i];
         abs_res = norm2(Lx.data(), N);
         const double fn = norm2(f_spec, N);
         rel_res = (fn > 0.0) ? (abs_res / fn) : abs_res;
@@ -723,4 +718,4 @@ void integrate_time(
     }
 }
 
-}  // namespace openlbm
+} // namespace openlbm

@@ -98,13 +98,13 @@ private:
 
     // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
     // used by apply_linear_gw and solve_imex_step.
-    int gw_dim_ = 0;  // 2 * nlev + 1
-    std::vector<double> gw_mat_;      // [(T + 1) * gw_dim * gw_dim]
+    int gw_dim_ = 0;             // 2 * nlev + 1
+    std::vector<double> gw_mat_; // [(T + 1) * gw_dim * gw_dim]
 
     // Cached LU factorization for (I - alpha * M_n) in solve_imex_step
     mutable double cached_alpha_ = -1.0;
-    mutable std::vector<double> imex_lu_;   // [(T + 1) * gw_dim * gw_dim]
-    mutable std::vector<int> imex_piv_;     // [(T + 1) * gw_dim]
+    mutable std::vector<double> imex_lu_; // [(T + 1) * gw_dim * gw_dim]
+    mutable std::vector<int> imex_piv_;   // [(T + 1) * gw_dim]
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
     // For each complex mode cidx = (m, n) with n >= 1:
@@ -113,7 +113,7 @@ private:
     //   btd_piv_[cidx * blk_dim]:          pivot indices
     //   btd_sub_[cidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
     //   btd_sup_[cidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
-    int blk_dim_ = 0;  // nlev + 1
+    int blk_dim_ = 0; // nlev + 1
     std::vector<cdouble> btd_lu_;
     std::vector<int> btd_piv_;
     std::vector<cdouble> btd_sub_;
@@ -123,8 +123,8 @@ private:
     // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores LU of Nm x Nm complex matrices
     // L_vor(m, k) and L_T(m, k).
     bool use_zonal_adv_precond_ = false;
-    std::vector<std::size_t> zonal_mat_offset_;  // length T + 2 (in units of cdouble, per m)
-    std::vector<std::size_t> zonal_piv_offset_;  // length T + 2 (in units of int, per m)
+    std::vector<std::size_t> zonal_mat_offset_; // length T + 2 (in units of cdouble, per m)
+    std::vector<std::size_t> zonal_piv_offset_; // length T + 2 (in units of int, per m)
     std::vector<cdouble> Lvor_lu_;
     std::vector<int> Lvor_piv_;
     std::vector<cdouble> LT_lu_;
@@ -136,8 +136,8 @@ private:
     // (captures full non-diagonal L_vor^{-1}, L_T^{-1}, and L_div zonal advection).
     using cfloat = std::complex<float>;
     int m_schur_ = 0;
-    std::vector<std::size_t> schur_mat_offset_;  // length T + 2 (in units of cfloat, per m)
-    std::vector<std::size_t> schur_piv_offset_;  // length T + 2 (in units of int, per m)
+    std::vector<std::size_t> schur_mat_offset_; // length T + 2 (in units of cfloat, per m)
+    std::vector<std::size_t> schur_piv_offset_; // length T + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
 
@@ -166,6 +166,6 @@ private:
     static void lu_solve_cfloat(int n, const cfloat* LU, const int* piv, cfloat* b, cfloat* x_tmp);
 };
 
-}  // namespace openlbm
+} // namespace openlbm
 
-#endif  // OPENLBM_OPERATOR_HPP
+#endif // OPENLBM_OPERATOR_HPP

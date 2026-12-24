@@ -25,12 +25,12 @@ struct Config {
     double cp = 1004.64;
     double p_ref = 100000.0;
 
-    int hdiff_order = 2;             // p in -nu * (n(n+1)/a^2)^p
+    int hdiff_order = 2; // p in -nu * (n(n+1)/a^2)^p
     double hdiff_efold_sec = 86400.0;
-    std::vector<double> rayleigh_vor;  // [s^-1], length nlev
-    std::vector<double> rayleigh_div;  // [s^-1], length nlev
-    std::vector<double> newtonian_T;   // [s^-1], length nlev
-    double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
+    std::vector<double> rayleigh_vor; // [s^-1], length nlev
+    std::vector<double> rayleigh_div; // [s^-1], length nlev
+    std::vector<double> newtonian_T;  // [s^-1], length nlev
+    double pi_damping = 0.0;          // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
 
     static Config make_default(int truncation, int nlev);
@@ -52,16 +52,28 @@ struct State {
     void zero() noexcept { std::fill(data.begin(), data.end(), 0.0); }
 
     double* vor(int k) noexcept { return data.data() + static_cast<std::size_t>(k) * nmodes; }
-    const double* vor(int k) const noexcept { return data.data() + static_cast<std::size_t>(k) * nmodes; }
+    const double* vor(int k) const noexcept {
+        return data.data() + static_cast<std::size_t>(k) * nmodes;
+    }
 
-    double* div(int k) noexcept { return data.data() + static_cast<std::size_t>(nlev + k) * nmodes; }
-    const double* div(int k) const noexcept { return data.data() + static_cast<std::size_t>(nlev + k) * nmodes; }
+    double* div(int k) noexcept {
+        return data.data() + static_cast<std::size_t>(nlev + k) * nmodes;
+    }
+    const double* div(int k) const noexcept {
+        return data.data() + static_cast<std::size_t>(nlev + k) * nmodes;
+    }
 
-    double* temp(int k) noexcept { return data.data() + static_cast<std::size_t>(2 * nlev + k) * nmodes; }
-    const double* temp(int k) const noexcept { return data.data() + static_cast<std::size_t>(2 * nlev + k) * nmodes; }
+    double* temp(int k) noexcept {
+        return data.data() + static_cast<std::size_t>(2 * nlev + k) * nmodes;
+    }
+    const double* temp(int k) const noexcept {
+        return data.data() + static_cast<std::size_t>(2 * nlev + k) * nmodes;
+    }
 
     double* pi() noexcept { return data.data() + static_cast<std::size_t>(3 * nlev) * nmodes; }
-    const double* pi() const noexcept { return data.data() + static_cast<std::size_t>(3 * nlev) * nmodes; }
+    const double* pi() const noexcept {
+        return data.data() + static_cast<std::size_t>(3 * nlev) * nmodes;
+    }
 
     std::size_t size() const noexcept { return data.size(); }
     std::size_t memory_bytes() const noexcept { return data.capacity() * sizeof(double); }
@@ -75,44 +87,45 @@ using Forcing = State;
  * All 2D grid arrays have shape [nlat, nlon].
  */
 struct BasicState {
-    bool is_rest = true;  // Fast-path flag: u=0, v=0, T=T0(sigma), ps=const
+    bool is_rest = true; // Fast-path flag: u=0, v=0, T=T0(sigma), ps=const
 
     // Reference horizontally uniform profiles (global area-weighted mean of basic state)
-    std::vector<double> T0;        // [nlev] reference temperature T0(sigma) [K]
-    std::vector<double> dT0_dsig;  // [nlev] vertical static stability term (unused directly if explicit)
+    std::vector<double> T0; // [nlev] reference temperature T0(sigma) [K]
+    std::vector<double>
+        dT0_dsig; // [nlev] vertical static stability term (unused directly if explicit)
     std::vector<double> omega_bar; // [nlev] global-mean solid-body angular velocity [s^-1]
     double ps0 = 100000.0;         // Global-mean surface pressure [Pa]
 
     // Grid-space basic state fields (SoA, C-contiguous)
-    std::vector<double> u;         // [nlev * nlat * nlon] zonal wind [m s^-1]
-    std::vector<double> v;         // [nlev * nlat * nlon] meridional wind [m s^-1]
-    std::vector<double> vor;       // [nlev * nlat * nlon] relative vorticity [s^-1]
-    std::vector<double> abs_vor;   // [nlev * nlat * nlon] absolute vorticity f + vor_bar [s^-1]
-    std::vector<double> div;       // [nlev * nlat * nlon] divergence [s^-1]
-    std::vector<double> T;         // [nlev * nlat * nlon] temperature [K]
-    std::vector<double> T_anom;    // [nlev * nlat * nlon] T_bar - T0(sigma) [K]
-    std::vector<double> ps;        // [nlat * nlon] surface pressure [Pa]
-    std::vector<double> pi;        // [nlat * nlon] ln(ps / p_ref)
+    std::vector<double> u;       // [nlev * nlat * nlon] zonal wind [m s^-1]
+    std::vector<double> v;       // [nlev * nlat * nlon] meridional wind [m s^-1]
+    std::vector<double> vor;     // [nlev * nlat * nlon] relative vorticity [s^-1]
+    std::vector<double> abs_vor; // [nlev * nlat * nlon] absolute vorticity f + vor_bar [s^-1]
+    std::vector<double> div;     // [nlev * nlat * nlon] divergence [s^-1]
+    std::vector<double> T;       // [nlev * nlat * nlon] temperature [K]
+    std::vector<double> T_anom;  // [nlev * nlat * nlon] T_bar - T0(sigma) [K]
+    std::vector<double> ps;      // [nlat * nlon] surface pressure [Pa]
+    std::vector<double> pi;      // [nlat * nlon] ln(ps / p_ref)
 
     // Horizontal gradients of pi_bar = ln(ps_bar / p_ref) on the sphere:
     //   dpi_dx = (1 / (a cos phi)) d(pi_bar)/d(lambda)
     //   dpi_dy = (1 / a) d(pi_bar)/d(phi)
-    std::vector<double> dpi_dx;    // [nlat * nlon] [m^-1]
-    std::vector<double> dpi_dy;    // [nlat * nlon] [m^-1]
+    std::vector<double> dpi_dx; // [nlat * nlon] [m^-1]
+    std::vector<double> dpi_dy; // [nlat * nlon] [m^-1]
 
     // Precomputed basic-state advective diagnostics:
     //   v_dot_grad_pi[k, j, i] = u_bar * dpi_dx + v_bar * dpi_dy
-    //   sigdot_half_tb[(nlev+1), j, i]: basic-state vertical sigma velocity on canonical half-levels
-    //   omega_over_p[k, j, i]: basic-state (omega / p)_bar [s^-1]
-    //   d_u_dsig, d_v_dsig, d_T_dsig on canonical half-levels (jumps between adjacent levels)
-    std::vector<double> v_dot_grad_pi;    // [nlev * nlat * nlon]
-    std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
-    std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
+    //   sigdot_half_tb[(nlev+1), j, i]: basic-state vertical sigma velocity on canonical
+    //   half-levels omega_over_p[k, j, i]: basic-state (omega / p)_bar [s^-1] d_u_dsig, d_v_dsig,
+    //   d_T_dsig on canonical half-levels (jumps between adjacent levels)
+    std::vector<double> v_dot_grad_pi;  // [nlev * nlat * nlon]
+    std::vector<double> sigdot_half_tb; // [(nlev + 1) * nlat * nlon]
+    std::vector<double> omega_over_p;   // [nlev * nlat * nlon]
 
     void allocate(const Grid& g);
     std::size_t memory_bytes() const noexcept;
 };
 
-}  // namespace openlbm
+} // namespace openlbm
 
-#endif  // OPENLBM_STATE_HPP
+#endif // OPENLBM_STATE_HPP

@@ -5,9 +5,11 @@ Covers:
 2. Steady-state solver convergence (GMRES and BiCGSTAB) and residual ||L(x) + f|| / ||f||.
 3. Time-integration stability (semi-implicit & RK4) and asymptotic convergence toward steady state.
 4. Classic Gill-type (1980) Matsuno-Gill tropical diabatic heating response:
-   - Low-level convergence & upper-level divergence over the heating maximum (baroclinic overturning)
+   - Low-level convergence & upper-level divergence over the heating maximum
+     (baroclinic overturning)
    - Surface pressure low near/west of the heating maximum
-   - Equatorial easterlies east of heating (Kelvin wave) and westerlies west of heating (Rossby gyres)
+   - Equatorial easterlies east of heating (Kelvin wave) and westerlies west of heating
+     (Rossby gyres)
    - Symmetric off-equatorial upper-level anticyclonic / lower-level cyclonic Rossby gyres
 """
 
@@ -15,7 +17,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
 from openlbm import DryLBM, SolverType, TimeScheme
 
@@ -97,9 +98,7 @@ def test_steady_response_scales_linearly_with_forcing() -> None:
         assert r1["info"].converged and r2["info"].converged
 
         for field in ("u", "v", "T", "ps"):
-            err = float(
-                np.linalg.norm(r2[field] - 2.5 * r1[field]) / np.linalg.norm(r2[field])
-            )
+            err = float(np.linalg.norm(r2[field] - 2.5 * r1[field]) / np.linalg.norm(r2[field]))
             assert err < 1e-5, f"Steady response scaling error on {field}: {err:.3e}"
 
 
@@ -118,22 +117,34 @@ def test_time_integration_stability_and_convergence_to_steady() -> None:
             f_spec=f_spec, dt=1800.0, nsteps=48, scheme=TimeScheme.SEMI_IMPLICIT
         )
         x_si_long, info_si2 = model.integrate_spec(
-            x0_spec=x_si_short, f_spec=f_spec, dt=1800.0, nsteps=1440 - 48, scheme=TimeScheme.SEMI_IMPLICIT
+            x0_spec=x_si_short,
+            f_spec=f_spec,
+            dt=1800.0,
+            nsteps=1440 - 48,
+            scheme=TimeScheme.SEMI_IMPLICIT,
         )
         assert info_si1.converged and info_si2.converged
         assert np.all(np.isfinite(x_si_long))
 
         # Residual ||L x + f|| / ||f|| should decay substantially from t=1d to t=30d
-        res_1d = float(np.linalg.norm(model.apply_operator(x_si_short) + f_spec) / np.linalg.norm(f_spec))
-        res_30d = float(np.linalg.norm(model.apply_operator(x_si_long) + f_spec) / np.linalg.norm(f_spec))
-        assert res_30d < res_1d, f"Semi-implicit did not relax toward steady state ({res_1d:.3e} -> {res_30d:.3e})"
+        res_1d = float(
+            np.linalg.norm(model.apply_operator(x_si_short) + f_spec) / np.linalg.norm(f_spec)
+        )
+        res_30d = float(
+            np.linalg.norm(model.apply_operator(x_si_long) + f_spec) / np.linalg.norm(f_spec)
+        )
+        assert res_30d < res_1d, (
+            f"Semi-implicit did not relax toward steady state ({res_1d:.3e} -> {res_30d:.3e})"
+        )
         assert res_30d < 0.25, f"Semi-implicit residual after 30d still large: {res_30d:.3e}"
 
         # Compare grid fields after 30d with steady solution
         g_steady = model.state_spec_to_grid(x_steady)
         g_30d = model.state_spec_to_grid(x_si_long)
         corr_u = float(np.corrcoef(g_steady["u"].ravel(), g_30d["u"].ravel())[0, 1])
-        assert corr_u > 0.9, f"30-day semi-implicit u correlation with steady state too low: {corr_u:.3f}"
+        assert corr_u > 0.9, (
+            f"30-day semi-implicit u correlation with steady state too low: {corr_u:.3f}"
+        )
 
         # RK4 stability check with smaller CFL-safe dt=120s for 30 steps
         x_rk4, info_rk4 = model.integrate_spec(
@@ -176,17 +187,20 @@ def test_gill_tropical_heating_response() -> None:
         eq_mask = np.abs(model.lat) < 10.0
         i_heat = int(np.argmin(np.abs(model.lon - 120.0)))
         i_east = int(np.argmin(np.abs(model.lon - 165.0)))  # Kelvin wing east of heating
-        i_west = int(np.argmin(np.abs(model.lon - 85.0)))   # Rossby wing west of heating
+        i_west = int(np.argmin(np.abs(model.lon - 85.0)))  # Rossby wing west of heating
 
         # Identify upper troposphere (~sigma=0.2) and lower troposphere (~sigma=0.85)
         k_upper = int(np.argmin(np.abs(model.sigma - 0.20)))
         k_lower = int(np.argmin(np.abs(model.sigma - 0.85)))
         k_mid = int(np.argmin(np.abs(model.sigma - 0.50)))
 
-        # 1. Baroclinic overturning over heating: lower-level convergence (<0), upper-level divergence (>0)
+        # 1. Baroclinic overturning over heating:
+        # lower-level convergence (<0), upper-level divergence (>0)
         div_lower = float(np.mean(div[k_lower, eq_mask, i_heat]))
         div_upper = float(np.mean(div[k_upper, eq_mask, i_heat]))
-        assert div_lower < 0.0, f"Expected lower-level convergence over heating, got {div_lower:.3e}"
+        assert div_lower < 0.0, (
+            f"Expected lower-level convergence over heating, got {div_lower:.3e}"
+        )
         assert div_upper > 0.0, f"Expected upper-level divergence over heating, got {div_upper:.3e}"
 
         # 2. First baroclinic zonal wind reversal between upper and lower troposphere
@@ -195,27 +209,38 @@ def test_gill_tropical_heating_response() -> None:
         u_lower_west = float(np.mean(u[k_lower, eq_mask, i_west]))
         u_upper_west = float(np.mean(u[k_upper, eq_mask, i_west]))
         # Kelvin wave east of heating: low-level easterlies (u < 0), upper-level westerlies (u > 0)
-        assert u_lower_east < 0.0, f"Expected low-level easterlies east of heating, got {u_lower_east:.3f} m/s"
-        assert u_upper_east > 0.0, f"Expected upper-level westerlies east of heating, got {u_upper_east:.3f} m/s"
+        assert u_lower_east < 0.0, (
+            f"Expected low-level easterlies east of heating, got {u_lower_east:.3f} m/s"
+        )
+        assert u_upper_east > 0.0, (
+            f"Expected upper-level westerlies east of heating, got {u_upper_east:.3f} m/s"
+        )
         # West of heating: low-level westerlies (u > 0), upper-level easterlies (u < 0)
-        assert u_lower_west > 0.0, f"Expected low-level westerlies west of heating, got {u_lower_west:.3f} m/s"
-        assert u_upper_west < 0.0, f"Expected upper-level easterlies west of heating, got {u_upper_west:.3f} m/s"
+        assert u_lower_west > 0.0, (
+            f"Expected low-level westerlies west of heating, got {u_lower_west:.3f} m/s"
+        )
+        assert u_upper_west < 0.0, (
+            f"Expected upper-level easterlies west of heating, got {u_upper_west:.3f} m/s"
+        )
 
-        # 3. Equatorial symmetry: symmetric heating on resting state -> symmetric u, T, ps across equator
+        # 3. Equatorial symmetry: symmetric heating on resting state
+        # -> symmetric u, T, ps across equator
         np.testing.assert_allclose(u, u[:, ::-1, :], rtol=1e-4, atol=1e-5)
         np.testing.assert_allclose(T, T[:, ::-1, :], rtol=1e-4, atol=1e-5)
         np.testing.assert_allclose(ps, ps[::-1, :], rtol=1e-4, atol=1e-3)
         # Meridional wind v must be antisymmetric across the equator
         np.testing.assert_allclose(res["v"], -res["v"][:, ::-1, :], rtol=1e-4, atol=1e-5)
 
-        # 4. Warm tropospheric temperature anomaly and negative surface pressure anomaly near heating
+        # 4. Warm tropospheric temperature anomaly and negative surface pressure
+        # anomaly near heating
         T_mid_heat = float(np.mean(T[k_mid, eq_mask, i_heat]))
         ps_heat = float(np.mean(ps[eq_mask, i_heat]))
         assert T_mid_heat > 0.0, f"Expected warm mid-tropospheric response, got {T_mid_heat:.3f} K"
         assert ps_heat < 0.0, f"Expected surface low near equatorial heating, got {ps_heat:.3f} Pa"
 
         # 5. Twin off-equatorial Rossby gyres west of heating (peaking around |lat| ~ 8-20 deg):
-        # Upper-level anticyclonic (NH vor < 0, SH vor > 0) and lower-level cyclonic (NH vor > 0, SH vor < 0)
+        # Upper-level anticyclonic (NH vor < 0, SH vor > 0) and
+        # lower-level cyclonic (NH vor > 0, SH vor < 0)
         vor = res["vor"]
         nh_gyre = (model.lat >= 5.0) & (model.lat <= 20.0)
         sh_gyre = (model.lat <= -5.0) & (model.lat >= -20.0)
@@ -224,10 +249,18 @@ def test_gill_tropical_heating_response() -> None:
         vor_sh_up = float(np.mean(vor[k_upper][np.ix_(sh_gyre, lon_rossby)]))
         vor_nh_lo = float(np.mean(vor[k_lower][np.ix_(nh_gyre, lon_rossby)]))
         vor_sh_lo = float(np.mean(vor[k_lower][np.ix_(sh_gyre, lon_rossby)]))
-        assert vor_nh_up < 0.0, f"Expected upper-level NH anticyclonic Rossby gyre (vor<0), got {vor_nh_up:.3e}"
-        assert vor_sh_up > 0.0, f"Expected upper-level SH anticyclonic Rossby gyre (vor>0), got {vor_sh_up:.3e}"
-        assert vor_nh_lo > 0.0, f"Expected lower-level NH cyclonic Rossby gyre (vor>0), got {vor_nh_lo:.3e}"
-        assert vor_sh_lo < 0.0, f"Expected lower-level SH cyclonic Rossby gyre (vor<0), got {vor_sh_lo:.3e}"
+        assert vor_nh_up < 0.0, (
+            f"Expected upper-level NH anticyclonic Rossby gyre (vor<0), got {vor_nh_up:.3e}"
+        )
+        assert vor_sh_up > 0.0, (
+            f"Expected upper-level SH anticyclonic Rossby gyre (vor>0), got {vor_sh_up:.3e}"
+        )
+        assert vor_nh_lo > 0.0, (
+            f"Expected lower-level NH cyclonic Rossby gyre (vor>0), got {vor_nh_lo:.3e}"
+        )
+        assert vor_sh_lo < 0.0, (
+            f"Expected lower-level SH cyclonic Rossby gyre (vor<0), got {vor_sh_lo:.3e}"
+        )
         # Antisymmetry of vorticity across equator
         np.testing.assert_allclose(vor, -vor[:, ::-1, :], rtol=1e-4, atol=1e-10)
 
@@ -242,13 +275,16 @@ def test_time_integration_converges_tightly_to_steady_state() -> None:
         x_steady, steady_info = model.solve_steady_spec(f_spec, tol=1e-10, max_iter=300, restart=40)
         assert steady_info.converged
 
-        # Integrate 120 days at dt=3600s (2880 steps) so even slowest 20-day damping decays by exp(-6) < 2.5e-3
+        # Integrate 120 days at dt=3600s (2880 steps) so even slowest 20-day damping
+        # decays by exp(-6) < 2.5e-3
         x_eq, int_info = model.integrate_spec(
             f_spec=f_spec, dt=3600.0, nsteps=2880, scheme=TimeScheme.SEMI_IMPLICIT
         )
         assert int_info.converged
         rel_err = float(np.linalg.norm(x_eq - x_steady) / np.linalg.norm(x_steady))
-        assert rel_err < 1e-2, f"Time-integrated equilibrium vs steady solve rel_err={rel_err:.3e} >= 1e-2"
+        assert rel_err < 1e-2, (
+            f"Time-integrated equilibrium vs steady solve rel_err={rel_err:.3e} >= 1e-2"
+        )
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -291,7 +327,7 @@ def test_direct_dense_matrix_t5l5(use_zonal_jet: bool) -> None:
 
 
 def test_steady_solver_3d_basic_state_t21l20() -> None:
-    """Verify steady-state convergence (< 1e-8) on T21L20 with a 3D zonally asymmetric basic state."""
+    """Verify steady-state convergence (< 1e-8) on T21L20 with a 3D zonally asymmetric state."""
     with DryLBM(truncation=21, nlev=20) as model:
         bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
         model.set_basic_state(**bs)
@@ -303,7 +339,9 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
         )
         assert info.converged, f"T21L20 3D basic state did not converge: {info}"
         assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
-        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        true_res = float(
+            np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec)
+        )
         assert true_res < 1e-8, f"T21L20 3D true residual too high: {true_res:.3e}"
 
 
@@ -324,7 +362,9 @@ def test_steady_solver_t42l20(use_zonal_jet: bool) -> None:
         )
         assert info.converged, f"T42L20 (jet={use_zonal_jet}) did not converge: {info}"
         assert info.rel_residual < 1e-8, f"T42L20 residual too high: {info.rel_residual:.3e}"
-        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        true_res = float(
+            np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec)
+        )
         assert true_res < 1e-8, f"T42L20 true residual too high: {true_res:.3e}"
 
 
@@ -347,27 +387,32 @@ def test_midlatitude_rossby_wave_train() -> None:
         res = model.solve_steady(forcing_T=Q, tol=1e-8, max_iter=500, restart=60)
         assert res["info"].converged, f"Midlatitude jet solve did not converge: {res['info']}"
 
-        # Inspect upper-tropospheric (~sigma=0.3) meridional wind v along 30N-55N downstream (140E-320E)
+        # Inspect upper-tropospheric (~sigma=0.3) meridional wind v
+        # along 30N-55N downstream (140E-320E)
         k_up = int(np.argmin(np.abs(model.sigma - 0.30)))
         midlat_mask = (model.lat >= 30.0) & (model.lat <= 55.0)
         downstream_mask = (model.lon >= 140.0) & (model.lon <= 320.0)
         v_band = np.mean(res["v"][k_up, midlat_mask, :], axis=0)
         v_down = v_band[downstream_mask]
 
-        # A Rossby wave train has substantial downstream amplitude and oscillates in sign (zeros >= 2)
+        # A Rossby wave train has substantial downstream amplitude and oscillates in sign
+        # (zeros >= 2)
         assert float(np.max(np.abs(v_down))) > 0.1, (
             f"Expected downstream Rossby wave amplitude > 0.1 m/s, got {np.max(np.abs(v_down)):.3e}"
         )
         sign_changes = int(np.sum(np.diff(np.sign(v_down)) != 0))
-        assert sign_changes >= 2, f"Expected oscillating Rossby wave train (>=2 sign changes), got {sign_changes}"
+        assert sign_changes >= 2, (
+            f"Expected oscillating Rossby wave train (>=2 sign changes), got {sign_changes}"
+        )
 
 
 def test_openmp_thread_determinism() -> None:
-    """Verify 1 vs 4 OpenMP threads produce identical operator and steady-solve results (< 1e-11)."""
+    """Verify 1 vs 4 OpenMP threads produce identical operator and steady-solve results."""
     rng = np.random.default_rng(2026)
-    with DryLBM(truncation=21, nlev=10, num_threads=1) as m1, DryLBM(
-        truncation=21, nlev=10, num_threads=4
-    ) as m4:
+    with (
+        DryLBM(truncation=21, nlev=10, num_threads=1) as m1,
+        DryLBM(truncation=21, nlev=10, num_threads=4) as m4,
+    ):
         bs = make_zonal_basic_state(m1.lat, m1.lon, m1.sigma, u_jet_ms=20.0)
         m1.set_basic_state(**bs)
         m4.set_basic_state(**bs)
@@ -382,6 +427,8 @@ def test_openmp_thread_determinism() -> None:
         f_spec = m1.state_grid_to_spec(T=Q)
         s1, info1 = m1.solve_steady_spec(f_spec, tol=1e-9, max_iter=400, restart=50)
         s4, info4 = m4.solve_steady_spec(f_spec, tol=1e-9, max_iter=400, restart=50)
-        assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
+        assert info1.converged and info4.converged, (
+            f"Thread determinism solve failed: {info1} / {info4}"
+        )
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"

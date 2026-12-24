@@ -8,7 +8,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from openlbm.io import (
     FIELD_META,
     read_grib,
@@ -159,7 +158,9 @@ def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
 
     grib_ls = shutil.which("grib_ls")
     if grib_ls:
-        proc = subprocess.run([grib_ls, str(grib_path)], capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            [grib_ls, str(grib_path)], capture_output=True, text=True, check=False
+        )
         assert proc.returncode == 0
         assert "regular_gg" in proc.stdout
 

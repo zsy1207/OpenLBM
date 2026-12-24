@@ -6,8 +6,8 @@ import ctypes
 import ctypes.util
 import os
 from enum import IntEnum
+from functools import lru_cache
 from pathlib import Path
-from typing import Optional
 
 
 class SolverType(IntEnum):
@@ -106,7 +106,7 @@ def find_library() -> Path:
 class OpenLBMLib:
     """Bound ctypes interface to ``libopenlbm.so``."""
 
-    def __init__(self, lib_path: Optional[str | Path] = None) -> None:
+    def __init__(self, lib_path: str | Path | None = None) -> None:
         path = Path(lib_path) if lib_path is not None else find_library()
         self.path = path
         self.lib = ctypes.CDLL(str(path))
@@ -201,9 +201,21 @@ class OpenLBMLib:
 
         lib.openlbm_solve_steady_grid.argtypes = [
             c_vp,
-            c_dp, c_dp, c_dp, c_dp, c_i,
-            c_d, c_i, c_i, c_i,
-            c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_i,
+            c_d,
+            c_i,
+            c_i,
+            c_i,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
             info_p,
         ]
         lib.openlbm_solve_steady_grid.restype = c_i
@@ -213,22 +225,32 @@ class OpenLBMLib:
 
         lib.openlbm_integrate_grid.argtypes = [
             c_vp,
-            c_dp, c_dp, c_dp, c_dp, c_i,
-            c_d, c_i, c_i,
-            c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_i,
+            c_d,
+            c_i,
+            c_i,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
             info_p,
         ]
         lib.openlbm_integrate_grid.restype = c_i
 
 
-_LIB_SINGLETON: Optional[OpenLBMLib] = None
+@lru_cache(maxsize=1)
+def _get_default_lib() -> OpenLBMLib:
+    return OpenLBMLib()
 
 
-def get_lib(lib_path: Optional[str | Path] = None) -> OpenLBMLib:
+def get_lib(lib_path: str | Path | None = None) -> OpenLBMLib:
     """Return a cached :class:`OpenLBMLib` instance."""
-    global _LIB_SINGLETON
     if lib_path is not None:
         return OpenLBMLib(lib_path)
-    if _LIB_SINGLETON is None:
-        _LIB_SINGLETON = OpenLBMLib()
-    return _LIB_SINGLETON
+    return _get_default_lib()

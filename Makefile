@@ -12,7 +12,7 @@ ifeq ($(ARCH_FLAGS),)
   endif
 endif
 
-CXXFLAGS := -std=c++20 -O3 $(ARCH_FLAGS) -fopenmp -fPIC -Wall -Wextra \
+CXXFLAGS := -std=c++20 -O3 $(ARCH_FLAGS) -fopenmp -fPIC -Wall -Wextra -Wshadow \
             -ffp-contract=fast -fno-math-errno -fno-trapping-math -fcx-limited-range \
             -Icpp/include
 LDFLAGS  := -shared -fopenmp
@@ -29,7 +29,11 @@ SRCS := cpp/src/grid.cpp \
 OBJS := $(patsubst cpp/src/%.cpp,$(BUILD_DIR)/%.o,$(SRCS))
 HDRS := $(wildcard cpp/include/openlbm/*.hpp)
 
-.PHONY: all clean rebuild test
+PY_DIRS      := python tests benchmarks
+RUFF         ?= ruff
+CLANG_FORMAT ?= clang-format
+
+.PHONY: all clean rebuild test lint format format-check
 
 all: $(TARGET)
 
@@ -49,3 +53,14 @@ rebuild: clean all
 
 test: all
 	pytest tests/
+
+lint:
+	$(RUFF) check $(PY_DIRS)
+
+format:
+	$(RUFF) format $(PY_DIRS)
+	$(CLANG_FORMAT) -i $(HDRS) $(SRCS)
+
+format-check:
+	$(RUFF) format --check $(PY_DIRS)
+	$(CLANG_FORMAT) --dry-run --Werror $(HDRS) $(SRCS)

@@ -18,7 +18,8 @@ bool is_power_of_two(int x) {
 
 int next_power_of_two(int x) {
     int p = 1;
-    while (p < x) p <<= 1;
+    while (p < x)
+        p <<= 1;
     return p;
 }
 
@@ -59,17 +60,14 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     }
 }
 
-}  // namespace
+} // namespace
 
 std::vector<double> default_sigma_levels(int nlev) {
     if (nlev == 20) {
         // Standard LBM 20-level sigma grid (surface to stratosphere)
-        return {
-            0.99500, 0.97999, 0.94995, 0.89988, 0.82977,
-            0.74468, 0.64954, 0.54946, 0.45447, 0.36948,
-            0.29450, 0.22953, 0.17457, 0.12440, 0.0846830,
-            0.0598005, 0.0449337, 0.0349146, 0.0248800, 0.00829901
-        };
+        return {0.99500,   0.97999,   0.94995,   0.89988,   0.82977,   0.74468,   0.64954,
+                0.54946,   0.45447,   0.36948,   0.29450,   0.22953,   0.17457,   0.12440,
+                0.0846830, 0.0598005, 0.0449337, 0.0349146, 0.0248800, 0.00829901};
     }
     if (nlev <= 0) {
         throw std::invalid_argument("nlev must be positive");
@@ -95,7 +93,7 @@ std::vector<double> default_temperature_profile(const std::vector<double>& sigma
     // smoothly transitioning to ~216.65 K lower stratosphere and slight warming aloft.
     std::vector<double> T0(sigma.size(), 250.0);
     constexpr double kT_sfc = 288.15;
-    constexpr double kExp = 0.190263;  // R * 0.0065 / g
+    constexpr double kExp = 0.190263; // R * 0.0065 / g
     for (std::size_t k = 0; k < sigma.size(); ++k) {
         double s = std::clamp(sigma[k], 1e-4, 1.0);
         if (s >= 0.22) {
@@ -114,19 +112,9 @@ std::vector<double> default_temperature_profile(const std::vector<double>& sigma
     return T0;
 }
 
-Grid Grid::create(
-    int truncation,
-    int nlat_in,
-    int nlon_in,
-    int nlev_in,
-    const double* custom_sigma,
-    double radius,
-    double omega,
-    double gravity,
-    double r_gas,
-    double cp,
-    double p_ref
-) {
+Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const double* custom_sigma,
+                  double radius, double omega, double gravity, double r_gas, double cp,
+                  double p_ref) {
     if (truncation < 1) {
         throw std::invalid_argument("truncation must be >= 1");
     }
@@ -227,7 +215,8 @@ Grid Grid::create(
                 double md = static_cast<double>(m);
                 val = std::sqrt((nd * nd - md * md) / (4.0 * nd * nd - 1.0));
             }
-            g.eps_table[static_cast<std::size_t>(g.eps_offset[static_cast<std::size_t>(m)] + (n - m))] = val;
+            g.eps_table[static_cast<std::size_t>(g.eps_offset[static_cast<std::size_t>(m)] +
+                                                 (n - m))] = val;
         }
     }
 
@@ -307,7 +296,8 @@ Grid Grid::create(
     g.sigma_half_tb[0] = 0.0;
     for (int p = 0; p + 1 < K; ++p) {
         g.sigma_half_tb[static_cast<std::size_t>(p + 1)] =
-            0.5 * (g.sigma_tb[static_cast<std::size_t>(p)] + g.sigma_tb[static_cast<std::size_t>(p + 1)]);
+            0.5 *
+            (g.sigma_tb[static_cast<std::size_t>(p)] + g.sigma_tb[static_cast<std::size_t>(p + 1)]);
     }
     g.sigma_half_tb[static_cast<std::size_t>(K)] = 1.0;
 
@@ -340,9 +330,9 @@ Grid Grid::create(
         for (int q = p; q < K; ++q) {
             const int kq = g.top_to_bot[static_cast<std::size_t>(q)];
             const double dq = g.dsigma_tb[static_cast<std::size_t>(q)];
-            const double coeff = (q == p)
-                ? g.alpha_tb[static_cast<std::size_t>(p)]
-                : (g.alpha_tb[static_cast<std::size_t>(q)] + g.beta_tb[static_cast<std::size_t>(q)]);
+            const double coeff = (q == p) ? g.alpha_tb[static_cast<std::size_t>(p)]
+                                          : (g.alpha_tb[static_cast<std::size_t>(q)] +
+                                             g.beta_tb[static_cast<std::size_t>(q)]);
             const double G_pq = g.r_gas * coeff;
             g.hydro_G[static_cast<std::size_t>(kp * K + kq)] = G_pq;
             // Adjoint conversion: (omega / p)_div[kq] = - sum_kp W[kq, kp] * D[kp]
@@ -357,18 +347,13 @@ std::size_t Grid::memory_bytes() const noexcept {
     auto vbytes = [](const auto& v) {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
-    return sizeof(Grid)
-        + vbytes(mu) + vbytes(weights) + vbytes(coslat) + vbytes(inv_cos2)
-        + vbytes(lat_rad) + vbytes(lat_deg) + vbytes(coriolis)
-        + vbytes(lon_rad) + vbytes(lon_deg)
-        + vbytes(sigma) + vbytes(top_to_bot) + vbytes(bot_to_top) + vbytes(user_to_tb)
-        + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb)
-        + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma)
-        + vbytes(hydro_G) + vbytes(omega_W)
-        + vbytes(m_complex_offset) + vbytes(m_real_offset)
-        + vbytes(mode_m) + vbytes(mode_n)
-        + vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1)
-        + vbytes(eps_offset) + vbytes(eps_table);
+    return sizeof(Grid) + vbytes(mu) + vbytes(weights) + vbytes(coslat) + vbytes(inv_cos2) +
+           vbytes(lat_rad) + vbytes(lat_deg) + vbytes(coriolis) + vbytes(lon_rad) +
+           vbytes(lon_deg) + vbytes(sigma) + vbytes(top_to_bot) + vbytes(bot_to_top) +
+           vbytes(user_to_tb) + vbytes(sigma_tb) + vbytes(sigma_half_tb) + vbytes(dsigma_tb) +
+           vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma) + vbytes(hydro_G) + vbytes(omega_W) +
+           vbytes(m_complex_offset) + vbytes(m_real_offset) + vbytes(mode_m) + vbytes(mode_n) +
+           vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1) + vbytes(eps_offset) + vbytes(eps_table);
 }
 
 Config Config::make_default(int truncation, int nlev) {
@@ -394,12 +379,10 @@ Config Config::make_default(int truncation, int nlev) {
         double pbl = (s > 0.70) ? std::pow((s - 0.70) / 0.30, 2.0) : 0.0;
         double top = (s < 0.06) ? std::pow((0.06 - s) / 0.06, 2.0) : 0.0;
 
-        double rate_mom = (1.0 / (20.0 * kDay))
-            + pbl * (1.0 / (1.0 * kDay))
-            + top * (1.0 / (2.0 * kDay));
-        double rate_T = (1.0 / (15.0 * kDay))
-            + pbl * (1.0 / (1.0 * kDay))
-            + top * (1.0 / (2.0 * kDay));
+        double rate_mom =
+            (1.0 / (20.0 * kDay)) + pbl * (1.0 / (1.0 * kDay)) + top * (1.0 / (2.0 * kDay));
+        double rate_T =
+            (1.0 / (15.0 * kDay)) + pbl * (1.0 / (1.0 * kDay)) + top * (1.0 / (2.0 * kDay));
 
         cfg.rayleigh_vor[static_cast<std::size_t>(k)] = rate_mom;
         cfg.rayleigh_div[static_cast<std::size_t>(k)] = rate_mom;
@@ -437,15 +420,13 @@ void BasicState::allocate(const Grid& g) {
 }
 
 std::size_t BasicState::memory_bytes() const noexcept {
-    auto vbytes = [](const auto& v) {
-        return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
+    auto vbytes = [](const auto& vec) {
+        return vec.capacity() * sizeof(typename std::decay_t<decltype(vec)>::value_type);
     };
-    return sizeof(BasicState)
-        + vbytes(T0) + vbytes(dT0_dsig) + vbytes(omega_bar)
-        + vbytes(u) + vbytes(v) + vbytes(vor) + vbytes(abs_vor) + vbytes(div)
-        + vbytes(T) + vbytes(T_anom) + vbytes(ps) + vbytes(pi)
-        + vbytes(dpi_dx) + vbytes(dpi_dy)
-        + vbytes(v_dot_grad_pi) + vbytes(sigdot_half_tb) + vbytes(omega_over_p);
+    return sizeof(BasicState) + vbytes(T0) + vbytes(dT0_dsig) + vbytes(omega_bar) + vbytes(u) +
+           vbytes(v) + vbytes(vor) + vbytes(abs_vor) + vbytes(div) + vbytes(T) + vbytes(T_anom) +
+           vbytes(ps) + vbytes(pi) + vbytes(dpi_dx) + vbytes(dpi_dy) + vbytes(v_dot_grad_pi) +
+           vbytes(sigdot_half_tb) + vbytes(omega_over_p);
 }
 
-}  // namespace openlbm
+} // namespace openlbm

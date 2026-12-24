@@ -15,7 +15,7 @@ README_MD = REPO_ROOT / "README.md"
 
 
 def test_benchmark_results_converged_and_meet_targets() -> None:
-    """Verify benchmarks/results.json exists, converges strictly (<1e-8), and hits >=10x mem & >=100x speedup."""
+    """Verify benchmarks/results.json exists, converges (<1e-8), and hits >=10x mem / >=100x."""
     assert RESULTS_JSON.exists(), f"Missing benchmark results file: {RESULTS_JSON}"
     data = json.loads(RESULTS_JSON.read_text(encoding="utf-8"))
 
@@ -75,7 +75,7 @@ def test_benchmark_results_converged_and_meet_targets() -> None:
 
 
 def test_readme_python_and_cli_snippets_run() -> None:
-    """Extract Python code blocks from README.md and run them cleanly from /tmp without PYTHONPATH."""
+    """Extract Python blocks from README.md and run them cleanly from /tmp without PYTHONPATH."""
     assert README_MD.exists(), f"Missing README.md: {README_MD}"
     text = README_MD.read_text(encoding="utf-8")
 
@@ -93,9 +93,11 @@ def test_readme_python_and_cli_snippets_run() -> None:
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
             )
             assert proc.returncode == 0, (
-                f"README Python snippet #{idx + 1} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+                f"README Python snippet #{idx + 1} failed:\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
 
         # Also test the README CLI commands end-to-end
@@ -105,6 +107,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
             env=env,
             capture_output=True,
             text=True,
+            check=False,
         )
         assert proc_info.returncode == 0, f"README `openlbm info` failed: {proc_info.stderr}"
         assert "T42L20" in proc_info.stdout
@@ -121,16 +124,56 @@ def test_readme_python_and_cli_snippets_run() -> None:
             "h = np.exp(-0.5*(m.lat[:,None]/10.0)**2 - 0.5*(dlon[None,:]/25.0)**2); "
             "v = np.sin(np.pi * np.clip(m.sigma, 0.0, 1.0)); "
             "Q = (2.0/86400.0)*v[:,None,None]*h[None,:,:]; "
-            f"write_netcdf('{forcing_nc}', {{'forcing_T': Q}}, sigma=m.sigma, lat=m.lat, lon=m.lon); m.close()"
+            f"write_netcdf('{forcing_nc}', {{'forcing_T': Q}}, "
+            "sigma=m.sigma, lat=m.lat, lon=m.lon); m.close()"
         )
-        p_gen = subprocess.run(["python3", "-c", gen_forcing], cwd="/tmp", env=env, capture_output=True, text=True)
+        p_gen = subprocess.run(
+            ["python3", "-c", gen_forcing],
+            cwd="/tmp",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         assert p_gen.returncode == 0, f"Forcing prep failed: {p_gen.stderr}"
 
         for cmd in (
-            ["openlbm", "solve", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(resp_nc), "--tol", "1e-9", "--restart", "60"],
-            ["openlbm", "integrate", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(trans_nc), "--dt", "1800", "--nsteps", "20"],
+            [
+                "openlbm",
+                "solve",
+                "-T",
+                "21",
+                "-L",
+                "20",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(resp_nc),
+                "--tol",
+                "1e-9",
+                "--restart",
+                "60",
+            ],
+            [
+                "openlbm",
+                "integrate",
+                "-T",
+                "21",
+                "-L",
+                "20",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(trans_nc),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "20",
+            ],
             ["openlbm", "convert", str(resp_nc), str(resp_grb)],
         ):
-            p = subprocess.run(cmd, cwd="/tmp", env=env, capture_output=True, text=True)
+            p = subprocess.run(
+                cmd, cwd="/tmp", env=env, capture_output=True, text=True, check=False
+            )
             assert p.returncode == 0, f"README CLI command {cmd} failed:\n{p.stdout}\n{p.stderr}"
         assert resp_nc.exists() and trans_nc.exists() and resp_grb.exists()

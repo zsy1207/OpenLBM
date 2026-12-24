@@ -65,7 +65,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Spectral truncation T (auto-inferred from --basic-state, else 21)",
     )
     p_solve.add_argument("-L", "--nlev", type=int, default=20)
-    p_solve.add_argument("--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state")
+    p_solve.add_argument(
+        "--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state"
+    )
     p_solve.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     p_solve.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     p_solve.add_argument("--solver", choices=["gmres", "bicgstab"], default="gmres")
