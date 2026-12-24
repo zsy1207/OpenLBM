@@ -189,14 +189,21 @@ private:
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
     //   btd_lu_[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
     //   btd_piv_[bidx * blk_dim]:          pivot indices
-    //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
-    //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) for resting / m = 0
+    //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) for resting / m = 0
+    // For non-resting m > m_schur_ (zonal_bidx = bidx - T), exact full B x B tridiagonal
+    // Schur blocks B_tilde (LU), A_j, and C_j are stored in complex<float> to preserve
+    // gravity-wave / baroclinic balance across n <-> n +/- 2 without O(T^3) dense Schur storage.
+    using cfloat = std::complex<float>;
     int blk_dim_ = 0;  // nlev + 1
     std::vector<int> btd_m_offset_;  // length T + 1; -1 for 1 <= m <= m_schur_
     std::vector<cdouble> btd_lu_;
     std::vector<int> btd_piv_;
     std::vector<cdouble> btd_sub_;
     std::vector<cdouble> btd_sup_;
+    std::vector<cfloat> btd_lu_full_;   // (btd_zonal_count * B * B) for non-resting m > m_schur_
+    std::vector<cfloat> btd_sub_full_;  // (btd_zonal_count * B * B) for non-resting m > m_schur_
+    std::vector<cfloat> btd_sup_full_;  // (btd_zonal_count * B * B) for non-resting m > m_schur_
 
     inline int btd_idx(int m, int n) const noexcept {
         const int n_min = (m == 0) ? 1 : m;
@@ -221,7 +228,6 @@ private:
     // When cfg_.precond_schur_max_m < 0 (adaptive default), uses full Schur (m_schur_ = T)
     // whenever total Schur LU storage fits within kDefaultSchurFullBudgetBytes, and caps
     // at std::min(T, kDefaultCappedSchurM) at high resolutions (e.g., T42L20, T63L20).
-    using cfloat = std::complex<float>;
     static constexpr int kDefaultCappedSchurM = 10;
     static constexpr std::size_t kDefaultSchurFullBudgetBytes = 48ULL * 1024ULL * 1024ULL;
     int m_schur_ = 0;
