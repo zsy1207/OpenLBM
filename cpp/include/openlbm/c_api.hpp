@@ -3,19 +3,7 @@
 
 #include <stddef.h>
 
-#ifndef OPENLBM_API
-#  if defined(_WIN32)
-#    ifdef OPENLBM_BUILD_DLL
-#      define OPENLBM_API __declspec(dllexport)
-#    else
-#      define OPENLBM_API __declspec(dllimport)
-#    endif
-#  elif defined(__GNUC__) || defined(__clang__)
-#    define OPENLBM_API __attribute__((visibility("default")))
-#  else
-#    define OPENLBM_API
-#  endif
-#endif
+#include "openlbm/export.hpp"
 
 #ifdef __cplusplus
 extern "C" {

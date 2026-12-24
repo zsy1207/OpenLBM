@@ -6,6 +6,7 @@
 #include <mutex>
 #include <vector>
 
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 
 namespace openlbm {
@@ -20,26 +21,26 @@ namespace openlbm {
  */
 class SpectralTransform {
 public:
-    explicit SpectralTransform(const Grid& grid);
-    ~SpectralTransform();
+    OPENLBM_API explicit SpectralTransform(const Grid& grid);
+    OPENLBM_API ~SpectralTransform();
 
     // 2D scalar transforms:
     //   grid[nlat * nlon] <-> spec[nmodes]
-    void g2s_2d(const double* grid_in, double* spec_out) const;
-    void s2g_2d(const double* spec_in, double* grid_out) const;
+    OPENLBM_API void g2s_2d(const double* grid_in, double* spec_out) const;
+    OPENLBM_API void s2g_2d(const double* spec_in, double* grid_out) const;
 
     // 3D scalar transforms (OpenMP parallel across k = 0..nlev-1):
     //   grid[nlev * nlat * nlon] <-> spec[nlev * nmodes]
-    void g2s_3d(const double* grid_in, double* spec_out) const;
-    void s2g_3d(const double* spec_in, double* grid_out) const;
+    OPENLBM_API void g2s_3d(const double* grid_in, double* spec_out) const;
+    OPENLBM_API void s2g_3d(const double* spec_in, double* grid_out) const;
 
     // 2D horizontal gradient on the sphere from spectral scalar field f_spec[nmodes]:
     //   df_dx[nlat * nlon] = (1 / (a cos phi)) df/dlambda
     //   df_dy[nlat * nlon] = (1 / a) df/dphi
-    void grad_2d(const double* f_spec, double* df_dx, double* df_dy) const;
+    OPENLBM_API void grad_2d(const double* f_spec, double* df_dx, double* df_dy) const;
 
     // 2D vector synthesis: spectral (vor, div)[nmodes] -> grid (u, v)[nlat * nlon]
-    void vordiv_to_uv_2d(
+    OPENLBM_API void vordiv_to_uv_2d(
         const double* vor_spec,
         const double* div_spec,
         double* u_grid,
@@ -47,7 +48,7 @@ public:
     ) const;
 
     // 3D vector synthesis (OpenMP parallel across levels)
-    void vordiv_to_uv_3d(
+    OPENLBM_API void vordiv_to_uv_3d(
         const double* vor_spec,
         const double* div_spec,
         double* u_grid,
@@ -58,7 +59,7 @@ public:
     //   curl_spec = k . (nabla x (A, B)) = (1/(a cos phi)) [dB/dlambda - d(A cos phi)/dphi]
     //   div_spec  = nabla . (A, B)       = (1/(a cos phi)) [dA/dlambda + d(B cos phi)/dphi]
     // Either curl_spec or div_spec may be nullptr if not needed.
-    void curl_div_2d(
+    OPENLBM_API void curl_div_2d(
         const double* A_grid,
         const double* B_grid,
         double* curl_spec,
@@ -75,7 +76,7 @@ public:
         curl_div_2d(u_grid, v_grid, vor_spec, div_spec);
     }
 
-    void uv_to_vordiv_3d(
+    OPENLBM_API void uv_to_vordiv_3d(
         const double* u_grid,
         const double* v_grid,
         double* vor_spec,
@@ -85,11 +86,11 @@ public:
     // Compute zonal-mean spectral projection matrix for zonal wavenumber m (0 <= m <= T):
     //   M_out[i * Nm + j] = sum_{lat} (0.5 * w_lat) * P_{m+i}^m(mu) * g_lat[lat] * P_{m+j}^m(mu)
     // where Nm = T - m + 1. M_out must have size Nm * Nm.
-    void zonal_projection_matrix(int m, const double* g_lat, double* M_out) const;
+    OPENLBM_API void zonal_projection_matrix(int m, const double* g_lat, double* M_out) const;
 
     // Batched Phase 1 inverse SHT for a single vertical level (used by LinearOperator::apply):
     //   (vor_spec, div_spec, T_spec) -> (u_grid, v_grid, vor_grid, div_grid, T_grid)
-    void apply_phase1_2d(
+    OPENLBM_API void apply_phase1_2d(
         const double* vor_spec,
         const double* div_spec,
         const double* T_spec,
@@ -103,7 +104,7 @@ public:
     // Batched Phase 3 forward SHT for a single vertical level (used by LinearOperator::apply):
     //   (Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src) -> (y_vor, y_div, ke_spec, y_T)
     //   where y_T = g2s(T_src) - div(T_flux_x, T_flux_y) is fused directly into the transform.
-    void apply_phase3_2d(
+    OPENLBM_API void apply_phase3_2d(
         const double* Fu_grid,
         const double* Fv_grid,
         const double* KE_grid,
@@ -117,11 +118,11 @@ public:
     ) const;
 
     // Approximate heap memory footprint in bytes
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 
     // Determine the active OpenMP team size for a parallel region with `work_items`
     // independent iterations (pass 0 to query the full active team size).
-    static int active_team_size(int work_items = 0) noexcept;
+    OPENLBM_API static int active_team_size(int work_items = 0) noexcept;
 
     struct ThreadScratch;
 
@@ -132,12 +133,12 @@ public:
     class TeamScratchLease {
     public:
         TeamScratchLease() = default;
-        TeamScratchLease(const SpectralTransform& spec, int num_slots, bool need_batched);
-        ~TeamScratchLease() noexcept;
+        OPENLBM_API TeamScratchLease(const SpectralTransform& spec, int num_slots, bool need_batched);
+        OPENLBM_API ~TeamScratchLease() noexcept;
         TeamScratchLease(const TeamScratchLease&) = delete;
         TeamScratchLease& operator=(const TeamScratchLease&) = delete;
-        TeamScratchLease(TeamScratchLease&& other) noexcept;
-        TeamScratchLease& operator=(TeamScratchLease&& other) noexcept;
+        OPENLBM_API TeamScratchLease(TeamScratchLease&& other) noexcept;
+        OPENLBM_API TeamScratchLease& operator=(TeamScratchLease&& other) noexcept;
 
         int num_slots() const noexcept { return static_cast<int>(slots_.size()); }
 
@@ -155,8 +156,8 @@ public:
     // from a TeamScratchLease so 2D transform calls require zero allocations or locks.
     class ScopedWorkerScratch {
     public:
-        explicit ScopedWorkerScratch(const TeamScratchLease& lease) noexcept;
-        ~ScopedWorkerScratch() noexcept;
+        OPENLBM_API explicit ScopedWorkerScratch(const TeamScratchLease& lease) noexcept;
+        OPENLBM_API ~ScopedWorkerScratch() noexcept;
         ScopedWorkerScratch(const ScopedWorkerScratch&) = delete;
         ScopedWorkerScratch& operator=(const ScopedWorkerScratch&) = delete;
 

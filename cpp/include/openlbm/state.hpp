@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 
 namespace openlbm {
@@ -33,8 +34,8 @@ struct Config {
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
 
-    void populate_default_damping();
-    static Config make_default(int truncation, int nlev);
+    OPENLBM_API void populate_default_damping();
+    OPENLBM_API static Config make_default(int truncation, int nlev);
 };
 
 /**
@@ -110,8 +111,8 @@ struct BasicState {
     std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
     std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
 
-    void allocate(const Grid& g);
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API void allocate(const Grid& g);
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 };
 
 }  // namespace openlbm
