@@ -20,6 +20,29 @@ inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
 }
 
+// Pad 3D horizontal level stride by 8 doubles (64 bytes, one cache line) when n2d is a
+// multiple of 512 doubles (4 KiB), eliminating L1d/L2 cache-set aliasing across levels
+// and page-aligned buffers in LinearOperator::apply() Phase 2.
+inline std::size_t padded_level_stride(std::size_t n2d) noexcept {
+    return (n2d > 0 && (n2d % 512 == 0)) ? (n2d + 8) : n2d;
+}
+
+void pack_padded_3d(
+    const std::vector<double>& src,
+    std::vector<double>& dst,
+    std::size_t nlevels,
+    std::size_t n2d,
+    std::size_t stride2d
+) {
+    if (src.size() < nlevels * n2d) {
+        throw std::invalid_argument("LinearOperator::set_basic_state: BasicState 3D array size mismatch");
+    }
+    dst.assign(nlevels * stride2d, 0.0);
+    for (std::size_t k = 0; k < nlevels; ++k) {
+        std::copy_n(src.data() + k * n2d, n2d, dst.data() + k * stride2d);
+    }
+}
+
 inline int omp_num_slots() noexcept {
 #ifdef _OPENMP
     return std::max(1, omp_get_max_threads());
@@ -210,6 +233,7 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
     schur_lu_.swap(other.schur_lu_);
     schur_piv_.swap(other.schur_piv_);
     std::swap(ws_, other.ws_);
+    std::swap(padded_bs_, other.padded_bs_);
 }
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
@@ -227,11 +251,33 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         build_coriolis_preconditioner();
         if (!bs_->is_rest) {
             ensure_apply_workspace(omp_num_slots());
+            const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+            const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+            const std::size_t stride2d = padded_level_stride(n2d);
+            if (stride2d != n2d) {
+                PaddedBasicState next_pbs;
+                next_pbs.level_stride = stride2d;
+                pack_padded_3d(bs_->u, next_pbs.u, K, n2d, stride2d);
+                pack_padded_3d(bs_->v, next_pbs.v, K, n2d, stride2d);
+                pack_padded_3d(bs_->abs_vor, next_pbs.abs_vor, K, n2d, stride2d);
+                pack_padded_3d(bs_->div, next_pbs.div, K, n2d, stride2d);
+                pack_padded_3d(bs_->T, next_pbs.T, K, n2d, stride2d);
+                pack_padded_3d(bs_->T_anom, next_pbs.T_anom, K, n2d, stride2d);
+                pack_padded_3d(bs_->omega_over_p, next_pbs.omega_over_p, K, n2d, stride2d);
+                pack_padded_3d(bs_->sigdot_half_tb, next_pbs.sigdot_half_tb, K + 1, n2d, stride2d);
+                next_pbs.active = true;
+                padded_bs_ = std::move(next_pbs);
+            } else {
+                padded_bs_ = PaddedBasicState{};
+            }
+        } else {
+            padded_bs_ = PaddedBasicState{};
         }
     } catch (...) {
         bs_ = nullptr;
         cached_alpha_ = -1.0;
         use_zonal_adv_precond_ = false;
+        padded_bs_ = PaddedBasicState{};
         throw;
     }
 }
@@ -241,13 +287,15 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
     if (!ws_.allocated) {
         const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-        const std::size_t n3d = K * n2d;
+        const std::size_t stride2d = padded_level_stride(n2d);
+        const std::size_t n3d = K * stride2d;
         const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
         const std::size_t nt = static_cast<std::size_t>(nthreads);
         const std::size_t tile_k = K * static_cast<std::size_t>(kApplyTile);
         const std::size_t tile_kp1 = (K + 1) * static_cast<std::size_t>(kApplyTile);
 
         ApplyWorkspace next;
+        next.level_stride = stride2d;
         next.u_p.assign(n3d, 0.0);
         next.v_p.assign(n3d, 0.0);
         next.vor_p.assign(n3d, 0.0);
@@ -619,16 +667,18 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* __restrict__ ke_spec = ws_.ke_spec.data();
     double* __restrict__ t_div_spec = ws_.t_div_spec.data();
 
-    const double* __restrict__ bs_u = bs_->u.data();
-    const double* __restrict__ bs_v = bs_->v.data();
-    const double* __restrict__ bs_abs_vor = bs_->abs_vor.data();
-    const double* __restrict__ bs_div = bs_->div.data();
-    const double* __restrict__ bs_T = bs_->T.data();
-    const double* __restrict__ bs_T_anom = bs_->T_anom.data();
+    const std::size_t stride2d = ws_.level_stride;
+    const bool use_padded_bs = (stride2d != ngrid2d) && padded_bs_.active;
+    const double* __restrict__ bs_u = use_padded_bs ? padded_bs_.u.data() : bs_->u.data();
+    const double* __restrict__ bs_v = use_padded_bs ? padded_bs_.v.data() : bs_->v.data();
+    const double* __restrict__ bs_abs_vor = use_padded_bs ? padded_bs_.abs_vor.data() : bs_->abs_vor.data();
+    const double* __restrict__ bs_div = use_padded_bs ? padded_bs_.div.data() : bs_->div.data();
+    const double* __restrict__ bs_T = use_padded_bs ? padded_bs_.T.data() : bs_->T.data();
+    const double* __restrict__ bs_T_anom = use_padded_bs ? padded_bs_.T_anom.data() : bs_->T_anom.data();
     const double* __restrict__ bs_dpx = bs_->dpi_dx.data();
     const double* __restrict__ bs_dpy = bs_->dpi_dy.data();
-    const double* __restrict__ bs_sd = bs_->sigdot_half_tb.data();
-    const double* __restrict__ bs_op = bs_->omega_over_p.data();
+    const double* __restrict__ bs_sd = use_padded_bs ? padded_bs_.sigdot_half_tb.data() : bs_->sigdot_half_tb.data();
+    const double* __restrict__ bs_op = use_padded_bs ? padded_bs_.omega_over_p.data() : bs_->omega_over_p.data();
 
     constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
     const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
@@ -640,7 +690,7 @@ void LinearOperator::apply(const double* x, double* y) const {
         // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
         #pragma omp for schedule(static) nowait
         for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
+            const std::size_t goff = static_cast<std::size_t>(k) * stride2d;
             const std::size_t soff = static_cast<std::size_t>(k) * nmodes_sz;
             spec_.vordiv_to_uv_2d(x_vor + soff, x_div + soff, u_p + goff, v_p + goff);
             spec_.s2g_2d(x_vor + soff, vor_p + goff);
@@ -674,7 +724,7 @@ void LinearOperator::apply(const double* x, double* y) const {
             const double* __restrict__ dpy_p = dpi_p_dy + i0;
 
             for (int k = 0; k < K; ++k) {
-                const std::size_t base = static_cast<std::size_t>(k) * ngrid2d + i0;
+                const std::size_t base = static_cast<std::size_t>(k) * stride2d + i0;
                 const double* __restrict__ ub = bs_u + base;
                 const double* __restrict__ vb = bs_v + base;
                 const double* __restrict__ up = u_p + base;
@@ -736,7 +786,7 @@ void LinearOperator::apply(const double* x, double* y) const {
             // Vertical advection + momentum/thermodynamic grid tendencies
             for (int p = 0; p < K; ++p) {
                 const int k = grid_.top_to_bot[p];
-                const std::size_t base = static_cast<std::size_t>(k) * ngrid2d + i0;
+                const std::size_t base = static_cast<std::size_t>(k) * stride2d + i0;
                 const double inv_2ds = 0.5 / grid_.dsigma_tb[p];
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
@@ -765,14 +815,14 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                 if (p + 1 < K) {
                     const int k_dn = grid_.top_to_bot[p + 1];
-                    const std::size_t bdn = static_cast<std::size_t>(k_dn) * ngrid2d + i0;
+                    const std::size_t bdn = static_cast<std::size_t>(k_dn) * stride2d + i0;
                     const double* __restrict__ ubd = bs_u + bdn;
                     const double* __restrict__ vbd = bs_v + bdn;
                     const double* __restrict__ Tbd = bs_T + bdn;
                     const double* __restrict__ upd = u_p + bdn;
                     const double* __restrict__ vpd = v_p + bdn;
                     const double* __restrict__ Tpd = T_p + bdn;
-                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p + 1) * ngrid2d + i0;
+                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p + 1) * stride2d + i0;
                     const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ubd[t] - ub[t]) + sdb[t] * (upd[t] - up[t]);
@@ -782,14 +832,14 @@ void LinearOperator::apply(const double* x, double* y) const {
                 }
                 if (p > 0) {
                     const int k_up = grid_.top_to_bot[p - 1];
-                    const std::size_t bup = static_cast<std::size_t>(k_up) * ngrid2d + i0;
+                    const std::size_t bup = static_cast<std::size_t>(k_up) * stride2d + i0;
                     const double* __restrict__ ubu = bs_u + bup;
                     const double* __restrict__ vbu = bs_v + bup;
                     const double* __restrict__ Tbu = bs_T + bup;
                     const double* __restrict__ upu = u_p + bup;
                     const double* __restrict__ vpu = v_p + bup;
                     const double* __restrict__ Tpu = T_p + bup;
-                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p) * ngrid2d + i0;
+                    const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p) * stride2d + i0;
                     const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ub[t] - ubu[t]) + sdb[t] * (up[t] - upu[t]);
@@ -822,7 +872,7 @@ void LinearOperator::apply(const double* x, double* y) const {
         // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
         #pragma omp for schedule(static) nowait
         for (int k = 0; k < K; ++k) {
-            const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
+            const std::size_t goff = static_cast<std::size_t>(k) * stride2d;
             const std::size_t soff = static_cast<std::size_t>(k) * nmodes;
             spec_.curl_div_2d(Fu + goff, Fv + goff, y_vor + soff, y_div + soff);
             spec_.g2s_2d(KE_p + goff, ke_spec + soff);
@@ -1926,6 +1976,12 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                + vbytes(ws_.T_flux_x) + vbytes(ws_.T_flux_y) + vbytes(ws_.T_src)
                + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec)
                + vbytes(ws_.A_p) + vbytes(ws_.DA_p) + vbytes(ws_.sigdot_p_tb) + vbytes(ws_.omega_p);
+    }
+    if (padded_bs_.active) {
+        bytes += vbytes(padded_bs_.u) + vbytes(padded_bs_.v)
+               + vbytes(padded_bs_.abs_vor) + vbytes(padded_bs_.div)
+               + vbytes(padded_bs_.T) + vbytes(padded_bs_.T_anom)
+               + vbytes(padded_bs_.omega_over_p) + vbytes(padded_bs_.sigdot_half_tb);
     }
     return bytes;
 }

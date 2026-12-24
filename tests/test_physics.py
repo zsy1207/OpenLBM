@@ -506,3 +506,74 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         )
         assert not np.all(np.isfinite(res_grid["T"])) or not np.isfinite(res_grid["info"].rel_residual)
         assert res_grid["info"].converged is False
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlat", "nlon", "nlev", "expect_padded"),
+    [
+        (42, 0, 0, 20, True),     # Default T42L20: 64x128 -> ngrid2d=8192 (% 512 == 0)
+        (21, 34, 64, 10, False),  # Custom non-multiple-of-512: 34x64 -> ngrid2d=2176 (% 512 != 0)
+    ],
+)
+def test_operator_padded_and_unpadded_grids_linearity_and_rebinding(
+    truncation: int,
+    nlat: int,
+    nlon: int,
+    nlev: int,
+    expect_padded: bool,
+) -> None:
+    """Verify exact linearity and resting/3D basic-state rebinding on padded and unpadded grids."""
+    rng = np.random.default_rng(700 + truncation + nlat)
+    with DryLBM(truncation=truncation, nlat=nlat, nlon=nlon, nlev=nlev) as model:
+        ngrid2d = model.nlat * model.nlon
+        assert (ngrid2d % 512 == 0) is expect_padded
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        y = rng.standard_normal(model.state_size) * 1e-5
+        a, b = 1.85, -2.15
+
+        # 1. Bind first 3D basic state
+        bs_3d_1 = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs_3d_1)
+        Lx_1 = model.apply_operator(x)
+        Ly_1 = model.apply_operator(y)
+        Lab_1 = model.apply_operator(a * x + b * y)
+        expected_1 = a * Lx_1 + b * Ly_1
+        rel_err_1 = float(np.linalg.norm(Lab_1 - expected_1) / np.linalg.norm(expected_1))
+        assert rel_err_1 < 1e-11, f"3D basic state linearity violated: {rel_err_1:.3e}"
+        assert float(np.linalg.norm(model.apply_operator(np.zeros(model.state_size)))) == 0.0
+
+        # 2. Rebind to resting basic state
+        model.set_basic_state_rest()
+        Lx_rest = model.apply_operator(x)
+        Ly_rest = model.apply_operator(y)
+        Lab_rest = model.apply_operator(a * x + b * y)
+        expected_rest = a * Lx_rest + b * Ly_rest
+        rel_err_rest = float(np.linalg.norm(Lab_rest - expected_rest) / np.linalg.norm(expected_rest))
+        assert rel_err_rest < 1e-11, f"Resting basic state linearity violated: {rel_err_rest:.3e}"
+        assert float(np.linalg.norm(Lx_rest - Lx_1)) > 0.0
+
+        # 3. Rebind to a second distinct 3D basic state
+        bs_3d_2 = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=30.0)
+        model.set_basic_state(**bs_3d_2)
+        Lx_2 = model.apply_operator(x)
+        assert float(np.linalg.norm(Lx_2 - Lx_1)) > 0.0
+        assert float(np.linalg.norm(Lx_2 - Lx_rest)) > 0.0
+
+        # 4. Rebind back to the first 3D basic state and verify exact consistency
+        model.set_basic_state(**bs_3d_1)
+        Lx_1_again = model.apply_operator(x)
+        rebind_err = float(np.linalg.norm(Lx_1_again - Lx_1) / np.linalg.norm(Lx_1))
+        assert rebind_err < 1e-14, f"Rebinding consistency error: {rebind_err:.3e}"
+
+        # 5. For custom unpadded grid, also verify end-to-end steady solve convergence
+        if not expect_padded:
+            Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+            f_spec = model.state_grid_to_spec(T=Q)
+            x_spec, info = model.solve_steady_spec(
+                f_spec, tol=1e-8, max_iter=400, restart=50, solver=SolverType.GMRES
+            )
+            assert info.converged, f"Custom-grid steady solve did not converge: {info}"
+            true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+            assert true_res < 1e-7, f"Custom-grid true residual too high: {true_res:.3e}"
+

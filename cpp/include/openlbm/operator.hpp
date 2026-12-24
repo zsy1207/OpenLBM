@@ -142,6 +142,7 @@ private:
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
     static constexpr int kApplyTile = 64;
     struct ApplyWorkspace {
+        std::size_t level_stride = 0;
         std::vector<double> u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
         std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
@@ -154,6 +155,15 @@ private:
         bool allocated = false;
     };
     mutable ApplyWorkspace ws_;
+
+    // Internal padded copies of 3D basic-state fields read in apply() Phase 2 when
+    // ngrid2d % 512 == 0, preventing L1d/L2 cache-set aliasing across levels and buffers.
+    struct PaddedBasicState {
+        std::size_t level_stride = 0;
+        std::vector<double> u, v, abs_vor, div, T, T_anom, omega_over_p, sigdot_half_tb;
+        bool active = false;
+    };
+    PaddedBasicState padded_bs_;
 
     void ensure_apply_workspace(int nthreads) const;
     void build_gw_matrices();
