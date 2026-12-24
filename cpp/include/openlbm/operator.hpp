@@ -132,6 +132,18 @@ public:
     /** Approximate heap memory footprint in bytes. */
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
+    /**
+     * Update the memory budget (0 = default 256 MiB) for the persistent single-precision
+     * tables of the zonal-mean preconditioner (level operators, dense Schur blocks and
+     * block-tridiagonal tail) and rebuild it if a non-resting basic state is active. When the
+     * tables do not fit, fewer total wavenumbers are covered by the dense Schur blocks and
+     * finally the block-tridiagonal btd_* tables are used alone. Does not bound the btd_*
+     * tables, gw_mat_/imex_*, persistent/transient workspaces or peak build/apply/transform/
+     * preconditioner scratch (ws_, precond_ws_pool_, TeamScratchLease), or transient
+     * transactional rebuild candidates.
+     */
+    OPENLBM_API void set_precond_max_bytes(std::size_t max_bytes);
+
 private:
     using cdouble = std::complex<double>;
 
@@ -194,10 +206,10 @@ private:
     std::vector<cdouble> btd_sup_;
 
     // Zonal-mean preconditioner for m >= 1 of non-resting basic states. Its dense (div, pi)
-    // Schur block covers all total wavenumbers when the tables fit into kSchurBudgetBytes
-    // (T42L20 needs 97 MB, T63L20 315 MB, T85L20 761 MB) and a truncated range otherwise,
-    // which converges several times slower.
-    static constexpr std::size_t kSchurBudgetBytes = std::size_t{1} << 30;
+    // Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows (T42L20
+    // needs 97 MB and T63L20 315 MB for all of them); a truncated range converges more slowly.
+    // Null when even the tables without a dense block exceed the budget: the block-tridiagonal
+    // tables above then cover every m.
     std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
 
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec).

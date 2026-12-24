@@ -1,4 +1,5 @@
 #include "openlbm/operator.hpp"
+#include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 
 #include "damping_floor.hpp"
@@ -90,11 +91,7 @@ inline double safe_imex_denom(double val) noexcept {
 // near or at a damping pole, switching that wavenumber to pivoted (2K+1)x(2K+1) LU.
 constexpr double kImexSchurPivotTol = 0.1;
 inline int omp_num_slots() noexcept {
-#ifdef _OPENMP
-    return std::max(1, omp_get_max_threads());
-#else
-    return 1;
-#endif
+    return detail::omp_capped_team_size();
 }
 
 inline int omp_tid() noexcept {
@@ -343,6 +340,7 @@ LinearOperator::LinearOperator(
 }
 
 void LinearOperator::swap_state(LinearOperator& other) noexcept {
+    std::swap(cfg_.precond_max_bytes, other.cfg_.precond_max_bytes);
     std::swap(bs_, other.bs_);
     C_gw_.swap(other.C_gw_);
     {
@@ -416,6 +414,23 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         zonal_precond_.reset();
         throw;
     }
+}
+
+void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
+    const std::size_t resolved =
+        (max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : max_bytes;
+    if (resolved == cfg_.precond_max_bytes) {
+        return;
+    }
+    if (bs_ && !bs_->is_rest) {
+        Config candidate_cfg = cfg_;
+        candidate_cfg.precond_max_bytes = resolved;
+        LinearOperator candidate(grid_, spec_, candidate_cfg);
+        candidate.set_basic_state(*bs_);
+        swap_state(candidate);
+        return;
+    }
+    cfg_.precond_max_bytes = resolved;
 }
 
 void LinearOperator::ensure_apply_workspace(int nthreads) const {
@@ -798,7 +813,8 @@ void LinearOperator::apply(const double* x, double* y) const {
 
         // Each order m occupies a contiguous range of real coefficients.
         // Sweep adjacent coefficients together, excluding the mean mode.
-        #pragma omp parallel for schedule(dynamic, 1)
+        [[maybe_unused]] const int nthreads = omp_num_slots();
+        #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if(nthreads > 1)
         for (int m = 0; m <= grid_.T; ++m) {
             const int first_n = std::max(m, 1);
             const int components = (m == 0) ? 1 : 2;
@@ -1196,20 +1212,20 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
         throw std::runtime_error("LinearOperator::apply_linear_gw: basic state not set");
     }
     const int K = grid_.nlev;
-    const std::size_t K_sz = static_cast<std::size_t>(K);
     const int nmodes = grid_.nmodes;
-    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
     const int T = grid_.T;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
 
     const double* x_vor = x;
     const double* x_div = x + K_sz * nmodes_sz;
-    const double* x_T = x + 2 * K_sz * nmodes_sz;
-    const double* x_pi = x + 3 * K_sz * nmodes_sz;
+    const double* x_T = x + (2 * K_sz) * nmodes_sz;
+    const double* x_pi = x + (3 * K_sz) * nmodes_sz;
 
     double* y_vor = y;
     double* y_div = y + K_sz * nmodes_sz;
-    double* y_T = y + 2 * K_sz * nmodes_sz;
-    double* y_pi = y + 3 * K_sz * nmodes_sz;
+    double* y_T = y + (2 * K_sz) * nmodes_sz;
+    double* y_pi = y + (3 * K_sz) * nmodes_sz;
 
     // n == 0 mode is purely diagonal (zero gravity-wave coupling)
     for (int k = 0; k < K; ++k) {
@@ -1359,19 +1375,24 @@ void LinearOperator::build_coriolis_preconditioner() {
     const std::size_t B_sz = static_cast<std::size_t>(B);
 
     // m >= 1 of a non-resting state is handled by the zonal-mean preconditioner; the
-    // block-tridiagonal tables below cover the resting state and m == 0.
+    // block-tridiagonal tables below cover the resting state, m == 0, and every m when the
+    // zonal-mean tables exceed the memory budget.
     zonal_precond_.reset();
     if (!bs_->is_rest && T >= 1) {
-        const int cutoff = resolve_schur_cutoff(
-            T, detail::ZonalPreconditioner::cutoff_for_budget(grid_, kSchurBudgetBytes)
+        const std::size_t budget =
+            (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : cfg_.precond_max_bytes;
+        const int cutoff = detail::ZonalPreconditioner::cutoff_for_budget(
+            grid_, resolve_schur_cutoff(T, T), budget
         );
-        zonal_precond_ = std::make_shared<const detail::ZonalPreconditioner>(
-            grid_, spec_, cfg_, *bs_,
-            detail::ZonalPreconditioner::Couplings{
-                hdiff_rate_, hdiff_rate_mom_, C_gw_, cor_minus_, cor_plus_, cor_beta_
-            },
-            cutoff
-        );
+        if (cutoff >= 0) {
+            zonal_precond_ = std::make_shared<const detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_, *bs_,
+                detail::ZonalPreconditioner::Couplings{
+                    hdiff_rate_, hdiff_rate_mom_, C_gw_, cor_minus_, cor_plus_, cor_beta_
+                },
+                cutoff
+            );
+        }
     }
 
     // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
@@ -1624,10 +1645,10 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     }
 
     const int K = grid_.nlev;
-    const std::size_t K_sz = static_cast<std::size_t>(K);
     const int nmodes = grid_.nmodes;
     const int T = grid_.T;
     const int B = blk_dim_;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
     const std::size_t B_sz = static_cast<std::size_t>(B);
 
     const double* r_vor = r;
@@ -1832,20 +1853,20 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     const std::shared_ptr<const ImexLuCache> lu_cache = ensure_imex_lu(alpha);
 
     const int K = grid_.nlev;
-    const std::size_t K_sz = static_cast<std::size_t>(K);
     const int nmodes = grid_.nmodes;
-    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
     const int T = grid_.T;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
 
     const double* r_vor = rhs;
     const double* r_div = rhs + K_sz * nmodes_sz;
-    const double* r_T = rhs + 2 * K_sz * nmodes_sz;
-    const double* r_pi = rhs + 3 * K_sz * nmodes_sz;
+    const double* r_T = rhs + (2 * K_sz) * nmodes_sz;
+    const double* r_pi = rhs + (3 * K_sz) * nmodes_sz;
 
     double* x_vor = x_out;
     double* x_div = x_out + K_sz * nmodes_sz;
-    double* x_T = x_out + 2 * K_sz * nmodes_sz;
-    double* x_pi = x_out + 3 * K_sz * nmodes_sz;
+    double* x_T = x_out + (2 * K_sz) * nmodes_sz;
+    double* x_pi = x_out + (3 * K_sz) * nmodes_sz;
 
     // n == 0 mode is purely diagonal (zero gravity-wave coupling)
     for (int k = 0; k < K; ++k) {

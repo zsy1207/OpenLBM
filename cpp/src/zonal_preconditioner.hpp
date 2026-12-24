@@ -45,8 +45,11 @@ public:
         int schur_cutoff
     );
 
-    /** Largest cutoff n <= T whose dense Schur tables fit into max_bytes. */
-    static int cutoff_for_budget(const Grid& grid, std::size_t max_bytes) noexcept;
+    /** Heap memory of the tables for a given cutoff in 0..T. */
+    static std::size_t table_bytes(const Grid& grid, int schur_cutoff) noexcept;
+
+    /** Largest cutoff in 0..max_cutoff whose tables fit into max_bytes, -1 if none does. */
+    static int cutoff_for_budget(const Grid& grid, int max_cutoff, std::size_t max_bytes) noexcept;
 
     int schur_cutoff() const noexcept { return n_schur_; }
 
@@ -76,6 +79,8 @@ private:
     struct BuildScratch;
 
     void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
+    template <typename Visit>
+    static void for_each_tail_block(int T, int B, int n_schur, Visit&& visit);
     void layout_tail();
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc);
     void solve_vor_temp(int m, float* vor, float* temp, float* tmp) const noexcept;

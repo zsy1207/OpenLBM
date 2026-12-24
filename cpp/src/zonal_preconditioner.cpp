@@ -76,17 +76,62 @@ struct ZonalPreconditioner::BuildScratch {
     std::vector<int> perm;
 };
 
-int ZonalPreconditioner::cutoff_for_budget(const Grid& grid, std::size_t max_bytes) noexcept {
-    const double block = static_cast<double>(grid.nlev + 1);
-    double entries = 0.0;
-    int cutoff = 0;
-    // Raising the cutoff to n adds a block of n modes (m = 1) on top of the table for n - 1.
-    for (int n = 1; n <= grid.T; ++n) {
-        const double dim = block * n;
-        entries += dim * dim;
-        if (entries * 2.0 * sizeof(float) > static_cast<double>(max_bytes)) break;
-        cutoff = n;
+// Calls visit(m, parity, block, floats) for every tail group in storage order; the offsets of
+// block are relative to its own first float.
+template <typename Visit>
+void ZonalPreconditioner::for_each_tail_block(int T, int B, int n_schur, Visit&& visit) {
+    for (int m = 1; m <= T; ++m) {
+        for (int parity = 0; parity < 2; ++parity) {
+            const int n0 = tail_start(m, n_schur) + parity;
+            const int len = (n0 <= T) ? (T - n0) / 2 + 1 : 0;
+            for (int i = 0; i < len; i += 2) {
+                TailBlock b;
+                b.n0 = n0 + 2 * i;
+                b.count = std::min(2, len - i);
+                b.next_count = std::clamp(len - i - 2, 0, 2);
+                b.prev_count = (i > 0) ? 2 : ((m <= n_schur) ? std::min(2, (n0 - m) / 2) : 0);
+                const int dim = b.count * B;
+                const int prev = b.prev_count * B;
+                b.inv = 0;
+                b.upper = b.inv + split_size(dim, dim);
+                b.lower = b.upper + split_size(dim, b.next_count * B);
+                b.seam = b.lower + split_size(dim, prev);
+                visit(m, parity, b, b.seam + ((i == 0) ? split_size(prev, dim) : 0));
+            }
+        }
     }
+}
+
+std::size_t ZonalPreconditioner::table_bytes(const Grid& grid, int schur_cutoff) noexcept {
+    const int K = grid.nlev;
+    const int B = K + 1;
+    const int T = grid.T;
+    const int n_schur = std::clamp(schur_cutoff, 0, T);
+    std::size_t floats = grid.lap.size() + grid.hydro_G.size() + usz(K) * usz(K)
+                       + 2 * usz(grid.ncomplex);
+    std::size_t ints = usz(2 * T + 1);
+    for (int m = 1; m <= T; ++m) {
+        const int Nm = T - m + 1;
+        floats += 5 * usz(K) * usz(split_ld(Nm)) * usz(Nm);
+        const int dim = (m <= n_schur) ? B * (n_schur - m + 1) : 0;
+        floats += split_size(dim, dim) + 2 * usz(dim);
+        ints += usz(dim);
+    }
+    std::size_t blocks = 0;
+    for_each_tail_block(T, B, n_schur, [&](int, int, const TailBlock&, std::size_t size) {
+        floats += size;
+        ++blocks;
+    });
+    return floats * sizeof(float) + ints * sizeof(int) + blocks * sizeof(TailBlock)
+         + 3 * usz(T + 2) * sizeof(std::size_t);
+}
+
+int ZonalPreconditioner::cutoff_for_budget(
+    const Grid& grid, int max_cutoff, std::size_t max_bytes
+) noexcept {
+    // The size is not monotonic for small cutoffs, where the dense block only replaces tail groups
+    int cutoff = std::min(max_cutoff, grid.T);
+    while (cutoff >= 0 && table_bytes(grid, cutoff) > max_bytes) --cutoff;
     return cutoff;
 }
 
@@ -252,37 +297,25 @@ void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec, Bu
 }
 
 void ZonalPreconditioner::layout_tail() {
+    std::vector<int> count(usz(2 * T_), 0);
+    std::size_t blocks = 0;
+    for_each_tail_block(T_, B_, n_schur_, [&](int m, int parity, const TailBlock&, std::size_t) {
+        ++count[usz(2 * (m - 1) + parity)];
+        ++blocks;
+    });
     tail_offset_.assign(usz(2 * T_ + 1), 0);
-    tail_.clear();
+    for (std::size_t c = 0; c < count.size(); ++c) tail_offset_[c + 1] = tail_offset_[c] + count[c];
+
+    tail_.reserve(blocks);
     std::size_t total = 0;
-    for (int m = 1; m <= T_; ++m) {
-        for (int parity = 0; parity < 2; ++parity) {
-            tail_offset_[usz(2 * (m - 1) + parity)] = static_cast<int>(tail_.size());
-            const int n0 = tail_start(m, n_schur_) + parity;
-            if (n0 > T_) continue;
-            const int len = (T_ - n0) / 2 + 1;
-            for (int i = 0; i < len; i += 2) {
-                TailBlock b;
-                b.n0 = n0 + 2 * i;
-                b.count = std::min(2, len - i);
-                b.next_count = std::clamp(len - i - 2, 0, 2);
-                b.prev_count = (i > 0) ? 2 : ((m <= n_schur_) ? std::min(2, (n0 - m) / 2) : 0);
-                const int dim = b.count * B_;
-                const int prev = b.prev_count * B_;
-                b.inv = total;
-                total += split_size(dim, dim);
-                b.upper = total;
-                total += split_size(dim, b.next_count * B_);
-                b.lower = total;
-                total += split_size(dim, prev);
-                b.seam = total;
-                if (i == 0) total += split_size(prev, dim);
-                tail_.push_back(b);
-            }
-        }
-    }
-    tail_offset_[usz(2 * T_)] = static_cast<int>(tail_.size());
-    tail_.shrink_to_fit();
+    for_each_tail_block(T_, B_, n_schur_, [&](int, int, TailBlock b, std::size_t size) {
+        b.inv += total;
+        b.upper += total;
+        b.lower += total;
+        b.seam += total;
+        total += size;
+        tail_.push_back(b);
+    });
     tail_mat_.assign(total, 0.0f);
 }
 

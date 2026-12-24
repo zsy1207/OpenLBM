@@ -1,0 +1,1380 @@
+"""Tests for memory, dimension, thread, preconditioner, and GMRES bounds."""
+
+from __future__ import annotations
+
+import ctypes
+from decimal import Decimal
+from fractions import Fraction
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from unittest import mock
+
+import netCDF4
+import numpy as np
+import pytest
+
+from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
+from openlbm.core import _SIZE_T_MAX, OpenLBMConfig, OpenLBMLib, get_lib
+from openlbm.io import _eccodes_checked_array, from_xarray
+from openlbm.model import MAX_NLEV, MAX_TRUNCATION
+
+
+def _create_compressed_bomb_nc(path: Path, shape: tuple[int, ...] = (64, 1024, 2048)) -> Path:
+    """Create a tiny zlib-compressed NetCDF4 file whose uncompressed float64 size is 1.00 GiB."""
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        for idx, dim_size in enumerate(shape):
+            ds.createDimension(f"d{idx}", dim_size)
+        var = ds.createVariable(
+            "u",
+            "f8",
+            tuple(f"d{i}" for i in range(len(shape))),
+            zlib=True,
+            complevel=9,
+            fill_value=0.0,
+        )
+        # Touch a single element so the file is valid and tiny on disk
+        var[(0,) * len(shape)] = 1.0
+    return path
+
+
+def _create_highres_basic_state_nc(
+    path: Path,
+    *,
+    nlev: int = 20,
+    nlat: int = 256,
+    nlon: int = 512,
+) -> Path:
+    """Create a compressed basic-state NetCDF4 file with nlat=256, nlon=512, nlev=20 (auto T=170)."""
+    mu, _ = np.polynomial.legendre.leggauss(nlat)
+    lat = np.rad2deg(np.arcsin(mu))
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    sigma = np.linspace(0.95, 0.05, nlev, dtype=np.float64)
+
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+
+        v_sig = ds.createVariable("sigma", "f8", ("sigma",))
+        v_lat = ds.createVariable("lat", "f8", ("lat",))
+        v_lon = ds.createVariable("lon", "f8", ("lon",))
+        v_sig[:] = sigma
+        v_lat[:] = lat
+        v_lon[:] = lon
+
+        # Non-zero zonal wind triggers the zonal-advection / Schur preconditioner path
+        v_u = ds.createVariable("u", "f8", ("sigma", "lat", "lon"), zlib=True, complevel=9)
+        v_v = ds.createVariable("v", "f8", ("sigma", "lat", "lon"), zlib=True, complevel=9)
+        v_T = ds.createVariable("T", "f8", ("sigma", "lat", "lon"), zlib=True, complevel=9)
+        v_ps = ds.createVariable("ps", "f8", ("lat", "lon"), zlib=True, complevel=9)
+        v_u[:] = 10.0
+        v_v[:] = 0.0
+        v_T[:] = 250.0
+        v_ps[:] = 101325.0
+    return path
+
+
+def test_read_netcdf_rejects_oversized_variable_before_allocation(tmp_path: Path) -> None:
+    bomb = _create_compressed_bomb_nc(tmp_path / "bomb.nc", shape=(64, 1024, 2048))
+    assert bomb.stat().st_size < 5 * 1024 * 1024  # tiny compressed file
+
+    with pytest.raises(ValueError, match="exceeding max_bytes"):
+        read_netcdf(bomb)
+
+
+def test_read_netcdf_rejects_cumulative_size_and_supports_override(tmp_path: Path) -> None:
+    nc_path = tmp_path / "multi.nc"
+    sigma = np.linspace(0.95, 0.05, 5, dtype=np.float64)
+    lat = np.linspace(-80.0, 80.0, 16, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / 32), 32, dtype=np.float64)
+    # Each 3D field is 5 * 16 * 32 * 8 = 20,480 bytes
+    fields = {
+        "u": np.ones((5, 16, 32), dtype=np.float64),
+        "v": np.ones((5, 16, 32), dtype=np.float64),
+        "T": np.full((5, 16, 32), 250.0, dtype=np.float64),
+    }
+    write_netcdf(nc_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    # Single variable (20,480 B) fits in 30,000 B, but cumulative 3 variables (61,440 B) do not
+    with pytest.raises(ValueError, match="Cumulative NetCDF dataset size"):
+        read_netcdf(nc_path, max_bytes=30_000)
+
+    # Raising max_bytes explicitly succeeds
+    data = read_netcdf(nc_path, max_bytes=128_000)
+    assert set(data["fields"]) == {"u", "v", "T"}
+
+    # max_bytes=None disables the cap
+    data_unbounded = read_netcdf(nc_path, max_bytes=None)
+    assert set(data_unbounded["fields"]) == {"u", "v", "T"}
+
+    with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+        read_netcdf(nc_path, max_bytes=0)
+
+
+def test_cli_convert_rejects_netcdf_bomb(tmp_path: Path) -> None:
+    bomb = _create_compressed_bomb_nc(tmp_path / "bomb.nc", shape=(64, 1024, 2048))
+    out = tmp_path / "bomb_out.nc"
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    proc = subprocess.run(
+        [cli, "convert", str(bomb), str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "openlbm: error:" in proc.stderr
+    assert "max_bytes" in proc.stderr
+    assert "MemoryError" not in proc.stderr
+    assert not out.exists()
+
+
+def test_eccodes_checked_array_rejects_oversized_before_decode() -> None:
+    class _FakeEccodesSizeOnly:
+        def __init__(self, reported_size: int) -> None:
+            self.reported_size = reported_size
+            self.get_values_called = False
+            self.get_double_array_called = False
+
+        def codes_get_size(self, _h, _key) -> int:
+            return self.reported_size
+
+        def codes_get_values(self, _h) -> np.ndarray:
+            self.get_values_called = True
+            return np.zeros(0, dtype=np.float64)
+
+        def codes_get_double_array(self, _h, _key) -> np.ndarray:
+            self.get_double_array_called = True
+            return np.zeros(0, dtype=np.float64)
+
+    # 100M doubles = 800 MB > 512 MiB default
+    fake_ec = _FakeEccodesSizeOnly(100_000_000)
+    with pytest.raises(ValueError, match="exceeding max_bytes"):
+        _eccodes_checked_array(fake_ec, 1, "values")
+    assert not fake_ec.get_values_called
+
+    # Respects custom max_bytes for coordinate double arrays
+    fake_ec_small = _FakeEccodesSizeOnly(1000)  # 8,000 bytes
+    with pytest.raises(ValueError, match="exceeding max_bytes"):
+        _eccodes_checked_array(fake_ec_small, 1, "distinctLatitudes", max_bytes=4096)
+    assert not fake_ec_small.get_double_array_called
+
+    # Negative reported size rejected before decode
+    fake_ec_neg = _FakeEccodesSizeOnly(-4)
+    with pytest.raises(ValueError, match="negative size"):
+        _eccodes_checked_array(fake_ec_neg, 1, "values")
+    assert not fake_ec_neg.get_values_called
+
+
+def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path) -> None:
+    dummy_grib = tmp_path / "dummy.grib2"
+    dummy_grib.write_bytes(b"GRIB")
+
+    class _FakeEccodes:
+        CodesInternalError = RuntimeError
+
+        def __init__(self, messages: list[dict]) -> None:
+            self._messages = list(messages)
+            self._idx = 0
+            self.alloc_calls = 0
+            self.released: list[int] = []
+
+        def codes_grib_new_from_file(self, _fin) -> int | None:
+            if self._idx >= len(self._messages):
+                return None
+            self._idx += 1
+            return self._idx
+
+        def codes_release(self, h: int) -> None:
+            self.released.append(h)
+
+        def _msg(self, h: int) -> dict:
+            return self._messages[h - 1]
+
+        def codes_is_missing(self, h: int, key: str) -> bool:
+            return key not in self._msg(h)
+
+        def codes_get_long(self, h: int, key: str) -> int:
+            m = self._msg(h)
+            if key not in m:
+                raise RuntimeError(f"missing {key}")
+            return m[key]
+
+        def codes_get_double(self, h: int, key: str) -> float:
+            return float(self._msg(h)[key])
+
+        def codes_get_string(self, h: int, key: str) -> str:
+            return str(self._msg(h).get(key, "u"))
+
+        def codes_get_size(self, h: int, key: str) -> int:
+            m = self._msg(h)
+            if key == "values":
+                return int(m.get("_values_size", m["Ni"] * m["Nj"]))
+            raise RuntimeError("no distinct coords")
+
+        def codes_get_values(self, h: int) -> np.ndarray:
+            m = self._msg(h)
+            self.alloc_calls += 1
+            return np.zeros(m["Ni"] * m["Nj"], dtype=np.float64)
+
+        def codes_get_double_array(self, h: int, key: str) -> np.ndarray:
+            raise RuntimeError("no distinct coords")
+
+    # 1. Negative Ni rejected before codes_get_values
+    ec_neg = _FakeEccodes(
+        [{"edition": 2, "discipline": 0, "parameterCategory": 2, "parameterNumber": 2, "Ni": -10, "Nj": 16}]
+    )
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_neg):
+        with pytest.raises(ValueError, match="invalid grid dimensions"):
+            read_grib(dummy_grib)
+    assert ec_neg.alloc_calls == 0
+    assert ec_neg.released == [1]
+
+    # 2. Single oversized Ni*Nj rejected before codes_get_values
+    ec_big = _FakeEccodes(
+        [{"edition": 2, "discipline": 0, "parameterCategory": 2, "parameterNumber": 2, "Ni": 32768, "Nj": 32768}]
+    )
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_big):
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            read_grib(dummy_grib)
+    assert ec_big.alloc_calls == 0
+    assert ec_big.released == [1]
+
+    # 3. Mismatched oversized codes_get_size("values") rejected before codes_get_values
+    ec_sz = _FakeEccodes(
+        [{
+            "edition": 2,
+            "discipline": 0,
+            "parameterCategory": 2,
+            "parameterNumber": 2,
+            "Ni": 4,
+            "Nj": 4,
+            "_values_size": 100_000_000,
+        }]
+    )
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_sz):
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            read_grib(dummy_grib)
+    assert ec_sz.alloc_calls == 0
+    assert ec_sz.released == [1]
+
+    # 4. Cumulative bytes across messages (including 384 B of lat/lon coordinates)
+    #    rejected before allocating the overflowing message
+    msg_ok = {
+        "edition": 2,
+        "discipline": 0,
+        "parameterCategory": 2,
+        "parameterNumber": 2,
+        "Ni": 32,
+        "Nj": 16,  # 512 * 8 = 4096 bytes; coords = (16 + 32) * 8 = 384 bytes
+        "jScansPositively": 0,
+        "latitudeOfFirstGridPointInDegrees": 80.0,
+        "latitudeOfLastGridPointInDegrees": -80.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 350.0,
+        "typeOfFirstFixedSurface": 1,
+    }
+    ec_cum = _FakeEccodes([msg_ok, msg_ok, msg_ok])
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_cum):
+        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+            read_grib(dummy_grib, max_bytes=8192 + 384)
+    assert ec_cum.alloc_calls == 2  # 3rd message rejected before allocation
+    assert ec_cum.released == [1, 2, 3]
+
+    # 5. max_messages cap enforced
+    ec_cnt = _FakeEccodes([msg_ok, msg_ok, msg_ok])
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_cnt):
+        with pytest.raises(ValueError, match="max_messages"):
+            read_grib(dummy_grib, max_messages=2)
+    assert ec_cnt.released == [1, 2, 3]
+
+
+def test_read_grib_real_roundtrip_coordinate_byte_boundaries(tmp_path: Path) -> None:
+    """Verify real GRIB2 round-trip enforces max_bytes consistently across values + coordinates."""
+    # 8x16 surface field: 8*16*8 = 1,024 B of values + (8 + 16)*8 = 192 B of lat/lon = 1,216 B
+    nlat, nlon = 8, 16
+    lat = np.linspace(78.75, -78.75, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    ps = np.full((nlat, nlon), 101325.0, dtype=np.float64)
+
+    grib_2d = tmp_path / "surface_8x16.grib2"
+    write_grib(grib_2d, {"ps": ps}, lat=lat, lon=lon)
+
+    for cap in (1024, 1152, 1215):
+        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+            read_grib(grib_2d, max_bytes=cap)
+
+    data_2d = read_grib(grib_2d, max_bytes=1216)
+    assert data_2d["fields"]["ps"].shape == (nlat, nlon)
+    np.testing.assert_allclose(data_2d["fields"]["ps"], ps, atol=1e-4)
+    np.testing.assert_allclose(data_2d["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data_2d["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    # 3D field (2x8x16): 2,048 B values + 192 B lat/lon + 16 B var_sigma["u"] + 16 B sigma = 2,272 B
+    sigma = np.array([0.85, 0.25], dtype=np.float64)
+    u = np.full((2, nlat, nlon), 12.5, dtype=np.float64)
+    grib_3d = tmp_path / "upper_2x8x16.grib2"
+    write_grib(grib_3d, {"u": u}, sigma=sigma, lat=lat, lon=lon)
+
+    for cap in (2255, 2256, 2271):
+        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+            read_grib(grib_3d, max_bytes=cap)
+
+    data_3d = read_grib(grib_3d, max_bytes=2272)
+    assert data_3d["fields"]["u"].shape == (2, nlat, nlon)
+    np.testing.assert_allclose(data_3d["fields"]["u"], u, atol=1e-4)
+    np.testing.assert_allclose(data_3d["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_3d["var_sigma"]["u"], sigma, rtol=1e-5, atol=1e-6)
+
+    # Multi-variable shared-sigma (2 fields x 2x8x16):
+    # 4,096 B values + 192 B lat/lon + 16 B var_sigma["u"] + 16 B var_sigma["T"] + 16 B sigma = 4,336 B
+    T = np.full((2, nlat, nlon), 255.0, dtype=np.float64)
+    grib_shared = tmp_path / "shared_sigma_2x8x16.grib2"
+    write_grib(grib_shared, {"u": u, "T": T}, sigma=sigma, lat=lat, lon=lon)
+    with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+        read_grib(grib_shared, max_bytes=4335)
+    data_shared = read_grib(grib_shared, max_bytes=4336)
+    np.testing.assert_allclose(data_shared["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_shared["var_sigma"]["u"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_shared["var_sigma"]["T"], sigma, rtol=1e-5, atol=1e-6)
+
+    # Mixed-level GRIB2: u on 2 sigma levels, T on 3 sigma levels (distinct -> global sigma=None),
+    # and v on 2 isobaric levels (global levels populated):
+    # 7,168 B values + 192 B lat/lon + 16 B var_sigma["u"] + 24 B var_sigma["T"] + 16 B levels = 7,416 B
+    eccodes = pytest.importorskip("eccodes")
+    sigma_u = np.array([0.85, 0.25], dtype=np.float64)
+    sigma_t = np.array([0.9, 0.5, 0.1], dtype=np.float64)
+    press_v = np.array([850.0, 500.0], dtype=np.float64)
+    grib_u = tmp_path / "part_u.grib2"
+    grib_t = tmp_path / "part_t.grib2"
+    write_grib(grib_u, {"u": u}, sigma=sigma_u, lat=lat, lon=lon)
+    write_grib(
+        grib_t,
+        {"T": np.full((3, nlat, nlon), 250.0, dtype=np.float64)},
+        sigma=sigma_t,
+        lat=lat,
+        lon=lon,
+    )
+    grib_mixed = tmp_path / "mixed_levels.grib2"
+    raw_bytes = grib_u.read_bytes() + grib_t.read_bytes()
+    with open(grib_mixed, "wb") as fout:
+        fout.write(raw_bytes)
+        for p_hpa in press_v:
+            h = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+            try:
+                eccodes.codes_set_long(h, "Ni", nlon)
+                eccodes.codes_set_long(h, "Nj", nlat)
+                eccodes.codes_set_double(h, "latitudeOfFirstGridPointInDegrees", float(lat[0]))
+                eccodes.codes_set_double(h, "latitudeOfLastGridPointInDegrees", float(lat[-1]))
+                eccodes.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", float(lon[0]))
+                eccodes.codes_set_double(h, "longitudeOfLastGridPointInDegrees", float(lon[-1]))
+                eccodes.codes_set_long(h, "jScansPositively", 0)
+                eccodes.codes_set_long(h, "discipline", 0)
+                eccodes.codes_set_long(h, "parameterCategory", 2)
+                eccodes.codes_set_long(h, "parameterNumber", 3)  # v
+                eccodes.codes_set_long(h, "typeOfFirstFixedSurface", 100)  # isobaric
+                eccodes.codes_set_long(h, "level", int(p_hpa))
+                eccodes.codes_set_long(h, "bitsPerValue", 16)
+                eccodes.codes_set_values(h, np.full(nlat * nlon, 3.0, dtype=np.float64))
+                fout.write(eccodes.codes_get_message(h))
+            finally:
+                eccodes.codes_release(h)
+
+    with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+        read_grib(grib_mixed, max_bytes=7415)
+
+    data_mixed = read_grib(grib_mixed, max_bytes=7416)
+    assert data_mixed["sigma"] is None
+    assert data_mixed["attrs"]["vertical_coord_type"] == "mixed"
+    assert data_mixed["vertical_coord_type_derived"] is True
+    assert data_mixed["var_vertical_coord_types"] == {"v": "isobaric"}
+    np.testing.assert_allclose(data_mixed["var_sigma"]["u"], sigma_u, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_mixed["var_sigma"]["T"], sigma_t, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data_mixed["levels"], press_v, rtol=1e-5, atol=1e-6)
+
+
+def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
+    """Verify v0.1.0 OpenLBMConfig ABI is preserved and precond budget uses setter/getter."""
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(OpenLBMConfig) == 128
+
+    # Passing precond_max_bytes through DryLBM uses lazily bound openlbm_set_precond_max_bytes
+    with DryLBM(truncation=21, nlev=10, num_threads=1, precond_max_bytes=1_000_000) as m:
+        assert m._core.get_precond_max_bytes(m._handle) == 1_000_000
+
+        # Non-resting basic state respects the tight budget and can be updated dynamically
+        u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
+        m.set_basic_state(u=u)
+        mem_tight = m.memory_bytes
+
+        # Resetting to 0 restores the 256 MiB default and rebuilds the preconditioner
+        assert m._core.set_precond_max_bytes(m._handle, 0) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == (256 << 20)
+        mem_default = m.memory_bytes
+        assert mem_default > mem_tight
+
+        # Shrinking back down releases preconditioner memory
+        assert m._core.set_precond_max_bytes(m._handle, 1_000_000) == 0
+        assert m.memory_bytes <= mem_tight + 4096
+
+    with pytest.raises(ValueError, match="precond_max_bytes must be a positive integer"):
+        DryLBM(truncation=21, nlev=10, precond_max_bytes=0)
+
+
+def test_v010_native_library_lazy_precond_binding() -> None:
+    """Verify Python wrapper works with a v0.1.0 native lib lacking precond_max_bytes symbols."""
+    real_core = get_lib()
+    real_cdll = ctypes.CDLL(str(real_core.path))
+    destroyed_handles: list[int] = []
+
+    class _V010CDLLProxy:
+        """Proxy around a real CDLL that hides post-v0.1.0 precond_max_bytes symbols."""
+
+        def __getattr__(self, name: str):
+            if name in ("openlbm_set_precond_max_bytes", "openlbm_get_precond_max_bytes"):
+                raise AttributeError(f"undefined symbol: {name}")
+            if name == "openlbm_destroy":
+                real_destroy = getattr(real_cdll, name)
+                real_destroy.argtypes = [ctypes.c_void_p]
+                real_destroy.restype = None
+
+                def _tracked_destroy(handle):
+                    destroyed_handles.append(int(handle))
+                    return real_destroy(ctypes.c_void_p(handle))
+
+                return _tracked_destroy
+            return getattr(real_cdll, name)
+
+    with mock.patch("openlbm.core.ctypes.CDLL", return_value=_V010CDLLProxy()):
+        v010_core = OpenLBMLib(real_core.path)
+
+    with mock.patch("openlbm.model.get_lib", return_value=v010_core):
+        # Default construction (no custom budget) succeeds cleanly against v0.1.0 library
+        with DryLBM(truncation=10, nlev=5, num_threads=1) as m:
+            assert m.truncation == 10
+            assert m.nlev == 5
+
+        # Requesting a custom precond_max_bytes fails with a clear RuntimeError and cleans up handle
+        destroyed_before = len(destroyed_handles)
+        with pytest.raises(RuntimeError, match="openlbm_set_precond_max_bytes"):
+            DryLBM(truncation=10, nlev=5, num_threads=1, precond_max_bytes=1_000_000)
+        assert len(destroyed_handles) == destroyed_before + 1
+
+
+def test_openlbm_create_preflight_nlev_boundary_before_profile_copy() -> None:
+    """Small boundary-only test: openlbm_create rejects nlev=MAX_NLEV+1 before copying profiles."""
+    lib = get_lib().lib
+    one_elem = np.array([0.5], dtype=np.float64)
+    ptr = one_elem.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 1, MAX_NLEV + 1)
+    cfg.sigma = ptr
+    cfg.rayleigh_vor = ptr
+    cfg.rayleigh_div = ptr
+    cfg.newtonian_T = ptr
+    assert not lib.openlbm_create(ctypes.byref(cfg))
+
+    cfg_t = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_t), MAX_TRUNCATION + 1, 1)
+    assert not lib.openlbm_create(ctypes.byref(cfg_t))
+
+
+def test_thread_count_clamped_for_excessive_num_threads() -> None:
+    with DryLBM(truncation=21, nlev=20, num_threads=1) as m1:
+        mem_1 = m1.memory_bytes
+
+    with DryLBM(truncation=21, nlev=20, num_threads=20000) as m_huge:
+        mem_huge = m_huge.memory_bytes
+
+    # Clamped scratch memory must stay well below 25 MiB (vs ~459 MiB unclamped)
+    assert mem_huge < 25 * 1024 * 1024, (
+        f"Excessive memory with num_threads=20000: {mem_huge / (1024**2):.2f} MiB "
+        f"(single-thread baseline: {mem_1 / (1024**2):.2f} MiB)"
+    )
+
+    # Negative num_threads rejected by Python validation and C ABI
+    with pytest.raises(ValueError, match="num_threads"):
+        DryLBM(truncation=21, nlev=20, num_threads=-1)
+    lib = get_lib().lib
+    cfg_neg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_neg), 21, 20)
+    cfg_neg.num_threads = -1
+    assert not lib.openlbm_create(ctypes.byref(cfg_neg))
+
+
+def test_cli_info_clamps_extreme_threads() -> None:
+    cli = shutil.which("openlbm")
+    assert cli is not None
+    proc = subprocess.run(
+        [cli, "info", "-T", "21", "-L", "20", "-j", "20000"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
+    # Parse "mem=X.XX MB" from output
+    import re
+
+    m = re.search(r"mem=([0-9.]+)\s*MB", proc.stdout)
+    assert m is not None, f"Unexpected info output: {proc.stdout}"
+    mem_mb = float(m.group(1))
+    assert mem_mb < 25.0, f"openlbm info -j 20000 allocated too much memory: {mem_mb:.2f} MB"
+
+
+def test_grid_dimension_upper_bounds_and_highres_basic_state(tmp_path: Path) -> None:
+    # Python & C++ preflight reject truncation / nlev above MAX_TRUNCATION / MAX_NLEV
+    with pytest.raises(ValueError, match="truncation"):
+        DryLBM(truncation=1000, nlev=20)
+    with pytest.raises(ValueError, match="nlev"):
+        DryLBM(truncation=21, nlev=1000)
+
+    # High-resolution basic-state file (nlat=256, nlon=512, nlev=20 -> auto T=170)
+    nc_path = _create_highres_basic_state_nc(tmp_path / "schur_basic_state.nc")
+
+    # Default max_truncation=128 rejects T=170 cleanly with ValueError
+    with pytest.raises(ValueError, match="exceeds max_truncation"):
+        DryLBM.from_netcdf(nc_path, num_threads=1)
+
+    # Explicitly raising max_truncation=256 exercises the C++ preconditioner budget cap
+    # without hitting std::bad_alloc (previously tried to allocate ~5.83 GiB for schur_lu_)
+    with DryLBM.from_netcdf(nc_path, num_threads=1, max_truncation=256) as model:
+        assert model.truncation == 170
+        assert model.nlev == 20
+        assert model.memory_bytes < 1024 * 1024 * 1024
+
+
+def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None:
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, model.nlat // 2, model.nlon // 2] = 1e-4
+
+        res_normal = model.solve_steady(
+            forcing_T=forcing_T, tol=1e-8, max_iter=100, restart=30, solver="gmres"
+        )
+        res_huge_restart = model.solve_steady(
+            forcing_T=forcing_T, tol=1e-8, max_iter=100, restart=100_000, solver="gmres"
+        )
+        assert res_normal["info"].converged
+        assert res_huge_restart["info"].converged
+        np.testing.assert_allclose(res_huge_restart["T"], res_normal["T"], rtol=1e-6, atol=1e-8)
+
+
+def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
+    """from_xarray and DryLBM.from_xarray must enforce limits before touching lazy .values."""
+    from openlbm.io import from_xarray
+
+    reads: list[str] = []
+
+    class _LazyDataArray:
+        def __init__(self, name: str, arr: np.ndarray, dims: tuple[str, ...]) -> None:
+            self._name = name
+            self._arr = np.asarray(arr, dtype=np.float64)
+            self.shape = self._arr.shape
+            self.dims = dims
+            self.ndim = self._arr.ndim
+
+        @property
+        def values(self) -> np.ndarray:
+            reads.append(self._name)
+            return self._arr
+
+    class _LazyDataset:
+        def __init__(
+            self,
+            coords: dict[str, _LazyDataArray],
+            data_vars: dict[str, _LazyDataArray],
+        ) -> None:
+            self.coords = coords
+            self.data_vars = data_vars
+            self.attrs: dict[str, str] = {"source": "lazy-test"}
+
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    T = np.full((3, 4, 8), 250.0, dtype=np.float64)
+    exact_bytes = (sigma.size + lat.size + lon.size + T.size) * 8  # (3+4+8+96)*8 = 888
+
+    ds = _LazyDataset(
+        coords={
+            "sigma": _LazyDataArray("sigma", sigma, ("sigma",)),
+            "lat": _LazyDataArray("lat", lat, ("lat",)),
+            "lon": _LazyDataArray("lon", lon, ("lon",)),
+        },
+        data_vars={
+            "T": _LazyDataArray("T", T, ("sigma", "lat", "lon")),
+        },
+    )
+
+    # 1. max_nlev rejection must not materialize any coordinate or field
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds, max_nlev=1)
+    assert reads == [], f"Unexpected materialization on max_nlev rejection: {reads}"
+
+    # 2. max_truncation rejection must not materialize any coordinate or field
+    with pytest.raises(ValueError, match="max_truncation"):
+        DryLBM.from_xarray(ds, max_truncation=1)
+    assert reads == [], f"Unexpected materialization on max_truncation rejection: {reads}"
+
+    # 3. max_bytes=64 and exact_bytes-1 must raise ValueError without materializing
+    for bad_limit in (64, exact_bytes - 1):
+        with pytest.raises(ValueError, match="max_bytes"):
+            DryLBM.from_xarray(ds, max_bytes=bad_limit)
+        assert reads == [], f"Unexpected materialization on DryLBM.from_xarray(max_bytes={bad_limit}): {reads}"
+
+        with pytest.raises(ValueError, match="max_bytes"):
+            from_xarray(ds, max_bytes=bad_limit)
+        assert reads == [], f"Unexpected materialization on from_xarray(max_bytes={bad_limit}): {reads}"
+
+    # 4. Leading singleton time dimension still checks nlev before materializing
+    ds_time = _LazyDataset(
+        coords={
+            "lat": _LazyDataArray("lat", lat, ("lat",)),
+            "lon": _LazyDataArray("lon", lon, ("lon",)),
+        },
+        data_vars={
+            "T": _LazyDataArray("T", T[np.newaxis, ...], ("time", "sigma", "lat", "lon")),
+        },
+    )
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds_time, max_nlev=1)
+    assert reads == [], f"Unexpected materialization on time-dim dataset: {reads}"
+
+    # 5. Exact budget succeeds and materializes the expected arrays
+    with DryLBM.from_xarray(ds, max_bytes=exact_bytes, num_threads=1) as model:
+        assert model.nlev == 3
+        assert model.nlat == 4
+        assert model.nlon == 8
+        assert model.truncation == 2
+    assert set(reads) == {"sigma", "lat", "lon", "T"}
+    assert len(reads) == 4
+
+
+def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
+    """Verify real xarray.Dataset with lazy BackendArray data never materializes on rejection."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+    from openlbm.io import from_xarray
+
+    reads: list[str] = []
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data, dtype=np.float64)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    T = np.full((3, 4, 8), 250.0, dtype=np.float64)
+    exact_bytes = (sigma.size + lat.size + lon.size + T.size) * 8
+
+    ds = xr.Dataset(
+        data_vars={
+            "T": xr.Variable(
+                ("sigma", "lat", "lon"),
+                indexing.LazilyIndexedArray(_TrackingLazyArray("T", T)),
+            ),
+        },
+        coords={
+            "sigma": ("sigma", sigma),
+            "lat": ("lat", lat),
+            "lon": ("lon", lon),
+        },
+    )
+
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds, max_nlev=1)
+    assert reads == []
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        DryLBM.from_xarray(ds, max_bytes=64)
+    assert reads == []
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        from_xarray(ds, max_bytes=exact_bytes - 1)
+    assert reads == []
+
+    with DryLBM.from_xarray(ds, max_bytes=exact_bytes, num_threads=1) as model:
+        assert model.nlev == 3
+        assert model.nlat == 4
+        assert model.nlon == 8
+    assert reads == ["T"]
+
+
+def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
+    """Aux-first, no-coordinate lazy datasets infer dims from resolved selected fields
+    while preserving lazy max_nlev/max_truncation/max_bytes bounds and allow_empty fallback.
+    """
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    reads: list[str] = []
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data, dtype=np.float64)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    def _lazy_var(
+        name: str,
+        dims: tuple[str, ...],
+        arr: np.ndarray,
+        attrs: dict[str, str] | None = None,
+    ):
+        return xr.Variable(
+            dims,
+            indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)),
+            attrs=attrs or {},
+        )
+
+    # 1. No-coordinate dataset with unrelated_bnds (1, 2) first and valid T (3, 32, 64) second
+    bnds = np.zeros((1, 2), dtype=np.float64)
+    T = np.full((3, 32, 64), 250.0, dtype=np.float64)
+    exact_bytes = (bnds.size + T.size) * 8
+
+    ds_aux_first = xr.Dataset(
+        data_vars={
+            "unrelated_bnds": _lazy_var("unrelated_bnds", ("nb0", "nb1"), bnds),
+            "T": _lazy_var("T", ("z", "y", "x"), T),
+        }
+    )
+
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds_aux_first, max_nlev=2)
+    assert reads == []
+
+    with pytest.raises(ValueError, match="max_truncation"):
+        DryLBM.from_xarray(ds_aux_first, max_truncation=10)
+    assert reads == []
+
+    # Memory budget must still account for every materialized field (including unrelated_bnds)
+    with pytest.raises(ValueError, match="max_bytes"):
+        DryLBM.from_xarray(ds_aux_first, max_bytes=exact_bytes - 1)
+    assert reads == []
+
+    with pytest.warns(UserWarning, match="unrelated_bnds") as rec:
+        with DryLBM.from_xarray(ds_aux_first, max_bytes=exact_bytes, num_threads=1) as model:
+            assert model.nlev == 3
+            assert model.nlat == 32
+            assert model.nlon == 64
+            assert model.truncation == 21
+    assert len(rec) == 1
+    assert set(reads) == {"unrelated_bnds", "T"}
+    assert len(reads) == 2
+
+    # 2. Metadata-only CF standard_name/attrs resolution ignores aux + incompatible-metadata vars
+    reads.clear()
+    T_small = np.full((2, 8, 16), 250.0, dtype=np.float64)
+    ds_cf = xr.Dataset(
+        data_vars={
+            "unrelated_bnds": _lazy_var("unrelated_bnds", ("nb0", "nb1"), bnds),
+            "T": _lazy_var(
+                "T_bad",
+                ("nb0", "nb1"),
+                bnds,
+                attrs={"standard_name": "specific_humidity", "units": "kg kg-1"},
+            ),
+            "temp_cf": _lazy_var(
+                "temp_cf",
+                ("z", "y", "x"),
+                T_small,
+                attrs={"standard_name": "air_temperature", "units": "K"},
+            ),
+        }
+    )
+
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds_cf, max_nlev=1)
+    assert reads == []
+
+    with pytest.warns(UserWarning, match="unrelated_bnds") as rec_cf:
+        with DryLBM.from_xarray(ds_cf, num_threads=1) as model_cf:
+            assert model_cf.nlev == 2
+            assert model_cf.nlat == 8
+            assert model_cf.nlon == 16
+            assert model_cf.truncation == 5
+    assert len(rec_cf) == 1
+    assert set(reads) == {"unrelated_bnds", "T_bad", "temp_cf"}
+    assert len(reads) == 3
+
+    # 3. Unrecognized-only dataset: no fallback when allow_empty=False, fallback when allow_empty=True
+    reads.clear()
+    ds_unrec = xr.Dataset(
+        data_vars={
+            "unrelated_bnds": _lazy_var("unrelated_bnds", ("nb0", "nb1"), bnds),
+        }
+    )
+    with pytest.raises(ValueError, match="No recognized basic-state"):
+        DryLBM.from_xarray(ds_unrec)
+    assert reads == []
+
+    ds_unrec_grid = xr.Dataset(
+        data_vars={
+            "unrelated_grid": _lazy_var("unrelated_grid", ("z", "y", "x"), T_small),
+        }
+    )
+    grid_bytes = T_small.size * 8
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds_unrec_grid, allow_empty=True, max_nlev=1)
+    assert reads == []
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        DryLBM.from_xarray(ds_unrec_grid, allow_empty=True, max_bytes=grid_bytes - 1)
+    assert reads == []
+
+    with DryLBM.from_xarray(
+        ds_unrec_grid, allow_empty=True, max_bytes=grid_bytes, num_threads=1
+    ) as model_empty:
+        assert model_empty.nlev == 2
+        assert model_empty.nlat == 8
+        assert model_empty.nlon == 16
+        assert model_empty.truncation == 5
+    assert reads == ["unrelated_grid"]
+
+
+@pytest.mark.parametrize("headroom_mib", [1, 4, 8])
+def test_set_precond_max_bytes_strong_exception_safety_and_reuse(headroom_mib: int) -> None:
+    """If openlbm_set_precond_max_bytes fails during rebuild (e.g. OOM), the prior
+    budget, basic state, and operator must remain valid and reusable, and subsequent
+    successful calls must clear last_error and commit the new budget cleanly.
+    """
+    import os
+    import subprocess
+    import sys
+
+    try:
+        import resource
+    except ImportError:
+        pytest.skip("resource module not available on this platform")
+
+    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_python
+    )
+
+    script = f"""
+import resource
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+initial_budget = 1024
+target_budget = 256 * 1024 * 1024
+
+with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_budget) as model:
+    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+    v = np.zeros_like(u)
+    T = np.full_like(u, 250.0)
+    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+
+    probe = np.zeros(model.state_size, dtype=np.float64)
+    probe[0] = 1e-4
+    probe[model.nlev * model.nmodes + 1] = 1e-6
+    y_before = model.apply_operator(probe).copy()
+    bs_before = {{k: val.copy() for k, val in model.get_basic_state().items()}}
+    mem_before = model.memory_bytes
+    assert model._core.get_precond_max_bytes(model._handle) == initial_budget
+
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_now + {headroom_mib} * 1024 * 1024
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+    # Raising the budget to default 256 MiB triggers a ~105 MiB Schur rebuild and must fail cleanly.
+    rc = model._core.set_precond_max_bytes(model._handle, 0)
+    err = model._lib.openlbm_last_error(model._handle).decode("utf-8", errors="replace")
+    budget_after_fail = model._core.get_precond_max_bytes(model._handle)
+
+    # Restore RLIMIT_AS before running reuse assertions.
+    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+    assert rc == -1, f"Expected rc=-1 on OOM rebuild, got {{rc}}"
+    assert "bad_alloc" in err, f"Expected bad_alloc diagnostic in last_error, got {{err!r}}"
+    assert budget_after_fail == initial_budget, (
+        f"Budget was mutated on failed rebuild: expected {{initial_budget}}, got {{budget_after_fail}}"
+    )
+    print(f"CAUGHT_SETTER_OOM: {{err}}", flush=True)
+
+    # Prior basic state and operator must remain intact and usable.
+    bs_after = model.get_basic_state()
+    for key in ("u", "v", "T", "ps"):
+        assert np.array_equal(bs_after[key], bs_before[key]), f"basic state {{key}} mutated on OOM"
+
+    # A subsequent successful call to the setter must clear last_error.
+    assert model._core.set_precond_max_bytes(model._handle, initial_budget) == 0
+    assert model._lib.openlbm_last_error(model._handle) == b""
+
+    y_after = model.apply_operator(probe)
+    assert np.array_equal(y_after, y_before), "operator output changed after failed setter rebuild"
+
+    f_spec = np.zeros(model.state_size, dtype=np.float64)
+    f_spec[0] = 1e-5
+    x_spec, _ = model.solve_steady_spec(f_spec, max_iter=1)
+    assert np.all(np.isfinite(x_spec)), "solve_steady_spec returned non-finite values after OOM"
+
+    # With memory restored, raising the budget must now commit cleanly and expand the preconditioner.
+    assert model._core.set_precond_max_bytes(model._handle, target_budget) == 0
+    assert model._lib.openlbm_last_error(model._handle) == b""
+    assert model._core.get_precond_max_bytes(model._handle) == target_budget
+    assert model.memory_bytes > mem_before, (
+        f"Expected preconditioner memory to grow after raising budget: {{model.memory_bytes}} <= {{mem_before}}"
+    )
+    assert np.array_equal(model.apply_operator(probe), y_before)
+    x_spec2, _ = model.solve_steady_spec(f_spec, max_iter=1)
+    assert np.all(np.isfinite(x_spec2)), "solve_steady_spec failed after successful budget raise"
+    print("SETTER_REUSE_OK", flush=True)
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"headroom=+{headroom_mib} MiB: expected exit 0 after failed set_precond_max_bytes reuse, "
+        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "CAUGHT_SETTER_OOM:" in proc.stdout
+    assert "SETTER_REUSE_OK" in proc.stdout
+
+
+def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None:
+    """precond_max_bytes must require an actual integer in [1, SIZE_MAX] (no wraparound)."""
+    size_t_wrap_zero = _SIZE_T_MAX + 1  # 2**(8*sizeof(size_t)); would wrap to 0 in c_size_t
+
+    bad_type_inputs = [
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        1.5,
+        1024.0,
+        float("inf"),
+        float("nan"),
+        Fraction(3, 2),
+        Decimal("1.5"),
+        Decimal("1024"),
+        "1024",
+    ]
+    for bad in bad_type_inputs:
+        with pytest.raises(ValueError, match="precond_max_bytes must be an integer"):
+            DryLBM(truncation=7, nlev=5, num_threads=1, precond_max_bytes=bad)  # type: ignore[arg-type]
+
+    out_of_range_inputs = [
+        0,
+        -1,
+        -1024,
+        size_t_wrap_zero,
+        size_t_wrap_zero + 4096,
+        1 << 128,
+    ]
+    for bad in out_of_range_inputs:
+        with pytest.raises(ValueError, match="precond_max_bytes must be a positive integer"):
+            DryLBM(truncation=7, nlev=5, num_threads=1, precond_max_bytes=bad)
+
+    # Exact upper bound SIZE_MAX and numpy integer types succeed without wrapping to default
+    with DryLBM(truncation=7, nlev=5, num_threads=1, precond_max_bytes=_SIZE_T_MAX) as m:
+        assert m._core.get_precond_max_bytes(m._handle) == _SIZE_T_MAX
+
+        # Low-level OpenLBMLib.set_precond_max_bytes also rejects bool/fractional/overflow
+        for bad in bad_type_inputs:
+            with pytest.raises(ValueError, match="max_bytes must be an integer"):
+                m._core.set_precond_max_bytes(m._handle, bad)  # type: ignore[arg-type]
+        for bad in (-1, size_t_wrap_zero, size_t_wrap_zero + 1, 1 << 128):
+            with pytest.raises(ValueError, match="max_bytes must be an integer in"):
+                m._core.set_precond_max_bytes(m._handle, bad)
+
+        # Low-level setter accepts 0 (reset to 256 MiB default), np.int64, and SIZE_MAX
+        assert m._core.set_precond_max_bytes(m._handle, 0) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == (256 << 20)
+        assert m._core.set_precond_max_bytes(m._handle, np.int64(2_000_000)) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == 2_000_000
+        assert m._core.set_precond_max_bytes(m._handle, _SIZE_T_MAX) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == _SIZE_T_MAX
+
+    with DryLBM(truncation=7, nlev=5, num_threads=1, precond_max_bytes=np.int64(1_000_000)) as m_np:
+        assert m_np._core.get_precond_max_bytes(m_np._handle) == 1_000_000
+
+
+def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Path) -> None:
+    """max_bytes, max_messages, max_nlev, and max_truncation must reject bool/fractional/<=0."""
+    nc_path = tmp_path / "tiny.nc"
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    sigma = np.array([0.85, 0.25], dtype=np.float64)
+    T = np.full((2, 4, 8), 250.0, dtype=np.float64)
+    write_netcdf(nc_path, {"T": T}, sigma=sigma, lat=lat, lon=lon)
+
+    grib_path = tmp_path / "tiny.grib2"
+    write_grib(grib_path, {"T": T}, sigma=sigma, lat=lat, lon=lon)
+
+    class _SimpleDA:
+        def __init__(self, arr: np.ndarray, dims: tuple[str, ...]) -> None:
+            self._arr = arr
+            self.shape = arr.shape
+            self.dims = dims
+
+        @property
+        def values(self) -> np.ndarray:
+            return self._arr
+
+    class _SimpleDS:
+        def __init__(self) -> None:
+            self.coords = {
+                "sigma": _SimpleDA(sigma, ("sigma",)),
+                "lat": _SimpleDA(lat, ("lat",)),
+                "lon": _SimpleDA(lon, ("lon",)),
+            }
+            self.data_vars = {"T": _SimpleDA(T, ("sigma", "lat", "lon"))}
+            self.attrs: dict[str, str] = {}
+
+    ds = _SimpleDS()
+
+    bad_limits = [
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        1.5,
+        1024.0,
+        Fraction(3, 2),
+        Decimal("1024"),
+        "1024",
+        0,
+        -1,
+    ]
+    for bad in bad_limits:
+        with pytest.raises(ValueError, match="max_bytes"):
+            read_netcdf(nc_path, max_bytes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_bytes"):
+            from_xarray(ds, max_bytes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_bytes"):
+            read_grib(grib_path, max_bytes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_messages"):
+            read_grib(grib_path, max_messages=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_nlev"):
+            DryLBM.from_xarray(ds, max_nlev=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_truncation"):
+            DryLBM.from_xarray(ds, max_truncation=bad)  # type: ignore[arg-type]
+
+    # Genuine integer types such as numpy.int64 remain accepted
+    data_nc = read_netcdf(nc_path, max_bytes=np.int64(100_000))
+    assert "T" in data_nc["fields"]
+    data_grib = read_grib(
+        grib_path, max_bytes=np.int64(100_000), max_messages=np.int64(10)
+    )
+    assert "T" in data_grib["fields"]
+    with DryLBM.from_xarray(
+        ds,
+        max_bytes=np.int64(100_000),
+        max_nlev=np.int64(10),
+        max_truncation=np.int64(10),
+        num_threads=1,
+    ) as m:
+        assert m.nlev == 2
+
+
+def test_numpy_bool_rejected_before_operator_index_all_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject both bool and np.bool_ before operator.index even when index(np.bool_) returns int."""
+    import operator as _operator
+
+    from openlbm.core import _validate_size_t
+    from openlbm.io import _validate_positive_int_limit
+    from openlbm.model import _require_int
+
+    bool_inputs = (True, False, np.bool_(True), np.bool_(False))
+
+    def _assert_all_reject() -> None:
+        for val in bool_inputs:
+            with pytest.raises(ValueError, match="not bool"):
+                _validate_size_t(val, "precond_max_bytes", min_value=1)
+            with pytest.raises(ValueError, match="not bool"):
+                _validate_size_t(val, "max_bytes", min_value=0)
+            with pytest.raises(ValueError, match="not bool"):
+                _validate_positive_int_limit(val, "max_bytes")
+            with pytest.raises(ValueError, match="not bool"):
+                _validate_positive_int_limit(val, "max_messages")
+            with pytest.raises(ValueError, match="not bool"):
+                _require_int(val, "max_nlev")
+
+    # 1. Native environment (CI NumPy)
+    _assert_all_reject()
+
+    # 2. Simulated older NumPy (e.g. NumPy 1.24..2.2.4) where operator.index(np.bool_(True)) == 1
+    orig_index = _operator.index
+
+    def _legacy_numpy_index(obj: object) -> int:
+        if isinstance(obj, np.bool_):
+            return int(obj)
+        return orig_index(obj)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_operator, "index", _legacy_numpy_index)
+    assert _operator.index(np.bool_(True)) == 1
+    assert _operator.index(np.bool_(False)) == 0
+    _assert_all_reject()
+
+    # Genuine numpy integer types still work under both paths
+    assert _validate_size_t(np.int64(42), "precond_max_bytes", min_value=1) == 42
+    assert _validate_positive_int_limit(np.int64(42), "max_bytes") == 42
+    assert _require_int(np.int64(42), "max_nlev") == 42
+
+
+def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
+    """Verify precond_max_bytes accounts for exact level-operator + dense Schur + tail tables."""
+
+    class _TailBlock(ctypes.Structure):
+        _fields_ = [
+            ("n0", ctypes.c_int),
+            ("count", ctypes.c_int),
+            ("prev_count", ctypes.c_int),
+            ("next_count", ctypes.c_int),
+            ("inv", ctypes.c_size_t),
+            ("upper", ctypes.c_size_t),
+            ("lower", ctypes.c_size_t),
+            ("seam", ctypes.c_size_t),
+        ]
+
+    sz_float = ctypes.sizeof(ctypes.c_float)
+    sz_cdouble = 2 * ctypes.sizeof(ctypes.c_double)
+    sz_double = ctypes.sizeof(ctypes.c_double)
+    sz_int = ctypes.sizeof(ctypes.c_int)
+    sz_size_t = ctypes.sizeof(ctypes.c_size_t)
+    sz_tail_block = ctypes.sizeof(_TailBlock)
+
+    T = 12
+    K = 2
+    B = K + 1
+    ncomplex = (T + 1) * (T + 2) // 2
+
+    def padded(n: int) -> int:
+        return (n + 7) // 8 * 8  # split-complex columns are padded to 8 entries
+
+    def split_floats(rows: int, cols: int) -> int:
+        return 2 * padded(rows) * cols
+
+    # lap, hydro_G, C_gw, cor_minus, cor_plus and three per-m offset tables
+    zonal_bytes_f32 = (
+        (T + 1) + K * K + K * K + 2 * ncomplex
+    ) * sz_float + 3 * (T + 2) * sz_size_t
+    # L_vor^{-1}, L_T^{-1} (complex) and the imaginary vorticity -> temperature coupling
+    zonal_bytes_f32 += (
+        sum(5 * K * padded(T - m + 1) * (T - m + 1) for m in range(1, T + 1)) * sz_float
+    )
+    zonal_mat_tot = sum(K * (T - m + 1) ** 2 for m in range(1, T + 1))
+    zonal_piv_tot = sum(K * (T - m + 1) for m in range(1, T + 1))
+    old_zonal_bytes_f64 = (
+        zonal_mat_tot * (2 * sz_cdouble + sz_double) + zonal_piv_tot * (2 * sz_int)
+    )
+
+    def tail_bytes(ns: int) -> int:
+        total = (2 * T + 1) * sz_int
+        for m in range(1, ns + 1):
+            mdim = B * (ns - m + 1)
+            # schur_lu_ (split complex float) + schur_row_/schur_col_ (float) + schur_perm_ (int)
+            total += (split_floats(mdim, mdim) + 2 * mdim) * sz_float + mdim * sz_int
+        for m in range(1, T + 1):
+            n_btd_start = (ns + 1) if m <= ns else m
+            for parity in (0, 1):
+                n0 = n_btd_start + parity
+                if n0 > T:
+                    continue
+                nlen = (T - n0) // 2 + 1
+                ng = (nlen + 1) // 2
+                n_seam = min(2, (n0 - m) // 2) if (m <= ns and n0 - 2 >= m) else 0
+                for g in range(ng):
+                    dim = min(2, nlen - 2 * g) * B
+                    prev_dim = (2 * B) if g > 0 else (n_seam * B)
+                    next_dim = (
+                        min(2, nlen - 2 * (g + 1)) * B if (g + 1 < ng) else 0
+                    )
+                    floats = (
+                        split_floats(dim, dim)
+                        + split_floats(dim, next_dim)
+                        + split_floats(dim, prev_dim)
+                    )
+                    if g == 0:
+                        floats += split_floats(prev_dim, dim)
+                    total += floats * sz_float + sz_tail_block
+        return total
+
+    min_nonrest = min(zonal_bytes_f32 + tail_bytes(ns) for ns in range(0, T + 1))
+    exact_full = zonal_bytes_f32 + tail_bytes(T)
+    # The single-precision level operators stay below the double-precision estimate
+    assert zonal_bytes_f32 < old_zonal_bytes_f64
+
+    with DryLBM(truncation=T, nlev=K, num_threads=1, precond_max_bytes=min_nonrest - 1) as m:
+        u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
+        m.set_basic_state(u=u)
+        mem_fallback = m.memory_bytes
+
+        # Exact minimum zonal(f32) + paired p2 budget enables zonal + paired tables (below old cdouble zonal size)
+        assert m._core.set_precond_max_bytes(m._handle, min_nonrest) == 0
+        mem_min_nonrest = m.memory_bytes
+        assert mem_min_nonrest > mem_fallback
+
+        # One byte below full Schur budget selects a smaller cutoff than full Schur
+        assert m._core.set_precond_max_bytes(m._handle, exact_full - 1) == 0
+        mem_below_full = m.memory_bytes
+
+        # Exact full budget matches the unconstrained default (256 MiB) persistent footprint
+        assert m._core.set_precond_max_bytes(m._handle, exact_full) == 0
+        mem_exact_full = m.memory_bytes
+        assert mem_exact_full > mem_below_full
+
+        assert m._core.set_precond_max_bytes(m._handle, 0) == 0
+        mem_default = m.memory_bytes
+        assert mem_exact_full == mem_default
+
+        # Steady solve remains accurate under fallback, min-budget, and full-Schur budgets
+        forcing_T = np.zeros((m.nlev, m.nlat, m.nlon), dtype=np.float64)
+        forcing_T[0, m.nlat // 2, m.nlon // 2] = 1e-4
+        res_full = m.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res_full["info"].converged
+
+        assert m._core.set_precond_max_bytes(m._handle, min_nonrest) == 0
+        res_min = m.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res_min["info"].converged
+        np.testing.assert_allclose(res_min["T"], res_full["T"], rtol=1e-5, atol=1e-7)
+
+        assert m._core.set_precond_max_bytes(m._handle, min_nonrest - 1) == 0
+        res_fb = m.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res_fb["info"].converged
+        np.testing.assert_allclose(res_fb["T"], res_full["T"], rtol=1e-5, atol=1e-7)
+
+
+def test_omp_regions_bounded_for_auto_num_threads_and_cross_thread_caller() -> None:
+    """Every C++ OpenMP parallel region must use a bounded num_threads(...) team cap,
+    including num_threads=0 (caller ICV) and cross-thread callers on resting operator + GMRES.
+    """
+    import os
+
+    repo_root = Path(__file__).resolve().parent.parent
+    for cpp_rel in ("cpp/src/operator.cpp", "cpp/src/solver.cpp", "cpp/src/spectral.cpp"):
+        text = (repo_root / cpp_rel).read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#pragma omp parallel"):
+                assert "num_threads(" in stripped, (
+                    f"Unbounded OpenMP parallel region at {cpp_rel}:{lineno}: {stripped}"
+                )
+
+    if hasattr(os, "sched_getaffinity"):
+        hw_procs = max(1, len(os.sched_getaffinity(0)))
+    else:
+        hw_procs = max(1, os.cpu_count() or 1)
+    cap = min(256, hw_procs * 2)
+    requested = cap + 4  # small controlled overshoot above the cap (never thousands)
+
+    script = (
+        "import os, sys, threading\n"
+        "import numpy as np\n"
+        "from openlbm import DryLBM, SolverType\n"
+        f"cap = {cap}\n"
+        "def proc_threads():\n"
+        "    if sys.platform != 'linux':\n"
+        "        return None\n"
+        "    with open('/proc/self/status', encoding='utf-8') as f:\n"
+        "        for line in f:\n"
+        "            if line.startswith('Threads:'):\n"
+        "                return int(line.split()[1])\n"
+        "    return None\n"
+        "with DryLBM(truncation=21, nlev=20, num_threads=0) as m:\n"
+        "    assert m.state_size >= 4096\n"
+        "    f_spec = np.zeros(m.state_size, dtype=np.float64)\n"
+        "    f_spec[2 * m.nlev * m.nmodes + 5] = 1e-5\n"
+        "    f_spec[2 * m.nlev * m.nmodes + 17] = -5e-6\n"
+        "    t_before_main = proc_threads()\n"
+        "    y_main = m.apply_operator(f_spec)\n"
+        "    x_main, info_main = m.solve_steady_spec(f_spec, tol=1e-10, max_iter=80, solver=SolverType.GMRES)\n"
+        "    assert info_main.converged\n"
+        "    t_after_main = proc_threads()\n"
+        "    if t_before_main is not None and t_after_main is not None:\n"
+        "        spawned_main = t_after_main - t_before_main\n"
+        "        assert spawned_main <= cap - 1, (\n"
+        "            f'main OpenMP team spawned {spawned_main} workers > cap-1 ({cap - 1})'\n"
+        "        )\n"
+        "    out = {}\n"
+        "    t_before_worker = proc_threads()\n"
+        "    def worker():\n"
+        "        out['y'] = m.apply_operator(f_spec)\n"
+        "        out['x'], out['info'] = m.solve_steady_spec(f_spec, tol=1e-10, max_iter=80, solver=SolverType.GMRES)\n"
+        "        out['threads'] = proc_threads()\n"
+        "    th = threading.Thread(target=worker)\n"
+        "    th.start()\n"
+        "    th.join()\n"
+        "    assert out['info'].converged\n"
+        "    np.testing.assert_allclose(out['y'], y_main, rtol=1e-12, atol=1e-12)\n"
+        "    np.testing.assert_allclose(out['x'], x_main, rtol=1e-10, atol=1e-12)\n"
+        "    if t_before_worker is not None and out['threads'] is not None:\n"
+        "        spawned_worker = out['threads'] - t_before_worker\n"
+        "        assert spawned_worker <= cap, (\n"
+        "            f'cross-thread OpenMP spawned {spawned_worker} threads > cap ({cap})'\n"
+        "        )\n"
+        "with DryLBM(truncation=21, nlev=20, num_threads=1) as m1:\n"
+        "    x_ref, info_ref = m1.solve_steady_spec(f_spec, tol=1e-10, max_iter=80, solver=SolverType.GMRES)\n"
+        "    assert info_ref.converged\n"
+        "    np.testing.assert_allclose(x_main, x_ref, rtol=1e-10, atol=1e-12)\n"
+    )
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = str(requested)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Controlled OpenMP cap check failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"

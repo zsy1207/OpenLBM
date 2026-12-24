@@ -95,7 +95,14 @@ Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll` on Windows) at runtim
 
 ### Solver memory
 
-For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 86 MiB at `T42L20`, 0.3 GiB at `T63L20` and 0.7 GiB at `T85L20`. They cover every total wavenumber as long as they fit into 1 GiB. Set `OPENLBM_SCHUR_CUTOFF=<n>` before `set_basic_state()` to restrict the dense tables to total wavenumbers up to `n`; this saves memory at the price of many more GMRES iterations and changes the solution only within the solver tolerance. The GMRES basis itself takes 12 bytes per state entry and iteration, up to 1 GiB, and is released after the solve.
+For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 0.1 GiB at `T42L20`, 0.3 GiB at `T63L20` and 0.8 GiB at `T85L20`. `DryLBM(..., precond_max_bytes=...)` limits them (default 256 MiB). Up to `T42L20` they fit by default. When they do not fit, only the lower total wavenumbers are treated exactly, which saves memory at the price of many more GMRES iterations and changes the solution only within the solver tolerance. If you have the memory, raise the limit at higher resolution, for example `precond_max_bytes=1 << 30` for `T63L20` and `T85L20`. For the benchmark zonal jet (`tol=1e-9`):
+
+| Case | Iterations at 256 MiB | Iterations at 1 GiB |
+| :--- | ---: | ---: |
+| `T63L20` | 182 | 19 |
+| `T85L20` | not converged after 600 | 20 |
+
+`OPENLBM_SCHUR_CUTOFF=<n>`, set before `set_basic_state()`, restricts the dense tables further to total wavenumbers up to `n`. The GMRES basis takes 12 bytes per state entry and iteration, up to 640 MiB, and is released after the solve.
 
 ### Verifying release downloads
 

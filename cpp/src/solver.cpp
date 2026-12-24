@@ -1,5 +1,6 @@
 #include "openlbm/solver.hpp"
 #include "openlbm/portability.hpp"
+#include "omp_bounds.hpp"
 #include "slab_basis.hpp"
 
 #include <algorithm>
@@ -62,7 +63,7 @@ inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM
 }
 
 constexpr std::size_t kBasisTileSize = 512;
-constexpr std::size_t kMaxKrylovBytes = 1ULL << 30;
+constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 
 template <bool Subtract>
 inline void update_basis_tile_4way(
@@ -255,7 +256,8 @@ public:
         }
         if (vnext != nullptr) {
             const double inv = (norm1 > 1e-300) ? 1.0 / norm1 : 0.0;
-            #pragma omp parallel for schedule(static) if (n_ >= 4096)
+            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+            #pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
             for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
                 const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, n_ - b);
@@ -273,7 +275,8 @@ private:
         double* partial = partial_.data();
         double* row = gram_[static_cast<std::size_t>(j)].data();
         double* c = coef_.data();
-        #pragma omp parallel if (n_ >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+        #pragma omp parallel num_threads(nthreads) if (n_ >= 4096)
         {
             #pragma omp for schedule(static)
             for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
@@ -308,7 +311,8 @@ private:
     // w -= V * coef_, h += coef_
     void update(const SlabBasis& V, int j, double* w, double* h, double& norm) {
         const double* c = coef_.data();
-        #pragma omp parallel for schedule(static) if (n_ >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+        #pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
@@ -397,14 +401,16 @@ struct EquationScale {
     void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out, std::size_t N) const noexcept {
         const double* OPENLBM_RESTRICT wp = w.data();
         const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
-        #pragma omp parallel for schedule(static) if (n >= 16384)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+        #pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
         for (std::ptrdiff_t i = 0; i < n; ++i) out[i] = in[i] * wp[i];
     }
 
     void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out, std::size_t N) const noexcept {
         const double* OPENLBM_RESTRICT iwp = inv_w.data();
         const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
-        #pragma omp parallel for schedule(static) if (n >= 16384)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+        #pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
         for (std::ptrdiff_t i = 0; i < n; ++i) out[i] = in[i] * iwp[i];
     }
 };
@@ -609,16 +615,17 @@ void solve_gmres_ex(
 
     const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
-    const int m_init = restart;
     // Memory-bounded maximum subspace: the basis V [double] and the preconditioned basis
     // Z = M^{-1} D_L^{-1} V [float] together stay below kMaxKrylovBytes. Slabs are allocated
     // lazily, so the memory is only used by solves that need that many iterations.
     const std::size_t col_bytes =
         std::max<std::size_t>(1, checked_mul_size(N, sizeof(double) + sizeof(float)));
+    const std::size_t max_vecs = std::max<std::size_t>(1, kMaxKrylovBytes / col_bytes);
     const int m_mem_cap = static_cast<int>(
-        std::min<std::size_t>(kMaxKrylovBytes / col_bytes, static_cast<std::size_t>(max_iter))
+        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max()))
     );
-    const int m_cap = std::min(max_iter, std::max(m_init, m_mem_cap));
+    const int m_init = std::max(1, std::min(restart, m_mem_cap));
+    const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
 
     // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
     // (Baker, Jessup & Manteuffel 2005).
@@ -670,7 +677,7 @@ void solve_gmres_ex(
         // Direct division also handles subnormal beta without overflowing 1/beta.
         for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] / beta;
 
-        int m_cur = m_init;
+        int m_cur = std::min(m_init, m_cap);
         int m_arnoldi = std::max(1, m_cur - n_aug);
 
         H.clear();
@@ -688,7 +695,8 @@ void solve_gmres_ex(
                     // Round before applying L so that column j of L Z matches the stored vector
                     float* zj = Z.ensure_col(j);
                     double* zd = z.data();
-                    #pragma omp parallel for schedule(static) if (N >= 16384)
+                    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+                    #pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
                     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
                         zj[i] = static_cast<float>(zd[i]);
                         zd[i] = zj[i];
@@ -764,7 +772,8 @@ void solve_gmres_ex(
         // Accumulate dx = M^{-1} V[:, 0..j_arn-1] * y + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
         if (flexible) {
-            #pragma omp parallel for schedule(static) if (N >= 4096)
+            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+            #pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
             for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b0);
