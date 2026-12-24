@@ -6,7 +6,7 @@ Guide for contributors and coding agents working in `OpenLBM`.
 
 - `cpp/` — C++20 + OpenMP spectral dynamical core and C ABI (`Makefile` builds `build/libopenlbm.so`).
 - `python/openlbm/` — Python `DryLBM` API, NetCDF4/xarray/GRIB2 I/O, and `openlbm` CLI.
-- `tests/` — `pytest` verification suite (42 tests across spectral, physics, dense-reference, I/O, CLI, and packaging).
+- `tests/` — `pytest` verification suite covering spectral, physics, dense-reference, I/O, CLI, and packaging.
 - `.github/workflows/ci.yml` — Ubuntu CI workflow (`build-and-test` on `ubuntu-latest` with Python 3.12).
 
 ## Prerequisites (Debian / Ubuntu)
