@@ -9,7 +9,6 @@ import sys
 import sysconfig
 from enum import IntEnum
 from pathlib import Path
-from typing import Any
 
 
 class SolverType(IntEnum):

@@ -631,7 +631,7 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* __restrict__ bs_op = bs_->omega_over_p.data();
 
     constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
-    const std::ptrdiff_t ntiles = static_cast<std::ptrdiff_t>((ngrid2d + TILE - 1) / TILE);
+    const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
     const std::size_t tile_k = K_sz * TILE;
     const std::size_t tile_kp1 = (K_sz + 1) * TILE;
 

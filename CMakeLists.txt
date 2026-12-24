@@ -32,6 +32,7 @@ else()
 endif()
 
 project(openlbm VERSION ${_openlbm_cmake_version} LANGUAGES CXX)
+
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
 endif()
