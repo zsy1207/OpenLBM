@@ -5,25 +5,44 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any, Mapping
 
 from . import __version__
-from .io import read_grib, read_netcdf, write_grib, write_netcdf
+from .io import is_grib_path, read_grib, read_netcdf, write_grib, write_netcdf
 from .model import DryLBM
 
 
-def _is_grib(path: Path) -> bool:
-    return path.suffix.lower() in {".grib", ".grib2", ".grb", ".grb2"}
-
-
 def _read_any(path: Path):
-    return read_grib(path) if _is_grib(path) else read_netcdf(path)
+    return read_grib(path) if is_grib_path(path) else read_netcdf(path)
 
 
 def _write_any(path: Path, data):
-    if _is_grib(path):
+    if is_grib_path(path):
         write_grib(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
     else:
         write_netcdf(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
+
+
+def _write_model_output(model: DryLBM, path: Path, result: Mapping[str, Any]) -> None:
+    if is_grib_path(path):
+        model.to_grib(path, result)
+    else:
+        model.to_netcdf(path, result)
+
+
+def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "-T",
+        "--truncation",
+        type=int,
+        default=None,
+        help="Spectral truncation T (auto-inferred from --basic-state, else 21)",
+    )
+    subparser.add_argument("-L", "--nlev", type=int, default=20)
+    subparser.add_argument("--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state")
+    subparser.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
+    subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
+    subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
 
 def _open_model(
@@ -33,7 +52,7 @@ def _open_model(
     num_threads: int,
 ) -> DryLBM:
     if basic_state is not None:
-        if _is_grib(basic_state):
+        if is_grib_path(basic_state):
             return DryLBM.from_grib(basic_state, truncation=truncation, num_threads=num_threads)
         return DryLBM.from_netcdf(basic_state, truncation=truncation, num_threads=num_threads)
     return DryLBM(
@@ -57,39 +76,17 @@ def main(argv: list[str] | None = None) -> int:
     p_info.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
     p_solve = sub.add_parser("solve", help="Solve steady linear response L(x) + f = 0")
-    p_solve.add_argument(
-        "-T",
-        "--truncation",
-        type=int,
-        default=None,
-        help="Spectral truncation T (auto-inferred from --basic-state, else 21)",
-    )
-    p_solve.add_argument("-L", "--nlev", type=int, default=20)
-    p_solve.add_argument("--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state")
-    p_solve.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
-    p_solve.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
+    _add_model_run_args(p_solve)
     p_solve.add_argument("--solver", choices=["gmres", "bicgstab"], default="gmres")
     p_solve.add_argument("--tol", type=float, default=1e-8)
     p_solve.add_argument("--max-iter", type=int, default=200)
     p_solve.add_argument("--restart", type=int, default=30, help="GMRES Krylov restart size")
-    p_solve.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
-    p_int.add_argument(
-        "-T",
-        "--truncation",
-        type=int,
-        default=None,
-        help="Spectral truncation T (auto-inferred from --basic-state, else 21)",
-    )
-    p_int.add_argument("-L", "--nlev", type=int, default=20)
-    p_int.add_argument("--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state")
-    p_int.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
-    p_int.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
+    _add_model_run_args(p_int)
     p_int.add_argument("--dt", type=float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=int, default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
-    p_int.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
     p_conv = sub.add_parser("convert", help="Convert between NetCDF4 and GRIB2")
     p_conv.add_argument("input", type=Path)
@@ -112,54 +109,39 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Converted {args.input} -> {args.output}")
         return 0
 
-    if args.cmd == "solve":
+    if args.cmd in ("solve", "integrate"):
         with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
             forcing = model.read_forcing(args.forcing)
-            res = model.solve_steady(
-                forcing_vor=forcing["forcing_vor"],
-                forcing_div=forcing["forcing_div"],
-                forcing_T=forcing["forcing_T"],
-                forcing_ps=forcing["forcing_ps"],
-                tol=args.tol,
-                max_iter=args.max_iter,
-                restart=args.restart,
-                solver=args.solver,
-            )
-            if _is_grib(args.output):
-                model.to_grib(args.output, res)
+            if args.cmd == "solve":
+                res = model.solve_steady(
+                    **forcing,
+                    tol=args.tol,
+                    max_iter=args.max_iter,
+                    restart=args.restart,
+                    solver=args.solver,
+                )
+                info = res["info"]
+                summary = (
+                    f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
+                    f"converged={info.converged}, iters={info.iterations}, "
+                    f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
+                    f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
+                )
             else:
-                model.to_netcdf(args.output, res)
-            info = res["info"]
-            print(
-                f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
-                f"converged={info.converged}, iters={info.iterations}, "
-                f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
-                f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
-            )
-        return 0
-
-    if args.cmd == "integrate":
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
-            forcing = model.read_forcing(args.forcing)
-            res = model.integrate(
-                forcing_vor=forcing["forcing_vor"],
-                forcing_div=forcing["forcing_div"],
-                forcing_T=forcing["forcing_T"],
-                forcing_ps=forcing["forcing_ps"],
-                dt=args.dt,
-                nsteps=args.nsteps,
-                scheme=args.scheme,
-            )
-            if _is_grib(args.output):
-                model.to_grib(args.output, res)
-            else:
-                model.to_netcdf(args.output, res)
-            info = res["info"]
-            print(
-                f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
-                f"dt={args.dt}s, nsteps={args.nsteps}): "
-                f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
-            )
+                res = model.integrate(
+                    **forcing,
+                    dt=args.dt,
+                    nsteps=args.nsteps,
+                    scheme=args.scheme,
+                )
+                info = res["info"]
+                summary = (
+                    f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
+                    f"dt={args.dt}s, nsteps={args.nsteps}): "
+                    f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
+                )
+            _write_model_output(model, args.output, res)
+            print(summary)
         return 0
 
     return 1
