@@ -179,3 +179,73 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
     for var in ("u", "v", "T", "ps"):
         assert var in out_data["fields"]
         assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
+    """Trigger std::bad_alloc inside openlbm_solve_steady_grid under RLIMIT_AS.
+
+    Must return -1 across the C ABI and raise a catchable Python RuntimeError
+    rather than terminating the process with SIGABRT.
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_python
+    )
+
+    script = """
+import resource
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+with DryLBM(truncation=63, nlev=25, num_threads=1) as model:
+    f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    py_out_bytes = 5 * model.nlev * model.nlat * model.nlon * 8 + model.nlat * model.nlon * 8
+    cpp_vec_bytes = 2 * model.state_size * 8
+
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    _, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_now + py_out_bytes + cpp_vec_bytes // 2
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+    try:
+        model.solve_steady(forcing_T=f_T, max_iter=1)
+    except RuntimeError as exc:
+        print(f"CAUGHT_RUNTIME_ERROR: {exc}")
+        sys.exit(0)
+    print("UNEXPECTED_SUCCESS")
+    sys.exit(2)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Expected RuntimeError caught cleanly (exit 0), got exit {proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "CAUGHT_RUNTIME_ERROR:" in proc.stdout
+    assert "OpenLBM C API error (code=-1)" in proc.stdout
+
