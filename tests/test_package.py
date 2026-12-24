@@ -347,6 +347,199 @@ def test_cli_integrate_real_run(tmp_io_dir) -> None:
             assert np.all(np.isfinite(out_data["fields"][var]))
 
 
+def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
+    """Trigger std::bad_alloc inside openlbm_solve_steady_grid under RLIMIT_AS.
+
+    Must return -1 across the C ABI and raise a catchable Python RuntimeError
+    rather than terminating the process with SIGABRT.
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_python
+    )
+
+    script = """
+import resource
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+with DryLBM(truncation=63, nlev=25, num_threads=1) as model:
+    f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    py_out_bytes = 5 * model.nlev * model.nlat * model.nlon * 8 + model.nlat * model.nlon * 8
+    cpp_vec_bytes = 2 * model.state_size * 8
+
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    _, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_now + py_out_bytes + cpp_vec_bytes // 2
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+    try:
+        model.solve_steady(forcing_T=f_T, max_iter=1)
+    except RuntimeError as exc:
+        print(f"CAUGHT_RUNTIME_ERROR: {exc}")
+        sys.exit(0)
+    print("UNEXPECTED_SUCCESS")
+    sys.exit(2)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Expected RuntimeError caught cleanly (exit 0), got exit {proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "CAUGHT_RUNTIME_ERROR:" in proc.stdout
+    assert "OpenLBM C API error (code=-1)" in proc.stdout
+
+
+@pytest.mark.parametrize("case", ["set_basic_state", "solve_steady_inner"])
+def test_non_rest_multithreaded_bad_alloc_raises_runtime_error_not_sigabrt(case: str) -> None:
+    """Trigger std::bad_alloc on multi-threaded non-rest paths under RLIMIT_AS.
+
+    Exercises hoisted OpenMP scratch allocations in:
+      - set_basic_state (build_coriolis_preconditioner / ensure_apply_workspace)
+      - solve_steady_inner (past outer f_spec/x_spec, into GMRES/apply/preconditioner)
+    Must return -1 across the C ABI and raise a catchable Python RuntimeError
+    rather than terminating with SIGABRT.
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_python
+    )
+
+    if case == "set_basic_state":
+        script = """
+import resource
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
+    # Warm up OpenMP thread pool before applying RLIMIT_AS
+    _ = model.apply_operator(np.zeros(model.state_size, dtype=np.float64))
+
+    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+    v = np.zeros_like(u)
+    T = np.full_like(u, 250.0)
+    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    _, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_now + 4 * 1024 * 1024
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+    try:
+        model.set_basic_state(u=u, v=v, T=T, ps=ps)
+    except RuntimeError as exc:
+        print(f"CAUGHT_RUNTIME_ERROR: {exc}")
+        sys.exit(0)
+    print("UNEXPECTED_SUCCESS")
+    sys.exit(2)
+"""
+    else:
+        script = """
+import resource
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
+    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+    v = np.zeros_like(u)
+    T = np.full_like(u, 250.0)
+    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+
+    # Warm up OpenMP thread pool on the non-rest apply path
+    _ = model.apply_operator(np.zeros(model.state_size, dtype=np.float64))
+
+    f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    f_T[0, 0, 0] = 1e-5
+    py_out_bytes = 5 * model.nlev * model.nlat * model.nlon * 8 + model.nlat * model.nlon * 8
+    cpp_vec_bytes = 2 * model.state_size * 8
+
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    _, hard = resource.getrlimit(resource.RLIMIT_AS)
+    # Headroom allows outer grid-solver vectors (f_spec, x_spec) and fails inside solver/operator
+    limit = vm_now + py_out_bytes + cpp_vec_bytes + 4 * 1024 * 1024
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+    try:
+        model.solve_steady(forcing_T=f_T, max_iter=50, restart=50)
+    except RuntimeError as exc:
+        print(f"CAUGHT_RUNTIME_ERROR: {exc}")
+        sys.exit(0)
+    print("UNEXPECTED_SUCCESS")
+    sys.exit(2)
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Expected RuntimeError caught cleanly (exit 0), got exit {proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "CAUGHT_RUNTIME_ERROR:" in proc.stdout
+    assert "OpenLBM C API error (code=-1)" in proc.stdout
+
+
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     """Verify `openlbm solve` exit codes and stderr warnings on non-convergence and convergence."""
     import shutil
@@ -762,3 +955,190 @@ def test_creation_error_thread_local_isolation() -> None:
     assert not errors, f"worker thread failed: {errors}"
     assert results["t1"] == b"truncation must be in [1, 4096]"
     assert results["t2"] == b"nlat must be even and >= T + 1"
+
+
+def test_create_rest_state_init_failure_exposes_last_error() -> None:
+    """When initial rest-state setup fails inside openlbm_create, openlbm_last_error(nullptr)
+    must expose the handle-level error copied into the thread-local creation-error buffer.
+    """
+    import os
+    import subprocess
+    import sys
+
+    try:
+        import resource
+    except ImportError:
+        pytest.skip("resource module not available on this platform")
+
+    if not hasattr(resource, "RLIMIT_AS") or not os.path.exists("/proc/self/status"):
+        pytest.skip("RLIMIT_AS /proc/self/status check requires Linux")
+
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+
+    script = """
+import ctypes, resource, sys
+from openlbm.core import OpenLBMConfig, get_lib
+
+lib = get_lib().lib
+cfg = OpenLBMConfig()
+# For T=10, nlev=200 (nlat=16, nlon=32):
+# Grid + SpectralTransform + BasicState + LinearOperator ctor use ~9 MB,
+# while openlbm_set_basic_state_rest (gw_mat_ + Coriolis preconditioner) needs >50 MB.
+# A 30 MB headroom passes construction up to openlbm_set_basic_state_rest and triggers
+# std::bad_alloc inside initial rest-state setup.
+lib.openlbm_default_config(ctypes.byref(cfg), 10, 200)
+cfg.num_threads = 1
+
+vm_now = 0
+with open("/proc/self/status", encoding="utf-8") as fh:
+    for line in fh:
+        if line.startswith("VmSize:"):
+            vm_now = int(line.split()[1]) * 1024
+            break
+assert vm_now > 0
+
+_, hard = resource.getrlimit(resource.RLIMIT_AS)
+limit = vm_now + 30 * 1024 * 1024
+if hard != resource.RLIM_INFINITY:
+    limit = min(limit, hard)
+resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+handle = lib.openlbm_create(ctypes.byref(cfg))
+if handle:
+    lib.openlbm_destroy(handle)
+    print("UNEXPECTED_SUCCESS")
+    sys.exit(2)
+
+err = lib.openlbm_last_error(None).decode("utf-8", errors="replace")
+print(f"CREATE_ERROR: {err}")
+assert err != "null handle", "creation error was lost instead of copied from handle"
+assert "bad_alloc" in err, f"expected bad_alloc diagnostic, got {err!r}"
+sys.exit(0)
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Expected openlbm_create to return nullptr with bad_alloc error (exit 0), "
+        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "CREATE_ERROR:" in proc.stdout
+    assert "bad_alloc" in proc.stdout
+
+
+@pytest.mark.parametrize("headroom_mib", [1, 4, 8])
+def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
+    """After a caught setup OOM, the handle must remain valid and safe to reuse.
+
+    Reproduces T42L20 with num_threads=2, warm model, non-rest set_basic_state
+    under RLIMIT_AS (+1/+4/+8 MiB), catching RuntimeError, restoring RLIMIT_AS,
+    then verifying prior state preservation, apply_operator, solve_steady_spec,
+    and subsequent successful reinitialization on the same handle.
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    try:
+        import resource
+    except ImportError:
+        pytest.skip("resource module not available on this platform")
+
+    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_python
+    )
+
+    script = f"""
+import resource
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
+    zeros = np.zeros(model.state_size, dtype=np.float64)
+    _ = model.apply_operator(zeros)
+
+    probe = np.zeros(model.state_size, dtype=np.float64)
+    probe[0] = 1e-4
+    probe[model.nlev * model.nmodes + 1] = 1e-6
+    y_before = model.apply_operator(probe).copy()
+    bs_before = {{k: v.copy() for k, v in model.get_basic_state().items()}}
+
+    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+    v = np.zeros_like(u)
+    T = np.full_like(u, 250.0)
+    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_now + {headroom_mib} * 1024 * 1024
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+    caught = False
+    try:
+        model.set_basic_state(u=u, v=v, T=T, ps=ps)
+    except RuntimeError as exc:
+        caught = True
+        print(f"CAUGHT_RUNTIME_ERROR: {{exc}}", flush=True)
+    assert caught, "Expected RuntimeError under tight RLIMIT_AS"
+
+    # Restore RLIMIT_AS and reuse the same handle
+    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+    bs_after = model.get_basic_state()
+    for key in ("u", "v", "T", "ps"):
+        assert np.array_equal(bs_after[key], bs_before[key]), f"basic state {{key}} was mutated on OOM"
+
+    y_zero = model.apply_operator(zeros)
+    assert np.all(np.isfinite(y_zero)) and np.all(y_zero == 0.0)
+
+    y_after = model.apply_operator(probe)
+    assert np.array_equal(y_after, y_before), "operator output changed after failed setup"
+
+    f_spec = np.zeros(model.state_size, dtype=np.float64)
+    f_spec[0] = 1e-5
+    x_spec, info = model.solve_steady_spec(f_spec, max_iter=1)
+    assert np.all(np.isfinite(x_spec)), "solve_steady_spec returned non-finite values"
+
+    # Subsequent setup with restored memory must also succeed cleanly
+    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+    assert np.allclose(model.get_basic_state()["u"], u)
+    x_spec2, info2 = model.solve_steady_spec(f_spec, max_iter=1)
+    assert np.all(np.isfinite(x_spec2)), "solve_steady_spec after re-setup returned non-finite values"
+    print("REUSE_OK", flush=True)
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse, "
+        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "CAUGHT_RUNTIME_ERROR:" in proc.stdout
+    assert "REUSE_OK" in proc.stdout
