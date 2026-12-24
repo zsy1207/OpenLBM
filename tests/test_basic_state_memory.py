@@ -11,11 +11,12 @@ from openlbm import DryLBM
 from openlbm.core import get_lib
 
 _MIB = 1024 * 1024
-# Pre-optimization baselines measured at HEAD (T42L20, num_threads=1):
+# Pre-optimization baselines on main (T42L20, num_threads=1, with padded level-stride workspace):
 #   resting handle: 22,285,440 bytes (21.2531 MiB) -> 12.8125 MiB reducible
-#   3D handle after apply(): 148,486,740 bytes (141.6080 MiB) -> 6.2500 MiB reducible
+#   3D handle after apply(): 159,096,820 bytes (151.7265 MiB) -> 7.5133 MiB reducible
+#     (3 omitted BasicState 3D buffers + 2 aliased ApplyWorkspace buffers + 1 omitted bs_T_anom cache)
 _BASELINE_T42L20_REST_BYTES = 22_285_440
-_BASELINE_T42L20_3D_BYTES = 148_486_740
+_BASELINE_T42L20_3D_BYTES = 159_096_820
 
 
 def test_resting_state_basic_state_grid_and_state_transforms_match_uniform_3d() -> None:
