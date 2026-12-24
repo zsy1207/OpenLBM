@@ -2,25 +2,15 @@
 #include "openlbm/state.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 
 namespace openlbm {
 
 namespace {
-
-constexpr double kPi = 3.141592653589793238462643383279502884;
-
-bool is_power_of_two(int x) {
-    return x > 0 && (x & (x - 1)) == 0;
-}
-
-int next_power_of_two(int x) {
-    int p = 1;
-    while (p < x) p <<= 1;
-    return p;
-}
 
 // Compute Gauss-Legendre nodes mu in (-1, 1) (ascending south-to-north)
 // and weights summing to 2.0 to full IEEE-754 double precision.
@@ -31,7 +21,7 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     const int half = (n + 1) / 2;
     for (int i = 0; i < half; ++i) {
         // Initial guess (Bogaert / Golub-Welsch asymptotic formula)
-        double z = std::cos(kPi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
+        double z = std::cos(std::numbers::pi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
         double p1 = 0.0;
         double pp = 0.0;
         for (int iter = 0; iter < 50; ++iter) {
@@ -133,8 +123,13 @@ Grid Grid::create(
     if (nlev_in < 1) {
         throw std::invalid_argument("nlev must be >= 1");
     }
-    if (radius <= 0.0 || gravity <= 0.0 || r_gas <= 0.0 || cp <= 0.0 || p_ref <= 0.0) {
-        throw std::invalid_argument("physical constants must be positive");
+    const auto is_finite_pos = [](double v) noexcept { return std::isfinite(v) && v > 0.0; };
+    if (!is_finite_pos(radius) || !is_finite_pos(gravity) || !is_finite_pos(r_gas) ||
+        !is_finite_pos(cp) || !is_finite_pos(p_ref)) {
+        throw std::invalid_argument("physical constants must be finite and positive");
+    }
+    if (!std::isfinite(omega)) {
+        throw std::invalid_argument("omega must be finite");
     }
 
     Grid g;
@@ -150,10 +145,10 @@ Grid Grid::create(
 
     // Horizontal grid sizes (quadratic aliasing-free Gaussian grid defaults)
     if (nlon_in <= 0) {
-        g.nlon = next_power_of_two(3 * g.T + 1);
+        g.nlon = static_cast<int>(std::bit_ceil(static_cast<unsigned int>(3 * g.T + 1)));
         if (g.nlon < 8) g.nlon = 8;
     } else {
-        if (!is_power_of_two(nlon_in) || nlon_in < 2 * g.T + 2) {
+        if (!std::has_single_bit(static_cast<unsigned int>(nlon_in)) || nlon_in < 2 * g.T + 2) {
             throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
         }
         g.nlon = nlon_in;
@@ -246,7 +241,7 @@ Grid Grid::create(
         g.coslat[ju] = std::sqrt(c2);
         g.inv_cos2[ju] = 1.0 / c2;
         g.lat_rad[ju] = std::asin(m);
-        g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / kPi);
+        g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / std::numbers::pi);
         g.coriolis[ju] = 2.0 * g.omega * m;
     }
 
@@ -254,7 +249,7 @@ Grid Grid::create(
     g.lon_deg.resize(static_cast<std::size_t>(g.nlon));
     for (int i = 0; i < g.nlon; ++i) {
         const std::size_t iu = static_cast<std::size_t>(i);
-        g.lon_rad[iu] = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(g.nlon);
+        g.lon_rad[iu] = (2.0 * std::numbers::pi * static_cast<double>(i)) / static_cast<double>(g.nlon);
         g.lon_deg[iu] = (360.0 * static_cast<double>(i)) / static_cast<double>(g.nlon);
     }
 
@@ -409,7 +404,7 @@ Config Config::make_default(int truncation, int nlev) {
     return cfg;
 }
 
-void fill_wk2000_damping_profiles(
+void fill_experimental_weak_ft_damping_profiles(
     const std::vector<double>& sigma,
     std::vector<double>& rayleigh_vor,
     std::vector<double>& rayleigh_div,
@@ -420,16 +415,26 @@ void fill_wk2000_damping_profiles(
         throw std::invalid_argument("sigma must be non-empty");
     }
 
-    // Canonical Watanabe & Kimoto (2000, QJRMS) linear damping timescale knots
-    // (sigma, tau_days) sorted from top-of-atmosphere to surface so any vertical
-    // grid (20-level or custom) is mapped smoothly by sigma value:
-    // - Stratospheric sponge at top levels: 0.5 d (sigma <= 0.01) ramping to 30 d by sigma = 0.059
-    // - Free troposphere (0.059 <= sigma <= 0.65): 30 days
-    // - PBL transition: 15 days near sigma = 0.74, 5 days near sigma = 0.83
-    // - Surface PBL (sigma >= 0.899, covering sigma >= 0.9 and L20's 0.89988): 1 day
-    // - Biharmonic hyper-diffusion e-folding time: 6 hours (21600 s)
+    // Experimental weak free-tropospheric damping preset defined by explicit
+    // (sigma, tau_days) knots sorted from top-of-atmosphere to surface, with
+    // piecewise-linear interpolation in tau_days (clamped outside [0.010, 0.899])
+    // so any vertical grid (20-level or custom) is mapped smoothly by sigma value.
+    // Note: This is an experimental L20-style weak free-tropospheric profile and
+    // is NOT a reproduction of Watanabe & Kimoto (2000, QJRMS Appendix B p.3365,
+    // which uses a 5-level model and a 1-day truncation-scale biharmonic damping time).
+    //
+    // Knot table (sigma -> tau_days, applied identically to vor, div, and T):
+    //   sigma <= 0.010 :  0.5 d (stratospheric sponge top)
+    //   sigma  = 0.025 :  1.0 d
+    //   sigma  = 0.035 :  5.0 d
+    //   sigma  = 0.045 : 15.0 d
+    //   0.059 <= sigma <= 0.650 : 30.0 d (weak free-tropospheric damping)
+    //   sigma  = 0.74468 : 15.0 d (PBL transition)
+    //   sigma  = 0.82977 :  5.0 d (PBL transition)
+    //   sigma >= 0.899   :  1.0 d (surface PBL, covering L20's 0.89988..0.995)
+    // Biharmonic hyper-diffusion e-folding time at wavenumber T: 6 hours (21600 s).
     constexpr double kDay = 86400.0;
-    constexpr double kWk2000HdiffEfoldSec = 21600.0;
+    constexpr double kExperimentalHdiffEfoldSec = 21600.0;
     constexpr int kNumKnots = 9;
     constexpr double kKnotSigma[kNumKnots] = {
         0.010, 0.025, 0.035, 0.045, 0.059, 0.650, 0.74468, 0.82977, 0.899
@@ -470,14 +475,14 @@ void fill_wk2000_damping_profiles(
         newtonian_T[k] = rate;
     }
 
-    hdiff_efold_sec = kWk2000HdiffEfoldSec;
+    hdiff_efold_sec = kExperimentalHdiffEfoldSec;
 }
 
-void Config::apply_wk2000_damping(Config& cfg) {
+void Config::apply_experimental_weak_ft_damping(Config& cfg) {
     if (cfg.sigma.empty()) {
         cfg.sigma = default_sigma_levels(cfg.nlev);
     }
-    fill_wk2000_damping_profiles(
+    fill_experimental_weak_ft_damping_profiles(
         cfg.sigma,
         cfg.rayleigh_vor,
         cfg.rayleigh_div,
@@ -486,9 +491,9 @@ void Config::apply_wk2000_damping(Config& cfg) {
     );
 }
 
-Config Config::make_wk2000(int truncation, int nlev) {
+Config Config::make_experimental_weak_ft(int truncation, int nlev) {
     Config cfg = make_default(truncation, nlev);
-    apply_wk2000_damping(cfg);
+    apply_experimental_weak_ft_damping(cfg);
     return cfg;
 }
 

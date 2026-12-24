@@ -34,15 +34,20 @@ struct Config {
     int num_threads = 0;
 
     static Config make_default(int truncation, int nlev);
-    static void apply_wk2000_damping(Config& cfg);
-    static Config make_wk2000(int truncation, int nlev);
+    static void apply_experimental_weak_ft_damping(Config& cfg);
+    static Config make_experimental_weak_ft(int truncation, int nlev);
 };
 
 /**
- * Populate Watanabe & Kimoto (2000) linear damping profiles [s^-1] and
- * biharmonic diffusion e-folding time (21600 s = 6 h) for a given sigma vector.
+ * Populate experimental weak free-tropospheric linear damping profiles [s^-1]
+ * and biharmonic diffusion e-folding time (21600 s = 6 h) for a given sigma vector.
+ *
+ * Uses piecewise-linear interpolation in damping timescale tau(sigma) across
+ * explicit knots (30 d free troposphere, 15/5/1 d PBL transition, 0.5-15 d
+ * stratospheric sponge). This is an experimental profile and does not claim
+ * equivalence with Watanabe & Kimoto (2000, QJRMS Appendix B).
  */
-void fill_wk2000_damping_profiles(
+void fill_experimental_weak_ft_damping_profiles(
     const std::vector<double>& sigma,
     std::vector<double>& rayleigh_vor,
     std::vector<double>& rayleigh_div,

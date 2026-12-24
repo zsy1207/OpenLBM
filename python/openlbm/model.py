@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
@@ -23,10 +25,10 @@ _DOUBLE_P = ctypes.POINTER(ctypes.c_double)
 
 
 def _as_c_double(
-    arr: Optional[np.ndarray],
-    expected_shape: Optional[Tuple[int, ...]] = None,
+    arr: np.ndarray | None,
+    expected_shape: tuple[int, ...] | None = None,
     name: str = "array",
-) -> Tuple[Optional[np.ndarray], _DOUBLE_P]:
+) -> tuple[np.ndarray | None, _DOUBLE_P]:
     if arr is None:
         return None, _DOUBLE_P()
     a = np.ascontiguousarray(arr, dtype=np.float64)
@@ -52,7 +54,7 @@ class SolveInfo:
     elapsed_sec: float
 
     @classmethod
-    def from_c(cls, c_info: OpenLBMSolveInfo) -> "SolveInfo":
+    def from_c(cls, c_info: OpenLBMSolveInfo) -> SolveInfo:
         return cls(
             converged=bool(c_info.converged),
             iterations=int(c_info.iterations),
@@ -78,13 +80,17 @@ class DryLBM:
         Number of longitudes, power of 2 (0 = automatic).
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
-    damping_preset : {"default", "wk2000"}, default "default"
+    damping_preset : {"default", "experimental_weak_ft"}, default "default"
         Named linear damping and biharmonic diffusion preset. ``"default"``
         preserves OpenLBM's standard 20-day momentum / 15-day thermal / 24-hour
-        biharmonic defaults; ``"wk2000"`` applies Watanabe & Kimoto (2000)
-        damping (30-day free troposphere, 1/5/15-day PBL, stratospheric sponge,
-        and 6-hour biharmonic diffusion). Explicit damping arguments override
-        the selected preset.
+        biharmonic defaults. ``"experimental_weak_ft"`` applies an experimental
+        weak free-tropospheric profile via piecewise-linear interpolation in
+        damping timescale ``tau(sigma)`` across explicit knots (0.5 d at
+        ``sigma <= 0.010``, 1/5/15 d stratospheric ramp, 30 d for
+        ``0.059 <= sigma <= 0.650``, 15 d at ``0.74468``, 5 d at ``0.82977``,
+        1 d for ``sigma >= 0.899``) with 6-hour (21600 s) biharmonic diffusion;
+        it does not claim equivalence with Watanabe & Kimoto (2000, Appendix B).
+        Explicit damping arguments override the selected preset.
     hdiff_order : int, optional
         Hyper-diffusion order ``p`` in ``-nu * (n(n+1)/a^2)^p``.
     hdiff_efold_sec : float, optional
@@ -104,30 +110,32 @@ class DryLBM:
         *,
         nlat: int = 0,
         nlon: int = 0,
-        sigma: Optional[np.ndarray] = None,
+        sigma: np.ndarray | None = None,
         damping_preset: str = "default",
-        hdiff_order: Optional[int] = None,
-        hdiff_efold_sec: Optional[float] = None,
-        rayleigh_vor: Optional[np.ndarray] = None,
-        rayleigh_div: Optional[np.ndarray] = None,
-        newtonian_T: Optional[np.ndarray] = None,
-        pi_damping: Optional[float] = None,
+        hdiff_order: int | None = None,
+        hdiff_efold_sec: float | None = None,
+        rayleigh_vor: np.ndarray | None = None,
+        rayleigh_div: np.ndarray | None = None,
+        newtonian_T: np.ndarray | None = None,
+        pi_damping: float | None = None,
         num_threads: int = 0,
-        lib_path: Optional[str | Path] = None,
+        lib_path: str | Path | None = None,
     ) -> None:
         if not isinstance(damping_preset, str):
             raise ValueError(
-                f"Unknown damping_preset {damping_preset!r}; expected 'default' or 'wk2000'"
+                f"Unknown damping_preset {damping_preset!r}; "
+                "expected 'default' or 'experimental_weak_ft'"
             )
         preset = damping_preset.lower()
-        if preset not in ("default", "wk2000"):
+        if preset not in ("default", "experimental_weak_ft"):
             raise ValueError(
-                f"Unknown damping_preset {damping_preset!r}; expected 'default' or 'wk2000'"
+                f"Unknown damping_preset {damping_preset!r}; "
+                "expected 'default' or 'experimental_weak_ft'"
             )
 
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
-        self._handle: Optional[int] = None
+        self._handle: int | None = None
 
         cfg = OpenLBMConfig()
         self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
@@ -144,54 +152,76 @@ class DryLBM:
             _keep.append(a)
             cfg.sigma = sigma_ptr
 
-        if preset == "wk2000":
-            wk_r_vor = np.empty(int(nlev), dtype=np.float64)
-            wk_r_div = np.empty(int(nlev), dtype=np.float64)
-            wk_n_T = np.empty(int(nlev), dtype=np.float64)
-            wk_hdiff = ctypes.c_double(0.0)
-            rc = self._lib.openlbm_wk2000_damping_profiles(
+        if preset == "experimental_weak_ft":
+            preset_fn = self._core.get_experimental_weak_ft_damping_profiles_fn()
+            if preset_fn is None:
+                raise RuntimeError(
+                    "damping_preset='experimental_weak_ft' requires a libopenlbm.so "
+                    "exporting 'openlbm_experimental_weak_ft_damping_profiles'; "
+                    "rebuild the native library (e.g. `make`) or use damping_preset='default'"
+                )
+            p_r_vor = np.empty(int(nlev), dtype=np.float64)
+            p_r_div = np.empty(int(nlev), dtype=np.float64)
+            p_n_T = np.empty(int(nlev), dtype=np.float64)
+            p_hdiff = ctypes.c_double(0.0)
+            rc = preset_fn(
                 int(nlev),
                 sigma_ptr,
-                wk_r_vor.ctypes.data_as(_DOUBLE_P),
-                wk_r_div.ctypes.data_as(_DOUBLE_P),
-                wk_n_T.ctypes.data_as(_DOUBLE_P),
-                ctypes.byref(wk_hdiff),
+                p_r_vor.ctypes.data_as(_DOUBLE_P),
+                p_r_div.ctypes.data_as(_DOUBLE_P),
+                p_n_T.ctypes.data_as(_DOUBLE_P),
+                ctypes.byref(p_hdiff),
             )
             if rc != 0:
                 raise ValueError(
-                    f"Failed to build wk2000 damping profiles for nlev={nlev}"
+                    f"Failed to build experimental_weak_ft damping profiles for nlev={nlev}"
                 )
-            _keep.extend([wk_r_vor, wk_r_div, wk_n_T])
-            cfg.rayleigh_vor = wk_r_vor.ctypes.data_as(_DOUBLE_P)
-            cfg.rayleigh_div = wk_r_div.ctypes.data_as(_DOUBLE_P)
-            cfg.newtonian_T = wk_n_T.ctypes.data_as(_DOUBLE_P)
-            cfg.hdiff_efold_sec = wk_hdiff.value
+            _keep.extend([p_r_vor, p_r_div, p_n_T])
+            cfg.rayleigh_vor = p_r_vor.ctypes.data_as(_DOUBLE_P)
+            cfg.rayleigh_div = p_r_div.ctypes.data_as(_DOUBLE_P)
+            cfg.newtonian_T = p_n_T.ctypes.data_as(_DOUBLE_P)
+            cfg.hdiff_efold_sec = p_hdiff.value
 
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
-            cfg.hdiff_efold_sec = float(hdiff_efold_sec)
+            val = float(hdiff_efold_sec)
+            if not math.isfinite(val):
+                raise ValueError(f"hdiff_efold_sec must be finite, got {hdiff_efold_sec!r}")
+            cfg.hdiff_efold_sec = val
         if rayleigh_vor is not None:
             a, p = _as_c_double(rayleigh_vor, (nlev,), "rayleigh_vor")
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("rayleigh_vor must contain only finite values >= 0")
             _keep.append(a)
             cfg.rayleigh_vor = p
         if rayleigh_div is not None:
             a, p = _as_c_double(rayleigh_div, (nlev,), "rayleigh_div")
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("rayleigh_div must contain only finite values >= 0")
             _keep.append(a)
             cfg.rayleigh_div = p
         if newtonian_T is not None:
             a, p = _as_c_double(newtonian_T, (nlev,), "newtonian_T")
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("newtonian_T must contain only finite values >= 0")
             _keep.append(a)
             cfg.newtonian_T = p
         if pi_damping is not None:
-            cfg.pi_damping = float(pi_damping)
+            val = float(pi_damping)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"pi_damping must be finite and >= 0, got {pi_damping!r}")
+            cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
-            raise RuntimeError(
-                f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
-            )
+            raw = self._lib.openlbm_last_error(None)
+            detail = raw.decode("utf-8", errors="replace") if raw else ""
+            msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise RuntimeError(msg)
         self._handle = handle
 
         self.truncation = int(self._lib.openlbm_get_truncation(self._handle))
@@ -237,7 +267,7 @@ class DryLBM:
             self._lib.openlbm_destroy(self._handle)
             self._handle = None
 
-    def __enter__(self) -> "DryLBM":
+    def __enter__(self) -> DryLBM:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -254,7 +284,7 @@ class DryLBM:
     def version(self) -> str:
         return self._lib.openlbm_version().decode("utf-8")
 
-    def get_damping_profiles(self) -> Dict[str, np.ndarray]:
+    def get_damping_profiles(self) -> dict[str, np.ndarray]:
         """Return active 1D damping profiles [s^-1] of length ``nlev``."""
         h = self._require_handle()
         r_vor = np.empty(self.nlev, dtype=np.float64)
@@ -276,7 +306,7 @@ class DryLBM:
 
     def set_basic_state_rest(
         self,
-        T0_profile: Optional[np.ndarray] = None,
+        T0_profile: np.ndarray | None = None,
         ps0: float = 0.0,
     ) -> None:
         h = self._require_handle()
@@ -285,10 +315,10 @@ class DryLBM:
 
     def set_basic_state(
         self,
-        u: Optional[np.ndarray] = None,
-        v: Optional[np.ndarray] = None,
-        T: Optional[np.ndarray] = None,
-        ps: Optional[np.ndarray] = None,
+        u: np.ndarray | None = None,
+        v: np.ndarray | None = None,
+        T: np.ndarray | None = None,
+        ps: np.ndarray | None = None,
     ) -> None:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
@@ -299,7 +329,7 @@ class DryLBM:
         ps_a, ps_p = _as_c_double(ps, shape2, "ps")
         self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
 
-    def get_basic_state(self) -> Dict[str, np.ndarray]:
+    def get_basic_state(self) -> dict[str, np.ndarray]:
         h = self._require_handle()
         u = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         v = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
@@ -348,7 +378,7 @@ class DryLBM:
         self._check(self._lib.openlbm_spec_to_grid_3d(h, s_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
-    def uv_to_vordiv(self, u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def uv_to_vordiv(self, u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
         ua, up = _as_c_double(u, shape3, "u")
@@ -364,7 +394,7 @@ class DryLBM:
         )
         return vor, div
 
-    def vordiv_to_uv(self, vor_spec: np.ndarray, div_spec: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def vordiv_to_uv(self, vor_spec: np.ndarray, div_spec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h = self._require_handle()
         shape_s = (self.nlev, self.nmodes)
         va, vp = _as_c_double(vor_spec, shape_s, "vor_spec")
@@ -383,10 +413,10 @@ class DryLBM:
     def state_grid_to_spec(
         self,
         *,
-        vor: Optional[np.ndarray] = None,
-        div: Optional[np.ndarray] = None,
-        T: Optional[np.ndarray] = None,
-        ps: Optional[np.ndarray] = None,
+        vor: np.ndarray | None = None,
+        div: np.ndarray | None = None,
+        T: np.ndarray | None = None,
+        ps: np.ndarray | None = None,
         ps_is_pa: bool = True,
     ) -> np.ndarray:
         h = self._require_handle()
@@ -404,7 +434,7 @@ class DryLBM:
         )
         return out
 
-    def state_spec_to_grid(self, state_spec: np.ndarray) -> Dict[str, np.ndarray]:
+    def state_spec_to_grid(self, state_spec: np.ndarray) -> dict[str, np.ndarray]:
         h = self._require_handle()
         sa, sp = _as_c_double(state_spec, (self.state_size,), "state_spec")
         u = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
@@ -445,7 +475,7 @@ class DryLBM:
         max_iter: int = 200,
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
-    ) -> Tuple[np.ndarray, SolveInfo]:
+    ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
@@ -463,16 +493,16 @@ class DryLBM:
     def solve_steady(
         self,
         *,
-        forcing_vor: Optional[np.ndarray] = None,
-        forcing_div: Optional[np.ndarray] = None,
-        forcing_T: Optional[np.ndarray] = None,
-        forcing_ps: Optional[np.ndarray] = None,
+        forcing_vor: np.ndarray | None = None,
+        forcing_div: np.ndarray | None = None,
+        forcing_T: np.ndarray | None = None,
+        forcing_ps: np.ndarray | None = None,
         forcing_ps_is_pa: bool = True,
         tol: float = 1e-8,
         max_iter: int = 200,
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid."""
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
@@ -518,12 +548,12 @@ class DryLBM:
     def integrate_spec(
         self,
         *,
-        x0_spec: Optional[np.ndarray] = None,
-        f_spec: Optional[np.ndarray] = None,
+        x0_spec: np.ndarray | None = None,
+        f_spec: np.ndarray | None = None,
         dt: float = 1800.0,
         nsteps: int = 48,
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
-    ) -> Tuple[np.ndarray, SolveInfo]:
+    ) -> tuple[np.ndarray, SolveInfo]:
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
         x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
@@ -541,15 +571,15 @@ class DryLBM:
     def integrate(
         self,
         *,
-        forcing_vor: Optional[np.ndarray] = None,
-        forcing_div: Optional[np.ndarray] = None,
-        forcing_T: Optional[np.ndarray] = None,
-        forcing_ps: Optional[np.ndarray] = None,
+        forcing_vor: np.ndarray | None = None,
+        forcing_div: np.ndarray | None = None,
+        forcing_T: np.ndarray | None = None,
+        forcing_ps: np.ndarray | None = None,
         forcing_ps_is_pa: bool = True,
         dt: float = 1800.0,
         nsteps: int = 48,
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Integrate ``dx/dt = L(x) + f`` from zero initial perturbation on the grid."""
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
@@ -601,9 +631,9 @@ class DryLBM:
         cls,
         data: Mapping[str, Any],
         *,
-        truncation: Optional[int] = None,
+        truncation: int | None = None,
         **kwargs: Any,
-    ) -> "DryLBM":
+    ) -> DryLBM:
         fields = data["fields"]
         sigma = data.get("sigma")
         lat = data.get("lat")
@@ -650,7 +680,7 @@ class DryLBM:
 
         lower_map = {k.lower(): k for k in fields}
 
-        def _pick(*names: str) -> Optional[np.ndarray]:
+        def _pick(*names: str) -> np.ndarray | None:
             for nm in names:
                 key = nm if nm in fields else lower_map.get(nm.lower())
                 if key is not None:
@@ -675,9 +705,9 @@ class DryLBM:
         cls,
         path: str | Path,
         *,
-        truncation: Optional[int] = None,
+        truncation: int | None = None,
         **kwargs: Any,
-    ) -> "DryLBM":
+    ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file."""
         return cls._from_io_dict(read_netcdf(path), truncation=truncation, **kwargs)
 
@@ -686,9 +716,9 @@ class DryLBM:
         cls,
         path: str | Path,
         *,
-        truncation: Optional[int] = None,
+        truncation: int | None = None,
         **kwargs: Any,
-    ) -> "DryLBM":
+    ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file."""
         return cls._from_io_dict(read_grib(path), truncation=truncation, **kwargs)
 
@@ -697,13 +727,13 @@ class DryLBM:
         cls,
         dataset: Any,
         *,
-        truncation: Optional[int] = None,
+        truncation: int | None = None,
         **kwargs: Any,
-    ) -> "DryLBM":
+    ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
         return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
 
-    def orient_fields(self, data: Mapping[str, Any]) -> Dict[str, np.ndarray]:
+    def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:
         """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
         fields = data["fields"]
         sigma = data.get("sigma")
@@ -720,7 +750,7 @@ class DryLBM:
             and self.nlat >= 2
             and (float(lat[0]) < float(lat[-1])) != (float(self.lat[0]) < float(self.lat[-1]))
         )
-        oriented: Dict[str, np.ndarray] = {}
+        oriented: dict[str, np.ndarray] = {}
         for name, val in fields.items():
             arr = np.asarray(val, dtype=np.float64)
             if flip_sigma and arr.ndim == 3:
@@ -730,7 +760,7 @@ class DryLBM:
             oriented[name] = np.ascontiguousarray(arr)
         return oriented
 
-    def read_forcing(self, path: str | Path) -> Dict[str, Optional[np.ndarray]]:
+    def read_forcing(self, path: str | Path) -> dict[str, np.ndarray | None]:
         """Read and orient forcing fields from a NetCDF4 or GRIB2 file."""
         p = Path(path)
         data = (
@@ -746,12 +776,12 @@ class DryLBM:
             "forcing_ps": fields.get("forcing_ps", fields.get("ps")),
         }
 
-    def _extract_array_fields(self, result: Optional[Mapping[str, Any]]) -> Dict[str, np.ndarray]:
+    def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()
         return {k: v for k, v in src.items() if isinstance(v, np.ndarray)}
 
-    def _extract_result_attrs(self, result: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-        meta: Dict[str, Any] = {"truncation": self.truncation, "nlev": self.nlev}
+    def _extract_result_attrs(self, result: Mapping[str, Any] | None) -> dict[str, Any]:
+        meta: dict[str, Any] = {"truncation": self.truncation, "nlev": self.nlev}
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
             meta.update(
@@ -769,9 +799,9 @@ class DryLBM:
     def to_netcdf(
         self,
         path: str | Path,
-        result: Optional[Mapping[str, Any]] = None,
+        result: Mapping[str, Any] | None = None,
         *,
-        attrs: Optional[Mapping[str, Any]] = None,
+        attrs: Mapping[str, Any] | None = None,
     ) -> Path:
         """Write model output (or current basic state) to a NetCDF4 file."""
         fields = self._extract_array_fields(result)
@@ -785,7 +815,7 @@ class DryLBM:
     def to_grib(
         self,
         path: str | Path,
-        result: Optional[Mapping[str, Any]] = None,
+        result: Mapping[str, Any] | None = None,
         *,
         bits_per_value: int = 24,
     ) -> Path:
@@ -800,7 +830,7 @@ class DryLBM:
             bits_per_value=bits_per_value,
         )
 
-    def to_xarray(self, result: Optional[Mapping[str, Any]] = None):
+    def to_xarray(self, result: Mapping[str, Any] | None = None):
         """Convert model output (or current basic state) to an ``xarray.Dataset``."""
         fields = self._extract_array_fields(result)
         return _to_xarray(

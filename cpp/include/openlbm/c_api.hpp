@@ -79,7 +79,11 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 /** Destroy a dry-LBM handle and release all memory. */
 void openlbm_destroy(OpenLBMHandle* handle);
 
-/** Return last error message for this handle (empty string if none). */
+/**
+ * Return last error message for this handle (empty string if none).
+ * When handle is NULL, returns the thread-local error from the most recent
+ * failed openlbm_create() call on the calling thread, or "null handle" if none.
+ */
 const char* openlbm_last_error(const OpenLBMHandle* handle);
 
 /** Return library version string (e.g. "0.1.0"). */
@@ -127,15 +131,18 @@ int openlbm_get_damping_profiles(
 );
 
 /**
- * Populate Watanabe & Kimoto (2000) linear damping profiles [s^-1] and
- * biharmonic diffusion e-folding time (21600 s = 6 h) for a vertical grid of
- * length nlev without modifying OpenLBMConfig layout.
+ * Populate experimental weak free-tropospheric linear damping profiles [s^-1]
+ * (piecewise-linear in timescale tau(sigma): 30 d free troposphere, 15/5/1 d PBL
+ * transition, 0.5-15 d stratospheric sponge) and biharmonic diffusion e-folding
+ * time (21600 s = 6 h) for a vertical grid of length nlev without modifying
+ * OpenLBMConfig layout. This is an experimental profile and does not claim
+ * equivalence with Watanabe & Kimoto (2000, QJRMS Appendix B).
  * - sigma: optional length-nlev sigma levels in (0, 1); NULL uses default sigma levels.
  * - rayleigh_vor, rayleigh_div, newtonian_T: optional length-nlev output buffers [s^-1].
  * - hdiff_efold_sec: optional output pointer receiving 21600.0.
  * Returns 0 on success, -1 on invalid arguments.
  */
-int openlbm_wk2000_damping_profiles(
+int openlbm_experimental_weak_ft_damping_profiles(
     int nlev,
     const double* sigma,
     double* rayleigh_vor,

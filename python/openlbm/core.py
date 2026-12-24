@@ -7,7 +7,6 @@ import ctypes.util
 import os
 from enum import IntEnum
 from pathlib import Path
-from typing import Optional
 
 
 class SolverType(IntEnum):
@@ -106,11 +105,31 @@ def find_library() -> Path:
 class OpenLBMLib:
     """Bound ctypes interface to ``libopenlbm.so``."""
 
-    def __init__(self, lib_path: Optional[str | Path] = None) -> None:
+    def __init__(self, lib_path: str | Path | None = None) -> None:
         path = Path(lib_path) if lib_path is not None else find_library()
         self.path = path
         self.lib = ctypes.CDLL(str(path))
+        self._experimental_weak_ft_checked = False
+        self._experimental_weak_ft_fn = None
         self._bind()
+
+    def get_experimental_weak_ft_damping_profiles_fn(self):
+        """Lazily bind ``openlbm_experimental_weak_ft_damping_profiles`` if exported."""
+        if not self._experimental_weak_ft_checked:
+            self._experimental_weak_ft_checked = True
+            fn = getattr(self.lib, "openlbm_experimental_weak_ft_damping_profiles", None)
+            if fn is not None:
+                c_i = ctypes.c_int
+                c_dp = ctypes.POINTER(ctypes.c_double)
+                fn.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp]
+                fn.restype = c_i
+            self._experimental_weak_ft_fn = fn
+        return self._experimental_weak_ft_fn
+
+    @property
+    def has_experimental_weak_ft_damping(self) -> bool:
+        """Whether the loaded native library exports the experimental weak-FT damping symbol."""
+        return self.get_experimental_weak_ft_damping_profiles_fn() is not None
 
     def _bind(self) -> None:
         lib = self.lib
@@ -159,9 +178,6 @@ class OpenLBMLib:
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i
-
-        lib.openlbm_wk2000_damping_profiles.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp]
-        lib.openlbm_wk2000_damping_profiles.restype = c_i
 
         # Basic state
         lib.openlbm_set_basic_state_rest.argtypes = [c_vp, c_dp, c_d]
@@ -224,10 +240,10 @@ class OpenLBMLib:
         lib.openlbm_integrate_grid.restype = c_i
 
 
-_LIB_SINGLETON: Optional[OpenLBMLib] = None
+_LIB_SINGLETON: OpenLBMLib | None = None
 
 
-def get_lib(lib_path: Optional[str | Path] = None) -> OpenLBMLib:
+def get_lib(lib_path: str | Path | None = None) -> OpenLBMLib:
     """Return a cached :class:`OpenLBMLib` instance."""
     global _LIB_SINGLETON
     if lib_path is not None:
