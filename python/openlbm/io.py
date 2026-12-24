@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
@@ -27,7 +28,7 @@ except ImportError:  # pragma: no cover
 
 
 # Standard dry-LBM variable metadata
-FIELD_META: Dict[str, Dict[str, Any]] = {
+FIELD_META: dict[str, dict[str, Any]] = {
     "u": {
         "long_name": "zonal wind",
         "standard_name": "eastward_wind",
@@ -102,11 +103,11 @@ FIELD_META: Dict[str, Dict[str, Any]] = {
     },
 }
 
-_GRIB2_TRIPLET_TO_NAME: Dict[Tuple[int, int, int], str] = {
+_GRIB2_TRIPLET_TO_NAME: dict[tuple[int, int, int], str] = {
     meta["grib2"]: name for name, meta in FIELD_META.items()
 }
 
-_GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
+_GRIB_SHORTNAME_TO_NAME: dict[str, str] = {
     "u": "u",
     "v": "v",
     "t": "T",
@@ -144,10 +145,10 @@ def _sanitize_nc_attr(value: Any) -> Any:
 
 def _validate_and_infer_dims(
     fields: Mapping[str, np.ndarray],
-    sigma: Optional[np.ndarray],
-    lat: Optional[np.ndarray],
-    lon: Optional[np.ndarray],
-) -> Tuple[Optional[int], int, int]:
+    sigma: np.ndarray | None,
+    lat: np.ndarray | None,
+    lon: np.ndarray | None,
+) -> tuple[int | None, int, int]:
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
     nlev = len(sigma) if sigma is not None else None
     nlat = len(lat) if lat is not None else None
@@ -195,10 +196,10 @@ def write_netcdf(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
-    attrs: Optional[Mapping[str, Any]] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
+    attrs: Mapping[str, Any] | None = None,
 ) -> Path:
     """Write dry-LBM fields and coordinates to a NetCDF4 file.
 
@@ -287,7 +288,7 @@ def write_netcdf(
     return out_path
 
 
-def read_netcdf(path: str | Path) -> Dict[str, Any]:
+def read_netcdf(path: str | Path) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a NetCDF4 file.
 
     Returns a dictionary containing ``fields`` (mapping variable name to
@@ -297,11 +298,11 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
         raise ImportError("netCDF4 is required for NetCDF I/O")
 
     in_path = Path(path)
-    fields: Dict[str, np.ndarray] = {}
-    sigma: Optional[np.ndarray] = None
-    lat: Optional[np.ndarray] = None
-    lon: Optional[np.ndarray] = None
-    attrs: Dict[str, Any] = {}
+    fields: dict[str, np.ndarray] = {}
+    sigma: np.ndarray | None = None
+    lat: np.ndarray | None = None
+    lon: np.ndarray | None = None
+    attrs: dict[str, Any] = {}
 
     with netCDF4.Dataset(str(in_path), "r") as ds:
         for k in ds.ncattrs():
@@ -358,10 +359,10 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
 def to_xarray(
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
-    attrs: Optional[Mapping[str, Any]] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
+    attrs: Mapping[str, Any] | None = None,
 ):
     """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``."""
     if xr is None:
@@ -369,7 +370,7 @@ def to_xarray(
 
     _validate_and_infer_dims(fields, sigma, lat, lon)
 
-    coords: Dict[str, Any] = {}
+    coords: dict[str, Any] = {}
     if sigma is not None:
         coords["sigma"] = (
             "sigma",
@@ -405,7 +406,7 @@ def to_xarray(
             },
         )
 
-    data_vars: Dict[str, Any] = {}
+    data_vars: dict[str, Any] = {}
     for name, arr in fields.items():
         a = np.asarray(arr, dtype=np.float64)
         dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
@@ -421,11 +422,11 @@ def to_xarray(
     return xr.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
 
 
-def from_xarray(ds: Any) -> Dict[str, Any]:
+def from_xarray(ds: Any) -> dict[str, Any]:
     """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``."""
-    sigma: Optional[np.ndarray] = None
-    lat: Optional[np.ndarray] = None
-    lon: Optional[np.ndarray] = None
+    sigma: np.ndarray | None = None
+    lat: np.ndarray | None = None
+    lon: np.ndarray | None = None
 
     for cname in ("sigma", "lev", "level"):
         if cname in ds.coords:
@@ -440,7 +441,7 @@ def from_xarray(ds: Any) -> Dict[str, Any]:
             lon = np.asarray(ds.coords[cname].values, dtype=np.float64)
             break
 
-    fields: Dict[str, np.ndarray] = {}
+    fields: dict[str, np.ndarray] = {}
     for name, da in ds.data_vars.items():
         arr = np.asarray(da.values, dtype=np.float64)
         if arr.ndim in (3, 4) and da.dims and da.dims[0] == "time" and arr.shape[0] == 1:
@@ -681,7 +682,7 @@ class _EccodesLib:
         return ctypes.string_at(buf_ptr.value, buf_sz.value)
 
 
-_ECCODES_SINGLETON: Optional[_EccodesLib] = None
+_ECCODES_SINGLETON: _EccodesLib | None = None
 
 
 def _get_eccodes() -> _EccodesLib:
@@ -695,9 +696,9 @@ def write_grib(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
     bits_per_value: int = 24,
 ) -> Path:
     """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
@@ -724,7 +725,7 @@ def write_grib(
 
     # Validate field names, shapes, and finiteness before touching output file
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
-    validated: list[Tuple[str, np.ndarray]] = []
+    validated: list[tuple[str, np.ndarray]] = []
     for name, arr in fields.items():
         if name not in FIELD_META:
             raise ValueError(
@@ -826,7 +827,7 @@ def write_grib(
     return out_path
 
 
-def read_grib(path: str | Path) -> Dict[str, Any]:
+def read_grib(path: str | Path) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
 
     Returns a dictionary with ``fields``, ``sigma``, ``lat``, ``lon``, and ``attrs``.
@@ -844,11 +845,11 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
     PRODUCT_GRIB = 0
     err = ctypes.c_int(0)
 
-    raw_3d: Dict[str, Dict[float, np.ndarray]] = {}
-    raw_2d: Dict[str, np.ndarray] = {}
-    lat_out: Optional[np.ndarray] = None
-    lon_out: Optional[np.ndarray] = None
-    first_j_scans_pos: Optional[int] = None
+    raw_3d: dict[str, dict[float, np.ndarray]] = {}
+    raw_2d: dict[str, np.ndarray] = {}
+    lat_out: np.ndarray | None = None
+    lon_out: np.ndarray | None = None
+    first_j_scans_pos: int | None = None
 
     try:
         while True:
@@ -937,8 +938,8 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
     finally:
         ec.libc.fclose(fp)
 
-    fields: Dict[str, np.ndarray] = dict(raw_2d)
-    sigma_out: Optional[np.ndarray] = None
+    fields: dict[str, np.ndarray] = dict(raw_2d)
+    sigma_out: np.ndarray | None = None
 
     if raw_3d:
         # Preserve the level order encountered in the file (e.g. surface-to-top
