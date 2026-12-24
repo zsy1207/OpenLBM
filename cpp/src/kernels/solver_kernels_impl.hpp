@@ -131,7 +131,8 @@ double cgs2_orthogonalize_and_normalize(
     double* OPENLBM_RESTRICT dh_tmp,
     double* OPENLBM_RESTRICT tile_sq0,
     double* OPENLBM_RESTRICT tile_sq,
-    std::size_t N
+    std::size_t N,
+    [[maybe_unused]] int nthreads
 ) noexcept {
     const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N == 0) ? 0 : (1 + (N - 1) / kSolverBasisTileSize));
     const int ncols = j + 1;
@@ -141,7 +142,7 @@ double cgs2_orthogonalize_and_normalize(
     double w_norm1 = 0.0;
     bool need_reorth = false;
 
-    #pragma omp parallel if (j >= 3 || N >= 4096)
+    #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && (j >= 3 || N >= 4096))
     {
         // Step 1: Compute initial tile norms ||w||_2^2 (read-only on wp)
         #pragma omp for schedule(static) nowait
@@ -299,10 +300,11 @@ void accumulate_basis_linear_comb(
     const double* OPENLBM_RESTRICT coeffs,
     int count,
     double* OPENLBM_RESTRICT w,
-    std::size_t N
+    std::size_t N,
+    [[maybe_unused]] int nthreads
 ) noexcept {
     const std::ptrdiff_t nblk_omp = static_cast<std::ptrdiff_t>((N == 0) ? 0 : (1 + (N - 1) / kSolverBasisTileSize));
-    #pragma omp parallel for schedule(static) if (count >= 4 || N >= 4096)
+    #pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && (count >= 4 || N >= 4096))
     for (std::ptrdiff_t blk = 0; blk < nblk_omp; ++blk) {
         const std::size_t b = static_cast<std::size_t>(blk) * kSolverBasisTileSize;
         const std::size_t len = (kSolverBasisTileSize < (N - b)) ? kSolverBasisTileSize : (N - b);

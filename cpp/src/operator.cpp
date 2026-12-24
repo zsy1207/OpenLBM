@@ -1,4 +1,5 @@
 #include "openlbm/operator.hpp"
+#include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 #include "cpu_dispatch.hpp"
 #include "kernels/operator_kernels.hpp"
@@ -174,11 +175,7 @@ inline double safe_imex_denom(double val) noexcept {
 // near or at a damping pole, switching that wavenumber to pivoted (2K+1)x(2K+1) LU.
 constexpr double kImexSchurPivotTol = 0.1;
 inline int omp_num_slots() noexcept {
-#ifdef _OPENMP
-    return std::max(1, omp_get_max_threads());
-#else
-    return 1;
-#endif
+    return detail::omp_capped_team_size();
 }
 
 inline int omp_tid() noexcept {
@@ -420,6 +417,7 @@ LinearOperator::LinearOperator(
 }
 
 void LinearOperator::swap_state(LinearOperator& other) noexcept {
+    std::swap(cfg_.precond_max_bytes, other.cfg_.precond_max_bytes);
     std::swap(bs_, other.bs_);
     C_gw_.swap(other.C_gw_);
     {
@@ -517,6 +515,23 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         n_schur_ = 0;
         throw;
     }
+}
+
+void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
+    const std::size_t resolved =
+        (max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : max_bytes;
+    if (resolved == cfg_.precond_max_bytes) {
+        return;
+    }
+    if (bs_ && !bs_->is_rest) {
+        Config candidate_cfg = cfg_;
+        candidate_cfg.precond_max_bytes = resolved;
+        LinearOperator candidate(grid_, spec_, candidate_cfg);
+        candidate.set_basic_state(*bs_);
+        swap_state(candidate);
+        return;
+    }
+    cfg_.precond_max_bytes = resolved;
 }
 
 void LinearOperator::ensure_apply_workspace(int nthreads) const {
@@ -900,7 +915,8 @@ void LinearOperator::apply(const double* x, double* y) const {
 
         // Each order m occupies a contiguous range of real coefficients.
         // Sweep adjacent coefficients together, excluding the mean mode.
-        #pragma omp parallel for schedule(dynamic, 1)
+        [[maybe_unused]] const int nthreads = omp_num_slots();
+        #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if(nthreads > 1)
         for (int m = 0; m <= T; ++m) {
             const int first_n = std::max(m, 1);
             const int components = (m == 0) ? 1 : 2;
@@ -1177,20 +1193,20 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
         throw std::runtime_error("LinearOperator::apply_linear_gw: basic state not set");
     }
     const int K = grid_.nlev;
-    const std::size_t K_sz = static_cast<std::size_t>(K);
     const int nmodes = grid_.nmodes;
-    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
     const int T = grid_.T;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
 
     const double* x_vor = x;
     const double* x_div = x + K_sz * nmodes_sz;
-    const double* x_T = x + 2 * K_sz * nmodes_sz;
-    const double* x_pi = x + 3 * K_sz * nmodes_sz;
+    const double* x_T = x + (2 * K_sz) * nmodes_sz;
+    const double* x_pi = x + (3 * K_sz) * nmodes_sz;
 
     double* y_vor = y;
     double* y_div = y + K_sz * nmodes_sz;
-    double* y_T = y + 2 * K_sz * nmodes_sz;
-    double* y_pi = y + 3 * K_sz * nmodes_sz;
+    double* y_T = y + (2 * K_sz) * nmodes_sz;
+    double* y_pi = y + (3 * K_sz) * nmodes_sz;
 
     // n == 0 mode is purely diagonal (zero gravity-wave coupling)
     for (int k = 0; k < K; ++k) {
@@ -1341,11 +1357,160 @@ void LinearOperator::build_coriolis_preconditioner() {
     const std::size_t B_sz = static_cast<std::size_t>(B);
 
     use_zonal_adv_precond_ = (!bs_->is_rest && T >= 1);
-    n_schur_ = use_zonal_adv_precond_ ? resolve_schur_cutoff(T, kDefaultSchurCutoff) : 0;
-    m_schur_ = n_schur_;
+    n_schur_ = 0;
+    m_schur_ = 0;
+
+    const std::size_t precond_budget =
+        (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : cfg_.precond_max_bytes;
+    const std::size_t kMaxSizeT = std::numeric_limits<std::size_t>::max();
+    auto checked_mul = [&](std::size_t a, std::size_t b, std::size_t& out) -> bool {
+        if (a != 0 && b > kMaxSizeT / a) return false;
+        out = a * b;
+        return true;
+    };
+    auto checked_add = [&](std::size_t a, std::size_t b, std::size_t& out) -> bool {
+        if (b > kMaxSizeT - a) return false;
+        out = a + b;
+        return true;
+    };
+
+    std::size_t zonal_bytes = 0;
+    if (use_zonal_adv_precond_) {
+        std::size_t zonal_mat_tot = 0;
+        std::size_t zonal_piv_tot = 0;
+        bool fits = true;
+        for (int m = 1; m <= T; ++m) {
+            const std::size_t Nm = static_cast<std::size_t>(T - m + 1);
+            std::size_t nm2 = 0, mat_add = 0, piv_add = 0;
+            if (!checked_mul(Nm, Nm, nm2) ||
+                !checked_mul(K_sz, nm2, mat_add) ||
+                !checked_mul(K_sz, Nm, piv_add) ||
+                !checked_add(zonal_mat_tot, mat_add, zonal_mat_tot) ||
+                !checked_add(zonal_piv_tot, piv_add, zonal_piv_tot)) {
+                fits = false;
+                break;
+            }
+        }
+        if (fits) {
+            std::size_t mat_bytes = 0, piv_bytes = 0, off_bytes = 0;
+            constexpr std::size_t kZonalMatElemBytes = 2 * sizeof(cfloat) + sizeof(float);
+            constexpr std::size_t kZonalPivElemBytes = 2 * sizeof(int);
+            const std::size_t zonal_off_elems = 2 * static_cast<std::size_t>(T + 2);
+            if (!checked_mul(zonal_mat_tot, kZonalMatElemBytes, mat_bytes) ||
+                !checked_mul(zonal_piv_tot, kZonalPivElemBytes, piv_bytes) ||
+                !checked_mul(zonal_off_elems, sizeof(std::size_t), off_bytes) ||
+                !checked_add(mat_bytes, piv_bytes, zonal_bytes) ||
+                !checked_add(zonal_bytes, off_bytes, zonal_bytes) ||
+                zonal_bytes > precond_budget) {
+                fits = false;
+            }
+        }
+        if (!fits) {
+            use_zonal_adv_precond_ = false;
+            zonal_bytes = 0;
+        }
+    }
+
+    if (use_zonal_adv_precond_) {
+        const int target_n_schur = resolve_schur_cutoff(T, kDefaultSchurCutoff);
+        auto compute_nonrest_tail_bytes = [&](int ns, std::size_t& out_bytes) -> bool {
+            std::size_t schur_b = 0;
+            if (!checked_mul(2 * static_cast<std::size_t>(ns + 2), sizeof(std::size_t), schur_b)) {
+                return false;
+            }
+            for (int m = 1; m <= ns; ++m) {
+                std::size_t Mdim = 0, mdim2 = 0, mat_b = 0, piv_b = 0, scale_b = 0, step_b = 0;
+                if (!checked_mul(B_sz, static_cast<std::size_t>(ns - m + 1), Mdim) ||
+                    Mdim > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+                    !checked_mul(Mdim, Mdim, mdim2) ||
+                    !checked_mul(mdim2, sizeof(cfloat), mat_b) ||
+                    !checked_mul(Mdim, sizeof(int), piv_b) ||
+                    !checked_mul(Mdim, 2 * sizeof(double), scale_b) ||
+                    !checked_add(mat_b, piv_b, step_b) ||
+                    !checked_add(step_b, scale_b, step_b) ||
+                    !checked_add(schur_b, step_b, schur_b)) {
+                    return false;
+                }
+            }
+            std::size_t p2_cfloat_tot = 0;
+            std::size_t p2_piv_tot = 0;
+            std::size_t p2_meta_cnt = 0;
+            for (int m = 1; m <= T; ++m) {
+                const int n_btd_start = (m <= ns) ? (ns + 1) : m;
+                for (int parity = 0; parity < 2; ++parity) {
+                    const int n0 = n_btd_start + parity;
+                    if (n0 > T) continue;
+                    const int nlen = (T - n0) / 2 + 1;
+                    const int ng = (nlen + 1) / 2;
+                    const int n_seam_cnt = (m <= ns && n0 - 2 >= m)
+                        ? std::min(2, (n0 - m) / 2)
+                        : 0;
+                    for (int g = 0; g < ng; ++g) {
+                        const std::size_t cnt = static_cast<std::size_t>(std::min(2, nlen - 2 * g));
+                        const std::size_t dim = cnt * B_sz;
+                        const std::size_t prev_dim = (g > 0)
+                            ? (2 * B_sz)
+                            : (static_cast<std::size_t>(n_seam_cnt) * B_sz);
+                        const std::size_t next_dim = (g + 1 < ng)
+                            ? (static_cast<std::size_t>(std::min(2, nlen - 2 * (g + 1))) * B_sz)
+                            : 0;
+                        std::size_t lu_e = 0, sub_e = 0, sup_e = 0, up_e = 0;
+                        if (!checked_mul(dim, dim, lu_e) ||
+                            !checked_mul(dim, prev_dim, sub_e) ||
+                            !checked_mul(dim, next_dim, sup_e) ||
+                            !checked_add(p2_cfloat_tot, lu_e, p2_cfloat_tot) ||
+                            !checked_add(p2_cfloat_tot, sub_e, p2_cfloat_tot) ||
+                            !checked_add(p2_cfloat_tot, sup_e, p2_cfloat_tot) ||
+                            !checked_add(p2_piv_tot, dim, p2_piv_tot) ||
+                            !checked_add(p2_meta_cnt, 1, p2_meta_cnt)) {
+                            return false;
+                        }
+                        if (g == 0 && prev_dim > 0) {
+                            if (!checked_mul(prev_dim, dim, up_e) ||
+                                !checked_add(p2_cfloat_tot, up_e, p2_cfloat_tot)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            std::size_t p2_cf_b = 0, p2_pv_b = 0, p2_mt_b = 0, p2_ch_b = 0, p2_b = 0;
+            const std::size_t p2_chain_elems = static_cast<std::size_t>(2 * T + 1);
+            if (!checked_mul(p2_cfloat_tot, sizeof(cfloat), p2_cf_b) ||
+                !checked_mul(p2_piv_tot, sizeof(int), p2_pv_b) ||
+                !checked_mul(p2_meta_cnt, sizeof(P2BlockMeta), p2_mt_b) ||
+                !checked_mul(p2_chain_elems, sizeof(int), p2_ch_b) ||
+                !checked_add(p2_cf_b, p2_pv_b, p2_b) ||
+                !checked_add(p2_b, p2_mt_b, p2_b) ||
+                !checked_add(p2_b, p2_ch_b, p2_b) ||
+                !checked_add(schur_b, p2_b, out_bytes)) {
+                return false;
+            }
+            return true;
+        };
+
+        bool found_cutoff = false;
+        for (int ns = target_n_schur; ns >= 0; --ns) {
+            std::size_t tail_bytes = 0;
+            std::size_t total_b = 0;
+            if (compute_nonrest_tail_bytes(ns, tail_bytes) &&
+                checked_add(zonal_bytes, tail_bytes, total_b) &&
+                total_b <= precond_budget) {
+                n_schur_ = ns;
+                m_schur_ = ns;
+                found_cutoff = true;
+                break;
+            }
+        }
+        if (!found_cutoff) {
+            use_zonal_adv_precond_ = false;
+            n_schur_ = 0;
+            m_schur_ = 0;
+        }
+    }
 
     // Build compact BTD mode mapping for modes solved by the cdouble Thomas block-tridiagonal path:
-    //   Resting state: all active modes (m = 0..T, n = max(1, m)..T).
+    //   Resting state (or budget fallback): all active modes (m = 0..T, n = max(1, m)..T).
     //   Non-resting state: m == 0 (n = 1..T); non-resting m >= 1 BTD modes (n > n_schur_ and m > n_schur_)
     //   are stored in the paired 2B x 2B cfloat block-tridiagonal tables p2_*.
     btd_idx_.assign(static_cast<std::size_t>(nc), -1);
@@ -2433,10 +2598,10 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     }
 
     const int K = grid_.nlev;
-    const std::size_t K_sz = static_cast<std::size_t>(K);
     const int nmodes = grid_.nmodes;
     const int T = grid_.T;
     const int B = blk_dim_;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
     const std::size_t B_sz = static_cast<std::size_t>(B);
 
     const double* r_vor = r;
@@ -2738,7 +2903,6 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     }
                 }
             }
-
             // Step 1d: Forward substitution on paired 2B x 2B BTD tail (g = 0 up to ng-1)
             if (has_p2) {
                 for (int parity = 0; parity < 2; ++parity) {
@@ -2842,7 +3006,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 }
             }
         } else {
-            // 1. Solve for (D_n, pi_n) via Thomas block-tridiagonal per parity chain
+            // Solve for (D_n, pi_n) via Thomas block-tridiagonal per parity chain
             for (int parity = 0; parity < 2; ++parity) {
                 n_list.clear();
                 for (int n = n_min + parity; n <= T; n += 2) n_list.push_back(n);
@@ -2964,20 +3128,20 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     const std::shared_ptr<const ImexLuCache> lu_cache = ensure_imex_lu(alpha);
 
     const int K = grid_.nlev;
-    const std::size_t K_sz = static_cast<std::size_t>(K);
     const int nmodes = grid_.nmodes;
-    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
     const int T = grid_.T;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
 
     const double* r_vor = rhs;
     const double* r_div = rhs + K_sz * nmodes_sz;
-    const double* r_T = rhs + 2 * K_sz * nmodes_sz;
-    const double* r_pi = rhs + 3 * K_sz * nmodes_sz;
+    const double* r_T = rhs + (2 * K_sz) * nmodes_sz;
+    const double* r_pi = rhs + (3 * K_sz) * nmodes_sz;
 
     double* x_vor = x_out;
     double* x_div = x_out + K_sz * nmodes_sz;
-    double* x_T = x_out + 2 * K_sz * nmodes_sz;
-    double* x_pi = x_out + 3 * K_sz * nmodes_sz;
+    double* x_T = x_out + (2 * K_sz) * nmodes_sz;
+    double* x_pi = x_out + (3 * K_sz) * nmodes_sz;
 
     // n == 0 mode is purely diagonal (zero gravity-wave coupling)
     for (int k = 0; k < K; ++k) {

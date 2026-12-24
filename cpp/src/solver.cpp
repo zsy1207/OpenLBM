@@ -2,6 +2,7 @@
 #include "openlbm/portability.hpp"
 #include "cpu_dispatch.hpp"
 #include "kernels/solver_kernels.hpp"
+#include "omp_bounds.hpp"
 #include "slab_basis.hpp"
 
 #include <algorithm>
@@ -76,15 +77,16 @@ inline double cgs2_orthogonalize_and_normalize(
     double* OPENLBM_RESTRICT tile_sq,
     std::size_t N
 ) noexcept {
-#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    const int nthreads = detail::omp_capped_team_size();
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
     if (detail::use_avx2_fma()) {
         return kernels::avx2::cgs2_orthogonalize_and_normalize(
-            V.col_data(), j, wp, vnext, h_col, dh_tmp, tile_sq0, tile_sq, N
+            V.col_data(), j, wp, vnext, h_col, dh_tmp, tile_sq0, tile_sq, N, nthreads
         );
     }
 #endif
     return kernels::baseline::cgs2_orthogonalize_and_normalize(
-        V.col_data(), j, wp, vnext, h_col, dh_tmp, tile_sq0, tile_sq, N
+        V.col_data(), j, wp, vnext, h_col, dh_tmp, tile_sq0, tile_sq, N, nthreads
     );
 }
 
@@ -95,13 +97,14 @@ inline void accumulate_basis_linear_comb(
     double* OPENLBM_RESTRICT w,
     std::size_t N
 ) noexcept {
-#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+    const int nthreads = detail::omp_capped_team_size();
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
     if (detail::use_avx2_fma()) {
-        kernels::avx2::accumulate_basis_linear_comb(V.col_data(), coeffs, count, w, N);
+        kernels::avx2::accumulate_basis_linear_comb(V.col_data(), coeffs, count, w, N, nthreads);
         return;
     }
 #endif
-    kernels::baseline::accumulate_basis_linear_comb(V.col_data(), coeffs, count, w, N);
+    kernels::baseline::accumulate_basis_linear_comb(V.col_data(), coeffs, count, w, N, nthreads);
 }
 
 // Physical nondimensionalization weights D_L for Krylov inner products and
@@ -376,15 +379,15 @@ void solve_gmres_ex(
 
     const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
-    const int m_init = restart;
     // Memory-bounded maximum subspace for stagnation-aware lazy Arnoldi continuation
     // (~640 MiB cap for V; slabs are allocated lazily in bounded chunks only when needed).
     const std::size_t vec_bytes = std::max<std::size_t>(1, checked_mul_size(N, sizeof(double)));
-    const std::size_t max_cols_640 = (640ULL << 20) / vec_bytes;
+    const std::size_t max_vecs = std::max<std::size_t>(1, (640ULL << 20) / vec_bytes);
     const int m_mem_cap = static_cast<int>(
-        std::min<std::size_t>(max_cols_640, static_cast<std::size_t>(max_iter))
+        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max()))
     );
-    const int m_cap = std::min(max_iter, std::max(m_init, m_mem_cap));
+    const int m_init = std::max(1, std::min(restart, m_mem_cap));
+    const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
 
     // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
     // (Baker, Jessup & Manteuffel 2005).
@@ -432,7 +435,7 @@ void solve_gmres_ex(
         // Direct division also handles subnormal beta without overflowing 1/beta.
         for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] / beta;
 
-        int m_cur = m_init;
+        int m_cur = std::min(m_init, m_cap);
         int m_arnoldi = std::max(1, m_cur - n_aug);
         bool continuing = false;
 

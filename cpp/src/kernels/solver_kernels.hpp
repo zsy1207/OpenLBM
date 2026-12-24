@@ -22,7 +22,8 @@ OPENLBM_INTERNAL double cgs2_orthogonalize_and_normalize(
     double* OPENLBM_RESTRICT dh_tmp,
     double* OPENLBM_RESTRICT tile_sq0,
     double* OPENLBM_RESTRICT tile_sq,
-    std::size_t N
+    std::size_t N,
+    int nthreads
 ) noexcept;
 
 OPENLBM_INTERNAL void accumulate_basis_linear_comb(
@@ -30,7 +31,8 @@ OPENLBM_INTERNAL void accumulate_basis_linear_comb(
     const double* OPENLBM_RESTRICT coeffs,
     int count,
     double* OPENLBM_RESTRICT w,
-    std::size_t N
+    std::size_t N,
+    int nthreads
 ) noexcept;
 
 }  // namespace baseline
@@ -47,7 +49,8 @@ OPENLBM_INTERNAL OPENLBM_NOINLINE double cgs2_orthogonalize_and_normalize(
     double* OPENLBM_RESTRICT dh_tmp,
     double* OPENLBM_RESTRICT tile_sq0,
     double* OPENLBM_RESTRICT tile_sq,
-    std::size_t N
+    std::size_t N,
+    int nthreads
 ) noexcept;
 
 OPENLBM_INTERNAL OPENLBM_NOINLINE void accumulate_basis_linear_comb(
@@ -55,7 +58,8 @@ OPENLBM_INTERNAL OPENLBM_NOINLINE void accumulate_basis_linear_comb(
     const double* OPENLBM_RESTRICT coeffs,
     int count,
     double* OPENLBM_RESTRICT w,
-    std::size_t N
+    std::size_t N,
+    int nthreads
 ) noexcept;
 
 }  // namespace avx2

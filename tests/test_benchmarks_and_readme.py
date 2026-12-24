@@ -120,6 +120,63 @@ def test_live_3d_physical_and_pinned_residuals(pi_damping: float) -> None:
         assert steady["converged"] and steady["rel_residual"] < 1e-9
 
 
+def test_live_benchmark_rejects_unstable_integration() -> None:
+    """Do not emit performance throughput for a divergent transient integration."""
+    _, driver = _import_benchmark_modules()
+    with pytest.raises(RuntimeError, match="refusing to report throughput"):
+        driver.run_case_in_subprocess(
+            "T7L5_unstable", 7, 5, "zonal_jet", integrate_steps=100,
+            integrate_dt=864000.0, omp_threads=1,
+        )
+
+
+@pytest.mark.parametrize("phase", ["production", "scaling"])
+@pytest.mark.parametrize("failure", ["steady", "residual", "integration", "throughput"])
+def test_full_benchmark_rejects_invalid_cases_before_writing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str, failure: str
+) -> None:
+    """A failed worker must not replace a previous report or enter speed comparisons."""
+    _, driver = _import_benchmark_modules()
+    monkeypatch.setattr(driver, "collect_host_info", lambda: {"cpu_count": 1})
+    monkeypatch.setattr(driver, "run_dense_lu_probe", lambda **_: [types.SimpleNamespace(gflops=1.0)])
+
+    def fake_head_to_head(cmd, **_):
+        assert "--worker-h2h" in cmd, "Invalid case must fail before I/O benchmarking"
+        return {
+            "openlbm_converged": True,
+            "openlbm_rel_residual": 1e-11,
+            "dgesv_rel_residual": 1e-12,
+            "solution_rel_diff": 1e-10,
+        }
+
+    def fake_case(*args, **kwargs):
+        result = {
+            "case": args[0] if args else kwargs["case_name"],
+            "steady": {"converged": True, "rel_residual": 1e-11, "wall_sec": 1.0, "residual_norm": "unscaled"},
+            "integrate": {"converged": True, "ms_per_step": 1.0, "sim_days_per_sec": 1.0},
+            "matvec_ms": 1.0,
+        }
+        if phase == ("scaling" if "omp_threads" in kwargs else "production"):
+            if failure == "steady":
+                result["steady"]["converged"] = False
+            elif failure == "residual":
+                result["steady"]["rel_residual"] = float("nan")
+            elif failure == "integration":
+                result["integrate"]["converged"] = False
+            else:
+                result["integrate"]["sim_days_per_sec"] = float("inf")
+        return result
+
+    monkeypatch.setattr(driver, "_run_subprocess_json", fake_head_to_head)
+    monkeypatch.setattr(driver, "run_case_in_subprocess", fake_case)
+    output = tmp_path / "benchmark.json"
+    output.write_text("previous measured report", encoding="utf-8")
+    expected_error = "physical steady convergence" if failure in ("steady", "residual") else "refusing to report throughput"
+    with pytest.raises(RuntimeError, match=expected_error):
+        driver.run_full_benchmark(output)
+    assert output.read_text(encoding="utf-8") == "previous measured report"
+
+
 def _strip_grib_blocks(code: str) -> str:
     """Remove GRIB2-specific calls/blocks from a README Python snippet."""
     lines = code.splitlines()

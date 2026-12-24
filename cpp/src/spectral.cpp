@@ -1,4 +1,5 @@
 #include "openlbm/spectral.hpp"
+#include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 #include "cpu_dispatch.hpp"
 #include "kernels/spectral_kernels.hpp"
@@ -119,10 +120,7 @@ int SpectralTransform::active_team_size(int work_items) noexcept {
     if (omp_in_parallel()) {
         return 1;
     }
-    int max_t = omp_get_max_threads();
-    if (max_t < 1) {
-        max_t = 1;
-    }
+    int max_t = detail::omp_capped_team_size();
     if (work_items > 0 && work_items < max_t) {
         return work_items;
     }
