@@ -141,6 +141,8 @@ private:
     std::vector<int> schur_piv_;
 
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec).
+    static constexpr int kApplyTile = 64;
+
     // Aligns data() to a 64-byte cache line plus a caller-supplied relative offset.
     // Note: because each PaddedBuffer owns an independently allocated std::vector, relative
     // stagger offsets are best-effort and do not guarantee cross-array L1d cache-set separation;
@@ -164,7 +166,6 @@ private:
             return storage.capacity() * sizeof(double);
         }
     };
-
     struct ApplyWorkspace {
         std::size_t level_stride = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
@@ -179,15 +180,19 @@ private:
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
+        // Per-thread tiled column-physics buffers (sized for tile_nthreads workers)
+        std::vector<double> A_p, DA_p, sigdot_p_tb, omega_p;
+        int tile_nthreads = 0;
         bool allocated = false;
     };
     mutable ApplyWorkspace ws_;
 
-    void ensure_apply_workspace() const;
+    void ensure_apply_workspace(int nthreads) const;
     void pack_basic_state();
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;
+    void swap_state(LinearOperator& other) noexcept;
 };
 
 }  // namespace openlbm
