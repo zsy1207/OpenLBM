@@ -10,14 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from openlbm.core import find_library
+import openlbm
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _resolve_library_path() -> Path:
-    return find_library().resolve()
+    return openlbm.find_library().resolve()
 
 
 def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:

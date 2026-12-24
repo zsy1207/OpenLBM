@@ -152,14 +152,23 @@ jobs:
           unset PYTHONPATH
           cd "$SMOKE_DIR"
           "$VENV_BIN/python" -c "
-          import numpy as np, openlbm
-          assert openlbm.__version__ == '0.1.0'
+          import importlib.metadata, numpy as np, openlbm
+          metadata_version = importlib.metadata.version('openlbm')
+          python_version = openlbm.__version__
           with openlbm.DryLBM(truncation=7, nlev=5) as m:
+              native_version = m.version
+              assert metadata_version == python_version == native_version, (
+                  metadata_version, python_version, native_version
+              )
               q = np.zeros((m.nlev, m.nlat, m.nlon))
               q[2] = 1e-5 * np.exp(-0.5 * (m.lat[:, None] / 15.0) ** 2)
               res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)
               assert res['info'].converged
-          print('Clean-install wheel smoke test passed:', openlbm.__version__)
+          print('Clean-install wheel smoke test passed:', {
+              'metadata': metadata_version,
+              'python': python_version,
+              'native': native_version,
+          })
           "
           "$VENV_BIN/openlbm" --help
           "$VENV_BIN/openlbm" info -T 7 -L 5
