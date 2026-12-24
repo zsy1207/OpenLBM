@@ -95,15 +95,12 @@ private:
     // Non-singular gauge damping rate for n=0 mode of pi (and safe fallback for vor/div n=0)
     double pi0_damping_ = 1e-6;
 
-    // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
-    // used by apply_linear_gw and solve_imex_step.
-    int gw_dim_ = 0;  // 2 * nlev + 1
-    std::vector<double> gw_mat_;      // [(T + 1) * gw_dim * gw_dim]
-
-    // Cached LU factorization for (I - alpha * M_n) in solve_imex_step
+    // Cached K x K divergence Schur-complement LU factorization for (I - alpha * M_n)
+    // across n = 1..T in solve_imex_step (n = 0 is purely diagonal).
+    mutable bool imex_lu_valid_ = false;
     mutable double cached_alpha_ = -1.0;
-    mutable std::vector<double> imex_lu_;   // [(T + 1) * gw_dim * gw_dim]
-    mutable std::vector<int> imex_piv_;     // [(T + 1) * gw_dim]
+    mutable std::vector<double> imex_lu_;   // [T * K * K], indexed by (n - 1)
+    mutable std::vector<int> imex_piv_;     // [T * K], indexed by (n - 1)
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
     // For each complex mode cidx = (m, n) with n >= 1:
@@ -155,7 +152,22 @@ private:
     };
     mutable ApplyWorkspace ws_;
 
+    // Preallocated per-thread scratch workspace for batched n-outer linear GW & IMEX solves
+    static constexpr int kImexBatchTile = 64;
+    struct ImexWorkspace {
+        std::vector<double> buf_d;    // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_t;    // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_aux;  // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_pi;   // [nthreads * kImexBatchTile]
+        std::vector<double> inv_a_t;  // [nthreads * inv_a_t_stride]
+        std::vector<int> mode_idx;    // [nthreads * kImexBatchTile]
+        std::size_t inv_a_t_stride = 0;
+        int nthreads = 0;
+    };
+    mutable ImexWorkspace imex_ws_;
+
     void ensure_apply_workspace(int nthreads) const;
+    void ensure_imex_workspace(int nthreads) const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;
