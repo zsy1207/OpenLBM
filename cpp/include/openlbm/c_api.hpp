@@ -150,6 +150,28 @@ OPENLBM_API int openlbm_get_damping_profiles(
     double* newtonian_T
 );
 
+/**
+ * Populate experimental weak free-tropospheric linear damping profiles [s^-1]
+ * (piecewise-linear in timescale tau(sigma): 30 d free troposphere, 15/5/1 d PBL
+ * transition, 0.5-15 d stratospheric sponge) and biharmonic diffusion e-folding
+ * time (21600 s = 6 h) for a vertical grid of length nlev without modifying
+ * OpenLBMConfig layout. This is an experimental profile and does not claim
+ * equivalence with Watanabe & Kimoto (2000, QJRMS Appendix B).
+ * - nlev: number of vertical levels in [1, 4096] (openlbm::kMaxNlev).
+ * - sigma: optional length-nlev sigma levels in (0, 1); NULL uses default sigma levels.
+ * - rayleigh_vor, rayleigh_div, newtonian_T: optional length-nlev output buffers [s^-1].
+ * - hdiff_efold_sec: optional output pointer receiving 21600.0.
+ * Returns 0 on success, -1 on invalid arguments (leaving outputs unchanged).
+ */
+OPENLBM_API int openlbm_experimental_weak_ft_damping_profiles(
+    int nlev,
+    const double* sigma,
+    double* rayleigh_vor,
+    double* rayleigh_div,
+    double* newtonian_T,
+    double* hdiff_efold_sec
+);
+
 /* -------------------------------------------------------------------------
  * Basic state configuration
  * ------------------------------------------------------------------------- */

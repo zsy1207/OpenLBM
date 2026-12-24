@@ -39,7 +39,7 @@ def _touch_with_mtime(path: Path, mtime_ns: int) -> Path:
     return path
 
 
-def test_c_api_header_defines_openlbm_api_and_annotates_all_30_functions() -> None:
+def test_c_api_header_defines_openlbm_api_and_annotates_all_31_functions() -> None:
     export_text = EXPORT_HEADER.read_text(encoding="utf-8")
     assert "#ifndef OPENLBM_API" in export_text
     assert "OPENLBM_STATIC" in export_text
@@ -48,7 +48,6 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_30_functions() -> No
     assert '__attribute__((visibility("default")))' in export_text
     assert "OPENLBM_EXPORTS" in export_text
     assert "OPENLBM_BUILD_DLL" in export_text
-
     text = C_API_HEADER.read_text(encoding="utf-8")
     assert '#include "openlbm/export.hpp"' in text
 
@@ -64,7 +63,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_30_functions() -> No
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 32, f"Expected 32 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 33, f"Expected 33 C API declarations, found {len(all_decls)}: {all_decls}"
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )
