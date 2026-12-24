@@ -65,6 +65,10 @@ public:
     /**
      * Apply exact Coriolis-coupled block-tridiagonal spectral preconditioner z = M^{-1} r
      * for the matrix-free Krylov steady solver (L(x) = -f).
+     *
+     * Thread-safety: safe for concurrent calls from multiple host threads on the same
+     * const LinearOperator (each invocation leases an exclusive scratch workspace from
+     * an internal pool). Callers must not invoke set_basic_state() concurrently.
      */
     OPENLBM_API void apply_preconditioner(const double* r, double* z) const;
     OPENLBM_API void apply_preconditioner(const State& r, State& z) const;
@@ -96,8 +100,27 @@ public:
      */
     OPENLBM_API void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
-    /** Precomputed hyper-diffusion rate [s^-1] for total wavenumber n = 0..T. */
+    /**
+     * Precomputed scalar (temperature) hyper-diffusion rate [s^-1] for total
+     * wavenumber n = 0..T, using the unshifted power law
+     * rate_T * (n(n+1) / (T(T+1)))^p for n = 1..T (and 0 for n = 0).
+     */
     const std::vector<double>& hdiff_rate() const noexcept { return hdiff_rate_; }
+
+    /**
+     * Precomputed momentum (vorticity/divergence) hyper-diffusion rate [s^-1]
+     * for total wavenumber n = 0..T.
+     * - When cfg.hdiff_momentum_mode == 0 (SHIFTED, default): the n = 1
+     *   solid-body rotation eigenvalue (2/a^2)^p is subtracted, giving
+     *   rate_T * ((r_n^p - r_1^p) / (1 - r_1^p)) for n = 2..T when T >= 2, and
+     *   0 for n = 0, 1 (identically 0 for all modes in the T <= 1 limit), so
+     *   the horizontal hyper-diffusion contribution conserves global angular
+     *   momentum (other damping such as Rayleigh friction or external forcing
+     *   can still alter angular momentum).
+     * - When cfg.hdiff_momentum_mode == 1 (LEGACY): matches the v0.1 unshifted
+     *   scalar rate hdiff_rate()[n] for all n = 0..T (including n = 1 at T = 1).
+     */
+    const std::vector<double>& hdiff_rate_mom() const noexcept { return hdiff_rate_mom_; }
 
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
@@ -122,8 +145,10 @@ private:
     Config cfg_;
     const BasicState* bs_ = nullptr;
 
-    // Hyper-diffusion damping rate nu * (n(n+1)/a^2)^p for n = 0..T [s^-1]
+    // Scalar hyper-diffusion damping rate nu * (n(n+1)/a^2)^p for n = 0..T [s^-1]
     std::vector<double> hdiff_rate_;
+    // Momentum (vor/div) hyper-diffusion rate with n=1 solid-body rotation eigenvalue subtracted [s^-1]
+    std::vector<double> hdiff_rate_mom_;
 
     // Linearized static-stability + adiabatic conversion matrix C_gw [nlev x nlev]
     // in user level order: (dT/dt)_gw = C_gw * D
@@ -195,17 +220,17 @@ private:
     std::vector<cfloat> p2_seam_up_;  // S_12 seam blocks (g == 0) coupling n > n_schur_ -> n <= n_schur_
 
     // Zonal-mean advection + beta* block preconditioner for non-resting basic states (m >= 1):
-    // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores LU of Nm x Nm complex matrices
-    // L_vor(m, k) and L_T(m, k).
+    // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores float32 LU of Nm x Nm complex matrices
+    // L_vor(m, k) and L_T(m, k) (factored in double with subnormals flushed before narrowing).
     bool use_zonal_adv_precond_ = false;
-    std::vector<std::size_t> zonal_mat_offset_;  // length T + 2 (in units of cdouble, per m)
+    std::vector<std::size_t> zonal_mat_offset_;  // length T + 2 (in units of cfloat/float, per m)
     std::vector<std::size_t> zonal_piv_offset_;  // length T + 2 (in units of int, per m)
-    std::vector<cdouble> Lvor_lu_;
+    std::vector<cfloat> Lvor_lu_;
     std::vector<int> Lvor_piv_;
-    std::vector<cdouble> LT_lu_;
+    std::vector<cfloat> LT_lu_;
     std::vector<int> LT_piv_;
     // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
-    std::vector<double> CTv_im_;
+    std::vector<float> CTv_im_;
 
     // Exact (D, pi) Schur-complement LU in complex<float> for planetary/synoptic modes
     // 1 <= m <= n <= n_schur_ (captures full non-diagonal L_vor^{-1}, L_T^{-1},
@@ -249,13 +274,14 @@ private:
         std::size_t level_stride = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
+        PaddedBuffer Fu, Fv, T_flux_x, T_flux_y;
         // Cached padded 3D basic-state buffers (re-packed on set_basic_state()).
-        // Adds (8 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
-        // non-rest working set (e.g. +712,288 B at T21L5, +2,727,520 B at T42L5), all
+        // Adds (7 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
+        // non-rest working set (T - T0[k] is computed inline, so bs_T_anom is omitted), all
         // accounted for in LinearOperator::memory_bytes().
         PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
-        PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
+        PaddedBuffer bs_T, bs_omega_over_p, bs_sigdot_half_tb;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
@@ -265,6 +291,33 @@ private:
         bool allocated = false;
     };
     mutable ApplyWorkspace ws_;
+
+    // Reusable per-invocation scratch workspaces for apply_preconditioner().
+    // Each call leases an exclusive PrecondWorkspace from precond_ws_pool_ so concurrent
+    // host threads/teams never alias scratch buffers, while steady-state calls perform zero
+    // heap allocations inside #pragma omp parallel.
+    struct PrecondThreadWorkspace {
+        std::vector<cdouble> y_chain;
+        std::vector<cdouble> tmp_x;
+        std::vector<cdouble> rhs;
+        std::vector<int> n_list;
+        std::vector<cfloat> p2_y;
+        std::vector<cfloat> p2_rhs;
+        std::vector<cfloat> p2_tmp;
+        std::vector<cfloat> p2_seam;
+        std::vector<cdouble> v0;
+        std::vector<cdouble> t0;
+        std::vector<cdouble> z_tmp;
+        std::vector<cfloat> srhs;
+        std::vector<cfloat> stmp;
+    };
+    struct PrecondWorkspace {
+        std::vector<PrecondThreadWorkspace> threads;
+        bool allocated = false;
+        bool with_zonal = false;
+    };
+    mutable std::mutex precond_ws_pool_mutex_;
+    mutable std::vector<std::unique_ptr<PrecondWorkspace>> precond_ws_pool_;
 
     // Pooled per-team scratch workspaces for batched n-outer linear GW & IMEX solves.
     // Each host call leases an exclusive ImexWorkspace via ImexWorkspaceLease so
@@ -296,6 +349,9 @@ private:
     mutable std::vector<ImexWorkspace> imex_ws_pool_;
 
     void ensure_apply_workspace(int nthreads) const;
+    std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
+    void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
+    void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
     void pack_basic_state();
