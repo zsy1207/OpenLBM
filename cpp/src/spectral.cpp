@@ -124,6 +124,10 @@ SpectralTransform::ThreadScratch& SpectralTransform::get_scratch() const {
     return sc;
 }
 
+void SpectralTransform::reserve_thread_scratch() const {
+    (void)get_scratch();
+}
+
 SpectralTransform::SpectralTransform(const Grid& grid)
     : grid_(grid),
       T_(grid.T),

@@ -231,6 +231,7 @@ def test_two_handle_error_isolation_under_bookkeeping_alloc_failure(
 #include <new>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 std::atomic<bool> g_fail_alloc{false};
@@ -289,20 +290,25 @@ int main() {
     }
 
     // Inject allocation failure ONLY during error bookkeeping.
+    // Check each openlbm_last_error() snapshot before the next openlbm_last_error()
+    // call on the same thread (per the documented snapshot lifetime).
+    std::vector<double> out_b(static_cast<std::size_t>(openlbm_get_state_size(b)), 0.0);
     g_fail_alloc.store(true, std::memory_order_release);
 
     const int rc_a = openlbm_apply_operator(a, nullptr, nullptr);
-    const char* err_a_1 = openlbm_last_error(a);
-    const char* err_b_1 = openlbm_last_error(b);
+    const bool a_1_ok = (std::strcmp(openlbm_last_error(a), "null pointer") == 0);
+    const bool b_1_ok = (std::strcmp(openlbm_last_error(b), "") == 0);
 
-    const int rc_b = openlbm_apply_operator(b, nullptr, nullptr);
-    const char* err_a_2 = openlbm_last_error(a);
-    const char* err_b_2 = openlbm_last_error(b);
+    // Trigger a distinct fallback error on B ("std::bad_alloc" from integrate_spec
+    // invalid_argument construction under OOM) to prove A's error is not overwritten.
+    const int rc_b = openlbm_integrate_spec(b, nullptr, nullptr, -1.0, 1, 0, out_b.data(), nullptr);
+    const bool a_2_ok = (std::strcmp(openlbm_last_error(a), "null pointer") == 0);
+    const bool b_2_ok = (std::strstr(openlbm_last_error(b), "bad_alloc") != nullptr);
 
     // Clear A without allocating; B must remain intact.
     const int rc_clear_a = openlbm_get_grid(a, nullptr, nullptr, nullptr, nullptr);
-    const char* err_a_3 = openlbm_last_error(a);
-    const char* err_b_3 = openlbm_last_error(b);
+    const bool a_3_ok = (std::strcmp(openlbm_last_error(a), "") == 0);
+    const bool b_3_ok = (std::strstr(openlbm_last_error(b), "bad_alloc") != nullptr);
 
     // Re-trigger error on A on the main thread, then verify a second thread
     // recording an allocation-free fallback error on A is isolated per caller.
@@ -331,14 +337,14 @@ int main() {
     bool ok = true;
     ok &= require(failures > 0, "allocation failure was actually injected");
     ok &= require(rc_a == -1, "apply_operator(A, null, null) returns -1");
-    ok &= require(std::strcmp(err_a_1, "null pointer") == 0, "after A, last_error(A) == 'null pointer'");
-    ok &= require(std::strcmp(err_b_1, "") == 0, "after A, last_error(B) == ''");
-    ok &= require(rc_b == -1, "apply_operator(B, null, null) returns -1");
-    ok &= require(std::strcmp(err_a_2, "null pointer") == 0, "after B, last_error(A) retains 'null pointer'");
-    ok &= require(std::strcmp(err_b_2, "null pointer") == 0, "after B, last_error(B) == 'null pointer'");
+    ok &= require(a_1_ok, "after A, last_error(A) == 'null pointer'");
+    ok &= require(b_1_ok, "after A, last_error(B) == ''");
+    ok &= require(rc_b == -1, "integrate_spec(B, dt=-1) returns -1");
+    ok &= require(a_2_ok, "after B, last_error(A) retains 'null pointer'");
+    ok &= require(b_2_ok, "after B, last_error(B) reports distinct error ('bad_alloc')");
     ok &= require(rc_clear_a == 0, "openlbm_get_grid(A) succeeds");
-    ok &= require(std::strcmp(err_a_3, "") == 0, "after clearing A, last_error(A) == ''");
-    ok &= require(std::strcmp(err_b_3, "null pointer") == 0, "after clearing A, last_error(B) retains 'null pointer'");
+    ok &= require(a_3_ok, "after clearing A, last_error(A) == ''");
+    ok &= require(b_3_ok, "after clearing A, last_error(B) retains its error");
     ok &= require(rc_a_again == -1, "second apply_operator(A, null, null) returns -1");
     ok &= require(worker_ok, "worker thread fallback error is isolated on handle A");
     ok &= require(std::strcmp(err_a_after_worker, "null pointer") == 0, "clearing A on worker preserves main thread's error on A");
@@ -370,6 +376,191 @@ int main() {
     run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env, check=False)
     assert run.returncode == 0, (
         f"Two-handle OOM fallback regression failed (rc={run.returncode})\n"
+        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="C++ operator new interposition test requires Linux")
+def test_fallback_error_snapshot_lifetime_under_slot_pressure(tmp_path: pathlib.Path) -> None:
+    """Returned openlbm_last_error() pointer stays stable under >16-thread fallback slot eviction."""
+    cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    if cxx is None:
+        pytest.skip("No C++ compiler found on PATH")
+
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    include_dir = repo_root / "cpp" / "include"
+    lib_path = find_library().resolve()
+
+    cpp_src = tmp_path / "fallback_snapshot_pressure_test.cpp"
+    exe_path = tmp_path / "fallback_snapshot_pressure_test"
+    cpp_src.write_text(
+        r"""
+#include "openlbm/c_api.hpp"
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <thread>
+#include <vector>
+
+namespace {
+thread_local bool t_fail_alloc = false;
+std::atomic<int> g_alloc_failures{0};
+}  // namespace
+
+void* operator new(std::size_t sz) {
+    if (t_fail_alloc) {
+        g_alloc_failures.fetch_add(1, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
+    void* p = std::malloc(sz == 0 ? 1 : sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void* operator new[](std::size_t sz) {
+    return ::operator new(sz);
+}
+
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
+
+void operator delete[](void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete[](void* p, std::size_t) noexcept {
+    std::free(p);
+}
+
+static bool require(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        return false;
+    }
+    return true;
+}
+
+int main() {
+    OpenLBMConfig cfg;
+    openlbm_default_config(&cfg, 5, 3);
+    cfg.num_threads = 1;
+
+    OpenLBMHandle* h = openlbm_create(&cfg);
+    if (!require(h != nullptr, "create handle")) {
+        return 1;
+    }
+    const int state_size = openlbm_get_state_size(h);
+
+    // 1. Owner thread records a fallback error ("null pointer") and obtains a snapshot.
+    t_fail_alloc = true;
+    const int rc_owner = openlbm_apply_operator(h, nullptr, nullptr);
+    const char* owner_snap = openlbm_last_error(h);
+    t_fail_alloc = false;
+
+    bool ok = true;
+    ok &= require(rc_owner == -1, "owner apply_operator(null, null) fails");
+    ok &= require(std::strcmp(owner_snap, "null pointer") == 0, "initial owner snapshot == 'null pointer'");
+
+    // 2. Spawn 24 (> 16 kFallbackSlots) worker threads that concurrently trigger a DIFFERENT
+    //    fallback error ("std::bad_alloc") on the same handle, evicting and overwriting all
+    //    16 fallback slots (including the owner's slot) while the owner keeps reading owner_snap.
+    constexpr int kWorkers = 24;
+    std::vector<std::vector<double>> worker_outs(
+        kWorkers, std::vector<double>(static_cast<std::size_t>(state_size), 0.0)
+    );
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> workers_done{0};
+    std::atomic<int> worker_failures{0};
+
+    std::vector<std::thread> threads;
+    threads.reserve(kWorkers);
+    for (int i = 0; i < kWorkers; ++i) {
+        threads.emplace_back([&, i]() {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            t_fail_alloc = true;
+            const int rc = openlbm_integrate_spec(
+                h, nullptr, nullptr, -1.0, 1, 0, worker_outs[static_cast<std::size_t>(i)].data(), nullptr
+            );
+            const char* w_snap = openlbm_last_error(h);
+            const bool w_ok = (rc == -1) && (std::strstr(w_snap, "bad_alloc") != nullptr);
+            // Re-read w_snap after a brief yield while sibling workers continue evicting slots.
+            std::this_thread::yield();
+            const bool w_stable = (std::strstr(w_snap, "bad_alloc") != nullptr);
+            t_fail_alloc = false;
+            if (!w_ok || !w_stable) {
+                worker_failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            workers_done.fetch_add(1, std::memory_order_release);
+        });
+    }
+
+    while (ready.load(std::memory_order_acquire) < kWorkers) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+
+    // Owner continuously reads its previously returned pointer while workers evict all slots.
+    bool snap_intact_during_eviction = true;
+    while (workers_done.load(std::memory_order_acquire) < kWorkers) {
+        if (std::strcmp(owner_snap, "null pointer") != 0) {
+            snap_intact_during_eviction = false;
+        }
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    // 3. Even after all 24 workers have finished and evicted the owner's fallback slot,
+    //    the previously returned owner_snap must remain unchanged until the next
+    //    openlbm_last_error() call on the owner thread.
+    ok &= require(g_alloc_failures.load(std::memory_order_relaxed) > kWorkers, "fallback allocations were injected");
+    ok &= require(worker_failures.load(std::memory_order_relaxed) == 0, "all workers saw stable fallback snapshots");
+    ok &= require(snap_intact_during_eviction, "owner_snap stayed 'null pointer' during concurrent slot eviction");
+    ok &= require(std::strcmp(owner_snap, "null pointer") == 0, "owner_snap still == 'null pointer' after eviction");
+
+    // 4. Calling openlbm_last_error(h) again on the owner thread confirms its slot was
+    //    indeed evicted from ErrorTable::fallback_slots under >16-thread pressure.
+    const char* after_eviction = openlbm_last_error(h);
+    ok &= require(std::strcmp(after_eviction, "") == 0, "re-querying after >16-thread eviction returns ''");
+
+    openlbm_destroy(h);
+    return ok ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        f"-I{include_dir}",
+        str(cpp_src),
+        str(lib_path),
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-pthread",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
+
+    env = os.environ.copy()
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env, check=False)
+    assert run.returncode == 0, (
+        f"Fallback snapshot slot-pressure test failed (rc={run.returncode})\n"
         f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
     )
 

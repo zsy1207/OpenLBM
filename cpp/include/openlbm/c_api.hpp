@@ -3,19 +3,7 @@
 
 #include <stddef.h>
 
-#ifndef OPENLBM_API
-#  if defined(_WIN32) || defined(__CYGWIN__)
-#    if defined(OPENLBM_EXPORTS) || defined(OPENLBM_BUILD_DLL)
-#      define OPENLBM_API __declspec(dllexport)
-#    else
-#      define OPENLBM_API __declspec(dllimport)
-#    endif
-#  elif defined(__GNUC__) || defined(__clang__)
-#    define OPENLBM_API __attribute__((visibility("default")))
-#  else
-#    define OPENLBM_API
-#  endif
-#endif
+#include "openlbm/export.hpp"
 
 #ifdef __cplusplus
 extern "C" {
@@ -94,11 +82,19 @@ OPENLBM_API void openlbm_destroy(OpenLBMHandle* handle);
 
 /**
  * Return last error message for this handle on the calling thread (empty string if none).
- * Errors are isolated per handle and per calling thread. If error bookkeeping cannot
- * allocate under out-of-memory conditions, each handle falls back to a preallocated
- * fixed-capacity no-throw table (16 caller-thread slots of up to 255 bytes each, with
- * least-recently-used slot eviction if more than 16 threads simultaneously hold
- * allocation-free fallback errors on the same handle).
+ * Errors are isolated per handle and per calling thread. The returned pointer is valid
+ * on the calling thread until the next openlbm_last_error() call on the calling thread,
+ * the next OpenLBM API call on this handle from the calling thread, or openlbm_destroy()
+ * on this handle; copy the string if it must outlive those calls.
+ *
+ * If error bookkeeping cannot allocate under out-of-memory conditions, each handle falls
+ * back to a preallocated fixed-capacity no-throw table (16 caller-thread slots of up to
+ * 255 bytes each, with least-recently-used slot eviction if more than 16 threads
+ * simultaneously hold allocation-free fallback errors on the same handle). In fallback
+ * mode, openlbm_last_error() copies the matching slot into a calling-thread-local
+ * snapshot buffer before releasing the handle mutex, so subsequent slot eviction by
+ * other threads cannot overwrite or race with a previously returned pointer.
+ *
  * When handle is NULL, returns the thread-local error from the most recent
  * failed openlbm_create() call on the calling thread, or "null handle" if none.
  */
