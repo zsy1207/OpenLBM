@@ -17,7 +17,7 @@ CXXFLAGS := -std=c++20 -O3 $(ARCH_FLAGS) -fopenmp -fPIC -Wall -Wextra \
             -Icpp/include
 LDFLAGS  := -shared -fopenmp
 
-BUILD_DIR := build
+BUILD_DIR ?= build
 TARGET    := $(BUILD_DIR)/libopenlbm.so
 
 SRCS := cpp/src/grid.cpp \

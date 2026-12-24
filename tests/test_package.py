@@ -251,3 +251,138 @@ def test_non_editable_install_bundles_library(tmp_path) -> None:
         f"Isolated import/DryLBM check failed:\nSTDOUT:\n{verify_proc.stdout}\nSTDERR:\n{verify_proc.stderr}"
     )
 
+
+def test_wheel_build_isolates_native_dir_and_honors_arch_flags(tmp_path) -> None:
+    """Verify wheel builds ignore local `make` output, default to portable CPU baseline, and recompile on ARCH_FLAGS change."""
+    import hashlib
+    import importlib.util
+    import os
+    import platform
+    import shutil
+    import subprocess
+    import sys
+    import zipfile
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    for filename in ("Makefile", "setup.py", "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE"):
+        shutil.copy2(repo_root / filename, checkout / filename)
+    for dirname in ("cpp", "python"):
+        shutil.copytree(
+            repo_root / dirname,
+            checkout / dirname,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.o", "*.so"),
+        )
+
+    # 1. Perform a local `make` build (defaults to native CPU flags in checkout/build/libopenlbm.so).
+    base_env = {k: v for k, v in os.environ.items() if k != "ARCH_FLAGS"}
+    make_proc = subprocess.run(
+        ["make"],
+        cwd=str(checkout),
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert make_proc.returncode == 0, f"Local make failed:\n{make_proc.stdout}\n{make_proc.stderr}"
+    local_lib = checkout / "build" / "libopenlbm.so"
+    assert local_lib.is_file()
+    local_mtime_ns = local_lib.stat().st_mtime_ns
+    local_sha256 = hashlib.sha256(local_lib.read_bytes()).hexdigest()
+
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        expected_baseline = "-march=x86-64"
+        native_flag = "-march=native"
+    elif machine in ("aarch64", "arm64"):
+        expected_baseline = "-march=armv8-a"
+        native_flag = "-mcpu=native"
+    else:
+        expected_baseline = "-mtune=generic"
+        native_flag = "-march=native"
+
+    assert native_flag in make_proc.stdout, (
+        f"Expected local make to use {native_flag}, got:\n{make_proc.stdout}"
+    )
+
+    def _build_wheel(outdir: Path, env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], Path]:
+        outdir.mkdir(parents=True, exist_ok=True)
+        if importlib.util.find_spec("build") is not None:
+            cmd = [
+                sys.executable,
+                "-m",
+                "build",
+                "--wheel",
+                "--no-isolation",
+                "--outdir",
+                str(outdir),
+                str(checkout),
+            ]
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "pip",
+                "wheel",
+                "--no-deps",
+                "-v",
+                "-w",
+                str(outdir),
+                str(checkout),
+            ]
+            if importlib.util.find_spec("setuptools") is not None:
+                cmd.insert(4, "--no-build-isolation")
+        proc = subprocess.run(cmd, cwd=str(checkout), env=env, capture_output=True, text=True)
+        assert proc.returncode == 0, (
+            f"Wheel build failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+        wheels = list(outdir.glob("openlbm-*.whl"))
+        assert len(wheels) == 1, f"Expected 1 wheel in {outdir}, found {wheels}"
+        return proc, wheels[0]
+
+    # 2. Build a wheel without ARCH_FLAGS: must recompile with the documented portable CPU baseline
+    #    rather than reusing the local `make` native binary.
+    baseline_proc, baseline_whl = _build_wheel(tmp_path / "dist_baseline", base_env)
+    baseline_log = baseline_proc.stdout + "\n" + baseline_proc.stderr
+    assert "Nothing to be done for 'all'" not in baseline_log, (
+        f"Wheel build reused stale local make output:\n{baseline_log}"
+    )
+    assert expected_baseline in baseline_log, (
+        f"Expected baseline flag {expected_baseline!r} in wheel build log:\n{baseline_log}"
+    )
+    assert native_flag not in baseline_log, (
+        f"Default wheel build unexpectedly used {native_flag!r}:\n{baseline_log}"
+    )
+    assert local_lib.stat().st_mtime_ns == local_mtime_ns
+    assert hashlib.sha256(local_lib.read_bytes()).hexdigest() == local_sha256
+
+    with zipfile.ZipFile(baseline_whl) as zf:
+        assert "openlbm/libopenlbm.so" in zf.namelist()
+        baseline_lib_bytes = zf.read("openlbm/libopenlbm.so")
+
+    # 3. Build another wheel with an explicit ARCH_FLAGS override: must recompile fresh into a
+    #    distinct isolated output directory and bundle the newly compiled binary.
+    override_flags = f"{expected_baseline} -O2"
+    override_env = dict(base_env)
+    override_env["ARCH_FLAGS"] = override_flags
+    override_proc, override_whl = _build_wheel(tmp_path / "dist_override", override_env)
+    override_log = override_proc.stdout + "\n" + override_proc.stderr
+    assert "Nothing to be done for 'all'" not in override_log, (
+        f"Wheel build with changed ARCH_FLAGS reused previous build:\n{override_log}"
+    )
+    assert override_flags in override_log, (
+        f"Expected override flags {override_flags!r} in wheel build log:\n{override_log}"
+    )
+
+    with zipfile.ZipFile(override_whl) as zf:
+        assert "openlbm/libopenlbm.so" in zf.namelist()
+        override_lib_bytes = zf.read("openlbm/libopenlbm.so")
+
+    assert override_lib_bytes != baseline_lib_bytes, (
+        "Expected wheel built with overridden ARCH_FLAGS to contain a freshly recompiled binary"
+    )
+    assert local_lib.stat().st_mtime_ns == local_mtime_ns
+
+
