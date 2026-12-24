@@ -175,6 +175,89 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
     assert "All C++ API compatibility tests passed." in run.stdout
 
 
+def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
+    """Verify a C++ caller compiled against the pre-PR #36 solver.hpp links and runs against
+    libopenlbm."""
+    expected_msg = "All C++ old-header ABI compatibility tests passed."
+    prebuilt = _find_ctest_binary("cpp_solver_old_header_abi_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt C++ old-header ABI test failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert expected_msg in run.stdout
+
+        prebuilt_static = _find_ctest_binary("cpp_solver_old_header_abi_test_static")
+        if prebuilt_static is not None:
+            run_static = _run_cpp_binary(prebuilt_static)
+            assert run_static.returncode == 0, (
+                f"Prebuilt static C++ old-header ABI test failed ({prebuilt_static}):\n"
+                f"stderr:\n{run_static.stderr}\n"
+                f"stdout:\n{run_static.stdout}"
+            )
+            assert expected_msg in run_static.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake("cpp_solver_old_header_abi_test", tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built C++ old-header ABI test failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert expected_msg in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake("cpp_solver_old_header_abi_test", tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, (
+                f"CMake-built C++ old-header ABI test failed:\n{run.stdout}\n{run.stderr}"
+            )
+            assert expected_msg in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_src = REPO_ROOT / "tests" / "cpp_solver_old_header_abi_test.cpp"
+    exe_path = tmp_path / "cpp_solver_old_header_abi_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile old-header C++ ABI test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"Old-header C++ ABI test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+    )
+    assert expected_msg in run.stdout
+
+
 def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
     """Verify v0.1 OpenLBMSolveInfo* and extended OpenLBMSolveInfoEx* C++ solver entry points."""
     prebuilt = _find_ctest_binary("cpp_solver_compat_test")
@@ -1270,15 +1353,14 @@ int main() {
     const std::size_t zonal_per_thread_bytes =
         rest_per_thread_bytes
         + (2 * max_len * B_sz + 6 * B_sz) * 8
-        + (2 * K_sz * max_nm + max_nm) * 16
+        + (2 * K_sz * max_nm + max_nm + B_sz * n_schur) * 16
         + (2 * B_sz * n_schur) * 8;
 
     // Resting: 1 threads vector + 2 * 4 per-thread vectors = 9 allocations
     verify_growth_failure_recovery(grid, op, bs_rest, f, 9, rest_per_thread_bytes);
 
-    // Zonal-jet: 1 threads vector + 2 * 13 per-thread vectors
-    // (incl. p2_y/p2_rhs/p2_tmp/p2_seam) = 27 allocations
-    verify_growth_failure_recovery(grid, op, bs_zonal, f, 27, zonal_per_thread_bytes);
+    // Zonal-jet: 1 threads vector + 2 * 14 per-thread vectors (incl. p2_*, srhs_d) = 29 allocs
+    verify_growth_failure_recovery(grid, op, bs_zonal, f, 29, zonal_per_thread_bytes);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";

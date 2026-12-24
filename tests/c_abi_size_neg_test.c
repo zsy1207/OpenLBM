@@ -191,7 +191,8 @@ int main(void) {
         goto cleanup;
     }
 
-    /* 6. Invalid struct_size (0 and < sizeof(size_t)) rejected on all four *_ex entry points */
+    /* 6. Invalid struct_size (0 and < sizeof(size_t)) rejected on all *_ex and *_with_norm entry
+     * points */
     const size_t bad_sizes[2] = {0, sizeof(size_t) - 1};
     for (size_t bi = 0; bi < 2; ++bi) {
         OpenLBMSolveInfoEx bad;
@@ -202,11 +203,88 @@ int main(void) {
             openlbm_solve_steady_grid_ex(h, NULL, NULL, f_T, NULL, 1, 1e-8, 100, 30,
                                          OPENLBM_SOLVER_GMRES, NULL, NULL, NULL, NULL, out_T,
                                          out_ps, &bad) != -1 ||
+            openlbm_solve_steady_spec_with_norm(h, f_spec, x_spec, 1e-8, 100, 30,
+                                                OPENLBM_SOLVER_GMRES, OPENLBM_NORM_ENERGY_SCALED,
+                                                &bad) != -1 ||
+            openlbm_solve_steady_grid_with_norm(h, NULL, NULL, f_T, NULL, 1, 1e-8, 100, 30,
+                                                OPENLBM_SOLVER_GMRES, OPENLBM_NORM_ENERGY_SCALED,
+                                                NULL, NULL, NULL, NULL, out_T, out_ps, &bad,
+                                                NULL) != -1 ||
             openlbm_integrate_spec_ex(h, NULL, f_spec, 1800.0, 2, OPENLBM_SCHEME_RK4, x_spec,
                                       &bad) != -1 ||
             openlbm_integrate_grid_ex(h, NULL, NULL, f_T, NULL, 1, 1800.0, 2, OPENLBM_SCHEME_RK4,
                                       NULL, NULL, NULL, NULL, out_T, out_ps, &bad) != -1) {
             fprintf(stderr, "FAIL: invalid struct_size=%zu should return -1\n", bad_sizes[bi]);
+            rc = 1;
+            goto cleanup;
+        }
+    }
+
+    /* 7. struct_size negotiation on openlbm_solve_steady_{spec,grid}_with_norm (energy_scaled &
+     * unscaled) */
+    for (int norm_mode = OPENLBM_NORM_ENERGY_SCALED; norm_mode <= OPENLBM_NORM_UNSCALED;
+         ++norm_mode) {
+        OpenLBMSolveInfoEx norm_ex;
+        memset(&norm_ex, 0xCC, sizeof(norm_ex));
+        norm_ex.struct_size = sizeof(norm_ex);
+        if (openlbm_solve_steady_spec_with_norm(h, f_spec, x_spec, 1e-8, 100, 30,
+                                                OPENLBM_SOLVER_GMRES, norm_mode, &norm_ex) != 0 ||
+            norm_ex.struct_size != sizeof(OpenLBMSolveInfoEx) || norm_ex.converged != 0 ||
+            fabs(norm_ex.rel_residual - 1.0) > 1e-12 || norm_ex.pinned_converged != 1 ||
+            norm_ex.pinned_rel_residual > 1e-12) {
+            fprintf(stderr,
+                    "FAIL: openlbm_solve_steady_spec_with_norm unexpected info for norm=%d\n",
+                    norm_mode);
+            rc = 1;
+            goto cleanup;
+        }
+        if (openlbm_solve_steady_spec_with_norm(h, f_spec, x_spec, 1e-8, 100, 30,
+                                                OPENLBM_SOLVER_GMRES, norm_mode, NULL) != 0 ||
+            openlbm_solve_steady_grid_with_norm(h, NULL, NULL, f_T, NULL, 1, 1e-8, 100, 30,
+                                                OPENLBM_SOLVER_GMRES, norm_mode, NULL, NULL, NULL,
+                                                NULL, out_T, out_ps, NULL, NULL) != 0) {
+            fprintf(stderr, "FAIL: NULL info_ex failed on *_with_norm for norm=%d\n", norm_mode);
+            rc = 1;
+            goto cleanup;
+        }
+    }
+
+    GuardedSmallInfoEx small_norm;
+    memset(&small_norm, 0, sizeof(small_norm));
+    small_norm.info.struct_size = sizeof(SmallInfoEx);
+    for (size_t i = 0; i < 4; ++i)
+        small_norm.guard_after[i] = CANARY;
+    if (openlbm_solve_steady_spec_with_norm(h, f_spec, x_spec, 1e-8, 100, 30,
+                                            OPENLBM_SOLVER_BICGSTAB, OPENLBM_NORM_ENERGY_SCALED,
+                                            (OpenLBMSolveInfoEx*)&small_norm.info) != 0) {
+        fprintf(stderr, "FAIL: smaller openlbm_solve_steady_spec_with_norm failed\n");
+        rc = 1;
+        goto cleanup;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        if (small_norm.guard_after[i] != CANARY) {
+            fprintf(stderr, "FAIL: smaller *_with_norm overflowed guard_after[%zu]\n", i);
+            rc = 1;
+            goto cleanup;
+        }
+    }
+
+    LargerInfoEx larger_norm;
+    memset(&larger_norm, 0xFF, sizeof(larger_norm));
+    larger_norm.base.struct_size = sizeof(LargerInfoEx);
+    if (openlbm_solve_steady_grid_with_norm(h, NULL, NULL, f_T, NULL, 1, 1e-8, 100, 30,
+                                            OPENLBM_SOLVER_GMRES, OPENLBM_NORM_ENERGY_SCALED, NULL,
+                                            NULL, NULL, NULL, out_T, out_ps, &larger_norm.base,
+                                            NULL) != 0 ||
+        larger_norm.base.struct_size != sizeof(OpenLBMSolveInfoEx) ||
+        larger_norm.base.converged != 1 || larger_norm.base.pinned_converged != 1) {
+        fprintf(stderr, "FAIL: larger openlbm_solve_steady_grid_with_norm failed\n");
+        rc = 1;
+        goto cleanup;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        if (larger_norm.future_fields[i] != 0) {
+            fprintf(stderr, "FAIL: larger *_with_norm did not zero future_fields[%zu]\n", i);
             rc = 1;
             goto cleanup;
         }

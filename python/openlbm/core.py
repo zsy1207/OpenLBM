@@ -20,6 +20,13 @@ class SolverType(IntEnum):
     BICGSTAB = 1
 
 
+class ResidualNorm(IntEnum):
+    """Convergence residual norm used to gate steady-state solves against ``tol``."""
+
+    ENERGY_SCALED = 0
+    UNSCALED = 1
+
+
 class TimeScheme(IntEnum):
     """Time-integration scheme selection for dx/dt = L(x) + f."""
 
@@ -136,6 +143,25 @@ class OpenLBMSolveInfoEx(ctypes.Structure):
         ("pinned_converged", ctypes.c_int),
         ("pinned_rel_residual", ctypes.c_double),
         ("pinned_abs_residual", ctypes.c_double),
+    ]
+
+
+class OpenLBMResidualDiagnostics(ctypes.Structure):
+    """C ABI mirror of ``struct OpenLBMResidualDiagnostics`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("rel_scaled", ctypes.c_double),
+        ("abs_scaled", ctypes.c_double),
+        ("rel_unscaled", ctypes.c_double),
+        ("abs_unscaled", ctypes.c_double),
+        ("rel_scaled_vor", ctypes.c_double),
+        ("rel_scaled_div", ctypes.c_double),
+        ("rel_scaled_T", ctypes.c_double),
+        ("rel_scaled_pi", ctypes.c_double),
+        ("abs_scaled_vor", ctypes.c_double),
+        ("abs_scaled_div", ctypes.c_double),
+        ("abs_scaled_T", ctypes.c_double),
+        ("abs_scaled_pi", ctypes.c_double),
     ]
 
 
@@ -269,6 +295,9 @@ class OpenLBMLib:
         self.has_hdiff_momentum_mode: bool = False
         self.has_solve_steady_spec_ex: bool = False
         self.has_solve_steady_grid_ex: bool = False
+        self.has_solve_steady_spec_with_norm: bool = False
+        self.has_solve_steady_grid_with_norm: bool = False
+        self.has_compute_residual_diagnostics: bool = False
         self.has_integrate_spec_ex: bool = False
         self.has_integrate_grid_ex: bool = False
         self.has_solve_info_ex: bool = False
@@ -327,6 +356,7 @@ class OpenLBMLib:
         cfg_v2_p = ctypes.POINTER(OpenLBMConfigV2)
         info_p = ctypes.POINTER(OpenLBMSolveInfo)
         info_ex_p = ctypes.POINTER(OpenLBMSolveInfoEx)
+        diag_p = ctypes.POINTER(OpenLBMResidualDiagnostics)
 
         # Lifecycle & metadata
         lib.openlbm_default_config.argtypes = [cfg_p, c_i, c_i]
@@ -434,6 +464,18 @@ class OpenLBMLib:
             c_i,
         )
 
+        self.has_solve_steady_spec_with_norm = self._bind_optional(
+            "openlbm_solve_steady_spec_with_norm",
+            [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, c_i, info_ex_p],
+            c_i,
+        )
+
+        self.has_compute_residual_diagnostics = self._bind_optional(
+            "openlbm_compute_residual_diagnostics",
+            [c_vp, c_dp, c_dp, diag_p],
+            c_i,
+        )
+
         lib.openlbm_solve_steady_grid.argtypes = [
             c_vp,
             c_dp,
@@ -475,6 +517,32 @@ class OpenLBMLib:
                 c_dp,
                 c_dp,
                 info_ex_p,
+            ],
+            c_i,
+        )
+
+        self.has_solve_steady_grid_with_norm = self._bind_optional(
+            "openlbm_solve_steady_grid_with_norm",
+            [
+                c_vp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_i,
+                c_d,
+                c_i,
+                c_i,
+                c_i,
+                c_i,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                info_ex_p,
+                diag_p,
             ],
             c_i,
         )

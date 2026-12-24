@@ -92,6 +92,26 @@ int main() {
     CHECK(info_ex.pinned_converged == 1);
     CHECK(info_ex.pinned_rel_residual <= 1e-12);
 
+    // Explicit energy-scaled norm overloads for *_ex entry points
+    info_ex = OpenLBMSolveInfoEx{};
+    openlbm::solve_gmres_ex(g, op, f_incompat.data(), x.data(), 1e-8, 200, 30, &info_ex,
+                            OPENLBM_NORM_ENERGY_SCALED);
+    CHECK(info_ex.struct_size == sizeof(OpenLBMSolveInfoEx));
+    CHECK(info_ex.converged == 0);
+    CHECK(std::abs(info_ex.rel_residual - 1.0) <= 1e-12);
+    CHECK(info_ex.abs_residual > 1e-6); // scaled by c_ref (~290 m/s) * 1e-8
+    CHECK(info_ex.pinned_converged == 1);
+    CHECK(info_ex.pinned_rel_residual <= 1e-12);
+
+    info_ex = OpenLBMSolveInfoEx{};
+    openlbm::solve_bicgstab_ex(g, op, f_compat.data(), x.data(), 1e-8, 200, &info_ex,
+                               OPENLBM_NORM_ENERGY_SCALED);
+    CHECK(info_ex.struct_size == sizeof(OpenLBMSolveInfoEx));
+    CHECK(info_ex.converged == 1);
+    CHECK(info_ex.pinned_converged == 1);
+    CHECK(info_ex.rel_residual <= 1e-8);
+    CHECK(info_ex.pinned_rel_residual <= 1e-8);
+
     info_ex = OpenLBMSolveInfoEx{};
     openlbm::integrate_time_ex(g, op, nullptr, f_compat.data(), 1800.0, 2,
                                OPENLBM_SCHEME_SEMI_IMPLICIT, x.data(), &info_ex);
