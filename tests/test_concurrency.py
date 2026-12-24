@@ -482,6 +482,7 @@ int main() {
     std::atomic<bool> go{false};
     std::atomic<int> workers_done{0};
     std::atomic<int> worker_failures{0};
+    std::atomic<int> workers_with_snap{0};
 
     std::vector<std::thread> threads;
     threads.reserve(kWorkers);
@@ -496,10 +497,19 @@ int main() {
                 h, nullptr, nullptr, -1.0, 1, 0, worker_outs[static_cast<std::size_t>(i)].data(), nullptr
             );
             const char* w_snap = openlbm_last_error(h);
-            const bool w_ok = (rc == -1) && (std::strstr(w_snap, "bad_alloc") != nullptr);
+            // Under 24-thread contention on 16 fallback slots, a worker's slot may already
+            // be evicted before it calls openlbm_last_error(h) (returning ""). When non-empty,
+            // it must contain "bad_alloc" and remain stable across subsequent slot evictions.
+            const bool w_non_empty = (w_snap[0] != '\0');
+            const bool w_ok = (rc == -1) && (!w_non_empty || std::strstr(w_snap, "bad_alloc") != nullptr);
+            char expected[256] = {};
+            if (w_non_empty) {
+                std::strncpy(expected, w_snap, sizeof(expected) - 1);
+                workers_with_snap.fetch_add(1, std::memory_order_relaxed);
+            }
             // Re-read w_snap after a brief yield while sibling workers continue evicting slots.
             std::this_thread::yield();
-            const bool w_stable = (std::strstr(w_snap, "bad_alloc") != nullptr);
+            const bool w_stable = !w_non_empty || (std::strcmp(w_snap, expected) == 0);
             t_fail_alloc = false;
             if (!w_ok || !w_stable) {
                 worker_failures.fetch_add(1, std::memory_order_relaxed);
@@ -529,6 +539,7 @@ int main() {
     //    openlbm_last_error() call on the owner thread.
     ok &= require(g_alloc_failures.load(std::memory_order_relaxed) > kWorkers, "fallback allocations were injected");
     ok &= require(worker_failures.load(std::memory_order_relaxed) == 0, "all workers saw stable fallback snapshots");
+    ok &= require(workers_with_snap.load(std::memory_order_relaxed) >= 1, "at least one worker captured a non-empty fallback snapshot");
     ok &= require(snap_intact_during_eviction, "owner_snap stayed 'null pointer' during concurrent slot eviction");
     ok &= require(std::strcmp(owner_snap, "null pointer") == 0, "owner_snap still == 'null pointer' after eviction");
 
@@ -1077,7 +1088,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
     caught = None
     try:
-        model.set_basic_state(u=u_jet)
+        model.set_basic_state(u=u_jet, warn_subtruncation=False)
     except RuntimeError as exc:
         caught = str(exc)
     finally:
@@ -1094,14 +1105,17 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     assert np.all(np.isfinite(sol_rest))
 
     # Subsequent set_basic_state and solve succeed cleanly.
-    model.set_basic_state(u=u_jet)
+    model.set_basic_state(u=u_jet, warn_subtruncation=False)
     y_jet = model.apply_operator(x)
     assert np.all(np.isfinite(y_jet))
 """
+    env = os.environ.copy()
+    env["MALLOC_ARENA_MAX"] = "1"
     proc = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert proc.returncode == 0, (
@@ -1173,10 +1187,39 @@ void* operator new[](std::size_t sz) {
     return ::operator new(sz);
 }
 
+void* operator new(std::size_t sz, std::align_val_t al) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) {
+        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    int cur = g_fail_countdown.load(std::memory_order_relaxed);
+    while (cur >= 0) {
+        if (g_fail_countdown.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+            if (cur == 0) {
+                throw std::bad_alloc();
+            }
+            break;
+        }
+    }
+    std::size_t align = static_cast<std::size_t>(al);
+    if (align < sizeof(void*)) align = sizeof(void*);
+    if (sz == 0) sz = align;
+    void* p = nullptr;
+    if (posix_memalign(&p, align, sz) != 0 || !p) throw std::bad_alloc();
+    return p;
+}
+
+void* operator new[](std::size_t sz, std::align_val_t al) {
+    return ::operator new(sz, al);
+}
+
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
 static bool require(bool cond, const char* msg) {
     if (!cond) {
