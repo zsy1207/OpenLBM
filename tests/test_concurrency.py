@@ -200,6 +200,84 @@ def test_per_handle_error_isolation_single_thread() -> None:
         assert last_err(model_b) == err_b
 
 
+def test_cross_thread_handle_destruction_and_worker_reuse() -> None:
+    """Destroying handles on the owner thread releases worker errors cleanly."""
+    rng = np.random.default_rng(23)
+
+    def last_err(m: DryLBM) -> str:
+        return m._lib.openlbm_last_error(m._handle).decode("utf-8")
+
+    # 1. Owner thread creates four tiny models; one long-lived worker records errors
+    #    on all four; owner destroys all four; worker is then reused on a new model.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker_pool:
+        models = [DryLBM(truncation=5, nlev=3, num_threads=1) for _ in range(4)]
+
+        def trigger_errors(handles: list[DryLBM]) -> list[str]:
+            msgs: list[str] = []
+            null_dbl = ctypes.POINTER(ctypes.c_double)()
+            for idx, m in enumerate(handles):
+                if idx % 2 == 0:
+                    with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
+                        m.integrate_spec(
+                            dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT
+                        )
+                else:
+                    rc = m._lib.openlbm_apply_operator(m._handle, null_dbl, null_dbl)
+                    assert rc != 0
+                msgs.append(last_err(m))
+            return msgs
+
+        worker_msgs = worker_pool.submit(trigger_errors, models).result()
+        assert len(worker_msgs) == 4
+        assert all(msg != "" for msg in worker_msgs)
+
+        # Owner thread saw no errors on its own thread
+        for m in models:
+            assert last_err(m) == ""
+
+        # Destroy all four handles on the owner thread (different from the worker)
+        for m in models:
+            m.close()
+
+        # Reuse the same long-lived worker on a fresh handle
+        with DryLBM(truncation=5, nlev=3, num_threads=1) as fresh:
+            x = rng.standard_normal(fresh.state_size)
+
+            def reuse_worker() -> None:
+                assert last_err(fresh) == ""
+                with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
+                    fresh.integrate_spec(
+                        dt=-5.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT
+                    )
+                assert "dt" in last_err(fresh)
+                y = fresh.apply_operator(x)
+                assert np.all(np.isfinite(y))
+                assert last_err(fresh) == ""
+
+            worker_pool.submit(reuse_worker).result()
+
+    # 2. Short-lived worker threads error on a long-lived handle and exit before
+    #    the owner thread continues using and destroying the handle.
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as shared:
+        x = rng.standard_normal(shared.state_size)
+
+        def short_lived_error() -> None:
+            with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
+                shared.integrate_spec(
+                    dt=-1.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT
+                )
+            assert "dt" in last_err(shared)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as temp_pool:
+            for fut in [temp_pool.submit(short_lived_error) for _ in range(4)]:
+                fut.result()
+
+        assert last_err(shared) == ""
+        y = shared.apply_operator(x)
+        assert np.all(np.isfinite(y))
+        assert last_err(shared) == ""
+
+
 def test_set_basic_state_invalidates_imex_cache() -> None:
     """Updating basic state clears cached IMEX LU factorizations cleanly."""
     rng = np.random.default_rng(99)

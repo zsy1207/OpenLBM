@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -20,8 +21,18 @@
 #include <omp.h>
 #endif
 
+namespace openlbm::detail {
+
+struct ErrorTable {
+    std::mutex mutex;
+    std::atomic<std::size_t> active_count{0};
+    std::unordered_map<std::uint64_t, std::string> by_thread;
+};
+
+}  // namespace openlbm::detail
+
 struct OpenLBMHandle {
-    std::uint64_t id = 0;
+    std::shared_ptr<openlbm::detail::ErrorTable> error_table;
     openlbm::Config cfg;
     openlbm::Grid grid;
     std::unique_ptr<openlbm::SpectralTransform> spec;
@@ -31,17 +42,95 @@ struct OpenLBMHandle {
 
 namespace {
 
-std::atomic<std::uint64_t> g_next_handle_id{1};
-thread_local std::unordered_map<std::uint64_t, std::string> g_last_errors;
+std::atomic<std::uint64_t> g_next_thread_id{1};
+
+struct ThreadErrorRegistry {
+    std::uint64_t thread_id = g_next_thread_id.fetch_add(1, std::memory_order_relaxed);
+    std::vector<std::weak_ptr<openlbm::detail::ErrorTable>> tables_with_errors;
+
+    ~ThreadErrorRegistry() {
+        for (auto& wp : tables_with_errors) {
+            if (auto tbl = wp.lock()) {
+                std::lock_guard<std::mutex> lock(tbl->mutex);
+                if (tbl->by_thread.erase(thread_id) > 0) {
+                    tbl->active_count.fetch_sub(1, std::memory_order_release);
+                }
+            }
+        }
+    }
+
+    void track(const std::shared_ptr<openlbm::detail::ErrorTable>& tbl) {
+        bool already_tracked = false;
+        tables_with_errors.erase(
+            std::remove_if(tables_with_errors.begin(), tables_with_errors.end(),
+                           [&](const std::weak_ptr<openlbm::detail::ErrorTable>& wp) {
+                               auto sp = wp.lock();
+                               if (!sp) return true;
+                               if (sp.get() == tbl.get()) already_tracked = true;
+                               return false;
+                           }),
+            tables_with_errors.end());
+        if (!already_tracked) {
+            tables_with_errors.push_back(tbl);
+        }
+    }
+
+    void untrack(const openlbm::detail::ErrorTable* tbl_ptr) {
+        tables_with_errors.erase(
+            std::remove_if(tables_with_errors.begin(), tables_with_errors.end(),
+                           [tbl_ptr](const std::weak_ptr<openlbm::detail::ErrorTable>& wp) {
+                               auto sp = wp.lock();
+                               return !sp || sp.get() == tbl_ptr;
+                           }),
+            tables_with_errors.end());
+    }
+};
+
+ThreadErrorRegistry& thread_error_registry() {
+    thread_local ThreadErrorRegistry registry;
+    return registry;
+}
 
 int set_err(const OpenLBMHandle* h, const std::string& msg) {
-    if (h) g_last_errors[h->id] = msg;
+    if (!h || !h->error_table) return -1;
+    try {
+        auto& tbl = *h->error_table;
+        auto& reg = thread_error_registry();
+        reg.track(h->error_table);
+        {
+            std::lock_guard<std::mutex> lock(tbl.mutex);
+            const auto [it, inserted] = tbl.by_thread.insert_or_assign(reg.thread_id, msg);
+            (void)it;
+            if (inserted) {
+                tbl.active_count.fetch_add(1, std::memory_order_release);
+            }
+        }
+    } catch (...) {
+        // Best-effort diagnostic storage; never throw across extern "C" boundary.
+    }
     return -1;
 }
 
 void clear_err(const OpenLBMHandle* h) {
-    if (h && !g_last_errors.empty()) {
-        g_last_errors.erase(h->id);
+    if (!h || !h->error_table) return;
+    auto& tbl = *h->error_table;
+    if (tbl.active_count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    auto& reg = thread_error_registry();
+    if (reg.tables_with_errors.empty()) {
+        return;
+    }
+    bool erased = false;
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        if (tbl.by_thread.erase(reg.thread_id) > 0) {
+            tbl.active_count.fetch_sub(1, std::memory_order_release);
+            erased = true;
+        }
+    }
+    if (erased) {
+        reg.untrack(&tbl);
     }
 }
 
@@ -192,7 +281,7 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
     if (!cfg_in) return nullptr;
     try {
         auto h = std::make_unique<OpenLBMHandle>();
-        h->id = g_next_handle_id.fetch_add(1, std::memory_order_relaxed);
+        h->error_table.reset(new openlbm::detail::ErrorTable());
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
         h->cfg.nlat = cfg_in->nlat;
         h->cfg.nlon = cfg_in->nlon;
@@ -258,8 +347,18 @@ void openlbm_destroy(OpenLBMHandle* handle) {
 
 const char* openlbm_last_error(const OpenLBMHandle* handle) {
     if (!handle) return "null handle";
-    const auto it = g_last_errors.find(handle->id);
-    return (it != g_last_errors.end()) ? it->second.c_str() : "";
+    if (!handle->error_table) return "";
+    auto& tbl = *handle->error_table;
+    if (tbl.active_count.load(std::memory_order_acquire) == 0) {
+        return "";
+    }
+    auto& reg = thread_error_registry();
+    if (reg.tables_with_errors.empty()) {
+        return "";
+    }
+    std::lock_guard<std::mutex> lock(tbl.mutex);
+    const auto it = tbl.by_thread.find(reg.thread_id);
+    return (it != tbl.by_thread.end()) ? it->second.c_str() : "";
 }
 
 const char* openlbm_version(void) {
