@@ -11,9 +11,12 @@ import numpy as np
 
 from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
 from .io import (
+    BASIC_STATE_ALIASES,
+    FORCING_ALIASES,
     from_xarray as _from_xarray,
     read_grib,
     read_netcdf,
+    resolve_fields,
     to_xarray as _to_xarray,
     write_grib,
     write_netcdf,
@@ -548,9 +551,19 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: Optional[int] = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> "DryLBM":
         fields = data["fields"]
+        resolved = resolve_fields(
+            fields,
+            BASIC_STATE_ALIASES,
+            var_attrs=data.get("var_attrs"),
+            kind="basic-state",
+            allow_empty=allow_empty,
+            stacklevel=4,
+        )
+
         sigma = data.get("sigma")
         lat = data.get("lat")
         lon = data.get("lon")
@@ -594,24 +607,20 @@ class DryLBM:
             and float(model.lat[0]) < float(model.lat[-1])
         )
 
-        lower_map = {k.lower(): k for k in fields}
+        def _orient(key: Optional[str]) -> Optional[np.ndarray]:
+            if key is None:
+                return None
+            arr = np.asarray(fields[key], dtype=np.float64)
+            if flip_sigma and arr.ndim == 3:
+                arr = np.flip(arr, axis=0)
+            if flip_lat and arr.ndim >= 2:
+                arr = np.flip(arr, axis=-2)
+            return np.ascontiguousarray(arr)
 
-        def _pick(*names: str) -> Optional[np.ndarray]:
-            for nm in names:
-                key = nm if nm in fields else lower_map.get(nm.lower())
-                if key is not None:
-                    arr = np.asarray(fields[key], dtype=np.float64)
-                    if flip_sigma and arr.ndim == 3:
-                        arr = np.flip(arr, axis=0)
-                    if flip_lat and arr.ndim >= 2:
-                        arr = np.flip(arr, axis=-2)
-                    return np.ascontiguousarray(arr)
-            return None
-
-        u = _pick("u", "uwind", "uwnd")
-        v = _pick("v", "vwind", "vwnd")
-        T = _pick("T", "t", "temp", "temperature")
-        ps = _pick("ps", "sp", "pres", "surface_pressure")
+        u = _orient(resolved["u"])
+        v = _orient(resolved["v"])
+        T = _orient(resolved["T"])
+        ps = _orient(resolved["ps"])
         if any(x is not None for x in (u, v, T, ps)):
             model.set_basic_state(u=u, v=v, T=T, ps=ps)
         return model
@@ -622,10 +631,13 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: Optional[int] = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> "DryLBM":
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file."""
-        return cls._from_io_dict(read_netcdf(path), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            read_netcdf(path), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     @classmethod
     def from_grib(
@@ -633,10 +645,13 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: Optional[int] = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> "DryLBM":
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file."""
-        return cls._from_io_dict(read_grib(path), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            read_grib(path), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     @classmethod
     def from_xarray(
@@ -644,10 +659,13 @@ class DryLBM:
         dataset: Any,
         *,
         truncation: Optional[int] = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> "DryLBM":
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
-        return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            _from_xarray(dataset), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     def orient_fields(self, data: Mapping[str, Any]) -> Dict[str, np.ndarray]:
         """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
@@ -676,7 +694,11 @@ class DryLBM:
             oriented[name] = np.ascontiguousarray(arr)
         return oriented
 
-    def read_forcing(self, path: str | Path) -> Dict[str, Optional[np.ndarray]]:
+    def read_forcing(
+        self,
+        path: str | Path,
+        allow_empty: bool = False,
+    ) -> Dict[str, Optional[np.ndarray]]:
         """Read and orient forcing fields from a NetCDF4 or GRIB2 file."""
         p = Path(path)
         data = (
@@ -684,12 +706,20 @@ class DryLBM:
             if p.suffix.lower() in {".grib", ".grib2", ".grb", ".grb2"}
             else read_netcdf(p)
         )
+        resolved = resolve_fields(
+            data["fields"],
+            FORCING_ALIASES,
+            var_attrs=data.get("var_attrs"),
+            kind="forcing",
+            allow_empty=allow_empty,
+            stacklevel=3,
+        )
         fields = self.orient_fields(data)
         return {
-            "forcing_vor": fields.get("forcing_vor", fields.get("vor")),
-            "forcing_div": fields.get("forcing_div", fields.get("div")),
-            "forcing_T": fields.get("forcing_T", fields.get("T")),
-            "forcing_ps": fields.get("forcing_ps", fields.get("ps")),
+            "forcing_vor": fields[resolved["forcing_vor"]] if resolved["forcing_vor"] is not None else None,
+            "forcing_div": fields[resolved["forcing_div"]] if resolved["forcing_div"] is not None else None,
+            "forcing_T": fields[resolved["forcing_T"]] if resolved["forcing_T"] is not None else None,
+            "forcing_ps": fields[resolved["forcing_ps"]] if resolved["forcing_ps"] is not None else None,
         }
 
     def _extract_array_fields(self, result: Optional[Mapping[str, Any]]) -> Dict[str, np.ndarray]:

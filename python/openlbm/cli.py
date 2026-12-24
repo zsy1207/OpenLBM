@@ -113,53 +113,61 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "solve":
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
-            forcing = model.read_forcing(args.forcing)
-            res = model.solve_steady(
-                forcing_vor=forcing["forcing_vor"],
-                forcing_div=forcing["forcing_div"],
-                forcing_T=forcing["forcing_T"],
-                forcing_ps=forcing["forcing_ps"],
-                tol=args.tol,
-                max_iter=args.max_iter,
-                restart=args.restart,
-                solver=args.solver,
-            )
-            if _is_grib(args.output):
-                model.to_grib(args.output, res)
-            else:
-                model.to_netcdf(args.output, res)
-            info = res["info"]
-            print(
-                f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
-                f"converged={info.converged}, iters={info.iterations}, "
-                f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
-                f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
-            )
+        try:
+            with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+                forcing = model.read_forcing(args.forcing)
+                res = model.solve_steady(
+                    forcing_vor=forcing["forcing_vor"],
+                    forcing_div=forcing["forcing_div"],
+                    forcing_T=forcing["forcing_T"],
+                    forcing_ps=forcing["forcing_ps"],
+                    tol=args.tol,
+                    max_iter=args.max_iter,
+                    restart=args.restart,
+                    solver=args.solver,
+                )
+                if _is_grib(args.output):
+                    model.to_grib(args.output, res)
+                else:
+                    model.to_netcdf(args.output, res)
+                info = res["info"]
+                print(
+                    f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
+                    f"converged={info.converged}, iters={info.iterations}, "
+                    f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
+                    f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
+                )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if args.cmd == "integrate":
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
-            forcing = model.read_forcing(args.forcing)
-            res = model.integrate(
-                forcing_vor=forcing["forcing_vor"],
-                forcing_div=forcing["forcing_div"],
-                forcing_T=forcing["forcing_T"],
-                forcing_ps=forcing["forcing_ps"],
-                dt=args.dt,
-                nsteps=args.nsteps,
-                scheme=args.scheme,
-            )
-            if _is_grib(args.output):
-                model.to_grib(args.output, res)
-            else:
-                model.to_netcdf(args.output, res)
-            info = res["info"]
-            print(
-                f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
-                f"dt={args.dt}s, nsteps={args.nsteps}): "
-                f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
-            )
+        try:
+            with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+                forcing = model.read_forcing(args.forcing)
+                res = model.integrate(
+                    forcing_vor=forcing["forcing_vor"],
+                    forcing_div=forcing["forcing_div"],
+                    forcing_T=forcing["forcing_T"],
+                    forcing_ps=forcing["forcing_ps"],
+                    dt=args.dt,
+                    nsteps=args.nsteps,
+                    scheme=args.scheme,
+                )
+                if _is_grib(args.output):
+                    model.to_grib(args.output, res)
+                else:
+                    model.to_netcdf(args.output, res)
+                info = res["info"]
+                print(
+                    f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
+                    f"dt={args.dt}s, nsteps={args.nsteps}): "
+                    f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
+                )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     return 1

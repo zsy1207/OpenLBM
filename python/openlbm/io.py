@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
@@ -115,6 +116,220 @@ _GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
     "sp": "ps",
     "pres": "ps",
 }
+
+# Centralized case-insensitive alias tables (canonical name first, followed by
+# common CF-1.8 and reanalysis variable names).
+BASIC_STATE_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "u": (
+        "u",
+        "ua",
+        "uwind",
+        "uwnd",
+        "u_wind",
+        "u_component_of_wind",
+        "eastward_wind",
+        "zonal_wind",
+    ),
+    "v": (
+        "v",
+        "va",
+        "vwind",
+        "vwnd",
+        "v_wind",
+        "v_component_of_wind",
+        "northward_wind",
+        "meridional_wind",
+    ),
+    "T": (
+        "T",
+        "ta",
+        "temp",
+        "temperature",
+        "air_temperature",
+    ),
+    "ps": (
+        "ps",
+        "sp",
+        "pres",
+        "psfc",
+        "surface_pressure",
+        "surface_air_pressure",
+    ),
+}
+
+FORCING_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "forcing_vor": (
+        "forcing_vor",
+        "vor",
+        "vo",
+        "vorticity",
+        "relative_vorticity",
+        "atmosphere_relative_vorticity",
+        "f_vor",
+        "vor_forcing",
+        "vorticity_forcing",
+    ),
+    "forcing_div": (
+        "forcing_div",
+        "div",
+        "d",
+        "divergence",
+        "divergence_of_wind",
+        "horizontal_divergence",
+        "f_div",
+        "div_forcing",
+        "divergence_forcing",
+    ),
+    "forcing_T": (
+        "forcing_T",
+        "T",
+        "ta",
+        "temp",
+        "temperature",
+        "air_temperature",
+        "heating",
+        "diabatic_heating",
+        "q",
+        "q1",
+        "f_t",
+        "t_forcing",
+        "temp_forcing",
+        "temperature_forcing",
+        "heating_rate",
+        "tendency_of_air_temperature_due_to_diabatic_heating",
+    ),
+    "forcing_ps": (
+        "forcing_ps",
+        "ps",
+        "sp",
+        "pres",
+        "psfc",
+        "surface_pressure",
+        "surface_air_pressure",
+        "f_ps",
+        "ps_forcing",
+        "surface_pressure_forcing",
+    ),
+}
+
+_STANDARD_NAME_TO_FIELD: Dict[str, str] = {
+    meta["standard_name"].strip().lower(): name
+    for name, meta in FIELD_META.items()
+    if "standard_name" in meta
+}
+
+
+def _format_accepted_aliases(alias_table: Mapping[str, Tuple[str, ...]]) -> str:
+    lines = [
+        f"  {role}: {', '.join(aliases)}"
+        for role, aliases in alias_table.items()
+    ]
+    return "\n".join(lines)
+
+
+def resolve_fields(
+    fields: Mapping[str, Any],
+    alias_table: Mapping[str, Tuple[str, ...]],
+    *,
+    var_attrs: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    kind: str = "field",
+    allow_empty: bool = False,
+    stacklevel: int = 2,
+) -> Dict[str, Optional[str]]:
+    """Resolve input variable names to canonical roles using aliases and CF ``standard_name``.
+
+    Precedence for matching a variable:
+    1. Exact canonical role name.
+    2. Case-insensitive canonical role name.
+    3. Case-insensitive alias in ``alias_table``.
+    4. CF ``standard_name`` attribute matched against ``FIELD_META`` (and mapped
+       into ``alias_table``), or directly against ``alias_table``.
+
+    Raises ``ValueError`` if multiple variables match the same canonical role or
+    if zero variables match while ``allow_empty`` is ``False``. Emits a
+    ``UserWarning`` if at least one variable matches alongside unrecognized
+    extra data variables.
+    """
+    canonical_exact: Dict[str, str] = {role: role for role in alias_table}
+    canonical_lower: Dict[str, str] = {role.lower(): role for role in alias_table}
+    alias_lower: Dict[str, str] = {}
+    for role, aliases in alias_table.items():
+        for alias in aliases:
+            alias_lower.setdefault(alias.lower(), role)
+
+    matches_by_role: Dict[str, list[str]] = {role: [] for role in alias_table}
+    unrecognized: list[str] = []
+
+    for var_name in fields:
+        role: Optional[str] = None
+        if var_name in canonical_exact:
+            role = canonical_exact[var_name]
+        elif var_name.lower() in canonical_lower:
+            role = canonical_lower[var_name.lower()]
+        elif var_name.lower() in alias_lower:
+            role = alias_lower[var_name.lower()]
+        elif var_attrs and var_name in var_attrs:
+            raw_std = var_attrs[var_name].get("standard_name")
+            if isinstance(raw_std, bytes):
+                raw_std = raw_std.decode("utf-8", errors="replace")
+            if isinstance(raw_std, str):
+                std_key = raw_std.strip().lower()
+                if std_key:
+                    meta_field = _STANDARD_NAME_TO_FIELD.get(std_key)
+                    if meta_field is not None:
+                        role = (
+                            canonical_exact.get(meta_field)
+                            or canonical_lower.get(meta_field.lower())
+                            or alias_lower.get(meta_field.lower())
+                        )
+                    if role is None:
+                        role = alias_lower.get(std_key)
+
+        if role is not None:
+            matches_by_role[role].append(var_name)
+        else:
+            unrecognized.append(var_name)
+
+    found_vars = list(fields.keys())
+    found_display = repr(found_vars) if found_vars else "<none>"
+    accepted_text = _format_accepted_aliases(alias_table)
+
+    ambiguous = {r: vs for r, vs in matches_by_role.items() if len(vs) > 1}
+    if ambiguous:
+        details = "; ".join(f"role '{r}' matched {vs}" for r, vs in ambiguous.items())
+        raise ValueError(
+            f"Ambiguous {kind} variables: {details} "
+            f"(variables in input: {found_display}).\n"
+            f"Accepted names (case-insensitive, or matching CF standard_name):\n"
+            f"{accepted_text}"
+        )
+
+    resolved: Dict[str, Optional[str]] = {
+        role: (vs[0] if vs else None) for role, vs in matches_by_role.items()
+    }
+    matched = {role: name for role, name in resolved.items() if name is not None}
+
+    if not matched:
+        if not allow_empty:
+            raise ValueError(
+                f"No recognized {kind} variables found "
+                f"(variables in input: {found_display}).\n"
+                f"Accepted names (case-insensitive, or matching CF standard_name):\n"
+                f"{accepted_text}\n"
+                f"Pass allow_empty=True to allow empty {kind} inputs."
+            )
+        return resolved
+
+    if unrecognized:
+        matched_summary = ", ".join(f"{r}='{n}'" for r, n in matched.items())
+        warnings.warn(
+            f"Ignoring unrecognized {kind} variable(s): {unrecognized}. "
+            f"Matched {kind} role(s): {matched_summary}.",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+
+    return resolved
 
 
 def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
@@ -298,6 +513,7 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
 
     in_path = Path(path)
     fields: Dict[str, np.ndarray] = {}
+    var_attrs: Dict[str, Dict[str, Any]] = {}
     sigma: Optional[np.ndarray] = None
     lat: Optional[np.ndarray] = None
     lon: Optional[np.ndarray] = None
@@ -345,6 +561,7 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
             if arr.ndim in (3, 4) and var.dimensions and var.dimensions[0] == "time" and arr.shape[0] == 1:
                 arr = arr[0]
             fields[name] = np.ascontiguousarray(arr)
+            var_attrs[name] = {attr_name: var.getncattr(attr_name) for attr_name in var.ncattrs()}
 
     return {
         "fields": fields,
@@ -352,6 +569,7 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
         "lat": lat,
         "lon": lon,
         "attrs": attrs,
+        "var_attrs": var_attrs,
     }
 
 
@@ -441,11 +659,14 @@ def from_xarray(ds: Any) -> Dict[str, Any]:
             break
 
     fields: Dict[str, np.ndarray] = {}
+    var_attrs: Dict[str, Dict[str, Any]] = {}
     for name, da in ds.data_vars.items():
         arr = np.asarray(da.values, dtype=np.float64)
         if arr.ndim in (3, 4) and da.dims and da.dims[0] == "time" and arr.shape[0] == 1:
             arr = arr[0]
-        fields[str(name)] = np.ascontiguousarray(arr)
+        key = str(name)
+        fields[key] = np.ascontiguousarray(arr)
+        var_attrs[key] = dict(da.attrs)
 
     return {
         "fields": fields,
@@ -453,6 +674,7 @@ def from_xarray(ds: Any) -> Dict[str, Any]:
         "lat": lat,
         "lon": lon,
         "attrs": dict(ds.attrs),
+        "var_attrs": var_attrs,
     }
 
 
@@ -966,4 +1188,5 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
         "lat": lat_out,
         "lon": lon_out,
         "attrs": {"format": "GRIB2"},
+        "var_attrs": {},
     }
