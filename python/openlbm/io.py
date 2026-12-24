@@ -8,8 +8,9 @@ Supports:
 from __future__ import annotations
 
 import importlib
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
@@ -25,7 +26,7 @@ except ImportError:  # pragma: no cover
 
 
 # Standard dry-LBM variable metadata
-FIELD_META: Dict[str, Dict[str, Any]] = {
+FIELD_META: dict[str, dict[str, Any]] = {
     "u": {
         "long_name": "zonal wind",
         "standard_name": "eastward_wind",
@@ -100,11 +101,11 @@ FIELD_META: Dict[str, Dict[str, Any]] = {
     },
 }
 
-_GRIB2_TRIPLET_TO_NAME: Dict[Tuple[int, int, int], str] = {
+_GRIB2_TRIPLET_TO_NAME: dict[tuple[int, int, int], str] = {
     meta["grib2"]: name for name, meta in FIELD_META.items()
 }
 
-_GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
+_GRIB_SHORTNAME_TO_NAME: dict[str, str] = {
     "u": "u",
     "v": "v",
     "t": "T",
@@ -113,6 +114,9 @@ _GRIB_SHORTNAME_TO_NAME: Dict[str, str] = {
     "sp": "ps",
     "pres": "ps",
 }
+
+_GRIB2_MIN_SCALE_FACTOR = -300
+_GRIB2_MAX_SCALE_FACTOR = 300
 
 
 def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
@@ -142,14 +146,31 @@ def _sanitize_nc_attr(value: Any) -> Any:
 
 def _validate_and_infer_dims(
     fields: Mapping[str, np.ndarray],
-    sigma: Optional[np.ndarray],
-    lat: Optional[np.ndarray],
-    lon: Optional[np.ndarray],
-) -> Tuple[Optional[int], int, int]:
+    sigma: np.ndarray | None,
+    lat: np.ndarray | None,
+    lon: np.ndarray | None,
+) -> tuple[int | None, int, int]:
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
-    nlev = len(sigma) if sigma is not None else None
-    nlat = len(lat) if lat is not None else None
-    nlon = len(lon) if lon is not None else None
+    nlev: int | None = None
+    if sigma is not None:
+        sigma_arr = np.asarray(sigma, dtype=np.float64)
+        if sigma_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'sigma' must be 1D, got shape {sigma_arr.shape}")
+        nlev = int(sigma_arr.shape[0])
+
+    nlat: int | None = None
+    if lat is not None:
+        lat_arr = np.asarray(lat, dtype=np.float64)
+        if lat_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'lat' must be 1D, got shape {lat_arr.shape}")
+        nlat = int(lat_arr.shape[0])
+
+    nlon: int | None = None
+    if lon is not None:
+        lon_arr = np.asarray(lon, dtype=np.float64)
+        if lon_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'lon' must be 1D, got shape {lon_arr.shape}")
+        nlon = int(lon_arr.shape[0])
 
     for name, arr in fields.items():
         a = np.asarray(arr, dtype=np.float64)
@@ -182,6 +203,12 @@ def _validate_and_infer_dims(
 
     if nlat is None or nlon is None:
         raise ValueError("Cannot infer horizontal grid dimensions (lat, lon)")
+    if nlat <= 0 or nlon <= 0:
+        raise ValueError(
+            f"Horizontal grid dimensions must be positive, got nlat={nlat}, nlon={nlon}"
+        )
+    if nlev is not None and nlev <= 0:
+        raise ValueError(f"Vertical grid dimension must be positive, got nlev={nlev}")
     return nlev, nlat, nlon
 
 
@@ -193,10 +220,10 @@ def write_netcdf(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
-    attrs: Optional[Mapping[str, Any]] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
+    attrs: Mapping[str, Any] | None = None,
 ) -> Path:
     """Write dry-LBM fields and coordinates to a NetCDF4 file.
 
@@ -285,7 +312,7 @@ def write_netcdf(
     return out_path
 
 
-def read_netcdf(path: str | Path) -> Dict[str, Any]:
+def read_netcdf(path: str | Path) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a NetCDF4 file.
 
     Returns a dictionary containing ``fields`` (mapping variable name to
@@ -295,11 +322,11 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
         raise ImportError("netCDF4 is required for NetCDF I/O")
 
     in_path = Path(path)
-    fields: Dict[str, np.ndarray] = {}
-    sigma: Optional[np.ndarray] = None
-    lat: Optional[np.ndarray] = None
-    lon: Optional[np.ndarray] = None
-    attrs: Dict[str, Any] = {}
+    fields: dict[str, np.ndarray] = {}
+    sigma: np.ndarray | None = None
+    lat: np.ndarray | None = None
+    lon: np.ndarray | None = None
+    attrs: dict[str, Any] = {}
 
     with netCDF4.Dataset(str(in_path), "r") as ds:
         for k in ds.ncattrs():
@@ -356,10 +383,10 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
 def to_xarray(
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
-    attrs: Optional[Mapping[str, Any]] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
+    attrs: Mapping[str, Any] | None = None,
 ):
     """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``."""
     if xr is None:
@@ -367,7 +394,7 @@ def to_xarray(
 
     _validate_and_infer_dims(fields, sigma, lat, lon)
 
-    coords: Dict[str, Any] = {}
+    coords: dict[str, Any] = {}
     if sigma is not None:
         coords["sigma"] = (
             "sigma",
@@ -403,7 +430,7 @@ def to_xarray(
             },
         )
 
-    data_vars: Dict[str, Any] = {}
+    data_vars: dict[str, Any] = {}
     for name, arr in fields.items():
         a = np.asarray(arr, dtype=np.float64)
         dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
@@ -419,11 +446,11 @@ def to_xarray(
     return xr.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
 
 
-def from_xarray(ds: Any) -> Dict[str, Any]:
+def from_xarray(ds: Any) -> dict[str, Any]:
     """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``."""
-    sigma: Optional[np.ndarray] = None
-    lat: Optional[np.ndarray] = None
-    lon: Optional[np.ndarray] = None
+    sigma: np.ndarray | None = None
+    lat: np.ndarray | None = None
+    lon: np.ndarray | None = None
 
     for cname in ("sigma", "lev", "level"):
         if cname in ds.coords:
@@ -438,7 +465,7 @@ def from_xarray(ds: Any) -> Dict[str, Any]:
             lon = np.asarray(ds.coords[cname].values, dtype=np.float64)
             break
 
-    fields: Dict[str, np.ndarray] = {}
+    fields: dict[str, np.ndarray] = {}
     for name, da in ds.data_vars.items():
         arr = np.asarray(da.values, dtype=np.float64)
         if arr.ndim in (3, 4) and da.dims and da.dims[0] == "time" and arr.shape[0] == 1:
@@ -474,9 +501,9 @@ def write_grib(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
     *,
-    sigma: Optional[np.ndarray] = None,
-    lat: Optional[np.ndarray] = None,
-    lon: Optional[np.ndarray] = None,
+    sigma: np.ndarray | None = None,
+    lat: np.ndarray | None = None,
+    lon: np.ndarray | None = None,
     bits_per_value: int = 24,
 ) -> Path:
     """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
@@ -503,7 +530,7 @@ def write_grib(
 
     # Validate field names, shapes, and finiteness before touching output file
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
-    validated: list[Tuple[str, np.ndarray]] = []
+    validated: list[tuple[str, np.ndarray]] = []
     for name, arr in fields.items():
         if name not in FIELD_META:
             raise ValueError(
@@ -606,7 +633,7 @@ def write_grib(
     return out_path
 
 
-def read_grib(path: str | Path) -> Dict[str, Any]:
+def read_grib(path: str | Path) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
 
     Returns a dictionary with ``fields``, ``sigma``, ``lat``, ``lon``, and ``attrs``.
@@ -616,11 +643,11 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
     if not in_path.exists():
         raise FileNotFoundError(f"GRIB file not found: {in_path}")
 
-    raw_3d: Dict[str, Dict[float, np.ndarray]] = {}
-    raw_2d: Dict[str, np.ndarray] = {}
-    lat_out: Optional[np.ndarray] = None
-    lon_out: Optional[np.ndarray] = None
-    first_j_scans_pos: Optional[int] = None
+    raw_3d: dict[str, dict[float, np.ndarray]] = {}
+    raw_2d: dict[str, np.ndarray] = {}
+    lat_out: np.ndarray | None = None
+    lon_out: np.ndarray | None = None
+    first_j_scans_pos: int | None = None
 
     with open(in_path, "rb") as fin:
         while True:
@@ -646,11 +673,24 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
                     sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
                     name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
 
+                if eccodes.codes_is_missing(h, "Ni") or eccodes.codes_is_missing(h, "Nj"):
+                    raise ValueError(
+                        f"GRIB message '{name}' has invalid grid dimensions (missing Ni or Nj)"
+                    )
                 ni = int(eccodes.codes_get_long(h, "Ni"))
                 nj = int(eccodes.codes_get_long(h, "Nj"))
-                vals = np.asarray(
-                    eccodes.codes_get_values(h), dtype=np.float64
-                ).reshape((nj, ni))
+                if ni <= 0 or nj <= 0:
+                    raise ValueError(
+                        f"GRIB message '{name}' has invalid grid dimensions Ni={ni}, Nj={nj}"
+                    )
+                raw_vals = np.asarray(eccodes.codes_get_values(h), dtype=np.float64)
+                expected_size = ni * nj
+                if len(raw_vals) != expected_size:
+                    raise ValueError(
+                        f"GRIB message '{name}' has {len(raw_vals)} values, "
+                        f"expected Ni*Nj={expected_size} ({nj}x{ni})"
+                    )
+                vals = raw_vals.reshape((nj, ni))
 
                 try:
                     j_scans_pos = int(eccodes.codes_get_long(h, "jScansPositively"))
@@ -692,9 +732,29 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
                 if edition == 2:
                     surf_type = int(eccodes.codes_get_long(h, "typeOfFirstFixedSurface"))
                     if surf_type == 104:  # sigma level
+                        if (
+                            eccodes.codes_is_missing(h, "scaleFactorOfFirstFixedSurface")
+                            or eccodes.codes_is_missing(h, "scaledValueOfFirstFixedSurface")
+                        ):
+                            raise ValueError(
+                                f"GRIB2 message '{name}' has missing sigma level metadata "
+                                f"(scaleFactorOfFirstFixedSurface or scaledValueOfFirstFixedSurface)"
+                            )
                         sf = int(eccodes.codes_get_long(h, "scaleFactorOfFirstFixedSurface"))
                         sv = int(eccodes.codes_get_long(h, "scaledValueOfFirstFixedSurface"))
+                        if not (_GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR):
+                            raise ValueError(
+                                f"GRIB2 message '{name}' has out-of-range "
+                                f"scaleFactorOfFirstFixedSurface={sf} "
+                                f"(expected [{_GRIB2_MIN_SCALE_FACTOR}, {_GRIB2_MAX_SCALE_FACTOR}])"
+                            )
                         sig_val = float(sv) / (10.0 ** sf)
+                        if not np.isfinite(sig_val):
+                            raise ValueError(
+                                f"GRIB2 message '{name}' produced non-finite sigma level "
+                                f"(scaleFactorOfFirstFixedSurface={sf}, "
+                                f"scaledValueOfFirstFixedSurface={sv})"
+                            )
                         raw_3d.setdefault(name, {})[sig_val] = vals
                     elif surf_type in (100, 105):  # pressure (Pa) or hybrid level
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
@@ -711,8 +771,8 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
             finally:
                 eccodes.codes_release(h)
 
-    fields: Dict[str, np.ndarray] = dict(raw_2d)
-    sigma_out: Optional[np.ndarray] = None
+    fields: dict[str, np.ndarray] = dict(raw_2d)
+    sigma_out: np.ndarray | None = None
 
     if raw_3d:
         # Preserve the level order encountered in the file (e.g. surface-to-top
