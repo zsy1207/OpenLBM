@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -200,4 +201,110 @@ int main() {
         f"Downstream C++ compatibility test binary failed:\n"
         f"stderr:\n{run.stderr}\n"
         f"stdout:\n{run.stdout}"
+    )
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
+def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
+    """Under a strict 128 MiB RLIMIT_AS, T3L2 resting GMRES with restart=max_iter=1,000,000 and INT_MAX converges in 1 step."""
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run `make` first."
+
+    cpp_src = tmp_path / "gmres_rlimit_test.cpp"
+    exe_path = tmp_path / "gmres_rlimit_test"
+
+    cpp_src.write_text(
+        r"""
+#include <cassert>
+#include <climits>
+#include <cmath>
+#include <sys/resource.h>
+#include <vector>
+
+#include "openlbm/operator.hpp"
+#include "openlbm/solver.hpp"
+
+int main() {
+    using namespace openlbm;
+
+    // Enforce a strict 128 MiB virtual address-space limit for the entire solve
+    struct rlimit rl {};
+    rl.rlim_cur = 128ULL * 1024ULL * 1024ULL;
+    rl.rlim_max = 128ULL * 1024ULL * 1024ULL;
+    assert(setrlimit(RLIMIT_AS, &rl) == 0);
+
+    Config cfg = Config::make_default(3, 2);
+    Grid grid = Grid::create(
+        cfg.truncation,
+        cfg.nlat,
+        cfg.nlon,
+        cfg.nlev,
+        cfg.sigma.data(),
+        cfg.radius,
+        cfg.omega,
+        cfg.gravity,
+        cfg.r_gas,
+        cfg.cp,
+        cfg.p_ref
+    );
+
+    SpectralTransform spec(grid);
+
+    BasicState bs;
+    bs.allocate(grid);
+    bs.is_rest = true;
+    bs.T0 = default_temperature_profile(grid.sigma);
+    bs.ps0 = grid.p_ref;
+
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs);
+
+    std::vector<double> f(static_cast<std::size_t>(grid.state_size), 0.0);
+    f[static_cast<std::size_t>(grid.temp_offset(0))] = 1e-6;
+    std::vector<double> x(static_cast<std::size_t>(grid.state_size), 0.0);
+
+    for (int restart : {30, 1000000, INT_MAX}) {
+        OpenLBMSolveInfo info{};
+        solve_gmres(grid, op, f.data(), x.data(), 1e-10, restart, restart, &info);
+        assert(info.converged == 1);
+        assert(info.iterations == 1);
+        assert(info.rel_residual < 1e-12);
+    }
+
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile C++ RLIMIT_AS regression test:\n"
+        f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
+    )
+
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env)
+    assert run.returncode == 0, (
+        f"C++ 128 MiB RLIMIT_AS GMRES regression test failed:\n"
+        f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )

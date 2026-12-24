@@ -13,6 +13,9 @@ Covers:
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -506,3 +509,83 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         )
         assert not np.all(np.isfinite(res_grid["T"])) or not np.isfinite(res_grid["info"].rel_residual)
         assert res_grid["info"].converged is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
+def test_gmres_bounded_slab_low_memory_and_fallback() -> None:
+    """Verify GMRES bounds slab allocation independently of large/INT_MAX restart and falls back under tight RLIMIT_AS."""
+    script = r"""
+import resource
+import numpy as np
+from openlbm import DryLBM, SolverType
+
+
+def get_vmsize_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as fp:
+        for line in fp:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+# 1. T3L2 resting solve with one mean-temperature coefficient and huge/INT_MAX restart
+with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
+    model.set_basic_state_rest()
+    f = np.zeros(model.state_size, dtype=np.float64)
+    nmodes = model.state_size // (3 * model.nlev + 1)
+    f[2 * model.nlev * nmodes] = 1e-6
+
+    # Cap virtual memory well below the ~854 MiB that an unbounded restart=1,000,000 slab would request
+    limit = max(128 * 1024 * 1024, get_vmsize_bytes() + 32 * 1024 * 1024)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    for restart in (30, 1_000_000, 2_147_483_647):
+        x, info = model.solve_steady_spec(
+            f, tol=1e-10, max_iter=restart, restart=restart, solver=SolverType.GMRES
+        )
+        assert info.converged, f"T3L2 restart={restart} did not converge: {info}"
+        assert info.iterations == 1, f"Expected 1 iteration for restart={restart}, got {info.iterations}"
+        rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
+        assert rel_res < 1e-12, f"T3L2 restart={restart} rel_res too high: {rel_res:.3e}"
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert proc.returncode == 0, f"T3L2 low-memory regression failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+    # 2. T42L20 resting solve under RLIMIT_AS tighter than a single 64-column (~55 MiB) slab,
+    # verifying SlabBasis falls back to smaller chunks on std::bad_alloc.
+    fallback_script = r"""
+import resource
+import numpy as np
+from openlbm import DryLBM, SolverType
+
+
+def get_vmsize_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as fp:
+        for line in fp:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
+    model.set_basic_state_rest()
+    f = np.zeros(model.state_size, dtype=np.float64)
+    nmodes = model.state_size // (3 * model.nlev + 1)
+    f[2 * model.nlev * nmodes] = 1e-6
+
+    # 32 MiB headroom is strictly less than a 64-col (~55 MiB) T42L20 slab, forcing fallback
+    limit = get_vmsize_bytes() + 32 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    x, info = model.solve_steady_spec(
+        f, tol=1e-10, max_iter=1_000_000, restart=1_000_000, solver=SolverType.GMRES
+    )
+    assert info.converged, f"T42L20 fallback solve did not converge: {info}"
+    assert info.iterations == 1, f"Expected 1 iteration, got {info.iterations}"
+    rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
+    assert rel_res < 1e-12, f"T42L20 fallback rel_res too high: {rel_res:.3e}"
+"""
+    proc_fb = subprocess.run([sys.executable, "-c", fallback_script], capture_output=True, text=True)
+    assert proc_fb.returncode == 0, (
+        f"T42L20 OOM chunk-fallback regression failed:\nstdout:\n{proc_fb.stdout}\nstderr:\n{proc_fb.stderr}"
+    )
