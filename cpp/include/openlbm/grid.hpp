@@ -10,6 +10,36 @@
 
 namespace openlbm {
 
+// Explicit upper bounds on grid dimensions to prevent 32-bit integer overflow
+// and unbounded memory allocation while supporting high-resolution scientific runs.
+inline constexpr int kMaxTruncation = 4096;
+inline constexpr int kMaxNlev = 4096;
+inline constexpr int kMaxNlat = 16384;
+inline constexpr int kMaxNlon = 32768;
+
+struct ValidatedGridDimensions {
+    int T = 0;
+    int nlat = 0;
+    int nlon = 0;
+    int nlev = 0;
+    int ncomplex = 0;
+    int nmodes = 0;
+    int state_size = 0;
+};
+
+// Checked 64-bit multiplication helpers. Throw std::invalid_argument on overflow.
+std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* context);
+int checked_mul_int(std::size_t a, std::size_t b, const char* context);
+
+// Validate grid dimensions against upper bounds and checked 32-bit/64-bit products.
+// Throws std::invalid_argument on invalid or overflowing dimensions.
+ValidatedGridDimensions validate_grid_dimensions(
+    int truncation,
+    int nlat_in,
+    int nlon_in,
+    int nlev_in
+);
+
 /**
  * Horizontal Gaussian grid, triangular spectral truncation indexing,
  * and energy-conserving vertical sigma-coordinate discretization
