@@ -10,17 +10,14 @@ from pathlib import Path
 
 import pytest
 
+import openlbm
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _resolve_library_path() -> Path:
-    env_lib = os.environ.get("OPENLBM_LIB")
-    if env_lib:
-        p = Path(env_lib).resolve()
-        if p.exists():
-            return p
-    return REPO_ROOT / "build" / "libopenlbm.so"
+    return openlbm.find_library().resolve()
 
 
 def _find_ctest_binary(target_name: str, build_dir: Path | None = None) -> Path | None:
@@ -117,7 +114,7 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
 
     lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; build or install openlbm first."
 
     cpp_src = REPO_ROOT / "tests" / "cpp_api_compat_test.cpp"
     exe_path = tmp_path / "cpp_api_compat_test"
