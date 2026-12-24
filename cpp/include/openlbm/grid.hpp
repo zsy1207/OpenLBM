@@ -147,6 +147,18 @@ struct Grid {
         VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge
     );
 
+    // In canonical order, each layer contributes this coefficient to
+    // every hydrostatic row above it. No row lies above the model top.
+    double full_log_interval(int p) const noexcept {
+        return p == 0 ? 0.0 : alpha_tb[p] + beta_tb[p];
+    }
+
+    // Multiply by the mass-weighted sum of all layers above p to obtain
+    // the off-diagonal part of (W D)[p].
+    double omega_prefix_weight(int p) const noexcept {
+        return full_log_interval(p) / dsigma_tb[p];
+    }
+
     inline int complex_idx(int m, int n) const noexcept {
         return m_complex_offset[m] + (n - m);
     }

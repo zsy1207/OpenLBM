@@ -329,18 +329,16 @@ void compute_basic_state_diagnostics(
             S += g.dsigma[k] * DA[k];
         }
         double cum = 0.0;
-        for (int p = 0; p < K - 1; ++p) {
+        for (int p = 0; p < K; ++p) {
             const int k = g.top_to_bot[p];
-            cum += g.dsigma_tb[p] * DA[k];
-            bs.sigdot_half_tb[static_cast<std::size_t>(p + 1) * n2d + idx] =
-                g.sigma_half_tb[p + 1] * S - cum;
-        }
-        for (int k = 0; k < K; ++k) {
-            const double* Wk = g.omega_W.data() + static_cast<std::size_t>(k) * K;
-            double wsum = 0.0;
-            for (int l = 0; l < K; ++l) wsum += Wk[l] * DA[l];
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
-            bs.omega_over_p[gidx] = bs.v_dot_grad_pi[gidx] - wsum;
+            const double wd = g.omega_prefix_weight(p) * cum + g.alpha_tb[p] * DA[k];
+            bs.omega_over_p[gidx] = bs.v_dot_grad_pi[gidx] - wd;
+            cum += g.dsigma_tb[p] * DA[k];
+            if (p + 1 < K) {
+                bs.sigdot_half_tb[static_cast<std::size_t>(p + 1) * n2d + idx] =
+                    g.sigma_half_tb[p + 1] * S - cum;
+            }
         }
     }
 }

@@ -1140,6 +1140,54 @@ def test_legacy_midpoint_reproduces_prefix_discretization() -> None:
         assert float(np.max(np.abs(m_sb.omega_W - W_ref))) > 1e-2
 
 
+@pytest.mark.parametrize("scheme", list(VerticalScheme))
+@pytest.mark.parametrize("direction", [1, -1])
+def test_vertical_sweeps_match_dense_matrices(scheme: VerticalScheme, direction: int) -> None:
+    """Exercise real/imaginary pairs across the tile boundary and both operator paths."""
+    levels = np.array([0.04, 0.21, 0.5, 0.71, 0.95])[::direction]
+    K = len(levels)
+    T = 34
+    rng = np.random.default_rng(23)
+    profile = 210.0 + 70.0 * levels
+    with DryLBM(
+        T, K, sigma=levels, vertical_scheme=scheme, hdiff_efold_sec=0.0,
+        newtonian_T=np.zeros(K),
+    ) as m:
+        # The degree n occurs once for m=0 and twice for every positive m.
+        degree = np.concatenate([np.arange(T + 1)] + [
+            np.repeat(np.arange(order, T + 1), 2) for order in range(1, T + 1)
+        ])
+        temp, div = rng.normal(size=(2, K, m.nmodes))
+        div[:, 0] = 0.0
+        expected_div = (m.hydro_G @ temp) * (degree * (degree + 1) / 6.371e6**2)
+        expected_temp = -(287.05 / 1004.64) * profile[:, None] * (m.omega_W @ div)
+
+        # Reference interface velocities in top-to-bottom order, zero at both boundaries.
+        ds = m.dsigma[::direction]
+        flux = ds[:, None] * div[::direction]
+        sigma_dot = m.sigma_half[::direction, None] * flux.sum(axis=0)
+        sigma_dot[1:] -= np.cumsum(flux, axis=0)
+        adv = sigma_dot[1:-1] * np.diff(profile[::direction])[:, None]
+        expected_temp[::direction][:-1] -= adv / (2 * ds[:-1, None])
+        expected_temp[::direction][1:] -= adv / (2 * ds[1:, None])
+
+        for use_grid in (False, True):
+            if use_grid:
+                m.set_basic_state(T=np.broadcast_to(profile[:, None, None], (K, m.nlat, m.nlon)))
+            else:
+                m.set_basic_state_rest(profile)
+            state = np.zeros((3 * K + 1, m.nmodes))
+            state[2 * K:3 * K] = temp
+            y = m.apply_operator(state.ravel()).reshape(state.shape)
+            np.testing.assert_allclose(y[K:2 * K], expected_div, rtol=1e-12, atol=1e-20)
+            state.fill(0)
+            state[K:2 * K] = div
+            y = m.apply_operator(state.ravel()).reshape(state.shape)
+            error = np.linalg.norm(y[2 * K:3 * K] - expected_temp)
+            assert error < 1e-11 * np.linalg.norm(expected_temp)
+            np.testing.assert_allclose(y[-1], -m.dsigma @ div, atol=1e-12, rtol=1e-12)
+
+
 @pytest.mark.parametrize("width", [1e-12, 1e-8, 1e-4, 6.9e-3, 7.1e-3])
 @pytest.mark.parametrize("direction", [1, -1])
 def test_thin_simmons_burridge_layer(width: float, direction: int) -> None:
