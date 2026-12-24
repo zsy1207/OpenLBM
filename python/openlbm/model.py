@@ -255,6 +255,82 @@ def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
     return min_nlat, min_nlon
 
 
+def _infer_truncation_from_grid(nlat: int, nlon: int) -> int:
+    """Infer the largest quadratic truncation supported by both ``nlat`` and ``nlon``."""
+    return max(1, min((2 * nlat - 1) // 3, (nlon - 1) // 3))
+
+
+def _saved_truncation(
+    attrs: Mapping[str, Any] | None,
+    *,
+    nlat: int | None = None,
+    nlon: int | None = None,
+) -> int | None:
+    """Extract a valid saved ``truncation`` integer from dataset ``attrs``, else ``None``."""
+    if not attrs or "truncation" not in attrs:
+        return None
+    raw = attrs["truncation"]
+    if isinstance(raw, (bool, np.bool_)):
+        return None
+    try:
+        val = int(operator.index(raw))
+    except TypeError:
+        if isinstance(raw, str):
+            try:
+                val = int(raw.strip())
+            except ValueError:
+                return None
+        else:
+            return None
+    if val < 1 or val > MAX_TRUNCATION:
+        return None
+    if nlat is not None and nlat < val + 1:
+        return None
+    if nlon is not None and nlon < 2 * val + 2:
+        return None
+    return val
+
+
+def _resolve_io_truncation(
+    truncation: int | None,
+    attrs: Mapping[str, Any] | None,
+    nlat: int,
+    nlon: int,
+) -> tuple[int, int | None]:
+    """Resolve effective ``(truncation, saved_truncation)`` purely from metadata.
+
+    Explicit ``truncation`` always wins. Otherwise, recovers a valid saved
+    ``truncation`` attribute when present, falling back to quadratic inference
+    capped by both ``nlat`` and ``nlon``.
+    """
+    saved_t = _saved_truncation(attrs, nlat=nlat, nlon=nlon)
+    if truncation is not None:
+        return _require_int(truncation, "truncation"), saved_t
+    if saved_t is not None:
+        return saved_t, saved_t
+    return _infer_truncation_from_grid(nlat, nlon), None
+
+
+def _saved_spectral_truncate(attrs: Mapping[str, Any] | None) -> bool | None:
+    """Extract a saved ``spectral_truncate`` boolean provenance flag from dataset ``attrs``."""
+    if not attrs or "spectral_truncate" not in attrs:
+        return None
+    raw = attrs["spectral_truncate"]
+    if isinstance(raw, (bool, np.bool_)):
+        return bool(raw)
+    if isinstance(raw, (int, np.integer)):
+        if int(raw) in (0, 1):
+            return bool(int(raw))
+        return None
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes"):
+            return True
+        if norm in ("0", "false", "no"):
+            return False
+    return None
+
+
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
     if arr is None:
         return None
@@ -742,6 +818,7 @@ class DryLBM:
         else:
             self.is_quadratic_grid = _is_quadratic_grid(self.truncation, self.nlat, self.nlon)
         self.num_threads = int(num_threads)
+        self.spectral_truncate: bool = False
         if self._core.has_hdiff_momentum_mode:
             native_mode = int(self._lib.openlbm_get_hdiff_momentum_mode(self._handle))
             self.hdiff_momentum_mode = HdiffMomentumMode(native_mode)
@@ -859,6 +936,7 @@ class DryLBM:
         h = self._require_handle()
         t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
+        self.spectral_truncate = False
 
     def set_basic_state(
         self,
@@ -882,6 +960,7 @@ class DryLBM:
             self._check(
                 self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1)
             )
+            self.spectral_truncate = True
             return
         if warn_subtruncation and (u_a is not None or v_a is not None):
             inputs_valid = (
@@ -922,6 +1001,7 @@ class DryLBM:
             )
         else:
             self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
+        self.spectral_truncate = False
 
     def _require_set_basic_state_grid_ex(self) -> None:
         if not self._core.has_set_basic_state_grid_ex:
@@ -947,6 +1027,7 @@ class DryLBM:
         h = self._require_handle()
         self._require_truncate_basic_state()
         self._check(self._lib.openlbm_truncate_basic_state(h))
+        self.spectral_truncate = True
 
     def get_basic_state(self) -> dict[str, np.ndarray]:
         h = self._require_handle()
@@ -1362,9 +1443,10 @@ class DryLBM:
         nlon = int(lon.shape[0]) if lon is not None else next(
             (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
         )
-        if truncation is None:
-            # Standard Gaussian grid rule: T21 -> 32x64, T42 -> 64x128
-            truncation = max(1, (2 * nlat - 1) // 3)
+        attrs = data.get("attrs") or {}
+        truncation, saved_truncation = _resolve_io_truncation(
+            truncation, attrs, nlat, nlon
+        )
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma_input = False
@@ -1431,9 +1513,18 @@ class DryLBM:
                     v=oriented.get("v"),
                     T=oriented.get("T"),
                     ps=oriented.get("ps"),
-                    spectral_truncate=spectral_truncate,
+                    spectral_truncate=bool(spectral_truncate),
                     warn_subtruncation=warn_subtruncation,
                 )
+                if (
+                    not spectral_truncate
+                    and _saved_spectral_truncate(attrs) is True
+                    and saved_truncation is not None
+                    and model.truncation == saved_truncation
+                ):
+                    # Preserve accurate projection provenance for already-projected
+                    # datasets without implicitly re-projecting the loaded fields.
+                    model.spectral_truncate = True
         except BaseException:
             model.close()
             raise
@@ -1449,6 +1540,12 @@ class DryLBM:
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
+
+        If ``truncation`` is omitted, recovers the saved valid ``truncation``
+        global attribute when present; otherwise infers the largest quadratic
+        truncation supported by both ``nlat`` and ``nlon``. Basic-state arrays
+        are loaded raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
 
         Restores persisted ``vertical_scheme``, ``sigma_half``, and
         ``hdiff_momentum_mode`` metadata when present. Explicit keyword
@@ -1475,6 +1572,11 @@ class DryLBM:
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
 
+        If ``truncation`` is omitted, infers the largest quadratic truncation
+        supported by both ``nlat`` and ``nlon``. Basic-state arrays are loaded
+        raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
+
         GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme``,
         ``sigma_half``, or ``hdiff_momentum_mode``), so imports default to
         :attr:`VerticalScheme.LEGACY_MIDPOINT` with arithmetic-midpoint
@@ -1497,6 +1599,12 @@ class DryLBM:
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
+
+        If ``truncation`` is omitted, recovers the saved valid ``truncation``
+        dataset attribute when present; otherwise infers the largest quadratic
+        truncation supported by both ``nlat`` and ``nlon``. Basic-state arrays
+        are loaded raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
 
         Restores persisted ``vertical_scheme``, ``sigma_half``, and
         ``hdiff_momentum_mode`` metadata when present. Explicit keyword
@@ -1815,6 +1923,10 @@ class DryLBM:
             "vertical_scheme": self.vertical_scheme.name.lower(),
             "hdiff_momentum_mode": self.hdiff_momentum_mode.name.lower(),
         }
+        if result is None:
+            # Projection provenance applies only to the model's actual basic-state
+            # snapshot, never to caller-supplied arbitrary result mappings.
+            meta["spectral_truncate"] = bool(self.spectral_truncate)
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
             meta.update(

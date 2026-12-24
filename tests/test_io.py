@@ -2933,6 +2933,77 @@ def test_hdiff_momentum_mode_netcdf_and_xarray_roundtrip_and_override(tmp_io_dir
             DryLBM.from_xarray(ds_bad, truncation=3)
 
 
+def test_hdiff_momentum_mode_and_spectral_truncate_provenance_are_independent(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """hdiff_momentum_mode metadata and payload-only spectral_truncate provenance compose independently."""
+    pytest.importorskip("xarray")
+    from openlbm import DryLBM, HdiffMomentumMode
+
+    with DryLBM(
+        truncation=3,
+        nlev=2,
+        nlat=8,
+        nlon=16,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as m_leg:
+        lam = np.deg2rad(m_leg.lon)
+        T_raw = np.broadcast_to(
+            (280.0 + 3.0 * np.cos(5.0 * lam))[None, None, :],
+            (m_leg.nlev, m_leg.nlat, m_leg.nlon),
+        ).copy()
+        m_leg.set_basic_state(T=T_raw, spectral_truncate=True)
+        assert m_leg.spectral_truncate is True
+        assert m_leg.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+
+        # Basic-state snapshot emits BOTH hdiff_momentum_mode and spectral_truncate=True
+        ds_snap = m_leg.to_xarray()
+        assert ds_snap.attrs["hdiff_momentum_mode"] == "legacy"
+        assert ds_snap.attrs["spectral_truncate"] is True
+        nc_snap = tmp_io_dir / "t3l2_leg_proj_snap.nc"
+        m_leg.to_netcdf(nc_snap)
+        nc_snap_attrs = read_netcdf(nc_snap)["attrs"]
+        assert nc_snap_attrs["hdiff_momentum_mode"] == "legacy"
+        assert int(nc_snap_attrs["spectral_truncate"]) == 1
+
+        # Arbitrary unprojected result emits hdiff_momentum_mode="legacy" ONLY, never spectral_truncate
+        ds_arb = m_leg.to_xarray({"T": T_raw})
+        assert ds_arb.attrs["hdiff_momentum_mode"] == "legacy"
+        assert "spectral_truncate" not in ds_arb.attrs
+        nc_arb = tmp_io_dir / "t3l2_leg_arb_res.nc"
+        m_leg.to_netcdf(nc_arb, {"T": T_raw})
+        nc_arb_attrs = read_netcdf(nc_arb)["attrs"]
+        assert nc_arb_attrs["hdiff_momentum_mode"] == "legacy"
+        assert "spectral_truncate" not in nc_arb_attrs
+
+        recorded_flags: list[bool] = []
+        orig_set_basic_state = DryLBM.set_basic_state
+
+        def _spy_set_basic_state(self, *args, **kwargs):
+            recorded_flags.append(bool(kwargs.get("spectral_truncate", False)))
+            return orig_set_basic_state(self, *args, **kwargs)
+
+        monkeypatch.setattr(DryLBM, "set_basic_state", _spy_set_basic_state)
+
+        # Reloading snapshot preserves saved truncation=3, spectral_truncate=True (without re-projecting),
+        # and allows independent hdiff_momentum_mode override.
+        with DryLBM.from_xarray(ds_snap, hdiff_momentum_mode="shifted") as r_ov:
+            assert recorded_flags[-1] is False
+            assert r_ov.truncation == 3
+            assert r_ov.spectral_truncate is True
+            assert r_ov.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+
+        # Reloading arbitrary unprojected result preserves hdiff_momentum_mode=LEGACY
+        # and does NOT re-project the arbitrary array or set spectral_truncate=True.
+        with DryLBM.from_netcdf(nc_arb) as r_arb:
+            assert recorded_flags[-1] is False
+            assert r_arb.truncation == 3
+            assert r_arb.spectral_truncate is False
+            assert r_arb.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+            np.testing.assert_allclose(r_arb.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
+
+
 def test_explicit_default_l20_sigma_recognizes_published_interfaces() -> None:
     """Explicitly passing the default L20 full sigma table (desc or asc) uses exact CCSR/NIES interfaces."""
     from openlbm import DryLBM
@@ -3589,6 +3660,210 @@ def test_orient_fields_and_from_netcdf_reject_misaligned_and_invalid_longitudes(
         write_netcdf(bad_nc, bs_ref, sigma=model.sigma, lat=model.lat, lon=lon_half)
         with pytest.raises(ValueError, match="does not match model"):
             DryLBM.from_netcdf(bad_nc, truncation=10)
+
+
+def test_from_io_recovers_saved_truncation_and_infers_against_lat_and_lon(
+    tmp_io_dir: Path,
+) -> None:
+    """I/O loaders recover valid saved truncation, honor explicit override, and cap inference by lat & lon."""
+    import warnings
+    from openlbm import DryLBM
+    from openlbm.model import _resolve_io_truncation
+
+    # Pure-metadata helper checks (compatible with lazy xarray metadata preflight)
+    assert _resolve_io_truncation(None, {"truncation": 4}, 12, 16) == (4, 4)
+    assert _resolve_io_truncation(3, {"truncation": 4}, 12, 16) == (3, 4)
+    # Absent metadata caps by both lat (2*12-1)//3=7 and lon (16-1)//3=5 -> 5
+    assert _resolve_io_truncation(None, None, 12, 16) == (5, None)
+    # Latitude-limited grid: (2*8-1)//3=5 vs (32-1)//3=10 -> 5
+    assert _resolve_io_truncation(None, {}, 8, 32) == (5, None)
+    # Invalid / incompatible saved truncation falls back to dual-axis inference
+    assert _resolve_io_truncation(None, {"truncation": True}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": "invalid"}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": 0}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": 20}, 12, 16) == (5, None)
+
+    # Non-default truncation (T4 on 12x16 grid where dual-axis inference would pick T5)
+    with DryLBM(truncation=4, nlev=2, nlat=12, nlon=16) as orig:
+        ds = orig.to_xarray()
+        assert int(ds.attrs["truncation"]) == 4
+
+        # xarray round-trip recovers saved T4
+        with DryLBM.from_xarray(ds) as reloaded_xr:
+            assert reloaded_xr.truncation == 4
+            assert (reloaded_xr.nlat, reloaded_xr.nlon) == (12, 16)
+
+        # Explicit truncation override wins over saved attribute
+        with DryLBM.from_xarray(ds, truncation=3) as override_xr:
+            assert override_xr.truncation == 3
+
+        # NetCDF4 round-trip recovers saved T4 and honors explicit override
+        nc_path = tmp_io_dir / "saved_t4_12x16.nc"
+        orig.to_netcdf(nc_path)
+        with DryLBM.from_netcdf(nc_path) as reloaded_nc:
+            assert reloaded_nc.truncation == 4
+        with DryLBM.from_netcdf(nc_path, truncation=3) as override_nc:
+            assert override_nc.truncation == 3
+
+        # Stripped truncation metadata infers T5 (capped by lon: (16-1)//3 = 5, not lat 7)
+        ds_no_t = ds.copy()
+        ds_no_t.attrs.pop("truncation", None)
+        with DryLBM.from_xarray(ds_no_t) as inferred_xr:
+            assert inferred_xr.truncation == 5
+            assert inferred_xr.is_quadratic_grid is True
+
+    # Latitude-limited grid (8x32) without saved truncation infers T5 (capped by lat)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with DryLBM(truncation=5, nlev=2, nlat=8, nlon=32) as lat_limited:
+            ds_lat = lat_limited.to_xarray()
+            ds_lat.attrs.pop("truncation", None)
+            with DryLBM.from_xarray(ds_lat) as inferred_lat:
+                assert inferred_lat.truncation == 5
+                assert inferred_lat.is_quadratic_grid is True
+
+
+def test_from_io_persists_spectral_truncate_provenance_without_implicit_reprojection(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persist accurate spectral_truncate provenance and reload already-projected files without re-projecting."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=3, nlev=2) as orig:
+        lam = np.deg2rad(orig.lon)
+        T_raw = np.broadcast_to(
+            (280.0 + 5.0 * np.cos(5.0 * lam))[None, None, :],
+            (orig.nlev, orig.nlat, orig.nlon),
+        ).copy()
+
+        # Default raw mode retains exact m=5 wave and persists spectral_truncate=False
+        orig.set_basic_state(T=T_raw)
+        assert orig.spectral_truncate is False
+        ds_raw = orig.to_xarray()
+        assert ds_raw.attrs["spectral_truncate"] is False
+
+        with DryLBM.from_xarray(ds_raw) as reloaded_raw:
+            assert reloaded_raw.spectral_truncate is False
+            np.testing.assert_allclose(reloaded_raw.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
+
+        nc_raw = tmp_io_dir / "t3l2_raw.nc"
+        orig.to_netcdf(nc_raw)
+        with DryLBM.from_netcdf(nc_raw) as reloaded_raw_nc:
+            assert reloaded_raw_nc.spectral_truncate is False
+            np.testing.assert_allclose(reloaded_raw_nc.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
+
+        # Stripped spectral_truncate metadata retains raw default (False)
+        ds_no_meta = ds_raw.copy()
+        ds_no_meta.attrs.pop("spectral_truncate", None)
+        with DryLBM.from_xarray(ds_no_meta) as default_raw:
+            assert default_raw.spectral_truncate is False
+            np.testing.assert_allclose(default_raw.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
+
+        # Explicit opt-in projection on load projects m=5 away and sets provenance True
+        with DryLBM.from_netcdf(nc_raw, spectral_truncate=True) as explicit_proj:
+            assert explicit_proj.spectral_truncate is True
+            np.testing.assert_allclose(explicit_proj.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12)
+
+        # truncate_basic_state() also updates provenance to True
+        orig.truncate_basic_state()
+        assert orig.spectral_truncate is True
+        proj_T_saved = orig.get_basic_state()["T"].copy()
+        ds_proj = orig.to_xarray()
+        assert ds_proj.attrs["spectral_truncate"] is True
+        nc_proj = tmp_io_dir / "t3l2_proj.nc"
+        orig.to_netcdf(nc_proj)
+
+        # Reloading an already-projected file with default spectral_truncate=False must NOT
+        # re-project implicitly, while preserving accurate provenance (spectral_truncate=True).
+        recorded_flags: list[bool] = []
+        orig_set_basic_state = DryLBM.set_basic_state
+
+        def _spy_set_basic_state(self, *args, **kwargs):
+            recorded_flags.append(bool(kwargs.get("spectral_truncate", False)))
+            return orig_set_basic_state(self, *args, **kwargs)
+
+        monkeypatch.setattr(DryLBM, "set_basic_state", _spy_set_basic_state)
+
+        with DryLBM.from_xarray(ds_proj) as reloaded_proj_xr:
+            assert recorded_flags[-1] is False
+            assert reloaded_proj_xr.spectral_truncate is True
+            np.testing.assert_array_equal(reloaded_proj_xr.get_basic_state()["T"], proj_T_saved)
+            assert reloaded_proj_xr.to_xarray().attrs["spectral_truncate"] is True
+
+        with DryLBM.from_netcdf(nc_proj) as reloaded_proj_nc:
+            assert recorded_flags[-1] is False
+            assert reloaded_proj_nc.spectral_truncate is True
+            np.testing.assert_array_equal(reloaded_proj_nc.get_basic_state()["T"], proj_T_saved)
+
+        # Reloading an already-projected file at a DIFFERENT explicit truncation without
+        # requesting projection must neither re-project nor claim provenance for the new T.
+        with DryLBM.from_xarray(ds_proj, truncation=2) as reloaded_diff_t:
+            assert recorded_flags[-1] is False
+            assert reloaded_diff_t.truncation == 2
+            assert reloaded_diff_t.spectral_truncate is False
+            np.testing.assert_array_equal(reloaded_diff_t.get_basic_state()["T"], proj_T_saved)
+
+
+def test_to_xarray_and_to_netcdf_with_result_do_not_emit_false_spectral_truncate_provenance(
+    tmp_io_dir: Path,
+) -> None:
+    """Arbitrary result=... payloads must never inherit the model's basic-state spectral_truncate=True flag."""
+    from openlbm import DryLBM
+    from openlbm.io import read_netcdf
+
+    with DryLBM(truncation=3, nlev=2, nlat=8, nlon=16) as m:
+        lam = np.deg2rad(m.lon)
+        T_raw = np.broadcast_to(
+            (280.0 + 2.0 * np.cos(5.0 * lam))[None, None, :],
+            (m.nlev, m.nlat, m.nlon),
+        ).copy()
+
+        m.set_basic_state(T=T_raw, spectral_truncate=True)
+        assert m.spectral_truncate is True
+        assert float(np.max(np.abs(m.get_basic_state()["T"] - 280.0))) < 1e-10
+
+        # Real basic-state snapshot (result=None) still emits trusted spectral_truncate=True
+        ds_snapshot = m.to_xarray()
+        assert ds_snapshot.attrs["spectral_truncate"] is True
+        with DryLBM.from_xarray(ds_snapshot) as reloaded_snap_xr:
+            assert reloaded_snap_xr.spectral_truncate is True
+            assert float(np.max(np.abs(reloaded_snap_xr.get_basic_state()["T"] - 280.0))) < 1e-10
+
+        nc_snapshot = tmp_io_dir / "t3l2_projected_snapshot.nc"
+        m.to_netcdf(nc_snapshot)
+        assert int(read_netcdf(nc_snapshot)["attrs"]["spectral_truncate"]) == 1
+        with DryLBM.from_netcdf(nc_snapshot) as reloaded_snap_nc:
+            assert reloaded_snap_nc.spectral_truncate is True
+            assert float(np.max(np.abs(reloaded_snap_nc.get_basic_state()["T"] - 280.0))) < 1e-10
+
+        # Arbitrary unprojected result via to_xarray({'T': T_raw}) must NOT write spectral_truncate
+        ds_arb = m.to_xarray({"T": T_raw})
+        assert "spectral_truncate" not in ds_arb.attrs
+        with DryLBM.from_xarray(ds_arb) as reloaded_arb_xr:
+            assert reloaded_arb_xr.spectral_truncate is False
+            restored_xr = reloaded_arb_xr.get_basic_state()["T"]
+            np.testing.assert_allclose(restored_xr, T_raw, rtol=1e-12, atol=1e-12)
+            assert float(np.ptp(restored_xr)) == pytest.approx(4.0, abs=1e-12)
+
+        # Arbitrary unprojected result via to_netcdf(path, {'T': T_raw}) must NOT write spectral_truncate
+        nc_arb = tmp_io_dir / "t3l2_arbitrary_result.nc"
+        m.to_netcdf(nc_arb, {"T": T_raw})
+        assert "spectral_truncate" not in read_netcdf(nc_arb)["attrs"]
+        with DryLBM.from_netcdf(nc_arb) as reloaded_arb_nc:
+            assert reloaded_arb_nc.spectral_truncate is False
+            restored_nc = reloaded_arb_nc.get_basic_state()["T"]
+            np.testing.assert_allclose(restored_nc, T_raw, rtol=1e-12, atol=1e-12)
+            assert float(np.ptp(restored_nc)) == pytest.approx(4.0, abs=1e-12)
+
+        # Passing an explicit dict copied/mutated from get_basic_state() also omits spectral_truncate
+        mutated_bs = m.get_basic_state()
+        mutated_bs["T"] = T_raw.copy()
+        ds_mut = m.to_xarray(mutated_bs)
+        assert "spectral_truncate" not in ds_mut.attrs
+        with DryLBM.from_xarray(ds_mut) as reloaded_mut:
+            assert reloaded_mut.spectral_truncate is False
+            np.testing.assert_allclose(reloaded_mut.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
 
 
 def test_strict_latitude_validation_across_all_io_paths(tmp_io_dir: Path) -> None:
@@ -4419,5 +4694,4 @@ def test_mixed_level_grib_preserves_selected_sigma_and_ignores_pressure_aux(
         _write_messages(grb_inconsistent_selected, msgs_inconsistent)
         with pytest.raises(ValueError, match="inconsistent sigma levels"):
             DryLBM.from_grib(grb_inconsistent_selected, truncation=7)
-
 

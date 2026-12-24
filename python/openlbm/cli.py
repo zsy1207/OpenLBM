@@ -111,6 +111,12 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state")
     subparser.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
+    subparser.add_argument(
+        "--spectral-truncate",
+        action="store_true",
+        default=False,
+        help="Spectrally project --basic-state onto truncation T (default: preserve raw grid values)",
+    )
     subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
     subparser.add_argument(
         "--damping-preset",
@@ -138,6 +144,8 @@ def _open_model(
     num_threads: int,
     damping_preset: str = "default",
     hdiff_momentum_mode: str | None = None,
+    *,
+    spectral_truncate: bool = False,
 ) -> DryLBM:
     extra_kwargs: dict[str, Any] = {}
     if hdiff_momentum_mode is not None:
@@ -155,6 +163,7 @@ def _open_model(
                 truncation=truncation,
                 num_threads=num_threads,
                 damping_preset=damping_preset,
+                spectral_truncate=spectral_truncate,
                 warn_subtruncation=False,
                 **extra_kwargs,
             )
@@ -163,6 +172,7 @@ def _open_model(
             truncation=truncation,
             num_threads=num_threads,
             damping_preset=damping_preset,
+            spectral_truncate=spectral_truncate,
             warn_subtruncation=False,
             **extra_kwargs,
         )
@@ -210,6 +220,7 @@ def _run_command(args: argparse.Namespace) -> int:
             args.threads,
             damping_preset=args.damping_preset,
             hdiff_momentum_mode=args.hdiff_momentum_mode,
+            spectral_truncate=args.spectral_truncate,
         ) as model:
             forcing = model.read_forcing(args.forcing)
             if args.cmd == "solve":
