@@ -450,6 +450,32 @@ int openlbm_get_damping_profiles(
     return 0;
 }
 
+int openlbm_experimental_weak_ft_damping_profiles(
+    int nlev,
+    const double* sigma,
+    double* rayleigh_vor,
+    double* rayleigh_div,
+    double* newtonian_T,
+    double* hdiff_efold_sec
+) {
+    if (nlev <= 0 || nlev > openlbm::kMaxNlev) return -1;
+    try {
+        std::vector<double> sig_vec = sigma
+            ? std::vector<double>(sigma, sigma + nlev)
+            : openlbm::default_sigma_levels(nlev);
+        std::vector<double> r_vor, r_div, n_T;
+        double efold = 0.0;
+        openlbm::fill_experimental_weak_ft_damping_profiles(sig_vec, r_vor, r_div, n_T, efold);
+        if (rayleigh_vor) std::copy(r_vor.begin(), r_vor.end(), rayleigh_vor);
+        if (rayleigh_div) std::copy(r_div.begin(), r_div.end(), rayleigh_div);
+        if (newtonian_T) std::copy(n_T.begin(), n_T.end(), newtonian_T);
+        if (hdiff_efold_sec) *hdiff_efold_sec = efold;
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
 int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, double ps0) {
     return guard_call(h, [&]() -> int {
         const auto& g = h->grid;

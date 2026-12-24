@@ -84,10 +84,11 @@ def test_c_abi_rejects_crafted_dimensions_directly() -> None:
 
 def test_cli_info_overflow_exits_fast_without_hanging() -> None:
     """`openlbm info -T 357913942 -L 1` must exit cleanly with a validation error without hanging."""
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
+    from conftest import resolve_openlbm_cli
+
+    cli = resolve_openlbm_cli()
     proc = subprocess.run(
-        [cli, "info", "-T", "357913942", "-L", "1"],
+        [*cli, "info", "-T", "357913942", "-L", "1"],
         capture_output=True,
         text=True,
         timeout=30,
