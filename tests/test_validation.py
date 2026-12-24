@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -225,6 +226,16 @@ def test_integrate_allows_zero_nsteps() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _nonfinite_array_error(field: str) -> str:
+    return "^" + re.escape(f"'{field}' contains 1 non-finite (NaN or Inf) entry") + "$"
+
+
+def _assert_basic_state_unchanged(model: DryLBM, before: dict[str, np.ndarray]) -> None:
+    after = model.get_basic_state()
+    for field in ("u", "v", "T", "ps"):
+        np.testing.assert_array_equal(after[field], before[field])
+
+
 @pytest.mark.parametrize("bad_ps", NON_POSITIVE_OR_NON_FINITE)
 def test_set_basic_state_rejects_invalid_ps_and_preserves_state(bad_ps: float) -> None:
     with DryLBM(truncation=4, nlev=2) as model:
@@ -233,14 +244,17 @@ def test_set_basic_state_rejects_invalid_ps_and_preserves_state(bad_ps: float) -
 
         bad_ps_arr = valid_bs["ps"].copy()
         bad_ps_arr[0, 0] = bad_ps
-        with pytest.raises(RuntimeError, match="ps"):
+        if np.isfinite(bad_ps):
+            # Finite, nonpositive surface pressure is rejected by the native guard.
+            error = pytest.raises(RuntimeError, match="ps must be finite and strictly positive")
+        else:
+            error = pytest.raises(ValueError, match=_nonfinite_array_error("ps"))
+        with error:
             model.set_basic_state(
                 u=valid_bs["u"], v=valid_bs["v"], T=valid_bs["T"], ps=bad_ps_arr
             )
 
-        # Previous valid basic state must remain intact
-        after = model.get_basic_state()
-        np.testing.assert_array_equal(after["ps"], valid_bs["ps"])
+        _assert_basic_state_unchanged(model, valid_bs)
 
 
 @pytest.mark.parametrize("field", ["u", "v", "T"])
@@ -248,10 +262,13 @@ def test_set_basic_state_rejects_invalid_ps_and_preserves_state(bad_ps: float) -
 def test_set_basic_state_rejects_non_finite_3d_fields(field: str, bad_val: float) -> None:
     with DryLBM(truncation=4, nlev=2) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**bs)
+        before = model.get_basic_state()
         bs[field] = bs[field].copy()
         bs[field][0, 0, 0] = bad_val
-        with pytest.raises(RuntimeError, match=field):
+        with pytest.raises(ValueError, match=_nonfinite_array_error(field)):
             model.set_basic_state(**bs)
+        _assert_basic_state_unchanged(model, before)
 
 
 @pytest.mark.parametrize("bad_ps0", NON_FINITE_FLOATS)
@@ -264,8 +281,41 @@ def test_set_basic_state_rest_rejects_non_finite_ps0(bad_ps0: float) -> None:
 @pytest.mark.parametrize("bad_t", NON_FINITE_FLOATS)
 def test_set_basic_state_rest_rejects_non_finite_T0(bad_t: float) -> None:
     with DryLBM(truncation=4, nlev=2) as model:
-        with pytest.raises(RuntimeError, match="T0_profile"):
+        before = model.get_basic_state()
+        with pytest.raises(ValueError, match=_nonfinite_array_error("T0_profile")):
             model.set_basic_state_rest(T0_profile=np.array([280.0, bad_t], dtype=np.float64))
+        _assert_basic_state_unchanged(model, before)
+
+
+@pytest.mark.parametrize("field", ["u", "v", "T", "ps", "T0_profile"])
+@pytest.mark.parametrize("bad_value", NON_FINITE_FLOATS)
+def test_native_basic_state_rejects_nonfinite_without_mutation(
+    field: str, bad_value: float
+) -> None:
+    """The public C ABI must enforce the same invariant without the Python wrapper."""
+    with DryLBM(truncation=4, nlev=2) as model:
+        model.set_basic_state(**make_zonal_basic_state(model.lat, model.lon, model.sigma))
+        before = model.get_basic_state()
+        lib, handle = model._lib, model._require_handle()
+        double_ptr = ctypes.POINTER(ctypes.c_double)
+        if field == "T0_profile":
+            profile = np.array([280.0, bad_value], dtype=np.float64)
+            rc = lib.openlbm_set_basic_state_rest(handle, profile.ctypes.data_as(double_ptr), 1e5)
+            expected = "set_basic_state_rest: T0_profile entries must be finite"
+        else:
+            fields = {key: value.copy(order="C") for key, value in before.items()}
+            fields[field].flat[0] = bad_value
+            rc = lib.openlbm_set_basic_state_grid(
+                handle, *(fields[k].ctypes.data_as(double_ptr) for k in ("u", "v", "T", "ps"))
+            )
+            expected = (
+                "set_basic_state_grid: ps must be finite and strictly positive"
+                if field == "ps"
+                else f"set_basic_state_grid: {field} contains non-finite value"
+            )
+        assert rc == -1
+        assert lib.openlbm_last_error(handle).decode("utf-8") == expected
+        _assert_basic_state_unchanged(model, before)
 
 
 @pytest.mark.parametrize("sentinel_ps0", [0.0, -1.0])
