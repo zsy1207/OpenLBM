@@ -871,46 +871,49 @@ void integrate_time(
         }
     } else {
         // IMEX Crank-Nicolson (predictor-corrector):
-        // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection)
+        // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection).
+        // Track half_dt_L0 = 0.5*dt*L0(x) directly from (I - 0.5*dt*L0) x_sol = rhs
+        // as x_sol - rhs to avoid dividing by half_dt (and amplifying cancellation at small dt).
         const double half_dt = 0.5 * dt;
-        const double inv_half_dt = 1.0 / half_dt;
-        std::vector<double> Lx(N), L0x(N, 0.0), rhs(N), x_pred(N), Lx_pred(N), L0x_pred(N);
+        std::vector<double> Lx(N), half_dt_L0(N, 0.0), rhs(N), x_pred(N), Lx_pred(N);
         if (nsteps > 0 && x0_spec) {
-            op.apply_linear_gw(x.data(), L0x.data());
+            op.apply_linear_gw(x.data(), half_dt_L0.data());
+            for (std::size_t i = 0; i < N; ++i) {
+                half_dt_L0[i] *= half_dt;
+            }
         }
         for (int step = 0; step < nsteps; ++step) {
             op.apply(x.data(), Lx.data());
             ++matvecs;
 
             // Predictor: (I - 0.5*dt*L0) x_pred = x + dt*(L_exp(x) + f) + 0.5*dt*L0(x)
+            //                                   = x + dt*(L(x) + f) - 0.5*dt*L0(x)
             for (std::size_t i = 0; i < N; ++i) {
                 const double fi = f_spec ? f_spec[i] : 0.0;
-                const double lexp = Lx[i] - L0x[i];
-                rhs[i] = x[i] + dt * (lexp + fi) + half_dt * L0x[i];
+                rhs[i] = x[i] + dt * (Lx[i] + fi) - half_dt_L0[i];
             }
             op.solve_imex_step(half_dt, rhs.data(), x_pred.data());
 
-            // Recover L0(x_pred) algebraically from (I - 0.5*dt*L0) x_pred = rhs
+            // Recover 0.5*dt*L0(x_pred) algebraically from (I - 0.5*dt*L0) x_pred = rhs
             for (std::size_t i = 0; i < N; ++i) {
-                L0x_pred[i] = (x_pred[i] - rhs[i]) * inv_half_dt;
+                half_dt_L0[i] = x_pred[i] - rhs[i];
             }
 
             // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f + 0.5*dt*L0(x)
+            //                                    = x + 0.5*dt*(L(x) + L(x_pred)) + dt*f - 0.5*dt*L0(x_pred)
             op.apply(x_pred.data(), Lx_pred.data());
             ++matvecs;
 
             for (std::size_t i = 0; i < N; ++i) {
                 const double fi = f_spec ? f_spec[i] : 0.0;
-                const double lexp0 = Lx[i] - L0x[i];
-                const double lexp1 = Lx_pred[i] - L0x_pred[i];
-                rhs[i] = x[i] + half_dt * (lexp0 + lexp1) + dt * fi + half_dt * L0x[i];
+                rhs[i] = x[i] + half_dt * (Lx[i] + Lx_pred[i]) + dt * fi - half_dt_L0[i];
             }
             op.solve_imex_step(half_dt, rhs.data(), x.data());
 
-            // Recover L0(x_{n+1}) algebraically for the next step
+            // Recover 0.5*dt*L0(x_{n+1}) algebraically for the next step
             if (step + 1 < nsteps) {
                 for (std::size_t i = 0; i < N; ++i) {
-                    L0x[i] = (x[i] - rhs[i]) * inv_half_dt;
+                    half_dt_L0[i] = x[i] - rhs[i];
                 }
             }
         }

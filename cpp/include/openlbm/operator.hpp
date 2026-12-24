@@ -59,6 +59,9 @@ public:
     /**
      * Solve (I - alpha * L0) x_out = rhs directly per spectral wavenumber
      * (used by IMEX Crank-Nicolson semi-implicit time integration).
+     * Uses a batched K x K divergence Schur-complement LU solve when all eliminated
+     * pivots are well-conditioned (always true for alpha >= 0) and falls back per
+     * wavenumber to a pivoted full (2K+1) x (2K+1) LU solve near/at damping poles.
      */
     OPENLBM_API void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
@@ -97,25 +100,18 @@ private:
     // Non-singular gauge damping rate for n=0 mode of pi (and safe fallback for vor/div n=0)
     double pi0_damping_ = 1e-6;
 
-    // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
-    // used by apply_linear_gw.
-    int gw_dim_ = 0;  // 2 * nlev + 1
-    std::vector<double> gw_mat_;      // [(T + 1) * gw_dim * gw_dim]
-
-    // Precomputed flat per-n real spectral mode index lists (length 2*n + 1 per n)
-    // for batched IMEX solves.
-    std::vector<int> n_mode_offset_;   // length T + 2
-    std::vector<int> n_mode_indices_;  // length nmodes
-
-    // Cached K x K Schur-complement LU factorization (n = 1..T) and inverse diagonals
-    // for (I - alpha * L0) in solve_imex_step.
+    // Cached K x K divergence Schur-complement LU factorization for (I - alpha * M_n)
+    // across n = 1..T in solve_imex_step (n = 0 is purely diagonal).
+    // Wavenumbers whose eliminated pivot 1 + alpha*(newtonian_T[k] + hd) or
+    // 1 + alpha*pi_damping is near zero (possible only for negative alpha) fall back
+    // to a pivoted full (2K+1) x (2K+1) LU factorization in imex_full_lu_/piv_.
+    mutable bool imex_lu_valid_ = false;
     mutable double cached_alpha_ = -1.0;
-    mutable std::vector<double> imex_lu_;        // [T * nlev * nlev] for n = 1..T
-    mutable std::vector<int> imex_piv_;          // [T * nlev] for n = 1..T
-    mutable std::vector<double> imex_inv_vor_;   // [(T + 1) * nlev]
-    mutable std::vector<double> imex_inv_T_;     // [(T + 1) * nlev]
-    mutable std::vector<double> imex_inv_pi_;    // [T + 1]
-    mutable std::vector<double> imex_inv_div0_;  // [nlev] for n = 0
+    mutable std::vector<double> imex_lu_;        // [T * K * K], indexed by (n - 1)
+    mutable std::vector<int> imex_piv_;          // [T * K], indexed by (n - 1)
+    mutable std::vector<int> imex_fallback_idx_; // [T], -1 for Schur path, else index into imex_full_*
+    mutable std::vector<double> imex_full_lu_;   // [n_fallback * (2K+1) * (2K+1)]
+    mutable std::vector<int> imex_full_piv_;     // [n_fallback * (2K+1)]
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
     // For each complex mode cidx = (m, n) with n >= 1:
@@ -198,14 +194,17 @@ private:
     };
     mutable ApplyWorkspace ws_;
 
-    // Preallocated per-thread scratch workspace for batched solve_imex_step()
-    // (zero heap allocations per call).
+    // Preallocated per-thread scratch workspace for batched n-outer linear GW & IMEX solves
+    static constexpr int kImexBatchTile = 64;
     struct ImexWorkspace {
-        std::vector<double> D_sol;   // [nthreads * nlev * (2*T + 1)]
-        std::vector<double> T_hat;   // [nthreads * nlev * (2*T + 1)]
-        std::vector<double> pi_hat;  // [nthreads * (2*T + 1)]
+        std::vector<double> buf_d;    // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_t;    // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_aux;  // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_pi;   // [nthreads * kImexBatchTile]
+        std::vector<double> inv_a_t;  // [nthreads * inv_a_t_stride]
+        std::vector<int> mode_idx;    // [nthreads * kImexBatchTile]
+        std::size_t inv_a_t_stride = 0;
         int nthreads = 0;
-        bool allocated = false;
     };
     mutable ImexWorkspace imex_ws_;
 
