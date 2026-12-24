@@ -651,13 +651,8 @@ void solve_gmres_ex(
 
     while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
         double* v0 = V.ensure_col(0);
-        if (std::isnormal(beta)) {
-            const double inv_beta = 1.0 / beta;
-            for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] * inv_beta;
-        } else {
-            // For subnormal beta, 1/beta can overflow even though |r[i]/beta| <= 1.
-            for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] / beta;
-        }
+        // Direct division also handles subnormal beta without overflowing 1/beta.
+        for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] / beta;
 
         int m_cur = m_init;
         int m_arnoldi = std::max(1, m_cur - n_aug);
