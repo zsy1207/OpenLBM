@@ -1140,6 +1140,24 @@ def test_legacy_midpoint_reproduces_prefix_discretization() -> None:
         assert float(np.max(np.abs(m_sb.omega_W - W_ref))) > 1e-2
 
 
+@pytest.mark.parametrize("width", [1e-12, 1e-8, 1e-4, 6.9e-3, 7.1e-3])
+@pytest.mark.parametrize("direction", [1, -1])
+def test_thin_simmons_burridge_layer(width: float, direction: int) -> None:
+    """Check the interior diagonal against the full formula at high precision."""
+    from decimal import Decimal, localcontext
+
+    interfaces = np.array([0.0, 0.7, 0.7 + width, 1.0])
+    levels = np.array([0.2, 0.7 + width / 2, 0.95])
+    with localcontext() as ctx:
+        ctx.prec = 60
+        top, bottom = map(Decimal.from_float, interfaces[1:3])
+        alpha = float(1 - top * (bottom / top).ln() / (bottom - top))
+    with DryLBM(3, 3, sigma=levels[::direction], sigma_half=interfaces[::direction]) as m:
+        assert m.omega_W[1, 1] == pytest.approx(alpha, rel=1e-13, abs=0)
+        assert m.hydro_G[1, 1] == pytest.approx(287.05 * alpha, rel=1e-13, abs=0)
+        np.testing.assert_allclose(m.omega_W[1].sum(), 1.0, rtol=1e-15, atol=0)
+
+
 def test_custom_sigma_half_ascending_and_descending() -> None:
     """Custom sigma_half works in both ascending and descending order and gives identical physics."""
     sigma_asc = np.array([0.05, 0.20, 0.45, 0.72, 0.92], dtype=np.float64)

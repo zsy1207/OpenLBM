@@ -490,8 +490,21 @@ Grid Grid::create(
                 g.alpha_tb[pu] = std::log(2.0);
                 g.beta_tb[pu] = 0.0;
             } else {
-                const double ln_ratio = std::log(sh_bot / sh_top);
-                g.alpha_tb[pu] = 1.0 - (sh_top / g.dsigma_tb[pu]) * ln_ratio;
+                // For thin layers both sh_bot / sh_top and 1 - log(1+x)/x
+                // lose significant digits. Evaluate the latter by its series
+                // near zero (first omitted term <= x^9 / 10).
+                const double x = g.dsigma_tb[pu] / sh_top;
+                const double ln_ratio = std::isfinite(x)
+                    ? std::log1p(x) : std::log(sh_bot) - std::log(sh_top);
+                if (x < 0.01) {
+                    double sum = 0.0;
+                    for (int i = 8; i >= 1; --i) {
+                        sum = x * (1.0 / (i + 1) - sum);
+                    }
+                    g.alpha_tb[pu] = sum;
+                } else {
+                    g.alpha_tb[pu] = 1.0 - ln_ratio / x;
+                }
                 g.beta_tb[pu] = ln_ratio - g.alpha_tb[pu];
             }
         } else {
