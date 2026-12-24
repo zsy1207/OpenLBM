@@ -170,7 +170,7 @@ jobs:
               make
               test -f build/libopenlbm.so
 
-              python3 -m pip install -e '.[dev,xarray]'
+              python3 -m pip install -e '.[dev,xarray,grib]'
               openlbm info -T 7 -L 5
 
               python3 - <<'PY'

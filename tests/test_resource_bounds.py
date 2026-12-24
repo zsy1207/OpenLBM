@@ -15,7 +15,7 @@ import pytest
 
 from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
 from openlbm.core import OpenLBMConfig, OpenLBMLib, get_lib
-from openlbm.io import _EccodesLib
+from openlbm.io import _eccodes_checked_array
 from openlbm.model import MAX_NLEV, MAX_TRUNCATION
 
 
@@ -124,40 +124,47 @@ def test_cli_convert_rejects_netcdf_bomb(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode != 0
-    assert "ValueError" in proc.stderr
+    assert "openlbm: error:" in proc.stderr
     assert "max_bytes" in proc.stderr
+    assert "MemoryError" not in proc.stderr
     assert not out.exists()
 
 
-def test_eccodes_get_double_array_rejects_oversized_before_alloc() -> None:
-    fake_ec = object.__new__(_EccodesLib)
-
-    class _FakeLib:
+def test_eccodes_checked_array_rejects_oversized_before_decode() -> None:
+    class _FakeEccodesSizeOnly:
         def __init__(self, reported_size: int) -> None:
             self.reported_size = reported_size
-            self.get_double_called = False
+            self.get_values_called = False
+            self.get_double_array_called = False
 
-        def codes_get_size(self, _h, _key, sz_ref) -> int:
-            sz_ref._obj.value = self.reported_size
-            return 0
+        def codes_get_size(self, _h, _key) -> int:
+            return self.reported_size
 
-        def codes_get_double_array(self, _h, _key, _ptr, _sz_ref) -> int:
-            self.get_double_called = True
-            return 0
+        def codes_get_values(self, _h) -> np.ndarray:
+            self.get_values_called = True
+            return np.zeros(0, dtype=np.float64)
+
+        def codes_get_double_array(self, _h, _key) -> np.ndarray:
+            self.get_double_array_called = True
+            return np.zeros(0, dtype=np.float64)
 
     # 100M doubles = 800 MB > 512 MiB default
-    fake_lib = _FakeLib(100_000_000)
-    fake_ec.lib = fake_lib
+    fake_ec = _FakeEccodesSizeOnly(100_000_000)
     with pytest.raises(ValueError, match="exceeding max_bytes"):
-        fake_ec.get_double_array(1, "values")
-    assert not fake_lib.get_double_called
+        _eccodes_checked_array(fake_ec, 1, "values")
+    assert not fake_ec.get_values_called
 
-    # Respects custom max_bytes
-    fake_lib_small = _FakeLib(1000)  # 8,000 bytes
-    fake_ec.lib = fake_lib_small
+    # Respects custom max_bytes for coordinate double arrays
+    fake_ec_small = _FakeEccodesSizeOnly(1000)  # 8,000 bytes
     with pytest.raises(ValueError, match="exceeding max_bytes"):
-        fake_ec.get_double_array(1, "values", max_bytes=4096)
-    assert not fake_lib_small.get_double_called
+        _eccodes_checked_array(fake_ec_small, 1, "distinctLatitudes", max_bytes=4096)
+    assert not fake_ec_small.get_double_array_called
+
+    # Negative reported size rejected before decode
+    fake_ec_neg = _FakeEccodesSizeOnly(-4)
+    with pytest.raises(ValueError, match="negative size"):
+        _eccodes_checked_array(fake_ec_neg, 1, "values")
+    assert not fake_ec_neg.get_values_called
 
 
 def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path) -> None:
@@ -165,76 +172,94 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
     dummy_grib.write_bytes(b"GRIB")
 
     class _FakeEccodes:
+        CodesInternalError = RuntimeError
+
         def __init__(self, messages: list[dict]) -> None:
             self._messages = list(messages)
             self._idx = 0
             self.alloc_calls = 0
+            self.released: list[int] = []
 
-            class _Lib:
-                def codes_handle_new_from_file(_self, _ctx, _fp, _prod, err_ref):
-                    err_ref._obj.value = 0
-                    if self._idx >= len(self._messages):
-                        return 0
-                    self._idx += 1
-                    return self._idx
+        def codes_grib_new_from_file(self, _fin) -> int | None:
+            if self._idx >= len(self._messages):
+                return None
+            self._idx += 1
+            return self._idx
 
-                def codes_handle_delete(_self, _h):
-                    return 0
-
-            class _Libc:
-                def fopen(_self, _p, _m):
-                    return 1234
-
-                def fclose(_self, _fp):
-                    return 0
-
-            self.lib = _Lib()
-            self.libc = _Libc()
+        def codes_release(self, h: int) -> None:
+            self.released.append(h)
 
         def _msg(self, h: int) -> dict:
             return self._messages[h - 1]
 
-        def is_missing(self, h: int, key: str) -> bool:
+        def codes_is_missing(self, h: int, key: str) -> bool:
             return key not in self._msg(h)
 
-        def get_long(self, h: int, key: str) -> int:
+        def codes_get_long(self, h: int, key: str) -> int:
             m = self._msg(h)
             if key not in m:
                 raise RuntimeError(f"missing {key}")
             return m[key]
 
-        def get_double(self, h: int, key: str) -> float:
+        def codes_get_double(self, h: int, key: str) -> float:
             return float(self._msg(h)[key])
 
-        def get_string(self, h: int, key: str) -> str:
+        def codes_get_string(self, h: int, key: str) -> str:
             return str(self._msg(h).get(key, "u"))
 
-        def get_double_array(self, h: int, key: str, *, max_bytes=None) -> np.ndarray:
+        def codes_get_size(self, h: int, key: str) -> int:
+            m = self._msg(h)
             if key == "values":
-                m = self._msg(h)
-                self.alloc_calls += 1
-                return np.zeros(m["Ni"] * m["Nj"], dtype=np.float64)
+                return int(m.get("_values_size", m["Ni"] * m["Nj"]))
             raise RuntimeError("no distinct coords")
 
-    # 1. Negative Ni rejected before get_double_array
+        def codes_get_values(self, h: int) -> np.ndarray:
+            m = self._msg(h)
+            self.alloc_calls += 1
+            return np.zeros(m["Ni"] * m["Nj"], dtype=np.float64)
+
+        def codes_get_double_array(self, h: int, key: str) -> np.ndarray:
+            raise RuntimeError("no distinct coords")
+
+    # 1. Negative Ni rejected before codes_get_values
     ec_neg = _FakeEccodes(
         [{"edition": 2, "discipline": 0, "parameterCategory": 2, "parameterNumber": 2, "Ni": -10, "Nj": 16}]
     )
-    with mock.patch("openlbm.io._get_eccodes", return_value=ec_neg):
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_neg):
         with pytest.raises(ValueError, match="invalid grid dimensions"):
             read_grib(dummy_grib)
     assert ec_neg.alloc_calls == 0
+    assert ec_neg.released == [1]
 
-    # 2. Single oversized Ni*Nj rejected before get_double_array
+    # 2. Single oversized Ni*Nj rejected before codes_get_values
     ec_big = _FakeEccodes(
         [{"edition": 2, "discipline": 0, "parameterCategory": 2, "parameterNumber": 2, "Ni": 32768, "Nj": 32768}]
     )
-    with mock.patch("openlbm.io._get_eccodes", return_value=ec_big):
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_big):
         with pytest.raises(ValueError, match="exceeding max_bytes"):
             read_grib(dummy_grib)
     assert ec_big.alloc_calls == 0
+    assert ec_big.released == [1]
 
-    # 3. Cumulative bytes across messages (including 384 B of lat/lon coordinates)
+    # 3. Mismatched oversized codes_get_size("values") rejected before codes_get_values
+    ec_sz = _FakeEccodes(
+        [{
+            "edition": 2,
+            "discipline": 0,
+            "parameterCategory": 2,
+            "parameterNumber": 2,
+            "Ni": 4,
+            "Nj": 4,
+            "_values_size": 100_000_000,
+        }]
+    )
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_sz):
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            read_grib(dummy_grib)
+    assert ec_sz.alloc_calls == 0
+    assert ec_sz.released == [1]
+
+    # 4. Cumulative bytes across messages (including 384 B of lat/lon coordinates)
     #    rejected before allocating the overflowing message
     msg_ok = {
         "edition": 2,
@@ -251,16 +276,18 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
         "typeOfFirstFixedSurface": 1,
     }
     ec_cum = _FakeEccodes([msg_ok, msg_ok, msg_ok])
-    with mock.patch("openlbm.io._get_eccodes", return_value=ec_cum):
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_cum):
         with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
             read_grib(dummy_grib, max_bytes=8192 + 384)
     assert ec_cum.alloc_calls == 2  # 3rd message rejected before allocation
+    assert ec_cum.released == [1, 2, 3]
 
-    # 4. max_messages cap enforced
+    # 5. max_messages cap enforced
     ec_cnt = _FakeEccodes([msg_ok, msg_ok, msg_ok])
-    with mock.patch("openlbm.io._get_eccodes", return_value=ec_cnt):
+    with mock.patch("openlbm.io._import_eccodes", return_value=ec_cnt):
         with pytest.raises(ValueError, match="max_messages"):
             read_grib(dummy_grib, max_messages=2)
+    assert ec_cnt.released == [1, 2, 3]
 
 
 def test_read_grib_real_roundtrip_coordinate_byte_boundaries(tmp_path: Path) -> None:
