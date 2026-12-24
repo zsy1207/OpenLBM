@@ -178,6 +178,8 @@ void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     cfg->newtonian_T = nullptr;
     cfg->pi_damping = 0.0;
     cfg->num_threads = 0;
+    cfg->sigma_half = nullptr;
+    cfg->vertical_scheme = OPENLBM_VERTICAL_SIMMONS_BURRIDGE;
 }
 
 OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
@@ -209,6 +211,14 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         }
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
+        if (cfg_in->vertical_scheme != OPENLBM_VERTICAL_SIMMONS_BURRIDGE &&
+            cfg_in->vertical_scheme != OPENLBM_VERTICAL_LEGACY_MIDPOINT) {
+            throw std::invalid_argument("invalid vertical_scheme");
+        }
+        h->cfg.vertical_scheme = static_cast<openlbm::VerticalScheme>(cfg_in->vertical_scheme);
+        if (cfg_in->sigma_half) {
+            h->cfg.sigma_half.assign(cfg_in->sigma_half, cfg_in->sigma_half + cfg_in->nlev + 1);
+        }
 
 #ifdef _OPENMP
         if (h->cfg.num_threads > 0) {
@@ -227,7 +237,9 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
             h->cfg.gravity,
             h->cfg.r_gas,
             h->cfg.cp,
-            h->cfg.p_ref
+            h->cfg.p_ref,
+            cfg_in->sigma_half ? h->cfg.sigma_half.data() : nullptr,
+            h->cfg.vertical_scheme
         );
         h->spec = std::make_unique<openlbm::SpectralTransform>(h->grid);
         h->bs.allocate(h->grid);
@@ -281,6 +293,22 @@ int openlbm_get_grid(
     if (lon_deg) std::copy(h->grid.lon_deg.begin(), h->grid.lon_deg.end(), lon_deg);
     if (gauss_weights) std::copy(h->grid.weights.begin(), h->grid.weights.end(), gauss_weights);
     if (sigma) std::copy(h->grid.sigma.begin(), h->grid.sigma.end(), sigma);
+    return 0;
+}
+
+int openlbm_get_vertical_grid(
+    const OpenLBMHandle* h,
+    double* sigma_half,
+    double* dsigma,
+    double* hydro_G,
+    double* omega_W
+) {
+    if (!h) return -1;
+    clear_err(h);
+    if (sigma_half) std::copy(h->grid.sigma_half.begin(), h->grid.sigma_half.end(), sigma_half);
+    if (dsigma) std::copy(h->grid.dsigma.begin(), h->grid.dsigma.end(), dsigma);
+    if (hydro_G) std::copy(h->grid.hydro_G.begin(), h->grid.hydro_G.end(), hydro_G);
+    if (omega_W) std::copy(h->grid.omega_W.begin(), h->grid.omega_W.end(), omega_W);
     return 0;
 }
 

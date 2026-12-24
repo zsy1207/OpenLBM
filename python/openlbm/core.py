@@ -24,6 +24,13 @@ class TimeScheme(IntEnum):
     RK4 = 1
 
 
+class VerticalScheme(IntEnum):
+    """Vertical sigma-coordinate discretization scheme selection."""
+
+    SIMMONS_BURRIDGE = 0
+    LEGACY_MIDPOINT = 1
+
+
 class OpenLBMConfig(ctypes.Structure):
     """C ABI mirror of ``struct OpenLBMConfig`` in ``c_api.hpp``."""
 
@@ -46,6 +53,8 @@ class OpenLBMConfig(ctypes.Structure):
         ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
         ("pi_damping", ctypes.c_double),
         ("num_threads", ctypes.c_int),
+        ("sigma_half", ctypes.POINTER(ctypes.c_double)),
+        ("vertical_scheme", ctypes.c_int),
     ]
 
 
@@ -156,6 +165,9 @@ class OpenLBMLib:
 
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
+
+        lib.openlbm_get_vertical_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
+        lib.openlbm_get_vertical_grid.restype = c_i
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i

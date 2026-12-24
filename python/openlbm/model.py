@@ -9,7 +9,15 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
-from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
+from .core import (
+    OpenLBMConfig,
+    OpenLBMLib,
+    OpenLBMSolveInfo,
+    SolverType,
+    TimeScheme,
+    VerticalScheme,
+    get_lib,
+)
 from .io import (
     from_xarray as _from_xarray,
     read_grib,
@@ -69,6 +77,11 @@ class DryLBM:
         Number of longitudes, power of 2 (0 = automatic).
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
+    sigma_half : np.ndarray, optional
+        Custom 1D half-level sigma interfaces of length ``nlev + 1`` with
+        endpoints ``0.0`` and ``1.0`` strictly bracketing every full level.
+    vertical_scheme : VerticalScheme or int, default VerticalScheme.SIMMONS_BURRIDGE
+        Vertical sigma-coordinate discretization scheme.
     hdiff_order : int, optional
         Hyper-diffusion order ``p`` in ``-nu * (n(n+1)/a^2)^p``.
     hdiff_efold_sec : float, optional
@@ -89,6 +102,8 @@ class DryLBM:
         nlat: int = 0,
         nlon: int = 0,
         sigma: Optional[np.ndarray] = None,
+        sigma_half: Optional[np.ndarray] = None,
+        vertical_scheme: VerticalScheme | int = VerticalScheme.SIMMONS_BURRIDGE,
         hdiff_order: Optional[int] = None,
         hdiff_efold_sec: Optional[float] = None,
         rayleigh_vor: Optional[np.ndarray] = None,
@@ -102,6 +117,11 @@ class DryLBM:
         self._lib = self._core.lib
         self._handle: Optional[int] = None
 
+        try:
+            vscheme_enum = VerticalScheme(vertical_scheme)
+        except ValueError as exc:
+            raise ValueError(f"Invalid vertical_scheme: {vertical_scheme!r}") from exc
+
         cfg = OpenLBMConfig()
         self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
         if nlat > 0:
@@ -111,10 +131,29 @@ class DryLBM:
 
         # Keep numpy buffers alive during openlbm_create
         _keep = []
+        sigma_arr: Optional[np.ndarray] = None
         if sigma is not None:
-            a, p = _as_c_double(sigma, (nlev,))
-            _keep.append(a)
+            sigma_arr, p = _as_c_double(sigma, (nlev,))
+            _keep.append(sigma_arr)
             cfg.sigma = p
+        if sigma_half is not None:
+            sh_arr, p = _as_c_double(sigma_half, (nlev + 1,))
+            assert sh_arr is not None
+            if not np.all(np.isfinite(sh_arr)):
+                raise ValueError("sigma_half values must be finite")
+            diffs = np.diff(sh_arr)
+            if not (np.all(diffs > 0.0) or np.all(diffs < 0.0)):
+                raise ValueError("sigma_half must be strictly monotonic")
+            sh_tb = sh_arr[::-1] if sh_arr[0] > sh_arr[-1] else sh_arr
+            if abs(float(sh_tb[0]) - 0.0) > 1e-12 or abs(float(sh_tb[-1]) - 1.0) > 1e-12:
+                raise ValueError("sigma_half endpoints must be 0.0 and 1.0")
+            if sigma_arr is not None:
+                s_tb = sigma_arr[::-1] if (nlev >= 2 and sigma_arr[0] > sigma_arr[-1]) else sigma_arr
+                if not np.all((sh_tb[:-1] < s_tb) & (s_tb < sh_tb[1:])):
+                    raise ValueError("sigma_half must strictly bracket every full sigma level")
+            _keep.append(sh_arr)
+            cfg.sigma_half = p
+        cfg.vertical_scheme = int(vscheme_enum)
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
@@ -137,6 +176,11 @@ class DryLBM:
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
+            if sigma_half is not None:
+                raise ValueError(
+                    "Invalid sigma_half configuration: must be strictly monotonic, "
+                    "have endpoints 0.0 and 1.0, and strictly bracket every full sigma level"
+                )
             raise RuntimeError(
                 f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
             )
@@ -149,6 +193,7 @@ class DryLBM:
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
         self.num_threads = int(num_threads)
+        self.vertical_scheme = vscheme_enum
 
         self.lat = np.empty(self.nlat, dtype=np.float64)
         self.lon = np.empty(self.nlon, dtype=np.float64)
@@ -161,6 +206,20 @@ class DryLBM:
                 self.lon.ctypes.data_as(_DOUBLE_P),
                 self.gauss_weights.ctypes.data_as(_DOUBLE_P),
                 self.sigma.ctypes.data_as(_DOUBLE_P),
+            )
+        )
+
+        self.sigma_half = np.empty(self.nlev + 1, dtype=np.float64)
+        self.dsigma = np.empty(self.nlev, dtype=np.float64)
+        self.hydro_G = np.empty((self.nlev, self.nlev), dtype=np.float64)
+        self.omega_W = np.empty((self.nlev, self.nlev), dtype=np.float64)
+        self._check(
+            self._lib.openlbm_get_vertical_grid(
+                self._handle,
+                self.sigma_half.ctypes.data_as(_DOUBLE_P),
+                self.dsigma.ctypes.data_as(_DOUBLE_P),
+                self.hydro_G.ctypes.data_as(_DOUBLE_P),
+                self.omega_W.ctypes.data_as(_DOUBLE_P),
             )
         )
 

@@ -26,6 +26,12 @@ enum OpenLBMTimeScheme {
     OPENLBM_SCHEME_RK4           = 1   /* Explicit 4th-order Runge-Kutta */
 };
 
+/** Vertical sigma-coordinate discretization scheme selection. */
+enum OpenLBMVerticalScheme {
+    OPENLBM_VERTICAL_SIMMONS_BURRIDGE = 0,  /* Simmons & Burridge (1981) Eq. (3.11) (default) */
+    OPENLBM_VERTICAL_LEGACY_MIDPOINT  = 1   /* Legacy arithmetic midpoint + ln(sh_bot / s_full) */
+};
+
 /**
  * Model configuration passed to openlbm_create().
  * Always initialize via openlbm_default_config() first so defaults are populated.
@@ -54,6 +60,8 @@ typedef struct OpenLBMConfig {
     double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
+    const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
+    int vertical_scheme;         /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
 } OpenLBMConfig;
 
 /** Diagnostic summary returned by steady and time-integration solvers. */
@@ -116,6 +124,21 @@ int openlbm_get_grid(
     double* lon_deg,
     double* gauss_weights,
     double* sigma
+);
+
+/**
+ * Copy vertical discretization arrays into caller-provided buffers (any pointer may be NULL):
+ * - sigma_half[nlev + 1]: Half-level sigma interfaces in user orientation
+ * - dsigma[nlev]: Layer mass thicknesses in user level order (sum = 1.0)
+ * - hydro_G[nlev * nlev]: Hydrostatic matrix G (row-major, user order)
+ * - omega_W[nlev * nlev]: Adjoint adiabatic conversion matrix W (row-major, user order)
+ */
+int openlbm_get_vertical_grid(
+    const OpenLBMHandle* handle,
+    double* sigma_half,
+    double* dsigma,
+    double* hydro_G,
+    double* omega_W
 );
 
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */

@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 import openlbm
-from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm import DryLBM, OpenLBMConfig, SolverType, TimeScheme, VerticalScheme
+from openlbm.core import get_lib
 
 
 def test_package_exports() -> None:
@@ -17,12 +18,15 @@ def test_package_exports() -> None:
         "SolveInfo",
         "SolverType",
         "TimeScheme",
+        "VerticalScheme",
         "read_netcdf",
         "write_netcdf",
         "read_grib",
         "write_grib",
     ):
         assert hasattr(openlbm, sym), f"Missing public symbol {sym}"
+    assert int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
 
 
 @pytest.mark.parametrize(
@@ -179,3 +183,68 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
     for var in ("u", "v", "T", "ps"):
         assert var in out_data["fields"]
         assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+def test_vertical_config_defaults_and_validation() -> None:
+    """Verify default/zero-initialized config and validation of sigma_half and vertical_scheme."""
+    import ctypes
+
+    lib = get_lib().lib
+    cfg_zero = OpenLBMConfig()
+    assert cfg_zero.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert not bool(cfg_zero.sigma_half)
+
+    cfg_def = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_def), 21, 20)
+    assert cfg_def.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert not bool(cfg_def.sigma_half)
+
+    sigma_5 = np.array([0.9, 0.7, 0.5, 0.3, 0.1], dtype=np.float64)
+
+    # Wrong length -> ValueError
+    with pytest.raises(ValueError, match="shape"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=np.array([1.0, 0.8, 0.6, 0.4, 0.0]))
+
+    # Non-monotonic -> ValueError in Python, NULL from C API
+    sh_nonmono = np.array([1.0, 0.8, 0.85, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="monotonic"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_nonmono)
+
+    # Duplicate value -> ValueError
+    sh_dup = np.array([1.0, 0.8, 0.6, 0.6, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="monotonic"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_dup)
+
+    # Bad endpoints -> ValueError
+    sh_bad_end = np.array([0.98, 0.8, 0.6, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="endpoints"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_bad_end)
+
+    # Unbracketed full level -> ValueError
+    sh_unbracketed = np.array([1.0, 0.95, 0.6, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="bracket"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_unbracketed)
+
+    # Non-finite value -> ValueError
+    sh_nan = np.array([1.0, 0.8, np.nan, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="finite"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_nan)
+
+    # Invalid vertical_scheme -> ValueError
+    with pytest.raises(ValueError, match="vertical_scheme"):
+        DryLBM(truncation=10, nlev=5, vertical_scheme=99)
+
+    # Direct C API openlbm_create must return NULL for invalid sigma_half and vertical_scheme
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    for bad_sh in (sh_nonmono, sh_bad_end, sh_unbracketed, sh_nan):
+        cfg = OpenLBMConfig()
+        lib.openlbm_default_config(ctypes.byref(cfg), 10, 5)
+        cfg.sigma = sigma_5.ctypes.data_as(c_dp)
+        cfg.sigma_half = bad_sh.ctypes.data_as(c_dp)
+        assert not lib.openlbm_create(ctypes.byref(cfg))
+
+    cfg_bad_scheme = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_bad_scheme), 10, 5)
+    cfg_bad_scheme.vertical_scheme = 99
+    assert not lib.openlbm_create(ctypes.byref(cfg_bad_scheme))
+
