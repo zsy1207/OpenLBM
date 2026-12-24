@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings to the C++20 ``openlbm`` shared library."""
+"""Low-level ctypes bindings to the C++20 OpenLBM shared library."""
 
 from __future__ import annotations
 
@@ -64,17 +64,27 @@ class OpenLBMSolveInfo(ctypes.Structure):
     ]
 
 
-def _library_filename() -> str:
-    """Return the platform-specific shared library filename."""
-    if sys.platform == "win32":
-        return "openlbm.dll"
-    if sys.platform == "darwin":
-        return "libopenlbm.dylib"
-    return "libopenlbm.so"
+def _is_windows(platform: str | None = None) -> bool:
+    """Return True when targeting Windows."""
+    plat = sys.platform if platform is None else platform
+    return plat == "win32"
+
+
+def _is_linux(platform: str | None = None) -> bool:
+    """Return True when targeting Linux."""
+    plat = sys.platform if platform is None else platform
+    return plat.startswith("linux")
+
+
+def _library_filenames(platform: str | None = None) -> tuple[str, ...]:
+    """Map ``sys.platform`` to platform-specific OpenLBM shared-library filenames."""
+    if _is_windows(platform):
+        return ("openlbm.dll", "libopenlbm.dll")
+    return ("libopenlbm.so",)
 
 
 def find_library() -> Path:
-    """Locate the native OpenLBM shared library via ``OPENLBM_LIB``, build dir, or package dir."""
+    """Locate the OpenLBM shared library via ``OPENLBM_LIB``, build dir, or package dir."""
     env_lib = os.environ.get("OPENLBM_LIB")
     if env_lib:
         p = Path(env_lib)
@@ -82,82 +92,124 @@ def find_library() -> Path:
             return p
         raise FileNotFoundError(f"OPENLBM_LIB points to non-existent file: {p}")
 
-    lib_name = _library_filename()
+    filenames = _library_filenames()
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent.parent
 
-    # Collect package directories (including scikit-build-core editable redirect paths)
+    # Include scikit-build-core editable redirect paths and installed platlib/purelib
+    # fallbacks only when resolving from the live openlbm package (not a monkeypatched
+    # isolated test directory).
     pkg_dirs: list[Path] = [pkg_dir]
+    is_live_pkg = False
     pkg_mod = sys.modules.get(__package__ or "openlbm")
     if pkg_mod is not None and hasattr(pkg_mod, "__path__"):
-        for entry in pkg_mod.__path__:
-            entry_path = Path(entry).resolve()
-            if entry_path not in pkg_dirs:
-                pkg_dirs.append(entry_path)
+        live_paths = [Path(entry).resolve() for entry in pkg_mod.__path__]
+        if pkg_dir in live_paths:
+            is_live_pkg = True
+            for entry_path in live_paths:
+                if entry_path not in pkg_dirs:
+                    pkg_dirs.append(entry_path)
 
-    local_candidates: list[Path] = [
-        repo_root / "build" / lib_name,
-        *(d / lib_name for d in pkg_dirs),
-        repo_root / "cpp" / "build" / lib_name,
-        repo_root / "cpp" / lib_name,
-        repo_root / lib_name,
-    ]
-    if sys.platform == "win32":
-        # Multi-config CMake generators (Visual Studio) place artifacts in Release/ or Debug/
-        local_candidates.extend(
+    local_dirs: list[Path] = [repo_root / "build"]
+    if _is_windows():
+        local_dirs.extend(
             [
-                repo_root / "build" / "Release" / lib_name,
-                repo_root / "build" / "RelWithDebInfo" / lib_name,
-                repo_root / "build" / "Debug" / lib_name,
+                repo_root / "build" / "Release",
+                repo_root / "build" / "RelWithDebInfo",
+                repo_root / "build" / "Debug",
             ]
         )
+    local_dirs.extend(pkg_dirs)
+    local_dirs.append(repo_root / "cpp" / "build")
+    if _is_windows():
+        local_dirs.extend(
+            [
+                repo_root / "cpp" / "build" / "Release",
+                repo_root / "cpp" / "build" / "RelWithDebInfo",
+                repo_root / "cpp" / "build" / "Debug",
+            ]
+        )
+    local_dirs.extend(
+        [
+            repo_root / "cpp",
+            repo_root,
+        ]
+    )
 
+    local_candidates = [directory / name for directory in local_dirs for name in filenames]
     existing_local = [p for p in local_candidates if p.exists()]
     if existing_local:
         # In editable installs, prefer the most recently built shared library
-        # so a fresh local build is never shadowed by a stale copy.
+        # so a fresh build is never shadowed by a stale copy.
         return max(existing_local, key=lambda p: p.stat().st_mtime_ns)
 
     installed_candidates: list[Path] = []
-    for scheme_key in ("platlib", "purelib"):
-        site_dir = sysconfig.get_path(scheme_key)
-        if site_dir:
-            cand = Path(site_dir) / "openlbm" / lib_name
-            if cand not in installed_candidates:
-                installed_candidates.append(cand)
-    for path in installed_candidates:
-        if path.exists():
-            return path
+    if is_live_pkg:
+        for scheme_key in ("platlib", "purelib"):
+            site_dir = sysconfig.get_path(scheme_key)
+            if site_dir:
+                for name in filenames:
+                    cand = Path(site_dir) / "openlbm" / name
+                    if cand not in installed_candidates:
+                        installed_candidates.append(cand)
+        for path in installed_candidates:
+            if path.exists():
+                return path
 
     system_candidates: list[Path] = []
-    if sys.platform != "win32":
+    if _is_linux():
         system_candidates = [
-            Path("/usr/local/lib") / lib_name,
-            Path("/usr/lib") / lib_name,
+            Path("/usr/local/lib") / name for name in filenames
+        ] + [
+            Path("/usr/lib") / name for name in filenames
         ]
     for path in system_candidates:
         if path.exists():
             return path
+
     found = ctypes.util.find_library("openlbm")
     if found:
         return Path(found)
+
+    expected = " or ".join(filenames)
     searched = [str(p) for p in (*local_candidates, *installed_candidates, *system_candidates)]
     raise FileNotFoundError(
-        f"Could not locate {lib_name}. Build/install OpenLBM (e.g. `pip install .` or `cmake --build build`) "
+        f"Could not locate {expected}. Build/install OpenLBM (e.g. `pip install .` or `cmake --build build`) "
         f"or set OPENLBM_LIB. Searched: {searched}"
     )
 
 
+def load_library(
+    lib_path: str | Path | None = None,
+) -> tuple[Path, ctypes.CDLL]:
+    """Resolve and load the OpenLBM shared library for the current platform.
+
+    On Windows, temporarily registers the resolved DLL's parent directory via
+    :func:`os.add_dll_directory` while calling :class:`ctypes.CDLL` so
+    dependent runtime DLLs are discoverable without mutating ``PATH`` or
+    leaking process-wide DLL search directories.
+    """
+    path = Path(lib_path) if lib_path is not None else find_library()
+    dll_dir_handle = None
+    if _is_windows():
+        add_dll_directory = getattr(os, "add_dll_directory", None)
+        if add_dll_directory is not None:
+            dll_dir_handle = add_dll_directory(str(path.resolve().parent))
+    try:
+        lib = ctypes.CDLL(str(path))
+    finally:
+        if dll_dir_handle is not None:
+            close = getattr(dll_dir_handle, "close", None)
+            if callable(close):
+                close()
+    return path, lib
+
+
 class OpenLBMLib:
-    """Bound ctypes interface to the native ``openlbm`` shared library."""
+    """Bound ctypes interface to the OpenLBM shared library."""
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
-        path = Path(lib_path) if lib_path is not None else find_library()
-        self.path = path
-        self._dll_dir_handles: list[Any] = []
-        if sys.platform == "win32" and hasattr(os, "add_dll_directory") and path.parent.exists():
-            self._dll_dir_handles.append(os.add_dll_directory(str(path.parent)))
-        self.lib = ctypes.CDLL(str(path))
+        self.path, self.lib = load_library(lib_path)
         self._bind()
 
     def _bind(self) -> None:
