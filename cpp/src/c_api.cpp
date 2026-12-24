@@ -303,6 +303,17 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
     clear_err(h);
     try {
         const auto& g = h->grid;
+        if (!std::isfinite(ps0) || ps0 < 0.0) {
+            throw std::invalid_argument("set_basic_state_rest: ps0 must be finite and >= 0");
+        }
+        if (T0_profile) {
+            for (int k = 0; k < g.nlev; ++k) {
+                if (!std::isfinite(T0_profile[k])) {
+                    throw std::invalid_argument("set_basic_state_rest: T0_profile entries must be finite");
+                }
+            }
+        }
+
         auto& bs = h->bs;
         bs.is_rest = true;
         std::fill(bs.u.begin(), bs.u.end(), 0.0);
@@ -340,6 +351,37 @@ int openlbm_set_basic_state_grid(
         auto& bs = h->bs;
         const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
         const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
+
+        if (u) {
+            for (std::size_t i = 0; i < n3d; ++i) {
+                if (!std::isfinite(u[i])) {
+                    throw std::invalid_argument("set_basic_state_grid: u contains non-finite value");
+                }
+            }
+        }
+        if (v) {
+            for (std::size_t i = 0; i < n3d; ++i) {
+                if (!std::isfinite(v[i])) {
+                    throw std::invalid_argument("set_basic_state_grid: v contains non-finite value");
+                }
+            }
+        }
+        if (T) {
+            for (std::size_t i = 0; i < n3d; ++i) {
+                if (!std::isfinite(T[i])) {
+                    throw std::invalid_argument("set_basic_state_grid: T contains non-finite value");
+                }
+            }
+        }
+        if (ps) {
+            for (std::size_t i = 0; i < n2d; ++i) {
+                if (!std::isfinite(ps[i]) || ps[i] <= 0.0) {
+                    throw std::invalid_argument(
+                        "set_basic_state_grid: ps must be finite and strictly positive"
+                    );
+                }
+            }
+        }
 
         bs.is_rest = false;
         if (u) std::copy(u, u + n3d, bs.u.begin());
@@ -463,7 +505,13 @@ int openlbm_state_grid_to_spec(
             const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
             std::vector<double> pi_grid(n2d);
             for (std::size_t i = 0; i < n2d; ++i) {
-                pi_grid[i] = ps_or_pi[i] / h->bs.ps[i];
+                const double ps_bar = h->bs.ps[i];
+                if (!std::isfinite(ps_bar) || ps_bar <= 0.0) {
+                    return set_err(
+                        h, "state_grid_to_spec: basic-state ps must be finite and strictly positive"
+                    );
+                }
+                pi_grid[i] = ps_or_pi[i] / ps_bar;
             }
             h->spec->g2s_2d(pi_grid.data(), state_spec + 3 * K * nm);
         } else {

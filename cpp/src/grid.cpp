@@ -133,8 +133,13 @@ Grid Grid::create(
     if (nlev_in < 1) {
         throw std::invalid_argument("nlev must be >= 1");
     }
-    if (radius <= 0.0 || gravity <= 0.0 || r_gas <= 0.0 || cp <= 0.0 || p_ref <= 0.0) {
-        throw std::invalid_argument("physical constants must be positive");
+    const auto is_finite_pos = [](double v) noexcept { return std::isfinite(v) && v > 0.0; };
+    if (!is_finite_pos(radius) || !is_finite_pos(gravity) || !is_finite_pos(r_gas) ||
+        !is_finite_pos(cp) || !is_finite_pos(p_ref)) {
+        throw std::invalid_argument("physical constants must be finite and positive");
+    }
+    if (!std::isfinite(omega)) {
+        throw std::invalid_argument("omega must be finite");
     }
 
     Grid g;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -118,21 +119,33 @@ class DryLBM:
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
-            cfg.hdiff_efold_sec = float(hdiff_efold_sec)
+            val = float(hdiff_efold_sec)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"hdiff_efold_sec must be finite and >= 0, got {hdiff_efold_sec!r}")
+            cfg.hdiff_efold_sec = val
         if rayleigh_vor is not None:
             a, p = _as_c_double(rayleigh_vor, (nlev,))
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("rayleigh_vor must contain only finite values >= 0")
             _keep.append(a)
             cfg.rayleigh_vor = p
         if rayleigh_div is not None:
             a, p = _as_c_double(rayleigh_div, (nlev,))
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("rayleigh_div must contain only finite values >= 0")
             _keep.append(a)
             cfg.rayleigh_div = p
         if newtonian_T is not None:
             a, p = _as_c_double(newtonian_T, (nlev,))
+            if not np.all(np.isfinite(a) & (a >= 0.0)):
+                raise ValueError("newtonian_T must contain only finite values >= 0")
             _keep.append(a)
             cfg.newtonian_T = p
         if pi_damping is not None:
-            cfg.pi_damping = float(pi_damping)
+            val = float(pi_damping)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"pi_damping must be finite and >= 0, got {pi_damping!r}")
+            cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))

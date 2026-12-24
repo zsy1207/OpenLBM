@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
 from . import __version__
 from .io import read_grib, read_netcdf, write_grib, write_netcdf
 from .model import DryLBM
+
+
+def _positive_finite_float(value: str) -> float:
+    try:
+        val = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite positive number, got {value!r}")
+    return val
 
 
 def _is_grib(path: Path) -> bool:
@@ -69,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     p_solve.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     p_solve.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     p_solve.add_argument("--solver", choices=["gmres", "bicgstab"], default="gmres")
-    p_solve.add_argument("--tol", type=float, default=1e-8)
+    p_solve.add_argument("--tol", type=_positive_finite_float, default=1e-8)
     p_solve.add_argument("--max-iter", type=int, default=200)
     p_solve.add_argument("--restart", type=int, default=30, help="GMRES Krylov restart size")
     p_solve.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
@@ -86,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     p_int.add_argument("--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state")
     p_int.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     p_int.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
-    p_int.add_argument("--dt", type=float, default=1800.0, help="Time step [s]")
+    p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=int, default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
     p_int.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
