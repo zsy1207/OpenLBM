@@ -247,3 +247,69 @@ def test_stockham_fft_power_of_two_nlon_roundtrip(truncation: int, nlon: int) ->
         assert vor_err < 1e-10, f"nlon={nlon} vorticity round-trip error {vor_err:.3e}"
         assert div_err < 1e-10, f"nlon={nlon} divergence round-trip error {div_err:.3e}"
 
+
+def test_curl_div_optional_output_pointers() -> None:
+    """Verify curl_div_2d produces identical results for all optional output pointer combinations."""
+    import ctypes
+
+    double_p = ctypes.POINTER(ctypes.c_double)
+    rng = np.random.default_rng(2026)
+
+    with DryLBM(truncation=21, nlev=4) as model:
+        vor_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+        u, v = model.vordiv_to_uv(vor_in, div_in)
+        u_c = np.ascontiguousarray(u, dtype=np.float64)
+        v_c = np.ascontiguousarray(v, dtype=np.float64)
+
+        h = model._require_handle()
+        fn = model._lib.openlbm_uv_to_vordiv
+
+        # 1. Both curl_spec and div_spec non-null
+        vor_both = np.empty((model.nlev, model.nmodes), dtype=np.float64)
+        div_both = np.empty((model.nlev, model.nmodes), dtype=np.float64)
+        rc = fn(
+            h,
+            u_c.ctypes.data_as(double_p),
+            v_c.ctypes.data_as(double_p),
+            vor_both.ctypes.data_as(double_p),
+            div_both.ctypes.data_as(double_p),
+        )
+        assert rc == 0
+
+        # 2. curl_spec == nullptr (div only)
+        div_only = np.full((model.nlev, model.nmodes), np.nan, dtype=np.float64)
+        rc = fn(
+            h,
+            u_c.ctypes.data_as(double_p),
+            v_c.ctypes.data_as(double_p),
+            None,
+            div_only.ctypes.data_as(double_p),
+        )
+        assert rc == 0
+        np.testing.assert_allclose(div_only, div_both, rtol=0.0, atol=0.0)
+
+        # 3. div_spec == nullptr (curl only)
+        vor_only = np.full((model.nlev, model.nmodes), np.nan, dtype=np.float64)
+        rc = fn(
+            h,
+            u_c.ctypes.data_as(double_p),
+            v_c.ctypes.data_as(double_p),
+            vor_only.ctypes.data_as(double_p),
+            None,
+        )
+        assert rc == 0
+        np.testing.assert_allclose(vor_only, vor_both, rtol=0.0, atol=0.0)
+
+        # 4. Both curl_spec and div_spec nullptr (early return)
+        rc = fn(
+            h,
+            u_c.ctypes.data_as(double_p),
+            v_c.ctypes.data_as(double_p),
+            None,
+            None,
+        )
+        assert rc == 0
+
