@@ -101,7 +101,13 @@ void compute_basic_state_diagnostics(
 
     // Initialize pi = ln(ps / p_ref) from grid-space surface pressure
     for (std::size_t idx = 0; idx < n2d; ++idx) {
-        bs.pi[idx] = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+        const double pi_val = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+        if (!std::isfinite(pi_val)) {
+            throw std::invalid_argument(
+                "set_basic_state: derived log-pressure pi must be finite"
+            );
+        }
+        bs.pi[idx] = pi_val;
     }
 
     if (bs.is_rest) {
@@ -113,6 +119,11 @@ void compute_basic_state_diagnostics(
                 const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
                 ps_sum += w * bs.ps[idx];
             }
+        }
+        if (!std::isfinite(ps_sum) || ps_sum <= 0.0) {
+            throw std::invalid_argument(
+                "set_basic_state_rest: derived ps0 must be finite and strictly positive"
+            );
         }
         bs.ps0 = ps_sum;
 
@@ -170,7 +181,13 @@ void compute_basic_state_diagnostics(
 
         spec.s2g_2d(pi_s.data(), bs.pi.data());
         for (std::size_t idx = 0; idx < n2d; ++idx) {
-            bs.ps[idx] = g.p_ref * std::exp(bs.pi[idx]);
+            const double ps_reconstructed = g.p_ref * std::exp(bs.pi[idx]);
+            if (!std::isfinite(ps_reconstructed) || ps_reconstructed <= 0.0) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid: spectrally projected ps must be finite and strictly positive"
+                );
+            }
+            bs.ps[idx] = ps_reconstructed;
         }
     }
 
@@ -182,6 +199,11 @@ void compute_basic_state_diagnostics(
             const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
             ps_sum += w * bs.ps[idx];
         }
+    }
+    if (!std::isfinite(ps_sum) || ps_sum <= 0.0) {
+        throw std::invalid_argument(
+            "set_basic_state_grid: derived ps0 must be finite and strictly positive"
+        );
     }
     bs.ps0 = ps_sum;
 

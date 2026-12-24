@@ -77,6 +77,73 @@ int main() {
     CHECK(max_diff_raw < 1e-12);
 
     openlbm_destroy(h);
+
+    // 4. Failed spectral projection (T1, 4 Gaussian latitudes, 1 Pa vs 1e308 Pa) must fail
+    //    without mutating previous basic-state arrays or operator.
+    OpenLBMConfigV2 cfg_t1;
+    CHECK(openlbm_default_config_v2(&cfg_t1, sizeof(cfg_t1), 1, 2) == 0);
+    cfg_t1.nlat = 4;
+    cfg_t1.nlon = 4;
+    OpenLBMHandle* h_t1 = openlbm_create_v2(&cfg_t1);
+    CHECK(h_t1 != nullptr);
+    if (h_t1) {
+        const std::size_t n2d_t1 = 4u * 4u;
+        const std::size_t n3d_t1 = 2u * n2d_t1;
+        const std::size_t ss_t1 = static_cast<std::size_t>(openlbm_get_state_size(h_t1));
+
+        std::vector<double> u_init(n3d_t1, 10.0);
+        std::vector<double> v_init(n3d_t1, -1.5);
+        std::vector<double> T_init(n3d_t1, 275.0);
+        std::vector<double> ps_init(n2d_t1, 98000.0);
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_init.data(), 0
+            ) == 0
+        );
+
+        std::vector<double> x_spec(ss_t1);
+        for (std::size_t i = 0; i < ss_t1; ++i) {
+            x_spec[i] = 1e-5 * (static_cast<double>(i) + 1.0);
+        }
+        std::vector<double> y_before(ss_t1, 0.0);
+        CHECK(openlbm_apply_operator(h_t1, x_spec.data(), y_before.data()) == 0);
+
+        std::vector<double> u_bad(n3d_t1, 25.0);
+        std::vector<double> v_bad(n3d_t1, 3.0);
+        std::vector<double> T_bad(n3d_t1, 250.0);
+        std::vector<double> ps_bad(n2d_t1, 1.0);
+        for (std::size_t i = 0; i < 2u * 4u; ++i) {
+            ps_bad[i] = 1e308;
+        }
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_bad.data(), v_bad.data(), T_bad.data(), ps_bad.data(), 1
+            ) == -1
+        );
+        const char* err = openlbm_last_error(h_t1);
+        CHECK(err != nullptr && err[0] != '\0');
+
+        std::vector<double> u_after(n3d_t1, 0.0);
+        std::vector<double> v_after(n3d_t1, 0.0);
+        std::vector<double> T_after(n3d_t1, 0.0);
+        std::vector<double> ps_after(n2d_t1, 0.0);
+        CHECK(
+            openlbm_get_basic_state_grid(
+                h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
+            ) == 0
+        );
+        CHECK(u_after == u_init);
+        CHECK(v_after == v_init);
+        CHECK(T_after == T_init);
+        CHECK(ps_after == ps_init);
+
+        std::vector<double> y_after(ss_t1, 0.0);
+        CHECK(openlbm_apply_operator(h_t1, x_spec.data(), y_after.data()) == 0);
+        CHECK(y_after == y_before);
+
+        openlbm_destroy(h_t1);
+    }
+
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";
         return 1;
