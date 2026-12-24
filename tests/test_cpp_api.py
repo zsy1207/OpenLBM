@@ -293,12 +293,307 @@ void verify_truncation(int T, int nlev) {
     assert(op.memory_bytes() > 0);
 }
 
+std::vector<double> solve_dense_pivoted(int dim, std::vector<double> A, std::vector<double> b) {
+    const std::size_t d = static_cast<std::size_t>(dim);
+    for (int k = 0; k < dim; ++k) {
+        int piv = k;
+        double max_val = std::abs(A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(k)]);
+        for (int i = k + 1; i < dim; ++i) {
+            const double v = std::abs(A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(k)]);
+            if (v > max_val) {
+                max_val = v;
+                piv = i;
+            }
+        }
+        assert(max_val > 1e-14);
+        if (piv != k) {
+            for (int j = k; j < dim; ++j) {
+                std::swap(
+                    A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(j)],
+                    A[static_cast<std::size_t>(piv) * d + static_cast<std::size_t>(j)]
+                );
+            }
+            std::swap(b[static_cast<std::size_t>(k)], b[static_cast<std::size_t>(piv)]);
+        }
+        const double diag = A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(k)];
+        for (int i = k + 1; i < dim; ++i) {
+            const double mult = A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(k)] / diag;
+            for (int j = k + 1; j < dim; ++j) {
+                A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(j)] -=
+                    mult * A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(j)];
+            }
+            b[static_cast<std::size_t>(i)] -= mult * b[static_cast<std::size_t>(k)];
+        }
+    }
+    std::vector<double> x(d, 0.0);
+    for (int i = dim - 1; i >= 0; --i) {
+        double sum = b[static_cast<std::size_t>(i)];
+        for (int j = i + 1; j < dim; ++j) {
+            sum -= A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(j)] * x[static_cast<std::size_t>(j)];
+        }
+        x[static_cast<std::size_t>(i)] =
+            sum / A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(i)];
+    }
+    return x;
+}
+
+void verify_negative_alpha_poles() {
+    using namespace openlbm;
+
+    const int T = 7;
+    const int nlev = 5;
+    Config cfg = Config::make_default(T, nlev);
+    // Use distinct positive damping rates so the full coupled (D, T, pi) block and
+    // vorticity remain nonsingular at the tested eliminated-pivot poles.
+    cfg.pi_damping = 1.0 / (1.5 * 86400.0);
+    for (int k = 0; k < nlev; ++k) {
+        cfg.rayleigh_vor[k] = 1.0 / ((4.0 + 0.7 * k) * 86400.0);
+        cfg.rayleigh_div[k] = 1.0 / ((5.0 + 0.9 * k) * 86400.0);
+        cfg.newtonian_T[k] = 1.0 / ((2.5 + 0.6 * k) * 86400.0);
+    }
+
+    Grid grid = Grid::create(
+        cfg.truncation,
+        cfg.nlat,
+        cfg.nlon,
+        cfg.nlev,
+        cfg.sigma.data(),
+        cfg.radius,
+        cfg.omega,
+        cfg.gravity,
+        cfg.r_gas,
+        cfg.cp,
+        cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+
+    BasicState bs;
+    bs.allocate(grid);
+    bs.is_rest = true;
+    bs.T0 = default_temperature_profile(grid.sigma);
+    bs.ps0 = grid.p_ref;
+
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs);
+
+    const std::size_t N = static_cast<std::size_t>(grid.state_size);
+    const std::size_t K = static_cast<std::size_t>(grid.nlev);
+    const std::size_t nmodes = static_cast<std::size_t>(grid.nmodes);
+    const int dim = 2 * grid.nlev + 1;
+    const std::size_t dim_sz = static_cast<std::size_t>(dim);
+
+    // Separately assemble the dense (2K+1) x (2K+1) gravity-wave block M_n for each n = 1..T
+    // by probing apply_linear_gw on unit basis vectors at mode (m=0, n).
+    std::vector<std::vector<double>> M_dense(static_cast<std::size_t>(T + 1));
+    std::vector<double> e_vec(N, 0.0);
+    std::vector<double> col_vec(N, 0.0);
+    for (int n = 1; n <= T; ++n) {
+        M_dense[static_cast<std::size_t>(n)].assign(dim_sz * dim_sz, 0.0);
+        const std::size_t idx = static_cast<std::size_t>(grid.real_idx(0, n));
+        for (int j = 0; j < dim; ++j) {
+            std::fill(e_vec.begin(), e_vec.end(), 0.0);
+            if (j < grid.nlev) {
+                e_vec[(K + static_cast<std::size_t>(j)) * nmodes + idx] = 1.0;
+            } else if (j < 2 * grid.nlev) {
+                e_vec[(2 * K + static_cast<std::size_t>(j - grid.nlev)) * nmodes + idx] = 1.0;
+            } else {
+                e_vec[3 * K * nmodes + idx] = 1.0;
+            }
+            op.apply_linear_gw(e_vec.data(), col_vec.data());
+            for (int i = 0; i < grid.nlev; ++i) {
+                M_dense[static_cast<std::size_t>(n)][static_cast<std::size_t>(i) * dim_sz + static_cast<std::size_t>(j)] =
+                    col_vec[(K + static_cast<std::size_t>(i)) * nmodes + idx];
+                M_dense[static_cast<std::size_t>(n)][(K + static_cast<std::size_t>(i)) * dim_sz + static_cast<std::size_t>(j)] =
+                    col_vec[(2 * K + static_cast<std::size_t>(i)) * nmodes + idx];
+            }
+            M_dense[static_cast<std::size_t>(n)][(2 * K) * dim_sz + static_cast<std::size_t>(j)] =
+                col_vec[3 * K * nmodes + idx];
+        }
+    }
+
+    std::vector<double> rhs(N, 0.0);
+    for (std::size_t k = 0; k < K; ++k) {
+        for (std::size_t idx = 0; idx < nmodes; ++idx) {
+            const double phase = 0.021 * static_cast<double>(idx + 1) + 0.37 * static_cast<double>(k + 1);
+            rhs[k * nmodes + idx] = 1e-5 * std::sin(phase);
+            rhs[(K + k) * nmodes + idx] = 1e-5 * std::cos(1.1 * phase);
+            rhs[(2 * K + k) * nmodes + idx] = 0.4 * std::sin(0.8 * phase + 0.1);
+        }
+    }
+    for (std::size_t idx = 0; idx < nmodes; ++idx) {
+        rhs[3 * K * nmodes + idx] = 1e-3 * std::cos(0.029 * static_cast<double>(idx + 1));
+    }
+
+    const double alpha_T_pole = -1.0 / (cfg.newtonian_T[1] + op.hdiff_rate()[2]);
+    const double alpha_pi_pole = -1.0 / cfg.pi_damping;
+    const double pole_alphas[] = {
+        alpha_T_pole,
+        alpha_T_pole * (1.0 + 1e-12),
+        alpha_T_pole * (1.0 - 1e-8),
+        alpha_T_pole * (1.0 + 1e-2),
+        alpha_pi_pole,
+        alpha_pi_pole * (1.0 + 1e-12),
+        alpha_pi_pole * (1.0 - 1e-8),
+    };
+
+    std::vector<double> sol(N, 0.0);
+    std::vector<double> L0_sol(N, 0.0);
+
+    for (double alpha : pole_alphas) {
+        op.solve_imex_step(alpha, rhs.data(), sol.data());
+        op.apply_linear_gw(sol.data(), L0_sol.data());
+
+        // Compare every n >= 1 coupled (D, T, pi) block against the separately assembled dense reference
+        double max_rel_diff = 0.0;
+        double max_rel_res = 0.0;
+        for (int n = 1; n <= T; ++n) {
+            std::vector<double> A_n(dim_sz * dim_sz, 0.0);
+            for (std::size_t i = 0; i < dim_sz; ++i) {
+                for (std::size_t j = 0; j < dim_sz; ++j) {
+                    A_n[i * dim_sz + j] =
+                        (i == j ? 1.0 : 0.0) - alpha * M_dense[static_cast<std::size_t>(n)][i * dim_sz + j];
+                }
+            }
+
+            for (int m = 0; m <= n; ++m) {
+                const int ncomp = (m == 0) ? 1 : 2;
+                const int ridx0 = grid.real_idx(m, n);
+                for (int c = 0; c < ncomp; ++c) {
+                    const std::size_t idx = static_cast<std::size_t>(ridx0 + c);
+                    std::vector<double> r_blk(dim_sz, 0.0);
+                    std::vector<double> s_blk(dim_sz, 0.0);
+                    std::vector<double> res_blk(dim_sz, 0.0);
+                    for (std::size_t k = 0; k < K; ++k) {
+                        r_blk[k] = rhs[(K + k) * nmodes + idx];
+                        r_blk[K + k] = rhs[(2 * K + k) * nmodes + idx];
+                        s_blk[k] = sol[(K + k) * nmodes + idx];
+                        s_blk[K + k] = sol[(2 * K + k) * nmodes + idx];
+                        res_blk[k] = (sol[(K + k) * nmodes + idx] - alpha * L0_sol[(K + k) * nmodes + idx]) - r_blk[k];
+                        res_blk[K + k] = (sol[(2 * K + k) * nmodes + idx] - alpha * L0_sol[(2 * K + k) * nmodes + idx]) - r_blk[K + k];
+                    }
+                    r_blk[2 * K] = rhs[3 * K * nmodes + idx];
+                    s_blk[2 * K] = sol[3 * K * nmodes + idx];
+                    res_blk[2 * K] = (sol[3 * K * nmodes + idx] - alpha * L0_sol[3 * K * nmodes + idx]) - r_blk[2 * K];
+
+                    const std::vector<double> x_ref = solve_dense_pivoted(dim, A_n, r_blk);
+                    double diff2 = 0.0;
+                    double ref2 = 0.0;
+                    double res2 = 0.0;
+                    double rhs2 = 0.0;
+                    for (std::size_t i = 0; i < dim_sz; ++i) {
+                        assert(std::isfinite(s_blk[i]));
+                        const double d = s_blk[i] - x_ref[i];
+                        diff2 += d * d;
+                        ref2 += x_ref[i] * x_ref[i];
+                        res2 += res_blk[i] * res_blk[i];
+                        rhs2 += r_blk[i] * r_blk[i];
+                    }
+                    if (ref2 > 0.0) {
+                        max_rel_diff = std::max(max_rel_diff, std::sqrt(diff2 / ref2));
+                    }
+                    if (rhs2 > 0.0) {
+                        max_rel_res = std::max(max_rel_res, std::sqrt(res2 / rhs2));
+                    }
+                }
+            }
+        }
+
+        if (max_rel_diff > 1e-11 || max_rel_res > 1e-11) {
+            std::cerr << "IMEX pole fallback mismatch for alpha=" << alpha
+                      << " max_rel_diff=" << max_rel_diff
+                      << " max_rel_res=" << max_rel_res << "\n";
+            std::abort();
+        }
+    }
+
+    // Verify in-place aliasing safety on exact-pole fallback paths
+    for (double alpha : {alpha_T_pole, alpha_pi_pole}) {
+        std::vector<double> sol_oop(N, 0.0);
+        std::vector<double> sol_ip = rhs;
+        op.solve_imex_step(alpha, rhs.data(), sol_oop.data());
+        op.solve_imex_step(alpha, sol_ip.data(), sol_ip.data());
+        for (std::size_t i = 0; i < N; ++i) {
+            assert(std::abs(sol_oop[i] - sol_ip[i]) <= 1e-15 * std::max(1.0, std::abs(sol_oop[i])));
+        }
+    }
+
+    // Also exercise multi-tile batching (2*n + 1 = 71 > 64) on the pivoted fallback path
+    {
+        const int T_mt = 35;
+        Config cfg_mt = Config::make_default(T_mt, nlev);
+        cfg_mt.pi_damping = 1.0 / (1.5 * 86400.0);
+        for (int k = 0; k < nlev; ++k) {
+            cfg_mt.rayleigh_vor[k] = 1.0 / ((4.0 + 0.7 * k) * 86400.0);
+            cfg_mt.rayleigh_div[k] = 1.0 / ((5.0 + 0.9 * k) * 86400.0);
+            cfg_mt.newtonian_T[k] = 1.0 / ((2.5 + 0.6 * k) * 86400.0);
+        }
+        Grid grid_mt = Grid::create(
+            cfg_mt.truncation, cfg_mt.nlat, cfg_mt.nlon, cfg_mt.nlev,
+            cfg_mt.sigma.data(), cfg_mt.radius, cfg_mt.omega,
+            cfg_mt.gravity, cfg_mt.r_gas, cfg_mt.cp, cfg_mt.p_ref
+        );
+        SpectralTransform spec_mt(grid_mt);
+        BasicState bs_mt;
+        bs_mt.allocate(grid_mt);
+        bs_mt.is_rest = true;
+        bs_mt.T0 = default_temperature_profile(grid_mt.sigma);
+        bs_mt.ps0 = grid_mt.p_ref;
+        LinearOperator op_mt(grid_mt, spec_mt, cfg_mt);
+        op_mt.set_basic_state(bs_mt);
+
+        const std::size_t N_mt = static_cast<std::size_t>(grid_mt.state_size);
+        const std::size_t nm_mt = static_cast<std::size_t>(grid_mt.nmodes);
+        std::vector<double> rhs_mt(N_mt, 0.0);
+        for (std::size_t k = 0; k < K; ++k) {
+            for (std::size_t idx = 0; idx < nm_mt; ++idx) {
+                const double phase = 0.013 * static_cast<double>(idx + 1) + 0.29 * static_cast<double>(k + 1);
+                rhs_mt[k * nm_mt + idx] = 1e-5 * std::sin(phase);
+                rhs_mt[(K + k) * nm_mt + idx] = 1e-5 * std::cos(phase);
+                rhs_mt[(2 * K + k) * nm_mt + idx] = 0.3 * std::sin(0.9 * phase);
+            }
+        }
+        for (std::size_t idx = 0; idx < nm_mt; ++idx) {
+            rhs_mt[3 * K * nm_mt + idx] = 1e-3 * std::cos(0.019 * static_cast<double>(idx + 1));
+        }
+
+        const double alpha_mt_pole = -1.0 / (cfg_mt.newtonian_T[1] + op_mt.hdiff_rate()[T_mt]);
+        std::vector<double> sol_mt(N_mt, 0.0);
+        std::vector<double> L0_mt(N_mt, 0.0);
+        op_mt.solve_imex_step(alpha_mt_pole, rhs_mt.data(), sol_mt.data());
+        op_mt.apply_linear_gw(sol_mt.data(), L0_mt.data());
+
+        double res2 = 0.0;
+        double rhs2 = 0.0;
+        for (int m = 0; m <= T_mt; ++m) {
+            const int ncomp = (m == 0) ? 1 : 2;
+            const int ridx0 = grid_mt.real_idx(m, T_mt);
+            for (int c = 0; c < ncomp; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(ridx0 + c);
+                for (std::size_t k = 0; k < K; ++k) {
+                    const std::size_t d_off = (K + k) * nm_mt + idx;
+                    const std::size_t t_off = (2 * K + k) * nm_mt + idx;
+                    const double rd = (sol_mt[d_off] - alpha_mt_pole * L0_mt[d_off]) - rhs_mt[d_off];
+                    const double rt = (sol_mt[t_off] - alpha_mt_pole * L0_mt[t_off]) - rhs_mt[t_off];
+                    res2 += rd * rd + rt * rt;
+                    rhs2 += rhs_mt[d_off] * rhs_mt[d_off] + rhs_mt[t_off] * rhs_mt[t_off];
+                }
+                const std::size_t p_off = 3 * K * nm_mt + idx;
+                const double rp = (sol_mt[p_off] - alpha_mt_pole * L0_mt[p_off]) - rhs_mt[p_off];
+                res2 += rp * rp;
+                rhs2 += rhs_mt[p_off] * rhs_mt[p_off];
+            }
+        }
+        assert(std::sqrt(res2 / rhs2) < 1e-11);
+    }
+}
+
 }  // namespace
 
 int main() {
     verify_truncation(7, 5);
     // T=42 has 2*42 + 1 = 85 real modes at n=42, exercising multi-tile batching (> 64)
     verify_truncation(42, 20);
+    verify_negative_alpha_poles();
     return 0;
 }
 """,

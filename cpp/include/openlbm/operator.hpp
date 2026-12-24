@@ -58,6 +58,9 @@ public:
     /**
      * Solve (I - alpha * L0) x_out = rhs directly per spectral wavenumber
      * (used by IMEX Crank-Nicolson semi-implicit time integration).
+     * Uses a batched K x K divergence Schur-complement LU solve when all eliminated
+     * pivots are well-conditioned (always true for alpha >= 0) and falls back per
+     * wavenumber to a pivoted full (2K+1) x (2K+1) LU solve near/at damping poles.
      */
     OPENLBM_API void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
@@ -98,10 +101,16 @@ private:
 
     // Cached K x K divergence Schur-complement LU factorization for (I - alpha * M_n)
     // across n = 1..T in solve_imex_step (n = 0 is purely diagonal).
+    // Wavenumbers whose eliminated pivot 1 + alpha*(newtonian_T[k] + hd) or
+    // 1 + alpha*pi_damping is near zero (possible only for negative alpha) fall back
+    // to a pivoted full (2K+1) x (2K+1) LU factorization in imex_full_lu_/piv_.
     mutable bool imex_lu_valid_ = false;
     mutable double cached_alpha_ = -1.0;
-    mutable std::vector<double> imex_lu_;   // [T * K * K], indexed by (n - 1)
-    mutable std::vector<int> imex_piv_;     // [T * K], indexed by (n - 1)
+    mutable std::vector<double> imex_lu_;        // [T * K * K], indexed by (n - 1)
+    mutable std::vector<int> imex_piv_;          // [T * K], indexed by (n - 1)
+    mutable std::vector<int> imex_fallback_idx_; // [T], -1 for Schur path, else index into imex_full_*
+    mutable std::vector<double> imex_full_lu_;   // [n_fallback * (2K+1) * (2K+1)]
+    mutable std::vector<int> imex_full_piv_;     // [n_fallback * (2K+1)]
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
     // For each complex mode cidx = (m, n) with n >= 1:
