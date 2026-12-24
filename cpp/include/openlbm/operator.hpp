@@ -148,7 +148,6 @@ private:
         std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
-        std::vector<double> t_div_spec;
         bool allocated = false;
     };
     mutable ApplyWorkspace ws_;

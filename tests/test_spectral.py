@@ -205,3 +205,45 @@ def test_laplacian_and_gradient_identities() -> None:
         vor_r, div_r = model.uv_to_vordiv(rot_u, rot_v)
         np.testing.assert_allclose(model.spec_to_grid_3d(vor_r), lap_exact, rtol=1e-11, atol=1e-22)
         assert float(np.max(np.abs(model.spec_to_grid_3d(div_r)))) < 1e-20
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlon"),
+    [
+        (3, 8),     # 2^3 (odd power)
+        (5, 16),    # 2^4 (even power)
+        (10, 32),   # 2^5 (odd power)
+        (21, 64),   # 2^6 (even power)
+        (42, 128),  # 2^7 (odd power)
+        (63, 256),  # 2^8 (even power)
+    ],
+)
+def test_stockham_fft_power_of_two_nlon_roundtrip(truncation: int, nlon: int) -> None:
+    """Verify Stockham mixed-radix FFT accuracy across even and odd powers of two nlon."""
+    rng = np.random.default_rng(500 + nlon)
+    with DryLBM(truncation=truncation, nlon=nlon, nlev=3) as model:
+        assert model.nlon == nlon
+
+        # 2D & 3D scalar round-trip
+        spec_2d = rng.standard_normal(model.nmodes)
+        out_2d = model.grid_to_spec_2d(model.spec_to_grid_2d(spec_2d))
+        rel_2d = float(np.linalg.norm(out_2d - spec_2d) / np.linalg.norm(spec_2d))
+        assert rel_2d < 1e-12, f"nlon={nlon} 2D scalar round-trip error {rel_2d:.3e}"
+
+        spec_3d = rng.standard_normal((model.nlev, model.nmodes))
+        out_3d = model.grid_to_spec_3d(model.spec_to_grid_3d(spec_3d))
+        rel_3d = float(np.linalg.norm(out_3d - spec_3d) / np.linalg.norm(spec_3d))
+        assert rel_3d < 1e-12, f"nlon={nlon} 3D scalar round-trip error {rel_3d:.3e}"
+
+        # Vector (vor, div) <-> (u, v) round-trip
+        vor_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+        u, v = model.vordiv_to_uv(vor_in, div_in)
+        vor_out, div_out = model.uv_to_vordiv(u, v)
+        vor_err = float(np.linalg.norm(vor_out - vor_in) / np.linalg.norm(vor_in))
+        div_err = float(np.linalg.norm(div_out - div_in) / np.linalg.norm(div_in))
+        assert vor_err < 1e-10, f"nlon={nlon} vorticity round-trip error {vor_err:.3e}"
+        assert div_err < 1e-10, f"nlon={nlon} divergence round-trip error {div_err:.3e}"
+

@@ -104,7 +104,6 @@ void LinearOperator::ensure_apply_workspace() const {
     ws_.T_src.assign(n3d, 0.0);
     ws_.dpi_dt_grid.assign(n2d, 0.0);
     ws_.ke_spec.assign(K * nm, 0.0);
-    ws_.t_div_spec.assign(K * nm, 0.0);
     ws_.allocated = true;
 }
 
@@ -586,7 +585,6 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* __restrict__ T_src = ws_.T_src.data();
     double* __restrict__ dpi_dt_grid = ws_.dpi_dt_grid.data();
     double* __restrict__ ke_spec = ws_.ke_spec.data();
-    double* __restrict__ t_div_spec = ws_.t_div_spec.data();
 
     const double* __restrict__ bs_u = bs_->u.data();
     const double* __restrict__ bs_v = bs_->v.data();
@@ -604,15 +602,15 @@ void LinearOperator::apply(const double* x, double* y) const {
 
     #pragma omp parallel
     {
-        // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
+        // Phase 1: Batched inverse spherical harmonic transforms (spectral -> grid)
         #pragma omp for schedule(static) nowait
         for (int k = 0; k < K; ++k) {
             const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
             const std::size_t soff = static_cast<std::size_t>(k) * nmodes;
-            spec_.vordiv_to_uv_2d(x_vor + soff, x_div + soff, u_p + goff, v_p + goff);
-            spec_.s2g_2d(x_vor + soff, vor_p + goff);
-            spec_.s2g_2d(x_div + soff, div_p + goff);
-            spec_.s2g_2d(x_T + soff, T_p + goff);
+            spec_.apply_phase1_2d(
+                x_vor + soff, x_div + soff, x_T + soff,
+                u_p + goff, v_p + goff, vor_p + goff, div_p + goff, T_p + goff
+            );
         }
         #pragma omp single
         {
@@ -784,20 +782,16 @@ void LinearOperator::apply(const double* x, double* y) const {
             }
         }  // implicit barrier before Phase 3
 
-        // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
+        // Phase 3: Batched forward spherical harmonic transforms (grid -> spectral)
         #pragma omp for schedule(static) nowait
         for (int k = 0; k < K; ++k) {
             const std::size_t goff = static_cast<std::size_t>(k) * ngrid2d;
             const std::size_t soff = static_cast<std::size_t>(k) * nmodes;
-            spec_.curl_div_2d(Fu + goff, Fv + goff, y_vor + soff, y_div + soff);
-            spec_.g2s_2d(KE_p + goff, ke_spec + soff);
-            spec_.curl_div_2d(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff);
-            spec_.g2s_2d(T_src + goff, y_T + soff);
-            double* __restrict__ yTk = y_T + soff;
-            const double* __restrict__ tdk = t_div_spec + soff;
-            for (int i = 0; i < nmodes; ++i) {
-                yTk[i] -= tdk[i];
-            }
+            spec_.apply_phase3_2d(
+                Fu + goff, Fv + goff, KE_p + goff,
+                T_flux_x + goff, T_flux_y + goff, T_src + goff,
+                y_vor + soff, y_div + soff, ke_spec + soff, y_T + soff
+            );
         }
         #pragma omp single
         {
@@ -1836,7 +1830,7 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                + vbytes(ws_.T_p) + vbytes(ws_.dpi_p_dx) + vbytes(ws_.dpi_p_dy)
                + vbytes(ws_.Fu) + vbytes(ws_.Fv) + vbytes(ws_.KE_p)
                + vbytes(ws_.T_flux_x) + vbytes(ws_.T_flux_y) + vbytes(ws_.T_src)
-               + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec);
+               + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec);
     }
     return bytes;
 }

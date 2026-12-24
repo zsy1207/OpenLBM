@@ -11,9 +11,10 @@ namespace openlbm {
 
 /**
  * High-performance spherical harmonic transform engine:
- *  - Precomputed radix-2 Cooley-Tukey FFT (power-of-2 nlon)
+ *  - Precomputed Stockham mixed-radix (radix-4/2) auto-sort FFT (power-of-2 nlon)
  *  - Hemisphere-folded Gauss-Legendre transforms (2x FLOP reduction)
  *  - Contiguous [mode][nh] table layout for NEON / AVX SIMD vectorization
+ *  - Batched multi-field Legendre transforms for LinearOperator Phases 1 & 3
  *  - OpenMP parallelization across vertical levels (thread-local scratch buffers)
  */
 class SpectralTransform {
@@ -84,6 +85,35 @@ public:
     // where Nm = T - m + 1. M_out must have size Nm * Nm.
     void zonal_projection_matrix(int m, const double* g_lat, double* M_out) const;
 
+    // Batched Phase 1 inverse SHT for a single vertical level (used by LinearOperator::apply):
+    //   (vor_spec, div_spec, T_spec) -> (u_grid, v_grid, vor_grid, div_grid, T_grid)
+    void apply_phase1_2d(
+        const double* vor_spec,
+        const double* div_spec,
+        const double* T_spec,
+        double* u_grid,
+        double* v_grid,
+        double* vor_grid,
+        double* div_grid,
+        double* T_grid
+    ) const;
+
+    // Batched Phase 3 forward SHT for a single vertical level (used by LinearOperator::apply):
+    //   (Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src) -> (y_vor, y_div, ke_spec, y_T)
+    //   where y_T = g2s(T_src) - div(T_flux_x, T_flux_y) is fused directly into the transform.
+    void apply_phase3_2d(
+        const double* Fu_grid,
+        const double* Fv_grid,
+        const double* KE_grid,
+        const double* T_flux_x_grid,
+        const double* T_flux_y_grid,
+        const double* T_src_grid,
+        double* y_vor_spec,
+        double* y_div_spec,
+        double* ke_spec,
+        double* y_T_spec
+    ) const;
+
     // Approximate heap memory footprint in bytes
     std::size_t memory_bytes() const noexcept;
 
@@ -95,10 +125,17 @@ private:
     int nlon_ = 0;
     int log2_nlon_ = 0;
 
-    // Precomputed FFT tables (radix-2)
-    std::vector<int> bitrev_;
-    std::vector<double> twiddle_re_;  // length nlon / 2: cos(-2*pi*k/nlon)
-    std::vector<double> twiddle_im_;  // length nlon / 2: sin(-2*pi*k/nlon)
+    // Precomputed Stockham mixed-radix (radix-4 / radix-2) FFT stage descriptors and
+    // contiguous per-stage forward twiddle arrays for SIMD auto-vectorization
+    struct FftStage {
+        int radix = 4;             // 4 or 2
+        int s = 1;                 // sub-DFT length before this stage
+        int m = 1;                 // N / (radix * s)
+        std::size_t tw_offset = 0; // start offset in stage_tw_re_ / stage_tw_im_
+    };
+    std::vector<FftStage> fft_stages_;
+    std::vector<double> stage_tw_re_;
+    std::vector<double> stage_tw_im_;
 
     // Precomputed Northern Hemisphere Legendre tables (mu > 0, jh = 0..nh-1, jn = nlat-1-jh):
     // For each m = 0..T:
@@ -127,17 +164,24 @@ private:
     struct ThreadScratch {
         std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
         std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
+        std::vector<double> sC_re, sC_im, aC_re, aC_im;  // [(T+1) * nh]
+        std::vector<double> sD_re, sD_im, aD_re, aD_im;  // [(T+1) * nh]
+        std::vector<double> sE_re, sE_im, aE_re, aE_im;  // [(T+1) * nh]
         std::vector<double> tmp_re, tmp_im;              // [nlon]
+        std::vector<double> fft_work_re, fft_work_im;    // [nlon] Stockham ping-pong buffer
     };
     mutable std::vector<ThreadScratch> scratch_;
 
     void init_scratch(ThreadScratch& sc) const;
     ThreadScratch& get_scratch(ThreadScratch& fallback) const;
 
-    // Paired NH+SH real FFTs (2x fewer FFTs than single-row complex FFT)
+    // Paired NH+SH real Stockham FFTs (2x fewer FFTs than single-row complex FFT,
+    // natural-order inputs and outputs with no bit-reversal permutation)
     void fft_forward_pair(const double* in_n, const double* in_s,
-                          double* tmp_re, double* tmp_im) const noexcept;
-    void fft_inverse_pair(double* tmp_re, double* tmp_im,
+                          double* out_re, double* out_im,
+                          double* work_re, double* work_im) const noexcept;
+    void fft_inverse_pair(double* in_re, double* in_im,
+                          double* work_re, double* work_im,
                           double* out_n, double* out_s) const noexcept;
 };
 
