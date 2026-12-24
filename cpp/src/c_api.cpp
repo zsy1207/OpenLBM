@@ -204,6 +204,9 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         return nullptr;
     }
     try {
+        (void)openlbm::validate_grid_dimensions(
+            cfg_in->truncation, cfg_in->nlat, cfg_in->nlon, cfg_in->nlev
+        );
         auto h = std::make_unique<OpenLBMHandle>();
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
         h->cfg.nlat = cfg_in->nlat;
@@ -280,8 +283,12 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
     return (g_create_error[0] != '\0') ? g_create_error : "null handle";
 }
 
+#ifndef OPENLBM_VERSION
+#define OPENLBM_VERSION "0.0.0+unknown"
+#endif
+
 const char* openlbm_version(void) {
-    return "0.1.0";
+    return OPENLBM_VERSION;
 }
 
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
@@ -527,14 +534,14 @@ int openlbm_state_grid_to_spec(
     const auto& g = h->grid;
     const std::size_t nm = static_cast<std::size_t>(g.nmodes);
     const std::size_t K = static_cast<std::size_t>(g.nlev);
-    std::fill(state_spec, state_spec + g.state_size, 0.0);
+    std::fill(state_spec, state_spec + static_cast<std::size_t>(g.state_size), 0.0);
 
     if (vor) h->spec->g2s_3d(vor, state_spec);
     if (div) h->spec->g2s_3d(div, state_spec + K * nm);
     if (T) h->spec->g2s_3d(T, state_spec + 2 * K * nm);
     if (ps_or_pi) {
         if (ps_is_pa) {
-            const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+            const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
             std::vector<double> pi_grid(n2d);
             for (std::size_t i = 0; i < n2d; ++i) {
                 const double ps_bar = h->bs.ps[i];
@@ -576,7 +583,7 @@ int openlbm_state_spec_to_grid(
 
     if (u || v) {
         std::vector<double> u_tmp, v_tmp;
-        const std::size_t n3d = K * static_cast<std::size_t>(g.nlat) * g.nlon;
+        const std::size_t n3d = K * static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
         if (!u) u_tmp.resize(n3d);
         if (!v) v_tmp.resize(n3d);
         h->spec->vordiv_to_uv_3d(s_vor, s_div, u ? u : u_tmp.data(), v ? v : v_tmp.data());
@@ -585,7 +592,7 @@ int openlbm_state_spec_to_grid(
     if (div) h->spec->s2g_3d(s_div, div);
     if (T) h->spec->s2g_3d(s_T, T);
     if (ps) {
-        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
         h->spec->s2g_2d(s_pi, ps);
         for (std::size_t i = 0; i < n2d; ++i) {
             ps[i] *= h->bs.ps[i];
