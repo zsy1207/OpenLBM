@@ -46,7 +46,6 @@ class OpenLBMConfig(ctypes.Structure):
         ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
         ("pi_damping", ctypes.c_double),
         ("num_threads", ctypes.c_int),
-        ("precond_max_bytes", ctypes.c_size_t),
     ]
 
 
@@ -142,6 +141,12 @@ class OpenLBMLib:
 
         lib.openlbm_memory_bytes.argtypes = [c_vp]
         lib.openlbm_memory_bytes.restype = c_sz
+
+        lib.openlbm_set_precond_max_bytes.argtypes = [c_vp, c_sz]
+        lib.openlbm_set_precond_max_bytes.restype = c_i
+
+        lib.openlbm_get_precond_max_bytes.argtypes = [c_vp]
+        lib.openlbm_get_precond_max_bytes.restype = c_sz
 
         # Dimension & grid queries
         for fn in (

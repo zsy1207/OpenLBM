@@ -83,6 +83,19 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     }
 }
 
+void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
+    const std::size_t resolved = (max_bytes > 0)
+        ? max_bytes
+        : Config::kDefaultPrecondMaxBytes;
+    if (cfg_.precond_max_bytes == resolved) {
+        return;
+    }
+    cfg_.precond_max_bytes = resolved;
+    if (bs_ && !bs_->is_rest) {
+        build_coriolis_preconditioner();
+    }
+}
+
 void LinearOperator::ensure_apply_workspace() const {
     if (ws_.allocated) return;
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
@@ -1097,6 +1110,12 @@ void LinearOperator::build_coriolis_preconditioner() {
         schur_piv_offset_[static_cast<std::size_t>(m_schur_ + 1)] = spiv_tot;
         schur_lu_.assign(smat_tot, cfloat(0.0f, 0.0f));
         schur_piv_.assign(spiv_tot, 0);
+        if (smat_tot < schur_lu_.capacity()) {
+            schur_lu_.shrink_to_fit();
+        }
+        if (spiv_tot < schur_piv_.capacity()) {
+            schur_piv_.shrink_to_fit();
+        }
     } else {
         m_schur_ = 0;
         zonal_mat_offset_.clear();
@@ -1110,6 +1129,13 @@ void LinearOperator::build_coriolis_preconditioner() {
         schur_piv_offset_.clear();
         schur_lu_.clear();
         schur_piv_.clear();
+        Lvor_lu_.shrink_to_fit();
+        Lvor_piv_.shrink_to_fit();
+        LT_lu_.shrink_to_fit();
+        LT_piv_.shrink_to_fit();
+        CTv_im_.shrink_to_fit();
+        schur_lu_.shrink_to_fit();
+        schur_piv_.shrink_to_fit();
     }
 
     auto vor_diag = [&](int m, int n, int k) -> cdouble {

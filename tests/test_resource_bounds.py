@@ -13,7 +13,8 @@ import netCDF4
 import numpy as np
 import pytest
 
-from openlbm import DryLBM, read_grib, read_netcdf, write_netcdf
+from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
+from openlbm.core import OpenLBMConfig
 from openlbm.io import _EccodesLib
 
 
@@ -229,14 +230,15 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
             read_grib(dummy_grib)
     assert ec_big.alloc_calls == 0
 
-    # 3. Cumulative bytes across messages rejected before allocating the overflowing message
+    # 3. Cumulative bytes across messages (including 384 B of lat/lon coordinates)
+    #    rejected before allocating the overflowing message
     msg_ok = {
         "edition": 2,
         "discipline": 0,
         "parameterCategory": 2,
         "parameterNumber": 2,
         "Ni": 32,
-        "Nj": 16,  # 512 * 8 = 4096 bytes
+        "Nj": 16,  # 512 * 8 = 4096 bytes; coords = (16 + 32) * 8 = 384 bytes
         "jScansPositively": 0,
         "latitudeOfFirstGridPointInDegrees": 80.0,
         "latitudeOfLastGridPointInDegrees": -80.0,
@@ -247,7 +249,7 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
     ec_cum = _FakeEccodes([msg_ok, msg_ok, msg_ok])
     with mock.patch("openlbm.io._get_eccodes", return_value=ec_cum):
         with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
-            read_grib(dummy_grib, max_bytes=8192)
+            read_grib(dummy_grib, max_bytes=8192 + 384)
     assert ec_cum.alloc_calls == 2  # 3rd message rejected before allocation
 
     # 4. max_messages cap enforced
@@ -255,6 +257,70 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
     with mock.patch("openlbm.io._get_eccodes", return_value=ec_cnt):
         with pytest.raises(ValueError, match="max_messages"):
             read_grib(dummy_grib, max_messages=2)
+
+
+def test_read_grib_real_roundtrip_coordinate_byte_boundaries(tmp_path: Path) -> None:
+    """Verify real GRIB2 round-trip enforces max_bytes consistently across values + coordinates."""
+    # 8x16 surface field: 8*16*8 = 1,024 B of values + (8 + 16)*8 = 192 B of lat/lon = 1,216 B
+    nlat, nlon = 8, 16
+    lat = np.linspace(78.75, -78.75, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    ps = np.full((nlat, nlon), 101325.0, dtype=np.float64)
+
+    grib_2d = tmp_path / "surface_8x16.grib2"
+    write_grib(grib_2d, {"ps": ps}, lat=lat, lon=lon)
+
+    for cap in (1024, 1152, 1215):
+        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+            read_grib(grib_2d, max_bytes=cap)
+
+    data_2d = read_grib(grib_2d, max_bytes=1216)
+    assert data_2d["fields"]["ps"].shape == (nlat, nlon)
+    np.testing.assert_allclose(data_2d["fields"]["ps"], ps, atol=1e-4)
+    np.testing.assert_allclose(data_2d["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data_2d["lon"], lon, rtol=1e-4, atol=1e-3)
+
+    # 3D field (2x8x16): 2,048 B values + 192 B lat/lon + 16 B sigma = 2,256 B
+    sigma = np.array([0.85, 0.25], dtype=np.float64)
+    u = np.full((2, nlat, nlon), 12.5, dtype=np.float64)
+    grib_3d = tmp_path / "upper_2x8x16.grib2"
+    write_grib(grib_3d, {"u": u}, sigma=sigma, lat=lat, lon=lon)
+
+    with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+        read_grib(grib_3d, max_bytes=2255)
+
+    data_3d = read_grib(grib_3d, max_bytes=2256)
+    assert data_3d["fields"]["u"].shape == (2, nlat, nlon)
+    np.testing.assert_allclose(data_3d["fields"]["u"], u, atol=1e-4)
+    np.testing.assert_allclose(data_3d["sigma"], sigma, rtol=1e-5, atol=1e-6)
+
+
+def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
+    """Verify v0.1.0 OpenLBMConfig ABI is preserved and precond budget uses setter/getter."""
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(OpenLBMConfig) == 128
+
+    # Passing precond_max_bytes through DryLBM uses openlbm_set_precond_max_bytes
+    with DryLBM(truncation=21, nlev=10, num_threads=1, precond_max_bytes=1_000_000) as m:
+        assert m._lib.openlbm_get_precond_max_bytes(m._handle) == 1_000_000
+
+        # Non-resting basic state respects the tight budget and can be updated dynamically
+        u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
+        m.set_basic_state(u=u)
+        mem_tight = m.memory_bytes
+
+        # Resetting to 0 restores the 256 MiB default and rebuilds the preconditioner
+        assert m._lib.openlbm_set_precond_max_bytes(m._handle, 0) == 0
+        assert m._lib.openlbm_get_precond_max_bytes(m._handle) == (256 << 20)
+        mem_default = m.memory_bytes
+        assert mem_default > mem_tight
+
+        # Shrinking back down releases preconditioner memory
+        assert m._lib.openlbm_set_precond_max_bytes(m._handle, 1_000_000) == 0
+        assert m.memory_bytes <= mem_tight + 4096
+
+    with pytest.raises(ValueError, match="precond_max_bytes must be a positive integer"):
+        DryLBM(truncation=21, nlev=10, precond_max_bytes=0)
 
 
 def test_thread_count_clamped_for_excessive_num_threads() -> None:

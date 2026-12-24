@@ -69,6 +69,9 @@ public:
     /** Approximate heap memory footprint in bytes. */
     std::size_t memory_bytes() const noexcept;
 
+    /** Update the preconditioner memory budget (0 = default) and rebuild if active. */
+    void set_precond_max_bytes(std::size_t max_bytes);
+
 private:
     using cdouble = std::complex<double>;
 

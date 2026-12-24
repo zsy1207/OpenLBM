@@ -342,7 +342,8 @@ def read_netcdf(
         Input NetCDF4 file path.
     max_bytes : int or None, default 512 MiB
         Maximum cumulative uncompressed ``float64`` byte size allowed across
-        all variables loaded from the file. Set to ``None`` to disable the cap.
+        all coordinate and field variables loaded from the file. Set to
+        ``None`` to disable the cap.
     """
     if netCDF4 is None:
         raise ImportError("netCDF4 is required for NetCDF I/O")
@@ -932,7 +933,9 @@ def read_grib(
         Input GRIB2 file path.
     max_bytes : int or None, default 512 MiB
         Maximum cumulative uncompressed ``float64`` byte size allowed across
-        all GRIB messages in the file. Set to ``None`` to disable the cap.
+        all GRIB message values and coordinate arrays (``lat``, ``lon``, and
+        ``sigma`` when present) loaded from the file. Set to ``None`` to
+        disable the cap.
     max_messages : int or None, default 100000
         Maximum number of GRIB messages allowed in the file.
     """
@@ -1008,17 +1011,25 @@ def read_grib(
                     )
                 grid_elems = ni * nj
                 msg_bytes = grid_elems * 8
+                need_coords = lat_out is None or lon_out is None
+                coord_bytes = (nj + ni) * 8 if need_coords else 0
                 if limit_bytes is not None and msg_bytes > limit_bytes:
                     raise ValueError(
                         f"GRIB message '{name}' grid ({nj}, {ni}) requires {msg_bytes} bytes "
                         f"({msg_bytes / (1024 ** 2):.2f} MiB), exceeding max_bytes={limit_bytes} "
                         f"({limit_bytes / (1024 ** 2):.2f} MiB)"
                     )
-                if limit_bytes is not None and total_bytes + msg_bytes > limit_bytes:
+                needed_bytes = msg_bytes + coord_bytes
+                if limit_bytes is not None and total_bytes + needed_bytes > limit_bytes:
+                    coord_note = (
+                        f" plus {coord_bytes} bytes of coordinates ({nj} lat, {ni} lon)"
+                        if coord_bytes
+                        else ""
+                    )
                     raise ValueError(
-                        f"Cumulative GRIB dataset size ({total_bytes + msg_bytes} bytes, "
-                        f"{(total_bytes + msg_bytes) / (1024 ** 2):.2f} MiB) including message "
-                        f"'{name}' ({nj}, {ni}) exceeds max_bytes={limit_bytes} "
+                        f"Cumulative GRIB dataset size ({total_bytes + needed_bytes} bytes, "
+                        f"{(total_bytes + needed_bytes) / (1024 ** 2):.2f} MiB) including message "
+                        f"'{name}' ({nj}, {ni}){coord_note} exceeds max_bytes={limit_bytes} "
                         f"({limit_bytes / (1024 ** 2):.2f} MiB)"
                     )
                 remaining_bytes = (
@@ -1037,25 +1048,39 @@ def read_grib(
                 except RuntimeError:
                     j_scans_pos = 0
 
-                if lat_out is None or lon_out is None:
+                if need_coords:
                     first_j_scans_pos = j_scans_pos
                     try:
-                        coord_limit = (
-                            max(1, limit_bytes - total_bytes)
+                        lat_limit = (
+                            limit_bytes - total_bytes
                             if limit_bytes is not None
                             else None
                         )
                         dlat = ec.get_double_array(
-                            h, "distinctLatitudes", max_bytes=coord_limit
+                            h, "distinctLatitudes", max_bytes=lat_limit
                         )
-                        dlon = ec.get_double_array(
-                            h, "distinctLongitudes", max_bytes=coord_limit
-                        )
-                        if len(dlat) == nj and len(dlon) == ni:
-                            lat_out = dlat
-                            lon_out = dlon
+                        if len(dlat) == nj:
+                            lon_limit = (
+                                limit_bytes - total_bytes - len(dlat) * 8
+                                if limit_bytes is not None
+                                else None
+                            )
+                            dlon = ec.get_double_array(
+                                h, "distinctLongitudes", max_bytes=lon_limit
+                            )
+                            if len(dlon) == ni:
+                                lat_out = dlat
+                                lon_out = dlon
                     except RuntimeError:
                         pass
+                    if lat_out is None or lon_out is None:
+                        lat0 = ec.get_double(h, "latitudeOfFirstGridPointInDegrees")
+                        lat1 = ec.get_double(h, "latitudeOfLastGridPointInDegrees")
+                        lon0 = ec.get_double(h, "longitudeOfFirstGridPointInDegrees")
+                        lon1 = ec.get_double(h, "longitudeOfLastGridPointInDegrees")
+                        lat_out = np.linspace(lat0, lat1, nj, dtype=np.float64)
+                        lon_out = np.linspace(lon0, lon1, ni, dtype=np.float64)
+                    total_bytes += coord_bytes
                 else:
                     if vals.shape != (len(lat_out), len(lon_out)):
                         raise ValueError(
@@ -1064,13 +1089,6 @@ def read_grib(
                         )
                     if first_j_scans_pos is not None and j_scans_pos != first_j_scans_pos:
                         vals = np.ascontiguousarray(vals[::-1, :])
-                if lat_out is None or lon_out is None:
-                    lat0 = ec.get_double(h, "latitudeOfFirstGridPointInDegrees")
-                    lat1 = ec.get_double(h, "latitudeOfLastGridPointInDegrees")
-                    lon0 = ec.get_double(h, "longitudeOfFirstGridPointInDegrees")
-                    lon1 = ec.get_double(h, "longitudeOfLastGridPointInDegrees")
-                    lat_out = np.linspace(lat0, lat1, nj, dtype=np.float64)
-                    lon_out = np.linspace(lon0, lon1, ni, dtype=np.float64)
 
                 if edition == 2:
                     surf_type = ec.get_long(h, "typeOfFirstFixedSurface")
@@ -1109,6 +1127,15 @@ def read_grib(
                 if s not in seen_set:
                     seen_set.add(s)
                     seen_sigmas.append(s)
+        sigma_bytes = len(seen_sigmas) * 8
+        if limit_bytes is not None and total_bytes + sigma_bytes > limit_bytes:
+            raise ValueError(
+                f"Cumulative GRIB dataset size ({total_bytes + sigma_bytes} bytes, "
+                f"{(total_bytes + sigma_bytes) / (1024 ** 2):.2f} MiB) including "
+                f"sigma coordinate ({len(seen_sigmas)} levels) exceeds "
+                f"max_bytes={limit_bytes} ({limit_bytes / (1024 ** 2):.2f} MiB)"
+            )
+        total_bytes += sigma_bytes
         sigma_out = np.asarray(seen_sigmas, dtype=np.float64)
         for name, lvl_map in raw_3d.items():
             missing = [s for s in seen_sigmas if s not in lvl_map]

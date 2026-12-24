@@ -54,7 +54,6 @@ typedef struct OpenLBMConfig {
     double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
-    size_t precond_max_bytes;    /* Preconditioner memory budget [bytes] (0 = default 256 MiB) */
 } OpenLBMConfig;
 
 /** Diagnostic summary returned by steady and time-integration solvers. */
@@ -88,6 +87,16 @@ const char* openlbm_version(void);
 
 /** Return approximate heap memory footprint of the handle in bytes. */
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
+
+/**
+ * Set the preconditioner memory budget in bytes (0 = default 256 MiB).
+ * If a non-resting basic state is already active, rebuilds the preconditioner
+ * under the new budget. Returns 0 on success, -1 on error.
+ */
+int openlbm_set_precond_max_bytes(OpenLBMHandle* handle, size_t max_bytes);
+
+/** Return the active preconditioner memory budget in bytes (0 if handle is NULL). */
+size_t openlbm_get_precond_max_bytes(const OpenLBMHandle* handle);
 
 /* Grid and spectral dimension queries */
 int openlbm_get_truncation(const OpenLBMHandle* handle);

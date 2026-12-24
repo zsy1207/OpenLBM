@@ -178,7 +178,6 @@ void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     cfg->newtonian_T = nullptr;
     cfg->pi_damping = 0.0;
     cfg->num_threads = 0;
-    cfg->precond_max_bytes = openlbm::Config::kDefaultPrecondMaxBytes;
 }
 
 OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
@@ -213,9 +212,6 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
             return nullptr;
         }
         h->cfg.num_threads = cfg_in->num_threads;
-        h->cfg.precond_max_bytes = (cfg_in->precond_max_bytes > 0)
-            ? cfg_in->precond_max_bytes
-            : openlbm::Config::kDefaultPrecondMaxBytes;
 
 #ifdef _OPENMP
         constexpr int kMaxThreadsHardCap = 256;
@@ -270,6 +266,26 @@ size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
         + handle->spec->memory_bytes()
         + handle->bs.memory_bytes()
         + handle->op->memory_bytes();
+}
+
+int openlbm_set_precond_max_bytes(OpenLBMHandle* h, size_t max_bytes) {
+    if (!h) return -1;
+    clear_err(h);
+    try {
+        const std::size_t resolved = (max_bytes > 0)
+            ? max_bytes
+            : openlbm::Config::kDefaultPrecondMaxBytes;
+        h->cfg.precond_max_bytes = resolved;
+        h->op->set_precond_max_bytes(resolved);
+        return 0;
+    } catch (const std::exception& e) {
+        return set_err(h, e.what());
+    }
+}
+
+size_t openlbm_get_precond_max_bytes(const OpenLBMHandle* h) {
+    if (!h) return 0;
+    return h->cfg.precond_max_bytes;
 }
 
 int openlbm_get_truncation(const OpenLBMHandle* h) { return h ? h->grid.T : 0; }

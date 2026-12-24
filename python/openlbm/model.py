@@ -139,13 +139,13 @@ class DryLBM:
         if pi_damping is not None:
             cfg.pi_damping = float(pi_damping)
         cfg.num_threads = int(num_threads)
+        pm_val: Optional[int] = None
         if precond_max_bytes is not None:
-            pm = int(precond_max_bytes)
-            if pm <= 0:
+            pm_val = int(precond_max_bytes)
+            if pm_val <= 0:
                 raise ValueError(
                     f"precond_max_bytes must be a positive integer, got {precond_max_bytes}"
                 )
-            cfg.precond_max_bytes = pm
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
@@ -153,6 +153,8 @@ class DryLBM:
                 f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
             )
         self._handle = handle
+        if pm_val is not None:
+            self._check(self._lib.openlbm_set_precond_max_bytes(self._handle, pm_val))
 
         self.truncation = int(self._lib.openlbm_get_truncation(self._handle))
         self.nlat = int(self._lib.openlbm_get_nlat(self._handle))
