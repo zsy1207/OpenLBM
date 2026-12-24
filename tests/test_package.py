@@ -1755,9 +1755,10 @@ def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
             text=True,
         )
         assert proc_raw.returncode == 0, f"{cmd_name} raw failed:\n{proc_raw.stderr}"
-        raw_attrs = read_netcdf(out_raw)["attrs"]
+        raw_out = read_netcdf(out_raw)
+        raw_attrs = raw_out["attrs"]
         assert int(raw_attrs["truncation"]) == 3
-        assert int(raw_attrs["spectral_truncate"]) == 0
+        assert "spectral_truncate" not in raw_attrs
 
         out_proj = tmp_io_dir / f"{cmd_name}_proj.nc"
         proc_proj = subprocess.run(
@@ -1777,7 +1778,20 @@ def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
             text=True,
         )
         assert proc_proj.returncode == 0, f"{cmd_name} --spectral-truncate failed:\n{proc_proj.stderr}"
-        proj_attrs = read_netcdf(out_proj)["attrs"]
+        proj_out = read_netcdf(out_proj)
+        proj_attrs = proj_out["attrs"]
         assert int(proj_attrs["truncation"]) == 3
-        assert int(proj_attrs["spectral_truncate"]) == 1
+        assert "spectral_truncate" not in proj_attrs
+
+        # Verify CLI raw vs --spectral-truncate actually match Python raw vs projected runs
+        # and produce distinct responses (the m=5 wave changes the linear operator).
+        for flag, cli_fields in ((False, raw_out["fields"]), (True, proj_out["fields"])):
+            with DryLBM.from_netcdf(bs_nc, spectral_truncate=flag, warn_subtruncation=False) as ref_m:
+                ref_forcing = ref_m.read_forcing(forcing_nc)
+                if cmd_name == "solve":
+                    ref_res = ref_m.solve_steady(**ref_forcing, max_iter=50)
+                else:
+                    ref_res = ref_m.integrate(**ref_forcing, dt=1800, nsteps=2)
+                np.testing.assert_allclose(cli_fields["T"], ref_res["T"], rtol=1e-12, atol=1e-12)
+        assert float(np.max(np.abs(raw_out["fields"]["T"] - proj_out["fields"]["T"]))) > 1e-6
 

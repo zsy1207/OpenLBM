@@ -1701,9 +1701,12 @@ class DryLBM:
         meta: dict[str, Any] = {
             "truncation": self.truncation,
             "nlev": self.nlev,
-            "spectral_truncate": bool(self.spectral_truncate),
             "vertical_scheme": self.vertical_scheme.name.lower(),
         }
+        if result is None:
+            # Projection provenance applies only to the model's actual basic-state
+            # snapshot, never to caller-supplied arbitrary result mappings.
+            meta["spectral_truncate"] = bool(self.spectral_truncate)
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
             meta.update(
