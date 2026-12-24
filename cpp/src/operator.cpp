@@ -17,6 +17,22 @@ inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
 }
 
+inline int omp_num_slots() noexcept {
+#ifdef _OPENMP
+    return std::max(1, omp_get_max_threads());
+#else
+    return 1;
+#endif
+}
+
+inline int omp_tid() noexcept {
+#ifdef _OPENMP
+    return omp_get_thread_num();
+#else
+    return 0;
+#endif
+}
+
 }  // namespace
 
 LinearOperator::LinearOperator(
@@ -78,34 +94,46 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     build_gw_matrices();
     build_coriolis_preconditioner();
     if (!bs_->is_rest) {
-        ensure_apply_workspace();
+        ensure_apply_workspace(omp_num_slots());
     }
 }
 
-void LinearOperator::ensure_apply_workspace() const {
-    if (ws_.allocated) return;
+void LinearOperator::ensure_apply_workspace(int nthreads) const {
+    if (nthreads < 1) nthreads = 1;
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
-    const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-    const std::size_t n3d = K * n2d;
-    const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
+    if (!ws_.allocated) {
+        const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+        const std::size_t n3d = K * n2d;
+        const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
 
-    ws_.u_p.assign(n3d, 0.0);
-    ws_.v_p.assign(n3d, 0.0);
-    ws_.vor_p.assign(n3d, 0.0);
-    ws_.div_p.assign(n3d, 0.0);
-    ws_.T_p.assign(n3d, 0.0);
-    ws_.dpi_p_dx.assign(n2d, 0.0);
-    ws_.dpi_p_dy.assign(n2d, 0.0);
-    ws_.Fu.assign(n3d, 0.0);
-    ws_.Fv.assign(n3d, 0.0);
-    ws_.KE_p.assign(n3d, 0.0);
-    ws_.T_flux_x.assign(n3d, 0.0);
-    ws_.T_flux_y.assign(n3d, 0.0);
-    ws_.T_src.assign(n3d, 0.0);
-    ws_.dpi_dt_grid.assign(n2d, 0.0);
-    ws_.ke_spec.assign(K * nm, 0.0);
-    ws_.t_div_spec.assign(K * nm, 0.0);
-    ws_.allocated = true;
+        ws_.u_p.assign(n3d, 0.0);
+        ws_.v_p.assign(n3d, 0.0);
+        ws_.vor_p.assign(n3d, 0.0);
+        ws_.div_p.assign(n3d, 0.0);
+        ws_.T_p.assign(n3d, 0.0);
+        ws_.dpi_p_dx.assign(n2d, 0.0);
+        ws_.dpi_p_dy.assign(n2d, 0.0);
+        ws_.Fu.assign(n3d, 0.0);
+        ws_.Fv.assign(n3d, 0.0);
+        ws_.KE_p.assign(n3d, 0.0);
+        ws_.T_flux_x.assign(n3d, 0.0);
+        ws_.T_flux_y.assign(n3d, 0.0);
+        ws_.T_src.assign(n3d, 0.0);
+        ws_.dpi_dt_grid.assign(n2d, 0.0);
+        ws_.ke_spec.assign(K * nm, 0.0);
+        ws_.t_div_spec.assign(K * nm, 0.0);
+        ws_.allocated = true;
+    }
+    if (ws_.tile_nthreads < nthreads) {
+        const std::size_t nt = static_cast<std::size_t>(nthreads);
+        const std::size_t tile_k = K * static_cast<std::size_t>(kApplyTile);
+        const std::size_t tile_kp1 = (K + 1) * static_cast<std::size_t>(kApplyTile);
+        ws_.A_p.assign(nt * tile_k, 0.0);
+        ws_.DA_p.assign(nt * tile_k, 0.0);
+        ws_.sigdot_p_tb.assign(nt * tile_kp1, 0.0);
+        ws_.omega_p.assign(nt * tile_k, 0.0);
+        ws_.tile_nthreads = nthreads;
+    }
 }
 
 void LinearOperator::build_gw_matrices() {
@@ -570,7 +598,9 @@ void LinearOperator::apply(const double* x, double* y) const {
     // -------------------------------------------------------------------------
     // General 3D (or zonal-mean) basic state path (zero-alloc, single OMP region, tiled SIMD)
     // -------------------------------------------------------------------------
-    ensure_apply_workspace();
+    const int nthreads = omp_num_slots();
+    spec_.ensure_scratch_capacity(nthreads);
+    ensure_apply_workspace(nthreads);
     double* __restrict__ u_p = ws_.u_p.data();
     double* __restrict__ v_p = ws_.v_p.data();
     double* __restrict__ vor_p = ws_.vor_p.data();
@@ -599,10 +629,12 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* __restrict__ bs_sd = bs_->sigdot_half_tb.data();
     const double* __restrict__ bs_op = bs_->omega_over_p.data();
 
-    constexpr int TILE = 64;
+    constexpr int TILE = kApplyTile;
     const int ntiles = (ngrid2d + TILE - 1) / TILE;
+    const std::size_t tile_k = static_cast<std::size_t>(K) * TILE;
+    const std::size_t tile_kp1 = static_cast<std::size_t>(K + 1) * TILE;
 
-    #pragma omp parallel
+    #pragma omp parallel num_threads(nthreads)
     {
         // Phase 1: Inverse spherical harmonic transforms (spectral -> grid)
         #pragma omp for schedule(static) nowait
@@ -620,10 +652,11 @@ void LinearOperator::apply(const double* x, double* y) const {
         }  // implicit barrier before Phase 2
 
         // Phase 2: Tiled unit-stride NEON-friendly column physics kernel
-        std::vector<double> A_p(static_cast<std::size_t>(K) * TILE);
-        std::vector<double> DA_p(static_cast<std::size_t>(K) * TILE);
-        std::vector<double> sigdot_p_tb(static_cast<std::size_t>(K + 1) * TILE, 0.0);
-        std::vector<double> omega_p(static_cast<std::size_t>(K) * TILE);
+        const std::size_t tid = static_cast<std::size_t>(omp_tid());
+        double* __restrict__ A_p_buf = ws_.A_p.data() + tid * tile_k;
+        double* __restrict__ DA_p_buf = ws_.DA_p.data() + tid * tile_k;
+        double* __restrict__ sigdot_p_tb_buf = ws_.sigdot_p_tb.data() + tid * tile_kp1;
+        double* __restrict__ omega_p_buf = ws_.omega_p.data() + tid * tile_k;
         double S_p[TILE];
 
         #pragma omp for schedule(static)
@@ -645,8 +678,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double* __restrict__ up = u_p + base;
                 const double* __restrict__ vp = v_p + base;
                 const double* __restrict__ dp = div_p + base;
-                double* __restrict__ ak = A_p.data() + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ dak = DA_p.data() + static_cast<std::size_t>(k) * TILE;
+                double* __restrict__ ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* __restrict__ dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
                 const double ds = grid_.dsigma[k];
                 for (int t = 0; t < len; ++t) {
                     const double a = ub[t] * dpx_p[t] + vb[t] * dpy_p[t]
@@ -662,8 +695,8 @@ void LinearOperator::apply(const double* x, double* y) const {
             for (int t = 0; t < len; ++t) dpi_out[t] = -S_p[t];
 
             // Half-level sigdot_p in canonical top-to-bottom order
-            double* __restrict__ sd0 = sigdot_p_tb.data();
-            double* __restrict__ sdK = sigdot_p_tb.data() + static_cast<std::size_t>(K) * TILE;
+            double* __restrict__ sd0 = sigdot_p_tb_buf;
+            double* __restrict__ sdK = sigdot_p_tb_buf + static_cast<std::size_t>(K) * TILE;
             for (int t = 0; t < len; ++t) {
                 sd0[t] = 0.0;
                 sdK[t] = 0.0;
@@ -674,8 +707,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const int k = grid_.top_to_bot[p];
                 const double dsp = grid_.dsigma_tb[p];
                 const double sh = grid_.sigma_half_tb[p + 1];
-                const double* __restrict__ dak = DA_p.data() + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ sdn = sigdot_p_tb.data() + static_cast<std::size_t>(p + 1) * TILE;
+                const double* __restrict__ dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* __restrict__ sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                 for (int t = 0; t < len; ++t) {
                     cum[t] += dsp * dak[t];
                     sdn[t] = sh * S_p[t] - cum[t];
@@ -685,13 +718,13 @@ void LinearOperator::apply(const double* x, double* y) const {
             // Perturbation (omega / p)'
             for (int k = 0; k < K; ++k) {
                 const double* __restrict__ Wk = grid_.omega_W.data() + static_cast<std::size_t>(k) * K;
-                const double* __restrict__ ak = A_p.data() + static_cast<std::size_t>(k) * TILE;
-                double* __restrict__ ok = omega_p.data() + static_cast<std::size_t>(k) * TILE;
+                const double* __restrict__ ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
+                double* __restrict__ ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
                 for (int t = 0; t < len; ++t) ok[t] = ak[t];
                 for (int l = 0; l < K; ++l) {
                     const double wkl = Wk[l];
                     if (wkl == 0.0) continue;
-                    const double* __restrict__ dal = DA_p.data() + static_cast<std::size_t>(l) * TILE;
+                    const double* __restrict__ dal = DA_p_buf + static_cast<std::size_t>(l) * TILE;
                     for (int t = 0; t < len; ++t) {
                         ok[t] -= wkl * dal[t];
                     }
@@ -719,7 +752,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double* __restrict__ zp = vor_p + base;
                 const double* __restrict__ dp = div_p + base;
                 const double* __restrict__ Tp = T_p + base;
-                const double* __restrict__ ok = omega_p.data() + static_cast<std::size_t>(k) * TILE;
+                const double* __restrict__ ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
                 double vadv_u[TILE], vadv_v[TILE], vadv_T[TILE];
                 for (int t = 0; t < len; ++t) {
@@ -738,7 +771,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double* __restrict__ vpd = v_p + bdn;
                     const double* __restrict__ Tpd = T_p + bdn;
                     const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p + 1) * ngrid2d + i0;
-                    const double* __restrict__ sdp = sigdot_p_tb.data() + static_cast<std::size_t>(p + 1) * TILE;
+                    const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ubd[t] - ub[t]) + sdb[t] * (upd[t] - up[t]);
                         vadv_v[t] += sdp[t] * (vbd[t] - vb[t]) + sdb[t] * (vpd[t] - vp[t]);
@@ -755,7 +788,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double* __restrict__ vpu = v_p + bup;
                     const double* __restrict__ Tpu = T_p + bup;
                     const double* __restrict__ sdb = bs_sd + static_cast<std::size_t>(p) * ngrid2d + i0;
-                    const double* __restrict__ sdp = sigdot_p_tb.data() + static_cast<std::size_t>(p) * TILE;
+                    const double* __restrict__ sdp = sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
                     for (int t = 0; t < len; ++t) {
                         vadv_u[t] += sdp[t] * (ub[t] - ubu[t]) + sdb[t] * (up[t] - upu[t]);
                         vadv_v[t] += sdp[t] * (vb[t] - vbu[t]) + sdb[t] * (vp[t] - vpu[t]);
@@ -867,9 +900,12 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     double* y_T = y + static_cast<std::size_t>(2 * K) * nmodes;
     double* y_pi = y + static_cast<std::size_t>(3 * K) * nmodes;
 
-    #pragma omp parallel
+    const int nthreads = omp_num_slots();
+    std::vector<double> xv_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
+
+    #pragma omp parallel num_threads(nthreads)
     {
-        std::vector<double> xv(static_cast<std::size_t>(dim));
+        double* xv = xv_all.data() + static_cast<std::size_t>(omp_tid()) * static_cast<std::size_t>(dim);
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
             const int ncomp = (m == 0) ? 1 : 2;
@@ -944,22 +980,32 @@ void LinearOperator::build_coriolis_preconditioner() {
         const double inv_nlon = 1.0 / static_cast<double>(nlon);
         const double inv_a = 1.0 / grid_.radius;
 
-        #pragma omp parallel
+        const int nthreads = omp_num_slots();
+        spec_.ensure_scratch_capacity(nthreads);
+        const std::size_t nm_sz = static_cast<std::size_t>(grid_.nmodes);
+        const std::size_t n2d_sz = static_cast<std::size_t>(n2d);
+        std::vector<double> tmp_spec_all(static_cast<std::size_t>(nthreads) * nm_sz, 0.0);
+        std::vector<double> df_dx_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
+        std::vector<double> deta_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
+        std::vector<double> dT_dy_all(static_cast<std::size_t>(nthreads) * n2d_sz, 0.0);
+
+        #pragma omp parallel num_threads(nthreads)
         {
-            std::vector<double> tmp_spec(static_cast<std::size_t>(grid_.nmodes), 0.0);
-            std::vector<double> df_dx(static_cast<std::size_t>(n2d), 0.0);
-            std::vector<double> deta_dy(static_cast<std::size_t>(n2d), 0.0);
-            std::vector<double> dT_dy(static_cast<std::size_t>(n2d), 0.0);
+            const std::size_t tid = static_cast<std::size_t>(omp_tid());
+            double* tmp_spec = tmp_spec_all.data() + tid * nm_sz;
+            double* df_dx = df_dx_all.data() + tid * n2d_sz;
+            double* deta_dy = deta_dy_all.data() + tid * n2d_sz;
+            double* dT_dy = dT_dy_all.data() + tid * n2d_sz;
 
             #pragma omp for schedule(static)
             for (int k = 0; k < K; ++k) {
                 const double* uk = bs_->u.data() + static_cast<std::size_t>(k) * n2d;
                 const double* etak = bs_->abs_vor.data() + static_cast<std::size_t>(k) * n2d;
                 const double* Tk = bs_->T.data() + static_cast<std::size_t>(k) * n2d;
-                spec_.g2s_2d(etak, tmp_spec.data());
-                spec_.grad_2d(tmp_spec.data(), df_dx.data(), deta_dy.data());
-                spec_.g2s_2d(Tk, tmp_spec.data());
-                spec_.grad_2d(tmp_spec.data(), df_dx.data(), dT_dy.data());
+                spec_.g2s_2d(etak, tmp_spec);
+                spec_.grad_2d(tmp_spec, df_dx, deta_dy);
+                spec_.g2s_2d(Tk, tmp_spec);
+                spec_.grad_2d(tmp_spec, df_dx, dT_dy);
 
                 double* oz = omega_z.data() + static_cast<std::size_t>(k) * nlat;
                 double* be = beta_eff.data() + static_cast<std::size_t>(k) * nlat;
@@ -969,8 +1015,8 @@ void LinearOperator::build_coriolis_preconditioner() {
                     double dsum = 0.0;
                     double tsum = 0.0;
                     const double* ukj = uk + static_cast<std::size_t>(j) * nlon;
-                    const double* dyj = deta_dy.data() + static_cast<std::size_t>(j) * nlon;
-                    const double* tyj = dT_dy.data() + static_cast<std::size_t>(j) * nlon;
+                    const double* dyj = deta_dy + static_cast<std::size_t>(j) * nlon;
+                    const double* tyj = dT_dy + static_cast<std::size_t>(j) * nlon;
                     for (int i = 0; i < nlon; ++i) {
                         usum += ukj[i];
                         dsum += dyj[i];
@@ -1064,30 +1110,89 @@ void LinearOperator::build_coriolis_preconditioner() {
         return cdouble(re, im);
     };
 
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int m = 0; m <= T; ++m) {
-        const int n_min = std::max(1, m);
-        const int Nm = T - m + 1;
-        std::vector<cdouble> Bmat(static_cast<std::size_t>(B * B));
-        std::vector<cdouble> tmp_col(static_cast<std::size_t>(B));
-        std::vector<cdouble> tmp_x(static_cast<std::size_t>(B));
-        std::vector<cdouble> Wmat(static_cast<std::size_t>(B * K));
-
-        // For non-resting basic states with m >= 1, build and factor L_vor(m, k) and L_T(m, k)
-        // and extract their inverse diagonals for the (D, pi) Schur complement.
+    struct PrecondBuildScratch {
+        std::vector<cdouble> Bmat;
+        std::vector<cdouble> tmp_col;
+        std::vector<cdouble> tmp_x;
+        std::vector<cdouble> Wmat;
         std::vector<cdouble> inv_vor_diag;
         std::vector<cdouble> inv_T_diag;
         std::vector<double> div_omega_diag;
-        if (use_zonal_adv_precond_ && m >= 1) {
-            inv_vor_diag.assign(static_cast<std::size_t>(K) * Nm, cdouble(0.0, 0.0));
-            inv_T_diag.assign(static_cast<std::size_t>(K) * Nm, cdouble(0.0, 0.0));
-            div_omega_diag.assign(static_cast<std::size_t>(K) * Nm, 0.0);
+        std::vector<double> M_om;
+        std::vector<double> M_be;
+        std::vector<double> M_dT;
+        std::vector<cdouble> e_rhs;
+        std::vector<cdouble> e_tmp;
+        std::vector<cdouble> T_inv_all;
+        std::vector<cdouble> V_inv;
+        std::vector<cdouble> CV_tmp;
+        std::vector<cdouble> Q_baroc;
+    };
 
-            std::vector<double> M_om(static_cast<std::size_t>(Nm * Nm), 0.0);
-            std::vector<double> M_be(static_cast<std::size_t>(Nm * Nm), 0.0);
-            std::vector<double> M_dT(static_cast<std::size_t>(Nm * Nm), 0.0);
-            std::vector<cdouble> e_rhs(static_cast<std::size_t>(Nm));
-            std::vector<cdouble> e_tmp(static_cast<std::size_t>(Nm));
+    const int nthreads_build = omp_num_slots();
+    spec_.ensure_scratch_capacity(nthreads_build);
+    const std::size_t max_nm = static_cast<std::size_t>(T + 1);
+    std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
+    for (int t = 0; t < nthreads_build; ++t) {
+        auto& sc = build_scratch[static_cast<std::size_t>(t)];
+        sc.Bmat.resize(static_cast<std::size_t>(B * B));
+        sc.tmp_col.resize(static_cast<std::size_t>(B));
+        sc.tmp_x.resize(static_cast<std::size_t>(B));
+        sc.Wmat.resize(static_cast<std::size_t>(B * K));
+        if (use_zonal_adv_precond_) {
+            sc.inv_vor_diag.resize(static_cast<std::size_t>(K) * max_nm);
+            sc.inv_T_diag.resize(static_cast<std::size_t>(K) * max_nm);
+            sc.div_omega_diag.resize(static_cast<std::size_t>(K) * max_nm);
+            sc.M_om.resize(max_nm * max_nm);
+            sc.M_be.resize(max_nm * max_nm);
+            sc.M_dT.resize(max_nm * max_nm);
+            sc.e_rhs.resize(max_nm);
+            sc.e_tmp.resize(max_nm);
+            if (m_schur_ > 0) {
+                sc.T_inv_all.resize(static_cast<std::size_t>(K) * max_nm * max_nm);
+                sc.V_inv.resize(max_nm * max_nm);
+                sc.CV_tmp.resize(max_nm * max_nm);
+                sc.Q_baroc.resize(max_nm * max_nm);
+            }
+        }
+    }
+
+    #pragma omp parallel num_threads(nthreads_build)
+    {
+        auto& sc = build_scratch[static_cast<std::size_t>(omp_tid())];
+        auto& Bmat = sc.Bmat;
+        auto& tmp_col = sc.tmp_col;
+        auto& tmp_x = sc.tmp_x;
+        auto& Wmat = sc.Wmat;
+        auto& inv_vor_diag = sc.inv_vor_diag;
+        auto& inv_T_diag = sc.inv_T_diag;
+        auto& div_omega_diag = sc.div_omega_diag;
+        auto& M_om = sc.M_om;
+        auto& M_be = sc.M_be;
+        auto& M_dT = sc.M_dT;
+        auto& e_rhs = sc.e_rhs;
+        auto& e_tmp = sc.e_tmp;
+        auto& T_inv_all = sc.T_inv_all;
+        auto& V_inv = sc.V_inv;
+        auto& CV_tmp = sc.CV_tmp;
+        auto& Q_baroc = sc.Q_baroc;
+
+        #pragma omp for schedule(dynamic, 1)
+        for (int m = 0; m <= T; ++m) {
+        const int n_min = std::max(1, m);
+        const int Nm = T - m + 1;
+
+        // For non-resting basic states with m >= 1, build and factor L_vor(m, k) and L_T(m, k)
+        // and extract their inverse diagonals for the (D, pi) Schur complement.
+        if (use_zonal_adv_precond_ && m >= 1) {
+            const std::size_t k_nm = static_cast<std::size_t>(K) * static_cast<std::size_t>(Nm);
+            const std::size_t nm2 = static_cast<std::size_t>(Nm) * static_cast<std::size_t>(Nm);
+            std::fill_n(inv_vor_diag.data(), k_nm, cdouble(0.0, 0.0));
+            std::fill_n(inv_T_diag.data(), k_nm, cdouble(0.0, 0.0));
+            std::fill_n(div_omega_diag.data(), k_nm, 0.0);
+            std::fill_n(M_om.data(), nm2, 0.0);
+            std::fill_n(M_be.data(), nm2, 0.0);
+            std::fill_n(M_dT.data(), nm2, 0.0);
 
             const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
             const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
@@ -1101,14 +1206,10 @@ void LinearOperator::build_coriolis_preconditioner() {
             int* Spiv = build_exact_schur
                 ? (schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)])
                 : nullptr;
-            std::vector<cdouble> T_inv_all;
             if (build_exact_schur) {
                 std::fill(Smat, Smat + static_cast<std::size_t>(Mdim) * Mdim, cfloat(0.0f, 0.0f));
-                T_inv_all.assign(static_cast<std::size_t>(K) * Nm * Nm, cdouble(0.0, 0.0));
+                std::fill_n(T_inv_all.data(), static_cast<std::size_t>(K) * nm2, cdouble(0.0, 0.0));
             }
-            std::vector<cdouble> V_inv(build_exact_schur ? static_cast<std::size_t>(Nm * Nm) : 0);
-            std::vector<cdouble> CV_tmp(build_exact_schur ? static_cast<std::size_t>(Nm * Nm) : 0);
-            std::vector<cdouble> Q_baroc(build_exact_schur ? static_cast<std::size_t>(Nm * Nm) : 0);
 
             for (int k = 0; k < K; ++k) {
                 spec_.zonal_projection_matrix(
@@ -1151,7 +1252,7 @@ void LinearOperator::build_coriolis_preconditioner() {
 
                 // Extract L_vor^{-1} and L_T^{-1} (full matrix if build_exact_schur, else diagonal)
                 for (int j = 0; j < Nm; ++j) {
-                    std::fill(e_rhs.begin(), e_rhs.end(), cdouble(0.0, 0.0));
+                    std::fill_n(e_rhs.data(), static_cast<std::size_t>(Nm), cdouble(0.0, 0.0));
                     e_rhs[j] = cdouble(1.0, 0.0);
                     lu_solve_cplx(Nm, Lvor, pvor, e_rhs.data(), e_tmp.data());
                     inv_vor_diag[static_cast<std::size_t>(k) * Nm + j] = e_rhs[j];
@@ -1159,7 +1260,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                         for (int i = 0; i < Nm; ++i) V_inv[i * Nm + j] = e_rhs[i];
                     }
 
-                    std::fill(e_rhs.begin(), e_rhs.end(), cdouble(0.0, 0.0));
+                    std::fill_n(e_rhs.data(), static_cast<std::size_t>(Nm), cdouble(0.0, 0.0));
                     e_rhs[j] = cdouble(1.0, 0.0);
                     lu_solve_cplx(Nm, LT, pT, e_rhs.data(), e_tmp.data());
                     inv_T_diag[static_cast<std::size_t>(k) * Nm + j] = e_rhs[j];
@@ -1414,6 +1515,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                 n_prev = n;
             }
         }
+        }
     }
 }
 
@@ -1482,21 +1584,52 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         if (m > 0) arr[idx + 1] = v.imag();
     };
 
-    #pragma omp parallel
-    {
-        const int max_nm = T + 1;
-        const int max_len = T / 2 + 2;
-        const int max_mdim = B * max_nm;
-        std::vector<cdouble> y_chain(static_cast<std::size_t>(max_len) * B);
-        std::vector<cdouble> tmp_x(static_cast<std::size_t>(B));
-        std::vector<cdouble> rhs(static_cast<std::size_t>(B));
+    struct PrecondApplyScratch {
+        std::vector<cdouble> y_chain;
+        std::vector<cdouble> tmp_x;
+        std::vector<cdouble> rhs;
         std::vector<int> n_list;
-        n_list.reserve(static_cast<std::size_t>(max_len));
-        std::vector<cdouble> v0(use_zonal_adv_precond_ ? static_cast<std::size_t>(K) * max_nm : 0);
-        std::vector<cdouble> t0(use_zonal_adv_precond_ ? static_cast<std::size_t>(K) * max_nm : 0);
-        std::vector<cdouble> z_tmp(use_zonal_adv_precond_ ? static_cast<std::size_t>(max_nm) : 0);
-        std::vector<cfloat> srhs((use_zonal_adv_precond_ && m_schur_ > 0) ? static_cast<std::size_t>(max_mdim) : 0);
-        std::vector<cfloat> stmp((use_zonal_adv_precond_ && m_schur_ > 0) ? static_cast<std::size_t>(max_mdim) : 0);
+        std::vector<cdouble> v0;
+        std::vector<cdouble> t0;
+        std::vector<cdouble> z_tmp;
+        std::vector<cfloat> srhs;
+        std::vector<cfloat> stmp;
+    };
+
+    const int nthreads = omp_num_slots();
+    const int max_nm = T + 1;
+    const int max_len = T / 2 + 2;
+    const int max_mdim = B * max_nm;
+    std::vector<PrecondApplyScratch> apply_scratch(static_cast<std::size_t>(nthreads));
+    for (int t = 0; t < nthreads; ++t) {
+        auto& sc = apply_scratch[static_cast<std::size_t>(t)];
+        sc.y_chain.resize(static_cast<std::size_t>(max_len) * B);
+        sc.tmp_x.resize(static_cast<std::size_t>(B));
+        sc.rhs.resize(static_cast<std::size_t>(B));
+        sc.n_list.reserve(static_cast<std::size_t>(max_len));
+        if (use_zonal_adv_precond_) {
+            sc.v0.resize(static_cast<std::size_t>(K) * max_nm);
+            sc.t0.resize(static_cast<std::size_t>(K) * max_nm);
+            sc.z_tmp.resize(static_cast<std::size_t>(max_nm));
+            if (m_schur_ > 0) {
+                sc.srhs.resize(static_cast<std::size_t>(max_mdim));
+                sc.stmp.resize(static_cast<std::size_t>(max_mdim));
+            }
+        }
+    }
+
+    #pragma omp parallel num_threads(nthreads)
+    {
+        auto& sc = apply_scratch[static_cast<std::size_t>(omp_tid())];
+        auto& y_chain = sc.y_chain;
+        auto& tmp_x = sc.tmp_x;
+        auto& rhs = sc.rhs;
+        auto& n_list = sc.n_list;
+        auto& v0 = sc.v0;
+        auto& t0 = sc.t0;
+        auto& z_tmp = sc.z_tmp;
+        auto& srhs = sc.srhs;
+        auto& stmp = sc.stmp;
 
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
@@ -1776,10 +1909,15 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     double* x_T = x_out + static_cast<std::size_t>(2 * K) * nmodes;
     double* x_pi = x_out + static_cast<std::size_t>(3 * K) * nmodes;
 
-    #pragma omp parallel
+    const int nthreads = omp_num_slots();
+    std::vector<double> buf_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
+    std::vector<double> xtmp_all(static_cast<std::size_t>(nthreads) * static_cast<std::size_t>(dim));
+
+    #pragma omp parallel num_threads(nthreads)
     {
-        std::vector<double> buf(static_cast<std::size_t>(dim));
-        std::vector<double> xtmp(static_cast<std::size_t>(dim));
+        const std::size_t tid = static_cast<std::size_t>(omp_tid());
+        double* buf = buf_all.data() + tid * static_cast<std::size_t>(dim);
+        double* xtmp = xtmp_all.data() + tid * static_cast<std::size_t>(dim);
         #pragma omp for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
             for (int n = m; n <= T; ++n) {
@@ -1803,7 +1941,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                     }
                     buf[2 * K] = r_pi[idx];
 
-                    lu_solve_real(dim, LU, piv, buf.data(), xtmp.data());
+                    lu_solve_real(dim, LU, piv, buf, xtmp);
 
                     for (int k = 0; k < K; ++k) {
                         const std::size_t off = static_cast<std::size_t>(k) * nmodes + idx;
@@ -1836,7 +1974,8 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                + vbytes(ws_.T_p) + vbytes(ws_.dpi_p_dx) + vbytes(ws_.dpi_p_dy)
                + vbytes(ws_.Fu) + vbytes(ws_.Fv) + vbytes(ws_.KE_p)
                + vbytes(ws_.T_flux_x) + vbytes(ws_.T_flux_y) + vbytes(ws_.T_src)
-               + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec);
+               + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec)
+               + vbytes(ws_.A_p) + vbytes(ws_.DA_p) + vbytes(ws_.sigdot_p_tb) + vbytes(ws_.omega_p);
     }
     return bytes;
 }

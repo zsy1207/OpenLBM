@@ -142,6 +142,7 @@ private:
     std::vector<int> schur_piv_;
 
     // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
+    static constexpr int kApplyTile = 64;
     struct ApplyWorkspace {
         std::vector<double> u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
@@ -149,11 +150,14 @@ private:
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
+        // Per-thread tiled column-physics buffers (sized for tile_nthreads workers)
+        std::vector<double> A_p, DA_p, sigdot_p_tb, omega_p;
+        int tile_nthreads = 0;
         bool allocated = false;
     };
     mutable ApplyWorkspace ws_;
 
-    void ensure_apply_workspace() const;
+    void ensure_apply_workspace(int nthreads) const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;

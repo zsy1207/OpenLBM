@@ -87,6 +87,10 @@ public:
     // Approximate heap memory footprint in bytes
     std::size_t memory_bytes() const noexcept;
 
+    // Ensure at least `nthreads` per-thread scratch slots are preallocated so
+    // OpenMP parallel regions perform zero heap allocations.
+    void ensure_scratch_capacity(int nthreads) const;
+
 private:
     const Grid& grid_;
     int T_ = 0;
@@ -128,6 +132,7 @@ private:
         std::vector<double> sA_re, sA_im, aA_re, aA_im;  // [(T+1) * nh]
         std::vector<double> sB_re, sB_im, aB_re, aB_im;  // [(T+1) * nh]
         std::vector<double> tmp_re, tmp_im;              // [nlon]
+        std::vector<double> g_sym, g_asym;               // [nh]
     };
     mutable std::vector<ThreadScratch> scratch_;
 
