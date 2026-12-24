@@ -1,9 +1,0 @@
-include LICENSE
-include Makefile
-include README.md
-recursive-include cpp/include *.hpp
-recursive-include cpp/src *.cpp
-recursive-include tests *.py *.cpp
-recursive-include benchmarks *.py *.json
-prune build
-global-exclude *.so *.dylib *.dll *.o *.pyc __pycache__

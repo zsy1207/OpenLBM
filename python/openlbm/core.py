@@ -6,6 +6,7 @@ import ctypes
 import ctypes.util
 import os
 import sys
+import sysconfig
 from enum import IntEnum
 from pathlib import Path
 
@@ -68,21 +69,18 @@ def _is_windows(platform: str | None = None) -> bool:
     return plat == "win32"
 
 
-def _is_linux(platform: str | None = None) -> bool:
-    """Return True when targeting Linux."""
-    plat = sys.platform if platform is None else platform
-    return plat.startswith("linux")
-
-
 def _library_filenames(platform: str | None = None) -> tuple[str, ...]:
     """Map ``sys.platform`` to platform-specific OpenLBM shared-library filenames."""
-    if _is_windows(platform):
+    plat = sys.platform if platform is None else platform
+    if _is_windows(plat):
         return ("openlbm.dll", "libopenlbm.dll")
+    if plat == "darwin":
+        return ("libopenlbm.dylib",)
     return ("libopenlbm.so",)
 
 
 def find_library() -> Path:
-    """Locate the OpenLBM shared library via ``OPENLBM_LIB``, build dir, or package dir."""
+    """Locate the native ``openlbm`` shared library via ``OPENLBM_LIB``, build dir, or package dir."""
     env_lib = os.environ.get("OPENLBM_LIB")
     if env_lib:
         p = Path(env_lib)
@@ -90,51 +88,58 @@ def find_library() -> Path:
             return p
         raise FileNotFoundError(f"OPENLBM_LIB points to non-existent file: {p}")
 
-    filenames = _library_filenames()
+    lib_names = _library_filenames()
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent.parent
 
-    local_dirs = [repo_root / "build"]
-    if _is_windows():
-        local_dirs.extend(
-            [
-                repo_root / "build" / "Release",
-                repo_root / "build" / "Debug",
-            ]
-        )
-    local_dirs.extend(
-        [
-            pkg_dir,
-            repo_root / "cpp" / "build",
-        ]
-    )
-    if _is_windows():
-        local_dirs.extend(
-            [
-                repo_root / "cpp" / "build" / "Release",
-                repo_root / "cpp" / "build" / "Debug",
-            ]
-        )
-    local_dirs.extend(
-        [
-            repo_root / "cpp",
-            repo_root,
-        ]
-    )
+    # Collect package directories (including scikit-build-core editable redirect paths)
+    pkg_dirs: list[Path] = [pkg_dir]
+    pkg_mod = sys.modules.get(__package__ or "openlbm")
+    if pkg_mod is not None and hasattr(pkg_mod, "__path__"):
+        mod_paths = [Path(entry).resolve() for entry in pkg_mod.__path__]
+        if pkg_dir in mod_paths:
+            for entry_path in mod_paths:
+                if entry_path not in pkg_dirs:
+                    pkg_dirs.append(entry_path)
 
-    local_candidates = [directory / name for directory in local_dirs for name in filenames]
+    local_dirs = [
+        repo_root / "build",
+        repo_root / "build" / "Release",
+        repo_root / "build" / "RelWithDebInfo",
+        repo_root / "build" / "Debug",
+        *pkg_dirs,
+        repo_root / "cpp" / "build",
+        repo_root / "cpp" / "build" / "Release",
+        repo_root / "cpp" / "build" / "RelWithDebInfo",
+        repo_root / "cpp" / "build" / "Debug",
+        repo_root / "cpp",
+        repo_root,
+    ]
+    local_candidates = [d / name for d in local_dirs for name in lib_names]
     existing_local = [p for p in local_candidates if p.exists()]
     if existing_local:
         # In editable installs, prefer the most recently built shared library
-        # so a fresh build is never shadowed by a stale copy.
+        # so a fresh CMake/make build is never shadowed by a stale copy.
         return max(existing_local, key=lambda p: p.stat().st_mtime_ns)
 
+    installed_candidates: list[Path] = []
+    for scheme_key in ("platlib", "purelib"):
+        site_dir = sysconfig.get_path(scheme_key)
+        if site_dir:
+            for name in lib_names:
+                cand = Path(site_dir) / "openlbm" / name
+                if cand not in installed_candidates:
+                    installed_candidates.append(cand)
+    for path in installed_candidates:
+        if path.exists():
+            return path
+
     system_candidates: list[Path] = []
-    if _is_linux():
+    if not _is_windows():
         system_candidates = [
-            Path("/usr/local/lib") / name for name in filenames
+            Path("/usr/local/lib") / name for name in lib_names
         ] + [
-            Path("/usr/lib") / name for name in filenames
+            Path("/usr/lib") / name for name in lib_names
         ]
     for path in system_candidates:
         if path.exists():
@@ -143,11 +148,11 @@ def find_library() -> Path:
     found = ctypes.util.find_library("openlbm")
     if found:
         return Path(found)
-
-    expected = " or ".join(filenames)
-    searched = [str(p) for p in (*local_candidates, *system_candidates)]
+    searched = [str(p) for p in (*local_candidates, *installed_candidates, *system_candidates)]
+    expected = " or ".join(lib_names)
     raise FileNotFoundError(
-        f"Could not locate {expected}. Build the C++ core "
+        f"Could not locate {expected}. Build/install OpenLBM "
+        "(e.g. `pip install .` or `cmake -S . -B build && cmake --build build --config Release`) "
         f"or set OPENLBM_LIB. Searched: {searched}"
     )
 
@@ -167,7 +172,9 @@ def load_library(
     if _is_windows():
         add_dll_directory = getattr(os, "add_dll_directory", None)
         if add_dll_directory is not None:
-            dll_dir_handle = add_dll_directory(str(path.resolve().parent))
+            parent_dir = path.resolve().parent
+            if parent_dir.exists():
+                dll_dir_handle = add_dll_directory(str(parent_dir))
     try:
         lib = ctypes.CDLL(str(path))
     finally:
@@ -179,7 +186,7 @@ def load_library(
 
 
 class OpenLBMLib:
-    """Bound ctypes interface to the OpenLBM shared library."""
+    """Bound ctypes interface to the native ``openlbm`` shared library."""
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
         self.path, self.lib = load_library(lib_path)
