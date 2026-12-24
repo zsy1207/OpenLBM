@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    name: Verify, test, and package source release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify version parity and release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          python3 - <<'PY'
+          import ast
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pyproject_version = pyproject.get("project", {}).get("version")
+          if not isinstance(pyproject_version, str) or not pyproject_version:
+              sys.exit("ERROR: Missing [project].version in pyproject.toml")
+
+          init_path = Path("python/openlbm/__init__.py")
+          init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+          init_version = None
+          for node in init_tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                              init_version = node.value.value
+              elif isinstance(node, ast.AnnAssign):
+                  if isinstance(node.target, ast.Name) and node.target.id == "__version__":
+                      if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                          init_version = node.value.value
+
+          if not init_version:
+              sys.exit("ERROR: Missing __version__ string literal in python/openlbm/__init__.py")
+
+          if pyproject_version != init_version:
+              sys.exit(
+                  f"ERROR: Version mismatch between pyproject.toml ({pyproject_version}) "
+                  f"and python/openlbm/__init__.py ({init_version})"
+              )
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+
+          if event_name == "push" or ref_type == "tag":
+              if not ref_name.startswith("v"):
+                  sys.exit(f"ERROR: Release tag must start with 'v', got: {ref_name}")
+              tag_version = ref_name[1:]
+              if tag_version != pyproject_version:
+                  sys.exit(
+                      f"ERROR: Git tag {ref_name} ({tag_version}) does not match "
+                      f"pyproject.toml ({pyproject_version}) and python/openlbm/__init__.py ({init_version})"
+                  )
+              release_tag = ref_name
+          else:
+              release_tag = f"v{pyproject_version}"
+
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?", release_tag):
+              sys.exit(f"ERROR: Release tag does not look like semver: {release_tag}")
+
+          artifact_name = f"release-source-{release_tag}"
+          print(
+              f"Verified version parity: version={pyproject_version}, "
+              f"tag={release_tag}, artifact_name={artifact_name}"
+          )
+
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"version={pyproject_version}\n")
+                  fh.write(f"tag={release_tag}\n")
+                  fh.write(f"artifact_name={artifact_name}\n")
+          PY
+
+      - name: Install Linux build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make libeccodes-dev libeccodes-tools
+
+      - name: Build C++20 shared library
+        run: make
+
+      - name: Install Python package and test/build dependencies
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install -e '.[dev,xarray]'
+
+      - name: Run test suite
+        run: python -m pytest tests/
+
+      - name: Package source artifacts and generate SHA-256 checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          python -m build --sdist --outdir dist
+
+          git archive --format=tar --prefix="openlbm-${VERSION}/" "${COMMIT_SHA}" \
+            | gzip -n > "dist/openlbm-${VERSION}-src.tar.gz"
+
+          (
+            cd dist
+            LC_ALL=C sha256sum openlbm-*.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload staged release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release with SLSA provenance
+    needs: verify-and-build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download staged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.verify-and-build.outputs.artifact_name }}
+          path: release-assets
+
+      - name: Verify SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Generate SLSA build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/openlbm-*.tar.gz
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" \
+            release-assets/openlbm-*.tar.gz \
+            release-assets/SHA256SUMS.txt \
+            --repo "$REPOSITORY" \
+            --title "OpenLBM $RELEASE_TAG" \
+            --verify-tag \
+            --generate-notes

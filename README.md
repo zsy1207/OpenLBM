@@ -35,6 +35,29 @@ openlbm info -T 7 -L 5
 
 For core use without the test and xarray extras, install with `python -m pip install -e .`. Keep the checkout and `build/libopenlbm.so` together after editable installation. The Python package does **not** build the C++ core automatically; use `OPENLBM_LIB=/path/to/libopenlbm.so` to select an explicitly built library. Prebuilt wheels and a PyPI release are not assumed by these instructions.
 
+### Verifying release downloads
+
+Tagged GitHub Releases publish source-only archives (`openlbm-<version>.tar.gz` and `openlbm-<version>-src.tar.gz`), a `SHA256SUMS.txt` checksum manifest, and SLSA build provenance attestations. Before extracting and building locally with `make`, verify both file integrity and provenance:
+
+```bash
+# Download release archives and checksum manifest (replace v0.1.0 with the target tag)
+gh release download v0.1.0 --repo zsy1207/OpenLBM
+
+# Verify SHA-256 checksums for all downloaded release archives
+sha256sum -c SHA256SUMS.txt
+
+# Verify SLSA build provenance attestations with GitHub CLI
+gh attestation verify openlbm-0.1.0-src.tar.gz --repo zsy1207/OpenLBM
+gh attestation verify openlbm-0.1.0.tar.gz --repo zsy1207/OpenLBM
+gh attestation verify SHA256SUMS.txt --repo zsy1207/OpenLBM
+```
+
+If you downloaded only one archive alongside `SHA256SUMS.txt`, pass `--ignore-missing` to `sha256sum`:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS.txt
+```
+
 ## Quick Start (Python API)
 
 ```python
