@@ -5,13 +5,16 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+import warnings
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from . import __version__
 from .io import is_grib_path, read_grib, read_netcdf, write_grib, write_netcdf
-from .model import DryLBM, _INT32_MAX
+from .model import DryLBM, _INT32_MAX, _midpoint_sigma_half_tb
 
 
 def _positive_finite_float(value: str) -> float:
@@ -45,12 +48,33 @@ def _read_any(path: Path):
 
 def _write_any(path: Path, data):
     if is_grib_path(path):
+        attrs = data.get("attrs") or {}
+        vscheme = attrs.get("vertical_scheme")
+        is_non_legacy = vscheme is not None and str(vscheme).strip().lower() != "legacy_midpoint"
+        sh = data.get("sigma_half")
+        sigma = data.get("sigma")
+        has_non_midpoint = False
+        if sh is not None and sigma is not None:
+            sh_arr = np.asarray(sh, dtype=np.float64)
+            sh_tb = sh_arr[::-1] if (sh_arr.size >= 2 and sh_arr[0] > sh_arr[-1]) else sh_arr
+            has_non_midpoint = not np.allclose(
+                sh_tb, _midpoint_sigma_half_tb(sigma), atol=1e-12, rtol=0.0
+            )
+        if is_non_legacy or has_non_midpoint:
+            warnings.warn(
+                "GRIB2 output does not store vertical_scheme or sigma_half interfaces; "
+                "pass vertical_scheme / sigma_half explicitly when importing from GRIB2, "
+                "or use NetCDF4 for lossless vertical-grid round-trips.",
+                UserWarning,
+                stacklevel=2,
+            )
         write_grib(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
     else:
         write_netcdf(
             path,
             data["fields"],
             sigma=data["sigma"],
+            sigma_half=data.get("sigma_half"),
             lat=data["lat"],
             lon=data["lon"],
             attrs=data.get("attrs"),
@@ -83,6 +107,12 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
+    subparser.add_argument(
+        "--damping-preset",
+        choices=["default", "experimental_weak_ft"],
+        default="default",
+        help="Linear damping and hyper-diffusion preset (default or experimental_weak_ft)",
+    )
 
 
 def _open_model(
@@ -90,6 +120,7 @@ def _open_model(
     truncation: int | None,
     nlev: int | None,
     num_threads: int,
+    damping_preset: str = "default",
 ) -> DryLBM:
     if basic_state is not None:
         if nlev is not None:
@@ -98,12 +129,23 @@ def _open_model(
                 "vertical levels are taken from the basic state file"
             )
         if is_grib_path(basic_state):
-            return DryLBM.from_grib(basic_state, truncation=truncation, num_threads=num_threads)
-        return DryLBM.from_netcdf(basic_state, truncation=truncation, num_threads=num_threads)
+            return DryLBM.from_grib(
+                basic_state,
+                truncation=truncation,
+                num_threads=num_threads,
+                damping_preset=damping_preset,
+            )
+        return DryLBM.from_netcdf(
+            basic_state,
+            truncation=truncation,
+            num_threads=num_threads,
+            damping_preset=damping_preset,
+        )
     return DryLBM(
         truncation=21 if truncation is None else truncation,
         nlev=20 if nlev is None else nlev,
         num_threads=num_threads,
+        damping_preset=damping_preset,
     )
 
 
@@ -135,7 +177,13 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd in ("solve", "integrate"):
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+        with _open_model(
+            args.basic_state,
+            args.truncation,
+            args.nlev,
+            args.threads,
+            damping_preset=args.damping_preset,
+        ) as model:
             forcing = model.read_forcing(args.forcing)
             if args.cmd == "solve":
                 res = model.solve_steady(

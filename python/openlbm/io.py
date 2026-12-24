@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import os
 import secrets
+import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -131,6 +132,11 @@ _COORD_META: dict[str, dict[str, str]] = {
         "axis": "Z",
         "positive": "down",
     },
+    "sigma_half": {
+        "long_name": "sigma half-level interface",
+        "units": "1",
+        "positive": "down",
+    },
     "lat": {
         "long_name": "latitude",
         "standard_name": "latitude",
@@ -155,7 +161,7 @@ _COORD_ALIASES: dict[str, tuple[str, ...]] = {
 
 _ALL_COORD_NAMES = {
     alias for aliases in _COORD_ALIASES.values() for alias in aliases
-} | {"time"}
+} | {"sigma_half", "time"}
 
 
 def is_grib_path(path: str | Path) -> bool:
@@ -204,32 +210,46 @@ def _sanitize_nc_attr(value: Any) -> Any:
     return value
 
 
+def _validate_1d_coord(arr: Any, name: str) -> np.ndarray:
+    """Validate that a coordinate array is 1D and return it as float64."""
+    a = np.asarray(arr, dtype=np.float64)
+    if a.ndim != 1:
+        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {a.shape}")
+    return a
+
+
 def _validate_and_infer_dims(
     fields: Mapping[str, np.ndarray],
     sigma: np.ndarray | None,
     lat: np.ndarray | None,
     lon: np.ndarray | None,
+    sigma_half: np.ndarray | None = None,
 ) -> tuple[int | None, int, int]:
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
     nlev: int | None = None
     if sigma is not None:
-        sigma_arr = np.asarray(sigma, dtype=np.float64)
-        if sigma_arr.ndim != 1:
-            raise ValueError(f"Coordinate 'sigma' must be 1D, got shape {sigma_arr.shape}")
+        sigma_arr = _validate_1d_coord(sigma, "sigma")
         nlev = int(sigma_arr.shape[0])
+
+    sigma_half_len: int | None = None
+    if sigma_half is not None:
+        sh_arr = np.asarray(sigma_half, dtype=np.float64)
+        if sh_arr.ndim != 1:
+            raise ValueError(f"Coordinate 'sigma_half' must be 1D, got shape {sh_arr.shape}")
+        sigma_half_len = int(sh_arr.shape[0])
+        if sigma_half_len < 2:
+            raise ValueError(
+                f"Coordinate 'sigma_half' must have length >= 2, got {sigma_half_len}"
+            )
 
     nlat: int | None = None
     if lat is not None:
-        lat_arr = np.asarray(lat, dtype=np.float64)
-        if lat_arr.ndim != 1:
-            raise ValueError(f"Coordinate 'lat' must be 1D, got shape {lat_arr.shape}")
+        lat_arr = _validate_1d_coord(lat, "lat")
         nlat = int(lat_arr.shape[0])
 
     nlon: int | None = None
     if lon is not None:
-        lon_arr = np.asarray(lon, dtype=np.float64)
-        if lon_arr.ndim != 1:
-            raise ValueError(f"Coordinate 'lon' must be 1D, got shape {lon_arr.shape}")
+        lon_arr = _validate_1d_coord(lon, "lon")
         nlon = int(lon_arr.shape[0])
 
     for name, arr in fields.items():
@@ -262,6 +282,10 @@ def _validate_and_infer_dims(
         )
     if nlev is not None and nlev <= 0:
         raise ValueError(f"Vertical grid dimension must be positive, got nlev={nlev}")
+    if sigma_half_len is not None and nlev is not None and sigma_half_len != nlev + 1:
+        raise ValueError(
+            f"Coordinate 'sigma_half' has length {sigma_half_len}, expected nlev + 1 = {nlev + 1}"
+        )
     return nlev, nlat, nlon
 
 
@@ -316,7 +340,9 @@ def _extract_coord_aliases(
         found[key] = None
         for cname in aliases:
             if cname in container:
-                found[key] = _unmask_float64(extractor(container[cname]))
+                found[key] = _validate_1d_coord(
+                    _unmask_float64(extractor(container[cname])), cname
+                )
                 break
     return found["sigma"], found["lat"], found["lon"]
 
@@ -337,6 +363,7 @@ def write_netcdf(
     fields: Mapping[str, np.ndarray],
     *,
     sigma: np.ndarray | None = None,
+    sigma_half: np.ndarray | None = None,
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
@@ -351,6 +378,8 @@ def write_netcdf(
         Dictionary of 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
     sigma : np.ndarray, optional
         1D vertical sigma coordinates of shape ``(nlev,)``.
+    sigma_half : np.ndarray, optional
+        1D vertical half-level sigma interfaces of shape ``(nlev + 1,)``.
     lat : np.ndarray, optional
         1D latitude coordinates in degrees of shape ``(nlat,)``.
     lon : np.ndarray, optional
@@ -364,33 +393,42 @@ def write_netcdf(
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
+    nlev, nlat, nlon = _validate_and_infer_dims(
+        fields, sigma, lat, lon, sigma_half=sigma_half
+    )
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
+    sh_arr = np.asarray(sigma_half, dtype=np.float64) if sigma_half is not None else None
 
-    with netCDF4.Dataset(str(out_path), "w", format="NETCDF4") as ds:
-        ds.setncattr("Conventions", "CF-1.8")
-        ds.setncattr("source", "OpenLBM")
-        if attrs:
-            for k, v in attrs.items():
-                if v is not None:
-                    ds.setncattr(k, _sanitize_nc_attr(v))
+    with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
+        with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
+            ds.setncattr("Conventions", "CF-1.8")
+            ds.setncattr("source", "OpenLBM")
+            if attrs:
+                for k, v in attrs.items():
+                    if v is not None:
+                        ds.setncattr(k, _sanitize_nc_attr(v))
 
-        for cname, cvals in (("sigma", sig_arr), ("lat", lat_arr), ("lon", lon_arr)):
-            if cvals is None:
-                continue
-            ds.createDimension(cname, len(cvals))
-            cvar = ds.createVariable(cname, "f8", (cname,))
-            for attr_k, attr_v in _COORD_META[cname].items():
-                setattr(cvar, attr_k, attr_v)
-            cvar[:] = cvals
+            for cname, cvals in (
+                ("sigma", sig_arr),
+                ("sigma_half", sh_arr),
+                ("lat", lat_arr),
+                ("lon", lon_arr),
+            ):
+                if cvals is None:
+                    continue
+                ds.createDimension(cname, len(cvals))
+                cvar = ds.createVariable(cname, "f8", (cname,))
+                for attr_k, attr_v in _COORD_META[cname].items():
+                    setattr(cvar, attr_k, attr_v)
+                cvar[:] = cvals
 
-        for name, arr in fields.items():
-            a = np.asarray(arr, dtype=np.float64)
-            dims, vattrs = _field_dims_and_attrs(name, a.ndim)
-            var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
-            for attr_k, attr_v in vattrs.items():
-                setattr(var, attr_k, attr_v)
-            var[:] = a
+            for name, arr in fields.items():
+                a = np.asarray(arr, dtype=np.float64)
+                dims, vattrs = _field_dims_and_attrs(name, a.ndim)
+                var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
+                for attr_k, attr_v in vattrs.items():
+                    setattr(var, attr_k, attr_v)
+                var[:] = a
 
     return out_path
 
@@ -407,6 +445,7 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
     in_path = Path(path)
     fields: dict[str, np.ndarray] = {}
     sigma: np.ndarray | None = None
+    sigma_half: np.ndarray | None = None
     lat: np.ndarray | None = None
     lon: np.ndarray | None = None
     attrs: dict[str, Any] = {}
@@ -416,6 +455,8 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
             attrs[k] = ds.getncattr(k)
 
         sigma, lat, lon = _extract_coord_aliases(ds.variables, lambda v: v[:])
+        if "sigma_half" in ds.variables:
+            sigma_half = _unmask_float64(ds.variables["sigma_half"][:])
 
         for name, var in ds.variables.items():
             if name in _ALL_COORD_NAMES:
@@ -426,6 +467,7 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
     return {
         "fields": fields,
         "sigma": sigma,
+        "sigma_half": sigma_half,
         "lat": lat,
         "lon": lon,
         "attrs": attrs,
@@ -436,6 +478,7 @@ def to_xarray(
     fields: Mapping[str, np.ndarray],
     *,
     sigma: np.ndarray | None = None,
+    sigma_half: np.ndarray | None = None,
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
@@ -444,10 +487,15 @@ def to_xarray(
     if xr is None:
         raise ImportError("xarray is required for to_xarray()")
 
-    _validate_and_infer_dims(fields, sigma, lat, lon)
+    _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
 
     coords: dict[str, Any] = {}
-    for cname, cvals in (("sigma", sigma), ("lat", lat), ("lon", lon)):
+    for cname, cvals in (
+        ("sigma", sigma),
+        ("sigma_half", sigma_half),
+        ("lat", lat),
+        ("lon", lon),
+    ):
         if cvals is not None:
             coords[cname] = (
                 cname,
@@ -470,15 +518,23 @@ def to_xarray(
 def from_xarray(ds: Any) -> dict[str, Any]:
     """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``."""
     sigma, lat, lon = _extract_coord_aliases(ds.coords, lambda c: c.values)
+    sigma_half: np.ndarray | None = None
+    if "sigma_half" in ds.coords:
+        sigma_half = _unmask_float64(ds.coords["sigma_half"].values)
+    elif "sigma_half" in ds.data_vars:
+        sigma_half = _unmask_float64(ds.data_vars["sigma_half"].values)
 
     fields: dict[str, np.ndarray] = {}
     for name, da in ds.data_vars.items():
+        if str(name) == "sigma_half":
+            continue
         arr = _unmask_float64(da.values)
         fields[str(name)] = _squeeze_singleton_time(arr, da.dims)
 
     return {
         "fields": fields,
         "sigma": sigma,
+        "sigma_half": sigma_half,
         "lat": lat,
         "lon": lon,
         "attrs": dict(ds.attrs),
@@ -504,6 +560,8 @@ def _import_eccodes() -> Any:
 _MAX_TEMP_ATTEMPTS = 1000
 _TEMP_PREFIX = ".openlbm-grib-"
 _TEMP_SUFFIX = ".tmp"
+_NC_TEMP_PREFIX = ".openlbm-nc-"
+_NC_TEMP_FILENAME = "output.nc"
 
 
 def _supports_dir_fd() -> bool:
@@ -513,6 +571,180 @@ def _supports_dir_fd() -> bool:
         and os.rename in os.supports_dir_fd
         and os.unlink in os.supports_dir_fd
     )
+
+
+def _supports_dir_fd_mkdir() -> bool:
+    """Return True if the platform supports dir_fd for mkdir, rmdir, replace/rename, and unlink."""
+    return (
+        _supports_dir_fd()
+        and os.mkdir in os.supports_dir_fd
+        and os.rmdir in os.supports_dir_fd
+    )
+
+
+def _preserve_existing_regular_file_mode(
+    out_path: Path,
+    tmp_file_path: Path,
+    *,
+    dir_fd: int | None,
+    rel_file: str | None,
+) -> None:
+    """Conservatively preserve an existing regular destination's POSIX permissions.
+
+    Inspects ``out_path`` without following symlinks. If ``out_path`` is an
+    existing regular file, restricts the staged temporary file's mode to the
+    intersection of the existing file's mode and the staged file's mode
+    (masked to ``0o666`` so special/execute bits are never introduced). This
+    prevents atomic replacement from widening permissions on private files
+    while honoring stricter process umasks and never following destination
+    symlinks.
+    """
+    if os.name == "nt":
+        return
+
+    try:
+        if dir_fd is not None and os.stat in os.supports_dir_fd:
+            existing_st = os.stat(out_path.name, dir_fd=dir_fd, follow_symlinks=False)
+        else:
+            existing_st = os.lstat(out_path)
+    except OSError:
+        return
+
+    if not stat.S_ISREG(existing_st.st_mode):
+        return
+
+    try:
+        if dir_fd is not None and rel_file is not None and os.stat in os.supports_dir_fd:
+            tmp_st = os.stat(rel_file, dir_fd=dir_fd, follow_symlinks=False)
+        else:
+            tmp_st = os.lstat(tmp_file_path)
+    except OSError:
+        return
+
+    tmp_mode = stat.S_IMODE(tmp_st.st_mode)
+    target_mode = stat.S_IMODE(existing_st.st_mode) & tmp_mode & 0o666
+    if target_mode == tmp_mode:
+        return
+
+    if dir_fd is not None and rel_file is not None and os.chmod in os.supports_dir_fd:
+        try:
+            os.chmod(rel_file, target_mode, dir_fd=dir_fd)
+            return
+        except NotImplementedError:
+            pass
+    os.chmod(tmp_file_path, target_mode)
+
+
+@contextmanager
+def _atomic_temp_file_in_private_dir(
+    out_path: Path,
+    *,
+    dir_prefix: str = _NC_TEMP_PREFIX,
+    filename: str = _NC_TEMP_FILENAME,
+) -> Iterator[Path]:
+    """Yield a file path inside a private 0o700 sibling temp dir and atomically replace ``out_path``.
+
+    Creates an exclusively owned ``0o700`` sibling temporary directory in
+    ``out_path.parent`` (using ``dir_fd`` when supported, with a portable
+    path-based fallback), yields a path inside it for disk-backed writers such
+    as ``netCDF4.Dataset``, and atomically moves the completed file onto
+    ``out_path`` with ``os.replace``. Cleans up temporary artifacts on both
+    success and failure.
+    """
+    dir_fd: int | None = None
+    if _supports_dir_fd_mkdir() and out_path.name:
+        dir_open_flags = (
+            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            dir_fd = os.open(out_path.parent, dir_open_flags)
+        except (NotImplementedError, OSError):
+            dir_fd = None
+
+    tmp_dir_name: str | None = None
+    tmp_dir_path: Path | None = None
+    rel_file: str | None = None
+    tmp_file_path: Path | None = None
+    replaced = False
+    try:
+        if dir_fd is not None:
+            for _ in range(_MAX_TEMP_ATTEMPTS):
+                candidate_name = f"{dir_prefix}{secrets.token_hex(8)}"
+                try:
+                    os.mkdir(candidate_name, 0o700, dir_fd=dir_fd)
+                except FileExistsError:
+                    continue
+                tmp_dir_name = candidate_name
+                rel_file = f"{candidate_name}/{filename}"
+                tmp_file_path = out_path.parent / candidate_name / filename
+                break
+            if tmp_dir_name is None or tmp_file_path is None:
+                raise FileExistsError(
+                    f"Could not create an exclusive temporary directory in {out_path.parent}"
+                )
+        else:
+            for _ in range(_MAX_TEMP_ATTEMPTS):
+                candidate_dir = out_path.parent / f"{dir_prefix}{secrets.token_hex(8)}"
+                try:
+                    os.mkdir(candidate_dir, 0o700)
+                except FileExistsError:
+                    continue
+                tmp_dir_path = candidate_dir
+                tmp_file_path = candidate_dir / filename
+                break
+            if tmp_dir_path is None or tmp_file_path is None:
+                raise FileExistsError(
+                    f"Could not create an exclusive temporary directory in {out_path.parent}"
+                )
+
+        yield tmp_file_path
+
+        _preserve_existing_regular_file_mode(
+            out_path,
+            tmp_file_path,
+            dir_fd=dir_fd,
+            rel_file=rel_file,
+        )
+
+        if dir_fd is not None:
+            assert rel_file is not None
+            os.replace(
+                rel_file,
+                out_path.name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+        else:
+            os.replace(tmp_file_path, out_path)
+        replaced = True
+    finally:
+        try:
+            if not replaced:
+                if dir_fd is not None and rel_file is not None:
+                    try:
+                        os.unlink(rel_file, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                elif tmp_file_path is not None:
+                    try:
+                        tmp_file_path.unlink()
+                    except OSError:
+                        pass
+            if dir_fd is not None and tmp_dir_name is not None:
+                try:
+                    os.rmdir(tmp_dir_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            elif tmp_dir_path is not None:
+                try:
+                    tmp_dir_path.rmdir()
+                except OSError:
+                    pass
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
 
 
 @contextmanager
@@ -628,6 +860,12 @@ def write_grib(
     bits_per_value: int = 24,
 ) -> Path:
     """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
+
+    Note that GRIB2 encodes full-level ``sigma`` coordinates only and does not
+    store ``sigma_half`` interfaces or ``vertical_scheme`` metadata. Use
+    :func:`write_netcdf` or :func:`to_xarray` for lossless vertical-grid
+    round-trips, or pass ``vertical_scheme`` / ``sigma_half`` explicitly when
+    loading via :meth:`DryLBM.from_grib`.
 
     Parameters
     ----------

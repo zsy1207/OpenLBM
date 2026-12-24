@@ -179,7 +179,6 @@ private:
             return storage.capacity() * sizeof(double);
         }
     };
-
     // Immutable padded 3D basic-state cache populated transactionally on set_basic_state()
     // for non-resting states. Never mutated by const methods.
     // Adds (8 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
