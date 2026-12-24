@@ -13,8 +13,14 @@ Covers:
 
 from __future__ import annotations
 
+import ctypes
+import os
+import platform
+import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -651,6 +657,130 @@ def test_mixed_schur_btd_seam_and_high_m_matches_full_schur(monkeypatch: pytest.
                     assert field_err < 1e-6, (
                         f"Mixed vs full-Schur grid '{field}' diff too large for {case_name}: {field_err:.3e}"
                     )
+
+
+def _compile_fp_control_reader(tmp_path: Path) -> Callable[[], int | None] | None:
+    """Compile a typed C++ helper that reads the calling thread's MXCSR or FPCR.
+
+    Avoids any libc-specific ``fenv_t`` struct layout or buffer-size assumptions by
+    compiling directly against ``<xmmintrin.h>`` (x86/x86_64) or ``mrs fpcr``
+    (AArch64). Returns ``None`` if no POSIX C++ compiler is available on PATH.
+    """
+    if platform.system() == "Windows":
+        return None
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        return None
+
+    src_path = tmp_path / "fp_ctrl_helper.cpp"
+    suffix = ".dylib" if platform.system() == "Darwin" else ".so"
+    lib_path = tmp_path / f"libfp_ctrl_helper{suffix}"
+    src_path.write_text(
+        r"""
+#include <cstdint>
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#include <xmmintrin.h>
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    // Mask out sticky exception status flags [5:0] to compare control bits (incl. FTZ/DAZ).
+    *out = static_cast<std::uint64_t>(_mm_getcsr() & ~0x3FU);
+    return 1;
+}
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    std::uint64_t fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    *out = fpcr;
+    return 1;
+}
+#else
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    (void)out;
+    return 0;
+}
+#endif
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-shared",
+        "-fPIC",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        str(src_path),
+        "-o",
+        str(lib_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile FP control register test helper:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    lib = ctypes.CDLL(str(lib_path))
+    lib.openlbm_read_fp_ctrl.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+    lib.openlbm_read_fp_ctrl.restype = ctypes.c_int
+
+    def _read() -> int | None:
+        val = ctypes.c_uint64(0)
+        if lib.openlbm_read_fp_ctrl(ctypes.byref(val)) != 1:
+            return None
+        return int(val.value)
+
+    return _read
+
+
+def test_3d_basic_state_preserves_caller_fp_state_and_parity(tmp_path: Path) -> None:
+    """Verify 3D Schur LU FTZ/DAZ guard preserves caller MXCSR/FPCR and GMRES parity."""
+    read_fp_ctrl = _compile_fp_control_reader(tmp_path)
+    fp_before = read_fp_ctrl() if read_fp_ctrl is not None else None
+
+    # Record entry-state subnormal arithmetic results so the test preserves
+    # whatever FP mode (gradual underflow or FTZ/DAZ) the host started with.
+    sub_f32 = np.float32(1e-40)
+    sub_f64 = np.float64(1e-315)
+    sub_f32_before = float(sub_f32 * np.float32(1.0))
+    sub_f64_before = float(sub_f64 * np.float64(1.0))
+
+    with DryLBM(truncation=21, nlev=20, num_threads=4) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+
+        fp_after_setup = read_fp_ctrl() if read_fp_ctrl is not None else None
+        if fp_before is not None:
+            assert fp_after_setup == fp_before, (
+                f"Caller FP control register mutated by set_basic_state: "
+                f"{hex(fp_before)} -> {hex(fp_after_setup)}"
+            )
+        assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
+        assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+
+        fp_after_solve = read_fp_ctrl() if read_fp_ctrl is not None else None
+        if fp_before is not None:
+            assert fp_after_solve == fp_before, (
+                f"Caller FP control register mutated by solve_steady_spec: "
+                f"{hex(fp_before)} -> {hex(fp_after_solve)}"
+            )
+        assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
+        assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
+
+        assert info.converged, f"T21L20 3D GMRES did not converge: {info}"
+        assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-8, f"T21L20 3D true residual too high: {true_res:.3e}"
 
 
 def test_simmons_burridge_default_l20_vertical_discretization() -> None:

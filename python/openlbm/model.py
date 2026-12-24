@@ -24,10 +24,15 @@ from .core import (
     get_lib,
 )
 from .io import (
+    BASIC_STATE_ALIASES,
+    FORCING_ALIASES,
+    METADATA_REQUIRED_FORCING_ALIASES,
+    _validate_1d_coord as _io_validate_1d_coord,
     from_xarray as _from_xarray,
     is_grib_path,
     read_grib,
     read_netcdf,
+    resolve_fields,
     to_xarray as _to_xarray,
     write_grib,
     write_netcdf,
@@ -111,10 +116,7 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
     if arr is None:
         return None
-    a = np.asarray(arr, dtype=np.float64)
-    if a.ndim != 1:
-        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {a.shape}")
-    return a
+    return _io_validate_1d_coord(arr, name)
 
 
 def _as_c_double(
@@ -875,6 +877,7 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: int | None = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         fields = data["fields"]
@@ -882,23 +885,17 @@ class DryLBM:
         lat = _validate_1d_coord(data.get("lat"), "lat")
         lon = _validate_1d_coord(data.get("lon"), "lon")
 
-        lower_map = {k.lower(): k for k in fields}
-
-        def _select_key(*names: str) -> str | None:
-            for nm in names:
-                key = nm if nm in fields else lower_map.get(nm.lower())
-                if key is not None:
-                    return key
-            return None
+        resolved = resolve_fields(
+            fields,
+            BASIC_STATE_ALIASES,
+            var_attrs=data.get("var_attrs"),
+            kind="basic-state",
+            allow_empty=allow_empty,
+            stacklevel=4,
+        )
 
         selected: dict[str, np.ndarray] = {}
-        for target_name, aliases in (
-            ("u", ("u", "uwind", "uwnd")),
-            ("v", ("v", "vwind", "vwnd")),
-            ("T", ("T", "t", "temp", "temperature")),
-            ("ps", ("ps", "sp", "pres", "surface_pressure")),
-        ):
-            key = _select_key(*aliases)
+        for target_name, key in resolved.items():
             if key is not None:
                 arr = np.asarray(fields[key], dtype=np.float64)
                 if arr.ndim not in (2, 3):
@@ -983,6 +980,7 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: int | None = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
@@ -992,7 +990,9 @@ class DryLBM:
         NetCDF files) default to :attr:`VerticalScheme.LEGACY_MIDPOINT`; pass
         ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE`` explicitly to migrate.
         """
-        return cls._from_io_dict(read_netcdf(path), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            read_netcdf(path), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     @classmethod
     def from_grib(
@@ -1000,6 +1000,7 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: int | None = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
@@ -1010,7 +1011,9 @@ class DryLBM:
         ``sigma_half=...`` explicitly when importing non-legacy or custom-interface
         models.
         """
-        return cls._from_io_dict(read_grib(path), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            read_grib(path), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     @classmethod
     def from_xarray(
@@ -1018,6 +1021,7 @@ class DryLBM:
         dataset: Any,
         *,
         truncation: int | None = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
@@ -1027,7 +1031,9 @@ class DryLBM:
         :attr:`VerticalScheme.LEGACY_MIDPOINT`; pass ``vertical_scheme=...``
         explicitly to override.
         """
-        return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            _from_xarray(dataset), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     def _resolve_longitude_permutation(
         self, lon: np.ndarray | None
@@ -1140,16 +1146,44 @@ class DryLBM:
             lon=data.get("lon"),
         )
 
-    def read_forcing(self, path: str | Path) -> dict[str, np.ndarray | None]:
-        """Read and orient forcing fields from a NetCDF4 or GRIB2 file."""
+    def read_forcing(
+        self,
+        path: str | Path,
+        allow_empty: bool = False,
+    ) -> dict[str, np.ndarray | None]:
+        """Read and orient forcing fields from a NetCDF4 or GRIB2 file.
+
+        Resolves variables to ``forcing_vor``, ``forcing_div``, ``forcing_T``,
+        and ``forcing_ps`` using :data:`~openlbm.io.FORCING_ALIASES` and CF-1.8
+        tendency ``standard_name`` / SI ``units`` metadata. Short ambiguous
+        names such as ``q``/``Q`` or ``q1`` require explicit temperature-tendency
+        ``standard_name`` or SI ``units`` (``K s-1``) so metadata-free specific
+        humidity is never coerced into heating.
+
+        .. note::
+            Legacy forcing files that used bare state names (``T``, ``vor``,
+            ``div``, ``ps``) without tendency metadata are no longer accepted
+            implicitly; rename them to ``forcing_T``, ``forcing_vor``,
+            ``forcing_div``, and ``forcing_ps`` (or attach explicit CF-1.8
+            tendency ``standard_name`` and SI tendency ``units``).
+        """
         p = Path(path)
         data = read_grib(p) if is_grib_path(p) else read_netcdf(p)
+        resolved = resolve_fields(
+            data["fields"],
+            FORCING_ALIASES,
+            var_attrs=data.get("var_attrs"),
+            metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
+            kind="forcing",
+            allow_empty=allow_empty,
+            stacklevel=3,
+        )
         fields = self.orient_fields(data)
-        result = {
-            "forcing_vor": fields.get("forcing_vor", fields.get("vor")),
-            "forcing_div": fields.get("forcing_div", fields.get("div")),
-            "forcing_T": fields.get("forcing_T", fields.get("T")),
-            "forcing_ps": fields.get("forcing_ps", fields.get("ps")),
+        result: dict[str, np.ndarray | None] = {
+            "forcing_vor": fields[resolved["forcing_vor"]] if resolved["forcing_vor"] is not None else None,
+            "forcing_div": fields[resolved["forcing_div"]] if resolved["forcing_div"] is not None else None,
+            "forcing_T": fields[resolved["forcing_T"]] if resolved["forcing_T"] is not None else None,
+            "forcing_ps": fields[resolved["forcing_ps"]] if resolved["forcing_ps"] is not None else None,
         }
         for name, arr in result.items():
             if arr is not None and arr.ndim not in (2, 3):
