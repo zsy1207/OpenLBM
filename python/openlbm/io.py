@@ -204,6 +204,14 @@ def _sanitize_nc_attr(value: Any) -> Any:
     return value
 
 
+def _validate_1d_coord(arr: Any, name: str) -> np.ndarray:
+    """Validate that a coordinate array is 1D and return it as float64."""
+    a = np.asarray(arr, dtype=np.float64)
+    if a.ndim != 1:
+        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {a.shape}")
+    return a
+
+
 def _validate_and_infer_dims(
     fields: Mapping[str, np.ndarray],
     sigma: np.ndarray | None,
@@ -213,23 +221,17 @@ def _validate_and_infer_dims(
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
     nlev: int | None = None
     if sigma is not None:
-        sigma_arr = np.asarray(sigma, dtype=np.float64)
-        if sigma_arr.ndim != 1:
-            raise ValueError(f"Coordinate 'sigma' must be 1D, got shape {sigma_arr.shape}")
+        sigma_arr = _validate_1d_coord(sigma, "sigma")
         nlev = int(sigma_arr.shape[0])
 
     nlat: int | None = None
     if lat is not None:
-        lat_arr = np.asarray(lat, dtype=np.float64)
-        if lat_arr.ndim != 1:
-            raise ValueError(f"Coordinate 'lat' must be 1D, got shape {lat_arr.shape}")
+        lat_arr = _validate_1d_coord(lat, "lat")
         nlat = int(lat_arr.shape[0])
 
     nlon: int | None = None
     if lon is not None:
-        lon_arr = np.asarray(lon, dtype=np.float64)
-        if lon_arr.ndim != 1:
-            raise ValueError(f"Coordinate 'lon' must be 1D, got shape {lon_arr.shape}")
+        lon_arr = _validate_1d_coord(lon, "lon")
         nlon = int(lon_arr.shape[0])
 
     for name, arr in fields.items():
@@ -316,7 +318,9 @@ def _extract_coord_aliases(
         found[key] = None
         for cname in aliases:
             if cname in container:
-                found[key] = _unmask_float64(extractor(container[cname]))
+                found[key] = _validate_1d_coord(
+                    _unmask_float64(extractor(container[cname])), cname
+                )
                 break
     return found["sigma"], found["lat"], found["lon"]
 
