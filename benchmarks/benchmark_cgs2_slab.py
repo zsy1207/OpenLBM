@@ -35,7 +35,7 @@ _CPP_BENCH = r"""
 
 namespace {
 
-inline double dot_legacy(const double* __restrict__ a, const double* __restrict__ b, std::size_t n) noexcept {
+inline double dot_legacy(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b, std::size_t n) noexcept {
     double s = 0.0;
     for (std::size_t i = 0; i < n; ++i) s += a[i] * b[i];
     return s;
@@ -49,13 +49,14 @@ double cgs2_legacy(
     const std::vector<std::vector<double>>& V,
     int j,
     std::vector<double>& w,
-    double* __restrict__ h_col,
-    double* __restrict__ dh_tmp,
+    double* OPENLBM_RESTRICT h_col,
+    double* OPENLBM_RESTRICT dh_tmp,
     std::size_t N
 ) noexcept {
     constexpr std::size_t BLK = 256;
-    const std::size_t nblk = (N + BLK - 1) / BLK;
-    double* __restrict__ wp = w.data();
+    const std::size_t nblk = (N == 0) ? 0 : (N - 1) / BLK + 1;
+    const std::ptrdiff_t nblk_signed = static_cast<std::ptrdiff_t>(nblk);
+    double* OPENLBM_RESTRICT wp = w.data();
     const double w_norm0 = norm2_legacy(wp, N);
 
     #pragma omp parallel if (j >= 3)
@@ -65,13 +66,13 @@ double cgs2_legacy(
             h_col[i] = dot_legacy(wp, V[static_cast<std::size_t>(i)].data(), N);
         }
         #pragma omp for schedule(static)
-        for (std::size_t blk = 0; blk < nblk; ++blk) {
-            const std::size_t b = blk * BLK;
+        for (std::ptrdiff_t blk = 0; blk < nblk_signed; ++blk) {
+            const std::size_t b = static_cast<std::size_t>(blk) * BLK;
             const std::size_t len = std::min(BLK, N - b);
-            double* __restrict__ wb = wp + b;
+            double* OPENLBM_RESTRICT wb = wp + b;
             for (int i = 0; i <= j; ++i) {
                 const double hi = h_col[i];
-                const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
+                const double* OPENLBM_RESTRICT vi = V[static_cast<std::size_t>(i)].data() + b;
                 for (std::size_t t = 0; t < len; ++t) {
                     wb[t] -= hi * vi[t];
                 }
@@ -90,13 +91,13 @@ double cgs2_legacy(
                 h_col[i] += dh;
             }
             #pragma omp for schedule(static)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * BLK;
+            for (std::ptrdiff_t blk = 0; blk < nblk_signed; ++blk) {
+                const std::size_t b = static_cast<std::size_t>(blk) * BLK;
                 const std::size_t len = std::min(BLK, N - b);
-                double* __restrict__ wb = wp + b;
+                double* OPENLBM_RESTRICT wb = wp + b;
                 for (int i = 0; i <= j; ++i) {
                     const double dhi = dh_tmp[i];
-                    const double* __restrict__ vi = V[static_cast<std::size_t>(i)].data() + b;
+                    const double* OPENLBM_RESTRICT vi = V[static_cast<std::size_t>(i)].data() + b;
                     for (std::size_t t = 0; t < len; ++t) {
                         wb[t] -= dhi * vi[t];
                     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,10 @@ _CPP_DRIVER = r"""
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <random>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #ifdef _OPENMP
@@ -30,7 +34,7 @@ _CPP_DRIVER = r"""
 
 namespace {
 
-inline double dot_ref(const double* __restrict__ a, const double* __restrict__ b, std::size_t n) noexcept {
+inline double dot_ref(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b, std::size_t n) noexcept {
     double s = 0.0;
     for (std::size_t i = 0; i < n; ++i) s += a[i] * b[i];
     return s;
@@ -178,6 +182,81 @@ int main() {
         alignment_ok &= (reinterpret_cast<std::uintptr_t>(c3) % 64 == 0);
     }
 
+    // 1b. Checked arithmetic (std::length_error) and safe move semantics
+    bool checked_arith_ok = true;
+    bool move_semantics_ok = true;
+    {
+        auto throws_length_error = [](auto&& fn) -> bool {
+            try {
+                fn();
+                return false;
+            } catch (const std::length_error&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
+
+        const std::size_t sz_max = std::numeric_limits<std::size_t>::max();
+        checked_arith_ok &= (BasisSlabStorage::aligned_stride(0) == BasisSlabStorage::ALIGN_DOUBLES);
+        checked_arith_ok &= (
+            BasisSlabStorage::aligned_stride(BasisSlabStorage::MAX_STRIDE_DOUBLES)
+            == BasisSlabStorage::MAX_STRIDE_DOUBLES
+        );
+        checked_arith_ok &= throws_length_error([&] { (void)BasisSlabStorage::aligned_stride(sz_max); });
+        checked_arith_ok &= throws_length_error([&] { (void)BasisSlabStorage::aligned_stride(sz_max - 3); });
+        checked_arith_ok &= throws_length_error([&] {
+            (void)BasisSlabStorage::aligned_stride(BasisSlabStorage::MAX_STRIDE_DOUBLES + 1);
+        });
+        checked_arith_ok &= throws_length_error([&] {
+            BasisSlabStorage bad_ctor(sz_max);
+            (void)bad_ctor.stride();
+        });
+        checked_arith_ok &= throws_length_error([&] {
+            BasisSlabStorage bad_ctor(BasisSlabStorage::MAX_STRIDE_DOUBLES + 1);
+            (void)bad_ctor.stride();
+        });
+
+        BasisSlabStorage V_ovf(16);
+        checked_arith_ok &= throws_length_error([&] { (void)V_ovf.ensure(sz_max); });
+        checked_arith_ok &= throws_length_error([&] {
+            const std::size_t vec_bytes = V_ovf.stride() * sizeof(double);
+            const std::size_t too_many = BasisSlabStorage::MAX_ALLOC_BYTES / vec_bytes;
+            (void)V_ovf.ensure(too_many);
+        });
+        checked_arith_ok &= (V_ovf.capacity() == 0 && V_ovf.num_slabs() == 0);
+
+        // Slab-byte multiplication overflow check: 2 vectors of MAX_STRIDE_DOUBLES exceed MAX_ALLOC_BYTES
+        BasisSlabStorage V_huge(BasisSlabStorage::MAX_STRIDE_DOUBLES);
+        checked_arith_ok &= throws_length_error([&] { (void)V_huge.ensure(1); });
+        checked_arith_ok &= (V_huge.capacity() == 0 && V_huge.num_slabs() == 0);
+
+        // Move constructor resets moved-from capacity & slabs and allows safe reuse
+        BasisSlabStorage V_src(32, 4);
+        double* p0 = V_src.ensure(0);
+        p0[0] = 42.5;
+        BasisSlabStorage V_dst(std::move(V_src));
+        move_semantics_ok &= (V_src.capacity() == 0 && V_src.num_slabs() == 0);
+        move_semantics_ok &= (V_dst.capacity() == 4 && V_dst.num_slabs() == 1 && V_dst[0][0] == 42.5);
+        double* p_reused = V_src.ensure(0);
+        p_reused[0] = 7.25;
+        move_semantics_ok &= (V_src.capacity() == 4 && V_src.num_slabs() == 1 && V_src[0][0] == 7.25);
+
+        // Move assignment resets moved-from capacity & slabs
+        BasisSlabStorage V_asgn(16, 2);
+        V_asgn = std::move(V_dst);
+        move_semantics_ok &= (V_dst.capacity() == 0 && V_dst.num_slabs() == 0);
+        move_semantics_ok &= (V_asgn.capacity() == 4 && V_asgn.num_slabs() == 1 && V_asgn[0][0] == 42.5);
+        double* p_reused2 = V_dst.ensure(0);
+        p_reused2[0] = -3.5;
+        move_semantics_ok &= (V_dst.capacity() == 4 && V_dst.num_slabs() == 1 && V_dst[0][0] == -3.5);
+
+        // Negative j defensive contract on cgs2_orthogonalize
+        std::vector<double> w_neg = {3.0, 4.0};
+        double n_neg = openlbm::cgs2_orthogonalize(V_asgn, -1, w_neg.data(), nullptr, nullptr, nullptr, 2);
+        checked_arith_ok &= (std::abs(n_neg - 5.0) < 1e-14 && w_neg[0] == 3.0 && w_neg[1] == 4.0);
+    }
+
     // 2. Orthogonality accuracy (including forced DGKS 2nd pass) and 1-vs-4 thread bit-determinism
     //    Test both standard 32-vector slabs and small variable-sized slabs crossing panel boundaries.
     CheckStats s_std = run_orth_and_determinism_check(4099, 45, 45, 12345ULL);
@@ -188,6 +267,8 @@ int main() {
     std::printf("  \"contiguity_ok\": %s,\n", contiguity_ok ? "true" : "false");
     std::printf("  \"lazy_ok\": %s,\n", lazy_ok ? "true" : "false");
     std::printf("  \"demand_cap_ok\": %s,\n", demand_cap_ok ? "true" : "false");
+    std::printf("  \"checked_arith_ok\": %s,\n", checked_arith_ok ? "true" : "false");
+    std::printf("  \"move_semantics_ok\": %s,\n", move_semantics_ok ? "true" : "false");
     std::printf("  \"max_orth_err\": %.6e,\n", std::max(s_std.max_orth_err, s_var.max_orth_err));
     std::printf("  \"max_norm_err\": %.6e,\n", std::max(s_std.max_norm_err, s_var.max_norm_err));
     std::printf("  \"max_det_w_diff\": %.6e,\n", std::max(s_std.max_det_w_diff, s_var.max_det_w_diff));
@@ -201,31 +282,63 @@ int main() {
 """
 
 
+def _build_cpp_driver_command(src: Path, exe: Path) -> list[str]:
+    """Build a GNU- or MSVC-compatible C++20/OpenMP compile command for the test driver."""
+    env_cxx = os.environ.get("CXX")
+    if env_cxx:
+        cxx = env_cxx
+    elif sys.platform == "win32":
+        cxx = next((c for c in ("cl", "g++", "clang++") if shutil.which(c)), "cl")
+    else:
+        cxx = "g++"
+
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    cxx_name = Path(cxx).name.lower()
+    if cxx_name in {"cl", "cl.exe"}:
+        return [
+            cxx,
+            "/nologo",
+            "/std:c++20",
+            "/O2",
+            "/EHsc",
+            "/W4",
+            "/openmp",
+            f"/I{INCLUDE_DIR}",
+            str(src),
+            f"/Fe:{exe}",
+        ]
+
+    arch_flag = "-mcpu=native" if platform.machine().lower() in {"aarch64", "arm64"} else "-march=native"
+    return [
+        cxx,
+        "-std=c++20",
+        "-O3",
+        arch_flag,
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-ffp-contract=fast",
+        "-fno-math-errno",
+        "-fno-trapping-math",
+        "-fcx-limited-range",
+        f"-I{INCLUDE_DIR}",
+        str(src),
+        "-o",
+        str(exe),
+    ]
+
+
 def test_basis_slab_cgs2_correctness_and_determinism() -> None:
-    """Verify BasisSlabStorage alignment, demand capping, CGS2 accuracy, and 1-vs-4 bit-determinism."""
-    arch_flag = "-mcpu=native" if platform.machine() == "aarch64" else "-march=native"
+    """Verify BasisSlabStorage alignment, demand capping, checked arithmetic, moves, CGS2 accuracy, and 1-vs-4 bit-determinism."""
     with tempfile.TemporaryDirectory() as tmpdir:
         src = Path(tmpdir) / "test_cgs2_slab.cpp"
-        exe = Path(tmpdir) / "test_cgs2_slab"
+        exe_name = "test_cgs2_slab.exe" if sys.platform == "win32" else "test_cgs2_slab"
+        exe = Path(tmpdir) / exe_name
         src.write_text(_CPP_DRIVER, encoding="utf-8")
 
-        compile_cmd = [
-            os.environ.get("CXX", "g++"),
-            "-std=c++20",
-            "-O3",
-            arch_flag,
-            "-fopenmp",
-            "-Wall",
-            "-Wextra",
-            "-ffp-contract=fast",
-            "-fno-math-errno",
-            "-fno-trapping-math",
-            "-fcx-limited-range",
-            f"-I{INCLUDE_DIR}",
-            str(src),
-            "-o",
-            str(exe),
-        ]
+        compile_cmd = _build_cpp_driver_command(src, exe)
         comp = subprocess.run(compile_cmd, capture_output=True, text=True)
         assert comp.returncode == 0, f"Compilation failed:\n{comp.stderr}"
 
@@ -239,6 +352,8 @@ def test_basis_slab_cgs2_correctness_and_determinism() -> None:
         assert data["contiguity_ok"] is True, "Vectors within a slab must be contiguous at stride"
         assert data["lazy_ok"] is True, "Slabs must be allocated lazily on demand"
         assert data["demand_cap_ok"] is True, "Slabs must respect demand cap and minimal growth"
+        assert data["checked_arith_ok"] is True, "Checked arithmetic must throw std::length_error on overflow"
+        assert data["move_semantics_ok"] is True, "Moved-from BasisSlabStorage must reset capacity and allow reuse"
 
         assert data["max_orth_err"] < 1e-13, f"Orthogonality error too large: {data['max_orth_err']}"
         assert data["max_norm_err"] < 1e-13, f"Fused norm error too large: {data['max_norm_err']}"
