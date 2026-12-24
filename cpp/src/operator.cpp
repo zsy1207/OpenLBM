@@ -392,6 +392,18 @@ void LinearOperator::lu_solve_cfloat(
     for (int i = 0; i < n; ++i) b[i] = x[i];
 }
 
+void LinearOperator::apply(const State& x, State& y) const {
+    apply(x.data.data(), y.data.data());
+}
+
+void LinearOperator::apply_with_forcing(const State& x, const State& f, State& y) const {
+    apply(x.data.data(), y.data.data());
+    const std::size_t N = y.data.size();
+    for (std::size_t i = 0; i < N; ++i) {
+        y.data[i] += f.data[i];
+    }
+}
+
 void LinearOperator::apply(const double* x, double* y) const {
     if (!bs_) {
         throw std::runtime_error("LinearOperator::apply: basic state not set");
@@ -1403,6 +1415,10 @@ void LinearOperator::build_coriolis_preconditioner() {
             }
         }
     }
+}
+
+void LinearOperator::apply_preconditioner(const State& r, State& z) const {
+    apply_preconditioner(r.data.data(), z.data.data());
 }
 
 void LinearOperator::apply_preconditioner(const double* r, double* z) const {

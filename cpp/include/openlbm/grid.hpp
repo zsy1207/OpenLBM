@@ -118,6 +118,12 @@ struct Grid {
         return eps_table[eps_offset[m] + (n - m)];
     }
 
+    // State vector offsets inside a packed state_spec[state_size]
+    inline int vor_offset(int k) const noexcept { return k * nmodes; }
+    inline int div_offset(int k) const noexcept { return (nlev + k) * nmodes; }
+    inline int temp_offset(int k) const noexcept { return (2 * nlev + k) * nmodes; }
+    inline int pi_offset() const noexcept { return 3 * nlev * nmodes; }
+
     std::size_t memory_bytes() const noexcept;
 };
 
