@@ -24,6 +24,7 @@ from openlbm import (
     VerticalScheme,
 )
 from openlbm.core import get_lib
+from openlbm.model import MAX_TRUNCATION
 
 
 _RLIMIT_AS_PRELUDE = """\
@@ -1519,7 +1520,7 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("kwargs", "exc_type", "expected_error"),
     [
-        ({"truncation": 0, "nlev": 5}, ValueError, "truncation=0 is out of valid range [1, 4096]"),
+        ({"truncation": 0, "nlev": 5}, ValueError, f"truncation=0 is out of valid range [1, {MAX_TRUNCATION}]"),
         ({"truncation": 4, "nlev": 5, "nlat": 15}, ValueError, "nlat=15 must be even and >= T + 1 (5)"),
         ({"truncation": 4, "nlev": 5, "nlon": 30}, ValueError, "nlon=30 must be a power of 2 and >= 2*T + 2 (10)"),
         (
@@ -1556,7 +1557,7 @@ def _assert_native_dimension_failure(lib, kwargs: dict[str, int]) -> None:
 @pytest.mark.parametrize(
     ("kwargs", "expected"),
     [
-        ({"truncation": 0}, b"truncation must be in [1, 4096]"),
+        ({"truncation": 0}, f"truncation must be in [1, {MAX_TRUNCATION}]".encode()),
         ({"nlat": 15}, b"nlat must be even and >= T + 1"),
         ({"nlon": 30}, b"nlon must be a power of 2 and >= 2*T + 2"),
     ],
@@ -1576,7 +1577,7 @@ def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
 
     # Trigger a creation error and verify thread-local buffer holds the message
     _assert_native_dimension_failure(lib, {"truncation": 0})
-    assert lib.openlbm_last_error(None) == b"truncation must be in [1, 4096]"
+    assert lib.openlbm_last_error(None) == f"truncation must be in [1, {MAX_TRUNCATION}]".encode()
 
     # A subsequent valid DryLBM creation must clear the thread-local error buffer
     with DryLBM(truncation=4, nlev=5):
@@ -1622,7 +1623,7 @@ def test_creation_error_thread_local_isolation() -> None:
 
     assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
     assert not errors, f"worker thread failed: {errors}"
-    assert results["t1"] == b"truncation must be in [1, 4096]"
+    assert results["t1"] == f"truncation must be in [1, {MAX_TRUNCATION}]".encode()
     assert results["t2"] == b"nlat must be even and >= T + 1"
 
 

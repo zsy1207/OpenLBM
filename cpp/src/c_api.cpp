@@ -4,6 +4,7 @@
 #include "openlbm/solver.hpp"
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
+#include "omp_bounds.hpp"
 
 #include <algorithm>
 #include <array>
@@ -651,6 +652,10 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
             }
         }
     }
+    if (cfg_in->num_threads < 0) {
+        set_create_error("num_threads must be >= 0");
+        return nullptr;
+    }
     const double* sigma_half_ptr =
         has_v2_field<const double*>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, sigma_half))
             ? cfg_in->sigma_half
@@ -709,7 +714,9 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         }
 
 #ifdef _OPENMP
+        const int thread_cap = openlbm::detail::omp_thread_cap();
         if (h->cfg.num_threads > 0) {
+            h->cfg.num_threads = std::min(h->cfg.num_threads, thread_cap);
             omp_set_num_threads(h->cfg.num_threads);
         }
 #endif
@@ -855,6 +862,28 @@ size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
         + (handle->spec ? handle->spec->memory_bytes() : 0)
         + (handle->bs ? handle->bs->memory_bytes() : 0)
         + (handle->op ? handle->op->memory_bytes() : 0);
+}
+
+int openlbm_set_precond_max_bytes(OpenLBMHandle* h, size_t max_bytes) {
+    return guard_call(h, [&]() -> int {
+        const std::size_t resolved = (max_bytes > 0)
+            ? max_bytes
+            : openlbm::Config::kDefaultPrecondMaxBytes;
+        if (resolved == h->cfg.precond_max_bytes) {
+            return 0;
+        }
+        if (h->op) {
+            h->op->set_precond_max_bytes(resolved);
+        }
+        // Strong exception safety: commit cfg budget only after operator rebuild succeeds.
+        h->cfg.precond_max_bytes = resolved;
+        return 0;
+    });
+}
+
+size_t openlbm_get_precond_max_bytes(const OpenLBMHandle* h) {
+    if (!h) return 0;
+    return h->cfg.precond_max_bytes;
 }
 
 int openlbm_get_truncation(const OpenLBMHandle* h) { return h ? h->grid.T : 0; }

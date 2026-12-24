@@ -15,11 +15,11 @@ enum class VerticalScheme : int {
 };
 
 // Explicit upper bounds on grid dimensions to prevent 32-bit integer overflow
-// and unbounded memory allocation while supporting high-resolution scientific runs.
-inline constexpr int kMaxTruncation = 4096;
-inline constexpr int kMaxNlev = 4096;
-inline constexpr int kMaxNlat = 16384;
-inline constexpr int kMaxNlon = 32768;
+// and excessive memory allocation while supporting high-resolution scientific runs.
+inline constexpr int kMaxTruncation = 256;
+inline constexpr int kMaxNlev = 256;
+inline constexpr int kMaxNlat = 1024;
+inline constexpr int kMaxNlon = 2048;
 
 struct ValidatedGridDimensions {
     int T = 0;
@@ -54,6 +54,12 @@ OPENLBM_API ValidatedGridDimensions validate_grid_dimensions(
  * upgrading libopenlbm (or link against the opaque C ABI in c_api.hpp).
  */
 struct Grid {
+    // Aliases to namespace-level upper bounds
+    static constexpr int kMaxTruncation = openlbm::kMaxTruncation;
+    static constexpr int kMaxNlev = openlbm::kMaxNlev;
+    static constexpr int kMaxNlat = openlbm::kMaxNlat;
+    static constexpr int kMaxNlon = openlbm::kMaxNlon;
+
     // Horizontal dimensions
     int T = 21;          // Triangular spectral truncation (e.g., 21, 42)
     int nlat = 32;       // Number of Gaussian latitudes (even)
