@@ -6,10 +6,6 @@
 
 #include "openlbm/export.hpp"
 
-#if defined(_MSC_VER) && !defined(__restrict__)
-#define __restrict__ __restrict
-#endif
-
 namespace openlbm {
 
 /** Vertical sigma-coordinate discretization scheme. */

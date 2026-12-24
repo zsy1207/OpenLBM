@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -87,14 +88,32 @@ int guard_call(const OpenLBMHandle* h, Fn&& fn) noexcept {
     }
 }
 
+void validate_finite_array(
+    const double* data,
+    std::size_t count,
+    const char* error_msg,
+    bool require_positive = false
+) {
+    if (!data) return;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(data[i]) || (require_positive && data[i] <= 0.0)) {
+            throw std::invalid_argument(error_msg);
+        }
+    }
+}
+
 void compute_basic_state_diagnostics(
     const openlbm::Grid& g,
     const openlbm::SpectralTransform& spec,
     openlbm::BasicState& bs,
-    openlbm::LinearOperator& op
+    bool truncate_spectral = false
 ) {
     if (bs.is_rest) {
-        op.set_basic_state(bs);
+        if (!std::isfinite(bs.ps0) || bs.ps0 <= 0.0) {
+            throw std::invalid_argument(
+                "set_basic_state_rest: derived ps0 must be finite and strictly positive"
+            );
+        }
         return;
     }
 
@@ -102,6 +121,80 @@ void compute_basic_state_diagnostics(
     const int nlat = g.nlat;
     const int nlon = g.nlon;
     const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
+    const std::size_t n3d = static_cast<std::size_t>(K) * n2d;
+
+    // Initialize pi from grid-space surface pressure.
+    // Opt-in spectral projection uses log(ps) - log(p_ref) so valid positive
+    // sub-1 Pa pressures are not clamped to 1 Pa; legacy raw paths retain
+    // log(max(ps, 1.0) / p_ref).
+    const double log_p_ref = std::log(g.p_ref);
+    if (truncate_spectral) {
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            if (!std::isfinite(bs.ps[idx]) || bs.ps[idx] <= 0.0) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid: ps must be finite and strictly positive"
+                );
+            }
+            const double pi_val = std::log(bs.ps[idx]) - log_p_ref;
+            if (!std::isfinite(pi_val)) {
+                throw std::invalid_argument(
+                    "set_basic_state: derived log-pressure pi must be finite"
+                );
+            }
+            bs.pi[idx] = pi_val;
+        }
+    } else {
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            const double pi_val = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+            if (!std::isfinite(pi_val)) {
+                throw std::invalid_argument(
+                    "set_basic_state: derived log-pressure pi must be finite"
+                );
+            }
+            bs.pi[idx] = pi_val;
+        }
+    }
+
+    // Spectral vorticity, divergence, and pi
+    std::vector<double> vor_s(static_cast<std::size_t>(K) * g.nmodes);
+    std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
+    spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
+
+    std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
+    spec.g2s_2d(bs.pi.data(), pi_s.data());
+
+    if (truncate_spectral) {
+        // Project (u, v), T, and pi onto truncation T so D_b == div(v_b) identically
+        spec.vordiv_to_uv_3d(vor_s.data(), div_s.data(), bs.u.data(), bs.v.data());
+        validate_finite_array(
+            bs.u.data(), n3d, "set_basic_state_grid: spectrally projected u must be finite"
+        );
+        validate_finite_array(
+            bs.v.data(), n3d, "set_basic_state_grid: spectrally projected v must be finite"
+        );
+
+        std::vector<double> T_s(static_cast<std::size_t>(K) * g.nmodes);
+        spec.g2s_3d(bs.T.data(), T_s.data());
+        spec.s2g_3d(T_s.data(), bs.T.data());
+        validate_finite_array(
+            bs.T.data(), n3d, "set_basic_state_grid: spectrally projected T must be finite"
+        );
+
+        spec.s2g_2d(pi_s.data(), bs.pi.data());
+        validate_finite_array(
+            bs.pi.data(), n2d, "set_basic_state_grid: spectrally projected pi must be finite"
+        );
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            const double log_ps = log_p_ref + bs.pi[idx];
+            const double ps_reconstructed = std::exp(log_ps);
+            if (!std::isfinite(log_ps) || !std::isfinite(ps_reconstructed) || ps_reconstructed <= 0.0) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid: spectrally projected ps must be finite and strictly positive"
+                );
+            }
+            bs.ps[idx] = ps_reconstructed;
+        }
+    }
 
     // Global area-weighted mean T0(k), ps0, and solid-body omega_bar(k)
     double ps_sum = 0.0;
@@ -110,8 +203,12 @@ void compute_basic_state_diagnostics(
         for (int i = 0; i < nlon; ++i) {
             const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
             ps_sum += w * bs.ps[idx];
-            bs.pi[idx] = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
         }
+    }
+    if (!std::isfinite(ps_sum) || ps_sum <= 0.0) {
+        throw std::invalid_argument(
+            "set_basic_state_grid: derived ps0 must be finite and strictly positive"
+        );
     }
     bs.ps0 = ps_sum;
 
@@ -133,10 +230,6 @@ void compute_basic_state_diagnostics(
         bs.omega_bar[k] = (den > 0.0) ? (num / (g.radius * den)) : 0.0;
     }
 
-    // Spectral vorticity, divergence, and grad(pi)
-    std::vector<double> vor_s(static_cast<std::size_t>(K) * g.nmodes);
-    std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
-    spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
     spec.s2g_3d(vor_s.data(), bs.abs_vor.data());
     spec.s2g_3d(div_s.data(), bs.div.data());
 
@@ -150,8 +243,6 @@ void compute_basic_state_diagnostics(
         }
     }
 
-    std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
-    spec.g2s_2d(bs.pi.data(), pi_s.data());
     spec.grad_2d(pi_s.data(), bs.dpi_dx.data(), bs.dpi_dy.data());
 
     // Column-wise v_dot_grad_pi, sigdot_half_tb, omega_over_p
@@ -184,22 +275,6 @@ void compute_basic_state_diagnostics(
             bs.omega_over_p[gidx] = v_dot_grad_pi[k] - wsum;
         }
     }
-
-    op.set_basic_state(bs);
-}
-
-void validate_finite_array(
-    const double* data,
-    std::size_t count,
-    const char* error_msg,
-    bool require_positive = false
-) {
-    if (!data) return;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (!std::isfinite(data[i]) || (require_positive && data[i] <= 0.0)) {
-            throw std::invalid_argument(error_msg);
-        }
-    }
 }
 
 void fill_temperature_from_profile(
@@ -219,10 +294,14 @@ void fill_temperature_from_profile(
 
 void commit_basic_state(
     OpenLBMHandle* h,
-    std::unique_ptr<openlbm::BasicState> candidate_bs
+    std::unique_ptr<openlbm::BasicState> candidate_bs,
+    bool truncate_spectral = false
 ) {
+    compute_basic_state_diagnostics(
+        h->grid, *h->spec, *candidate_bs, truncate_spectral
+    );
     auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
-    compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, *candidate_op);
+    candidate_op->set_basic_state(*candidate_bs);
 
     // Strong exception safety: commit candidate state and operator atomically.
     h->bs = std::move(candidate_bs);
@@ -543,6 +622,14 @@ int openlbm_get_nlev(const OpenLBMHandle* h) { return h ? h->grid.nlev : 0; }
 int openlbm_get_nmodes(const OpenLBMHandle* h) { return h ? h->grid.nmodes : 0; }
 int openlbm_get_state_size(const OpenLBMHandle* h) { return h ? h->grid.state_size : 0; }
 
+int openlbm_is_grid_quadratic(const OpenLBMHandle* h) {
+    if (!h) return 0;
+    const std::int64_t quad_min = 3LL * static_cast<std::int64_t>(h->grid.T) + 1LL;
+    const std::int64_t nlon = static_cast<std::int64_t>(h->grid.nlon);
+    const std::int64_t nlat = static_cast<std::int64_t>(h->grid.nlat);
+    return (nlon >= quad_min && 2LL * nlat >= quad_min) ? 1 : 0;
+}
+
 int openlbm_get_grid(
     const OpenLBMHandle* h,
     double* lat_deg,
@@ -642,12 +729,13 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
     });
 }
 
-int openlbm_set_basic_state_grid(
+int openlbm_set_basic_state_grid_ex(
     OpenLBMHandle* h,
     const double* u,
     const double* v,
     const double* T,
-    const double* ps
+    const double* ps,
+    int truncate_spectral
 ) {
     return guard_call(h, [&]() -> int {
         const auto& g = h->grid;
@@ -679,9 +767,19 @@ int openlbm_set_basic_state_grid(
         if (ps) std::copy(ps, ps + n2d, candidate_bs->ps.begin());
         else std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), g.p_ref);
 
-        commit_basic_state(h, std::move(candidate_bs));
+        commit_basic_state(h, std::move(candidate_bs), truncate_spectral != 0);
         return 0;
     });
+}
+
+int openlbm_set_basic_state_grid(
+    OpenLBMHandle* h,
+    const double* u,
+    const double* v,
+    const double* T,
+    const double* ps
+) {
+    return openlbm_set_basic_state_grid_ex(h, u, v, T, ps, 0);
 }
 
 int openlbm_get_basic_state_grid(
@@ -732,6 +830,29 @@ int openlbm_get_basic_state_grid(
         }
     }
     return 0;
+}
+
+int openlbm_truncate_basic_state(OpenLBMHandle* h) {
+    return guard_call(h, [&]() -> int {
+        if (!h->bs) {
+            throw std::runtime_error("truncate_basic_state: basic state not initialized");
+        }
+        if (h->bs->is_rest) {
+            return 0;
+        }
+
+        const auto& g = h->grid;
+        auto candidate_bs = std::make_unique<openlbm::BasicState>();
+        candidate_bs->allocate_3d(g);
+        candidate_bs->is_rest = false;
+        candidate_bs->u = h->bs->u;
+        candidate_bs->v = h->bs->v;
+        candidate_bs->T = h->bs->T;
+        candidate_bs->ps = h->bs->ps;
+
+        commit_basic_state(h, std::move(candidate_bs), /*truncate_spectral=*/true);
+        return 0;
+    });
 }
 
 int openlbm_grid_to_spec_2d(const OpenLBMHandle* h, const double* grid, double* spec) {

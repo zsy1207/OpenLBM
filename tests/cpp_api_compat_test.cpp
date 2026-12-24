@@ -8,7 +8,16 @@
 #include <vector>
 
 #include "openlbm/operator.hpp"
+#include "openlbm/portability.hpp"
 #include "openlbm/solver.hpp"
+
+#if defined(_MSC_VER) && defined(__restrict__)
+#error "Downstream MSVC consumer must not inherit PRIVATE __restrict__ definition"
+#endif
+
+#ifndef OPENLBM_RESTRICT
+#error "OPENLBM_RESTRICT must be defined by openlbm/portability.hpp"
+#endif
 
 namespace {
 
@@ -18,6 +27,17 @@ void check(bool cond, const char* expr, int line) {
     if (!cond) {
         std::cerr << "FAIL at line " << line << ": " << expr << "\n";
         ++g_failures;
+    }
+}
+
+void scale_copy_restrict(
+    const double* OPENLBM_RESTRICT src,
+    double* OPENLBM_RESTRICT dst,
+    std::size_t n,
+    double factor
+) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = factor * src[i];
     }
 }
 
@@ -143,6 +163,14 @@ int main() {
     LinearOperator op(grid, spec, cfg);
     op.set_basic_state(bs);
     CHECK(op.memory_bytes() > 0);
+
+    // Portable OPENLBM_RESTRICT qualifier usable in downstream translation units
+    const double restrict_in[3] = {1.0, -2.0, 3.5};
+    double restrict_out[3] = {0.0, 0.0, 0.0};
+    scale_copy_restrict(restrict_in, restrict_out, 3, 2.0);
+    CHECK(restrict_out[0] == 2.0);
+    CHECK(restrict_out[1] == -4.0);
+    CHECK(restrict_out[2] == 7.0);
 
     // State and Forcing wrappers + Grid offset helpers
     State empty_state;
