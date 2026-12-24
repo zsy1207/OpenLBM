@@ -14,7 +14,7 @@ endif
 
 CXXFLAGS := -std=c++20 -O3 $(ARCH_FLAGS) -fopenmp -fPIC -Wall -Wextra -Wshadow \
             -ffp-contract=fast -fno-math-errno -fno-trapping-math -fcx-limited-range \
-            -Icpp/include
+            -DOPENLBM_BUILD_DLL -Icpp/include
 
 OPENLBM_VERSION ?= $(shell awk '/^\[project\]/{in_proj=1; next} /^\[/{in_proj=0} in_proj && /^version[[:space:]]*=/{gsub(/^[^"]*"|".*$$/, ""); print; exit}' pyproject.toml)
 ifneq ($(strip $(OPENLBM_VERSION)),)

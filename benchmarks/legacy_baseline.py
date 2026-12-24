@@ -15,9 +15,16 @@ Dry-LBM problem dimensions (matching ln_solver2.2):
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import dataclasses
-import resource
+import sys
 import time
+
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -91,24 +98,69 @@ LEGACY_SPECS: dict[str, LegacySpec] = {
 }
 
 
-def get_peak_rss_mb() -> float:
-    """Return current process peak RSS (VmHWM) in MiB on Linux.
+def _get_windows_peak_rss_mb() -> float:
+    """Query current process PeakWorkingSetSize in MiB via Windows PSAPI."""
 
-    Uses `/proc/self/status` VmHWM rather than `getrusage(RUSAGE_SELF).ru_maxrss`
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_uint32),
+            ("PageFaultCount", ctypes.c_uint32),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 0.0
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        kernel32 = windll.kernel32
+        psapi = windll.psapi
+        handle = kernel32.GetCurrentProcess()
+        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return float(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)
+    return 0.0
+
+
+def get_peak_rss_mb() -> float:
+    """Return current process peak RSS in MiB across Linux, macOS, and Windows.
+
+    On Linux, reads `/proc/self/status` VmHWM rather than `getrusage(RUSAGE_SELF).ru_maxrss`
     because Linux `ru_maxrss` can inherit the parent process's pre-exec high-water
     mark across `fork+exec` (e.g. after a parent ran a large LAPACK DGESV probe).
-    Falls back to `ru_maxrss` on non-Linux platforms.
+    On Windows, queries `GetProcessMemoryInfo` via `ctypes`.
+    On macOS and other POSIX systems, uses `resource.getrusage` (scaling bytes on
+    macOS and KiB on other POSIX platforms).
     """
-    try:
-        with open("/proc/self/status", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("VmHWM:"):
-                    kb = float(line.split()[1])
-                    return kb / 1024.0
-    except OSError:
-        pass
-    # ru_maxrss is in KiB on Linux
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/status", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        kb = float(line.split()[1])
+                        return kb / 1024.0
+        except OSError:
+            pass
+
+    if sys.platform == "win32":
+        return _get_windows_peak_rss_mb()
+
+    if resource is not None:
+        maxrss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if sys.platform == "darwin":
+            # ru_maxrss is in bytes on macOS
+            return maxrss / (1024.0 * 1024.0)
+        # ru_maxrss is in KiB on Linux and other POSIX systems
+        return maxrss / 1024.0
+
+    return 0.0
 
 
 @dataclasses.dataclass

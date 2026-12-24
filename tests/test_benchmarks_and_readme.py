@@ -2,20 +2,33 @@
 
 from __future__ import annotations
 
+import ctypes
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
-from pathlib import Path
+import types
+from pathlib import Path, PureWindowsPath
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-RESULTS_JSON = REPO_ROOT / "benchmarks" / "results.json"
+BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
+RESULTS_JSON = BENCHMARKS_DIR / "results.json"
 README_MD = REPO_ROOT / "README.md"
 
 
+def _openlbm_cli_cmd() -> list[str]:
+    cli = shutil.which("openlbm")
+    return [cli] if cli else [sys.executable, "-m", "openlbm.cli"]
+
+
 def test_benchmark_results_converged_and_meet_targets() -> None:
-    """Verify benchmarks/results.json exists, converges (<1e-8), and hits >=10x mem / >=100x."""
+    """Verify benchmarks/results.json exists, converges (<1e-8), and hits 10x mem / 100x speed."""
     assert RESULTS_JSON.exists(), f"Missing benchmark results file: {RESULTS_JSON}"
     data = json.loads(RESULTS_JSON.read_text(encoding="utf-8"))
 
@@ -75,7 +88,7 @@ def test_benchmark_results_converged_and_meet_targets() -> None:
 
 
 def test_readme_python_and_cli_snippets_run() -> None:
-    """Extract Python blocks from README.md and run them cleanly from /tmp without PYTHONPATH."""
+    """Extract Python code blocks from README.md and run them outside the repo sans PYTHONPATH."""
     assert README_MD.exists(), f"Missing README.md: {README_MD}"
     text = README_MD.read_text(encoding="utf-8")
 
@@ -83,13 +96,15 @@ def test_readme_python_and_cli_snippets_run() -> None:
     assert len(py_blocks) >= 2, f"Expected >=2 Python snippets in README.md, found {len(py_blocks)}"
 
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    cli_cmd = _openlbm_cli_cmd()
     with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir_posix = Path(tmpdir).as_posix()
         for idx, code in enumerate(py_blocks):
             # Redirect /tmp output paths inside the snippet into tmpdir for cleanliness
-            patched = code.replace("/tmp/", f"{tmpdir}/")
+            patched = code.replace("/tmp/", f"{tmpdir_posix}/")
             proc = subprocess.run(
-                ["python3", "-c", patched],
-                cwd="/tmp",
+                [sys.executable, "-c", patched],
+                cwd=tmpdir,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -102,8 +117,8 @@ def test_readme_python_and_cli_snippets_run() -> None:
 
         # Also test the README CLI commands end-to-end
         proc_info = subprocess.run(
-            ["openlbm", "info", "-T", "42", "-L", "20"],
-            cwd="/tmp",
+            [*cli_cmd, "info", "-T", "42", "-L", "20"],
+            cwd=tmpdir,
             env=env,
             capture_output=True,
             text=True,
@@ -124,12 +139,12 @@ def test_readme_python_and_cli_snippets_run() -> None:
             "h = np.exp(-0.5*(m.lat[:,None]/10.0)**2 - 0.5*(dlon[None,:]/25.0)**2); "
             "v = np.sin(np.pi * np.clip(m.sigma, 0.0, 1.0)); "
             "Q = (2.0/86400.0)*v[:,None,None]*h[None,:,:]; "
-            f"write_netcdf('{forcing_nc}', {{'forcing_T': Q}}, "
+            f"write_netcdf({str(forcing_nc)!r}, {{'forcing_T': Q}}, "
             "sigma=m.sigma, lat=m.lat, lon=m.lon); m.close()"
         )
         p_gen = subprocess.run(
-            ["python3", "-c", gen_forcing],
-            cwd="/tmp",
+            [sys.executable, "-c", gen_forcing],
+            cwd=tmpdir,
             env=env,
             capture_output=True,
             text=True,
@@ -139,7 +154,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
 
         for cmd in (
             [
-                "openlbm",
+                *cli_cmd,
                 "solve",
                 "-T",
                 "21",
@@ -155,7 +170,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
                 "60",
             ],
             [
-                "openlbm",
+                *cli_cmd,
                 "integrate",
                 "-T",
                 "21",
@@ -170,10 +185,164 @@ def test_readme_python_and_cli_snippets_run() -> None:
                 "--nsteps",
                 "20",
             ],
-            ["openlbm", "convert", str(resp_nc), str(resp_grb)],
+            [*cli_cmd, "convert", str(resp_nc), str(resp_grb)],
         ):
             p = subprocess.run(
-                cmd, cwd="/tmp", env=env, capture_output=True, text=True, check=False
+                cmd, cwd=tmpdir, env=env, capture_output=True, text=True, check=False
             )
             assert p.returncode == 0, f"README CLI command {cmd} failed:\n{p.stdout}\n{p.stderr}"
         assert resp_nc.exists() and trans_nc.exists() and resp_grb.exists()
+
+
+def _import_benchmark_modules():
+    if str(BENCHMARKS_DIR) not in sys.path:
+        sys.path.insert(0, str(BENCHMARKS_DIR))
+    import benchmark_openlbm
+    import legacy_baseline
+
+    return legacy_baseline, benchmark_openlbm
+
+
+def test_openlbm_cli_cmd_fallback_and_windows_path_escaping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/openlbm")
+    assert _openlbm_cli_cmd() == ["/usr/local/bin/openlbm"]
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert _openlbm_cli_cmd() == [sys.executable, "-m", "openlbm.cli"]
+
+    win_dir = PureWindowsPath(r"C:\Users\Test User\temp")
+    patched = "out = '/tmp/result.nc'".replace("/tmp/", f"{win_dir.as_posix()}/")
+    ns: dict[str, str] = {}
+    exec(patched, ns)  # noqa: S102
+    assert ns["out"] == "C:/Users/Test User/temp/result.nc"
+
+    win_forcing = PureWindowsPath(r"C:\Users\Test User\temp\forcing.nc")
+    expr = f"p = {str(win_forcing)!r}"
+    exec(expr, ns)  # noqa: S102
+    assert ns["p"] == r"C:\Users\Test User\temp\forcing.nc"
+
+
+def test_get_peak_rss_mb_cross_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy_baseline, _ = _import_benchmark_modules()
+
+    # 1. Linux /proc/self/status VmHWM
+    monkeypatch.setattr(legacy_baseline.sys, "platform", "linux")
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda *args, **kwargs: io.StringIO("Name:\tpython\nVmHWM:\t20480 kB\n"),
+    )
+    assert legacy_baseline.get_peak_rss_mb() == pytest.approx(20.0)
+
+    # 2. Linux /proc/self/status OSError fallback to resource.getrusage (KiB -> MiB)
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("no proc")
+
+    fake_resource = types.SimpleNamespace(
+        RUSAGE_SELF=0,
+        getrusage=lambda who: types.SimpleNamespace(ru_maxrss=30720),
+    )
+    monkeypatch.setattr("builtins.open", _raise_oserror)
+    monkeypatch.setattr(legacy_baseline, "resource", fake_resource)
+    assert legacy_baseline.get_peak_rss_mb() == pytest.approx(30.0)
+
+    # 3. macOS resource.getrusage (bytes -> MiB)
+    monkeypatch.setattr(legacy_baseline.sys, "platform", "darwin")
+    fake_resource_mac = types.SimpleNamespace(
+        RUSAGE_SELF=0,
+        getrusage=lambda who: types.SimpleNamespace(ru_maxrss=16 * 1024 * 1024),
+    )
+    monkeypatch.setattr(legacy_baseline, "resource", fake_resource_mac)
+    assert legacy_baseline.get_peak_rss_mb() == pytest.approx(16.0)
+
+    # 4. POSIX without resource module -> 0.0
+    monkeypatch.setattr(legacy_baseline, "resource", None)
+    assert legacy_baseline.get_peak_rss_mb() == 0.0
+
+    # 5. Windows GetProcessMemoryInfo success
+    monkeypatch.setattr(legacy_baseline.sys, "platform", "win32")
+
+    def _fake_get_process_memory_info(handle, counters_ptr, cb):
+        counters = counters_ptr._obj
+        assert handle == 1234
+        assert cb == ctypes.sizeof(counters)
+        counters.PeakWorkingSetSize = 64 * 1024 * 1024
+        return 1
+
+    fake_windll = types.SimpleNamespace(
+        kernel32=types.SimpleNamespace(GetCurrentProcess=lambda: 1234),
+        psapi=types.SimpleNamespace(GetProcessMemoryInfo=_fake_get_process_memory_info),
+    )
+    monkeypatch.setattr(legacy_baseline.ctypes, "windll", fake_windll, raising=False)
+    assert legacy_baseline.get_peak_rss_mb() == pytest.approx(64.0)
+
+    # 6. Windows GetProcessMemoryInfo returning 0 -> 0.0
+    fake_windll_fail = types.SimpleNamespace(
+        kernel32=types.SimpleNamespace(GetCurrentProcess=lambda: 1234),
+        psapi=types.SimpleNamespace(GetProcessMemoryInfo=lambda h, p, cb: 0),
+    )
+    monkeypatch.setattr(legacy_baseline.ctypes, "windll", fake_windll_fail, raising=False)
+    assert legacy_baseline.get_peak_rss_mb() == 0.0
+
+
+def test_collect_host_info_cross_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, benchmark_openlbm = _import_benchmark_modules()
+
+    # 1. Linux with lscpu and /proc/meminfo
+    monkeypatch.setattr(benchmark_openlbm.sys, "platform", "linux")
+    monkeypatch.setattr(benchmark_openlbm.shutil, "which", lambda name: "/usr/bin/lscpu")
+    monkeypatch.setattr(
+        benchmark_openlbm.subprocess,
+        "check_output",
+        lambda cmd, **kwargs: "Architecture: x86_64\nModel name: Test Xeon CPU\n",
+    )
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda *args, **kwargs: io.StringIO("MemTotal:       16777216 kB\n"),
+    )
+    info = benchmark_openlbm.collect_host_info()
+    assert info["cpu_model"] == "Test Xeon CPU"
+    assert info["mem_total_gib"] == pytest.approx(16.0)
+
+    # 2. Missing lscpu -> falls back to platform.processor()/machine() without spawning subprocess
+    def _unexpected_subprocess(*args, **kwargs):
+        raise AssertionError("lscpu should not be invoked when unavailable")
+
+    monkeypatch.setattr(benchmark_openlbm.shutil, "which", lambda name: None)
+    monkeypatch.setattr(benchmark_openlbm.subprocess, "check_output", _unexpected_subprocess)
+    monkeypatch.setattr(benchmark_openlbm.platform, "processor", lambda: "")
+    monkeypatch.setattr(benchmark_openlbm.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(benchmark_openlbm.sys, "platform", "win32")
+
+    # 3. Windows GlobalMemoryStatusEx success
+    def _fake_global_mem_status(status_ptr):
+        status = status_ptr._obj
+        assert status.dwLength == ctypes.sizeof(status)
+        status.ullTotalPhys = 32 * (1024**3)
+        return 1
+
+    fake_windll = types.SimpleNamespace(
+        kernel32=types.SimpleNamespace(GlobalMemoryStatusEx=_fake_global_mem_status),
+    )
+    monkeypatch.setattr(benchmark_openlbm.ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.delattr(benchmark_openlbm.os, "sysconf", raising=False)
+    info_win = benchmark_openlbm.collect_host_info()
+    assert info_win["cpu_model"] == "AMD64"
+    assert info_win["mem_total_gib"] == pytest.approx(32.0)
+
+    # 4. Windows GlobalMemoryStatusEx returning 0 -> 0.0
+    fake_windll_fail = types.SimpleNamespace(
+        kernel32=types.SimpleNamespace(GlobalMemoryStatusEx=lambda p: 0),
+    )
+    monkeypatch.setattr(benchmark_openlbm.ctypes, "windll", fake_windll_fail, raising=False)
+    info_win_fail = benchmark_openlbm.collect_host_info()
+    assert info_win_fail["mem_total_gib"] == 0.0
+
+    # 5. All queries failing on Linux -> 0.0
+    monkeypatch.setattr(benchmark_openlbm.sys, "platform", "linux")
+    monkeypatch.setattr(
+        "builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("no meminfo"))
+    )
+    info_fail = benchmark_openlbm.collect_host_info()
+    assert info_fail["mem_total_gib"] == 0.0
