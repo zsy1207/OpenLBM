@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -34,16 +35,24 @@ inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRI
 }
 
 inline double norm2(const double* a, std::size_t n) noexcept {
-    const double sum = dot(a, a, n);
-    if (std::isnormal(sum)) return std::sqrt(sum);
-
-    // A representable forcing or residual can have an unrepresentable
-    // squared norm. Never classify a nonzero RHS as the zero solution.
-    double norm = 0.0;
+    double max_abs = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
-        if (a[i] != 0.0) norm = std::hypot(norm, a[i]);
+        const double v = std::abs(a[i]);
+        if (std::isnan(v)) return v;
+        if (v > max_abs) max_abs = v;
     }
-    return norm;
+    if (max_abs == 0.0 || std::isinf(max_abs)) {
+        return max_abs;
+    }
+    if (max_abs >= 1e-100 && max_abs <= 1e100) {
+        return std::sqrt(dot(a, a, n));
+    }
+    double sum_sq = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double r = a[i] / max_abs;
+        sum_sq += r * r;
+    }
+    return max_abs * std::sqrt(sum_sq);
 }
 
 inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y, std::size_t n) noexcept {
@@ -317,8 +326,13 @@ double cgs2_orthogonalize_and_normalize(
     return w_norm1;
 }
 
-// Physical nondimensionalization weights D_L for Krylov inner products:
-// Balances vor/div [s^-2], T [K s^-1], and pi [s^-1] equations to O(1) energy norm.
+// Physical nondimensionalization weights D_L for Krylov inner products and
+// energy-scaled convergence norms: balances vor/div [s^-2], T [K s^-1], and
+// pi [s^-1] equations to O(1) dry-energy units.
+// Orientation-independent: dsigma[k] and T_ref[k] follow each physical sigma level,
+// and the surface-pressure sound-speed scale c_ref = sqrt(R * T_ref(sigma_max))
+// uses the lowest (largest-sigma) model level g.top_to_bot.back() regardless of
+// whether sigma is stored surface-to-top or top-to-bottom.
 struct EquationScale {
     std::vector<double> w;
     std::vector<double> inv_w;
@@ -337,7 +351,8 @@ struct EquationScale {
                 T_ref[k] = std::max(bs->T0[k], 100.0);
             }
         }
-        const double c_ref = std::sqrt(g.r_gas * T_ref[0]);  // ~287 m/s
+        const int k_sfc = g.top_to_bot.empty() ? 0 : g.top_to_bot.back();
+        const double c_ref = std::sqrt(g.r_gas * T_ref[static_cast<std::size_t>(k_sfc)]);  // ~287 m/s at surface
 
         for (int m = 0; m <= T; ++m) {
             const int ncomp = (m == 0) ? 1 : 2;
@@ -418,7 +433,13 @@ inline void copy_solve_info_v1(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfo* 
     dst->elapsed_sec = src.elapsed_sec;
 }
 
-inline bool init_krylov_rhs(
+enum class KrylovRhsStatus {
+    Ready,
+    ZeroForcing,
+    InvalidRhs,
+};
+
+inline KrylovRhsStatus init_krylov_rhs(
     const double* OPENLBM_RESTRICT f_spec,
     const EquationScale& eq,
     std::size_t N,
@@ -427,11 +448,27 @@ inline bool init_krylov_rhs(
     double& b_norm,
     double& b_sc_norm
 ) noexcept {
-    for (std::size_t i = 0; i < N; ++i) b[i] = -f_spec[i];
+    bool has_nonzero = false;
+    for (std::size_t i = 0; i < N; ++i) {
+        const double fi = f_spec[i];
+        if (fi != 0.0) {
+            has_nonzero = true;
+        }
+        b[i] = -fi;
+    }
+    if (!has_nonzero) {
+        std::fill_n(b_sc, N, 0.0);
+        b_norm = 0.0;
+        b_sc_norm = 0.0;
+        return KrylovRhsStatus::ZeroForcing;
+    }
     b_norm = norm2(b, N);
     eq.scale(b, b_sc, N);
     b_sc_norm = norm2(b_sc, N);
-    return b_norm != 0.0;
+    if (!std::isfinite(b_norm) || !std::isfinite(b_sc_norm) || b_norm <= 0.0 || b_sc_norm <= 0.0) {
+        return KrylovRhsStatus::InvalidRhs;
+    }
+    return KrylovRhsStatus::Ready;
 }
 
 inline void apply_scaled_precond(
@@ -453,10 +490,13 @@ inline void apply_scaled_precond(
 
 // Note: work and res_out may alias (e.g., in-place u_tmp in solve_bicgstab).
 inline void eval_physical_and_pinned_residuals(
+    const EquationScale& eq,
     const LinearOperator& op,
     const double* x,
     const double* b,
     double b_norm,
+    double b_sc_norm,
+    bool use_unscaled,
     std::size_t pi0_off,
     double pin_rate,
     double* work,
@@ -470,18 +510,39 @@ inline void eval_physical_and_pinned_residuals(
 ) {
     op.apply(x, work);
     ++matvecs;
-    for (std::size_t i = 0; i < N; ++i) {
-        res_out[i] = b[i] - work[i];
-    }
-    phys_abs_res = norm2(res_out, N);
-    phys_rel_res = phys_abs_res / b_norm;
-    if (pin_rate > 0.0) {
-        res_out[pi0_off] += pin_rate * x[pi0_off];
-        pinned_abs_res = norm2(res_out, N);
-        pinned_rel_res = pinned_abs_res / b_norm;
+    if (use_unscaled) {
+        for (std::size_t i = 0; i < N; ++i) {
+            res_out[i] = b[i] - work[i];
+        }
+        phys_abs_res = norm2(res_out, N);
+        phys_rel_res = phys_abs_res / b_norm;
+        if (pin_rate > 0.0) {
+            res_out[pi0_off] += pin_rate * x[pi0_off];
+            pinned_abs_res = norm2(res_out, N);
+            pinned_rel_res = pinned_abs_res / b_norm;
+        } else {
+            pinned_abs_res = phys_abs_res;
+            pinned_rel_res = phys_rel_res;
+        }
     } else {
-        pinned_abs_res = phys_abs_res;
-        pinned_rel_res = phys_rel_res;
+        // Save raw physical pi0 residual before res_out overwrites work (work and res_out may alias)
+        // so the gauge-pin cancellation happens in raw units before energy scaling.
+        const double pi0_raw_phys =
+            (pin_rate > 0.0 && pi0_off < N) ? (b[pi0_off] - work[pi0_off]) : 0.0;
+        const double* wp = eq.w.data();
+        for (std::size_t i = 0; i < N; ++i) {
+            res_out[i] = wp[i] * (b[i] - work[i]);
+        }
+        phys_abs_res = norm2(res_out, N);
+        phys_rel_res = phys_abs_res / b_sc_norm;
+        if (pin_rate > 0.0) {
+            res_out[pi0_off] = wp[pi0_off] * (pi0_raw_phys + pin_rate * x[pi0_off]);
+            pinned_abs_res = norm2(res_out, N);
+            pinned_rel_res = pinned_abs_res / b_sc_norm;
+        } else {
+            pinned_abs_res = phys_abs_res;
+            pinned_rel_res = phys_rel_res;
+        }
     }
 }
 
@@ -495,7 +556,8 @@ void solve_gmres_ex(
     double tol,
     int max_iter,
     int restart,
-    OpenLBMSolveInfoEx* info
+    OpenLBMSolveInfoEx* info,
+    int residual_norm
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
@@ -503,6 +565,10 @@ void solve_gmres_ex(
     if (!std::isfinite(tol)) {
         throw std::invalid_argument("solve_gmres: tol must be finite");
     }
+    if (residual_norm != OPENLBM_NORM_ENERGY_SCALED && residual_norm != OPENLBM_NORM_UNSCALED) {
+        throw std::invalid_argument("solve_gmres: invalid residual_norm");
+    }
+    const bool use_unscaled = (residual_norm == OPENLBM_NORM_UNSCALED);
     if (tol <= 0.0) tol = 1e-8;
     if (max_iter <= 0) max_iter = 200;
     if (restart <= 0) restart = 30;
@@ -516,10 +582,21 @@ void solve_gmres_ex(
     std::vector<double> r(N);
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
-    if (!init_krylov_rhs(f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm)) {
+    const KrylovRhsStatus rhs_status = init_krylov_rhs(
+        f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm
+    );
+    if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
     }
+    if (rhs_status == KrylovRhsStatus::InvalidRhs) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double abs_rhs = use_unscaled ? b_norm : b_sc_norm;
+        fill_solve_info(info, 0, 0, 0, nan, abs_rhs, 0.0, 0, nan, abs_rhs);
+        return;
+    }
+
+    const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
     const int m_init = restart;
     // Memory-bounded maximum subspace for stagnation-aware lazy Arnoldi continuation
@@ -566,9 +643,9 @@ void solve_gmres_ex(
     int matvecs = 0;
     const std::size_t pi0_off = static_cast<std::size_t>(3 * grid.nlev) * grid.nmodes;
     const double pin_rate = op.steady_pi0_pinning_rate();
-    double phys_abs_res = b_norm;
+    double phys_abs_res = use_unscaled ? b_norm : b_sc_norm;
     double phys_rel_res = 1.0;
-    double pinned_abs_res = b_norm;
+    double pinned_abs_res = use_unscaled ? b_norm : b_sc_norm;
     double pinned_rel_res = 1.0;
     double beta = b_sc_norm;
 
@@ -642,7 +719,7 @@ void solve_gmres_ex(
             g.push_back(-sj * gj);
 
             ++j;
-            if (std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= tol * 0.05) {
+            if (std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= inner_trigger_tol) {
                 break;
             }
 
@@ -701,13 +778,15 @@ void solve_gmres_ex(
         // One physical matvec per cycle provides both diagnostics and
         // the next pinned residual. No additional final matvec is needed.
         eval_physical_and_pinned_residuals(
-            op, x_spec, b.data(), b_norm, pi0_off, pin_rate, w, u_tmp.data(), N, matvecs,
+            eq, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate,
+            w, use_unscaled ? u_tmp.data() : w, N, matvecs,
             phys_abs_res, phys_rel_res, pinned_abs_res, pinned_rel_res
         );
         if (pinned_rel_res <= tol || !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
             break;
         }
-        eq.scale(u_tmp.data(), w, N);
+        // The energy-scaled path has already placed the next residual in w.
+        if (use_unscaled) eq.scale(u_tmp.data(), w, N);
 
         // LGMRES uses the difference of the old and new scaled residuals.
         if (k_aug > 0) {
@@ -733,7 +812,7 @@ void solve_gmres_ex(
             }
         }
         std::copy_n(w, N, r.data());
-        beta = norm2(r.data(), N);
+        beta = use_unscaled ? norm2(r.data(), N) : pinned_abs_res;
     }
 
     const int pinned_converged = (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) ? 1 : 0;
@@ -747,6 +826,37 @@ void solve_gmres_ex(
     );
 }
 
+void solve_gmres_ex(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    OpenLBMSolveInfoEx* info
+) {
+    solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
+}
+
+void solve_gmres(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    OpenLBMSolveInfo* info,
+    int residual_norm
+) {
+    OpenLBMSolveInfoEx full_info{};
+    solve_gmres_ex(
+        grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr, residual_norm
+    );
+    copy_solve_info_v1(full_info, info);
+}
+
 void solve_gmres(
     const Grid& grid,
     const LinearOperator& op,
@@ -757,9 +867,7 @@ void solve_gmres(
     int restart,
     OpenLBMSolveInfo* info
 ) {
-    OpenLBMSolveInfoEx full_info{};
-    solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr);
-    copy_solve_info_v1(full_info, info);
+    solve_gmres(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
 }
 
 void solve_bicgstab_ex(
@@ -769,7 +877,8 @@ void solve_bicgstab_ex(
     double* x_spec,
     double tol,
     int max_iter,
-    OpenLBMSolveInfoEx* info
+    OpenLBMSolveInfoEx* info,
+    int residual_norm
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
@@ -777,6 +886,10 @@ void solve_bicgstab_ex(
     if (!std::isfinite(tol)) {
         throw std::invalid_argument("solve_bicgstab: tol must be finite");
     }
+    if (residual_norm != OPENLBM_NORM_ENERGY_SCALED && residual_norm != OPENLBM_NORM_UNSCALED) {
+        throw std::invalid_argument("solve_bicgstab: invalid residual_norm");
+    }
+    const bool use_unscaled = (residual_norm == OPENLBM_NORM_UNSCALED);
     if (tol <= 0.0) tol = 1e-8;
     if (max_iter <= 0) max_iter = 200;
 
@@ -786,22 +899,26 @@ void solve_bicgstab_ex(
     std::vector<double> b_sc(N);
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
-    if (!init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm)) {
+    const KrylovRhsStatus rhs_status = init_krylov_rhs(
+        f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm
+    );
+    if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
     }
-
-    // Keep BiCGSTAB inner products away from overflow and underflow.
-    // Only the recurrence is normalized. Update x and check both true
-    // residuals in the original units of the problem.
-    double rhs_scale = 1.0;
-    if (b_sc_norm > 0.0 && std::isfinite(b_sc_norm) &&
-        (b_sc_norm < 1e-100 || b_sc_norm > 1e100)) {
-        rhs_scale = b_sc_norm;
-        for (double& value : b_sc) value /= rhs_scale;
-        b_sc_norm = 1.0;
+    if (rhs_status == KrylovRhsStatus::InvalidRhs) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double abs_rhs = use_unscaled ? b_norm : b_sc_norm;
+        fill_solve_info(info, 0, 0, 0, nan, abs_rhs, 0.0, 0, nan, abs_rhs);
+        return;
     }
+
+    const double trigger_tol = use_unscaled ? (tol * 0.05) : tol;
+
+    // Normalize Krylov residuals by b_sc_norm so dot products stay O(1) even for
+    // tiny forcing magnitudes whose squared norm would otherwise underflow.
     std::vector<double> r = std::move(b_sc);
+    for (double& value : r) value /= b_sc_norm;
     const std::vector<double> r_hat = r;
     std::vector<double> p(N, 0.0);
     std::vector<double> v(N, 0.0);
@@ -819,14 +936,15 @@ void solve_bicgstab_ex(
     int iter = 0;
     int matvecs = 0;
     int pinned_converged = 0;
-    double phys_abs_res = b_norm;
+    double phys_abs_res = use_unscaled ? b_norm : b_sc_norm;
     double phys_rel_res = 1.0;
-    double pinned_abs_res = b_norm;
+    double pinned_abs_res = use_unscaled ? b_norm : b_sc_norm;
     double pinned_rel_res = 1.0;
 
     auto eval_residuals = [&]() {
         eval_physical_and_pinned_residuals(
-            op, x_spec, b.data(), b_norm, pi0_off, pin_rate, u_tmp.data(), u_tmp.data(), N, matvecs,
+            eq, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate,
+            u_tmp.data(), u_tmp.data(), N, matvecs,
             phys_abs_res, phys_rel_res, pinned_abs_res, pinned_rel_res
         );
     };
@@ -855,8 +973,8 @@ void solve_bicgstab_ex(
         for (std::size_t i = 0; i < N; ++i) {
             s[i] = r[i] - alpha * v[i];
         }
-        axpy(rhs_scale * alpha, y.data(), x_spec, N);
-        if (norm2(s.data(), N) / b_sc_norm <= tol * 0.05) {
+        axpy(alpha * b_sc_norm, y.data(), x_spec, N);
+        if (norm2(s.data(), N) <= trigger_tol) {
             eval_residuals();
             if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
                 pinned_converged = 1;
@@ -870,12 +988,13 @@ void solve_bicgstab_ex(
         if (tt < 1e-300) break;
         omega = dot(t.data(), s.data(), N) / tt;
 
+        const double omega_scaled = omega * b_sc_norm;
         for (std::size_t i = 0; i < N; ++i) {
-            x_spec[i] += (rhs_scale * omega) * z[i];
+            x_spec[i] += omega_scaled * z[i];
             r[i] = s[i] - omega * t[i];
         }
 
-        if (norm2(r.data(), N) / b_sc_norm <= tol * 0.05) {
+        if (norm2(r.data(), N) <= trigger_tol) {
             eval_residuals();
             if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
                 pinned_converged = 1;
@@ -901,6 +1020,35 @@ void solve_bicgstab_ex(
     );
 }
 
+void solve_bicgstab_ex(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    OpenLBMSolveInfoEx* info
+) {
+    solve_bicgstab_ex(grid, op, f_spec, x_spec, tol, max_iter, info, OPENLBM_NORM_UNSCALED);
+}
+
+void solve_bicgstab(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    OpenLBMSolveInfo* info,
+    int residual_norm
+) {
+    OpenLBMSolveInfoEx full_info{};
+    solve_bicgstab_ex(
+        grid, op, f_spec, x_spec, tol, max_iter, info ? &full_info : nullptr, residual_norm
+    );
+    copy_solve_info_v1(full_info, info);
+}
+
 void solve_bicgstab(
     const Grid& grid,
     const LinearOperator& op,
@@ -910,9 +1058,70 @@ void solve_bicgstab(
     int max_iter,
     OpenLBMSolveInfo* info
 ) {
-    OpenLBMSolveInfoEx full_info{};
-    solve_bicgstab_ex(grid, op, f_spec, x_spec, tol, max_iter, info ? &full_info : nullptr);
-    copy_solve_info_v1(full_info, info);
+    solve_bicgstab(grid, op, f_spec, x_spec, tol, max_iter, info, OPENLBM_NORM_UNSCALED);
+}
+
+void compute_residual_diagnostics(
+    const Grid& grid,
+    const LinearOperator& op,
+    const double* f_spec,
+    const double* x_spec,
+    OpenLBMResidualDiagnostics* diag
+) {
+    if (!diag) return;
+    const std::size_t N = static_cast<std::size_t>(grid.state_size);
+    const std::size_t K = static_cast<std::size_t>(grid.nlev);
+    const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
+
+    const EquationScale eq(grid, op);
+    std::vector<double> r(N);
+    std::vector<double> r_sc(N);
+    std::vector<double> f_sc(N);
+
+    op.apply(x_spec, r.data());
+    for (std::size_t i = 0; i < N; ++i) r[i] += f_spec[i];
+
+    eq.scale(r.data(), r_sc.data(), N);
+    eq.scale(f_spec, f_sc.data(), N);
+
+    bool has_nonzero_f = false;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (f_spec[i] != 0.0) {
+            has_nonzero_f = true;
+            break;
+        }
+    }
+
+    const double f_norm = norm2(f_spec, N);
+    const double f_sc_norm = norm2(f_sc.data(), N);
+
+    const double abs_unscaled = norm2(r.data(), N);
+    const double abs_scaled = norm2(r_sc.data(), N);
+
+    const std::size_t block3d = K * nm;
+    const double abs_vor = norm2(r_sc.data(), block3d);
+    const double abs_div = norm2(r_sc.data() + block3d, block3d);
+    const double abs_T = norm2(r_sc.data() + 2 * block3d, block3d);
+    const double abs_pi = norm2(r_sc.data() + 3 * block3d, nm);
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const bool valid_f_sc = std::isfinite(f_sc_norm) && f_sc_norm > 0.0;
+    const bool valid_f_raw = std::isfinite(f_norm) && f_norm > 0.0;
+
+    diag->abs_scaled = abs_scaled;
+    diag->rel_scaled = valid_f_sc ? (abs_scaled / f_sc_norm) : (has_nonzero_f ? nan : abs_scaled);
+    diag->abs_unscaled = abs_unscaled;
+    diag->rel_unscaled = valid_f_raw ? (abs_unscaled / f_norm) : (has_nonzero_f ? nan : abs_unscaled);
+
+    diag->abs_scaled_vor = abs_vor;
+    diag->abs_scaled_div = abs_div;
+    diag->abs_scaled_T = abs_T;
+    diag->abs_scaled_pi = abs_pi;
+
+    diag->rel_scaled_vor = valid_f_sc ? (abs_vor / f_sc_norm) : (has_nonzero_f ? nan : abs_vor);
+    diag->rel_scaled_div = valid_f_sc ? (abs_div / f_sc_norm) : (has_nonzero_f ? nan : abs_div);
+    diag->rel_scaled_T = valid_f_sc ? (abs_T / f_sc_norm) : (has_nonzero_f ? nan : abs_T);
+    diag->rel_scaled_pi = valid_f_sc ? (abs_pi / f_sc_norm) : (has_nonzero_f ? nan : abs_pi);
 }
 
 void integrate_time_ex(
@@ -1015,15 +1224,21 @@ void integrate_time_ex(
 
     std::copy(x.begin(), x.end(), x_out_spec);
 
+    // Trailing tendency residual uses the raw (unscaled) Euclidean 2-norm ||L(x) + f||_2
+    // (and ||L(x) + f||_2 / ||f||_2 when ||f||_2 > 0; otherwise rel_res = abs_res = ||L(x)||_2).
+    // Evaluating whenever info != nullptr keeps f_spec == nullptr (unforced) consistent with
+    // explicit zero forcing and direct operator evaluation L(x).
     double abs_res = 0.0;
     double rel_res = 0.0;
-    if (info && f_spec) {
+    if (info) {
         std::vector<double> Lx(N);
         op.apply(x.data(), Lx.data());
         ++matvecs;
-        for (std::size_t i = 0; i < N; ++i) Lx[i] += f_spec[i];
+        if (f_spec) {
+            for (std::size_t i = 0; i < N; ++i) Lx[i] += f_spec[i];
+        }
         abs_res = norm2(Lx.data(), N);
-        const double fn = norm2(f_spec, N);
+        const double fn = f_spec ? norm2(f_spec, N) : 0.0;
         rel_res = (fn > 0.0) ? (abs_res / fn) : abs_res;
     }
 

@@ -232,7 +232,8 @@ def test_concurrent_solve_and_integrate_diagnostics_isolation() -> None:
                         assert info.converged is False
                         assert info.pinned_converged is True
                         assert info.rel_residual == pytest.approx(1.0, abs=1e-12)
-                        assert info.abs_residual == pytest.approx(1e-8, abs=1e-18)
+                        assert info.abs_residual == pytest.approx(ref_info_ig.abs_residual, rel=1e-12)
+                        assert info.unscaled_abs_residual == pytest.approx(1e-8, abs=1e-18)
                         assert info.pinned_rel_residual < 1e-12
                         assert np.allclose(x, ref_incompat_gmres, rtol=1e-12, atol=1e-12)
                     elif wid == 1:
@@ -242,7 +243,8 @@ def test_concurrent_solve_and_integrate_diagnostics_isolation() -> None:
                         assert info.converged is False
                         assert info.pinned_converged is True
                         assert info.rel_residual == pytest.approx(1.0, abs=1e-12)
-                        assert info.abs_residual == pytest.approx(1e-8, abs=1e-18)
+                        assert info.abs_residual == pytest.approx(ref_info_ib.abs_residual, rel=1e-12)
+                        assert info.unscaled_abs_residual == pytest.approx(1e-8, abs=1e-18)
                         assert info.pinned_rel_residual < 1e-12
                         assert np.allclose(x, ref_incompat_bi, rtol=1e-12, atol=1e-12)
                     elif wid == 2:

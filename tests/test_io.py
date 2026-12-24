@@ -397,6 +397,68 @@ def test_from_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> Non
                 assert max_err / span < 1e-4
 
 
+def test_solve_steady_netcdf_and_xarray_residual_metadata(tmp_io_dir: Path) -> None:
+    """Verify NetCDF4 and xarray exports include per-variable and unscaled residual metadata."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        result = model.solve_steady(forcing_T=Q, tol=1e-6, max_iter=200, restart=30)
+        info = result["info"]
+        assert info.converged
+
+        expected_keys = {
+            "rel_residual": info.rel_residual,
+            "abs_residual": info.abs_residual,
+            "scaled_rel_residual": info.scaled_rel_residual,
+            "scaled_abs_residual": info.scaled_abs_residual,
+            "unscaled_rel_residual": info.unscaled_rel_residual,
+            "unscaled_abs_residual": info.unscaled_abs_residual,
+            "vor_rel_residual": info.vor_rel_residual,
+            "div_rel_residual": info.div_rel_residual,
+            "T_rel_residual": info.T_rel_residual,
+            "pi_rel_residual": info.pi_rel_residual,
+            "vor_abs_residual": info.vor_abs_residual,
+            "div_abs_residual": info.div_abs_residual,
+            "T_abs_residual": info.T_abs_residual,
+            "pi_abs_residual": info.pi_abs_residual,
+        }
+
+        nc_path = tmp_io_dir / "steady_meta.nc"
+        model.to_netcdf(nc_path, result)
+        nc_data = read_netcdf(nc_path)
+        assert nc_data["attrs"].get("residual_norm") == "energy_scaled"
+        for key, val in expected_keys.items():
+            assert key in nc_data["attrs"], f"Missing NetCDF attr {key}"
+            np.testing.assert_allclose(float(nc_data["attrs"][key]), val, rtol=1e-12, atol=1e-25)
+
+        ds = model.to_xarray(result)
+        assert ds.attrs.get("residual_norm") == "energy_scaled"
+        for key, val in expected_keys.items():
+            assert key in ds.attrs, f"Missing xarray attr {key}"
+            np.testing.assert_allclose(float(ds.attrs[key]), val, rtol=1e-12, atol=1e-25)
+
+        # CLI opt-in path for legacy unscaled residual norm
+        from openlbm.cli import main as cli_main
+
+        forcing_nc = tmp_io_dir / "forcing_unscaled.nc"
+        out_nc = tmp_io_dir / "out_unscaled.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        rc = cli_main([
+            "solve",
+            "-T", "10", "-L", "5",
+            "--forcing", str(forcing_nc),
+            "--output", str(out_nc),
+            "--residual-norm", "unscaled",
+            "--tol", "1e-6",
+        ])
+        assert rc == 0
+        out_data = read_netcdf(out_nc)
+        assert out_data["attrs"].get("residual_norm") == "unscaled"
+        assert float(out_data["attrs"]["rel_residual"]) <= 1e-6
+
+
 def test_read_forcing_rejects_unrecognized_variables(tmp_io_dir: Path) -> None:
     """DryLBM.read_forcing fails fast on unrecognized variables and lists accepted names."""
     from openlbm import DryLBM
