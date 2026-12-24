@@ -620,30 +620,45 @@ class DryLBM:
                 self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1)
             )
             return
+        if warn_subtruncation and (u_a is not None or v_a is not None):
+            inputs_valid = (
+                (u_a is None or bool(np.all(np.isfinite(u_a))))
+                and (v_a is None or bool(np.all(np.isfinite(v_a))))
+                and (t_a is None or bool(np.all(np.isfinite(t_a))))
+                and (ps_a is None or bool(np.all(np.isfinite(ps_a) & (ps_a > 0.0))))
+            )
+            if inputs_valid:
+                try:
+                    u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
+                    v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
+                    vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
+                    u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
+                    u_norm = float(np.linalg.norm(u_raw))
+                    v_norm = float(np.linalg.norm(v_raw))
+                    u_trunc -= u_raw
+                    v_trunc -= v_raw
+                    rel_u = float(np.linalg.norm(u_trunc)) / u_norm if u_norm > 0.0 else 0.0
+                    rel_v = float(np.linalg.norm(v_trunc)) / v_norm if v_norm > 0.0 else 0.0
+                except MemoryError:
+                    # Fall through to the native setter so real OOM conditions report
+                    # the C API bad_alloc RuntimeError without mutating state.
+                    rel_u = 0.0
+                    rel_v = 0.0
+                if max(rel_u, rel_v) > 1e-6:
+                    warnings.warn(
+                        f"Basic-state wind contains significant sub-truncation power beyond T{self.truncation} "
+                        f"(relative L2 difference: u={rel_u:.3e}, v={rel_v:.3e}). "
+                        f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "
+                        f"to project the basic state onto truncation T{self.truncation}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
         if self._core.has_set_basic_state_grid_ex:
             self._check(
                 self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 0)
             )
         else:
             self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
-        if warn_subtruncation and (u_a is not None or v_a is not None):
-            u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
-            v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
-            vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
-            u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
-            u_norm = float(np.linalg.norm(u_raw))
-            v_norm = float(np.linalg.norm(v_raw))
-            rel_u = float(np.linalg.norm(u_raw - u_trunc)) / u_norm if u_norm > 0.0 else 0.0
-            rel_v = float(np.linalg.norm(v_raw - v_trunc)) / v_norm if v_norm > 0.0 else 0.0
-            if max(rel_u, rel_v) > 1e-6:
-                warnings.warn(
-                    f"Basic-state wind contains significant sub-truncation power beyond T{self.truncation} "
-                    f"(relative L2 difference: u={rel_u:.3e}, v={rel_v:.3e}). "
-                    f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "
-                    f"to project the basic state onto truncation T{self.truncation}.",
-                    UserWarning,
-                    stacklevel=2,
-                )
 
     def _require_set_basic_state_grid_ex(self) -> None:
         if not self._core.has_set_basic_state_grid_ex:

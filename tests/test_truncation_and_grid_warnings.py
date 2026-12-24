@@ -467,4 +467,95 @@ def test_opt_in_projection_large_finite_input_fft_overflow_rolls_back(overflow_f
             )
 
 
+def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When UserWarning is treated as error or diagnostic fails, raw set_basic_state preserves old state/operator."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+
+        u_prev = np.ascontiguousarray(
+            np.broadcast_to((12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+        )
+        v_prev = np.ascontiguousarray(
+            np.broadcast_to((2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :], (model.nlev, model.nlat, model.nlon))
+        )
+        T_prev = model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        ps_prev = 100000.0 * np.exp(0.005 * env * np.cos(lon_rad)[None, :])
+
+        model.set_basic_state(u=u_prev, v=v_prev, T=T_prev, ps=ps_prev, spectral_truncate=True)
+        bs_before = {k: v.copy() for k, v in model.get_basic_state().items()}
+
+        x_spec = _make_wavenumber4_temp_perturbation(model, amplitude_k=1.0)
+        y_before = model.apply_operator(x_spec)
+        assert np.all(np.isfinite(y_before))
+        assert float(np.linalg.norm(y_before)) > 0.0
+
+        u_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=10.0)
+        v_new = v_prev + 1.5
+        T_new = T_prev + 4.0
+        ps_new = ps_prev * 0.99
+
+        # 1. With warnings escalated to errors, set_basic_state rejects before committing native state
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(UserWarning, match=r"sub-truncation.*T21"):
+                model.set_basic_state(
+                    u=u_m25,
+                    v=v_new,
+                    T=T_new,
+                    ps=ps_new,
+                    spectral_truncate=False,
+                    warn_subtruncation=True,
+                )
+
+        bs_after_warn_err = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after_warn_err[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 2. Invalid input (e.g. non-positive ps) alongside m=25 wind still raises C API RuntimeError without warning
+        ps_bad = ps_new.copy()
+        ps_bad[0, 0] = 0.0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(RuntimeError, match=r"ps must be finite and strictly positive"):
+                model.set_basic_state(
+                    u=u_m25,
+                    v=v_new,
+                    T=T_new,
+                    ps=ps_bad,
+                    spectral_truncate=False,
+                    warn_subtruncation=True,
+                )
+
+        bs_after_bad_ps = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after_bad_ps[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 3. Diagnostic failure (e.g. C++ bad_alloc / RuntimeError) before commit preserves previous state/operator
+        def _fail_uv_to_vordiv(_u: np.ndarray, _v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            raise RuntimeError("OpenLBM C API error (code=-1): simulated diagnostic allocation failure")
+
+        monkeypatch.setattr(model, "uv_to_vordiv", _fail_uv_to_vordiv)
+        with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
+            model.set_basic_state(
+                u=u_m25,
+                v=v_new,
+                T=T_new,
+                ps=ps_new,
+                spectral_truncate=False,
+                warn_subtruncation=True,
+            )
+
+        bs_after_oom = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after_oom[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+
+
 
