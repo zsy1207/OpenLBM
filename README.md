@@ -176,6 +176,16 @@ with DryLBM.from_grib("/tmp/basic_state.grib2") as m_grib:
     assert m_grib.truncation == 21
 ```
 
+### Vertical Discretization, Legacy Files & GRIB2 Compatibility
+
+- **Fresh-model default change**: Newly constructed `DryLBM(...)` models (and the versioned C API `openlbm_default_config_v2` / `openlbm_create_v2`) default to `VerticalScheme.SIMMONS_BURRIDGE` (Simmons & Burridge 1981 Eq. 3.11) using the exact CCSR/NIES L20 half-level interfaces when `nlev == 20`. Pass `vertical_scheme=VerticalScheme.LEGACY_MIDPOINT` to reproduce v0.1 arithmetic-midpoint results. The v0.1 C ABI (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`) remains binary- and behavior-compatible with v0.1 legacy midpoint.
+- **NetCDF4 & xarray round-trips**: `model.to_netcdf()` and `model.to_xarray()` persist both `sigma_half` and `vertical_scheme`, so `DryLBM.from_netcdf()` and `DryLBM.from_xarray()` restore the exact vertical discretization automatically. Legacy v0.1 NetCDF files (or datasets without a `vertical_scheme` attribute) default to `VerticalScheme.LEGACY_MIDPOINT` on reload so existing files are not silently reinterpreted; pass `vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE` explicitly to migrate them.
+- **GRIB2 export & explicit import**: GRIB2 stores full-level `sigma` values only (not `vertical_scheme` or `sigma_half`). `model.to_grib()` emits a `UserWarning` when exporting models with `VerticalScheme.SIMMONS_BURRIDGE` or non-midpoint `sigma_half` interfaces, and `DryLBM.from_grib()` defaults to `VerticalScheme.LEGACY_MIDPOINT` with arithmetic-midpoint interfaces. Pass `vertical_scheme=...` (and `sigma_half=...` for custom interfaces) explicitly to `DryLBM.from_grib()`, or use NetCDF4 / xarray for lossless vertical-grid round-trips.
+- **C ABI & migration decision**:
+  - **v0.1 (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`)** is frozen at its 128-byte LP64 layout and v0.1 semantics (legacy midpoint vertical discretization, linear grids allowed) so existing C/C++ consumers compiled against v0.1 headers continue to work without recompilation or silent physics changes.
+  - **v2 (`OpenLBMConfigV2`, `openlbm_default_config_v2`, `openlbm_create_v2`, `OPENLBM_CONFIG_V2_ABI_VERSION == 2`)** uses a single unified, prefix-sized, append-only layout coordinated across vertical discretization (`sigma_half`, `vertical_scheme`) and grid validation (`allow_aliased_grid`). Callers pass `sizeof(*cfg)` to `openlbm_default_config_v2`; omitted trailing fields take their V2 defaults, and future fields may only be appended at the end with `0` as default (unknown non-zero trailing bytes are rejected). New C/C++ callers should migrate to `openlbm_default_config_v2` / `openlbm_create_v2`.
+  - **Python loader feature detection**: `OpenLBMLib` feature-detects `openlbm_default_config_v2`, `openlbm_create_v2`, and `openlbm_get_vertical_grid` at load time (`has_config_v2`, `has_vertical_grid`). Against an older v0.1 shared library, `DryLBM(..., vertical_scheme=VerticalScheme.LEGACY_MIDPOINT)` falls back cleanly to `openlbm_create`, while V2-only requests (`VerticalScheme.SIMMONS_BURRIDGE` or custom `sigma_half`) raise an explicit `RuntimeError`.
+
 ## Command-Line Interface
 
 ```bash
