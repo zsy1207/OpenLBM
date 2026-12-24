@@ -199,6 +199,22 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 openlbm convert response.nc response.grib2
 ```
 
+## C ABI, C++ API & Versioning Policy
+
+- **Supported binary-compatible interfaces**: The Python `openlbm` API, the `openlbm` CLI, and the C ABI in [`cpp/include/openlbm/c_api.hpp`](cpp/include/openlbm/c_api.hpp) (which exposes only opaque `OpenLBMHandle*` pointers and plain C structs) are the supported binary-compatible interfaces.
+- **Direct C++ headers (`cpp/include/openlbm/*.hpp` other than `c_api.hpp`)**: Public C++ struct layouts (such as `openlbm::Grid`, `openlbm::BasicState`, `openlbm::Config`, `openlbm::State`, and `openlbm::LinearOperator`) do **not** guarantee cross-release C++ ABI stability during `0.x` development, and `libopenlbm` is not SONAME/SOVERSION-versioned for C++ struct layouts.
+- **Consumer rebuild & versioning policy**:
+  - Downstream C++ consumers that include `openlbm/*.hpp` headers directly **must recompile** against the matching release's headers whenever upgrading `libopenlbm` (do not drop-in replace `libopenlbm.so` or `openlbm.dll` beneath a binary compiled against earlier headers).
+  - Under pre-1.0 Semantic Versioning (`0.MINOR.PATCH`), breaking C++ source or ABI changes require at least a **minor version bump** (e.g., `0.1.x` → `0.2.0`) when released. Downstream C++ consumers should pin to matching `0.MINOR.*` headers and rebuild on minor/major upgrades, or link against the opaque C ABI in `c_api.hpp` for binary stability.
+- **C++ breaking changes since `0.1.0`**:
+  - Removed six unread public `std::vector` members from `openlbm::Grid` (`inv_cos2`, `bot_to_top`, `user_to_tb`, `mode_m`, `mode_n`) and `openlbm::BasicState` (`dT0_dsig`). Because this removes public members and alters struct sizes and field offsets, it is both a **C++ source break** and a **C++ ABI break** requiring downstream C++ consumers to recompile against the updated headers. The C ABI (`c_api.hpp`) and Python API are unaffected.
+  - Migration equivalents for any downstream C++ code that referenced these fields:
+    - `grid.inv_cos2[j]` → `1.0 / (1.0 - grid.mu[j] * grid.mu[j])` (or `1.0 / (grid.coslat[j] * grid.coslat[j])`)
+    - `grid.bot_to_top[p]` → `grid.top_to_bot[grid.nlev - 1 - p]`
+    - `grid.user_to_tb[k]` → `grid.sigma_descending ? (grid.nlev - 1 - k) : k`
+    - `grid.mode_m` / `grid.mode_n` → iterate `m = 0..grid.T`, `n = m..grid.T` with index `grid.complex_idx(m, n)` (or `grid.m_complex_offset[m] + (n - m)`)
+    - `basic_state.dT0_dsig` → previously always zero-initialized and never populated or read.
+
 ## Running Tests & Benchmarks
 
 ```bash

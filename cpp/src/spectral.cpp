@@ -112,8 +112,12 @@ void SpectralTransform::init_scratch(ThreadScratch& sc) const {
     sc.sB_im.assign(m_nh, 0.0);
     sc.aB_re.assign(m_nh, 0.0);
     sc.aB_im.assign(m_nh, 0.0);
-    sc.tmp_re.assign(static_cast<std::size_t>(nlon_), 0.0);
-    sc.tmp_im.assign(static_cast<std::size_t>(nlon_), 0.0);
+    const std::size_t fft_buf_sz =
+        static_cast<std::size_t>(nlon_) * static_cast<std::size_t>(kFftBatch);
+    sc.fft_buf0_re.assign(fft_buf_sz, 0.0);
+    sc.fft_buf0_im.assign(fft_buf_sz, 0.0);
+    sc.fft_buf1_re.assign(fft_buf_sz, 0.0);
+    sc.fft_buf1_im.assign(fft_buf_sz, 0.0);
     sc.g_sym.assign(static_cast<std::size_t>(nh_), 0.0);
     sc.g_asym.assign(static_cast<std::size_t>(nh_), 0.0);
 }
@@ -151,30 +155,56 @@ SpectralTransform::SpectralTransform(const Grid& grid)
       nlat_(grid.nlat),
       nh_(grid.nlat / 2),
       nlon_(grid.nlon) {
-    if (nlon_ <= 0 || !std::has_single_bit(static_cast<unsigned int>(nlon_))) {
-        throw std::invalid_argument("nlon must be a positive power of 2");
+    if (nlon_ < 4 || !std::has_single_bit(static_cast<unsigned int>(nlon_))) {
+        throw std::invalid_argument("nlon must be a power of 2 >= 4");
     }
-    const int log2_nlon = std::countr_zero(static_cast<unsigned int>(nlon_));
 
-    // Bit-reversal and twiddle tables for radix-2 Cooley-Tukey FFT
-    bitrev_.resize(static_cast<std::size_t>(nlon_));
-    for (int i = 0; i < nlon_; ++i) {
-        int rev = 0;
-        int x = i;
-        for (int b = 0; b < log2_nlon; ++b) {
-            rev = (rev << 1) | (x & 1);
-            x >>= 1;
+    // Stage-packed unit-stride twiddle tables for Stockham mixed radix-4 / radix-2 FFT.
+    // Stage s=1 (radix-4) is twiddle-free (all twiddles are 1).
+    // Each subsequent radix-4 stage s >= 4 (4*s <= nlon) packs 3*s twiddles contiguously:
+    //   [W_{4s}^k, W_{4s}^{2k}, W_{4s}^{3k}] for k = 0..s-1.
+    // For odd log2(nlon), a final radix-2 stage (s = nlon/2) appends s twiddles W_N^k.
+    std::size_t total_tw = 0;
+    int s_tw = 4;
+    while (s_tw * 4 <= nlon_) {
+        total_tw += static_cast<std::size_t>(3 * s_tw);
+        s_tw *= 4;
+    }
+    if (s_tw < nlon_) {
+        total_tw += static_cast<std::size_t>(s_tw);
+    }
+    stage_tw_re_.resize(total_tw);
+    stage_tw_im_.resize(total_tw);
+
+    std::size_t tw_pos = 0;
+    int s = 4;
+    while (s * 4 <= nlon_) {
+        const double inv_4s = -2.0 * std::numbers::pi / static_cast<double>(4 * s);
+        for (int k = 0; k < s; ++k) {
+            const double ang1 = inv_4s * static_cast<double>(k);
+            const double ang2 = inv_4s * static_cast<double>(2 * k);
+            const double ang3 = inv_4s * static_cast<double>(3 * k);
+            stage_tw_re_[tw_pos] = std::cos(ang1);
+            stage_tw_im_[tw_pos] = std::sin(ang1);
+            ++tw_pos;
+            stage_tw_re_[tw_pos] = std::cos(ang2);
+            stage_tw_im_[tw_pos] = std::sin(ang2);
+            ++tw_pos;
+            stage_tw_re_[tw_pos] = std::cos(ang3);
+            stage_tw_im_[tw_pos] = std::sin(ang3);
+            ++tw_pos;
         }
-        bitrev_[static_cast<std::size_t>(i)] = rev;
+        s *= 4;
     }
-
-    const int half_lon = nlon_ / 2;
-    twiddle_re_.resize(static_cast<std::size_t>(half_lon));
-    twiddle_im_.resize(static_cast<std::size_t>(half_lon));
-    for (int k = 0; k < half_lon; ++k) {
-        const double ang = -2.0 * std::numbers::pi * static_cast<double>(k) / static_cast<double>(nlon_);
-        twiddle_re_[static_cast<std::size_t>(k)] = std::cos(ang);
-        twiddle_im_[static_cast<std::size_t>(k)] = std::sin(ang);
+    if (s < nlon_) {
+        // Final radix-2 stage with s = nlon / 2
+        const double inv_n = -2.0 * std::numbers::pi / static_cast<double>(nlon_);
+        for (int k = 0; k < s; ++k) {
+            const double ang = inv_n * static_cast<double>(k);
+            stage_tw_re_[tw_pos] = std::cos(ang);
+            stage_tw_im_[tw_pos] = std::sin(ang);
+            ++tw_pos;
+        }
     }
 
     // NH quadrature weights & geometric factors (jh = 0..nh-1 -> jn = nlat - 1 - jh)
@@ -285,79 +315,173 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     }
 }
 
-template <bool Inverse>
-void SpectralTransform::fft_radix2_butterflies(
-    double* __restrict__ tmp_re,
-    double* __restrict__ tmp_im
+template <bool Inverse, int B>
+void SpectralTransform::fft_stockham_from_s4(
+    double* __restrict__ in_re,
+    double* __restrict__ in_im,
+    double* __restrict__ alt_re,
+    double* __restrict__ alt_im,
+    double*& out_re,
+    double*& out_im
 ) const noexcept {
     const int N = nlon_;
-    const double* __restrict__ tw_re = twiddle_re_.data();
-    const double* __restrict__ tw_im = twiddle_im_.data();
-    for (int len = 2; len <= N; len <<= 1) {
-        const int half = len >> 1;
-        const int step = N / len;
-        for (int i = 0; i < N; i += len) {
-            for (int j = 0; j < half; ++j) {
-                const int tw = j * step;
-                const double wr = tw_re[tw];
-                double wi;
-                if constexpr (Inverse) {
-                    wi = -tw_im[tw];
-                } else {
-                    wi = tw_im[tw];
+    const std::size_t q_stride4 = static_cast<std::size_t>(N >> 2) * static_cast<std::size_t>(B);
+    const std::size_t q_stride2 = static_cast<std::size_t>(N >> 1) * static_cast<std::size_t>(B);
+    const double* __restrict__ tw_r = stage_tw_re_.data();
+    const double* __restrict__ tw_i = stage_tw_im_.data();
+
+    double* __restrict__ src_re = in_re;
+    double* __restrict__ src_im = in_im;
+    double* __restrict__ dst_re = alt_re;
+    double* __restrict__ dst_im = alt_im;
+
+    int s = 4;
+    while (s * 4 <= N) {
+        const int q = N / (4 * s);
+        const std::size_t sB = static_cast<std::size_t>(s) * static_cast<std::size_t>(B);
+        const std::size_t s4B = 4U * sB;
+
+        for (int p = 0; p < q; ++p) {
+            const std::size_t in_p = static_cast<std::size_t>(p) * sB;
+            const std::size_t out_p = static_cast<std::size_t>(p) * s4B;
+
+            for (int k = 0; k < s; ++k) {
+                const double w1r = tw_r[3 * k + 0];
+                const double w2r = tw_r[3 * k + 1];
+                const double w3r = tw_r[3 * k + 2];
+                const double w1i = Inverse ? -tw_i[3 * k + 0] : tw_i[3 * k + 0];
+                const double w2i = Inverse ? -tw_i[3 * k + 1] : tw_i[3 * k + 1];
+                const double w3i = Inverse ? -tw_i[3 * k + 2] : tw_i[3 * k + 2];
+
+                const std::size_t kB = static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
+                const std::size_t i0 = in_p + kB;
+                const std::size_t i1 = i0 + q_stride4;
+                const std::size_t i2 = i1 + q_stride4;
+                const std::size_t i3 = i2 + q_stride4;
+
+                const std::size_t o0 = out_p + kB;
+                const std::size_t o1 = o0 + sB;
+                const std::size_t o2 = o1 + sB;
+                const std::size_t o3 = o2 + sB;
+
+                const double* __restrict__ s0r = src_re + i0;
+                const double* __restrict__ s0i = src_im + i0;
+                const double* __restrict__ s1r = src_re + i1;
+                const double* __restrict__ s1i = src_im + i1;
+                const double* __restrict__ s2r = src_re + i2;
+                const double* __restrict__ s2i = src_im + i2;
+                const double* __restrict__ s3r = src_re + i3;
+                const double* __restrict__ s3i = src_im + i3;
+
+                double* __restrict__ d0r = dst_re + o0;
+                double* __restrict__ d0i = dst_im + o0;
+                double* __restrict__ d1r = dst_re + o1;
+                double* __restrict__ d1i = dst_im + o1;
+                double* __restrict__ d2r = dst_re + o2;
+                double* __restrict__ d2i = dst_im + o2;
+                double* __restrict__ d3r = dst_re + o3;
+                double* __restrict__ d3i = dst_im + o3;
+
+                for (int b = 0; b < B; ++b) {
+                    const double b0r = s0r[b];
+                    const double b0i = s0i[b];
+
+                    const double a1r = s1r[b];
+                    const double a1i = s1i[b];
+                    const double b1r = a1r * w1r - a1i * w1i;
+                    const double b1i = a1r * w1i + a1i * w1r;
+
+                    const double a2r = s2r[b];
+                    const double a2i = s2i[b];
+                    const double b2r = a2r * w2r - a2i * w2i;
+                    const double b2i = a2r * w2i + a2i * w2r;
+
+                    const double a3r = s3r[b];
+                    const double a3i = s3i[b];
+                    const double b3r = a3r * w3r - a3i * w3i;
+                    const double b3i = a3r * w3i + a3i * w3r;
+
+                    const double t0r = b0r + b2r;
+                    const double t0i = b0i + b2i;
+                    const double t1r = b0r - b2r;
+                    const double t1i = b0i - b2i;
+                    const double t2r = b1r + b3r;
+                    const double t2i = b1i + b3i;
+                    const double t3r = b1r - b3r;
+                    const double t3i = b1i - b3i;
+
+                    d0r[b] = t0r + t2r;
+                    d0i[b] = t0i + t2i;
+                    d2r[b] = t0r - t2r;
+                    d2i[b] = t0i - t2i;
+                    if constexpr (Inverse) {
+                        d1r[b] = t1r - t3i;
+                        d1i[b] = t1i + t3r;
+                        d3r[b] = t1r + t3i;
+                        d3i[b] = t1i - t3r;
+                    } else {
+                        d1r[b] = t1r + t3i;
+                        d1i[b] = t1i - t3r;
+                        d3r[b] = t1r - t3i;
+                        d3i[b] = t1i + t3r;
+                    }
                 }
-                const int u = i + j;
-                const int v = u + half;
-                const double vr = tmp_re[v] * wr - tmp_im[v] * wi;
-                const double vi = tmp_re[v] * wi + tmp_im[v] * wr;
-                tmp_re[v] = tmp_re[u] - vr;
-                tmp_im[v] = tmp_im[u] - vi;
-                tmp_re[u] += vr;
-                tmp_im[u] += vi;
             }
         }
+
+        tw_r += 3 * s;
+        tw_i += 3 * s;
+        std::swap(src_re, dst_re);
+        std::swap(src_im, dst_im);
+        s *= 4;
     }
+
+    if (s < N) {
+        // Final radix-2 stage (s = N / 2, q = 1)
+        const std::size_t sB = static_cast<std::size_t>(s) * static_cast<std::size_t>(B);
+        for (int k = 0; k < s; ++k) {
+            const double wr = tw_r[k];
+            const double wi = Inverse ? -tw_i[k] : tw_i[k];
+
+            const std::size_t kB = static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
+            const double* __restrict__ s0r = src_re + kB;
+            const double* __restrict__ s0i = src_im + kB;
+            const double* __restrict__ s1r = src_re + kB + q_stride2;
+            const double* __restrict__ s1i = src_im + kB + q_stride2;
+
+            double* __restrict__ d0r = dst_re + kB;
+            double* __restrict__ d0i = dst_im + kB;
+            double* __restrict__ d1r = dst_re + kB + sB;
+            double* __restrict__ d1i = dst_im + kB + sB;
+
+            for (int b = 0; b < B; ++b) {
+                const double a0r = s0r[b];
+                const double a0i = s0i[b];
+                const double a1r = s1r[b];
+                const double a1i = s1i[b];
+                const double vr = a1r * wr - a1i * wi;
+                const double vi = a1r * wi + a1i * wr;
+                d0r[b] = a0r + vr;
+                d0i[b] = a0i + vi;
+                d1r[b] = a0r - vr;
+                d1i[b] = a0i - vi;
+            }
+        }
+        std::swap(src_re, dst_re);
+        std::swap(src_im, dst_im);
+    }
+
+    out_re = src_re;
+    out_im = src_im;
 }
 
-void SpectralTransform::fft_forward_pair(
-    const double* __restrict__ in_n,
-    const double* __restrict__ in_s,
-    double* __restrict__ tmp_re,
-    double* __restrict__ tmp_im
-) const noexcept {
-    const int N = nlon_;
-    const int* __restrict__ br = bitrev_.data();
-    for (int i = 0; i < N; ++i) {
-        const int r = br[i];
-        tmp_re[i] = in_n[r];
-        tmp_im[i] = in_s[r];
-    }
-    fft_radix2_butterflies<false>(tmp_re, tmp_im);
-}
-
-void SpectralTransform::fft_inverse_pair(
-    double* __restrict__ tmp_re,
-    double* __restrict__ tmp_im,
-    double* __restrict__ out_n,
-    double* __restrict__ out_s
-) const noexcept {
-    const int N = nlon_;
-    fft_radix2_butterflies<true>(tmp_re, tmp_im);
-
-    if (out_n) {
-        std::copy_n(tmp_re, static_cast<std::size_t>(N), out_n);
-    }
-    if (out_s) {
-        std::copy_n(tmp_im, static_cast<std::size_t>(N), out_s);
-    }
-}
-
-void SpectralTransform::fft_forward_row(
-    int jh,
-    double w,
+template <int B>
+void SpectralTransform::fft_forward_batch(
+    int jh0,
+    const double* __restrict__ weights,
+    double inv_n,
     const double* __restrict__ grid_in,
-    double* __restrict__ tr,
-    double* __restrict__ ti,
+    ThreadScratch& sc,
     double* __restrict__ s_re,
     double* __restrict__ s_im,
     double* __restrict__ a_re,
@@ -365,93 +489,308 @@ void SpectralTransform::fft_forward_row(
 ) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
-    const int jn = nlat_ - 1 - jh;
-    const int js = jh;
-    fft_forward_pair(
-        grid_in + static_cast<std::size_t>(jn) * N,
-        grid_in + static_cast<std::size_t>(js) * N,
-        tr,
-        ti
-    );
-    const double w05 = 0.5 * w;
+    const int q0 = N >> 2;
+    const int q2 = q0 * 2;
+    const int q3 = q0 * 3;
 
-    // m = 0 (real)
-    s_re[jh] = w * (tr[0] + ti[0]);
-    a_re[jh] = w * (tr[0] - ti[0]);
+    double* __restrict__ buf0_re = sc.fft_buf0_re.data();
+    double* __restrict__ buf0_im = sc.fft_buf0_im.data();
+    double* __restrict__ buf1_re = sc.fft_buf1_re.data();
+    double* __restrict__ buf1_im = sc.fft_buf1_im.data();
+
+    // Fused load + twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4)
+    for (int b = 0; b < B; ++b) {
+        const int jh = jh0 + b;
+        const int jn = nlat_ - 1 - jh;
+        const double* __restrict__ in_n = grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
+        const double* __restrict__ in_s = grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
+        for (int p = 0; p < q0; ++p) {
+            const double a0r = in_n[p];
+            const double a0i = in_s[p];
+            const double a1r = in_n[p + q0];
+            const double a1i = in_s[p + q0];
+            const double a2r = in_n[p + q2];
+            const double a2i = in_s[p + q2];
+            const double a3r = in_n[p + q3];
+            const double a3i = in_s[p + q3];
+
+            const double t0r = a0r + a2r;
+            const double t0i = a0i + a2i;
+            const double t1r = a0r - a2r;
+            const double t1i = a0i - a2i;
+            const double t2r = a1r + a3r;
+            const double t2i = a1i + a3i;
+            const double t3r = a1r - a3r;
+            const double t3i = a1i - a3i;
+
+            const std::size_t base =
+                static_cast<std::size_t>(p * 4) * static_cast<std::size_t>(B) + static_cast<std::size_t>(b);
+            buf0_re[base] = t0r + t2r;
+            buf0_im[base] = t0i + t2i;
+            buf0_re[base + B] = t1r + t3i;
+            buf0_im[base + B] = t1i - t3r;
+            buf0_re[base + 2 * B] = t0r - t2r;
+            buf0_im[base + 2 * B] = t0i - t2i;
+            buf0_re[base + 3 * B] = t1r - t3i;
+            buf0_im[base + 3 * B] = t1i + t3r;
+        }
+    }
+
+    double* out_re = nullptr;
+    double* out_im = nullptr;
+    fft_stockham_from_s4<false, B>(buf0_re, buf0_im, buf1_re, buf1_im, out_re, out_im);
+
+    double w05_batch[B];
+    for (int b = 0; b < B; ++b) {
+        const double w = weights[jh0 + b] * inv_n;
+        w05_batch[b] = 0.5 * w;
+        const double r0 = out_re[b];
+        const double i0 = out_im[b];
+        s_re[jh0 + b] = w * (r0 + i0);
+        a_re[jh0 + b] = w * (r0 - i0);
+    }
 
     for (int m = 1; m <= T_; ++m) {
-        const double a = tr[m];
-        const double b = ti[m];
-        const double c = tr[N - m];
-        const double d = ti[N - m];
-        const double ac = a + c;
-        const double bd = b + d;
-        const double b_d = b - d;
-        const double c_a = c - a;
-        const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-        s_re[off] = w05 * (ac + bd);
-        a_re[off] = w05 * (ac - bd);
-        s_im[off] = w05 * (b_d + c_a);
-        a_im[off] = w05 * (b_d - c_a);
+        const double* __restrict__ rp = out_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
+        const double* __restrict__ ip = out_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
+        const double* __restrict__ rn = out_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
+        const double* __restrict__ in = out_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
+        const std::size_t off = static_cast<std::size_t>(m) * static_cast<std::size_t>(nh) + static_cast<std::size_t>(jh0);
+
+        double* __restrict__ sr = s_re + off;
+        double* __restrict__ si = s_im + off;
+        double* __restrict__ ar = a_re + off;
+        double* __restrict__ ai = a_im + off;
+
+        for (int b = 0; b < B; ++b) {
+            const double w05 = w05_batch[b];
+            const double a = rp[b];
+            const double bi = ip[b];
+            const double c = rn[b];
+            const double d = in[b];
+            const double ac = a + c;
+            const double bd = bi + d;
+            const double b_d = bi - d;
+            const double c_a = c - a;
+            sr[b] = w05 * (ac + bd);
+            ar[b] = w05 * (ac - bd);
+            si[b] = w05 * (b_d + c_a);
+            ai[b] = w05 * (b_d - c_a);
+        }
     }
 }
 
-template <bool Scaled>
-void SpectralTransform::fft_inverse_row(
-    int jh,
-    double scale,
+void SpectralTransform::fft_forward_grid(
+    const double* __restrict__ grid_in,
+    const double* __restrict__ weights,
+    double inv_n,
+    ThreadScratch& sc,
+    double* __restrict__ s_re,
+    double* __restrict__ s_im,
+    double* __restrict__ a_re,
+    double* __restrict__ a_im
+) const noexcept {
+    int jh = 0;
+    for (; jh + kFftBatch <= nh_; jh += kFftBatch) {
+        fft_forward_batch<kFftBatch>(jh, weights, inv_n, grid_in, sc, s_re, s_im, a_re, a_im);
+    }
+    int rem = nh_ - jh;
+    if constexpr (kFftBatch >= 8) {
+        if (rem >= 4) {
+            fft_forward_batch<4>(jh, weights, inv_n, grid_in, sc, s_re, s_im, a_re, a_im);
+            jh += 4;
+            rem -= 4;
+        }
+    }
+    if (rem >= 2) {
+        fft_forward_batch<2>(jh, weights, inv_n, grid_in, sc, s_re, s_im, a_re, a_im);
+        jh += 2;
+        rem -= 2;
+    }
+    if (rem == 1) {
+        fft_forward_batch<1>(jh, weights, inv_n, grid_in, sc, s_re, s_im, a_re, a_im);
+    }
+}
+
+template <bool Scaled, int B>
+void SpectralTransform::fft_inverse_batch(
+    int jh0,
+    [[maybe_unused]] const double* __restrict__ scale,
     const double* __restrict__ s_re,
     const double* __restrict__ s_im,
     const double* __restrict__ a_re,
     const double* __restrict__ a_im,
-    double* __restrict__ tr,
-    double* __restrict__ ti,
+    ThreadScratch& sc,
     double* __restrict__ grid_out
 ) const noexcept {
     const int N = nlon_;
     const int nh = nh_;
-    const int jn = nlat_ - 1 - jh;
-    const int js = jh;
-    const int* __restrict__ br = bitrev_.data();
+    double* __restrict__ buf0_re = sc.fft_buf0_re.data();
+    double* __restrict__ buf0_im = sc.fft_buf0_im.data();
+    double* __restrict__ buf1_re = sc.fft_buf1_re.data();
+    double* __restrict__ buf1_im = sc.fft_buf1_im.data();
 
-    std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
-    std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
-
-    if constexpr (Scaled) {
-        tr[br[0]] = scale * (s_re[jh] + a_re[jh]);
-        ti[br[0]] = scale * (s_re[jh] - a_re[jh]);
-    } else {
-        (void)scale;
-        tr[br[0]] = s_re[jh] + a_re[jh];
-        ti[br[0]] = s_re[jh] - a_re[jh];
+    // Pack natural-order active modes m = 0 and m = 1..T (conjugate pair at N - m)
+    for (int b = 0; b < B; ++b) {
+        const double sr0 = s_re[jh0 + b];
+        const double ar0 = a_re[jh0 + b];
+        if constexpr (Scaled) {
+            const double sc_b = scale[jh0 + b];
+            buf0_re[b] = sc_b * (sr0 + ar0);
+            buf0_im[b] = sc_b * (sr0 - ar0);
+        } else {
+            buf0_re[b] = sr0 + ar0;
+            buf0_im[b] = sr0 - ar0;
+        }
     }
 
     for (int m = 1; m <= T_; ++m) {
-        const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
-        double xnr = s_re[off] + a_re[off];
-        double xsr = s_re[off] - a_re[off];
-        double xni = s_im[off] + a_im[off];
-        double xsi = s_im[off] - a_im[off];
-        if constexpr (Scaled) {
-            xnr *= scale;
-            xsr *= scale;
-            xni *= scale;
-            xsi *= scale;
+        const std::size_t off = static_cast<std::size_t>(m) * static_cast<std::size_t>(nh) + static_cast<std::size_t>(jh0);
+        const double* __restrict__ sr = s_re + off;
+        const double* __restrict__ si = s_im + off;
+        const double* __restrict__ ar = a_re + off;
+        const double* __restrict__ ai = a_im + off;
+
+        double* __restrict__ rp = buf0_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
+        double* __restrict__ ip = buf0_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
+        double* __restrict__ rn = buf0_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
+        double* __restrict__ in = buf0_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
+
+        for (int b = 0; b < B; ++b) {
+            double xnr = sr[b] + ar[b];
+            double xsr = sr[b] - ar[b];
+            double xni = si[b] + ai[b];
+            double xsi = si[b] - ai[b];
+            if constexpr (Scaled) {
+                const double sc_b = scale[jh0 + b];
+                xnr *= sc_b;
+                xsr *= sc_b;
+                xni *= sc_b;
+                xsi *= sc_b;
+            }
+            rp[b] = xnr - xsi;
+            ip[b] = xni + xsr;
+            rn[b] = xnr + xsi;
+            in[b] = -xni + xsr;
         }
-        const int bp = br[m];
-        const int bn = br[N - m];
-        tr[bp] = xnr - xsi;
-        ti[bp] = xni + xsr;
-        tr[bn] = xnr + xsi;
-        ti[bn] = -xni + xsr;
     }
 
-    fft_inverse_pair(
-        tr,
-        ti,
-        grid_out + static_cast<std::size_t>(jn) * N,
-        grid_out + static_cast<std::size_t>(js) * N
-    );
+    // Zero only the inactive middle band m in [T + 1, N - T - 1]
+    const std::size_t zero_start = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(B);
+    const std::size_t zero_count = static_cast<std::size_t>(N - 2 * T_ - 1) * static_cast<std::size_t>(B);
+    std::fill_n(buf0_re + zero_start, zero_count, 0.0);
+    std::fill_n(buf0_im + zero_start, zero_count, 0.0);
+
+    // Twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4, Inverse = true)
+    const int q0 = N >> 2;
+    const std::size_t q_stride4 = static_cast<std::size_t>(q0) * static_cast<std::size_t>(B);
+    for (int p = 0; p < q0; ++p) {
+        const std::size_t i0 = static_cast<std::size_t>(p) * static_cast<std::size_t>(B);
+        const std::size_t i1 = i0 + q_stride4;
+        const std::size_t i2 = i1 + q_stride4;
+        const std::size_t i3 = i2 + q_stride4;
+
+        const std::size_t o0 = static_cast<std::size_t>(p * 4) * static_cast<std::size_t>(B);
+        const std::size_t o1 = o0 + static_cast<std::size_t>(B);
+        const std::size_t o2 = o1 + static_cast<std::size_t>(B);
+        const std::size_t o3 = o2 + static_cast<std::size_t>(B);
+
+        const double* __restrict__ s0r = buf0_re + i0;
+        const double* __restrict__ s0i = buf0_im + i0;
+        const double* __restrict__ s1r = buf0_re + i1;
+        const double* __restrict__ s1i = buf0_im + i1;
+        const double* __restrict__ s2r = buf0_re + i2;
+        const double* __restrict__ s2i = buf0_im + i2;
+        const double* __restrict__ s3r = buf0_re + i3;
+        const double* __restrict__ s3i = buf0_im + i3;
+
+        double* __restrict__ d0r = buf1_re + o0;
+        double* __restrict__ d0i = buf1_im + o0;
+        double* __restrict__ d1r = buf1_re + o1;
+        double* __restrict__ d1i = buf1_im + o1;
+        double* __restrict__ d2r = buf1_re + o2;
+        double* __restrict__ d2i = buf1_im + o2;
+        double* __restrict__ d3r = buf1_re + o3;
+        double* __restrict__ d3i = buf1_im + o3;
+
+        for (int b = 0; b < B; ++b) {
+            const double a0r = s0r[b];
+            const double a0i = s0i[b];
+            const double a1r = s1r[b];
+            const double a1i = s1i[b];
+            const double a2r = s2r[b];
+            const double a2i = s2i[b];
+            const double a3r = s3r[b];
+            const double a3i = s3i[b];
+
+            const double t0r = a0r + a2r;
+            const double t0i = a0i + a2i;
+            const double t1r = a0r - a2r;
+            const double t1i = a0i - a2i;
+            const double t2r = a1r + a3r;
+            const double t2i = a1i + a3i;
+            const double t3r = a1r - a3r;
+            const double t3i = a1i - a3i;
+
+            d0r[b] = t0r + t2r;
+            d0i[b] = t0i + t2i;
+            d1r[b] = t1r - t3i;
+            d1i[b] = t1i + t3r;
+            d2r[b] = t0r - t2r;
+            d2i[b] = t0i - t2i;
+            d3r[b] = t1r + t3i;
+            d3i[b] = t1i - t3r;
+        }
+    }
+
+    double* out_re = nullptr;
+    double* out_im = nullptr;
+    fft_stockham_from_s4<true, B>(buf1_re, buf1_im, buf0_re, buf0_im, out_re, out_im);
+
+    // Scatter transposed batch lanes to NH and SH grid rows
+    for (int b = 0; b < B; ++b) {
+        const int jh = jh0 + b;
+        const int jn = nlat_ - 1 - jh;
+        double* __restrict__ row_n = grid_out + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
+        double* __restrict__ row_s = grid_out + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
+        for (int k = 0; k < N; ++k) {
+            const std::size_t idx = static_cast<std::size_t>(k) * static_cast<std::size_t>(B) + static_cast<std::size_t>(b);
+            row_n[k] = out_re[idx];
+            row_s[k] = out_im[idx];
+        }
+    }
+}
+
+template <bool Scaled>
+void SpectralTransform::fft_inverse_grid(
+    const double* __restrict__ scale,
+    const double* __restrict__ s_re,
+    const double* __restrict__ s_im,
+    const double* __restrict__ a_re,
+    const double* __restrict__ a_im,
+    ThreadScratch& sc,
+    double* __restrict__ grid_out
+) const noexcept {
+    int jh = 0;
+    for (; jh + kFftBatch <= nh_; jh += kFftBatch) {
+        fft_inverse_batch<Scaled, kFftBatch>(jh, scale, s_re, s_im, a_re, a_im, sc, grid_out);
+    }
+    int rem = nh_ - jh;
+    if constexpr (kFftBatch >= 8) {
+        if (rem >= 4) {
+            fft_inverse_batch<Scaled, 4>(jh, scale, s_re, s_im, a_re, a_im, sc, grid_out);
+            jh += 4;
+            rem -= 4;
+        }
+    }
+    if (rem >= 2) {
+        fft_inverse_batch<Scaled, 2>(jh, scale, s_re, s_im, a_re, a_im, sc, grid_out);
+        jh += 2;
+        rem -= 2;
+    }
+    if (rem == 1) {
+        fft_inverse_batch<Scaled, 1>(jh, scale, s_re, s_im, a_re, a_im, sc, grid_out);
+    }
 }
 
 void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __restrict__ spec_out) const {
@@ -465,14 +804,9 @@ void SpectralTransform::g2s_2d(const double* __restrict__ grid_in, double* __res
     double* __restrict__ s_im = sc.sA_im.data();
     double* __restrict__ a_re = sc.aA_re.data();
     double* __restrict__ a_im = sc.aA_im.data();
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
 
-    // Paired NH+SH forward FFT -> directly populate weighted symmetric/antisymmetric arrays [m * nh + jh]
-    for (int jh = 0; jh < nh; ++jh) {
-        const double w = w_half_nh_[static_cast<std::size_t>(jh)] * inv_n;
-        fft_forward_row(jh, w, grid_in, tr, ti, s_re, s_im, a_re, a_im);
-    }
+    // Batched NH+SH forward FFT -> directly populate weighted symmetric/antisymmetric arrays [m * nh + jh]
+    fft_forward_grid(grid_in, w_half_nh_.data(), inv_n, sc, s_re, s_im, a_re, a_im);
 
     // Legendre integration (unit-stride over jh = 0..nh-1 for NEON SIMD)
     for (int m = 0; m <= T_; ++m) {
@@ -605,12 +939,7 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
         }
     }
 
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
-
-    for (int jh = 0; jh < nh; ++jh) {
-        fft_inverse_row<false>(jh, 1.0, s_re, s_im, a_re, a_im, tr, ti, grid_out);
-    }
+    fft_inverse_grid<false>(nullptr, s_re, s_im, a_re, a_im, sc, grid_out);
 }
 
 void SpectralTransform::g2s_3d(const double* grid_in, double* spec_out) const {
@@ -740,19 +1069,12 @@ void SpectralTransform::grad_2d(
         }
     }
 
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
+    if (df_dx) {
+        fft_inverse_grid<true>(inv_a_cos_nh_.data(), sx_re, sx_im, ax_re, ax_im, sc, df_dx);
+    }
 
-    for (int jh = 0; jh < nh; ++jh) {
-        const double fac = inv_a_cos_nh_[static_cast<std::size_t>(jh)];
-
-        if (df_dx) {
-            fft_inverse_row<true>(jh, fac, sx_re, sx_im, ax_re, ax_im, tr, ti, df_dx);
-        }
-
-        if (df_dy) {
-            fft_inverse_row<true>(jh, fac, sy_re, sy_im, ay_re, ay_im, tr, ti, df_dy);
-        }
+    if (df_dy) {
+        fft_inverse_grid<true>(inv_a_cos_nh_.data(), sy_re, sy_im, ay_re, ay_im, sc, df_dy);
     }
 }
 
@@ -886,16 +1208,9 @@ void SpectralTransform::vordiv_to_uv_2d(
         }
     }
 
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
-
-    for (int jh = 0; jh < nh; ++jh) {
-        const double fac = inv_a_cos_nh_[static_cast<std::size_t>(jh)];
-
-        // Inverse paired FFT for u and v
-        fft_inverse_row<true>(jh, fac, su_re, su_im, au_re, au_im, tr, ti, u_grid);
-        fft_inverse_row<true>(jh, fac, sv_re, sv_im, av_re, av_im, tr, ti, v_grid);
-    }
+    // Batched inverse FFT for u and v
+    fft_inverse_grid<true>(inv_a_cos_nh_.data(), su_re, su_im, au_re, au_im, sc, u_grid);
+    fft_inverse_grid<true>(inv_a_cos_nh_.data(), sv_re, sv_im, av_re, av_im, sc, v_grid);
 }
 
 void SpectralTransform::vordiv_to_uv_3d(
@@ -942,16 +1257,10 @@ void SpectralTransform::curl_div_2d(
     double* __restrict__ sB_im = sc.sB_im.data();
     double* __restrict__ aB_re = sc.aB_re.data();
     double* __restrict__ aB_im = sc.aB_im.data();
-    double* __restrict__ tr = sc.tmp_re.data();
-    double* __restrict__ ti = sc.tmp_im.data();
 
-    for (int jh = 0; jh < nh; ++jh) {
-        const double w = w_vec_nh_[static_cast<std::size_t>(jh)] * inv_n;
-
-        // Forward paired FFT for A and B
-        fft_forward_row(jh, w, A_grid, tr, ti, sA_re, sA_im, aA_re, aA_im);
-        fft_forward_row(jh, w, B_grid, tr, ti, sB_re, sB_im, aB_re, aB_im);
-    }
+    // Batched forward FFT for A and B
+    fft_forward_grid(A_grid, w_vec_nh_.data(), inv_n, sc, sA_re, sA_im, aA_re, aA_im);
+    fft_forward_grid(B_grid, w_vec_nh_.data(), inv_n, sc, sB_re, sB_im, aB_re, aB_im);
 
     auto run_quadrature = [&]<bool DoCurl, bool DoDiv>() {
         for (int m = 0; m <= T_; ++m) {
@@ -1095,7 +1404,7 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
     std::size_t bytes = sizeof(*this)
-        + vbytes(bitrev_) + vbytes(twiddle_re_) + vbytes(twiddle_im_)
+        + vbytes(stage_tw_re_) + vbytes(stage_tw_im_)
         + vbytes(even_offset_) + vbytes(odd_offset_) + vbytes(even_count_) + vbytes(odd_count_)
         + vbytes(P_even_) + vbytes(P_odd_) + vbytes(H_even_) + vbytes(H_odd_)
         + vbytes(w_half_nh_) + vbytes(w_vec_nh_) + vbytes(inv_a_cos_nh_);
@@ -1103,7 +1412,8 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         bytes += sizeof(ThreadScratch)
             + vbytes(sc.sA_re) + vbytes(sc.sA_im) + vbytes(sc.aA_re) + vbytes(sc.aA_im)
             + vbytes(sc.sB_re) + vbytes(sc.sB_im) + vbytes(sc.aB_re) + vbytes(sc.aB_im)
-            + vbytes(sc.tmp_re) + vbytes(sc.tmp_im)
+            + vbytes(sc.fft_buf0_re) + vbytes(sc.fft_buf0_im)
+            + vbytes(sc.fft_buf1_re) + vbytes(sc.fft_buf1_im)
             + vbytes(sc.g_sym) + vbytes(sc.g_asym);
     }
     return bytes;
