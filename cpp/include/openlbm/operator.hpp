@@ -191,6 +191,9 @@ private:
     void pack_basic_state();
     void build_gw_matrices();
     void build_coriolis_preconditioner();
+    cdouble precond_vor_diag(int m, int n, int k) const noexcept;
+    cdouble precond_div_diag(int m, int n, int k) const noexcept;
+    cdouble precond_temp_diag(int m, int n, int k) const noexcept;
     void ensure_imex_lu(double alpha) const;
     void swap_state(LinearOperator& other) noexcept;
 };
