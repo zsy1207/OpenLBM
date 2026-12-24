@@ -204,6 +204,9 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         return nullptr;
     }
     try {
+        (void)openlbm::validate_grid_dimensions(
+            cfg_in->truncation, cfg_in->nlat, cfg_in->nlon, cfg_in->nlev
+        );
         auto h = std::make_unique<OpenLBMHandle>();
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
         h->cfg.nlat = cfg_in->nlat;
@@ -219,15 +222,6 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         h->cfg.p_ref = cfg_in->p_ref;
         h->cfg.hdiff_order = cfg_in->hdiff_order;
         h->cfg.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
-        if (cfg_in->rayleigh_vor) {
-            h->cfg.rayleigh_vor.assign(cfg_in->rayleigh_vor, cfg_in->rayleigh_vor + cfg_in->nlev);
-        }
-        if (cfg_in->rayleigh_div) {
-            h->cfg.rayleigh_div.assign(cfg_in->rayleigh_div, cfg_in->rayleigh_div + cfg_in->nlev);
-        }
-        if (cfg_in->newtonian_T) {
-            h->cfg.newtonian_T.assign(cfg_in->newtonian_T, cfg_in->newtonian_T + cfg_in->nlev);
-        }
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
 
@@ -250,6 +244,19 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
             h->cfg.cp,
             h->cfg.p_ref
         );
+        if (cfg_in->sigma) {
+            h->cfg.sigma = h->grid.sigma;
+            h->cfg.populate_default_damping();
+        }
+        if (cfg_in->rayleigh_vor) {
+            h->cfg.rayleigh_vor.assign(cfg_in->rayleigh_vor, cfg_in->rayleigh_vor + h->grid.nlev);
+        }
+        if (cfg_in->rayleigh_div) {
+            h->cfg.rayleigh_div.assign(cfg_in->rayleigh_div, cfg_in->rayleigh_div + h->grid.nlev);
+        }
+        if (cfg_in->newtonian_T) {
+            h->cfg.newtonian_T.assign(cfg_in->newtonian_T, cfg_in->newtonian_T + h->grid.nlev);
+        }
         h->spec = std::make_unique<openlbm::SpectralTransform>(h->grid);
         h->bs.allocate(h->grid);
         h->op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
@@ -523,14 +530,14 @@ int openlbm_state_grid_to_spec(
     const auto& g = h->grid;
     const std::size_t nm = static_cast<std::size_t>(g.nmodes);
     const std::size_t K = static_cast<std::size_t>(g.nlev);
-    std::fill(state_spec, state_spec + g.state_size, 0.0);
+    std::fill(state_spec, state_spec + static_cast<std::size_t>(g.state_size), 0.0);
 
     if (vor) h->spec->g2s_3d(vor, state_spec);
     if (div) h->spec->g2s_3d(div, state_spec + K * nm);
     if (T) h->spec->g2s_3d(T, state_spec + 2 * K * nm);
     if (ps_or_pi) {
         if (ps_is_pa) {
-            const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+            const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
             std::vector<double> pi_grid(n2d);
             for (std::size_t i = 0; i < n2d; ++i) {
                 const double ps_bar = h->bs.ps[i];
@@ -572,7 +579,7 @@ int openlbm_state_spec_to_grid(
 
     if (u || v) {
         std::vector<double> u_tmp, v_tmp;
-        const std::size_t n3d = K * static_cast<std::size_t>(g.nlat) * g.nlon;
+        const std::size_t n3d = K * static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
         if (!u) u_tmp.resize(n3d);
         if (!v) v_tmp.resize(n3d);
         h->spec->vordiv_to_uv_3d(s_vor, s_div, u ? u : u_tmp.data(), v ? v : v_tmp.data());
@@ -581,7 +588,7 @@ int openlbm_state_spec_to_grid(
     if (div) h->spec->s2g_3d(s_div, div);
     if (T) h->spec->s2g_3d(s_T, T);
     if (ps) {
-        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * g.nlon;
+        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
         h->spec->s2g_2d(s_pi, ps);
         for (std::size_t i = 0; i < n2d; ++i) {
             ps[i] *= h->bs.ps[i];
