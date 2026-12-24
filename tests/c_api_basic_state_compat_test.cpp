@@ -187,8 +187,8 @@ int main() {
         CHECK(openlbm_apply_operator(h_t1, x_spec.data(), y_after.data()) == 0);
         CHECK(y_after == y_before);
 
-        // 7. Subnormal positive ps whose area-weighted mean ps0 underflows to 0 must fail
-        //    without mutating prior basic-state arrays or operator (grid and rest paths).
+        // 7. Subnormal positive grid ps (uniform or nonuniform) whose area-weighted mean ps0
+        //    underflows to 0 must fail without mutating prior basic-state arrays or operator.
         const double tiny_subnormal = std::numeric_limits<double>::denorm_min();
         std::vector<double> ps_tiny(n2d_t1, tiny_subnormal);
         CHECK(
@@ -196,7 +196,15 @@ int main() {
                 h_t1, u_init.data(), v_init.data(), T_init.data(), ps_tiny.data(), 0
             ) == -1
         );
-        CHECK(openlbm_set_basic_state_rest(h_t1, nullptr, tiny_subnormal) == -1);
+        std::vector<double> ps_tiny_nonuniform(n2d_t1, tiny_subnormal);
+        for (std::size_t i = 0; i < n2d_t1; i += 2) {
+            ps_tiny_nonuniform[i] = 2.0 * tiny_subnormal;
+        }
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_tiny_nonuniform.data(), 0
+            ) == -1
+        );
         CHECK(
             openlbm_get_basic_state_grid(
                 h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
@@ -208,6 +216,55 @@ int main() {
         CHECK(ps_after == ps_init);
         CHECK(openlbm_apply_operator(h_t1, x_spec.data(), y_after.data()) == 0);
         CHECK(y_after == y_before);
+
+        // 8. Resting-state path assigns the exact finite positive uniform ps0 directly
+        //    (without weighted-grid mean underflow), and all resting getters/operators remain finite.
+        CHECK(openlbm_set_basic_state_rest(h_t1, nullptr, tiny_subnormal) == 0);
+        CHECK(
+            openlbm_get_basic_state_grid(
+                h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
+            ) == 0
+        );
+        bool rest_fields_ok = true;
+        for (std::size_t i = 0; i < n3d_t1; ++i) {
+            if (u_after[i] != 0.0 || v_after[i] != 0.0 || !std::isfinite(T_after[i])) {
+                rest_fields_ok = false;
+                break;
+            }
+        }
+        for (std::size_t i = 0; i < n2d_t1; ++i) {
+            if (!std::isfinite(ps_after[i]) || ps_after[i] != tiny_subnormal) {
+                rest_fields_ok = false;
+                break;
+            }
+        }
+        CHECK(rest_fields_ok);
+
+        std::vector<double> y_rest(ss_t1, 0.0);
+        CHECK(openlbm_apply_operator(h_t1, x_spec.data(), y_rest.data()) == 0);
+        bool y_rest_finite = true;
+        for (double val : y_rest) {
+            if (!std::isfinite(val)) {
+                y_rest_finite = false;
+                break;
+            }
+        }
+        CHECK(y_rest_finite);
+
+        std::vector<double> ps_pert(n2d_t1, 0.0);
+        CHECK(
+            openlbm_state_spec_to_grid(
+                h_t1, x_spec.data(), nullptr, nullptr, nullptr, nullptr, nullptr, ps_pert.data()
+            ) == 0
+        );
+        bool ps_pert_finite = true;
+        for (double val : ps_pert) {
+            if (!std::isfinite(val)) {
+                ps_pert_finite = false;
+                break;
+            }
+        }
+        CHECK(ps_pert_finite);
 
         openlbm_destroy(h_t1);
     }

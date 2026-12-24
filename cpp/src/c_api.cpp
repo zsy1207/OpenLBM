@@ -131,14 +131,7 @@ void compute_basic_state_diagnostics(
     bool truncate_spectral = false
 ) {
     if (bs.is_rest) {
-        double ps_sum = 0.0;
-        for (int j = 0; j < g.nlat; ++j) {
-            const double w = g.weights[j] / (2.0 * g.nlon);
-            for (int i = 0; i < g.nlon; ++i) {
-                ps_sum += w * bs.ps0;
-            }
-        }
-        if (!std::isfinite(bs.ps0) || bs.ps0 <= 0.0 || !std::isfinite(ps_sum) || ps_sum <= 0.0) {
+        if (!std::isfinite(bs.ps0) || bs.ps0 <= 0.0) {
             throw std::invalid_argument(
                 "set_basic_state_rest: derived ps0 must be finite and strictly positive"
             );

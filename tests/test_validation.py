@@ -270,17 +270,24 @@ def test_set_basic_state_derived_ps0_underflow_rejected_without_mutation() -> No
         x_spec = np.linspace(-1e-5, 1e-5, model.state_size, dtype=np.float64)
         y_before = model.apply_operator(x_spec)
 
-        # Raw grid path: ps is strictly positive, but w * ps underflows to 0 -> derived ps0 == 0.
+        # Raw grid path (uniform and nonuniform): ps is strictly positive, but w * ps underflows to 0 -> derived ps0 == 0.
         tiny_ps = np.full((model.nlat, model.nlon), tiny_subnormal, dtype=np.float64)
         with pytest.raises(RuntimeError, match="derived ps0 must be finite and strictly positive"):
             model.set_basic_state(ps=tiny_ps, spectral_truncate=False)
         _assert_basic_state_unchanged(model, before)
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
+        tiny_ps_nonuniform = tiny_ps.copy()
+        tiny_ps_nonuniform[:, ::2] = 2.0 * tiny_subnormal
+        with pytest.raises(RuntimeError, match="derived ps0 must be finite and strictly positive"):
+            model.set_basic_state(ps=tiny_ps_nonuniform, spectral_truncate=False)
+        _assert_basic_state_unchanged(model, before)
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
         # Direct C ABI openlbm_set_basic_state_grid_ex must also reject without mutating state.
         lib, handle = model._lib, model._require_handle()
         double_ptr = ctypes.POINTER(ctypes.c_double)
-        ps_c = np.ascontiguousarray(tiny_ps, dtype=np.float64)
+        ps_c = np.ascontiguousarray(tiny_ps_nonuniform, dtype=np.float64)
         rc = lib.openlbm_set_basic_state_grid_ex(
             handle, None, None, None, ps_c.ctypes.data_as(double_ptr), 0
         )
@@ -291,11 +298,24 @@ def test_set_basic_state_derived_ps0_underflow_rejected_without_mutation() -> No
         _assert_basic_state_unchanged(model, before)
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
-        # Resting-state path: ps0 is strictly positive, but w * ps0 underflows to 0.
-        with pytest.raises(RuntimeError, match="derived ps0 must be finite and strictly positive"):
-            model.set_basic_state_rest(ps0=float(tiny_subnormal))
-        _assert_basic_state_unchanged(model, before)
-        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+        # Resting-state path assigns the exact finite positive uniform ps0 directly
+        # without weighted-grid mean underflow; all resting getters and operators stay finite.
+        model.set_basic_state_rest(ps0=float(tiny_subnormal))
+        rest_bs = model.get_basic_state()
+        assert np.all(rest_bs["u"] == 0.0)
+        assert np.all(rest_bs["v"] == 0.0)
+        assert np.all(np.isfinite(rest_bs["T"]))
+        assert np.all(np.isfinite(rest_bs["ps"]))
+        np.testing.assert_array_equal(rest_bs["ps"], tiny_ps)
+
+        y_rest = model.apply_operator(x_spec)
+        assert np.all(np.isfinite(y_rest))
+        grid_pert = model.state_spec_to_grid(x_spec)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            assert np.all(np.isfinite(grid_pert[key]))
+
+        model.truncate_basic_state()
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], tiny_ps)
 
 
 @pytest.mark.parametrize("field", ["u", "v", "T"])
