@@ -80,7 +80,11 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 /** Destroy a dry-LBM handle and release all memory. */
 void openlbm_destroy(OpenLBMHandle* handle);
 
-/** Return last error message for this handle (empty string if none). */
+/**
+ * Return last error message for this handle (empty string if none).
+ * When handle is NULL, returns the thread-local error from the most recent
+ * failed openlbm_create() call on the calling thread, or "null handle" if none.
+ */
 const char* openlbm_last_error(const OpenLBMHandle* handle);
 
 /** Return library version string (e.g. "0.1.0"). */

@@ -2,25 +2,15 @@
 #include "openlbm/state.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 
 namespace openlbm {
 
 namespace {
-
-constexpr double kPi = 3.141592653589793238462643383279502884;
-
-bool is_power_of_two(int x) {
-    return x > 0 && (x & (x - 1)) == 0;
-}
-
-int next_power_of_two(int x) {
-    int p = 1;
-    while (p < x) p <<= 1;
-    return p;
-}
 
 // Compute Gauss-Legendre nodes mu in (-1, 1) (ascending south-to-north)
 // and weights summing to 2.0 to full IEEE-754 double precision.
@@ -31,7 +21,7 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     const int half = (n + 1) / 2;
     for (int i = 0; i < half; ++i) {
         // Initial guess (Bogaert / Golub-Welsch asymptotic formula)
-        double z = std::cos(kPi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
+        double z = std::cos(std::numbers::pi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
         double p1 = 0.0;
         double pp = 0.0;
         for (int iter = 0; iter < 50; ++iter) {
@@ -134,8 +124,13 @@ Grid Grid::create(
     if (nlev_in < 1) {
         throw std::invalid_argument("nlev must be >= 1");
     }
-    if (radius <= 0.0 || gravity <= 0.0 || r_gas <= 0.0 || cp <= 0.0 || p_ref <= 0.0) {
-        throw std::invalid_argument("physical constants must be positive");
+    const auto is_finite_pos = [](double v) noexcept { return std::isfinite(v) && v > 0.0; };
+    if (!is_finite_pos(radius) || !is_finite_pos(gravity) || !is_finite_pos(r_gas) ||
+        !is_finite_pos(cp) || !is_finite_pos(p_ref)) {
+        throw std::invalid_argument("physical constants must be finite and positive");
+    }
+    if (!std::isfinite(omega)) {
+        throw std::invalid_argument("omega must be finite");
     }
 
     Grid g;
@@ -150,7 +145,7 @@ Grid Grid::create(
     g.p_ref = p_ref;
 
     // Horizontal grid sizes (quadratic aliasing-free Gaussian grid defaults)
-    const int min_quad_nlon = next_power_of_two(3 * g.T + 1);
+    const int min_quad_nlon = static_cast<int>(std::bit_ceil(static_cast<unsigned int>(3 * g.T + 1)));
     int min_quad_nlat = (3 * g.T + 2) / 2;
     if ((min_quad_nlat % 2) != 0) {
         ++min_quad_nlat;
@@ -160,12 +155,8 @@ Grid Grid::create(
         g.nlon = min_quad_nlon;
         if (g.nlon < 8) g.nlon = 8;
     } else {
-        if (!is_power_of_two(nlon_in) || nlon_in < 2 * g.T + 2) {
-            throw std::invalid_argument(
-                "nlon must be a power of 2 and >= 2*T + 2 (minimum quadratic grid for T" +
-                std::to_string(g.T) + ": nlat >= " + std::to_string(min_quad_nlat) +
-                ", nlon >= " + std::to_string(min_quad_nlon) + ")"
-            );
+        if (!std::has_single_bit(static_cast<unsigned int>(nlon_in)) || nlon_in < 2 * g.T + 2) {
+            throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
         }
         g.nlon = nlon_in;
     }
@@ -177,11 +168,7 @@ Grid Grid::create(
         }
     } else {
         if (nlat_in < g.T + 1 || (nlat_in % 2) != 0) {
-            throw std::invalid_argument(
-                "nlat must be even and >= T + 1 (minimum quadratic grid for T" +
-                std::to_string(g.T) + ": nlat >= " + std::to_string(min_quad_nlat) +
-                ", nlon >= " + std::to_string(min_quad_nlon) + ")"
-            );
+            throw std::invalid_argument("nlat must be even and >= T + 1");
         }
         g.nlat = nlat_in;
     }
@@ -271,7 +258,7 @@ Grid Grid::create(
         g.coslat[ju] = std::sqrt(c2);
         g.inv_cos2[ju] = 1.0 / c2;
         g.lat_rad[ju] = std::asin(m);
-        g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / kPi);
+        g.lat_deg[ju] = g.lat_rad[ju] * (180.0 / std::numbers::pi);
         g.coriolis[ju] = 2.0 * g.omega * m;
     }
 
@@ -279,7 +266,7 @@ Grid Grid::create(
     g.lon_deg.resize(static_cast<std::size_t>(g.nlon));
     for (int i = 0; i < g.nlon; ++i) {
         const std::size_t iu = static_cast<std::size_t>(i);
-        g.lon_rad[iu] = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(g.nlon);
+        g.lon_rad[iu] = (2.0 * std::numbers::pi * static_cast<double>(i)) / static_cast<double>(g.nlon);
         g.lon_deg[iu] = (360.0 * static_cast<double>(i)) / static_cast<double>(g.nlon);
     }
 
