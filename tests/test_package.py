@@ -300,6 +300,55 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
         assert np.all(np.isfinite(out_data["fields"][var]))
 
 
+def test_cli_integrate_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and dispatches NetCDF4 and GRIB2 output."""
+    import shutil
+    import subprocess
+    from conftest import make_gill_heating
+    from openlbm.io import read_grib, read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_t10l5.nc"
+        out_nc = tmp_io_dir / "integrated_t10l5.nc"
+        out_grib = tmp_io_dir / "integrated_t10l5.grib2"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    for out_path, reader in ((out_nc, read_netcdf), (out_grib, read_grib)):
+        proc = subprocess.run(
+            [
+                cli,
+                "integrate",
+                "-T",
+                "10",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                "--scheme",
+                "semi_implicit",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
+        assert "Integrated T10L5 (semi_implicit" in proc.stdout
+        assert out_path.exists() and out_path.stat().st_size > 0
+        out_data = reader(out_path)
+        for var in ("u", "v", "T", "ps"):
+            assert var in out_data["fields"]
+            assert np.all(np.isfinite(out_data["fields"][var]))
+
+
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     """Verify `openlbm solve` exit codes and stderr warnings on non-convergence and convergence."""
     import shutil
@@ -422,7 +471,6 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     assert conv_nc.exists() and conv_nc.stat().st_size > 0
 
 
-
 @pytest.mark.parametrize(
     ("kwargs", "exc_type", "expected_error"),
     [
@@ -531,4 +579,3 @@ def test_creation_error_thread_local_isolation() -> None:
     assert not errors, f"worker thread failed: {errors}"
     assert results["t1"] == b"truncation must be in [1, 4096]"
     assert results["t2"] == b"nlat must be even and >= T + 1"
-
