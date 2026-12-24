@@ -141,6 +141,12 @@ class OpenLBMLib:
         lib.openlbm_memory_bytes.argtypes = [c_vp]
         lib.openlbm_memory_bytes.restype = c_sz
 
+        lib.openlbm_set_precond_schur_max_m.argtypes = [c_vp, c_i]
+        lib.openlbm_set_precond_schur_max_m.restype = c_i
+
+        lib.openlbm_get_precond_schur_cutoff.argtypes = [c_vp]
+        lib.openlbm_get_precond_schur_cutoff.restype = c_i
+
         # Dimension & grid queries
         for fn in (
             "openlbm_get_truncation",

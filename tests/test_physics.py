@@ -752,3 +752,72 @@ int main() {
 
     run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False, timeout=60)
     assert run.returncode == 0, f"C++ concurrency test failed:\n{run.stdout}\n{run.stderr}"
+
+
+def test_above_budget_high_m_t37l20_fallback_and_explicit_schur() -> None:
+    """Above-budget T37L20 high-m strong-jet forcing converges via adaptive fallback and explicit full Schur."""
+    mib = 1024 * 1024
+
+    def _build_problem(model: DryLBM) -> tuple[np.ndarray, np.ndarray]:
+        lat = model.lat[:, None]
+        lon = np.deg2rad(model.lon[None, :])
+        sig = model.sigma[:, None, None]
+        u = 60.0 * np.sin(np.pi * sig) * np.exp(-0.5 * ((lat - 35.0) / 14.0) ** 2) * np.ones((1, 1, model.nlon))
+        Q = (2.0 / 86400.0) * np.sin(np.pi * sig) * np.exp(-0.5 * ((lat - 35.0) / 14.0) ** 2) * np.cos(15.0 * lon)
+        return u, Q
+
+    # 1. Adaptive default (precond_schur_max_m=-1): capped memory footprint + automatic full-Schur fallback
+    with DryLBM(truncation=37, nlev=20, num_threads=2) as model:
+        u, Q = _build_problem(model)
+        model.set_basic_state(u=u)
+        assert model.precond_schur_cutoff == 10
+        mem_before = model.memory_bytes
+        assert mem_before < 95 * mib, f"Expected capped T37L20 memory < 95 MiB, got {mem_before / mib:.2f} MiB"
+
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_adaptive, info_adaptive = model.solve_steady_spec(
+            f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES
+        )
+        assert info_adaptive.converged, f"T37L20 m=15 adaptive fallback did not converge: {info_adaptive}"
+        assert info_adaptive.rel_residual <= 1e-4, f"Reported residual too high: {info_adaptive.rel_residual:.3e}"
+        true_res_adaptive = float(
+            np.linalg.norm(model.apply_operator(x_adaptive) + f_spec) / np.linalg.norm(f_spec)
+        )
+        assert true_res_adaptive <= 1e-4, f"Independent residual too high: {true_res_adaptive:.3e}"
+
+        # Temporary fallback operator is released; handle memory stays capped
+        assert model.precond_schur_cutoff == 10
+        assert model.memory_bytes < 95 * mib
+
+        # Runtime reconfiguration via set_precond_schur_max_m(37) -> full Schur
+        model.set_precond_schur_max_m(37)
+        assert model.precond_schur_cutoff == 37
+        assert model.memory_bytes > mem_before
+        x_reconfig, info_reconfig = model.solve_steady_spec(
+            f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES
+        )
+        assert info_reconfig.converged, f"T37L20 m=15 reconfigured full Schur did not converge: {info_reconfig}"
+        true_res_reconfig = float(
+            np.linalg.norm(model.apply_operator(x_reconfig) + f_spec) / np.linalg.norm(f_spec)
+        )
+        assert true_res_reconfig <= 1e-4, f"Reconfigured independent residual too high: {true_res_reconfig:.3e}"
+
+    # 2. Explicit full Schur via DryLBM(..., precond_schur_max_m=37)
+    with DryLBM(truncation=37, nlev=20, num_threads=2, precond_schur_max_m=37) as model:
+        u, Q = _build_problem(model)
+        model.set_basic_state(u=u)
+        assert model.precond_schur_cutoff == 37
+
+        out = model.solve_steady(forcing_T=Q, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES)
+        info_full = out["info"]
+        assert info_full.converged, f"T37L20 m=15 explicit full Schur did not converge: {info_full}"
+        assert info_full.rel_residual <= 1e-4
+
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_full, info_full_spec = model.solve_steady_spec(
+            f_spec, tol=1e-4, max_iter=120, restart=30, solver=SolverType.GMRES
+        )
+        assert info_full_spec.converged
+        rel_diff = float(np.linalg.norm(x_full - x_adaptive) / np.linalg.norm(x_full))
+        assert rel_diff < 1e-4, f"Adaptive fallback and explicit full Schur diverged: rel_diff={rel_diff:.3e}"
+

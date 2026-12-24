@@ -75,6 +75,29 @@ public:
     /** Active Schur-complement wavenumber cutoff m_schur_ (0 for resting or pure Thomas). */
     int schur_cutoff() const noexcept { return m_schur_; }
 
+    /** Configured Schur-complement wavenumber cutoff (<0 adaptive, 0 pure Thomas, >0 explicit). */
+    int precond_schur_max_m() const noexcept { return cfg_.precond_schur_max_m; }
+
+    /**
+     * Update Schur-complement wavenumber cutoff (<0 adaptive, 0 pure Thomas, >0 explicit).
+     * If a basic state is already bound, rebuilds the preconditioner immediately.
+     */
+    void set_precond_schur_max_m(int max_m);
+
+    /**
+     * True when the adaptive default (< 0) capped m_schur_ below T for a non-resting basic state,
+     * indicating that a steady Krylov solver may safely fall back to full Schur on non-convergence.
+     */
+    bool is_adaptive_schur_capped() const noexcept {
+        return cfg_.precond_schur_max_m < 0 && use_zonal_adv_precond_ && m_schur_ < grid_.T;
+    }
+
+    /**
+     * Create a temporary full-Schur (m_schur = T) LinearOperator bound to the same basic state,
+     * without mutating this operator (preserving const thread-safety).
+     */
+    std::unique_ptr<LinearOperator> make_full_schur_clone() const;
+
     /** Approximate heap memory footprint in bytes. */
     std::size_t memory_bytes() const noexcept;
 

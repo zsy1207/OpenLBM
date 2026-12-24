@@ -2,7 +2,6 @@
 #define OPENLBM_C_API_HPP
 
 #include <stddef.h>
-#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -91,6 +90,18 @@ const char* openlbm_version(void);
 
 /** Return approximate heap memory footprint of the handle in bytes. */
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
+
+/**
+ * Configure the Schur-complement preconditioner wavenumber cutoff for non-resting basic states:
+ *   < 0 : adaptive (full Schur within memory budget, capped above budget with automatic fallback)
+ *   = 0 : pure block-tridiagonal Thomas preconditioner for all m
+ *   > 0 : explicit cutoff min(T, max_m) (set >= T for forced full Schur)
+ * If a basic state is already active, rebuilds the preconditioner immediately.
+ */
+int openlbm_set_precond_schur_max_m(OpenLBMHandle* handle, int max_m);
+
+/** Return the active Schur-complement wavenumber cutoff m_schur (0 for resting/Thomas, -1 on null). */
+int openlbm_get_precond_schur_cutoff(const OpenLBMHandle* handle);
 
 /* Grid and spectral dimension queries */
 int openlbm_get_truncation(const OpenLBMHandle* handle);

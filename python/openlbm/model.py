@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,73 @@ from .io import (
 )
 
 _DOUBLE_P = ctypes.POINTER(ctypes.c_double)
+
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+
+# Must stay in sync with openlbm::kMax* constants in cpp/include/openlbm/grid.hpp
+MAX_TRUNCATION = 4096
+MAX_NLEV = 4096
+MAX_NLAT = 16384
+MAX_NLON = 32768
+
+
+def _require_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    try:
+        return operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}") from exc
+
+
+def _validate_c_int(value: Any, name: str, *, min_value: int = _INT32_MIN, max_value: int = _INT32_MAX) -> int:
+    iv = _require_int(value, name)
+    if iv < min_value or iv > max_value:
+        raise ValueError(f"{name}={iv} is out of valid range [{min_value}, {max_value}]")
+    return iv
+
+
+def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tuple[int, int, int, int]:
+    t_val = _validate_c_int(truncation, "truncation", min_value=1, max_value=min(MAX_TRUNCATION, _INT32_MAX))
+    k_val = _validate_c_int(nlev, "nlev", min_value=1, max_value=min(MAX_NLEV, _INT32_MAX))
+    lat_val = _validate_c_int(nlat, "nlat", min_value=0, max_value=min(MAX_NLAT, _INT32_MAX))
+    lon_val = _validate_c_int(nlon, "nlon", min_value=0, max_value=min(MAX_NLON, _INT32_MAX))
+
+    if lon_val == 0:
+        min_nlon = 3 * t_val + 1
+        eff_nlon = max(8, 1 << (min_nlon - 1).bit_length())
+        if eff_nlon > MAX_NLON:
+            raise ValueError(f"computed nlon={eff_nlon} exceeds maximum allowed nlon ({MAX_NLON})")
+    else:
+        if (lon_val & (lon_val - 1)) != 0 or lon_val < 2 * t_val + 2:
+            raise ValueError(f"nlon={lon_val} must be a power of 2 and >= 2*T + 2 ({2 * t_val + 2})")
+        eff_nlon = lon_val
+
+    if lat_val == 0:
+        eff_nlat = eff_nlon // 2
+        if eff_nlat < t_val + 2:
+            eff_nlat = ((t_val + 3) // 2) * 2
+        if eff_nlat > MAX_NLAT:
+            raise ValueError(f"computed nlat={eff_nlat} exceeds maximum allowed nlat ({MAX_NLAT})")
+    else:
+        if lat_val < t_val + 1 or (lat_val % 2) != 0:
+            raise ValueError(f"nlat={lat_val} must be even and >= T + 1 ({t_val + 1})")
+        eff_nlat = lat_val
+
+    nmodes = (t_val + 1) * (t_val + 1)
+    if nmodes > _INT32_MAX:
+        raise ValueError(f"nmodes={nmodes} for truncation={t_val} exceeds 32-bit signed int limit")
+    state_size = (3 * k_val + 1) * nmodes
+    if state_size > _INT32_MAX:
+        raise ValueError(
+            f"state_size={state_size} for T{t_val}L{k_val} exceeds 32-bit signed int limit"
+        )
+    if eff_nlat * eff_nlon > _INT32_MAX:
+        raise ValueError(
+            f"grid size {eff_nlat}x{eff_nlon}={eff_nlat * eff_nlon} exceeds 32-bit signed int limit"
+        )
+    return t_val, k_val, lat_val, lon_val
 
 
 def _as_c_double(
@@ -90,6 +158,12 @@ class DryLBM:
         Extra ``ln(ps)`` damping [s^-1] for ``n >= 1``.
     num_threads : int, default 0
         OpenMP thread count (0 = all available cores).
+    precond_schur_max_m : int, default -1
+        Schur-complement preconditioner wavenumber cutoff for non-resting basic states:
+        ``< 0`` = adaptive (full Schur within memory budget, capped above budget with
+        automatic full-Schur fallback on Krylov non-convergence); ``0`` = pure Thomas
+        block-tridiagonal for all ``m``; ``> 0`` = explicit cutoff ``min(T, precond_schur_max_m)``
+        (pass ``>= truncation`` to force full Schur directly).
     """
 
     def __init__(
@@ -107,8 +181,15 @@ class DryLBM:
         newtonian_T: np.ndarray | None = None,
         pi_damping: float | None = None,
         num_threads: int = 0,
+        precond_schur_max_m: int = -1,
         lib_path: str | Path | None = None,
     ) -> None:
+        truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
+        num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
+        precond_schur_max_m = _validate_c_int(precond_schur_max_m, "precond_schur_max_m")
+        if hdiff_order is not None:
+            hdiff_order = _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
+
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
         self._handle: int | None = None
@@ -167,6 +248,8 @@ class DryLBM:
                 msg = f"{msg}: {detail}"
             raise RuntimeError(msg)
         self._handle = handle
+        if precond_schur_max_m != -1:
+            self._check(self._lib.openlbm_set_precond_schur_max_m(self._handle, int(precond_schur_max_m)))
 
         self.truncation = int(self._lib.openlbm_get_truncation(self._handle))
         self.nlat = int(self._lib.openlbm_get_nlat(self._handle))
@@ -221,6 +304,16 @@ class DryLBM:
     @property
     def memory_bytes(self) -> int:
         return int(self._lib.openlbm_memory_bytes(self._require_handle()))
+
+    @property
+    def precond_schur_cutoff(self) -> int:
+        """Active Schur-complement preconditioner wavenumber cutoff (0 for resting/Thomas)."""
+        return int(self._lib.openlbm_get_precond_schur_cutoff(self._require_handle()))
+
+    def set_precond_schur_max_m(self, max_m: int) -> None:
+        """Set Schur-complement preconditioner wavenumber cutoff and rebuild if basic state is active."""
+        val = _validate_c_int(max_m, "precond_schur_max_m")
+        self._check(self._lib.openlbm_set_precond_schur_max_m(self._require_handle(), int(val)))
 
     @property
     def version(self) -> str:

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -146,9 +145,9 @@ struct EquationScale {
                         const double ds_wt = std::sqrt(std::max(g.dsigma[k], 1e-6));
                         const double w_mom = m_wt * ds_wt * inv_kn;
                         const double w_T = m_wt * ds_wt * std::sqrt(g.cp / T_ref[k]);
-                        const std::size_t ov = static_cast<std::size_t>(k) * nm + idx;
-                        const std::size_t od = static_cast<std::size_t>(K + k) * nm + idx;
-                        const std::size_t ot = static_cast<std::size_t>(2 * K + k) * nm + idx;
+                        const std::size_t ov = static_cast<std::size_t>(k) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
+                        const std::size_t od = (static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
+                        const std::size_t ot = (2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
                         w[ov] = w_mom;
                         inv_w[ov] = 1.0 / w_mom;
                         w[od] = w_mom;
@@ -157,7 +156,7 @@ struct EquationScale {
                         inv_w[ot] = 1.0 / w_T;
                     }
                     const double w_pi = m_wt * c_ref;
-                    const std::size_t opi = static_cast<std::size_t>(3 * K) * nm + idx;
+                    const std::size_t opi = 3 * static_cast<std::size_t>(K) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
                     w[opi] = w_pi;
                     inv_w[opi] = 1.0 / w_pi;
                 }
@@ -508,6 +507,23 @@ void solve_gmres(
         converged = 1;
     }
 
+    // Automatic full-Schur fallback when the adaptive default (< 0) capped m_schur_ below T
+    // and the capped preconditioner did not converge (e.g. high-m strong-jet forcing).
+    if (!converged && op.is_adaptive_schur_capped()) {
+        auto full_op = op.make_full_schur_clone();
+        std::vector<double> x_fb(N, 0.0);
+        OpenLBMSolveInfo fb_info{};
+        solve_gmres(grid, *full_op, f_spec, x_fb.data(), tol, max_iter, restart, &fb_info);
+        matvecs += fb_info.matvecs;
+        if (fb_info.converged || (std::isfinite(fb_info.rel_residual) && fb_info.rel_residual < rel_res)) {
+            std::copy(x_fb.begin(), x_fb.end(), x_spec);
+            converged = fb_info.converged;
+            total_iter = fb_info.iterations;
+            rel_res = fb_info.rel_residual;
+            abs_res = fb_info.abs_residual;
+        }
+    }
+
     const auto t1 = std::chrono::steady_clock::now();
     fill_solve_info(info, converged, total_iter, matvecs, rel_res, abs_res,
                     std::chrono::duration<double>(t1 - t0).count());
@@ -613,6 +629,23 @@ void solve_bicgstab(
     if (!converged) {
         if (eval_true_residual(op, x_spec, b.data(), b_norm, tol, u_tmp.data(), u_tmp.data(), N, matvecs, abs_res, rel_res)) {
             converged = 1;
+        }
+    }
+
+    // Automatic full-Schur fallback when the adaptive default (< 0) capped m_schur_ below T
+    // and the capped preconditioner did not converge.
+    if (!converged && op.is_adaptive_schur_capped()) {
+        auto full_op = op.make_full_schur_clone();
+        std::vector<double> x_fb(N, 0.0);
+        OpenLBMSolveInfo fb_info{};
+        solve_bicgstab(grid, *full_op, f_spec, x_fb.data(), tol, max_iter, &fb_info);
+        matvecs += fb_info.matvecs;
+        if (fb_info.converged || (std::isfinite(fb_info.rel_residual) && fb_info.rel_residual < rel_res)) {
+            std::copy(x_fb.begin(), x_fb.end(), x_spec);
+            converged = fb_info.converged;
+            iter = fb_info.iterations;
+            rel_res = fb_info.rel_residual;
+            abs_res = fb_info.abs_residual;
         }
     }
 
