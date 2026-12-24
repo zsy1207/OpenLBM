@@ -1265,7 +1265,7 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         m.set_basic_state(u=u)
         mem_fallback = m.memory_bytes
 
-        # Exact minimum zonal(f32) + paired p2 budget enables zonal + paired tables (below old cdouble zonal size)
+        # Exact minimum budget: level operators + tail tables without a dense block
         assert m._core.set_precond_max_bytes(m._handle, min_nonrest) == 0
         mem_min_nonrest = m.memory_bytes
         assert mem_min_nonrest > mem_fallback

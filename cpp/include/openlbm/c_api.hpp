@@ -605,7 +605,7 @@ OPENLBM_API int openlbm_apply_operator(
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
- *   The Krylov space grows in steps of this size while it stays below 1 GiB (12 bytes per
+ *   The Krylov space grows in steps of this size while it stays below 640 MiB (12 bytes per
  *   state entry and iteration, allocated on demand, not included in openlbm_memory_bytes()).
  * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
  * - info: optional v0.1 diagnostic output struct (may be NULL).

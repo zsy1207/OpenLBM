@@ -3310,3 +3310,22 @@ def test_t21l20_simmons_burridge_tiny_temp_forcing_and_pinned_semantics(
         assert float(np.max(np.abs(x_inc))) > 0.0
 
 
+@pytest.mark.parametrize("seed", [1, 3])
+def test_unscaled_norm_converges_at_tolerance_near_rounding_level(seed: int) -> None:
+    """GMRES restarts from the true residual when its estimate stagnates just below tol."""
+    with DryLBM(truncation=21, nlev=8, num_threads=1) as model:
+        model.set_basic_state(
+            **make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=25.0)
+        )
+        nk = 2 * model.nlev * (model.state_size // (3 * model.nlev + 1))
+        f_spec = np.random.default_rng(seed).standard_normal(model.state_size)
+        f_spec[:nk] *= 1e-10
+        f_spec[nk : nk + nk // 2] *= 1e-5
+        f_spec[nk + nk // 2 :] *= 1e-7
+        f_spec[nk + nk // 2] = 0.0  # no net mass source
+        for tol in (1e-13, 5e-14):
+            _, info = model.solve_steady_spec(
+                f_spec, tol=tol, max_iter=200, restart=30, residual_norm="unscaled"
+            )
+            assert info.pinned_converged and info.pinned_rel_residual <= tol
+            assert info.iterations < 100

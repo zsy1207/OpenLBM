@@ -568,7 +568,7 @@ int main() {
             + (2 * Km * (Tm + 1) + (Tm + 1)) * 16
             + 2 * Bm * n_schur_m * 8;
         const std::size_t max_threads_est = 16;
-        // Upper bound for paired-BTD tables at n = 21 (21 modes, at most 1 block + 1 seam block each)
+        // Slack for tail tables at n = 21; there are none at the default cutoff.
         const std::size_t p2_tables_upper =
             Tm * (4 * Bm * Bm * 8 + 2 * Bm * sizeof(int) + 64);
         const std::size_t exact_float32_delta =
@@ -956,15 +956,15 @@ int main() {
     verify_concurrent_apply_preconditioner(grid, op);
 
     // 2. True residual verification near zero damping and on strong/high-m jets
-    // Default Simmons-Burridge vertical scheme with default kDefaultSchurCutoff=20
-    // (n=21 uses paired BTD; takes ~894-923 / 30 / 23 / ~685-717 iterations at tol=1e-10, restart=40).
+    // Default Simmons-Burridge vertical scheme. By default the dense Schur block covers every n
+    // at T21 (about 67 / 19 / 15 / 96 iterations at tol=1e-10, restart=40); with
+    // OPENLBM_SCHUR_CUTOFF=20, n=21 uses the tail tables (about 163 / 19 / 15 / 191).
     verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1500, 1e-9, VerticalScheme::SimmonsBurridge);
     verify_true_residual(21, 5, 60.0, -1.0, -1.0, 11,  120, 1e-9, VerticalScheme::SimmonsBurridge);
     verify_true_residual(21, 5, 60.0, -1.0, -1.0, 15,  120, 1e-9, VerticalScheme::SimmonsBurridge);
     verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15, 1100, 1e-9, VerticalScheme::SimmonsBurridge);
 
-    // LegacyMidpoint vertical scheme with default kDefaultSchurCutoff=20
-    // (takes ~577-740 / ~238-247 iterations at tol=1e-10, restart=40 depending on FP/thread ordering).
+    // LegacyMidpoint vertical scheme (about 56 / 57 iterations, 139 / 139 with cutoff 20).
     verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1000, 1e-9, VerticalScheme::LegacyMidpoint);
     verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15,  500, 1e-9, VerticalScheme::LegacyMidpoint);
 
@@ -1004,12 +1004,14 @@ int main() {
         f"stdout:\n{comp.stdout}"
     )
 
-    for omp_threads in ("1", "2"):
+    for omp_threads, cutoff in (("1", ""), ("2", ""), ("2", "20")):
         env = dict(os.environ)
         env["OMP_NUM_THREADS"] = omp_threads
+        env["OPENLBM_SCHUR_CUTOFF"] = cutoff
         run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=60)
         assert run.returncode == 0, (
-            f"Concurrent preconditioner test failed with OMP_NUM_THREADS={omp_threads}:\n"
+            f"Concurrent preconditioner test failed with OMP_NUM_THREADS={omp_threads}, "
+            f"OPENLBM_SCHUR_CUTOFF={cutoff!r}:\n"
             f"stderr:\n{run.stderr}\n"
             f"stdout:\n{run.stdout}"
         )

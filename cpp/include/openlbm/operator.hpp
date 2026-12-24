@@ -207,7 +207,7 @@ private:
 
     // Zonal-mean preconditioner for m >= 1 of non-resting basic states. Its dense (div, pi)
     // Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows (T42L20
-    // needs 97 MB, T63L20 315 MB and T85L20 761 MB for all of them); a truncated range
+    // needs 103 MB, T63L20 340 MB and T85L20 827 MB for all of them); a truncated range
     // converges more slowly.
     // Null when even the tables without a dense block exceed the budget: the block-tridiagonal
     // tables above then cover every m.

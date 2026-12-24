@@ -65,7 +65,6 @@ inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM
 constexpr std::size_t kBasisTileSize = 512;
 constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 
-template <bool Subtract>
 inline void update_basis_tile_4way(
     const SlabBasis& V,
     const double* OPENLBM_RESTRICT coeffs,
@@ -87,22 +86,14 @@ inline void update_basis_tile_4way(
         const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 2) + b);
         const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 3) + b);
         for (std::size_t t = 0; t < len; ++t) {
-            if constexpr (Subtract) {
-                wb[t] = wb[t] - c0 * v0[t] - c1 * v1[t] - c2 * v2[t] - c3 * v3[t];
-            } else {
-                wb[t] = wb[t] + c0 * v0[t] + c1 * v1[t] + c2 * v2[t] + c3 * v3[t];
-            }
+            wb[t] = wb[t] - c0 * v0[t] - c1 * v1[t] - c2 * v2[t] - c3 * v3[t];
         }
     }
     for (int i = n4 * 4; i < count; ++i) {
         const double ci = coeffs[i];
         const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
         for (std::size_t t = 0; t < len; ++t) {
-            if constexpr (Subtract) {
-                wb[t] -= ci * vi[t];
-            } else {
-                wb[t] += ci * vi[t];
-            }
+            wb[t] -= ci * vi[t];
         }
     }
 }
@@ -317,7 +308,7 @@ private:
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, n_ - b);
-            update_basis_tile_4way<true>(V, c, j + 1, w + b, b, len);
+            update_basis_tile_4way(V, c, j + 1, w + b, b, len);
             tile_sq_[blk_u] = norm2_sq_tile(w + b, len);
         }
         for (int q = 0; q <= j; ++q) h[q] += c[q];
@@ -750,11 +741,16 @@ void solve_gmres_ex(
             }
 
             // Extend the Krylov space in steps of `restart` while memory allows: discarding the
-            // basis would lose the superlinear phase of convergence.
+            // basis would lose the superlinear phase of convergence. An estimate that is already
+            // below tol but not below inner_trigger_tol (unscaled norm) may have stagnated at
+            // rounding level; then continue from the true residual instead.
             if (j == m_arnoldi && total_iter < max_iter && m_cur < m_cap) {
-                const int step_grow = std::min(m_init, m_cap - m_cur);
-                m_cur += step_grow;
-                m_arnoldi += step_grow;
+                const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
+                if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
+                    const int step_grow = std::min(m_init, m_cap - m_cur);
+                    m_cur += step_grow;
+                    m_arnoldi += step_grow;
+                }
             }
         }
 
