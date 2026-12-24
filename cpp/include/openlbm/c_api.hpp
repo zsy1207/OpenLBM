@@ -137,10 +137,11 @@ int openlbm_get_damping_profiles(
  * time (21600 s = 6 h) for a vertical grid of length nlev without modifying
  * OpenLBMConfig layout. This is an experimental profile and does not claim
  * equivalence with Watanabe & Kimoto (2000, QJRMS Appendix B).
+ * - nlev: number of vertical levels in [1, 4096] (openlbm::kMaxNlev).
  * - sigma: optional length-nlev sigma levels in (0, 1); NULL uses default sigma levels.
  * - rayleigh_vor, rayleigh_div, newtonian_T: optional length-nlev output buffers [s^-1].
  * - hdiff_efold_sec: optional output pointer receiving 21600.0.
- * Returns 0 on success, -1 on invalid arguments.
+ * Returns 0 on success, -1 on invalid arguments (leaving outputs unchanged).
  */
 int openlbm_experimental_weak_ft_damping_profiles(
     int nlev,
