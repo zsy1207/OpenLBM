@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -75,7 +77,7 @@ def test_benchmark_results_converged_and_meet_targets() -> None:
 
 
 def test_readme_python_and_cli_snippets_run() -> None:
-    """Extract Python code blocks from README.md and run them cleanly from /tmp without PYTHONPATH."""
+    """Extract Python code blocks from README.md and run them cleanly outside the repo without PYTHONPATH."""
     assert README_MD.exists(), f"Missing README.md: {README_MD}"
     text = README_MD.read_text(encoding="utf-8")
 
@@ -83,13 +85,15 @@ def test_readme_python_and_cli_snippets_run() -> None:
     assert len(py_blocks) >= 2, f"Expected >=2 Python snippets in README.md, found {len(py_blocks)}"
 
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    cli = shutil.which("openlbm") or "openlbm"
     with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir_posix = Path(tmpdir).as_posix()
         for idx, code in enumerate(py_blocks):
             # Redirect /tmp output paths inside the snippet into tmpdir for cleanliness
-            patched = code.replace("/tmp/", f"{tmpdir}/")
+            patched = code.replace("/tmp/", f"{tmpdir_posix}/")
             proc = subprocess.run(
-                ["python3", "-c", patched],
-                cwd="/tmp",
+                [sys.executable, "-c", patched],
+                cwd=tmpdir,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -100,8 +104,8 @@ def test_readme_python_and_cli_snippets_run() -> None:
 
         # Also test the README CLI commands end-to-end
         proc_info = subprocess.run(
-            ["openlbm", "info", "-T", "42", "-L", "20"],
-            cwd="/tmp",
+            [cli, "info", "-T", "42", "-L", "20"],
+            cwd=tmpdir,
             env=env,
             capture_output=True,
             text=True,
@@ -121,16 +125,16 @@ def test_readme_python_and_cli_snippets_run() -> None:
             "h = np.exp(-0.5*(m.lat[:,None]/10.0)**2 - 0.5*(dlon[None,:]/25.0)**2); "
             "v = np.sin(np.pi * np.clip(m.sigma, 0.0, 1.0)); "
             "Q = (2.0/86400.0)*v[:,None,None]*h[None,:,:]; "
-            f"write_netcdf('{forcing_nc}', {{'forcing_T': Q}}, sigma=m.sigma, lat=m.lat, lon=m.lon); m.close()"
+            f"write_netcdf('{forcing_nc.as_posix()}', {{'forcing_T': Q}}, sigma=m.sigma, lat=m.lat, lon=m.lon); m.close()"
         )
-        p_gen = subprocess.run(["python3", "-c", gen_forcing], cwd="/tmp", env=env, capture_output=True, text=True)
+        p_gen = subprocess.run([sys.executable, "-c", gen_forcing], cwd=tmpdir, env=env, capture_output=True, text=True)
         assert p_gen.returncode == 0, f"Forcing prep failed: {p_gen.stderr}"
 
         for cmd in (
-            ["openlbm", "solve", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(resp_nc), "--tol", "1e-9", "--restart", "60"],
-            ["openlbm", "integrate", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(trans_nc), "--dt", "1800", "--nsteps", "20"],
-            ["openlbm", "convert", str(resp_nc), str(resp_grb)],
+            [cli, "solve", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(resp_nc), "--tol", "1e-9", "--restart", "60"],
+            [cli, "integrate", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(trans_nc), "--dt", "1800", "--nsteps", "20"],
+            [cli, "convert", str(resp_nc), str(resp_grb)],
         ):
-            p = subprocess.run(cmd, cwd="/tmp", env=env, capture_output=True, text=True)
+            p = subprocess.run(cmd, cwd=tmpdir, env=env, capture_output=True, text=True)
             assert p.returncode == 0, f"README CLI command {cmd} failed:\n{p.stdout}\n{p.stderr}"
         assert resp_nc.exists() and trans_nc.exists() and resp_grb.exists()

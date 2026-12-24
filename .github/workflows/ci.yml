@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,8 +18,13 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build and test (Ubuntu)
-    runs-on: ubuntu-latest
+    name: Build and test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
 
     steps:
       - name: Checkout repository
@@ -26,15 +32,57 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install system dependencies
+      - name: Install system dependencies (Ubuntu)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++ \
             cmake \
-            make \
             libeccodes-dev \
             libeccodes-tools
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install editable package and extras via scikit-build-core
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,xarray,grib]"
+
+      - name: Verify CLI and package availability
+        run: |
+          openlbm --help
+          openlbm info -T 7 -L 5
+
+      - name: Run test suite
+        run: python -m pytest tests/
+
+  build-wheels:
+    name: Build sdist/wheel and clean-install test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ \
+            cmake
 
       - name: Set up Python 3.12
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -43,17 +91,63 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - name: Build C++ shared library
-        run: make
-
-      - name: Install editable package and test extras
-        run: python -m pip install -e '.[dev,xarray]'
-
-      - name: Verify CLI and package availability
+      - name: Build sdist and wheel from sdist
+        shell: bash
         run: |
-          which python3
-          which openlbm
-          openlbm info -T 7 -L 5
+          set -euo pipefail
+          python -m pip install --upgrade pip build
+          python -m build --sdist --outdir dist
+          SDIST="$(ls dist/openlbm-*.tar.gz | head -n 1)"
+          echo "Building wheel from sdist: $SDIST"
+          python -m pip wheel --no-deps --wheel-dir wheelhouse "$SDIST"
+          ls -la wheelhouse/
 
-      - name: Run test suite
-        run: python -m pytest tests/
+      - name: Verify bundled native library in wheel
+        run: |
+          python -c "
+          import glob, sys, zipfile
+          wheels = glob.glob('wheelhouse/openlbm-*-py3-none-*.whl')
+          assert len(wheels) == 1, f'Expected 1 py3-none wheel, found {wheels}'
+          expected = 'openlbm/openlbm.dll' if sys.platform == 'win32' else 'openlbm/libopenlbm.so'
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          assert expected in names, f'Missing {expected} in {wheels[0]}: {names}'
+          print(f'Verified {expected} inside {wheels[0]}')
+          "
+
+      - name: Clean-install wheel in isolated venv outside repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          WHEEL="$(ls "$PWD"/wheelhouse/openlbm-*-py3-none-*.whl | head -n 1)"
+          python -m venv "$SMOKE_DIR/venv"
+          if [ -d "$SMOKE_DIR/venv/Scripts" ]; then
+            VENV_BIN="$SMOKE_DIR/venv/Scripts"
+          else
+            VENV_BIN="$SMOKE_DIR/venv/bin"
+          fi
+          "$VENV_BIN/python" -m pip install --upgrade pip
+          "$VENV_BIN/python" -m pip install "$WHEEL"
+          unset PYTHONPATH
+          cd "$SMOKE_DIR"
+          "$VENV_BIN/python" -c "
+          import numpy as np, openlbm
+          assert openlbm.__version__ == '0.1.0'
+          with openlbm.DryLBM(truncation=7, nlev=5) as m:
+              q = np.zeros((m.nlev, m.nlat, m.nlon))
+              q[2] = 1e-5 * np.exp(-0.5 * (m.lat[:, None] / 15.0) ** 2)
+              res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)
+              assert res['info'].converged
+          print('Clean-install wheel smoke test passed:', openlbm.__version__)
+          "
+          "$VENV_BIN/openlbm" --help
+          "$VENV_BIN/openlbm" info -T 7 -L 5
+
+      - name: Upload built wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error

@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings to the C++20 ``libopenlbm.so`` shared library."""
+"""Low-level ctypes bindings to the C++20 ``openlbm`` shared library."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import sys
 import sysconfig
 from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
 
 class SolverType(IntEnum):
@@ -148,11 +149,14 @@ def find_library() -> Path:
 
 
 class OpenLBMLib:
-    """Bound ctypes interface to ``libopenlbm.so``."""
+    """Bound ctypes interface to the native ``openlbm`` shared library."""
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
         path = Path(lib_path) if lib_path is not None else find_library()
         self.path = path
+        self._dll_dir_handles: list[Any] = []
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory") and path.parent.exists():
+            self._dll_dir_handles.append(os.add_dll_directory(str(path.parent)))
         self.lib = ctypes.CDLL(str(path))
         self._bind()
 

@@ -34,10 +34,10 @@ python -m pip install .
 openlbm info -T 7 -L 5
 ```
 
-For editable development with test and xarray extras:
+For editable development with test, xarray, and GRIB2 (`eccodes`) extras:
 
 ```bash
-python -m pip install -e '.[dev,xarray]'
+python -m pip install -e '.[dev,xarray,grib]'
 ```
 
 You can also invoke CMake directly (`cmake -S . -B build && cmake --build build --parallel`) or use the thin Linux `Makefile` wrapper (`make`, `make clean`, `make test`).
@@ -53,10 +53,10 @@ python -m pip install .
 openlbm info -T 7 -L 5
 ```
 
-For editable development on Windows:
+For editable development on Windows (including the official `eccodes` extra for GRIB2 I/O):
 
 ```powershell
-python -m pip install -e ".[dev,xarray]"
+python -m pip install -e ".[dev,xarray,grib]"
 ```
 
 ### Portable wheels and native CPU tuning

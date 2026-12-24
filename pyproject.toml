@@ -17,8 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 xarray = ["xarray>=2023.1"]
-# GRIB2 I/O binds system libeccodes.so directly via ctypes (libeccodes-dev / libeccodes0);
-# the Python eccodes wrapper is optional.
+# GRIB2 I/O delegates to the official cross-platform eccodes Python package.
 grib = ["eccodes>=1.5"]
 dev = ["pytest>=7.0", "scipy>=1.10"]
 
