@@ -13,6 +13,8 @@ import pytest
 
 from openlbm.io import (
     FIELD_META,
+    _validate_and_infer_dims,
+    from_xarray,
     is_grib_path,
     read_grib,
     read_netcdf,
@@ -373,6 +375,178 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 span = max(float(np.ptp(bs[key])), 1.0)
                 max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
                 assert max_err / span < 1e-4
+
+
+def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
+    """Verify write_netcdf applies shared fallback coordinates and CF-1.8 metadata."""
+    import netCDF4
+
+    nlev, nlat, nlon = 4, 8, 16
+    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    expected_sigma = np.linspace(0.05, 0.95, nlev)
+    expected_lat = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+
+    nc_path = tmp_io_dir / "fallback.nc"
+    write_netcdf(nc_path, fields)
+    nc_data = read_netcdf(nc_path)
+    np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nc_data["lat"], expected_lat, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
+
+    with netCDF4.Dataset(str(nc_path), "r") as ds:
+        assert ds.variables["sigma"].standard_name == "atmosphere_sigma_coordinate"
+        assert ds.variables["sigma"].positive == "down"
+        assert ds.variables["lat"].units == "degrees_north"
+        assert ds.variables["lon"].units == "degrees_east"
+        assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
+        assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
+
+
+def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
+    """Verify write_grib applies the same fallback coordinates as write_netcdf."""
+    nlev, nlat, nlon = 4, 8, 16
+    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    expected_sigma = np.linspace(0.05, 0.95, nlev)
+    expected_lat = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+
+    grib_path = tmp_io_dir / "fallback.grib2"
+    write_grib(grib_path, fields)
+    grib_data = read_grib(grib_path)
+    np.testing.assert_allclose(grib_data["sigma"], expected_sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(grib_data["lat"], expected_lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(grib_data["lon"], expected_lon, rtol=1e-4, atol=1e-3)
+
+
+def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
+    """Verify to_xarray omits None coords and attaches CF-1.8 metadata when provided."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=6, nlon=12)
+
+    ds_no_coords = to_xarray(fields)
+    assert "sigma" not in ds_no_coords.coords
+    assert "lat" not in ds_no_coords.coords
+    assert "lon" not in ds_no_coords.coords
+    assert ds_no_coords["u"].attrs["standard_name"] == FIELD_META["u"]["standard_name"]
+    assert ds_no_coords["ps"].attrs["units"] == FIELD_META["ps"]["units"]
+
+    ds_with_coords = to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+    assert ds_with_coords.coords["sigma"].attrs["positive"] == "down"
+    assert ds_with_coords.coords["lat"].attrs["axis"] == "Y"
+    assert ds_with_coords.coords["lon"].attrs["axis"] == "X"
+
+
+def test_from_xarray_aliases_and_time_squeeze() -> None:
+    """Verify from_xarray resolves coordinate aliases and squeezes singleton time."""
+    xr = pytest.importorskip("xarray")
+
+    nlev, nlat, nlon = 3, 6, 8
+    fields, sigma, lat, lon = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    ds = xr.Dataset(
+        data_vars={
+            "u": (("time", "lev", "latitude", "longitude"), fields["u"][None, ...]),
+            "ps": (("time", "latitude", "longitude"), fields["ps"][None, ...]),
+        },
+        coords={
+            "time": ("time", np.array([0.0])),
+            "lev": ("lev", sigma),
+            "latitude": ("latitude", lat),
+            "longitude": ("longitude", lon),
+        },
+        attrs={"source": "alias_test"},
+    )
+
+    out = from_xarray(ds)
+    np.testing.assert_allclose(out["sigma"], sigma)
+    np.testing.assert_allclose(out["lat"], lat)
+    np.testing.assert_allclose(out["lon"], lon)
+    assert out["fields"]["u"].shape == (nlev, nlat, nlon)
+    assert out["fields"]["ps"].shape == (nlat, nlon)
+    assert out["fields"]["u"].flags["C_CONTIGUOUS"]
+    assert out["fields"]["ps"].flags["C_CONTIGUOUS"]
+    np.testing.assert_allclose(out["fields"]["u"], fields["u"])
+    np.testing.assert_allclose(out["fields"]["ps"], fields["ps"])
+    assert out["attrs"]["source"] == "alias_test"
+
+
+def test_read_netcdf_masked_values_aliases_and_time_squeeze(tmp_io_dir: Path) -> None:
+    """Verify read_netcdf unmasks masked values to NaN, resolves aliases, and squeezes time."""
+    import netCDF4
+
+    nc_path = tmp_io_dir / "masked_alias.nc"
+    nlev, nlat, nlon = 3, 4, 6
+    sigma = np.array([0.2, 0.5, 0.8], dtype=np.float64)
+    lat = np.linspace(60.0, -60.0, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 300.0, nlon, dtype=np.float64)
+
+    u_vals = np.arange(nlev * nlat * nlon, dtype=np.float64).reshape((1, nlev, nlat, nlon))
+    ps_vals = np.full((1, nlat, nlon), 101000.0, dtype=np.float64)
+
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 1)
+        ds.createDimension("level", nlev)
+        ds.createDimension("latitude", nlat)
+        ds.createDimension("longitude", nlon)
+
+        v_t = ds.createVariable("time", "f8", ("time",))
+        v_t[:] = [0.0]
+        v_lev = ds.createVariable("level", "f8", ("level",), fill_value=-999.0)
+        v_lev[:] = np.ma.masked_array(sigma, mask=[False, True, False])
+        v_lat = ds.createVariable("latitude", "f8", ("latitude",))
+        v_lat[:] = lat
+        v_lon = ds.createVariable("longitude", "f8", ("longitude",))
+        v_lon[:] = lon
+
+        v_u = ds.createVariable("u", "f8", ("time", "level", "latitude", "longitude"), fill_value=-9999.0)
+        u_mask = np.zeros_like(u_vals, dtype=bool)
+        u_mask[0, 1, 2, 3] = True
+        v_u[:] = np.ma.masked_array(u_vals, mask=u_mask)
+
+        v_ps = ds.createVariable("ps", "f8", ("time", "latitude", "longitude"))
+        v_ps[:] = ps_vals
+
+    out = read_netcdf(nc_path)
+    assert not np.ma.isMaskedArray(out["sigma"])
+    assert np.isnan(out["sigma"][1])
+    np.testing.assert_allclose(out["sigma"][[0, 2]], sigma[[0, 2]])
+    np.testing.assert_allclose(out["lat"], lat)
+    np.testing.assert_allclose(out["lon"], lon)
+
+    u_out = out["fields"]["u"]
+    assert not np.ma.isMaskedArray(u_out)
+    assert u_out.shape == (nlev, nlat, nlon)
+    assert np.isnan(u_out[1, 2, 3])
+    assert out["fields"]["ps"].shape == (nlat, nlon)
+
+
+def test_validate_and_infer_dims_errors() -> None:
+    """Verify _validate_and_infer_dims reports dimension mismatches and invalid shapes."""
+    u3d = np.zeros((3, 4, 5))
+    ps2d = np.zeros((4, 5))
+
+    assert _validate_and_infer_dims({"u": u3d, "ps": ps2d}, None, None, None) == (3, 4, 5)
+    assert _validate_and_infer_dims({"ps": ps2d}, None, None, None) == (None, 4, 5)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlev=3, expected 4"):
+        _validate_and_infer_dims({"u": u3d}, np.linspace(0.1, 0.9, 4), None, None)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlat=4, expected 6"):
+        _validate_and_infer_dims({"u": u3d}, None, np.zeros(6), None)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlon=5, expected 8"):
+        _validate_and_infer_dims({"u": u3d}, None, None, np.zeros(8))
+
+    with pytest.raises(ValueError, match="Field 'ps' has nlat=7, expected 4"):
+        _validate_and_infer_dims({"u": u3d, "ps": np.zeros((7, 5))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Field 'ps' has nlon=9, expected 5"):
+        _validate_and_infer_dims({"u": u3d, "ps": np.zeros((4, 9))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Field 'bad' must be 2D or 3D"):
+        _validate_and_infer_dims({"bad": np.zeros((2, 3, 4, 5))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Cannot infer horizontal grid dimensions"):
+        _validate_and_infer_dims({}, None, None, None)
 
 
 def test_is_grib_path_suffixes() -> None:
@@ -1278,6 +1452,79 @@ def test_write_netcdf_preserves_umask_permissions(
     assert written == out_path
     assert not out_path.is_symlink() and out_path.is_file()
     assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_netcdf_preserves_existing_private_regular_file_mode(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Replacing an existing 0600 regular file must not widen its permissions under a 0022 umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    out_path = tmp_io_dir / f"private_{use_dir_fd}.nc"
+    write_netcdf(out_path, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(out_path, 0o600)
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+
+    updated = np.full((4, 8), 3.25, dtype=np.float64)
+    old_mask = os.umask(0o022)
+    try:
+        written = write_netcdf(out_path, {"ps": updated})
+    finally:
+        os.umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    np.testing.assert_allclose(read_netcdf(out_path)["fields"]["ps"], updated)
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+def test_write_netcdf_mode_preservation_does_not_follow_destination_symlink_and_respects_stricter_umask(
+    tmp_io_dir: Path,
+) -> None:
+    """Mode preservation ignores destination symlinks and conservatively honors stricter umasks."""
+    # Destination symlink pointing to a 0600 target must not be followed for mode or content
+    canary = tmp_io_dir / "private_canary.txt"
+    canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
+    os.chmod(canary, 0o600)
+    symlink_out = tmp_io_dir / "symlink_out.nc"
+    os.symlink(canary, symlink_out)
+
+    old_mask = os.umask(0o022)
+    try:
+        write_netcdf(symlink_out, {"ps": np.ones((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert canary.read_text(encoding="utf-8") == "OPENLBM_CANARY_KEEP"
+    assert stat.S_IMODE(canary.stat().st_mode) == 0o600
+    assert not symlink_out.is_symlink() and symlink_out.is_file()
+    assert stat.S_IMODE(symlink_out.stat().st_mode) == 0o644
+
+    # Existing 0644 regular file replaced under stricter 0077 umask is conservatively restricted to 0600
+    existing_out = tmp_io_dir / "widened_existing.nc"
+    write_netcdf(existing_out, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(existing_out, 0o644)
+
+    old_mask = os.umask(0o077)
+    try:
+        write_netcdf(existing_out, {"ps": np.full((4, 8), 2.0, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert stat.S_IMODE(existing_out.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(

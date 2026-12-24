@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 
 namespace openlbm {
@@ -17,25 +18,25 @@ namespace openlbm {
  */
 class SpectralTransform {
 public:
-    explicit SpectralTransform(const Grid& grid);
+    OPENLBM_API explicit SpectralTransform(const Grid& grid);
 
     // 2D scalar transforms:
     //   grid[nlat * nlon] <-> spec[nmodes]
-    void g2s_2d(const double* grid_in, double* spec_out) const;
-    void s2g_2d(const double* spec_in, double* grid_out) const;
+    OPENLBM_API void g2s_2d(const double* grid_in, double* spec_out) const;
+    OPENLBM_API void s2g_2d(const double* spec_in, double* grid_out) const;
 
     // 3D scalar transforms (OpenMP parallel across k = 0..nlev-1):
     //   grid[nlev * nlat * nlon] <-> spec[nlev * nmodes]
-    void g2s_3d(const double* grid_in, double* spec_out) const;
-    void s2g_3d(const double* spec_in, double* grid_out) const;
+    OPENLBM_API void g2s_3d(const double* grid_in, double* spec_out) const;
+    OPENLBM_API void s2g_3d(const double* spec_in, double* grid_out) const;
 
     // 2D horizontal gradient on the sphere from spectral scalar field f_spec[nmodes]:
     //   df_dx[nlat * nlon] = (1 / (a cos phi)) df/dlambda
     //   df_dy[nlat * nlon] = (1 / a) df/dphi
-    void grad_2d(const double* f_spec, double* df_dx, double* df_dy) const;
+    OPENLBM_API void grad_2d(const double* f_spec, double* df_dx, double* df_dy) const;
 
     // 2D vector synthesis: spectral (vor, div)[nmodes] -> grid (u, v)[nlat * nlon]
-    void vordiv_to_uv_2d(
+    OPENLBM_API void vordiv_to_uv_2d(
         const double* vor_spec,
         const double* div_spec,
         double* u_grid,
@@ -43,7 +44,7 @@ public:
     ) const;
 
     // 3D vector synthesis (OpenMP parallel across levels)
-    void vordiv_to_uv_3d(
+    OPENLBM_API void vordiv_to_uv_3d(
         const double* vor_spec,
         const double* div_spec,
         double* u_grid,
@@ -54,7 +55,7 @@ public:
     //   curl_spec = k . (nabla x (A, B)) = (1/(a cos phi)) [dB/dlambda - d(A cos phi)/dphi]
     //   div_spec  = nabla . (A, B)       = (1/(a cos phi)) [dA/dlambda + d(B cos phi)/dphi]
     // Either curl_spec or div_spec may be nullptr if not needed.
-    void curl_div_2d(
+    OPENLBM_API void curl_div_2d(
         const double* A_grid,
         const double* B_grid,
         double* curl_spec,
@@ -71,7 +72,7 @@ public:
         curl_div_2d(u_grid, v_grid, vor_spec, div_spec);
     }
 
-    void uv_to_vordiv_3d(
+    OPENLBM_API void uv_to_vordiv_3d(
         const double* u_grid,
         const double* v_grid,
         double* vor_spec,
@@ -81,14 +82,14 @@ public:
     // Compute zonal-mean spectral projection matrix for zonal wavenumber m (0 <= m <= T):
     //   M_out[i * Nm + j] = sum_{lat} (0.5 * w_lat) * P_{m+i}^m(mu) * g_lat[lat] * P_{m+j}^m(mu)
     // where Nm = T - m + 1. M_out must have size Nm * Nm.
-    void zonal_projection_matrix(int m, const double* g_lat, double* M_out) const;
+    OPENLBM_API void zonal_projection_matrix(int m, const double* g_lat, double* M_out) const;
 
     // Approximate heap memory footprint in bytes
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 
     // Ensure at least `nthreads` per-thread scratch slots are preallocated so
     // OpenMP parallel regions perform zero heap allocations.
-    void ensure_scratch_capacity(int nthreads) const;
+    OPENLBM_API void ensure_scratch_capacity(int nthreads) const;
 
 private:
     const Grid& grid_;
