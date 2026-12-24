@@ -34,7 +34,7 @@ struct ErrorTable {
     // kFallbackBufSize - 1 bytes); beyond kFallbackSlots concurrent OOM callers on
     // the same handle, the least-recently-used slot is evicted.
     static constexpr std::size_t kFallbackSlots = 16;
-    static constexpr std::size_t kFallbackBufSize = 256;
+    static constexpr std::size_t kFallbackBufSize = 192;
 
     struct FallbackSlot {
         std::uint64_t thread_id = 0;  // 0 = unused
@@ -848,7 +848,10 @@ const char* openlbm_version(void) {
 
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
     if (!handle) return 0;
+    // Account for the handle and its fixed heap ErrorTable (dynamic per-thread
+    // error-map entries are transient and remain approximate).
     return sizeof(OpenLBMHandle)
+        + (handle->error_table ? sizeof(openlbm::detail::ErrorTable) : 0)
         + handle->grid.memory_bytes()
         + (handle->spec ? handle->spec->memory_bytes() : 0)
         + (handle->bs ? handle->bs->memory_bytes() : 0)

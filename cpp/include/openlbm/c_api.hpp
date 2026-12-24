@@ -234,7 +234,7 @@ OPENLBM_API void openlbm_destroy(OpenLBMHandle* handle);
  *
  * If error bookkeeping cannot allocate under out-of-memory conditions, each handle falls
  * back to a preallocated fixed-capacity no-throw table (16 caller-thread slots of up to
- * 255 bytes each, with least-recently-used slot eviction if more than 16 threads
+ * 191 bytes each, with least-recently-used slot eviction if more than 16 threads
  * simultaneously hold allocation-free fallback errors on the same handle). In fallback
  * mode, openlbm_last_error() copies the matching slot into a calling-thread-local
  * snapshot buffer before releasing the handle mutex, so subsequent slot eviction by

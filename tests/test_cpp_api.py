@@ -1222,14 +1222,14 @@ int main() {
     const std::size_t zonal_per_thread_bytes =
         rest_per_thread_bytes
         + (2 * max_len * B_sz + 6 * B_sz) * 8
-        + (2 * K_sz * max_nm + max_nm) * 16
+        + (2 * K_sz * max_nm + max_nm + B_sz * n_schur) * 16
         + (2 * B_sz * n_schur) * 8;
 
     // Resting: 1 threads vector + 2 * 4 per-thread vectors = 9 allocations
     verify_growth_failure_recovery(grid, op, bs_rest, f, 9, rest_per_thread_bytes);
 
-    // Zonal-jet: 1 threads vector + 2 * 13 per-thread vectors (incl. p2_y/p2_rhs/p2_tmp/p2_seam) = 27 allocations
-    verify_growth_failure_recovery(grid, op, bs_zonal, f, 27, zonal_per_thread_bytes);
+    // Zonal-jet: 1 threads vector + 2 * 14 per-thread vectors (incl. p2_* and srhs_d) = 29 allocations
+    verify_growth_failure_recovery(grid, op, bs_zonal, f, 29, zonal_per_thread_bytes);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";

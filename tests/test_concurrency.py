@@ -821,13 +821,15 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
         reused.set_basic_state(u=u1)
         mem_non_rest = reused.memory_bytes
-        # 7 cached 3D basic-state buffers (1 with K+1 half-levels; #77 omits bs_T_anom)
-        # + 9 pooled 3D scratch buffers (#77 aliases KE_p/vor_p and T_src/div_p in place)
+        # #77-preserving layout: 7 cached 3D basic-state buffers (1 with K+1 half-levels;
+        # bs_T_anom omitted) + 9 pooled 3D scratch buffers (KE_p/vor_p and T_src/div_p aliased).
         min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
         assert mem_non_rest - mem_rest >= min_ws_3d_bytes
 
         out_bs1 = reused.apply_operator(x)
+        # Switching back to resting state must release all 3D basic-state, cache, and scratch buffers.
         reused.set_basic_state_rest()
+        assert reused.memory_bytes == mem_rest
         _ = reused.apply_operator(x)
         reused.set_basic_state(u=u2)
         out_reused = reused.apply_operator(x)
@@ -836,20 +838,33 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         out_fresh = fresh.apply_operator(x)
         assert not np.array_equal(out_bs1, out_reused)
         assert np.array_equal(out_reused, out_fresh)
+        assert reused.memory_bytes == fresh.memory_bytes
 
         # Concurrent const apply() leases exclusive padded scratch buffers safely.
         xs = [rng.standard_normal(reused.state_size) * 1e-5 for _ in range(4)]
         refs = [reused.apply_operator(xi) for xi in xs]
+        peak_bytes = mem_non_rest
 
-        def worker(i: int) -> None:
+        def worker(i: int) -> int:
+            local_peak = 0
             for _ in range(5):
                 y = reused.apply_operator(xs[i])
                 assert np.array_equal(y, refs[i])
-                assert reused.memory_bytes >= mem_non_rest
+                cur = reused.memory_bytes
+                assert cur >= mem_non_rest
+                if cur > local_peak:
+                    local_peak = cur
+            return local_peak
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             for fut in [pool.submit(worker, i) for i in range(4)]:
-                fut.result()
+                peak_bytes = max(peak_bytes, fut.result())
+
+        # Each additional concurrent caller retains at most one 9-buffer ApplyScratch plus
+        # one SpectralTransform ThreadScratch (capped at 4 callers here).
+        single_caller_upper = (10 * reused.nlev) * level_stride * 8 + 2 * 1024 * 1024
+        assert mem_non_rest <= reused.memory_bytes <= mem_non_rest + 3 * single_caller_upper
+        assert peak_bytes <= mem_non_rest + 3 * single_caller_upper
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")

@@ -225,7 +225,8 @@ private:
 
     // Exact (D, pi) Schur-complement LU in complex<float> for planetary/synoptic modes
     // 1 <= m <= n <= n_schur_ (captures full non-diagonal L_vor^{-1}, L_T^{-1},
-    // and L_div zonal advection within the bounded total-wavenumber Schur block).
+    // and L_div zonal advection within the bounded total-wavenumber Schur block),
+    // equilibrated with per-block diagonal row/column scales D_r * S * D_c.
     static constexpr int kDefaultSchurCutoff = 20;
     int m_schur_ = 0;
     int n_schur_ = 0;
@@ -233,6 +234,8 @@ private:
     std::vector<std::size_t> schur_piv_offset_;  // length m_schur_ + 2 (in units of int, per m)
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
+    std::vector<double> schur_row_scale_;        // length spiv_tot (D_r per m)
+    std::vector<double> schur_col_scale_;        // length spiv_tot (D_c per m)
 
     static constexpr int kApplyTile = 64;
     static constexpr std::size_t kMaxPooledScratches = 8;
@@ -379,6 +382,7 @@ private:
         std::vector<cdouble> v0;
         std::vector<cdouble> t0;
         std::vector<cdouble> z_tmp;
+        std::vector<cdouble> srhs_d;
         std::vector<cfloat> srhs;
         std::vector<cfloat> stmp;
     };
@@ -433,7 +437,7 @@ private:
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;
     std::shared_ptr<const ImexLuCache> ensure_imex_lu(double alpha) const;
-    void swap_state(LinearOperator& other) noexcept;
+    void swap_state(LinearOperator& other);
 };
 
 }  // namespace openlbm
