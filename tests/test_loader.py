@@ -19,6 +19,7 @@ import openlbm.core as core
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPORT_HEADER = REPO_ROOT / "cpp" / "include" / "openlbm" / "export.hpp"
 C_API_HEADER = REPO_ROOT / "cpp" / "include" / "openlbm" / "c_api.hpp"
 
 
@@ -39,13 +40,17 @@ def _touch_with_mtime(path: Path, mtime_ns: int) -> Path:
 
 
 def test_c_api_header_defines_openlbm_api_and_annotates_all_30_functions() -> None:
+    export_text = EXPORT_HEADER.read_text(encoding="utf-8")
+    assert "#ifndef OPENLBM_API" in export_text
+    assert "OPENLBM_STATIC" in export_text
+    assert "__declspec(dllexport)" in export_text
+    assert "__declspec(dllimport)" in export_text
+    assert '__attribute__((visibility("default")))' in export_text
+    assert "OPENLBM_EXPORTS" in export_text
+    assert "OPENLBM_BUILD_DLL" in export_text
+
     text = C_API_HEADER.read_text(encoding="utf-8")
-    assert "#ifndef OPENLBM_API" in text
-    assert "__declspec(dllexport)" in text
-    assert "__declspec(dllimport)" in text
-    assert '__attribute__((visibility("default")))' in text
-    assert "OPENLBM_EXPORTS" in text
-    assert "OPENLBM_BUILD_DLL" in text
+    assert '#include "openlbm/export.hpp"' in text
 
     # Find all function declarations starting with a return type and openlbm_*
     all_decls = re.findall(
