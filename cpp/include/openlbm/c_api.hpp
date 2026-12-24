@@ -258,6 +258,16 @@ OPENLBM_API int openlbm_get_vertical_grid(
     double* omega_W
 );
 
+/**
+ * Return the active momentum hyper-diffusion mode for this handle
+ * (OPENLBM_HDIFF_MOMENTUM_SHIFTED = 0 or OPENLBM_HDIFF_MOMENTUM_LEGACY = 1),
+ * or -1 if handle is NULL.
+ * Exporting this symbol also advertises native support for
+ * OpenLBMConfigV2.hdiff_momentum_mode (distinguishing 168-byte V2 libraries
+ * from older 160-byte #34 V2 libraries).
+ */
+OPENLBM_API int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* handle);
+
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */
 OPENLBM_API int openlbm_get_damping_profiles(
     const OpenLBMHandle* handle,

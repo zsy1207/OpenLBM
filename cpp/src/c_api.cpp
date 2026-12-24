@@ -611,6 +611,11 @@ int openlbm_get_vertical_grid(
     return 0;
 }
 
+int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* h) {
+    if (!h) return -1;
+    return h->cfg.hdiff_momentum_mode;
+}
+
 int openlbm_get_damping_profiles(
     const OpenLBMHandle* h,
     double* rayleigh_vor,

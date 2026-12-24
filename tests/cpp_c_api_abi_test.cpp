@@ -204,6 +204,8 @@ void test_v1_header_caller_with_nonzero_tail_padding() {
 
         OpenLBMHandle* h = openlbm_create(reinterpret_cast<const OpenLBMConfig*>(&guarded.cfg));
         REQUIRE(h != nullptr);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(nullptr) == -1);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(h) == OPENLBM_HDIFF_MOMENTUM_LEGACY);
         for (unsigned char b : guarded.canary) {
             REQUIRE(b == 0xAA);
         }
@@ -280,6 +282,7 @@ void test_v2_base_prefix_header_caller() {
 
         OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
         REQUIRE(h != nullptr);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(h) == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
 
         double vor_rate = 0.0;
         double div_rate = 0.0;
@@ -355,6 +358,7 @@ void test_v2_coord160_prefix_header_caller() {
 
     OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
     REQUIRE(h != nullptr);
+    REQUIRE(openlbm_get_hdiff_momentum_mode(h) == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
 
     double vor_rate = 0.0;
     double div_rate = 0.0;
@@ -393,6 +397,7 @@ void test_v2_current_unified_header_caller() {
         // Default SHIFTED mode
         OpenLBMHandle* h_shf = openlbm_create_v2(&cfg);
         REQUIRE(h_shf != nullptr);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(h_shf) == OPENLBM_HDIFF_MOMENTUM_SHIFTED);
         double vor_rate = 0.0;
         double div_rate = 0.0;
         double T_rate = 0.0;
@@ -406,6 +411,7 @@ void test_v2_current_unified_header_caller() {
         cfg.hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_LEGACY;
         OpenLBMHandle* h_leg = openlbm_create_v2(&cfg);
         REQUIRE(h_leg != nullptr);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(h_leg) == OPENLBM_HDIFF_MOMENTUM_LEGACY);
         measure_t1_n1_rates(h_leg, &vor_rate, &div_rate, &T_rate);
         REQUIRE(std::abs(vor_rate - expected_rate) < 1e-15);
         REQUIRE(std::abs(div_rate - expected_rate) < 1e-15);

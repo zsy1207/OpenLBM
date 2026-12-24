@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from .core import (
+    OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE,
     HdiffMomentumMode,
     OpenLBMConfig,
     OpenLBMConfigV2,
@@ -371,6 +372,7 @@ class DryLBM:
         vscheme_enum = _parse_vertical_scheme(vertical_scheme)
 
         use_v2 = self._core.has_config_v2
+        has_hdiff_mode = self._core.has_hdiff_momentum_mode
         cfg: OpenLBMConfig | OpenLBMConfigV2
         if not use_v2:
             if sigma_half is not None:
@@ -387,15 +389,26 @@ class DryLBM:
             if hdiff_mom_enum != HdiffMomentumMode.LEGACY:
                 raise RuntimeError(
                     "hdiff_momentum_mode='shifted' requires a native openlbm library exporting "
-                    "'openlbm_default_config_v2' and 'openlbm_create_v2'; rebuild the library "
-                    "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY"
+                    "'openlbm_default_config_v2', 'openlbm_create_v2', and "
+                    "'openlbm_get_hdiff_momentum_mode'; rebuild or upgrade libopenlbm, "
+                    "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
                 )
             cfg = OpenLBMConfig()
             self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
         else:
+            if not has_hdiff_mode and hdiff_mom_enum != HdiffMomentumMode.LEGACY:
+                raise RuntimeError(
+                    "The loaded native OpenLBM library does not export "
+                    "'openlbm_get_hdiff_momentum_mode' (required for "
+                    "hdiff_momentum_mode='shifted'); rebuild or upgrade libopenlbm, "
+                    "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
+                )
             cfg = OpenLBMConfigV2()
+            v2_struct_size = (
+                ctypes.sizeof(cfg) if has_hdiff_mode else OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+            )
             rc = self._lib.openlbm_default_config_v2(
-                ctypes.byref(cfg), ctypes.sizeof(cfg), int(truncation), int(nlev)
+                ctypes.byref(cfg), v2_struct_size, int(truncation), int(nlev)
             )
             if rc != 0:
                 raw = self._lib.openlbm_last_error(None)
@@ -495,7 +508,8 @@ class DryLBM:
         cfg.num_threads = int(num_threads)
         if use_v2:
             assert isinstance(cfg, OpenLBMConfigV2)
-            cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
+            if has_hdiff_mode:
+                cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
             handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
         else:
             assert isinstance(cfg, OpenLBMConfig)

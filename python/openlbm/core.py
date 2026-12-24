@@ -100,6 +100,15 @@ class OpenLBMConfigV2(ctypes.Structure):
     ]
 
 
+class _OpenLBMConfigV2PreHdiff(ctypes.Structure):
+    """Pre-``hdiff_momentum_mode`` (#34/#35, 160-byte on 64-bit) prefix of ``OpenLBMConfigV2``."""
+
+    _fields_ = OpenLBMConfigV2._fields_[:-1]
+
+
+OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE = ctypes.sizeof(_OpenLBMConfigV2PreHdiff)
+
+
 class OpenLBMSolveInfo(ctypes.Structure):
     """C ABI mirror of ``struct OpenLBMSolveInfo`` in ``c_api.hpp``."""
 
@@ -242,6 +251,7 @@ class OpenLBMLib:
         self.path, self.lib = load_library(lib_path)
         self.has_config_v2: bool = False
         self.has_vertical_grid: bool = False
+        self.has_hdiff_momentum_mode: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
@@ -336,6 +346,10 @@ class OpenLBMLib:
 
         self.has_vertical_grid = self._bind_optional(
             "openlbm_get_vertical_grid", [c_vp, c_dp, c_dp, c_dp, c_dp], c_i
+        )
+
+        self.has_hdiff_momentum_mode = self._bind_optional(
+            "openlbm_get_hdiff_momentum_mode", [c_vp], c_i
         )
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
