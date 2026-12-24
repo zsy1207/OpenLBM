@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #include "openlbm/c_api.hpp"
@@ -174,6 +175,28 @@ int main() {
                 h_t1, u_init.data(), v_init.data(), T_huge.data(), ps_init.data(), 1
             ) == -1
         );
+        CHECK(
+            openlbm_get_basic_state_grid(
+                h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
+            ) == 0
+        );
+        CHECK(u_after == u_init);
+        CHECK(v_after == v_init);
+        CHECK(T_after == T_init);
+        CHECK(ps_after == ps_init);
+        CHECK(openlbm_apply_operator(h_t1, x_spec.data(), y_after.data()) == 0);
+        CHECK(y_after == y_before);
+
+        // 7. Subnormal positive ps whose area-weighted mean ps0 underflows to 0 must fail
+        //    without mutating prior basic-state arrays or operator (grid and rest paths).
+        const double tiny_subnormal = std::numeric_limits<double>::denorm_min();
+        std::vector<double> ps_tiny(n2d_t1, tiny_subnormal);
+        CHECK(
+            openlbm_set_basic_state_grid_ex(
+                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_tiny.data(), 0
+            ) == -1
+        );
+        CHECK(openlbm_set_basic_state_rest(h_t1, nullptr, tiny_subnormal) == -1);
         CHECK(
             openlbm_get_basic_state_grid(
                 h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()

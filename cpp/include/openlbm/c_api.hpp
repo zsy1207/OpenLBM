@@ -37,10 +37,8 @@ enum OpenLBMVerticalScheme {
 /**
  * v0.1 model configuration passed to openlbm_create().
  * Kept binary-compatible with v0.1 (128 bytes on LP64 / x86-64).
- * Always initialize via openlbm_default_config() first so defaults are populated.
- * For new features (custom sigma_half, vertical_scheme selection with
- * Simmons-Burridge defaults, stricter quadratic grid validation by default,
- * and explicit allow_aliased_grid control), use OpenLBMConfigV2 with openlbm_create_v2().
+ * For new features (custom sigma_half, vertical_scheme selection, and
+ * Simmons-Burridge defaults), use OpenLBMConfigV2 with openlbm_create_v2().
  */
 typedef struct OpenLBMConfig {
     int truncation;              /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
@@ -109,7 +107,7 @@ typedef struct OpenLBMConfigV2 {
     /* Append-only V2 extension fields (zero = default) */
     const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
     int vertical_scheme;         /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
-    int allow_aliased_grid;      /* 0 = enforce quadratic grid (default), 1 = allow linear/aliased grid */
+    int allow_aliased_grid;      /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased grid */
 } OpenLBMConfigV2;
 
 /**
@@ -139,15 +137,13 @@ OPENLBM_API void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int 
 
 /**
  * Create a dry-LBM handle using the v0.1 ABI configuration (preserves v0.1
- * legacy midpoint vertical discretization and linear/aliased grid acceptance).
- * Returns NULL on invalid configuration.
+ * legacy midpoint vertical discretization). Returns NULL on invalid configuration.
  */
 OPENLBM_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 
 /**
  * Populate a versioned/sized v2 config with standard dry-LBM defaults
- * (Simmons-Burridge vertical discretization and quadratic aliasing-free grids
- * by default) for given (truncation, nlev).
+ * (including Simmons-Burridge vertical discretization) for given (truncation, nlev).
  * Zeroes all struct_size bytes and populates all fields fitting within struct_size.
  * Returns 0 on success, -1 if cfg is NULL or struct_size < OPENLBM_CONFIG_V2_MIN_SIZE.
  */
@@ -172,8 +168,7 @@ OPENLBM_API void openlbm_destroy(OpenLBMHandle* handle);
 /**
  * Return last error message for this handle (empty string if none).
  * When handle is NULL, returns the thread-local error from the most recent
- * failed openlbm_create() / openlbm_create_v2() call on the calling thread,
- * or "null handle" if none.
+ * failed openlbm_create() call on the calling thread, or "null handle" if none.
  */
 OPENLBM_API const char* openlbm_last_error(const OpenLBMHandle* handle);
 
@@ -197,6 +192,12 @@ OPENLBM_API int openlbm_get_nmodes(const OpenLBMHandle* handle);
 
 /** Total real state vector length: (3 * nlev + 1) * nmodes. */
 OPENLBM_API int openlbm_get_state_size(const OpenLBMHandle* handle);
+
+/**
+ * Return 1 if the configured Gaussian grid satisfies the quadratic dealiasing
+ * bound (nlon >= 3*T + 1 and 2*nlat >= 3*T + 1), and 0 otherwise (or if handle is NULL).
+ */
+OPENLBM_API int openlbm_is_grid_quadratic(const OpenLBMHandle* handle);
 
 /**
  * Copy grid coordinates into caller-provided buffers (any pointer may be NULL):
@@ -275,10 +276,6 @@ OPENLBM_API int openlbm_set_basic_state_rest(
 
 /**
  * Set a general 3D (or zonal-mean) basic state on the Gaussian grid.
- * Preserves raw grid-space arrays for backward compatibility with existing
- * C ABI callers (equivalent to openlbm_set_basic_state_grid_ex(..., 0)).
- * For spectrally consistent basic-state projection onto truncation T, use
- * openlbm_set_basic_state_grid_ex(..., 1).
  * All arrays are C-contiguous float64:
  * - u[nlev, nlat, nlon]  [m s^-1] (NULL = 0)
  * - v[nlev, nlat, nlon]  [m s^-1] (NULL = 0)
@@ -295,8 +292,9 @@ OPENLBM_API int openlbm_set_basic_state_grid(
 
 /**
  * Extended variant of openlbm_set_basic_state_grid with explicit spectral
- * truncation control:
- * - truncate_spectral != 0: project (u, v, T, pi) onto truncation T (recommended)
+ * truncation control in a single transactional commit:
+ * - truncate_spectral != 0: project (u, v, T, pi) onto truncation T and update
+ *   ps = p_ref * exp(pi) before committing basic state and operator
  * - truncate_spectral == 0: preserve raw grid-space basic-state arrays
  */
 OPENLBM_API int openlbm_set_basic_state_grid_ex(
@@ -316,6 +314,13 @@ OPENLBM_API int openlbm_get_basic_state_grid(
     double* T,
     double* ps
 );
+
+/**
+ * Spectrally truncate the current basic state (u, v, T, pi) to truncation T,
+ * update ps = p_ref * exp(pi), and recompute all basic-state diagnostics and
+ * linear operator preconditioners.
+ */
+OPENLBM_API int openlbm_truncate_basic_state(OpenLBMHandle* handle);
 
 /* -------------------------------------------------------------------------
  * Spectral transforms & state packing

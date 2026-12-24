@@ -297,9 +297,7 @@ def test_curl_div_optional_output_pointers() -> None:
 def test_batched_fft_nlon_and_nh_tail_cases(truncation: int, nlat: int, nlon: int) -> None:
     """Verify scalar, vector, Parseval, and gradient accuracy across even/odd power-of-2 nlon and nh tails."""
     rng = np.random.default_rng(1000 + truncation * 17 + nlat * 3 + nlon)
-    with DryLBM(
-        truncation=truncation, nlev=2, nlat=nlat, nlon=nlon, allow_aliased_grid=True
-    ) as model:
+    with DryLBM(truncation=truncation, nlev=2, nlat=nlat, nlon=nlon) as model:
         assert model.nlat == nlat
         assert model.nlon == nlon
 

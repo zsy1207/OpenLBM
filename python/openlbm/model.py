@@ -113,6 +113,98 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
     return t_val, k_val, lat_val, lon_val
 
 
+def _is_quadratic_grid(truncation: int, nlat: int, nlon: int) -> bool:
+    """Return True when ``(nlat, nlon)`` satisfies the quadratic dealiasing bound for ``truncation``."""
+    quad_min = 3 * truncation + 1
+    return nlon >= quad_min and 2 * nlat >= quad_min
+
+
+def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
+    """Return the minimum valid Gaussian grid ``(nlat, nlon)`` satisfying quadratic dealiasing."""
+    min_quad = 3 * truncation + 1
+    min_nlat = (min_quad + 1) // 2
+    if min_nlat % 2 != 0:
+        min_nlat += 1
+    min_nlon = 1 << (min_quad - 1).bit_length()
+    return min_nlat, min_nlon
+
+
+def _infer_truncation_from_grid(nlat: int, nlon: int) -> int:
+    """Infer the largest quadratic truncation supported by both ``nlat`` and ``nlon``."""
+    return max(1, min((2 * nlat - 1) // 3, (nlon - 1) // 3))
+
+
+def _saved_truncation(
+    attrs: Mapping[str, Any] | None,
+    *,
+    nlat: int | None = None,
+    nlon: int | None = None,
+) -> int | None:
+    """Extract a valid saved ``truncation`` integer from dataset ``attrs``, else ``None``."""
+    if not attrs or "truncation" not in attrs:
+        return None
+    raw = attrs["truncation"]
+    if isinstance(raw, (bool, np.bool_)):
+        return None
+    try:
+        val = int(operator.index(raw))
+    except TypeError:
+        if isinstance(raw, str):
+            try:
+                val = int(raw.strip())
+            except ValueError:
+                return None
+        else:
+            return None
+    if val < 1 or val > MAX_TRUNCATION:
+        return None
+    if nlat is not None and nlat < val + 1:
+        return None
+    if nlon is not None and nlon < 2 * val + 2:
+        return None
+    return val
+
+
+def _resolve_io_truncation(
+    truncation: int | None,
+    attrs: Mapping[str, Any] | None,
+    nlat: int,
+    nlon: int,
+) -> tuple[int, int | None]:
+    """Resolve effective ``(truncation, saved_truncation)`` purely from metadata.
+
+    Explicit ``truncation`` always wins. Otherwise, recovers a valid saved
+    ``truncation`` attribute when present, falling back to quadratic inference
+    capped by both ``nlat`` and ``nlon``.
+    """
+    saved_t = _saved_truncation(attrs, nlat=nlat, nlon=nlon)
+    if truncation is not None:
+        return _require_int(truncation, "truncation"), saved_t
+    if saved_t is not None:
+        return saved_t, saved_t
+    return _infer_truncation_from_grid(nlat, nlon), None
+
+
+def _saved_spectral_truncate(attrs: Mapping[str, Any] | None) -> bool | None:
+    """Extract a saved ``spectral_truncate`` boolean provenance flag from dataset ``attrs``."""
+    if not attrs or "spectral_truncate" not in attrs:
+        return None
+    raw = attrs["spectral_truncate"]
+    if isinstance(raw, (bool, np.bool_)):
+        return bool(raw)
+    if isinstance(raw, (int, np.integer)):
+        if int(raw) in (0, 1):
+            return bool(int(raw))
+        return None
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes"):
+            return True
+        if norm in ("0", "false", "no"):
+            return False
+    return None
+
+
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
     if arr is None:
         return None
@@ -135,59 +227,6 @@ def _as_c_double(
         entry_word = "entry" if n_nonfinite == 1 else "entries"
         raise ValueError(f"'{name}' contains {n_nonfinite} non-finite (NaN or Inf) {entry_word}")
     return a, a.ctypes.data_as(_DOUBLE_P)
-
-
-def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
-    """Return minimum ``(nlat, nlon)`` satisfying Orszag quadratic dealiasing bounds."""
-    target = 3 * truncation + 1
-    min_nlon = 1
-    while min_nlon < target:
-        min_nlon <<= 1
-    min_nlat = (3 * truncation + 2) // 2
-    if min_nlat % 2 != 0:
-        min_nlat += 1
-    return min_nlat, min_nlon
-
-
-def _saved_truncation(attrs: Any) -> int | None:
-    """Return a valid saved ``truncation`` attribute from I/O metadata, or None."""
-    if not isinstance(attrs, Mapping) or "truncation" not in attrs:
-        return None
-    raw = attrs["truncation"]
-    if raw is None or isinstance(raw, (bool, np.bool_)):
-        return None
-    if isinstance(raw, (int, np.integer)):
-        val = int(raw)
-    elif isinstance(raw, str):
-        try:
-            val = int(raw.strip())
-        except ValueError:
-            return None
-    else:
-        return None
-    return val if val >= 1 else None
-
-
-def _saved_spectral_truncate(attrs: Any) -> bool | None:
-    """Return a valid saved ``spectral_truncate`` attribute from I/O metadata, or None."""
-    if not isinstance(attrs, Mapping) or "spectral_truncate" not in attrs:
-        return None
-    raw = attrs["spectral_truncate"]
-    if raw is None:
-        return None
-    if isinstance(raw, (bool, np.bool_)):
-        return bool(raw)
-    if isinstance(raw, (int, np.integer)):
-        val = int(raw)
-        return bool(val) if val in (0, 1) else None
-    if isinstance(raw, str):
-        low = raw.strip().lower()
-        if low in {"1", "true", "yes"}:
-            return True
-        if low in {"0", "false", "no"}:
-            return False
-        return None
-    return None
 
 
 @dataclass
@@ -334,11 +373,6 @@ class DryLBM:
         Extra ``ln(ps)`` damping [s^-1] for ``n >= 1``.
     num_threads : int, default 0
         OpenMP thread count (0 = all available cores).
-    allow_aliased_grid : bool, default False
-        If False (default), enforce quadratic aliasing-free Gaussian grid bounds
-        (``nlon >= 3*T + 1`` and ``2*nlat >= 3*T + 1``). If True, allow smaller
-        linear grids (down to ``nlon >= 2*T + 2``, ``nlat >= T + 1``) and emit
-        a :class:`UserWarning` about quadratic aliasing.
     """
 
     def __init__(
@@ -359,7 +393,6 @@ class DryLBM:
         newtonian_T: np.ndarray | None = None,
         pi_damping: float | None = None,
         num_threads: int = 0,
-        allow_aliased_grid: bool = False,
         lib_path: str | Path | None = None,
     ) -> None:
         truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
@@ -407,10 +440,7 @@ class DryLBM:
             if rc != 0:
                 raw = self._lib.openlbm_last_error(None)
                 detail = raw.decode("utf-8", errors="replace") if raw else ""
-                msg = f"openlbm_default_config_v2 failed for T{truncation}L{nlev}"
-                if detail and detail != "null handle":
-                    msg = f"{msg}: {detail}"
-                raise RuntimeError(msg)
+                raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
         if nlat > 0:
             cfg.nlat = int(nlat)
         if nlon > 0:
@@ -504,31 +534,7 @@ class DryLBM:
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
 
-        # Preflight quadratic grid enforcement in Python when allow_aliased_grid is False
-        # so older native libraries (e.g. PR #34's 160-byte V2 library, which ignores the
-        # reserved allow_aliased_grid field, or v0.1 libraries) cannot silently accept an
-        # aliased grid under strict Python defaults.
-        if not bool(allow_aliased_grid):
-            eff_nlon = max(8, 1 << (3 * truncation).bit_length()) if nlon == 0 else nlon
-            if nlat == 0:
-                eff_nlat = eff_nlon // 2
-                if eff_nlat < truncation + 2:
-                    eff_nlat = ((truncation + 3) // 2) * 2
-            else:
-                eff_nlat = nlat
-            if eff_nlon < 3 * truncation + 1 or 2 * eff_nlat < 3 * truncation + 1:
-                min_nlat, min_nlon = _min_quadratic_grid(truncation)
-                raise RuntimeError(
-                    f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon}): "
-                    f"Grid ({eff_nlat}x{eff_nlon}) is smaller than the quadratic aliasing-free bound "
-                    f"for T{truncation} (requires nlat >= {min_nlat} [even, 2*nlat >= 3*T+1] and "
-                    f"nlon >= {min_nlon} [power of 2, nlon >= 3*T+1]). "
-                    "Pass allow_aliased_grid=True to opt in to a linear/aliased grid."
-                )
-
         if use_v2:
-            assert isinstance(cfg, OpenLBMConfigV2)
-            cfg.allow_aliased_grid = int(bool(allow_aliased_grid))
             handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
         else:
             handle = self._lib.openlbm_create(ctypes.byref(cfg))
@@ -538,7 +544,7 @@ class DryLBM:
             if sigma_half is not None and "sigma_half" in detail:
                 raise ValueError(f"Invalid sigma_half configuration: {detail}")
             msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
-            if detail and detail != "null handle":
+            if detail:
                 msg = f"{msg}: {detail}"
             raise RuntimeError(msg)
         self._handle = handle
@@ -549,21 +555,23 @@ class DryLBM:
         self.nlev = int(self._lib.openlbm_get_nlev(self._handle))
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
+        if self._core.has_is_grid_quadratic:
+            self.is_quadratic_grid = bool(self._lib.openlbm_is_grid_quadratic(self._handle))
+        else:
+            self.is_quadratic_grid = _is_quadratic_grid(self.truncation, self.nlat, self.nlon)
         self.num_threads = int(num_threads)
-        self.allow_aliased_grid = bool(allow_aliased_grid)
-        self.spectral_truncate: bool = True
+        self.spectral_truncate: bool = False
         self.vertical_scheme = vscheme_enum
         self.damping_preset = preset
         self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
 
-        if self.allow_aliased_grid and (
-            self.nlon < 3 * self.truncation + 1 or 2 * self.nlat < 3 * self.truncation + 1
-        ):
+        if not self.is_quadratic_grid:
             min_nlat, min_nlon = _min_quadratic_grid(self.truncation)
             warnings.warn(
-                f"Using aliased linear grid ({self.nlat}x{self.nlon}) for T{self.truncation}; "
-                f"quadratic products may suffer aliasing error. Minimum quadratic aliasing-free "
-                f"grid is nlat >= {min_nlat}, nlon >= {min_nlon}.",
+                f"Configured grid ({self.nlat}, {self.nlon}) for truncation T{self.truncation} "
+                f"is below the quadratic dealiasing bound (2*nlat >= 3*T+1, nlon >= 3*T+1); "
+                f"minimum quadratic Gaussian grid is ({min_nlat}, {min_nlon}). "
+                f"Non-quadratic grids may introduce aliasing errors.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -665,7 +673,7 @@ class DryLBM:
         h = self._require_handle()
         t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
-        self.spectral_truncate = True
+        self.spectral_truncate = False
 
     def set_basic_state(
         self,
@@ -673,7 +681,9 @@ class DryLBM:
         v: np.ndarray | None = None,
         T: np.ndarray | None = None,
         ps: np.ndarray | None = None,
-        spectral_truncate: bool = True,
+        *,
+        spectral_truncate: bool = False,
+        warn_subtruncation: bool = True,
     ) -> None:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
@@ -682,23 +692,79 @@ class DryLBM:
         v_a, v_p = _as_c_double(v, shape3, "v")
         t_a, t_p = _as_c_double(T, shape3, "T")
         ps_a, ps_p = _as_c_double(ps, shape2, "ps")
+        if spectral_truncate:
+            self._require_set_basic_state_grid_ex()
+            self._check(
+                self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1)
+            )
+            self.spectral_truncate = True
+            return
+        if warn_subtruncation and (u_a is not None or v_a is not None):
+            inputs_valid = (
+                (u_a is None or bool(np.all(np.isfinite(u_a))))
+                and (v_a is None or bool(np.all(np.isfinite(v_a))))
+                and (t_a is None or bool(np.all(np.isfinite(t_a))))
+                and (ps_a is None or bool(np.all(np.isfinite(ps_a) & (ps_a > 0.0))))
+            )
+            if inputs_valid:
+                try:
+                    u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
+                    v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
+                    vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
+                    u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
+                    u_norm = float(np.linalg.norm(u_raw))
+                    v_norm = float(np.linalg.norm(v_raw))
+                    u_trunc -= u_raw
+                    v_trunc -= v_raw
+                    rel_u = float(np.linalg.norm(u_trunc)) / u_norm if u_norm > 0.0 else 0.0
+                    rel_v = float(np.linalg.norm(v_trunc)) / v_norm if v_norm > 0.0 else 0.0
+                except MemoryError:
+                    # Fall through to the native setter so real OOM conditions report
+                    # the C API bad_alloc RuntimeError without mutating state.
+                    rel_u = 0.0
+                    rel_v = 0.0
+                if max(rel_u, rel_v) > 1e-6:
+                    warnings.warn(
+                        f"Basic-state wind contains significant sub-truncation power beyond T{self.truncation} "
+                        f"(relative L2 difference: u={rel_u:.3e}, v={rel_v:.3e}). "
+                        f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "
+                        f"to project the basic state onto truncation T{self.truncation}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
         if self._core.has_set_basic_state_grid_ex:
             self._check(
-                self._lib.openlbm_set_basic_state_grid_ex(
-                    h, u_p, v_p, t_p, ps_p, int(bool(spectral_truncate))
-                )
-            )
-        elif not spectral_truncate:
-            self._check(
-                self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p)
+                self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 0)
             )
         else:
-            raise RuntimeError(
-                "The loaded native OpenLBM library does not export openlbm_set_basic_state_grid_ex "
-                "(required for spectral_truncate=True); rebuild or upgrade libopenlbm, "
-                "or pass spectral_truncate=False."
+            self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
+        self.spectral_truncate = False
+
+    def _require_set_basic_state_grid_ex(self) -> None:
+        if not self._core.has_set_basic_state_grid_ex:
+            raise NotImplementedError(
+                f"Transactional basic-state spectral truncation requires C symbol "
+                f"'openlbm_set_basic_state_grid_ex', which is not exported by the loaded "
+                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or omit spectral_truncate=True."
             )
-        self.spectral_truncate = bool(spectral_truncate)
+
+    def _require_truncate_basic_state(self) -> None:
+        if not self._core.has_truncate_basic_state:
+            raise NotImplementedError(
+                f"Basic-state spectral truncation requires C symbol 'openlbm_truncate_basic_state', "
+                f"which is not exported by the loaded native library ({self._core.path}). "
+                f"Rebuild or upgrade libopenlbm (e.g. `cmake --build build --config Release` "
+                f"or `pip install -U openlbm`), or omit spectral_truncate=True / truncate_basic_state()."
+            )
+
+    def truncate_basic_state(self) -> None:
+        """Project the current basic state ``(u, v, T, pi)`` to truncation ``T``."""
+        h = self._require_handle()
+        self._require_truncate_basic_state()
+        self._check(self._lib.openlbm_truncate_basic_state(h))
+        self.spectral_truncate = True
 
     def get_basic_state(self) -> dict[str, np.ndarray]:
         h = self._require_handle()
@@ -995,8 +1061,9 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: int | None = None,
-        spectral_truncate: bool | None = None,
         allow_empty: bool = False,
+        spectral_truncate: bool = False,
+        warn_subtruncation: bool = True,
         **kwargs: Any,
     ) -> DryLBM:
         fields = data["fields"]
@@ -1033,14 +1100,10 @@ class DryLBM:
         nlon = int(lon.shape[0]) if lon is not None else next(
             (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
         )
-        if truncation is None:
-            saved = _saved_truncation(data.get("attrs"))
-            if saved is not None:
-                truncation = saved
-            else:
-                # Cap quadratic grid inference by both latitude (2*nlat >= 3*T+1)
-                # and longitude (nlon >= 3*T+1): T21 -> 32x64, T42 -> 64x128.
-                truncation = max(1, min((2 * nlat - 1) // 3, (nlon - 1) // 3))
+        attrs = data.get("attrs") or {}
+        truncation, saved_truncation = _resolve_io_truncation(
+            truncation, attrs, nlat, nlon
+        )
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma_input = (
@@ -1063,7 +1126,6 @@ class DryLBM:
                     sh_arr = np.ascontiguousarray(sh_arr[::-1])
                 init_kwargs["sigma_half"] = sh_arr
 
-        attrs = data.get("attrs") or {}
         if "vertical_scheme" not in init_kwargs:
             if "vertical_scheme" in attrs:
                 init_kwargs["vertical_scheme"] = _parse_vertical_scheme(attrs["vertical_scheme"])
@@ -1082,14 +1144,6 @@ class DryLBM:
             **init_kwargs,
         )
 
-        if spectral_truncate is None:
-            saved_spectral_truncate = _saved_spectral_truncate(data.get("attrs"))
-            effective_spectral_truncate = (
-                True if saved_spectral_truncate is None else saved_spectral_truncate
-            )
-        else:
-            effective_spectral_truncate = bool(spectral_truncate)
-
         if selected:
             try:
                 oriented = model._orient_field_mapping(
@@ -1100,8 +1154,18 @@ class DryLBM:
                     v=oriented.get("v"),
                     T=oriented.get("T"),
                     ps=oriented.get("ps"),
-                    spectral_truncate=effective_spectral_truncate,
+                    spectral_truncate=bool(spectral_truncate),
+                    warn_subtruncation=warn_subtruncation,
                 )
+                if (
+                    not spectral_truncate
+                    and _saved_spectral_truncate(attrs) is True
+                    and saved_truncation is not None
+                    and model.truncation == saved_truncation
+                ):
+                    # Preserve accurate projection provenance for already-projected
+                    # datasets without implicitly re-projecting the loaded fields.
+                    model.spectral_truncate = True
             except BaseException:
                 model.close()
                 raise
@@ -1118,12 +1182,11 @@ class DryLBM:
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
 
-        If ``truncation`` is omitted, uses the saved ``truncation`` global attribute
-        when present, otherwise infers the largest quadratic truncation supported by
-        both ``nlat`` and ``nlon``. If ``spectral_truncate`` is omitted (``None``),
-        uses the saved ``spectral_truncate`` attribute when present, otherwise defaults
-        to ``True``. Pass ``spectral_truncate=False`` to keep raw basic-state grid
-        values or ``allow_aliased_grid=True`` for sub-quadratic grids.
+        If ``truncation`` is omitted, recovers the saved valid ``truncation``
+        global attribute when present; otherwise infers the largest quadratic
+        truncation supported by both ``nlat`` and ``nlon``. Basic-state arrays
+        are loaded raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
 
         Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
         present. Files without a ``vertical_scheme`` attribute (e.g. legacy v0.1
@@ -1146,9 +1209,9 @@ class DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
 
         If ``truncation`` is omitted, infers the largest quadratic truncation
-        supported by both ``nlat`` and ``nlon``. Pass ``spectral_truncate=False``
-        to keep raw basic-state grid values or ``allow_aliased_grid=True`` for
-        sub-quadratic grids.
+        supported by both ``nlat`` and ``nlon``. Basic-state arrays are loaded
+        raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
 
         GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme`` or
         ``sigma_half``), so imports default to :attr:`VerticalScheme.LEGACY_MIDPOINT`
@@ -1171,12 +1234,11 @@ class DryLBM:
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
 
-        If ``truncation`` is omitted, uses the saved ``truncation`` dataset attribute
-        when present, otherwise infers the largest quadratic truncation supported by
-        both ``nlat`` and ``nlon``. If ``spectral_truncate`` is omitted (``None``),
-        uses the saved ``spectral_truncate`` attribute when present, otherwise defaults
-        to ``True``. Pass ``spectral_truncate=False`` to keep raw basic-state grid
-        values or ``allow_aliased_grid=True`` for sub-quadratic grids.
+        If ``truncation`` is omitted, recovers the saved valid ``truncation``
+        dataset attribute when present; otherwise infers the largest quadratic
+        truncation supported by both ``nlat`` and ``nlon``. Basic-state arrays
+        are loaded raw by default (``spectral_truncate=False``); pass
+        ``spectral_truncate=True`` to project onto truncation ``T``.
 
         Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
         present. Datasets without a ``vertical_scheme`` attribute default to

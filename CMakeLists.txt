@@ -263,21 +263,6 @@ else()
             openlbm
         )
         _openlbm_add_cpp_test(
-            c_api_basic_state_compat_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_basic_state_compat_test.cpp"
-            openlbm
-        )
-        _openlbm_add_cpp_test(
-            c_api_legacy_config_compat_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_legacy_config_compat_test.cpp"
-            openlbm
-        )
-        _openlbm_add_cpp_test(
-            c_api_v2_config_compat_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_v2_config_compat_test.cpp"
-            openlbm
-        )
-        _openlbm_add_cpp_test(
             cpp_imex_schur_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_imex_schur_test.cpp"
             openlbm
@@ -289,6 +274,11 @@ else()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
+            openlbm
+        )
+        _openlbm_add_cpp_test(
+            c_api_basic_state_compat_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_basic_state_compat_test.cpp"
             openlbm
         )
         if(TARGET openlbm_static)

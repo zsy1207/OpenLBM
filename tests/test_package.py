@@ -181,7 +181,6 @@ def test_drylbm_basic_state_netcdf_roundtrip(tmp_io_dir) -> None:
     with DryLBM(truncation=21, nlev=10) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
         model.set_basic_state(**bs)
-        bs_trunc = model.get_basic_state()
 
         nc_path = tmp_io_dir / "basic_state.nc"
         model.to_netcdf(nc_path)
@@ -189,7 +188,7 @@ def test_drylbm_basic_state_netcdf_roundtrip(tmp_io_dir) -> None:
         with DryLBM.from_netcdf(nc_path, truncation=21) as m_nc:
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_nc[key], bs_trunc[key], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.grib
@@ -199,7 +198,6 @@ def test_drylbm_basic_state_grib_roundtrip(tmp_io_dir) -> None:
     with DryLBM(truncation=21, nlev=10) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
         model.set_basic_state(**bs)
-        bs_trunc = model.get_basic_state()
 
         grib_path = tmp_io_dir / "basic_state.grib2"
         model.to_grib(grib_path)
@@ -207,302 +205,9 @@ def test_drylbm_basic_state_grib_roundtrip(tmp_io_dir) -> None:
         with DryLBM.from_grib(grib_path, truncation=21) as m_grb:
             bs_grb = m_grb.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                span = max(float(np.ptp(bs_trunc[key])), 1.0)
-                max_err = float(np.max(np.abs(bs_grb[key] - bs_trunc[key])))
+                span = max(float(np.ptp(bs[key])), 1.0)
+                max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
                 assert max_err / span < 1e-4
-
-        # Raw mode (spectral_truncate=False) preserves exact grid inputs
-        model.set_basic_state(**bs, spectral_truncate=False)
-        bs_raw = model.get_basic_state()
-        for key in ("u", "v", "T", "ps"):
-            np.testing.assert_allclose(bs_raw[key], bs[key], rtol=1e-12, atol=1e-12)
-
-        raw_nc_path = tmp_io_dir / "basic_state_raw.nc"
-        model.to_netcdf(raw_nc_path)
-        with DryLBM.from_netcdf(raw_nc_path, truncation=21, spectral_truncate=False) as m_raw:
-            bs_nc_raw = m_raw.get_basic_state()
-            for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_nc_raw[key], bs[key], rtol=1e-10, atol=1e-10)
-
-
-def test_quadratic_grid_enforcement_and_aliased_opt_in(tmp_io_dir) -> None:
-    import warnings
-    from conftest import make_zonal_basic_state
-    from openlbm.io import write_netcdf
-
-    # T14 requires nlat >= 22 (2*nlat >= 43, even) and nlon >= 64 (power of 2 >= 43)
-    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
-        DryLBM(truncation=14, nlev=5, nlat=16, nlon=32)
-
-    # Explicit opt-in succeeds and emits a UserWarning about quadratic aliasing
-    with pytest.warns(UserWarning, match=r"(?i)aliasing.*22.*64"):
-        with DryLBM(
-            truncation=14, nlev=5, nlat=16, nlon=32, allow_aliased_grid=True
-        ) as aliased:
-            assert aliased.truncation == 14
-            assert aliased.nlat == 16
-            assert aliased.nlon == 32
-
-            # Also verify _from_io_dict (via from_netcdf) rejects by default and warns on opt-in
-            bs = make_zonal_basic_state(aliased.lat, aliased.lon, aliased.sigma)
-            nc_path = tmp_io_dir / "aliased_t14.nc"
-            write_netcdf(
-                nc_path, bs, sigma=aliased.sigma, lat=aliased.lat, lon=aliased.lon
-            )
-
-    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
-        DryLBM.from_netcdf(nc_path, truncation=14)
-
-    with pytest.warns(UserWarning, match=r"(?i)aliasing.*22.*64"):
-        with DryLBM.from_netcdf(
-            nc_path, truncation=14, allow_aliased_grid=True
-        ) as m_aliased:
-            assert m_aliased.nlat == 16
-            assert m_aliased.nlon == 32
-
-    # A quadratic grid with allow_aliased_grid=True should NOT emit an aliasing warning
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with DryLBM(
-            truncation=14, nlev=5, nlat=22, nlon=64, allow_aliased_grid=True
-        ) as quad:
-            assert quad.nlat == 22
-            assert quad.nlon == 64
-    assert not any(issubclass(w.category, UserWarning) for w in caught)
-
-
-def test_old_pr34_v2_library_preflight_enforces_quadratic_grid(monkeypatch) -> None:
-    """New Python must still reject aliased grids when loaded against the merged #34 V2 library."""
-    import ctypes
-    import warnings
-    import openlbm.model as model_mod
-    from openlbm import OpenLBMConfigV2, VerticalScheme
-    from openlbm.core import get_lib
-
-    real_core = get_lib()
-    create_v2_calls = 0
-
-    class _OldPR34LibProxy:
-        """Simulates the merged #34 160-byte V2 native library that ignores allow_aliased_grid."""
-
-        def __init__(self, wrapped_lib):
-            self._wrapped = wrapped_lib
-
-        def openlbm_create_v2(self, cfg_ptr):
-            nonlocal create_v2_calls
-            create_v2_calls += 1
-            # Copy the caller's 160-byte V2 config and ignore allow_aliased_grid (offset 156),
-            # matching the merged #34 library which never enforced quadratic bounds.
-            cfg_copy = OpenLBMConfigV2()
-            ctypes.memmove(ctypes.byref(cfg_copy), cfg_ptr, ctypes.sizeof(OpenLBMConfigV2))
-            cfg_copy.allow_aliased_grid = 1
-            return self._wrapped.openlbm_create_v2(ctypes.byref(cfg_copy))
-
-        def __getattr__(self, name: str):
-            return getattr(self._wrapped, name)
-
-    class _OldPR34CoreProxy:
-        has_config_v2 = True
-        has_vertical_grid = True
-        has_set_basic_state_grid_ex = False
-
-        def __init__(self, wrapped_core):
-            self._wrapped = wrapped_core
-            self.lib = _OldPR34LibProxy(wrapped_core.lib)
-
-        def __getattr__(self, name: str):
-            return getattr(self._wrapped, name)
-
-    monkeypatch.setattr(model_mod, "get_lib", lambda lib_path=None: _OldPR34CoreProxy(real_core))
-
-    # Default allow_aliased_grid=False must reject T14 16x32 before calling openlbm_create_v2
-    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
-        DryLBM(truncation=14, nlev=5, nlat=16, nlon=32)
-    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
-        DryLBM(truncation=14, nlev=5, nlat=0, nlon=32)
-    with pytest.raises(RuntimeError, match=r"nlat >= 22.*nlon >= 64"):
-        DryLBM(truncation=14, nlev=5, nlat=16, nlon=0)
-    assert create_v2_calls == 0
-
-    # Explicit opt-in succeeds on the old #34 V2 path with a UserWarning and Simmons-Burridge
-    with pytest.warns(UserWarning, match=r"(?i)aliasing.*22.*64"):
-        with DryLBM(
-            truncation=14, nlev=5, nlat=16, nlon=32, allow_aliased_grid=True
-        ) as aliased:
-            assert aliased.nlat == 16
-            assert aliased.nlon == 32
-            assert aliased.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
-    assert create_v2_calls == 1
-
-    # Quadratic grid succeeds without warning on the old #34 V2 path
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with DryLBM(truncation=14, nlev=5, nlat=22, nlon=64) as quad:
-            assert quad.nlat == 22
-            assert quad.nlon == 64
-    assert not any(issubclass(w.category, UserWarning) for w in caught)
-    assert create_v2_calls == 2
-
-
-def test_c_abi_v1_config_legacy_and_v2_config_quadratic() -> None:
-    import ctypes
-    from openlbm import OPENLBM_CONFIG_V2_ABI_VERSION, OpenLBMConfig, OpenLBMConfigV2
-    from openlbm.core import get_lib
-
-    if ctypes.sizeof(ctypes.c_void_p) == 8:
-        assert ctypes.sizeof(OpenLBMConfig) == 128
-        assert ctypes.sizeof(OpenLBMConfigV2) == 160
-        assert OpenLBMConfigV2.sigma_half.offset == 144
-        assert OpenLBMConfigV2.vertical_scheme.offset == 152
-        assert OpenLBMConfigV2.allow_aliased_grid.offset == 156
-
-    lib = get_lib().lib
-
-    # Legacy v0.1 OpenLBMConfig + openlbm_create accepts T3L2 4x8 linear grid
-    cfg_v1 = OpenLBMConfig()
-    ctypes.memset(ctypes.byref(cfg_v1), 0xAA, ctypes.sizeof(cfg_v1))
-    lib.openlbm_default_config(ctypes.byref(cfg_v1), 3, 2)
-    cfg_v1.nlat = 4
-    cfg_v1.nlon = 8
-    cfg_v1.num_threads = 1
-    h_v1 = lib.openlbm_create(ctypes.byref(cfg_v1))
-    assert h_v1
-    try:
-        assert lib.openlbm_get_nlat(h_v1) == 4
-        assert lib.openlbm_get_nlon(h_v1) == 8
-    finally:
-        lib.openlbm_destroy(h_v1)
-
-    # Versioned/sized OpenLBMConfigV2 rejects T3L2 4x8 by default, accepts with allow_aliased_grid=1
-    cfg_v2 = OpenLBMConfigV2()
-    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_v2), ctypes.sizeof(cfg_v2), 3, 2) == 0
-    assert cfg_v2.struct_size == ctypes.sizeof(OpenLBMConfigV2)
-    assert cfg_v2.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION
-    assert not bool(cfg_v2.sigma_half)
-    assert cfg_v2.vertical_scheme == 0
-    assert cfg_v2.allow_aliased_grid == 0
-
-    cfg_v2.nlat = 4
-    cfg_v2.nlon = 8
-    cfg_v2.num_threads = 1
-    assert not lib.openlbm_create_v2(ctypes.byref(cfg_v2))
-
-    cfg_v2.allow_aliased_grid = 1
-    h_v2 = lib.openlbm_create_v2(ctypes.byref(cfg_v2))
-    assert h_v2
-    try:
-        assert lib.openlbm_get_nlat(h_v2) == 4
-        assert lib.openlbm_get_nlon(h_v2) == 8
-    finally:
-        lib.openlbm_destroy(h_v2)
-
-    # Valid PR #34 fields are accepted; invalid sigma_half / vertical_scheme are rejected
-    valid_sh = (ctypes.c_double * 3)(1.0, 0.5, 0.0)
-    cfg_v2.sigma_half = valid_sh
-    cfg_v2.vertical_scheme = 1
-    h_v2_leg = lib.openlbm_create_v2(ctypes.byref(cfg_v2))
-    assert h_v2_leg
-    lib.openlbm_destroy(h_v2_leg)
-
-    bad_sh = (ctypes.c_double * 3)(1.0, 0.99, 0.0)
-    cfg_v2.sigma_half = bad_sh
-    cfg_v2.vertical_scheme = 0
-    assert not lib.openlbm_create_v2(ctypes.byref(cfg_v2))
-    assert b"sigma_half" in lib.openlbm_last_error(None)
-    cfg_v2.sigma_half = ctypes.POINTER(ctypes.c_double)()
-
-    cfg_v2.vertical_scheme = 99
-    assert not lib.openlbm_create_v2(ctypes.byref(cfg_v2))
-    assert b"vertical_scheme" in lib.openlbm_last_error(None)
-    cfg_v2.vertical_scheme = 0
-
-    # PR #34-layout v2 caller (ending at vertical_scheme) shares identical 160-byte size/offsets
-    class _PR34CompatConfigV2(ctypes.Structure):
-        _fields_ = OpenLBMConfigV2._fields_[:-1]
-
-    if ctypes.sizeof(ctypes.c_void_p) == 8:
-        assert ctypes.sizeof(_PR34CompatConfigV2) == ctypes.sizeof(OpenLBMConfigV2)
-
-    cfg_pr34 = _PR34CompatConfigV2()
-    ctypes.memset(ctypes.byref(cfg_pr34), 0xCC, ctypes.sizeof(cfg_pr34))
-    cfg_pr34_ptr = ctypes.cast(ctypes.byref(cfg_pr34), ctypes.POINTER(OpenLBMConfigV2))
-    assert lib.openlbm_default_config_v2(cfg_pr34_ptr, ctypes.sizeof(cfg_pr34), 5, 2) == 0
-    cfg_pr34.num_threads = 1
-    h_pr34 = lib.openlbm_create_v2(cfg_pr34_ptr)
-    assert h_pr34
-    try:
-        assert lib.openlbm_get_truncation(h_pr34) == 5
-        assert lib.openlbm_get_nlev(h_pr34) == 2
-    finally:
-        lib.openlbm_destroy(h_pr34)
-
-    # Prefix-sized V2 negotiation: minimal base prefix (ending at num_threads) and future extended struct
-    class _MinPrefixConfigV2(ctypes.Structure):
-        _fields_ = OpenLBMConfigV2._fields_[:-3]
-
-    cfg_min = _MinPrefixConfigV2()
-    ctypes.memset(ctypes.byref(cfg_min), 0xDD, ctypes.sizeof(cfg_min))
-    cfg_min_ptr = ctypes.cast(ctypes.byref(cfg_min), ctypes.POINTER(OpenLBMConfigV2))
-    assert lib.openlbm_default_config_v2(cfg_min_ptr, ctypes.sizeof(cfg_min), 5, 2) == 0
-    assert cfg_min.struct_size == ctypes.sizeof(cfg_min)
-    cfg_min.num_threads = 1
-    h_min = lib.openlbm_create_v2(cfg_min_ptr)
-    assert h_min
-    try:
-        assert lib.openlbm_get_truncation(h_min) == 5
-    finally:
-        lib.openlbm_destroy(h_min)
-
-    class _FutureExtendedConfigV2(ctypes.Structure):
-        _fields_ = [
-            ("base", OpenLBMConfigV2),
-            ("future_flag", ctypes.c_int),
-            ("future_param", ctypes.c_double),
-        ]
-
-    cfg_fut = _FutureExtendedConfigV2()
-    ctypes.memset(ctypes.byref(cfg_fut), 0xEE, ctypes.sizeof(cfg_fut))
-    cfg_fut_ptr = ctypes.cast(ctypes.byref(cfg_fut), ctypes.POINTER(OpenLBMConfigV2))
-    assert lib.openlbm_default_config_v2(cfg_fut_ptr, ctypes.sizeof(cfg_fut), 5, 2) == 0
-    assert cfg_fut.future_flag == 0
-    cfg_fut.base.num_threads = 1
-    h_fut = lib.openlbm_create_v2(cfg_fut_ptr)
-    assert h_fut
-    lib.openlbm_destroy(h_fut)
-
-    cfg_fut.future_flag = 1
-    assert not lib.openlbm_create_v2(cfg_fut_ptr)
-    assert b"non-zero trailing fields" in lib.openlbm_last_error(None)
-
-    # Cross-platform C API basic-state check: legacy grid preserves raw, _ex(..., 1) projects
-    cfg_bs = OpenLBMConfig()
-    lib.openlbm_default_config(ctypes.byref(cfg_bs), 3, 2)
-    h_bs = lib.openlbm_create(ctypes.byref(cfg_bs))
-    assert h_bs
-    try:
-        nlev = lib.openlbm_get_nlev(h_bs)
-        nlat = lib.openlbm_get_nlat(h_bs)
-        nlon = lib.openlbm_get_nlon(h_bs)
-        lon_deg = np.empty(nlon, dtype=np.float64)
-        assert lib.openlbm_get_grid(
-            h_bs, None, lon_deg.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None, None
-        ) == 0
-        T_raw = np.broadcast_to(
-            (280.0 + 5.0 * np.cos(5.0 * np.deg2rad(lon_deg)))[None, None, :], (nlev, nlat, nlon)
-        ).copy()
-        T_out = np.empty_like(T_raw)
-        T_raw_p = T_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        T_out_p = T_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-
-        assert lib.openlbm_set_basic_state_grid(h_bs, None, None, T_raw_p, None) == 0
-        assert lib.openlbm_get_basic_state_grid(h_bs, None, None, T_out_p, None) == 0
-        np.testing.assert_allclose(T_out, T_raw, rtol=1e-12, atol=1e-12)
-
-        assert lib.openlbm_set_basic_state_grid_ex(h_bs, None, None, T_raw_p, None, 1) == 0
-        assert lib.openlbm_get_basic_state_grid(h_bs, None, None, T_out_p, None) == 0
-        np.testing.assert_allclose(T_out, 280.0, rtol=1e-10, atol=1e-10)
-    finally:
-        lib.openlbm_destroy(h_bs)
 
 
 def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:
@@ -1897,189 +1602,6 @@ def test_creation_error_thread_local_isolation() -> None:
     assert results["t2"] == b"nlat must be even and >= T + 1"
 
 
-def test_cli_allow_aliased_grid_and_no_spectral_truncate(tmp_io_dir) -> None:
-    """Verify CLI --allow-aliased-grid and --no-spectral-truncate on solve and integrate."""
-    import shutil
-    import subprocess
-    from conftest import make_gill_heating, make_zonal_basic_state
-    from openlbm.io import read_netcdf, write_netcdf
-
-    cli = shutil.which("openlbm")
-    assert cli is not None
-
-    # Help text must document both options on solve and integrate
-    for subcmd in ("solve", "integrate"):
-        help_proc = subprocess.run([cli, subcmd, "--help"], capture_output=True, text=True)
-        assert help_proc.returncode == 0
-        assert "--allow-aliased-grid" in help_proc.stdout
-        assert "--no-spectral-truncate" in help_proc.stdout
-
-    # 1. Sub-quadratic grid (T14 on 16x32): rejected by default, accepted with --allow-aliased-grid
-    with pytest.warns(UserWarning, match=r"(?i)aliasing"):
-        with DryLBM(truncation=14, nlev=4, nlat=16, nlon=32, allow_aliased_grid=True) as aliased:
-            bs = make_zonal_basic_state(aliased.lat, aliased.lon, aliased.sigma)
-            Q = make_gill_heating(aliased.lat, aliased.lon, aliased.sigma, amplitude_k_per_day=1.0)
-            bs_nc = tmp_io_dir / "cli_aliased_bs.nc"
-            forcing_nc = tmp_io_dir / "cli_aliased_forcing.nc"
-            write_netcdf(bs_nc, bs, sigma=aliased.sigma, lat=aliased.lat, lon=aliased.lon)
-            write_netcdf(
-                forcing_nc, {"forcing_T": Q}, sigma=aliased.sigma, lat=aliased.lat, lon=aliased.lon
-            )
-
-    out_solve = tmp_io_dir / "cli_aliased_solve.nc"
-    proc_reject = subprocess.run(
-        [
-            cli,
-            "solve",
-            "-T",
-            "14",
-            "--basic-state",
-            str(bs_nc),
-            "--forcing",
-            str(forcing_nc),
-            "--output",
-            str(out_solve),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert proc_reject.returncode != 0
-    assert "nlat >= 22" in proc_reject.stderr and "nlon >= 64" in proc_reject.stderr
-
-    proc_solve_aliased = subprocess.run(
-        [
-            cli,
-            "solve",
-            "-T",
-            "14",
-            "--basic-state",
-            str(bs_nc),
-            "--forcing",
-            str(forcing_nc),
-            "--output",
-            str(out_solve),
-            "--allow-aliased-grid",
-            "--tol",
-            "1e-6",
-            "--max-iter",
-            "200",
-            "--allow-nonconverged",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert proc_solve_aliased.returncode == 0, (
-        f"openlbm solve --allow-aliased-grid failed: {proc_solve_aliased.stderr}"
-    )
-    assert "aliasing" in proc_solve_aliased.stderr.lower()
-    assert out_solve.exists()
-
-    out_int = tmp_io_dir / "cli_aliased_int.nc"
-    proc_int_aliased = subprocess.run(
-        [
-            cli,
-            "integrate",
-            "-T",
-            "14",
-            "--basic-state",
-            str(bs_nc),
-            "--forcing",
-            str(forcing_nc),
-            "--output",
-            str(out_int),
-            "--allow-aliased-grid",
-            "--dt",
-            "1800",
-            "--nsteps",
-            "2",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert proc_int_aliased.returncode == 0, (
-        f"openlbm integrate --allow-aliased-grid failed: {proc_int_aliased.stderr}"
-    )
-    assert "aliasing" in proc_int_aliased.stderr.lower()
-    assert out_int.exists()
-
-    # 2. --no-spectral-truncate preserves raw super-truncation basic-state wind in CLI integrate
-    with DryLBM(truncation=21, nlev=4) as ref:
-        phi = np.deg2rad(ref.lat)
-        lam = np.deg2rad(ref.lon)
-        u_hi = 10.0 * np.cos(phi)[None, :, None] * np.cos(25.0 * lam)[None, None, :]
-        u_hi = np.broadcast_to(u_hi, (4, ref.nlat, ref.nlon)).copy()
-        bs_hi = {
-            "u": u_hi,
-            "v": np.zeros_like(u_hi),
-            "T": np.full_like(u_hi, 250.0),
-            "ps": np.full((ref.nlat, ref.nlon), 100000.0, dtype=np.float64),
-        }
-        T_forc = (1.0 / 86400.0) * (np.cos(phi) ** 5)[None, :, None] * np.cos(5.0 * lam)[None, None, :]
-        T_forc = np.broadcast_to(T_forc, (4, ref.nlat, ref.nlon)).copy()
-        bs_hi_nc = tmp_io_dir / "cli_hi_bs.nc"
-        forc_hi_nc = tmp_io_dir / "cli_hi_forc.nc"
-        write_netcdf(bs_hi_nc, bs_hi, sigma=ref.sigma, lat=ref.lat, lon=ref.lon)
-        write_netcdf(forc_hi_nc, {"forcing_T": T_forc}, sigma=ref.sigma, lat=ref.lat, lon=ref.lon)
-
-    out_trunc = tmp_io_dir / "cli_int_trunc.nc"
-    out_raw = tmp_io_dir / "cli_int_raw.nc"
-    for extra, out_path in (([], out_trunc), (["--no-spectral-truncate"], out_raw)):
-        p = subprocess.run(
-            [
-                cli,
-                "integrate",
-                "-T",
-                "21",
-                "--basic-state",
-                str(bs_hi_nc),
-                "--forcing",
-                str(forc_hi_nc),
-                "--output",
-                str(out_path),
-                "--dt",
-                "1800",
-                "--nsteps",
-                "4",
-                *extra,
-            ],
-            capture_output=True,
-            text=True,
-        )
-        assert p.returncode == 0, f"openlbm integrate {extra} failed: {p.stderr}"
-
-    d_trunc = read_netcdf(out_trunc)["fields"]["T"]
-    d_raw = read_netcdf(out_raw)["fields"]["T"]
-    # Truncated m=25 wind projects to zero, whereas raw m=25 wind beats with m=5 forcing
-    assert float(np.max(np.abs(d_raw - d_trunc))) > 1e-4
-
-    # Also verify solve accepts --no-spectral-truncate cleanly
-    out_solve_raw = tmp_io_dir / "cli_solve_raw.nc"
-    p_solve_raw = subprocess.run(
-        [
-            cli,
-            "solve",
-            "-T",
-            "21",
-            "--basic-state",
-            str(bs_hi_nc),
-            "--forcing",
-            str(forc_hi_nc),
-            "--output",
-            str(out_solve_raw),
-            "--no-spectral-truncate",
-            "--tol",
-            "1e-6",
-            "--max-iter",
-            "100",
-            "--allow-nonconverged",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert p_solve_raw.returncode == 0, f"openlbm solve --no-spectral-truncate failed: {p_solve_raw.stderr}"
-    assert out_solve_raw.exists()
-
-
 def test_create_rest_state_init_failure_exposes_last_error() -> None:
     """When initial rest-state setup fails inside openlbm_create, openlbm_last_error(nullptr)
     must expose the handle-level error copied into the thread-local creation-error buffer.
@@ -2143,10 +1665,7 @@ def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
             y_before = model.apply_operator(probe).copy()
             bs_before = {{k: v.copy() for k, v in model.get_basic_state().items()}}
 
-            u = np.broadcast_to(
-                10.0 * np.cos(np.deg2rad(model.lat))[None, :, None],
-                (model.nlev, model.nlat, model.nlon),
-            ).copy()
+            u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
             v = np.zeros_like(u)
             T = np.full_like(u, 250.0)
             ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
@@ -2191,3 +1710,74 @@ def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "REUSE_OK"),
         failure_context=f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse",
     )
+
+
+def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
+    """CLI preserves raw basic-state by default and projects when --spectral-truncate is passed."""
+    import subprocess
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=3, nlev=2) as m:
+        lam = np.deg2rad(m.lon)
+        T_wave = np.broadcast_to(
+            (280.0 + 5.0 * np.cos(5.0 * lam))[None, None, :],
+            (m.nlev, m.nlat, m.nlon),
+        ).copy()
+        m.set_basic_state(T=T_wave, spectral_truncate=False)
+        bs_nc = tmp_io_dir / "bs_t3l2_raw.nc"
+        m.to_netcdf(bs_nc)
+
+        Q = make_gill_heating(m.lat, m.lon, m.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_t3l2.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m.sigma, lat=m.lat, lon=m.lon)
+
+    for cmd_name, extra_args in (
+        ("solve", ["--max-iter", "50"]),
+        ("integrate", ["--dt", "1800", "--nsteps", "2"]),
+    ):
+        out_raw = tmp_io_dir / f"{cmd_name}_raw.nc"
+        proc_raw = subprocess.run(
+            [
+                *cli,
+                cmd_name,
+                "--basic-state",
+                str(bs_nc),
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_raw),
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc_raw.returncode == 0, f"{cmd_name} raw failed:\n{proc_raw.stderr}"
+        raw_attrs = read_netcdf(out_raw)["attrs"]
+        assert int(raw_attrs["truncation"]) == 3
+        assert int(raw_attrs["spectral_truncate"]) == 0
+
+        out_proj = tmp_io_dir / f"{cmd_name}_proj.nc"
+        proc_proj = subprocess.run(
+            [
+                *cli,
+                cmd_name,
+                "--basic-state",
+                str(bs_nc),
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_proj),
+                "--spectral-truncate",
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc_proj.returncode == 0, f"{cmd_name} --spectral-truncate failed:\n{proc_proj.stderr}"
+        proj_attrs = read_netcdf(out_proj)["attrs"]
+        assert int(proj_attrs["truncation"]) == 3
+        assert int(proj_attrs["spectral_truncate"]) == 1
+

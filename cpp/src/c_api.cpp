@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -105,29 +106,44 @@ void compute_basic_state_diagnostics(
     const openlbm::Grid& g,
     const openlbm::SpectralTransform& spec,
     openlbm::BasicState& bs,
-    openlbm::LinearOperator& op,
-    bool truncate_spectral = true
+    bool truncate_spectral = false
 ) {
     const int K = g.nlev;
     const int nlat = g.nlat;
     const int nlon = g.nlon;
     const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
+    const std::size_t n3d = static_cast<std::size_t>(K) * n2d;
 
-    // Initialize pi = ln(ps) - ln(p_ref) from grid-space surface pressure without clamping sub-1 Pa values
+    // Initialize pi from grid-space surface pressure.
+    // Opt-in spectral projection uses log(ps) - log(p_ref) so valid positive
+    // sub-1 Pa pressures are not clamped to 1 Pa; legacy raw/rest paths retain
+    // log(max(ps, 1.0) / p_ref).
     const double log_p_ref = std::log(g.p_ref);
-    for (std::size_t idx = 0; idx < n2d; ++idx) {
-        if (!std::isfinite(bs.ps[idx]) || bs.ps[idx] <= 0.0) {
-            throw std::invalid_argument(
-                "set_basic_state: surface pressure ps must be finite and strictly positive"
-            );
+    if (truncate_spectral && !bs.is_rest) {
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            if (!std::isfinite(bs.ps[idx]) || bs.ps[idx] <= 0.0) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid: ps must be finite and strictly positive"
+                );
+            }
+            const double pi_val = std::log(bs.ps[idx]) - log_p_ref;
+            if (!std::isfinite(pi_val)) {
+                throw std::invalid_argument(
+                    "set_basic_state: derived log-pressure pi must be finite"
+                );
+            }
+            bs.pi[idx] = pi_val;
         }
-        const double pi_val = std::log(bs.ps[idx]) - log_p_ref;
-        if (!std::isfinite(pi_val)) {
-            throw std::invalid_argument(
-                "set_basic_state: derived log-pressure pi must be finite"
-            );
+    } else {
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            const double pi_val = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+            if (!std::isfinite(pi_val)) {
+                throw std::invalid_argument(
+                    "set_basic_state: derived log-pressure pi must be finite"
+                );
+            }
+            bs.pi[idx] = pi_val;
         }
-        bs.pi[idx] = pi_val;
     }
 
     if (bs.is_rest) {
@@ -179,7 +195,6 @@ void compute_basic_state_diagnostics(
                 }
             }
         }
-        op.set_basic_state(bs);
         return;
     }
 
@@ -195,34 +210,27 @@ void compute_basic_state_diagnostics(
         // Project (u, v), T, and pi onto truncation T so D_b == div(v_b) identically
         spec.vordiv_to_uv_3d(vor_s.data(), div_s.data(), bs.u.data(), bs.v.data());
         validate_finite_array(
-            bs.u.data(),
-            bs.u.size(),
-            "set_basic_state_grid: spectrally projected u must be finite"
+            bs.u.data(), n3d, "set_basic_state_grid: spectrally projected u must be finite"
         );
         validate_finite_array(
-            bs.v.data(),
-            bs.v.size(),
-            "set_basic_state_grid: spectrally projected v must be finite"
+            bs.v.data(), n3d, "set_basic_state_grid: spectrally projected v must be finite"
         );
 
         std::vector<double> T_s(static_cast<std::size_t>(K) * g.nmodes);
         spec.g2s_3d(bs.T.data(), T_s.data());
         spec.s2g_3d(T_s.data(), bs.T.data());
         validate_finite_array(
-            bs.T.data(),
-            bs.T.size(),
-            "set_basic_state_grid: spectrally projected T must be finite"
+            bs.T.data(), n3d, "set_basic_state_grid: spectrally projected T must be finite"
         );
 
         spec.s2g_2d(pi_s.data(), bs.pi.data());
+        validate_finite_array(
+            bs.pi.data(), n2d, "set_basic_state_grid: spectrally projected pi must be finite"
+        );
         for (std::size_t idx = 0; idx < n2d; ++idx) {
-            if (!std::isfinite(bs.pi[idx])) {
-                throw std::invalid_argument(
-                    "set_basic_state_grid: spectrally projected pi must be finite"
-                );
-            }
-            const double ps_reconstructed = std::exp(bs.pi[idx] + log_p_ref);
-            if (!std::isfinite(ps_reconstructed) || ps_reconstructed <= 0.0) {
+            const double log_ps = log_p_ref + bs.pi[idx];
+            const double ps_reconstructed = std::exp(log_ps);
+            if (!std::isfinite(log_ps) || !std::isfinite(ps_reconstructed) || ps_reconstructed <= 0.0) {
                 throw std::invalid_argument(
                     "set_basic_state_grid: spectrally projected ps must be finite and strictly positive"
                 );
@@ -313,8 +321,6 @@ void compute_basic_state_diagnostics(
             bs.omega_over_p[gidx] = bs.v_dot_grad_pi[gidx] - wsum;
         }
     }
-
-    op.set_basic_state(bs);
 }
 
 void fill_temperature_from_profile(
@@ -335,12 +341,13 @@ void fill_temperature_from_profile(
 void commit_basic_state(
     OpenLBMHandle* h,
     std::unique_ptr<openlbm::BasicState> candidate_bs,
-    bool truncate_spectral = true
+    bool truncate_spectral = false
 ) {
-    auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
     compute_basic_state_diagnostics(
-        h->grid, *h->spec, *candidate_bs, *candidate_op, truncate_spectral
+        h->grid, *h->spec, *candidate_bs, truncate_spectral
     );
+    auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
+    candidate_op->set_basic_state(*candidate_bs);
 
     // Strong exception safety: commit candidate state and operator atomically.
     h->bs = std::move(candidate_bs);
@@ -386,11 +393,11 @@ extern "C" {
 
 static_assert(
     sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 || sizeof(OpenLBMConfig) == 128,
-    "OpenLBMConfig v0.1 ABI size must remain 128 bytes on 64-bit platforms"
+    "OpenLBMConfig v0.1 ABI size must remain 128 bytes on LP64"
 );
 
 static_assert(
-    sizeof(void*) != 8 || sizeof(size_t) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
+    sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
         (sizeof(OpenLBMConfigV2) == 160 &&
          offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
          offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
@@ -504,6 +511,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))
             ? cfg_in->allow_aliased_grid
             : 0;
+    (void)allow_aliased_grid_val;
     try {
         (void)openlbm::validate_grid_dimensions(
             cfg_in->truncation, cfg_in->nlat, cfg_in->nlon, cfg_in->nlev
@@ -525,7 +533,6 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         h->cfg.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
-        h->cfg.allow_aliased_grid = (allow_aliased_grid_val != 0);
         if (vertical_scheme_val != OPENLBM_VERTICAL_SIMMONS_BURRIDGE &&
             vertical_scheme_val != OPENLBM_VERTICAL_LEGACY_MIDPOINT) {
             throw std::invalid_argument("invalid vertical_scheme");
@@ -554,8 +561,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
             h->cfg.cp,
             h->cfg.p_ref,
             sigma_half_ptr ? h->cfg.sigma_half.data() : nullptr,
-            h->cfg.vertical_scheme,
-            h->cfg.allow_aliased_grid
+            h->cfg.vertical_scheme
         );
         if (cfg_in->sigma) {
             h->cfg.sigma = h->grid.sigma;
@@ -661,6 +667,14 @@ int openlbm_get_nlon(const OpenLBMHandle* h) { return h ? h->grid.nlon : 0; }
 int openlbm_get_nlev(const OpenLBMHandle* h) { return h ? h->grid.nlev : 0; }
 int openlbm_get_nmodes(const OpenLBMHandle* h) { return h ? h->grid.nmodes : 0; }
 int openlbm_get_state_size(const OpenLBMHandle* h) { return h ? h->grid.state_size : 0; }
+
+int openlbm_is_grid_quadratic(const OpenLBMHandle* h) {
+    if (!h) return 0;
+    const std::int64_t quad_min = 3LL * static_cast<std::int64_t>(h->grid.T) + 1LL;
+    const std::int64_t nlon = static_cast<std::int64_t>(h->grid.nlon);
+    const std::int64_t nlat = static_cast<std::int64_t>(h->grid.nlat);
+    return (nlon >= quad_min && 2LL * nlat >= quad_min) ? 1 : 0;
+}
 
 int openlbm_get_grid(
     const OpenLBMHandle* h,
@@ -831,6 +845,29 @@ int openlbm_get_basic_state_grid(
     if (T) std::copy(h->bs->T.begin(), h->bs->T.end(), T);
     if (ps) std::copy(h->bs->ps.begin(), h->bs->ps.end(), ps);
     return 0;
+}
+
+int openlbm_truncate_basic_state(OpenLBMHandle* h) {
+    return guard_call(h, [&]() -> int {
+        if (!h->bs) {
+            throw std::runtime_error("truncate_basic_state: basic state not initialized");
+        }
+        if (h->bs->is_rest) {
+            return 0;
+        }
+
+        const auto& g = h->grid;
+        auto candidate_bs = std::make_unique<openlbm::BasicState>();
+        candidate_bs->allocate(g);
+        candidate_bs->is_rest = false;
+        candidate_bs->u = h->bs->u;
+        candidate_bs->v = h->bs->v;
+        candidate_bs->T = h->bs->T;
+        candidate_bs->ps = h->bs->ps;
+
+        commit_basic_state(h, std::move(candidate_bs), /*truncate_spectral=*/true);
+        return 0;
+    });
 }
 
 int openlbm_grid_to_spec_2d(const OpenLBMHandle* h, const double* grid, double* spec) {

@@ -368,8 +368,6 @@ def test_from_netcdf_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> N
 
     with DryLBM(truncation=21, nlev=6) as ref:
         bs, bs_flipped, sigma_asc, lat_ns = _make_flipped_basic_state(ref)
-        ref.set_basic_state(**bs)
-        bs_trunc = ref.get_basic_state()
         nc_path = tmp_io_dir / "flipped.nc"
         write_netcdf(nc_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
 
@@ -377,13 +375,7 @@ def test_from_netcdf_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> N
             np.testing.assert_allclose(m_nc.sigma, ref.sigma, rtol=1e-12)
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_nc[key], bs_trunc[key], rtol=1e-10, atol=1e-10)
-
-        with DryLBM.from_netcdf(nc_path, truncation=21, spectral_truncate=False) as m_nc_raw:
-            np.testing.assert_allclose(m_nc_raw.sigma, ref.sigma, rtol=1e-12)
-            bs_nc_raw = m_nc_raw.get_basic_state()
-            for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_nc_raw[key], bs[key], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.grib
@@ -393,8 +385,6 @@ def test_from_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> Non
 
     with DryLBM(truncation=21, nlev=6) as ref:
         bs, bs_flipped, sigma_asc, lat_ns = _make_flipped_basic_state(ref)
-        ref.set_basic_state(**bs)
-        bs_trunc = ref.get_basic_state()
         grb_path = tmp_io_dir / "flipped.grib2"
         write_grib(grb_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
 
@@ -402,8 +392,8 @@ def test_from_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> Non
             np.testing.assert_allclose(m_grb.sigma, ref.sigma, rtol=1e-5, atol=1e-6)
             bs_grb = m_grb.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                span = max(float(np.ptp(bs_trunc[key])), 1.0)
-                max_err = float(np.max(np.abs(bs_grb[key] - bs_trunc[key])))
+                span = max(float(np.ptp(bs[key])), 1.0)
+                max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
                 assert max_err / span < 1e-4
 
 
@@ -502,8 +492,6 @@ def test_basic_state_alias_matching_produces_non_resting_state(tmp_io_dir: Path)
     with DryLBM(truncation=10, nlev=5) as ref:
         bs_rest = ref.get_basic_state()
         bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
-        ref.set_basic_state(u=bs["u"], T=bs["T"])
-        bs_trunc = ref.get_basic_state()
         nc_path = tmp_io_dir / "bs_aliases.nc"
         write_netcdf(
             nc_path,
@@ -515,8 +503,8 @@ def test_basic_state_alias_matching_produces_non_resting_state(tmp_io_dir: Path)
 
         with DryLBM.from_netcdf(nc_path, truncation=10) as loaded:
             bs_loaded = loaded.get_basic_state()
-            np.testing.assert_allclose(bs_loaded["u"], bs_trunc["u"], rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(bs_loaded["T"], bs_trunc["T"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_loaded["u"], bs["u"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_loaded["T"], bs["T"], rtol=1e-10, atol=1e-10)
             assert np.max(np.abs(bs_loaded["u"] - bs_rest["u"])) > 1.0
             assert np.max(np.abs(bs_loaded["T"] - bs_rest["T"])) > 1.0
 
@@ -597,12 +585,10 @@ def test_cf_standard_name_fallback_netcdf_and_xarray(tmp_io_dir: Path) -> None:
         assert data_nc["var_attrs"]["custom_zonal"]["standard_name"] == "eastward_wind"
         assert data_nc["var_attrs"]["custom_temp"]["standard_name"] == "air_temperature"
 
-        ref.set_basic_state(u=bs["u"], T=bs["T"])
-        bs_trunc_ut = ref.get_basic_state()
         with DryLBM.from_netcdf(nc_bs, truncation=10) as m_nc:
             bs_nc = m_nc.get_basic_state()
-            np.testing.assert_allclose(bs_nc["u"], bs_trunc_ut["u"], rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(bs_nc["T"], bs_trunc_ut["T"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_nc["u"], bs["u"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_nc["T"], bs["T"], rtol=1e-10, atol=1e-10)
 
         # xarray Dataset with custom names + CF standard_name attributes
         ds_xr = xr.Dataset(
@@ -612,12 +598,10 @@ def test_cf_standard_name_fallback_netcdf_and_xarray(tmp_io_dir: Path) -> None:
             },
             coords={"sigma": ref.sigma, "lat": ref.lat, "lon": ref.lon},
         )
-        ref.set_basic_state(v=bs["v"], ps=bs["ps"])
-        bs_trunc_vp = ref.get_basic_state()
         with DryLBM.from_xarray(ds_xr, truncation=10) as m_xr:
             bs_xr = m_xr.get_basic_state()
-            np.testing.assert_allclose(bs_xr["v"], bs_trunc_vp["v"], rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(bs_xr["ps"], bs_trunc_vp["ps"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_xr["v"], bs["v"], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(bs_xr["ps"], bs["ps"], rtol=1e-10, atol=1e-10)
 
         # NetCDF4 forcing with custom name + CF standard_name attribute
         nc_f = tmp_io_dir / "stdname_forcing.nc"
@@ -1127,11 +1111,9 @@ def test_partial_match_emits_user_warning(tmp_io_dir: Path) -> None:
             lat=ref.lat,
             lon=ref.lon,
         )
-        ref.set_basic_state(u=extra * 5.0)
-        expected_u = ref.get_basic_state()["u"]
         with pytest.warns(UserWarning, match="extra_meta"):
             with DryLBM.from_netcdf(nc_bs, truncation=10) as loaded:
-                np.testing.assert_allclose(loaded.get_basic_state()["u"], expected_u)
+                np.testing.assert_allclose(loaded.get_basic_state()["u"], extra * 5.0)
 
 
 def test_cli_solve_and_integrate_fail_fast_on_unrecognized_variables(
@@ -1579,13 +1561,11 @@ def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
             },
             coords={"sigma": ref.sigma, "lat": ref.lat, "lon": ref.lon},
         )
-        ref.set_basic_state(u=bs["u"], v=bs["v"])
-        bs_trunc = ref.get_basic_state()
         with pytest.warns(UserWarning, match="u_grid"):
             with DryLBM.from_xarray(ds_geo, truncation=7) as loaded:
                 bs_loaded = loaded.get_basic_state()
-                np.testing.assert_allclose(bs_loaded["u"], bs_trunc["u"], rtol=1e-10, atol=1e-10)
-                np.testing.assert_allclose(bs_loaded["v"], bs_trunc["v"], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_loaded["u"], bs["u"], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_loaded["v"], bs["v"], rtol=1e-10, atol=1e-10)
 
 
 def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
@@ -1805,9 +1785,7 @@ def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
         }
 
         # 1. _from_io_dict on N->S model flips S->N input lat (bidirectional check) and ignores unrelated_extra
-        with _NSLatDryLBM._from_io_dict(
-            data_sn_lat, truncation=10, spectral_truncate=False
-        ) as m_ns:
+        with _NSLatDryLBM._from_io_dict(data_sn_lat, truncation=10) as m_ns:
             bs_loaded = m_ns.get_basic_state()
             for key in ("u", "v", "T"):
                 np.testing.assert_allclose(
@@ -2494,144 +2472,6 @@ def test_read_grib_rejects_real_missing_sigma_metadata(
         read_grib(grib_path)
 
 
-def test_from_io_preserves_saved_truncation_and_caps_by_lat_and_lon(tmp_io_dir: Path) -> None:
-    """Round-trip non-standard quadratic grids through xarray, NetCDF4, and GRIB2."""
-    import warnings
-    from openlbm import DryLBM
-
-    # 1. Exact reviewer case: T5 on 12x16 quadratic grid (2*nlat=24 >= 16, nlon=16 >= 16)
-    with DryLBM(truncation=5, nlev=2, nlat=12, nlon=16) as orig:
-        ds = orig.to_xarray()
-        assert int(ds.attrs["truncation"]) == 5
-
-        # xarray round-trip using saved truncation attribute (no alias opt-in, no warning)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            with DryLBM.from_xarray(ds) as reloaded:
-                assert reloaded.truncation == 5
-                assert reloaded.nlat == 12
-                assert reloaded.nlon == 16
-        assert not any(issubclass(w.category, UserWarning) for w in caught)
-
-        # NetCDF4 round-trip using saved truncation attribute
-        nc_path = tmp_io_dir / "t5_12x16.nc"
-        orig.to_netcdf(nc_path)
-        with DryLBM.from_netcdf(nc_path) as reloaded_nc:
-            assert reloaded_nc.truncation == 5
-            assert reloaded_nc.nlat == 12
-            assert reloaded_nc.nlon == 16
-
-        # Fallback inference without saved truncation attr (capped by min(lat, lon) -> T5)
-        ds_no_attr = ds.copy()
-        ds_no_attr.attrs.pop("truncation", None)
-        with DryLBM.from_xarray(ds_no_attr) as inferred_xr:
-            assert inferred_xr.truncation == 5
-            assert inferred_xr.nlat == 12
-            assert inferred_xr.nlon == 16
-
-        # GRIB2 round-trip (no truncation attribute in GRIB2 -> capped by both lat & lon)
-        from conftest import has_eccodes
-
-        if has_eccodes():
-            grb_path = tmp_io_dir / "t5_12x16.grib2"
-            orig.to_grib(grb_path)
-            with DryLBM.from_grib(grb_path) as inferred_grb:
-                assert inferred_grb.truncation == 5
-                assert inferred_grb.nlat == 12
-                assert inferred_grb.nlon == 16
-
-    # 2. Saved truncation strictly smaller than grid maximum is preserved; explicit overrides it
-    with DryLBM(truncation=4, nlev=2, nlat=12, nlon=16) as orig_t4:
-        ds_t4 = orig_t4.to_xarray()
-        with DryLBM.from_xarray(ds_t4) as preserved:
-            assert preserved.truncation == 4
-        with DryLBM.from_xarray(ds_t4, truncation=3) as overridden:
-            assert overridden.truncation == 3
-
-        ds_t4_no_attr = ds_t4.copy()
-        ds_t4_no_attr.attrs.pop("truncation", None)
-        with DryLBM.from_xarray(ds_t4_no_attr) as inferred_max:
-            assert inferred_max.truncation == 5
-
-    # 3. Latitude-limited asymmetric quadratic grid (nlat=8 -> T5, nlon=32 -> T10)
-    with DryLBM(truncation=5, nlev=2, nlat=8, nlon=32) as lat_lim:
-        ds_lat_lim = lat_lim.to_xarray()
-        ds_lat_lim.attrs.pop("truncation", None)
-        with DryLBM.from_xarray(ds_lat_lim) as inferred_lat:
-            assert inferred_lat.truncation == 5
-            assert inferred_lat.nlat == 8
-            assert inferred_lat.nlon == 32
-
-
-def test_from_io_persists_and_restores_spectral_truncate_mode(tmp_io_dir: Path) -> None:
-    """Persist and restore raw vs projected basic-state mode across xarray and NetCDF4."""
-    from openlbm import DryLBM
-
-    with DryLBM(truncation=3, nlev=2) as orig:
-        lam = np.deg2rad(orig.lon)
-        T_raw = np.broadcast_to(
-            (280.0 + 5.0 * np.cos(5.0 * lam))[None, None, :],
-            (orig.nlev, orig.nlat, orig.nlon),
-        ).copy()
-
-        # Set raw field with spectral_truncate=False (m=5 > T=3 would otherwise be removed)
-        orig.set_basic_state(T=T_raw, spectral_truncate=False)
-        assert orig.spectral_truncate is False
-        np.testing.assert_allclose(orig.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
-
-        # xarray round-trip with default arguments preserves raw mode and exact 5 K wave
-        ds_raw = orig.to_xarray()
-        assert ds_raw.attrs["spectral_truncate"] is False
-        with DryLBM.from_xarray(ds_raw) as reloaded_xr:
-            assert reloaded_xr.spectral_truncate is False
-            np.testing.assert_allclose(
-                reloaded_xr.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12
-            )
-
-        # Explicit spectral_truncate=True overrides saved raw mode and projects m=5 away
-        with DryLBM.from_xarray(ds_raw, spectral_truncate=True) as forced_proj_xr:
-            assert forced_proj_xr.spectral_truncate is True
-            np.testing.assert_allclose(
-                forced_proj_xr.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
-            )
-
-        # NetCDF4 round-trip with default arguments preserves raw mode and exact 5 K wave
-        nc_raw = tmp_io_dir / "t3l2_raw.nc"
-        orig.to_netcdf(nc_raw)
-        with DryLBM.from_netcdf(nc_raw) as reloaded_nc:
-            assert reloaded_nc.spectral_truncate is False
-            np.testing.assert_allclose(
-                reloaded_nc.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12
-            )
-
-        # Explicit spectral_truncate=True overrides saved NetCDF raw mode
-        with DryLBM.from_netcdf(nc_raw, spectral_truncate=True) as forced_proj_nc:
-            assert forced_proj_nc.spectral_truncate is True
-            np.testing.assert_allclose(
-                forced_proj_nc.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
-            )
-
-        # Stripping spectral_truncate metadata falls back to default projected mode (True)
-        ds_no_mode = ds_raw.copy()
-        ds_no_mode.attrs.pop("spectral_truncate", None)
-        with DryLBM.from_xarray(ds_no_mode) as default_proj:
-            assert default_proj.spectral_truncate is True
-            np.testing.assert_allclose(
-                default_proj.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
-            )
-
-        # Projected mode is also persisted and restored
-        orig.set_basic_state(T=T_raw, spectral_truncate=True)
-        assert orig.spectral_truncate is True
-        ds_proj = orig.to_xarray()
-        assert ds_proj.attrs["spectral_truncate"] is True
-        with DryLBM.from_xarray(ds_proj) as reloaded_proj:
-            assert reloaded_proj.spectral_truncate is True
-            np.testing.assert_allclose(
-                reloaded_proj.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
-            )
-
-
 def _random_physical_state(model, rng: np.random.Generator) -> np.ndarray:
     """Return a random spectral state vector with unphysical n=0 global-mean modes zeroed."""
     x = rng.standard_normal(model.state_size)
@@ -2729,7 +2569,7 @@ def test_legacy_v01_netcdf_and_xarray_without_scheme_default_to_legacy(tmp_io_di
             np.testing.assert_allclose(reloaded.hydro_G, legacy_ref.hydro_G, atol=0.0, rtol=0.0)
             np.testing.assert_allclose(reloaded.omega_W, legacy_ref.omega_W, atol=0.0, rtol=0.0)
             L_reloaded = reloaded.apply_operator(x)
-            assert np.linalg.norm(L_reloaded - L_ref) / np.linalg.norm(L_ref) < 1e-12
+            assert np.linalg.norm(L_reloaded - L_ref) / np.linalg.norm(L_ref) < 1e-13
 
         # Explicit migration to Simmons-Burridge is opt-in
         with DryLBM.from_netcdf(
@@ -2750,7 +2590,7 @@ def test_legacy_v01_netcdf_and_xarray_without_scheme_default_to_legacy(tmp_io_di
             assert reloaded_xr.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
             np.testing.assert_allclose(reloaded_xr.hydro_G, legacy_ref.hydro_G, atol=0.0, rtol=0.0)
             L_xr = reloaded_xr.apply_operator(x)
-            assert np.linalg.norm(L_xr - L_ref) / np.linalg.norm(L_ref) < 1e-12
+            assert np.linalg.norm(L_xr - L_ref) / np.linalg.norm(L_ref) < 1e-13
 
 
 def test_custom_legacy_grib2_export_warns_and_supports_explicit_import(tmp_io_dir: Path) -> None:
@@ -2841,7 +2681,7 @@ def test_custom_sigma_half_and_scheme_roundtrip_operator(
             np.testing.assert_allclose(b_xr.dsigma, a.dsigma, atol=1e-15, rtol=0.0)
             np.testing.assert_allclose(b_xr.hydro_G, a.hydro_G, atol=1e-14, rtol=0.0)
             np.testing.assert_allclose(b_xr.omega_W, a.omega_W, atol=1e-14, rtol=0.0)
-            np.testing.assert_allclose(b_xr.apply_operator(x), La, rtol=1e-11, atol=1e-10)
+            np.testing.assert_allclose(b_xr.apply_operator(x), La, rtol=1e-14, atol=1e-14)
 
         # NetCDF4 round-trip
         nc_path = tmp_io_dir / f"custom_{vertical_scheme}.nc"
@@ -2852,7 +2692,7 @@ def test_custom_sigma_half_and_scheme_roundtrip_operator(
             np.testing.assert_allclose(b_nc.dsigma, a.dsigma, atol=1e-15, rtol=0.0)
             np.testing.assert_allclose(b_nc.hydro_G, a.hydro_G, atol=1e-14, rtol=0.0)
             np.testing.assert_allclose(b_nc.omega_W, a.omega_W, atol=1e-14, rtol=0.0)
-            np.testing.assert_allclose(b_nc.apply_operator(x), La, rtol=1e-11, atol=1e-10)
+            np.testing.assert_allclose(b_nc.apply_operator(x), La, rtol=1e-14, atol=1e-14)
 
         # Explicit caller kwargs override persisted metadata
         other = (
@@ -3256,23 +3096,15 @@ def test_from_io_normalizes_minus180_to_180_longitudes_and_combined_flips(
         np.testing.assert_allclose(read_netcdf(nc_path)["lon"], lon_180, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(from_xarray(ds)["lon"], lon_180, rtol=1e-12, atol=1e-12)
 
-        ref.set_basic_state(**bs_ref)
-        bs_ref_proj = ref.get_basic_state()
-
         with DryLBM.from_netcdf(nc_path, truncation=10) as m_nc:
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_nc[key], bs_ref_proj[key], rtol=1e-10, atol=1e-10)
-
-        with DryLBM.from_netcdf(nc_path, truncation=10, spectral_truncate=False) as m_nc_raw:
-            bs_nc_raw = m_nc_raw.get_basic_state()
-            for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_nc_raw[key], bs_ref[key], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_nc[key], bs_ref[key], rtol=1e-10, atol=1e-10)
 
         with DryLBM.from_xarray(ds, truncation=10) as m_xr:
             bs_xr = m_xr.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                np.testing.assert_allclose(bs_xr[key], bs_ref_proj[key], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_xr[key], bs_ref[key], rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.grib
@@ -3284,8 +3116,6 @@ def test_from_grib_normalizes_minus180_to_180_longitudes_and_combined_flips(
 
     with DryLBM(truncation=10, nlev=5) as ref:
         bs_ref = _make_wave1_basic_state(ref.lat, ref.lon, ref.sigma)
-        ref.set_basic_state(**bs_ref)
-        bs_ref_proj = ref.get_basic_state()
         half = ref.nlon // 2
         lon_180 = np.where(ref.lon >= 180.0, ref.lon - 360.0, ref.lon)
         lon_180 = np.roll(lon_180, half)
@@ -3307,8 +3137,8 @@ def test_from_grib_normalizes_minus180_to_180_longitudes_and_combined_flips(
         with DryLBM.from_grib(grb_path, truncation=10) as m_grb:
             bs_grb = m_grb.get_basic_state()
             for key in ("u", "v", "T", "ps"):
-                span = max(float(np.ptp(bs_ref_proj[key])), 1.0)
-                max_err = float(np.max(np.abs(bs_grb[key] - bs_ref_proj[key])))
+                span = max(float(np.ptp(bs_ref[key])), 1.0)
+                max_err = float(np.max(np.abs(bs_grb[key] - bs_ref[key])))
                 assert max_err / span < 1e-4
 
 
@@ -3530,3 +3360,147 @@ def test_orient_fields_and_from_netcdf_reject_misaligned_and_invalid_longitudes(
         write_netcdf(bad_nc, bs_ref, sigma=model.sigma, lat=model.lat, lon=lon_half)
         with pytest.raises(ValueError, match="does not match model"):
             DryLBM.from_netcdf(bad_nc, truncation=10)
+
+
+def test_from_io_recovers_saved_truncation_and_infers_against_lat_and_lon(
+    tmp_io_dir: Path,
+) -> None:
+    """I/O loaders recover valid saved truncation, honor explicit override, and cap inference by lat & lon."""
+    import warnings
+    from openlbm import DryLBM
+    from openlbm.model import _resolve_io_truncation
+
+    # Pure-metadata helper checks (compatible with lazy xarray metadata preflight)
+    assert _resolve_io_truncation(None, {"truncation": 4}, 12, 16) == (4, 4)
+    assert _resolve_io_truncation(3, {"truncation": 4}, 12, 16) == (3, 4)
+    # Absent metadata caps by both lat (2*12-1)//3=7 and lon (16-1)//3=5 -> 5
+    assert _resolve_io_truncation(None, None, 12, 16) == (5, None)
+    # Latitude-limited grid: (2*8-1)//3=5 vs (32-1)//3=10 -> 5
+    assert _resolve_io_truncation(None, {}, 8, 32) == (5, None)
+    # Invalid / incompatible saved truncation falls back to dual-axis inference
+    assert _resolve_io_truncation(None, {"truncation": True}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": "invalid"}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": 0}, 12, 16) == (5, None)
+    assert _resolve_io_truncation(None, {"truncation": 20}, 12, 16) == (5, None)
+
+    # Non-default truncation (T4 on 12x16 grid where dual-axis inference would pick T5)
+    with DryLBM(truncation=4, nlev=2, nlat=12, nlon=16) as orig:
+        ds = orig.to_xarray()
+        assert int(ds.attrs["truncation"]) == 4
+
+        # xarray round-trip recovers saved T4
+        with DryLBM.from_xarray(ds) as reloaded_xr:
+            assert reloaded_xr.truncation == 4
+            assert (reloaded_xr.nlat, reloaded_xr.nlon) == (12, 16)
+
+        # Explicit truncation override wins over saved attribute
+        with DryLBM.from_xarray(ds, truncation=3) as override_xr:
+            assert override_xr.truncation == 3
+
+        # NetCDF4 round-trip recovers saved T4 and honors explicit override
+        nc_path = tmp_io_dir / "saved_t4_12x16.nc"
+        orig.to_netcdf(nc_path)
+        with DryLBM.from_netcdf(nc_path) as reloaded_nc:
+            assert reloaded_nc.truncation == 4
+        with DryLBM.from_netcdf(nc_path, truncation=3) as override_nc:
+            assert override_nc.truncation == 3
+
+        # Stripped truncation metadata infers T5 (capped by lon: (16-1)//3 = 5, not lat 7)
+        ds_no_t = ds.copy()
+        ds_no_t.attrs.pop("truncation", None)
+        with DryLBM.from_xarray(ds_no_t) as inferred_xr:
+            assert inferred_xr.truncation == 5
+            assert inferred_xr.is_quadratic_grid is True
+
+    # Latitude-limited grid (8x32) without saved truncation infers T5 (capped by lat)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with DryLBM(truncation=5, nlev=2, nlat=8, nlon=32) as lat_limited:
+            ds_lat = lat_limited.to_xarray()
+            ds_lat.attrs.pop("truncation", None)
+            with DryLBM.from_xarray(ds_lat) as inferred_lat:
+                assert inferred_lat.truncation == 5
+                assert inferred_lat.is_quadratic_grid is True
+
+
+def test_from_io_persists_spectral_truncate_provenance_without_implicit_reprojection(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persist accurate spectral_truncate provenance and reload already-projected files without re-projecting."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=3, nlev=2) as orig:
+        lam = np.deg2rad(orig.lon)
+        T_raw = np.broadcast_to(
+            (280.0 + 5.0 * np.cos(5.0 * lam))[None, None, :],
+            (orig.nlev, orig.nlat, orig.nlon),
+        ).copy()
+
+        # Default raw mode retains exact m=5 wave and persists spectral_truncate=False
+        orig.set_basic_state(T=T_raw)
+        assert orig.spectral_truncate is False
+        ds_raw = orig.to_xarray()
+        assert ds_raw.attrs["spectral_truncate"] is False
+
+        with DryLBM.from_xarray(ds_raw) as reloaded_raw:
+            assert reloaded_raw.spectral_truncate is False
+            np.testing.assert_allclose(reloaded_raw.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
+
+        nc_raw = tmp_io_dir / "t3l2_raw.nc"
+        orig.to_netcdf(nc_raw)
+        with DryLBM.from_netcdf(nc_raw) as reloaded_raw_nc:
+            assert reloaded_raw_nc.spectral_truncate is False
+            np.testing.assert_allclose(reloaded_raw_nc.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
+
+        # Stripped spectral_truncate metadata retains raw default (False)
+        ds_no_meta = ds_raw.copy()
+        ds_no_meta.attrs.pop("spectral_truncate", None)
+        with DryLBM.from_xarray(ds_no_meta) as default_raw:
+            assert default_raw.spectral_truncate is False
+            np.testing.assert_allclose(default_raw.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
+
+        # Explicit opt-in projection on load projects m=5 away and sets provenance True
+        with DryLBM.from_netcdf(nc_raw, spectral_truncate=True) as explicit_proj:
+            assert explicit_proj.spectral_truncate is True
+            np.testing.assert_allclose(explicit_proj.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12)
+
+        # truncate_basic_state() also updates provenance to True
+        orig.truncate_basic_state()
+        assert orig.spectral_truncate is True
+        proj_T_saved = orig.get_basic_state()["T"].copy()
+        ds_proj = orig.to_xarray()
+        assert ds_proj.attrs["spectral_truncate"] is True
+        nc_proj = tmp_io_dir / "t3l2_proj.nc"
+        orig.to_netcdf(nc_proj)
+
+        # Reloading an already-projected file with default spectral_truncate=False must NOT
+        # re-project implicitly, while preserving accurate provenance (spectral_truncate=True).
+        recorded_flags: list[bool] = []
+        orig_set_basic_state = DryLBM.set_basic_state
+
+        def _spy_set_basic_state(self, *args, **kwargs):
+            recorded_flags.append(bool(kwargs.get("spectral_truncate", False)))
+            return orig_set_basic_state(self, *args, **kwargs)
+
+        monkeypatch.setattr(DryLBM, "set_basic_state", _spy_set_basic_state)
+
+        with DryLBM.from_xarray(ds_proj) as reloaded_proj_xr:
+            assert recorded_flags[-1] is False
+            assert reloaded_proj_xr.spectral_truncate is True
+            np.testing.assert_array_equal(reloaded_proj_xr.get_basic_state()["T"], proj_T_saved)
+            assert reloaded_proj_xr.to_xarray().attrs["spectral_truncate"] is True
+
+        with DryLBM.from_netcdf(nc_proj) as reloaded_proj_nc:
+            assert recorded_flags[-1] is False
+            assert reloaded_proj_nc.spectral_truncate is True
+            np.testing.assert_array_equal(reloaded_proj_nc.get_basic_state()["T"], proj_T_saved)
+
+        # Reloading an already-projected file at a DIFFERENT explicit truncation without
+        # requesting projection must neither re-project nor claim provenance for the new T.
+        with DryLBM.from_xarray(ds_proj, truncation=2) as reloaded_diff_t:
+            assert recorded_flags[-1] is False
+            assert reloaded_diff_t.truncation == 2
+            assert reloaded_diff_t.spectral_truncate is False
+            np.testing.assert_array_equal(reloaded_diff_t.get_basic_state()["T"], proj_T_saved)
+

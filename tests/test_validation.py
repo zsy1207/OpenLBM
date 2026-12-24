@@ -240,7 +240,6 @@ def test_set_basic_state_rejects_invalid_ps_and_preserves_state(bad_ps: float) -
     with DryLBM(truncation=4, nlev=2) as model:
         valid_bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
         model.set_basic_state(**valid_bs)
-        before = model.get_basic_state()
 
         bad_ps_arr = valid_bs["ps"].copy()
         bad_ps_arr[0, 0] = bad_ps
@@ -254,67 +253,13 @@ def test_set_basic_state_rejects_invalid_ps_and_preserves_state(bad_ps: float) -
                 u=valid_bs["u"], v=valid_bs["v"], T=valid_bs["T"], ps=bad_ps_arr
             )
 
-        _assert_basic_state_unchanged(model, before)
-
-
-def test_set_basic_state_projected_ps_overflow_preserves_arrays_and_operator() -> None:
-    """Spectral projection of extreme opposite-hemisphere ps must not commit overflowed ps."""
-    with DryLBM(truncation=1, nlev=2, nlat=4, nlon=4) as model:
-        valid_bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
-        model.set_basic_state(**valid_bs, spectral_truncate=False)
-        before = model.get_basic_state()
-        assert model.spectral_truncate is False
-
-        x_spec = np.linspace(-1e-5, 1e-5, model.state_size, dtype=np.float64)
-        y_before = model.apply_operator(x_spec)
-
-        # T1 zonally uniform four-Gaussian-latitude field: 1 Pa and 1e308 Pa in opposite
-        # hemispheres projects pi = ln(ps / p_ref) above ln(DBL_MAX / p_ref).
-        overflow_ps = np.empty((model.nlat, model.nlon), dtype=np.float64)
-        overflow_ps[:2, :] = 1e308
-        overflow_ps[2:, :] = 1.0
-
-        with pytest.raises(
-            RuntimeError, match="spectrally projected ps must be finite and strictly positive"
-        ):
-            model.set_basic_state(
-                u=np.full_like(valid_bs["u"], 5.0),
-                v=np.full_like(valid_bs["v"], -2.0),
-                T=np.full_like(valid_bs["T"], 260.0),
-                ps=overflow_ps,
-                spectral_truncate=True,
-            )
-
-        _assert_basic_state_unchanged(model, before)
-        assert model.spectral_truncate is False
-        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
-
-        # Direct C ABI openlbm_set_basic_state_grid_ex must also reject without mutating state.
-        lib, handle = model._lib, model._require_handle()
-        double_ptr = ctypes.POINTER(ctypes.c_double)
-        u_new = np.full_like(valid_bs["u"], 5.0, order="C")
-        v_new = np.full_like(valid_bs["v"], -2.0, order="C")
-        T_new = np.full_like(valid_bs["T"], 260.0, order="C")
-        ps_new = np.ascontiguousarray(overflow_ps, dtype=np.float64)
-        rc = lib.openlbm_set_basic_state_grid_ex(
-            handle,
-            u_new.ctypes.data_as(double_ptr),
-            v_new.ctypes.data_as(double_ptr),
-            T_new.ctypes.data_as(double_ptr),
-            ps_new.ctypes.data_as(double_ptr),
-            1,
-        )
-        assert rc == -1
-        assert (
-            lib.openlbm_last_error(handle).decode("utf-8")
-            == "set_basic_state_grid: spectrally projected ps must be finite and strictly positive"
-        )
-        _assert_basic_state_unchanged(model, before)
-        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+        _assert_basic_state_unchanged(model, valid_bs)
 
 
 def test_set_basic_state_derived_ps0_underflow_rejected_without_mutation() -> None:
     """Subnormal surface pressure whose area-weighted mean ps0 underflows to 0 must be rejected."""
+    import ctypes
+
     tiny_subnormal = np.nextafter(0.0, 1.0)
     assert tiny_subnormal > 0.0 and np.isfinite(tiny_subnormal)
 
@@ -332,49 +277,24 @@ def test_set_basic_state_derived_ps0_underflow_rejected_without_mutation() -> No
         _assert_basic_state_unchanged(model, before)
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
+        # Direct C ABI openlbm_set_basic_state_grid_ex must also reject without mutating state.
+        lib, handle = model._lib, model._require_handle()
+        double_ptr = ctypes.POINTER(ctypes.c_double)
+        ps_c = np.ascontiguousarray(tiny_ps, dtype=np.float64)
+        rc = lib.openlbm_set_basic_state_grid_ex(
+            handle, None, None, None, ps_c.ctypes.data_as(double_ptr), 0
+        )
+        assert rc == -1
+        assert "derived ps0 must be finite and strictly positive" in (
+            lib.openlbm_last_error(handle).decode("utf-8")
+        )
+        _assert_basic_state_unchanged(model, before)
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
         # Resting-state path: ps0 is strictly positive, but w * ps0 underflows to 0.
         with pytest.raises(RuntimeError, match="derived ps0 must be finite and strictly positive"):
             model.set_basic_state_rest(ps0=float(tiny_subnormal))
         _assert_basic_state_unchanged(model, before)
-        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
-
-
-def test_set_basic_state_projected_sub_1pa_constant_ps_preserved() -> None:
-    """Spectral projection must use exact log(ps) - log(p_ref) without clamping sub-1 Pa ps."""
-    with DryLBM(truncation=3, nlev=2) as model:
-        sub_1pa = 0.25
-        u = np.full((model.nlev, model.nlat, model.nlon), 2.0, dtype=np.float64)
-        v = np.zeros_like(u)
-        T = np.full_like(u, 270.0)
-        ps = np.full((model.nlat, model.nlon), sub_1pa, dtype=np.float64)
-
-        model.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
-        got = model.get_basic_state()
-        np.testing.assert_allclose(got["ps"], sub_1pa, rtol=1e-12, atol=0.0)
-
-
-@pytest.mark.parametrize("field_name", ["u", "v", "T"])
-def test_set_basic_state_projected_large_finite_uvt_overflow_preserves_state(
-    field_name: str,
-) -> None:
-    """Large finite u/v/T that overflow FFT sums during projection must fail without mutation."""
-    with DryLBM(truncation=3, nlev=2) as model:
-        valid_bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
-        model.set_basic_state(**valid_bs, spectral_truncate=False)
-        before = model.get_basic_state()
-        x_spec = np.linspace(-1e-5, 1e-5, model.state_size, dtype=np.float64)
-        y_before = model.apply_operator(x_spec)
-
-        overflow_bs = {k: arr.copy() for k, arr in valid_bs.items()}
-        overflow_bs[field_name].fill(1e308)
-
-        with pytest.raises(
-            RuntimeError, match=r"spectrally projected [uvT] must be finite"
-        ):
-            model.set_basic_state(**overflow_bs, spectral_truncate=True)
-
-        _assert_basic_state_unchanged(model, before)
-        assert model.spectral_truncate is False
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
 

@@ -262,8 +262,7 @@ Grid Grid::create(
     double cp,
     double p_ref,
     const double* custom_sigma_half,
-    VerticalScheme vertical_scheme,
-    bool allow_aliased_grid
+    VerticalScheme vertical_scheme
 ) {
     const ValidatedGridDimensions dims = validate_grid_dimensions(
         truncation, nlat_in, nlon_in, nlev_in
@@ -298,23 +297,6 @@ Grid Grid::create(
     g.cp = cp;
     g.kappa = r_gas / cp;
     g.p_ref = p_ref;
-
-    if (!allow_aliased_grid && (g.nlon < 3 * g.T + 1 || 2 * g.nlat < 3 * g.T + 1)) {
-        const int min_quad_nlon = next_power_of_two(
-            3ULL * static_cast<std::uint64_t>(g.T) + 1ULL
-        );
-        int min_quad_nlat = (3 * g.T + 2) / 2;
-        if ((min_quad_nlat % 2) != 0) {
-            ++min_quad_nlat;
-        }
-        throw std::invalid_argument(
-            "Grid (" + std::to_string(g.nlat) + "x" + std::to_string(g.nlon) +
-            ") is smaller than the quadratic aliasing-free bound for T" + std::to_string(g.T) +
-            " (requires nlat >= " + std::to_string(min_quad_nlat) +
-            " [even, 2*nlat >= 3*T+1] and nlon >= " + std::to_string(min_quad_nlon) +
-            " [power of 2, nlon >= 3*T+1]). Pass allow_aliased_grid=True to opt in to a linear/aliased grid."
-        );
-    }
 
     g.m_complex_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
     g.m_real_offset.resize(static_cast<std::size_t>(g.T + 2), 0);

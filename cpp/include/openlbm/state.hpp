@@ -35,7 +35,6 @@ struct Config {
     std::vector<double> newtonian_T;   // [s^-1], length nlev
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
-    bool allow_aliased_grid = false;
 
     OPENLBM_API void populate_default_damping();
     OPENLBM_API static Config make_default(int truncation, int nlev);

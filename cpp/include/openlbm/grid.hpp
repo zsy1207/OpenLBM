@@ -144,8 +144,7 @@ struct Grid {
         double cp,
         double p_ref,
         const double* custom_sigma_half = nullptr,
-        VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge,
-        bool allow_aliased_grid = false
+        VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge
     );
 
     inline int complex_idx(int m, int n) const noexcept {
