@@ -240,6 +240,28 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
 }
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
+    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+    if (bs.T0.size() != K) {
+        throw std::invalid_argument(
+            "LinearOperator::set_basic_state: BasicState::T0 size does not match grid.nlev"
+        );
+    }
+    if (!bs.is_rest) {
+        const std::size_t n2d =
+            static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+        const std::size_t n3d = K * n2d;
+        const std::size_t n3d_half = (K + 1) * n2d;
+        if (bs.u.size() != n3d || bs.v.size() != n3d || bs.abs_vor.size() != n3d ||
+            bs.div.size() != n3d || bs.T.size() != n3d || bs.omega_over_p.size() != n3d ||
+            bs.sigdot_half_tb.size() != n3d_half || bs.dpi_dx.size() != n2d ||
+            bs.dpi_dy.size() != n2d) {
+            throw std::invalid_argument(
+                "LinearOperator::set_basic_state: non-resting BasicState has unallocated or "
+                "mismatched 2D/3D grid buffers (call allocate_3d() or allocate() before binding)"
+            );
+        }
+    }
+
     if (bs_ != nullptr) {
         LinearOperator candidate(grid_, spec_, cfg_);
         candidate.set_basic_state(bs);

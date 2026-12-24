@@ -1,7 +1,10 @@
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "openlbm/operator.hpp"
@@ -55,19 +58,87 @@ int main() {
     CHECK(bs.memory_bytes() > 0);
 
     BasicState bs_rest;
+    bs_rest.is_rest = false;  // Verify allocate_rest() re-establishes is_rest = true
     bs_rest.allocate_rest(grid);
+    CHECK(bs_rest.is_rest);
+    bs_rest.T0 = default_temperature_profile(grid.sigma);
+    bs_rest.ps0 = grid.p_ref;
     CHECK(bs_rest.T0.size() == static_cast<std::size_t>(grid.nlev));
     CHECK(bs_rest.u.empty());
     CHECK(bs_rest.ps.empty());
     CHECK(bs_rest.memory_bytes() < bs.memory_bytes());
 
     BasicState bs_3d;
+    CHECK(bs_3d.is_rest);  // Default-constructed BasicState starts with is_rest == true
     bs_3d.allocate_3d(grid);
+    CHECK(!bs_3d.is_rest);  // Verify allocate_3d() establishes is_rest = false
     CHECK(bs_3d.u.size() == static_cast<std::size_t>(grid.nlev) * grid.nlat * grid.nlon);
     CHECK(bs_3d.vor.empty());
     CHECK(bs_3d.T_anom.empty());
     CHECK(bs_3d.v_dot_grad_pi.empty());
     CHECK(bs_3d.memory_bytes() < bs.memory_bytes());
+
+    // In-place reuse of a BasicState across allocate_3d -> allocate_rest -> allocate_3d
+    {
+        BasicState bs_reuse;
+        bs_reuse.allocate_3d(grid);
+        CHECK(!bs_reuse.is_rest);
+        CHECK(!bs_reuse.u.empty());
+        bs_reuse.allocate_rest(grid);
+        CHECK(bs_reuse.is_rest);
+        CHECK(bs_reuse.u.empty());
+        CHECK(bs_reuse.ps.empty());
+        bs_reuse.allocate_3d(grid);
+        CHECK(!bs_reuse.is_rest);
+        CHECK(bs_reuse.u.size() == static_cast<std::size_t>(grid.nlev) * grid.nlat * grid.nlon);
+    }
+
+    // Populate non-trivial 3D fields in bs_3d and mirror them into an allocate()-backed BasicState
+    const std::size_t n2d_bs = static_cast<std::size_t>(grid.nlat) * grid.nlon;
+    bs_3d.T0 = default_temperature_profile(grid.sigma);
+    bs_3d.ps0 = grid.p_ref;
+    for (int k = 0; k < grid.nlev; ++k) {
+        for (int j = 0; j < grid.nlat; ++j) {
+            const double c = grid.coslat[static_cast<std::size_t>(j)];
+            const double s = grid.mu[static_cast<std::size_t>(j)];
+            for (int i = 0; i < grid.nlon; ++i) {
+                const std::size_t idx2 = static_cast<std::size_t>(j) * grid.nlon + i;
+                const std::size_t idx3 = static_cast<std::size_t>(k) * n2d_bs + idx2;
+                const double lon = grid.lon_rad[static_cast<std::size_t>(i)];
+                bs_3d.u[idx3] = 10.0 * c * (1.0 + 0.1 * std::cos(lon));
+                bs_3d.v[idx3] = 2.0 * c * std::sin(lon);
+                bs_3d.abs_vor[idx3] = grid.coriolis[static_cast<std::size_t>(j)] + 1e-6 * s;
+                bs_3d.div[idx3] = 1e-7 * c * std::cos(2.0 * lon);
+                bs_3d.T[idx3] = bs_3d.T0[static_cast<std::size_t>(k)] + 5.0 * (c - 0.5) * std::cos(lon);
+                bs_3d.omega_over_p[idx3] = -1e-7 * c * std::sin(lon);
+                if (k == 0) {
+                    bs_3d.dpi_dx[idx2] = 1e-9 * std::sin(lon);
+                    bs_3d.dpi_dy[idx2] = -1e-9 * s;
+                }
+            }
+        }
+    }
+
+    BasicState bs_3d_full;
+    bs_3d_full.allocate(grid);
+    bs_3d_full.is_rest = false;
+    bs_3d_full.T0 = bs_3d.T0;
+    bs_3d_full.ps0 = bs_3d.ps0;
+    bs_3d_full.u = bs_3d.u;
+    bs_3d_full.v = bs_3d.v;
+    bs_3d_full.abs_vor = bs_3d.abs_vor;
+    bs_3d_full.div = bs_3d.div;
+    bs_3d_full.T = bs_3d.T;
+    bs_3d_full.dpi_dx = bs_3d.dpi_dx;
+    bs_3d_full.dpi_dy = bs_3d.dpi_dy;
+    bs_3d_full.omega_over_p = bs_3d.omega_over_p;
+    bs_3d_full.sigdot_half_tb = bs_3d.sigdot_half_tb;
+    for (int k = 0; k < grid.nlev; ++k) {
+        for (std::size_t idx2 = 0; idx2 < n2d_bs; ++idx2) {
+            const std::size_t idx3 = static_cast<std::size_t>(k) * n2d_bs + idx2;
+            bs_3d_full.T_anom[idx3] = bs_3d_full.T[idx3] - bs_3d_full.T0[static_cast<std::size_t>(k)];
+        }
+    }
 
     LinearOperator op(grid, spec, cfg);
     op.set_basic_state(bs);
@@ -115,6 +186,137 @@ int main() {
     op.apply(x.data.data(), y_raw.data());
     for (std::size_t i = 0; i < y.size(); ++i) {
         CHECK(std::abs(y.data[i] - y_raw[i]) <= 1e-15);
+    }
+
+    // Bind allocate_rest() / allocate_3d() BasicStates via LinearOperator::set_basic_state/apply,
+    // verify transitions both ways (rest -> 3D -> rest -> 3D), invariant enforcement, and concurrency
+    {
+        LinearOperator op_full_3d(grid, spec, cfg);
+        op_full_3d.set_basic_state(bs_3d_full);
+        State y_3d_ref(grid);
+        op_full_3d.apply(x, y_3d_ref);
+
+        LinearOperator op_trans(grid, spec, cfg);
+        op_trans.set_basic_state(bs_rest);
+        const std::size_t op_rest_bytes = op_trans.memory_bytes();
+        State y_rest_lean(grid);
+        op_trans.apply(x, y_rest_lean);
+        for (std::size_t i = 0; i < y_rest_lean.size(); ++i) {
+            CHECK(y_rest_lean.data[i] == y.data[i]);
+        }
+
+        // Transition rest -> 3D
+        op_trans.set_basic_state(bs_3d);
+        const std::size_t op_3d_bytes = op_trans.memory_bytes();
+        CHECK(op_3d_bytes > op_rest_bytes);
+        State y_3d_lean(grid);
+        op_trans.apply(x, y_3d_lean);
+        bool differs_from_rest = false;
+        for (std::size_t i = 0; i < y_3d_lean.size(); ++i) {
+            CHECK(std::isfinite(y_3d_lean.data[i]));
+            CHECK(y_3d_lean.data[i] == y_3d_ref.data[i]);
+            if (std::abs(y_3d_lean.data[i] - y_rest_lean.data[i]) > 1e-12) {
+                differs_from_rest = true;
+            }
+        }
+        CHECK(differs_from_rest);
+
+        // Transition 3D -> rest
+        op_trans.set_basic_state(bs_rest);
+        CHECK(op_trans.memory_bytes() == op_rest_bytes);
+        State y_rest_after(grid);
+        op_trans.apply(x, y_rest_after);
+        for (std::size_t i = 0; i < y_rest_after.size(); ++i) {
+            CHECK(y_rest_after.data[i] == y_rest_lean.data[i]);
+        }
+
+        // Transition rest -> 3D again
+        op_trans.set_basic_state(bs_3d);
+        State y_3d_after(grid);
+        op_trans.apply(x, y_3d_after);
+        for (std::size_t i = 0; i < y_3d_after.size(); ++i) {
+            CHECK(y_3d_after.data[i] == y_3d_ref.data[i]);
+        }
+
+        // Enforce invariant: non-resting BasicState with empty 3D buffers must be rejected
+        // while preserving previous operator state (strong exception safety)
+        BasicState bs_invalid;
+        bs_invalid.allocate_rest(grid);
+        bs_invalid.is_rest = false;
+        bool threw_invalid = false;
+        try {
+            op_trans.set_basic_state(bs_invalid);
+        } catch (const std::invalid_argument&) {
+            threw_invalid = true;
+        }
+        CHECK(threw_invalid);
+
+        BasicState bs_empty_t0;
+        bool threw_empty_t0 = false;
+        try {
+            op_trans.set_basic_state(bs_empty_t0);
+        } catch (const std::invalid_argument&) {
+            threw_empty_t0 = true;
+        }
+        CHECK(threw_empty_t0);
+
+        State y_after_failed_set(grid);
+        op_trans.apply(x, y_after_failed_set);
+        for (std::size_t i = 0; i < y_after_failed_set.size(); ++i) {
+            CHECK(y_after_failed_set.data[i] == y_3d_ref.data[i]);
+        }
+
+        // Concurrent apply() calls:
+        // 1) Shared const LinearOperator bound to allocate_rest() BasicState
+        LinearOperator op_rest_shared(grid, spec, cfg);
+        op_rest_shared.set_basic_state(bs_rest);
+        constexpr int kNumThreads = 4;
+        std::atomic<int> concurrent_mismatches{0};
+        {
+            std::vector<std::thread> threads;
+            threads.reserve(kNumThreads);
+            for (int t = 0; t < kNumThreads; ++t) {
+                threads.emplace_back([&]() {
+                    State y_local(grid);
+                    for (int iter = 0; iter < 5; ++iter) {
+                        op_rest_shared.apply(x, y_local);
+                        for (std::size_t i = 0; i < y_local.size(); ++i) {
+                            if (y_local.data[i] != y_rest_lean.data[i]) {
+                                concurrent_mismatches.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+        }
+        CHECK(concurrent_mismatches.load() == 0);
+
+        // 2) Concurrent per-thread LinearOperator + SpectralTransform sharing const allocate_3d() BasicState
+        {
+            std::vector<std::thread> threads;
+            threads.reserve(kNumThreads);
+            for (int t = 0; t < kNumThreads; ++t) {
+                threads.emplace_back([&]() {
+                    SpectralTransform spec_local(grid);
+                    LinearOperator op_local(grid, spec_local, cfg);
+                    op_local.set_basic_state(bs_3d);
+                    State y_local(grid);
+                    for (int iter = 0; iter < 3; ++iter) {
+                        op_local.apply(x, y_local);
+                        for (std::size_t i = 0; i < y_local.size(); ++i) {
+                            if (y_local.data[i] != y_3d_ref.data[i]) {
+                                concurrent_mismatches.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+        }
+        CHECK(concurrent_mismatches.load() == 0);
     }
 
     // LinearOperator::apply_with_forcing(const State&, const State&, State&)

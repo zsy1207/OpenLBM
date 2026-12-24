@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 
 import numpy as np
@@ -11,12 +12,13 @@ from openlbm import DryLBM
 from openlbm.core import get_lib
 
 _MIB = 1024 * 1024
-# Pre-optimization baselines on main (T42L20, num_threads=1, with padded level-stride workspace):
-#   resting handle: 22,285,440 bytes (21.2531 MiB) -> 12.8125 MiB reducible
-#   3D handle after apply(): 159,096,820 bytes (151.7265 MiB) -> 7.5133 MiB reducible
+# Pre-optimization baselines on main (T42L20, num_threads=1, with PR #40 padded level-stride
+# workspace, PR #61 field cleanup, and PR #73 Stockham FFT tables):
+#   resting handle: 22,334,992 bytes (21.3003 MiB) -> 12.8125 MiB reducible
+#   3D handle after apply(): 159,146,372 bytes (151.7738 MiB) -> 7.5135 MiB reducible
 #     (3 omitted BasicState 3D buffers + 2 aliased ApplyWorkspace buffers + 1 omitted bs_T_anom cache)
-_BASELINE_T42L20_REST_BYTES = 22_285_440
-_BASELINE_T42L20_3D_BYTES = 159_096_820
+_BASELINE_T42L20_REST_BYTES = 22_334_992
+_BASELINE_T42L20_3D_BYTES = 159_146_372
 
 
 def test_resting_state_basic_state_grid_and_state_transforms_match_uniform_3d() -> None:
@@ -165,3 +167,64 @@ def test_t42l20_memory_reduction_and_state_transitions() -> None:
         # Switching back to resting state must release all 3D BasicState and ApplyWorkspace buffers
         m.set_basic_state_rest()
         assert m.memory_bytes == rest_mem_initial
+
+        # Transitioning back to 3D and applying must match the first 3D footprint and output
+        y_first_ref = None
+        m.set_basic_state(**bs)
+        y_first_ref = m.apply_operator(x)
+        assert m.memory_bytes == mem_3d
+
+        m.set_basic_state_rest()
+        assert m.memory_bytes == rest_mem_initial
+
+        m.set_basic_state(**bs)
+        y_second = m.apply_operator(x)
+        np.testing.assert_array_equal(y_second, y_first_ref)
+
+
+def test_basic_state_two_way_transitions_and_concurrent_apply() -> None:
+    """Verify rest <-> 3D transitions and concurrent apply_operator calls across threads."""
+    rng = np.random.default_rng(2027)
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as m:
+        bs_3d = make_3d_basic_state(m.lat, m.lon, m.sigma)
+        x = rng.standard_normal(m.state_size) * 1e-6
+
+        y_rest_0 = m.apply_operator(x)
+        m.set_basic_state(**bs_3d)
+        y_3d_0 = m.apply_operator(x)
+        assert not np.allclose(y_3d_0, y_rest_0)
+
+        m.set_basic_state_rest()
+        y_rest_1 = m.apply_operator(x)
+        np.testing.assert_array_equal(y_rest_1, y_rest_0)
+
+        m.set_basic_state(**bs_3d)
+        y_3d_1 = m.apply_operator(x)
+        np.testing.assert_array_equal(y_3d_1, y_3d_0)
+
+    def _run_worker(is_3d: bool, seed: int) -> tuple[np.ndarray, np.ndarray]:
+        local_rng = np.random.default_rng(seed)
+        with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+            if is_3d:
+                model.set_basic_state(**make_3d_basic_state(model.lat, model.lon, model.sigma))
+            else:
+                model.set_basic_state_rest()
+            vec = local_rng.standard_normal(model.state_size) * 1e-6
+            out = model.apply_operator(vec)
+            bs_grid = model.get_basic_state()
+            return out, bs_grid["T"]
+
+    seq_rest_out, seq_rest_T = _run_worker(False, 101)
+    seq_3d_out, seq_3d_T = _run_worker(True, 202)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs_rest = [pool.submit(_run_worker, False, 101) for _ in range(4)]
+        futs_3d = [pool.submit(_run_worker, True, 202) for _ in range(4)]
+        for fut in futs_rest:
+            out, t_arr = fut.result()
+            np.testing.assert_array_equal(out, seq_rest_out)
+            np.testing.assert_array_equal(t_arr, seq_rest_T)
+        for fut in futs_3d:
+            out, t_arr = fut.result()
+            np.testing.assert_array_equal(out, seq_3d_out)
+            np.testing.assert_array_equal(t_arr, seq_3d_T)

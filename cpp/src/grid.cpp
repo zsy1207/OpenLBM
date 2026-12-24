@@ -618,8 +618,8 @@ void BasicState::allocate(const Grid& g) {
 }
 
 void BasicState::allocate_rest(const Grid& g) {
+    is_rest = true;
     T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
-    dT0_dsig.assign(static_cast<std::size_t>(g.nlev), 0.0);
     omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
     ps0 = g.p_ref;
 
@@ -647,8 +647,8 @@ void BasicState::allocate_3d(const Grid& g) {
     const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
     const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;
 
+    is_rest = false;
     T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
-    dT0_dsig.assign(static_cast<std::size_t>(g.nlev), 0.0);
     omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
     ps0 = g.p_ref;
 
