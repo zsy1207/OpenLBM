@@ -90,6 +90,12 @@ def main(argv: list[str] | None = None) -> int:
         default="default",
         help="Linear damping and hyper-diffusion preset (default or wk2000)",
     )
+    p_solve.add_argument(
+        "--allow-nonconverged",
+        action="store_true",
+        default=False,
+        help="Keep exit code 0 when the solver does not converge",
+    )
     p_solve.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
@@ -166,6 +172,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
                 f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
             )
+            if not info.converged:
+                print(
+                    f"Warning: {args.solver} did not converge after {info.iterations} iterations "
+                    f"(rel_res={info.rel_residual:.2e}).",
+                    file=sys.stderr,
+                )
+                if not args.allow_nonconverged:
+                    return 2
         return 0
 
     if args.cmd == "integrate":
