@@ -1,0 +1,127 @@
+"""Shared wheel archive inspection and isolated venv smoke-test runner for CI."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+import zipfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+WHEEL_GLOB = "openlbm-*-py3-none-*.whl"
+
+SMOKE_CODE = (
+    "import sys, numpy as np, openlbm\n"
+    "label = sys.argv[1]\n"
+    "with openlbm.DryLBM(truncation=7, nlev=5) as m:\n"
+    "    assert m.version == openlbm.__version__, (m.version, openlbm.__version__)\n"
+    "    q = np.zeros((m.nlev, m.nlat, m.nlon))\n"
+    "    q[2] = 1e-5 * np.exp(-0.5 * (m.lat[:, None] / 15.0) ** 2)\n"
+    "    res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)\n"
+    "    assert res['info'].converged\n"
+    "    print(f'{label} smoke test passed:', openlbm.__version__, m.version)\n"
+)
+
+
+def expected_shared_library(platform: str | None = None) -> str:
+    """Return the expected bundled shared library path inside the wheel."""
+    target_platform = sys.platform if platform is None else platform
+    return "openlbm/openlbm.dll" if target_platform == "win32" else "openlbm/libopenlbm.so"
+
+
+def find_wheel(wheel_dir: Path) -> Path:
+    """Resolve wheel_dir and return the single matching OpenLBM wheel."""
+    resolved_dir = Path(wheel_dir).resolve()
+    wheels = sorted(resolved_dir.glob(WHEEL_GLOB))
+    if len(wheels) != 1:
+        raise RuntimeError(f"Expected 1 py3-none wheel in {resolved_dir}, found {wheels}")
+    return wheels[0]
+
+
+def check_wheel_contents(wheel: Path, platform: str | None = None) -> None:
+    """Verify that the wheel archive contains the expected native shared library."""
+    expected_lib = expected_shared_library(platform)
+    with zipfile.ZipFile(wheel) as zf:
+        names = zf.namelist()
+    if expected_lib not in names:
+        raise RuntimeError(f"Missing {expected_lib} in {wheel}: {names}")
+
+
+def clean_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of the environment with PYTHONPATH stripped case-insensitively."""
+    source = os.environ if environ is None else environ
+    return {k: v for k, v in source.items() if k.upper() != "PYTHONPATH"}
+
+
+def verify_wheel(wheel_dir: Path, label: str = "Wheel") -> None:
+    """Inspect a built OpenLBM wheel and smoke-test it inside an isolated venv."""
+    wheel = find_wheel(wheel_dir)
+    check_wheel_contents(wheel)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        venv_dir = tmp_dir / "venv"
+        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+
+        is_windows = sys.platform == "win32"
+        bin_dir = venv_dir / ("Scripts" if is_windows else "bin")
+        venv_python = bin_dir / ("python.exe" if is_windows else "python")
+        venv_cli = bin_dir / ("openlbm.exe" if is_windows else "openlbm")
+
+        env = clean_env()
+        subprocess.run(
+            [str(venv_python), "-m", "pip", "install", "--upgrade", "pip"],
+            check=True,
+            env=env,
+        )
+        subprocess.run(
+            [str(venv_python), "-m", "pip", "install", str(wheel)],
+            check=True,
+            env=env,
+        )
+        subprocess.run(
+            [str(venv_python), "-c", SMOKE_CODE, label],
+            cwd=tmp_dir,
+            check=True,
+            env=env,
+        )
+        subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
+        subprocess.run(
+            [str(venv_cli), "info", "-T", "7", "-L", "5"],
+            cwd=tmp_dir,
+            check=True,
+            env=env,
+        )
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for wheel smoke testing."""
+    parser = argparse.ArgumentParser(
+        description="Inspect and smoke-test a built OpenLBM wheel in an isolated virtual environment."
+    )
+    parser.add_argument(
+        "--wheel-dir",
+        type=Path,
+        required=True,
+        help="Directory containing the built openlbm-*-py3-none-*.whl artifact.",
+    )
+    parser.add_argument(
+        "--label",
+        default="Wheel",
+        help="Label printed in the smoke-test pass message (default: Wheel).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point."""
+    args = parse_args(argv)
+    verify_wheel(args.wheel_dir, label=args.label)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
