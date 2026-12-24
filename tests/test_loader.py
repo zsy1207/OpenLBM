@@ -63,7 +63,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 44, f"Expected 44 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 47, f"Expected 47 C API declarations, found {len(all_decls)}: {all_decls}"
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
@@ -77,6 +77,9 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         "openlbm_truncate_basic_state",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
+        "openlbm_solve_steady_spec_with_norm",
+        "openlbm_solve_steady_grid_with_norm",
+        "openlbm_compute_residual_diagnostics",
         "openlbm_integrate_spec_ex",
         "openlbm_integrate_grid_ex",
     ):
@@ -463,12 +466,18 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
     assert real_core.has_integrate_spec_ex is True
     assert real_core.has_integrate_grid_ex is True
     assert real_core.has_solve_info_ex is True
+    assert real_core.has_solve_steady_spec_with_norm is True
+    assert real_core.has_solve_steady_grid_with_norm is True
+    assert real_core.has_compute_residual_diagnostics is True
 
     hidden_symbols = {
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
         "openlbm_integrate_spec_ex",
         "openlbm_integrate_grid_ex",
+        "openlbm_solve_steady_spec_with_norm",
+        "openlbm_solve_steady_grid_with_norm",
+        "openlbm_compute_residual_diagnostics",
     }
 
     class _LegacyLibProxy:
@@ -490,6 +499,9 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
     assert fake_legacy_core.has_integrate_spec_ex is False
     assert fake_legacy_core.has_integrate_grid_ex is False
     assert fake_legacy_core.has_solve_info_ex is False
+    assert fake_legacy_core.has_solve_steady_spec_with_norm is False
+    assert fake_legacy_core.has_solve_steady_grid_with_norm is False
+    assert fake_legacy_core.has_compute_residual_diagnostics is False
 
     monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: fake_legacy_core)
 
@@ -501,49 +513,73 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         y0 = model.apply_operator(np.zeros(model.state_size, dtype=np.float64))
         assert np.all(y0 == 0.0)
 
-        # 2. Legacy solve_steady_spec path: reports legacy diagnostics, pinned_* unavailable (None)
+        # 2. Unsupported energy_scaled requests and compute_residual_diagnostics fail explicitly
         f_spec = np.zeros(model.state_size, dtype=np.float64)
         f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
+            model.solve_steady_spec(f_spec, tol=1e-10, max_iter=100, solver=SolverType.GMRES)
+        with pytest.raises(NotImplementedError, match="openlbm_compute_residual_diagnostics"):
+            model.compute_residual_diagnostics(f_spec, np.zeros_like(f_spec))
+
+        # Legacy solve_steady_spec path (residual_norm="unscaled"): reports truthful unavailable diagnostics
         x_spec, info_ss = model.solve_steady_spec(
-            f_spec, tol=1e-10, max_iter=100, solver=SolverType.GMRES
+            f_spec, tol=1e-10, max_iter=100, solver=SolverType.GMRES, residual_norm="unscaled"
         )
         assert np.all(np.isfinite(x_spec))
         assert info_ss.converged is True
         assert info_ss.iterations >= 1
         assert info_ss.matvecs >= 1
         assert info_ss.rel_residual < 1e-10
+        assert info_ss.residual_norm == "unscaled"
+        assert info_ss.unscaled_rel_residual == info_ss.rel_residual
+        assert info_ss.unscaled_abs_residual == info_ss.abs_residual
+        assert info_ss.scaled_rel_residual is None
+        assert info_ss.scaled_abs_residual is None
+        assert info_ss.per_variable_residuals is None
         assert info_ss.pinned_converged is None
         assert info_ss.pinned_rel_residual is None
         assert info_ss.pinned_abs_residual is None
 
-        # Incompatible forcing on legacy path also leaves pinned_* as None rather than fabricating
+        # Incompatible forcing on legacy path also leaves pinned_* and scaled_* as None rather than fabricating
         f_incompat = np.zeros(model.state_size, dtype=np.float64)
         f_incompat[3 * model.nlev * model.nmodes] = 1e-8
         _, info_incompat = model.solve_steady_spec(
-            f_incompat, tol=1e-10, max_iter=50, solver=SolverType.GMRES
+            f_incompat, tol=1e-10, max_iter=50, solver=SolverType.GMRES, residual_norm="unscaled"
         )
         assert info_incompat.converged is False
         assert info_incompat.pinned_converged is None
         assert info_incompat.pinned_rel_residual is None
         assert info_incompat.pinned_abs_residual is None
+        assert info_incompat.scaled_rel_residual is None
 
         # 3. Legacy solve_steady (grid) path
         f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
         f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
-        res_grid = model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES)
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_grid_with_norm"):
+            model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES)
+
+        res_grid = model.solve_steady(
+            forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES, residual_norm="unscaled"
+        )
         info_sg = res_grid["info"]
         assert info_sg.converged is True
+        assert info_sg.residual_norm == "unscaled"
         assert info_sg.pinned_converged is None
         assert info_sg.pinned_rel_residual is None
         assert info_sg.pinned_abs_residual is None
+        assert info_sg.scaled_rel_residual is None
+        assert info_sg.per_variable_residuals is None
 
-        # Metadata extraction omits unavailable pinned_* attributes rather than fabricating or raising
+        # Metadata extraction omits unavailable pinned_* / scaled_* / per-variable attributes
         attrs = model._extract_result_attrs(res_grid)
         assert "converged" in attrs
         assert "rel_residual" in attrs
+        assert attrs["residual_norm"] == "unscaled"
         assert "pinned_converged" not in attrs
         assert "pinned_rel_residual" not in attrs
         assert "pinned_abs_residual" not in attrs
+        assert "scaled_rel_residual" not in attrs
+        assert "vor_rel_residual" not in attrs
 
         # 4. Legacy integrate_spec path
         x_int, info_is = model.integrate_spec(
@@ -567,27 +603,117 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         assert info_ig.pinned_rel_residual is None
         assert info_ig.pinned_abs_residual is None
 
-    # 6. Partial Ex availability: hiding only solve_steady_spec_ex still uses Ex for the other 3 calls
+    # 6. Partial Ex availability: hiding solve_steady_spec_ex + with_norm still uses Ex for the other 3 calls
     partial_core = object.__new__(core.OpenLBMLib)
     partial_core.path = real_core.path
-    partial_core.lib = _LegacyLibProxy(real_core.lib, {"openlbm_solve_steady_spec_ex"})
+    partial_core.lib = _LegacyLibProxy(
+        real_core.lib,
+        {
+            "openlbm_solve_steady_spec_ex",
+            "openlbm_solve_steady_spec_with_norm",
+            "openlbm_solve_steady_grid_with_norm",
+            "openlbm_compute_residual_diagnostics",
+        },
+    )
     partial_core._bind()
     assert partial_core.has_solve_steady_spec_ex is False
     assert partial_core.has_solve_steady_grid_ex is True
     assert partial_core.has_integrate_spec_ex is True
     assert partial_core.has_integrate_grid_ex is True
     assert partial_core.has_solve_info_ex is False
+    assert partial_core.has_solve_steady_spec_with_norm is False
+    assert partial_core.has_solve_steady_grid_with_norm is False
+    assert partial_core.has_compute_residual_diagnostics is False
 
     monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: partial_core)
     with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
         f_spec = np.zeros(model.state_size, dtype=np.float64)
         f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
-        _, info_legacy_spec = model.solve_steady_spec(f_spec, tol=1e-10, max_iter=100)
+        _, info_legacy_spec = model.solve_steady_spec(
+            f_spec, tol=1e-10, max_iter=100, residual_norm="unscaled"
+        )
         assert info_legacy_spec.pinned_converged is None
+        assert info_legacy_spec.scaled_rel_residual is None
         _, info_ex_int = model.integrate_spec(f_spec=f_spec, dt=600.0, nsteps=2, scheme=TimeScheme.RK4)
         assert info_ex_int.pinned_converged is True
         assert info_ex_int.pinned_rel_residual is not None
         assert info_ex_int.pinned_abs_residual is not None
+
+
+def test_drylbm_compatibility_with_pr33_library_without_with_norm_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older PR #33-era library (has *_ex, lacks *_with_norm/diagnostics) supports unscaled and rejects energy_scaled."""
+    import numpy as np
+    from openlbm import DryLBM, SolverType
+    import openlbm.model as model_mod
+
+    real_core = core.get_lib()
+    hidden_pr36 = {
+        "openlbm_solve_steady_spec_with_norm",
+        "openlbm_solve_steady_grid_with_norm",
+        "openlbm_compute_residual_diagnostics",
+    }
+
+    class _Pr33LibProxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+
+        def __getattr__(self, name: str) -> object:
+            if name in hidden_pr36:
+                raise AttributeError(f"function '{name}' not found")
+            return getattr(self._wrapped, name)
+
+    pr33_core = object.__new__(core.OpenLBMLib)
+    pr33_core.path = real_core.path
+    pr33_core.lib = _Pr33LibProxy(real_core.lib)
+    pr33_core._bind()
+    assert pr33_core.has_solve_info_ex is True
+    assert pr33_core.has_solve_steady_spec_with_norm is False
+    assert pr33_core.has_solve_steady_grid_with_norm is False
+    assert pr33_core.has_compute_residual_diagnostics is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: pr33_core)
+
+    with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+
+        # Default (energy_scaled) and explicit energy_scaled must fail explicitly rather than falling back silently
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
+            model.solve_steady_spec(f_spec, tol=1e-8, max_iter=50)
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
+            model.solve_steady_spec(f_spec, tol=1e-8, max_iter=50, residual_norm="energy_scaled")
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_grid_with_norm"):
+            model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=50)
+        with pytest.raises(NotImplementedError, match="openlbm_compute_residual_diagnostics"):
+            model.compute_residual_diagnostics(f_spec, np.zeros_like(f_spec))
+
+        # Explicit residual_norm="unscaled" succeeds via *_ex, populating pinned_* while leaving scaled_* as None
+        _, info_spec = model.solve_steady_spec(
+            f_spec, tol=1e-10, max_iter=100, solver=SolverType.GMRES, residual_norm="unscaled"
+        )
+        assert info_spec.converged is True
+        assert info_spec.pinned_converged is True
+        assert info_spec.pinned_rel_residual is not None
+        assert info_spec.pinned_abs_residual is not None
+        assert info_spec.residual_norm == "unscaled"
+        assert info_spec.unscaled_rel_residual == info_spec.rel_residual
+        assert info_spec.scaled_rel_residual is None
+        assert info_spec.scaled_abs_residual is None
+        assert info_spec.per_variable_residuals is None
+
+        res_grid = model.solve_steady(
+            forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.BICGSTAB, residual_norm="unscaled"
+        )
+        info_grid = res_grid["info"]
+        assert info_grid.converged is True
+        assert info_grid.pinned_converged is True
+        assert info_grid.residual_norm == "unscaled"
+        assert info_grid.scaled_rel_residual is None
+        assert info_grid.per_variable_residuals is None
 
 
 def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(

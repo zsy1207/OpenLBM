@@ -1291,3 +1291,88 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         res_fb = m.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
         assert res_fb["info"].converged
         np.testing.assert_allclose(res_fb["T"], res_full["T"], rtol=1e-5, atol=1e-7)
+
+
+def test_omp_regions_bounded_for_auto_num_threads_and_cross_thread_caller() -> None:
+    """Every C++ OpenMP parallel region must use a bounded num_threads(...) team cap,
+    including num_threads=0 (caller ICV) and cross-thread callers on resting operator + GMRES.
+    """
+    import os
+
+    repo_root = Path(__file__).resolve().parent.parent
+    for cpp_rel in ("cpp/src/operator.cpp", "cpp/src/solver.cpp", "cpp/src/spectral.cpp"):
+        text = (repo_root / cpp_rel).read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#pragma omp parallel"):
+                assert "num_threads(" in stripped, (
+                    f"Unbounded OpenMP parallel region at {cpp_rel}:{lineno}: {stripped}"
+                )
+
+    if hasattr(os, "sched_getaffinity"):
+        hw_procs = max(1, len(os.sched_getaffinity(0)))
+    else:
+        hw_procs = max(1, os.cpu_count() or 1)
+    cap = min(256, hw_procs * 2)
+    requested = cap + 4  # small controlled overshoot above the cap (never thousands)
+
+    script = (
+        "import os, sys, threading\n"
+        "import numpy as np\n"
+        "from openlbm import DryLBM, SolverType\n"
+        f"cap = {cap}\n"
+        "def proc_threads():\n"
+        "    if sys.platform != 'linux':\n"
+        "        return None\n"
+        "    with open('/proc/self/status', encoding='utf-8') as f:\n"
+        "        for line in f:\n"
+        "            if line.startswith('Threads:'):\n"
+        "                return int(line.split()[1])\n"
+        "    return None\n"
+        "with DryLBM(truncation=21, nlev=20, num_threads=0) as m:\n"
+        "    assert m.state_size >= 4096\n"
+        "    f_spec = np.zeros(m.state_size, dtype=np.float64)\n"
+        "    f_spec[2 * m.nlev * m.nmodes + 5] = 1e-5\n"
+        "    f_spec[2 * m.nlev * m.nmodes + 17] = -5e-6\n"
+        "    t_before_main = proc_threads()\n"
+        "    y_main = m.apply_operator(f_spec)\n"
+        "    x_main, info_main = m.solve_steady_spec(f_spec, tol=1e-10, max_iter=80, solver=SolverType.GMRES)\n"
+        "    assert info_main.converged\n"
+        "    t_after_main = proc_threads()\n"
+        "    if t_before_main is not None and t_after_main is not None:\n"
+        "        spawned_main = t_after_main - t_before_main\n"
+        "        assert spawned_main <= cap - 1, (\n"
+        "            f'main OpenMP team spawned {spawned_main} workers > cap-1 ({cap - 1})'\n"
+        "        )\n"
+        "    out = {}\n"
+        "    t_before_worker = proc_threads()\n"
+        "    def worker():\n"
+        "        out['y'] = m.apply_operator(f_spec)\n"
+        "        out['x'], out['info'] = m.solve_steady_spec(f_spec, tol=1e-10, max_iter=80, solver=SolverType.GMRES)\n"
+        "        out['threads'] = proc_threads()\n"
+        "    th = threading.Thread(target=worker)\n"
+        "    th.start()\n"
+        "    th.join()\n"
+        "    assert out['info'].converged\n"
+        "    np.testing.assert_allclose(out['y'], y_main, rtol=1e-12, atol=1e-12)\n"
+        "    np.testing.assert_allclose(out['x'], x_main, rtol=1e-10, atol=1e-12)\n"
+        "    if t_before_worker is not None and out['threads'] is not None:\n"
+        "        spawned_worker = out['threads'] - t_before_worker\n"
+        "        assert spawned_worker <= cap, (\n"
+        "            f'cross-thread OpenMP spawned {spawned_worker} threads > cap ({cap})'\n"
+        "        )\n"
+        "with DryLBM(truncation=21, nlev=20, num_threads=1) as m1:\n"
+        "    x_ref, info_ref = m1.solve_steady_spec(f_spec, tol=1e-10, max_iter=80, solver=SolverType.GMRES)\n"
+        "    assert info_ref.converged\n"
+        "    np.testing.assert_allclose(x_main, x_ref, rtol=1e-10, atol=1e-12)\n"
+    )
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = str(requested)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Controlled OpenMP cap check failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"

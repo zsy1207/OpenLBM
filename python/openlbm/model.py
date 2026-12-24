@@ -20,8 +20,10 @@ from .core import (
     OpenLBMConfig,
     OpenLBMConfigV2,
     OpenLBMLib,
+    OpenLBMResidualDiagnostics,
     OpenLBMSolveInfo,
     OpenLBMSolveInfoEx,
+    ResidualNorm,
     SolverType,
     TimeScheme,
     VerticalScheme,
@@ -370,37 +372,55 @@ def _as_c_double(
     return a, a.ctypes.data_as(_DOUBLE_P)
 
 
+def _parse_residual_norm(residual_norm: ResidualNorm | str) -> ResidualNorm:
+    if isinstance(residual_norm, ResidualNorm):
+        return residual_norm
+    if isinstance(residual_norm, str):
+        key = residual_norm.strip().upper()
+        try:
+            return ResidualNorm[key]
+        except KeyError as exc:
+            valid = ", ".join(m.name.lower() for m in ResidualNorm)
+            raise ValueError(
+                f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
+            ) from exc
+    try:
+        return ResidualNorm(residual_norm)
+    except ValueError as exc:
+        valid = ", ".join(m.name.lower() for m in ResidualNorm)
+        raise ValueError(
+            f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
+        ) from exc
+
+
 @dataclass
 class SolveInfo:
     """Diagnostics returned by steady-state and time-integration solvers.
 
-    Attributes
-    ----------
-    converged : bool
-        ``True`` if the physical residual ``||L(x) + f||_2 / ||f||_2 <= tol``
-        (or time integration completed with finite state), ``False`` otherwise.
-    iterations : int
-        Krylov iterations or time steps executed.
-    matvecs : int
-        Number of linear operator evaluations.
-    rel_residual : float
-        Physical relative residual ``||L(x) + f||_2 / ||f||_2``.
-    abs_residual : float
-        Physical absolute residual ``||L(x) + f||_2``.
-    elapsed_sec : float
-        Wall-clock duration [s].
-    pinned_converged : bool or None
-        ``True`` if the gauge-pinned steady system ``L_pinned(x) + f = 0``
-        reached ``pinned_rel_residual <= tol`` (equals ``converged`` when
-        ``pi_damping > 1e-12`` or for time integration). ``None`` when the
-        loaded native library does not export the extended ``*_ex`` ABI
-        entry points and only legacy v0.1 diagnostics are available.
-    pinned_rel_residual : float or None
-        Gauge-pinned relative residual ``||L_pinned(x) + f||_2 / ||f||_2``,
-        or ``None`` when unavailable from an older native library.
-    pinned_abs_residual : float or None
-        Gauge-pinned absolute residual ``||L_pinned(x) + f||_2``,
-        or ``None`` when unavailable from an older native library.
+    For steady solves, ``converged``, ``rel_residual``, and ``abs_residual`` report
+    the true physical operator residual ``L(x) + f`` in the convergence-gating norm
+    selected by ``residual_norm``, while ``pinned_converged``,
+    ``pinned_rel_residual``, and ``pinned_abs_residual`` report the gauge-pinned
+    steady operator residual ``L_pinned(x) + f`` in the same selected norm:
+
+    - ``"energy_scaled"`` (default): dimensionless physical energy-scaled residual
+      ``||D_L (L(x) + f)||_2 / ||D_L f||_2`` and ``||D_L (L(x) + f)||_2``. All
+      ``EquationScale`` weights ``D_L`` are invariant under vertical storage-order
+      reversal (surface-to-top vs top-to-bottom), with surface-pressure sound-speed
+      scale ``c_ref = sqrt(R * T_ref(sigma_max))`` taken at the lowest (largest-sigma)
+      model level.
+    - ``"unscaled"`` (legacy opt-in): raw Euclidean 2-norm
+      ``||L(x) + f||_2 / ||f||_2`` and ``||L(x) + f||_2``.
+
+    In both steady modes, optional ``pinned_*``, ``scaled_*``, ``unscaled_*``, and
+    per-equation energy-scaled physical residuals (``vor``, ``div``, ``T``, ``pi``)
+    are populated when exported by the loaded native library (otherwise ``None``),
+    and written alongside ``residual_norm`` as global attributes by
+    :meth:`DryLBM.to_netcdf` and :meth:`DryLBM.to_xarray`.
+    For time integration, ``rel_residual`` and ``abs_residual`` report the raw
+    unscaled Euclidean 2-norm trailing tendency residual ``||L(x) + f||_2`` (or
+    ``||L(x)||_2`` when ``f_spec`` is ``None`` or zero, in which case
+    ``rel_residual == abs_residual``).
     """
 
     converged: bool
@@ -412,9 +432,78 @@ class SolveInfo:
     pinned_converged: bool | None = None
     pinned_rel_residual: float | None = None
     pinned_abs_residual: float | None = None
+    unscaled_rel_residual: float | None = None
+    unscaled_abs_residual: float | None = None
+    vor_rel_residual: float | None = None
+    div_rel_residual: float | None = None
+    T_rel_residual: float | None = None
+    pi_rel_residual: float | None = None
+    vor_abs_residual: float | None = None
+    div_abs_residual: float | None = None
+    T_abs_residual: float | None = None
+    pi_abs_residual: float | None = None
+    residual_norm: str | None = None
+    scaled_rel_residual: float | None = None
+    scaled_abs_residual: float | None = None
+
+    @property
+    def per_variable_residuals(self) -> dict[str, float] | None:
+        """Per-equation energy-scaled relative residuals for ``vor``, ``div``, ``T``, ``pi``."""
+        if (
+            self.vor_rel_residual is None
+            or self.div_rel_residual is None
+            or self.T_rel_residual is None
+            or self.pi_rel_residual is None
+        ):
+            return None
+        return {
+            "vor": self.vor_rel_residual,
+            "div": self.div_rel_residual,
+            "T": self.T_rel_residual,
+            "pi": self.pi_rel_residual,
+        }
 
     @classmethod
-    def from_c(cls, c_info: OpenLBMSolveInfo) -> SolveInfo:
+    def _diag_kwargs(
+        cls,
+        diag: OpenLBMResidualDiagnostics | None,
+        residual_norm: ResidualNorm | str | None,
+        c_info: OpenLBMSolveInfo | OpenLBMSolveInfoEx | None = None,
+    ) -> dict[str, Any]:
+        norm_name = (
+            residual_norm.name.lower()
+            if isinstance(residual_norm, ResidualNorm)
+            else residual_norm
+        )
+        if diag is None:
+            out: dict[str, Any] = {"residual_norm": norm_name}
+            if norm_name == "unscaled" and c_info is not None:
+                out["unscaled_rel_residual"] = float(c_info.rel_residual)
+                out["unscaled_abs_residual"] = float(c_info.abs_residual)
+            return out
+        return {
+            "unscaled_rel_residual": float(diag.rel_unscaled),
+            "unscaled_abs_residual": float(diag.abs_unscaled),
+            "vor_rel_residual": float(diag.rel_scaled_vor),
+            "div_rel_residual": float(diag.rel_scaled_div),
+            "T_rel_residual": float(diag.rel_scaled_T),
+            "pi_rel_residual": float(diag.rel_scaled_pi),
+            "vor_abs_residual": float(diag.abs_scaled_vor),
+            "div_abs_residual": float(diag.abs_scaled_div),
+            "T_abs_residual": float(diag.abs_scaled_T),
+            "pi_abs_residual": float(diag.abs_scaled_pi),
+            "residual_norm": norm_name,
+            "scaled_rel_residual": float(diag.rel_scaled),
+            "scaled_abs_residual": float(diag.abs_scaled),
+        }
+
+    @classmethod
+    def from_c(
+        cls,
+        c_info: OpenLBMSolveInfo,
+        diag: OpenLBMResidualDiagnostics | None = None,
+        residual_norm: ResidualNorm | str | None = None,
+    ) -> SolveInfo:
         return cls(
             converged=bool(c_info.converged),
             iterations=int(c_info.iterations),
@@ -425,10 +514,16 @@ class SolveInfo:
             pinned_converged=None,
             pinned_rel_residual=None,
             pinned_abs_residual=None,
+            **cls._diag_kwargs(diag, residual_norm, c_info),
         )
 
     @classmethod
-    def from_c_ex(cls, c_info: OpenLBMSolveInfoEx) -> SolveInfo:
+    def from_c_ex(
+        cls,
+        c_info: OpenLBMSolveInfoEx,
+        diag: OpenLBMResidualDiagnostics | None = None,
+        residual_norm: ResidualNorm | str | None = None,
+    ) -> SolveInfo:
         return cls(
             converged=bool(c_info.converged),
             iterations=int(c_info.iterations),
@@ -439,6 +534,7 @@ class SolveInfo:
             pinned_converged=bool(c_info.pinned_converged),
             pinned_rel_residual=float(c_info.pinned_rel_residual),
             pinned_abs_residual=float(c_info.pinned_abs_residual),
+            **cls._diag_kwargs(diag, residual_norm, c_info),
         )
 
 
@@ -1249,6 +1345,51 @@ class DryLBM:
         self._check(self._lib.openlbm_apply_operator(h, xp, y.ctypes.data_as(_DOUBLE_P)))
         return y
 
+    def _compute_residual_diagnostics_c(
+        self,
+        f_spec: np.ndarray,
+        x_spec: np.ndarray,
+    ) -> OpenLBMResidualDiagnostics:
+        h = self._require_handle()
+        if not self._core.has_compute_residual_diagnostics:
+            raise NotImplementedError(
+                f"Residual diagnostics require C symbol 'openlbm_compute_residual_diagnostics', "
+                f"which is not exported by the loaded native library ({self._core.path}). "
+                f"Rebuild or upgrade libopenlbm (e.g. `cmake --build build --config Release` "
+                f"or `pip install -U openlbm`)."
+            )
+        fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
+        xa, xp = _as_c_double(x_spec, (self.state_size,), "x_spec")
+        c_diag = OpenLBMResidualDiagnostics()
+        self._check(
+            self._lib.openlbm_compute_residual_diagnostics(
+                h, fp, xp, ctypes.byref(c_diag)
+            )
+        )
+        return c_diag
+
+    def compute_residual_diagnostics(
+        self,
+        f_spec: np.ndarray,
+        x_spec: np.ndarray,
+    ) -> dict[str, float]:
+        """Compute total and per-equation energy-scaled plus unscaled residual diagnostics."""
+        d = self._compute_residual_diagnostics_c(f_spec, x_spec)
+        return {
+            "rel_scaled": float(d.rel_scaled),
+            "abs_scaled": float(d.abs_scaled),
+            "rel_unscaled": float(d.rel_unscaled),
+            "abs_unscaled": float(d.abs_unscaled),
+            "rel_scaled_vor": float(d.rel_scaled_vor),
+            "rel_scaled_div": float(d.rel_scaled_div),
+            "rel_scaled_T": float(d.rel_scaled_T),
+            "rel_scaled_pi": float(d.rel_scaled_pi),
+            "abs_scaled_vor": float(d.abs_scaled_vor),
+            "abs_scaled_div": float(d.abs_scaled_div),
+            "abs_scaled_T": float(d.abs_scaled_T),
+            "abs_scaled_pi": float(d.abs_scaled_pi),
+        }
+
     def solve_steady_spec(
         self,
         f_spec: np.ndarray,
@@ -1257,23 +1398,62 @@ class DryLBM:
         max_iter: int = 200,
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
+        residual_norm: ResidualNorm | str = ResidualNorm.ENERGY_SCALED,
     ) -> tuple[np.ndarray, SolveInfo]:
         """Solve ``L(x) + f = 0`` in spectral space.
 
+        Parameters
+        ----------
+        residual_norm : ResidualNorm or {"energy_scaled", "unscaled"}, default "energy_scaled"
+            Norm used to gate convergence against ``tol`` and scale both physical
+            and gauge-pinned residuals consistently. Defaults to ``"energy_scaled"``
+            (changed from v0.1's unscaled Euclidean 2-norm), which uses the
+            orientation-independent physical energy norm ``||D_L(L(x)+f)||_2 / ||D_L f||_2``.
+            Pass ``"unscaled"`` (or ``ResidualNorm.UNSCALED``) to opt into the legacy raw
+            Euclidean 2-norm contract ``||L(x)+f||_2 / ||f||_2 <= tol``. Against an older
+            native library lacking ``openlbm_solve_steady_spec_with_norm``, requesting
+            ``"energy_scaled"`` raises :class:`NotImplementedError`.
+
+        Notes
+        -----
         When ``pi_damping <= 1e-12``, the Krylov solver internally pins the singular
         ``n = 0`` surface-pressure null mode (``L_pinned``), then evaluates both the
-        physical residual ``||L(x) + f||_2`` and the pinned residual
-        ``||L_pinned(x) + f||_2``. ``info.converged`` is ``True`` only when the
-        physical relative residual satisfies ``tol``; incompatible forcing (e.g., a
-        net global-mean mass source) yields ``info.converged is False`` while
+        physical residual ``L(x) + f`` and the pinned residual ``L_pinned(x) + f``
+        in the selected norm. ``info.converged`` is ``True`` only when the physical
+        relative residual satisfies ``tol``; incompatible forcing (e.g., a net
+        global-mean mass source) yields ``info.converged is False`` while
         ``info.pinned_converged is True``.
         """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        norm_enum = _parse_residual_norm(residual_norm)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
+        if self._core.has_solve_steady_spec_with_norm:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                self._lib.openlbm_solve_steady_spec_with_norm(
+                    h, fp, x.ctypes.data_as(_DOUBLE_P),
+                    float(tol), max_iter, restart, int(solver_enum), int(norm_enum),
+                    ctypes.byref(c_info_ex),
+                )
+            )
+            c_diag = (
+                self._compute_residual_diagnostics_c(fa, x)
+                if self._core.has_compute_residual_diagnostics
+                else None
+            )
+            return x, SolveInfo.from_c_ex(c_info_ex, c_diag, residual_norm=norm_enum)
+        if norm_enum != ResidualNorm.UNSCALED:
+            raise NotImplementedError(
+                f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
+                f"'openlbm_solve_steady_spec_with_norm', which is not exported by the loaded "
+                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass residual_norm='unscaled'."
+            )
         if self._core.has_solve_steady_spec_ex:
             c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
             self._check(
@@ -1283,7 +1463,12 @@ class DryLBM:
                     ctypes.byref(c_info_ex),
                 )
             )
-            return x, SolveInfo.from_c_ex(c_info_ex)
+            c_diag = (
+                self._compute_residual_diagnostics_c(fa, x)
+                if self._core.has_compute_residual_diagnostics
+                else None
+            )
+            return x, SolveInfo.from_c_ex(c_info_ex, c_diag, residual_norm=ResidualNorm.UNSCALED)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_solve_steady_spec(
@@ -1292,7 +1477,12 @@ class DryLBM:
                 ctypes.byref(c_info),
             )
         )
-        return x, SolveInfo.from_c(c_info)
+        c_diag = (
+            self._compute_residual_diagnostics_c(fa, x)
+            if self._core.has_compute_residual_diagnostics
+            else None
+        )
+        return x, SolveInfo.from_c(c_info, c_diag, residual_norm=ResidualNorm.UNSCALED)
 
     def solve_steady(
         self,
@@ -1306,22 +1496,55 @@ class DryLBM:
         max_iter: int = 200,
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
+        residual_norm: ResidualNorm | str = ResidualNorm.ENERGY_SCALED,
     ) -> dict[str, Any]:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid.
 
-        ``result["info"].converged`` and ``rel_residual`` reflect the physical
-        operator ``L(x) + f = 0``; ``pinned_converged`` and ``pinned_rel_residual``
-        report convergence of the gauge-pinned steady operator used when
-        ``pi_damping <= 1e-12``.
+        By default (``residual_norm="energy_scaled"``, changed from v0.1's unscaled
+        Euclidean 2-norm), convergence is gated on the dimensionless physical
+        energy-scaled residual ``||D_L(L(x)+f)||_2 / ||D_L f||_2``. Pass
+        ``residual_norm="unscaled"`` (or ``ResidualNorm.UNSCALED``) to retain the
+        legacy v0.1 raw Euclidean 2-norm ``tol`` contract (and for compatibility with
+        older native libraries lacking ``openlbm_solve_steady_grid_with_norm``, which
+        otherwise raise :class:`NotImplementedError` for ``"energy_scaled"``).
+        ``result["info"].converged`` and ``rel_residual`` reflect the physical operator
+        ``L(x) + f = 0``, while ``pinned_converged`` and ``pinned_rel_residual`` report
+        convergence of the gauge-pinned steady operator in the same selected norm. Both
+        scaled and unscaled residuals plus per-variable energy-scaled residuals are
+        stored on ``result["info"]`` and exported by :meth:`to_netcdf` and
+        :meth:`to_xarray`.
         """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        norm_enum = _parse_residual_norm(residual_norm)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
+        if self._core.has_solve_steady_grid_with_norm:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            c_diag = OpenLBMResidualDiagnostics()
+            self._check(
+                self._lib.openlbm_solve_steady_grid_with_norm(
+                    h,
+                    fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
+                    float(tol), max_iter, restart, int(solver_enum), int(norm_enum),
+                    *out_ptrs,
+                    ctypes.byref(c_info_ex),
+                    ctypes.byref(c_diag),
+                )
+            )
+            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex, c_diag, residual_norm=norm_enum)}
+        if norm_enum != ResidualNorm.UNSCALED:
+            raise NotImplementedError(
+                f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
+                f"'openlbm_solve_steady_grid_with_norm', which is not exported by the loaded "
+                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass residual_norm='unscaled'."
+            )
         if self._core.has_solve_steady_grid_ex:
             c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
             self._check(
@@ -1333,7 +1556,7 @@ class DryLBM:
                     ctypes.byref(c_info_ex),
                 )
             )
-            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
+            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex, None, residual_norm=ResidualNorm.UNSCALED)}
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_solve_steady_grid(
@@ -1344,7 +1567,7 @@ class DryLBM:
                 ctypes.byref(c_info),
             )
         )
-        return {**outputs, "info": SolveInfo.from_c(c_info)}
+        return {**outputs, "info": SolveInfo.from_c(c_info, None, residual_norm=ResidualNorm.UNSCALED)}
 
     def integrate_spec(
         self,
@@ -1355,6 +1578,13 @@ class DryLBM:
         nsteps: int = 48,
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
     ) -> tuple[np.ndarray, SolveInfo]:
+        """Integrate ``dx/dt = L(x) + f`` in spectral space.
+
+        The returned :class:`SolveInfo` reports the raw Euclidean 2-norm trailing
+        tendency residual ``abs_residual = ||L(x) + f||_2`` (with ``f = 0`` when
+        ``f_spec is None``) and ``rel_residual = abs_residual / ||f||_2`` when
+        ``||f||_2 > 0`` (otherwise ``rel_residual = abs_residual``).
+        """
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
@@ -2140,6 +2370,25 @@ class DryLBM:
                 meta["pinned_rel_residual"] = float(info.pinned_rel_residual)
             if info.pinned_abs_residual is not None:
                 meta["pinned_abs_residual"] = float(info.pinned_abs_residual)
+            if info.residual_norm is not None:
+                meta["residual_norm"] = str(info.residual_norm)
+            optional_residuals = {
+                "scaled_rel_residual": info.scaled_rel_residual,
+                "scaled_abs_residual": info.scaled_abs_residual,
+                "unscaled_rel_residual": info.unscaled_rel_residual,
+                "unscaled_abs_residual": info.unscaled_abs_residual,
+                "vor_rel_residual": info.vor_rel_residual,
+                "div_rel_residual": info.div_rel_residual,
+                "T_rel_residual": info.T_rel_residual,
+                "pi_rel_residual": info.pi_rel_residual,
+                "vor_abs_residual": info.vor_abs_residual,
+                "div_abs_residual": info.div_abs_residual,
+                "T_abs_residual": info.T_abs_residual,
+                "pi_abs_residual": info.pi_abs_residual,
+            }
+            for key, val in optional_residuals.items():
+                if val is not None:
+                    meta[key] = float(val)
         return meta
 
     def to_netcdf(

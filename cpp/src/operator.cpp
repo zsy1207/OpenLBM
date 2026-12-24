@@ -1,4 +1,5 @@
 #include "openlbm/operator.hpp"
+#include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 
 #include <algorithm>
@@ -149,14 +150,7 @@ inline double safe_imex_denom(double val) noexcept {
 // near or at a damping pole, switching that wavenumber to pivoted (2K+1)x(2K+1) LU.
 constexpr double kImexSchurPivotTol = 0.1;
 inline int omp_num_slots() noexcept {
-#ifdef _OPENMP
-    constexpr int kMaxThreadScratchSlots = 256;
-    const int hw_procs = std::max(1, omp_get_num_procs());
-    const int slot_cap = std::min(kMaxThreadScratchSlots, hw_procs * 2);
-    return std::clamp(omp_get_max_threads(), 1, slot_cap);
-#else
-    return 1;
-#endif
+    return detail::omp_capped_team_size();
 }
 
 inline int omp_tid() noexcept {
@@ -973,7 +967,8 @@ void LinearOperator::apply(const double* x, double* y) const {
         }
         y_pi[0] = -cfg_.pi_damping * x_pi[0];
 
-        #pragma omp parallel for schedule(dynamic, 1)
+        [[maybe_unused]] const int nthreads = omp_num_slots();
+        #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if(nthreads > 1)
         for (int m = 0; m <= T; ++m) {
             const int n_start = (m == 0) ? 1 : m;
             if (m == 0) {

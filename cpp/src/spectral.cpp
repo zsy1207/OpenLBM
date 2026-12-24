@@ -1,4 +1,5 @@
 #include "openlbm/spectral.hpp"
+#include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 
 #include <algorithm>
@@ -794,10 +795,7 @@ int SpectralTransform::active_team_size(int work_items) noexcept {
     if (omp_in_parallel()) {
         return 1;
     }
-    constexpr int kMaxThreadScratchSlots = 256;
-    const int hw_procs = std::max(1, omp_get_num_procs());
-    const int slot_cap = std::min(kMaxThreadScratchSlots, hw_procs * 2);
-    int max_t = std::clamp(omp_get_max_threads(), 1, slot_cap);
+    int max_t = detail::omp_capped_team_size();
     if (work_items > 0 && work_items < max_t) {
         return work_items;
     }
