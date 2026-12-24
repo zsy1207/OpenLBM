@@ -989,3 +989,75 @@ int main() {
             f"stdout:\n{run.stdout}"
         )
 
+
+def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> None:
+    """Verify native C ABI basic-state raw/project, overflow rollback, sub-1 Pa, and ps0 underflow."""
+    target_name = "c_api_basic_state_compat_test"
+    prebuilt = _find_ctest_binary(target_name)
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt C API basic-state test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C API basic-state compatibility tests passed." in run.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake(target_name, tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built C API basic-state test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C API basic-state compatibility tests passed." in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake(target_name, tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, f"CMake-built C test failed:\n{run.stdout}\n{run.stderr}"
+            assert "All C API basic-state compatibility tests passed." in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; build or install openlbm first."
+
+    cpp_src = REPO_ROOT / "tests" / f"{target_name}.cpp"
+    exe_path = tmp_path / target_name
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile {target_name}:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"{target_name} failed:\n"
+        f"stderr:\n{run.stderr}\n"
+        f"stdout:\n{run.stdout}"
+    )
+    assert "All C API basic-state compatibility tests passed." in run.stdout
+
+
