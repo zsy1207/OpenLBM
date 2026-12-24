@@ -1187,26 +1187,6 @@ void LinearOperator::build_coriolis_preconditioner() {
         schur_piv_.shrink_to_fit();
     }
 
-    auto vor_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.rayleigh_vor[k] + hdiff_rate_[n]);
-        const double im = (m > 0)
-            ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
-            : 0.0;
-        return cdouble(re, im);
-    };
-    auto div_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.rayleigh_div[k] + hdiff_rate_[n]);
-        const double im = (m > 0)
-            ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
-            : 0.0;
-        return cdouble(re, im);
-    };
-    auto temp_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.newtonian_T[k] + hdiff_rate_[n]);
-        const double im = (m > 0) ? (-static_cast<double>(m) * bs_->omega_bar[k]) : 0.0;
-        return cdouble(re, im);
-    };
-
     struct PrecondBuildScratch {
         std::vector<cdouble> Bmat;
         std::vector<cdouble> tmp_col;
@@ -1320,11 +1300,11 @@ void LinearOperator::build_coriolis_preconditioner() {
                         const int nj = m + j;
                         const double om_ij = M_om[i * Nm_sz + j];
                         const double be_ij = M_be[i * Nm_sz + j];
-                        const double re_v = (i == j) ? -(cfg_.rayleigh_vor[k] + hdiff_rate_[ni]) : 0.0;
+                        const double re_v = (i == j) ? safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_[ni]) : 0.0;
                         const double im_v = -md * (om_ij + be_ij * grid_.inv_lap[nj]);
                         Lvor[i * Nm_sz + j] = cdouble(re_v, im_v);
 
-                        const double re_t = (i == j) ? -(cfg_.newtonian_T[k] + hdiff_rate_[ni]) : 0.0;
+                        const double re_t = (i == j) ? safe_neg_diag(cfg_.newtonian_T[k] + hdiff_rate_[ni]) : 0.0;
                         const double im_t = -md * om_ij;
                         LT[i * Nm_sz + j] = cdouble(re_t, im_t);
 
@@ -1363,7 +1343,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                     for (int j = 0; j < Nm; ++j) {
                         const int nj = m + j;
                         cdouble val(
-                            (i == j) ? -(cfg_.rayleigh_div[k] + hdiff_rate_[ni]) : 0.0,
+                            (i == j) ? safe_neg_diag(cfg_.rayleigh_div[k] + hdiff_rate_[ni]) : 0.0,
                             ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm_sz + j]
                         );
                         // (C_dv * V_inv * C_vd)[i, j]:
@@ -1491,16 +1471,16 @@ void LinearOperator::build_coriolis_preconditioner() {
                 std::fill(Bmat.begin(), Bmat.end(), cdouble(0.0, 0.0));
 
                 // Gravity-wave Schur complement after eliminating T_n:
-                //   D_n block: diag(div_diag) + lam * G * diag(inv_T) * C_gw
+                //   D_n block: diag(precond_div_diag) + lam * G * diag(inv_T) * C_gw
                 for (int k = 0; k < K; ++k) {
-                    Bmat[k * B_sz + k] = div_diag(m, n, k);
+                    Bmat[k * B_sz + k] = precond_div_diag(m, n, k);
                     for (int l = 0; l < K; ++l) {
                         cdouble s(0.0, 0.0);
                         for (int q = 0; q < K; ++q) {
                             const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
                             const double cql = C_gw_[static_cast<std::size_t>(q) * K_sz + l];
                             if (gkq != 0.0 && cql != 0.0) {
-                                const cdouble inv_t = cdouble(1.0, 0.0) / temp_diag(m, n, q);
+                                const cdouble inv_t = cdouble(1.0, 0.0) / precond_temp_diag(m, n, q);
                                 s += (gkq * cql) * inv_t;
                             }
                         }
@@ -1524,7 +1504,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                     const double cp_nm1 = cor_plus_[cidx_nm1];
                     const double cm_nm1 = cor_minus_[cidx_nm1];
                     for (int k = 0; k < K; ++k) {
-                        const cdouble inv_z = cdouble(1.0, 0.0) / vor_diag(m, n - 1, k);
+                        const cdouble inv_z = cdouble(1.0, 0.0) / precond_vor_diag(m, n - 1, k);
                         Bmat[k * B_sz + k] += (cm * cp_nm1) * inv_z;
                         if (n_prev >= 0 && cm_nm1 != 0.0) {
                             sub_k[k] = (cm * cm_nm1) * inv_z;
@@ -1536,7 +1516,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                     const double cm_np1 = cor_minus_[cidx_np1];
                     const double cp_np1 = cor_plus_[cidx_np1];
                     for (int k = 0; k < K; ++k) {
-                        const cdouble inv_z = cdouble(1.0, 0.0) / vor_diag(m, n + 1, k);
+                        const cdouble inv_z = cdouble(1.0, 0.0) / precond_vor_diag(m, n + 1, k);
                         Bmat[k * B_sz + k] += (cp * cm_np1) * inv_z;
                         if (n + 2 <= T && cp_np1 != 0.0) {
                             sup_k[k] = (cp * cp_np1) * inv_z;
@@ -1581,6 +1561,28 @@ void LinearOperator::build_coriolis_preconditioner() {
     }
 }
 
+LinearOperator::cdouble LinearOperator::precond_vor_diag(int m, int n, int k) const noexcept {
+    const double re = safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_[n]);
+    const double im = (m > 0)
+        ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
+        : 0.0;
+    return cdouble(re, im);
+}
+
+LinearOperator::cdouble LinearOperator::precond_div_diag(int m, int n, int k) const noexcept {
+    const double re = safe_neg_diag(cfg_.rayleigh_div[k] + hdiff_rate_[n]);
+    const double im = (m > 0)
+        ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
+        : 0.0;
+    return cdouble(re, im);
+}
+
+LinearOperator::cdouble LinearOperator::precond_temp_diag(int m, int n, int k) const noexcept {
+    const double re = safe_neg_diag(cfg_.newtonian_T[k] + hdiff_rate_[n]);
+    const double im = (m > 0) ? (-static_cast<double>(m) * bs_->omega_bar[k]) : 0.0;
+    return cdouble(re, im);
+}
+
 void LinearOperator::apply_preconditioner(const State& r, State& z) const {
     apply_preconditioner(r.data.data(), z.data.data());
 }
@@ -1615,19 +1617,6 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         z_T[off0] = r_T[off0] / safe_neg_diag(cfg_.newtonian_T[k]);
     }
     z_pi[0] = r_pi[0] / (-pi0_damping_);
-
-    auto vor_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.rayleigh_vor[k] + hdiff_rate_[n]);
-        const double im = (m > 0)
-            ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
-            : 0.0;
-        return cdouble(re, im);
-    };
-    auto temp_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.newtonian_T[k] + hdiff_rate_[n]);
-        const double im = (m > 0) ? (-static_cast<double>(m) * bs_->omega_bar[k]) : 0.0;
-        return cdouble(re, im);
-    };
 
     auto get_c = [&](const double* arr, int m, int n, int k) -> cdouble {
         const std::size_t base = static_cast<std::size_t>(k) * nmodes + grid_.real_idx(m, n);
@@ -1803,7 +1792,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     for (int q = 0; q < K; ++q) {
                         const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
                         if (gkq != 0.0) {
-                            const cdouble tq = get_c(r_T, m, n, q) / temp_diag(m, n, q);
+                            const cdouble tq = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
                             tsum += gkq * tq;
                         }
                     }
@@ -1811,11 +1800,11 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
 
                     // Subtract vor_{n-1} and vor_{n+1} contributions
                     if (cm != 0.0 && n - 1 >= n_min) {
-                        const cdouble vm = get_c(r_vor, m, n - 1, k) / vor_diag(m, n - 1, k);
+                        const cdouble vm = get_c(r_vor, m, n - 1, k) / precond_vor_diag(m, n - 1, k);
                         val -= cm * vm;
                     }
                     if (cp != 0.0 && n + 1 <= T) {
-                        const cdouble vp = get_c(r_vor, m, n + 1, k) / vor_diag(m, n + 1, k);
+                        const cdouble vp = get_c(r_vor, m, n + 1, k) / precond_vor_diag(m, n + 1, k);
                         val -= cp * vp;
                     }
                     if (j > 0) {
@@ -1930,9 +1919,9 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                             t_rhs -= Ck[l] * get_c(z_div, m, n, l);
                         }
                     }
-                    set_c(z_T, m, n, k, t_rhs / temp_diag(m, n, k));
+                    set_c(z_T, m, n, k, t_rhs / precond_temp_diag(m, n, k));
 
-                    // vor_n = (r_vor + cm * D_{n-1} + cp * D_{n+1}) / vor_diag
+                    // vor_n = (r_vor + cm * D_{n-1} + cp * D_{n+1}) / precond_vor_diag
                     cdouble v_rhs = get_c(r_vor, m, n, k);
                     if (cm != 0.0 && n - 1 >= n_min) {
                         v_rhs += cm * get_c(z_div, m, n - 1, k);
@@ -1940,7 +1929,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     if (cp != 0.0 && n + 1 <= T) {
                         v_rhs += cp * get_c(z_div, m, n + 1, k);
                     }
-                    set_c(z_vor, m, n, k, v_rhs / vor_diag(m, n, k));
+                    set_c(z_vor, m, n, k, v_rhs / precond_vor_diag(m, n, k));
                 }
             }
         }

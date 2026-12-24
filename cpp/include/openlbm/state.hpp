@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 
 namespace openlbm {
@@ -35,8 +36,8 @@ struct Config {
     static constexpr std::size_t kDefaultPrecondMaxBytes = 256ULL << 20;  // 256 MiB
     std::size_t precond_max_bytes = kDefaultPrecondMaxBytes;
 
-    void populate_default_damping();
-    static Config make_default(int truncation, int nlev);
+    OPENLBM_API void populate_default_damping();
+    OPENLBM_API static Config make_default(int truncation, int nlev);
 };
 
 /**
@@ -112,8 +113,8 @@ struct BasicState {
     std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
     std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
 
-    void allocate(const Grid& g);
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API void allocate(const Grid& g);
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 };
 
 }  // namespace openlbm
