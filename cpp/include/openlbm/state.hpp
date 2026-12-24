@@ -74,6 +74,10 @@ using Forcing = State;
  * Precomputed 3D (or resting/zonal-mean) basic state in SoA grid + spectral layout.
  * All horizontal 3D grid arrays have shape [nlev, nlat, nlon] (C-contiguous).
  * All 2D grid arrays have shape [nlat, nlon].
+ *
+ * Note: The C++ struct layout of BasicState is not ABI-stable across releases;
+ * downstream C++ consumers must recompile against matching headers when
+ * upgrading libopenlbm (or link against the opaque C ABI in c_api.hpp).
  */
 struct BasicState {
     bool is_rest = true;  // Fast-path flag: u=0, v=0, T=T0(sigma), ps=const

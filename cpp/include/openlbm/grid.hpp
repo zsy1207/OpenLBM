@@ -44,6 +44,10 @@ ValidatedGridDimensions validate_grid_dimensions(
  * Horizontal Gaussian grid, triangular spectral truncation indexing,
  * and energy-conserving vertical sigma-coordinate discretization
  * (Simmons & Burridge 1981).
+ *
+ * Note: The C++ struct layout of Grid is not ABI-stable across releases;
+ * downstream C++ consumers must recompile against matching headers when
+ * upgrading libopenlbm (or link against the opaque C ABI in c_api.hpp).
  */
 struct Grid {
     // Horizontal dimensions
