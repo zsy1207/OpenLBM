@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <new>
@@ -209,7 +210,9 @@ inline double dot1_simd(const double* __restrict__ a, const double* __restrict__
     a = std::assume_aligned<kCacheLineBytes>(a);
     b = std::assume_aligned<kCacheLineBytes>(b);
     double s = 0.0;
+    #if defined(_OPENMP) && !defined(_MSC_VER)
     #pragma omp simd reduction(+:s)
+    #endif
     for (std::size_t t = 0; t < n; ++t) {
         s += a[t] * b[t];
     }
@@ -234,7 +237,9 @@ inline void dot4_simd(
     v2 = std::assume_aligned<kCacheLineBytes>(v2);
     v3 = std::assume_aligned<kCacheLineBytes>(v3);
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    #if defined(_OPENMP) && !defined(_MSC_VER)
     #pragma omp simd reduction(+:s0, s1, s2, s3)
+    #endif
     for (std::size_t t = 0; t < n; ++t) {
         const double wt = w[t];
         s0 += v0[t] * wt;
@@ -263,7 +268,7 @@ double cgs2_orthogonalize_and_normalize(
     double* __restrict__ tile_sq,
     std::size_t N
 ) noexcept {
-    const std::size_t nblk = (N == 0) ? 0 : (1 + (N - 1) / kBasisTileSize);
+    const std::ptrdiff_t nblk = static_cast<std::ptrdiff_t>((N == 0) ? 0 : (1 + (N - 1) / kBasisTileSize));
     const int ncols = j + 1;
     const int n4 = ncols / 4;
 
@@ -275,11 +280,12 @@ double cgs2_orthogonalize_and_normalize(
     {
         // Step 1: Compute initial tile norms ||w||_2^2 (read-only on wp)
         #pragma omp for schedule(static) nowait
-        for (std::size_t blk = 0; blk < nblk; ++blk) {
-            const std::size_t b = blk * kBasisTileSize;
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t blk_u = static_cast<std::size_t>(blk);
+            const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, N - b);
             const double* __restrict__ wb = wp + b;
-            tile_sq0[blk] = dot1_simd(wb, wb, len);
+            tile_sq0[blk_u] = dot1_simd(wb, wb, len);
         }
 
         // Step 2: Pass 1 dot products h_col[i] = V[i]^T w (read-only on wp)
@@ -311,28 +317,29 @@ double cgs2_orthogonalize_and_normalize(
         #pragma omp single nowait
         {
             double s = 0.0;
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                s += tile_sq0[blk];
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                s += tile_sq0[static_cast<std::size_t>(blk)];
             }
             w_norm0 = std::sqrt(s);
         }
 
         // Step 4: Pass 1 cache-tiled 4-way update w -= sum h_col[i]*V[i] + fused tile norm^2
         #pragma omp for schedule(static)
-        for (std::size_t blk = 0; blk < nblk; ++blk) {
-            const std::size_t b = blk * kBasisTileSize;
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t blk_u = static_cast<std::size_t>(blk);
+            const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, N - b);
             double* __restrict__ wb = wp + b;
             update_basis_tile_4way<true>(V, h_col, ncols, wb, b, len);
-            tile_sq[blk] = dot1_simd(wb, wb, len);
+            tile_sq[blk_u] = dot1_simd(wb, wb, len);
         }
 
         // Step 5: Deterministic DGKS norm check
         #pragma omp single
         {
             double s = 0.0;
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                s += tile_sq[blk];
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                s += tile_sq[static_cast<std::size_t>(blk)];
             }
             w_norm1 = std::sqrt(s);
             need_reorth = (w_norm1 < 0.7 * w_norm0);
@@ -373,19 +380,20 @@ double cgs2_orthogonalize_and_normalize(
             }
 
             #pragma omp for schedule(static)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * kBasisTileSize;
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t blk_u = static_cast<std::size_t>(blk);
+                const std::size_t b = blk_u * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b);
                 double* __restrict__ wb = wp + b;
                 update_basis_tile_4way<true>(V, dh_tmp, ncols, wb, b, len);
-                tile_sq[blk] = dot1_simd(wb, wb, len);
+                tile_sq[blk_u] = dot1_simd(wb, wb, len);
             }
 
             #pragma omp single
             {
                 double s = 0.0;
-                for (std::size_t blk = 0; blk < nblk; ++blk) {
-                    s += tile_sq[blk];
+                for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                    s += tile_sq[static_cast<std::size_t>(blk)];
                 }
                 w_norm1 = std::sqrt(s);
             }
@@ -396,8 +404,8 @@ double cgs2_orthogonalize_and_normalize(
             if (w_norm1 > 1e-300) {
                 const double inv_h = 1.0 / w_norm1;
                 #pragma omp for schedule(static)
-                for (std::size_t blk = 0; blk < nblk; ++blk) {
-                    const std::size_t b = blk * kBasisTileSize;
+                for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
                     const std::size_t len = std::min(kBasisTileSize, N - b);
                     double* __restrict__ vn = std::assume_aligned<kCacheLineBytes>(vnext + b);
                     const double* __restrict__ wb = std::assume_aligned<kCacheLineBytes>(wp + b);
@@ -407,8 +415,8 @@ double cgs2_orthogonalize_and_normalize(
                 }
             } else {
                 #pragma omp for schedule(static)
-                for (std::size_t blk = 0; blk < nblk; ++blk) {
-                    const std::size_t b = blk * kBasisTileSize;
+                for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
                     const std::size_t len = std::min(kBasisTileSize, N - b);
                     double* __restrict__ vn = std::assume_aligned<kCacheLineBytes>(vnext + b);
                     std::fill_n(vn, len, 0.0);
@@ -764,10 +772,11 @@ void solve_gmres(
         // Accumulate dx = M^{-1} D_L^{-1} (V[:, 0..j_arn-1] * y) + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
         {
+            const std::ptrdiff_t nblk_omp = static_cast<std::ptrdiff_t>(nblk);
             const double* __restrict__ ys = y_sol.data();
             #pragma omp parallel for schedule(static) if (j_arn >= 4 || N >= 4096)
-            for (std::size_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b = blk * kBasisTileSize;
+            for (std::ptrdiff_t blk = 0; blk < nblk_omp; ++blk) {
+                const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b);
                 double* __restrict__ wb = std::assume_aligned<kCacheLineBytes>(w + b);
                 std::fill_n(wb, len, 0.0);
