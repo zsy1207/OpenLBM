@@ -397,26 +397,56 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "expected_error"),
+    ("kwargs", "exc_type", "expected_error"),
     [
-        ({"truncation": 0, "nlev": 5}, "truncation must be >= 1"),
-        ({"truncation": 4, "nlev": 5, "nlat": 15}, "nlat must be even and >= T + 1"),
-        ({"truncation": 4, "nlev": 5, "nlon": 30}, "nlon must be a power of 2 and >= 2*T + 2"),
+        ({"truncation": 0, "nlev": 5}, ValueError, "truncation=0 is out of valid range [1, 4096]"),
+        ({"truncation": 4, "nlev": 5, "nlat": 15}, ValueError, "nlat=15 must be even and >= T + 1 (5)"),
+        ({"truncation": 4, "nlev": 5, "nlon": 30}, ValueError, "nlon=30 must be a power of 2 and >= 2*T + 2 (10)"),
         (
             {"truncation": 4, "nlev": 2, "sigma": np.array([0.0, 1.0])},
+            RuntimeError,
             "all sigma levels must be strictly in (0, 1)",
         ),
         (
             {"truncation": 4, "nlev": 3, "sigma": np.array([0.9, 0.5, 0.7])},
+            RuntimeError,
             "sigma levels must be strictly monotonic",
         ),
     ],
 )
-def test_drylbm_creation_error_propagation(kwargs: dict, expected_error: str) -> None:
+def test_drylbm_creation_error_propagation(kwargs: dict, exc_type: type[Exception], expected_error: str) -> None:
     import re
 
-    with pytest.raises(RuntimeError, match=re.escape(expected_error)):
+    with pytest.raises(exc_type, match=re.escape(expected_error)):
         DryLBM(**kwargs)
+
+
+def _assert_native_dimension_failure(lib, kwargs: dict[str, int]) -> None:
+    """Exercise the real native validation independently of Python's earlier ValueError."""
+    import ctypes
+    from openlbm.core import OpenLBMConfig
+
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 4, 5)
+    for field, value in kwargs.items():
+        setattr(cfg, field, value)
+    assert not lib.openlbm_create(ctypes.byref(cfg))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"truncation": 0}, b"truncation must be in [1, 4096]"),
+        ({"nlat": 15}, b"nlat must be even and >= T + 1"),
+        ({"nlon": 30}, b"nlon must be a power of 2 and >= 2*T + 2"),
+    ],
+)
+def test_native_dimension_creation_error_propagation(kwargs: dict[str, int], expected: bytes) -> None:
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+    _assert_native_dimension_failure(lib, kwargs)
+    assert lib.openlbm_last_error(None) == expected
 
 
 def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
@@ -425,9 +455,8 @@ def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
     lib = get_lib().lib
 
     # Trigger a creation error and verify thread-local buffer holds the message
-    with pytest.raises(RuntimeError, match="truncation must be >= 1"):
-        DryLBM(truncation=0, nlev=5)
-    assert lib.openlbm_last_error(None) == b"truncation must be >= 1"
+    _assert_native_dimension_failure(lib, {"truncation": 0})
+    assert lib.openlbm_last_error(None) == b"truncation must be in [1, 4096]"
 
     # A subsequent valid DryLBM creation must clear the thread-local error buffer
     with DryLBM(truncation=4, nlev=5):
@@ -455,8 +484,7 @@ def test_creation_error_thread_local_isolation() -> None:
 
     def worker(name: str, kwargs: dict) -> None:
         try:
-            with pytest.raises(RuntimeError):
-                DryLBM(**kwargs)
+            _assert_native_dimension_failure(lib, kwargs)
             barrier.wait()
             results[name] = lib.openlbm_last_error(None)
             with DryLBM(truncation=4, nlev=5):
@@ -474,6 +502,6 @@ def test_creation_error_thread_local_isolation() -> None:
 
     assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
     assert not errors, f"worker thread failed: {errors}"
-    assert results["t1"] == b"truncation must be >= 1"
+    assert results["t1"] == b"truncation must be in [1, 4096]"
     assert results["t2"] == b"nlat must be even and >= T + 1"
 
