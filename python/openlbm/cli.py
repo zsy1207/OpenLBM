@@ -81,6 +81,12 @@ def main(argv: list[str] | None = None) -> int:
     p_solve.add_argument("--tol", type=float, default=1e-8)
     p_solve.add_argument("--max-iter", type=int, default=200)
     p_solve.add_argument("--restart", type=int, default=30, help="GMRES Krylov restart size")
+    p_solve.add_argument(
+        "--allow-nonconverged",
+        action="store_true",
+        default=False,
+        help="Keep exit code 0 when the solver does not converge",
+    )
 
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
     _add_model_run_args(p_int)
@@ -142,6 +148,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
             _write_model_output(model, args.output, res)
             print(summary)
+            if args.cmd == "solve" and not info.converged:
+                print(
+                    f"Warning: {args.solver} did not converge after {info.iterations} iterations "
+                    f"(rel_res={info.rel_residual:.2e}).",
+                    file=sys.stderr,
+                )
+                if not args.allow_nonconverged:
+                    return 2
         return 0
 
     return 1
