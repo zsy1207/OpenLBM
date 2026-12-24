@@ -821,10 +821,14 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
         reused.set_basic_state(u=u1)
         mem_non_rest = reused.memory_bytes
-        # #77-preserving layout: 7 cached 3D basic-state buffers (1 with K+1 half-levels;
-        # bs_T_anom omitted) + 9 pooled 3D scratch buffers (KE_p/vor_p and T_src/div_p aliased).
+        # #77-preserving layout:
+        # - Lean BasicState allocates 7 3D buffers (6*K + (K+1)) + 4 2D buffers = (7K+5) * ngrid2d * 8.
+        # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
+        #   + 9 pooled 3D scratch buffers (KE_p/vor_p and T_src/div_p aliased) = (16K+1) * level_stride * 8.
+        # Subtract lean BasicState allocations so they cannot mask workspace accounting.
+        bs_non_rest_bytes = (7 * reused.nlev + 5) * ngrid2d * 8
         min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
-        assert mem_non_rest - mem_rest >= min_ws_3d_bytes
+        assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
         out_bs1 = reused.apply_operator(x)
         # Switching back to resting state must release all 3D basic-state, cache, and scratch buffers.
@@ -1337,4 +1341,284 @@ int main() {
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="C++ pthread_mutex_lock / operator new interposition test requires Linux")
+def test_swap_state_lock_failure_rolls_back_without_partial_commit(tmp_path: pathlib.Path) -> None:
+    """LinearOperator::swap_state propagates lock std::system_error and OOM with original state intact."""
+    cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    if cxx is None:
+        pytest.skip("No C++ compiler found on PATH")
 
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    include_dir = repo_root / "cpp" / "include"
+    lib_path = find_library().resolve()
+
+    cpp_src = tmp_path / "swap_state_rollback_test.cpp"
+    exe_path = tmp_path / "swap_state_rollback_test"
+    cpp_src.write_text(
+        r"""
+#include "openlbm/grid.hpp"
+#include "openlbm/operator.hpp"
+#include "openlbm/spectral.hpp"
+#include "openlbm/state.hpp"
+
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <iostream>
+#include <new>
+#include <pthread.h>
+#include <system_error>
+#include <vector>
+
+namespace {
+std::atomic<std::uintptr_t> g_target_begin{0};
+std::atomic<std::uintptr_t> g_target_end{0};
+std::atomic<int> g_lock_fail_countdown{-1};
+std::atomic<int> g_trylock_busy_countdown{-1};
+std::atomic<int> g_alloc_fail_countdown{-1};
+}  // namespace
+
+extern "C" int pthread_mutex_lock(pthread_mutex_t* mutex) {
+    using LockFn = int (*)(pthread_mutex_t*);
+    static LockFn real_lock = reinterpret_cast<LockFn>(dlsym(RTLD_NEXT, "pthread_mutex_lock"));
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(mutex);
+    const std::uintptr_t begin = g_target_begin.load(std::memory_order_acquire);
+    const std::uintptr_t end = g_target_end.load(std::memory_order_acquire);
+    if (begin != 0 && addr >= begin && addr < end) {
+        int cur = g_lock_fail_countdown.load(std::memory_order_relaxed);
+        while (cur >= 0) {
+            if (g_lock_fail_countdown.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+                if (cur == 0) {
+                    return EAGAIN;
+                }
+                break;
+            }
+        }
+    }
+    return real_lock(mutex);
+}
+
+extern "C" int pthread_mutex_trylock(pthread_mutex_t* mutex) {
+    using TryLockFn = int (*)(pthread_mutex_t*);
+    static TryLockFn real_trylock =
+        reinterpret_cast<TryLockFn>(dlsym(RTLD_NEXT, "pthread_mutex_trylock"));
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(mutex);
+    const std::uintptr_t begin = g_target_begin.load(std::memory_order_acquire);
+    const std::uintptr_t end = g_target_end.load(std::memory_order_acquire);
+    if (begin != 0 && addr >= begin && addr < end) {
+        int cur = g_trylock_busy_countdown.load(std::memory_order_relaxed);
+        while (cur >= 0) {
+            if (g_trylock_busy_countdown.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+                if (cur == 0) {
+                    return EBUSY;
+                }
+                break;
+            }
+        }
+    }
+    return real_trylock(mutex);
+}
+
+void* operator new(std::size_t sz) {
+    int cur = g_alloc_fail_countdown.load(std::memory_order_relaxed);
+    while (cur >= 0) {
+        if (g_alloc_fail_countdown.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+            if (cur == 0) {
+                throw std::bad_alloc();
+            }
+            break;
+        }
+    }
+    if (sz == 0) sz = 1;
+    void* p = std::malloc(sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void* operator new[](std::size_t sz) {
+    return ::operator new(sz);
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+static bool require(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        return false;
+    }
+    return true;
+}
+
+static double rel_l2(const std::vector<double>& a, const std::vector<double>& b) {
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double d = a[i] - b[i];
+        num += d * d;
+        den += b[i] * b[i];
+    }
+    return std::sqrt(num) / std::max(1e-30, std::sqrt(den));
+}
+
+static openlbm::BasicState make_3d_bs(const openlbm::Grid& grid, double jet_amp, double t0_offset) {
+    openlbm::BasicState bs;
+    bs.allocate_3d(grid);
+    bs.is_rest = false;
+    bs.T0 = openlbm::default_temperature_profile(grid.sigma);
+    for (double& t : bs.T0) {
+        t += t0_offset;
+    }
+    bs.ps0 = grid.p_ref;
+    const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
+    for (int k = 0; k < grid.nlev; ++k) {
+        for (int j = 0; j < grid.nlat; ++j) {
+            const double c = grid.coslat[static_cast<std::size_t>(j)];
+            for (int i = 0; i < grid.nlon; ++i) {
+                const std::size_t idx =
+                    static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * grid.nlon + i;
+                bs.u[idx] = jet_amp * c * (1.0 + 0.1 * std::cos(grid.lon_rad[static_cast<std::size_t>(i)]));
+                bs.v[idx] = 2.0 * c * std::sin(grid.lon_rad[static_cast<std::size_t>(i)]);
+                bs.T[idx] = bs.T0[static_cast<std::size_t>(k)] + 5.0 * c;
+                bs.abs_vor[idx] = grid.coriolis[static_cast<std::size_t>(j)];
+            }
+        }
+    }
+    for (std::size_t idx = 0; idx < n2d; ++idx) {
+        bs.ps[idx] = bs.ps0;
+    }
+    return bs;
+}
+
+int main() {
+    using namespace openlbm;
+    bool ok = true;
+
+    Config cfg = Config::make_default(10, 5);
+    cfg.num_threads = 1;
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega,
+        cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+
+    BasicState bs1 = make_3d_bs(grid, 15.0, 0.0);
+    BasicState bs2 = make_3d_bs(grid, 35.0, 20.0);
+
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs1);
+
+    State x(grid), y_apply_1(grid), y_precond_1(grid), y_imex_1(grid), y_tmp(grid);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        x.data[i] = 1e-6 * std::sin(0.11 * static_cast<double>(i + 1));
+    }
+
+    // Warm apply scratch, preconditioner workspace, and IMEX LU cache/workspace on bs1.
+    op.apply(x, y_apply_1);
+    op.apply_preconditioner(x, y_precond_1);
+    op.solve_imex_step(1e-4, x.data.data(), y_imex_1.data.data());
+    const std::size_t mem_1 = op.memory_bytes();
+
+    // 1. Candidate-build std::bad_alloc during set_basic_state(bs2) leaves op intact on bs1.
+    bool oom_threw = false;
+    g_alloc_fail_countdown.store(3, std::memory_order_seq_cst);
+    try {
+        op.set_basic_state(bs2);
+    } catch (const std::bad_alloc&) {
+        oom_threw = true;
+    }
+    g_alloc_fail_countdown.store(-1, std::memory_order_seq_cst);
+    ok &= require(oom_threw, "set_basic_state threw bad_alloc on candidate allocation failure");
+    ok &= require(op.memory_bytes() == mem_1, "memory_bytes preserved after candidate OOM");
+    op.apply(x, y_tmp);
+    ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "apply preserved after candidate OOM");
+
+    // 2. Lock acquisition failure (std::system_error) on each of the 4 mutexes in swap_state()
+    //    must propagate failure and leave op completely intact on bs1 (no partial commit).
+    //    std::scoped_lock(m0, m1, m2, m3) calls m0.lock() then m1..m3.try_lock(); returning
+    //    EBUSY on try_lock for mutex k (k >= 1) forces std::lock to release m0..m_{k-1} and
+    //    call m_k.lock(), where EAGAIN triggers std::system_error.
+    const std::uintptr_t op_begin = reinterpret_cast<std::uintptr_t>(&op);
+    const std::uintptr_t op_end = op_begin + sizeof(LinearOperator);
+    for (int fail_lock_idx = 0; fail_lock_idx < 4; ++fail_lock_idx) {
+        bool sys_err_threw = false;
+        g_target_begin.store(op_begin, std::memory_order_release);
+        g_target_end.store(op_end, std::memory_order_release);
+        if (fail_lock_idx == 0) {
+            g_trylock_busy_countdown.store(-1, std::memory_order_seq_cst);
+            g_lock_fail_countdown.store(0, std::memory_order_seq_cst);
+        } else {
+            g_trylock_busy_countdown.store(fail_lock_idx - 1, std::memory_order_seq_cst);
+            g_lock_fail_countdown.store(1, std::memory_order_seq_cst);
+        }
+        try {
+            op.set_basic_state(bs2);
+        } catch (const std::system_error&) {
+            sys_err_threw = true;
+        }
+        g_lock_fail_countdown.store(-1, std::memory_order_seq_cst);
+        g_trylock_busy_countdown.store(-1, std::memory_order_seq_cst);
+        g_target_begin.store(0, std::memory_order_release);
+        g_target_end.store(0, std::memory_order_release);
+
+        ok &= require(sys_err_threw, "swap_state propagated std::system_error on mutex lock failure");
+        ok &= require(op.memory_bytes() == mem_1, "memory_bytes exact after swap_state lock failure");
+
+        op.apply(x, y_tmp);
+        ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "apply intact on bs1 after lock failure");
+        op.apply_preconditioner(x, y_tmp);
+        ok &= require(rel_l2(y_tmp.data, y_precond_1.data) < 1e-12, "preconditioner intact on bs1 after lock failure");
+        op.solve_imex_step(1e-4, x.data.data(), y_tmp.data.data());
+        ok &= require(rel_l2(y_tmp.data, y_imex_1.data) < 1e-12, "IMEX cache/step intact on bs1 after lock failure");
+    }
+
+    // 3. Subsequent clean set_basic_state(bs2) succeeds and matches a fresh operator on bs2.
+    op.set_basic_state(bs2);
+    LinearOperator fresh_bs2(grid, spec, cfg);
+    fresh_bs2.set_basic_state(bs2);
+
+    State y_apply_2(grid), y_precond_2(grid), y_imex_2(grid);
+    fresh_bs2.apply(x, y_apply_2);
+    fresh_bs2.apply_preconditioner(x, y_precond_2);
+    fresh_bs2.solve_imex_step(1e-4, x.data.data(), y_imex_2.data.data());
+
+    ok &= require(rel_l2(y_apply_2.data, y_apply_1.data) > 1e-3, "bs2 differs from bs1");
+    op.apply(x, y_tmp);
+    ok &= require(rel_l2(y_tmp.data, y_apply_2.data) < 1e-12, "retry apply matches fresh bs2");
+    op.apply_preconditioner(x, y_tmp);
+    ok &= require(rel_l2(y_tmp.data, y_precond_2.data) < 1e-12, "retry preconditioner matches fresh bs2");
+    op.solve_imex_step(1e-4, x.data.data(), y_tmp.data.data());
+    ok &= require(rel_l2(y_tmp.data, y_imex_2.data) < 1e-12, "retry IMEX step matches fresh bs2");
+
+    return ok ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        f"-I{include_dir}",
+        str(cpp_src),
+        str(lib_path),
+        "-ldl",
+        "-pthread",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
+
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
+    assert run.returncode == 0, (
+        f"swap_state rollback test failed (rc={run.returncode})\n"
+        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
