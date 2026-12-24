@@ -95,6 +95,12 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         help="Spectrally project --basic-state to truncation T (default: saved attribute or enabled; pass --no-spectral-truncate for raw grid values)",
     )
     subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
+    subparser.add_argument(
+        "--damping-preset",
+        choices=["default", "experimental_weak_ft"],
+        default="default",
+        help="Linear damping and hyper-diffusion preset (default or experimental_weak_ft)",
+    )
 
 
 def _open_model(
@@ -102,6 +108,7 @@ def _open_model(
     truncation: int | None,
     nlev: int | None,
     num_threads: int,
+    damping_preset: str = "default",
     *,
     allow_aliased_grid: bool = False,
     spectral_truncate: bool | None = None,
@@ -119,6 +126,7 @@ def _open_model(
                 num_threads=num_threads,
                 allow_aliased_grid=allow_aliased_grid,
                 spectral_truncate=spectral_truncate,
+                damping_preset=damping_preset,
             )
         return DryLBM.from_netcdf(
             basic_state,
@@ -126,12 +134,14 @@ def _open_model(
             num_threads=num_threads,
             allow_aliased_grid=allow_aliased_grid,
             spectral_truncate=spectral_truncate,
+            damping_preset=damping_preset,
         )
     return DryLBM(
         truncation=21 if truncation is None else truncation,
         nlev=20 if nlev is None else nlev,
         num_threads=num_threads,
         allow_aliased_grid=allow_aliased_grid,
+        damping_preset=damping_preset,
     )
 
 
@@ -168,6 +178,7 @@ def _run_command(args: argparse.Namespace) -> int:
             args.truncation,
             args.nlev,
             args.threads,
+            damping_preset=args.damping_preset,
             allow_aliased_grid=args.allow_aliased_grid,
             spectral_truncate=args.spectral_truncate,
         ) as model:

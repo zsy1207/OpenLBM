@@ -7,6 +7,7 @@ import ctypes.util
 import os
 import sys
 import sysconfig
+import threading
 from enum import IntEnum
 from pathlib import Path
 
@@ -223,7 +224,47 @@ class OpenLBMLib:
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
         self.path, self.lib = load_library(lib_path)
+        self._experimental_weak_ft_lock = threading.Lock()
+        self._experimental_weak_ft_checked = False
+        self._experimental_weak_ft_fn = None
+        self.has_config_v2: bool = False
+        self.has_set_basic_state_grid_ex: bool = False
         self._bind()
+
+    def _bind_optional(
+        self,
+        name: str,
+        argtypes: list[object],
+        restype: object,
+    ) -> bool:
+        """Bind an optional symbol if exported by the loaded library."""
+        fn = getattr(self.lib, name, None)
+        if fn is None:
+            return False
+        fn.argtypes = argtypes
+        fn.restype = restype
+        return True
+
+    def get_experimental_weak_ft_damping_profiles_fn(self):
+        """Lazily bind ``openlbm_experimental_weak_ft_damping_profiles`` if exported."""
+        if self._experimental_weak_ft_checked:
+            return self._experimental_weak_ft_fn
+        with self._experimental_weak_ft_lock:
+            if not self._experimental_weak_ft_checked:
+                fn = getattr(self.lib, "openlbm_experimental_weak_ft_damping_profiles", None)
+                if fn is not None:
+                    c_i = ctypes.c_int
+                    c_dp = ctypes.POINTER(ctypes.c_double)
+                    fn.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp]
+                    fn.restype = c_i
+                self._experimental_weak_ft_fn = fn
+                self._experimental_weak_ft_checked = True
+        return self._experimental_weak_ft_fn
+
+    @property
+    def has_experimental_weak_ft_damping(self) -> bool:
+        """Whether the loaded native library exports the experimental weak-FT damping symbol."""
+        return self.get_experimental_weak_ft_damping_profiles_fn() is not None
 
     def _bind(self) -> None:
         lib = self.lib
@@ -244,11 +285,11 @@ class OpenLBMLib:
         lib.openlbm_create.argtypes = [cfg_p]
         lib.openlbm_create.restype = c_vp
 
-        lib.openlbm_default_config_v2.argtypes = [cfg_v2_p, c_sz, c_i, c_i]
-        lib.openlbm_default_config_v2.restype = c_i
-
-        lib.openlbm_create_v2.argtypes = [cfg_v2_p]
-        lib.openlbm_create_v2.restype = c_vp
+        has_default_v2 = self._bind_optional(
+            "openlbm_default_config_v2", [cfg_v2_p, c_sz, c_i, c_i], c_i
+        )
+        has_create_v2 = self._bind_optional("openlbm_create_v2", [cfg_v2_p], c_vp)
+        self.has_config_v2 = has_default_v2 and has_create_v2
 
         lib.openlbm_destroy.argtypes = [c_vp]
         lib.openlbm_destroy.restype = None
@@ -287,8 +328,9 @@ class OpenLBMLib:
         lib.openlbm_set_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_set_basic_state_grid.restype = c_i
 
-        lib.openlbm_set_basic_state_grid_ex.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp, c_i]
-        lib.openlbm_set_basic_state_grid_ex.restype = c_i
+        self.has_set_basic_state_grid_ex = self._bind_optional(
+            "openlbm_set_basic_state_grid_ex", [c_vp, c_dp, c_dp, c_dp, c_dp, c_i], c_i
+        )
 
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_basic_state_grid.restype = c_i

@@ -326,6 +326,11 @@ int run_grid_spectral_pipeline(
     });
 }
 
+template <typename T>
+constexpr bool has_v2_field(std::size_t struct_size, std::size_t field_offset) noexcept {
+    return struct_size >= field_offset + sizeof(T);
+}
+
 }  // namespace
 
 extern "C" {
@@ -378,12 +383,12 @@ int openlbm_default_config_v2(
         set_create_error("null config");
         return -1;
     }
-    if (struct_size != sizeof(OpenLBMConfigV2)) {
+    if (struct_size < OPENLBM_CONFIG_V2_MIN_SIZE) {
         set_create_error("invalid config struct_size");
         return -1;
     }
-    *cfg = OpenLBMConfigV2{};
-    cfg->struct_size = sizeof(OpenLBMConfigV2);
+    std::memset(cfg, 0, struct_size);
+    cfg->struct_size = struct_size;
     cfg->abi_version = OPENLBM_CONFIG_V2_ABI_VERSION;
     cfg->truncation = truncation;
     cfg->nlat = 0;
@@ -403,9 +408,15 @@ int openlbm_default_config_v2(
     cfg->newtonian_T = nullptr;
     cfg->pi_damping = 0.0;
     cfg->num_threads = 0;
-    cfg->sigma_half = nullptr;
-    cfg->vertical_scheme = 0;
-    cfg->allow_aliased_grid = 0;
+    if (has_v2_field<const double*>(struct_size, offsetof(OpenLBMConfigV2, sigma_half))) {
+        cfg->sigma_half = nullptr;
+    }
+    if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, vertical_scheme))) {
+        cfg->vertical_scheme = 0;
+    }
+    if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))) {
+        cfg->allow_aliased_grid = 0;
+    }
     return 0;
 }
 
@@ -415,7 +426,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         set_create_error("null config");
         return nullptr;
     }
-    if (cfg_in->struct_size != sizeof(OpenLBMConfigV2)) {
+    if (cfg_in->struct_size < OPENLBM_CONFIG_V2_MIN_SIZE) {
         set_create_error("invalid config struct_size");
         return nullptr;
     }
@@ -423,11 +434,32 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         set_create_error("unsupported config abi_version");
         return nullptr;
     }
-    if (cfg_in->sigma_half != nullptr) {
+    if (cfg_in->struct_size > sizeof(OpenLBMConfigV2)) {
+        const auto* raw = reinterpret_cast<const unsigned char*>(cfg_in);
+        for (std::size_t i = sizeof(OpenLBMConfigV2); i < cfg_in->struct_size; ++i) {
+            if (raw[i] != 0) {
+                set_create_error("unsupported non-zero trailing fields in OpenLBMConfigV2");
+                return nullptr;
+            }
+        }
+    }
+    const double* sigma_half_ptr =
+        has_v2_field<const double*>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, sigma_half))
+            ? cfg_in->sigma_half
+            : nullptr;
+    const int vertical_scheme_val =
+        has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, vertical_scheme))
+            ? cfg_in->vertical_scheme
+            : 0;
+    const int allow_aliased_grid_val =
+        has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))
+            ? cfg_in->allow_aliased_grid
+            : 0;
+    if (sigma_half_ptr != nullptr) {
         set_create_error("custom sigma_half is not supported in this build");
         return nullptr;
     }
-    if (cfg_in->vertical_scheme != 0) {
+    if (vertical_scheme_val != 0) {
         set_create_error("unsupported vertical_scheme");
         return nullptr;
     }
@@ -452,7 +484,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         h->cfg.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
-        h->cfg.allow_aliased_grid = (cfg_in->allow_aliased_grid != 0);
+        h->cfg.allow_aliased_grid = (allow_aliased_grid_val != 0);
 
 #ifdef _OPENMP
         if (h->cfg.num_threads > 0) {
@@ -607,6 +639,32 @@ int openlbm_get_damping_profiles(
     if (rayleigh_div) std::copy(h->cfg.rayleigh_div.begin(), h->cfg.rayleigh_div.end(), rayleigh_div);
     if (newtonian_T) std::copy(h->cfg.newtonian_T.begin(), h->cfg.newtonian_T.end(), newtonian_T);
     return 0;
+}
+
+int openlbm_experimental_weak_ft_damping_profiles(
+    int nlev,
+    const double* sigma,
+    double* rayleigh_vor,
+    double* rayleigh_div,
+    double* newtonian_T,
+    double* hdiff_efold_sec
+) {
+    if (nlev <= 0 || nlev > openlbm::kMaxNlev) return -1;
+    try {
+        std::vector<double> sig_vec = sigma
+            ? std::vector<double>(sigma, sigma + nlev)
+            : openlbm::default_sigma_levels(nlev);
+        std::vector<double> r_vor, r_div, n_T;
+        double efold = 0.0;
+        openlbm::fill_experimental_weak_ft_damping_profiles(sig_vec, r_vor, r_div, n_T, efold);
+        if (rayleigh_vor) std::copy(r_vor.begin(), r_vor.end(), rayleigh_vor);
+        if (rayleigh_div) std::copy(r_div.begin(), r_div.end(), rayleigh_div);
+        if (newtonian_T) std::copy(n_T.begin(), n_T.end(), newtonian_T);
+        if (hdiff_efold_sec) *hdiff_efold_sec = efold;
+        return 0;
+    } catch (...) {
+        return -1;
+    }
 }
 
 int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, double ps0) {

@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from openlbm import DryLBM
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.mark.parametrize("truncation", [21, 42])
@@ -271,4 +278,182 @@ def test_curl_div_optional_output_pointers() -> None:
             None,
         )
         assert rc == 0
+
+
+@pytest.mark.parametrize(
+    "truncation,nlat,nlon",
+    [
+        # Odd and even powers of 2 for nlon: 8, 16, 32, 64, 128, 256
+        (3, 4, 8),
+        (5, 6, 16),
+        (7, 12, 32),   # T7 with non-power-of-2 nh = 6 (tail rem = 2)
+        (10, 14, 32),  # nh = 7 (tail rem = 3)
+        (15, 18, 64),  # nh = 9 (tail rem = 1)
+        (21, 32, 64),
+        (42, 64, 128),
+        (63, 96, 256),
+    ],
+)
+def test_batched_fft_nlon_and_nh_tail_cases(truncation: int, nlat: int, nlon: int) -> None:
+    """Verify scalar, vector, Parseval, and gradient accuracy across even/odd power-of-2 nlon and nh tails."""
+    rng = np.random.default_rng(1000 + truncation * 17 + nlat * 3 + nlon)
+    with DryLBM(
+        truncation=truncation, nlev=2, nlat=nlat, nlon=nlon, allow_aliased_grid=True
+    ) as model:
+        assert model.nlat == nlat
+        assert model.nlon == nlon
+
+        # 1. Scalar 2D round-trip
+        spec_in = rng.standard_normal(model.nmodes)
+        grid = model.spec_to_grid_2d(spec_in)
+        spec_out = model.grid_to_spec_2d(grid)
+        rel_err = float(np.linalg.norm(spec_out - spec_in) / np.linalg.norm(spec_in))
+        assert rel_err < 1e-12, f"(T{truncation}, nlat={nlat}, nlon={nlon}) scalar rel err {rel_err:.3e}"
+
+        # 2. Parseval energy identity
+        weights = np.full(model.nmodes, 2.0, dtype=np.float64)
+        weights[: model.truncation + 1] = 1.0
+        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid ** 2))) / model.nlon
+        spec_energy = float(np.sum(weights * (spec_in ** 2)))
+        np.testing.assert_allclose(grid_energy, spec_energy, rtol=1e-12, atol=1e-14)
+
+        # 3. Vector (vor, div) -> (u, v) -> (vor, div) round-trip
+        vor_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+        u, v = model.vordiv_to_uv(vor_in, div_in)
+        vor_out, div_out = model.uv_to_vordiv(u, v)
+        vor_err = float(np.linalg.norm(vor_out - vor_in) / np.linalg.norm(vor_in))
+        div_err = float(np.linalg.norm(div_out - div_in) / np.linalg.norm(div_in))
+        assert vor_err < 1e-10, f"(T{truncation}, nlat={nlat}, nlon={nlon}) vor err {vor_err:.3e}"
+        assert div_err < 1e-10, f"(T{truncation}, nlat={nlat}, nlon={nlon}) div err {div_err:.3e}"
+
+        # 4. Operator apply (exercises grad_2d, s2g_2d, g2s_2d, vordiv_to_uv_2d, curl_div_2d)
+        phi = np.deg2rad(model.lat)
+        u_bs = np.broadcast_to((10.0 * np.cos(phi))[None, :, None], (model.nlev, nlat, nlon)).copy()
+        v_bs = np.zeros_like(u_bs)
+        T_bs = np.full_like(u_bs, 260.0)
+        ps_bs = np.full((nlat, nlon), 101325.0)
+        model.set_basic_state(u=u_bs, v=v_bs, T=T_bs, ps=ps_bs)
+        state = rng.standard_normal(model.state_size) * 1e-4
+        out = model.apply_operator(state)
+        assert np.all(np.isfinite(out))
+
+
+def test_spectral_header_downstream_compile(tmp_path: Path) -> None:
+    """Verify openlbm/spectral.hpp compiles in a downstream C++20 TU without PRIVATE defs.
+
+    Guards against non-portable compiler extensions (such as bare ``__restrict__``)
+    leaking into the installed public header, including on Windows/MSVC where
+    ``__restrict__=__restrict`` is only a PRIVATE compile definition on ``openlbm``.
+    """
+    spectral_hpp = REPO_ROOT / "cpp" / "include" / "openlbm" / "spectral.hpp"
+    assert "__restrict__" not in spectral_hpp.read_text(encoding="utf-8"), (
+        "Public header cpp/include/openlbm/spectral.hpp must not expose bare __restrict__"
+    )
+
+    cmake = shutil.which("cmake")
+    assert cmake is not None, "cmake is required to run the downstream header compile test"
+
+    src_dir = tmp_path / "downstream_src"
+    build_dir = tmp_path / "downstream_build"
+    src_dir.mkdir()
+
+    (src_dir / "CMakeLists.txt").write_text(
+        "\n".join(
+            [
+                "cmake_minimum_required(VERSION 3.18)",
+                "project(openlbm_spectral_header_downstream LANGUAGES CXX)",
+                "add_library(spectral_header_downstream OBJECT",
+                "    downstream_spectral.cpp",
+                "    downstream_spectral_no_restrict_macro.cpp",
+                ")",
+                "target_compile_features(spectral_header_downstream PRIVATE cxx_std_20)",
+                "set_target_properties(spectral_header_downstream PROPERTIES",
+                "    CXX_STANDARD 20",
+                "    CXX_STANDARD_REQUIRED ON",
+                "    CXX_EXTENSIONS OFF",
+                ")",
+                'target_include_directories(spectral_header_downstream PRIVATE "${OPENLBM_INCLUDE_DIR}")',
+                "if(MSVC)",
+                "    target_compile_options(spectral_header_downstream PRIVATE /W4)",
+                'elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")',
+                "    target_compile_options(spectral_header_downstream PRIVATE -Wall -Wextra -Werror)",
+                "endif()",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Standalone downstream inclusion of openlbm/spectral.hpp without any PRIVATE defs.
+    (src_dir / "downstream_spectral.cpp").write_text(
+        r"""
+#include "openlbm/spectral.hpp"
+
+static_assert(sizeof(openlbm::SpectralTransform) > 0);
+
+void openlbm_downstream_spectral_signatures(
+    const openlbm::SpectralTransform& spec,
+    const double* in,
+    double* out
+) {
+    spec.g2s_2d(in, out);
+    spec.s2g_2d(in, out);
+    spec.grad_2d(in, out, out);
+    spec.vordiv_to_uv_2d(in, in, out, out);
+    spec.curl_div_2d(in, in, out, out);
+    spec.uv_to_vordiv_2d(in, in, out, out);
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    # 2. Explicitly clear any __restrict__ macro before including spectral.hpp so
+    # MSVC catches bare __restrict__ even if another header defines a fallback macro.
+    (src_dir / "downstream_spectral_no_restrict_macro.cpp").write_text(
+        r"""
+#include "openlbm/grid.hpp"
+#ifdef __restrict__
+#undef __restrict__
+#endif
+#include "openlbm/spectral.hpp"
+
+static_assert(sizeof(openlbm::SpectralTransform) > 0);
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    include_dir = (REPO_ROOT / "cpp" / "include").as_posix()
+    cfg = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(src_dir),
+            "-B",
+            str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DOPENLBM_INCLUDE_DIR={include_dir}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert cfg.returncode == 0, (
+        f"Downstream CMake configure failed:\nstdout:\n{cfg.stdout}\nstderr:\n{cfg.stderr}"
+    )
+
+    bld = subprocess.run(
+        [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert bld.returncode == 0, (
+        f"Downstream compile of openlbm/spectral.hpp failed without PRIVATE defs:\n"
+        f"stdout:\n{bld.stdout}\nstderr:\n{bld.stderr}"
+    )
+
+
 
