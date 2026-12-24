@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -18,6 +19,31 @@ namespace {
 
 inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
+}
+
+int resolve_schur_cutoff(int T, int default_cutoff) noexcept {
+    int cutoff = default_cutoff;
+    std::string env_str;
+#if defined(_MSC_VER)
+    char* env_buf = nullptr;
+    std::size_t env_len = 0;
+    if (_dupenv_s(&env_buf, &env_len, "OPENLBM_SCHUR_CUTOFF") == 0 && env_buf != nullptr) {
+        env_str.assign(env_buf);
+        std::free(env_buf);
+    }
+#else
+    if (const char* env_val = std::getenv("OPENLBM_SCHUR_CUTOFF")) {
+        env_str.assign(env_val);
+    }
+#endif
+    if (!env_str.empty()) {
+        char* end = nullptr;
+        const long parsed = std::strtol(env_str.c_str(), &end, 10);
+        if (end != env_str.c_str() && *end == '\0' && parsed >= 0) {
+            cutoff = (parsed > static_cast<long>(T)) ? T : static_cast<int>(parsed);
+        }
+    }
+    return std::clamp(cutoff, 0, T);
 }
 
 inline int omp_num_slots() noexcept {
@@ -973,7 +999,7 @@ void LinearOperator::build_coriolis_preconditioner() {
     const std::size_t B_sz = static_cast<std::size_t>(B);
 
     use_zonal_adv_precond_ = (!bs_->is_rest && T >= 1);
-    n_schur_ = use_zonal_adv_precond_ ? std::min(T, kDefaultSchurCutoff) : 0;
+    n_schur_ = use_zonal_adv_precond_ ? resolve_schur_cutoff(T, kDefaultSchurCutoff) : 0;
     m_schur_ = n_schur_;
 
     // Build compact BTD mode mapping for modes solved by the cdouble Thomas block-tridiagonal path:

@@ -482,6 +482,172 @@ def test_openmp_thread_determinism_t42_schur_and_btd() -> None:
         assert solve_diff < 1e-11, f"T42L10 OpenMP 1 vs 4 thread diff: {solve_diff:.3e}"
 
 
+def test_mixed_schur_btd_seam_and_high_m_matches_full_schur(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate mixed n_schur=20 elimination against a full-Schur reference across the n=20 seam and m>20.
+
+    Uses a strong zonally and hemispherically asymmetric 3D basic state with spectral forcing
+    concentrated just below/above n=20 (1<=m<=20, 18<=n<=23) and at m>20 (21<=m<=27), checking:
+      1. Independently recomputed physical residual ||L(x) + f|| / ||f|| on the unmodified operator.
+      2. Spectral and physical-grid solution agreement against the full-Schur (n_schur=T) reference,
+         including specifically in the seam (18<=n<=23) and m>20 mode subsets.
+      3. GMRES convergence and iteration ratio relative to the full-Schur reference.
+    """
+    T = 31
+    K = 8
+
+    # Build real spectral index table matching Grid::real_idx(m, n)
+    m_real_off = [0] * (T + 2)
+    off = T + 1
+    for m in range(1, T + 1):
+        m_real_off[m] = off
+        off += 2 * (T - m + 1)
+    assert off == (T + 1) * (T + 1)
+
+    def real_idx(m: int, n: int) -> int:
+        return n if m == 0 else m_real_off[m] + 2 * (n - m)
+
+    def build_strong_nonzonal_state(
+        lat_deg: np.ndarray, lon_deg: np.ndarray, sigma: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        bs = make_3d_basic_state(lat_deg, lon_deg, sigma, u_jet_ms=25.0)
+        lat_rad = np.deg2rad(lat_deg)
+        lon_rad = np.deg2rad(lon_deg)
+        jet_asym = 3.0 * np.exp(-0.5 * ((sigma - 0.28) / 0.20) ** 2)[:, None, None] * (
+            np.sin(lat_rad)[None, :, None] * (np.cos(lat_rad)[None, :, None] ** 2)
+        )
+        wave1_u = 3.0 * np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None] * (
+            np.sin(2.0 * lat_rad)[None, :, None] ** 2
+        ) * np.cos(lon_rad - 0.5)[None, None, :]
+        wave1_v = 1.5 * np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None] * (
+            np.cos(lat_rad)[None, :, None] ** 2
+        ) * np.sin(lon_rad + 0.3)[None, None, :]
+        wave1_T = 2.0 * np.sin(np.pi * np.clip(sigma, 0.0, 1.0))[:, None, None] * (
+            np.cos(lat_rad)[None, :, None] ** 2
+        ) * np.cos(lon_rad + 0.2)[None, None, :]
+        wave1_ps = 250.0 * (np.cos(lat_rad)[:, None] ** 2) * np.cos(lon_rad + 0.4)[None, :]
+        bs["u"] = np.ascontiguousarray(bs["u"] + jet_asym + wave1_u, dtype=np.float64)
+        bs["v"] = np.ascontiguousarray(bs["v"] + wave1_v, dtype=np.float64)
+        bs["T"] = np.ascontiguousarray(bs["T"] + wave1_T, dtype=np.float64)
+        bs["ps"] = np.ascontiguousarray(bs["ps"] + wave1_ps, dtype=np.float64)
+        return bs
+
+    def build_spectral_forcing(model: DryLBM, modes: list[tuple[int, int]], seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        nmodes = model.nmodes
+        f = np.zeros(model.state_size, dtype=np.float64)
+        vert_prof = np.sin(np.pi * model.sigma)
+        for m, n in modes:
+            ri = real_idx(m, n)
+            for k in range(K):
+                amp_T = 2e-5 * vert_prof[k]
+                amp_vor = 1e-10 * vert_prof[k]
+                f[(2 * K + k) * nmodes + ri] = amp_T * rng.standard_normal()
+                f[(2 * K + k) * nmodes + ri + 1] = amp_T * rng.standard_normal()
+                f[k * nmodes + ri] = amp_vor * rng.standard_normal()
+                f[k * nmodes + ri + 1] = amp_vor * rng.standard_normal()
+        return f
+
+    def mode_subset_indices(nmodes: int, modes: list[tuple[int, int]]) -> np.ndarray:
+        idx_list: list[int] = []
+        for field_idx in range(3 * K + 1):
+            base = field_idx * nmodes
+            for m, n in modes:
+                ri = real_idx(m, n)
+                idx_list.append(base + ri)
+                if m > 0:
+                    idx_list.append(base + ri + 1)
+        return np.asarray(idx_list, dtype=np.int64)
+
+    seam_modes = [(m, n) for m in range(1, 21) for n in range(max(m, 18), 24)]
+    high_m_modes = [(m, n) for m in range(21, 28) for n in range(m, min(T, m + 4) + 1)]
+    combined_modes = seam_modes + high_m_modes
+
+    monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
+    with DryLBM(truncation=T, nlev=K) as m_mixed:
+        bs = build_strong_nonzonal_state(m_mixed.lat, m_mixed.lon, m_mixed.sigma)
+        m_mixed.set_basic_state(**bs)
+        mem_mixed = m_mixed.memory_bytes
+
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", str(T))
+        with DryLBM(truncation=T, nlev=K) as m_full:
+            m_full.set_basic_state(**bs)
+            mem_full = m_full.memory_bytes
+            assert mem_mixed < mem_full, (
+                f"Expected mixed n_schur=20 memory ({mem_mixed}) < full-Schur memory ({mem_full})"
+            )
+
+            seam_idx = mode_subset_indices(m_mixed.nmodes, seam_modes)
+            high_m_idx = mode_subset_indices(m_mixed.nmodes, high_m_modes)
+
+            for case_idx, (case_name, modes) in enumerate(
+                [
+                    ("seam_n20", seam_modes),
+                    ("m_gt_20", high_m_modes),
+                    ("combined_seam_and_high_m", combined_modes),
+                ]
+            ):
+                f_spec = build_spectral_forcing(m_mixed, modes, seed=200 + case_idx)
+                f_norm = float(np.linalg.norm(f_spec))
+                assert f_norm > 0.0
+
+                x_mixed, info_mixed = m_mixed.solve_steady_spec(
+                    f_spec, tol=1e-8, max_iter=1000, restart=80
+                )
+                x_full, info_full = m_full.solve_steady_spec(
+                    f_spec, tol=1e-8, max_iter=1000, restart=80
+                )
+
+                assert info_mixed.converged, (
+                    f"Mixed n_schur=20 did not converge for {case_name}: {info_mixed}"
+                )
+                assert info_full.converged, (
+                    f"Full-Schur reference did not converge for {case_name}: {info_full}"
+                )
+
+                # Independently recomputed physical residual ||L(x) + f|| / ||f|| on unmodified operator
+                true_res_mixed = float(np.linalg.norm(m_mixed.apply_operator(x_mixed) + f_spec) / f_norm)
+                true_res_full = float(np.linalg.norm(m_full.apply_operator(x_full) + f_spec) / f_norm)
+                assert true_res_mixed < 1e-7, (
+                    f"Mixed physical residual too high for {case_name}: {true_res_mixed:.3e}"
+                )
+                assert true_res_full < 1e-7, (
+                    f"Full-Schur physical residual too high for {case_name}: {true_res_full:.3e}"
+                )
+
+                # Convergence comparison against full-Schur reference
+                assert info_mixed.iterations <= int(2.0 * info_full.iterations), (
+                    f"Mixed convergence degraded vs full-Schur for {case_name}: "
+                    f"{info_mixed.iterations} vs {info_full.iterations} iters"
+                )
+
+                # Full spectral state agreement against full-Schur reference
+                rel_diff_spec = float(np.linalg.norm(x_mixed - x_full) / np.linalg.norm(x_full))
+                assert rel_diff_spec < 1e-6, (
+                    f"Mixed vs full-Schur spectral diff too large for {case_name}: {rel_diff_spec:.3e}"
+                )
+
+                # Seam (18<=n<=23) and m>20 sub-vector agreement
+                for band_name, band_idx in (("seam_band", seam_idx), ("high_m_band", high_m_idx)):
+                    ref_band = x_full[band_idx]
+                    band_norm = float(np.linalg.norm(ref_band))
+                    if band_norm > 0.0:
+                        band_err = float(np.linalg.norm(x_mixed[band_idx] - ref_band) / band_norm)
+                        assert band_err < 1e-6, (
+                            f"Mixed vs full-Schur {band_name} diff too large for {case_name}: {band_err:.3e}"
+                        )
+
+                # Physical-grid field agreement
+                g_mixed = m_mixed.state_spec_to_grid(x_mixed)
+                g_full = m_full.state_spec_to_grid(x_full)
+                for field in ("u", "v", "T", "ps"):
+                    field_err = float(
+                        np.linalg.norm(g_mixed[field] - g_full[field]) / np.linalg.norm(g_full[field])
+                    )
+                    assert field_err < 1e-6, (
+                        f"Mixed vs full-Schur grid '{field}' diff too large for {case_name}: {field_err:.3e}"
+                    )
+
+
 @pytest.mark.parametrize(
     "sigma",
     [
