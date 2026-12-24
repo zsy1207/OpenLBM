@@ -248,3 +248,208 @@ def test_vertical_config_defaults_and_validation() -> None:
     cfg_bad_scheme.vertical_scheme = 99
     assert not lib.openlbm_create(ctypes.byref(cfg_bad_scheme))
 
+
+def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
+    """Verify `openlbm solve` exit codes and stderr warnings on non-convergence and convergence."""
+    import shutil
+    import subprocess
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        bs_nc = tmp_io_dir / "basic_state_t10l5.nc"
+        forcing_nc = tmp_io_dir / "forcing_conv_t10l5.nc"
+        write_netcdf(bs_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    # 1. Non-converged run without --allow-nonconverged -> exit code 2, stderr warning, output kept
+    nonconv_nc = tmp_io_dir / "nonconv_t10l5.nc"
+    proc_nonconv = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(nonconv_nc),
+            "--tol",
+            "1e-12",
+            "--max-iter",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_nonconv.returncode == 2, (
+        f"Expected exit code 2 on non-convergence, got {proc_nonconv.returncode}\n"
+        f"stdout: {proc_nonconv.stdout}\nstderr: {proc_nonconv.stderr}"
+    )
+    assert "converged=False" in proc_nonconv.stdout
+    assert "gmres" in proc_nonconv.stderr
+    assert "did not converge" in proc_nonconv.stderr
+    assert "rel_res=" in proc_nonconv.stderr
+    assert nonconv_nc.exists() and nonconv_nc.stat().st_size > 0
+    nonconv_data = read_netcdf(nonconv_nc)
+    for var in ("u", "v", "T", "ps"):
+        assert var in nonconv_data["fields"]
+        assert np.all(np.isfinite(nonconv_data["fields"][var]))
+
+    # 2. Non-converged run with --allow-nonconverged -> exit code 0, stderr warning, output kept
+    allowed_nc = tmp_io_dir / "nonconv_allowed_t10l5.nc"
+    proc_allowed = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(allowed_nc),
+            "--tol",
+            "1e-12",
+            "--max-iter",
+            "1",
+            "--allow-nonconverged",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_allowed.returncode == 0, (
+        f"Expected exit code 0 with --allow-nonconverged, got {proc_allowed.returncode}\n"
+        f"stdout: {proc_allowed.stdout}\nstderr: {proc_allowed.stderr}"
+    )
+    assert "converged=False" in proc_allowed.stdout
+    assert "did not converge" in proc_allowed.stderr
+    assert allowed_nc.exists() and allowed_nc.stat().st_size > 0
+
+    # 3. Converged run -> exit code 0, no non-convergence warning on stderr
+    conv_nc = tmp_io_dir / "conv_t10l5.nc"
+    proc_conv = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(conv_nc),
+            "--tol",
+            "1e-8",
+            "--max-iter",
+            "300",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_conv.returncode == 0, (
+        f"Expected exit code 0 on converged run, got {proc_conv.returncode}\n"
+        f"stdout: {proc_conv.stdout}\nstderr: {proc_conv.stderr}"
+    )
+    assert "converged=True" in proc_conv.stdout
+    assert proc_conv.stderr == ""
+    assert conv_nc.exists() and conv_nc.stat().st_size > 0
+
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_error"),
+    [
+        ({"truncation": 0, "nlev": 5}, "truncation must be >= 1"),
+        ({"truncation": 4, "nlev": 5, "nlat": 15}, "nlat must be even and >= T + 1"),
+        ({"truncation": 4, "nlev": 5, "nlon": 30}, "nlon must be a power of 2 and >= 2*T + 2"),
+        (
+            {"truncation": 4, "nlev": 2, "sigma": np.array([0.0, 1.0])},
+            "all sigma levels must be strictly in (0, 1)",
+        ),
+        (
+            {"truncation": 4, "nlev": 3, "sigma": np.array([0.9, 0.5, 0.7])},
+            "sigma levels must be strictly monotonic",
+        ),
+    ],
+)
+def test_drylbm_creation_error_propagation(kwargs: dict, expected_error: str) -> None:
+    import re
+
+    with pytest.raises(RuntimeError, match=re.escape(expected_error)):
+        DryLBM(**kwargs)
+
+
+def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+
+    # Trigger a creation error and verify thread-local buffer holds the message
+    with pytest.raises(RuntimeError, match="truncation must be >= 1"):
+        DryLBM(truncation=0, nlev=5)
+    assert lib.openlbm_last_error(None) == b"truncation must be >= 1"
+
+    # A subsequent valid DryLBM creation must clear the thread-local error buffer
+    with DryLBM(truncation=4, nlev=5):
+        pass
+    assert lib.openlbm_last_error(None) == b"null handle"
+
+    # Passing NULL config to openlbm_create must record "null config"
+    assert not lib.openlbm_create(None)
+    assert lib.openlbm_last_error(None) == b"null config"
+
+    # Clean up thread-local error state with a valid creation
+    with DryLBM(truncation=4, nlev=5):
+        pass
+    assert lib.openlbm_last_error(None) == b"null handle"
+
+
+def test_creation_error_thread_local_isolation() -> None:
+    import threading
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+    barrier = threading.Barrier(2, timeout=5.0)
+    results: dict[str, bytes] = {}
+    errors: dict[str, BaseException] = {}
+
+    def worker(name: str, kwargs: dict) -> None:
+        try:
+            with pytest.raises(RuntimeError):
+                DryLBM(**kwargs)
+            barrier.wait()
+            results[name] = lib.openlbm_last_error(None)
+            with DryLBM(truncation=4, nlev=5):
+                pass
+        except BaseException as exc:
+            errors[name] = exc
+            barrier.abort()
+
+    t1 = threading.Thread(target=worker, args=("t1", {"truncation": 0, "nlev": 5}))
+    t2 = threading.Thread(target=worker, args=("t2", {"truncation": 4, "nlev": 5, "nlat": 15}))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
+    assert not errors, f"worker thread failed: {errors}"
+    assert results["t1"] == b"truncation must be >= 1"
+    assert results["t2"] == b"nlat must be even and >= T + 1"
+
