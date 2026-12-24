@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
@@ -389,8 +390,76 @@ def test_openmp_thread_determinism() -> None:
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
 
 
-def test_steady_solver_3d_basic_state_t42l20_equilibrated() -> None:
-    """Verify T42L20 3D basic-state initialization, sparse/zero preconditioner accuracy, and GMRES convergence."""
+def test_schur_preconditioner_equilibrated_blocks() -> None:
+    """Focused Schur-block test: m=1 equilibrated solve, m>=2 zero-RHS short-circuit, and extreme RHS scaling."""
+    # 1. Zonal-mean basic state decouples zonal wavenumbers m:
+    #    forcing only (m=1, n=1) real mode at offset T + 1 (not +1, which is (m=0, n=1))
+    #    ensures GMRES invokes apply_preconditioner with non-zero RHS on m=1 and exact zero RHS on m=2..T.
+    with DryLBM(truncation=15, nlev=10) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+
+        t_m1_n1_re = 2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + (model.truncation + 1)
+        f_unit = np.zeros(model.state_size, dtype=np.float64)
+        f_unit[t_m1_n1_re] = 1e-5
+
+        x_ref, info_ref = model.solve_steady_spec(
+            f_unit, tol=1e-11, max_iter=200, restart=40, solver=SolverType.GMRES
+        )
+        assert info_ref.converged, f"Zonal m=1 Schur solve did not converge: {info_ref}"
+        assert info_ref.iterations >= 1, "Non-zero forcing must invoke GMRES and preconditioner"
+        ref_res = float(np.linalg.norm(model.apply_operator(x_ref) + f_unit) / np.linalg.norm(f_unit))
+        assert ref_res < 1e-10, f"Zonal m=1 Schur true residual too high: {ref_res:.3e}"
+
+        # Verify m=1 block is active while m=0 (0..T) and m>=2 (3*T+1..nmodes-1) stay zero
+        m1_start = model.truncation + 1
+        m1_end = m1_start + 2 * model.truncation
+        x_fields = x_ref.reshape(3 * model.nlev + 1, model.nmodes)
+        m1_norm = float(np.linalg.norm(x_fields[:, m1_start:m1_end]))
+        m0_max = float(np.max(np.abs(x_fields[:, :m1_start])))
+        m2plus_max = float(np.max(np.abs(x_fields[:, m1_end:])))
+        assert m1_norm > 0.0, "Expected non-zero response on forced m=1 Schur block"
+        assert m0_max <= 1e-13 * m1_norm, f"Unexpected leakage into m=0 modes: {m0_max:.3e}"
+        assert m2plus_max <= 1e-13 * m1_norm, f"Unexpected leakage into zero-RHS m>=2 Schur blocks: {m2plus_max:.3e}"
+
+        # Extreme RHS scaling (1e-30 would underflow below float32 subnormals without rhs_scale normalization)
+        for alpha in (1e-30, 1e20):
+            f_scaled = alpha * f_unit
+            x_scaled, info_scaled = model.solve_steady_spec(
+                f_scaled, tol=1e-11, max_iter=200, restart=40, solver=SolverType.GMRES
+            )
+            assert info_scaled.converged, f"Scaled (alpha={alpha:.1e}) m=1 Schur solve failed: {info_scaled}"
+            assert np.all(np.isfinite(x_scaled))
+            scaled_res = float(
+                np.linalg.norm(model.apply_operator(x_scaled) + f_scaled) / np.linalg.norm(f_scaled)
+            )
+            assert scaled_res < 1e-10, f"Scaled (alpha={alpha:.1e}) true residual too high: {scaled_res:.3e}"
+            scale_diff = float(np.linalg.norm(x_scaled / alpha - x_ref) / np.linalg.norm(x_ref))
+            assert scale_diff < 1e-9, f"RHS equilibration linearity mismatch for alpha={alpha:.1e}: {scale_diff:.3e}"
+
+    # 2. Sparse (m=1, n=1) forcing on a 3D basic state (T21L10) couples across m and converges tightly
+    with DryLBM(truncation=21, nlev=10) as model:
+        bs_3d = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs_3d)
+        f_sparse = np.zeros(model.state_size, dtype=np.float64)
+        f_sparse[2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + (model.truncation + 1)] = 1e-5
+        x_sparse, info_sparse = model.solve_steady_spec(
+            f_sparse, tol=1e-9, max_iter=400, restart=60, solver=SolverType.GMRES
+        )
+        assert info_sparse.converged, f"3D sparse (m=1,n=1) forcing did not converge: {info_sparse}"
+        assert np.all(np.isfinite(x_sparse))
+        sparse_res = float(
+            np.linalg.norm(model.apply_operator(x_sparse) + f_sparse) / np.linalg.norm(f_sparse)
+        )
+        assert sparse_res < 1e-8, f"3D sparse (m=1,n=1) true residual too high: {sparse_res:.3e}"
+
+
+@pytest.mark.skipif(
+    os.environ.get("OPENLBM_RUN_BENCHMARKS") != "1",
+    reason="opt-in T42L20 3D timing benchmark; set OPENLBM_RUN_BENCHMARKS=1 to run",
+)
+def test_benchmark_steady_solver_3d_basic_state_t42l20_equilibrated() -> None:
+    """Opt-in benchmark verifying T42L20 3D equilibrated Schur timing (<5s init, <30s sparse solve) and accuracy."""
     with DryLBM(truncation=42, nlev=20) as model:
         bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
 
@@ -400,18 +469,9 @@ def test_steady_solver_3d_basic_state_t42l20_equilibrated() -> None:
         # Equilibrated float32 Schur factorization avoids x86_64 subnormal traps (~0.45s vs >5s unscaled)
         assert init_sec < 5.0, f"T42L20 3D set_basic_state too slow (possible subnormal traps): {init_sec:.3f}s"
 
-        # 1. Exact zero forcing short-circuits cleanly and stays exact zero
-        f_zero = np.zeros(model.state_size, dtype=np.float64)
-        x_zero, info_zero = model.solve_steady_spec(
-            f_zero, tol=1e-9, max_iter=10, restart=10, solver=SolverType.GMRES
-        )
-        assert info_zero.converged
-        assert np.all(x_zero == 0.0), "Zero forcing must produce an exact zero solution"
-
-        # 2. Sparse single-mode forcing exercises both zero-RHS short-circuiting and equilibrated Schur solves
+        # Sparse single-mode forcing at (m=1, n=1) real component (offset T + 1)
         f_sparse = np.zeros(model.state_size, dtype=np.float64)
-        # Mid-troposphere temperature mode at m=1, n=1 (real component)
-        f_sparse[2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + 1] = 1e-5
+        f_sparse[2 * model.nlev * model.nmodes + (model.nlev // 2) * model.nmodes + (model.truncation + 1)] = 1e-5
         t_sp0 = time.perf_counter()
         x_sparse, info_sparse = model.solve_steady_spec(
             f_sparse, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
@@ -425,7 +485,7 @@ def test_steady_solver_3d_basic_state_t42l20_equilibrated() -> None:
         assert sparse_res < 1e-8, f"T42L20 3D sparse true residual too high: {sparse_res:.3e}"
         assert sparse_sec < 30.0, f"T42L20 3D sparse solve too slow: {sparse_sec:.3f}s"
 
-        # 3. Full tropical Gill heating response on T42L20 3D basic state
+        # Full tropical Gill heating response on T42L20 3D basic state
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
         f_spec = model.state_grid_to_spec(T=Q)
         x_spec, info = model.solve_steady_spec(

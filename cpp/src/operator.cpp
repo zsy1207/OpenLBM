@@ -19,6 +19,22 @@ inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
 }
 
+inline int omp_num_slots() noexcept {
+#ifdef _OPENMP
+    return std::max(1, omp_get_max_threads());
+#else
+    return 1;
+#endif
+}
+
+inline int omp_tid() noexcept {
+#ifdef _OPENMP
+    return omp_get_thread_num();
+#else
+    return 0;
+#endif
+}
+
 template <typename T>
 void lu_factor(int n, T* A, int* piv) {
     static_assert(
@@ -1011,8 +1027,25 @@ void LinearOperator::build_coriolis_preconditioner() {
         return cdouble(re, im);
     };
 
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int m = 0; m <= T; ++m) {
+    // Hoist per-thread double-precision Schur assembly/equilibration scratch out of
+    // the OpenMP region so worker threads perform no large heap allocations (PR #7 safe).
+    const int nthreads_build = std::min(omp_num_slots(), T + 1);
+    const std::size_t max_schur_mdim =
+        (use_zonal_adv_precond_ && m_schur_ > 0)
+            ? (static_cast<std::size_t>(B) * static_cast<std::size_t>(T))
+            : 0;
+    const std::size_t max_schur_mat = max_schur_mdim * max_schur_mdim;
+    std::vector<cdouble> Smat_d_all(static_cast<std::size_t>(nthreads_build) * max_schur_mat);
+    std::vector<double> col_max_all(static_cast<std::size_t>(nthreads_build) * max_schur_mdim);
+
+    #pragma omp parallel num_threads(nthreads_build)
+    {
+        const std::size_t tid = static_cast<std::size_t>(omp_tid());
+        cdouble* Smat_d = (max_schur_mat > 0) ? (Smat_d_all.data() + tid * max_schur_mat) : nullptr;
+        double* col_max = (max_schur_mdim > 0) ? (col_max_all.data() + tid * max_schur_mdim) : nullptr;
+
+        #pragma omp for schedule(dynamic, 1)
+        for (int m = 0; m <= T; ++m) {
         const int n_min = std::max(1, m);
         const int Nm = T - m + 1;
         std::vector<cdouble> Bmat(static_cast<std::size_t>(B * B));
@@ -1048,10 +1081,9 @@ void LinearOperator::build_coriolis_preconditioner() {
             int* Spiv = build_exact_schur
                 ? (schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)])
                 : nullptr;
-            std::vector<cdouble> Smat_d;
             std::vector<cdouble> T_inv_all;
             if (build_exact_schur) {
-                Smat_d.assign(static_cast<std::size_t>(Mdim) * Mdim, cdouble(0.0, 0.0));
+                std::fill_n(Smat_d, static_cast<std::size_t>(Mdim) * Mdim, cdouble(0.0, 0.0));
                 T_inv_all.assign(static_cast<std::size_t>(K) * Nm * Nm, cdouble(0.0, 0.0));
             }
             std::vector<cdouble> V_inv(build_exact_schur ? static_cast<std::size_t>(Nm * Nm) : 0);
@@ -1191,7 +1223,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                         for (int i = 0; i < Nm; ++i) {
                             const double coef = grid_.lap[m + i] * g_rk;
                             const cdouble* Qrow = Q_baroc.data() + static_cast<std::size_t>(i) * Nm;
-                            cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(k_row * Nm + i) * Mdim + static_cast<std::size_t>(k) * Nm;
+                            cdouble* Srow = Smat_d + static_cast<std::size_t>(k_row * Nm + i) * Mdim + static_cast<std::size_t>(k) * Nm;
                             for (int j = 0; j < Nm; ++j) {
                                 const int nj = m + j;
                                 cdouble val(0.0, 0.0);
@@ -1216,7 +1248,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                     for (int l = 0; l < K; ++l) {
                         for (int i = 0; i < Nm; ++i) {
                             const double lam_i = grid_.lap[m + i];
-                            cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(l) * Nm;
+                            cdouble* Srow = Smat_d + static_cast<std::size_t>(k * Nm + i) * Mdim + static_cast<std::size_t>(l) * Nm;
                             for (int j = 0; j < Nm; ++j) {
                                 cdouble s(0.0, 0.0);
                                 for (int q = 0; q < K; ++q) {
@@ -1235,7 +1267,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                 // pi rows: -dsigma[l] * D(l, i) + (-pi_damping * I - i*m*M_om_mean) * pi
                 spec_.zonal_projection_matrix(m, omega_z_mean.data(), M_om.data());
                 for (int i = 0; i < Nm; ++i) {
-                    cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(K * Nm + i) * Mdim;
+                    cdouble* Srow = Smat_d + static_cast<std::size_t>(K * Nm + i) * Mdim;
                     for (int l = 0; l < K; ++l) {
                         Srow[l * Nm + i] = cdouble(-grid_.dsigma[l], 0.0);
                     }
@@ -1252,12 +1284,11 @@ void LinearOperator::build_coriolis_preconditioner() {
                 double* Scol_scale = schur_col_scale_.data() + spiv_off;
                 std::fill(Srow_scale, Srow_scale + Mdim, 1.0);
                 std::fill(Scol_scale, Scol_scale + Mdim, 1.0);
-                std::vector<double> col_max(static_cast<std::size_t>(Mdim));
                 constexpr double kScaleFloor = 1e-300;
 
                 for (int pass = 0; pass < 2; ++pass) {
                     for (int i = 0; i < Mdim; ++i) {
-                        cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(i) * Mdim;
+                        cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim;
                         double rmax = 0.0;
                         for (int j = 0; j < Mdim; ++j) {
                             const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
@@ -1271,9 +1302,9 @@ void LinearOperator::build_coriolis_preconditioner() {
                             }
                         }
                     }
-                    std::fill(col_max.begin(), col_max.end(), 0.0);
+                    std::fill_n(col_max, static_cast<std::size_t>(Mdim), 0.0);
                     for (int i = 0; i < Mdim; ++i) {
-                        const cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(i) * Mdim;
+                        const cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim;
                         for (int j = 0; j < Mdim; ++j) {
                             const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
                             if (mag > col_max[j]) col_max[j] = mag;
@@ -1284,7 +1315,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                         Scol_scale[j] *= col_max[j];
                     }
                     for (int i = 0; i < Mdim; ++i) {
-                        cdouble* Srow = Smat_d.data() + static_cast<std::size_t>(i) * Mdim;
+                        cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim;
                         for (int j = 0; j < Mdim; ++j) {
                             Srow[j] *= col_max[j];
                         }
@@ -1418,6 +1449,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                 n_prev = n;
             }
         }
+        }
     }
 }
 
@@ -1486,7 +1518,14 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         if (m > 0) arr[idx + 1] = v.imag();
     };
 
-    #pragma omp parallel
+    const int nthreads_apply = std::min(omp_num_slots(), T + 1);
+    const std::size_t srhs_d_stride =
+        (use_zonal_adv_precond_ && m_schur_ > 0)
+            ? (static_cast<std::size_t>(B) * static_cast<std::size_t>(T))
+            : 0;
+    std::vector<cdouble> srhs_d_all(static_cast<std::size_t>(nthreads_apply) * srhs_d_stride);
+
+    #pragma omp parallel num_threads(nthreads_apply)
     {
         const int max_nm = T + 1;
         const int max_len = T / 2 + 2;
@@ -1499,7 +1538,9 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         std::vector<cdouble> v0(use_zonal_adv_precond_ ? static_cast<std::size_t>(K) * max_nm : 0);
         std::vector<cdouble> t0(use_zonal_adv_precond_ ? static_cast<std::size_t>(K) * max_nm : 0);
         std::vector<cdouble> z_tmp(use_zonal_adv_precond_ ? static_cast<std::size_t>(max_nm) : 0);
-        std::vector<cdouble> srhs_d((use_zonal_adv_precond_ && m_schur_ > 0) ? static_cast<std::size_t>(max_mdim) : 0);
+        cdouble* srhs_d = (srhs_d_stride > 0)
+            ? (srhs_d_all.data() + static_cast<std::size_t>(omp_tid()) * srhs_d_stride)
+            : nullptr;
         std::vector<cfloat> srhs((use_zonal_adv_precond_ && m_schur_ > 0) ? static_cast<std::size_t>(max_mdim) : 0);
         std::vector<cfloat> stmp((use_zonal_adv_precond_ && m_schur_ > 0) ? static_cast<std::size_t>(max_mdim) : 0);
 
