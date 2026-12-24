@@ -10,17 +10,14 @@ from pathlib import Path
 
 import pytest
 
+from openlbm.core import find_library
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _resolve_library_path() -> Path:
-    env_lib = os.environ.get("OPENLBM_LIB")
-    if env_lib:
-        p = Path(env_lib).resolve()
-        if p.exists():
-            return p
-    return REPO_ROOT / "build" / "libopenlbm.so"
+    return find_library().resolve()
 
 
 def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
