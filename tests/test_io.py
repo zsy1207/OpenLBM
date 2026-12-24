@@ -13,6 +13,7 @@ import pytest
 
 from openlbm.io import (
     FIELD_META,
+    is_grib_path,
     read_grib,
     read_netcdf,
     to_xarray,
@@ -235,6 +236,20 @@ def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
 def test_field_metadata_covers_dry_lbm() -> None:
     for required in ("u", "v", "T", "vor", "div", "ps", "forcing_T"):
         assert required in FIELD_META
+
+
+def test_field_metadata_shape() -> None:
+    expected_2d = {"ps", "lnps", "forcing_ps"}
+    expected_3d = {"u", "v", "T", "vor", "div", "forcing_vor", "forcing_div", "forcing_T"}
+    assert set(FIELD_META) == expected_2d | expected_3d
+
+    for name, meta in FIELD_META.items():
+        assert isinstance(meta["long_name"], str) and meta["long_name"]
+        assert isinstance(meta["units"], str) and meta["units"]
+        assert meta["ndim"] == (2 if name in expected_2d else 3)
+        grib2 = meta["grib2"]
+        assert isinstance(grib2, tuple) and len(grib2) == 3
+        assert all(isinstance(part, int) for part in grib2)
 
 
 def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
@@ -609,6 +624,93 @@ def test_write_grib_portable_fallback_without_dir_fd(
         out_path.name,
         colliding_symlink.name,
     }
+
+
+def test_is_grib_path_suffixes() -> None:
+    """Verify shared GRIB suffix detection handles str/Path and case-insensitivity."""
+    for name in ("a.grib", "b.grib2", "c.grb", "d.grb2", "E.GRIB2", "F.Grb"):
+        assert is_grib_path(name) is True
+        assert is_grib_path(Path(name)) is True
+    for name in ("a.nc", "b.nc4", "c.txt", "no_suffix"):
+        assert is_grib_path(name) is False
+        assert is_grib_path(Path(name)) is False
+
+
+def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
+    """Verify _from_io_dict and orient_fields share bidirectional checks and skip unrelated fields."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    class _NSLatDryLBM(DryLBM):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # Simulate a model whose latitude axis runs North-to-South
+            self.lat = self.lat[::-1].copy()
+
+    class _TouchGuard:
+        """Raises if _from_io_dict tries to convert an unrelated field to float64."""
+
+        def __array__(self, dtype=None, copy=None):
+            raise AssertionError("Unrelated field in data['fields'] should not be converted")
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        # Non-contiguous float32 views to verify contiguous float64 output
+        data_sn_lat = {
+            "fields": {
+                "u": bs["u"].astype(np.float32)[::-1, :, :],  # sigma reversed (ascending)
+                "v": bs["v"].astype(np.float32)[::-1, :, :],
+                "T": bs["T"].astype(np.float32)[::-1, :, :],
+                "ps": bs["ps"].astype(np.float32),
+                "unrelated_extra": _TouchGuard(),
+            },
+            "sigma": ref.sigma[::-1].copy(),  # ascending sigma
+            "lat": ref.lat.copy(),  # S->N lat (opposite to _NSLatDryLBM's N->S lat)
+            "lon": ref.lon.copy(),
+        }
+
+        # 1. _from_io_dict on N->S model flips S->N input lat (bidirectional check) and ignores unrelated_extra
+        with _NSLatDryLBM._from_io_dict(data_sn_lat, truncation=10) as m_ns:
+            bs_loaded = m_ns.get_basic_state()
+            for key in ("u", "v", "T"):
+                np.testing.assert_allclose(
+                    bs_loaded[key],
+                    np.flip(bs[key], axis=1),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+            np.testing.assert_allclose(
+                bs_loaded["ps"],
+                np.flip(bs["ps"], axis=0),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+            # 2. orient_fields on the same model produces identical bidirectional flips & contiguous float64
+            oriented = m_ns.orient_fields(
+                {
+                    "fields": {k: data_sn_lat["fields"][k] for k in ("u", "ps")},
+                    "sigma": data_sn_lat["sigma"],
+                    "lat": data_sn_lat["lat"],
+                }
+            )
+            assert oriented["u"].dtype == np.float64 and oriented["u"].flags["C_CONTIGUOUS"]
+            assert oriented["ps"].dtype == np.float64 and oriented["ps"].flags["C_CONTIGUOUS"]
+            np.testing.assert_allclose(oriented["u"], bs_loaded["u"], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(oriented["ps"], bs_loaded["ps"], rtol=1e-12, atol=1e-12)
+
+        # 3. Missing coordinates (sigma=None, lat=None) leave arrays unflipped but contiguous float64
+        no_coord = ref.orient_fields(
+            {
+                "fields": {"u": bs["u"][:, ::-1, ::1], "ps": bs["ps"][::-1, :]},
+                "sigma": None,
+                "lat": None,
+            }
+        )
+        assert no_coord["u"].flags["C_CONTIGUOUS"] and no_coord["u"].dtype == np.float64
+        assert no_coord["ps"].flags["C_CONTIGUOUS"] and no_coord["ps"].dtype == np.float64
+        np.testing.assert_array_equal(no_coord["u"], bs["u"][:, ::-1, :])
+        np.testing.assert_array_equal(no_coord["ps"], bs["ps"][::-1, :])
 
 
 @pytest.mark.parametrize(
