@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from openlbm import DryLBM
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.mark.parametrize("truncation", [21, 42])
@@ -330,5 +337,121 @@ def test_batched_fft_nlon_and_nh_tail_cases(truncation: int, nlat: int, nlon: in
         state = rng.standard_normal(model.state_size) * 1e-4
         out = model.apply_operator(state)
         assert np.all(np.isfinite(out))
+
+
+def test_spectral_header_downstream_compile(tmp_path: Path) -> None:
+    """Verify openlbm/spectral.hpp compiles in a downstream C++20 TU without PRIVATE defs.
+
+    Guards against non-portable compiler extensions (such as bare ``__restrict__``)
+    leaking into the installed public header, including on Windows/MSVC where
+    ``__restrict__=__restrict`` is only a PRIVATE compile definition on ``openlbm``.
+    """
+    spectral_hpp = REPO_ROOT / "cpp" / "include" / "openlbm" / "spectral.hpp"
+    assert "__restrict__" not in spectral_hpp.read_text(encoding="utf-8"), (
+        "Public header cpp/include/openlbm/spectral.hpp must not expose bare __restrict__"
+    )
+
+    cmake = shutil.which("cmake")
+    assert cmake is not None, "cmake is required to run the downstream header compile test"
+
+    src_dir = tmp_path / "downstream_src"
+    build_dir = tmp_path / "downstream_build"
+    src_dir.mkdir()
+
+    (src_dir / "CMakeLists.txt").write_text(
+        "\n".join(
+            [
+                "cmake_minimum_required(VERSION 3.18)",
+                "project(openlbm_spectral_header_downstream LANGUAGES CXX)",
+                "add_library(spectral_header_downstream OBJECT",
+                "    downstream_spectral.cpp",
+                "    downstream_spectral_no_restrict_macro.cpp",
+                ")",
+                "target_compile_features(spectral_header_downstream PRIVATE cxx_std_20)",
+                "set_target_properties(spectral_header_downstream PROPERTIES",
+                "    CXX_STANDARD 20",
+                "    CXX_STANDARD_REQUIRED ON",
+                "    CXX_EXTENSIONS OFF",
+                ")",
+                'target_include_directories(spectral_header_downstream PRIVATE "${OPENLBM_INCLUDE_DIR}")',
+                "if(MSVC)",
+                "    target_compile_options(spectral_header_downstream PRIVATE /W4)",
+                'elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")',
+                "    target_compile_options(spectral_header_downstream PRIVATE -Wall -Wextra -Werror)",
+                "endif()",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Standalone downstream inclusion of openlbm/spectral.hpp without any PRIVATE defs.
+    (src_dir / "downstream_spectral.cpp").write_text(
+        r"""
+#include "openlbm/spectral.hpp"
+
+static_assert(sizeof(openlbm::SpectralTransform) > 0);
+
+void openlbm_downstream_spectral_signatures(
+    const openlbm::SpectralTransform& spec,
+    const double* in,
+    double* out
+) {
+    spec.g2s_2d(in, out);
+    spec.s2g_2d(in, out);
+    spec.grad_2d(in, out, out);
+    spec.vordiv_to_uv_2d(in, in, out, out);
+    spec.curl_div_2d(in, in, out, out);
+    spec.uv_to_vordiv_2d(in, in, out, out);
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    # 2. Explicitly clear any __restrict__ macro before including spectral.hpp so
+    # MSVC catches bare __restrict__ even if another header defines a fallback macro.
+    (src_dir / "downstream_spectral_no_restrict_macro.cpp").write_text(
+        r"""
+#include "openlbm/grid.hpp"
+#ifdef __restrict__
+#undef __restrict__
+#endif
+#include "openlbm/spectral.hpp"
+
+static_assert(sizeof(openlbm::SpectralTransform) > 0);
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    include_dir = (REPO_ROOT / "cpp" / "include").as_posix()
+    cfg = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(src_dir),
+            "-B",
+            str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DOPENLBM_INCLUDE_DIR={include_dir}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert cfg.returncode == 0, (
+        f"Downstream CMake configure failed:\nstdout:\n{cfg.stdout}\nstderr:\n{cfg.stderr}"
+    )
+
+    bld = subprocess.run(
+        [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert bld.returncode == 0, (
+        f"Downstream compile of openlbm/spectral.hpp failed without PRIVATE defs:\n"
+        f"stdout:\n{bld.stdout}\nstderr:\n{bld.stderr}"
+    )
+
 
 

@@ -142,10 +142,10 @@ private:
     // Batched Stockham auto-sort mixed radix-4 / radix-2 FFT helpers across hemisphere pairs
     template <bool Inverse, int B>
     void fft_stockham_from_s4(
-        double* __restrict__ in_re,
-        double* __restrict__ in_im,
-        double* __restrict__ alt_re,
-        double* __restrict__ alt_im,
+        double* in_re,
+        double* in_im,
+        double* alt_re,
+        double* alt_im,
         double*& out_re,
         double*& out_im
     ) const noexcept;
@@ -153,48 +153,48 @@ private:
     template <int B>
     void fft_forward_batch(
         int jh0,
-        const double* __restrict__ weights,
+        const double* weights,
         double inv_n,
-        const double* __restrict__ grid_in,
+        const double* grid_in,
         ThreadScratch& sc,
-        double* __restrict__ s_re,
-        double* __restrict__ s_im,
-        double* __restrict__ a_re,
-        double* __restrict__ a_im
+        double* s_re,
+        double* s_im,
+        double* a_re,
+        double* a_im
     ) const noexcept;
 
     void fft_forward_grid(
-        const double* __restrict__ grid_in,
-        const double* __restrict__ weights,
+        const double* grid_in,
+        const double* weights,
         double inv_n,
         ThreadScratch& sc,
-        double* __restrict__ s_re,
-        double* __restrict__ s_im,
-        double* __restrict__ a_re,
-        double* __restrict__ a_im
+        double* s_re,
+        double* s_im,
+        double* a_re,
+        double* a_im
     ) const noexcept;
 
     template <bool Scaled, int B>
     void fft_inverse_batch(
         int jh0,
-        const double* __restrict__ scale,
-        const double* __restrict__ s_re,
-        const double* __restrict__ s_im,
-        const double* __restrict__ a_re,
-        const double* __restrict__ a_im,
+        const double* scale,
+        const double* s_re,
+        const double* s_im,
+        const double* a_re,
+        const double* a_im,
         ThreadScratch& sc,
-        double* __restrict__ grid_out
+        double* grid_out
     ) const noexcept;
 
     template <bool Scaled>
     void fft_inverse_grid(
-        const double* __restrict__ scale,
-        const double* __restrict__ s_re,
-        const double* __restrict__ s_im,
-        const double* __restrict__ a_re,
-        const double* __restrict__ a_im,
+        const double* scale,
+        const double* s_re,
+        const double* s_im,
+        const double* a_re,
+        const double* a_im,
         ThreadScratch& sc,
-        double* __restrict__ grid_out
+        double* grid_out
     ) const noexcept;
 };
 
