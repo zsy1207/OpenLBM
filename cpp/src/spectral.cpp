@@ -1,8 +1,9 @@
 #include "openlbm/spectral.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
-#include <cstring>
+#include <numbers>
 #include <stdexcept>
 
 #ifdef _OPENMP
@@ -10,10 +11,6 @@
 #endif
 
 namespace openlbm {
-
-namespace {
-constexpr double kPi = 3.141592653589793238462643383279502884;
-}  // namespace
 
 void SpectralTransform::init_scratch(ThreadScratch& sc) const {
     const std::size_t m_nh = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_);
@@ -47,10 +44,10 @@ SpectralTransform::SpectralTransform(const Grid& grid)
       nlat_(grid.nlat),
       nh_(grid.nlat / 2),
       nlon_(grid.nlon) {
-    log2_nlon_ = 0;
-    for (int n = nlon_; n > 1; n >>= 1) {
-        ++log2_nlon_;
+    if (nlon_ <= 0 || !std::has_single_bit(static_cast<unsigned int>(nlon_))) {
+        throw std::invalid_argument("nlon must be a positive power of 2");
     }
+    log2_nlon_ = std::countr_zero(static_cast<unsigned int>(nlon_));
 
     // Bit-reversal and twiddle tables for radix-2 Cooley-Tukey FFT
     bitrev_.resize(static_cast<std::size_t>(nlon_));
@@ -68,7 +65,7 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     twiddle_re_.resize(static_cast<std::size_t>(half_lon));
     twiddle_im_.resize(static_cast<std::size_t>(half_lon));
     for (int k = 0; k < half_lon; ++k) {
-        const double ang = -2.0 * kPi * static_cast<double>(k) / static_cast<double>(nlon_);
+        const double ang = -2.0 * std::numbers::pi * static_cast<double>(k) / static_cast<double>(nlon_);
         twiddle_re_[static_cast<std::size_t>(k)] = std::cos(ang);
         twiddle_im_[static_cast<std::size_t>(k)] = std::sin(ang);
     }
@@ -255,10 +252,10 @@ void SpectralTransform::fft_inverse_pair(
     }
 
     if (out_n) {
-        std::memcpy(out_n, tmp_re, static_cast<std::size_t>(N) * sizeof(double));
+        std::copy_n(tmp_re, static_cast<std::size_t>(N), out_n);
     }
     if (out_s) {
-        std::memcpy(out_s, tmp_im, static_cast<std::size_t>(N) * sizeof(double));
+        std::copy_n(tmp_im, static_cast<std::size_t>(N), out_s);
     }
 }
 
@@ -392,8 +389,8 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
 
         double* __restrict__ sr = s_re + moff;
         double* __restrict__ ar = a_re + moff;
-        std::memset(sr, 0, static_cast<std::size_t>(nh) * sizeof(double));
-        std::memset(ar, 0, static_cast<std::size_t>(nh) * sizeof(double));
+        std::fill_n(sr, static_cast<std::size_t>(nh), 0.0);
+        std::fill_n(ar, static_cast<std::size_t>(nh), 0.0);
 
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
@@ -413,8 +410,8 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
         } else {
             double* __restrict__ si = s_im + moff;
             double* __restrict__ ai = a_im + moff;
-            std::memset(si, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(ai, 0, static_cast<std::size_t>(nh) * sizeof(double));
+            std::fill_n(si, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(ai, static_cast<std::size_t>(nh), 0.0);
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
 
             for (int ie = 0; ie < ne; ++ie) {
@@ -449,8 +446,8 @@ void SpectralTransform::s2g_2d(const double* __restrict__ spec_in, double* __res
     for (int jh = 0; jh < nh; ++jh) {
         const int jn = nlat_ - 1 - jh;
         const int js = jh;
-        std::memset(tr, 0, static_cast<std::size_t>(N) * sizeof(double));
-        std::memset(ti, 0, static_cast<std::size_t>(N) * sizeof(double));
+        std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
+        std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
 
         tr[br[0]] = s_re[jh] + a_re[jh];
         ti[br[0]] = s_re[jh] - a_re[jh];
@@ -527,12 +524,12 @@ void SpectralTransform::grad_2d(
 
         double* __restrict__ syr = sy_re + moff;
         double* __restrict__ ayr = ay_re + moff;
-        std::memset(syr, 0, static_cast<std::size_t>(nh) * sizeof(double));
-        std::memset(ayr, 0, static_cast<std::size_t>(nh) * sizeof(double));
+        std::fill_n(syr, static_cast<std::size_t>(nh), 0.0);
+        std::fill_n(ayr, static_cast<std::size_t>(nh), 0.0);
 
         if (m == 0) {
-            std::memset(sx_re + moff, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(ax_re + moff, 0, static_cast<std::size_t>(nh) * sizeof(double));
+            std::fill_n(sx_re + moff, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(ax_re + moff, static_cast<std::size_t>(nh), 0.0);
             for (int ie = 0; ie < ne; ++ie) {
                 const double c = f_spec[2 * ie];
                 const double* __restrict__ H = H_even_.data() + static_cast<std::size_t>(eo + ie) * nh;
@@ -554,12 +551,12 @@ void SpectralTransform::grad_2d(
             double* __restrict__ axi = ax_im + moff;
             double* __restrict__ syi = sy_im + moff;
             double* __restrict__ ayi = ay_im + moff;
-            std::memset(sxr, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(sxi, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(axr, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(axi, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(syi, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(ayi, 0, static_cast<std::size_t>(nh) * sizeof(double));
+            std::fill_n(sxr, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(sxi, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(axr, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(axi, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(syi, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(ayi, static_cast<std::size_t>(nh), 0.0);
 
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
             const double md = static_cast<double>(m);
@@ -610,8 +607,8 @@ void SpectralTransform::grad_2d(
         const double fac = inv_a_cos_nh_[static_cast<std::size_t>(jh)];
 
         if (df_dx) {
-            std::memset(tr, 0, static_cast<std::size_t>(N) * sizeof(double));
-            std::memset(ti, 0, static_cast<std::size_t>(N) * sizeof(double));
+            std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
+            std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
             for (int m = 1; m <= T_; ++m) {
                 const std::size_t off = static_cast<std::size_t>(m) * nh + jh;
                 const double xnr = fac * (sx_re[off] + ax_re[off]);
@@ -634,8 +631,8 @@ void SpectralTransform::grad_2d(
         }
 
         if (df_dy) {
-            std::memset(tr, 0, static_cast<std::size_t>(N) * sizeof(double));
-            std::memset(ti, 0, static_cast<std::size_t>(N) * sizeof(double));
+            std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
+            std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
             tr[br[0]] = fac * (sy_re[jh] + ay_re[jh]);
             ti[br[0]] = fac * (sy_re[jh] - ay_re[jh]);
             for (int m = 1; m <= T_; ++m) {
@@ -692,10 +689,10 @@ void SpectralTransform::vordiv_to_uv_2d(
         double* __restrict__ aur = au_re + moff;
         double* __restrict__ svr = sv_re + moff;
         double* __restrict__ avr = av_re + moff;
-        std::memset(sur, 0, static_cast<std::size_t>(nh) * sizeof(double));
-        std::memset(aur, 0, static_cast<std::size_t>(nh) * sizeof(double));
-        std::memset(svr, 0, static_cast<std::size_t>(nh) * sizeof(double));
-        std::memset(avr, 0, static_cast<std::size_t>(nh) * sizeof(double));
+        std::fill_n(sur, static_cast<std::size_t>(nh), 0.0);
+        std::fill_n(aur, static_cast<std::size_t>(nh), 0.0);
+        std::fill_n(svr, static_cast<std::size_t>(nh), 0.0);
+        std::fill_n(avr, static_cast<std::size_t>(nh), 0.0);
 
         if (m == 0) {
             for (int ie = 0; ie < ne; ++ie) {
@@ -727,10 +724,10 @@ void SpectralTransform::vordiv_to_uv_2d(
             double* __restrict__ aui = au_im + moff;
             double* __restrict__ svi = sv_im + moff;
             double* __restrict__ avi = av_im + moff;
-            std::memset(sui, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(aui, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(svi, 0, static_cast<std::size_t>(nh) * sizeof(double));
-            std::memset(avi, 0, static_cast<std::size_t>(nh) * sizeof(double));
+            std::fill_n(sui, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(aui, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(svi, static_cast<std::size_t>(nh), 0.0);
+            std::fill_n(avi, static_cast<std::size_t>(nh), 0.0);
 
             const int rbase = grid_.m_real_offset[static_cast<std::size_t>(m)];
             const double md = static_cast<double>(m);
@@ -802,8 +799,8 @@ void SpectralTransform::vordiv_to_uv_2d(
         const double fac = inv_a_cos_nh_[static_cast<std::size_t>(jh)];
 
         // Inverse paired FFT for u
-        std::memset(tr, 0, static_cast<std::size_t>(N) * sizeof(double));
-        std::memset(ti, 0, static_cast<std::size_t>(N) * sizeof(double));
+        std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
+        std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
         tr[br[0]] = fac * (su_re[jh] + au_re[jh]);
         ti[br[0]] = fac * (su_re[jh] - au_re[jh]);
         for (int m = 1; m <= T_; ++m) {
@@ -827,8 +824,8 @@ void SpectralTransform::vordiv_to_uv_2d(
         );
 
         // Inverse paired FFT for v
-        std::memset(tr, 0, static_cast<std::size_t>(N) * sizeof(double));
-        std::memset(ti, 0, static_cast<std::size_t>(N) * sizeof(double));
+        std::fill_n(tr, static_cast<std::size_t>(N), 0.0);
+        std::fill_n(ti, static_cast<std::size_t>(N), 0.0);
         tr[br[0]] = fac * (sv_re[jh] + av_re[jh]);
         ti[br[0]] = fac * (sv_re[jh] - av_re[jh]);
         for (int m = 1; m <= T_; ++m) {
