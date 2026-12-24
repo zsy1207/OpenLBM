@@ -7,7 +7,7 @@ import ctypes.util
 import os
 from enum import IntEnum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 
 class SolverType(IntEnum):
@@ -110,7 +110,52 @@ class OpenLBMLib:
         path = Path(lib_path) if lib_path is not None else find_library()
         self.path = path
         self.lib = ctypes.CDLL(str(path))
+        self._set_precond_max_bytes: Any = None
+        self._get_precond_max_bytes: Any = None
         self._bind()
+
+    def _bind_optional(self, name: str, argtypes: list[Any], restype: Any) -> Any:
+        fn = getattr(self.lib, name, None)
+        if fn is None:
+            return None
+        fn.argtypes = argtypes
+        fn.restype = restype
+        return fn
+
+    def set_precond_max_bytes(self, handle: int, max_bytes: int) -> int:
+        """Lazily bind and call ``openlbm_set_precond_max_bytes``."""
+        fn = self._set_precond_max_bytes
+        if fn is None:
+            fn = self._bind_optional(
+                "openlbm_set_precond_max_bytes",
+                [ctypes.c_void_p, ctypes.c_size_t],
+                ctypes.c_int,
+            )
+            if fn is None:
+                raise RuntimeError(
+                    f"Loaded OpenLBM native library ({self.path}) does not export "
+                    "'openlbm_set_precond_max_bytes'; rebuild or upgrade libopenlbm.so "
+                    "to configure precond_max_bytes."
+                )
+            self._set_precond_max_bytes = fn
+        return int(fn(handle, max_bytes))
+
+    def get_precond_max_bytes(self, handle: int) -> int:
+        """Lazily bind and call ``openlbm_get_precond_max_bytes``."""
+        fn = self._get_precond_max_bytes
+        if fn is None:
+            fn = self._bind_optional(
+                "openlbm_get_precond_max_bytes",
+                [ctypes.c_void_p],
+                ctypes.c_size_t,
+            )
+            if fn is None:
+                raise RuntimeError(
+                    f"Loaded OpenLBM native library ({self.path}) does not export "
+                    "'openlbm_get_precond_max_bytes'; rebuild or upgrade libopenlbm.so."
+                )
+            self._get_precond_max_bytes = fn
+        return int(fn(handle))
 
     def _bind(self) -> None:
         lib = self.lib
@@ -141,12 +186,6 @@ class OpenLBMLib:
 
         lib.openlbm_memory_bytes.argtypes = [c_vp]
         lib.openlbm_memory_bytes.restype = c_sz
-
-        lib.openlbm_set_precond_max_bytes.argtypes = [c_vp, c_sz]
-        lib.openlbm_set_precond_max_bytes.restype = c_i
-
-        lib.openlbm_get_precond_max_bytes.argtypes = [c_vp]
-        lib.openlbm_get_precond_max_bytes.restype = c_sz
 
         # Dimension & grid queries
         for fn in (

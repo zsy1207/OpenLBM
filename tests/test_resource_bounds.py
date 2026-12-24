@@ -14,8 +14,9 @@ import numpy as np
 import pytest
 
 from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
-from openlbm.core import OpenLBMConfig
+from openlbm.core import OpenLBMConfig, OpenLBMLib, get_lib
 from openlbm.io import _EccodesLib
+from openlbm.model import MAX_NLEV, MAX_TRUNCATION
 
 
 def _create_compressed_bomb_nc(path: Path, shape: tuple[int, ...] = (64, 1024, 2048)) -> Path:
@@ -300,9 +301,9 @@ def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert ctypes.sizeof(OpenLBMConfig) == 128
 
-    # Passing precond_max_bytes through DryLBM uses openlbm_set_precond_max_bytes
+    # Passing precond_max_bytes through DryLBM uses lazily bound openlbm_set_precond_max_bytes
     with DryLBM(truncation=21, nlev=10, num_threads=1, precond_max_bytes=1_000_000) as m:
-        assert m._lib.openlbm_get_precond_max_bytes(m._handle) == 1_000_000
+        assert m._core.get_precond_max_bytes(m._handle) == 1_000_000
 
         # Non-resting basic state respects the tight budget and can be updated dynamically
         u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
@@ -310,17 +311,76 @@ def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
         mem_tight = m.memory_bytes
 
         # Resetting to 0 restores the 256 MiB default and rebuilds the preconditioner
-        assert m._lib.openlbm_set_precond_max_bytes(m._handle, 0) == 0
-        assert m._lib.openlbm_get_precond_max_bytes(m._handle) == (256 << 20)
+        assert m._core.set_precond_max_bytes(m._handle, 0) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == (256 << 20)
         mem_default = m.memory_bytes
         assert mem_default > mem_tight
 
         # Shrinking back down releases preconditioner memory
-        assert m._lib.openlbm_set_precond_max_bytes(m._handle, 1_000_000) == 0
+        assert m._core.set_precond_max_bytes(m._handle, 1_000_000) == 0
         assert m.memory_bytes <= mem_tight + 4096
 
     with pytest.raises(ValueError, match="precond_max_bytes must be a positive integer"):
         DryLBM(truncation=21, nlev=10, precond_max_bytes=0)
+
+
+def test_v010_native_library_lazy_precond_binding() -> None:
+    """Verify Python wrapper works with a v0.1.0 native lib lacking precond_max_bytes symbols."""
+    real_core = get_lib()
+    real_cdll = ctypes.CDLL(str(real_core.path))
+    destroyed_handles: list[int] = []
+
+    class _V010CDLLProxy:
+        """Proxy around a real CDLL that hides post-v0.1.0 precond_max_bytes symbols."""
+
+        def __getattr__(self, name: str):
+            if name in ("openlbm_set_precond_max_bytes", "openlbm_get_precond_max_bytes"):
+                raise AttributeError(f"undefined symbol: {name}")
+            if name == "openlbm_destroy":
+                real_destroy = getattr(real_cdll, name)
+                real_destroy.argtypes = [ctypes.c_void_p]
+                real_destroy.restype = None
+
+                def _tracked_destroy(handle):
+                    destroyed_handles.append(int(handle))
+                    return real_destroy(ctypes.c_void_p(handle))
+
+                return _tracked_destroy
+            return getattr(real_cdll, name)
+
+    with mock.patch("openlbm.core.ctypes.CDLL", return_value=_V010CDLLProxy()):
+        v010_core = OpenLBMLib(real_core.path)
+
+    with mock.patch("openlbm.model.get_lib", return_value=v010_core):
+        # Default construction (no custom budget) succeeds cleanly against v0.1.0 library
+        with DryLBM(truncation=10, nlev=5, num_threads=1) as m:
+            assert m.truncation == 10
+            assert m.nlev == 5
+
+        # Requesting a custom precond_max_bytes fails with a clear RuntimeError and cleans up handle
+        destroyed_before = len(destroyed_handles)
+        with pytest.raises(RuntimeError, match="openlbm_set_precond_max_bytes"):
+            DryLBM(truncation=10, nlev=5, num_threads=1, precond_max_bytes=1_000_000)
+        assert len(destroyed_handles) == destroyed_before + 1
+
+
+def test_openlbm_create_preflight_nlev_boundary_before_profile_copy() -> None:
+    """Small boundary-only test: openlbm_create rejects nlev=MAX_NLEV+1 before copying profiles."""
+    lib = get_lib().lib
+    one_elem = np.array([0.5], dtype=np.float64)
+    ptr = one_elem.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 1, MAX_NLEV + 1)
+    cfg.sigma = ptr
+    cfg.rayleigh_vor = ptr
+    cfg.rayleigh_div = ptr
+    cfg.newtonian_T = ptr
+    assert not lib.openlbm_create(ctypes.byref(cfg))
+
+    cfg_t = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_t), MAX_TRUNCATION + 1, 1)
+    assert not lib.openlbm_create(ctypes.byref(cfg_t))
 
 
 def test_thread_count_clamped_for_excessive_num_threads() -> None:
@@ -336,9 +396,14 @@ def test_thread_count_clamped_for_excessive_num_threads() -> None:
         f"(single-thread baseline: {mem_1 / (1024**2):.2f} MiB)"
     )
 
-    # Negative num_threads rejected
-    with pytest.raises(RuntimeError):
+    # Negative num_threads rejected by Python validation and C ABI
+    with pytest.raises(ValueError, match="num_threads"):
         DryLBM(truncation=21, nlev=20, num_threads=-1)
+    lib = get_lib().lib
+    cfg_neg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_neg), 21, 20)
+    cfg_neg.num_threads = -1
+    assert not lib.openlbm_create(ctypes.byref(cfg_neg))
 
 
 def test_cli_info_clamps_extreme_threads() -> None:
@@ -361,10 +426,10 @@ def test_cli_info_clamps_extreme_threads() -> None:
 
 
 def test_grid_dimension_upper_bounds_and_highres_basic_state(tmp_path: Path) -> None:
-    # C++ Grid::create rejects absurd truncation / nlev
-    with pytest.raises(RuntimeError):
+    # Python & C++ preflight reject truncation / nlev above MAX_TRUNCATION / MAX_NLEV
+    with pytest.raises(ValueError, match="truncation"):
         DryLBM(truncation=1000, nlev=20)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ValueError, match="nlev"):
         DryLBM(truncation=21, nlev=1000)
 
     # High-resolution basic-state file (nlat=256, nlon=512, nlev=20 -> auto T=170)
