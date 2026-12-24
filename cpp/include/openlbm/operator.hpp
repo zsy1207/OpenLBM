@@ -3,8 +3,10 @@
 
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
+#include "openlbm/export.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
@@ -23,42 +25,42 @@ namespace openlbm {
  */
 class LinearOperator {
 public:
-    LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
+    OPENLBM_API LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
 
     /**
      * Bind a basic state and precompute linear gravity-wave matrices and
      * Coriolis-coupled block-tridiagonal spectral preconditioner LU factorizations.
      * The BasicState must remain alive while this operator is used.
      */
-    void set_basic_state(const BasicState& bs);
+    OPENLBM_API void set_basic_state(const BasicState& bs);
 
     /** Apply L(x) -> y (raw spectral state pointers, length grid.state_size). */
-    void apply(const double* x, double* y) const;
+    OPENLBM_API void apply(const double* x, double* y) const;
 
     /** Apply L(x) -> y (State wrapper). */
-    void apply(const State& x, State& y) const;
+    OPENLBM_API void apply(const State& x, State& y) const;
 
     /** Apply L(x) + f -> y (State wrapper). */
-    void apply_with_forcing(const State& x, const State& f, State& y) const;
+    OPENLBM_API void apply_with_forcing(const State& x, const State& f, State& y) const;
 
     /**
      * Apply exact Coriolis-coupled block-tridiagonal spectral preconditioner z = M^{-1} r
      * for the matrix-free Krylov steady solver (L(x) = -f).
      */
-    void apply_preconditioner(const double* r, double* z) const;
-    void apply_preconditioner(const State& r, State& z) const;
+    OPENLBM_API void apply_preconditioner(const double* r, double* z) const;
+    OPENLBM_API void apply_preconditioner(const State& r, State& z) const;
 
     /**
      * Apply only the horizontally-uniform linear gravity-wave + damping
      * reference operator L0(x) -> y (used by IMEX semi-implicit time stepping).
      */
-    void apply_linear_gw(const double* x, double* y) const;
+    OPENLBM_API void apply_linear_gw(const double* x, double* y) const;
 
     /**
      * Solve (I - alpha * L0) x_out = rhs directly per spectral wavenumber
      * (used by IMEX Crank-Nicolson semi-implicit time integration).
      */
-    void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
+    OPENLBM_API void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
     /**
      * Precomputed scalar (temperature) hyper-diffusion rate [s^-1] for total
@@ -83,7 +85,7 @@ public:
     const BasicState* basic_state() const noexcept { return bs_; }
 
     /** Approximate heap memory footprint in bytes. */
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 
 private:
     using cdouble = std::complex<double>;
@@ -157,12 +159,43 @@ private:
     std::vector<cfloat> schur_lu_;
     std::vector<int> schur_piv_;
 
-    // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec)
+    // Preallocated scratch workspace for general 3D apply() (zero heap allocations per matvec).
     static constexpr int kApplyTile = 64;
+
+    // Aligns data() to a 64-byte cache line plus a caller-supplied relative offset.
+    // Note: because each PaddedBuffer owns an independently allocated std::vector, relative
+    // stagger offsets are best-effort and do not guarantee cross-array L1d cache-set separation;
+    // inter-level 4 KiB aliasing within each 3D buffer is eliminated by level_stride.
+    struct PaddedBuffer {
+        std::vector<double> storage;
+        std::size_t offset = 0;
+
+        void allocate(std::size_t n_elems, std::size_t stagger_doubles) {
+            storage.assign(n_elems + stagger_doubles + 8, 0.0);
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(storage.data());
+            const std::size_t misalign_bytes = addr & 63u;
+            const std::size_t align_doubles =
+                (misalign_bytes == 0) ? 0 : ((64u - misalign_bytes) / sizeof(double));
+            offset = align_doubles + stagger_doubles;
+        }
+
+        double* data() noexcept { return storage.data() + offset; }
+        const double* data() const noexcept { return storage.data() + offset; }
+        std::size_t capacity_bytes() const noexcept {
+            return storage.capacity() * sizeof(double);
+        }
+    };
     struct ApplyWorkspace {
-        std::vector<double> u_p, v_p, vor_p, div_p, T_p;
+        std::size_t level_stride = 0;
+        PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        std::vector<double> Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        PaddedBuffer Fu, Fv, KE_p, T_flux_x, T_flux_y, T_src;
+        // Cached padded 3D basic-state buffers (re-packed on set_basic_state()).
+        // Adds (8 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
+        // non-rest working set (e.g. +712,288 B at T21L5, +2,727,520 B at T42L5), all
+        // accounted for in LinearOperator::memory_bytes().
+        PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
+        PaddedBuffer bs_T, bs_T_anom, bs_omega_over_p, bs_sigdot_half_tb;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
@@ -174,6 +207,7 @@ private:
     mutable ApplyWorkspace ws_;
 
     void ensure_apply_workspace(int nthreads) const;
+    void pack_basic_state();
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
