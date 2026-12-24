@@ -79,7 +79,7 @@ def test_steady_solver_residual_rest_basic_state(solver: SolverType) -> None:
 
 
 @pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
-@pytest.mark.parametrize("amplitude", [1e-200, 1e180])
+@pytest.mark.parametrize("amplitude", [1e-310, 1e-200, 1.6e-162, 1e180])
 def test_extreme_finite_forcing_norm(solver: SolverType, amplitude: float) -> None:
     """Squaring the forcing under/overflows, but the solution is representable."""
     with DryLBM(3, 2, newtonian_T=np.full(2, 1e-5)) as m:
