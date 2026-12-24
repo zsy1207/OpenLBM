@@ -53,15 +53,19 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: build
-          key: ${{ runner.os }}-cmake-${{ hashFiles('CMakeLists.txt', 'cpp/**') }}
+          key: ${{ runner.os }}-cmake-${{ hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp') }}
           restore-keys: |
             ${{ runner.os }}-cmake-
 
-      - name: Configure and build C++ shared library with CMake
+      - name: Configure and build C++ libraries and tests with CMake
         shell: bash
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release --parallel
+
+      - name: Run C++ unit and API tests with CTest
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Install editable package and test extras
         run: python -m pip install -e ".[dev,xarray,grib]"
@@ -74,7 +78,9 @@ jobs:
 
       - name: Run test suite
         shell: bash
-        run: python -m pytest tests/
+        env:
+          OPENLBM_REQUIRE_ECCODES: "1"
+        run: python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
   build-wheels:
     name: Build and smoke-test wheels and sdist (${{ matrix.os }})
@@ -104,74 +110,25 @@ jobs:
 
       - name: Smoke-test cibuildwheel artifact in clean virtual environment outside repository
         shell: bash
-        run: |
-          python - <<'PY'
-          import os
-          import subprocess
-          import sys
-          import tempfile
-          import zipfile
-          from pathlib import Path
-
-          wheels = sorted((Path.cwd() / "wheelhouse").glob("openlbm-*-py3-none-*.whl"))
-          assert len(wheels) == 1, f"Expected 1 py3-none wheel in wheelhouse/, found {wheels}"
-          wheel = wheels[0]
-          expected_lib = "openlbm/openlbm.dll" if sys.platform == "win32" else "openlbm/libopenlbm.so"
-          with zipfile.ZipFile(wheel) as zf:
-              names = zf.namelist()
-          assert expected_lib in names, f"Missing {expected_lib} in {wheel}: {names}"
-
-          smoke_code = (
-              "import numpy as np, openlbm\n"
-              "with openlbm.DryLBM(truncation=7, nlev=5) as m:\n"
-              "    assert m.version == openlbm.__version__, (m.version, openlbm.__version__)\n"
-              "    q = np.zeros((m.nlev, m.nlat, m.nlon))\n"
-              "    q[2] = 1e-5 * np.exp(-0.5 * (m.lat[:, None] / 15.0) ** 2)\n"
-              "    res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)\n"
-              "    assert res['info'].converged\n"
-              "    print('Wheel smoke test passed:', openlbm.__version__, m.version)\n"
-          )
-
-          with tempfile.TemporaryDirectory() as tmp:
-              tmp_dir = Path(tmp)
-              venv_dir = tmp_dir / "venv"
-              subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-              bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
-              venv_python = bin_dir / ("python.exe" if sys.platform == "win32" else "python")
-              venv_cli = bin_dir / ("openlbm.exe" if sys.platform == "win32" else "openlbm")
-
-              env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-              subprocess.run([str(venv_python), "-m", "pip", "install", "--upgrade", "pip"], check=True, env=env)
-              subprocess.run([str(venv_python), "-m", "pip", "install", str(wheel)], check=True, env=env)
-              subprocess.run(
-                  [str(venv_python), "-c", smoke_code],
-                  cwd=tmp_dir,
-                  check=True,
-                  env=env,
-              )
-              subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
-              subprocess.run([str(venv_cli), "info", "-T", "7", "-L", "5"], cwd=tmp_dir, check=True, env=env)
-          PY
+        run: python .github/scripts/smoke_test_wheel.py --wheel-dir wheelhouse --label "Wheel" --check-delvewheel
 
       - name: Build sdist and verify sdist-to-wheel installation outside repository
         shell: bash
         run: |
           python -m pip install --upgrade build
           python - <<'PY'
-          import os
           import subprocess
           import sys
           import tarfile
           import tempfile
-          import zipfile
           from pathlib import Path
 
           repo_root = Path.cwd()
+          smoke_script = repo_root / ".github" / "scripts" / "smoke_test_wheel.py"
           with tempfile.TemporaryDirectory() as tmp:
               tmp_dir = Path(tmp)
               dist_dir = tmp_dir / "dist"
               wheel_dir = tmp_dir / "sdist-wheelhouse"
-              venv_dir = tmp_dir / "venv"
 
               subprocess.run(
                   [sys.executable, "-m", "build", "--sdist", "--outdir", str(dist_dir), str(repo_root)],
@@ -193,41 +150,18 @@ jobs:
                   cwd=tmp_dir,
                   check=True,
               )
-              wheels = sorted(wheel_dir.glob("openlbm-*-py3-none-*.whl"))
-              assert len(wheels) == 1, f"Expected 1 py3-none wheel built from sdist, found {wheels}"
-              wheel = wheels[0]
-              expected_lib = "openlbm/openlbm.dll" if sys.platform == "win32" else "openlbm/libopenlbm.so"
-              with zipfile.ZipFile(wheel) as zf:
-                  wheel_names = zf.namelist()
-              assert expected_lib in wheel_names, f"Missing {expected_lib} in {wheel}: {wheel_names}"
-
-              smoke_code = (
-                  "import numpy as np, openlbm\n"
-                  "with openlbm.DryLBM(truncation=7, nlev=5) as m:\n"
-                  "    assert m.version == openlbm.__version__, (m.version, openlbm.__version__)\n"
-                  "    q = np.zeros((m.nlev, m.nlat, m.nlon))\n"
-                  "    q[2] = 1e-5 * np.exp(-0.5 * (m.lat[:, None] / 15.0) ** 2)\n"
-                  "    res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)\n"
-                  "    assert res['info'].converged\n"
-                  "    print('Sdist-to-wheel smoke test passed:', openlbm.__version__, m.version)\n"
-              )
-
-              subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-              bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
-              venv_python = bin_dir / ("python.exe" if sys.platform == "win32" else "python")
-              venv_cli = bin_dir / ("openlbm.exe" if sys.platform == "win32" else "openlbm")
-
-              env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-              subprocess.run([str(venv_python), "-m", "pip", "install", "--upgrade", "pip"], check=True, env=env)
-              subprocess.run([str(venv_python), "-m", "pip", "install", str(wheel)], check=True, env=env)
               subprocess.run(
-                  [str(venv_python), "-c", smoke_code],
+                  [
+                      sys.executable,
+                      str(smoke_script),
+                      "--wheel-dir",
+                      str(wheel_dir),
+                      "--label",
+                      "Sdist-to-wheel",
+                  ],
                   cwd=tmp_dir,
                   check=True,
-                  env=env,
               )
-              subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
-              subprocess.run([str(venv_cli), "info", "-T", "7", "-L", "5"], cwd=tmp_dir, check=True, env=env)
           PY
 
       - name: Upload built wheels

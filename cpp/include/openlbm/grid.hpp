@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <vector>
 
+#include "openlbm/export.hpp"
+
 #if defined(_MSC_VER) && !defined(__restrict__)
 #define __restrict__ __restrict
 #endif
@@ -28,12 +30,12 @@ struct ValidatedGridDimensions {
 };
 
 // Checked 64-bit multiplication helpers. Throw std::invalid_argument on overflow.
-std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* context);
-int checked_mul_int(std::size_t a, std::size_t b, const char* context);
+OPENLBM_API std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* context);
+OPENLBM_API int checked_mul_int(std::size_t a, std::size_t b, const char* context);
 
 // Validate grid dimensions against upper bounds and checked 32-bit/64-bit products.
 // Throws std::invalid_argument on invalid or overflowing dimensions.
-ValidatedGridDimensions validate_grid_dimensions(
+OPENLBM_API ValidatedGridDimensions validate_grid_dimensions(
     int truncation,
     int nlat_in,
     int nlon_in,
@@ -44,6 +46,10 @@ ValidatedGridDimensions validate_grid_dimensions(
  * Horizontal Gaussian grid, triangular spectral truncation indexing,
  * and energy-conserving vertical sigma-coordinate discretization
  * (Simmons & Burridge 1981).
+ *
+ * Note: The C++ struct layout of Grid is not ABI-stable across releases;
+ * downstream C++ consumers must recompile against matching headers when
+ * upgrading libopenlbm (or link against the opaque C ABI in c_api.hpp).
  */
 struct Grid {
     // Horizontal dimensions
@@ -70,7 +76,6 @@ struct Grid {
     std::vector<double> mu;          // sin(lat)
     std::vector<double> weights;     // Gauss-Legendre weights, sum = 2.0
     std::vector<double> coslat;      // cos(lat) = sqrt(1 - mu^2)
-    std::vector<double> inv_cos2;    // 1 / (1 - mu^2)
     std::vector<double> lat_rad;     // latitude [rad]
     std::vector<double> lat_deg;     // latitude [deg]
     std::vector<double> coriolis;    // f = 2 * omega * mu [s^-1]
@@ -81,8 +86,6 @@ struct Grid {
     bool sigma_descending = true;    // true if sigma[0] > sigma[nlev-1] (surface-to-top)
     std::vector<double> sigma;       // full-level sigma values, length nlev
     std::vector<int> top_to_bot;     // maps canonical top(0)..bottom(K-1) -> user index k
-    std::vector<int> bot_to_top;     // maps canonical bottom(0)..top(K-1) -> user index k
-    std::vector<int> user_to_tb;     // inverse of top_to_bot: user k -> top-to-bottom p
 
     // Canonical top-to-bottom (p = 0..nlev-1, sigma increasing from 0 to 1) arrays:
     std::vector<double> sigma_tb;       // length nlev, strictly increasing
@@ -111,8 +114,6 @@ struct Grid {
     //   m >= 1: real index = m_real_offset[m] + 2 * (n - m)  (Re, Im consecutive)
     std::vector<int> m_complex_offset;  // length T + 2
     std::vector<int> m_real_offset;     // length T + 2
-    std::vector<int> mode_m;            // length ncomplex
-    std::vector<int> mode_n;            // length ncomplex
 
     // Spectral Laplacian eigenvalues and inverse eigenvalues (length T + 1, indexed by n)
     std::vector<double> lap;         // -n*(n+1) / a^2
@@ -126,7 +127,7 @@ struct Grid {
     std::vector<double> eps_table;      // precomputed eps(m, n)
 
     // Construct and validate grid. Throws std::invalid_argument on bad inputs.
-    static Grid create(
+    OPENLBM_API static Grid create(
         int truncation,
         int nlat_in,
         int nlon_in,
@@ -158,14 +159,14 @@ struct Grid {
     inline int temp_offset(int k) const noexcept { return (2 * nlev + k) * nmodes; }
     inline int pi_offset() const noexcept { return 3 * nlev * nmodes; }
 
-    std::size_t memory_bytes() const noexcept;
+    OPENLBM_API std::size_t memory_bytes() const noexcept;
 };
 
 // Standard L20 sigma profile (surface to top) and smooth fallback for arbitrary nlev
-std::vector<double> default_sigma_levels(int nlev);
+OPENLBM_API std::vector<double> default_sigma_levels(int nlev);
 
 // Standard atmosphere temperature profile T0(sigma) [K]
-std::vector<double> default_temperature_profile(const std::vector<double>& sigma);
+OPENLBM_API std::vector<double> default_temperature_profile(const std::vector<double>& sigma);
 
 }  // namespace openlbm
 
