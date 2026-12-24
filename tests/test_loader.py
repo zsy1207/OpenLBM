@@ -389,3 +389,24 @@ def test_openlbmlib_linux_does_not_call_add_dll_directory(
     assert wrapper.path == so_path
     assert wrapper.lib is fake_cdll
     add_mock.assert_not_called()
+
+
+def test_pyproject_configures_windows_delvewheel_repair() -> None:
+    pyproject_path = REPO_ROOT / "pyproject.toml"
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        config = tomllib.loads(text)
+    except ModuleNotFoundError:
+        pytest.skip("tomllib requires Python 3.11+")
+
+    cibw = config["tool"]["cibuildwheel"]
+    win = cibw["windows"]
+    assert "delvewheel" in win["before-build"]
+    repair_cmd = win["repair-wheel-command"]
+    assert "delvewheel repair" in repair_cmd
+    assert "--analyze-existing" in repair_cmd
+    assert "{dest_dir}" in repair_cmd
+    assert "{wheel}" in repair_cmd
+

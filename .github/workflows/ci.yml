@@ -107,6 +107,7 @@ jobs:
         run: |
           python - <<'PY'
           import os
+          import re
           import subprocess
           import sys
           import tempfile
@@ -119,7 +120,25 @@ jobs:
           expected_lib = "openlbm/openlbm.dll" if sys.platform == "win32" else "openlbm/libopenlbm.so"
           with zipfile.ZipFile(wheel) as zf:
               names = zf.namelist()
+              init_source = (
+                  zf.read("openlbm/__init__.py").decode("utf-8")
+                  if "openlbm/__init__.py" in names
+                  else ""
+              )
           assert expected_lib in names, f"Missing {expected_lib} in {wheel}: {names}"
+          if sys.platform == "win32":
+              bundled_vcomp = [
+                  name
+                  for name in names
+                  if name.startswith("openlbm.libs/")
+                  and re.fullmatch(r"vcomp140-[0-9a-f]+\.dll", Path(name).name.lower())
+              ]
+              assert bundled_vcomp, (
+                  f"Missing bundled name-mangled vcomp140-*.dll in openlbm.libs/ of {wheel}: {names}"
+              )
+              assert "# start delvewheel patch" in init_source, (
+                  f"Missing delvewheel DLL loader patch in openlbm/__init__.py of {wheel}"
+              )
 
           smoke_code = (
               "import numpy as np, openlbm\n"
