@@ -65,7 +65,7 @@ set(_openlbm_target_is_x86_64 FALSE)
 set(_openlbm_compiler_supports_avx2 FALSE)
 if(_openlbm_can_probe_avx2)
     check_cxx_source_compiles("
-        #if !(defined(__x86_64__) || defined(_M_X64)) || defined(__aarch64__) || defined(_M_ARM64) || defined(__i386__) || defined(_M_IX86)
+        #if !(defined(__x86_64__) || defined(_M_X64)) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__i386__) || defined(_M_IX86)
         #error \"Target is not 64-bit x86-64\"
         #endif
         int main() { return 0; }

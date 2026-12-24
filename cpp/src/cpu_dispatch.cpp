@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
 #  if defined(_MSC_VER)
 #    include <intrin.h>
 #  elif defined(__GNUC__) || defined(__clang__)
@@ -70,7 +70,7 @@ bool supports_avx2_fma_from_cpuid(
     return true;
 }
 
-#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
 
 namespace {
 
@@ -197,6 +197,6 @@ bool use_avx2_fma() noexcept {
     return enabled;
 }
 
-#endif  // defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+#endif  // defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
 
 }  // namespace openlbm::detail

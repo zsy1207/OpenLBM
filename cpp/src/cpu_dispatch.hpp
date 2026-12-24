@@ -34,7 +34,7 @@ OPENLBM_INTERNAL bool supports_avx2_fma_from_cpuid(
     bool require_msvc_avx2_extras
 ) noexcept;
 
-#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
 // Returns true if the host CPU and OS support the active compiler's AVX2+FMA ISA
 // (verified once per process via CPUID + XGETBV) and OPENLBM_DISABLE_AVX2 is not set.
 OPENLBM_INTERNAL bool use_avx2_fma() noexcept;

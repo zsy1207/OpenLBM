@@ -80,7 +80,20 @@ def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(a - b) / denom)
 
 
-def _host_has_avx2_fma() -> bool:
+def _is_truthy_env(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def _host_has_avx2_fma() -> bool | None:
+    """Return True/False when host AVX2+FMA capability is independently known, else None."""
     if platform.machine().lower() not in ("x86_64", "amd64"):
         return False
     cpuinfo = Path("/proc/cpuinfo")
@@ -90,7 +103,42 @@ def _host_has_avx2_fma() -> bool:
             if line.lower().startswith("flags"):
                 flags = set(line.split(":", 1)[1].split())
                 return "avx2" in flags and "fma" in flags and "avx" in flags
-    return False
+    return None
+
+
+def _runtime_dispatch_expected() -> bool:
+    """Return True when the loaded OpenLBM build is configured with runtime AVX2 dispatch."""
+    explicit = _is_truthy_env("OPENLBM_REQUIRE_RUNTIME_DISPATCH")
+    if explicit is not None:
+        return explicit
+
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+
+    try:
+        import openlbm
+
+        lib_path = Path(openlbm.find_library()).resolve()
+        for candidate in (lib_path.parent / "CMakeCache.txt", lib_path.parent.parent / "CMakeCache.txt"):
+            if candidate.is_file():
+                cache: dict[str, str] = {}
+                for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith(("#", "//")) or "=" not in line:
+                        continue
+                    key_type, val = line.split("=", 1)
+                    key = key_type.split(":", 1)[0]
+                    cache[key] = val.strip()
+                if "OPENLBM_RUNTIME_DISPATCH" in cache:
+                    return (
+                        cache.get("OPENLBM_RUNTIME_DISPATCH", "").upper() == "ON"
+                        and cache.get("OPENLBM_NATIVE_ARCH", "").upper() != "ON"
+                        and cache.get("OPENLBM_TARGET_IS_X86_64") == "1"
+                        and cache.get("OPENLBM_COMPILER_SUPPORTS_AVX2_FMA") == "1"
+                    )
+    except Exception:
+        pass
+
+    return True
 
 
 def _extract_dispatch_trace(stderr: str) -> str | None:
@@ -151,11 +199,20 @@ def test_runtime_dispatch_avx2_vs_baseline_equivalence(tmp_path: Path) -> None:
         tmp_path, "baseline", disable_avx2="1", omp_threads=2, run_solve=True, trace=True
     )
 
-    # When runtime dispatch is compiled in on an AVX2+FMA host, prove auto-selection
-    # actually picks AVX2 rather than silently falling back to baseline.
+    # Require the dispatch trace whenever runtime dispatch is configured enabled so
+    # silent fallback or accidentally disabled dispatch cannot pass undetected.
+    if _runtime_dispatch_expected():
+        assert default_backend in ("avx2", "baseline"), (
+            f"Expected dispatch trace when runtime dispatch is enabled, got {default_backend!r}"
+        )
+        assert baseline_backend == "baseline"
+
     if default_backend is not None:
-        if _host_has_avx2_fma():
+        host_avx2 = _host_has_avx2_fma()
+        if host_avx2 is True:
             assert default_backend == "avx2"
+        elif host_avx2 is False:
+            assert default_backend == "baseline"
         assert baseline_backend == "baseline"
 
     assert _rel_l2(default_res["y_apply"], baseline_res["y_apply"]) < 1e-13
@@ -178,37 +235,64 @@ def test_runtime_dispatch_thread_determinism(tmp_path: Path, disable_avx2: str |
 
 
 @pytest.mark.parametrize(
-    ("env_val", "expected_backend"),
+    ("env_val", "expect_disable"),
     [
-        ("0", "avx2"),
-        ("1", "baseline"),
-        ("true", "baseline"),
-        ("YES", "baseline"),
+        ("0", False),
+        ("1", True),
+        ("true", True),
+        ("YES", True),
     ],
 )
 def test_runtime_dispatch_env_override_values(
-    tmp_path: Path, env_val: str, expected_backend: str
+    tmp_path: Path, env_val: str, expect_disable: bool
 ) -> None:
-    """OPENLBM_DISABLE_AVX2 accepts 0/1/true/yes and selects the expected backend."""
-    ref, _ = _run_worker(tmp_path, "ref", disable_avx2="1", omp_threads=1, run_solve=False)
+    """OPENLBM_DISABLE_AVX2 accepts 0/1/true/yes; 0 matches default and truthy values force baseline."""
+    default_res, default_backend = _run_worker(
+        tmp_path, "default", disable_avx2=None, omp_threads=1, run_solve=False, trace=True
+    )
     got, backend = _run_worker(
         tmp_path, f"env_{env_val}", disable_avx2=env_val, omp_threads=1, run_solve=False, trace=True
     )
-    if backend is not None:
-        if expected_backend == "avx2" and not _host_has_avx2_fma():
+
+    if _runtime_dispatch_expected():
+        assert default_backend in ("avx2", "baseline"), (
+            f"Expected default dispatch trace when runtime dispatch is enabled, got {default_backend!r}"
+        )
+        assert backend in ("avx2", "baseline"), (
+            f"Expected dispatch trace for OPENLBM_DISABLE_AVX2={env_val!r}, got {backend!r}"
+        )
+
+    if default_backend is not None or backend is not None:
+        if expect_disable:
             assert backend == "baseline"
         else:
-            assert backend == expected_backend
-    assert _rel_l2(got["y_apply"], ref["y_apply"]) < 1e-13
+            assert backend == default_backend
+
+    assert _rel_l2(got["y_apply"], default_res["y_apply"]) < 1e-13
 
 
-@pytest.mark.parametrize("qemu_cpu", ["Nehalem", "SandyBridge"])
-def test_runtime_dispatch_masked_no_avx2_cpu_execution(tmp_path: Path, qemu_cpu: str) -> None:
-    """Execute the default library on real masked no-AVX (Nehalem) and AVX1-only (SandyBridge) CPUs via qemu-x86_64."""
+@pytest.mark.parametrize(
+    ("qemu_cpu", "expected_backend"),
+    [
+        ("Nehalem", "baseline"),
+        ("SandyBridge", "baseline"),
+        ("Haswell", "avx2"),
+    ],
+)
+def test_runtime_dispatch_masked_cpu_execution(
+    tmp_path: Path, qemu_cpu: str, expected_backend: str
+) -> None:
+    """Execute the default library (no disable env) on masked no-AVX, AVX1-only, and AVX2+FMA CPUs via qemu-x86_64."""
     if sys.platform != "linux" or platform.machine().lower() != "x86_64":
         pytest.skip("qemu-x86_64 masked CPU test requires Linux x86-64")
     if shutil.which("qemu-x86_64") is None:
+        if _is_truthy_env("OPENLBM_REQUIRE_QEMU_DISPATCH") is True:
+            pytest.fail("qemu-x86_64 not found (required because OPENLBM_REQUIRE_QEMU_DISPATCH=1)")
         pytest.skip("qemu-x86_64 not installed")
+
+    dispatch_expected = _runtime_dispatch_expected()
+    if expected_backend == "avx2" and not dispatch_expected:
+        pytest.skip("Runtime AVX2 dispatch is not configured enabled in this build")
 
     ref, _ = _run_worker(tmp_path, f"ref_{qemu_cpu}", disable_avx2="1", omp_threads=1, run_solve=False)
     masked, backend = _run_worker(
@@ -220,8 +304,10 @@ def test_runtime_dispatch_masked_no_avx2_cpu_execution(tmp_path: Path, qemu_cpu:
         trace=True,
         qemu_cpu=qemu_cpu,
     )
-    if backend is not None:
-        assert backend == "baseline"
+    if dispatch_expected:
+        assert backend == expected_backend
+    elif backend is not None:
+        assert backend == expected_backend
     assert _rel_l2(masked["y_apply"], ref["y_apply"]) < 1e-13
     for field in ("imex_u", "imex_v", "imex_T", "imex_ps"):
         assert _rel_l2(masked[field], ref[field]) < 1e-10, field

@@ -52,7 +52,8 @@ jobs:
             cmake \
             g++ \
             libeccodes-dev \
-            libeccodes-tools
+            libeccodes-tools \
+            qemu-user
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -98,6 +99,8 @@ jobs:
         shell: bash
         env:
           OPENLBM_REQUIRE_ECCODES: "1"
+          OPENLBM_REQUIRE_RUNTIME_DISPATCH: "1"
+          OPENLBM_REQUIRE_QEMU_DISPATCH: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
   cpp-tests:
@@ -132,7 +135,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ccache \
             cmake \
-            g++
+            g++ \
+            qemu-user
 
       - name: Cache ccache compiler objects (Linux)
         if: runner.os == 'Linux'
@@ -162,6 +166,21 @@ jobs:
       - name: Run C++ unit and API tests with CTest
         shell: bash
         run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify runtime dispatch under no-AVX and AVX2 QEMU CPUs (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for cpu in Nehalem SandyBridge; do
+            out=$(env -u OPENLBM_DISABLE_AVX2 OPENLBM_DISPATCH_TRACE=1 \
+              qemu-x86_64 -cpu "${cpu}" ./build/cpp_runtime_dispatch_test --expect=baseline 2>&1)
+            echo "${cpu}: ${out}"
+            echo "${out}" | grep -Fq "[openlbm] dispatch=baseline"
+          done
+          out=$(env -u OPENLBM_DISABLE_AVX2 OPENLBM_DISPATCH_TRACE=1 \
+            qemu-x86_64 -cpu Haswell ./build/cpp_runtime_dispatch_test --expect=avx2 2>&1)
+          echo "Haswell: ${out}"
+          echo "${out}" | grep -Fq "[openlbm] dispatch=avx2"
 
   build-wheels:
     name: Build and smoke-test wheels and sdist (${{ matrix.os }})
