@@ -441,29 +441,6 @@ inline void apply_scaled_precond(
     ++matvecs;
 }
 
-inline bool eval_steady_residual(
-    const LinearOperator& op,
-    const double* x,
-    const double* b,
-    double b_norm,
-    double tol,
-    double* work,
-    double* res_out,
-    std::size_t N,
-    int& matvecs,
-    double& abs_res,
-    double& rel_res
-) {
-    op.apply_steady(x, work);
-    ++matvecs;
-    for (std::size_t i = 0; i < N; ++i) {
-        res_out[i] = b[i] - work[i];
-    }
-    abs_res = norm2(res_out, N);
-    rel_res = abs_res / b_norm;
-    return rel_res <= tol;
-}
-
 // Note: work and res_out may alias (e.g., in-place u_tmp in solve_bicgstab).
 inline void eval_physical_and_pinned_residuals(
     const LinearOperator& op,
@@ -526,10 +503,10 @@ void solve_gmres_ex(
     // Solve D_L * L(x) = D_L * b where b = -f, with right preconditioner M^{-1} D_L^{-1}
     const EquationScale eq(grid, op);
     std::vector<double> b(N);
-    std::vector<double> b_sc(N);
+    std::vector<double> r(N);
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
-    if (!init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm)) {
+    if (!init_krylov_rhs(f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm)) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
     }
@@ -547,8 +524,6 @@ void solve_gmres_ex(
     // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
     // (Baker, Jessup & Manteuffel 2005).
     const int k_aug = (m_init >= 10) ? std::min(8, m_init / 5) : 0;
-    std::vector<double> r(N);
-    std::vector<double> r_prev(N);
     std::vector<double> z(N);
     std::vector<double> dx(N);
     std::vector<double> u_tmp(N);
@@ -579,32 +554,15 @@ void solve_gmres_ex(
 
     int total_iter = 0;
     int matvecs = 0;
-    int converged = 0;
-    bool has_fresh_r = false;
-    double abs_res = b_norm;
-    double rel_res = 1.0;
+    const std::size_t pi0_off = static_cast<std::size_t>(3 * grid.nlev) * grid.nmodes;
+    const double pin_rate = op.steady_pi0_pinning_rate();
+    double phys_abs_res = b_norm;
+    double phys_rel_res = 1.0;
+    double pinned_abs_res = b_norm;
+    double pinned_rel_res = 1.0;
+    double beta = b_sc_norm;
 
-    while (total_iter < max_iter && !converged) {
-        if (total_iter == 0) {
-            std::copy(b_sc.begin(), b_sc.end(), r.begin());
-        } else if (!has_fresh_r) {
-            if (eval_steady_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
-                converged = 1;
-                break;
-            }
-            eq.scale(u_tmp.data(), r.data(), N);
-        }
-        has_fresh_r = false;
-
-        double beta = norm2(r.data(), N);
-        if (beta / b_sc_norm <= tol * 0.1) {
-            if (eval_steady_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
-                converged = 1;
-                break;
-            }
-        }
-
-        std::copy(r.begin(), r.end(), r_prev.begin());
+    while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
         const double inv_beta = 1.0 / beta;
         double* v0 = V.ensure_col(0);
         for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] * inv_beta;
@@ -701,7 +659,11 @@ void solve_gmres_ex(
 
         // Accumulate dx = M^{-1} D_L^{-1} (V[:, 0..j_arn-1] * y) + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
-        {
+        if (j_arn == 1) {
+            // z is still the first preconditioned basis vector. An exact
+            // resting-state preconditioner typically needs just this column.
+            for (std::size_t i = 0; i < N; ++i) dx[i] = y_sol[0] * z[i];
+        } else {
             const std::ptrdiff_t nblk_omp = static_cast<std::ptrdiff_t>(nblk);
             const double* OPENLBM_RESTRICT ys = y_sol.data();
             #pragma omp parallel for schedule(static) if (j_arn >= 4 || N >= 4096)
@@ -712,26 +674,31 @@ void solve_gmres_ex(
                 std::fill_n(wb, len, 0.0);
                 update_basis_tile_4way<false>(V, ys, j_arn, wb, b, len);
             }
+            eq.unscale(w, u_tmp.data(), N);
+            op.apply_preconditioner(u_tmp.data(), dx.data());
         }
-        eq.unscale(w, u_tmp.data(), N);
-        op.apply_preconditioner(u_tmp.data(), dx.data());
         for (int i = m_arnoldi; i < j; ++i) {
             const int p = i - m_arnoldi;
             axpy(y_sol[static_cast<std::size_t>(i)], Z_aug[static_cast<std::size_t>(p)].data(), dx.data(), N);
         }
         axpy(1.0, dx.data(), x_spec, N);
 
-        // Update LGMRES augmentation history (z_new = dx, w_new = D_L * L(dx))
-        if (k_aug > 0 && total_iter < max_iter) {
+        // One physical matvec per cycle provides both diagnostics and
+        // the next pinned residual. No additional final matvec is needed.
+        eval_physical_and_pinned_residuals(
+            op, x_spec, b.data(), b_norm, pi0_off, pin_rate, w, u_tmp.data(), N, matvecs,
+            phys_abs_res, phys_rel_res, pinned_abs_res, pinned_rel_res
+        );
+        if (pinned_rel_res <= tol || !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
+            break;
+        }
+        eq.scale(u_tmp.data(), w, N);
+
+        // LGMRES uses the difference of the old and new scaled residuals.
+        if (k_aug > 0) {
             const double dx_norm = norm2(dx.data(), N);
             if (dx_norm > 1e-300) {
                 const double inv_dx = 1.0 / dx_norm;
-                if (eval_steady_residual(op, x_spec, b.data(), b_norm, tol, w, u_tmp.data(), N, matvecs, abs_res, rel_res)) {
-                    converged = 1;
-                    break;
-                }
-                eq.scale(u_tmp.data(), r.data(), N);
-
                 if (n_aug == k_aug) {
                     std::rotate(Z_aug.begin(), Z_aug.begin() + 1, Z_aug.end());
                     std::rotate(W_aug.begin(), W_aug.begin() + 1, W_aug.end());
@@ -745,27 +712,15 @@ void solve_gmres_ex(
                 double* wslot = W_aug[static_cast<std::size_t>(n_aug)].data();
                 for (std::size_t i = 0; i < N; ++i) {
                     zslot[i] = dx[i] * inv_dx;
-                    wslot[i] = (r_prev[i] - r[i]) * inv_dx;
+                    wslot[i] = (r[i] - w[i]) * inv_dx;
                 }
                 ++n_aug;
-                has_fresh_r = true;
             }
         }
+        std::copy_n(w, N, r.data());
+        beta = norm2(r.data(), N);
     }
 
-    // Final true residual check: evaluate physical operator L(x) once and derive
-    // both physical ||L(x) + f||_2 and gauge-pinned ||L_pinned(x) + f||_2 residuals.
-    const std::size_t pi0_off =
-        static_cast<std::size_t>(3 * grid.nlev) * static_cast<std::size_t>(grid.nmodes);
-    const double pin_rate = op.steady_pi0_pinning_rate();
-    double phys_abs_res = b_norm;
-    double phys_rel_res = 1.0;
-    double pinned_abs_res = b_norm;
-    double pinned_rel_res = 1.0;
-    eval_physical_and_pinned_residuals(
-        op, x_spec, b.data(), b_norm, pi0_off, pin_rate, w, r.data(), N, matvecs,
-        phys_abs_res, phys_rel_res, pinned_abs_res, pinned_rel_res
-    );
     const int pinned_converged = (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) ? 1 : 0;
     const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
 

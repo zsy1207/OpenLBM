@@ -77,6 +77,17 @@ def test_steady_solver_residual_rest_basic_state(solver: SolverType) -> None:
         assert true_rel_res < 1e-6, f"Independent residual check failed: {true_rel_res:.3e}"
 
 
+def test_gmres_reuses_final_residual() -> None:
+    """A one-column solve needs one Arnoldi product and one true residual."""
+    with DryLBM(7, 5) as model:
+        forcing = model.state_grid_to_spec(T=make_gill_heating(model.lat, model.lon, model.sigma))
+        x, info = model.solve_steady_spec(forcing, tol=1e-9)
+        assert info.converged and info.pinned_converged
+        assert info.iterations == 1 and info.matvecs == 2
+        residual = np.linalg.norm(model.apply_operator(x) + forcing)
+        assert info.abs_residual == pytest.approx(residual, rel=1e-12, abs=0)
+
+
 @pytest.mark.parametrize(("u_jet_ms", "tol"), [(0.25, 1e-2), (5.0, 1e-1)])
 def test_bicgstab_zonal_jet_vorticity_forcing_matches_gmres(u_jet_ms: float, tol: float) -> None:
     """Regression test for BiCGSTAB half-step residual check failure under zonal-jet vorticity forcing."""
