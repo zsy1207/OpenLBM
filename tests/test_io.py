@@ -64,6 +64,39 @@ def test_netcdf_roundtrip(tmp_io_dir: Path) -> None:
         np.testing.assert_allclose(data["fields"][name], expected, rtol=1e-12, atol=1e-15)
 
 
+def test_netcdf_reserved_attr_names_and_numpy_scalar_dtypes(tmp_io_dir: Path) -> None:
+    """Verify write_netcdf/read_netcdf supports reserved Dataset attr names and preserves NumPy scalar dtypes."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=8, nlon=16)
+    nc_path = tmp_io_dir / "reserved_and_dtypes.nc"
+
+    attrs = {
+        "name": "experiment",
+        "dimensions": "sigma,lat,lon",
+        "i8": np.int8(-5),
+        "u8": np.uint8(7),
+        "i16": np.int16(12),
+        "i32": np.int32(1024),
+        "f32": np.float32(3.25),
+        "f64": np.float64(6.5),
+        "flag": np.bool_(True),
+        "half": np.float16(1.5),
+    }
+    write_netcdf(nc_path, fields, sigma=sigma, lat=lat, lon=lon, attrs=attrs)
+    data = read_netcdf(nc_path)
+    out_attrs = data["attrs"]
+
+    assert out_attrs["name"] == "experiment"
+    assert out_attrs["dimensions"] == "sigma,lat,lon"
+    assert isinstance(out_attrs["i8"], np.int8) and out_attrs["i8"] == np.int8(-5)
+    assert isinstance(out_attrs["u8"], np.uint8) and out_attrs["u8"] == np.uint8(7)
+    assert isinstance(out_attrs["i16"], np.int16) and out_attrs["i16"] == np.int16(12)
+    assert isinstance(out_attrs["i32"], np.int32) and out_attrs["i32"] == np.int32(1024)
+    assert isinstance(out_attrs["f32"], np.float32) and out_attrs["f32"] == np.float32(3.25)
+    assert isinstance(out_attrs["f64"], np.float64) and out_attrs["f64"] == np.float64(6.5)
+    assert int(out_attrs["flag"]) == 1
+    assert float(out_attrs["half"]) == pytest.approx(1.5)
+
+
 def test_xarray_conversion() -> None:
     fields, sigma, lat, lon = _sample_fields(nlev=4, nlat=8, nlon=16)
     ds = to_xarray(fields, sigma=sigma, lat=lat, lon=lon, attrs={"model": "openlbm"})

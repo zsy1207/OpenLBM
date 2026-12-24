@@ -129,12 +129,28 @@ def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
     return bool(np.max(np.abs(lat_arr - lat_gauss)) < tol_deg)
 
 
+_NETCDF_SCALAR_TYPES = (
+    np.int8,
+    np.uint8,
+    np.int16,
+    np.uint16,
+    np.int32,
+    np.uint32,
+    np.int64,
+    np.uint64,
+    np.float32,
+    np.float64,
+)
+
+
 def _sanitize_nc_attr(value: Any) -> Any:
     """Convert Python values to netCDF4-compatible attribute types."""
     if isinstance(value, (bool, np.bool_)):
         return int(value)
     if isinstance(value, Path):
         return str(value)
+    if isinstance(value, _NETCDF_SCALAR_TYPES):
+        return value
     if isinstance(value, (np.integer,)):
         return int(value)
     if isinstance(value, (np.floating,)):
@@ -226,12 +242,12 @@ def write_netcdf(
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
 
     with netCDF4.Dataset(str(out_path), "w", format="NETCDF4") as ds:
-        ds.Conventions = "CF-1.8"
-        ds.source = "OpenLBM"
+        ds.setncattr("Conventions", "CF-1.8")
+        ds.setncattr("source", "OpenLBM")
         if attrs:
             for k, v in attrs.items():
                 if v is not None:
-                    setattr(ds, k, _sanitize_nc_attr(v))
+                    ds.setncattr(k, _sanitize_nc_attr(v))
 
         if nlev is not None:
             ds.createDimension("sigma", nlev)
