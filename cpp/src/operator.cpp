@@ -1631,7 +1631,7 @@ LinearOperator::acquire_precond_workspace() const {
 void LinearOperator::release_precond_workspace(
     std::unique_ptr<PrecondWorkspace> ws
 ) const noexcept {
-    if (!ws) return;
+    if (!ws || !ws->allocated) return;
     try {
         std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
         precond_ws_pool_.push_back(std::move(ws));
@@ -1658,13 +1658,13 @@ void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthread
     const int max_mdim = B * max_nm;
 
     const std::size_t target_threads = std::max(ws.threads.size(), req_threads);
-    ws.threads.resize(target_threads);
+    PrecondWorkspace next;
+    next.threads.resize(target_threads);
     for (std::size_t t = 0; t < target_threads; ++t) {
-        auto& tws = ws.threads[t];
+        auto& tws = next.threads[t];
         tws.y_chain.assign(static_cast<std::size_t>(max_len) * B, cdouble(0.0, 0.0));
         tws.tmp_x.assign(static_cast<std::size_t>(B), cdouble(0.0, 0.0));
         tws.rhs.assign(static_cast<std::size_t>(B), cdouble(0.0, 0.0));
-        tws.n_list.clear();
         tws.n_list.reserve(static_cast<std::size_t>(max_len));
 
         if (need_zonal) {
@@ -1673,22 +1673,12 @@ void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthread
             tws.z_tmp.assign(static_cast<std::size_t>(max_nm), cdouble(0.0, 0.0));
             tws.srhs.assign(static_cast<std::size_t>(max_mdim), cfloat(0.0f, 0.0f));
             tws.stmp.assign(static_cast<std::size_t>(max_mdim), cfloat(0.0f, 0.0f));
-        } else {
-            tws.v0.clear();
-            tws.v0.shrink_to_fit();
-            tws.t0.clear();
-            tws.t0.shrink_to_fit();
-            tws.z_tmp.clear();
-            tws.z_tmp.shrink_to_fit();
-            tws.srhs.clear();
-            tws.srhs.shrink_to_fit();
-            tws.stmp.clear();
-            tws.stmp.shrink_to_fit();
         }
     }
 
-    ws.allocated = true;
-    ws.with_zonal = need_zonal;
+    next.allocated = true;
+    next.with_zonal = need_zonal;
+    ws = std::move(next);
 }
 
 LinearOperator::cdouble LinearOperator::precond_vor_diag(int m, int n, int k) const noexcept {

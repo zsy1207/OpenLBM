@@ -810,6 +810,307 @@ int main() {
         assert "Concurrent host-thread preconditioner and true residual tests passed." in run.stdout
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Global operator new interposition requires Linux ELF")
+def test_precond_workspace_growth_alloc_failure_recovery(tmp_path: Path) -> None:
+    """Verify warm-1-thread -> grow -> injected bad_alloc -> successful same-size retry in apply_preconditioner."""
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_code = r"""
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <iostream>
+#include <new>
+#include <omp.h>
+#include <vector>
+
+#include "openlbm/operator.hpp"
+
+namespace {
+
+std::atomic<bool> g_track_allocs{false};
+std::atomic<std::size_t> g_alloc_count{0};
+std::atomic<std::size_t> g_fail_on_alloc{0};
+
+void* tracked_alloc(std::size_t sz) {
+    if (g_track_allocs.load(std::memory_order_relaxed)) {
+        const std::size_t idx = g_alloc_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::size_t fail_target = g_fail_on_alloc.load(std::memory_order_relaxed);
+        if (fail_target > 0 && idx == fail_target) {
+            // Disarm immediately so exception unwinding and catch-block handling do not fail.
+            g_fail_on_alloc.store(0, std::memory_order_relaxed);
+            throw std::bad_alloc();
+        }
+    }
+    if (sz == 0) sz = 1;
+    void* p = std::malloc(sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "FAIL at line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+openlbm::BasicState make_zonal_jet(
+    const openlbm::Grid& grid,
+    const openlbm::SpectralTransform& spec,
+    double u_max
+) {
+    using namespace openlbm;
+    BasicState bs;
+    bs.allocate(grid);
+    bs.is_rest = false;
+    bs.T0 = default_temperature_profile(grid.sigma);
+    bs.ps0 = grid.p_ref;
+
+    const int K = grid.nlev;
+    const int nlat = grid.nlat;
+    const int nlon = grid.nlon;
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
+    std::vector<double> spec_vor(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> spec_div(static_cast<std::size_t>(grid.nmodes), 0.0);
+
+    for (int k = 0; k < K; ++k) {
+        const double sig = grid.sigma[static_cast<std::size_t>(k)];
+        const double jet_vert = std::exp(-std::pow((sig - 0.25) / 0.22, 2.0));
+        double* uk = bs.u.data() + static_cast<std::size_t>(k) * n2d;
+        double* vk = bs.v.data() + static_cast<std::size_t>(k) * n2d;
+        double* Tk = bs.T.data() + static_cast<std::size_t>(k) * n2d;
+        double* Tanomk = bs.T_anom.data() + static_cast<std::size_t>(k) * n2d;
+        double* vork = bs.vor.data() + static_cast<std::size_t>(k) * n2d;
+        double* divk = bs.div.data() + static_cast<std::size_t>(k) * n2d;
+        double* absv = bs.abs_vor.data() + static_cast<std::size_t>(k) * n2d;
+
+        for (int j = 0; j < nlat; ++j) {
+            const double lat = grid.lat_rad[static_cast<std::size_t>(j)];
+            const double s2 = std::sin(2.0 * lat);
+            const double c = grid.coslat[static_cast<std::size_t>(j)];
+            const double u_val = u_max * jet_vert * s2 * s2;
+            const double t_val = bs.T0[static_cast<std::size_t>(k)] + 20.0 * (c * c - 2.0 / 3.0);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                uk[idx] = u_val;
+                vk[idx] = 0.0;
+                Tk[idx] = t_val;
+                Tanomk[idx] = t_val - bs.T0[static_cast<std::size_t>(k)];
+            }
+        }
+        spec.uv_to_vordiv_2d(uk, vk, spec_vor.data(), spec_div.data());
+        spec.s2g_2d(spec_vor.data(), vork);
+        spec.s2g_2d(spec_div.data(), divk);
+        for (int j = 0; j < nlat; ++j) {
+            const double fcor = 2.0 * grid.omega * std::sin(grid.lat_rad[static_cast<std::size_t>(j)]);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                absv[idx] = vork[idx] + fcor;
+            }
+        }
+    }
+    for (std::size_t idx = 0; idx < n2d; ++idx) {
+        bs.pi[idx] = 0.0;
+        bs.ps[idx] = bs.ps0;
+    }
+    return bs;
+}
+
+bool states_equal(const openlbm::State& a, const openlbm::State& b) {
+    if (a.data.size() != b.data.size()) return false;
+    for (std::size_t i = 0; i < a.data.size(); ++i) {
+        if (a.data[i] != b.data[i]) return false;
+    }
+    return true;
+}
+
+void verify_growth_failure_recovery(
+    const openlbm::Grid& grid,
+    openlbm::LinearOperator& op,
+    const openlbm::BasicState& bs,
+    const openlbm::Forcing& f,
+    std::size_t min_expected_allocs
+) {
+    using namespace openlbm;
+    State z_ref(grid);
+    State z_warm(grid);
+    State z_fail(grid);
+    State z_retry(grid);
+
+    // Establish 1-thread reference
+    omp_set_num_threads(1);
+    op.set_basic_state(bs);
+    op.apply_preconditioner(f, z_ref);
+
+    std::size_t injected_failures = 0;
+    for (std::size_t fail_at = 1; fail_at <= 64; ++fail_at) {
+        // 1. Warm one-thread workspace
+        omp_set_num_threads(1);
+        op.set_basic_state(bs);
+        op.apply_preconditioner(f, z_warm);
+        CHECK(states_equal(z_warm, z_ref));
+
+        // 2. Grow to 2 threads with injected bad_alloc on allocation #fail_at
+        omp_set_num_threads(2);
+        bool caught_bad_alloc = false;
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_fail_on_alloc.store(fail_at, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+        try {
+            op.apply_preconditioner(f, z_fail);
+        } catch (const std::bad_alloc&) {
+            caught_bad_alloc = true;
+        }
+        g_track_allocs.store(false, std::memory_order_relaxed);
+        g_fail_on_alloc.store(0, std::memory_order_relaxed);
+
+        if (!caught_bad_alloc) {
+            // Reached past the last allocation performed during growth.
+            CHECK(states_equal(z_fail, z_ref));
+            break;
+        }
+        ++injected_failures;
+
+        // 3. Verify intact warm 1-thread workspace on one mid-growth failure point
+        if (fail_at == 2) {
+            omp_set_num_threads(1);
+            g_alloc_count.store(0, std::memory_order_relaxed);
+            g_track_allocs.store(true, std::memory_order_relaxed);
+            op.apply_preconditioner(f, z_warm);
+            g_track_allocs.store(false, std::memory_order_relaxed);
+            CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0);
+            CHECK(states_equal(z_warm, z_ref));
+            omp_set_num_threads(2);
+        }
+
+        // 4. Same-size (2-thread) retry must succeed and match reference exactly
+        std::fill(z_retry.data.begin(), z_retry.data.end(), 0.0);
+        op.apply_preconditioner(f, z_retry);
+        CHECK(states_equal(z_retry, z_ref));
+
+        // 5. Subsequent 2-thread call must perform zero heap allocations
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+        op.apply_preconditioner(f, z_retry);
+        g_track_allocs.store(false, std::memory_order_relaxed);
+        CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0);
+        CHECK(states_equal(z_retry, z_ref));
+    }
+
+    CHECK(injected_failures >= min_expected_allocs);
+}
+
+}  // namespace
+
+void* operator new(std::size_t sz) { return tracked_alloc(sz); }
+void* operator new[](std::size_t sz) { return tracked_alloc(sz); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+int main() {
+    using namespace openlbm;
+
+    // Warm up OpenMP 2-thread team before fault injection
+    omp_set_num_threads(2);
+    int team_seen = 0;
+    #pragma omp parallel reduction(+:team_seen)
+    {
+        team_seen += 1;
+    }
+    CHECK(team_seen == 2);
+
+    Config cfg = Config::make_default(15, 4);
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
+        cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+
+    BasicState bs_rest;
+    bs_rest.allocate(grid);
+    bs_rest.is_rest = true;
+    bs_rest.T0 = default_temperature_profile(grid.sigma);
+    bs_rest.ps0 = grid.p_ref;
+
+    BasicState bs_zonal = make_zonal_jet(grid, spec, 35.0);
+
+    Forcing f(grid);
+    for (int k = 0; k < grid.nlev; ++k) {
+        const double amp = 1e-5 * std::sin(3.14159265358979323846 * (k + 0.5) / grid.nlev);
+        for (int m = 1; m <= 6; ++m) {
+            const int ridx = grid.real_idx(m, m + 1);
+            f.temp(k)[ridx] = amp / static_cast<double>(m);
+            f.temp(k)[ridx + 1] = -0.5 * amp / static_cast<double>(m);
+        }
+    }
+
+    LinearOperator op(grid, spec, cfg);
+
+    // Resting: 1 threads vector + 2 * 4 per-thread vectors = 9 allocations
+    verify_growth_failure_recovery(grid, op, bs_rest, f, 8);
+
+    // Zonal-jet: 1 threads vector + 2 * 9 per-thread vectors = 19 allocations
+    verify_growth_failure_recovery(grid, op, bs_zonal, f, 18);
+
+    if (g_failures > 0) {
+        std::cerr << g_failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "PrecondWorkspace growth alloc-failure recovery tests passed.\n";
+    return 0;
+}
+"""
+    cpp_src = tmp_path / "precond_ws_growth_oom_test.cpp"
+    cpp_src.write_text(cpp_code, encoding="utf-8")
+    exe_path = tmp_path / "precond_ws_growth_oom_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile PrecondWorkspace growth OOM regression test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"PrecondWorkspace growth OOM regression test failed:\n"
+        f"stderr:\n{run.stderr}\n"
+        f"stdout:\n{run.stdout}"
+    )
+    assert "PrecondWorkspace growth alloc-failure recovery tests passed." in run.stdout
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
 def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
     """Under a strict 128 MiB RLIMIT_AS, T3L2 resting GMRES with restart=max_iter=1,000,000 and INT_MAX converges in 1 step."""
