@@ -196,10 +196,8 @@ void LinearOperator::build_gw_matrices() {
             for (int l = 0; l < K; ++l) {
                 M[(2 * K) * dim + l] = -grid_.dsigma[l];
             }
-            M[(2 * K) * dim + (2 * K)] = -cfg_.pi_damping;
-        } else {
-            M[(2 * K) * dim + (2 * K)] = -pi0_damping_;
         }
+        M[(2 * K) * dim + (2 * K)] = -cfg_.pi_damping;
     }
 }
 
@@ -396,6 +394,20 @@ void LinearOperator::apply(const State& x, State& y) const {
     apply(x.data.data(), y.data.data());
 }
 
+void LinearOperator::apply_steady(const double* x, double* y) const {
+    const std::size_t pi0_off =
+        static_cast<std::size_t>(3 * grid_.nlev) * static_cast<std::size_t>(grid_.nmodes);
+    const double x_pi0 = x[pi0_off];
+    apply(x, y);
+    if (cfg_.pi_damping <= 1e-12) {
+        y[pi0_off] -= pi0_damping_ * x_pi0;
+    }
+}
+
+void LinearOperator::apply_steady(const State& x, State& y) const {
+    apply_steady(x.data.data(), y.data.data());
+}
+
 void LinearOperator::apply_with_forcing(const State& x, const State& f, State& y) const {
     apply(x.data.data(), y.data.data());
     const std::size_t N = y.data.size();
@@ -430,14 +442,14 @@ void LinearOperator::apply(const double* x, double* y) const {
     // Fast path: horizontally uniform resting basic state (pure spectral, 0 transforms!)
     // -------------------------------------------------------------------------
     if (bs_->is_rest) {
-        // n = 0 (m = 0) global-mean modes (gauge-damped for vor, div, pi; physical Newtonian for T)
+        // n = 0 (m = 0) global-mean modes (gauge-damped for vor, div; physical damping for T, pi)
         for (int k = 0; k < K; ++k) {
             const std::size_t off0 = static_cast<std::size_t>(k) * nmodes;
             y_vor[off0] = safe_neg_diag(cfg_.rayleigh_vor[k]) * x_vor[off0];
             y_div[off0] = safe_neg_diag(cfg_.rayleigh_div[k]) * x_div[off0];
             y_T[off0] = -cfg_.newtonian_T[k] * x_T[off0];
         }
-        y_pi[0] = -pi0_damping_ * x_pi[0];
+        y_pi[0] = -cfg_.pi_damping * x_pi[0];
 
         #pragma omp parallel for schedule(dynamic, 1)
         for (int m = 0; m <= T; ++m) {
@@ -816,7 +828,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                 for (int c = 0; c < ncomp; ++c) {
                     const int idx = ridx0 + c;
                     const double pi_val = x_pi[idx];
-                    if (n >= 1 && cfg_.pi_damping > 0.0) {
+                    if (cfg_.pi_damping > 0.0) {
                         y_pi[idx] -= cfg_.pi_damping * pi_val;
                     }
 
@@ -839,13 +851,12 @@ void LinearOperator::apply(const double* x, double* y) const {
         }
     }
 
-    // Non-singular gauge damping for unphysical n=0 modes of vor, div, pi
+    // Non-singular gauge damping for unphysical n=0 modes of vor and div
     for (int k = 0; k < K; ++k) {
         const std::size_t off0 = static_cast<std::size_t>(k) * nmodes;
         y_vor[off0] = safe_neg_diag(cfg_.rayleigh_vor[k]) * x_vor[off0];
         y_div[off0] = safe_neg_diag(cfg_.rayleigh_div[k]) * x_div[off0];
     }
-    y_pi[0] = -pi0_damping_ * x_pi[0];
 }
 
 void LinearOperator::apply_linear_gw(const double* x, double* y) const {

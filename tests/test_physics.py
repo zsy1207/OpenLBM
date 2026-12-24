@@ -303,8 +303,18 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
         )
         assert info.converged, f"T21L20 3D basic state did not converge: {info}"
         assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
-        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
-        assert true_res < 1e-8, f"T21L20 3D true residual too high: {true_res:.3e}"
+        # apply_operator returns unpinned physical tendencies (preserving non-zero 3D y_pi[0]),
+        # while solve_steady_spec applies additive n=0 surface-pressure gauge pinning (-1e-6 * x_pi[0]).
+        res = model.apply_operator(x_spec) + f_spec
+        pi0_idx = 3 * model.nlev * model.nmodes
+        res_non_gauge = res.copy()
+        res_non_gauge[pi0_idx] = 0.0
+        non_gauge_rel_res = float(np.linalg.norm(res_non_gauge) / np.linalg.norm(f_spec))
+        assert non_gauge_rel_res < 1e-8, f"T21L20 3D non-gauge residual too high: {non_gauge_rel_res:.3e}"
+        res_pinned = res.copy()
+        res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
+        pinned_rel_res = float(np.linalg.norm(res_pinned) / np.linalg.norm(f_spec))
+        assert pinned_rel_res < 1e-8, f"T21L20 3D gauge-pinned residual too high: {pinned_rel_res:.3e}"
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -385,3 +395,101 @@ def test_openmp_thread_determinism() -> None:
         assert info1.converged and info4.converged, f"Thread determinism solve failed: {info1} / {info4}"
         solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
+
+
+def test_inviscid_mass_conservation_and_3d_pi0_tendency() -> None:
+    """Verify 10-day inviscid dry-air mass conservation and 3D physical y_pi[0] preservation."""
+    # 1. 10-day inviscid dry-air mass conservation from a uniform +100 Pa perturbation
+    zero_prof = np.zeros(5, dtype=np.float64)
+    with DryLBM(
+        truncation=10,
+        nlev=5,
+        rayleigh_vor=zero_prof,
+        rayleigh_div=zero_prof,
+        newtonian_T=zero_prof,
+        hdiff_efold_sec=0.0,
+        pi_damping=0.0,
+    ) as model:
+        model.set_basic_state_rest()
+        ps0 = np.full((model.nlat, model.nlon), 100.0, dtype=np.float64)
+        x0 = model.state_grid_to_spec(ps=ps0)
+
+        for scheme, dt, nsteps in (
+            (TimeScheme.SEMI_IMPLICIT, 1800.0, 480),
+            (TimeScheme.RK4, 180.0, 4800),
+        ):
+            x_end, info = model.integrate_spec(
+                x0_spec=x0, dt=dt, nsteps=nsteps, scheme=scheme
+            )
+            assert info.converged
+            mean_ps = float(np.mean(model.state_spec_to_grid(x_end)["ps"]))
+            err_pa = abs(mean_ps - 100.0)
+            assert err_pa < 1e-10, (
+                f"{scheme.name} 10-day inviscid mass drift too large: "
+                f"mean(ps')={mean_ps:.15f} Pa (err={err_pa:.3e} Pa)"
+            )
+
+    # 2. Physical global-mean y_pi[0] preservation on a 3D basic state with grad(ps_bar) != 0
+    with DryLBM(truncation=10, nlev=5, pi_damping=0.0) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        # Smooth exact degree-2 spherical harmonic in ln(ps_bar) for analytical grad(ln ps_bar)
+        alpha = 0.03
+        ln_ps_anom = alpha * (np.cos(lat_rad)[:, None] ** 2) * np.cos(2.0 * lon_rad)[None, :]
+        bs["ps"] = np.ascontiguousarray(101325.0 * np.exp(ln_ps_anom), dtype=np.float64)
+        model.set_basic_state(**bs)
+
+        # Barotropic zonal wind perturbation with pi' = 0 (so x_pi[0] == 0)
+        u_2d = 5.0 * np.cos(lat_rad)[:, None] * np.sin(2.0 * lon_rad)[None, :]
+        u_p = np.broadcast_to(u_2d[None, :, :], (model.nlev, model.nlat, model.nlon)).copy()
+        v_p = np.zeros_like(u_p)
+        vor_spec, div_spec = model.uv_to_vordiv(u_p, v_p)
+        knm = model.nlev * model.nmodes
+        x_spec = np.zeros(model.state_size, dtype=np.float64)
+        x_spec[:knm] = vor_spec.ravel()
+        x_spec[knm : 2 * knm] = div_spec.ravel()
+        pi0_idx = 3 * knm
+        assert x_spec[pi0_idx] == 0.0
+
+        y_spec = model.apply_operator(x_spec)
+        y_pi0 = float(y_spec[pi0_idx])
+
+        # Analytical grad(ln ps_bar) for ln(ps_bar) = ln(p0) + alpha * cos^2(lat) * cos(2 * lon),
+        # and dpi_dt_grid = -sum_k dsigma_k * (div'_k + u'_k * d(ln ps_bar)/dx + v'_k * d(ln ps_bar)/dy).
+        a_earth = 6.371e6
+        dlnps_dx = (-2.0 * alpha / a_earth) * np.cos(lat_rad)[:, None] * np.sin(2.0 * lon_rad)[None, :]
+        dlnps_dy = (
+            (-2.0 * alpha / a_earth)
+            * (np.cos(lat_rad) * np.sin(lat_rad))[:, None]
+            * np.cos(2.0 * lon_rad)[None, :]
+        )
+        g_p = model.state_spec_to_grid(x_spec)
+        # Reconstruct exact dpi_dt_grid using model's own spectral-filtered u', v', and div'
+        # (for barotropic wind independent of k, sum_k dsigma_k = 1).
+        dpi_dt_grid = -(g_p["div"][0] + g_p["u"][0] * dlnps_dx + g_p["v"][0] * dlnps_dy)
+        expected_y_pi0 = float(model.grid_to_spec_2d(dpi_dt_grid)[0])
+
+        assert abs(expected_y_pi0) > 1e-10, f"Expected non-zero 3D y_pi[0], got {expected_y_pi0:.3e}"
+        rel_err = abs(y_pi0 - expected_y_pi0) / abs(expected_y_pi0)
+        assert rel_err < 1e-12, (
+            f"3D physical y_pi[0] mismatch: got {y_pi0:.15e}, expected {expected_y_pi0:.15e} "
+            f"(rel_err={rel_err:.3e})"
+        )
+
+    # 3. Verify explicit pi_damping > 0 is applied additively on 3D path and exactly on resting path
+    pi_damp = 2.5e-6
+    with DryLBM(truncation=10, nlev=5, pi_damping=pi_damp) as model:
+        model.set_basic_state_rest()
+        x_pi0_only = np.zeros(model.state_size, dtype=np.float64)
+        pi0_idx = 3 * model.nlev * model.nmodes
+        x_pi0_only[pi0_idx] = 1e-3
+        y_rest = model.apply_operator(x_pi0_only)
+        np.testing.assert_allclose(y_rest[pi0_idx], -pi_damp * x_pi0_only[pi0_idx], rtol=1e-14, atol=0.0)
+
+        model.set_basic_state(**bs)
+        x_with_pi0 = x_spec.copy()
+        x_with_pi0[pi0_idx] = 1e-3
+        y_3d_damped = model.apply_operator(x_with_pi0)
+        expected_damped = expected_y_pi0 - pi_damp * x_with_pi0[pi0_idx]
+        np.testing.assert_allclose(y_3d_damped[pi0_idx], expected_damped, rtol=1e-12, atol=0.0)

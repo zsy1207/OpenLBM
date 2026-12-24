@@ -260,7 +260,7 @@ void solve_gmres(
         if (total_iter == 0) {
             std::copy(b_sc.begin(), b_sc.end(), r.begin());
         } else if (!has_fresh_r) {
-            op.apply(x_spec, w.data());
+            op.apply_steady(x_spec, w.data());
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
             abs_res = norm2(u_tmp.data(), N);
@@ -275,7 +275,7 @@ void solve_gmres(
 
         double beta = norm2(r.data(), N);
         if (beta / b_sc_norm <= tol * 0.1) {
-            op.apply(x_spec, w.data());
+            op.apply_steady(x_spec, w.data());
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
             abs_res = norm2(u_tmp.data(), N);
@@ -306,7 +306,7 @@ void solve_gmres(
                 const double* vj = V[static_cast<std::size_t>(j)].data();
                 eq.unscale(vj, u_tmp.data(), N);
                 op.apply_preconditioner(u_tmp.data(), z.data());
-                op.apply(z.data(), u_tmp.data());
+                op.apply_steady(z.data(), u_tmp.data());
                 eq.scale(u_tmp.data(), w.data(), N);
                 ++matvecs;
                 ++total_iter;
@@ -424,7 +424,7 @@ void solve_gmres(
             const double dx_norm = norm2(dx.data(), N);
             if (dx_norm > 1e-300) {
                 const double inv_dx = 1.0 / dx_norm;
-                op.apply(x_spec, w.data());
+                op.apply_steady(x_spec, w.data());
                 ++matvecs;
                 for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - w[i];
                 abs_res = norm2(u_tmp.data(), N);
@@ -457,7 +457,7 @@ void solve_gmres(
     }
 
     // Final true residual check
-    op.apply(x_spec, w.data());
+    op.apply_steady(x_spec, w.data());
     ++matvecs;
     for (std::size_t i = 0; i < N; ++i) r[i] = b[i] - w[i];
     abs_res = norm2(r.data(), N);
@@ -544,7 +544,7 @@ void solve_bicgstab(
 
         eq.unscale(p.data(), u_tmp.data(), N);
         op.apply_preconditioner(u_tmp.data(), y.data());
-        op.apply(y.data(), u_tmp.data());
+        op.apply_steady(y.data(), u_tmp.data());
         eq.scale(u_tmp.data(), v.data(), N);
         ++matvecs;
 
@@ -557,7 +557,7 @@ void solve_bicgstab(
         }
         if (norm2(s.data(), N) / b_sc_norm <= tol * 0.05) {
             axpy(alpha, y.data(), x_spec, N);
-            op.apply(x_spec, u_tmp.data());
+            op.apply_steady(x_spec, u_tmp.data());
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
             abs_res = norm2(u_tmp.data(), N);
@@ -570,7 +570,7 @@ void solve_bicgstab(
 
         eq.unscale(s.data(), u_tmp.data(), N);
         op.apply_preconditioner(u_tmp.data(), z.data());
-        op.apply(z.data(), u_tmp.data());
+        op.apply_steady(z.data(), u_tmp.data());
         eq.scale(u_tmp.data(), t.data(), N);
         ++matvecs;
 
@@ -584,7 +584,7 @@ void solve_bicgstab(
         }
 
         if (norm2(r.data(), N) / b_sc_norm <= tol * 0.05) {
-            op.apply(x_spec, u_tmp.data());
+            op.apply_steady(x_spec, u_tmp.data());
             ++matvecs;
             for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
             abs_res = norm2(u_tmp.data(), N);
@@ -598,7 +598,7 @@ void solve_bicgstab(
     }
 
     if (!converged) {
-        op.apply(x_spec, u_tmp.data());
+        op.apply_steady(x_spec, u_tmp.data());
         ++matvecs;
         for (std::size_t i = 0; i < N; ++i) u_tmp[i] = b[i] - u_tmp[i];
         abs_res = norm2(u_tmp.data(), N);

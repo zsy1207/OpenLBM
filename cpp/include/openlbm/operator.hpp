@@ -38,6 +38,15 @@ public:
     /** Apply L(x) -> y (State wrapper). */
     void apply(const State& x, State& y) const;
 
+    /**
+     * Apply L(x) -> y with additive n=0 surface-pressure gauge pinning
+     * (-pi0_damping_ * x_pi[0] when cfg_.pi_damping <= 1e-12) for steady-state Krylov solves.
+     */
+    void apply_steady(const double* x, double* y) const;
+
+    /** Apply steady-state gauge-pinned L(x) -> y (State wrapper). */
+    void apply_steady(const State& x, State& y) const;
+
     /** Apply L(x) + f -> y (State wrapper). */
     void apply_with_forcing(const State& x, const State& f, State& y) const;
 
