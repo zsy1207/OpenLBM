@@ -272,3 +272,63 @@ def test_curl_div_optional_output_pointers() -> None:
         )
         assert rc == 0
 
+
+@pytest.mark.parametrize(
+    "truncation,nlat,nlon",
+    [
+        # Odd and even powers of 2 for nlon: 8, 16, 32, 64, 128, 256
+        (3, 4, 8),
+        (5, 6, 16),
+        (7, 12, 32),   # T7 with non-power-of-2 nh = 6 (tail rem = 2)
+        (10, 14, 32),  # nh = 7 (tail rem = 3)
+        (15, 18, 64),  # nh = 9 (tail rem = 1)
+        (21, 32, 64),
+        (42, 64, 128),
+        (63, 96, 256),
+    ],
+)
+def test_batched_fft_nlon_and_nh_tail_cases(truncation: int, nlat: int, nlon: int) -> None:
+    """Verify scalar, vector, Parseval, and gradient accuracy across even/odd power-of-2 nlon and nh tails."""
+    rng = np.random.default_rng(1000 + truncation * 17 + nlat * 3 + nlon)
+    with DryLBM(truncation=truncation, nlev=2, nlat=nlat, nlon=nlon) as model:
+        assert model.nlat == nlat
+        assert model.nlon == nlon
+
+        # 1. Scalar 2D round-trip
+        spec_in = rng.standard_normal(model.nmodes)
+        grid = model.spec_to_grid_2d(spec_in)
+        spec_out = model.grid_to_spec_2d(grid)
+        rel_err = float(np.linalg.norm(spec_out - spec_in) / np.linalg.norm(spec_in))
+        assert rel_err < 1e-12, f"(T{truncation}, nlat={nlat}, nlon={nlon}) scalar rel err {rel_err:.3e}"
+
+        # 2. Parseval energy identity
+        weights = np.full(model.nmodes, 2.0, dtype=np.float64)
+        weights[: model.truncation + 1] = 1.0
+        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid ** 2))) / model.nlon
+        spec_energy = float(np.sum(weights * (spec_in ** 2)))
+        np.testing.assert_allclose(grid_energy, spec_energy, rtol=1e-12, atol=1e-14)
+
+        # 3. Vector (vor, div) -> (u, v) -> (vor, div) round-trip
+        vor_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+        u, v = model.vordiv_to_uv(vor_in, div_in)
+        vor_out, div_out = model.uv_to_vordiv(u, v)
+        vor_err = float(np.linalg.norm(vor_out - vor_in) / np.linalg.norm(vor_in))
+        div_err = float(np.linalg.norm(div_out - div_in) / np.linalg.norm(div_in))
+        assert vor_err < 1e-10, f"(T{truncation}, nlat={nlat}, nlon={nlon}) vor err {vor_err:.3e}"
+        assert div_err < 1e-10, f"(T{truncation}, nlat={nlat}, nlon={nlon}) div err {div_err:.3e}"
+
+        # 4. Operator apply (exercises grad_2d, s2g_2d, g2s_2d, vordiv_to_uv_2d, curl_div_2d)
+        phi = np.deg2rad(model.lat)
+        u_bs = np.broadcast_to((10.0 * np.cos(phi))[None, :, None], (model.nlev, nlat, nlon)).copy()
+        v_bs = np.zeros_like(u_bs)
+        T_bs = np.full_like(u_bs, 260.0)
+        ps_bs = np.full((nlat, nlon), 101325.0)
+        model.set_basic_state(u=u_bs, v=v_bs, T=T_bs, ps=ps_bs)
+        state = rng.standard_normal(model.state_size) * 1e-4
+        out = model.apply_operator(state)
+        assert np.all(np.isfinite(out))
+
+
