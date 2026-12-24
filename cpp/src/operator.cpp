@@ -17,6 +17,11 @@ inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
 }
 
+inline std::complex<double> safe_cplx_diag(double rate, double im) noexcept {
+    const std::complex<double> d(-rate, im);
+    return (std::abs(d) > 1e-12) ? d : std::complex<double>(-1e-7, 0.0);
+}
+
 }  // namespace
 
 LinearOperator::LinearOperator(
@@ -1062,11 +1067,10 @@ void LinearOperator::build_coriolis_preconditioner() {
 
     auto vor_diag = [&](int m, int n, int k) -> cdouble {
         const double rate = cfg_.rayleigh_vor[k] + hdiff_rate_mom_[n];
-        const double re = (m == 0) ? safe_neg_diag(rate) : -rate;
         const double im = (m > 0)
             ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
             : 0.0;
-        return cdouble(re, im);
+        return safe_cplx_diag(rate, im);
     };
     auto div_diag = [&](int m, int n, int k) -> cdouble {
         const double re = -(cfg_.rayleigh_div[k] + hdiff_rate_mom_[n]);
@@ -1076,9 +1080,9 @@ void LinearOperator::build_coriolis_preconditioner() {
         return cdouble(re, im);
     };
     auto temp_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.newtonian_T[k] + hdiff_rate_[n]);
+        const double rate = cfg_.newtonian_T[k] + hdiff_rate_[n];
         const double im = (m > 0) ? (-static_cast<double>(m) * bs_->omega_bar[k]) : 0.0;
-        return cdouble(re, im);
+        return safe_cplx_diag(rate, im);
     };
 
     #pragma omp parallel for schedule(dynamic, 1)
@@ -1147,19 +1151,31 @@ void LinearOperator::build_coriolis_preconditioner() {
                 for (int i = 0; i < Nm; ++i) {
                     const int ni = m + i;
                     div_omega_diag[static_cast<std::size_t>(k) * Nm + i] = M_om[i * Nm + i];
+                    double v_row_norm2 = 0.0;
+                    double t_row_norm2 = 0.0;
                     for (int j = 0; j < Nm; ++j) {
                         const int nj = m + j;
                         const double om_ij = M_om[i * Nm + j];
                         const double be_ij = M_be[i * Nm + j];
                         const double re_v = (i == j) ? -(cfg_.rayleigh_vor[k] + hdiff_rate_mom_[ni]) : 0.0;
                         const double im_v = -md * (om_ij + be_ij * grid_.inv_lap[nj]);
-                        Lvor[i * Nm + j] = cdouble(re_v, im_v);
+                        const cdouble lv(re_v, im_v);
+                        Lvor[i * Nm + j] = lv;
+                        v_row_norm2 += std::norm(lv);
 
                         const double re_t = (i == j) ? -(cfg_.newtonian_T[k] + hdiff_rate_[ni]) : 0.0;
                         const double im_t = -md * om_ij;
-                        LT[i * Nm + j] = cdouble(re_t, im_t);
+                        const cdouble lt(re_t, im_t);
+                        LT[i * Nm + j] = lt;
+                        t_row_norm2 += std::norm(lt);
 
                         CTv[i * Nm + j] = -md * M_dT[i * Nm + j] * grid_.inv_lap[nj];
+                    }
+                    if (v_row_norm2 <= 1e-24) {
+                        Lvor[i * Nm + i] = cdouble(-1e-7, 0.0);
+                    }
+                    if (t_row_norm2 <= 1e-24) {
+                        LT[i * Nm + i] = cdouble(-1e-7, 0.0);
                     }
                 }
 
@@ -1469,16 +1485,15 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
 
     auto vor_diag = [&](int m, int n, int k) -> cdouble {
         const double rate = cfg_.rayleigh_vor[k] + hdiff_rate_mom_[n];
-        const double re = (m == 0) ? safe_neg_diag(rate) : -rate;
         const double im = (m > 0)
             ? (cor_beta_[grid_.complex_idx(m, n)] - static_cast<double>(m) * bs_->omega_bar[k])
             : 0.0;
-        return cdouble(re, im);
+        return safe_cplx_diag(rate, im);
     };
     auto temp_diag = [&](int m, int n, int k) -> cdouble {
-        const double re = -(cfg_.newtonian_T[k] + hdiff_rate_[n]);
+        const double rate = cfg_.newtonian_T[k] + hdiff_rate_[n];
         const double im = (m > 0) ? (-static_cast<double>(m) * bs_->omega_bar[k]) : 0.0;
-        return cdouble(re, im);
+        return safe_cplx_diag(rate, im);
     };
 
     auto get_c = [&](const double* arr, int m, int n, int k) -> cdouble {

@@ -45,8 +45,14 @@ typedef struct OpenLBMConfig {
     double cp;                   /* Specific heat at const p [J kg^-1 K^-1], default 1004.64 */
     double p_ref;                /* Reference surface pressure [Pa], default 100000.0 */
 
-    /* Linear damping and hyper-diffusion */
-    int hdiff_order;             /* Hyper-diffusion order p in -nu * (n(n+1)/a^2)^p, default 2 (nabla^4) */
+    /* Linear damping and hyper-diffusion
+     * Scalar temperature uses the unshifted form -nu_T * (n(n+1)/a^2)^p (matching
+     * the published default), normalized to 1/hdiff_efold_sec at n = T (T >= 1).
+     * Momentum (vor/div) uses the solid-body-preserving shifted form
+     * -nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p) for n >= 2 (zero for n = 0, 1),
+     * normalized to 1/hdiff_efold_sec at n = T for T >= 2; in the T = 1 limit,
+     * momentum hyper-diffusion is identically 0 while scalar T damps at 1/hdiff_efold_sec. */
+    int hdiff_order;             /* Hyper-diffusion order p (default 2, nabla^4) */
     double hdiff_efold_sec;      /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
     const double* rayleigh_vor;  /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
     const double* rayleigh_div;  /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */

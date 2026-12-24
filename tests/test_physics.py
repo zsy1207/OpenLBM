@@ -13,11 +13,14 @@ Covers:
 
 from __future__ import annotations
 
+import ctypes
+
 import numpy as np
 import pytest
 
 from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
 from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm.core import OpenLBMConfig, OpenLBMSolveInfo, get_lib
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -488,6 +491,87 @@ def test_preconditioner_stability_with_zero_rayleigh_vor(use_zonal_jet: bool) ->
         assert info.converged, f"GMRES with rayleigh_vor=0 (jet={use_zonal_jet}) did not converge: {info}"
         true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
         assert true_res < 1e-5, f"Steady residual too high with rayleigh_vor=0: {true_res:.3e}"
+
+
+@pytest.mark.parametrize("T_trunc", [1, 2, 5])
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_degenerate_omega_zero_compatible_rhs(T_trunc: int, solver: SolverType) -> None:
+    """Handle degenerate m=1,n=1 vorticity block at omega=0 without altering L, with compatible RHS."""
+    lib = get_lib().lib
+    nlev = 2
+    zeros = np.zeros(nlev, dtype=np.float64)
+    dbl_p = ctypes.POINTER(ctypes.c_double)
+
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), T_trunc, nlev)
+    cfg.omega = 0.0
+    cfg.rayleigh_vor = zeros.ctypes.data_as(dbl_p)
+    cfg.rayleigh_div = zeros.ctypes.data_as(dbl_p)
+
+    handle = lib.openlbm_create(ctypes.byref(cfg))
+    assert handle, f"openlbm_create failed for T={T_trunc}, omega=0"
+    try:
+        nmodes = int(lib.openlbm_get_nmodes(handle))
+        state_size = int(lib.openlbm_get_state_size(handle))
+
+        def apply_L(x_in: np.ndarray) -> np.ndarray:
+            y_out = np.zeros(state_size, dtype=np.float64)
+            rc = lib.openlbm_apply_operator(
+                handle, x_in.ctypes.data_as(dbl_p), y_out.ctypes.data_as(dbl_p)
+            )
+            assert rc == 0
+            return y_out
+
+        # 1. Physical operator must remain exact: n=1 vorticity (m=0 and m=1) has zero damping
+        for vor_idx in (1, T_trunc + 1):
+            x_v = np.zeros(state_size, dtype=np.float64)
+            x_v[vor_idx] = 1.0
+            assert float(np.linalg.norm(apply_L(x_v))) == 0.0
+
+        # At T=1, scalar T at n=1 still has unshifted hdiff rate 1/hdiff_efold_sec + newtonian_T
+        if T_trunc == 1:
+            T_off = 2 * nlev * nmodes
+            x_t0 = np.zeros(state_size, dtype=np.float64)
+            x_t0[T_off + 0] = 1.0
+            x_t1 = np.zeros(state_size, dtype=np.float64)
+            x_t1[T_off + 1] = 1.0
+            rate_t0 = float(-apply_L(x_t0)[T_off + 0])
+            rate_t1 = float(-apply_L(x_t1)[T_off + 1])
+            assert (rate_t1 - rate_t0) == pytest.approx(1.0 / cfg.hdiff_efold_sec, rel=1e-11)
+
+        # 2. Compatible RHS from first-layer (m, n) = (0, 0) temperature mode, plus general random compatible RHS
+        x_t00 = np.zeros(state_size, dtype=np.float64)
+        x_t00[2 * nlev * nmodes + 0] = 1.0
+        rng = np.random.default_rng(100 + T_trunc)
+        x_rand = rng.standard_normal(state_size)
+
+        for label, x_true in (("T_m0_n0", x_t00), ("random", x_rand)):
+            f = -apply_L(x_true)
+            f_norm = float(np.linalg.norm(f))
+            assert f_norm > 0.0
+
+            x_sol = np.zeros(state_size, dtype=np.float64)
+            info = OpenLBMSolveInfo()
+            rc = lib.openlbm_solve_steady_spec(
+                handle,
+                f.ctypes.data_as(dbl_p),
+                x_sol.ctypes.data_as(dbl_p),
+                1e-10,
+                200,
+                50,
+                int(solver),
+                ctypes.byref(info),
+            )
+            assert rc == 0
+            assert np.all(np.isfinite(x_sol)), f"Non-finite solution for T={T_trunc} {solver.name} ({label})"
+            assert bool(info.converged), f"Solver did not converge for T={T_trunc} {solver.name} ({label}): {info}"
+            assert np.isfinite(info.rel_residual)
+            true_res = float(np.linalg.norm(apply_L(x_sol) + f) / f_norm)
+            assert true_res < 1e-12, (
+                f"True residual too high for T={T_trunc} {solver.name} ({label}): {true_res:.3e}"
+            )
+    finally:
+        lib.openlbm_destroy(handle)
 
 
 @pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf])

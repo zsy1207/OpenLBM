@@ -25,7 +25,7 @@ struct Config {
     double cp = 1004.64;
     double p_ref = 100000.0;
 
-    int hdiff_order = 2;             // p in -nu * (n(n+1)/a^2)^p
+    int hdiff_order = 2;             // p in unshifted scalar -nu_T*(n(n+1)/a^2)^p and shifted momentum -nu_m*((n(n+1)/a^2)^p - (2/a^2)^p) (zero at T<=1)
     double hdiff_efold_sec = 86400.0;
     std::vector<double> rayleigh_vor;  // [s^-1], length nlev
     std::vector<double> rayleigh_div;  // [s^-1], length nlev

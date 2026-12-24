@@ -79,9 +79,18 @@ class DryLBM:
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
     hdiff_order : int, optional
-        Hyper-diffusion order ``p`` in ``-nu * (n(n+1)/a^2)^p``.
+        Hyper-diffusion order ``p`` (default 2, i.e. ``nabla^4``). Scalar
+        temperature retains the unshifted power-law form
+        ``-nu_T * (n(n+1)/a^2)^p`` (the previously published default), whereas
+        momentum (vorticity and divergence) uses the solid-body-preserving
+        shifted form ``-nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p)`` for ``n >= 2``
+        (zero for ``n = 0, 1`` so solid-body rotation is undamped).
     hdiff_efold_sec : float, optional
-        Hyper-diffusion e-folding time [s] at wavenumber ``T``.
+        Hyper-diffusion e-folding time [s] at wavenumber ``T`` (``<= 0``
+        disables). Scalar temperature damps at ``1 / hdiff_efold_sec`` at
+        ``n = T`` for all ``T >= 1``; momentum damps at ``1 / hdiff_efold_sec``
+        at ``n = T`` for ``T >= 2``, and in the ``T = 1`` limit momentum
+        hyper-diffusion is identically zero (only ``n <= 1`` modes exist).
     rayleigh_vor, rayleigh_div, newtonian_T : np.ndarray, optional
         Custom 1D damping profiles [s^-1] of length ``nlev``.
     pi_damping : float, optional

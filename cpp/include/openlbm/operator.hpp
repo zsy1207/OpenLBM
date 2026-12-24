@@ -60,13 +60,20 @@ public:
      */
     void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
 
-    /** Precomputed scalar hyper-diffusion rate [s^-1] for total wavenumber n = 0..T. */
+    /**
+     * Precomputed scalar (temperature) hyper-diffusion rate [s^-1] for total
+     * wavenumber n = 0..T, using the unshifted power law
+     * rate_T * (n(n+1) / (T(T+1)))^p for n = 1..T (and 0 for n = 0).
+     */
     const std::vector<double>& hdiff_rate() const noexcept { return hdiff_rate_; }
 
     /**
      * Precomputed momentum (vorticity/divergence) hyper-diffusion rate [s^-1]
      * for total wavenumber n = 0..T, with the n = 1 solid-body rotation eigenvalue
-     * (2/a^2)^p subtracted so solid-body rotation is undamped.
+     * (2/a^2)^p subtracted so solid-body rotation is undamped:
+     * rate_T * ((r_n^p - r_1^p) / (1 - r_1^p)) for n = 2..T when T >= 2, and 0
+     * for n = 0, 1. In the T <= 1 limit (including T = 1), all entries are 0
+     * (unlike the unshifted scalar rate, which damps n = 1 at rate_T).
      */
     const std::vector<double>& hdiff_rate_mom() const noexcept { return hdiff_rate_mom_; }
 
