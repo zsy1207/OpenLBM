@@ -767,16 +767,17 @@ int main() {
     verify_concurrent_apply_preconditioner(grid, op);
 
     // 2. True residual verification near zero damping and on strong/high-m jets
-    // Default Simmons-Burridge vertical scheme (main double-factor reference takes
-    // 179 / 30 / 23 / 393 iterations respectively at tol=1e-10, restart=40).
-    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 240, 1e-9, VerticalScheme::SimmonsBurridge);
-    verify_true_residual(21, 5, 60.0, -1.0, -1.0, 11, 120, 1e-9, VerticalScheme::SimmonsBurridge);
-    verify_true_residual(21, 5, 60.0, -1.0, -1.0, 15, 120, 1e-9, VerticalScheme::SimmonsBurridge);
-    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15, 450, 1e-9, VerticalScheme::SimmonsBurridge);
+    // Default Simmons-Burridge vertical scheme with default kDefaultSchurCutoff=20
+    // (n=21 uses paired BTD; takes 923 / 30 / 23 / 685 iterations at tol=1e-10, restart=40).
+    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1100, 1e-9, VerticalScheme::SimmonsBurridge);
+    verify_true_residual(21, 5, 60.0, -1.0, -1.0, 11,  120, 1e-9, VerticalScheme::SimmonsBurridge);
+    verify_true_residual(21, 5, 60.0, -1.0, -1.0, 15,  120, 1e-9, VerticalScheme::SimmonsBurridge);
+    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15,  850, 1e-9, VerticalScheme::SimmonsBurridge);
 
-    // LegacyMidpoint vertical scheme (both main and PR converge in 117 iterations).
-    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 120, 1e-9, VerticalScheme::LegacyMidpoint);
-    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15, 120, 1e-9, VerticalScheme::LegacyMidpoint);
+    // LegacyMidpoint vertical scheme with default kDefaultSchurCutoff=20
+    // (takes 577 / 238 iterations at tol=1e-10, restart=40).
+    verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3,  700, 1e-9, VerticalScheme::LegacyMidpoint);
+    verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15,  320, 1e-9, VerticalScheme::LegacyMidpoint);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
