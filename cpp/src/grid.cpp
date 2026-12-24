@@ -721,6 +721,61 @@ void BasicState::allocate(const Grid& g) {
     omega_over_p.assign(n3d, 0.0);
 }
 
+void BasicState::allocate_rest(const Grid& g) {
+    is_rest = true;
+    T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
+    omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
+    ps0 = g.p_ref;
+
+    auto release = [](std::vector<double>& v) {
+        std::vector<double>{}.swap(v);
+    };
+    release(u);
+    release(v);
+    release(vor);
+    release(abs_vor);
+    release(div);
+    release(T);
+    release(T_anom);
+    release(ps);
+    release(pi);
+    release(dpi_dx);
+    release(dpi_dy);
+    release(v_dot_grad_pi);
+    release(sigdot_half_tb);
+    release(omega_over_p);
+}
+
+void BasicState::allocate_3d(const Grid& g) {
+    const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+    const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
+    const std::size_t n3d_half = static_cast<std::size_t>(g.nlev + 1) * n2d;
+
+    is_rest = false;
+    T0.assign(static_cast<std::size_t>(g.nlev), 250.0);
+    omega_bar.assign(static_cast<std::size_t>(g.nlev), 0.0);
+    ps0 = g.p_ref;
+
+    auto release = [](std::vector<double>& v) {
+        std::vector<double>{}.swap(v);
+    };
+    u.assign(n3d, 0.0);
+    v.assign(n3d, 0.0);
+    release(vor);
+    abs_vor.assign(n3d, 0.0);
+    div.assign(n3d, 0.0);
+    T.assign(n3d, 250.0);
+    release(T_anom);
+    ps.assign(n2d, g.p_ref);
+    pi.assign(n2d, 0.0);
+    dpi_dx.assign(n2d, 0.0);
+    dpi_dy.assign(n2d, 0.0);
+
+    release(v_dot_grad_pi);
+    sigdot_half_tb.assign(n3d_half, 0.0);
+    omega_over_p.assign(n3d, 0.0);
+}
+
 std::size_t BasicState::memory_bytes() const noexcept {
     auto vbytes = [](const auto& v) {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);

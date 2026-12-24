@@ -2,6 +2,7 @@
 
 from .core import (
     OPENLBM_CONFIG_V2_ABI_VERSION,
+    HdiffMomentumMode,
     OpenLBMConfig,
     OpenLBMConfigV2,
     OpenLBMLib,
@@ -22,6 +23,7 @@ __all__ = [
     "SolveInfo",
     "SolverType",
     "TimeScheme",
+    "HdiffMomentumMode",
     "VerticalScheme",
     "OPENLBM_CONFIG_V2_ABI_VERSION",
     "OpenLBMConfig",
