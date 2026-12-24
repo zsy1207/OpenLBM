@@ -13,6 +13,8 @@ import pytest
 
 from openlbm.io import (
     FIELD_META,
+    _validate_and_infer_dims,
+    from_xarray,
     is_grib_path,
     read_grib,
     read_netcdf,
@@ -1303,6 +1305,378 @@ def test_cli_solve_and_integrate_fail_fast_on_unrecognized_variables(
     assert out_q.exists()
     res_data = read_netcdf(out_q)
     assert float(np.max(np.abs(res_data["fields"]["T"]))) > 0.0
+
+
+def _write_rotated_pole_netcdf(
+    path: Path,
+    sigma: np.ndarray,
+    nlat: int,
+    nlon: int,
+    *,
+    include_T_and_ps: bool = False,
+) -> Path:
+    """Write a CF-1.8 rotated-pole NetCDF4 file with grid-relative x_wind/y_wind."""
+    import netCDF4
+
+    nlev = len(sigma)
+    rlat = np.linspace(-25.0, 25.0, nlat, dtype=np.float64)
+    rlon = np.linspace(-40.0, 40.0, nlon, dtype=np.float64)
+    # Synthetic 2D geographic auxiliary coordinates on the rotated grid
+    rlon_2d, rlat_2d = np.meshgrid(rlon, rlat)
+    lat_2d = 0.8 * rlat_2d + 0.2 * rlon_2d
+    lon_2d = (0.8 * rlon_2d - 0.2 * rlat_2d) % 360.0
+
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        ds.Conventions = "CF-1.8"
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("rlat", nlat)
+        ds.createDimension("rlon", nlon)
+
+        v_s = ds.createVariable("sigma", "f8", ("sigma",))
+        v_s[:] = sigma
+        v_rlat = ds.createVariable("rlat", "f8", ("rlat",))
+        v_rlat.standard_name = "grid_latitude"
+        v_rlat.units = "degrees"
+        v_rlat.axis = "Y"
+        v_rlat[:] = rlat
+        v_rlon = ds.createVariable("rlon", "f8", ("rlon",))
+        v_rlon.standard_name = "grid_longitude"
+        v_rlon.units = "degrees"
+        v_rlon.axis = "X"
+        v_rlon[:] = rlon
+
+        v_gm = ds.createVariable("rotated_pole", "i4")
+        v_gm.grid_mapping_name = "rotated_latitude_longitude"
+        v_gm.grid_north_pole_latitude = 39.25
+        v_gm.grid_north_pole_longitude = -162.0
+
+        v_lat = ds.createVariable("lat", "f8", ("rlat", "rlon"))
+        v_lat.standard_name = "latitude"
+        v_lat.units = "degrees_north"
+        v_lat[:] = lat_2d
+        v_lon = ds.createVariable("lon", "f8", ("rlat", "rlon"))
+        v_lon.standard_name = "longitude"
+        v_lon.units = "degrees_east"
+        v_lon[:] = lon_2d
+
+        v_u = ds.createVariable("u", "f8", ("sigma", "rlat", "rlon"))
+        v_u.standard_name = "x_wind"
+        v_u.units = "m s-1"
+        v_u.grid_mapping = "rotated_pole"
+        v_u.coordinates = "lat lon"
+        v_u[:] = np.full((nlev, nlat, nlon), 12.0, dtype=np.float64)
+
+        v_v = ds.createVariable("v", "f8", ("sigma", "rlat", "rlon"))
+        v_v.standard_name = "y_wind"
+        v_v.units = "m s-1"
+        v_v.grid_mapping = "rotated_pole"
+        v_v.coordinates = "lat lon"
+        v_v[:] = np.full((nlev, nlat, nlon), -4.0, dtype=np.float64)
+
+        if include_T_and_ps:
+            v_T = ds.createVariable("T", "f8", ("sigma", "rlat", "rlon"))
+            v_T.standard_name = "air_temperature"
+            v_T.units = "K"
+            v_T.grid_mapping = "rotated_pole"
+            v_T[:] = np.full((nlev, nlat, nlon), 260.0, dtype=np.float64)
+
+            v_ps = ds.createVariable("ps", "f8", ("rlat", "rlon"))
+            v_ps.standard_name = "surface_air_pressure"
+            v_ps.units = "Pa"
+            v_ps.grid_mapping = "rotated_pole"
+            v_ps[:] = np.full((nlat, nlon), 101325.0, dtype=np.float64)
+
+    return path
+
+
+def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
+    tmp_io_dir: Path,
+) -> None:
+    """Grid-relative CF x_wind/y_wind on rotated grids are rejected, never mapped to geographic u/v."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+    from openlbm.io import BASIC_STATE_ALIASES, resolve_fields
+
+    with DryLBM(truncation=7, nlev=5) as ref:
+        # 1. Rotated-pole NetCDF with x_wind/y_wind only
+        rot_nc = _write_rotated_pole_netcdf(
+            tmp_io_dir / "rotated_winds_only.nc",
+            ref.sigma,
+            ref.nlat,
+            ref.nlon,
+            include_T_and_ps=False,
+        )
+        with pytest.raises(ValueError) as exc_info:
+            DryLBM.from_netcdf(rot_nc, truncation=7)
+        msg = str(exc_info.value).lower()
+        assert "x_wind" in msg and "y_wind" in msg
+        assert "grid-relative" in msg
+        assert "rotate" in msg and "regrid" in msg
+        assert "eastward_wind" in msg and "northward_wind" in msg
+
+        # 2. Rotated-pole NetCDF with x_wind/y_wind alongside valid T and ps:
+        # must still fail fast rather than silently dropping winds.
+        rot_full_nc = _write_rotated_pole_netcdf(
+            tmp_io_dir / "rotated_full_state.nc",
+            ref.sigma,
+            ref.nlat,
+            ref.nlon,
+            include_T_and_ps=True,
+        )
+        with pytest.raises(ValueError) as exc_full:
+            DryLBM.from_netcdf(rot_full_nc, truncation=7)
+        msg_full = str(exc_full.value).lower()
+        assert "x_wind" in msg_full and "y_wind" in msg_full
+        assert "rotate" in msg_full and "regrid" in msg_full
+
+        # 3. Rotated-pole xarray.Dataset with non-canonical variable names relying on
+        # CF standard_name fallback (u_rot -> x_wind, v_rot -> y_wind)
+        xr = pytest.importorskip("xarray")
+        shape3 = (ref.nlev, ref.nlat, ref.nlon)
+        ds_rot = xr.Dataset(
+            data_vars={
+                "u_rot": (
+                    ("sigma", "rlat", "rlon"),
+                    np.full(shape3, 10.0),
+                    {
+                        "standard_name": "x_wind",
+                        "units": "m s-1",
+                        "grid_mapping": "rotated_pole",
+                    },
+                ),
+                "v_rot": (
+                    ("sigma", "rlat", "rlon"),
+                    np.full(shape3, 3.0),
+                    {
+                        "standard_name": "y_wind",
+                        "units": "m s-1",
+                        "grid_mapping": "rotated_pole",
+                    },
+                ),
+            },
+            coords={
+                "sigma": ("sigma", ref.sigma),
+                "rlat": ("rlat", np.linspace(-25.0, 25.0, ref.nlat)),
+                "rlon": ("rlon", np.linspace(-40.0, 40.0, ref.nlon)),
+            },
+        )
+        with pytest.raises(ValueError) as exc_xr:
+            DryLBM.from_xarray(ds_rot, truncation=7)
+        msg_xr = str(exc_xr.value).lower()
+        assert "x_wind" in msg_xr and "y_wind" in msg_xr
+        assert "rotate" in msg_xr and "regrid" in msg_xr
+
+        # 4. Bare x_wind/y_wind variable names without CF attributes also rejected with diagnostic
+        with pytest.raises(ValueError) as exc_bare:
+            resolve_fields(
+                {"x_wind": np.zeros(shape3), "y_wind": np.zeros(shape3)},
+                BASIC_STATE_ALIASES,
+                kind="basic-state",
+            )
+        msg_bare = str(exc_bare.value).lower()
+        assert "x_wind" in msg_bare and "y_wind" in msg_bare
+        assert "rotate" in msg_bare and "regrid" in msg_bare
+
+        # 5. Geographic eastward_wind/northward_wind on a regular lat/lon grid succeeds,
+        # and an extra grid-relative variable is ignored with a warning when geographic u exists.
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        ds_geo = xr.Dataset(
+            data_vars={
+                "u_geo": (
+                    ("sigma", "lat", "lon"),
+                    bs["u"],
+                    {"standard_name": "eastward_wind", "units": "m s-1"},
+                ),
+                "v_geo": (
+                    ("sigma", "lat", "lon"),
+                    bs["v"],
+                    {"standard_name": "northward_wind", "units": "m s-1"},
+                ),
+                "u_grid": (
+                    ("sigma", "lat", "lon"),
+                    np.zeros_like(bs["u"]),
+                    {"standard_name": "x_wind", "units": "m s-1"},
+                ),
+            },
+            coords={"sigma": ref.sigma, "lat": ref.lat, "lon": ref.lon},
+        )
+        with pytest.warns(UserWarning, match="u_grid"):
+            with DryLBM.from_xarray(ds_geo, truncation=7) as loaded:
+                bs_loaded = loaded.get_basic_state()
+                np.testing.assert_allclose(bs_loaded["u"], bs["u"], rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(bs_loaded["v"], bs["v"], rtol=1e-10, atol=1e-10)
+
+
+def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
+    """Verify write_netcdf applies shared fallback coordinates and CF-1.8 metadata."""
+    import netCDF4
+
+    nlev, nlat, nlon = 4, 8, 16
+    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    expected_sigma = np.linspace(0.05, 0.95, nlev)
+    expected_lat = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+
+    nc_path = tmp_io_dir / "fallback.nc"
+    write_netcdf(nc_path, fields)
+    nc_data = read_netcdf(nc_path)
+    np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nc_data["lat"], expected_lat, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
+
+    with netCDF4.Dataset(str(nc_path), "r") as ds:
+        assert ds.variables["sigma"].standard_name == "atmosphere_sigma_coordinate"
+        assert ds.variables["sigma"].positive == "down"
+        assert ds.variables["lat"].units == "degrees_north"
+        assert ds.variables["lon"].units == "degrees_east"
+        assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
+        assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
+
+
+def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
+    """Verify write_grib applies the same fallback coordinates as write_netcdf."""
+    nlev, nlat, nlon = 4, 8, 16
+    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    expected_sigma = np.linspace(0.05, 0.95, nlev)
+    expected_lat = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+
+    grib_path = tmp_io_dir / "fallback.grib2"
+    write_grib(grib_path, fields)
+    grib_data = read_grib(grib_path)
+    np.testing.assert_allclose(grib_data["sigma"], expected_sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(grib_data["lat"], expected_lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(grib_data["lon"], expected_lon, rtol=1e-4, atol=1e-3)
+
+
+def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
+    """Verify to_xarray omits None coords and attaches CF-1.8 metadata when provided."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=6, nlon=12)
+
+    ds_no_coords = to_xarray(fields)
+    assert "sigma" not in ds_no_coords.coords
+    assert "lat" not in ds_no_coords.coords
+    assert "lon" not in ds_no_coords.coords
+    assert ds_no_coords["u"].attrs["standard_name"] == FIELD_META["u"]["standard_name"]
+    assert ds_no_coords["ps"].attrs["units"] == FIELD_META["ps"]["units"]
+
+    ds_with_coords = to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+    assert ds_with_coords.coords["sigma"].attrs["positive"] == "down"
+    assert ds_with_coords.coords["lat"].attrs["axis"] == "Y"
+    assert ds_with_coords.coords["lon"].attrs["axis"] == "X"
+
+
+def test_from_xarray_aliases_and_time_squeeze() -> None:
+    """Verify from_xarray resolves coordinate aliases and squeezes singleton time."""
+    xr = pytest.importorskip("xarray")
+
+    nlev, nlat, nlon = 3, 6, 8
+    fields, sigma, lat, lon = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
+    ds = xr.Dataset(
+        data_vars={
+            "u": (("time", "lev", "latitude", "longitude"), fields["u"][None, ...]),
+            "ps": (("time", "latitude", "longitude"), fields["ps"][None, ...]),
+        },
+        coords={
+            "time": ("time", np.array([0.0])),
+            "lev": ("lev", sigma),
+            "latitude": ("latitude", lat),
+            "longitude": ("longitude", lon),
+        },
+        attrs={"source": "alias_test"},
+    )
+
+    out = from_xarray(ds)
+    np.testing.assert_allclose(out["sigma"], sigma)
+    np.testing.assert_allclose(out["lat"], lat)
+    np.testing.assert_allclose(out["lon"], lon)
+    assert out["fields"]["u"].shape == (nlev, nlat, nlon)
+    assert out["fields"]["ps"].shape == (nlat, nlon)
+    assert out["fields"]["u"].flags["C_CONTIGUOUS"]
+    assert out["fields"]["ps"].flags["C_CONTIGUOUS"]
+    np.testing.assert_allclose(out["fields"]["u"], fields["u"])
+    np.testing.assert_allclose(out["fields"]["ps"], fields["ps"])
+    assert out["attrs"]["source"] == "alias_test"
+
+
+def test_read_netcdf_masked_values_aliases_and_time_squeeze(tmp_io_dir: Path) -> None:
+    """Verify read_netcdf unmasks masked values to NaN, resolves aliases, and squeezes time."""
+    import netCDF4
+
+    nc_path = tmp_io_dir / "masked_alias.nc"
+    nlev, nlat, nlon = 3, 4, 6
+    sigma = np.array([0.2, 0.5, 0.8], dtype=np.float64)
+    lat = np.linspace(60.0, -60.0, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 300.0, nlon, dtype=np.float64)
+
+    u_vals = np.arange(nlev * nlat * nlon, dtype=np.float64).reshape((1, nlev, nlat, nlon))
+    ps_vals = np.full((1, nlat, nlon), 101000.0, dtype=np.float64)
+
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 1)
+        ds.createDimension("level", nlev)
+        ds.createDimension("latitude", nlat)
+        ds.createDimension("longitude", nlon)
+
+        v_t = ds.createVariable("time", "f8", ("time",))
+        v_t[:] = [0.0]
+        v_lev = ds.createVariable("level", "f8", ("level",), fill_value=-999.0)
+        v_lev[:] = np.ma.masked_array(sigma, mask=[False, True, False])
+        v_lat = ds.createVariable("latitude", "f8", ("latitude",))
+        v_lat[:] = lat
+        v_lon = ds.createVariable("longitude", "f8", ("longitude",))
+        v_lon[:] = lon
+
+        v_u = ds.createVariable("u", "f8", ("time", "level", "latitude", "longitude"), fill_value=-9999.0)
+        u_mask = np.zeros_like(u_vals, dtype=bool)
+        u_mask[0, 1, 2, 3] = True
+        v_u[:] = np.ma.masked_array(u_vals, mask=u_mask)
+
+        v_ps = ds.createVariable("ps", "f8", ("time", "latitude", "longitude"))
+        v_ps[:] = ps_vals
+
+    out = read_netcdf(nc_path)
+    assert not np.ma.isMaskedArray(out["sigma"])
+    assert np.isnan(out["sigma"][1])
+    np.testing.assert_allclose(out["sigma"][[0, 2]], sigma[[0, 2]])
+    np.testing.assert_allclose(out["lat"], lat)
+    np.testing.assert_allclose(out["lon"], lon)
+
+    u_out = out["fields"]["u"]
+    assert not np.ma.isMaskedArray(u_out)
+    assert u_out.shape == (nlev, nlat, nlon)
+    assert np.isnan(u_out[1, 2, 3])
+    assert out["fields"]["ps"].shape == (nlat, nlon)
+
+
+def test_validate_and_infer_dims_errors() -> None:
+    """Verify _validate_and_infer_dims reports dimension mismatches and invalid shapes."""
+    u3d = np.zeros((3, 4, 5))
+    ps2d = np.zeros((4, 5))
+
+    assert _validate_and_infer_dims({"u": u3d, "ps": ps2d}, None, None, None) == (3, 4, 5)
+    assert _validate_and_infer_dims({"ps": ps2d}, None, None, None) == (None, 4, 5)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlev=3, expected 4"):
+        _validate_and_infer_dims({"u": u3d}, np.linspace(0.1, 0.9, 4), None, None)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlat=4, expected 6"):
+        _validate_and_infer_dims({"u": u3d}, None, np.zeros(6), None)
+
+    with pytest.raises(ValueError, match="Field 'u' has nlon=5, expected 8"):
+        _validate_and_infer_dims({"u": u3d}, None, None, np.zeros(8))
+
+    with pytest.raises(ValueError, match="Field 'ps' has nlat=7, expected 4"):
+        _validate_and_infer_dims({"u": u3d, "ps": np.zeros((7, 5))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Field 'ps' has nlon=9, expected 5"):
+        _validate_and_infer_dims({"u": u3d, "ps": np.zeros((4, 9))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Field 'bad' must be 2D or 3D"):
+        _validate_and_infer_dims({"bad": np.zeros((2, 3, 4, 5))}, None, None, None)
+
+    with pytest.raises(ValueError, match="Cannot infer horizontal grid dimensions"):
+        _validate_and_infer_dims({}, None, None, None)
 
 
 def test_is_grib_path_suffixes() -> None:
