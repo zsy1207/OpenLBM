@@ -732,14 +732,14 @@ def test_from_netcdf_and_io_dict_prefer_model_fields_over_preceding_auxiliary_ar
 def test_cli_solve_handles_malformed_netcdf_cleanly(
     tmp_path: Path, kind: str, mode: str
 ) -> None:
-    cli_cmd = resolve_openlbm_cli()
+    cli = resolve_openlbm_cli()
 
     bad_nc = _write_malformed_nc(tmp_path / f"cli_bad_{mode}_{kind}.nc", kind)
     out_nc = tmp_path / "out.nc"
 
     if mode == "basic_state":
         cmd = [
-            *cli_cmd,
+            *cli,
             "solve",
             "--basic-state",
             str(bad_nc),
@@ -750,7 +750,7 @@ def test_cli_solve_handles_malformed_netcdf_cleanly(
         ]
     else:
         cmd = [
-            *cli_cmd,
+            *cli,
             "solve",
             "-T",
             "5",
