@@ -95,11 +95,9 @@ void lu_factor(int n, T* A, int* piv) {
         for (int i = k + 1; i < n; ++i) {
             T* __restrict__ ri = A + static_cast<std::size_t>(i) * n;
             const T mult = ri[k] * inv_diag;
-            if constexpr (std::is_same_v<T, std::complex<float>>) {
-                if (std::abs(mult.real()) + std::abs(mult.imag()) < 1e-15f) {
-                    ri[k] = std::complex<float>(0.0f, 0.0f);
-                    continue;
-                }
+            if (mult == T(0)) {
+                ri[k] = T(0);
+                continue;
             }
             ri[k] = mult;
             for (int j = k + 1; j < n; ++j) {
@@ -1126,324 +1124,19 @@ void LinearOperator::build_coriolis_preconditioner() {
         return cdouble(re, im);
     };
 
-    struct PrecondBuildScratch {
+    struct BtdBuildScratch {
         std::vector<cdouble> Bmat;
         std::vector<cdouble> tmp_col;
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> Wmat;
-        std::vector<double> M_om;
-        std::vector<double> M_be;
-        std::vector<double> M_dT;
-        std::vector<cdouble> e_rhs;
-        std::vector<cdouble> e_tmp;
-        std::vector<cdouble> T_inv_all;
-        std::vector<cdouble> V_inv;
-        std::vector<cdouble> CV_tmp;
-        std::vector<cdouble> Q_baroc;
-        std::vector<cdouble> Smat_d;
-        std::vector<double> col_max;
     };
 
-    const int nthreads_build = std::min(omp_num_slots(), T + 1);
-    spec_.ensure_scratch_capacity(nthreads_build);
-    const std::size_t max_nm = static_cast<std::size_t>(T + 1);
-    const std::size_t max_schur_mdim = B_sz * static_cast<std::size_t>(T);
-    std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
-    for (int t = 0; t < nthreads_build; ++t) {
-        auto& sc = build_scratch[static_cast<std::size_t>(t)];
-        sc.Bmat.resize(B_sz * B_sz);
-        sc.tmp_col.resize(B_sz);
-        sc.tmp_x.resize(B_sz);
-        sc.Wmat.resize(B_sz * K_sz);
-        if (use_zonal_adv_precond_) {
-            sc.M_om.resize(max_nm * max_nm);
-            sc.M_be.resize(max_nm * max_nm);
-            sc.M_dT.resize(max_nm * max_nm);
-            sc.e_rhs.resize(max_nm);
-            sc.e_tmp.resize(max_nm);
-            sc.T_inv_all.resize(K_sz * max_nm * max_nm);
-            sc.V_inv.resize(max_nm * max_nm);
-            sc.CV_tmp.resize(max_nm * max_nm);
-            sc.Q_baroc.resize(max_nm * max_nm);
-            sc.Smat_d.resize(max_schur_mdim * max_schur_mdim);
-            sc.col_max.resize(max_schur_mdim);
-        }
-    }
-
-    #pragma omp parallel num_threads(nthreads_build)
-    {
-        auto& sc = build_scratch[static_cast<std::size_t>(omp_tid())];
+    auto build_btd_for_m = [&](int m, BtdBuildScratch& sc) {
         auto& Bmat = sc.Bmat;
         auto& tmp_col = sc.tmp_col;
         auto& tmp_x = sc.tmp_x;
         auto& Wmat = sc.Wmat;
-        auto& M_om = sc.M_om;
-        auto& M_be = sc.M_be;
-        auto& M_dT = sc.M_dT;
-        auto& e_rhs = sc.e_rhs;
-        auto& e_tmp = sc.e_tmp;
-        auto& T_inv_all = sc.T_inv_all;
-        auto& V_inv = sc.V_inv;
-        auto& CV_tmp = sc.CV_tmp;
-        auto& Q_baroc = sc.Q_baroc;
-        cdouble* Smat_d = sc.Smat_d.data();
-        double* col_max = sc.col_max.data();
-
-        #pragma omp for schedule(dynamic, 1)
-        for (int m = 0; m <= T; ++m) {
         const int n_min = std::max(1, m);
-        const int Nm = T - m + 1;
-        const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
-
-        // For non-resting basic states with m >= 1, build and factor L_vor(m, k), L_T(m, k),
-        // and the exact (D, pi) Schur complement.
-        if (use_zonal_adv_precond_ && m >= 1) {
-            const std::size_t nm2 = Nm_sz * Nm_sz;
-            std::fill_n(M_om.data(), nm2, 0.0);
-            std::fill_n(M_be.data(), nm2, 0.0);
-            std::fill_n(M_dT.data(), nm2, 0.0);
-
-            const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
-            const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
-            const double md = static_cast<double>(m);
-
-            const std::size_t Mdim_sz = B_sz * Nm_sz;
-            const int Mdim = static_cast<int>(Mdim_sz);
-            cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
-            int* Spiv = schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)];
-            std::fill_n(Smat_d, Mdim_sz * Mdim_sz, cdouble(0.0, 0.0));
-            std::fill_n(T_inv_all.data(), K_sz * nm2, cdouble(0.0, 0.0));
-
-            for (int k = 0; k < K; ++k) {
-                spec_.zonal_projection_matrix(
-                    m, omega_z.data() + static_cast<std::size_t>(k) * nlat, M_om.data()
-                );
-                spec_.zonal_projection_matrix(
-                    m, beta_eff.data() + static_cast<std::size_t>(k) * nlat, M_be.data()
-                );
-                spec_.zonal_projection_matrix(
-                    m, dTdy_eff.data() + static_cast<std::size_t>(k) * nlat, M_dT.data()
-                );
-
-                cdouble* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                cdouble* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
-                double* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-
-                for (int i = 0; i < Nm; ++i) {
-                    const int ni = m + i;
-                    for (int j = 0; j < Nm; ++j) {
-                        const int nj = m + j;
-                        const double om_ij = M_om[i * Nm_sz + j];
-                        const double be_ij = M_be[i * Nm_sz + j];
-                        const double re_v = (i == j) ? -(cfg_.rayleigh_vor[k] + hdiff_rate_[ni]) : 0.0;
-                        const double im_v = -md * (om_ij + be_ij * grid_.inv_lap[nj]);
-                        Lvor[i * Nm_sz + j] = cdouble(re_v, im_v);
-
-                        const double re_t = (i == j) ? -(cfg_.newtonian_T[k] + hdiff_rate_[ni]) : 0.0;
-                        const double im_t = -md * om_ij;
-                        LT[i * Nm_sz + j] = cdouble(re_t, im_t);
-
-                        CTv[i * Nm_sz + j] = -md * M_dT[i * Nm_sz + j] * grid_.inv_lap[nj];
-                    }
-                }
-
-                lu_factor(Nm, Lvor, pvor);
-                lu_factor(Nm, LT, pT);
-
-                // Extract full L_vor^{-1} and L_T^{-1} matrices
-                cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
-                for (int j = 0; j < Nm; ++j) {
-                    std::fill_n(e_rhs.data(), static_cast<std::size_t>(Nm), cdouble(0.0, 0.0));
-                    e_rhs[j] = cdouble(1.0, 0.0);
-                    lu_solve(Nm, Lvor, pvor, e_rhs.data(), e_tmp.data());
-                    for (int i = 0; i < Nm; ++i) V_inv[i * Nm_sz + j] = e_rhs[i];
-
-                    std::fill_n(e_rhs.data(), static_cast<std::size_t>(Nm), cdouble(0.0, 0.0));
-                    e_rhs[j] = cdouble(1.0, 0.0);
-                    lu_solve(Nm, LT, pT, e_rhs.data(), e_tmp.data());
-                    for (int i = 0; i < Nm; ++i) Tinv_k[i * Nm_sz + j] = e_rhs[i];
-                }
-
-                // Add L_div(m, k) + C_dv * V_inv * C_vd into Smat[(k, :), (k, :)]
-                for (int i = 0; i < Nm; ++i) {
-                    const int ni = m + i;
-                    const int ci = grid_.complex_idx(m, ni);
-                    const double cmi = cor_minus_[ci];
-                    const double cpi = cor_plus_[ci];
-                    const std::size_t row_off = (k * Nm_sz + i) * Mdim_sz + static_cast<std::size_t>(k) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        const int nj = m + j;
-                        cdouble val(
-                            (i == j) ? -(cfg_.rayleigh_div[k] + hdiff_rate_[ni]) : 0.0,
-                            ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm_sz + j]
-                        );
-                        // (C_dv * V_inv * C_vd)[i, j]:
-                        //   C_dv maps vor_{i-1} (with cmi) and vor_{i+1} (with cpi) -> div_i
-                        //   C_vd maps div_j -> vor_{j-1} (with cp_{j-1}) and vor_{j+1} (with cm_{j+1})
-                        //   Note: cp_{j-1} = cor_plus_[m, nj-1], cm_{j+1} = cor_minus_[m, nj+1]
-                        const double c_to_jm1 = (j > 0) ? cor_plus_[grid_.complex_idx(m, nj - 1)] : 0.0;
-                        const double c_to_jp1 = (j + 1 < Nm) ? cor_minus_[grid_.complex_idx(m, nj + 1)] : 0.0;
-                        if (cmi != 0.0 && i > 0) {
-                            if (c_to_jm1 != 0.0) val += (cmi * c_to_jm1) * V_inv[(i - 1) * Nm_sz + (j - 1)];
-                            if (c_to_jp1 != 0.0) val += (cmi * c_to_jp1) * V_inv[(i - 1) * Nm_sz + (j + 1)];
-                        }
-                        if (cpi != 0.0 && i + 1 < Nm) {
-                            if (c_to_jm1 != 0.0) val += (cpi * c_to_jm1) * V_inv[(i + 1) * Nm_sz + (j - 1)];
-                            if (c_to_jp1 != 0.0) val += (cpi * c_to_jp1) * V_inv[(i + 1) * Nm_sz + (j + 1)];
-                        }
-                        Smat_d[row_off + j] += val;
-                    }
-                    // -lam * R * T0[k] * pi_i
-                    const double pi_coef = -grid_.lap[ni] * grid_.r_gas * bs_->T0[k];
-                    Smat_d[(k * Nm_sz + i) * Mdim_sz + (K_sz * Nm_sz + i)] = cdouble(pi_coef, 0.0);
-                }
-
-                // Baroclinic Schur contribution from C_Tv(k):
-                //   Q_baroc = T_inv(k) * (i * CTv_im(k)) * V_inv(k)
-                //   Adds +lam[m+i] * G[k_row, k] * (Q_baroc * C_vd_pos)[i, j] into Smat[(k_row, i), (k, j)]
-                for (int i = 0; i < Nm; ++i) {
-                    const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        cdouble s(0.0, 0.0);
-                        for (int r = 0; r < Nm; ++r) {
-                            const double c_im = CTv_row[r];
-                            if (c_im != 0.0) {
-                                const cdouble v = V_inv[static_cast<std::size_t>(r) * Nm_sz + j];
-                                s += cdouble(-c_im * v.imag(), c_im * v.real());
-                            }
-                        }
-                        CV_tmp[static_cast<std::size_t>(i) * Nm_sz + j] = s;
-                    }
-                }
-                for (int i = 0; i < Nm; ++i) {
-                    const cdouble* Ti_row = Tinv_k + static_cast<std::size_t>(i) * Nm_sz;
-                    for (int j = 0; j < Nm; ++j) {
-                        cdouble s(0.0, 0.0);
-                        for (int r = 0; r < Nm; ++r) {
-                            s += Ti_row[r] * CV_tmp[static_cast<std::size_t>(r) * Nm_sz + j];
-                        }
-                        Q_baroc[static_cast<std::size_t>(i) * Nm_sz + j] = s;
-                    }
-                }
-                for (int k_row = 0; k_row < K; ++k_row) {
-                    const double g_rk = grid_.hydro_G[static_cast<std::size_t>(k_row) * K_sz + k];
-                    if (g_rk == 0.0) continue;
-                    for (int i = 0; i < Nm; ++i) {
-                        const double coef = grid_.lap[m + i] * g_rk;
-                        const cdouble* Qrow = Q_baroc.data() + static_cast<std::size_t>(i) * Nm_sz;
-                        cdouble* Srow = Smat_d + (k_row * Nm_sz + i) * Mdim_sz + static_cast<std::size_t>(k) * Nm_sz;
-                        for (int j = 0; j < Nm; ++j) {
-                            const int nj = m + j;
-                            cdouble val(0.0, 0.0);
-                            if (j > 0) {
-                                val += cor_plus_[grid_.complex_idx(m, nj - 1)] * Qrow[j - 1];
-                            }
-                            if (j + 1 < Nm) {
-                                val += cor_minus_[grid_.complex_idx(m, nj + 1)] * Qrow[j + 1];
-                            }
-                            val *= coef;
-                            Srow[j] += val;
-                        }
-                    }
-                }
-            }
-
-            // Add gravity-wave Schur complement: +lam[m+i] * sum_q G[k, q] * T_inv(q)[i, j] * C_gw[q, l]
-            for (int k = 0; k < K; ++k) {
-                const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K_sz;
-                for (int l = 0; l < K; ++l) {
-                    for (int i = 0; i < Nm; ++i) {
-                        const double lam_i = grid_.lap[m + i];
-                        cdouble* Srow = Smat_d + (k * Nm_sz + i) * Mdim_sz + static_cast<std::size_t>(l) * Nm_sz;
-                        for (int j = 0; j < Nm; ++j) {
-                            cdouble s(0.0, 0.0);
-                            for (int q = 0; q < K; ++q) {
-                                const double gc = Gk[q] * C_gw_[static_cast<std::size_t>(q) * K_sz + l];
-                                if (gc != 0.0) {
-                                    s += gc * T_inv_all[(static_cast<std::size_t>(q) * Nm_sz + i) * Nm_sz + j];
-                                }
-                            }
-                            s *= lam_i;
-                            Srow[j] += s;
-                        }
-                    }
-                }
-            }
-
-            // pi rows: -dsigma[l] * D(l, i) + (-pi_damping * I - i*m*M_om_mean) * pi
-            spec_.zonal_projection_matrix(m, omega_z_mean.data(), M_om.data());
-            for (int i = 0; i < Nm; ++i) {
-                cdouble* Srow = Smat_d + (K_sz * Nm_sz + i) * Mdim_sz;
-                for (int l = 0; l < K; ++l) {
-                    Srow[l * Nm_sz + i] = cdouble(-grid_.dsigma[l], 0.0);
-                }
-                for (int j = 0; j < Nm; ++j) {
-                    const double re = (i == j) ? -cfg_.pi_damping : 0.0;
-                    const double im = -md * M_om[i * Nm_sz + j];
-                    Srow[K_sz * Nm_sz + j] = cdouble(re, im);
-                }
-            }
-
-            // Two-pass row-then-column infinity-norm equilibration: S_scaled = D_r * S * D_c
-            const std::size_t spiv_off = schur_piv_offset_[static_cast<std::size_t>(m)];
-            double* Srow_scale = schur_row_scale_.data() + spiv_off;
-            double* Scol_scale = schur_col_scale_.data() + spiv_off;
-            std::fill(Srow_scale, Srow_scale + Mdim, 1.0);
-            std::fill(Scol_scale, Scol_scale + Mdim, 1.0);
-            constexpr double kScaleFloor = 1e-300;
-
-            for (int pass = 0; pass < 2; ++pass) {
-                for (int i = 0; i < Mdim; ++i) {
-                    cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
-                    double rmax = 0.0;
-                    for (int j = 0; j < Mdim; ++j) {
-                        const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
-                        if (mag > rmax) rmax = mag;
-                    }
-                    if (rmax >= kScaleFloor) {
-                        const double dr = 1.0 / rmax;
-                        Srow_scale[i] *= dr;
-                        for (int j = 0; j < Mdim; ++j) {
-                            Srow[j] *= dr;
-                        }
-                    }
-                }
-                std::fill_n(col_max, Mdim_sz, 0.0);
-                for (int i = 0; i < Mdim; ++i) {
-                    const cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
-                    for (int j = 0; j < Mdim; ++j) {
-                        const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
-                        if (mag > col_max[j]) col_max[j] = mag;
-                    }
-                }
-                for (int j = 0; j < Mdim; ++j) {
-                    col_max[j] = (col_max[j] >= kScaleFloor) ? (1.0 / col_max[j]) : 1.0;
-                    Scol_scale[j] *= col_max[j];
-                }
-                for (int i = 0; i < Mdim; ++i) {
-                    cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
-                    for (int j = 0; j < Mdim; ++j) {
-                        Srow[j] *= col_max[j];
-                    }
-                }
-            }
-
-            const std::size_t mdim_sq = Mdim_sz * Mdim_sz;
-            constexpr double kNoiseFloor = 1e-15;
-            for (std::size_t idx = 0; idx < mdim_sq; ++idx) {
-                const double re = Smat_d[idx].real();
-                const double im = Smat_d[idx].imag();
-                Smat[idx] = cfloat(
-                    (std::abs(re) >= kNoiseFloor) ? static_cast<float>(re) : 0.0f,
-                    (std::abs(im) >= kNoiseFloor) ? static_cast<float>(im) : 0.0f
-                );
-            }
-
-            lu_factor(Mdim, Smat, Spiv);
-            continue;  // Non-resting m >= 1 uses exact Schur LU instead of btd_lu_
-        }
 
         // Process the two decoupled equatorial-parity chains: n = n_min+p, n_min+p+2, ...
         for (int parity = 0; parity < 2; ++parity) {
@@ -1543,6 +1236,372 @@ void LinearOperator::build_coriolis_preconditioner() {
                 n_prev = n;
             }
         }
+    };
+
+    if (!use_zonal_adv_precond_) {
+        const int nthreads_btd = std::min(omp_num_slots(), T + 1);
+        std::vector<BtdBuildScratch> btd_scratch(static_cast<std::size_t>(nthreads_btd));
+        for (int t = 0; t < nthreads_btd; ++t) {
+            auto& sc = btd_scratch[static_cast<std::size_t>(t)];
+            sc.Bmat.resize(B_sz * B_sz);
+            sc.tmp_col.resize(B_sz);
+            sc.tmp_x.resize(B_sz);
+            sc.Wmat.resize(B_sz * K_sz);
+        }
+        #pragma omp parallel num_threads(nthreads_btd)
+        {
+            auto& sc = btd_scratch[static_cast<std::size_t>(omp_tid())];
+            #pragma omp for schedule(dynamic, 1)
+            for (int m = 0; m <= T; ++m) {
+                build_btd_for_m(m, sc);
+            }
+        }
+        return;
+    }
+
+    // Non-resting basic state:
+    // 1. m = 0 uses the decoupled block-tridiagonal preconditioner (single wavenumber, tiny scratch).
+    {
+        BtdBuildScratch m0_scratch;
+        m0_scratch.Bmat.resize(B_sz * B_sz);
+        m0_scratch.tmp_col.resize(B_sz);
+        m0_scratch.tmp_x.resize(B_sz);
+        m0_scratch.Wmat.resize(B_sz * K_sz);
+        build_btd_for_m(0, m0_scratch);
+    }
+
+    // 2. Stage A: Assemble and equilibrate the exact (D, pi) Schur blocks for m = 1..T.
+    //    Cap total team Smat_d scratch at 64 MiB (always allowing >= 1 worker) and size
+    //    each worker slot t to its actual largest cyclic block m = 1 + t (Nm = T - t),
+    //    keeping zero heap allocations inside the OpenMP parallel region.
+    if (T >= 1) {
+        struct SchurAsmScratch {
+            std::vector<double> M_om;
+            std::vector<double> M_be;
+            std::vector<double> M_dT;
+            std::vector<cdouble> e_rhs;
+            std::vector<cdouble> e_tmp;
+            std::vector<cdouble> T_inv_all;
+            std::vector<cdouble> V_inv;
+            std::vector<cdouble> CV_tmp;
+            std::vector<cdouble> Q_baroc;
+            std::vector<cdouble> Smat_d;
+            std::vector<double> col_max;
+        };
+
+        constexpr std::size_t kMaxSchurTeamScratchBytes = 64ULL * 1024ULL * 1024ULL;
+        const int max_workers = std::min(omp_num_slots(), T);
+        int nthreads_asm = 0;
+        std::size_t team_smat_bytes = 0;
+        for (int t = 0; t < max_workers; ++t) {
+            const std::size_t slot_nm = static_cast<std::size_t>(T - t);
+            const std::size_t slot_mdim = B_sz * slot_nm;
+            const std::size_t slot_bytes = slot_mdim * slot_mdim * sizeof(cdouble);
+            if (t > 0 && team_smat_bytes + slot_bytes > kMaxSchurTeamScratchBytes) {
+                break;
+            }
+            team_smat_bytes += slot_bytes;
+            ++nthreads_asm;
+        }
+        if (nthreads_asm < 1) nthreads_asm = 1;
+
+        spec_.ensure_scratch_capacity(nthreads_asm);
+        std::vector<SchurAsmScratch> asm_scratch(static_cast<std::size_t>(nthreads_asm));
+        for (int t = 0; t < nthreads_asm; ++t) {
+            auto& sc = asm_scratch[static_cast<std::size_t>(t)];
+            const std::size_t slot_nm = static_cast<std::size_t>(T - t);
+            const std::size_t slot_mdim = B_sz * slot_nm;
+            sc.M_om.resize(slot_nm * slot_nm);
+            sc.M_be.resize(slot_nm * slot_nm);
+            sc.M_dT.resize(slot_nm * slot_nm);
+            sc.e_rhs.resize(slot_nm);
+            sc.e_tmp.resize(slot_nm);
+            sc.T_inv_all.resize(K_sz * slot_nm * slot_nm);
+            sc.V_inv.resize(slot_nm * slot_nm);
+            sc.CV_tmp.resize(slot_nm * slot_nm);
+            sc.Q_baroc.resize(slot_nm * slot_nm);
+            sc.Smat_d.resize(slot_mdim * slot_mdim);
+            sc.col_max.resize(slot_mdim);
+        }
+
+        #pragma omp parallel num_threads(nthreads_asm)
+        {
+            const int tid = omp_tid();
+            auto& sc = asm_scratch[static_cast<std::size_t>(tid)];
+            auto& M_om = sc.M_om;
+            auto& M_be = sc.M_be;
+            auto& M_dT = sc.M_dT;
+            auto& e_rhs = sc.e_rhs;
+            auto& e_tmp = sc.e_tmp;
+            auto& T_inv_all = sc.T_inv_all;
+            auto& V_inv = sc.V_inv;
+            auto& CV_tmp = sc.CV_tmp;
+            auto& Q_baroc = sc.Q_baroc;
+            cdouble* Smat_d = sc.Smat_d.data();
+            double* col_max = sc.col_max.data();
+
+            // Static cyclic assignment guarantees m >= 1 + tid, so Nm <= T - tid and
+            // every block fits inside slot tid's preallocated actual-max-block scratch.
+            for (int m = 1 + tid; m <= T; m += nthreads_asm) {
+                const int Nm = T - m + 1;
+                const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
+                const std::size_t nm2 = Nm_sz * Nm_sz;
+                std::fill_n(M_om.data(), nm2, 0.0);
+                std::fill_n(M_be.data(), nm2, 0.0);
+                std::fill_n(M_dT.data(), nm2, 0.0);
+
+                const std::size_t m_mat_off = zonal_mat_offset_[static_cast<std::size_t>(m)];
+                const std::size_t m_piv_off = zonal_piv_offset_[static_cast<std::size_t>(m)];
+                const double md = static_cast<double>(m);
+
+                const std::size_t Mdim_sz = B_sz * Nm_sz;
+                const int Mdim = static_cast<int>(Mdim_sz);
+                cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
+                std::fill_n(Smat_d, Mdim_sz * Mdim_sz, cdouble(0.0, 0.0));
+                std::fill_n(T_inv_all.data(), K_sz * nm2, cdouble(0.0, 0.0));
+
+                for (int k = 0; k < K; ++k) {
+                    spec_.zonal_projection_matrix(
+                        m, omega_z.data() + static_cast<std::size_t>(k) * nlat, M_om.data()
+                    );
+                    spec_.zonal_projection_matrix(
+                        m, beta_eff.data() + static_cast<std::size_t>(k) * nlat, M_be.data()
+                    );
+                    spec_.zonal_projection_matrix(
+                        m, dTdy_eff.data() + static_cast<std::size_t>(k) * nlat, M_dT.data()
+                    );
+
+                    cdouble* Lvor = Lvor_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                    int* pvor = Lvor_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
+                    cdouble* LT = LT_lu_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                    int* pT = LT_piv_.data() + m_piv_off + static_cast<std::size_t>(k) * Nm_sz;
+                    double* CTv = CTv_im_.data() + m_mat_off + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+
+                    for (int i = 0; i < Nm; ++i) {
+                        const int ni = m + i;
+                        for (int j = 0; j < Nm; ++j) {
+                            const int nj = m + j;
+                            const double om_ij = M_om[i * Nm_sz + j];
+                            const double be_ij = M_be[i * Nm_sz + j];
+                            const double re_v = (i == j) ? -(cfg_.rayleigh_vor[k] + hdiff_rate_[ni]) : 0.0;
+                            const double im_v = -md * (om_ij + be_ij * grid_.inv_lap[nj]);
+                            Lvor[i * Nm_sz + j] = cdouble(re_v, im_v);
+
+                            const double re_t = (i == j) ? -(cfg_.newtonian_T[k] + hdiff_rate_[ni]) : 0.0;
+                            const double im_t = -md * om_ij;
+                            LT[i * Nm_sz + j] = cdouble(re_t, im_t);
+
+                            CTv[i * Nm_sz + j] = -md * M_dT[i * Nm_sz + j] * grid_.inv_lap[nj];
+                        }
+                    }
+
+                    lu_factor(Nm, Lvor, pvor);
+                    lu_factor(Nm, LT, pT);
+
+                    // Extract full L_vor^{-1} and L_T^{-1} matrices
+                    cdouble* Tinv_k = T_inv_all.data() + static_cast<std::size_t>(k) * Nm_sz * Nm_sz;
+                    for (int j = 0; j < Nm; ++j) {
+                        std::fill_n(e_rhs.data(), static_cast<std::size_t>(Nm), cdouble(0.0, 0.0));
+                        e_rhs[j] = cdouble(1.0, 0.0);
+                        lu_solve(Nm, Lvor, pvor, e_rhs.data(), e_tmp.data());
+                        for (int i = 0; i < Nm; ++i) V_inv[i * Nm_sz + j] = e_rhs[i];
+
+                        std::fill_n(e_rhs.data(), static_cast<std::size_t>(Nm), cdouble(0.0, 0.0));
+                        e_rhs[j] = cdouble(1.0, 0.0);
+                        lu_solve(Nm, LT, pT, e_rhs.data(), e_tmp.data());
+                        for (int i = 0; i < Nm; ++i) Tinv_k[i * Nm_sz + j] = e_rhs[i];
+                    }
+
+                    // Add L_div(m, k) + C_dv * V_inv * C_vd into Smat[(k, :), (k, :)]
+                    for (int i = 0; i < Nm; ++i) {
+                        const int ni = m + i;
+                        const int ci = grid_.complex_idx(m, ni);
+                        const double cmi = cor_minus_[ci];
+                        const double cpi = cor_plus_[ci];
+                        const std::size_t row_off = (k * Nm_sz + i) * Mdim_sz + static_cast<std::size_t>(k) * Nm_sz;
+                        for (int j = 0; j < Nm; ++j) {
+                            const int nj = m + j;
+                            cdouble val(
+                                (i == j) ? -(cfg_.rayleigh_div[k] + hdiff_rate_[ni]) : 0.0,
+                                ((i == j) ? cor_beta_[ci] : 0.0) - md * M_om[i * Nm_sz + j]
+                            );
+                            // (C_dv * V_inv * C_vd)[i, j]:
+                            //   C_dv maps vor_{i-1} (with cmi) and vor_{i+1} (with cpi) -> div_i
+                            //   C_vd maps div_j -> vor_{j-1} (with cp_{j-1}) and vor_{j+1} (with cm_{j+1})
+                            //   Note: cp_{j-1} = cor_plus_[m, nj-1], cm_{j+1} = cor_minus_[m, nj+1]
+                            const double c_to_jm1 = (j > 0) ? cor_plus_[grid_.complex_idx(m, nj - 1)] : 0.0;
+                            const double c_to_jp1 = (j + 1 < Nm) ? cor_minus_[grid_.complex_idx(m, nj + 1)] : 0.0;
+                            if (cmi != 0.0 && i > 0) {
+                                if (c_to_jm1 != 0.0) val += (cmi * c_to_jm1) * V_inv[(i - 1) * Nm_sz + (j - 1)];
+                                if (c_to_jp1 != 0.0) val += (cmi * c_to_jp1) * V_inv[(i - 1) * Nm_sz + (j + 1)];
+                            }
+                            if (cpi != 0.0 && i + 1 < Nm) {
+                                if (c_to_jm1 != 0.0) val += (cpi * c_to_jm1) * V_inv[(i + 1) * Nm_sz + (j - 1)];
+                                if (c_to_jp1 != 0.0) val += (cpi * c_to_jp1) * V_inv[(i + 1) * Nm_sz + (j + 1)];
+                            }
+                            Smat_d[row_off + j] += val;
+                        }
+                        // -lam * R * T0[k] * pi_i
+                        const double pi_coef = -grid_.lap[ni] * grid_.r_gas * bs_->T0[k];
+                        Smat_d[(k * Nm_sz + i) * Mdim_sz + (K_sz * Nm_sz + i)] = cdouble(pi_coef, 0.0);
+                    }
+
+                    // Baroclinic Schur contribution from C_Tv(k):
+                    //   Q_baroc = T_inv(k) * (i * CTv_im(k)) * V_inv(k)
+                    //   Adds +lam[m+i] * G[k_row, k] * (Q_baroc * C_vd_pos)[i, j] into Smat[(k_row, i), (k, j)]
+                    for (int i = 0; i < Nm; ++i) {
+                        const double* CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
+                        for (int j = 0; j < Nm; ++j) {
+                            cdouble s(0.0, 0.0);
+                            for (int r = 0; r < Nm; ++r) {
+                                const double c_im = CTv_row[r];
+                                if (c_im != 0.0) {
+                                    const cdouble v = V_inv[static_cast<std::size_t>(r) * Nm_sz + j];
+                                    s += cdouble(-c_im * v.imag(), c_im * v.real());
+                                }
+                            }
+                            CV_tmp[static_cast<std::size_t>(i) * Nm_sz + j] = s;
+                        }
+                    }
+                    for (int i = 0; i < Nm; ++i) {
+                        const cdouble* Ti_row = Tinv_k + static_cast<std::size_t>(i) * Nm_sz;
+                        for (int j = 0; j < Nm; ++j) {
+                            cdouble s(0.0, 0.0);
+                            for (int r = 0; r < Nm; ++r) {
+                                s += Ti_row[r] * CV_tmp[static_cast<std::size_t>(r) * Nm_sz + j];
+                            }
+                            Q_baroc[static_cast<std::size_t>(i) * Nm_sz + j] = s;
+                        }
+                    }
+                    for (int k_row = 0; k_row < K; ++k_row) {
+                        const double g_rk = grid_.hydro_G[static_cast<std::size_t>(k_row) * K_sz + k];
+                        if (g_rk == 0.0) continue;
+                        for (int i = 0; i < Nm; ++i) {
+                            const double coef = grid_.lap[m + i] * g_rk;
+                            const cdouble* Qrow = Q_baroc.data() + static_cast<std::size_t>(i) * Nm_sz;
+                            cdouble* Srow = Smat_d + (k_row * Nm_sz + i) * Mdim_sz + static_cast<std::size_t>(k) * Nm_sz;
+                            for (int j = 0; j < Nm; ++j) {
+                                const int nj = m + j;
+                                cdouble val(0.0, 0.0);
+                                if (j > 0) {
+                                    val += cor_plus_[grid_.complex_idx(m, nj - 1)] * Qrow[j - 1];
+                                }
+                                if (j + 1 < Nm) {
+                                    val += cor_minus_[grid_.complex_idx(m, nj + 1)] * Qrow[j + 1];
+                                }
+                                val *= coef;
+                                Srow[j] += val;
+                            }
+                        }
+                    }
+                }
+
+                // Add gravity-wave Schur complement: +lam[m+i] * sum_q G[k, q] * T_inv(q)[i, j] * C_gw[q, l]
+                for (int k = 0; k < K; ++k) {
+                    const double* Gk = grid_.hydro_G.data() + static_cast<std::size_t>(k) * K_sz;
+                    for (int l = 0; l < K; ++l) {
+                        for (int i = 0; i < Nm; ++i) {
+                            const double lam_i = grid_.lap[m + i];
+                            cdouble* Srow = Smat_d + (k * Nm_sz + i) * Mdim_sz + static_cast<std::size_t>(l) * Nm_sz;
+                            for (int j = 0; j < Nm; ++j) {
+                                cdouble s(0.0, 0.0);
+                                for (int q = 0; q < K; ++q) {
+                                    const double gc = Gk[q] * C_gw_[static_cast<std::size_t>(q) * K_sz + l];
+                                    if (gc != 0.0) {
+                                        s += gc * T_inv_all[(static_cast<std::size_t>(q) * Nm_sz + i) * Nm_sz + j];
+                                    }
+                                }
+                                s *= lam_i;
+                                Srow[j] += s;
+                            }
+                        }
+                    }
+                }
+
+                // pi rows: -dsigma[l] * D(l, i) + (-pi_damping * I - i*m*M_om_mean) * pi
+                spec_.zonal_projection_matrix(m, omega_z_mean.data(), M_om.data());
+                for (int i = 0; i < Nm; ++i) {
+                    cdouble* Srow = Smat_d + (K_sz * Nm_sz + i) * Mdim_sz;
+                    for (int l = 0; l < K; ++l) {
+                        Srow[l * Nm_sz + i] = cdouble(-grid_.dsigma[l], 0.0);
+                    }
+                    for (int j = 0; j < Nm; ++j) {
+                        const double re = (i == j) ? -cfg_.pi_damping : 0.0;
+                        const double im = -md * M_om[i * Nm_sz + j];
+                        Srow[K_sz * Nm_sz + j] = cdouble(re, im);
+                    }
+                }
+
+                // Two-pass row-then-column infinity-norm equilibration: S_scaled = D_r * S * D_c
+                const std::size_t spiv_off = schur_piv_offset_[static_cast<std::size_t>(m)];
+                double* Srow_scale = schur_row_scale_.data() + spiv_off;
+                double* Scol_scale = schur_col_scale_.data() + spiv_off;
+                std::fill(Srow_scale, Srow_scale + Mdim, 1.0);
+                std::fill(Scol_scale, Scol_scale + Mdim, 1.0);
+                constexpr double kScaleFloor = 1e-300;
+
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int i = 0; i < Mdim; ++i) {
+                        cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
+                        double rmax = 0.0;
+                        for (int j = 0; j < Mdim; ++j) {
+                            const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
+                            if (mag > rmax) rmax = mag;
+                        }
+                        if (rmax >= kScaleFloor) {
+                            const double dr = 1.0 / rmax;
+                            Srow_scale[i] *= dr;
+                            for (int j = 0; j < Mdim; ++j) {
+                                Srow[j] *= dr;
+                            }
+                        }
+                    }
+                    std::fill_n(col_max, Mdim_sz, 0.0);
+                    for (int i = 0; i < Mdim; ++i) {
+                        const cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
+                        for (int j = 0; j < Mdim; ++j) {
+                            const double mag = std::max(std::abs(Srow[j].real()), std::abs(Srow[j].imag()));
+                            if (mag > col_max[j]) col_max[j] = mag;
+                        }
+                    }
+                    for (int j = 0; j < Mdim; ++j) {
+                        col_max[j] = (col_max[j] >= kScaleFloor) ? (1.0 / col_max[j]) : 1.0;
+                        Scol_scale[j] *= col_max[j];
+                    }
+                    for (int i = 0; i < Mdim; ++i) {
+                        cdouble* Srow = Smat_d + static_cast<std::size_t>(i) * Mdim_sz;
+                        for (int j = 0; j < Mdim; ++j) {
+                            Srow[j] *= col_max[j];
+                        }
+                    }
+                }
+
+                // Cast unit-equilibrated S_scaled (||S_scaled||_max = 1) to complex<float>;
+                // flushing < 1e-15 double rounding noise perturbs S_scaled by < 1e-15 << 0.5*u_float32 (~3e-8).
+                const std::size_t mdim_sq = Mdim_sz * Mdim_sz;
+                constexpr double kNoiseFloor = 1e-15;
+                for (std::size_t idx = 0; idx < mdim_sq; ++idx) {
+                    const double re = Smat_d[idx].real();
+                    const double im = Smat_d[idx].imag();
+                    Smat[idx] = cfloat(
+                        (std::abs(re) >= kNoiseFloor) ? static_cast<float>(re) : 0.0f,
+                        (std::abs(im) >= kNoiseFloor) ? static_cast<float>(im) : 0.0f
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Stage B: Factor all equilibrated Schur blocks in-place across all OpenMP workers
+    //    (asm_scratch has already been released, so this phase uses zero temporary heap memory).
+    if (T >= 1) {
+        const int nthreads_lu = std::min(omp_num_slots(), T);
+        #pragma omp parallel for num_threads(nthreads_lu) schedule(dynamic, 1)
+        for (int m = 1; m <= T; ++m) {
+            const int Mdim = static_cast<int>(B_sz * static_cast<std::size_t>(T - m + 1));
+            cfloat* Smat = schur_lu_.data() + schur_mat_offset_[static_cast<std::size_t>(m)];
+            int* Spiv = schur_piv_.data() + schur_piv_offset_[static_cast<std::size_t>(m)];
+            lu_factor(Mdim, Smat, Spiv);
         }
     }
 }
@@ -1754,6 +1813,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     set_pi(z_pi, m, m + i, cdouble(0.0, 0.0));
                 }
             } else {
+                // Unit-normalized RHS (||srhs_d / rhs_scale||_max = 1): flushing < 1e-15
+                // double rounding noise perturbs the RHS by < 1e-15 << 0.5*u_float32 (~3e-8).
                 constexpr double kNoiseFloor = 1e-15;
                 for (std::size_t idx = 0; idx < Mdim_sz; ++idx) {
                     const cdouble& v = srhs_d[idx];
