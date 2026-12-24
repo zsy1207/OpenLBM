@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -925,6 +926,54 @@ void LinearOperator::build_coriolis_preconditioner() {
 
     use_zonal_adv_precond_ = (!bs_->is_rest && T >= 1);
 
+    const std::size_t precond_budget_bytes = (cfg_.precond_max_bytes > 0)
+        ? cfg_.precond_max_bytes
+        : Config::kDefaultPrecondMaxBytes;
+
+    // Pre-check zonal-mean LU table memory requirement using overflow-safe 64-bit arithmetic
+    std::size_t mat_tot = 0;
+    std::size_t piv_tot = 0;
+    std::size_t zonal_bytes = 0;
+    if (use_zonal_adv_precond_) {
+        constexpr std::size_t kZonalElemBytes = 2 * sizeof(cdouble) + sizeof(double);
+        constexpr std::size_t kZonalPivBytes = 2 * sizeof(int);
+        bool fits = true;
+        for (int m = 1; m <= T; ++m) {
+            const std::size_t Nm = static_cast<std::size_t>(T - m + 1);
+            const std::size_t k_sz = static_cast<std::size_t>(K);
+            if (Nm > 0 && Nm > (std::numeric_limits<std::size_t>::max() / Nm)) {
+                fits = false;
+                break;
+            }
+            const std::size_t nm2 = Nm * Nm;
+            if (k_sz > 0 && nm2 > (std::numeric_limits<std::size_t>::max() / k_sz)) {
+                fits = false;
+                break;
+            }
+            const std::size_t add_mat = k_sz * nm2;
+            const std::size_t add_piv = k_sz * Nm;
+            if (add_mat > (std::numeric_limits<std::size_t>::max() / kZonalElemBytes)
+                || add_piv > (std::numeric_limits<std::size_t>::max() / kZonalPivBytes)) {
+                fits = false;
+                break;
+            }
+            const std::size_t add_bytes = add_mat * kZonalElemBytes + add_piv * kZonalPivBytes;
+            if (add_bytes > precond_budget_bytes || zonal_bytes > precond_budget_bytes - add_bytes) {
+                fits = false;
+                break;
+            }
+            mat_tot += add_mat;
+            piv_tot += add_piv;
+            zonal_bytes += add_bytes;
+        }
+        if (!fits) {
+            use_zonal_adv_precond_ = false;
+            mat_tot = 0;
+            piv_tot = 0;
+            zonal_bytes = 0;
+        }
+    }
+
     // Precompute zonal-mean omega_z(k, lat) = u_zonal / (a cos phi) and
     // beta_eff(k, lat) = (d(eta_zonal)/dy) / (a cos phi) for non-resting basic states.
     const int nlat = grid_.nlat;
@@ -994,17 +1043,17 @@ void LinearOperator::build_coriolis_preconditioner() {
         // Allocate zonal-mean L_vor(m, k) and L_T(m, k) LU tables for m = 1..T
         zonal_mat_offset_.assign(static_cast<std::size_t>(T + 2), 0);
         zonal_piv_offset_.assign(static_cast<std::size_t>(T + 2), 0);
-        std::size_t mat_tot = 0;
-        std::size_t piv_tot = 0;
+        std::size_t mat_off = 0;
+        std::size_t piv_off = 0;
         for (int m = 1; m <= T; ++m) {
-            zonal_mat_offset_[static_cast<std::size_t>(m)] = mat_tot;
-            zonal_piv_offset_[static_cast<std::size_t>(m)] = piv_tot;
+            zonal_mat_offset_[static_cast<std::size_t>(m)] = mat_off;
+            zonal_piv_offset_[static_cast<std::size_t>(m)] = piv_off;
             const std::size_t Nm = static_cast<std::size_t>(T - m + 1);
-            mat_tot += static_cast<std::size_t>(K) * Nm * Nm;
-            piv_tot += static_cast<std::size_t>(K) * Nm;
+            mat_off += static_cast<std::size_t>(K) * Nm * Nm;
+            piv_off += static_cast<std::size_t>(K) * Nm;
         }
-        zonal_mat_offset_[static_cast<std::size_t>(T + 1)] = mat_tot;
-        zonal_piv_offset_[static_cast<std::size_t>(T + 1)] = piv_tot;
+        zonal_mat_offset_[static_cast<std::size_t>(T + 1)] = mat_off;
+        zonal_piv_offset_[static_cast<std::size_t>(T + 1)] = piv_off;
 
         Lvor_lu_.assign(mat_tot, cdouble(0.0, 0.0));
         Lvor_piv_.assign(piv_tot, 0);
@@ -1012,18 +1061,37 @@ void LinearOperator::build_coriolis_preconditioner() {
         LT_piv_.assign(piv_tot, 0);
         CTv_im_.assign(mat_tot, 0.0);
 
-        // Allocate exact (D, pi) Schur-complement LU in complex<float> for all m = 1..T
-        m_schur_ = T;
+        // Allocate exact (D, pi) Schur-complement LU in complex<float> for m = 1..m_schur_
+        // dynamically bounded so zonal_bytes + schur_bytes <= precond_budget_bytes.
+        const std::size_t schur_budget_bytes = (precond_budget_bytes > zonal_bytes)
+            ? (precond_budget_bytes - zonal_bytes)
+            : 0;
         schur_mat_offset_.assign(static_cast<std::size_t>(T + 2), 0);
         schur_piv_offset_.assign(static_cast<std::size_t>(T + 2), 0);
+        m_schur_ = 0;
         std::size_t smat_tot = 0;
         std::size_t spiv_tot = 0;
-        for (int m = 1; m <= m_schur_; ++m) {
+        std::size_t schur_bytes = 0;
+        for (int m = 1; m <= T; ++m) {
+            const std::size_t Mdim = static_cast<std::size_t>(B) * static_cast<std::size_t>(T - m + 1);
+            if (Mdim > 0 && Mdim > (std::numeric_limits<std::size_t>::max() / Mdim)) {
+                break;
+            }
+            const std::size_t mdim2 = Mdim * Mdim;
+            if (mdim2 > (std::numeric_limits<std::size_t>::max() / sizeof(cfloat))
+                || Mdim > (std::numeric_limits<std::size_t>::max() / sizeof(int))) {
+                break;
+            }
+            const std::size_t add_bytes = mdim2 * sizeof(cfloat) + Mdim * sizeof(int);
+            if (add_bytes > schur_budget_bytes || schur_bytes > schur_budget_bytes - add_bytes) {
+                break;
+            }
             schur_mat_offset_[static_cast<std::size_t>(m)] = smat_tot;
             schur_piv_offset_[static_cast<std::size_t>(m)] = spiv_tot;
-            const std::size_t Mdim = static_cast<std::size_t>(B) * static_cast<std::size_t>(T - m + 1);
-            smat_tot += Mdim * Mdim;
+            smat_tot += mdim2;
             spiv_tot += Mdim;
+            schur_bytes += add_bytes;
+            m_schur_ = m;
         }
         schur_mat_offset_[static_cast<std::size_t>(m_schur_ + 1)] = smat_tot;
         schur_piv_offset_[static_cast<std::size_t>(m_schur_ + 1)] = spiv_tot;

@@ -54,6 +54,7 @@ typedef struct OpenLBMConfig {
     double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
+    size_t precond_max_bytes;    /* Preconditioner memory budget [bytes] (0 = default 256 MiB) */
 } OpenLBMConfig;
 
 /** Diagnostic summary returned by steady and time-integration solvers. */

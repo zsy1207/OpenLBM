@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -211,12 +212,15 @@ void solve_gmres(
         return;
     }
 
-    const int m_init = restart;
     // Memory-bounded maximum subspace for stagnation-aware lazy Arnoldi continuation
     // (~640 MiB cap for V; vectors are allocated lazily only when actually needed).
     const std::size_t vec_bytes = std::max<std::size_t>(1, N * sizeof(double));
-    const int m_mem_cap = static_cast<int>((640ULL << 20) / vec_bytes);
-    const int m_cap = std::min(max_iter, std::max(m_init, m_mem_cap));
+    const std::size_t max_vecs = std::max<std::size_t>(1, (640ULL << 20) / vec_bytes);
+    const int m_mem_cap = static_cast<int>(
+        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    );
+    const int m_init = std::max(1, std::min(restart, m_mem_cap));
+    const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
 
     // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
     // (Baker, Jessup & Manteuffel 2005).
@@ -291,7 +295,7 @@ void solve_gmres(
         auto& v0 = ensure_V(0);
         for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] * inv_beta;
 
-        int m_cur = m_init;
+        int m_cur = std::min(m_init, m_cap);
         int m_arnoldi = std::max(1, m_cur - n_aug);
         bool continuing = false;
 

@@ -32,6 +32,8 @@ struct Config {
     std::vector<double> newtonian_T;   // [s^-1], length nlev
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
+    static constexpr std::size_t kDefaultPrecondMaxBytes = 256ULL << 20;  // 256 MiB
+    std::size_t precond_max_bytes = kDefaultPrecondMaxBytes;
 
     static Config make_default(int truncation, int nlev);
 };

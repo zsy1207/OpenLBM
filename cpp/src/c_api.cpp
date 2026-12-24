@@ -178,6 +178,7 @@ void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     cfg->newtonian_T = nullptr;
     cfg->pi_damping = 0.0;
     cfg->num_threads = 0;
+    cfg->precond_max_bytes = openlbm::Config::kDefaultPrecondMaxBytes;
 }
 
 OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
@@ -208,10 +209,20 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
             h->cfg.newtonian_T.assign(cfg_in->newtonian_T, cfg_in->newtonian_T + cfg_in->nlev);
         }
         h->cfg.pi_damping = cfg_in->pi_damping;
+        if (cfg_in->num_threads < 0) {
+            return nullptr;
+        }
         h->cfg.num_threads = cfg_in->num_threads;
+        h->cfg.precond_max_bytes = (cfg_in->precond_max_bytes > 0)
+            ? cfg_in->precond_max_bytes
+            : openlbm::Config::kDefaultPrecondMaxBytes;
 
 #ifdef _OPENMP
+        constexpr int kMaxThreadsHardCap = 256;
+        const int hw_procs = std::max(1, omp_get_num_procs());
+        const int thread_cap = std::min(kMaxThreadsHardCap, hw_procs * 2);
         if (h->cfg.num_threads > 0) {
+            h->cfg.num_threads = std::min(h->cfg.num_threads, thread_cap);
             omp_set_num_threads(h->cfg.num_threads);
         }
 #endif

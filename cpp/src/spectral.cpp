@@ -179,8 +179,11 @@ SpectralTransform::SpectralTransform(const Grid& grid)
     // Preallocate per-thread scratch buffers so hot transforms perform zero heap allocations
     int nslots = 1;
 #ifdef _OPENMP
-    nslots = std::max(omp_get_max_threads(), omp_get_num_procs());
-    if (nslots < 1) nslots = 1;
+    constexpr int kMaxThreadScratchSlots = 256;
+    const int hw_procs = std::max(1, omp_get_num_procs());
+    const int slot_cap = std::min(kMaxThreadScratchSlots, hw_procs * 2);
+    nslots = std::max(omp_get_max_threads(), hw_procs);
+    nslots = std::clamp(nslots, 1, slot_cap);
 #endif
     scratch_.resize(static_cast<std::size_t>(nslots));
     for (int t = 0; t < nslots; ++t) {

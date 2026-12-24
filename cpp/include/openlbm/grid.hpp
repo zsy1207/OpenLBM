@@ -12,6 +12,12 @@ namespace openlbm {
  * (Simmons & Burridge 1981).
  */
 struct Grid {
+    // Safe upper bounds preventing integer overflow and excessive memory allocation
+    static constexpr int kMaxTruncation = 256;
+    static constexpr int kMaxNlev = 256;
+    static constexpr int kMaxNlat = 1024;
+    static constexpr int kMaxNlon = 2048;
+
     // Horizontal dimensions
     int T = 21;          // Triangular spectral truncation (e.g., 21, 42)
     int nlat = 32;       // Number of Gaussian latitudes (even)

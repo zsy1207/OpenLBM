@@ -1,0 +1,332 @@
+"""Tests for memory, dimension, thread, preconditioner, and GMRES bounds."""
+
+from __future__ import annotations
+
+import ctypes
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from unittest import mock
+
+import netCDF4
+import numpy as np
+import pytest
+
+from openlbm import DryLBM, read_grib, read_netcdf, write_netcdf
+from openlbm.io import _EccodesLib
+
+
+def _create_compressed_bomb_nc(path: Path, shape: tuple[int, ...] = (64, 1024, 2048)) -> Path:
+    """Create a tiny zlib-compressed NetCDF4 file whose uncompressed float64 size is 1.00 GiB."""
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        for idx, dim_size in enumerate(shape):
+            ds.createDimension(f"d{idx}", dim_size)
+        var = ds.createVariable(
+            "u",
+            "f8",
+            tuple(f"d{i}" for i in range(len(shape))),
+            zlib=True,
+            complevel=9,
+            fill_value=0.0,
+        )
+        # Touch a single element so the file is valid and tiny on disk
+        var[(0,) * len(shape)] = 1.0
+    return path
+
+
+def _create_highres_basic_state_nc(
+    path: Path,
+    *,
+    nlev: int = 20,
+    nlat: int = 256,
+    nlon: int = 512,
+) -> Path:
+    """Create a compressed basic-state NetCDF4 file with nlat=256, nlon=512, nlev=20 (auto T=170)."""
+    mu, _ = np.polynomial.legendre.leggauss(nlat)
+    lat = np.rad2deg(np.arcsin(mu))
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    sigma = np.linspace(0.95, 0.05, nlev, dtype=np.float64)
+
+    with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+
+        v_sig = ds.createVariable("sigma", "f8", ("sigma",))
+        v_lat = ds.createVariable("lat", "f8", ("lat",))
+        v_lon = ds.createVariable("lon", "f8", ("lon",))
+        v_sig[:] = sigma
+        v_lat[:] = lat
+        v_lon[:] = lon
+
+        # Non-zero zonal wind triggers the zonal-advection / Schur preconditioner path
+        v_u = ds.createVariable("u", "f8", ("sigma", "lat", "lon"), zlib=True, complevel=9)
+        v_v = ds.createVariable("v", "f8", ("sigma", "lat", "lon"), zlib=True, complevel=9)
+        v_T = ds.createVariable("T", "f8", ("sigma", "lat", "lon"), zlib=True, complevel=9)
+        v_ps = ds.createVariable("ps", "f8", ("lat", "lon"), zlib=True, complevel=9)
+        v_u[:] = 10.0
+        v_v[:] = 0.0
+        v_T[:] = 250.0
+        v_ps[:] = 101325.0
+    return path
+
+
+def test_read_netcdf_rejects_oversized_variable_before_allocation(tmp_path: Path) -> None:
+    bomb = _create_compressed_bomb_nc(tmp_path / "bomb.nc", shape=(64, 1024, 2048))
+    assert bomb.stat().st_size < 5 * 1024 * 1024  # tiny compressed file
+
+    with pytest.raises(ValueError, match="exceeding max_bytes"):
+        read_netcdf(bomb)
+
+
+def test_read_netcdf_rejects_cumulative_size_and_supports_override(tmp_path: Path) -> None:
+    nc_path = tmp_path / "multi.nc"
+    sigma = np.linspace(0.95, 0.05, 5, dtype=np.float64)
+    lat = np.linspace(-80.0, 80.0, 16, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / 32), 32, dtype=np.float64)
+    # Each 3D field is 5 * 16 * 32 * 8 = 20,480 bytes
+    fields = {
+        "u": np.ones((5, 16, 32), dtype=np.float64),
+        "v": np.ones((5, 16, 32), dtype=np.float64),
+        "T": np.full((5, 16, 32), 250.0, dtype=np.float64),
+    }
+    write_netcdf(nc_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    # Single variable (20,480 B) fits in 30,000 B, but cumulative 3 variables (61,440 B) do not
+    with pytest.raises(ValueError, match="Cumulative NetCDF dataset size"):
+        read_netcdf(nc_path, max_bytes=30_000)
+
+    # Raising max_bytes explicitly succeeds
+    data = read_netcdf(nc_path, max_bytes=128_000)
+    assert set(data["fields"]) == {"u", "v", "T"}
+
+    # max_bytes=None disables the cap
+    data_unbounded = read_netcdf(nc_path, max_bytes=None)
+    assert set(data_unbounded["fields"]) == {"u", "v", "T"}
+
+    with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+        read_netcdf(nc_path, max_bytes=0)
+
+
+def test_cli_convert_rejects_netcdf_bomb(tmp_path: Path) -> None:
+    bomb = _create_compressed_bomb_nc(tmp_path / "bomb.nc", shape=(64, 1024, 2048))
+    out = tmp_path / "bomb_out.nc"
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    proc = subprocess.run(
+        [cli, "convert", str(bomb), str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "ValueError" in proc.stderr
+    assert "max_bytes" in proc.stderr
+    assert not out.exists()
+
+
+def test_eccodes_get_double_array_rejects_oversized_before_alloc() -> None:
+    fake_ec = object.__new__(_EccodesLib)
+
+    class _FakeLib:
+        def __init__(self, reported_size: int) -> None:
+            self.reported_size = reported_size
+            self.get_double_called = False
+
+        def codes_get_size(self, _h, _key, sz_ref) -> int:
+            sz_ref._obj.value = self.reported_size
+            return 0
+
+        def codes_get_double_array(self, _h, _key, _ptr, _sz_ref) -> int:
+            self.get_double_called = True
+            return 0
+
+    # 100M doubles = 800 MB > 512 MiB default
+    fake_lib = _FakeLib(100_000_000)
+    fake_ec.lib = fake_lib
+    with pytest.raises(ValueError, match="exceeding max_bytes"):
+        fake_ec.get_double_array(1, "values")
+    assert not fake_lib.get_double_called
+
+    # Respects custom max_bytes
+    fake_lib_small = _FakeLib(1000)  # 8,000 bytes
+    fake_ec.lib = fake_lib_small
+    with pytest.raises(ValueError, match="exceeding max_bytes"):
+        fake_ec.get_double_array(1, "values", max_bytes=4096)
+    assert not fake_lib_small.get_double_called
+
+
+def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path) -> None:
+    dummy_grib = tmp_path / "dummy.grib2"
+    dummy_grib.write_bytes(b"GRIB")
+
+    class _FakeEccodes:
+        def __init__(self, messages: list[dict]) -> None:
+            self._messages = list(messages)
+            self._idx = 0
+            self.alloc_calls = 0
+
+            class _Lib:
+                def codes_handle_new_from_file(_self, _ctx, _fp, _prod, err_ref):
+                    err_ref._obj.value = 0
+                    if self._idx >= len(self._messages):
+                        return 0
+                    self._idx += 1
+                    return self._idx
+
+                def codes_handle_delete(_self, _h):
+                    return 0
+
+            class _Libc:
+                def fopen(_self, _p, _m):
+                    return 1234
+
+                def fclose(_self, _fp):
+                    return 0
+
+            self.lib = _Lib()
+            self.libc = _Libc()
+
+        def _msg(self, h: int) -> dict:
+            return self._messages[h - 1]
+
+        def get_long(self, h: int, key: str) -> int:
+            m = self._msg(h)
+            if key not in m:
+                raise RuntimeError(f"missing {key}")
+            return m[key]
+
+        def get_double(self, h: int, key: str) -> float:
+            return float(self._msg(h)[key])
+
+        def get_string(self, h: int, key: str) -> str:
+            return str(self._msg(h).get(key, "u"))
+
+        def get_double_array(self, h: int, key: str, *, max_bytes=None) -> np.ndarray:
+            if key == "values":
+                m = self._msg(h)
+                self.alloc_calls += 1
+                return np.zeros(m["Ni"] * m["Nj"], dtype=np.float64)
+            raise RuntimeError("no distinct coords")
+
+    # 1. Negative Ni rejected before get_double_array
+    ec_neg = _FakeEccodes(
+        [{"edition": 2, "discipline": 0, "parameterCategory": 2, "parameterNumber": 2, "Ni": -10, "Nj": 16}]
+    )
+    with mock.patch("openlbm.io._get_eccodes", return_value=ec_neg):
+        with pytest.raises(ValueError, match="invalid grid dimensions"):
+            read_grib(dummy_grib)
+    assert ec_neg.alloc_calls == 0
+
+    # 2. Single oversized Ni*Nj rejected before get_double_array
+    ec_big = _FakeEccodes(
+        [{"edition": 2, "discipline": 0, "parameterCategory": 2, "parameterNumber": 2, "Ni": 32768, "Nj": 32768}]
+    )
+    with mock.patch("openlbm.io._get_eccodes", return_value=ec_big):
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            read_grib(dummy_grib)
+    assert ec_big.alloc_calls == 0
+
+    # 3. Cumulative bytes across messages rejected before allocating the overflowing message
+    msg_ok = {
+        "edition": 2,
+        "discipline": 0,
+        "parameterCategory": 2,
+        "parameterNumber": 2,
+        "Ni": 32,
+        "Nj": 16,  # 512 * 8 = 4096 bytes
+        "jScansPositively": 0,
+        "latitudeOfFirstGridPointInDegrees": 80.0,
+        "latitudeOfLastGridPointInDegrees": -80.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 350.0,
+        "typeOfFirstFixedSurface": 1,
+    }
+    ec_cum = _FakeEccodes([msg_ok, msg_ok, msg_ok])
+    with mock.patch("openlbm.io._get_eccodes", return_value=ec_cum):
+        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
+            read_grib(dummy_grib, max_bytes=8192)
+    assert ec_cum.alloc_calls == 2  # 3rd message rejected before allocation
+
+    # 4. max_messages cap enforced
+    ec_cnt = _FakeEccodes([msg_ok, msg_ok, msg_ok])
+    with mock.patch("openlbm.io._get_eccodes", return_value=ec_cnt):
+        with pytest.raises(ValueError, match="max_messages"):
+            read_grib(dummy_grib, max_messages=2)
+
+
+def test_thread_count_clamped_for_excessive_num_threads() -> None:
+    with DryLBM(truncation=21, nlev=20, num_threads=1) as m1:
+        mem_1 = m1.memory_bytes
+
+    with DryLBM(truncation=21, nlev=20, num_threads=20000) as m_huge:
+        mem_huge = m_huge.memory_bytes
+
+    # Clamped scratch memory must stay well below 25 MiB (vs ~459 MiB unclamped)
+    assert mem_huge < 25 * 1024 * 1024, (
+        f"Excessive memory with num_threads=20000: {mem_huge / (1024**2):.2f} MiB "
+        f"(single-thread baseline: {mem_1 / (1024**2):.2f} MiB)"
+    )
+
+    # Negative num_threads rejected
+    with pytest.raises(RuntimeError):
+        DryLBM(truncation=21, nlev=20, num_threads=-1)
+
+
+def test_cli_info_clamps_extreme_threads() -> None:
+    cli = shutil.which("openlbm")
+    assert cli is not None
+    proc = subprocess.run(
+        [cli, "info", "-T", "21", "-L", "20", "-j", "20000"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
+    # Parse "mem=X.XX MB" from output
+    import re
+
+    m = re.search(r"mem=([0-9.]+)\s*MB", proc.stdout)
+    assert m is not None, f"Unexpected info output: {proc.stdout}"
+    mem_mb = float(m.group(1))
+    assert mem_mb < 25.0, f"openlbm info -j 20000 allocated too much memory: {mem_mb:.2f} MB"
+
+
+def test_grid_dimension_upper_bounds_and_highres_basic_state(tmp_path: Path) -> None:
+    # C++ Grid::create rejects absurd truncation / nlev
+    with pytest.raises(RuntimeError):
+        DryLBM(truncation=1000, nlev=20)
+    with pytest.raises(RuntimeError):
+        DryLBM(truncation=21, nlev=1000)
+
+    # High-resolution basic-state file (nlat=256, nlon=512, nlev=20 -> auto T=170)
+    nc_path = _create_highres_basic_state_nc(tmp_path / "schur_basic_state.nc")
+
+    # Default max_truncation=128 rejects T=170 cleanly with ValueError
+    with pytest.raises(ValueError, match="exceeds max_truncation"):
+        DryLBM.from_netcdf(nc_path, num_threads=1)
+
+    # Explicitly raising max_truncation=256 exercises the C++ preconditioner budget cap
+    # without hitting std::bad_alloc (previously tried to allocate ~5.83 GiB for schur_lu_)
+    with DryLBM.from_netcdf(nc_path, num_threads=1, max_truncation=256) as model:
+        assert model.truncation == 170
+        assert model.nlev == 20
+        assert model.memory_bytes < 1024 * 1024 * 1024
+
+
+def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None:
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, model.nlat // 2, model.nlon // 2] = 1e-4
+
+        res_normal = model.solve_steady(
+            forcing_T=forcing_T, tol=1e-8, max_iter=100, restart=30, solver="gmres"
+        )
+        res_huge_restart = model.solve_steady(
+            forcing_T=forcing_T, tol=1e-8, max_iter=100, restart=100_000, solver="gmres"
+        )
+        assert res_normal["info"].converged
+        assert res_huge_restart["info"].converged
+        np.testing.assert_allclose(res_huge_restart["T"], res_normal["T"], rtol=1e-6, atol=1e-8)

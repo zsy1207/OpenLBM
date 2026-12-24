@@ -11,6 +11,7 @@ import numpy as np
 
 from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
 from .io import (
+    DEFAULT_MAX_IO_BYTES,
     from_xarray as _from_xarray,
     read_grib,
     read_netcdf,
@@ -18,6 +19,9 @@ from .io import (
     write_grib,
     write_netcdf,
 )
+
+DEFAULT_MAX_TRUNCATION: int = 128
+DEFAULT_MAX_NLEV: int = 128
 
 _DOUBLE_P = ctypes.POINTER(ctypes.c_double)
 
@@ -96,6 +100,7 @@ class DryLBM:
         newtonian_T: Optional[np.ndarray] = None,
         pi_damping: Optional[float] = None,
         num_threads: int = 0,
+        precond_max_bytes: Optional[int] = None,
         lib_path: Optional[str | Path] = None,
     ) -> None:
         self._core: OpenLBMLib = get_lib(lib_path)
@@ -134,6 +139,13 @@ class DryLBM:
         if pi_damping is not None:
             cfg.pi_damping = float(pi_damping)
         cfg.num_threads = int(num_threads)
+        if precond_max_bytes is not None:
+            pm = int(precond_max_bytes)
+            if pm <= 0:
+                raise ValueError(
+                    f"precond_max_bytes must be a positive integer, got {precond_max_bytes}"
+                )
+            cfg.precond_max_bytes = pm
 
         handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
@@ -548,6 +560,8 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: Optional[int] = None,
+        max_truncation: Optional[int] = DEFAULT_MAX_TRUNCATION,
+        max_nlev: Optional[int] = DEFAULT_MAX_NLEV,
         **kwargs: Any,
     ) -> "DryLBM":
         fields = data["fields"]
@@ -563,9 +577,26 @@ class DryLBM:
         nlon = len(lon) if lon is not None else next(
             (a.shape[-1] for a in fields.values()), 64
         )
+        if nlev < 1 or nlat < 2 or nlon < 4:
+            raise ValueError(
+                f"Invalid grid dimensions inferred from dataset: nlev={nlev}, nlat={nlat}, nlon={nlon}"
+            )
+        if max_nlev is not None and nlev > int(max_nlev):
+            raise ValueError(
+                f"Dataset nlev={nlev} exceeds max_nlev={int(max_nlev)}. "
+                "Pass a larger max_nlev (or max_nlev=None) to override."
+            )
         if truncation is None:
             # Standard Gaussian grid rule: T21 -> 32x64, T42 -> 64x128
             truncation = max(1, (2 * nlat - 1) // 3)
+        if truncation < 1:
+            raise ValueError(f"truncation must be >= 1, got {truncation}")
+        if max_truncation is not None and truncation > int(max_truncation):
+            raise ValueError(
+                f"Inferred or requested truncation T={truncation} (from nlat={nlat}) "
+                f"exceeds max_truncation={int(max_truncation)}. "
+                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."
+            )
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma = (
@@ -622,10 +653,19 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: Optional[int] = None,
+        max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
+        max_truncation: Optional[int] = DEFAULT_MAX_TRUNCATION,
+        max_nlev: Optional[int] = DEFAULT_MAX_NLEV,
         **kwargs: Any,
     ) -> "DryLBM":
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file."""
-        return cls._from_io_dict(read_netcdf(path), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            read_netcdf(path, max_bytes=max_bytes),
+            truncation=truncation,
+            max_truncation=max_truncation,
+            max_nlev=max_nlev,
+            **kwargs,
+        )
 
     @classmethod
     def from_grib(
@@ -633,10 +673,19 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: Optional[int] = None,
+        max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
+        max_truncation: Optional[int] = DEFAULT_MAX_TRUNCATION,
+        max_nlev: Optional[int] = DEFAULT_MAX_NLEV,
         **kwargs: Any,
     ) -> "DryLBM":
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file."""
-        return cls._from_io_dict(read_grib(path), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            read_grib(path, max_bytes=max_bytes),
+            truncation=truncation,
+            max_truncation=max_truncation,
+            max_nlev=max_nlev,
+            **kwargs,
+        )
 
     @classmethod
     def from_xarray(
@@ -644,10 +693,18 @@ class DryLBM:
         dataset: Any,
         *,
         truncation: Optional[int] = None,
+        max_truncation: Optional[int] = DEFAULT_MAX_TRUNCATION,
+        max_nlev: Optional[int] = DEFAULT_MAX_NLEV,
         **kwargs: Any,
     ) -> "DryLBM":
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
-        return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
+        return cls._from_io_dict(
+            _from_xarray(dataset),
+            truncation=truncation,
+            max_truncation=max_truncation,
+            max_nlev=max_nlev,
+            **kwargs,
+        )
 
     def orient_fields(self, data: Mapping[str, Any]) -> Dict[str, np.ndarray]:
         """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
@@ -676,13 +733,18 @@ class DryLBM:
             oriented[name] = np.ascontiguousarray(arr)
         return oriented
 
-    def read_forcing(self, path: str | Path) -> Dict[str, Optional[np.ndarray]]:
+    def read_forcing(
+        self,
+        path: str | Path,
+        *,
+        max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
+    ) -> Dict[str, Optional[np.ndarray]]:
         """Read and orient forcing fields from a NetCDF4 or GRIB2 file."""
         p = Path(path)
         data = (
-            read_grib(p)
+            read_grib(p, max_bytes=max_bytes)
             if p.suffix.lower() in {".grib", ".grib2", ".grb", ".grb2"}
-            else read_netcdf(p)
+            else read_netcdf(p, max_bytes=max_bytes)
         )
         fields = self.orient_fields(data)
         return {

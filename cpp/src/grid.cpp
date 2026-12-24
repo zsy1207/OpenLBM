@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -127,11 +128,17 @@ Grid Grid::create(
     double cp,
     double p_ref
 ) {
-    if (truncation < 1) {
-        throw std::invalid_argument("truncation must be >= 1");
+    if (truncation < 1 || truncation > kMaxTruncation) {
+        throw std::invalid_argument(
+            "truncation must be in [1, " + std::to_string(kMaxTruncation)
+            + "], got " + std::to_string(truncation)
+        );
     }
-    if (nlev_in < 1) {
-        throw std::invalid_argument("nlev must be >= 1");
+    if (nlev_in < 1 || nlev_in > kMaxNlev) {
+        throw std::invalid_argument(
+            "nlev must be in [1, " + std::to_string(kMaxNlev)
+            + "], got " + std::to_string(nlev_in)
+        );
     }
     if (radius <= 0.0 || gravity <= 0.0 || r_gas <= 0.0 || cp <= 0.0 || p_ref <= 0.0) {
         throw std::invalid_argument("physical constants must be positive");
@@ -153,8 +160,11 @@ Grid Grid::create(
         g.nlon = next_power_of_two(3 * g.T + 1);
         if (g.nlon < 8) g.nlon = 8;
     } else {
-        if (!is_power_of_two(nlon_in) || nlon_in < 2 * g.T + 2) {
-            throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
+        if (!is_power_of_two(nlon_in) || nlon_in < 2 * g.T + 2 || nlon_in > kMaxNlon) {
+            throw std::invalid_argument(
+                "nlon must be a power of 2 in [" + std::to_string(2 * g.T + 2)
+                + ", " + std::to_string(kMaxNlon) + "], got " + std::to_string(nlon_in)
+            );
         }
         g.nlon = nlon_in;
     }
@@ -165,16 +175,27 @@ Grid Grid::create(
             g.nlat = ((g.T + 3) / 2) * 2;
         }
     } else {
-        if (nlat_in < g.T + 1 || (nlat_in % 2) != 0) {
-            throw std::invalid_argument("nlat must be even and >= T + 1");
+        if (nlat_in < g.T + 1 || (nlat_in % 2) != 0 || nlat_in > kMaxNlat) {
+            throw std::invalid_argument(
+                "nlat must be even and in [" + std::to_string(g.T + 1)
+                + ", " + std::to_string(kMaxNlat) + "], got " + std::to_string(nlat_in)
+            );
         }
         g.nlat = nlat_in;
     }
 
-    // Spectral mode counts & indexing
-    g.ncomplex = (g.T + 1) * (g.T + 2) / 2;
-    g.nmodes = (g.T + 1) * (g.T + 1);
-    g.state_size = (3 * g.nlev + 1) * g.nmodes;
+    // Spectral mode counts & indexing (overflow-safe 64-bit arithmetic)
+    const std::size_t t1 = static_cast<std::size_t>(g.T) + 1;
+    const std::size_t ncomplex_64 = t1 * (t1 + 1) / 2;
+    const std::size_t nmodes_64 = t1 * t1;
+    const std::size_t state_size_64 = (3ULL * static_cast<std::size_t>(g.nlev) + 1ULL) * nmodes_64;
+    const std::size_t int_max = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (ncomplex_64 > int_max || nmodes_64 > int_max || state_size_64 > int_max) {
+        throw std::invalid_argument("spectral state dimensions overflow 32-bit int");
+    }
+    g.ncomplex = static_cast<int>(ncomplex_64);
+    g.nmodes = static_cast<int>(nmodes_64);
+    g.state_size = static_cast<int>(state_size_64);
 
     g.m_complex_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
     g.m_real_offset.resize(static_cast<std::size_t>(g.T + 2), 0);

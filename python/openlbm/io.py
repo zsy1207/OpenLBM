@@ -26,6 +26,45 @@ except ImportError:  # pragma: no cover
     xr = None  # type: ignore[assignment]
 
 
+# Default resource limits to prevent OOM DoS from untrusted NetCDF4/GRIB2 files
+DEFAULT_MAX_IO_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_MAX_GRIB_MESSAGES: int = 100_000
+
+
+def _validate_max_bytes(max_bytes: Optional[int]) -> Optional[int]:
+    if max_bytes is None:
+        return None
+    val = int(max_bytes)
+    if val <= 0:
+        raise ValueError(f"max_bytes must be a positive integer or None, got {max_bytes}")
+    return val
+
+
+def _checked_float64_bytes(
+    shape: Tuple[int, ...],
+    *,
+    name: str,
+    max_bytes: Optional[int],
+) -> int:
+    """Compute float64 byte size of ``shape`` using overflow-safe Python int arithmetic."""
+    nelem = 1
+    for dim in shape:
+        d = int(dim)
+        if d < 0:
+            raise ValueError(
+                f"Variable '{name}' has negative dimension {d} in shape {shape}"
+            )
+        nelem *= d
+    nbytes = nelem * 8
+    if max_bytes is not None and nbytes > max_bytes:
+        raise ValueError(
+            f"Variable '{name}' with shape {shape} requires {nbytes} bytes "
+            f"({nbytes / (1024 ** 2):.2f} MiB) as float64, exceeding max_bytes={max_bytes} "
+            f"({max_bytes / (1024 ** 2):.2f} MiB)"
+        )
+    return nbytes
+
+
 # Standard dry-LBM variable metadata
 FIELD_META: Dict[str, Dict[str, Any]] = {
     "u": {
@@ -287,21 +326,48 @@ def write_netcdf(
     return out_path
 
 
-def read_netcdf(path: str | Path) -> Dict[str, Any]:
+def read_netcdf(
+    path: str | Path,
+    *,
+    max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
+) -> Dict[str, Any]:
     """Read dry-LBM fields and coordinates from a NetCDF4 file.
 
     Returns a dictionary containing ``fields`` (mapping variable name to
     ``np.ndarray``), ``sigma``, ``lat``, ``lon``, and ``attrs``.
+
+    Parameters
+    ----------
+    path : str or Path
+        Input NetCDF4 file path.
+    max_bytes : int or None, default 512 MiB
+        Maximum cumulative uncompressed ``float64`` byte size allowed across
+        all variables loaded from the file. Set to ``None`` to disable the cap.
     """
     if netCDF4 is None:
         raise ImportError("netCDF4 is required for NetCDF I/O")
 
+    limit_bytes = _validate_max_bytes(max_bytes)
     in_path = Path(path)
     fields: Dict[str, np.ndarray] = {}
     sigma: Optional[np.ndarray] = None
     lat: Optional[np.ndarray] = None
     lon: Optional[np.ndarray] = None
     attrs: Dict[str, Any] = {}
+    total_bytes = 0
+
+    def _check_var_budget(name: str, var: Any) -> None:
+        nonlocal total_bytes
+        shape = tuple(int(d) for d in getattr(var, "shape", ()))
+        nbytes = _checked_float64_bytes(shape, name=name, max_bytes=limit_bytes)
+        if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
+            raise ValueError(
+                f"Cumulative NetCDF dataset size ({total_bytes + nbytes} bytes, "
+                f"{(total_bytes + nbytes) / (1024 ** 2):.2f} MiB) including variable "
+                f"'{name}' with shape {shape} exceeds max_bytes={limit_bytes} "
+                f"({limit_bytes / (1024 ** 2):.2f} MiB)"
+            )
+        total_bytes += nbytes
 
     with netCDF4.Dataset(str(in_path), "r") as ds:
         for k in ds.ncattrs():
@@ -310,7 +376,9 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
         coord_names = {"sigma", "lev", "level", "lat", "latitude", "lon", "longitude", "time"}
         for cname in ("sigma", "lev", "level"):
             if cname in ds.variables:
-                raw_c = ds.variables[cname][:]
+                cvar = ds.variables[cname]
+                _check_var_budget(cname, cvar)
+                raw_c = cvar[:]
                 sigma = np.asarray(
                     np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
                     dtype=np.float64,
@@ -318,7 +386,9 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
                 break
         for cname in ("lat", "latitude"):
             if cname in ds.variables:
-                raw_c = ds.variables[cname][:]
+                cvar = ds.variables[cname]
+                _check_var_budget(cname, cvar)
+                raw_c = cvar[:]
                 lat = np.asarray(
                     np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
                     dtype=np.float64,
@@ -326,7 +396,9 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
                 break
         for cname in ("lon", "longitude"):
             if cname in ds.variables:
-                raw_c = ds.variables[cname][:]
+                cvar = ds.variables[cname]
+                _check_var_budget(cname, cvar)
+                raw_c = cvar[:]
                 lon = np.asarray(
                     np.ma.filled(raw_c, np.nan) if np.ma.isMaskedArray(raw_c) else raw_c,
                     dtype=np.float64,
@@ -336,6 +408,7 @@ def read_netcdf(path: str | Path) -> Dict[str, Any]:
         for name, var in ds.variables.items():
             if name in coord_names:
                 continue
+            _check_var_budget(name, var)
             raw_v = var[:]
             arr = np.asarray(
                 np.ma.filled(raw_v, np.nan) if np.ma.isMaskedArray(raw_v) else raw_v,
@@ -654,14 +727,31 @@ class _EccodesLib:
             )
         return buf.value.decode("ascii", errors="replace")
 
-    def get_double_array(self, h: int, key: str) -> np.ndarray:
+    def get_double_array(
+        self,
+        h: int,
+        key: str,
+        *,
+        max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
+    ) -> np.ndarray:
+        limit_bytes = _validate_max_bytes(max_bytes)
         sz = ctypes.c_size_t()
         err = self.lib.codes_get_size(h, key.encode("ascii"), ctypes.byref(sz))
         if err != 0:
             raise RuntimeError(
                 f"eccodes codes_get_size('{key}') failed: {self._err_str(err)}"
             )
-        out = np.empty(sz.value, dtype=np.float64)
+        nelem = int(sz.value)
+        if nelem < 0:
+            raise ValueError(f"GRIB key '{key}' reported negative size {nelem}")
+        nbytes = nelem * 8
+        if limit_bytes is not None and nbytes > limit_bytes:
+            raise ValueError(
+                f"GRIB key '{key}' has {nelem} elements ({nbytes} bytes, "
+                f"{nbytes / (1024 ** 2):.2f} MiB), exceeding max_bytes={limit_bytes} "
+                f"({limit_bytes / (1024 ** 2):.2f} MiB)"
+            )
+        out = np.empty(nelem, dtype=np.float64)
         ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         err = self.lib.codes_get_double_array(h, key.encode("ascii"), ptr, ctypes.byref(sz))
         if err != 0:
@@ -826,11 +916,35 @@ def write_grib(
     return out_path
 
 
-def read_grib(path: str | Path) -> Dict[str, Any]:
+def read_grib(
+    path: str | Path,
+    *,
+    max_bytes: Optional[int] = DEFAULT_MAX_IO_BYTES,
+    max_messages: Optional[int] = DEFAULT_MAX_GRIB_MESSAGES,
+) -> Dict[str, Any]:
     """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
 
     Returns a dictionary with ``fields``, ``sigma``, ``lat``, ``lon``, and ``attrs``.
+
+    Parameters
+    ----------
+    path : str or Path
+        Input GRIB2 file path.
+    max_bytes : int or None, default 512 MiB
+        Maximum cumulative uncompressed ``float64`` byte size allowed across
+        all GRIB messages in the file. Set to ``None`` to disable the cap.
+    max_messages : int or None, default 100000
+        Maximum number of GRIB messages allowed in the file.
     """
+    limit_bytes = _validate_max_bytes(max_bytes)
+    limit_messages: Optional[int] = None
+    if max_messages is not None:
+        limit_messages = int(max_messages)
+        if limit_messages <= 0:
+            raise ValueError(
+                f"max_messages must be a positive integer or None, got {max_messages}"
+            )
+
     ec = _get_eccodes()
     in_path = Path(path)
     if not in_path.exists():
@@ -849,6 +963,8 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
     lat_out: Optional[np.ndarray] = None
     lon_out: Optional[np.ndarray] = None
     first_j_scans_pos: Optional[int] = None
+    total_bytes = 0
+    message_count = 0
 
     try:
         while True:
@@ -860,6 +976,12 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
                     )
                 break
             try:
+                message_count += 1
+                if limit_messages is not None and message_count > limit_messages:
+                    raise ValueError(
+                        f"GRIB file exceeds max_messages={limit_messages}"
+                    )
+
                 edition = ec.get_long(h, "edition")
                 if edition == 2:
                     discipline = ec.get_long(h, "discipline")
@@ -878,9 +1000,37 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
                     sname = ec.get_string(h, "shortName").strip().lower()
                     name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
 
-                ni = ec.get_long(h, "Ni")
-                nj = ec.get_long(h, "Nj")
-                vals = ec.get_double_array(h, "values").reshape((nj, ni))
+                ni = int(ec.get_long(h, "Ni"))
+                nj = int(ec.get_long(h, "Nj"))
+                if ni <= 0 or nj <= 0:
+                    raise ValueError(
+                        f"GRIB message '{name}' has invalid grid dimensions Ni={ni}, Nj={nj}"
+                    )
+                grid_elems = ni * nj
+                msg_bytes = grid_elems * 8
+                if limit_bytes is not None and msg_bytes > limit_bytes:
+                    raise ValueError(
+                        f"GRIB message '{name}' grid ({nj}, {ni}) requires {msg_bytes} bytes "
+                        f"({msg_bytes / (1024 ** 2):.2f} MiB), exceeding max_bytes={limit_bytes} "
+                        f"({limit_bytes / (1024 ** 2):.2f} MiB)"
+                    )
+                if limit_bytes is not None and total_bytes + msg_bytes > limit_bytes:
+                    raise ValueError(
+                        f"Cumulative GRIB dataset size ({total_bytes + msg_bytes} bytes, "
+                        f"{(total_bytes + msg_bytes) / (1024 ** 2):.2f} MiB) including message "
+                        f"'{name}' ({nj}, {ni}) exceeds max_bytes={limit_bytes} "
+                        f"({limit_bytes / (1024 ** 2):.2f} MiB)"
+                    )
+                remaining_bytes = (
+                    limit_bytes - total_bytes if limit_bytes is not None else None
+                )
+                raw_vals = ec.get_double_array(h, "values", max_bytes=remaining_bytes)
+                if raw_vals.size != grid_elems:
+                    raise ValueError(
+                        f"GRIB message '{name}' has {raw_vals.size} values, expected Ni*Nj={grid_elems}"
+                    )
+                vals = raw_vals.reshape((nj, ni))
+                total_bytes += msg_bytes
 
                 try:
                     j_scans_pos = ec.get_long(h, "jScansPositively")
@@ -890,8 +1040,17 @@ def read_grib(path: str | Path) -> Dict[str, Any]:
                 if lat_out is None or lon_out is None:
                     first_j_scans_pos = j_scans_pos
                     try:
-                        dlat = ec.get_double_array(h, "distinctLatitudes")
-                        dlon = ec.get_double_array(h, "distinctLongitudes")
+                        coord_limit = (
+                            max(1, limit_bytes - total_bytes)
+                            if limit_bytes is not None
+                            else None
+                        )
+                        dlat = ec.get_double_array(
+                            h, "distinctLatitudes", max_bytes=coord_limit
+                        )
+                        dlon = ec.get_double_array(
+                            h, "distinctLongitudes", max_bytes=coord_limit
+                        )
                         if len(dlat) == nj and len(dlon) == ni:
                             lat_out = dlat
                             lon_out = dlon
