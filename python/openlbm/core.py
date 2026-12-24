@@ -8,7 +8,6 @@ import os
 import sys
 from enum import IntEnum
 from pathlib import Path
-from typing import Optional
 
 
 class SolverType(IntEnum):
@@ -63,19 +62,19 @@ class OpenLBMSolveInfo(ctypes.Structure):
     ]
 
 
-def _is_windows(platform: Optional[str] = None) -> bool:
+def _is_windows(platform: str | None = None) -> bool:
     """Return True when targeting Windows."""
     plat = sys.platform if platform is None else platform
     return plat == "win32"
 
 
-def _is_linux(platform: Optional[str] = None) -> bool:
+def _is_linux(platform: str | None = None) -> bool:
     """Return True when targeting Linux."""
     plat = sys.platform if platform is None else platform
     return plat.startswith("linux")
 
 
-def _library_filenames(platform: Optional[str] = None) -> tuple[str, ...]:
+def _library_filenames(platform: str | None = None) -> tuple[str, ...]:
     """Map ``sys.platform`` to platform-specific OpenLBM shared-library filenames."""
     if _is_windows(platform):
         return ("openlbm.dll", "libopenlbm.dll")
@@ -154,41 +153,37 @@ def find_library() -> Path:
 
 
 def load_library(
-    lib_path: Optional[str | Path] = None,
-) -> tuple[Path, ctypes.CDLL, Optional[object]]:
+    lib_path: str | Path | None = None,
+) -> tuple[Path, ctypes.CDLL]:
     """Resolve and load the OpenLBM shared library for the current platform.
 
-    On Windows, registers the resolved DLL's parent directory via
-    :func:`os.add_dll_directory` before calling :class:`ctypes.CDLL` so
-    dependent runtime DLLs are discoverable without mutating ``PATH``.
+    On Windows, temporarily registers the resolved DLL's parent directory via
+    :func:`os.add_dll_directory` while calling :class:`ctypes.CDLL` so
+    dependent runtime DLLs are discoverable without mutating ``PATH`` or
+    leaking process-wide DLL search directories.
     """
     path = Path(lib_path) if lib_path is not None else find_library()
-    dll_dir_handle: Optional[object] = None
+    dll_dir_handle = None
     if _is_windows():
         add_dll_directory = getattr(os, "add_dll_directory", None)
         if add_dll_directory is not None:
             dll_dir_handle = add_dll_directory(str(path.resolve().parent))
     try:
         lib = ctypes.CDLL(str(path))
-    except Exception:
-        if dll_dir_handle is not None and hasattr(dll_dir_handle, "close"):
-            dll_dir_handle.close()
-        raise
-    return path, lib, dll_dir_handle
+    finally:
+        if dll_dir_handle is not None:
+            close = getattr(dll_dir_handle, "close", None)
+            if callable(close):
+                close()
+    return path, lib
 
 
 class OpenLBMLib:
     """Bound ctypes interface to the OpenLBM shared library."""
 
-    def __init__(self, lib_path: Optional[str | Path] = None) -> None:
-        self.path, self.lib, self._dll_dir_handle = load_library(lib_path)
-        try:
-            self._bind()
-        except Exception:
-            if self._dll_dir_handle is not None and hasattr(self._dll_dir_handle, "close"):
-                self._dll_dir_handle.close()
-                self._dll_dir_handle = None
-            raise
+    def __init__(self, lib_path: str | Path | None = None) -> None:
+        self.path, self.lib = load_library(lib_path)
+        self._bind()
 
     def _bind(self) -> None:
         lib = self.lib
@@ -299,10 +294,10 @@ class OpenLBMLib:
         lib.openlbm_integrate_grid.restype = c_i
 
 
-_LIB_SINGLETON: Optional[OpenLBMLib] = None
+_LIB_SINGLETON: OpenLBMLib | None = None
 
 
-def get_lib(lib_path: Optional[str | Path] = None) -> OpenLBMLib:
+def get_lib(lib_path: str | Path | None = None) -> OpenLBMLib:
     """Return a cached :class:`OpenLBMLib` instance."""
     global _LIB_SINGLETON
     if lib_path is not None:
