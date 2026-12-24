@@ -11,17 +11,19 @@ permissions:
 
 jobs:
   verify-and-build:
-    name: Verify, test, and package source release
+    name: Verify, test, and package source release (Linux)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      source_artifact_name: ${{ steps.meta.outputs.source_artifact_name }}
+      release_artifact_name: ${{ steps.meta.outputs.release_artifact_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -91,10 +93,12 @@ jobs:
           if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?", release_tag):
               sys.exit(f"ERROR: Release tag does not look like semver: {release_tag}")
 
-          artifact_name = f"release-source-{release_tag}"
+          source_artifact_name = f"release-source-{release_tag}"
+          release_artifact_name = f"release-assets-{release_tag}"
           print(
               f"Verified version parity: version={pyproject_version}, "
-              f"tag={release_tag}, artifact_name={artifact_name}"
+              f"tag={release_tag}, source_artifact_name={source_artifact_name}, "
+              f"release_artifact_name={release_artifact_name}"
           )
 
           github_output = os.environ.get("GITHUB_OUTPUT")
@@ -102,18 +106,24 @@ jobs:
               with open(github_output, "a", encoding="utf-8") as fh:
                   fh.write(f"version={pyproject_version}\n")
                   fh.write(f"tag={release_tag}\n")
-                  fh.write(f"artifact_name={artifact_name}\n")
+                  fh.write(f"source_artifact_name={source_artifact_name}\n")
+                  fh.write(f"release_artifact_name={release_artifact_name}\n")
           PY
 
       - name: Install Linux build and runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ make libeccodes-dev libeccodes-tools
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            g++ \
+            make \
+            libeccodes-dev \
+            libeccodes-tools
 
       - name: Install Python packaging tools
         run: python -m pip install --upgrade pip build
 
-      - name: Package source artifacts and generate SHA-256 checksums
+      - name: Package source artifacts
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           COMMIT_SHA: ${{ github.sha }}
@@ -127,12 +137,9 @@ jobs:
           git archive --format=tar --prefix="openlbm-${VERSION}/" "${COMMIT_SHA}" \
             | gzip -n > "dist/openlbm-${VERSION}-src.tar.gz"
 
-          (
-            cd dist
-            LC_ALL=C sha256sum openlbm-*.tar.gz > SHA256SUMS.txt
-            cat SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-          )
+          test -f "dist/openlbm-${VERSION}.tar.gz"
+          test -f "dist/openlbm-${VERSION}-src.tar.gz"
+          ls -la dist/
 
       - name: Build and test both source archives from clean extraction
         env:
@@ -221,17 +228,347 @@ jobs:
             trap - EXIT
           done
 
-      - name: Upload staged release artifacts
+      - name: Upload staged source archives
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ steps.meta.outputs.artifact_name }}
-          path: dist/*
+          name: ${{ steps.meta.outputs.source_artifact_name }}
+          path: dist/openlbm-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-source-windows:
+    name: Verify sdist build and test suite (Windows)
+    needs: verify-and-build
+    runs-on: windows-latest
+    steps:
+      - name: Download staged source archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.verify-and-build.outputs.source_artifact_name }}
+          path: dist
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify clean sdist extraction, sdist-to-wheel build, and pytest suite
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          release_tag = os.environ["RELEASE_TAG"]
+          assert release_tag == f"v{version}", (release_tag, version)
+
+          sdist = (Path.cwd() / "dist" / f"openlbm-{version}.tar.gz").resolve()
+          assert sdist.is_file(), f"Missing staged sdist: {sdist}"
+
+          with tarfile.open(sdist, "r:gz") as tf:
+              names = tf.getnames()
+              forbidden = [n for n in names if n.endswith((".so", ".dylib", ".dll", ".o"))]
+              assert not forbidden, f"Precompiled artifacts found in sdist: {forbidden}"
+              assert any(n.endswith("/CMakeLists.txt") for n in names), "CMakeLists.txt missing from sdist"
+              assert any("/cpp/src/" in n and n.endswith(".cpp") for n in names), "cpp/src/*.cpp missing from sdist"
+              assert any("/cpp/include/" in n and n.endswith(".hpp") for n in names), "cpp/include/*.hpp missing from sdist"
+              assert any(n.endswith("/tests/cpp_grid_validation_test.cpp") for n in names), (
+                  "tests/cpp_grid_validation_test.cpp missing from sdist"
+              )
+
+          with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+              tmp_dir = Path(tmp).resolve()
+              wheel_dir = tmp_dir / "sdist-wheelhouse"
+              venv_dir = tmp_dir / "venv"
+
+              with tarfile.open(sdist, "r:gz") as tf:
+                  tf.extractall(tmp_dir, filter="data")
+
+              src_dir = tmp_dir / f"openlbm-{version}"
+              assert (src_dir / "CMakeLists.txt").is_file(), f"Missing CMakeLists.txt in {src_dir}"
+              assert (src_dir / "tests").is_dir(), f"Missing tests/ in {src_dir}"
+
+              subprocess.run(
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), str(sdist)],
+                  cwd=tmp_dir,
+                  check=True,
+              )
+
+              expected_wheel = wheel_dir / f"openlbm-{version}-py3-none-win_amd64.whl"
+              wheels = sorted(wheel_dir.glob("openlbm-*-py3-none-*.whl"))
+              assert wheels == [expected_wheel], f"Expected {[expected_wheel]}, found {wheels}"
+
+              with zipfile.ZipFile(expected_wheel) as zf:
+                  wheel_names = zf.namelist()
+              assert "openlbm/openlbm.dll" in wheel_names, (
+                  f"Missing openlbm/openlbm.dll in {expected_wheel}: {wheel_names}"
+              )
+
+              subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+              bin_dir = venv_dir / "Scripts"
+              venv_python = bin_dir / "python.exe"
+              venv_cli = bin_dir / "openlbm.exe"
+
+              env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "OPENLBM_LIB"}}
+              env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+              env["VENV_ROOT"] = str(venv_dir)
+
+              pyproject = tomllib.loads((src_dir / "pyproject.toml").read_text(encoding="utf-8"))
+              opt_deps = pyproject.get("project", {}).get("optional-dependencies", {})
+              extra_reqs = [
+                  req
+                  for group in ("dev", "xarray", "grib")
+                  for req in opt_deps.get(group, [])
+              ]
+
+              subprocess.run([str(venv_python), "-m", "pip", "install", "--upgrade", "pip"], cwd=tmp_dir, check=True, env=env)
+              subprocess.run(
+                  [str(venv_python), "-m", "pip", "install", str(expected_wheel), *extra_reqs],
+                  cwd=tmp_dir,
+                  check=True,
+                  env=env,
+              )
+
+              subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
+              subprocess.run([str(venv_cli), "info", "-T", "7", "-L", "5"], cwd=tmp_dir, check=True, env=env)
+
+              parity_code = (
+                  "import importlib.metadata, os, tomllib\n"
+                  "from pathlib import Path\n"
+                  "import openlbm\n"
+                  "from openlbm import DryLBM, find_library\n"
+                  "expected_version = os.environ['VERSION']\n"
+                  "release_tag = os.environ['RELEASE_TAG']\n"
+                  "pyproject_version = tomllib.loads((Path(os.environ['SRC_DIR']) / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']\n"
+                  "lib_path = find_library().resolve()\n"
+                  "venv_root = Path(os.environ['VENV_ROOT']).resolve()\n"
+                  "assert lib_path.is_relative_to(venv_root), f'Expected library inside {venv_root}, loaded {lib_path}'\n"
+                  "assert lib_path.name == 'openlbm.dll', f'Unexpected Windows library: {lib_path}'\n"
+                  "with DryLBM(truncation=7, nlev=5) as model:\n"
+                  "    native_version = model.version\n"
+                  "versions = {\n"
+                  "    'tag': release_tag.removeprefix('v'),\n"
+                  "    'pyproject': pyproject_version,\n"
+                  "    'metadata': importlib.metadata.version('openlbm'),\n"
+                  "    'python': openlbm.__version__,\n"
+                  "    'native': native_version,\n"
+                  "}\n"
+                  "assert len(set(versions.values())) == 1, f'Version mismatch: {versions}'\n"
+                  "print('Verified Windows sdist runtime version parity:', versions)\n"
+              )
+              env["SRC_DIR"] = str(src_dir)
+              subprocess.run([str(venv_python), "-c", parity_code], cwd=tmp_dir, check=True, env=env)
+
+              subprocess.run([str(venv_python), "-m", "pytest", "tests/"], cwd=src_dir, check=True, env=env)
+          PY
+
+  build-wheels:
+    name: Build and smoke-test wheels (${{ matrix.os }})
+    needs: verify-and-build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Build wheels with cibuildwheel
+        uses: pypa/cibuildwheel@faf86a6ed7efa889faf6996aa23820831055001a # v2.23.3
+        with:
+          output-dir: wheelhouse
+
+      - name: Smoke-test built wheel in clean virtual environment outside repository
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          release_tag = os.environ["RELEASE_TAG"]
+          assert release_tag == f"v{version}", (release_tag, version)
+
+          wheels = sorted((Path.cwd() / "wheelhouse").glob(f"openlbm-{version}-py3-none-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 py3-none wheel in wheelhouse/, found {wheels}"
+          wheel = wheels[0]
+
+          if sys.platform == "win32":
+              expected_name = f"openlbm-{version}-py3-none-win_amd64.whl"
+              assert wheel.name == expected_name, f"Expected {expected_name}, got {wheel.name}"
+              expected_lib = "openlbm/openlbm.dll"
+              expected_lib_name = "openlbm.dll"
+          else:
+              expected_prefix = f"openlbm-{version}-py3-none-manylinux_2_28_"
+              assert wheel.name.startswith(expected_prefix) and wheel.name.endswith(".whl"), (
+                  f"Expected manylinux_2_28 wheel matching {expected_prefix}*.whl, got {wheel.name}"
+              )
+              expected_lib = "openlbm/libopenlbm.so"
+              expected_lib_name = "libopenlbm.so"
+
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+          assert expected_lib in names, f"Missing {expected_lib} in {wheel}: {names}"
+
+          smoke_code = (
+              "import importlib.metadata, os\n"
+              "from pathlib import Path\n"
+              "import numpy as np\n"
+              "import openlbm\n"
+              "from openlbm import DryLBM, find_library\n"
+              "expected_version = os.environ['VERSION']\n"
+              "release_tag = os.environ['RELEASE_TAG']\n"
+              "expected_lib_name = os.environ['EXPECTED_LIB_NAME']\n"
+              "venv_root = Path(os.environ['VENV_ROOT']).resolve()\n"
+              "lib_path = find_library().resolve()\n"
+              "assert lib_path.is_relative_to(venv_root), f'Expected bundled lib in {venv_root}, loaded {lib_path}'\n"
+              "assert lib_path.name == expected_lib_name, f'Expected {expected_lib_name}, loaded {lib_path}'\n"
+              "with DryLBM(truncation=7, nlev=5) as m:\n"
+              "    versions = {\n"
+              "        'tag': release_tag.removeprefix('v'),\n"
+              "        'metadata': importlib.metadata.version('openlbm'),\n"
+              "        'python': openlbm.__version__,\n"
+              "        'native': m.version,\n"
+              "    }\n"
+              "    assert len(set(versions.values())) == 1, f'Version mismatch: {versions}'\n"
+              "    q = np.zeros((m.nlev, m.nlat, m.nlon))\n"
+              "    q[2] = 1e-5 * np.exp(-0.5 * (m.lat[:, None] / 15.0) ** 2)\n"
+              "    res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)\n"
+              "    assert res['info'].converged\n"
+              "    print('Release wheel smoke test passed:', versions, lib_path)\n"
+          )
+
+          with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+              tmp_dir = Path(tmp).resolve()
+              venv_dir = tmp_dir / "venv"
+              subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+              bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
+              venv_python = bin_dir / ("python.exe" if sys.platform == "win32" else "python")
+              venv_cli = bin_dir / ("openlbm.exe" if sys.platform == "win32" else "openlbm")
+
+              env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "OPENLBM_LIB"}}
+              env["VENV_ROOT"] = str(venv_dir)
+              env["EXPECTED_LIB_NAME"] = expected_lib_name
+
+              subprocess.run([str(venv_python), "-m", "pip", "install", "--upgrade", "pip"], cwd=tmp_dir, check=True, env=env)
+              subprocess.run([str(venv_python), "-m", "pip", "install", str(wheel)], cwd=tmp_dir, check=True, env=env)
+              subprocess.run([str(venv_python), "-c", smoke_code], cwd=tmp_dir, check=True, env=env)
+              subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
+              subprocess.run([str(venv_cli), "info", "-T", "7", "-L", "5"], cwd=tmp_dir, check=True, env=env)
+          PY
+
+      - name: Upload built wheel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-wheel-${{ matrix.os }}-${{ needs.verify-and-build.outputs.tag }}
+          path: wheelhouse/openlbm-*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  stage-release:
+    name: Stage release assets and generate SHA-256 checksums
+    needs:
+      - verify-and-build
+      - verify-source-windows
+      - build-wheels
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download staged source archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.verify-and-build.outputs.source_artifact_name }}
+          path: release-assets
+
+      - name: Download Linux wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-wheel-ubuntu-latest-${{ needs.verify-and-build.outputs.tag }}
+          path: release-assets
+
+      - name: Download Windows wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-wheel-windows-latest-${{ needs.verify-and-build.outputs.tag }}
+          path: release-assets
+
+      - name: Verify release asset inventory and generate unified SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+
+          test -f "openlbm-${VERSION}.tar.gz"
+          test -f "openlbm-${VERSION}-src.tar.gz"
+          test -f "openlbm-${VERSION}-py3-none-win_amd64.whl"
+
+          shopt -s nullglob
+          tarballs=(openlbm-*.tar.gz)
+          wheels=(openlbm-*.whl)
+          linux_wheels=(openlbm-"${VERSION}"-py3-none-manylinux_2_28_*.whl)
+          win_wheels=(openlbm-"${VERSION}"-py3-none-win_amd64.whl)
+
+          if [ "${#tarballs[@]}" -ne 2 ]; then
+            echo "ERROR: Expected 2 source tarballs, found ${#tarballs[@]}: ${tarballs[*]}" >&2
+            exit 1
+          fi
+          if [ "${#linux_wheels[@]}" -ne 1 ]; then
+            echo "ERROR: Expected 1 Linux manylinux_2_28 wheel, found ${#linux_wheels[@]}: ${linux_wheels[*]}" >&2
+            exit 1
+          fi
+          if [ "${#win_wheels[@]}" -ne 1 ]; then
+            echo "ERROR: Expected 1 Windows win_amd64 wheel, found ${#win_wheels[@]}: ${win_wheels[*]}" >&2
+            exit 1
+          fi
+          if [ "${#wheels[@]}" -ne 2 ]; then
+            echo "ERROR: Expected 2 total wheels, found ${#wheels[@]}: ${wheels[*]}" >&2
+            exit 1
+          fi
+
+          LC_ALL=C sha256sum openlbm-*.tar.gz openlbm-*.whl > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload unified staged release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ needs.verify-and-build.outputs.release_artifact_name }}
+          path: release-assets/*
           if-no-files-found: error
           retention-days: 7
 
   publish-release:
     name: Publish GitHub Release with SLSA provenance
-    needs: verify-and-build
+    needs:
+      - verify-and-build
+      - verify-source-windows
+      - build-wheels
+      - stage-release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -239,10 +576,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download staged release artifacts
+      - name: Download unified staged release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: ${{ needs.verify-and-build.outputs.artifact_name }}
+          name: ${{ needs.verify-and-build.outputs.release_artifact_name }}
           path: release-assets
 
       - name: Verify SHA-256 checksums
@@ -256,6 +593,7 @@ jobs:
         with:
           subject-path: |
             release-assets/openlbm-*.tar.gz
+            release-assets/openlbm-*.whl
             release-assets/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -267,6 +605,7 @@ jobs:
           set -euo pipefail
           gh release create "$RELEASE_TAG" \
             release-assets/openlbm-*.tar.gz \
+            release-assets/openlbm-*.whl \
             release-assets/SHA256SUMS.txt \
             --repo "$REPOSITORY" \
             --title "OpenLBM $RELEASE_TAG" \
