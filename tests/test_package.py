@@ -971,6 +971,30 @@ def test_experimental_weak_ft_lazy_binding_thread_safety(monkeypatch) -> None:
         assert fn is fn_ref
 
 
+def test_cli_rejects_unstable_integration_before_writing(tmp_io_dir: Path) -> None:
+    from conftest import resolve_openlbm_cli
+    from openlbm.io import write_netcdf
+
+    forcing = tmp_io_dir / "forcing.nc"
+    out = tmp_io_dir / "previous.nc"
+    out.write_bytes(b"previous run")
+    with DryLBM(5, 3) as model:
+        q = np.random.default_rng(0).normal(size=(3, model.nlat, model.nlon)) * 1e-5
+        write_netcdf(forcing, {"forcing_T": q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    # One-day explicit steps are deliberately outside the RK4 stability region.
+    proc = subprocess.run(
+        [
+            *resolve_openlbm_cli(), "integrate", "-T", "5", "-L", "3", "--scheme", "rk4",
+            "--dt", "86400", "--nsteps", "100", "--forcing", str(forcing), "--output", str(out),
+        ],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 2
+    assert "non-finite" in proc.stderr and "Integrated" not in proc.stdout
+    assert out.read_bytes() == b"previous run"
+
+
 def test_cli_integrate_real_run(tmp_io_dir) -> None:
     """Verify `openlbm integrate` runs end-to-end and writes NetCDF4 output."""
     import subprocess

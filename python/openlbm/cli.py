@@ -221,6 +221,15 @@ def _run_command(args: argparse.Namespace) -> int:
                     scheme=args.scheme,
                 )
                 info = res["info"]
+                if not info.converged or any(
+                    not np.isfinite(field).all() for name, field in res.items() if name != "info"
+                ):
+                    print(
+                        f"Integration failed ({args.scheme}, dt={args.dt}s, nsteps={args.nsteps}): "
+                        "non-finite state or residual. Try a smaller time step. Output not written.",
+                        file=sys.stderr,
+                    )
+                    return 2
                 summary = (
                     f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
                     f"dt={args.dt}s, nsteps={args.nsteps}): "
