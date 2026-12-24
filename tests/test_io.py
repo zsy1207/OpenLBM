@@ -512,3 +512,70 @@ def test_read_grib_rejects_real_missing_sigma_metadata(
     with pytest.raises(ValueError, match="missing sigma level metadata"):
         read_grib(grib_path)
 
+
+def test_from_io_preserves_saved_truncation_and_caps_by_lat_and_lon(tmp_io_dir: Path) -> None:
+    """Round-trip non-standard quadratic grids through xarray, NetCDF4, and GRIB2."""
+    import warnings
+    from openlbm import DryLBM
+
+    # 1. Exact reviewer case: T5 on 12x16 quadratic grid (2*nlat=24 >= 16, nlon=16 >= 16)
+    with DryLBM(truncation=5, nlev=2, nlat=12, nlon=16) as orig:
+        ds = orig.to_xarray()
+        assert int(ds.attrs["truncation"]) == 5
+
+        # xarray round-trip using saved truncation attribute (no alias opt-in, no warning)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with DryLBM.from_xarray(ds) as reloaded:
+                assert reloaded.truncation == 5
+                assert reloaded.nlat == 12
+                assert reloaded.nlon == 16
+        assert not any(issubclass(w.category, UserWarning) for w in caught)
+
+        # NetCDF4 round-trip using saved truncation attribute
+        nc_path = tmp_io_dir / "t5_12x16.nc"
+        orig.to_netcdf(nc_path)
+        with DryLBM.from_netcdf(nc_path) as reloaded_nc:
+            assert reloaded_nc.truncation == 5
+            assert reloaded_nc.nlat == 12
+            assert reloaded_nc.nlon == 16
+
+        # Fallback inference without saved truncation attr (capped by min(lat, lon) -> T5)
+        ds_no_attr = ds.copy()
+        ds_no_attr.attrs.pop("truncation", None)
+        with DryLBM.from_xarray(ds_no_attr) as inferred_xr:
+            assert inferred_xr.truncation == 5
+            assert inferred_xr.nlat == 12
+            assert inferred_xr.nlon == 16
+
+        # GRIB2 round-trip (no truncation attribute in GRIB2 -> capped by both lat & lon)
+        grb_path = tmp_io_dir / "t5_12x16.grib2"
+        orig.to_grib(grb_path)
+        with DryLBM.from_grib(grb_path) as inferred_grb:
+            assert inferred_grb.truncation == 5
+            assert inferred_grb.nlat == 12
+            assert inferred_grb.nlon == 16
+
+    # 2. Saved truncation strictly smaller than grid maximum is preserved; explicit overrides it
+    with DryLBM(truncation=4, nlev=2, nlat=12, nlon=16) as orig_t4:
+        ds_t4 = orig_t4.to_xarray()
+        with DryLBM.from_xarray(ds_t4) as preserved:
+            assert preserved.truncation == 4
+        with DryLBM.from_xarray(ds_t4, truncation=3) as overridden:
+            assert overridden.truncation == 3
+
+        ds_t4_no_attr = ds_t4.copy()
+        ds_t4_no_attr.attrs.pop("truncation", None)
+        with DryLBM.from_xarray(ds_t4_no_attr) as inferred_max:
+            assert inferred_max.truncation == 5
+
+    # 3. Latitude-limited asymmetric quadratic grid (nlat=8 -> T5, nlon=32 -> T10)
+    with DryLBM(truncation=5, nlev=2, nlat=8, nlon=32) as lat_lim:
+        ds_lat_lim = lat_lim.to_xarray()
+        ds_lat_lim.attrs.pop("truncation", None)
+        with DryLBM.from_xarray(ds_lat_lim) as inferred_lat:
+            assert inferred_lat.truncation == 5
+            assert inferred_lat.nlat == 8
+            assert inferred_lat.nlon == 32
+
+

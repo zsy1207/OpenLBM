@@ -445,3 +445,187 @@ def test_creation_error_thread_local_isolation() -> None:
     assert results["t1"] == b"truncation must be >= 1"
     assert results["t2"] == b"nlat must be even and >= T + 1"
 
+
+def test_cli_allow_aliased_grid_and_no_spectral_truncate(tmp_io_dir) -> None:
+    """Verify CLI --allow-aliased-grid and --no-spectral-truncate on solve and integrate."""
+    import shutil
+    import subprocess
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    # Help text must document both options on solve and integrate
+    for subcmd in ("solve", "integrate"):
+        help_proc = subprocess.run([cli, subcmd, "--help"], capture_output=True, text=True)
+        assert help_proc.returncode == 0
+        assert "--allow-aliased-grid" in help_proc.stdout
+        assert "--no-spectral-truncate" in help_proc.stdout
+
+    # 1. Sub-quadratic grid (T14 on 16x32): rejected by default, accepted with --allow-aliased-grid
+    with pytest.warns(UserWarning, match=r"(?i)aliasing"):
+        with DryLBM(truncation=14, nlev=4, nlat=16, nlon=32, allow_aliased_grid=True) as aliased:
+            bs = make_zonal_basic_state(aliased.lat, aliased.lon, aliased.sigma)
+            Q = make_gill_heating(aliased.lat, aliased.lon, aliased.sigma, amplitude_k_per_day=1.0)
+            bs_nc = tmp_io_dir / "cli_aliased_bs.nc"
+            forcing_nc = tmp_io_dir / "cli_aliased_forcing.nc"
+            write_netcdf(bs_nc, bs, sigma=aliased.sigma, lat=aliased.lat, lon=aliased.lon)
+            write_netcdf(
+                forcing_nc, {"forcing_T": Q}, sigma=aliased.sigma, lat=aliased.lat, lon=aliased.lon
+            )
+
+    out_solve = tmp_io_dir / "cli_aliased_solve.nc"
+    proc_reject = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "14",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_solve),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_reject.returncode != 0
+    assert "nlat >= 22" in proc_reject.stderr and "nlon >= 64" in proc_reject.stderr
+
+    proc_solve_aliased = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "14",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_solve),
+            "--allow-aliased-grid",
+            "--tol",
+            "1e-6",
+            "--max-iter",
+            "200",
+            "--allow-nonconverged",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_solve_aliased.returncode == 0, (
+        f"openlbm solve --allow-aliased-grid failed: {proc_solve_aliased.stderr}"
+    )
+    assert "aliasing" in proc_solve_aliased.stderr.lower()
+    assert out_solve.exists()
+
+    out_int = tmp_io_dir / "cli_aliased_int.nc"
+    proc_int_aliased = subprocess.run(
+        [
+            cli,
+            "integrate",
+            "-T",
+            "14",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_int),
+            "--allow-aliased-grid",
+            "--dt",
+            "1800",
+            "--nsteps",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_int_aliased.returncode == 0, (
+        f"openlbm integrate --allow-aliased-grid failed: {proc_int_aliased.stderr}"
+    )
+    assert "aliasing" in proc_int_aliased.stderr.lower()
+    assert out_int.exists()
+
+    # 2. --no-spectral-truncate preserves raw super-truncation basic-state wind in CLI integrate
+    with DryLBM(truncation=21, nlev=4) as ref:
+        phi = np.deg2rad(ref.lat)
+        lam = np.deg2rad(ref.lon)
+        u_hi = 10.0 * np.cos(phi)[None, :, None] * np.cos(25.0 * lam)[None, None, :]
+        u_hi = np.broadcast_to(u_hi, (4, ref.nlat, ref.nlon)).copy()
+        bs_hi = {
+            "u": u_hi,
+            "v": np.zeros_like(u_hi),
+            "T": np.full_like(u_hi, 250.0),
+            "ps": np.full((ref.nlat, ref.nlon), 100000.0, dtype=np.float64),
+        }
+        T_forc = (1.0 / 86400.0) * (np.cos(phi) ** 5)[None, :, None] * np.cos(5.0 * lam)[None, None, :]
+        T_forc = np.broadcast_to(T_forc, (4, ref.nlat, ref.nlon)).copy()
+        bs_hi_nc = tmp_io_dir / "cli_hi_bs.nc"
+        forc_hi_nc = tmp_io_dir / "cli_hi_forc.nc"
+        write_netcdf(bs_hi_nc, bs_hi, sigma=ref.sigma, lat=ref.lat, lon=ref.lon)
+        write_netcdf(forc_hi_nc, {"forcing_T": T_forc}, sigma=ref.sigma, lat=ref.lat, lon=ref.lon)
+
+    out_trunc = tmp_io_dir / "cli_int_trunc.nc"
+    out_raw = tmp_io_dir / "cli_int_raw.nc"
+    for extra, out_path in (([], out_trunc), (["--no-spectral-truncate"], out_raw)):
+        p = subprocess.run(
+            [
+                cli,
+                "integrate",
+                "-T",
+                "21",
+                "--basic-state",
+                str(bs_hi_nc),
+                "--forcing",
+                str(forc_hi_nc),
+                "--output",
+                str(out_path),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert p.returncode == 0, f"openlbm integrate {extra} failed: {p.stderr}"
+
+    d_trunc = read_netcdf(out_trunc)["fields"]["T"]
+    d_raw = read_netcdf(out_raw)["fields"]["T"]
+    # Truncated m=25 wind projects to zero, whereas raw m=25 wind beats with m=5 forcing
+    assert float(np.max(np.abs(d_raw - d_trunc))) > 1e-4
+
+    # Also verify solve accepts --no-spectral-truncate cleanly
+    out_solve_raw = tmp_io_dir / "cli_solve_raw.nc"
+    p_solve_raw = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "21",
+            "--basic-state",
+            str(bs_hi_nc),
+            "--forcing",
+            str(forc_hi_nc),
+            "--output",
+            str(out_solve_raw),
+            "--no-spectral-truncate",
+            "--tol",
+            "1e-6",
+            "--max-iter",
+            "100",
+            "--allow-nonconverged",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert p_solve_raw.returncode == 0, f"openlbm solve --no-spectral-truncate failed: {p_solve_raw.stderr}"
+    assert out_solve_raw.exists()
+
+

@@ -105,6 +105,11 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 openlbm convert response.nc response.grib2
 ```
 
+By default, OpenLBM enforces quadratic aliasing-free Gaussian grids (`nlon >= 3*T + 1`, `2*nlat >= 3*T + 1`) and spectrally projects `--basic-state` fields (`u`, `v`, `T`, `ln(ps)`) onto truncation `T` for flux-form consistency. For legacy workflows, both `openlbm solve` and `openlbm integrate` accept:
+
+- `--allow-aliased-grid`: opt in to smaller linear/aliased Gaussian grids (emits a `UserWarning`; Python API: `DryLBM(..., allow_aliased_grid=True)`).
+- `--no-spectral-truncate`: preserve raw grid-space basic-state values without spectral projection (Python API: `set_basic_state(..., spectral_truncate=False)` or `DryLBM.from_*(..., spectral_truncate=False)`).
+
 ## Running Tests & Benchmarks
 
 ```bash

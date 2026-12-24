@@ -55,6 +55,25 @@ def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
     return min_nlat, min_nlon
 
 
+def _saved_truncation(attrs: Any) -> int | None:
+    """Return a valid saved ``truncation`` attribute from I/O metadata, or None."""
+    if not isinstance(attrs, Mapping) or "truncation" not in attrs:
+        return None
+    raw = attrs["truncation"]
+    if raw is None or isinstance(raw, (bool, np.bool_)):
+        return None
+    if isinstance(raw, (int, np.integer)):
+        val = int(raw)
+    elif isinstance(raw, str):
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return val if val >= 1 else None
+
+
 @dataclass
 class SolveInfo:
     """Diagnostics returned by steady-state and time-integration solvers."""
@@ -629,8 +648,13 @@ class DryLBM:
             (a.shape[-1] for a in fields.values()), 64
         )
         if truncation is None:
-            # Standard Gaussian grid rule: T21 -> 32x64, T42 -> 64x128
-            truncation = max(1, (2 * nlat - 1) // 3)
+            saved = _saved_truncation(data.get("attrs"))
+            if saved is not None:
+                truncation = saved
+            else:
+                # Cap quadratic grid inference by both latitude (2*nlat >= 3*T+1)
+                # and longitude (nlon >= 3*T+1): T21 -> 32x64, T42 -> 64x128.
+                truncation = max(1, min((2 * nlat - 1) // 3, (nlon - 1) // 3))
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma = (
@@ -691,7 +715,13 @@ class DryLBM:
         truncation: int | None = None,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file."""
+        """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
+
+        If ``truncation`` is omitted, uses the saved ``truncation`` global attribute
+        when present, otherwise infers the largest quadratic truncation supported by
+        both ``nlat`` and ``nlon``. Pass ``spectral_truncate=False`` to keep raw
+        basic-state grid values or ``allow_aliased_grid=True`` for sub-quadratic grids.
+        """
         return cls._from_io_dict(read_netcdf(path), truncation=truncation, **kwargs)
 
     @classmethod
@@ -702,7 +732,13 @@ class DryLBM:
         truncation: int | None = None,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file."""
+        """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
+
+        If ``truncation`` is omitted, infers the largest quadratic truncation
+        supported by both ``nlat`` and ``nlon``. Pass ``spectral_truncate=False``
+        to keep raw basic-state grid values or ``allow_aliased_grid=True`` for
+        sub-quadratic grids.
+        """
         return cls._from_io_dict(read_grib(path), truncation=truncation, **kwargs)
 
     @classmethod
@@ -713,7 +749,13 @@ class DryLBM:
         truncation: int | None = None,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
+        """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
+
+        If ``truncation`` is omitted, uses the saved ``truncation`` dataset attribute
+        when present, otherwise infers the largest quadratic truncation supported by
+        both ``nlat`` and ``nlon``. Pass ``spectral_truncate=False`` to keep raw
+        basic-state grid values or ``allow_aliased_grid=True`` for sub-quadratic grids.
+        """
         return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
 
     def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:

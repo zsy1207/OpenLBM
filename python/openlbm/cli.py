@@ -42,15 +42,31 @@ def _open_model(
     truncation: int | None,
     nlev: int,
     num_threads: int,
+    *,
+    allow_aliased_grid: bool = False,
+    spectral_truncate: bool = True,
 ) -> DryLBM:
     if basic_state is not None:
         if _is_grib(basic_state):
-            return DryLBM.from_grib(basic_state, truncation=truncation, num_threads=num_threads)
-        return DryLBM.from_netcdf(basic_state, truncation=truncation, num_threads=num_threads)
+            return DryLBM.from_grib(
+                basic_state,
+                truncation=truncation,
+                num_threads=num_threads,
+                allow_aliased_grid=allow_aliased_grid,
+                spectral_truncate=spectral_truncate,
+            )
+        return DryLBM.from_netcdf(
+            basic_state,
+            truncation=truncation,
+            num_threads=num_threads,
+            allow_aliased_grid=allow_aliased_grid,
+            spectral_truncate=spectral_truncate,
+        )
     return DryLBM(
         truncation=21 if truncation is None else truncation,
         nlev=nlev,
         num_threads=num_threads,
+        allow_aliased_grid=allow_aliased_grid,
     )
 
 
@@ -89,6 +105,18 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Keep exit code 0 when the solver does not converge",
     )
+    p_solve.add_argument(
+        "--allow-aliased-grid",
+        action="store_true",
+        default=False,
+        help="Allow sub-quadratic linear/aliased Gaussian grids from --basic-state (emits a warning)",
+    )
+    p_solve.add_argument(
+        "--spectral-truncate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Spectrally project --basic-state to truncation T (default: enabled; pass --no-spectral-truncate for raw grid values)",
+    )
     p_solve.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
@@ -106,6 +134,18 @@ def main(argv: list[str] | None = None) -> int:
     p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=int, default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
+    p_int.add_argument(
+        "--allow-aliased-grid",
+        action="store_true",
+        default=False,
+        help="Allow sub-quadratic linear/aliased Gaussian grids from --basic-state (emits a warning)",
+    )
+    p_int.add_argument(
+        "--spectral-truncate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Spectrally project --basic-state to truncation T (default: enabled; pass --no-spectral-truncate for raw grid values)",
+    )
     p_int.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
     p_conv = sub.add_parser("convert", help="Convert between NetCDF4 and GRIB2")
@@ -130,7 +170,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "solve":
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+        with _open_model(
+            args.basic_state,
+            args.truncation,
+            args.nlev,
+            args.threads,
+            allow_aliased_grid=args.allow_aliased_grid,
+            spectral_truncate=args.spectral_truncate,
+        ) as model:
             forcing = model.read_forcing(args.forcing)
             res = model.solve_steady(
                 forcing_vor=forcing["forcing_vor"],
@@ -164,7 +211,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "integrate":
-        with _open_model(args.basic_state, args.truncation, args.nlev, args.threads) as model:
+        with _open_model(
+            args.basic_state,
+            args.truncation,
+            args.nlev,
+            args.threads,
+            allow_aliased_grid=args.allow_aliased_grid,
+            spectral_truncate=args.spectral_truncate,
+        ) as model:
             forcing = model.read_forcing(args.forcing)
             res = model.integrate(
                 forcing_vor=forcing["forcing_vor"],
