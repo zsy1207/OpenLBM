@@ -1121,7 +1121,8 @@ class DryLBM:
         ``vertical_scheme`` attribute default to
         :attr:`VerticalScheme.LEGACY_MIDPOINT`.
         """
-        # Infer grid dimensions from metadata (.shape / .dims) without touching .values
+        # Validate and inspect 1D coordinate shapes from metadata first (matching
+        # _from_io_dict order so 2D lat/lon diagnostics fire before field resolution).
         coords = dataset.coords
         data_vars = dataset.data_vars
 
@@ -1133,25 +1134,56 @@ class DryLBM:
                     return shape[0]
             return None
 
-        eff_shapes: list[tuple[int, ...]] = []
+        nlev_meta = _coord_len("sigma", "lev", "level")
+        nlat_meta = _coord_len("lat", "latitude")
+        nlon_meta = _coord_len("lon", "longitude")
+
+        # Resolve basic-state roles from metadata (names + attrs) only, without
+        # touching .values, so dimension inference matches _from_io_dict.
+        meta_shapes: dict[str, tuple[int, ...]] = {}
+        meta_attrs: dict[str, dict[str, Any]] = {}
         for name, da in data_vars.items():
-            if str(name) == "sigma_half":
+            var_name = str(name)
+            if var_name == "sigma_half":
                 continue
             shape = tuple(int(d) for d in getattr(da, "shape", ()))
             dims = getattr(da, "dims", ())
             if len(shape) in (3, 4) and dims and dims[0] == "time" and shape[0] == 1:
                 shape = shape[1:]
-            eff_shapes.append(shape)
+            meta_shapes[var_name] = shape
+            meta_attrs[var_name] = dict(getattr(da, "attrs", {}))
 
-        nlev_meta = _coord_len("sigma", "lev", "level")
+        resolved_meta = resolve_fields(
+            meta_shapes,
+            BASIC_STATE_ALIASES,
+            var_attrs=meta_attrs,
+            kind="basic-state",
+            allow_empty=allow_empty,
+            warn_unrecognized=False,
+        )
+
+        selected_shapes: list[tuple[int, ...]] = []
+        for key in resolved_meta.values():
+            if key is not None:
+                shape = meta_shapes[key]
+                if len(shape) not in (2, 3):
+                    raise ValueError(
+                        f"Field '{key}' must be 2D or 3D, got shape {shape}"
+                    )
+                selected_shapes.append(shape)
+
+        infer_shapes = (
+            tuple(selected_shapes)
+            if selected_shapes
+            else (tuple(meta_shapes.values()) if allow_empty else ())
+        )
+
         if nlev_meta is None:
-            nlev_meta = next((s[0] for s in eff_shapes if len(s) == 3), 20)
-        nlat_meta = _coord_len("lat", "latitude")
+            nlev_meta = next((s[0] for s in infer_shapes if len(s) == 3), 20)
         if nlat_meta is None:
-            nlat_meta = next((s[-2] for s in eff_shapes if len(s) >= 2), 32)
-        nlon_meta = _coord_len("lon", "longitude")
+            nlat_meta = next((s[-2] for s in infer_shapes if len(s) in (2, 3)), 32)
         if nlon_meta is None:
-            nlon_meta = next((s[-1] for s in eff_shapes if len(s) >= 1), 64)
+            nlon_meta = next((s[-1] for s in infer_shapes if len(s) in (2, 3)), 64)
 
         if nlev_meta < 1 or nlat_meta < 2 or nlon_meta < 4:
             raise ValueError(

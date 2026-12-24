@@ -553,6 +553,7 @@ def resolve_fields(
     kind: str = "field",
     allow_empty: bool = False,
     stacklevel: int = 2,
+    warn_unrecognized: bool = True,
 ) -> dict[str, str | None]:
     """Resolve input variable names to canonical roles using aliases and CF metadata.
 
@@ -751,7 +752,7 @@ def resolve_fields(
             )
         return resolved
 
-    if unrecognized:
+    if unrecognized and warn_unrecognized:
         matched_summary = ", ".join(f"{r}='{n}'" for r, n in matched.items())
         warnings.warn(
             f"Ignoring unrecognized {kind} variable(s): {unrecognized}. "

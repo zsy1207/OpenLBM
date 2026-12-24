@@ -651,6 +651,150 @@ def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
     assert reads == ["T"]
 
 
+def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
+    """Aux-first, no-coordinate lazy datasets infer dims from resolved selected fields
+    while preserving lazy max_nlev/max_truncation/max_bytes bounds and allow_empty fallback.
+    """
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    reads: list[str] = []
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data, dtype=np.float64)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    def _lazy_var(
+        name: str,
+        dims: tuple[str, ...],
+        arr: np.ndarray,
+        attrs: dict[str, str] | None = None,
+    ):
+        return xr.Variable(
+            dims,
+            indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)),
+            attrs=attrs or {},
+        )
+
+    # 1. No-coordinate dataset with unrelated_bnds (1, 2) first and valid T (3, 32, 64) second
+    bnds = np.zeros((1, 2), dtype=np.float64)
+    T = np.full((3, 32, 64), 250.0, dtype=np.float64)
+    exact_bytes = (bnds.size + T.size) * 8
+
+    ds_aux_first = xr.Dataset(
+        data_vars={
+            "unrelated_bnds": _lazy_var("unrelated_bnds", ("nb0", "nb1"), bnds),
+            "T": _lazy_var("T", ("z", "y", "x"), T),
+        }
+    )
+
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds_aux_first, max_nlev=2)
+    assert reads == []
+
+    with pytest.raises(ValueError, match="max_truncation"):
+        DryLBM.from_xarray(ds_aux_first, max_truncation=10)
+    assert reads == []
+
+    # Memory budget must still account for every materialized field (including unrelated_bnds)
+    with pytest.raises(ValueError, match="max_bytes"):
+        DryLBM.from_xarray(ds_aux_first, max_bytes=exact_bytes - 1)
+    assert reads == []
+
+    with pytest.warns(UserWarning, match="unrelated_bnds") as rec:
+        with DryLBM.from_xarray(ds_aux_first, max_bytes=exact_bytes, num_threads=1) as model:
+            assert model.nlev == 3
+            assert model.nlat == 32
+            assert model.nlon == 64
+            assert model.truncation == 21
+    assert len(rec) == 1
+    assert set(reads) == {"unrelated_bnds", "T"}
+
+    # 2. Metadata-only CF standard_name/attrs resolution ignores aux + incompatible-metadata vars
+    reads.clear()
+    T_small = np.full((2, 8, 16), 250.0, dtype=np.float64)
+    ds_cf = xr.Dataset(
+        data_vars={
+            "unrelated_bnds": _lazy_var("unrelated_bnds", ("nb0", "nb1"), bnds),
+            "T": _lazy_var(
+                "T_bad",
+                ("nb0", "nb1"),
+                bnds,
+                attrs={"standard_name": "specific_humidity", "units": "kg kg-1"},
+            ),
+            "temp_cf": _lazy_var(
+                "temp_cf",
+                ("z", "y", "x"),
+                T_small,
+                attrs={"standard_name": "air_temperature", "units": "K"},
+            ),
+        }
+    )
+
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds_cf, max_nlev=1)
+    assert reads == []
+
+    with pytest.warns(UserWarning, match="unrelated_bnds") as rec_cf:
+        with DryLBM.from_xarray(ds_cf, num_threads=1) as model_cf:
+            assert model_cf.nlev == 2
+            assert model_cf.nlat == 8
+            assert model_cf.nlon == 16
+            assert model_cf.truncation == 5
+    assert len(rec_cf) == 1
+    assert set(reads) == {"unrelated_bnds", "T_bad", "temp_cf"}
+
+    # 3. Unrecognized-only dataset: no fallback when allow_empty=False, fallback when allow_empty=True
+    reads.clear()
+    ds_unrec = xr.Dataset(
+        data_vars={
+            "unrelated_bnds": _lazy_var("unrelated_bnds", ("nb0", "nb1"), bnds),
+        }
+    )
+    with pytest.raises(ValueError, match="No recognized basic-state"):
+        DryLBM.from_xarray(ds_unrec)
+    assert reads == []
+
+    ds_unrec_grid = xr.Dataset(
+        data_vars={
+            "unrelated_grid": _lazy_var("unrelated_grid", ("z", "y", "x"), T_small),
+        }
+    )
+    grid_bytes = T_small.size * 8
+    with pytest.raises(ValueError, match="max_nlev"):
+        DryLBM.from_xarray(ds_unrec_grid, allow_empty=True, max_nlev=1)
+    assert reads == []
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        DryLBM.from_xarray(ds_unrec_grid, allow_empty=True, max_bytes=grid_bytes - 1)
+    assert reads == []
+
+    with DryLBM.from_xarray(
+        ds_unrec_grid, allow_empty=True, max_bytes=grid_bytes, num_threads=1
+    ) as model_empty:
+        assert model_empty.nlev == 2
+        assert model_empty.nlat == 8
+        assert model_empty.nlon == 16
+        assert model_empty.truncation == 5
+    assert reads == ["unrelated_grid"]
+
+
 @pytest.mark.parametrize("headroom_mib", [1, 4, 8])
 def test_set_precond_max_bytes_strong_exception_safety_and_reuse(headroom_mib: int) -> None:
     """If openlbm_set_precond_max_bytes fails during rebuild (e.g. OOM), the prior

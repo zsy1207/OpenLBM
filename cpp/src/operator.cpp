@@ -1252,16 +1252,18 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
     const int T = grid_.T;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
 
     const double* x_vor = x;
-    const double* x_div = x + static_cast<std::size_t>(K) * nmodes;
-    const double* x_T = x + static_cast<std::size_t>(2 * K) * nmodes;
-    const double* x_pi = x + static_cast<std::size_t>(3 * K) * nmodes;
+    const double* x_div = x + K_sz * nmodes_sz;
+    const double* x_T = x + (2 * K_sz) * nmodes_sz;
+    const double* x_pi = x + (3 * K_sz) * nmodes_sz;
 
     double* y_vor = y;
-    double* y_div = y + static_cast<std::size_t>(K) * nmodes;
-    double* y_T = y + static_cast<std::size_t>(2 * K) * nmodes;
-    double* y_pi = y + static_cast<std::size_t>(3 * K) * nmodes;
+    double* y_div = y + K_sz * nmodes_sz;
+    double* y_T = y + (2 * K_sz) * nmodes_sz;
+    double* y_pi = y + (3 * K_sz) * nmodes_sz;
 
     // n == 0 mode is purely diagonal (zero gravity-wave coupling)
     for (int k = 0; k < K; ++k) {
@@ -2375,16 +2377,18 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
     const int T = grid_.T;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
 
     const double* r_vor = rhs;
-    const double* r_div = rhs + static_cast<std::size_t>(K) * nmodes;
-    const double* r_T = rhs + static_cast<std::size_t>(2 * K) * nmodes;
-    const double* r_pi = rhs + static_cast<std::size_t>(3 * K) * nmodes;
+    const double* r_div = rhs + K_sz * nmodes_sz;
+    const double* r_T = rhs + (2 * K_sz) * nmodes_sz;
+    const double* r_pi = rhs + (3 * K_sz) * nmodes_sz;
 
     double* x_vor = x_out;
-    double* x_div = x_out + static_cast<std::size_t>(K) * nmodes;
-    double* x_T = x_out + static_cast<std::size_t>(2 * K) * nmodes;
-    double* x_pi = x_out + static_cast<std::size_t>(3 * K) * nmodes;
+    double* x_div = x_out + K_sz * nmodes_sz;
+    double* x_T = x_out + (2 * K_sz) * nmodes_sz;
+    double* x_pi = x_out + (3 * K_sz) * nmodes_sz;
 
     // n == 0 mode is purely diagonal (zero gravity-wave coupling)
     for (int k = 0; k < K; ++k) {
