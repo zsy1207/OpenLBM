@@ -673,10 +673,13 @@ void integrate_time(
         // IMEX Crank-Nicolson (predictor-corrector):
         // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection)
         const double half_dt = 0.5 * dt;
-        std::vector<double> Lx(N), L0x(N), rhs(N), x_pred(N), Lx_pred(N), L0x_pred(N);
+        const double inv_half_dt = 1.0 / half_dt;
+        std::vector<double> Lx(N), L0x(N, 0.0), rhs(N), x_pred(N), Lx_pred(N), L0x_pred(N);
+        if (nsteps > 0 && x0_spec) {
+            op.apply_linear_gw(x.data(), L0x.data());
+        }
         for (int step = 0; step < nsteps; ++step) {
             op.apply(x.data(), Lx.data());
-            op.apply_linear_gw(x.data(), L0x.data());
             ++matvecs;
 
             // Predictor: (I - 0.5*dt*L0) x_pred = x + dt*(L_exp(x) + f) + 0.5*dt*L0(x)
@@ -687,9 +690,13 @@ void integrate_time(
             }
             op.solve_imex_step(half_dt, rhs.data(), x_pred.data());
 
+            // Recover L0(x_pred) algebraically from (I - 0.5*dt*L0) x_pred = rhs
+            for (std::size_t i = 0; i < N; ++i) {
+                L0x_pred[i] = (x_pred[i] - rhs[i]) * inv_half_dt;
+            }
+
             // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f + 0.5*dt*L0(x)
             op.apply(x_pred.data(), Lx_pred.data());
-            op.apply_linear_gw(x_pred.data(), L0x_pred.data());
             ++matvecs;
 
             for (std::size_t i = 0; i < N; ++i) {
@@ -699,6 +706,13 @@ void integrate_time(
                 rhs[i] = x[i] + half_dt * (lexp0 + lexp1) + dt * fi + half_dt * L0x[i];
             }
             op.solve_imex_step(half_dt, rhs.data(), x.data());
+
+            // Recover L0(x_{n+1}) algebraically for the next step
+            if (step + 1 < nsteps) {
+                for (std::size_t i = 0; i < N; ++i) {
+                    L0x[i] = (x[i] - rhs[i]) * inv_half_dt;
+                }
+            }
         }
     }
 

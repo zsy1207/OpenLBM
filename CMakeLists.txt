@@ -254,6 +254,14 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_api_compat_test.cpp"
             openlbm
         )
+        _openlbm_add_cpp_test(
+            cpp_imex_schur_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_imex_schur_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_imex_schur_test)
+            target_link_libraries(cpp_imex_schur_test PRIVATE OpenMP::OpenMP_CXX)
+        endif()
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
                 cpp_api_compat_test_static

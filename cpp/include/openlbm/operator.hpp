@@ -97,14 +97,24 @@ private:
     double pi0_damping_ = 1e-6;
 
     // Per-wavenumber n = 0..T gravity-wave + damping block matrices M_n [(2*nlev+1)^2]
-    // used by apply_linear_gw and solve_imex_step.
+    // used by apply_linear_gw.
     int gw_dim_ = 0;  // 2 * nlev + 1
     std::vector<double> gw_mat_;      // [(T + 1) * gw_dim * gw_dim]
 
-    // Cached LU factorization for (I - alpha * M_n) in solve_imex_step
+    // Precomputed flat per-n real spectral mode index lists (length 2*n + 1 per n)
+    // for batched IMEX solves.
+    std::vector<int> n_mode_offset_;   // length T + 2
+    std::vector<int> n_mode_indices_;  // length nmodes
+
+    // Cached K x K Schur-complement LU factorization (n = 1..T) and inverse diagonals
+    // for (I - alpha * L0) in solve_imex_step.
     mutable double cached_alpha_ = -1.0;
-    mutable std::vector<double> imex_lu_;   // [(T + 1) * gw_dim * gw_dim]
-    mutable std::vector<int> imex_piv_;     // [(T + 1) * gw_dim]
+    mutable std::vector<double> imex_lu_;        // [T * nlev * nlev] for n = 1..T
+    mutable std::vector<int> imex_piv_;          // [T * nlev] for n = 1..T
+    mutable std::vector<double> imex_inv_vor_;   // [(T + 1) * nlev]
+    mutable std::vector<double> imex_inv_T_;     // [(T + 1) * nlev]
+    mutable std::vector<double> imex_inv_pi_;    // [T + 1]
+    mutable std::vector<double> imex_inv_div0_;  // [nlev] for n = 0
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
     // For each complex mode cidx = (m, n) with n >= 1:
@@ -156,7 +166,19 @@ private:
     };
     mutable ApplyWorkspace ws_;
 
+    // Preallocated per-thread scratch workspace for batched solve_imex_step()
+    // (zero heap allocations per call).
+    struct ImexWorkspace {
+        std::vector<double> D_sol;   // [nthreads * nlev * (2*T + 1)]
+        std::vector<double> T_hat;   // [nthreads * nlev * (2*T + 1)]
+        std::vector<double> pi_hat;  // [nthreads * (2*T + 1)]
+        int nthreads = 0;
+        bool allocated = false;
+    };
+    mutable ImexWorkspace imex_ws_;
+
     void ensure_apply_workspace(int nthreads) const;
+    void ensure_imex_workspace(int nthreads) const;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
