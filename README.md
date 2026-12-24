@@ -179,6 +179,7 @@ with DryLBM(truncation=21, nlev=20) as model:
     forcing_T = (2.0 / 86400.0) * vert[:, None, None] * horiz[None, :, :]
 
     # Solve for the steady linear response: L(x) + f = 0
+    # Defaults to residual_norm="energy_scaled" (pass residual_norm="unscaled" for legacy v0.1 Euclidean 2-norm)
     result = model.solve_steady(
         forcing_T=forcing_T, tol=1e-9, max_iter=300, restart=60, solver=SolverType.GMRES
     )
@@ -243,12 +244,22 @@ openlbm info -T 42 -L 20
 # Solve steady linear response from NetCDF4 or GRIB2 forcing (and optional --basic-state)
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --restart 60
 
+# Opt into legacy v0.1 raw Euclidean 2-norm convergence gating when migrating existing tolerances
+openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --residual-norm unscaled
+
 # Integrate transiently in time
 openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 1800 --nsteps 480
 
 # Convert between NetCDF4 and GRIB2
 openlbm convert response.nc response.grib2
 ```
+
+### Residual Norms, Migration & Stored Metadata
+
+- **New Python & CLI default (`energy_scaled`)**: Changed from v0.1's unscaled Euclidean 2-norm, `DryLBM.solve_steady`, `DryLBM.solve_steady_spec`, and `openlbm solve` now default to `residual_norm="energy_scaled"` (`ResidualNorm.ENERGY_SCALED`). Convergence against `--tol`/`tol` is gated on the orientation-independent physical energy-scaled residual $\|D_L(L x + f)\|_2 / \|D_L f\|_2$ (balancing vorticity/divergence, temperature, and surface-pressure equations in dimensionless energy units, with $c_{\text{ref}} = \sqrt{R\,T_{\text{ref}}(\sigma_{\max})}$ evaluated at the lowest / largest-$\sigma$ model level). Both physical (`L(x) + f`) and gauge-pinned (`L_pinned(x) + f`) residuals are scaled consistently in the selected norm, while `converged` requires the physical residual to satisfy `tol`.
+- **Migrating from v0.1 unscaled tolerances**: Callers whose existing scripts or tolerance checks expect the legacy raw Euclidean 2-norm $\|L x + f\|_2 / \|f\|_2 \le \text{tol}$ can opt in explicitly via `residual_norm="unscaled"` (or `ResidualNorm.UNSCALED`) in Python or `--residual-norm unscaled` on `openlbm solve`.
+- **C ABI & older native-library compatibility**: The legacy v0.1 C entry points (`openlbm_solve_steady_{spec,grid}`) and PR #33 extended entry points (`openlbm_solve_steady_{spec,grid}_ex`) preserve the unscaled Euclidean 2-norm `tol` contract (`OPENLBM_NORM_UNSCALED`). C callers select the physically balanced norm via `openlbm_solve_steady_spec_with_norm` and `openlbm_solve_steady_grid_with_norm` with `OPENLBM_NORM_ENERGY_SCALED` (or `OPENLBM_NORM_UNSCALED`). In Python, `OpenLBMLib` feature-detects these symbols: against an older native library lacking `*_with_norm`, `residual_norm="unscaled"` continues to work (with `None` for unavailable diagnostics), whereas `residual_norm="energy_scaled"` (including the default) raises `NotImplementedError` rather than silently misreporting a norm.
+- **Stored residual metadata**: Steady solves populate `SolveInfo` and NetCDF4/xarray global attributes with `residual_norm` (`"energy_scaled"` or `"unscaled"`), the active-norm `rel_residual`, `abs_residual`, `pinned_converged`, `pinned_rel_residual`, and `pinned_abs_residual`, plus `scaled_rel_residual`, `scaled_abs_residual`, `unscaled_rel_residual`, `unscaled_abs_residual`, and per-equation energy-scaled residuals (`{vor,div,T,pi}_{rel,abs}_residual`). Time integration (`integrate`, `integrate_spec`) reports the raw Euclidean 2-norm trailing tendency residual $\|L x + f\|_2$ (or $\|L x\|_2$ when unforced / `f_spec=None`).
 
 ## C ABI, C++ API & Versioning Policy
 
@@ -306,12 +317,12 @@ The table above and `results.json` were recorded with an earlier solver version.
 
 | Case | Iterations (before) | Iterations (now) | Solve (before, s) | Solve (now, s) | Native Mem (before / now, MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `T21L20_zonal_jet` | 48 | 22 | 0.104 | **0.045** | 20 / 22 |
-| `T21L20_3d` | 229 | 127 | 0.478 | **0.225** | 20 / 22 |
-| `T42L20_zonal_jet` | 287 | 22 | 3.14 | **0.187** | 65 / 131 |
-| `T42L20_3d` | 1154 | 426 | 44.2 | **9.18** | 65 / 131 |
+| `T21L20_zonal_jet` | 41 | 19 | 0.078 | **0.041** | 20 / 22 |
+| `T21L20_3d` | 232 | 119 | 0.445 | **0.220** | 20 / 22 |
+| `T42L20_zonal_jet` | 304 | 19 | 3.55 | **0.170** | 65 / 131 |
+| `T42L20_3d` | 1238 | 408 | 36.6 | **9.50** | 65 / 131 |
 
-The discretized equations are identical in both versions. In the two `3d` cases the gauge-pinned residual meets the tolerance, while the physical residual stays near `2e-5` in both versions because this basic state is not mass balanced (`info.converged` is `False`, `info.pinned_converged` is `True`).
+The discretized equations are identical in both versions. In the two `3d` cases the gauge-pinned residual meets the tolerance, while the energy-scaled physical residual stays near `7e-3` in both versions because this basic state is not mass balanced (`info.converged` is `False`, `info.pinned_converged` is `True`).
 
 ### 2. Measured dense vs. matrix-free solves of the same OpenLBM operator (`T7L5`, Zonal Jet)
 
