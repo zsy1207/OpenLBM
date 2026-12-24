@@ -2,6 +2,7 @@
 #define OPENLBM_GRID_HPP
 
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 #include "openlbm/export.hpp"
@@ -153,10 +154,20 @@ struct Grid {
         return p == 0 ? 0.0 : alpha_tb[p] + beta_tb[p];
     }
 
-    // Multiply by the mass-weighted sum of all layers above p to obtain
-    // the off-diagonal part of (W D)[p].
-    double omega_prefix_weight(int p) const noexcept {
-        return full_log_interval(p) / dsigma_tb[p];
+    // Evaluate coefficient * integral / dsigma. Factor out the weight
+    // for ordinary layers, but never form an overflowing reciprocal for
+    // subnormal thicknesses. Both coefficients used here are nonnegative.
+    double scaled_layer_integral(int p, double coefficient, double integral) const noexcept {
+        const double ds = dsigma_tb[p];
+        if (coefficient >= ds * (std::numeric_limits<double>::max)()) {
+            return coefficient * (integral / ds);
+        }
+        return (coefficient / ds) * integral;
+    }
+
+    // The off-diagonal part of (W D)[p] uses the mass flux above p.
+    double omega_prefix_term(int p, double above) const noexcept {
+        return p == 0 ? 0.0 : scaled_layer_integral(p, full_log_interval(p), above);
     }
 
     inline int complex_idx(int m, int n) const noexcept {

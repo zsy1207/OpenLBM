@@ -762,7 +762,6 @@ void LinearOperator::build_gw_matrices() {
     // with sigdot_{p+1/2} = sum_q dsigma_tb[q] * (sigma_half_tb[p+1] - (q <= p ? 1 : 0)) * D_q
     for (int p = 0; p < K; ++p) {
         const int k = grid_.top_to_bot[p];
-        const double inv_2ds = -0.5 / grid_.dsigma_tb[p];
         const double dT_down =
             (p + 1 < K) ? (bs_->T0[grid_.top_to_bot[p + 1]] - bs_->T0[k]) : 0.0;
         const double dT_up =
@@ -780,7 +779,8 @@ void LinearOperator::build_gw_matrices() {
                 const double s_up = grid_.sigma_half_tb[p] - (q <= p - 1 ? 1.0 : 0.0);
                 contrib += (dsq * s_up) * dT_up;
             }
-            C_gw_[static_cast<std::size_t>(k) * K_sz + static_cast<std::size_t>(l)] += inv_2ds * contrib;
+            C_gw_[static_cast<std::size_t>(k) * K_sz + static_cast<std::size_t>(l)]
+                -= grid_.scaled_layer_integral(p, 0.5, contrib);
         }
     }
 }
@@ -1038,17 +1038,15 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const int k = grid_.top_to_bot[p];
                     const std::size_t off = static_cast<std::size_t>(k) * nmodes + first;
                     const double ds = grid_.dsigma_tb[p];
-                    const double weight = grid_.omega_prefix_weight(p);
                     const double dT = p + 1 < K ? bs_->T0[grid_.top_to_bot[p + 1]] - bs_->T0[k] : 0.0;
-                    const double inv_2ds = 0.5 / ds;
                     const double kT = grid_.kappa * bs_->T0[k];
                     for (int b = 0; b < B; ++b) {
                         const double div = x_div[off + b];
-                        const double wd = weight * above[b] + grid_.alpha_tb[p] * div;
+                        const double wd = grid_.omega_prefix_term(p, above[b]) + grid_.alpha_tb[p] * div;
                         above[b] += ds * div;
                         const double flux = dT * (grid_.sigma_half_tb[p + 1] * column_div[b] - above[b]);
                         y_T[off + b] = -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[off + b]
-                                     - kT * wd - inv_2ds * (flux + previous_flux[b]);
+                                     - kT * wd - grid_.scaled_layer_integral(p, 0.5, flux + previous_flux[b]);
                         previous_flux[b] = flux;
                     }
                 }
@@ -1180,14 +1178,13 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const int k = grid_.top_to_bot[p];
                 const double dsp = grid_.dsigma_tb[p];
                 const double sh = grid_.sigma_half_tb[p + 1];
-                const double weight = grid_.omega_prefix_weight(p);
                 const std::size_t off = static_cast<std::size_t>(k) * TILE;
                 const double* OPENLBM_RESTRICT dak = DA_p_buf + off;
                 const double* OPENLBM_RESTRICT ak = A_p_buf + off;
                 double* OPENLBM_RESTRICT ok = omega_p_buf + off;
                 double* OPENLBM_RESTRICT sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                 for (int t = 0; t < len; ++t) {
-                    ok[t] = ak[t] - (weight * cum[t] + grid_.alpha_tb[p] * dak[t]);
+                    ok[t] = ak[t] - (grid_.omega_prefix_term(p, cum[t]) + grid_.alpha_tb[p] * dak[t]);
                     cum[t] += dsp * dak[t];
                     if (p + 1 < K) sdn[t] = sh * S_p[t] - cum[t];
                 }
@@ -1197,7 +1194,6 @@ void LinearOperator::apply(const double* x, double* y) const {
             for (int p = 0; p < K; ++p) {
                 const int k = grid_.top_to_bot[p];
                 const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
-                const double inv_2ds = 0.5 / grid_.dsigma_tb[p];
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
                 const double T0_k = bs_->T0[k];
@@ -1267,14 +1263,14 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double zp_t = vor_ke[t];
                     const double dp_t = div_tsr[t];
                     const double tab = Tb[t] - T0_k;
-                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - inv_2ds * vadv_u[t]
+                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - grid_.scaled_layer_integral(p, 0.5, vadv_u[t])
                             - r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
-                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - inv_2ds * vadv_v[t]
+                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - grid_.scaled_layer_integral(p, 0.5, vadv_v[t])
                             - r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
                     vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
                     Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
                     Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
-                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - inv_2ds * vadv_T[t]
+                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - grid_.scaled_layer_integral(p, 0.5, vadv_T[t])
                                + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
                 }
             }

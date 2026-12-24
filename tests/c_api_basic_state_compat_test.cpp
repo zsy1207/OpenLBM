@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <iostream>
@@ -19,9 +20,81 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
+void test_subnormal_sigma_layers(bool descending, double ds) {
+    constexpr int K = 3;
+    std::vector<double> sigma{0.5 * ds, 1.5 * ds, 0.5};
+    std::vector<double> half{0.0, ds, 2.0 * ds, 1.0};
+    if (descending) {
+        std::reverse(sigma.begin(), sigma.end());
+        std::reverse(half.begin(), half.end());
+    }
+    const double zeros[K] = {};
+    OpenLBMConfigV2 cfg{};
+    CHECK(openlbm_default_config_v2(&cfg, sizeof(cfg), 3, K) == 0);
+    cfg.sigma = sigma.data();
+    cfg.sigma_half = half.data();
+    cfg.omega = 0.0;
+    cfg.hdiff_efold_sec = 0.0;
+    cfg.rayleigh_div = zeros;
+    cfg.newtonian_T = zeros;
+    OpenLBMHandle* h = openlbm_create_v2(&cfg);
+    CHECK(h != nullptr);
+    if (!h) return;
+
+    // W[1,top] = log(2) is finite even though log(2)/dsigma[1] overflows.
+    double G[K * K]{}, W[K * K]{};
+    CHECK(openlbm_get_vertical_grid(h, nullptr, nullptr, G, W) == 0);
+    const int top = descending ? K - 1 : 0;
+    CHECK(std::abs(W[K + top] - std::log(2.0)) < 1e-14);
+    const int modes = openlbm_get_nmodes(h);
+    const std::vector<double> profile(K, 250.0);
+    const std::vector<double> temp_grid(K * openlbm_get_nlat(h) * openlbm_get_nlon(h), 250.0);
+    for (bool grid : {false, true}) {
+        if (grid) {
+            // Force the general diagnostics and operator paths with zero winds.
+            CHECK(openlbm_set_basic_state_grid(h, nullptr, nullptr, temp_grid.data(), nullptr) == 0);
+        } else {
+            CHECK(openlbm_set_basic_state_rest(h, profile.data(), cfg.p_ref) == 0);
+        }
+        std::vector<double> x(openlbm_get_state_size(h), 0.0), y(x.size());
+        CHECK(openlbm_apply_operator(h, x.data(), y.data()) == 0);
+        for (double v : y) CHECK(v == 0.0);
+
+        // In an isothermal nonrotating column the (m=0,n=1) tendencies
+        // isolate the dense hydrostatic and adiabatic products.
+        const double div[K] = {1e-5, 3e-5, 2e-5};
+        const double temp[K] = {0.01, 0.02, 0.03};
+        for (int k = 0; k < K; ++k) {
+            x[(K + k) * modes + 1] = div[k];
+            x[(2 * K + k) * modes + 1] = temp[k];
+        }
+        CHECK(openlbm_apply_operator(h, x.data(), y.data()) == 0);
+        for (double v : y) CHECK(std::isfinite(v));
+        for (int k = 0; k < K; ++k) {
+            double phi = 0.0, wd = 0.0;
+            for (int l = 0; l < K; ++l) {
+                phi += G[k * K + l] * temp[l];
+                wd += W[k * K + l] * div[l];
+            }
+            const double d_div = 2.0 * phi / (cfg.radius * cfg.radius);
+            const double d_temp = -(cfg.r_gas / cfg.cp) * profile[k] * wd;
+            CHECK(std::abs(y[(K + k) * modes + 1] - d_div) < 1e-12 * std::abs(d_div));
+            // The integrated divergence is subnormal (~3e-314) before division.
+            CHECK(std::abs(y[(2 * K + k) * modes + 1] - d_temp) < 1e-9 * std::abs(d_temp));
+        }
+    }
+    openlbm_destroy(h);
+}
+
 }  // namespace
 
 int main() {
+    // The smaller thickness also overflows the vertical advection weight 0.5/ds.
+    for (double ds : {3e-309, 2e-309}) {
+        test_subnormal_sigma_layers(false, ds);
+        test_subnormal_sigma_layers(true, ds);
+    }
+
     OpenLBMConfig cfg;
     openlbm_default_config(&cfg, 3, 2);
     OpenLBMHandle* h = openlbm_create(&cfg);

@@ -286,7 +286,7 @@ void compute_basic_state_diagnostics(
         for (int p = 0; p < K; ++p) {
             const int k = g.top_to_bot[p];
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
-            const double wd = g.omega_prefix_weight(p) * cum + g.alpha_tb[p] * DA[k];
+            const double wd = g.omega_prefix_term(p, cum) + g.alpha_tb[p] * DA[k];
             bs.omega_over_p[gidx] = v_dot_grad_pi[k] - wd;
             cum += g.dsigma_tb[p] * DA[k];
             if (p + 1 < K) {
