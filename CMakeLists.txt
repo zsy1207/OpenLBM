@@ -33,6 +33,14 @@ endif()
 
 project(openlbm VERSION ${_openlbm_cmake_version} LANGUAGES CXX)
 
+# OpenLBM uses standard headers rather than C++20 modules. Disabling CMake's
+# automatic C++20 module dependency scanning avoids unnecessary scan steps and
+# prevents Ninja + GCC 14+/Clang from passing -fmodules-ts flags that make
+# ccache treat compilations as uncacheable.
+if(NOT DEFINED CMAKE_CXX_SCAN_FOR_MODULES)
+    set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+endif()
+
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
 endif()
@@ -254,12 +262,48 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_api_compat_test.cpp"
             openlbm
         )
+        _openlbm_add_cpp_test(
+            cpp_imex_schur_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_imex_schur_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_imex_schur_test)
+            find_package(Threads REQUIRED)
+            target_link_libraries(cpp_imex_schur_test PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
+        endif()
+        _openlbm_add_cpp_test(
+            cpp_c_api_abi_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
+            openlbm
+        )
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
                 cpp_api_compat_test_static
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_api_compat_test.cpp"
                 openlbm_static
             )
+            _openlbm_add_cpp_test(
+                cpp_c_api_abi_test_static
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
+                openlbm_static
+            )
+        endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
+            add_executable(cpp_slab_basis_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
+            target_include_directories(cpp_slab_basis_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+            target_compile_features(cpp_slab_basis_test PRIVATE cxx_std_20)
+            set_target_properties(cpp_slab_basis_test PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+            )
+            if(MSVC)
+                target_compile_options(cpp_slab_basis_test PRIVATE /W4)
+            elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(cpp_slab_basis_test PRIVATE -Wall -Wextra -Werror)
+            endif()
+            add_test(NAME cpp_slab_basis_test COMMAND cpp_slab_basis_test)
         endif()
     endif()
 endif()

@@ -6,11 +6,13 @@
 
 #include "openlbm/export.hpp"
 
-#if defined(_MSC_VER) && !defined(__restrict__)
-#define __restrict__ __restrict
-#endif
-
 namespace openlbm {
+
+/** Vertical sigma-coordinate discretization scheme. */
+enum class VerticalScheme : int {
+    SimmonsBurridge = 0,  // Simmons & Burridge (1981) Eq. (3.11)
+    LegacyMidpoint  = 1   // Legacy arithmetic midpoint + ln(sh_bot / s_full)
+};
 
 // Explicit upper bounds on grid dimensions to prevent 32-bit integer overflow
 // and unbounded memory allocation while supporting high-resolution scientific runs.
@@ -46,6 +48,10 @@ OPENLBM_API ValidatedGridDimensions validate_grid_dimensions(
  * Horizontal Gaussian grid, triangular spectral truncation indexing,
  * and energy-conserving vertical sigma-coordinate discretization
  * (Simmons & Burridge 1981).
+ *
+ * Note: The C++ struct layout of Grid is not ABI-stable across releases;
+ * downstream C++ consumers must recompile against matching headers when
+ * upgrading libopenlbm (or link against the opaque C ABI in c_api.hpp).
  */
 struct Grid {
     // Horizontal dimensions
@@ -72,7 +78,6 @@ struct Grid {
     std::vector<double> mu;          // sin(lat)
     std::vector<double> weights;     // Gauss-Legendre weights, sum = 2.0
     std::vector<double> coslat;      // cos(lat) = sqrt(1 - mu^2)
-    std::vector<double> inv_cos2;    // 1 / (1 - mu^2)
     std::vector<double> lat_rad;     // latitude [rad]
     std::vector<double> lat_deg;     // latitude [deg]
     std::vector<double> coriolis;    // f = 2 * omega * mu [s^-1]
@@ -80,18 +85,18 @@ struct Grid {
     std::vector<double> lon_deg;     // longitude [deg], length nlon
 
     // Vertical sigma coordinates (user index order k = 0..nlev-1)
+    VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge;
     bool sigma_descending = true;    // true if sigma[0] > sigma[nlev-1] (surface-to-top)
     std::vector<double> sigma;       // full-level sigma values, length nlev
+    std::vector<double> sigma_half;  // half-level interfaces in user order, length nlev + 1
     std::vector<int> top_to_bot;     // maps canonical top(0)..bottom(K-1) -> user index k
-    std::vector<int> bot_to_top;     // maps canonical bottom(0)..top(K-1) -> user index k
-    std::vector<int> user_to_tb;     // inverse of top_to_bot: user k -> top-to-bottom p
 
     // Canonical top-to-bottom (p = 0..nlev-1, sigma increasing from 0 to 1) arrays:
     std::vector<double> sigma_tb;       // length nlev, strictly increasing
     std::vector<double> sigma_half_tb;  // length nlev + 1, [0, ..., 1]
     std::vector<double> dsigma_tb;      // length nlev, sum = 1.0
-    std::vector<double> alpha_tb;       // ln(sigma_half[p+1] / sigma[p])
-    std::vector<double> beta_tb;        // ln(sigma[p] / sigma_half[p]) for p>=1, 0 for p=0
+    std::vector<double> alpha_tb;       // Simmons-Burridge Eq. (3.11) or legacy ln(sh_bot / s_full)
+    std::vector<double> beta_tb;        // ln(sh_bot / sh_top) - alpha_tb[p] (or legacy ln(s_full / sh_top)) for p>=1, 0 for p=0
 
     // Same vertical thickness in user index order k = 0..nlev-1
     std::vector<double> dsigma;         // length nlev, sum = 1.0
@@ -113,8 +118,6 @@ struct Grid {
     //   m >= 1: real index = m_real_offset[m] + 2 * (n - m)  (Re, Im consecutive)
     std::vector<int> m_complex_offset;  // length T + 2
     std::vector<int> m_real_offset;     // length T + 2
-    std::vector<int> mode_m;            // length ncomplex
-    std::vector<int> mode_n;            // length ncomplex
 
     // Spectral Laplacian eigenvalues and inverse eigenvalues (length T + 1, indexed by n)
     std::vector<double> lap;         // -n*(n+1) / a^2
@@ -139,7 +142,9 @@ struct Grid {
         double gravity,
         double r_gas,
         double cp,
-        double p_ref
+        double p_ref,
+        const double* custom_sigma_half = nullptr,
+        VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge
     );
 
     inline int complex_idx(int m, int n) const noexcept {

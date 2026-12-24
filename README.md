@@ -213,6 +213,23 @@ with DryLBM.from_grib("/tmp/basic_state.grib2") as m_grib:
     assert m_grib.truncation == 21
 ```
 
+### Variable Naming, CF Metadata & Forcing Migration
+
+- **Basic-state variables** (`DryLBM.from_netcdf`, `from_grib`, `from_xarray`): canonical names `u`, `v`, `T`, `ps`, common CF-1.8/reanalysis aliases (e.g. `u_wind`, `eastward_wind`, `air_temperature`, `ta`, `surface_air_pressure`), or matching CF `standard_name` attributes. Grid-relative CF wind components (`x_wind`, `y_wind`) are rejected rather than mapped unconditionally to geographic `u`/`v`; rotate them to geographic `eastward_wind`/`northward_wind` and regrid onto a regular geographic lat/lon grid first. Unrecognized files raise `ValueError` unless `allow_empty=True`.
+- **Forcing variables** (`DryLBM.read_forcing`, `openlbm solve`, `openlbm integrate`): canonical tendency names `forcing_vor` (`s-2`), `forcing_div` (`s-2`), `forcing_T` (`K s-1`), `forcing_ps` (`Pa s-1`), explicit tendency/heating aliases (e.g. `heating`, `diabatic_heating`, `heating_rate`, `vorticity_forcing`, `divergence_tendency`), or matching CF-1.8 tendency `standard_name` attributes (`tendency_of_*`).
+- **Ambiguous aliases (`q`, `Q`, `q1`)**: Because `q` commonly denotes specific humidity (`kg kg-1`) in reanalysis datasets and attributes are frequently stripped in processing, metadata-free `q`/`Q`/`q1` variables are **not** implicitly treated as `forcing_T`. They resolve to `forcing_T` only when accompanied by unambiguous CF temperature-tendency `standard_name` and/or SI tendency `units` (`K s-1`, `K/s`, etc.).
+- **Migrating legacy bare forcing files (`T`, `vor`, `div`, `ps`)**: Earlier versions of `DryLBM.read_forcing()` fell back to bare `T`, `vor`, `div`, and `ps` variables. Bare state names without tendency metadata are now rejected to prevent accidental ingestion of atmospheric state files as forcings. Migrate legacy forcing files by renaming variables to `forcing_T`, `forcing_vor`, `forcing_div`, and `forcing_ps` (for example with `ncrename -v T,forcing_T forcing.nc` or `ds.rename({"T": "forcing_T"})`), or by attaching explicit CF-1.8 tendency `standard_name` and SI tendency `units` (`K s-1`, `s-2`, `Pa s-1`).
+
+### Vertical Discretization, Legacy Files & GRIB2 Compatibility
+
+- **Fresh-model default change**: Newly constructed `DryLBM(...)` models (and the versioned C API `openlbm_default_config_v2` / `openlbm_create_v2`) default to `VerticalScheme.SIMMONS_BURRIDGE` (Simmons & Burridge 1981 Eq. 3.11) using the exact CCSR/NIES L20 half-level interfaces when `nlev == 20`. Pass `vertical_scheme=VerticalScheme.LEGACY_MIDPOINT` to reproduce v0.1 arithmetic-midpoint results. The v0.1 C ABI (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`) remains binary- and behavior-compatible with v0.1 legacy midpoint.
+- **NetCDF4 & xarray round-trips**: `model.to_netcdf()` and `model.to_xarray()` persist both `sigma_half` and `vertical_scheme`, so `DryLBM.from_netcdf()` and `DryLBM.from_xarray()` restore the exact vertical discretization automatically. Legacy v0.1 NetCDF files (or datasets without a `vertical_scheme` attribute) default to `VerticalScheme.LEGACY_MIDPOINT` on reload so existing files are not silently reinterpreted; pass `vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE` explicitly to migrate them.
+- **GRIB2 export & explicit import**: GRIB2 stores full-level `sigma` values only (not `vertical_scheme` or `sigma_half`). `model.to_grib()` emits a `UserWarning` when exporting models with `VerticalScheme.SIMMONS_BURRIDGE` or non-midpoint `sigma_half` interfaces, and `DryLBM.from_grib()` defaults to `VerticalScheme.LEGACY_MIDPOINT` with arithmetic-midpoint interfaces. Pass `vertical_scheme=...` (and `sigma_half=...` for custom interfaces) explicitly to `DryLBM.from_grib()`, or use NetCDF4 / xarray for lossless vertical-grid round-trips.
+- **C ABI & migration decision**:
+  - **v0.1 (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`)** is frozen at its 128-byte LP64 layout and v0.1 semantics (legacy midpoint vertical discretization, linear grids allowed) so existing C/C++ consumers compiled against v0.1 headers continue to work without recompilation or silent physics changes.
+  - **v2 (`OpenLBMConfigV2`, `openlbm_default_config_v2`, `openlbm_create_v2`, `OPENLBM_CONFIG_V2_ABI_VERSION == 2`)** uses a single unified, prefix-sized, append-only layout coordinated across vertical discretization (`sigma_half`, `vertical_scheme`) and grid validation (`allow_aliased_grid`). Callers pass `sizeof(*cfg)` to `openlbm_default_config_v2`; omitted trailing fields take their V2 defaults, and future fields may only be appended at the end with `0` as default (unknown non-zero trailing bytes are rejected). New C/C++ callers should migrate to `openlbm_default_config_v2` / `openlbm_create_v2`.
+  - **Python loader feature detection**: `OpenLBMLib` feature-detects `openlbm_default_config_v2`, `openlbm_create_v2`, and `openlbm_get_vertical_grid` at load time (`has_config_v2`, `has_vertical_grid`). Against an older v0.1 shared library, `DryLBM(..., vertical_scheme=VerticalScheme.LEGACY_MIDPOINT)` falls back cleanly to `openlbm_create`, while V2-only requests (`VerticalScheme.SIMMONS_BURRIDGE` or custom `sigma_half`) raise an explicit `RuntimeError`.
+
 ## Command-Line Interface
 
 ```bash
@@ -228,6 +245,22 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 # Convert between NetCDF4 and GRIB2
 openlbm convert response.nc response.grib2
 ```
+
+## C ABI, C++ API & Versioning Policy
+
+- **Supported binary-compatible interfaces**: The Python `openlbm` API, the `openlbm` CLI, and the C ABI in [`cpp/include/openlbm/c_api.hpp`](cpp/include/openlbm/c_api.hpp) (which exposes only opaque `OpenLBMHandle*` pointers and plain C structs) are the supported binary-compatible interfaces.
+- **Direct C++ headers (`cpp/include/openlbm/*.hpp` other than `c_api.hpp`)**: Public C++ struct layouts (such as `openlbm::Grid`, `openlbm::BasicState`, `openlbm::Config`, `openlbm::State`, and `openlbm::LinearOperator`) do **not** guarantee cross-release C++ ABI stability during `0.x` development, and `libopenlbm` is not SONAME/SOVERSION-versioned for C++ struct layouts.
+- **Consumer rebuild & versioning policy**:
+  - Downstream C++ consumers that include `openlbm/*.hpp` headers directly **must recompile** against the matching release's headers whenever upgrading `libopenlbm` (do not drop-in replace `libopenlbm.so` or `openlbm.dll` beneath a binary compiled against earlier headers).
+  - Under pre-1.0 Semantic Versioning (`0.MINOR.PATCH`), breaking C++ source or ABI changes require at least a **minor version bump** (e.g., `0.1.x` → `0.2.0`) when released. Downstream C++ consumers should pin to matching `0.MINOR.*` headers and rebuild on minor/major upgrades, or link against the opaque C ABI in `c_api.hpp` for binary stability.
+- **C++ breaking changes since `0.1.0`**:
+  - Removed six unread public `std::vector` members from `openlbm::Grid` (`inv_cos2`, `bot_to_top`, `user_to_tb`, `mode_m`, `mode_n`) and `openlbm::BasicState` (`dT0_dsig`). Because this removes public members and alters struct sizes and field offsets, it is both a **C++ source break** and a **C++ ABI break** requiring downstream C++ consumers to recompile against the updated headers. The C ABI (`c_api.hpp`) and Python API are unaffected.
+  - Migration equivalents for any downstream C++ code that referenced these fields:
+    - `grid.inv_cos2[j]` → `1.0 / (1.0 - grid.mu[j] * grid.mu[j])` (or `1.0 / (grid.coslat[j] * grid.coslat[j])`)
+    - `grid.bot_to_top[p]` → `grid.top_to_bot[grid.nlev - 1 - p]`
+    - `grid.user_to_tb[k]` → `grid.sigma_descending ? (grid.nlev - 1 - k) : k`
+    - `grid.mode_m` / `grid.mode_n` → iterate `m = 0..grid.T`, `n = m..grid.T` with index `grid.complex_idx(m, n)` (or `grid.m_complex_offset[m] + (n - m)`)
+    - `basic_state.dT0_dsig` → previously always zero-initialized and never populated or read.
 
 ## Running Tests & Benchmarks
 

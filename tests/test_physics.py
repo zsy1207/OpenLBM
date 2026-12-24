@@ -13,11 +13,20 @@ Covers:
 
 from __future__ import annotations
 
+import ctypes
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
-from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm import DryLBM, SolverType, TimeScheme, VerticalScheme
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -437,6 +446,602 @@ def test_openmp_thread_determinism() -> None:
         assert solve_diff < 1e-11, f"OpenMP 1 vs 4 thread solve_steady diff: {solve_diff:.3e}"
 
 
+def test_preconditioner_compact_memory_and_schur_cutoff() -> None:
+    """Verify compact BTD buffers and bounded Schur cutoff reduce RAM at T42L20 and T63L20."""
+    mib = 1024.0 * 1024.0
+    with DryLBM(truncation=42, nlev=20) as m42:
+        rest_mem0 = m42.memory_bytes / mib
+        bs3d = make_3d_basic_state(m42.lat, m42.lon, m42.sigma)
+        m42.set_basic_state(**bs3d)
+        mem_3d = m42.memory_bytes / mib
+        # Baseline unbounded Schur (m_schur=T=42) consumed ~152 MiB (with padded basic-state cache);
+        # with n_schur=20 it stays ~81 MiB.
+        assert mem_3d < 95.0, f"T42L20 3D memory too high: {mem_3d:.2f} MiB"
+
+        # Switching back to resting state must release Schur and paired-BTD buffers.
+        m42.set_basic_state_rest()
+        rest_mem1 = m42.memory_bytes / mib
+        assert rest_mem1 < mem_3d - 25.0, (
+            f"Expected >25 MiB released when switching 3D -> rest, got {mem_3d:.2f} -> {rest_mem1:.2f} MiB"
+        )
+        assert rest_mem0 < 30.0
+
+    with DryLBM(truncation=63, nlev=20) as m63:
+        bs63 = make_3d_basic_state(m63.lat, m63.lon, m63.sigma)
+        m63.set_basic_state(**bs63)
+        mem_63 = m63.memory_bytes / mib
+        # Baseline unbounded Schur at T63L20 consumed ~521 MiB (with padded basic-state cache);
+        # bounded n_schur=20 stays ~262 MiB.
+        assert mem_63 < 300.0, f"T63L20 3D memory too high: {mem_63:.2f} MiB"
+
+
+def test_openmp_thread_determinism_t42_schur_and_btd() -> None:
+    """Verify 1 vs 4 OpenMP threads match at T42L10 (exercising both n<=20 Schur and n>20 BTD)."""
+    with DryLBM(truncation=42, nlev=10, num_threads=1) as m1, DryLBM(
+        truncation=42, nlev=10, num_threads=4
+    ) as m4:
+        bs = make_zonal_basic_state(m1.lat, m1.lon, m1.sigma, u_jet_ms=20.0)
+        m1.set_basic_state(**bs)
+        m4.set_basic_state(**bs)
+
+        Q = make_gill_heating(m1.lat, m1.lon, m1.sigma, amplitude_k_per_day=1.5)
+        f_spec = m1.state_grid_to_spec(T=Q)
+        s1, info1 = m1.solve_steady_spec(f_spec, tol=1e-9, max_iter=500, restart=60)
+        s4, info4 = m4.solve_steady_spec(f_spec, tol=1e-9, max_iter=500, restart=60)
+        assert info1.converged and info4.converged, f"T42L10 thread determinism failed: {info1} / {info4}"
+        solve_diff = float(np.linalg.norm(s1 - s4) / np.linalg.norm(s1))
+        assert solve_diff < 1e-11, f"T42L10 OpenMP 1 vs 4 thread diff: {solve_diff:.3e}"
+
+
+def test_mixed_schur_btd_seam_and_high_m_matches_full_schur(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate mixed n_schur=20 elimination against a full-Schur reference across the n=20 seam and m>20.
+
+    Uses a strong zonally and hemispherically asymmetric 3D basic state with spectral forcing
+    concentrated just below/above n=20 (1<=m<=20, 18<=n<=23) and at m>20 (21<=m<=27), checking:
+      1. Independently recomputed physical residual ||L(x) + f|| / ||f|| on the unmodified operator.
+      2. Spectral and physical-grid solution agreement against the full-Schur (n_schur=T) reference,
+         including specifically in the seam (18<=n<=23) and m>20 mode subsets.
+      3. GMRES convergence and iteration ratio relative to the full-Schur reference.
+    """
+    T = 31
+    K = 8
+
+    # Build real spectral index table matching Grid::real_idx(m, n)
+    m_real_off = [0] * (T + 2)
+    off = T + 1
+    for m in range(1, T + 1):
+        m_real_off[m] = off
+        off += 2 * (T - m + 1)
+    assert off == (T + 1) * (T + 1)
+
+    def real_idx(m: int, n: int) -> int:
+        return n if m == 0 else m_real_off[m] + 2 * (n - m)
+
+    def build_strong_nonzonal_state(
+        lat_deg: np.ndarray, lon_deg: np.ndarray, sigma: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        bs = make_3d_basic_state(lat_deg, lon_deg, sigma, u_jet_ms=25.0)
+        lat_rad = np.deg2rad(lat_deg)
+        lon_rad = np.deg2rad(lon_deg)
+        jet_asym = 3.0 * np.exp(-0.5 * ((sigma - 0.28) / 0.20) ** 2)[:, None, None] * (
+            np.sin(lat_rad)[None, :, None] * (np.cos(lat_rad)[None, :, None] ** 2)
+        )
+        wave1_u = 3.0 * np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None] * (
+            np.sin(2.0 * lat_rad)[None, :, None] ** 2
+        ) * np.cos(lon_rad - 0.5)[None, None, :]
+        wave1_v = 1.5 * np.exp(-0.5 * ((sigma - 0.30) / 0.20) ** 2)[:, None, None] * (
+            np.cos(lat_rad)[None, :, None] ** 2
+        ) * np.sin(lon_rad + 0.3)[None, None, :]
+        wave1_T = 2.0 * np.sin(np.pi * np.clip(sigma, 0.0, 1.0))[:, None, None] * (
+            np.cos(lat_rad)[None, :, None] ** 2
+        ) * np.cos(lon_rad + 0.2)[None, None, :]
+        wave1_ps = 250.0 * (np.cos(lat_rad)[:, None] ** 2) * np.cos(lon_rad + 0.4)[None, :]
+        bs["u"] = np.ascontiguousarray(bs["u"] + jet_asym + wave1_u, dtype=np.float64)
+        bs["v"] = np.ascontiguousarray(bs["v"] + wave1_v, dtype=np.float64)
+        bs["T"] = np.ascontiguousarray(bs["T"] + wave1_T, dtype=np.float64)
+        bs["ps"] = np.ascontiguousarray(bs["ps"] + wave1_ps, dtype=np.float64)
+        return bs
+
+    def build_spectral_forcing(model: DryLBM, modes: list[tuple[int, int]], seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        nmodes = model.nmodes
+        f = np.zeros(model.state_size, dtype=np.float64)
+        vert_prof = np.sin(np.pi * model.sigma)
+        for m, n in modes:
+            ri = real_idx(m, n)
+            for k in range(K):
+                amp_T = 2e-5 * vert_prof[k]
+                amp_vor = 1e-10 * vert_prof[k]
+                f[(2 * K + k) * nmodes + ri] = amp_T * rng.standard_normal()
+                f[(2 * K + k) * nmodes + ri + 1] = amp_T * rng.standard_normal()
+                f[k * nmodes + ri] = amp_vor * rng.standard_normal()
+                f[k * nmodes + ri + 1] = amp_vor * rng.standard_normal()
+        return f
+
+    def mode_subset_indices(nmodes: int, modes: list[tuple[int, int]]) -> np.ndarray:
+        idx_list: list[int] = []
+        for field_idx in range(3 * K + 1):
+            base = field_idx * nmodes
+            for m, n in modes:
+                ri = real_idx(m, n)
+                idx_list.append(base + ri)
+                if m > 0:
+                    idx_list.append(base + ri + 1)
+        return np.asarray(idx_list, dtype=np.int64)
+
+    seam_modes = [(m, n) for m in range(1, 21) for n in range(max(m, 18), 24)]
+    high_m_modes = [(m, n) for m in range(21, 28) for n in range(m, min(T, m + 4) + 1)]
+    combined_modes = seam_modes + high_m_modes
+
+    monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
+    with DryLBM(truncation=T, nlev=K) as m_mixed:
+        bs = build_strong_nonzonal_state(m_mixed.lat, m_mixed.lon, m_mixed.sigma)
+        m_mixed.set_basic_state(**bs)
+        mem_mixed = m_mixed.memory_bytes
+
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", str(T))
+        with DryLBM(truncation=T, nlev=K) as m_full:
+            m_full.set_basic_state(**bs)
+            mem_full = m_full.memory_bytes
+            assert mem_mixed < mem_full, (
+                f"Expected mixed n_schur=20 memory ({mem_mixed}) < full-Schur memory ({mem_full})"
+            )
+
+            seam_idx = mode_subset_indices(m_mixed.nmodes, seam_modes)
+            high_m_idx = mode_subset_indices(m_mixed.nmodes, high_m_modes)
+
+            for case_idx, (case_name, modes) in enumerate(
+                [
+                    ("seam_n20", seam_modes),
+                    ("m_gt_20", high_m_modes),
+                    ("combined_seam_and_high_m", combined_modes),
+                ]
+            ):
+                f_spec = build_spectral_forcing(m_mixed, modes, seed=200 + case_idx)
+                f_norm = float(np.linalg.norm(f_spec))
+                assert f_norm > 0.0
+
+                x_mixed, info_mixed = m_mixed.solve_steady_spec(
+                    f_spec, tol=1e-8, max_iter=1000, restart=80
+                )
+                x_full, info_full = m_full.solve_steady_spec(
+                    f_spec, tol=1e-8, max_iter=1000, restart=80
+                )
+
+                assert info_mixed.converged, (
+                    f"Mixed n_schur=20 did not converge for {case_name}: {info_mixed}"
+                )
+                assert info_full.converged, (
+                    f"Full-Schur reference did not converge for {case_name}: {info_full}"
+                )
+
+                # Independently recomputed physical residual ||L(x) + f|| / ||f|| on unmodified operator
+                true_res_mixed = float(np.linalg.norm(m_mixed.apply_operator(x_mixed) + f_spec) / f_norm)
+                true_res_full = float(np.linalg.norm(m_full.apply_operator(x_full) + f_spec) / f_norm)
+                assert true_res_mixed < 1e-7, (
+                    f"Mixed physical residual too high for {case_name}: {true_res_mixed:.3e}"
+                )
+                assert true_res_full < 1e-7, (
+                    f"Full-Schur physical residual too high for {case_name}: {true_res_full:.3e}"
+                )
+
+                # Convergence comparison against full-Schur reference
+                assert info_mixed.iterations <= int(2.0 * info_full.iterations), (
+                    f"Mixed convergence degraded vs full-Schur for {case_name}: "
+                    f"{info_mixed.iterations} vs {info_full.iterations} iters"
+                )
+
+                # Full spectral state agreement against full-Schur reference
+                rel_diff_spec = float(np.linalg.norm(x_mixed - x_full) / np.linalg.norm(x_full))
+                assert rel_diff_spec < 1e-6, (
+                    f"Mixed vs full-Schur spectral diff too large for {case_name}: {rel_diff_spec:.3e}"
+                )
+
+                # Seam (18<=n<=23) and m>20 sub-vector agreement
+                for band_name, band_idx in (("seam_band", seam_idx), ("high_m_band", high_m_idx)):
+                    ref_band = x_full[band_idx]
+                    band_norm = float(np.linalg.norm(ref_band))
+                    if band_norm > 0.0:
+                        band_err = float(np.linalg.norm(x_mixed[band_idx] - ref_band) / band_norm)
+                        assert band_err < 1e-6, (
+                            f"Mixed vs full-Schur {band_name} diff too large for {case_name}: {band_err:.3e}"
+                        )
+
+                # Physical-grid field agreement
+                g_mixed = m_mixed.state_spec_to_grid(x_mixed)
+                g_full = m_full.state_spec_to_grid(x_full)
+                for field in ("u", "v", "T", "ps"):
+                    field_err = float(
+                        np.linalg.norm(g_mixed[field] - g_full[field]) / np.linalg.norm(g_full[field])
+                    )
+                    assert field_err < 1e-6, (
+                        f"Mixed vs full-Schur grid '{field}' diff too large for {case_name}: {field_err:.3e}"
+                    )
+
+
+def _compile_fp_control_reader(tmp_path: Path) -> Callable[[], int | None] | None:
+    """Compile a typed C++ helper that reads the calling thread's MXCSR or FPCR.
+
+    Avoids any libc-specific ``fenv_t`` struct layout or buffer-size assumptions by
+    compiling directly against ``<xmmintrin.h>`` (x86/x86_64) or ``mrs fpcr``
+    (AArch64). Returns ``None`` if no POSIX C++ compiler is available on PATH.
+    """
+    if platform.system() == "Windows":
+        return None
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        return None
+
+    src_path = tmp_path / "fp_ctrl_helper.cpp"
+    suffix = ".dylib" if platform.system() == "Darwin" else ".so"
+    lib_path = tmp_path / f"libfp_ctrl_helper{suffix}"
+    src_path.write_text(
+        r"""
+#include <cstdint>
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#include <xmmintrin.h>
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    // Mask out sticky exception status flags [5:0] to compare control bits (incl. FTZ/DAZ).
+    *out = static_cast<std::uint64_t>(_mm_getcsr() & ~0x3FU);
+    return 1;
+}
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    std::uint64_t fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    *out = fpcr;
+    return 1;
+}
+#else
+extern "C" int openlbm_read_fp_ctrl(std::uint64_t* out) {
+    (void)out;
+    return 0;
+}
+#endif
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-shared",
+        "-fPIC",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        str(src_path),
+        "-o",
+        str(lib_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile FP control register test helper:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    lib = ctypes.CDLL(str(lib_path))
+    lib.openlbm_read_fp_ctrl.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+    lib.openlbm_read_fp_ctrl.restype = ctypes.c_int
+
+    def _read() -> int | None:
+        val = ctypes.c_uint64(0)
+        if lib.openlbm_read_fp_ctrl(ctypes.byref(val)) != 1:
+            return None
+        return int(val.value)
+
+    return _read
+
+
+def test_3d_basic_state_preserves_caller_fp_state_and_parity(tmp_path: Path) -> None:
+    """Verify 3D Schur LU FTZ/DAZ guard preserves caller MXCSR/FPCR and GMRES parity."""
+    read_fp_ctrl = _compile_fp_control_reader(tmp_path)
+    fp_before = read_fp_ctrl() if read_fp_ctrl is not None else None
+
+    # Record entry-state subnormal arithmetic results so the test preserves
+    # whatever FP mode (gradual underflow or FTZ/DAZ) the host started with.
+    sub_f32 = np.float32(1e-40)
+    sub_f64 = np.float64(1e-315)
+    sub_f32_before = float(sub_f32 * np.float32(1.0))
+    sub_f64_before = float(sub_f64 * np.float64(1.0))
+
+    with DryLBM(truncation=21, nlev=20, num_threads=4) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        model.set_basic_state(**bs)
+
+        fp_after_setup = read_fp_ctrl() if read_fp_ctrl is not None else None
+        if fp_before is not None:
+            assert fp_after_setup == fp_before, (
+                f"Caller FP control register mutated by set_basic_state: "
+                f"{hex(fp_before)} -> {hex(fp_after_setup)}"
+            )
+        assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
+        assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+
+        fp_after_solve = read_fp_ctrl() if read_fp_ctrl is not None else None
+        if fp_before is not None:
+            assert fp_after_solve == fp_before, (
+                f"Caller FP control register mutated by solve_steady_spec: "
+                f"{hex(fp_before)} -> {hex(fp_after_solve)}"
+            )
+        assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
+        assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
+
+        assert info.converged, f"T21L20 3D GMRES did not converge: {info}"
+        assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
+        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
+        assert true_res < 1e-8, f"T21L20 3D true residual too high: {true_res:.3e}"
+
+
+def test_simmons_burridge_default_l20_vertical_discretization() -> None:
+    """Default L20 uses exact CCSR/NIES half-levels and Simmons-Burridge (1981) Eq. (3.11)."""
+    expected_sh_tb = np.array(
+        [
+            0.00, 0.02, 0.03, 0.04, 0.05, 0.07, 0.10, 0.15, 0.20, 0.26, 0.33,
+            0.41, 0.50, 0.60, 0.70, 0.79, 0.87, 0.93, 0.97, 0.99, 1.00,
+        ],
+        dtype=np.float64,
+    )
+    with DryLBM(truncation=21, nlev=20) as model:
+        assert model.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+        # Default L20 sigma is descending (surface to top), so sigma_half is reversed vs top-to-bottom
+        np.testing.assert_allclose(model.sigma_half, expected_sh_tb[::-1], atol=1e-15, rtol=0.0)
+        # Top-layer thickness dsigma_tb[0] is model.dsigma[-1] on descending L20
+        assert abs(float(model.dsigma[-1]) - 0.02) < 1e-15
+        np.testing.assert_allclose(np.sum(model.dsigma), 1.0, atol=1e-15)
+
+        # For uniform divergence D = 1, -(omega_W @ 1) must match -1.0 on all 19 interior levels
+        omega_over_p = -(model.omega_W @ np.ones(20, dtype=np.float64))
+        interior_err = float(np.max(np.abs(omega_over_p[:-1] - (-1.0))))
+        assert interior_err < 1e-12, f"Interior omega/p error too large: {interior_err:.3e}"
+        # Top level uses alpha_0 = ln(2)
+        assert abs(float(omega_over_p[-1]) - (-np.log(2.0))) < 1e-14
+
+
+@pytest.mark.parametrize(
+    "vertical_scheme",
+    [VerticalScheme.SIMMONS_BURRIDGE, VerticalScheme.LEGACY_MIDPOINT],
+)
+def test_isothermal_dry_energy_conservation(vertical_scheme: VerticalScheme) -> None:
+    """Isothermal dry-energy conservation holds to < 1e-13 in both default and legacy schemes."""
+    rng = np.random.default_rng(202601)
+    T0_val = 250.0
+    R = 287.05
+    cp = 1004.64
+    radius = 6.371e6
+    zeros = np.zeros(20, dtype=np.float64)
+
+    with DryLBM(
+        truncation=10,
+        nlev=20,
+        vertical_scheme=vertical_scheme,
+        hdiff_efold_sec=0.0,
+        rayleigh_vor=zeros,
+        rayleigh_div=zeros,
+        newtonian_T=zeros,
+        pi_damping=0.0,
+    ) as model:
+        # 1. Exact discrete adjoint identity between hydro_G and omega_W
+        D = rng.standard_normal(20)
+        T = rng.standard_normal(20)
+        lhs = float(np.sum(model.dsigma * D * (model.hydro_G @ T)))
+        rhs = float(np.sum(model.dsigma * R * T * (model.omega_W @ D)))
+        adj_rel_err = abs(lhs - rhs) / max(abs(lhs), abs(rhs))
+        assert adj_rel_err < 1e-13, f"Adjoint identity error ({vertical_scheme.name}): {adj_rel_err:.3e}"
+
+        # 2. Full inviscid operator dE/dt = <x, L(x)>_E == 0 on isothermal resting basic state
+        model.set_basic_state_rest(T0_profile=np.full(20, T0_val, dtype=np.float64))
+
+        # Build spectral energy weights per real DOF (n >= 1 modes only; n=0 modes are damped/fixed)
+        T_trunc = model.truncation
+        nmodes = model.nmodes
+        nlev = model.nlev
+        n_of_dof = np.zeros(nmodes, dtype=np.int64)
+        idx = 0
+        for n in range(T_trunc + 1):
+            n_of_dof[idx] = n
+            idx += 1
+        for m in range(1, T_trunc + 1):
+            for n in range(m, T_trunc + 1):
+                n_of_dof[idx] = n
+                n_of_dof[idx + 1] = n
+                idx += 2
+
+        # Real-storage factor: m==0 has weight 1, m>=1 Re/Im pairs have weight 2 in complex norm
+        # (equivalently each real DOF of m>=1 carries factor 2 relative to m=0 in Parseval's identity)
+        m_weight = np.ones(nmodes, dtype=np.float64)
+        m_weight[T_trunc + 1 :] = 2.0
+
+        inv_lap_pos = np.zeros(nmodes, dtype=np.float64)
+        nz = n_of_dof >= 1
+        inv_lap_pos[nz] = (radius * radius) / (n_of_dof[nz] * (n_of_dof[nz] + 1.0))
+
+        # Random state with n=0 zeroed out
+        x = rng.standard_normal(model.state_size)
+        for block in range(3 * nlev + 1):
+            x[block * nmodes] = 0.0  # zero (m=0, n=0)
+        Lx = model.apply_operator(x)
+
+        # Assemble quadratic energy weights W_E
+        W_E = np.zeros(model.state_size, dtype=np.float64)
+        for k in range(nlev):
+            ds = model.dsigma[k]
+            W_E[k * nmodes : (k + 1) * nmodes] = ds * m_weight * inv_lap_pos
+            W_E[(nlev + k) * nmodes : (nlev + k + 1) * nmodes] = ds * m_weight * inv_lap_pos
+            W_E[(2 * nlev + k) * nmodes : (2 * nlev + k + 1) * nmodes] = ds * m_weight * (cp / T0_val)
+        W_E[3 * nlev * nmodes :] = m_weight * (R * T0_val)
+
+        dE_dt = float(np.sum(W_E * x * Lx))
+        scale = float(np.sum(np.abs(W_E * x * Lx)))
+        rel_energy_err = abs(dE_dt) / scale
+        assert rel_energy_err < 1e-13, (
+            f"Isothermal dry-energy conservation error ({vertical_scheme.name}): {rel_energy_err:.3e}"
+        )
+
+
+def test_legacy_midpoint_reproduces_prefix_discretization() -> None:
+    """LEGACY_MIDPOINT reproduces pre-fix arithmetic-midpoint hydro_G, omega_W, and dsigma to < 1e-14."""
+    R = 287.05
+    with DryLBM(truncation=21, nlev=20, vertical_scheme=VerticalScheme.LEGACY_MIDPOINT) as m_leg:
+        sigma_desc = m_leg.sigma
+        sigma_tb = sigma_desc[::-1]
+        K = len(sigma_tb)
+
+        # Reference pre-fix arithmetic-midpoint discretization
+        sh_tb = np.empty(K + 1, dtype=np.float64)
+        sh_tb[0] = 0.0
+        sh_tb[1:-1] = 0.5 * (sigma_tb[:-1] + sigma_tb[1:])
+        sh_tb[-1] = 1.0
+        ds_tb = np.diff(sh_tb)
+        alpha_tb = np.log(sh_tb[1:] / sigma_tb)
+        beta_tb = np.zeros(K, dtype=np.float64)
+        beta_tb[1:] = np.log(sigma_tb[1:] / sh_tb[1:-1])
+
+        G_ref = np.zeros((K, K), dtype=np.float64)
+        W_ref = np.zeros((K, K), dtype=np.float64)
+        for p in range(K):
+            kp = K - 1 - p
+            for q in range(p, K):
+                kq = K - 1 - q
+                coeff = alpha_tb[p] if q == p else (alpha_tb[q] + beta_tb[q])
+                G_ref[kp, kq] = R * coeff
+                W_ref[kq, kp] = coeff * (ds_tb[p] / ds_tb[q])
+
+        np.testing.assert_allclose(m_leg.sigma_half, sh_tb[::-1], atol=1e-15, rtol=0.0)
+        np.testing.assert_allclose(m_leg.dsigma, ds_tb[::-1], atol=1e-15, rtol=0.0)
+        np.testing.assert_allclose(m_leg.hydro_G, G_ref, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(m_leg.omega_W, W_ref, rtol=1e-14, atol=1e-14)
+
+        # Confirm legacy top-layer thickness is the old ~0.01659 value, distinct from Simmons-Burridge 0.02
+        assert abs(float(m_leg.dsigma[-1]) - 0.016589505) < 1e-8
+
+        # Confirm steady-state solve in legacy mode converges cleanly
+        m_leg.set_basic_state_rest()
+        Q = make_gill_heating(m_leg.lat, m_leg.lon, m_leg.sigma, amplitude_k_per_day=2.0)
+        f_spec = m_leg.state_grid_to_spec(T=Q)
+        x_leg, info_leg = m_leg.solve_steady_spec(f_spec, tol=1e-8, max_iter=300, restart=40)
+        assert info_leg.converged
+
+    # Confirm default Simmons-Burridge produces distinct matrices from legacy mode
+    with DryLBM(truncation=21, nlev=20) as m_sb:
+        assert float(np.max(np.abs(m_sb.omega_W - W_ref))) > 1e-2
+
+
+def test_custom_sigma_half_ascending_and_descending() -> None:
+    """Custom sigma_half works in both ascending and descending order and gives identical physics."""
+    sigma_asc = np.array([0.05, 0.20, 0.45, 0.72, 0.92], dtype=np.float64)
+    sh_asc = np.array([0.0, 0.12, 0.32, 0.58, 0.84, 1.0], dtype=np.float64)
+    sigma_desc = sigma_asc[::-1].copy()
+    sh_desc = sh_asc[::-1].copy()
+
+    damp_asc = np.array([1.0 / (5.0 * 86400.0), 1.0 / (20.0 * 86400.0), 1.0 / (20.0 * 86400.0), 1.0 / (15.0 * 86400.0), 1.0 / (2.0 * 86400.0)], dtype=np.float64)
+    damp_desc = damp_asc[::-1].copy()
+
+    with DryLBM(
+        truncation=10,
+        nlev=5,
+        sigma=sigma_asc,
+        sigma_half=sh_asc,
+        rayleigh_vor=damp_asc,
+        rayleigh_div=damp_asc,
+        newtonian_T=damp_asc,
+    ) as m_asc, DryLBM(
+        truncation=10,
+        nlev=5,
+        sigma=sigma_desc,
+        sigma_half=sh_desc,
+        rayleigh_vor=damp_desc,
+        rayleigh_div=damp_desc,
+        newtonian_T=damp_desc,
+    ) as m_desc:
+        np.testing.assert_allclose(m_asc.sigma_half, sh_asc, atol=1e-15)
+        np.testing.assert_allclose(m_desc.sigma_half, sh_desc, atol=1e-15)
+        np.testing.assert_allclose(m_asc.dsigma, np.diff(sh_asc), atol=1e-15)
+        np.testing.assert_allclose(m_desc.dsigma, m_asc.dsigma[::-1], atol=1e-15)
+
+        # Interior -omega_W @ 1 == -1.0 for both orientations
+        w_asc = -(m_asc.omega_W @ np.ones(5))
+        w_desc = -(m_desc.omega_W @ np.ones(5))
+        np.testing.assert_allclose(w_asc[1:], -1.0, atol=1e-12)
+        np.testing.assert_allclose(w_desc[:-1], -1.0, atol=1e-12)
+
+        # Same physical steady-state response up to vertical axis reversal
+        Q_asc = make_gill_heating(m_asc.lat, m_asc.lon, m_asc.sigma, amplitude_k_per_day=1.5)
+        Q_desc = Q_asc[::-1].copy()
+        r_asc = m_asc.solve_steady(forcing_T=Q_asc, tol=1e-10, max_iter=300, restart=40)
+        r_desc = m_desc.solve_steady(forcing_T=Q_desc, tol=1e-10, max_iter=300, restart=40)
+        assert r_asc["info"].converged and r_desc["info"].converged
+
+        for field in ("u", "v", "T"):
+            np.testing.assert_allclose(r_desc[field], r_asc[field][::-1], rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(r_desc["ps"], r_asc["ps"], rtol=1e-8, atol=1e-8)
+
+
+def test_experimental_weak_ft_biharmonic_diffusion_and_damping_sensitivity() -> None:
+    """Verify 6h biharmonic diffusion in operator and reduced free-tropospheric attenuation."""
+    day = 86400.0
+    T = 21
+    nlev = 20
+
+    # 1. Probe wavenumber n=T (m=0, n=T -> index T in vor block) on a resting basic state.
+    # For m=0, n=T vorticity on a resting state, L(vor)_{k,0,T} = -(rayleigh_vor[k] + 1/hdiff_efold_sec) * vor.
+    with DryLBM(truncation=T, nlev=nlev, damping_preset="default") as m_def, DryLBM(
+        truncation=T, nlev=nlev, damping_preset="experimental_weak_ft"
+    ) as m_exp:
+        m_def.set_basic_state_rest()
+        m_exp.set_basic_state_rest()
+
+        k_free = int(np.argmin(np.abs(m_exp.sigma - 0.30)))
+        mode_idx = k_free * m_exp.nmodes + T  # m=0, n=T vorticity mode at free-tropospheric level
+
+        x = np.zeros(m_exp.state_size, dtype=np.float64)
+        x[mode_idx] = 1.0
+
+        diag_def = -float(m_def.apply_operator(x)[mode_idx])
+        diag_exp = -float(m_exp.apply_operator(x)[mode_idx])
+
+        expected_def = 1.0 / (20.0 * day) + 1.0 / 86400.0
+        expected_exp = 1.0 / (30.0 * day) + 1.0 / 21600.0
+        assert diag_def == pytest.approx(expected_def, rel=1e-10)
+        assert diag_exp == pytest.approx(expected_exp, rel=1e-10)
+
+        # 2. Internal damping-sensitivity check (not a paper benchmark):
+        # Weaker free-tropospheric damping (30 d vs 20 d / 15 d) reduces attenuation
+        # of the upper-tropospheric response on a zonal jet forced by tropical heating.
+        bs = make_zonal_basic_state(m_def.lat, m_def.lon, m_def.sigma, u_jet_ms=35.0)
+        m_def.set_basic_state(**bs)
+        m_exp.set_basic_state(**bs)
+        Q = make_gill_heating(
+            m_def.lat, m_def.lon, m_def.sigma, lon0_deg=120.0, lat0_deg=0.0, amplitude_k_per_day=2.0
+        )
+
+        res_def = m_def.solve_steady(forcing_T=Q, tol=1e-7, max_iter=500, restart=60)
+        res_exp = m_exp.solve_steady(forcing_T=Q, tol=1e-7, max_iter=500, restart=60)
+        assert res_def["info"].converged, f"Default jet solve did not converge: {res_def['info']}"
+        assert res_exp["info"].converged, (
+            f"experimental_weak_ft jet solve did not converge: {res_exp['info']}"
+        )
+
+        k_295 = int(np.argmin(np.abs(m_def.sigma - 0.295)))
+        lat_mask = (m_def.lat >= 30.0) & (m_def.lat <= 70.0)
+        rms_def = float(np.sqrt(np.mean(res_def["vor"][k_295, lat_mask, :] ** 2)))
+        rms_exp = float(np.sqrt(np.mean(res_exp["vor"][k_295, lat_mask, :] ** 2)))
+        assert rms_exp > 1.2 * rms_def, (
+            f"Expected weaker free-tropospheric damping to yield >20% larger upper-tropospheric "
+            f"RMS vorticity, got experimental_weak_ft={rms_exp:.3e} vs default={rms_def:.3e}"
+        )
+
+
 @pytest.mark.parametrize(
     "sigma",
     [
@@ -558,6 +1163,133 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         assert res_grid["info"].converged is False
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
+def test_gmres_bounded_slab_low_memory_and_fallback() -> None:
+    """Verify GMRES bounds slab allocation independently of large/INT_MAX restart and falls back under tight RLIMIT_AS."""
+    script = r"""
+import resource
+import numpy as np
+from openlbm import DryLBM, SolverType
+
+
+def get_vmsize_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as fp:
+        for line in fp:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+# 1. T3L2 resting solve with one mean-temperature coefficient and huge/INT_MAX restart
+with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
+    model.set_basic_state_rest()
+    f = np.zeros(model.state_size, dtype=np.float64)
+    nmodes = model.state_size // (3 * model.nlev + 1)
+    f[2 * model.nlev * nmodes] = 1e-6
+
+    # Cap virtual memory well below the ~854 MiB that an unbounded restart=1,000,000 slab would request
+    limit = max(128 * 1024 * 1024, get_vmsize_bytes() + 32 * 1024 * 1024)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    for restart in (30, 1_000_000, 2_147_483_647):
+        x, info = model.solve_steady_spec(
+            f, tol=1e-10, max_iter=restart, restart=restart, solver=SolverType.GMRES
+        )
+        assert info.converged, f"T3L2 restart={restart} did not converge: {info}"
+        assert info.iterations == 1, f"Expected 1 iteration for restart={restart}, got {info.iterations}"
+        rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
+        assert rel_res < 1e-12, f"T3L2 restart={restart} rel_res too high: {rel_res:.3e}"
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert proc.returncode == 0, f"T3L2 low-memory regression failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+    # 2. T42L20 resting solve under RLIMIT_AS tighter than a single 64-column (~55 MiB) slab,
+    # verifying SlabBasis falls back to smaller chunks on std::bad_alloc.
+    fallback_script = r"""
+import resource
+import numpy as np
+from openlbm import DryLBM, SolverType
+
+
+def get_vmsize_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as fp:
+        for line in fp:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmSize not found in /proc/self/status")
+
+
+with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
+    model.set_basic_state_rest()
+    f = np.zeros(model.state_size, dtype=np.float64)
+    nmodes = model.state_size // (3 * model.nlev + 1)
+    f[2 * model.nlev * nmodes] = 1e-6
+
+    # 32 MiB headroom is strictly less than a 64-col (~55 MiB) T42L20 slab, forcing fallback
+    limit = get_vmsize_bytes() + 32 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    x, info = model.solve_steady_spec(
+        f, tol=1e-10, max_iter=1_000_000, restart=1_000_000, solver=SolverType.GMRES
+    )
+    assert info.converged, f"T42L20 fallback solve did not converge: {info}"
+    assert info.iterations == 1, f"Expected 1 iteration, got {info.iterations}"
+    rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
+    assert rel_res < 1e-12, f"T42L20 fallback rel_res too high: {rel_res:.3e}"
+"""
+    proc_fb = subprocess.run([sys.executable, "-c", fallback_script], capture_output=True, text=True)
+    assert proc_fb.returncode == 0, (
+        f"T42L20 OOM chunk-fallback regression failed:\nstdout:\n{proc_fb.stdout}\nstderr:\n{proc_fb.stderr}"
+    )
+
+
+def test_gmres_restart_contract_convergence_3d_t16l8() -> None:
+    """Verify GMRES preserves convergence across low and high restart values on a nonzonal T16L8 3D basic state."""
+    with DryLBM(truncation=16, nlev=8, num_threads=1) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=45.0)
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        vert = np.exp(-0.5 * ((model.sigma - 0.30) / 0.20) ** 2)[:, None, None]
+        bs["u"] = np.ascontiguousarray(
+            bs["u"] + 12.0 * vert * (np.sin(2.0 * lat_rad)[None, :, None] ** 2) * np.cos(2.0 * lon_rad)[None, None, :],
+            dtype=np.float64,
+        )
+        bs["v"] = np.ascontiguousarray(
+            bs["v"] + 6.0 * vert * (np.cos(lat_rad)[None, :, None] ** 2) * np.sin(2.0 * lon_rad)[None, None, :],
+            dtype=np.float64,
+        )
+        model.set_basic_state(**bs)
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        f_spec = model.state_grid_to_spec(T=Q)
+        f_norm = float(np.linalg.norm(f_spec))
+
+        solutions: dict[int, np.ndarray] = {}
+        for restart in (5, 30, 60):
+            x_spec, info = model.solve_steady_spec(
+                f_spec, tol=1e-8, max_iter=300, restart=restart, solver=SolverType.GMRES
+            )
+            true_rel_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / f_norm)
+            assert info.converged, (
+                f"T16L8 3D GMRES with restart={restart} failed to converge: "
+                f"iters={info.iterations}, true_rel_res={true_rel_res:.3e}"
+            )
+            assert info.iterations <= 300
+            assert true_rel_res <= 1e-8, (
+                f"T16L8 3D GMRES direct residual too high for restart={restart}: {true_rel_res:.3e}"
+            )
+            solutions[restart] = x_spec
+
+        ref = solutions[60]
+        ref_norm = float(np.linalg.norm(ref))
+        for restart in (5, 30):
+            rel_diff = float(np.linalg.norm(solutions[restart] - ref) / ref_norm)
+            assert rel_diff < 1e-6, (
+                f"T16L8 3D GMRES solution mismatch between restart={restart} and restart=60: "
+                f"rel_diff={rel_diff:.3e}"
+            )
+
+
 @pytest.mark.parametrize("basic_state", ["rest", "3d"])
 @pytest.mark.parametrize("zero_field", ["newtonian_T", "rayleigh_vor", "rayleigh_div"])
 def test_solve_steady_zero_damping_no_hyperdiffusion(basic_state: str, zero_field: str) -> None:
@@ -608,3 +1340,79 @@ def test_solve_steady_zero_damping_no_hyperdiffusion(basic_state: str, zero_fiel
             f"True physical residual too high for {basic_state}/{zero_field}: {true_res:.3e}"
         )
 
+
+def test_basic_state_update_repacks_workspace() -> None:
+    """Updating basic state on an existing operator must re-pack cached padded buffers."""
+    rng = np.random.default_rng(77)
+    with DryLBM(truncation=21, nlev=10) as m_reused, DryLBM(
+        truncation=21, nlev=10
+    ) as m_fresh:
+        assert (len(m_reused.lat) * len(m_reused.lon) * 8) % 4096 == 0
+
+        bs1 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=15.0)
+        bs2 = make_zonal_basic_state(m_reused.lat, m_reused.lon, m_reused.sigma, u_jet_ms=28.0)
+        # Add 3D wave perturbation to bs2 so all 3D basic-state fields differ
+        lon_rad = np.deg2rad(m_reused.lon)
+        lat_rad = np.deg2rad(m_reused.lat)
+        bs2["u"] = np.ascontiguousarray(bs2["u"] + 3.0 * np.cos(2.0 * lon_rad)[None, None, :])
+        bs2["v"] = np.ascontiguousarray(bs2["v"] + 2.0 * np.sin(2.0 * lon_rad)[None, None, :])
+        bs2["ps"] = np.ascontiguousarray(
+            bs2["ps"] + 300.0 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+        )
+
+        x = rng.standard_normal(m_reused.state_size) * 1e-5
+
+        # Transition: rest -> bs1 -> rest -> bs2 on the same operator instance
+        m_reused.set_basic_state_rest()
+        mem_rest = m_reused.memory_bytes
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs1)
+        mem_non_rest = m_reused.memory_bytes
+        ngrid2d = len(m_reused.lat) * len(m_reused.lon)
+        level_stride = ngrid2d + 8 if (ngrid2d * 8) % 4096 == 0 else ngrid2d
+        # 11 scratch + 8 cached 3D basic-state buffers (one with K+1 half-levels)
+        min_ws_3d_bytes = (19 * m_reused.nlev + 1) * level_stride * 8
+        assert mem_non_rest - mem_rest >= min_ws_3d_bytes
+        out_bs1 = m_reused.apply_operator(x)
+        m_reused.set_basic_state_rest()
+        _ = m_reused.apply_operator(x)
+        m_reused.set_basic_state(**bs2)
+        out_reused = m_reused.apply_operator(x)
+
+        m_fresh.set_basic_state(**bs2)
+        out_fresh = m_fresh.apply_operator(x)
+
+        assert not np.array_equal(out_bs1, out_reused)
+        assert np.array_equal(out_reused, out_fresh)
+
+
+def test_non_power_of_two_grid_apply_solve_and_imex() -> None:
+    """Verify apply(), GMRES steady solve, and IMEX steps on a non-4KiB-multiple grid."""
+    rng = np.random.default_rng(99)
+    with DryLBM(truncation=12, nlev=10, nlat=20, nlon=64) as model:
+        ngrid2d = len(model.lat) * len(model.lon)
+        assert (ngrid2d * 8) % 4096 != 0, f"Expected non-4KiB-multiple grid, got ngrid2d={ngrid2d}"
+
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=18.0)
+        model.set_basic_state(**bs)
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        y = rng.standard_normal(model.state_size) * 1e-5
+        lhs = model.apply_operator(1.7 * x - 0.6 * y)
+        rhs = 1.7 * model.apply_operator(x) - 0.6 * model.apply_operator(y)
+        rel_lin = float(np.linalg.norm(lhs - rhs) / np.linalg.norm(rhs))
+        assert rel_lin < 1e-13, f"Linearity error on non-power-of-2 grid: {rel_lin:.3e}"
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.5)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(f_spec, tol=1e-9, max_iter=400, restart=50)
+        assert info.converged and info.rel_residual < 1e-8
+
+        integ = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=10,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        assert np.all(np.isfinite(integ["T"]))
+        assert float(np.max(np.abs(integ["T"]))) > 0.0

@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from openlbm import DryLBM
-from openlbm.core import OpenLBMConfig, get_lib
+from openlbm.core import OpenLBMConfig, find_library, get_lib
 from openlbm.model import MAX_NLAT, MAX_NLEV, MAX_NLON, MAX_TRUNCATION
 
 
@@ -84,10 +84,11 @@ def test_c_abi_rejects_crafted_dimensions_directly() -> None:
 
 def test_cli_info_overflow_exits_fast_without_hanging() -> None:
     """`openlbm info -T 357913942 -L 1` must exit cleanly with a validation error without hanging."""
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
+    from conftest import resolve_openlbm_cli
+
+    cli = resolve_openlbm_cli()
     proc = subprocess.run(
-        [cli, "info", "-T", "357913942", "-L", "1"],
+        [*cli, "info", "-T", "357913942", "-L", "1"],
         capture_output=True,
         text=True,
         timeout=30,
@@ -189,7 +190,7 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
         pytest.skip("g++ not available")
 
     test_src = REPO_ROOT / "tests" / "cpp_grid_validation_test.cpp"
-    lib_dir = REPO_ROOT / "build"
+    lib_dir = find_library().resolve().parent
     out_bin = tmp_path / "cpp_grid_validation_test"
 
     compile_cmd = [

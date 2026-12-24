@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from openlbm import DryLBM
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.mark.parametrize("truncation", [21, 42])
@@ -271,4 +278,860 @@ def test_curl_div_optional_output_pointers() -> None:
             None,
         )
         assert rc == 0
+
+
+def test_single_worker_scratch_independent_of_visible_cpus() -> None:
+    """Regression: num_threads=1 must not eagerly allocate scratch for idle visible CPUs."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    T, nlat, nlon = 85, 128, 256
+
+    # 1. In-process check: with num_threads=1, DryLBM allocates only 1 active worker slot during
+    #    setup and reuses it across grid_to_spec_2d and apply_operator with zero extra scratch.
+    rng = np.random.default_rng(1234)
+    with DryLBM(truncation=T, nlat=nlat, nlon=nlon, nlev=1, num_threads=1) as model:
+        mem_init = model.memory_bytes
+        g_in = rng.standard_normal((nlat, nlon))
+        _ = model.grid_to_spec_2d(g_in)
+        mem_after_g2s = model.memory_bytes
+
+        u = rng.standard_normal((1, nlat, nlon)) * 5.0
+        v = rng.standard_normal((1, nlat, nlon)) * 2.0
+        temp = 270.0 + rng.standard_normal((1, nlat, nlon))
+        ps = np.full((nlat, nlon), 100000.0)
+        model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+        mem_before_apply = model.memory_bytes
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        _ = model.apply_operator(x)
+        mem_after_apply = model.memory_bytes
+
+    assert mem_after_g2s == mem_init
+    assert mem_after_apply == mem_before_apply
+
+    # 2. Subprocess check (Linux with >1 visible CPUs): memory_bytes with num_threads=1
+    #    must be identical whether 1 CPU or all visible CPUs are in the affinity mask.
+    if hasattr(os, "sched_getaffinity"):
+        cpus = sorted(os.sched_getaffinity(0))
+        if len(cpus) > 1:
+            probe = (
+                "import json, numpy as np\n"
+                "from openlbm import DryLBM\n"
+                f"T, nlat, nlon = {T}, {nlat}, {nlon}\n"
+                "rng = np.random.default_rng(42)\n"
+                "with DryLBM(truncation=T, nlat=nlat, nlon=nlon, nlev=1, num_threads=1) as m:\n"
+                "    m_init = m.memory_bytes\n"
+                "    _ = m.grid_to_spec_2d(rng.standard_normal((nlat, nlon)))\n"
+                "    m_g2s = m.memory_bytes\n"
+                "    u = rng.standard_normal((1, nlat, nlon)) * 5.0\n"
+                "    v = rng.standard_normal((1, nlat, nlon)) * 2.0\n"
+                "    temp = 270.0 + rng.standard_normal((1, nlat, nlon))\n"
+                "    ps = np.full((nlat, nlon), 100000.0)\n"
+                "    m.set_basic_state(u=u, v=v, T=temp, ps=ps)\n"
+                "    m_bs = m.memory_bytes\n"
+                "    x = rng.standard_normal(m.state_size) * 1e-5\n"
+                "    _ = m.apply_operator(x)\n"
+                "    m_apply = m.memory_bytes\n"
+                "print(json.dumps({'init': m_init, 'g2s': m_g2s, 'bs': m_bs, 'apply': m_apply}))\n"
+            )
+            r_all = json.loads(subprocess.check_output([sys.executable, "-c", probe], text=True))
+            r_one = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-c", f"import os; os.sched_setaffinity(0, {{{cpus[0]}}})\n" + probe],
+                    text=True,
+                )
+            )
+            assert r_all["init"] == r_one["init"]
+            assert r_all["g2s"] == r_one["g2s"]
+            assert r_all["bs"] == r_one["bs"]
+            assert r_all["apply"] == r_one["apply"]
+            assert r_all["g2s"] == r_all["init"]
+            assert r_all["apply"] == r_all["bs"]
+
+
+def test_lazy_scratch_thread_safe_growth() -> None:
+    """Verify SpectralTransform lazily grows per-thread scratch safely when thread count increases."""
+    rng = np.random.default_rng(2027)
+    with DryLBM(truncation=21, nlev=8, num_threads=1) as model:
+        u = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 5.0
+        v = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 2.0
+        temp = 270.0 + rng.standard_normal((model.nlev, model.nlat, model.nlon))
+        ps = np.full((model.nlat, model.nlon), 100000.0)
+        model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+
+        x = rng.standard_normal(model.state_size) * 1e-5
+        s_in = rng.standard_normal((model.nlev, model.nmodes))
+        y1 = model.apply_operator(x)
+        s1 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+        mem_1 = model.memory_bytes
+
+        # Raise OpenMP thread count via a second handle and exercise the original handle concurrently
+        with DryLBM(truncation=21, nlev=8, num_threads=4):
+            y4 = model.apply_operator(x)
+            s4 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+            mem_4 = model.memory_bytes
+
+        np.testing.assert_allclose(y4, y1, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(s4, s1, rtol=1e-12, atol=1e-14)
+        assert mem_4 >= mem_1
+
+
+def test_spectral_bad_alloc_fault_recovery_and_cross_team_isolation(tmp_path) -> None:
+    """Subprocess regression: bad_alloc in scratch allocation never calls std::terminate,
+    recovers cleanly on retry, and concurrent teams sharing a const SpectralTransform
+    never alias scratch buffers."""
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("C++ operator new fault-injection harness runs on POSIX CI")
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    repo_root = REPO_ROOT
+    cpp_src = tmp_path / "spectral_fault_recovery.cpp"
+    exe_path = tmp_path / "spectral_fault_recovery"
+
+    cpp_src.write_text(
+        r"""
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <exception>
+#include <iostream>
+#include <new>
+#include <thread>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "openlbm/grid.hpp"
+#include "openlbm/operator.hpp"
+#include "openlbm/spectral.hpp"
+
+namespace {
+std::atomic<std::size_t> g_fail_size{0};
+std::atomic<bool> g_worker_only{false};
+std::atomic<int> g_fail_countdown{0};  // >0: throw when countdown hits 1; <0: always throw
+std::atomic<int> g_injected_count{0};
+
+bool should_fail_alloc(std::size_t n) noexcept {
+    const std::size_t target = g_fail_size.load(std::memory_order_relaxed);
+    if (target == 0 || n != target) {
+        return false;
+    }
+    if (g_worker_only.load(std::memory_order_relaxed)) {
+#ifdef _OPENMP
+        if (!omp_in_parallel()) {
+            return false;
+        }
+#else
+        return false;
+#endif
+    }
+    int cur = g_fail_countdown.load(std::memory_order_relaxed);
+    if (cur < 0) {
+        g_injected_count.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    while (cur > 0) {
+        if (g_fail_countdown.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {
+            if (cur == 1) {
+                g_injected_count.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+void arm_fault(std::size_t bytes, bool worker_only, int countdown) noexcept {
+    g_injected_count.store(0, std::memory_order_relaxed);
+    g_worker_only.store(worker_only, std::memory_order_relaxed);
+    g_fail_countdown.store(countdown, std::memory_order_relaxed);
+    g_fail_size.store(bytes, std::memory_order_release);
+}
+
+void disarm_fault() noexcept {
+    g_fail_size.store(0, std::memory_order_release);
+    g_fail_countdown.store(0, std::memory_order_relaxed);
+    g_worker_only.store(false, std::memory_order_relaxed);
+}
+
+void custom_terminate() noexcept {
+    std::_Exit(77);
+}
+}  // namespace
+
+void* operator new(std::size_t n) {
+    if (should_fail_alloc(n)) {
+        throw std::bad_alloc();
+    }
+    void* p = std::malloc(n == 0 ? 1 : n);
+    if (!p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
+
+int main() {
+    std::set_terminate(custom_terminate);
+
+#ifdef _OPENMP
+    omp_set_num_threads(2);
+#endif
+
+    using namespace openlbm;
+    Config cfg = Config::make_default(21, 4);
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega,
+        cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+
+    const std::size_t base_vec_bytes =
+        static_cast<std::size_t>(SpectralTransform::kVectorBatch) *
+        (static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) + 8) *
+        sizeof(double);
+    assert(base_vec_bytes == 11520);
+
+    const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
+    const std::size_t n3d = static_cast<std::size_t>(grid.nlev) * n2d;
+    const std::size_t nm3d = static_cast<std::size_t>(grid.nlev) * static_cast<std::size_t>(grid.nmodes);
+
+    std::vector<double> spec_in(nm3d, 0.0);
+    for (std::size_t i = 0; i < nm3d; ++i) {
+        spec_in[i] = 1e-5 * std::sin(0.13 * static_cast<double>(i + 1));
+    }
+    std::vector<double> grid_ref(n3d, 0.0);
+    std::vector<double> spec_ref(nm3d, 0.0);
+    {
+        SpectralTransform ref_spec(grid);
+        ref_spec.s2g_3d(spec_in.data(), grid_ref.data());
+        ref_spec.g2s_3d(grid_ref.data(), spec_ref.data());
+    }
+
+    // 1. Exact worker-only bad_alloc probe with OMP=2 on T21L4:
+    //    workspace is reserved on the calling thread before the parallel loop, so workers
+    //    never allocate and g2s_3d / s2g_3d / batched LinearOperator::apply complete cleanly.
+    {
+        SpectralTransform spec(grid);
+        assert(spec.memory_bytes() < 100000);
+
+        std::vector<double> spec_out(nm3d, 0.0);
+        std::vector<double> grid_out(n3d, 0.0);
+
+        arm_fault(base_vec_bytes, /*worker_only=*/true, /*countdown=*/-1);
+        spec.g2s_3d(grid_ref.data(), spec_out.data());
+        spec.s2g_3d(spec_out.data(), grid_out.data());
+
+        // Also exercise batched Phase 1 & Phase 3 in LinearOperator::apply under worker fault injection
+        BasicState bs;
+        bs.allocate(grid);
+        bs.is_rest = false;
+        bs.T0 = default_temperature_profile(grid.sigma);
+        bs.ps0 = grid.p_ref;
+        for (std::size_t i = 0; i < n3d; ++i) {
+            bs.u[i] = 5.0 * std::cos(0.01 * static_cast<double>(i));
+            bs.v[i] = 1.5 * std::sin(0.02 * static_cast<double>(i));
+            bs.T[i] = 270.0 + std::sin(0.03 * static_cast<double>(i));
+            bs.T_anom[i] = std::sin(0.03 * static_cast<double>(i));
+        }
+        LinearOperator op(grid, spec, cfg);
+        op.set_basic_state(bs);
+        std::vector<double> x(static_cast<std::size_t>(grid.state_size), 1e-6);
+        std::vector<double> y(static_cast<std::size_t>(grid.state_size), 0.0);
+        op.apply(x.data(), y.data());
+        disarm_fault();
+
+        assert(g_injected_count.load() == 0);
+        for (std::size_t i = 0; i < nm3d; ++i) {
+            assert(std::abs(spec_out[i] - spec_ref[i]) < 1e-12);
+        }
+        bool any_nonzero = false;
+        for (double val : y) {
+            assert(std::isfinite(val));
+            if (val != 0.0) any_nonzero = true;
+        }
+        assert(any_nonzero);
+    }
+
+    // 2. Calling-thread bad_alloc fault-recovery on initial slot allocation and pool growth:
+    //    bad_alloc propagates cleanly to caller without std::terminate, leaves SpectralTransform
+    //    uncorrupted without leaking slots, and subsequent calls succeed with exact output.
+    {
+        SpectralTransform spec(grid);
+        const std::size_t mem_init = spec.memory_bytes();
+        std::vector<double> spec_out(nm3d, 0.0);
+
+        // 2a. Fail partway through initial slot allocation (3rd 11520-byte panel vector)
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/3);
+        bool caught_base = false;
+        try {
+            spec.g2s_3d(grid_ref.data(), spec_out.data());
+        } catch (const std::bad_alloc&) {
+            caught_base = true;
+        }
+        disarm_fault();
+        assert(caught_base);
+        assert(spec.memory_bytes() == mem_init);
+
+        // Allocate 1 slot via g2s_2d
+        spec.g2s_2d(grid_ref.data(), spec_out.data());
+        for (std::size_t i = 0; i < static_cast<std::size_t>(grid.nmodes); ++i) {
+            assert(std::abs(spec_out[i] - spec_ref[i]) < 1e-12);
+        }
+
+        // 2b. Fail partway through pool growth (1 -> 2 slots): verifies TeamScratchLease::release()
+        //     returns the checked-out 1st slot to the pool on unwind without leaking the failed 2nd slot.
+        const std::size_t mem_after_one = spec.memory_bytes();
+        assert(mem_after_one > mem_init);
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/4);
+        bool caught_grow = false;
+        try {
+            SpectralTransform::TeamScratchLease lease(spec, 2);
+            (void)lease;
+        } catch (const std::bad_alloc&) {
+            caught_grow = true;
+        }
+        disarm_fault();
+        assert(caught_grow);
+        assert(spec.memory_bytes() == mem_after_one);
+
+        // 2c. Fail partway through ensure_scratch_capacity(4) (on the 2nd staged slot,
+        //     i.e. 12th 11520-byte panel allocation): verifies transactional rollback leaves
+        //     memory_bytes() completely unchanged and subsequent retry succeeds.
+        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/12);
+        bool caught_ensure = false;
+        try {
+            spec.ensure_scratch_capacity(4);
+        } catch (const std::bad_alloc&) {
+            caught_ensure = true;
+        }
+        disarm_fault();
+        assert(caught_ensure);
+        assert(spec.memory_bytes() == mem_after_one);
+
+        spec.ensure_scratch_capacity(4);
+        assert(spec.memory_bytes() > mem_after_one);
+
+        // Retry multi-threaded 3D transform succeeds cleanly with exact output
+        spec.g2s_3d(grid_ref.data(), spec_out.data());
+        for (std::size_t i = 0; i < nm3d; ++i) {
+            assert(std::abs(spec_out[i] - spec_ref[i]) < 1e-12);
+        }
+    }
+
+    // 3. Cross-team scratch isolation & concurrent memory_bytes() during cold lazy growth:
+    //    4 concurrent std::threads sharing one cold const SpectralTransform (0 initial slots),
+    //    each running OpenMP-parallel 3D transforms and level-batched transforms on distinct inputs
+    //    while a concurrent observer polls memory_bytes() during first-time slot allocation.
+    {
+        const SpectralTransform shared_spec(grid);
+        const std::size_t shared_mem_init = shared_spec.memory_bytes();
+        constexpr int kCallers = 4;
+        std::vector<std::vector<double>> inputs(kCallers, std::vector<double>(n3d, 0.0));
+        std::vector<std::vector<double>> refs(kCallers, std::vector<double>(nm3d, 0.0));
+        for (int c = 0; c < kCallers; ++c) {
+            const double scale = static_cast<double>(c + 1);
+            for (std::size_t i = 0; i < n3d; ++i) {
+                inputs[c][i] = scale * grid_ref[i];
+            }
+            for (std::size_t i = 0; i < nm3d; ++i) {
+                refs[c][i] = scale * spec_ref[i];
+            }
+        }
+
+        std::atomic<bool> ok{true};
+        std::atomic<bool> workers_done{false};
+        std::atomic<std::size_t> mem_samples{0};
+        std::thread mem_reader([&]() {
+            std::size_t prev_mem = shared_mem_init;
+            while (!workers_done.load(std::memory_order_acquire)) {
+                const std::size_t cur_mem = shared_spec.memory_bytes();
+                if (cur_mem < prev_mem) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                prev_mem = cur_mem;
+                mem_samples.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        std::vector<std::thread> threads;
+        for (int c = 0; c < kCallers; ++c) {
+            threads.emplace_back([&, c]() {
+                std::vector<double> out(nm3d, 0.0);
+                std::vector<double> grid_rt(n3d, 0.0);
+                std::vector<double> u(n3d, 0.0), v(n3d, 0.0);
+                std::vector<double> vor_rt(nm3d, 0.0), div_rt(nm3d, 0.0);
+                for (int iter = 0; iter < 15; ++iter) {
+                    shared_spec.g2s_3d(inputs[c].data(), out.data());
+                    for (std::size_t i = 0; i < nm3d; ++i) {
+                        if (std::abs(out[i] - refs[c][i]) > 1e-12) {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    shared_spec.g2s_batch(inputs[c].data(), out.data(), grid.nlev);
+                    for (std::size_t i = 0; i < nm3d; ++i) {
+                        if (std::abs(out[i] - refs[c][i]) > 1e-12) {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    shared_spec.s2g_batch(refs[c].data(), grid_rt.data(), grid.nlev);
+                    for (std::size_t i = 0; i < n3d; ++i) {
+                        if (std::abs(grid_rt[i] - inputs[c][i]) > 1e-11) {
+                            ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    shared_spec.vordiv_to_uv_batch(
+                        refs[c].data(), refs[c].data(), u.data(), v.data(), grid.nlev
+                    );
+                    shared_spec.curl_div_batch(
+                        u.data(), v.data(), vor_rt.data(), div_rt.data(), grid.nlev
+                    );
+                    if (!std::isfinite(vor_rt[0]) || !std::isfinite(div_rt[0])) {
+                        ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        workers_done.store(true, std::memory_order_release);
+        mem_reader.join();
+        assert(ok.load());
+        assert(mem_samples.load() > 0);
+        assert(shared_spec.memory_bytes() > shared_mem_init);
+    }
+
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        "-pthread",
+        "-DOPENLBM_STATIC",
+        f"-I{repo_root / 'cpp' / 'include'}",
+        str(cpp_src),
+        str(repo_root / "cpp" / "src" / "grid.cpp"),
+        str(repo_root / "cpp" / "src" / "spectral.cpp"),
+        str(repo_root / "cpp" / "src" / "operator.cpp"),
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stderr}"
+
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "2"
+    run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, check=False)
+    assert run.returncode == 0, (
+        f"Subprocess failed with exit code {run.returncode} "
+        f"(77 indicates std::terminate from uncaught OpenMP exception):\n"
+        f"stdout: {run.stdout}\nstderr: {run.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    "truncation,nlat,nlon",
+    [
+        # Odd and even powers of 2 for nlon: 8, 16, 32, 64, 128, 256
+        (3, 4, 8),
+        (5, 6, 16),
+        (7, 12, 32),   # T7 with non-power-of-2 nh = 6 (tail rem = 2)
+        (10, 14, 32),  # nh = 7 (tail rem = 3)
+        (15, 18, 64),  # nh = 9 (tail rem = 1)
+        (21, 32, 64),
+        (42, 64, 128),
+        (63, 96, 256),
+    ],
+)
+def test_batched_fft_nlon_and_nh_tail_cases(truncation: int, nlat: int, nlon: int) -> None:
+    """Verify scalar, vector, Parseval, and gradient accuracy across even/odd power-of-2 nlon and nh tails."""
+    rng = np.random.default_rng(1000 + truncation * 17 + nlat * 3 + nlon)
+    with DryLBM(truncation=truncation, nlev=2, nlat=nlat, nlon=nlon) as model:
+        assert model.nlat == nlat
+        assert model.nlon == nlon
+
+        # 1. Scalar 2D round-trip
+        spec_in = rng.standard_normal(model.nmodes)
+        grid = model.spec_to_grid_2d(spec_in)
+        spec_out = model.grid_to_spec_2d(grid)
+        rel_err = float(np.linalg.norm(spec_out - spec_in) / np.linalg.norm(spec_in))
+        assert rel_err < 1e-12, f"(T{truncation}, nlat={nlat}, nlon={nlon}) scalar rel err {rel_err:.3e}"
+
+        # 2. Parseval energy identity
+        weights = np.full(model.nmodes, 2.0, dtype=np.float64)
+        weights[: model.truncation + 1] = 1.0
+        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid ** 2))) / model.nlon
+        spec_energy = float(np.sum(weights * (spec_in ** 2)))
+        np.testing.assert_allclose(grid_energy, spec_energy, rtol=1e-12, atol=1e-14)
+
+        # 3. Vector (vor, div) -> (u, v) -> (vor, div) round-trip
+        vor_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+        u, v = model.vordiv_to_uv(vor_in, div_in)
+        vor_out, div_out = model.uv_to_vordiv(u, v)
+        vor_err = float(np.linalg.norm(vor_out - vor_in) / np.linalg.norm(vor_in))
+        div_err = float(np.linalg.norm(div_out - div_in) / np.linalg.norm(div_in))
+        assert vor_err < 1e-10, f"(T{truncation}, nlat={nlat}, nlon={nlon}) vor err {vor_err:.3e}"
+        assert div_err < 1e-10, f"(T{truncation}, nlat={nlat}, nlon={nlon}) div err {div_err:.3e}"
+
+        # 4. Operator apply (exercises grad_2d, s2g_2d, g2s_2d, vordiv_to_uv_2d, curl_div_2d)
+        phi = np.deg2rad(model.lat)
+        u_bs = np.broadcast_to((10.0 * np.cos(phi))[None, :, None], (model.nlev, nlat, nlon)).copy()
+        v_bs = np.zeros_like(u_bs)
+        T_bs = np.full_like(u_bs, 260.0)
+        ps_bs = np.full((nlat, nlon), 101325.0)
+        model.set_basic_state(u=u_bs, v=v_bs, T=T_bs, ps=ps_bs)
+        state = rng.standard_normal(model.state_size) * 1e-4
+        out = model.apply_operator(state)
+        assert np.all(np.isfinite(out))
+
+
+def test_spectral_header_downstream_compile(tmp_path: Path) -> None:
+    """Verify openlbm/spectral.hpp compiles in a downstream C++20 TU without PRIVATE defs.
+
+    Guards against non-portable compiler extensions (such as bare ``__restrict__``)
+    leaking into the installed public header, including on Windows/MSVC where
+    ``__restrict__=__restrict`` is only a PRIVATE compile definition on ``openlbm``.
+    """
+    spectral_hpp = REPO_ROOT / "cpp" / "include" / "openlbm" / "spectral.hpp"
+    assert "__restrict__" not in spectral_hpp.read_text(encoding="utf-8"), (
+        "Public header cpp/include/openlbm/spectral.hpp must not expose bare __restrict__"
+    )
+
+    cmake = shutil.which("cmake")
+    assert cmake is not None, "cmake is required to run the downstream header compile test"
+
+    src_dir = tmp_path / "downstream_src"
+    build_dir = tmp_path / "downstream_build"
+    src_dir.mkdir()
+
+    (src_dir / "CMakeLists.txt").write_text(
+        "\n".join(
+            [
+                "cmake_minimum_required(VERSION 3.18)",
+                "project(openlbm_spectral_header_downstream LANGUAGES CXX)",
+                "add_library(spectral_header_downstream OBJECT",
+                "    downstream_spectral.cpp",
+                "    downstream_spectral_no_restrict_macro.cpp",
+                ")",
+                "target_compile_features(spectral_header_downstream PRIVATE cxx_std_20)",
+                "set_target_properties(spectral_header_downstream PROPERTIES",
+                "    CXX_STANDARD 20",
+                "    CXX_STANDARD_REQUIRED ON",
+                "    CXX_EXTENSIONS OFF",
+                ")",
+                'target_include_directories(spectral_header_downstream PRIVATE "${OPENLBM_INCLUDE_DIR}")',
+                "if(MSVC)",
+                "    target_compile_options(spectral_header_downstream PRIVATE /W4)",
+                'elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")',
+                "    target_compile_options(spectral_header_downstream PRIVATE -Wall -Wextra -Werror)",
+                "endif()",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Standalone downstream inclusion of openlbm/spectral.hpp without any PRIVATE defs.
+    (src_dir / "downstream_spectral.cpp").write_text(
+        r"""
+#include <type_traits>
+
+#include "openlbm/spectral.hpp"
+
+static_assert(sizeof(openlbm::SpectralTransform) > 0);
+static_assert(std::is_copy_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(std::is_nothrow_move_constructible_v<openlbm::SpectralTransform>);
+static_assert(!std::is_copy_assignable_v<openlbm::SpectralTransform>);
+static_assert(!std::is_move_assignable_v<openlbm::SpectralTransform>);
+
+void openlbm_downstream_spectral_signatures(
+    const openlbm::SpectralTransform& spec,
+    const double* in,
+    double* out
+) {
+    spec.g2s_2d(in, out);
+    spec.s2g_2d(in, out);
+    spec.g2s_batch(in, out, 4);
+    spec.s2g_batch(in, out, 4);
+    spec.grad_2d(in, out, out);
+    spec.vordiv_to_uv_2d(in, in, out, out);
+    spec.vordiv_to_uv_batch(in, in, out, out, 4);
+    spec.curl_div_2d(in, in, out, out);
+    spec.curl_div_batch(in, in, out, out, 4);
+    spec.uv_to_vordiv_2d(in, in, out, out);
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    # 2. Explicitly clear any __restrict__ macro before including spectral.hpp so
+    # MSVC catches bare __restrict__ even if another header defines a fallback macro.
+    (src_dir / "downstream_spectral_no_restrict_macro.cpp").write_text(
+        r"""
+#include "openlbm/grid.hpp"
+#ifdef __restrict__
+#undef __restrict__
+#endif
+#include "openlbm/spectral.hpp"
+
+static_assert(sizeof(openlbm::SpectralTransform) > 0);
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    include_dir = (REPO_ROOT / "cpp" / "include").as_posix()
+    cfg = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(src_dir),
+            "-B",
+            str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DOPENLBM_INCLUDE_DIR={include_dir}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert cfg.returncode == 0, (
+        f"Downstream CMake configure failed:\nstdout:\n{cfg.stdout}\nstderr:\n{cfg.stderr}"
+    )
+
+    bld = subprocess.run(
+        [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert bld.returncode == 0, (
+        f"Downstream compile of openlbm/spectral.hpp failed without PRIVATE defs:\n"
+        f"stdout:\n{bld.stdout}\nstderr:\n{bld.stderr}"
+    )
+
+
+def _assert_batched_3d_matches_2d(
+    truncation: int,
+    nlev: int,
+    *,
+    nlat: int = 0,
+    nlon: int = 0,
+    seed: int = 4200,
+) -> None:
+    import ctypes
+
+    double_p = ctypes.POINTER(ctypes.c_double)
+    rng = np.random.default_rng(seed + truncation * 31 + nlev * 7 + nlon)
+
+    with (
+        DryLBM(truncation=truncation, nlev=nlev, nlat=nlat, nlon=nlon) as model,
+        DryLBM(truncation=truncation, nlev=1, nlat=nlat, nlon=nlon) as model_1l,
+    ):
+        # Scalar s2g_3d vs s2g_2d
+        spec_in = rng.standard_normal((nlev, model.nmodes))
+        grid_3d = model.spec_to_grid_3d(spec_in)
+        grid_2d = np.stack([model.spec_to_grid_2d(spec_in[k]) for k in range(nlev)], axis=0)
+        rel_s2g = float(np.linalg.norm(grid_3d - grid_2d) / np.linalg.norm(grid_2d))
+        assert rel_s2g < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} s2g_3d rel err {rel_s2g:.3e}"
+
+        # Scalar g2s_3d vs g2s_2d
+        spec_3d = model.grid_to_spec_3d(grid_2d)
+        spec_2d = np.stack([model.grid_to_spec_2d(grid_2d[k]) for k in range(nlev)], axis=0)
+        rel_g2s = float(np.linalg.norm(spec_3d - spec_2d) / np.linalg.norm(spec_2d))
+        assert rel_g2s < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} g2s_3d rel err {rel_g2s:.3e}"
+
+        # Vector vordiv_to_uv_3d vs single-level (nlev=1) reference
+        vor_in = rng.standard_normal((nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+
+        u_3d, v_3d = model.vordiv_to_uv(vor_in, div_in)
+        u_ref = np.empty_like(u_3d)
+        v_ref = np.empty_like(v_3d)
+        for k in range(nlev):
+            uk, vk = model_1l.vordiv_to_uv(vor_in[k : k + 1], div_in[k : k + 1])
+            u_ref[k] = uk[0]
+            v_ref[k] = vk[0]
+        rel_u = float(np.linalg.norm(u_3d - u_ref) / np.linalg.norm(u_ref))
+        rel_v = float(np.linalg.norm(v_3d - v_ref) / np.linalg.norm(v_ref))
+        assert rel_u < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} vordiv_to_uv u rel err {rel_u:.3e}"
+        assert rel_v < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} vordiv_to_uv v rel err {rel_v:.3e}"
+
+        # Vector uv_to_vordiv_3d vs single-level (nlev=1) reference
+        vor_3d, div_3d = model.uv_to_vordiv(u_ref, v_ref)
+        vor_ref = np.empty_like(vor_3d)
+        div_ref = np.empty_like(div_3d)
+        for k in range(nlev):
+            vk_s, dk_s = model_1l.uv_to_vordiv(u_ref[k : k + 1], v_ref[k : k + 1])
+            vor_ref[k] = vk_s[0]
+            div_ref[k] = dk_s[0]
+        rel_vor = float(np.linalg.norm(vor_3d - vor_ref) / np.linalg.norm(vor_ref))
+        rel_div = float(np.linalg.norm(div_3d - div_ref) / np.linalg.norm(div_ref))
+        assert rel_vor < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} uv_to_vordiv vor rel err {rel_vor:.3e}"
+        assert rel_div < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} uv_to_vordiv div rel err {rel_div:.3e}"
+
+        # Optional nullptr outputs on batched uv_to_vordiv
+        u_c = np.ascontiguousarray(u_ref, dtype=np.float64)
+        v_c = np.ascontiguousarray(v_ref, dtype=np.float64)
+        h = model._require_handle()
+        fn = model._lib.openlbm_uv_to_vordiv
+
+        div_only = np.full((nlev, model.nmodes), np.nan, dtype=np.float64)
+        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), None, div_only.ctypes.data_as(double_p)) == 0
+        rel_div_only = float(np.linalg.norm(div_only - div_ref) / np.linalg.norm(div_ref))
+        assert rel_div_only < 1e-13, f"K={nlev} div_only rel err {rel_div_only:.3e}"
+
+        vor_only = np.full((nlev, model.nmodes), np.nan, dtype=np.float64)
+        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), vor_only.ctypes.data_as(double_p), None) == 0
+        rel_vor_only = float(np.linalg.norm(vor_only - vor_ref) / np.linalg.norm(vor_ref))
+        assert rel_vor_only < 1e-13, f"K={nlev} vor_only rel err {rel_vor_only:.3e}"
+
+        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), None, None) == 0
+
+
+@pytest.mark.parametrize("nlev", [1, 2, 3, 4, 5, 7, 8, 9, 20])
+def test_batched_3d_matches_2d_single_level(nlev: int) -> None:
+    """Verify batched 3D scalar, vector, and nullptr-output transforms match 2D across panel boundaries."""
+    _assert_batched_3d_matches_2d(truncation=21, nlev=nlev)
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlat", "nlon"),
+    [
+        (7, 12, 32),    # odd T, odd log2(nlon) -> mixed radix-4 + radix-2
+        (10, 16, 32),   # even T, odd log2(nlon) -> mixed radix-4 + radix-2
+        (10, 16, 64),   # even T, even log2(nlon) -> pure radix-4
+        (21, 32, 64),   # odd T, even log2(nlon) -> pure radix-4
+    ],
+)
+def test_batched_3d_odd_even_truncation_and_fft_radices(
+    truncation: int,
+    nlat: int,
+    nlon: int,
+) -> None:
+    """Verify batched 3D transforms across odd/even T and both Stockham FFT radix paths."""
+    _assert_batched_3d_matches_2d(truncation=truncation, nlev=9, nlat=nlat, nlon=nlon)
+
+
+def test_batched_3d_one_and_four_threads(tmp_path: Path) -> None:
+    """Verify 1-thread and 4-thread batched 3D transforms and LinearOperator::apply agree within 1e-13."""
+    import os
+    import sys
+
+    script = tmp_path / "check_threads.py"
+    script.write_text(
+        r"""
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+out_path = sys.argv[1]
+rng = np.random.default_rng(12345)
+
+results = {}
+for tag, T, nlat, nlon, K in [
+    ("evenT_radix42", 10, 16, 32, 9),
+    ("oddT_radix4", 21, 32, 64, 20),
+]:
+    with DryLBM(truncation=T, nlev=K, nlat=nlat, nlon=nlon) as m:
+        s = rng.standard_normal((K, m.nmodes))
+        g = m.spec_to_grid_3d(s)
+        s_rt = m.grid_to_spec_3d(g)
+        vor = rng.standard_normal((K, m.nmodes)) * 1e-5
+        div = rng.standard_normal((K, m.nmodes)) * 1e-6
+        vor[:, 0] = 0.0
+        div[:, 0] = 0.0
+        u, v = m.vordiv_to_uv(vor, div)
+        vor_rt, div_rt = m.uv_to_vordiv(u, v)
+
+        # Also exercise LinearOperator::apply on a non-resting 3D basic state
+        u_bg = np.zeros((K, m.nlat, m.nlon))
+        v_bg = np.zeros((K, m.nlat, m.nlon))
+        T_bg = np.zeros((K, m.nlat, m.nlon))
+        coslat = np.cos(np.deg2rad(m.lat))[:, None]
+        lon = np.deg2rad(m.lon)[None, :]
+        for k in range(K):
+            u_bg[k] = 20.0 * coslat * (1.0 + 0.1 * np.cos(lon))
+            v_bg[k] = 2.0 * coslat * np.sin(lon)
+            T_bg[k] = 260.0 + 5.0 * coslat
+        ps_bg = np.full((m.nlat, m.nlon), 1e5)
+        m.set_basic_state(u_bg, v_bg, T_bg, ps_bg)
+        x = rng.standard_normal(m.state_size) * 1e-6
+        y = m.apply_operator(x)
+
+        results[f"{tag}_g"] = g
+        results[f"{tag}_s"] = s_rt
+        results[f"{tag}_u"] = u
+        results[f"{tag}_v"] = v
+        results[f"{tag}_vor"] = vor_rt
+        results[f"{tag}_div"] = div_rt
+        results[f"{tag}_y"] = y
+
+np.savez(out_path, **results)
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    out1 = tmp_path / "out_1t.npz"
+    out4 = tmp_path / "out_4t.npz"
+    for nthreads, out_file in (("1", out1), ("4", out4)):
+        env = os.environ.copy()
+        env["OMP_NUM_THREADS"] = nthreads
+        proc = subprocess.run(
+            [sys.executable, str(script), str(out_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"Thread check failed for OMP_NUM_THREADS={nthreads}:\n{proc.stderr}\n{proc.stdout}"
+
+    d1 = np.load(out1)
+    d4 = np.load(out4)
+    for key in d1.files:
+        a = d1[key]
+        b = d4[key]
+        rel = float(np.linalg.norm(a - b) / max(1e-30, float(np.linalg.norm(a))))
+        assert rel < 1e-13, f"1t vs 4t mismatch on {key}: rel err {rel:.3e}"
+
+
+
 

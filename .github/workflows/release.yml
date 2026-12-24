@@ -207,7 +207,7 @@ jobs:
 
           lib_path = find_library().resolve()
           extract_root = Path(os.environ["TMP_EXTRACT_DIR"]).resolve()
-          assert lib_path.is_relative_to(extract_root), (
+          assert lib_path.is_file() and lib_path.is_relative_to(extract_root), (
               f"Expected library inside clean extraction {extract_root}, loaded {lib_path}"
           )
 

@@ -7,8 +7,10 @@ import ctypes.util
 import os
 import sys
 import sysconfig
+import threading
 from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
 
 class SolverType(IntEnum):
@@ -25,8 +27,18 @@ class TimeScheme(IntEnum):
     RK4 = 1
 
 
+class VerticalScheme(IntEnum):
+    """Vertical sigma-coordinate discretization scheme selection."""
+
+    SIMMONS_BURRIDGE = 0
+    LEGACY_MIDPOINT = 1
+
+
+OPENLBM_CONFIG_V2_ABI_VERSION = 2
+
+
 class OpenLBMConfig(ctypes.Structure):
-    """C ABI mirror of ``struct OpenLBMConfig`` in ``c_api.hpp``."""
+    """C ABI mirror of v0.1 ``struct OpenLBMConfig`` in ``c_api.hpp``."""
 
     _fields_ = [
         ("truncation", ctypes.c_int),
@@ -47,6 +59,36 @@ class OpenLBMConfig(ctypes.Structure):
         ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
         ("pi_damping", ctypes.c_double),
         ("num_threads", ctypes.c_int),
+    ]
+
+
+class OpenLBMConfigV2(ctypes.Structure):
+    """C ABI mirror of versioned/sized ``struct OpenLBMConfigV2`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("abi_version", ctypes.c_uint32),
+        ("truncation", ctypes.c_int),
+        ("nlat", ctypes.c_int),
+        ("nlon", ctypes.c_int),
+        ("nlev", ctypes.c_int),
+        ("sigma", ctypes.POINTER(ctypes.c_double)),
+        ("radius", ctypes.c_double),
+        ("omega", ctypes.c_double),
+        ("gravity", ctypes.c_double),
+        ("r_gas", ctypes.c_double),
+        ("cp", ctypes.c_double),
+        ("p_ref", ctypes.c_double),
+        ("hdiff_order", ctypes.c_int),
+        ("hdiff_efold_sec", ctypes.c_double),
+        ("rayleigh_vor", ctypes.POINTER(ctypes.c_double)),
+        ("rayleigh_div", ctypes.POINTER(ctypes.c_double)),
+        ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
+        ("pi_damping", ctypes.c_double),
+        ("num_threads", ctypes.c_int),
+        ("sigma_half", ctypes.POINTER(ctypes.c_double)),
+        ("vertical_scheme", ctypes.c_int),
+        ("allow_aliased_grid", ctypes.c_int),
     ]
 
 
@@ -190,7 +232,50 @@ class OpenLBMLib:
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
         self.path, self.lib = load_library(lib_path)
+        self.has_config_v2: bool = False
+        self.has_vertical_grid: bool = False
+        self.has_is_grid_quadratic: bool = False
+        self.has_set_basic_state_grid_ex: bool = False
+        self.has_truncate_basic_state: bool = False
+        self._experimental_weak_ft_lock = threading.Lock()
+        self._experimental_weak_ft_checked = False
+        self._experimental_weak_ft_fn = None
         self._bind()
+
+    def _bind_optional(
+        self,
+        name: str,
+        argtypes: list[Any],
+        restype: Any,
+    ) -> bool:
+        """Bind an optional symbol if exported by the loaded library."""
+        fn = getattr(self.lib, name, None)
+        if fn is None:
+            return False
+        fn.argtypes = argtypes
+        fn.restype = restype
+        return True
+
+    def get_experimental_weak_ft_damping_profiles_fn(self):
+        """Lazily bind ``openlbm_experimental_weak_ft_damping_profiles`` if exported."""
+        if self._experimental_weak_ft_checked:
+            return self._experimental_weak_ft_fn
+        with self._experimental_weak_ft_lock:
+            if not self._experimental_weak_ft_checked:
+                fn = getattr(self.lib, "openlbm_experimental_weak_ft_damping_profiles", None)
+                if fn is not None:
+                    c_i = ctypes.c_int
+                    c_dp = ctypes.POINTER(ctypes.c_double)
+                    fn.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp]
+                    fn.restype = c_i
+                self._experimental_weak_ft_fn = fn
+                self._experimental_weak_ft_checked = True
+        return self._experimental_weak_ft_fn
+
+    @property
+    def has_experimental_weak_ft_damping(self) -> bool:
+        """Whether the loaded native library exports the experimental weak-FT damping symbol."""
+        return self.get_experimental_weak_ft_damping_profiles_fn() is not None
 
     def _bind(self) -> None:
         lib = self.lib
@@ -201,6 +286,7 @@ class OpenLBMLib:
         c_sz = ctypes.c_size_t
         c_cp = ctypes.c_char_p
         cfg_p = ctypes.POINTER(OpenLBMConfig)
+        cfg_v2_p = ctypes.POINTER(OpenLBMConfigV2)
         info_p = ctypes.POINTER(OpenLBMSolveInfo)
 
         # Lifecycle & metadata
@@ -209,6 +295,12 @@ class OpenLBMLib:
 
         lib.openlbm_create.argtypes = [cfg_p]
         lib.openlbm_create.restype = c_vp
+
+        has_default_v2 = self._bind_optional(
+            "openlbm_default_config_v2", [cfg_v2_p, c_sz, c_i, c_i], c_i
+        )
+        has_create_v2 = self._bind_optional("openlbm_create_v2", [cfg_v2_p], c_vp)
+        self.has_config_v2 = has_default_v2 and has_create_v2
 
         lib.openlbm_destroy.argtypes = [c_vp]
         lib.openlbm_destroy.restype = None
@@ -234,8 +326,16 @@ class OpenLBMLib:
             getattr(lib, fn).argtypes = [c_vp]
             getattr(lib, fn).restype = c_i
 
+        self.has_is_grid_quadratic = self._bind_optional(
+            "openlbm_is_grid_quadratic", [c_vp], c_i
+        )
+
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
+
+        self.has_vertical_grid = self._bind_optional(
+            "openlbm_get_vertical_grid", [c_vp, c_dp, c_dp, c_dp, c_dp], c_i
+        )
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i
@@ -247,8 +347,16 @@ class OpenLBMLib:
         lib.openlbm_set_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_set_basic_state_grid.restype = c_i
 
+        self.has_set_basic_state_grid_ex = self._bind_optional(
+            "openlbm_set_basic_state_grid_ex", [c_vp, c_dp, c_dp, c_dp, c_dp, c_i], c_i
+        )
+
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_basic_state_grid.restype = c_i
+
+        self.has_truncate_basic_state = self._bind_optional(
+            "openlbm_truncate_basic_state", [c_vp], c_i
+        )
 
         # Spectral transforms & state packing
         for fn in (

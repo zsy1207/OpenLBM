@@ -14,7 +14,16 @@ import numpy as np
 import pytest
 
 import openlbm
-from openlbm import DryLBM
+from openlbm import (
+    OPENLBM_CONFIG_V2_ABI_VERSION,
+    DryLBM,
+    OpenLBMConfig,
+    OpenLBMConfigV2,
+    SolverType,
+    TimeScheme,
+    VerticalScheme,
+)
+from openlbm.core import get_lib
 
 
 _RLIMIT_AS_PRELUDE = """\
@@ -108,12 +117,18 @@ def test_package_exports() -> None:
         "SolveInfo",
         "SolverType",
         "TimeScheme",
+        "VerticalScheme",
+        "OPENLBM_CONFIG_V2_ABI_VERSION",
+        "OpenLBMConfig",
+        "OpenLBMConfigV2",
         "read_netcdf",
         "write_netcdf",
         "read_grib",
         "write_grib",
     ):
         assert hasattr(openlbm, sym), f"Missing public symbol {sym}"
+    assert int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
 
 
 @pytest.mark.parametrize(
@@ -160,7 +175,7 @@ def test_drylbm_dimensions_and_grid(
         assert model.version == openlbm.__version__
 
 
-def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
+def test_drylbm_basic_state_netcdf_roundtrip(tmp_io_dir) -> None:
     from conftest import make_zonal_basic_state
 
     with DryLBM(truncation=21, nlev=10) as model:
@@ -168,14 +183,24 @@ def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
         model.set_basic_state(**bs)
 
         nc_path = tmp_io_dir / "basic_state.nc"
-        grib_path = tmp_io_dir / "basic_state.grib2"
         model.to_netcdf(nc_path)
-        model.to_grib(grib_path)
 
         with DryLBM.from_netcdf(nc_path, truncation=21) as m_nc:
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
                 np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.grib
+def test_drylbm_basic_state_grib_roundtrip(tmp_io_dir) -> None:
+    from conftest import make_zonal_basic_state
+
+    with DryLBM(truncation=21, nlev=10) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**bs)
+
+        grib_path = tmp_io_dir / "basic_state.grib2"
+        model.to_grib(grib_path)
 
         with DryLBM.from_grib(grib_path, truncation=21) as m_grb:
             bs_grb = m_grb.get_basic_state()
@@ -291,23 +316,38 @@ def test_invalid_custom_sigma_fails_fast(
 def test_package_installed_metadata_and_cli(tmp_path) -> None:
     import importlib.metadata
     import os
-    import shutil
     import subprocess
     import sys
+    from conftest import find_installed_openlbm_cli
 
     expected_version = _pyproject_version()
     installed_version = importlib.metadata.version("openlbm")
     assert installed_version == expected_version == openlbm.__version__
     with DryLBM(truncation=7, nlev=5) as model:
         assert model.version == installed_version
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
-    proc = subprocess.run([cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
+
+    console_scripts = importlib.metadata.entry_points(group="console_scripts")
+    assert any(ep.name == "openlbm" for ep in console_scripts), (
+        "openlbm console_scripts entry point not registered in package metadata"
+    )
+
+    cli = find_installed_openlbm_cli()
+    assert cli is not None, (
+        f"Installed 'openlbm' console script not found for {sys.executable}"
+    )
+
+    # Verify installed console script and direct `import openlbm` work outside the repo without PYTHONPATH
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [str(cli), "info", "-T", "21", "-L", "10"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
     assert "T21L10" in proc.stdout
 
-    # Verify direct `import openlbm` works outside the repository without PYTHONPATH
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     imp = subprocess.run(
         [sys.executable, "-c", "import openlbm; print(openlbm.__version__)"],
         cwd=tmp_path,
@@ -318,21 +358,25 @@ def test_package_installed_metadata_and_cli(tmp_path) -> None:
     assert imp.returncode == 0, f"import openlbm from {tmp_path} failed: {imp.stderr}"
     assert imp.stdout.strip() == installed_version
 
-    # Verify CLI --help
-    help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True)
+    # Verify installed console script --help
+    help_proc = subprocess.run(
+        [str(cli), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert help_proc.returncode == 0
     assert "solve" in help_proc.stdout and "integrate" in help_proc.stdout
 
 
 def test_cli_solve_real_run(tmp_io_dir) -> None:
     """Verify `openlbm solve` runs end-to-end on a real forcing file and writes NetCDF4 output."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating
+    from conftest import make_gill_heating, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
@@ -342,7 +386,7 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
 
     proc = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",
@@ -369,28 +413,298 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
         assert np.all(np.isfinite(out_data["fields"][var]))
 
 
-def test_cli_integrate_real_run(tmp_io_dir) -> None:
-    """Verify `openlbm integrate` runs end-to-end and dispatches NetCDF4 and GRIB2 output."""
+def test_vertical_config_defaults_and_validation() -> None:
+    """Verify v0.1 ABI preservation, v2 versioned/sized config defaults, and validation."""
+    import ctypes
+
+    lib = get_lib().lib
+
+    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) and unified V2 layout (160 bytes)
+    if ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_int) == 4:
+        assert ctypes.sizeof(OpenLBMConfig) == 128
+        assert ctypes.sizeof(OpenLBMConfigV2) == 160
+
+    cfg_v1 = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg_v1), 3, 20)
+    h_v1 = lib.openlbm_create(ctypes.byref(cfg_v1))
+    assert h_v1, "v0.1 openlbm_create must succeed"
+    try:
+        dsigma_v1 = np.empty(20, dtype=np.float64)
+        assert lib.openlbm_get_vertical_grid(
+            h_v1, None, dsigma_v1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None, None
+        ) == 0
+        # v0.1 entry point preserves legacy midpoint top-layer thickness (~0.016589505)
+        assert abs(float(dsigma_v1[-1]) - 0.016589505) < 1e-8
+    finally:
+        lib.openlbm_destroy(h_v1)
+
+    # 2. v2 versioned/sized config defaults to Simmons-Burridge and validates struct_size/abi_version
+    cfg_zero = OpenLBMConfigV2()
+    assert cfg_zero.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert cfg_zero.allow_aliased_grid == 0
+    assert not bool(cfg_zero.sigma_half)
+
+    # Reject struct_size smaller than OPENLBM_CONFIG_V2_MIN_SIZE or NULL cfg
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_zero), 128, 21, 20) == -1
+    assert lib.openlbm_default_config_v2(None, ctypes.sizeof(OpenLBMConfigV2), 21, 20) == -1
+
+    cfg_def = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_def), ctypes.sizeof(cfg_def), 3, 20) == 0
+    assert cfg_def.struct_size == ctypes.sizeof(OpenLBMConfigV2)
+    assert cfg_def.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION
+    assert cfg_def.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert cfg_def.allow_aliased_grid == 0
+    assert not bool(cfg_def.sigma_half)
+
+    h_v2 = lib.openlbm_create_v2(ctypes.byref(cfg_def))
+    assert h_v2, "v2 openlbm_create_v2 must succeed"
+    try:
+        dsigma_v2 = np.empty(20, dtype=np.float64)
+        assert lib.openlbm_get_vertical_grid(
+            h_v2, None, dsigma_v2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None, None
+        ) == 0
+        # v2 entry point defaults to Simmons-Burridge with exact CCSR/NIES L20 top-layer thickness 0.02
+        assert abs(float(dsigma_v2[-1]) - 0.02) < 1e-15
+    finally:
+        lib.openlbm_destroy(h_v2)
+
+    cfg_bad_size = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_bad_size), ctypes.sizeof(cfg_bad_size), 3, 20) == 0
+    cfg_bad_size.struct_size = 128
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_bad_size))
+    assert b"struct_size" in (lib.openlbm_last_error(None) or b"")
+
+    cfg_bad_ver = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_bad_ver), ctypes.sizeof(cfg_bad_ver), 3, 20) == 0
+    cfg_bad_ver.abi_version = 999
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_bad_ver))
+    assert b"abi_version" in (lib.openlbm_last_error(None) or b"")
+
+    sigma_5 = np.array([0.9, 0.7, 0.5, 0.3, 0.1], dtype=np.float64)
+
+    # Wrong length -> ValueError
+    with pytest.raises(ValueError, match="shape"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=np.array([1.0, 0.8, 0.6, 0.4, 0.0]))
+
+    # Non-monotonic -> ValueError in Python, NULL from C API
+    sh_nonmono = np.array([1.0, 0.8, 0.85, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="monotonic"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_nonmono)
+
+    # Duplicate value -> ValueError
+    sh_dup = np.array([1.0, 0.8, 0.6, 0.6, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="monotonic"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_dup)
+
+    # Bad endpoints -> ValueError
+    sh_bad_end = np.array([0.98, 0.8, 0.6, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="endpoints"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_bad_end)
+
+    # Unbracketed full level -> ValueError
+    sh_unbracketed = np.array([1.0, 0.95, 0.6, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="bracket"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_unbracketed)
+
+    # Non-finite value -> ValueError
+    sh_nan = np.array([1.0, 0.8, np.nan, 0.4, 0.2, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="finite"):
+        DryLBM(truncation=10, nlev=5, sigma=sigma_5, sigma_half=sh_nan)
+
+    # Invalid vertical_scheme -> ValueError
+    with pytest.raises(ValueError, match="vertical_scheme"):
+        DryLBM(truncation=10, nlev=5, vertical_scheme=99)
+
+    # Direct C API openlbm_create_v2 must return NULL for invalid sigma_half and vertical_scheme
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    for bad_sh in (sh_nonmono, sh_bad_end, sh_unbracketed, sh_nan):
+        cfg = OpenLBMConfigV2()
+        assert lib.openlbm_default_config_v2(ctypes.byref(cfg), ctypes.sizeof(cfg), 10, 5) == 0
+        cfg.sigma = sigma_5.ctypes.data_as(c_dp)
+        cfg.sigma_half = bad_sh.ctypes.data_as(c_dp)
+        assert not lib.openlbm_create_v2(ctypes.byref(cfg))
+
+    cfg_bad_scheme = OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_bad_scheme), ctypes.sizeof(cfg_bad_scheme), 10, 5) == 0
+    cfg_bad_scheme.vertical_scheme = 99
+    assert not lib.openlbm_create_v2(ctypes.byref(cfg_bad_scheme))
+
+
+def test_experimental_weak_ft_damping_preset_and_default_compatibility() -> None:
+    """Verify 'experimental_weak_ft' preset profiles and that 'default' remains unchanged."""
+    day = 86400.0
+    with DryLBM(truncation=21, nlev=20) as m_default, DryLBM(
+        truncation=21, nlev=20, damping_preset="default"
+    ) as m_default_explicit, DryLBM(
+        truncation=21, nlev=20, damping_preset="experimental_weak_ft"
+    ) as m_exp:
+        assert m_default.damping_preset == "default"
+        assert m_default.hdiff_efold_sec == pytest.approx(86400.0)
+        assert m_exp.damping_preset == "experimental_weak_ft"
+        assert m_exp.hdiff_efold_sec == pytest.approx(21600.0)
+
+        d_def = m_default.get_damping_profiles()
+        d_def_exp = m_default_explicit.get_damping_profiles()
+        d_exp = m_exp.get_damping_profiles()
+        sigma = m_exp.sigma
+
+        # Explicit "default" matches omitted preset identically
+        for key in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+            np.testing.assert_allclose(d_def[key], d_def_exp[key], rtol=0.0, atol=0.0)
+
+        # Default free-tropospheric baselines remain 20-day momentum / 15-day thermal
+        k_free = int(np.argmin(np.abs(sigma - 0.30)))
+        assert d_def["rayleigh_vor"][k_free] == pytest.approx(1.0 / (20.0 * day), rel=1e-12)
+        assert d_def["rayleigh_div"][k_free] == pytest.approx(1.0 / (20.0 * day), rel=1e-12)
+        assert d_def["newtonian_T"][k_free] == pytest.approx(1.0 / (15.0 * day), rel=1e-12)
+
+        # experimental_weak_ft applies identical profile to vor, div, and T
+        np.testing.assert_allclose(d_exp["rayleigh_vor"], d_exp["rayleigh_div"], rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(d_exp["rayleigh_vor"], d_exp["newtonian_T"], rtol=0.0, atol=0.0)
+        r = d_exp["rayleigh_vor"]
+
+        # Lowest 4 levels (sigma >= 0.899, covering L20's 0.89988..0.995): 1-day PBL damping
+        for k in range(4):
+            assert r[k] == pytest.approx(1.0 / (1.0 * day), rel=1e-12)
+
+        # Transition levels near sigma = 0.83 (5 days) and sigma = 0.74 (15 days)
+        k_83 = int(np.argmin(np.abs(sigma - 0.83)))
+        k_74 = int(np.argmin(np.abs(sigma - 0.74)))
+        assert r[k_83] == pytest.approx(1.0 / (5.0 * day), rel=1e-12)
+        assert r[k_74] == pytest.approx(1.0 / (15.0 * day), rel=1e-12)
+
+        # Free troposphere (0.059 <= sigma <= 0.65): 30-day damping
+        free_mask = (sigma >= 0.059) & (sigma <= 0.65)
+        assert np.sum(free_mask) >= 8
+        np.testing.assert_allclose(r[free_mask], 1.0 / (30.0 * day), rtol=1e-12)
+
+        # Stratospheric sponge at top levels: much stronger than free troposphere
+        assert r[-1] >= 1.0 / (1.0 * day)
+        assert r[-2] >= 1.0 / (2.0 * day)
+        assert r[-1] > r[-2] > r[k_free]
+
+
+def test_experimental_weak_ft_damping_preset_overrides_custom_sigma_and_validation() -> None:
+    """Verify overrides take precedence, custom/non-20 sigma grids interpolate, and invalid presets fail."""
+    day = 86400.0
+
+    # Unknown preset (including old misleading name) raises ValueError
+    for bad_name in ("invalid_preset", "wk2000"):
+        with pytest.raises(ValueError, match="damping_preset"):
+            DryLBM(truncation=10, nlev=5, damping_preset=bad_name)
+
+    # Non-20-level and custom sigma grid (ascending order), including midpoint interpolation
+    mid_74_83 = 0.5 * (0.74468 + 0.82977)
+    custom_sigma = np.array(
+        [0.008, 0.025, 0.30, 0.74468, mid_74_83, 0.82977, 0.90, 0.98],
+        dtype=np.float64,
+    )
+    with DryLBM(
+        truncation=10,
+        nlev=len(custom_sigma),
+        sigma=custom_sigma,
+        damping_preset="experimental_weak_ft",
+    ) as m:
+        r = m.get_damping_profiles()["rayleigh_vor"]
+        assert m.hdiff_efold_sec == pytest.approx(21600.0)
+        assert r[0] == pytest.approx(1.0 / (0.5 * day), rel=1e-12)
+        assert r[1] == pytest.approx(1.0 / (1.0 * day), rel=1e-12)
+        assert r[2] == pytest.approx(1.0 / (30.0 * day), rel=1e-12)
+        assert r[3] == pytest.approx(1.0 / (15.0 * day), rel=1e-12)
+        assert r[4] == pytest.approx(1.0 / (10.0 * day), rel=1e-12)
+        assert r[5] == pytest.approx(1.0 / (5.0 * day), rel=1e-12)
+        assert r[6] == pytest.approx(1.0 / (1.0 * day), rel=1e-12)
+        assert r[7] == pytest.approx(1.0 / (1.0 * day), rel=1e-12)
+
+    # Explicit overrides take precedence over experimental_weak_ft preset
+    custom_vor = np.full(10, 1.0 / (7.0 * day), dtype=np.float64)
+    custom_div = np.full(10, 1.0 / (9.0 * day), dtype=np.float64)
+    custom_T = np.full(10, 1.0 / (11.0 * day), dtype=np.float64)
+    with DryLBM(
+        truncation=10,
+        nlev=10,
+        damping_preset="experimental_weak_ft",
+        rayleigh_vor=custom_vor,
+        hdiff_efold_sec=43200.0,
+    ) as m_partial, DryLBM(
+        truncation=10,
+        nlev=10,
+        damping_preset="experimental_weak_ft",
+    ) as m_ref:
+        assert m_partial.hdiff_efold_sec == pytest.approx(43200.0)
+        d_part = m_partial.get_damping_profiles()
+        d_ref = m_ref.get_damping_profiles()
+        np.testing.assert_allclose(d_part["rayleigh_vor"], custom_vor, rtol=1e-12)
+        np.testing.assert_allclose(d_part["rayleigh_div"], d_ref["rayleigh_div"], rtol=1e-12)
+        np.testing.assert_allclose(d_part["newtonian_T"], d_ref["newtonian_T"], rtol=1e-12)
+
+    with DryLBM(
+        truncation=10,
+        nlev=10,
+        damping_preset="experimental_weak_ft",
+        rayleigh_vor=custom_vor,
+        rayleigh_div=custom_div,
+        newtonian_T=custom_T,
+    ) as m_all:
+        assert m_all.hdiff_efold_sec == pytest.approx(21600.0)
+        d_all = m_all.get_damping_profiles()
+        np.testing.assert_allclose(d_all["rayleigh_vor"], custom_vor, rtol=1e-12)
+        np.testing.assert_allclose(d_all["rayleigh_div"], custom_div, rtol=1e-12)
+        np.testing.assert_allclose(d_all["newtonian_T"], custom_T, rtol=1e-12)
+
+
+def test_experimental_weak_ft_damping_preset_from_netcdf_xarray_and_cli(tmp_io_dir) -> None:
+    """Verify damping_preset forwards through from_netcdf, from_xarray, and CLI solve/integrate."""
     import shutil
     import subprocess
-    from conftest import make_gill_heating
-    from openlbm.io import read_grib, read_netcdf, write_netcdf
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm.io import read_netcdf, write_netcdf
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**bs)
+        nc_bs = tmp_io_dir / "bs_t10l5.nc"
+        model.to_netcdf(nc_bs)
+        ds = model.to_xarray()
+
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_exp_t10l5.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    with DryLBM.from_netcdf(
+        nc_bs, truncation=10, damping_preset="experimental_weak_ft"
+    ) as m_nc, DryLBM.from_xarray(
+        ds, truncation=10, damping_preset="experimental_weak_ft"
+    ) as m_xr, DryLBM(
+        truncation=10, nlev=5, damping_preset="experimental_weak_ft"
+    ) as m_direct:
+        assert m_nc.damping_preset == "experimental_weak_ft"
+        assert m_nc.hdiff_efold_sec == pytest.approx(21600.0)
+        assert m_xr.damping_preset == "experimental_weak_ft"
+        assert m_xr.hdiff_efold_sec == pytest.approx(21600.0)
+        np.testing.assert_allclose(
+            m_nc.get_damping_profiles()["rayleigh_vor"],
+            m_direct.get_damping_profiles()["rayleigh_vor"],
+            rtol=1e-12,
+        )
+        np.testing.assert_allclose(
+            m_xr.get_damping_profiles()["rayleigh_vor"],
+            m_direct.get_damping_profiles()["rayleigh_vor"],
+            rtol=1e-12,
+        )
 
     cli = shutil.which("openlbm")
     assert cli is not None
 
-    with DryLBM(truncation=10, nlev=5) as model:
-        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
-        forcing_nc = tmp_io_dir / "forcing_int_t10l5.nc"
-        out_nc = tmp_io_dir / "integrated_t10l5.nc"
-        out_grib = tmp_io_dir / "integrated_t10l5.grib2"
-        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+    out_solve_def = tmp_io_dir / "solve_def.nc"
+    out_solve_exp = tmp_io_dir / "solve_exp.nc"
+    out_int_exp = tmp_io_dir / "int_exp.nc"
 
-    for out_path, reader in ((out_nc, read_netcdf), (out_grib, read_grib)):
+    for preset, out_path in (("default", out_solve_def), ("experimental_weak_ft", out_solve_exp)):
         proc = subprocess.run(
             [
                 cli,
-                "integrate",
+                "solve",
                 "-T",
                 "10",
                 "-L",
@@ -399,23 +713,353 @@ def test_cli_integrate_real_run(tmp_io_dir) -> None:
                 str(forcing_nc),
                 "--output",
                 str(out_path),
-                "--dt",
-                "1800",
-                "--nsteps",
-                "4",
-                "--scheme",
-                "semi_implicit",
+                "--damping-preset",
+                preset,
+                "--tol",
+                "1e-8",
+                "--max-iter",
+                "300",
             ],
             capture_output=True,
             text=True,
         )
-        assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
-        assert "Integrated T10L5 (semi_implicit" in proc.stdout
-        assert out_path.exists() and out_path.stat().st_size > 0
-        out_data = reader(out_path)
-        for var in ("u", "v", "T", "ps"):
-            assert var in out_data["fields"]
-            assert np.all(np.isfinite(out_data["fields"][var]))
+        assert proc.returncode == 0, f"openlbm solve ({preset}) failed: {proc.stderr}\n{proc.stdout}"
+        assert "converged=True" in proc.stdout
+
+    # experimental_weak_ft steady solution must differ from default due to different damping timescales
+    u_def = read_netcdf(out_solve_def)["fields"]["u"]
+    u_exp = read_netcdf(out_solve_exp)["fields"]["u"]
+    assert not np.allclose(u_def, u_exp, rtol=1e-2)
+
+    proc_int = subprocess.run(
+        [
+            cli,
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_int_exp),
+            "--damping-preset",
+            "experimental_weak_ft",
+            "--dt",
+            "1800",
+            "--nsteps",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_int.returncode == 0, (
+        f"openlbm integrate (experimental_weak_ft) failed: {proc_int.stderr}\n{proc_int.stdout}"
+    )
+    assert out_int_exp.exists() and out_int_exp.stat().st_size > 0
+
+
+def test_v010_library_compatibility_without_new_damping_symbol(monkeypatch) -> None:
+    """Default mode must work against an older v0.1.0 libopenlbm.so lacking the new preset symbol."""
+    import ctypes
+    from openlbm.core import OpenLBMLib, find_library
+
+    real_cdll = ctypes.CDLL
+    real_path = find_library()
+
+    class _V010LibProxy:
+        """Proxy over the real libopenlbm.so that hides post-v0.1.0 symbols."""
+
+        def __init__(self, path: str) -> None:
+            self._real = real_cdll(path)
+
+        def __getattr__(self, name: str):
+            if name == "openlbm_experimental_weak_ft_damping_profiles":
+                raise AttributeError(f"undefined symbol: {name}")
+            return getattr(self._real, name)
+
+    monkeypatch.setattr("openlbm.core.ctypes.CDLL", _V010LibProxy)
+
+    core = OpenLBMLib(real_path)
+    assert core.has_experimental_weak_ft_damping is False
+
+    # Default mode (implicit and explicit) must succeed end-to-end on the v0.1.0-like library
+    with DryLBM(truncation=4, nlev=5, lib_path=real_path) as m_default, DryLBM(
+        truncation=4, nlev=5, damping_preset="default", lib_path=real_path
+    ) as m_explicit:
+        m_default.set_basic_state_rest()
+        x = np.zeros(m_default.state_size, dtype=np.float64)
+        x[4] = 1.0
+        y = m_default.apply_operator(x)
+        assert np.all(np.isfinite(y))
+        assert y[4] < 0.0
+        np.testing.assert_allclose(
+            m_default.get_damping_profiles()["rayleigh_vor"],
+            m_explicit.get_damping_profiles()["rayleigh_vor"],
+            rtol=0.0,
+            atol=0.0,
+        )
+
+    # Requesting the new preset on the old library must raise a clear RuntimeError
+    with pytest.raises(RuntimeError, match="openlbm_experimental_weak_ft_damping_profiles"):
+        DryLBM(truncation=4, nlev=5, damping_preset="experimental_weak_ft", lib_path=real_path)
+
+
+def test_experimental_weak_ft_damping_profiles_nlev_bounds_and_sentinels() -> None:
+    """Verify openlbm_experimental_weak_ft_damping_profiles enforces 1 <= nlev <= MAX_NLEV
+    before allocation/read for both explicit sigma and NULL sigma, preserving output sentinels."""
+    import ctypes
+    from openlbm.core import get_lib
+    from openlbm.model import MAX_NLEV
+
+    double_p = ctypes.POINTER(ctypes.c_double)
+    fn = get_lib().get_experimental_weak_ft_damping_profiles_fn()
+    assert fn is not None
+
+    too_many = MAX_NLEV + 1
+    sigma_over = np.linspace(0.999, 0.001, too_many, dtype=np.float64)
+    sentinel_efold = -12345.0
+
+    # Explicit 4097-element sigma with only hdiff_efold_sec output
+    efold = ctypes.c_double(sentinel_efold)
+    rc = fn(
+        too_many,
+        sigma_over.ctypes.data_as(double_p),
+        double_p(),
+        double_p(),
+        double_p(),
+        ctypes.byref(efold),
+    )
+    assert rc == -1
+    assert efold.value == sentinel_efold
+
+    # Explicit 4097-element sigma and NULL sigma with all output buffers populated with sentinels
+    r_vor = np.full(too_many, -1.5, dtype=np.float64)
+    r_div = np.full(too_many, -2.5, dtype=np.float64)
+    n_T = np.full(too_many, -3.5, dtype=np.float64)
+    for bad_nlev, sig_ptr in (
+        (too_many, sigma_over.ctypes.data_as(double_p)),
+        (too_many, double_p()),
+        (0, double_p()),
+        (-4, double_p()),
+    ):
+        efold = ctypes.c_double(sentinel_efold)
+        rc = fn(
+            bad_nlev,
+            sig_ptr,
+            r_vor.ctypes.data_as(double_p),
+            r_div.ctypes.data_as(double_p),
+            n_T.ctypes.data_as(double_p),
+            ctypes.byref(efold),
+        )
+        assert rc == -1
+        assert efold.value == sentinel_efold
+        assert np.all(r_vor == -1.5)
+        assert np.all(r_div == -2.5)
+        assert np.all(n_T == -3.5)
+
+    # Boundary nlev == MAX_NLEV succeeds for both explicit sigma and NULL sigma
+    sigma_max = np.linspace(0.999, 0.001, MAX_NLEV, dtype=np.float64)
+    for sig_ptr in (sigma_max.ctypes.data_as(double_p), double_p()):
+        efold = ctypes.c_double(sentinel_efold)
+        rc = fn(MAX_NLEV, sig_ptr, double_p(), double_p(), double_p(), ctypes.byref(efold))
+        assert rc == 0
+        assert efold.value == pytest.approx(21600.0)
+
+    # Python DryLBM validates dimensions, num_threads, and hdiff_order before library initialization
+    with pytest.raises(ValueError, match="nlev"):
+        DryLBM(
+            truncation=4,
+            nlev=too_many,
+            damping_preset="experimental_weak_ft",
+            lib_path="/nonexistent/libopenlbm.so",
+        )
+    with pytest.raises(ValueError, match="num_threads"):
+        DryLBM(
+            truncation=4,
+            nlev=5,
+            num_threads=-1,
+            damping_preset="experimental_weak_ft",
+            lib_path="/nonexistent/libopenlbm.so",
+        )
+    with pytest.raises(ValueError, match="hdiff_order"):
+        DryLBM(
+            truncation=4,
+            nlev=5,
+            hdiff_order=-1,
+            damping_preset="experimental_weak_ft",
+            lib_path="/nonexistent/libopenlbm.so",
+        )
+
+
+def test_experimental_weak_ft_lazy_binding_thread_safety(monkeypatch) -> None:
+    """Simultaneous first-use must never observe a false missing symbol while another thread binds."""
+    import ctypes
+    import threading
+    from openlbm.core import OpenLBMLib, find_library
+
+    real_cdll = ctypes.CDLL
+    real_path = find_library()
+
+    entered_getattr = threading.Event()
+    release_getattr = threading.Event()
+    lookup_count = 0
+    lookup_lock = threading.Lock()
+
+    class _SlowBindLibProxy:
+        """Proxy over the real libopenlbm.so that pauses first lookup of the preset symbol."""
+
+        def __init__(self, path: str) -> None:
+            self._real = real_cdll(path)
+
+        def __getattr__(self, name: str):
+            nonlocal lookup_count
+            if name == "openlbm_experimental_weak_ft_damping_profiles":
+                with lookup_lock:
+                    lookup_count += 1
+                entered_getattr.set()
+                assert release_getattr.wait(timeout=5.0), "timed out waiting to release getattr"
+            return getattr(self._real, name)
+
+    monkeypatch.setattr("openlbm.core.ctypes.CDLL", _SlowBindLibProxy)
+
+    core = OpenLBMLib(real_path)
+
+    results: dict[str, tuple[bool, object]] = {}
+    errors: list[BaseException] = []
+
+    def worker(label: str) -> None:
+        try:
+            fn = core.get_experimental_weak_ft_damping_profiles_fn()
+            has_sym = core.has_experimental_weak_ft_damping
+            results[label] = (has_sym, fn)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=("t1",))
+    t2 = threading.Thread(target=worker, args=("t2",))
+    t3 = threading.Thread(target=worker, args=("t3",))
+
+    t1.start()
+    assert entered_getattr.wait(timeout=5.0), "t1 did not reach getattr"
+
+    # Start concurrent callers while t1 is paused inside getattr
+    t2.start()
+    t3.start()
+
+    # Neither t2 nor t3 may prematurely finish with False / None while t1 is still binding
+    t2.join(timeout=0.1)
+    t3.join(timeout=0.1)
+    assert t2.is_alive() and t3.is_alive()
+    assert "t2" not in results and "t3" not in results
+
+    release_getattr.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    t3.join(timeout=5.0)
+
+    assert not errors
+    assert lookup_count == 1
+    assert set(results.keys()) == {"t1", "t2", "t3"}
+    fn_ref = results["t1"][1]
+    assert fn_ref is not None
+    assert fn_ref.restype == ctypes.c_int
+    assert fn_ref.argtypes is not None and len(fn_ref.argtypes) == 6
+    for label in ("t1", "t2", "t3"):
+        has_sym, fn = results[label]
+        assert has_sym is True
+        assert fn is fn_ref
+
+
+def test_cli_integrate_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and writes NetCDF4 output."""
+    import subprocess
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_t10l5.nc"
+        out_nc = tmp_io_dir / "integrated_t10l5.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_nc),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--scheme",
+            "semi_implicit",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"openlbm integrate failed: {proc.stderr}\n{proc.stdout}"
+    assert "Integrated T10L5 (semi_implicit" in proc.stdout
+    assert out_nc.exists() and out_nc.stat().st_size > 0
+    out_data = read_netcdf(out_nc)
+    for var in ("u", "v", "T", "ps"):
+        assert var in out_data["fields"]
+        assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+@pytest.mark.grib
+def test_cli_integrate_grib_real_run(tmp_io_dir) -> None:
+    """Verify `openlbm integrate` runs end-to-end and writes GRIB2 output."""
+    import subprocess
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_grib, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_int_grib_t10l5.nc"
+        out_grib = tmp_io_dir / "integrated_t10l5.grib2"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_grib),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--scheme",
+            "semi_implicit",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"openlbm integrate (GRIB2) failed: {proc.stderr}\n{proc.stdout}"
+    assert "Integrated T10L5 (semi_implicit" in proc.stdout
+    assert out_grib.exists() and out_grib.stat().st_size > 0
+    out_data = read_grib(out_grib)
+    for var in ("u", "v", "T", "ps"):
+        assert var in out_data["fields"]
+        assert np.all(np.isfinite(out_data["fields"][var]))
 
 
 def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
@@ -528,13 +1172,11 @@ def test_non_rest_multithreaded_bad_alloc_raises_runtime_error_not_sigabrt(case:
 
 def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     """Verify `openlbm solve` exit codes and stderr warnings on non-convergence and convergence."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating, make_zonal_basic_state
+    from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
@@ -548,7 +1190,7 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     nonconv_nc = tmp_io_dir / "nonconv_t10l5.nc"
     proc_nonconv = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",
@@ -584,7 +1226,7 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     allowed_nc = tmp_io_dir / "nonconv_allowed_t10l5.nc"
     proc_allowed = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",
@@ -615,7 +1257,7 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     conv_nc = tmp_io_dir / "conv_t10l5.nc"
     proc_conv = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",
@@ -644,13 +1286,11 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
 
 def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
     """Verify -L/--nlev conflicts with --basic-state on solve and integrate, while omitting -L succeeds."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating, make_zonal_basic_state
+    from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
@@ -664,7 +1304,7 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
     for subcmd in ("solve", "integrate"):
         proc = subprocess.run(
             [
-                cli,
+                *cli,
                 subcmd,
                 "--basic-state",
                 str(bs_nc),
@@ -689,7 +1329,7 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
     out_ok = tmp_io_dir / "out_ok.nc"
     proc_ok = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "--basic-state",
             str(bs_nc),
@@ -711,20 +1351,18 @@ def test_cli_basic_state_nlev_conflict_and_valid_run(tmp_io_dir) -> None:
     assert len(out_data["sigma"]) == 5
 
 
-def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> None:
-    """Verify `openlbm convert` preserves custom NetCDF attrs and warns when GRIB2 drops them."""
-    import shutil
+def test_cli_convert_preserves_netcdf_attrs(tmp_io_dir) -> None:
+    """Verify `openlbm convert` preserves custom NetCDF attrs (including reserved names & scalar dtypes)."""
     import subprocess
     import netCDF4
+    from conftest import resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         bs = model.get_basic_state()
         in_nc = tmp_io_dir / "with_attrs.nc"
-        plain_nc = tmp_io_dir / "plain.nc"
         write_netcdf(
             in_nc,
             bs,
@@ -740,11 +1378,10 @@ def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> No
             ds.setncattr("dimensions", "sigma_lat_lon")
             ds.setncattr("small_int", np.int16(12))
             ds.setncattr("single_float", np.float32(1.5))
-        write_netcdf(plain_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
 
     # NetCDF -> NetCDF preserves custom global attributes (including reserved names & dtypes)
     out_nc = tmp_io_dir / "out.nc"
-    proc_nc = subprocess.run([cli, "convert", str(in_nc), str(out_nc)], capture_output=True, text=True)
+    proc_nc = subprocess.run([*cli, "convert", str(in_nc), str(out_nc)], capture_output=True, text=True)
     assert proc_nc.returncode == 0, f"convert nc->nc failed: {proc_nc.stderr}"
     assert proc_nc.stderr == ""
     out_data = read_netcdf(out_nc)
@@ -760,9 +1397,33 @@ def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> No
     assert isinstance(out_attrs["single_float"], np.float32)
     assert out_attrs["single_float"] == np.float32(1.5)
 
+
+@pytest.mark.grib
+def test_cli_convert_warns_on_grib2_dropped_attrs(tmp_io_dir) -> None:
+    """Verify `openlbm convert` warns on stderr when GRIB2 drops custom NetCDF attrs and stays silent otherwise."""
+    import subprocess
+    from conftest import resolve_openlbm_cli
+    from openlbm.io import write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = model.get_basic_state()
+        in_nc = tmp_io_dir / "with_attrs.nc"
+        plain_nc = tmp_io_dir / "plain.nc"
+        write_netcdf(
+            in_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"experiment": "gill_2026", "author": "alice"},
+        )
+        write_netcdf(plain_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
     # NetCDF (with custom attrs) -> GRIB2 succeeds and warns on stderr
     out_grib = tmp_io_dir / "out.grib2"
-    proc_grib = subprocess.run([cli, "convert", str(in_nc), str(out_grib)], capture_output=True, text=True)
+    proc_grib = subprocess.run([*cli, "convert", str(in_nc), str(out_grib)], capture_output=True, text=True)
     assert proc_grib.returncode == 0, f"convert nc->grib2 failed: {proc_grib.stderr}"
     assert "warning:" in proc_grib.stderr.lower()
     assert "author" in proc_grib.stderr and "experiment" in proc_grib.stderr
@@ -770,7 +1431,7 @@ def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> No
     # NetCDF (without custom attrs beyond Conventions/source) -> GRIB2 emits no warning
     plain_grib = tmp_io_dir / "plain.grib2"
     proc_plain = subprocess.run(
-        [cli, "convert", str(plain_nc), str(plain_grib)], capture_output=True, text=True
+        [*cli, "convert", str(plain_nc), str(plain_grib)], capture_output=True, text=True
     )
     assert proc_plain.returncode == 0, f"convert plain nc->grib2 failed: {proc_plain.stderr}"
     assert proc_plain.stderr == ""
@@ -778,14 +1439,12 @@ def test_cli_convert_preserves_netcdf_attrs_and_warns_on_grib2(tmp_io_dir) -> No
 
 def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
     """Verify CLI prints concise error by default, full traceback with --debug, and does not mask TypeError."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating
+    from conftest import make_gill_heating, resolve_openlbm_cli
     from openlbm import cli as cli_mod
     from openlbm.io import write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     # Create a forcing file with T10L5 dimensions, then solve against default T21L20
     with DryLBM(truncation=10, nlev=5) as model:
@@ -797,7 +1456,7 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
 
     out_nc = tmp_io_dir / "out.nc"
     proc = subprocess.run(
-        [cli, "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
+        [*cli, "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
         capture_output=True,
         text=True,
     )
@@ -807,7 +1466,7 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
 
     # With --debug, full Python traceback is printed
     proc_dbg = subprocess.run(
-        [cli, "--debug", "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
+        [*cli, "--debug", "solve", "--forcing", str(mismatched_nc), "--output", str(out_nc)],
         capture_output=True,
         text=True,
     )
@@ -816,7 +1475,7 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
 
     # Missing file (OSError) is formatted concisely without traceback
     proc_missing = subprocess.run(
-        [cli, "solve", "--forcing", str(tmp_io_dir / "does_not_exist.nc"), "--output", str(out_nc)],
+        [*cli, "solve", "--forcing", str(tmp_io_dir / "does_not_exist.nc"), "--output", str(out_nc)],
         capture_output=True,
         text=True,
     )
