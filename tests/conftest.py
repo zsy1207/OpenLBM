@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import re
 import sys
+import sysconfig
 from pathlib import Path
 
 import numpy as np
@@ -49,6 +52,116 @@ def make_3d_basic_state(
     bs["T"] = np.ascontiguousarray(bs["T"] + wave_T, dtype=np.float64)
     bs["ps"] = np.ascontiguousarray(bs["ps"] + wave_ps, dtype=np.float64)
     return bs
+
+
+def find_installed_openlbm_cli() -> Path | None:
+    """Locate the installed ``openlbm`` console script for the active Python environment.
+
+    Checks the directory containing ``sys.executable`` first (covering unactivated virtualenvs),
+    then ``sysconfig.get_path("scripts")``. Returns ``None`` if no executable console script
+    is installed for the active interpreter.
+    """
+    names = ("openlbm.exe", "openlbm") if sys.platform == "win32" else ("openlbm",)
+    search_dirs: list[Path] = [Path(sys.executable).parent]
+    scripts_dir = sysconfig.get_path("scripts")
+    if scripts_dir:
+        scripts_path = Path(scripts_dir)
+        if scripts_path not in search_dirs:
+            search_dirs.append(scripts_path)
+    for directory in search_dirs:
+        for name in names:
+            cli_path = directory / name
+            if cli_path.is_file() and os.access(cli_path, os.X_OK):
+                return cli_path
+    return None
+
+
+def resolve_openlbm_cli() -> list[str]:
+    """Return a command prefix to invoke the OpenLBM CLI using the active Python environment.
+
+    Prefers the console script installed alongside ``sys.executable`` and falls back to
+    ``[sys.executable, "-m", "openlbm.cli"]`` when the script is not present (for example,
+    in source-tree runs without an installed entry point).
+    """
+    cli_path = find_installed_openlbm_cli()
+    if cli_path is not None:
+        return [str(cli_path)]
+    return [sys.executable, "-m", "openlbm.cli"]
+
+
+def _smoke_official_eccodes(eccodes_mod: object) -> bool:
+    """Verify the official ``eccodes`` Python package can create and release a GRIB2 sample."""
+    h = None
+    try:
+        h = eccodes_mod.codes_grib_new_from_samples("GRIB2")
+        return h is not None
+    finally:
+        if h is not None:
+            eccodes_mod.codes_release(h)
+
+
+def has_eccodes() -> bool:
+    """Return True if OpenLBM's ecCodes GRIB2 backend can create a GRIB2 sample handle."""
+    try:
+        import openlbm.io as io_mod
+    except Exception:
+        return False
+
+    import_eccodes = getattr(io_mod, "_import_eccodes", None)
+    if callable(import_eccodes):
+        try:
+            return _smoke_official_eccodes(import_eccodes())
+        except Exception:
+            return False
+
+    get_eccodes = getattr(io_mod, "_get_eccodes", None)
+    if callable(get_eccodes):
+        h = None
+        ec = None
+        try:
+            ec = get_eccodes()
+            h = ec.lib.codes_grib_handle_new_from_samples(None, b"GRIB2")
+            return bool(h)
+        except (ImportError, OSError, RuntimeError):
+            return False
+        finally:
+            if h and ec is not None:
+                try:
+                    ec.lib.codes_handle_delete(h)
+                except Exception:
+                    pass
+
+    try:
+        import eccodes
+
+        return _smoke_official_eccodes(eccodes)
+    except Exception:
+        return False
+
+
+def _is_truthy_env(name: str) -> bool:
+    val = os.environ.get(name, "").strip().lower()
+    return bool(val) and val not in {"0", "false", "no", "off"}
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip @pytest.mark.grib tests when ecCodes is absent, unless strictly required."""
+    if _is_truthy_env("OPENLBM_REQUIRE_ECCODES"):
+        return
+
+    markexpr = (config.getoption("-m", default="") or "").strip()
+    if re.search(r"(?<!not\s)\bgrib\b", markexpr):
+        return
+
+    if has_eccodes():
+        return
+
+    skip_grib = pytest.mark.skip(
+        reason="ecCodes not available (set OPENLBM_REQUIRE_ECCODES=1 or pass -m grib to require)"
+    )
+    for item in items:
+        if item.get_closest_marker("grib") is not None:
+            item.add_marker(skip_grib)
 
 
 @pytest.fixture
