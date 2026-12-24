@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import openlbm
-from openlbm import DryLBM, SolverType, TimeScheme
+from openlbm import DryLBM
 
 
 def test_package_exports() -> None:
