@@ -98,6 +98,22 @@ struct Grid {
     std::vector<double> alpha_tb;       // Simmons-Burridge Eq. (3.11) or legacy ln(sh_bot / s_full)
     std::vector<double> beta_tb;        // ln(sh_bot / sh_top) - alpha_tb[p] (or legacy ln(s_full / sh_top)) for p>=1, 0 for p=0
 
+    // Let h[p] be the upper interface and A[p] the mass-weighted mean
+    // divergence above layer p, with A[0] = 0. Carry A instead of h*A:
+    // ds*D can underflow even for normal ds and D. All ratios are formed
+    // before multiplying by perturbations. At face i, sigdot/h = S - A[i],
+    // where S is the full-column mean.
+    struct MassFluxLayer {
+        double carry, local;             // h[p]/h[p+1], ds[p]/h[p+1]
+        double omega_weight;             // log interval * h[p]/ds[p]
+        double upper_scale, lower_scale; // h[p]/ds[p], h[p+1]/ds[p]
+
+        double advance(double above, double divergence) const noexcept {
+            return carry * above + local * divergence;
+        }
+    };
+    std::vector<MassFluxLayer> mass_flux_tb;
+
     // Same vertical thickness in user index order k = 0..nlev-1
     std::vector<double> dsigma;         // length nlev, sum = 1.0
 
@@ -146,6 +162,12 @@ struct Grid {
         const double* custom_sigma_half = nullptr,
         VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge
     );
+
+    // In canonical order, each layer contributes this coefficient to
+    // every hydrostatic row above it. No row lies above the model top.
+    double full_log_interval(int p) const noexcept {
+        return p == 0 ? 0.0 : alpha_tb[p] + beta_tb[p];
+    }
 
     inline int complex_idx(int m, int n) const noexcept {
         return m_complex_offset[m] + (n - m);

@@ -136,6 +136,10 @@ struct BasicState {
     std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
     std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
 
+    // Internal C API states store sigdot/h at interior
+    // interfaces. User-provided C++ states default to physical sigdot.
+    bool sigdot_over_sigma = false;
+
     OPENLBM_API void allocate(const Grid& g);
     OPENLBM_API void allocate_rest(const Grid& g);
     OPENLBM_API void allocate_3d(const Grid& g);

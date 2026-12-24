@@ -80,6 +80,53 @@ def test_steady_solver_residual_rest_basic_state(solver: SolverType) -> None:
         assert true_rel_res < 1e-6, f"Independent residual check failed: {true_rel_res:.3e}"
 
 
+def _steady_residual_norms(
+    model: DryLBM, x: np.ndarray, forcing: np.ndarray, residual_norm: str
+) -> tuple[float, float]:
+    """Recompute physical residuals with hypot to avoid squaring extreme amplitudes."""
+    residual = model.apply_operator(x) + forcing
+    if residual_norm == "energy_scaled":
+        weights = _build_equation_scale_weights(model)
+        residual = weights * residual
+        forcing = weights * forcing
+    absolute = math.hypot(*residual)
+    return absolute, absolute / math.hypot(*forcing)
+
+
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+@pytest.mark.parametrize("residual_norm", ["energy_scaled", "unscaled"])
+@pytest.mark.parametrize("amplitude", [1e-310, 1e-200, 1.6e-162, 1e180])
+def test_extreme_finite_forcing_norm(solver: SolverType, residual_norm: str, amplitude: float) -> None:
+    """At 1e-310 even the reciprocal norm overflows, while the solution is representable."""
+    with DryLBM(3, 2, newtonian_T=np.full(2, 1e-5)) as m:
+        f = np.zeros(m.state_size)
+        index = 2 * m.nlev * m.nmodes  # uniform temperature, pure Newtonian damping
+        f[index] = amplitude
+        x, info = m.solve_steady_spec(f, solver=solver, residual_norm=residual_norm)
+        assert info.residual_norm == residual_norm
+        assert info.converged and info.pinned_converged and info.iterations > 0
+        assert x[index] == pytest.approx(amplitude / 1e-5, rel=1e-12, abs=0)
+        absolute, relative = _steady_residual_norms(m, x, f, residual_norm)
+        assert relative < 1e-12
+        assert info.abs_residual == pytest.approx(absolute, rel=1e-12, abs=0)
+        assert info.rel_residual == pytest.approx(relative, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("residual_norm", ["energy_scaled", "unscaled"])
+def test_gmres_reuses_final_residual(residual_norm: str) -> None:
+    """A one-column solve needs one Arnoldi product and one true residual."""
+    with DryLBM(7, 5) as model:
+        forcing = model.state_grid_to_spec(T=make_gill_heating(model.lat, model.lon, model.sigma))
+        x, info = model.solve_steady_spec(forcing, tol=1e-9, residual_norm=residual_norm)
+        assert info.residual_norm == residual_norm
+        assert info.converged and info.pinned_converged
+        assert info.iterations == 1 and info.matvecs == 2
+        absolute, relative = _steady_residual_norms(model, x, forcing, residual_norm)
+        assert relative <= 1e-9
+        assert info.abs_residual == pytest.approx(absolute, rel=1e-12, abs=0)
+        assert info.rel_residual == pytest.approx(relative, rel=1e-12, abs=0)
+
+
 @pytest.mark.parametrize(("u_jet_ms", "tol"), [(0.25, 1e-2), (5.0, 1e-1)])
 def test_bicgstab_zonal_jet_vorticity_forcing_matches_gmres(u_jet_ms: float, tol: float) -> None:
     """Regression test for BiCGSTAB half-step residual check failure under zonal-jet vorticity forcing."""
@@ -2450,6 +2497,72 @@ def test_legacy_midpoint_reproduces_prefix_discretization() -> None:
     # Confirm default Simmons-Burridge produces distinct matrices from legacy mode
     with DryLBM(truncation=21, nlev=20) as m_sb:
         assert float(np.max(np.abs(m_sb.omega_W - W_ref))) > 1e-2
+
+
+@pytest.mark.parametrize("scheme", list(VerticalScheme))
+@pytest.mark.parametrize("direction", [1, -1])
+def test_vertical_sweeps_match_dense_matrices(scheme: VerticalScheme, direction: int) -> None:
+    """Exercise real/imaginary pairs across the tile boundary and both operator paths."""
+    levels = np.array([0.04, 0.21, 0.5, 0.71, 0.95])[::direction]
+    K = len(levels)
+    T = 34
+    rng = np.random.default_rng(23)
+    profile = 210.0 + 70.0 * levels
+    with DryLBM(
+        T, K, sigma=levels, vertical_scheme=scheme, hdiff_efold_sec=0.0,
+        newtonian_T=np.zeros(K),
+    ) as m:
+        # The degree n occurs once for m=0 and twice for every positive m.
+        degree = np.concatenate([np.arange(T + 1)] + [
+            np.repeat(np.arange(order, T + 1), 2) for order in range(1, T + 1)
+        ])
+        temp, div = rng.normal(size=(2, K, m.nmodes))
+        div[:, 0] = 0.0
+        expected_div = (m.hydro_G @ temp) * (degree * (degree + 1) / 6.371e6**2)
+        expected_temp = -(287.05 / 1004.64) * profile[:, None] * (m.omega_W @ div)
+
+        # Reference interface velocities in top-to-bottom order, zero at both boundaries.
+        ds = m.dsigma[::direction]
+        flux = ds[:, None] * div[::direction]
+        sigma_dot = m.sigma_half[::direction, None] * flux.sum(axis=0)
+        sigma_dot[1:] -= np.cumsum(flux, axis=0)
+        adv = sigma_dot[1:-1] * np.diff(profile[::direction])[:, None]
+        expected_temp[::direction][:-1] -= adv / (2 * ds[:-1, None])
+        expected_temp[::direction][1:] -= adv / (2 * ds[1:, None])
+
+        for use_grid in (False, True):
+            if use_grid:
+                m.set_basic_state(T=np.broadcast_to(profile[:, None, None], (K, m.nlat, m.nlon)))
+            else:
+                m.set_basic_state_rest(profile)
+            state = np.zeros((3 * K + 1, m.nmodes))
+            state[2 * K:3 * K] = temp
+            y = m.apply_operator(state.ravel()).reshape(state.shape)
+            np.testing.assert_allclose(y[K:2 * K], expected_div, rtol=1e-12, atol=1e-20)
+            state.fill(0)
+            state[K:2 * K] = div
+            y = m.apply_operator(state.ravel()).reshape(state.shape)
+            error = np.linalg.norm(y[2 * K:3 * K] - expected_temp)
+            assert error < 1e-11 * np.linalg.norm(expected_temp)
+            np.testing.assert_allclose(y[-1], -m.dsigma @ div, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("width", [1e-12, 1e-8, 1e-4, 6.9e-3, 7.1e-3])
+@pytest.mark.parametrize("direction", [1, -1])
+def test_thin_simmons_burridge_layer(width: float, direction: int) -> None:
+    """Check the interior diagonal against the full formula at high precision."""
+    from decimal import Decimal, localcontext
+
+    interfaces = np.array([0.0, 0.7, 0.7 + width, 1.0])
+    levels = np.array([0.2, 0.7 + width / 2, 0.95])
+    with localcontext() as ctx:
+        ctx.prec = 60
+        top, bottom = map(Decimal.from_float, interfaces[1:3])
+        alpha = float(1 - top * (bottom / top).ln() / (bottom - top))
+    with DryLBM(3, 3, sigma=levels[::direction], sigma_half=interfaces[::direction]) as m:
+        assert m.omega_W[1, 1] == pytest.approx(alpha, rel=1e-13, abs=0)
+        assert m.hydro_G[1, 1] == pytest.approx(287.05 * alpha, rel=1e-13, abs=0)
+        np.testing.assert_allclose(m.omega_W[1].sum(), 1.0, rtol=1e-15, atol=0)
 
 
 def test_custom_sigma_half_ascending_and_descending() -> None:
