@@ -569,6 +569,11 @@ inline void eval_physical_and_pinned_residuals(
             pinned_rel_res = phys_rel_res;
         }
     } else {
+        // Save raw physical pi0 residual before res_out overwrites work (work and res_out may alias)
+        // so the gauge-pin cancellation happens in raw units before energy scaling, matching
+        // eval_steady_residual (eq.scale(b - L_pinned(x))).
+        const double pi0_raw_phys =
+            (pin_rate > 0.0 && pi0_off < N) ? (b[pi0_off] - work[pi0_off]) : 0.0;
         const double* wp = eq.w.data();
         for (std::size_t i = 0; i < N; ++i) {
             res_out[i] = wp[i] * (b[i] - work[i]);
@@ -576,7 +581,7 @@ inline void eval_physical_and_pinned_residuals(
         phys_abs_res = norm2(res_out, N);
         phys_rel_res = phys_abs_res / b_sc_norm;
         if (pin_rate > 0.0) {
-            res_out[pi0_off] += wp[pi0_off] * pin_rate * x[pi0_off];
+            res_out[pi0_off] = wp[pi0_off] * (pi0_raw_phys + pin_rate * x[pi0_off]);
             pinned_abs_res = norm2(res_out, N);
             pinned_rel_res = pinned_abs_res / b_sc_norm;
         } else {

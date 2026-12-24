@@ -369,10 +369,13 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
             f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
         )
         # With pi_damping=0 on a 3D basic state with grad(ps_bar) != 0, the gauge-pinned
-        # steady system converges tightly (< 1e-8) while the unregularized physical operator
+        # steady system converges tightly (<= 1e-9) while the unregularized physical operator
         # has a non-zero n=0 surface-pressure residual.
         assert info.pinned_converged, f"T21L20 3D gauge-pinned solve did not converge: {info}"
-        assert info.pinned_rel_residual < 1e-8, (
+        assert not info.converged, (
+            f"T21L20 3D unregularized physical solve unexpectedly reported converged: {info}"
+        )
+        assert info.pinned_rel_residual <= 1e-9, (
             f"T21L20 3D pinned residual too high: {info.pinned_rel_residual:.3e}"
         )
         res = model.apply_operator(x_spec) + f_spec
@@ -382,9 +385,21 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
         phys_rel_res_unscaled = float(np.linalg.norm(res) / f_norm)
         phys_abs_res_scaled = float(np.linalg.norm(weights * res))
         phys_rel_res_scaled = phys_abs_res_scaled / f_sc_norm
-        np.testing.assert_allclose(info.rel_residual, phys_rel_res_scaled, rtol=1e-12, atol=0.0)
-        np.testing.assert_allclose(info.abs_residual, phys_abs_res_scaled, rtol=1e-12, atol=0.0)
-        np.testing.assert_allclose(info.unscaled_rel_residual, phys_rel_res_unscaled, rtol=1e-12, atol=0.0)
+
+        # Justified floating-point roundoff bound when comparing C++ serial sum-of-squares
+        # norm2 against NumPy's SIMD/pairwise np.linalg.norm across N = state_size elements:
+        # Higham reduction factor gamma_N = N*u / (1 - N*u) (~3.28e-12 at N=29,524).
+        u = 0.5 * float(np.finfo(np.float64).eps)
+        n_state = model.state_size
+        gamma_n = (n_state * u) / (1.0 - n_state * u)
+        norm_abs_rtol = 2.0 * gamma_n
+        norm_rel_rtol = 4.0 * gamma_n
+
+        np.testing.assert_allclose(info.rel_residual, phys_rel_res_scaled, rtol=norm_rel_rtol, atol=0.0)
+        np.testing.assert_allclose(info.abs_residual, phys_abs_res_scaled, rtol=norm_abs_rtol, atol=0.0)
+        np.testing.assert_allclose(
+            info.unscaled_rel_residual, phys_rel_res_unscaled, rtol=norm_rel_rtol, atol=0.0
+        )
         assert info.converged == (phys_rel_res_scaled <= 1e-9)
 
         pi0_idx = 3 * model.nlev * model.nmodes
@@ -393,12 +408,30 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
         non_gauge_rel_res = float(np.linalg.norm(res_non_gauge) / f_norm)
         assert non_gauge_rel_res < 1e-8, f"T21L20 3D non-gauge residual too high: {non_gauge_rel_res:.3e}"
         res_pinned = res.copy()
-        res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
+        pin_term = 1e-6 * x_spec[pi0_idx]
+        res_pinned[pi0_idx] -= pin_term
         pinned_rel_res_scaled = float(np.linalg.norm(weights * res_pinned) / f_sc_norm)
         pinned_rel_res_unscaled = float(np.linalg.norm(res_pinned) / f_norm)
-        np.testing.assert_allclose(info.pinned_rel_residual, pinned_rel_res_scaled, rtol=1e-12, atol=0.0)
-        assert pinned_rel_res_scaled < 1e-8, f"T21L20 3D gauge-pinned scaled residual too high: {pinned_rel_res_scaled:.3e}"
-        assert pinned_rel_res_unscaled < 1e-8, f"T21L20 3D gauge-pinned unscaled residual too high: {pinned_rel_res_unscaled:.3e}"
+        # Include the scale-aware pin-cancellation rounding bound at pi0_idx (where
+        # |w_pi0 * res_pi0| and |w_pi0 * pin_term| cancel by ~7 orders of magnitude).
+        pin_cancel_atol = (
+            4.0
+            * u
+            * (abs(weights[pi0_idx] * res[pi0_idx]) + abs(weights[pi0_idx] * pin_term))
+            / f_sc_norm
+        )
+        np.testing.assert_allclose(
+            info.pinned_rel_residual,
+            pinned_rel_res_scaled,
+            rtol=norm_rel_rtol,
+            atol=pin_cancel_atol,
+        )
+        assert pinned_rel_res_scaled <= 1e-9, (
+            f"T21L20 3D independent gauge-pinned scaled residual too high: {pinned_rel_res_scaled:.3e}"
+        )
+        assert pinned_rel_res_unscaled < 1e-8, (
+            f"T21L20 3D gauge-pinned unscaled residual too high: {pinned_rel_res_unscaled:.3e}"
+        )
 
     # With explicit physical pi_damping > 0, physical and pinned operators coincide and both converge.
     with DryLBM(truncation=21, nlev=20, pi_damping=1e-6) as model:
