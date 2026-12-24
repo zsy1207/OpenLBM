@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import warnings
 
 import numpy as np
 import pytest
 
+import openlbm.core as core
 from openlbm import DryLBM
 from openlbm.core import get_lib
 
@@ -210,3 +212,82 @@ def test_truncate_basic_state_projects_T_and_pi_and_handles_rest_state() -> None
 
         np.testing.assert_allclose(bs_trunc["T"], T_expected, rtol=1e-13, atol=1e-12)
         np.testing.assert_allclose(bs_trunc["ps"], ps_expected, rtol=1e-13, atol=1e-9)
+
+
+def test_v01_library_without_new_symbols_fallback_and_truncation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loading a v0.1 library lacking both new C symbols works with Python grid fallback and errors only on truncation."""
+    real_path, real_cdll = core.load_library()
+    missing_symbols = {"openlbm_is_grid_quadratic", "openlbm_truncate_basic_state"}
+
+    class _V01CDLLProxy:
+        def __init__(self, inner: ctypes.CDLL) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str):
+            if name in missing_symbols:
+                raise AttributeError(f"undefined symbol: {name}")
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: _V01CDLLProxy(real_cdll))
+
+    # 1. OpenLBMLib loads cleanly and feature-detects both symbols as absent
+    wrapper = core.OpenLBMLib(real_path)
+    assert wrapper.has_is_grid_quadratic is False
+    assert wrapper.has_truncate_basic_state is False
+
+    # 2. Quadratic grid (T21 default 32x64) -> True via Python fallback, no warning
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM(truncation=21, nlev=5, lib_path=real_path) as model:
+            assert model.is_quadratic_grid is True
+
+            # Normal basic-state assignment (spectral_truncate=False) works cleanly
+            lat_rad = np.deg2rad(model.lat)
+            u_clean = np.ascontiguousarray(
+                np.broadcast_to((10.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+            )
+            model.set_basic_state(u=u_clean)
+            np.testing.assert_array_equal(model.get_basic_state()["u"], u_clean)
+
+            # Sub-truncation warning still works without the new C symbols
+            u_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=5.0)
+            with pytest.warns(UserWarning, match=r"sub-truncation.*T21"):
+                model.set_basic_state(u=u_m25)
+            np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
+
+            # Explicit truncation via truncate_basic_state() raises actionable NotImplementedError
+            with pytest.raises(NotImplementedError, match=r"openlbm_truncate_basic_state"):
+                model.truncate_basic_state()
+
+            # Explicit truncation via set_basic_state(..., spectral_truncate=True) raises before mutating state
+            with pytest.raises(NotImplementedError, match=r"openlbm_truncate_basic_state"):
+                model.set_basic_state(u=u_clean, spectral_truncate=True)
+            np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
+
+    assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+    # 3. Non-quadratic grid (T14 16x32) -> False via Python fallback, emits expected UserWarning
+    with pytest.warns(UserWarning) as record:
+        with DryLBM(truncation=14, nlev=5, nlat=16, nlon=32, lib_path=real_path) as m_lin:
+            assert m_lin.is_quadratic_grid is False
+    assert len(record) == 1
+    msg = str(record[0].message)
+    assert "(16, 32)" in msg
+    assert "(22, 64)" in msg
+    assert "T14" in msg
+
+    # 4. Quadratic boundary checks via Python fallback
+    for truncation, nlat, nlon, expected_quad in (
+        (14, 22, 64, True),
+        (14, 16, 64, False),
+        (14, 22, 32, False),
+    ):
+        with warnings.catch_warnings(record=True) as boundary_caught:
+            warnings.simplefilter("always")
+            with DryLBM(truncation=truncation, nlev=3, nlat=nlat, nlon=nlon, lib_path=real_path) as m:
+                assert m.is_quadratic_grid is expected_quad
+        boundary_warnings = [w for w in boundary_caught if issubclass(w.category, UserWarning)]
+        assert len(boundary_warnings) == (0 if expected_quad else 1)
+

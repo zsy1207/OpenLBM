@@ -99,6 +99,12 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
     return t_val, k_val, lat_val, lon_val
 
 
+def _is_quadratic_grid(truncation: int, nlat: int, nlon: int) -> bool:
+    """Return True when ``(nlat, nlon)`` satisfies the quadratic dealiasing bound for ``truncation``."""
+    quad_min = 3 * truncation + 1
+    return nlon >= quad_min and 2 * nlat >= quad_min
+
+
 def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
     """Return the minimum valid Gaussian grid ``(nlat, nlon)`` satisfying quadratic dealiasing."""
     min_quad = 3 * truncation + 1
@@ -264,7 +270,10 @@ class DryLBM:
         self.nlev = int(self._lib.openlbm_get_nlev(self._handle))
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
-        self.is_quadratic_grid = bool(self._lib.openlbm_is_grid_quadratic(self._handle))
+        if self._core.has_is_grid_quadratic:
+            self.is_quadratic_grid = bool(self._lib.openlbm_is_grid_quadratic(self._handle))
+        else:
+            self.is_quadratic_grid = _is_quadratic_grid(self.truncation, self.nlat, self.nlon)
         self.num_threads = int(num_threads)
 
         if not self.is_quadratic_grid:
@@ -374,6 +383,8 @@ class DryLBM:
         v_a, v_p = _as_c_double(v, shape3, "v")
         t_a, t_p = _as_c_double(T, shape3, "T")
         ps_a, ps_p = _as_c_double(ps, shape2, "ps")
+        if spectral_truncate:
+            self._require_truncate_basic_state()
         self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
         if spectral_truncate:
             self.truncate_basic_state()
@@ -396,9 +407,19 @@ class DryLBM:
                     stacklevel=2,
                 )
 
+    def _require_truncate_basic_state(self) -> None:
+        if not self._core.has_truncate_basic_state:
+            raise NotImplementedError(
+                f"Basic-state spectral truncation requires C symbol 'openlbm_truncate_basic_state', "
+                f"which is not exported by the loaded native library ({self._core.path}). "
+                f"Rebuild or upgrade libopenlbm (e.g. `cmake --build build --config Release` "
+                f"or `pip install -U openlbm`), or omit spectral_truncate=True / truncate_basic_state()."
+            )
+
     def truncate_basic_state(self) -> None:
         """Project the current basic state ``(u, v, T, pi)`` to truncation ``T``."""
         h = self._require_handle()
+        self._require_truncate_basic_state()
         self._check(self._lib.openlbm_truncate_basic_state(h))
 
     def get_basic_state(self) -> dict[str, np.ndarray]:

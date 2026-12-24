@@ -230,10 +230,17 @@ class OpenLBMLib:
             "openlbm_get_nlev",
             "openlbm_get_nmodes",
             "openlbm_get_state_size",
-            "openlbm_is_grid_quadratic",
         ):
             getattr(lib, fn).argtypes = [c_vp]
             getattr(lib, fn).restype = c_i
+
+        is_grid_quadratic = getattr(lib, "openlbm_is_grid_quadratic", None)
+        if is_grid_quadratic is not None:
+            is_grid_quadratic.argtypes = [c_vp]
+            is_grid_quadratic.restype = c_i
+            self.has_is_grid_quadratic = True
+        else:
+            self.has_is_grid_quadratic = False
 
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
@@ -251,8 +258,13 @@ class OpenLBMLib:
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_basic_state_grid.restype = c_i
 
-        lib.openlbm_truncate_basic_state.argtypes = [c_vp]
-        lib.openlbm_truncate_basic_state.restype = c_i
+        truncate_basic_state = getattr(lib, "openlbm_truncate_basic_state", None)
+        if truncate_basic_state is not None:
+            truncate_basic_state.argtypes = [c_vp]
+            truncate_basic_state.restype = c_i
+            self.has_truncate_basic_state = True
+        else:
+            self.has_truncate_basic_state = False
 
         # Spectral transforms & state packing
         for fn in (
