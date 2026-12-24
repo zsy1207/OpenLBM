@@ -100,9 +100,36 @@ void compute_basic_state_diagnostics(
     const int nlon = g.nlon;
     const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
 
-    // Initialize pi = ln(ps / p_ref) from grid-space surface pressure
-    for (std::size_t idx = 0; idx < n2d; ++idx) {
-        bs.pi[idx] = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+    // Initialize pi from grid-space surface pressure.
+    // Opt-in spectral projection uses log(ps) - log(p_ref) so valid positive
+    // sub-1 Pa pressures are not clamped to 1 Pa; legacy raw/rest paths retain
+    // log(max(ps, 1.0) / p_ref).
+    const double log_p_ref = std::log(g.p_ref);
+    if (truncate_spectral && !bs.is_rest) {
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            if (!std::isfinite(bs.ps[idx]) || bs.ps[idx] <= 0.0) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid: ps must be finite and strictly positive"
+                );
+            }
+            const double pi_val = std::log(bs.ps[idx]) - log_p_ref;
+            if (!std::isfinite(pi_val)) {
+                throw std::invalid_argument(
+                    "set_basic_state: derived log-pressure pi must be finite"
+                );
+            }
+            bs.pi[idx] = pi_val;
+        }
+    } else {
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            const double pi_val = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
+            if (!std::isfinite(pi_val)) {
+                throw std::invalid_argument(
+                    "set_basic_state: derived log-pressure pi must be finite"
+                );
+            }
+            bs.pi[idx] = pi_val;
+        }
     }
 
     if (bs.is_rest) {
@@ -114,6 +141,11 @@ void compute_basic_state_diagnostics(
                 const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
                 ps_sum += w * bs.ps[idx];
             }
+        }
+        if (!std::isfinite(ps_sum) || ps_sum <= 0.0) {
+            throw std::invalid_argument(
+                "set_basic_state_rest: derived ps0 must be finite and strictly positive"
+            );
         }
         bs.ps0 = ps_sum;
 
@@ -171,13 +203,14 @@ void compute_basic_state_diagnostics(
 
         spec.s2g_2d(pi_s.data(), bs.pi.data());
         for (std::size_t idx = 0; idx < n2d; ++idx) {
-            const double ps_val = g.p_ref * std::exp(bs.pi[idx]);
-            if (!std::isfinite(ps_val) || ps_val <= 0.0) {
-                throw std::runtime_error(
-                    "truncate_basic_state: truncated surface pressure must be finite and positive"
+            const double log_ps = log_p_ref + bs.pi[idx];
+            const double ps_reconstructed = std::exp(log_ps);
+            if (!std::isfinite(log_ps) || !std::isfinite(ps_reconstructed) || ps_reconstructed <= 0.0) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid: spectrally projected ps must be finite and strictly positive"
                 );
             }
-            bs.ps[idx] = ps_val;
+            bs.ps[idx] = ps_reconstructed;
         }
     }
 
@@ -189,6 +222,11 @@ void compute_basic_state_diagnostics(
             const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
             ps_sum += w * bs.ps[idx];
         }
+    }
+    if (!std::isfinite(ps_sum) || ps_sum <= 0.0) {
+        throw std::invalid_argument(
+            "set_basic_state_grid: derived ps0 must be finite and strictly positive"
+        );
     }
     bs.ps0 = ps_sum;
 

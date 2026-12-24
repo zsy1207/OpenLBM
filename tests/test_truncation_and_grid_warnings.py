@@ -337,8 +337,8 @@ def test_set_basic_state_spectral_truncate_transactional_on_failed_projection() 
         ps_bad = np.full((model.nlat, model.nlon), 1.0, dtype=np.float64)
         ps_bad[: model.nlat // 2, :] = 1e307
 
-        # 1. Single-commit set_basic_state(..., spectral_truncate=True) must fail transactionally
-        with pytest.raises(RuntimeError, match=r"truncated surface pressure"):
+        # 1. Single-commit set_basic_state(..., spectral_truncate=True) must fail transactionally on overflow
+        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
             model.set_basic_state(
                 u=u_bad, v=v_bad, T=T_bad, ps=ps_bad, spectral_truncate=True
             )
@@ -348,7 +348,20 @@ def test_set_basic_state_spectral_truncate_transactional_on_failed_projection() 
             np.testing.assert_array_equal(bs_after[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
-        # 2. Standalone truncate_basic_state() on an already-set raw basic state must also be transactional
+        # 2. Gibbs undershoot to underflowed ps == 0.0 must also fail transactionally
+        ps_underflow = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+        ps_underflow[: model.nlat // 2, :] = 1e-305
+        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+            model.set_basic_state(
+                u=u_bad, v=v_bad, T=T_bad, ps=ps_underflow, spectral_truncate=True
+            )
+
+        bs_after_underflow = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after_underflow[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 3. Standalone truncate_basic_state() on an already-set raw basic state must also be transactional
         model.set_basic_state(
             u=u_bad,
             v=v_bad,
@@ -360,11 +373,30 @@ def test_set_basic_state_spectral_truncate_transactional_on_failed_projection() 
         bs_raw = {k: v.copy() for k, v in model.get_basic_state().items()}
         y_raw = model.apply_operator(x_spec)
 
-        with pytest.raises(RuntimeError, match=r"truncated surface pressure"):
+        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
             model.truncate_basic_state()
 
         bs_after_trunc_fail = model.get_basic_state()
         for key in ("u", "v", "T", "ps"):
             np.testing.assert_array_equal(bs_after_trunc_fail[key], bs_raw[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_raw)
+
+
+@pytest.mark.parametrize("ps_const", [0.25, 1e-6])
+def test_opt_in_projection_preserves_positive_sub_1pa_constant_pressure(ps_const: float) -> None:
+    """Opt-in spectral projection leaves a valid positive constant ps < 1 Pa unchanged (n=0 mode)."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        ps_in = np.full((model.nlat, model.nlon), ps_const, dtype=np.float64)
+
+        # 1. Single-commit set_basic_state(..., spectral_truncate=True) preserves sub-1 Pa constant field
+        model.set_basic_state(ps=ps_in, spectral_truncate=True)
+        bs_opt = model.get_basic_state()
+        np.testing.assert_allclose(bs_opt["ps"], ps_in, rtol=1e-11, atol=0.0)
+
+        # 2. Raw set_basic_state followed by standalone truncate_basic_state() also preserves sub-1 Pa field
+        model.set_basic_state(ps=ps_in, spectral_truncate=False, warn_subtruncation=False)
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], ps_in)
+        model.truncate_basic_state()
+        np.testing.assert_allclose(model.get_basic_state()["ps"], ps_in, rtol=1e-11, atol=0.0)
+
 
