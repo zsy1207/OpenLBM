@@ -35,18 +35,11 @@ public:
     /** Apply L(x) -> y (raw spectral state pointers, length grid.state_size). */
     void apply(const double* x, double* y) const;
 
-    /** Apply L(x) -> y (State wrapper). */
-    void apply(const State& x, State& y) const;
-
-    /** Apply L(x) + f -> y (State wrapper). */
-    void apply_with_forcing(const State& x, const State& f, State& y) const;
-
     /**
      * Apply exact Coriolis-coupled block-tridiagonal spectral preconditioner z = M^{-1} r
      * for the matrix-free Krylov steady solver (L(x) = -f).
      */
     void apply_preconditioner(const double* r, double* z) const;
-    void apply_preconditioner(const State& r, State& z) const;
 
     /**
      * Apply only the horizontally-uniform linear gravity-wave + damping
@@ -59,9 +52,6 @@ public:
      * (used by IMEX Crank-Nicolson semi-implicit time integration).
      */
     void solve_imex_step(double alpha, const double* rhs, double* x_out) const;
-
-    /** Precomputed hyper-diffusion rate [s^-1] for total wavenumber n = 0..T. */
-    const std::vector<double>& hdiff_rate() const noexcept { return hdiff_rate_; }
 
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }

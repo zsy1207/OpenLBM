@@ -62,16 +62,7 @@ public:
         double* div_spec
     ) const;
 
-    // 2D/3D (u, v) -> (vor, div) convenience wrappers
-    void uv_to_vordiv_2d(
-        const double* u_grid,
-        const double* v_grid,
-        double* vor_spec,
-        double* div_spec
-    ) const {
-        curl_div_2d(u_grid, v_grid, vor_spec, div_spec);
-    }
-
+    // 3D (u, v) -> (vor, div) convenience wrapper
     void uv_to_vordiv_3d(
         const double* u_grid,
         const double* v_grid,

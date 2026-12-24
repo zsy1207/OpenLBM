@@ -37,39 +37,6 @@ struct Config {
 };
 
 /**
- * Contiguous spectral state vector for dry LBM perturbations:
- *   data = [vor (nlev * nmodes), div (nlev * nmodes), T (nlev * nmodes), pi (nmodes)]
- */
-struct State {
-    int nlev = 0;
-    int nmodes = 0;
-    std::vector<double> data;
-
-    State() = default;
-    explicit State(const Grid& g)
-        : nlev(g.nlev), nmodes(g.nmodes), data(static_cast<std::size_t>(g.state_size), 0.0) {}
-
-    void zero() noexcept { std::fill(data.begin(), data.end(), 0.0); }
-
-    double* vor(int k) noexcept { return data.data() + static_cast<std::size_t>(k) * nmodes; }
-    const double* vor(int k) const noexcept { return data.data() + static_cast<std::size_t>(k) * nmodes; }
-
-    double* div(int k) noexcept { return data.data() + static_cast<std::size_t>(nlev + k) * nmodes; }
-    const double* div(int k) const noexcept { return data.data() + static_cast<std::size_t>(nlev + k) * nmodes; }
-
-    double* temp(int k) noexcept { return data.data() + static_cast<std::size_t>(2 * nlev + k) * nmodes; }
-    const double* temp(int k) const noexcept { return data.data() + static_cast<std::size_t>(2 * nlev + k) * nmodes; }
-
-    double* pi() noexcept { return data.data() + static_cast<std::size_t>(3 * nlev) * nmodes; }
-    const double* pi() const noexcept { return data.data() + static_cast<std::size_t>(3 * nlev) * nmodes; }
-
-    std::size_t size() const noexcept { return data.size(); }
-    std::size_t memory_bytes() const noexcept { return data.capacity() * sizeof(double); }
-};
-
-using Forcing = State;
-
-/**
  * Precomputed 3D (or resting/zonal-mean) basic state in SoA grid + spectral layout.
  * All horizontal 3D grid arrays have shape [nlev, nlat, nlon] (C-contiguous).
  * All 2D grid arrays have shape [nlat, nlon].
