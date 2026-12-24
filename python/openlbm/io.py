@@ -276,64 +276,65 @@ def write_netcdf(
 
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
 
-    with netCDF4.Dataset(str(out_path), "w", format="NETCDF4") as ds:
-        ds.setncattr("Conventions", "CF-1.8")
-        ds.setncattr("source", "OpenLBM")
-        if attrs:
-            for k, v in attrs.items():
-                if v is not None:
-                    ds.setncattr(k, _sanitize_nc_attr(v))
+    with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
+        with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
+            ds.setncattr("Conventions", "CF-1.8")
+            ds.setncattr("source", "OpenLBM")
+            if attrs:
+                for k, v in attrs.items():
+                    if v is not None:
+                        ds.setncattr(k, _sanitize_nc_attr(v))
 
-        if nlev is not None:
-            ds.createDimension("sigma", nlev)
-            v_sig = ds.createVariable("sigma", "f8", ("sigma",))
-            v_sig.long_name = "sigma level"
-            v_sig.standard_name = "atmosphere_sigma_coordinate"
-            v_sig.units = "1"
-            v_sig.axis = "Z"
-            v_sig.positive = "down"
-            v_sig[:] = (
-                np.asarray(sigma, dtype=np.float64)
-                if sigma is not None
-                else np.linspace(0.05, 0.95, nlev)
+            if nlev is not None:
+                ds.createDimension("sigma", nlev)
+                v_sig = ds.createVariable("sigma", "f8", ("sigma",))
+                v_sig.long_name = "sigma level"
+                v_sig.standard_name = "atmosphere_sigma_coordinate"
+                v_sig.units = "1"
+                v_sig.axis = "Z"
+                v_sig.positive = "down"
+                v_sig[:] = (
+                    np.asarray(sigma, dtype=np.float64)
+                    if sigma is not None
+                    else np.linspace(0.05, 0.95, nlev)
+                )
+
+            ds.createDimension("lat", nlat)
+            v_lat = ds.createVariable("lat", "f8", ("lat",))
+            v_lat.long_name = "latitude"
+            v_lat.standard_name = "latitude"
+            v_lat.units = "degrees_north"
+            v_lat.axis = "Y"
+            v_lat[:] = (
+                np.asarray(lat, dtype=np.float64)
+                if lat is not None
+                else np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
             )
 
-        ds.createDimension("lat", nlat)
-        v_lat = ds.createVariable("lat", "f8", ("lat",))
-        v_lat.long_name = "latitude"
-        v_lat.standard_name = "latitude"
-        v_lat.units = "degrees_north"
-        v_lat.axis = "Y"
-        v_lat[:] = (
-            np.asarray(lat, dtype=np.float64)
-            if lat is not None
-            else np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
-        )
+            ds.createDimension("lon", nlon)
+            v_lon = ds.createVariable("lon", "f8", ("lon",))
+            v_lon.long_name = "longitude"
+            v_lon.standard_name = "longitude"
+            v_lon.units = "degrees_east"
+            v_lon.axis = "X"
+            v_lon[:] = (
+                np.asarray(lon, dtype=np.float64)
+                if lon is not None
+                else np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+            )
 
-        ds.createDimension("lon", nlon)
-        v_lon = ds.createVariable("lon", "f8", ("lon",))
-        v_lon.long_name = "longitude"
-        v_lon.standard_name = "longitude"
-        v_lon.units = "degrees_east"
-        v_lon.axis = "X"
-        v_lon[:] = (
-            np.asarray(lon, dtype=np.float64)
-            if lon is not None
-            else np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
-        )
-
-        for name, arr in fields.items():
-            a = np.asarray(arr, dtype=np.float64)
-            dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
-            var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
-            meta = FIELD_META.get(name, {})
-            if "long_name" in meta:
-                var.long_name = meta["long_name"]
-            if "standard_name" in meta:
-                var.standard_name = meta["standard_name"]
-            if "units" in meta:
-                var.units = meta["units"]
-            var[:] = a
+            for name, arr in fields.items():
+                a = np.asarray(arr, dtype=np.float64)
+                dims = ("sigma", "lat", "lon") if a.ndim == 3 else ("lat", "lon")
+                var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
+                meta = FIELD_META.get(name, {})
+                if "long_name" in meta:
+                    var.long_name = meta["long_name"]
+                if "standard_name" in meta:
+                    var.standard_name = meta["standard_name"]
+                if "units" in meta:
+                    var.units = meta["units"]
+                var[:] = a
 
     return out_path
 
@@ -526,6 +527,8 @@ def _import_eccodes() -> Any:
 _MAX_TEMP_ATTEMPTS = 1000
 _TEMP_PREFIX = ".openlbm-grib-"
 _TEMP_SUFFIX = ".tmp"
+_NC_TEMP_PREFIX = ".openlbm-nc-"
+_NC_TEMP_FILENAME = "output.nc"
 
 
 def _supports_dir_fd() -> bool:
@@ -535,6 +538,120 @@ def _supports_dir_fd() -> bool:
         and os.rename in os.supports_dir_fd
         and os.unlink in os.supports_dir_fd
     )
+
+
+def _supports_dir_fd_mkdir() -> bool:
+    """Return True if the platform supports dir_fd for mkdir, rmdir, replace/rename, and unlink."""
+    return (
+        _supports_dir_fd()
+        and os.mkdir in os.supports_dir_fd
+        and os.rmdir in os.supports_dir_fd
+    )
+
+
+@contextmanager
+def _atomic_temp_file_in_private_dir(
+    out_path: Path,
+    *,
+    dir_prefix: str = _NC_TEMP_PREFIX,
+    filename: str = _NC_TEMP_FILENAME,
+) -> Iterator[Path]:
+    """Yield a file path inside a private 0o700 sibling temp dir and atomically replace ``out_path``.
+
+    Creates an exclusively owned ``0o700`` sibling temporary directory in
+    ``out_path.parent`` (using ``dir_fd`` when supported, with a portable
+    path-based fallback), yields a path inside it for disk-backed writers such
+    as ``netCDF4.Dataset``, and atomically moves the completed file onto
+    ``out_path`` with ``os.replace``. Cleans up temporary artifacts on both
+    success and failure.
+    """
+    dir_fd: int | None = None
+    if _supports_dir_fd_mkdir() and out_path.name:
+        dir_open_flags = (
+            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            dir_fd = os.open(out_path.parent, dir_open_flags)
+        except (NotImplementedError, OSError):
+            dir_fd = None
+
+    tmp_dir_name: str | None = None
+    tmp_dir_path: Path | None = None
+    rel_file: str | None = None
+    tmp_file_path: Path | None = None
+    replaced = False
+    try:
+        if dir_fd is not None:
+            for _ in range(_MAX_TEMP_ATTEMPTS):
+                candidate_name = f"{dir_prefix}{secrets.token_hex(8)}"
+                try:
+                    os.mkdir(candidate_name, 0o700, dir_fd=dir_fd)
+                except FileExistsError:
+                    continue
+                tmp_dir_name = candidate_name
+                rel_file = f"{candidate_name}/{filename}"
+                tmp_file_path = out_path.parent / candidate_name / filename
+                break
+            if tmp_dir_name is None or tmp_file_path is None:
+                raise FileExistsError(
+                    f"Could not create an exclusive temporary directory in {out_path.parent}"
+                )
+        else:
+            for _ in range(_MAX_TEMP_ATTEMPTS):
+                candidate_dir = out_path.parent / f"{dir_prefix}{secrets.token_hex(8)}"
+                try:
+                    os.mkdir(candidate_dir, 0o700)
+                except FileExistsError:
+                    continue
+                tmp_dir_path = candidate_dir
+                tmp_file_path = candidate_dir / filename
+                break
+            if tmp_dir_path is None or tmp_file_path is None:
+                raise FileExistsError(
+                    f"Could not create an exclusive temporary directory in {out_path.parent}"
+                )
+
+        yield tmp_file_path
+
+        if dir_fd is not None:
+            assert rel_file is not None
+            os.replace(
+                rel_file,
+                out_path.name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+        else:
+            os.replace(tmp_file_path, out_path)
+        replaced = True
+    finally:
+        try:
+            if not replaced:
+                if dir_fd is not None and rel_file is not None:
+                    try:
+                        os.unlink(rel_file, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                elif tmp_file_path is not None:
+                    try:
+                        tmp_file_path.unlink()
+                    except OSError:
+                        pass
+            if dir_fd is not None and tmp_dir_name is not None:
+                try:
+                    os.rmdir(tmp_dir_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            elif tmp_dir_path is not None:
+                try:
+                    tmp_dir_path.rmdir()
+                except OSError:
+                    pass
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
 
 
 @contextmanager

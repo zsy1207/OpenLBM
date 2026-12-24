@@ -1085,3 +1085,242 @@ def test_read_grib_rejects_real_missing_sigma_metadata(
 
     with pytest.raises(ValueError, match="missing sigma level metadata"):
         read_grib(grib_path)
+
+
+def test_write_netcdf_replaces_destination_symlink_without_modifying_target(
+    tmp_io_dir: Path,
+) -> None:
+    """write_netcdf must atomically replace a destination symlink without modifying its target."""
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
+    out_path = tmp_io_dir / "out.nc"
+    os.symlink(canary, out_path)
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=4, nlon=8)
+    written = write_netcdf(out_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    assert written == out_path
+    assert canary.read_text(encoding="utf-8") == "OPENLBM_CANARY_KEEP"
+    assert not out_path.is_symlink() and out_path.is_file()
+    data = read_netcdf(out_path)
+    np.testing.assert_allclose(data["fields"]["ps"], fields["ps"])
+    assert {p.name for p in tmp_io_dir.iterdir()} == {canary.name, out_path.name}
+
+
+def test_write_netcdf_replaces_existing_regular_file(tmp_io_dir: Path) -> None:
+    """write_netcdf cleanly overwrites an existing regular file and removes temp artifacts."""
+    out_path = tmp_io_dir / "existing.nc"
+    write_netcdf(out_path, {"ps": np.ones((4, 8), dtype=np.float64)})
+
+    updated = np.full((4, 8), 2.5, dtype=np.float64)
+    written = write_netcdf(out_path, {"ps": updated})
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    data = read_netcdf(out_path)
+    np.testing.assert_allclose(data["fields"]["ps"], updated)
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+def test_write_netcdf_retries_on_temp_dir_collision_with_symlink(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exclusive temp dir creation refuses to follow a colliding symlink and retries."""
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+
+    canary_dir = tmp_io_dir / "canary_dir"
+    canary_dir.mkdir()
+    canary = canary_dir / "output.nc"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+
+    colliding_symlink = tmp_io_dir / ".openlbm-nc-deadbeefcafebabe"
+    os.symlink(canary_dir, colliding_symlink)
+
+    out_path = tmp_io_dir / "out.nc"
+    ps = np.full((4, 8), 101325.0, dtype=np.float64)
+    written = write_netcdf(out_path, {"ps": ps})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert colliding_symlink.is_symlink()
+    assert not out_path.is_symlink() and out_path.is_file()
+    data = read_netcdf(out_path)
+    np.testing.assert_allclose(data["fields"]["ps"], ps)
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary_dir.name,
+        colliding_symlink.name,
+        out_path.name,
+    }
+
+
+def test_write_netcdf_cleans_up_temp_artifacts_on_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_netcdf removes its temp file and private temp dir on mid-write failure."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    real_dataset = netCDF4.Dataset
+
+    class _FailingDataset:
+        def __init__(self, filename: str, *args, **kwargs):
+            self._ds = real_dataset(filename, *args, **kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._ds.close()
+            return False
+
+        def setncattr(self, name: str, value):
+            if name == "boom":
+                raise RuntimeError("simulated NetCDF4 write failure")
+            return self._ds.setncattr(name, value)
+
+        def __getattr__(self, item: str):
+            return getattr(self._ds, item)
+
+    monkeypatch.setattr("openlbm.io.netCDF4.Dataset", _FailingDataset)
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
+    out_path = tmp_io_dir / "out.nc"
+    os.symlink(canary, out_path)
+
+    with pytest.raises(RuntimeError, match="simulated NetCDF4 write failure"):
+        write_netcdf(
+            out_path,
+            {"ps": np.zeros((4, 8), dtype=np.float64)},
+            attrs={"boom": "trigger"},
+        )
+
+    # Symlink and canary must remain untouched and no temp artifacts may remain
+    assert out_path.is_symlink()
+    assert canary.read_text(encoding="utf-8") == "OPENLBM_CANARY_KEEP"
+    assert {p.name for p in tmp_io_dir.iterdir()} == {canary.name, out_path.name}
+
+
+def test_write_netcdf_portable_fallback_without_dir_fd(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Portable path-based fallback preserves symlink replacement, collision retry, and cleanup."""
+    monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    tokens = iter(["deadbeefcafebabe", "0123456789abcdef"])
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: next(tokens))
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
+    out_path = tmp_io_dir / "fallback.nc"
+    os.symlink(canary, out_path)
+    colliding_symlink = tmp_io_dir / ".openlbm-nc-deadbeefcafebabe"
+    os.symlink(canary, colliding_symlink)
+
+    ps = np.full((4, 8), 42.0, dtype=np.float64)
+    written = write_netcdf(out_path, {"ps": ps})
+
+    assert written == out_path
+    assert canary.read_text(encoding="utf-8") == "OPENLBM_CANARY_KEEP"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert colliding_symlink.is_symlink()
+    np.testing.assert_allclose(read_netcdf(out_path)["fields"]["ps"], ps)
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+    # Verify cleanup on error in portable fallback mode
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "fedcba9876543210")
+
+    def _boom_dataset(*_args, **_kwargs):
+        raise RuntimeError("simulated fallback open failure")
+
+    monkeypatch.setattr("openlbm.io.netCDF4.Dataset", _boom_dataset)
+    err_path = tmp_io_dir / "fallback_err.nc"
+    with pytest.raises(RuntimeError, match="simulated fallback open failure"):
+        write_netcdf(err_path, {"ps": ps})
+
+    assert not err_path.exists()
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        colliding_symlink.name,
+    }
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize(
+    ("mask", "expected_mode"),
+    [
+        (0o022, 0o644),
+        (0o002, 0o664),
+        (0o027, 0o640),
+        (0o077, 0o600),
+    ],
+)
+def test_write_netcdf_preserves_umask_permissions(
+    tmp_io_dir: Path,
+    mask: int,
+    expected_mode: int,
+) -> None:
+    """Normal new-file creation in write_netcdf honors the active process umask."""
+    out_path = tmp_io_dir / f"out_{mask:03o}.nc"
+    old_mask = os.umask(mask)
+    try:
+        written = write_netcdf(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows MAX_PATH limits full path length to 260 characters",
+)
+@pytest.mark.parametrize("basename", ["x" * 234 + ".nc", "x" * 252 + ".nc"])
+def test_write_netcdf_long_destination_basename(
+    tmp_io_dir: Path, basename: str
+) -> None:
+    """write_netcdf uses a short bounded sibling temp dir so long basenames succeed."""
+    out_path = tmp_io_dir / basename
+    ps = np.ones((4, 8), dtype=np.float64)
+    written = write_netcdf(out_path, {"ps": ps})
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    np.testing.assert_allclose(read_netcdf(out_path)["fields"]["ps"], ps)
+    assert {p.name for p in tmp_io_dir.iterdir()} == {basename}
+
+
+def test_cli_convert_replaces_netcdf_destination_symlink(tmp_io_dir: Path) -> None:
+    """openlbm convert replaces a pre-existing NetCDF4 destination symlink without touching its target."""
+    from openlbm.cli import main as cli_main
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=4, nlon=8)
+    in_nc = tmp_io_dir / "input.nc"
+    write_netcdf(in_nc, fields, sigma=sigma, lat=lat, lon=lon)
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
+    out_nc = tmp_io_dir / "converted.nc"
+    os.symlink(canary, out_nc)
+
+    rc = cli_main(["convert", str(in_nc), str(out_nc)])
+    assert rc == 0
+    assert canary.read_text(encoding="utf-8") == "OPENLBM_CANARY_KEEP"
+    assert not out_nc.is_symlink() and out_nc.is_file()
+    data = read_netcdf(out_nc)
+    np.testing.assert_allclose(data["fields"]["ps"], fields["ps"])
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        in_nc.name,
+        canary.name,
+        out_nc.name,
+    }
+
