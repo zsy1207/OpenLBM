@@ -83,7 +83,7 @@ target_link_libraries(openlbm
 if(MSVC)
     target_compile_options(openlbm PRIVATE
         /W4
-        /fp:contract
+        /fp:precise
     )
     if(OPENLBM_NATIVE_ARCH)
         message(STATUS "OPENLBM_NATIVE_ARCH is ignored for MSVC; pass explicit /arch:* flags via CMAKE_CXX_FLAGS if desired.")
