@@ -74,6 +74,28 @@ def _saved_truncation(attrs: Any) -> int | None:
     return val if val >= 1 else None
 
 
+def _saved_spectral_truncate(attrs: Any) -> bool | None:
+    """Return a valid saved ``spectral_truncate`` attribute from I/O metadata, or None."""
+    if not isinstance(attrs, Mapping) or "spectral_truncate" not in attrs:
+        return None
+    raw = attrs["spectral_truncate"]
+    if raw is None:
+        return None
+    if isinstance(raw, (bool, np.bool_)):
+        return bool(raw)
+    if isinstance(raw, (int, np.integer)):
+        val = int(raw)
+        return bool(val) if val in (0, 1) else None
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"1", "true", "yes"}:
+            return True
+        if low in {"0", "false", "no"}:
+            return False
+        return None
+    return None
+
+
 @dataclass
 class SolveInfo:
     """Diagnostics returned by steady-state and time-integration solvers."""
@@ -215,6 +237,7 @@ class DryLBM:
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
         self.num_threads = int(num_threads)
         self.allow_aliased_grid = bool(allow_aliased_grid)
+        self.spectral_truncate: bool = True
 
         if self.allow_aliased_grid and (
             self.nlon < 3 * self.truncation + 1 or 2 * self.nlat < 3 * self.truncation + 1
@@ -306,6 +329,7 @@ class DryLBM:
         h = self._require_handle()
         t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
+        self.spectral_truncate = True
 
     def set_basic_state(
         self,
@@ -327,6 +351,7 @@ class DryLBM:
                 h, u_p, v_p, t_p, ps_p, int(bool(spectral_truncate))
             )
         )
+        self.spectral_truncate = bool(spectral_truncate)
 
     def get_basic_state(self) -> dict[str, np.ndarray]:
         h = self._require_handle()
@@ -631,7 +656,7 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: int | None = None,
-        spectral_truncate: bool = True,
+        spectral_truncate: bool | None = None,
         **kwargs: Any,
     ) -> DryLBM:
         fields = data["fields"]
@@ -697,13 +722,21 @@ class DryLBM:
                     return np.ascontiguousarray(arr)
             return None
 
+        if spectral_truncate is None:
+            saved_spectral_truncate = _saved_spectral_truncate(data.get("attrs"))
+            effective_spectral_truncate = (
+                True if saved_spectral_truncate is None else saved_spectral_truncate
+            )
+        else:
+            effective_spectral_truncate = bool(spectral_truncate)
+
         u = _pick("u", "uwind", "uwnd")
         v = _pick("v", "vwind", "vwnd")
         T = _pick("T", "t", "temp", "temperature")
         ps = _pick("ps", "sp", "pres", "surface_pressure")
         if any(x is not None for x in (u, v, T, ps)):
             model.set_basic_state(
-                u=u, v=v, T=T, ps=ps, spectral_truncate=spectral_truncate
+                u=u, v=v, T=T, ps=ps, spectral_truncate=effective_spectral_truncate
             )
         return model
 
@@ -719,8 +752,10 @@ class DryLBM:
 
         If ``truncation`` is omitted, uses the saved ``truncation`` global attribute
         when present, otherwise infers the largest quadratic truncation supported by
-        both ``nlat`` and ``nlon``. Pass ``spectral_truncate=False`` to keep raw
-        basic-state grid values or ``allow_aliased_grid=True`` for sub-quadratic grids.
+        both ``nlat`` and ``nlon``. If ``spectral_truncate`` is omitted (``None``),
+        uses the saved ``spectral_truncate`` attribute when present, otherwise defaults
+        to ``True``. Pass ``spectral_truncate=False`` to keep raw basic-state grid
+        values or ``allow_aliased_grid=True`` for sub-quadratic grids.
         """
         return cls._from_io_dict(read_netcdf(path), truncation=truncation, **kwargs)
 
@@ -753,8 +788,10 @@ class DryLBM:
 
         If ``truncation`` is omitted, uses the saved ``truncation`` dataset attribute
         when present, otherwise infers the largest quadratic truncation supported by
-        both ``nlat`` and ``nlon``. Pass ``spectral_truncate=False`` to keep raw
-        basic-state grid values or ``allow_aliased_grid=True`` for sub-quadratic grids.
+        both ``nlat`` and ``nlon``. If ``spectral_truncate`` is omitted (``None``),
+        uses the saved ``spectral_truncate`` attribute when present, otherwise defaults
+        to ``True``. Pass ``spectral_truncate=False`` to keep raw basic-state grid
+        values or ``allow_aliased_grid=True`` for sub-quadratic grids.
         """
         return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
 
@@ -806,7 +843,11 @@ class DryLBM:
         return {k: v for k, v in src.items() if isinstance(v, np.ndarray)}
 
     def _extract_result_attrs(self, result: Mapping[str, Any] | None) -> dict[str, Any]:
-        meta: dict[str, Any] = {"truncation": self.truncation, "nlev": self.nlev}
+        meta: dict[str, Any] = {
+            "truncation": self.truncation,
+            "nlev": self.nlev,
+            "spectral_truncate": bool(self.spectral_truncate),
+        }
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
             meta.update(

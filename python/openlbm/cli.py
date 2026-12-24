@@ -44,7 +44,7 @@ def _open_model(
     num_threads: int,
     *,
     allow_aliased_grid: bool = False,
-    spectral_truncate: bool = True,
+    spectral_truncate: bool | None = None,
 ) -> DryLBM:
     if basic_state is not None:
         if _is_grib(basic_state):
@@ -114,8 +114,8 @@ def main(argv: list[str] | None = None) -> int:
     p_solve.add_argument(
         "--spectral-truncate",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Spectrally project --basic-state to truncation T (default: enabled; pass --no-spectral-truncate for raw grid values)",
+        default=None,
+        help="Spectrally project --basic-state to truncation T (default: saved attribute or enabled; pass --no-spectral-truncate for raw grid values)",
     )
     p_solve.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 
@@ -143,8 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     p_int.add_argument(
         "--spectral-truncate",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Spectrally project --basic-state to truncation T (default: enabled; pass --no-spectral-truncate for raw grid values)",
+        default=None,
+        help="Spectrally project --basic-state to truncation T (default: saved attribute or enabled; pass --no-spectral-truncate for raw grid values)",
     )
     p_int.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
 

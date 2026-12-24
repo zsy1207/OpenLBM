@@ -579,3 +579,73 @@ def test_from_io_preserves_saved_truncation_and_caps_by_lat_and_lon(tmp_io_dir: 
             assert inferred_lat.nlon == 32
 
 
+def test_from_io_persists_and_restores_spectral_truncate_mode(tmp_io_dir: Path) -> None:
+    """Persist and restore raw vs projected basic-state mode across xarray and NetCDF4."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=3, nlev=2) as orig:
+        lam = np.deg2rad(orig.lon)
+        T_raw = np.broadcast_to(
+            (280.0 + 5.0 * np.cos(5.0 * lam))[None, None, :],
+            (orig.nlev, orig.nlat, orig.nlon),
+        ).copy()
+
+        # Set raw field with spectral_truncate=False (m=5 > T=3 would otherwise be removed)
+        orig.set_basic_state(T=T_raw, spectral_truncate=False)
+        assert orig.spectral_truncate is False
+        np.testing.assert_allclose(orig.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12)
+
+        # xarray round-trip with default arguments preserves raw mode and exact 5 K wave
+        ds_raw = orig.to_xarray()
+        assert ds_raw.attrs["spectral_truncate"] is False
+        with DryLBM.from_xarray(ds_raw) as reloaded_xr:
+            assert reloaded_xr.spectral_truncate is False
+            np.testing.assert_allclose(
+                reloaded_xr.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12
+            )
+
+        # Explicit spectral_truncate=True overrides saved raw mode and projects m=5 away
+        with DryLBM.from_xarray(ds_raw, spectral_truncate=True) as forced_proj_xr:
+            assert forced_proj_xr.spectral_truncate is True
+            np.testing.assert_allclose(
+                forced_proj_xr.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
+            )
+
+        # NetCDF4 round-trip with default arguments preserves raw mode and exact 5 K wave
+        nc_raw = tmp_io_dir / "t3l2_raw.nc"
+        orig.to_netcdf(nc_raw)
+        with DryLBM.from_netcdf(nc_raw) as reloaded_nc:
+            assert reloaded_nc.spectral_truncate is False
+            np.testing.assert_allclose(
+                reloaded_nc.get_basic_state()["T"], T_raw, rtol=1e-12, atol=1e-12
+            )
+
+        # Explicit spectral_truncate=True overrides saved NetCDF raw mode
+        with DryLBM.from_netcdf(nc_raw, spectral_truncate=True) as forced_proj_nc:
+            assert forced_proj_nc.spectral_truncate is True
+            np.testing.assert_allclose(
+                forced_proj_nc.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
+            )
+
+        # Stripping spectral_truncate metadata falls back to default projected mode (True)
+        ds_no_mode = ds_raw.copy()
+        ds_no_mode.attrs.pop("spectral_truncate", None)
+        with DryLBM.from_xarray(ds_no_mode) as default_proj:
+            assert default_proj.spectral_truncate is True
+            np.testing.assert_allclose(
+                default_proj.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
+            )
+
+        # Projected mode is also persisted and restored
+        orig.set_basic_state(T=T_raw, spectral_truncate=True)
+        assert orig.spectral_truncate is True
+        ds_proj = orig.to_xarray()
+        assert ds_proj.attrs["spectral_truncate"] is True
+        with DryLBM.from_xarray(ds_proj) as reloaded_proj:
+            assert reloaded_proj.spectral_truncate is True
+            np.testing.assert_allclose(
+                reloaded_proj.get_basic_state()["T"], 280.0, rtol=1e-12, atol=1e-12
+            )
+
+
+

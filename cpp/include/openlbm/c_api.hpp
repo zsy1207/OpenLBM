@@ -148,8 +148,10 @@ int openlbm_set_basic_state_rest(
 
 /**
  * Set a general 3D (or zonal-mean) basic state on the Gaussian grid.
- * Spectrally truncates (u, v, T, pi) to truncation T by default so that
- * flux-form advection satisfies D_b == div(v_b) without spurious heating.
+ * Preserves raw grid-space arrays for backward compatibility with existing
+ * C ABI callers (equivalent to openlbm_set_basic_state_grid_ex(..., 0)).
+ * For spectrally consistent basic-state projection onto truncation T, use
+ * openlbm_set_basic_state_grid_ex(..., 1).
  * All arrays are C-contiguous float64:
  * - u[nlev, nlat, nlon]  [m s^-1] (NULL = 0)
  * - v[nlev, nlat, nlon]  [m s^-1] (NULL = 0)

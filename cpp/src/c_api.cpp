@@ -502,7 +502,7 @@ int openlbm_set_basic_state_grid(
     const double* T,
     const double* ps
 ) {
-    return openlbm_set_basic_state_grid_ex(h, u, v, T, ps, 1);
+    return openlbm_set_basic_state_grid_ex(h, u, v, T, ps, 0);
 }
 
 int openlbm_get_basic_state_grid(
