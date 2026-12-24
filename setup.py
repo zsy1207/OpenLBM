@@ -102,7 +102,11 @@ class BuildOpenLBMExt(build_ext):
             native_build_dir = build_temp.resolve() / f"openlbm-native-{build_key}"
             if self.force and native_build_dir.exists():
                 shutil.rmtree(native_build_dir)
-            make_cmd.append(f"BUILD_DIR={native_build_dir}")
+            try:
+                make_build_dir = str(native_build_dir.relative_to(project_root))
+            except ValueError:
+                make_build_dir = str(native_build_dir)
+            make_cmd.append(f"BUILD_DIR={make_build_dir}")
 
         result = subprocess.run(
             make_cmd,
@@ -112,7 +116,7 @@ class BuildOpenLBMExt(build_ext):
         )
         if result.returncode != 0:
             raise RuntimeError(
-                f"Failed to build libopenlbm.so via {' '.join(make_cmd)!r} "
+                f"Failed to build libopenlbm.so via {shlex.join(make_cmd)!r} "
                 f"(exit code {result.returncode}). Ensure GNU Make and a C++20 compiler with "
                 "OpenMP support (e.g. g++) are available, and inspect the compiler output above."
             )

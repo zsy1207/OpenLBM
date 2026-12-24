@@ -303,6 +303,88 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
     assert conv_nc.exists() and conv_nc.stat().st_size > 0
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected_error"),
+    [
+        ({"truncation": 0, "nlev": 5}, "truncation must be >= 1"),
+        ({"truncation": 4, "nlev": 5, "nlat": 15}, "nlat must be even and >= T + 1"),
+        ({"truncation": 4, "nlev": 5, "nlon": 30}, "nlon must be a power of 2 and >= 2*T + 2"),
+        (
+            {"truncation": 4, "nlev": 2, "sigma": np.array([0.0, 1.0])},
+            "all sigma levels must be strictly in (0, 1)",
+        ),
+        (
+            {"truncation": 4, "nlev": 3, "sigma": np.array([0.9, 0.5, 0.7])},
+            "sigma levels must be strictly monotonic",
+        ),
+    ],
+)
+def test_drylbm_creation_error_propagation(kwargs: dict, expected_error: str) -> None:
+    import re
+
+    with pytest.raises(RuntimeError, match=re.escape(expected_error)):
+        DryLBM(**kwargs)
+
+
+def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+
+    # Trigger a creation error and verify thread-local buffer holds the message
+    with pytest.raises(RuntimeError, match="truncation must be >= 1"):
+        DryLBM(truncation=0, nlev=5)
+    assert lib.openlbm_last_error(None) == b"truncation must be >= 1"
+
+    # A subsequent valid DryLBM creation must clear the thread-local error buffer
+    with DryLBM(truncation=4, nlev=5):
+        pass
+    assert lib.openlbm_last_error(None) == b"null handle"
+
+    # Passing NULL config to openlbm_create must record "null config"
+    assert not lib.openlbm_create(None)
+    assert lib.openlbm_last_error(None) == b"null config"
+
+    # Clean up thread-local error state with a valid creation
+    with DryLBM(truncation=4, nlev=5):
+        pass
+    assert lib.openlbm_last_error(None) == b"null handle"
+
+
+def test_creation_error_thread_local_isolation() -> None:
+    import threading
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+    barrier = threading.Barrier(2, timeout=5.0)
+    results: dict[str, bytes] = {}
+    errors: dict[str, BaseException] = {}
+
+    def worker(name: str, kwargs: dict) -> None:
+        try:
+            with pytest.raises(RuntimeError):
+                DryLBM(**kwargs)
+            barrier.wait()
+            results[name] = lib.openlbm_last_error(None)
+            with DryLBM(truncation=4, nlev=5):
+                pass
+        except BaseException as exc:
+            errors[name] = exc
+            barrier.abort()
+
+    t1 = threading.Thread(target=worker, args=("t1", {"truncation": 0, "nlev": 5}))
+    t2 = threading.Thread(target=worker, args=("t2", {"truncation": 4, "nlev": 5, "nlat": 15}))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
+    assert not errors, f"worker thread failed: {errors}"
+    assert results["t1"] == b"truncation must be >= 1"
+    assert results["t2"] == b"nlat must be even and >= T + 1"
+
+
 def test_non_editable_install_bundles_library(tmp_path) -> None:
     """Verify `pip install --no-deps --target` bundles libopenlbm.so and works without OPENLBM_LIB."""
     import importlib.util
@@ -506,4 +588,158 @@ def test_wheel_build_isolates_native_dir_and_honors_arch_flags(tmp_path) -> None
         "Expected wheel built with overridden ARCH_FLAGS to contain a freshly recompiled binary"
     )
     assert local_lib.stat().st_mtime_ns == local_mtime_ns
+
+
+def test_space_containing_build_paths_and_sdist_wheel(tmp_path) -> None:
+    """Verify Makefile BUILD_DIR with spaces, space-containing checkout paths, and sdist-to-wheel builds."""
+    import importlib.util
+    import shutil
+    import subprocess
+    import sys
+    import tarfile
+    import zipfile
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    spaced_checkout = tmp_path / "openlbm space checkout"
+    spaced_checkout.mkdir()
+
+    for filename in ("Makefile", "setup.py", "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE"):
+        shutil.copy2(repo_root / filename, spaced_checkout / filename)
+    for dirname in ("cpp", "python"):
+        shutil.copytree(
+            repo_root / dirname,
+            spaced_checkout / dirname,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.o", "*.so"),
+        )
+
+    # 1. Verify `make -n`, `make`, and `make clean` with an external space-containing BUILD_DIR.
+    spaced_build_dir = tmp_path / "openlbm build probe"
+    dry_run = subprocess.run(
+        ["make", "-n", f"BUILD_DIR={spaced_build_dir}"],
+        cwd=str(spaced_checkout),
+        capture_output=True,
+        text=True,
+    )
+    assert dry_run.returncode == 0, (
+        f"make -n with space BUILD_DIR failed:\nSTDOUT:\n{dry_run.stdout}\nSTDERR:\n{dry_run.stderr}"
+    )
+
+    make_run = subprocess.run(
+        ["make", f"BUILD_DIR={spaced_build_dir}"],
+        cwd=str(spaced_checkout),
+        capture_output=True,
+        text=True,
+    )
+    assert make_run.returncode == 0, (
+        f"make with space BUILD_DIR failed:\nSTDOUT:\n{make_run.stdout}\nSTDERR:\n{make_run.stderr}"
+    )
+    assert (spaced_build_dir / "libopenlbm.so").is_file()
+
+    clean_run = subprocess.run(
+        ["make", "clean", f"BUILD_DIR={spaced_build_dir}"],
+        cwd=str(spaced_checkout),
+        capture_output=True,
+        text=True,
+    )
+    assert clean_run.returncode == 0, (
+        f"make clean with space BUILD_DIR failed:\nSTDOUT:\n{clean_run.stdout}\nSTDERR:\n{clean_run.stderr}"
+    )
+    assert not spaced_build_dir.exists()
+
+    # 2. Verify wheel build directly from a checkout path containing spaces (and with space-containing --build-temp).
+    wheel_outdir = tmp_path / "wheel out dir"
+    wheel_outdir.mkdir()
+    wheel_cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "wheel",
+        "--no-deps",
+        "-w",
+        str(wheel_outdir),
+        str(spaced_checkout),
+    ]
+    if importlib.util.find_spec("setuptools") is not None:
+        wheel_cmd.insert(4, "--no-build-isolation")
+    wheel_proc = subprocess.run(
+        wheel_cmd,
+        cwd=str(spaced_checkout),
+        capture_output=True,
+        text=True,
+    )
+    assert wheel_proc.returncode == 0, (
+        f"Wheel build from space-containing checkout failed:\nSTDOUT:\n{wheel_proc.stdout}\nSTDERR:\n{wheel_proc.stderr}"
+    )
+    spaced_wheels = list(wheel_outdir.glob("openlbm-*.whl"))
+    assert len(spaced_wheels) == 1
+    with zipfile.ZipFile(spaced_wheels[0]) as zf:
+        assert "openlbm/libopenlbm.so" in zf.namelist()
+
+    # 3. Verify building an sdist and then building a wheel from that sdist.
+    sdist_outdir = tmp_path / "sdist out dir"
+    sdist_outdir.mkdir()
+    if importlib.util.find_spec("build") is not None:
+        sdist_cmd = [
+            sys.executable,
+            "-m",
+            "build",
+            "--sdist",
+            "--no-isolation",
+            "--outdir",
+            str(sdist_outdir),
+            str(spaced_checkout),
+        ]
+    else:
+        sdist_cmd = [
+            sys.executable,
+            "setup.py",
+            "sdist",
+            "--dist-dir",
+            str(sdist_outdir),
+        ]
+    sdist_proc = subprocess.run(
+        sdist_cmd,
+        cwd=str(spaced_checkout),
+        capture_output=True,
+        text=True,
+    )
+    assert sdist_proc.returncode == 0, (
+        f"sdist build failed:\nSTDOUT:\n{sdist_proc.stdout}\nSTDERR:\n{sdist_proc.stderr}"
+    )
+    sdists = list(sdist_outdir.glob("openlbm-*.tar.gz"))
+    assert len(sdists) == 1
+    with tarfile.open(sdists[0], "r:gz") as tf:
+        names = tf.getnames()
+        assert any(n.endswith("/Makefile") for n in names)
+        assert any(n.endswith("/cpp/src/c_api.cpp") for n in names)
+        assert not any(n.endswith((".so", ".o")) for n in names)
+
+    sdist_wheel_outdir = tmp_path / "sdist wheel out"
+    sdist_wheel_outdir.mkdir()
+    sdist_wheel_cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "wheel",
+        "--no-deps",
+        "-w",
+        str(sdist_wheel_outdir),
+        str(sdists[0]),
+    ]
+    if importlib.util.find_spec("setuptools") is not None:
+        sdist_wheel_cmd.insert(4, "--no-build-isolation")
+    sdist_wheel_proc = subprocess.run(
+        sdist_wheel_cmd,
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert sdist_wheel_proc.returncode == 0, (
+        f"Wheel build from sdist failed:\nSTDOUT:\n{sdist_wheel_proc.stdout}\nSTDERR:\n{sdist_wheel_proc.stderr}"
+    )
+    sdist_wheels = list(sdist_wheel_outdir.glob("openlbm-*.whl"))
+    assert len(sdist_wheels) == 1
+    with zipfile.ZipFile(sdist_wheels[0]) as zf:
+        assert "openlbm/libopenlbm.so" in zf.namelist()
 
