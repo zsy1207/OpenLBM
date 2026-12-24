@@ -20,7 +20,7 @@ void solve_gmres(
     double tol,
     int max_iter,
     int restart,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info
 );
 
 /**
@@ -33,7 +33,7 @@ void solve_bicgstab(
     double* x_spec,
     double tol,
     int max_iter,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info
 );
 
 /**
@@ -49,7 +49,7 @@ void integrate_time(
     int nsteps,
     int scheme,
     double* x_out_spec,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info
 );
 
 }  // namespace openlbm

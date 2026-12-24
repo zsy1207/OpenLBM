@@ -24,6 +24,9 @@ struct OpenLBMHandle {
     openlbm::BasicState bs;
     std::unique_ptr<openlbm::LinearOperator> op;
     mutable std::string last_error;
+    mutable OpenLBMSolveInfoEx last_solve_info{
+        sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0
+    };
 };
 
 namespace {
@@ -52,6 +55,16 @@ int set_err(const OpenLBMHandle* h, const std::string& msg) {
 
 void clear_err(const OpenLBMHandle* h) {
     if (h) h->last_error.clear();
+}
+
+void copy_solve_info_v1(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfo* dst) noexcept {
+    if (!dst) return;
+    dst->converged = src.converged;
+    dst->iterations = src.iterations;
+    dst->matvecs = src.matvecs;
+    dst->rel_residual = src.rel_residual;
+    dst->abs_residual = src.abs_residual;
+    dst->elapsed_sec = src.elapsed_sec;
 }
 
 void compute_basic_state_diagnostics(OpenLBMHandle* h) {
@@ -614,11 +627,17 @@ int openlbm_solve_steady_spec(
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
     clear_err(h);
     try {
+        OpenLBMSolveInfoEx full_info{
+            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0
+        };
+        h->last_solve_info = full_info;
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab(h->grid, *h->op, f_spec, x_spec, tol, max_iter, info);
+            openlbm::solve_bicgstab(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info);
         } else {
-            openlbm::solve_gmres(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, info);
+            openlbm::solve_gmres(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, &full_info);
         }
+        h->last_solve_info = full_info;
+        copy_solve_info_v1(full_info, info);
         return 0;
     } catch (const std::exception& e) {
         return set_err(h, e.what());
@@ -668,7 +687,13 @@ int openlbm_integrate_spec(
     if (!h || !x_out_spec) return set_err(h, "null pointer");
     clear_err(h);
     try {
-        openlbm::integrate_time(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec, info);
+        OpenLBMSolveInfoEx full_info{
+            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0
+        };
+        h->last_solve_info = full_info;
+        openlbm::integrate_time(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec, &full_info);
+        h->last_solve_info = full_info;
+        copy_solve_info_v1(full_info, info);
         return 0;
     } catch (const std::exception& e) {
         return set_err(h, e.what());
@@ -702,6 +727,25 @@ int openlbm_integrate_grid(
     rc = openlbm_integrate_spec(h, nullptr, f_spec.data(), dt, nsteps, scheme, x_spec.data(), info);
     if (rc != 0) return rc;
     return openlbm_state_spec_to_grid(h, x_spec.data(), out_u, out_v, out_vor, out_div, out_T, out_ps);
+}
+
+int openlbm_get_last_solve_info(const OpenLBMHandle* h, OpenLBMSolveInfoEx* info_ex) {
+    if (!h || !info_ex) return set_err(h, "null pointer");
+    clear_err(h);
+    const std::size_t caller_size = info_ex->struct_size;
+    if (caller_size < sizeof(std::size_t)) {
+        return set_err(
+            h, "openlbm_get_last_solve_info: info_ex->struct_size must be >= sizeof(size_t)"
+        );
+    }
+    OpenLBMSolveInfoEx tmp = h->last_solve_info;
+    const std::size_t copy_size = std::min(caller_size, sizeof(OpenLBMSolveInfoEx));
+    tmp.struct_size = copy_size;
+    if (caller_size > sizeof(OpenLBMSolveInfoEx)) {
+        std::memset(info_ex, 0, caller_size);
+    }
+    std::memcpy(info_ex, &tmp, copy_size);
+    return 0;
 }
 
 }  // extern "C"

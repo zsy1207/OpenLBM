@@ -49,9 +49,23 @@ class OpenLBMConfig(ctypes.Structure):
 
 
 class OpenLBMSolveInfo(ctypes.Structure):
-    """C ABI mirror of ``struct OpenLBMSolveInfo`` in ``c_api.hpp``."""
+    """C ABI mirror of ``struct OpenLBMSolveInfo`` (v0.1 ABI) in ``c_api.hpp``."""
 
     _fields_ = [
+        ("converged", ctypes.c_int),
+        ("iterations", ctypes.c_int),
+        ("matvecs", ctypes.c_int),
+        ("rel_residual", ctypes.c_double),
+        ("abs_residual", ctypes.c_double),
+        ("elapsed_sec", ctypes.c_double),
+    ]
+
+
+class OpenLBMSolveInfoEx(ctypes.Structure):
+    """C ABI mirror of sized ``struct OpenLBMSolveInfoEx`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
         ("converged", ctypes.c_int),
         ("iterations", ctypes.c_int),
         ("matvecs", ctypes.c_int),
@@ -124,6 +138,7 @@ class OpenLBMLib:
         c_cp = ctypes.c_char_p
         cfg_p = ctypes.POINTER(OpenLBMConfig)
         info_p = ctypes.POINTER(OpenLBMSolveInfo)
+        info_ex_p = ctypes.POINTER(OpenLBMSolveInfoEx)
 
         # Lifecycle & metadata
         lib.openlbm_default_config.argtypes = [cfg_p, c_i, c_i]
@@ -221,6 +236,9 @@ class OpenLBMLib:
             info_p,
         ]
         lib.openlbm_integrate_grid.restype = c_i
+
+        lib.openlbm_get_last_solve_info.argtypes = [c_vp, info_ex_p]
+        lib.openlbm_get_last_solve_info.restype = c_i
 
 
 _LIB_SINGLETON: OpenLBMLib | None = None

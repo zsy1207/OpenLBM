@@ -178,7 +178,7 @@ void solve_gmres(
     double tol,
     int max_iter,
     int restart,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
@@ -204,6 +204,7 @@ void solve_gmres(
 
     if (b_norm == 0.0) {
         if (info) {
+            info->struct_size = sizeof(OpenLBMSolveInfoEx);
             info->converged = 1;
             info->iterations = 0;
             info->matvecs = 0;
@@ -484,6 +485,7 @@ void solve_gmres(
 
     const auto t1 = std::chrono::steady_clock::now();
     if (info) {
+        info->struct_size = sizeof(OpenLBMSolveInfoEx);
         info->converged = phys_converged;
         info->iterations = total_iter;
         info->matvecs = matvecs;
@@ -503,7 +505,7 @@ void solve_bicgstab(
     double* x_spec,
     double tol,
     int max_iter,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
@@ -525,6 +527,7 @@ void solve_bicgstab(
 
     if (b_norm == 0.0) {
         if (info) {
+            info->struct_size = sizeof(OpenLBMSolveInfoEx);
             info->converged = 1;
             info->iterations = 0;
             info->matvecs = 0;
@@ -648,6 +651,7 @@ void solve_bicgstab(
 
     const auto t1 = std::chrono::steady_clock::now();
     if (info) {
+        info->struct_size = sizeof(OpenLBMSolveInfoEx);
         info->converged = phys_converged;
         info->iterations = iter;
         info->matvecs = matvecs;
@@ -669,7 +673,7 @@ void integrate_time(
     int nsteps,
     int scheme,
     double* x_out_spec,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info
 ) {
     if (!std::isfinite(dt) || dt <= 0.0 || nsteps < 0) {
         throw std::invalid_argument("integrate_time: dt must be finite and > 0, and nsteps >= 0");
@@ -766,6 +770,7 @@ void integrate_time(
                 }
             }
         }
+        info->struct_size = sizeof(OpenLBMSolveInfoEx);
         info->converged = all_finite ? 1 : 0;
         info->iterations = nsteps;
         info->matvecs = matvecs;

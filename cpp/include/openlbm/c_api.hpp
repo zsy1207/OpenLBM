@@ -56,8 +56,23 @@ typedef struct OpenLBMConfig {
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
 } OpenLBMConfig;
 
-/** Diagnostic summary returned by steady and time-integration solvers. */
+/** Diagnostic summary returned by steady and time-integration solvers (v0.1 ABI). */
 typedef struct OpenLBMSolveInfo {
+    int converged;               /* 1 if physical ||L(x) + f||_2 / ||f||_2 <= tol (or time integration completed cleanly), 0 otherwise */
+    int iterations;              /* Krylov iterations or time steps executed */
+    int matvecs;                 /* Number of linear operator L(x) evaluations */
+    double rel_residual;         /* Physical relative residual ||L(x) + f||_2 / ||f||_2 */
+    double abs_residual;         /* Physical absolute residual ||L(x) + f||_2 */
+    double elapsed_sec;          /* Wall-clock duration [s] */
+} OpenLBMSolveInfo;
+
+/**
+ * Extended diagnostic summary returned by openlbm_get_last_solve_info().
+ * Callers MUST initialize struct_size = sizeof(OpenLBMSolveInfoEx) before calling
+ * so future library versions can append fields safely without breaking ABI compatibility.
+ */
+typedef struct OpenLBMSolveInfoEx {
+    size_t struct_size;          /* Caller MUST set to sizeof(OpenLBMSolveInfoEx) before calling */
     int converged;               /* 1 if physical ||L(x) + f||_2 / ||f||_2 <= tol (or time integration completed cleanly), 0 otherwise */
     int iterations;              /* Krylov iterations or time steps executed */
     int matvecs;                 /* Number of linear operator L(x) evaluations */
@@ -67,7 +82,7 @@ typedef struct OpenLBMSolveInfo {
     int pinned_converged;        /* 1 if gauge-pinned ||L_pinned(x) + f||_2 / ||f||_2 <= tol (equals converged when unpinned or time-integrated), 0 otherwise */
     double pinned_rel_residual;  /* Gauge-pinned relative residual ||L_pinned(x) + f||_2 / ||f||_2 */
     double pinned_abs_residual;  /* Gauge-pinned absolute residual ||L_pinned(x) + f||_2 */
-} OpenLBMSolveInfo;
+} OpenLBMSolveInfoEx;
 
 /* -------------------------------------------------------------------------
  * Lifecycle and metadata
@@ -276,14 +291,15 @@ int openlbm_apply_operator(
  * iteration nonsingular, then evaluates both the physical residual ||L(x) + f||_2 and the
  * gauge-pinned residual ||L_pinned(x) + f||_2. info->converged is 1 only when the physical
  * relative residual meets tol; incompatible forcing (e.g. a net mass source with no physical
- * steady solution) is distinguished by converged == 0 while pinned_converged == 1.
+ * steady solution) is distinguished by converged == 0 while pinned_converged == 1
+ * (queryable via openlbm_get_last_solve_info()).
  * - f_spec[state_size]: forcing tendency vector.
  * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
  * - tol: relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
  * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
- * - info: optional diagnostic output struct (may be NULL).
+ * - info: optional v0.1 diagnostic output struct (may be NULL).
  */
 int openlbm_solve_steady_spec(
     const OpenLBMHandle* handle,
@@ -366,6 +382,23 @@ int openlbm_integrate_grid(
     double* out_T,
     double* out_ps,
     OpenLBMSolveInfo* info
+);
+
+/**
+ * Copy extended diagnostics from the most recent steady solve or time integration
+ * on this handle into info_ex.
+ * - Caller MUST initialize info_ex->struct_size = sizeof(OpenLBMSolveInfoEx)
+ *   before calling.
+ * - At most min(info_ex->struct_size, sizeof(OpenLBMSolveInfoEx)) bytes are
+ *   copied; if info_ex->struct_size exceeds sizeof(OpenLBMSolveInfoEx), trailing
+ *   bytes are zero-filled and info_ex->struct_size is updated to the number of
+ *   bytes populated by this library.
+ * - Returns 0 on success, -1 if handle or info_ex is NULL or
+ *   info_ex->struct_size < sizeof(size_t).
+ */
+int openlbm_get_last_solve_info(
+    const OpenLBMHandle* handle,
+    OpenLBMSolveInfoEx* info_ex
 );
 
 #ifdef __cplusplus

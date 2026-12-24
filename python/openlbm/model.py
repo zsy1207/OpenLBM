@@ -11,7 +11,15 @@ from typing import Any
 
 import numpy as np
 
-from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
+from .core import (
+    OpenLBMConfig,
+    OpenLBMLib,
+    OpenLBMSolveInfo,
+    OpenLBMSolveInfoEx,
+    SolverType,
+    TimeScheme,
+    get_lib,
+)
 from .io import (
     from_xarray as _from_xarray,
     read_grib,
@@ -83,6 +91,20 @@ class SolveInfo:
 
     @classmethod
     def from_c(cls, c_info: OpenLBMSolveInfo) -> SolveInfo:
+        return cls(
+            converged=bool(c_info.converged),
+            iterations=int(c_info.iterations),
+            matvecs=int(c_info.matvecs),
+            rel_residual=float(c_info.rel_residual),
+            abs_residual=float(c_info.abs_residual),
+            elapsed_sec=float(c_info.elapsed_sec),
+            pinned_converged=bool(c_info.converged),
+            pinned_rel_residual=float(c_info.rel_residual),
+            pinned_abs_residual=float(c_info.abs_residual),
+        )
+
+    @classmethod
+    def from_c_ex(cls, c_info: OpenLBMSolveInfoEx) -> SolveInfo:
         return cls(
             converged=bool(c_info.converged),
             iterations=int(c_info.iterations),
@@ -440,6 +462,11 @@ class DryLBM:
         self._check(self._lib.openlbm_apply_operator(h, xp, y.ctypes.data_as(_DOUBLE_P)))
         return y
 
+    def _get_last_solve_info(self, h: int) -> SolveInfo:
+        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        self._check(self._lib.openlbm_get_last_solve_info(h, ctypes.byref(c_info_ex)))
+        return SolveInfo.from_c_ex(c_info_ex)
+
     def solve_steady_spec(
         self,
         f_spec: np.ndarray,
@@ -471,7 +498,7 @@ class DryLBM:
                 ctypes.byref(c_info),
             )
         )
-        return x, SolveInfo.from_c(c_info)
+        return x, self._get_last_solve_info(h)
 
     def solve_steady(
         self,
@@ -531,7 +558,7 @@ class DryLBM:
             "div": div,
             "T": T,
             "ps": ps,
-            "info": SolveInfo.from_c(c_info),
+            "info": self._get_last_solve_info(h),
         }
 
     def integrate_spec(
@@ -555,7 +582,7 @@ class DryLBM:
                 x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info),
             )
         )
-        return x_out, SolveInfo.from_c(c_info)
+        return x_out, self._get_last_solve_info(h)
 
     def integrate(
         self,
@@ -608,7 +635,7 @@ class DryLBM:
             "div": div,
             "T": T,
             "ps": ps,
-            "info": SolveInfo.from_c(c_info),
+            "info": self._get_last_solve_info(h),
         }
 
     # ------------------------------------------------------------------
