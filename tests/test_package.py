@@ -745,3 +745,117 @@ sys.exit(0)
     assert "bad_alloc" in proc.stdout
 
 
+@pytest.mark.parametrize("headroom_mib", [1, 4, 8])
+def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
+    """After a caught setup OOM, the handle must remain valid and safe to reuse.
+
+    Reproduces T42L20 with num_threads=2, warm model, non-rest set_basic_state
+    under RLIMIT_AS (+1/+4/+8 MiB), catching RuntimeError, restoring RLIMIT_AS,
+    then verifying prior state preservation, apply_operator, solve_steady_spec,
+    and subsequent successful reinitialization on the same handle.
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    try:
+        import resource
+    except ImportError:
+        pytest.skip("resource module not available on this platform")
+
+    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_python
+    )
+
+    script = f"""
+import resource
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
+    zeros = np.zeros(model.state_size, dtype=np.float64)
+    _ = model.apply_operator(zeros)
+
+    probe = np.zeros(model.state_size, dtype=np.float64)
+    probe[0] = 1e-4
+    probe[model.nlev * model.nmodes + 1] = 1e-6
+    y_before = model.apply_operator(probe).copy()
+    bs_before = {{k: v.copy() for k, v in model.get_basic_state().items()}}
+
+    u = np.full((model.nlev, model.nlat, model.nlon), 10.0, dtype=np.float64)
+    v = np.zeros_like(u)
+    T = np.full_like(u, 250.0)
+    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_now + {headroom_mib} * 1024 * 1024
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+    caught = False
+    try:
+        model.set_basic_state(u=u, v=v, T=T, ps=ps)
+    except RuntimeError as exc:
+        caught = True
+        print(f"CAUGHT_RUNTIME_ERROR: {{exc}}", flush=True)
+    assert caught, "Expected RuntimeError under tight RLIMIT_AS"
+
+    # Restore RLIMIT_AS and reuse the same handle
+    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+    bs_after = model.get_basic_state()
+    for key in ("u", "v", "T", "ps"):
+        assert np.array_equal(bs_after[key], bs_before[key]), f"basic state {{key}} was mutated on OOM"
+
+    y_zero = model.apply_operator(zeros)
+    assert np.all(np.isfinite(y_zero)) and np.all(y_zero == 0.0)
+
+    y_after = model.apply_operator(probe)
+    assert np.array_equal(y_after, y_before), "operator output changed after failed setup"
+
+    f_spec = np.zeros(model.state_size, dtype=np.float64)
+    f_spec[0] = 1e-5
+    x_spec, info = model.solve_steady_spec(f_spec, max_iter=1)
+    assert np.all(np.isfinite(x_spec)), "solve_steady_spec returned non-finite values"
+
+    # Subsequent setup with restored memory must also succeed cleanly
+    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+    assert np.allclose(model.get_basic_state()["u"], u)
+    x_spec2, info2 = model.solve_steady_spec(f_spec, max_iter=1)
+    assert np.all(np.isfinite(x_spec2)), "solve_steady_spec after re-setup returned non-finite values"
+    print("REUSE_OK", flush=True)
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse, "
+        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "CAUGHT_RUNTIME_ERROR:" in proc.stdout
+    assert "REUSE_OK" in proc.stdout
+
+
+

@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #ifdef _OPENMP
@@ -185,13 +186,53 @@ LinearOperator::LinearOperator(
     }
 }
 
+void LinearOperator::swap_state(LinearOperator& other) noexcept {
+    std::swap(bs_, other.bs_);
+    C_gw_.swap(other.C_gw_);
+    gw_mat_.swap(other.gw_mat_);
+    std::swap(cached_alpha_, other.cached_alpha_);
+    imex_lu_.swap(other.imex_lu_);
+    imex_piv_.swap(other.imex_piv_);
+    btd_lu_.swap(other.btd_lu_);
+    btd_piv_.swap(other.btd_piv_);
+    btd_sub_.swap(other.btd_sub_);
+    btd_sup_.swap(other.btd_sup_);
+    std::swap(use_zonal_adv_precond_, other.use_zonal_adv_precond_);
+    zonal_mat_offset_.swap(other.zonal_mat_offset_);
+    zonal_piv_offset_.swap(other.zonal_piv_offset_);
+    Lvor_lu_.swap(other.Lvor_lu_);
+    Lvor_piv_.swap(other.Lvor_piv_);
+    LT_lu_.swap(other.LT_lu_);
+    LT_piv_.swap(other.LT_piv_);
+    CTv_im_.swap(other.CTv_im_);
+    schur_mat_offset_.swap(other.schur_mat_offset_);
+    schur_piv_offset_.swap(other.schur_piv_offset_);
+    schur_lu_.swap(other.schur_lu_);
+    schur_piv_.swap(other.schur_piv_);
+    std::swap(ws_, other.ws_);
+}
+
 void LinearOperator::set_basic_state(const BasicState& bs) {
+    if (bs_ != nullptr) {
+        LinearOperator candidate(grid_, spec_, cfg_);
+        candidate.set_basic_state(bs);
+        swap_state(candidate);
+        return;
+    }
+
     bs_ = &bs;
-    cached_alpha_ = -1.0;
-    build_gw_matrices();
-    build_coriolis_preconditioner();
-    if (!bs_->is_rest) {
-        ensure_apply_workspace(omp_num_slots());
+    try {
+        cached_alpha_ = -1.0;
+        build_gw_matrices();
+        build_coriolis_preconditioner();
+        if (!bs_->is_rest) {
+            ensure_apply_workspace(omp_num_slots());
+        }
+    } catch (...) {
+        bs_ = nullptr;
+        cached_alpha_ = -1.0;
+        use_zonal_adv_precond_ = false;
+        throw;
     }
 }
 
@@ -202,33 +243,48 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
         const std::size_t n2d = static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
         const std::size_t n3d = K * n2d;
         const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
+        const std::size_t nt = static_cast<std::size_t>(nthreads);
+        const std::size_t tile_k = K * static_cast<std::size_t>(kApplyTile);
+        const std::size_t tile_kp1 = (K + 1) * static_cast<std::size_t>(kApplyTile);
 
-        ws_.u_p.assign(n3d, 0.0);
-        ws_.v_p.assign(n3d, 0.0);
-        ws_.vor_p.assign(n3d, 0.0);
-        ws_.div_p.assign(n3d, 0.0);
-        ws_.T_p.assign(n3d, 0.0);
-        ws_.dpi_p_dx.assign(n2d, 0.0);
-        ws_.dpi_p_dy.assign(n2d, 0.0);
-        ws_.Fu.assign(n3d, 0.0);
-        ws_.Fv.assign(n3d, 0.0);
-        ws_.KE_p.assign(n3d, 0.0);
-        ws_.T_flux_x.assign(n3d, 0.0);
-        ws_.T_flux_y.assign(n3d, 0.0);
-        ws_.T_src.assign(n3d, 0.0);
-        ws_.dpi_dt_grid.assign(n2d, 0.0);
-        ws_.ke_spec.assign(K * nm, 0.0);
-        ws_.t_div_spec.assign(K * nm, 0.0);
-        ws_.allocated = true;
+        ApplyWorkspace next;
+        next.u_p.assign(n3d, 0.0);
+        next.v_p.assign(n3d, 0.0);
+        next.vor_p.assign(n3d, 0.0);
+        next.div_p.assign(n3d, 0.0);
+        next.T_p.assign(n3d, 0.0);
+        next.dpi_p_dx.assign(n2d, 0.0);
+        next.dpi_p_dy.assign(n2d, 0.0);
+        next.Fu.assign(n3d, 0.0);
+        next.Fv.assign(n3d, 0.0);
+        next.KE_p.assign(n3d, 0.0);
+        next.T_flux_x.assign(n3d, 0.0);
+        next.T_flux_y.assign(n3d, 0.0);
+        next.T_src.assign(n3d, 0.0);
+        next.dpi_dt_grid.assign(n2d, 0.0);
+        next.ke_spec.assign(K * nm, 0.0);
+        next.t_div_spec.assign(K * nm, 0.0);
+        next.A_p.assign(nt * tile_k, 0.0);
+        next.DA_p.assign(nt * tile_k, 0.0);
+        next.sigdot_p_tb.assign(nt * tile_kp1, 0.0);
+        next.omega_p.assign(nt * tile_k, 0.0);
+        next.tile_nthreads = nthreads;
+        next.allocated = true;
+        ws_ = std::move(next);
+        return;
     }
     if (ws_.tile_nthreads < nthreads) {
         const std::size_t nt = static_cast<std::size_t>(nthreads);
         const std::size_t tile_k = K * static_cast<std::size_t>(kApplyTile);
         const std::size_t tile_kp1 = (K + 1) * static_cast<std::size_t>(kApplyTile);
-        ws_.A_p.assign(nt * tile_k, 0.0);
-        ws_.DA_p.assign(nt * tile_k, 0.0);
-        ws_.sigdot_p_tb.assign(nt * tile_kp1, 0.0);
-        ws_.omega_p.assign(nt * tile_k, 0.0);
+        std::vector<double> next_A_p(nt * tile_k, 0.0);
+        std::vector<double> next_DA_p(nt * tile_k, 0.0);
+        std::vector<double> next_sigdot_p_tb(nt * tile_kp1, 0.0);
+        std::vector<double> next_omega_p(nt * tile_k, 0.0);
+        ws_.A_p.swap(next_A_p);
+        ws_.DA_p.swap(next_DA_p);
+        ws_.sigdot_p_tb.swap(next_sigdot_p_tb);
+        ws_.omega_p.swap(next_omega_p);
         ws_.tile_nthreads = nthreads;
     }
 }
@@ -334,13 +390,13 @@ void LinearOperator::ensure_imex_lu(double alpha) const {
     }
     const int T = grid_.T;
     const int dim = gw_dim_;
-    imex_lu_.resize(static_cast<std::size_t>(T + 1) * dim * dim);
-    imex_piv_.resize(static_cast<std::size_t>(T + 1) * dim);
+    std::vector<double> next_lu(static_cast<std::size_t>(T + 1) * dim * dim);
+    std::vector<int> next_piv(static_cast<std::size_t>(T + 1) * dim);
 
     for (int n = 0; n <= T; ++n) {
         const double* M = gw_mat_.data() + static_cast<std::size_t>(n) * dim * dim;
-        double* LU = imex_lu_.data() + static_cast<std::size_t>(n) * dim * dim;
-        int* piv = imex_piv_.data() + static_cast<std::size_t>(n) * dim;
+        double* LU = next_lu.data() + static_cast<std::size_t>(n) * dim * dim;
+        int* piv = next_piv.data() + static_cast<std::size_t>(n) * dim;
         for (int i = 0; i < dim; ++i) {
             for (int j = 0; j < dim; ++j) {
                 LU[i * dim + j] = (i == j ? 1.0 : 0.0) - alpha * M[i * dim + j];
@@ -348,6 +404,8 @@ void LinearOperator::ensure_imex_lu(double alpha) const {
         }
         lu_factor(dim, LU, piv);
     }
+    imex_lu_.swap(next_lu);
+    imex_piv_.swap(next_piv);
     cached_alpha_ = alpha;
 }
 

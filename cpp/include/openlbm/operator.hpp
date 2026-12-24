@@ -159,6 +159,7 @@ private:
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     void ensure_imex_lu(double alpha) const;
+    void swap_state(LinearOperator& other) noexcept;
 };
 
 }  // namespace openlbm
