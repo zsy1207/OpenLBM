@@ -179,3 +179,75 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
     for var in ("u", "v", "T", "ps"):
         assert var in out_data["fields"]
         assert np.all(np.isfinite(out_data["fields"][var]))
+
+
+def test_non_editable_install_bundles_library(tmp_path) -> None:
+    """Verify `pip install --no-deps --target` bundles libopenlbm.so and works without OPENLBM_LIB."""
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    target_dir = tmp_path / "isolated_install"
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    pip_cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--no-deps",
+        "--target",
+        str(target_dir),
+        str(repo_root),
+    ]
+    if importlib.util.find_spec("setuptools") is not None:
+        pip_cmd.insert(4, "--no-build-isolation")
+
+    install_proc = subprocess.run(
+        pip_cmd,
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert install_proc.returncode == 0, (
+        f"Non-editable pip install failed:\nSTDOUT:\n{install_proc.stdout}\nSTDERR:\n{install_proc.stderr}"
+    )
+
+    bundled_lib = target_dir / "openlbm" / "libopenlbm.so"
+    assert bundled_lib.is_file(), f"Expected bundled library at {bundled_lib}"
+
+    env = {k: v for k, v in os.environ.items() if k not in ("OPENLBM_LIB", "PYTHONPATH")}
+    env["PYTHONPATH"] = str(target_dir)
+
+    verify_code = "\n".join(
+        [
+            "from pathlib import Path",
+            "import openlbm",
+            "from openlbm import DryLBM, find_library",
+            f"target = Path({str(target_dir)!r}).resolve()",
+            "pkg_file = Path(openlbm.__file__).resolve()",
+            "assert pkg_file.is_relative_to(target), f'Imported wrong package: {pkg_file}'",
+            "lib_path = find_library().resolve()",
+            "expected_lib = (target / 'openlbm' / 'libopenlbm.so').resolve()",
+            "assert lib_path == expected_lib, f'Expected {expected_lib}, got {lib_path}'",
+            "with DryLBM(truncation=7, nlev=5) as model:",
+            "    assert model.truncation == 7 and model.nlev == 5",
+            "    assert model.nmodes == 64",
+            "    assert model.version",
+            "print(lib_path)",
+        ]
+    )
+    verify_proc = subprocess.run(
+        [sys.executable, "-c", verify_code],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_proc.returncode == 0, (
+        f"Isolated import/DryLBM check failed:\nSTDOUT:\n{verify_proc.stdout}\nSTDERR:\n{verify_proc.stderr}"
+    )
+

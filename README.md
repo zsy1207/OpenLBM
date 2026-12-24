@@ -28,12 +28,19 @@ From the top level of the cloned or extracted project (the directory with the Ma
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-make
-python -m pip install -e '.[dev,xarray]'
+python -m pip install .
 openlbm info -T 7 -L 5
 ```
 
-For core use without the test and xarray extras, install with `python -m pip install -e .`. Keep the checkout and `build/libopenlbm.so` together after editable installation. The Python package does **not** build the C++ core automatically; use `OPENLBM_LIB=/path/to/libopenlbm.so` to select an explicitly built library. Prebuilt wheels and a PyPI release are not assumed by these instructions.
+`pip install .` automatically invokes `make` via the `setuptools` build hook, compiles `libopenlbm.so`, and bundles it inside the installed `openlbm` package. To build portable wheels or override compiler settings, set `ARCH_FLAGS` and/or `CXX` in the environment (for example, `ARCH_FLAGS="-march=x86-64" python -m pip wheel --no-deps .`).
+
+For editable development with the test and xarray extras:
+
+```bash
+python -m pip install -e '.[dev,xarray]'
+```
+
+In an editable install, subsequent `make` runs update `build/libopenlbm.so` in place and `openlbm` loads the most recently built library. You can also set `OPENLBM_LIB=/path/to/libopenlbm.so` to select an explicitly built library. Prebuilt wheels and a PyPI release are not assumed by these instructions.
 
 ## Quick Start (Python API)
 
