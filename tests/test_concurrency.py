@@ -9,12 +9,13 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import threading
 
 import numpy as np
 import pytest
 
 from openlbm import DryLBM, SolverType, TimeScheme
-from openlbm.core import find_library
+from openlbm.core import find_library, get_lib
 
 
 def _make_jet_u(model: DryLBM, amp: float = 25.0) -> np.ndarray:
@@ -858,24 +859,129 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         assert reused.memory_bytes == fresh.memory_bytes
 
         # Concurrent const apply() leases exclusive padded scratch buffers safely.
-        xs = [rng.standard_normal(reused.state_size) * 1e-5 for _ in range(4)]
+        # The constructor sets the creator task's OpenMP ICV, not every Python
+        # worker's ICV. Keep the existing creator reference and also capture a
+        # serialized reference on each actual worker, before concurrent calls.
+        n_workers = 4
+        xs = [rng.standard_normal(reused.state_size) * 1e-5 for _ in range(n_workers)]
         refs = [reused.apply_operator(xi) for xi in xs]
         peak_bytes = mem_non_rest
 
-        def worker(i: int) -> int:
+        # Query only the OpenMP runtime already linked to the native library.
+        # Some loaders do not expose dependency symbols. The ICV is a requested
+        # upper bound, not a measurement of a team inside a native kernel.
+        omp_queries = {}
+        lib = get_lib().lib
+        for name in ("omp_get_max_threads", "omp_get_thread_limit", "omp_get_dynamic"):
+            fn = getattr(lib, name, None)
+            if fn is not None:
+                fn.argtypes = []
+                fn.restype = ctypes.c_int
+                omp_queries[name] = fn
+
+        def omp_icv() -> dict[str, int]:
+            return {name: int(fn()) for name, fn in omp_queries.items()}
+
+        creator_icv = omp_icv()
+        print(f"creator OpenMP ICV={creator_icv or 'unavailable'}; kernel team not exported", flush=True)
+
+        block_size = reused.nlev * reused.nmodes
+        field_slices = {
+            "all": slice(None),
+            "vor": slice(0, block_size),
+            "div": slice(block_size, 2 * block_size),
+            "T": slice(2 * block_size, 3 * block_size),
+            "lnps": slice(3 * block_size, None),
+        }
+
+        def difference_metrics(actual: np.ndarray, reference: np.ndarray) -> str:
+            reports = []
+            for field, sl in field_slices.items():
+                a, b = actual[sl], reference[sl]
+                finite = bool(np.isfinite(a).all() and np.isfinite(b).all())
+                if not finite:
+                    reports.append(f"{field}: finite=False")
+                    continue
+                delta = a - b
+                l2 = float(np.linalg.norm(delta))
+                linf = float(np.max(np.abs(delta)))
+                rel_l2 = l2 / max(float(np.linalg.norm(b)), np.finfo(np.float64).tiny)
+                rel_linf = linf / max(float(np.max(np.abs(b))), np.finfo(np.float64).tiny)
+                reports.append(
+                    f"{field}: L2={l2:.6e}, relL2={rel_l2:.6e}, "
+                    f"Linf={linf:.6e}, relLinf={rel_linf:.6e}"
+                )
+            return "; ".join(reports)
+
+        reference_lock = threading.Lock()
+        begin_concurrent = threading.Barrier(n_workers)
+
+        def worker(i: int) -> tuple[int, list[str], list[str]]:
+            icv = omp_icv()
+            # Each host creates its own reference while no other host is using
+            # the model. All references must exist before simultaneous apply().
+            try:
+                with reference_lock:
+                    local_ref = reused.apply_operator(xs[i])
+                    serial_again = reused.apply_operator(xs[i])
+                    serial_metrics = difference_metrics(serial_again, local_ref)
+                    cross_metrics = difference_metrics(local_ref, refs[i])
+            except BaseException:
+                begin_concurrent.abort()
+                raise
+
+            same_failures = []
+            cross_failures = []
+            if not (np.isfinite(local_ref).all() and np.isfinite(serial_again).all()
+                    and np.array_equal(serial_again, local_ref)):
+                same_failures.append(f"worker {i} serial same-host: {serial_metrics}")
+            if not (np.isfinite(local_ref).all() and np.isfinite(refs[i]).all()
+                    and np.array_equal(local_ref, refs[i])):
+                cross_failures.append(f"worker {i} serialized worker vs creator: {cross_metrics}")
+            print(
+                f"worker {i} OpenMP ICV={icv or 'unavailable'}; "
+                f"serial same-host [{serial_metrics}]; worker vs creator [{cross_metrics}]",
+                flush=True,
+            )
+
+            begin_concurrent.wait(timeout=60)
             local_peak = 0
-            for _ in range(5):
+            for repeat in range(5):
                 y = reused.apply_operator(xs[i])
-                assert np.array_equal(y, refs[i])
+                finite = bool(np.isfinite(y).all())
+                if not (finite and np.array_equal(y, local_ref)):
+                    same_failures.append(
+                        f"worker {i} repeat {repeat} concurrent vs same-host: "
+                        f"{difference_metrics(y, local_ref)}"
+                    )
+                # Retain the original strict cross-host/ICV criterion.
+                if not (finite and np.array_equal(y, refs[i])):
+                    cross_failures.append(
+                        f"worker {i} repeat {repeat} concurrent vs creator: "
+                        f"{difference_metrics(y, refs[i])}"
+                    )
                 cur = reused.memory_bytes
                 assert cur >= mem_non_rest
                 if cur > local_peak:
                     local_peak = cur
-            return local_peak
+            if omp_icv() != icv:
+                same_failures.append(f"worker {i} ICV changed: {icv} -> {omp_icv()}")
+            return local_peak, same_failures, cross_failures
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for fut in [pool.submit(worker, i) for i in range(4)]:
-                peak_bytes = max(peak_bytes, fut.result())
+        same_failures = []
+        cross_failures = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futures = [pool.submit(worker, i) for i in range(n_workers)]
+            for fut in futures:
+                local_peak, same_errors, cross_errors = fut.result()
+                peak_bytes = max(peak_bytes, local_peak)
+                same_failures.extend(same_errors)
+                cross_failures.extend(cross_errors)
+
+        # Report same-host reproducibility independently, before the original
+        # creator-reference assertion. Include both diagnostics on failure.
+        assert not same_failures, "\n".join(same_failures + cross_failures)
+        assert not cross_failures, "\n".join(cross_failures)
 
         # Each additional concurrent caller retains at most one 9-buffer ApplyScratch plus
         # one SpectralTransform ThreadScratch (capped at 4 callers here).
