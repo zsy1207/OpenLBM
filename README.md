@@ -95,7 +95,7 @@ Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll` on Windows) at runtim
 
 ### Solver memory
 
-For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 0.1 GiB at `T42L20`, 0.3 GiB at `T63L20` and 0.8 GiB at `T85L20`. `DryLBM(..., precond_max_bytes=...)` limits them (default 256 MiB). Up to `T42L20` they fit by default. When they do not fit, only the lower total wavenumbers are treated exactly, which saves memory at the price of many more GMRES iterations and changes the solution only within the solver tolerance. If you have the memory, raise the limit at higher resolution, for example `precond_max_bytes=1 << 30` for `T63L20` and `T85L20`. For the benchmark zonal jet (`tol=1e-9`):
+For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 0.1 GiB at `T42L20`, 0.3 GiB at `T63L20` and 0.8 GiB at `T85L20`. `DryLBM(..., precond_max_bytes=...)` limits them (default 1 GiB). Up to `T85L20` they fit by default; at higher resolution a non-resting state can need about 1.5 GiB in total, and up to another 1 GiB while a new state replaces an old one. When they do not fit, only the lower total wavenumbers are treated exactly, which saves memory at the price of many more GMRES iterations and changes the solution only within the solver tolerance. Lower the limit if memory is short, or raise it above `T85L20` if you have more. For the benchmark zonal jet (`tol=1e-9`):
 
 | Case | Iterations at 256 MiB | Iterations at 1 GiB |
 | :--- | ---: | ---: |

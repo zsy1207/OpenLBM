@@ -41,7 +41,7 @@ struct Config {
     // tail); does not bound baseline Thomas btd_* tables, gw_mat_/imex_*, persistent/transient
     // workspaces or peak scratch, rebuild candidates, grid/basic-state buffers, or the GMRES
     // basis.
-    static constexpr std::size_t kDefaultPrecondMaxBytes = 256ULL << 20;  // 256 MiB
+    static constexpr std::size_t kDefaultPrecondMaxBytes = 1ULL << 30;  // 1 GiB, all of T85L20
     std::size_t precond_max_bytes = kDefaultPrecondMaxBytes;
 
     OPENLBM_API void populate_default_damping();

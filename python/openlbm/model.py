@@ -719,7 +719,7 @@ class DryLBM:
         OpenMP thread count (0 = all available cores).
     precond_max_bytes : int, optional
         Memory budget in bytes (integer in ``[1, SIZE_MAX]``; ``None`` uses
-        the native 256 MiB default) for the persistent single-precision tables
+        the native 1 GiB default) for the persistent single-precision tables
         of the zonal-mean preconditioner that non-resting basic states use
         (level operators, dense ``(D, pi)`` Schur blocks and block-tridiagonal
         tail). When the tables do not fit, the dense blocks cover fewer total

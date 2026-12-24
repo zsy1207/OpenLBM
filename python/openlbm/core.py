@@ -350,7 +350,7 @@ class OpenLBMLib:
         """Lazily bind and call ``openlbm_set_precond_max_bytes``.
 
         ``max_bytes`` must be an integer in ``[0, SIZE_MAX]`` (``0`` resets to
-        the native 256 MiB default). The cap bounds the persistent
+        the native 1 GiB default). The cap bounds the persistent
         single-precision tables of the zonal-mean preconditioner for
         non-resting basic states (level operators, dense Schur blocks and
         block-tridiagonal tail);

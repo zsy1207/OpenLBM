@@ -318,7 +318,7 @@ OPENLBM_API const char* openlbm_version(void);
 OPENLBM_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
 
 /**
- * Set the preconditioner memory budget in bytes (0 = default 256 MiB).
+ * Set the preconditioner memory budget in bytes (0 = default 1 GiB).
  *
  * Bounds the persistent single-precision tables of the zonal-mean preconditioner that
  * non-resting basic states use (level operators, dense Schur blocks and block-tridiagonal

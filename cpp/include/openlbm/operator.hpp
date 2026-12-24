@@ -133,7 +133,7 @@ public:
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
     /**
-     * Update the memory budget (0 = default 256 MiB) for the persistent single-precision
+     * Update the memory budget (0 = default 1 GiB) for the persistent single-precision
      * tables of the zonal-mean preconditioner (level operators, dense Schur blocks and
      * block-tridiagonal tail) and rebuild it if a non-resting basic state is active. When the
      * tables do not fit, fewer total wavenumbers are covered by the dense Schur blocks and
@@ -207,7 +207,8 @@ private:
 
     // Zonal-mean preconditioner for m >= 1 of non-resting basic states. Its dense (div, pi)
     // Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows (T42L20
-    // needs 97 MB and T63L20 315 MB for all of them); a truncated range converges more slowly.
+    // needs 97 MB, T63L20 315 MB and T85L20 761 MB for all of them); a truncated range
+    // converges more slowly.
     // Null when even the tables without a dense block exceed the budget: the block-tridiagonal
     // tables above then cover every m.
     std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;

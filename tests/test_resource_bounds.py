@@ -410,9 +410,9 @@ def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
         m.set_basic_state(u=u)
         mem_tight = m.memory_bytes
 
-        # Resetting to 0 restores the 256 MiB default and rebuilds the preconditioner
+        # Resetting to 0 restores the 1 GiB default and rebuilds the preconditioner
         assert m._core.set_precond_max_bytes(m._handle, 0) == 0
-        assert m._core.get_precond_max_bytes(m._handle) == (256 << 20)
+        assert m._core.get_precond_max_bytes(m._handle) == (1 << 30)
         mem_default = m.memory_bytes
         assert mem_default > mem_tight
 
@@ -541,10 +541,15 @@ def test_grid_dimension_upper_bounds_and_highres_basic_state(tmp_path: Path) -> 
 
     # Explicitly raising max_truncation=256 exercises the C++ preconditioner budget cap
     # without hitting std::bad_alloc (previously tried to allocate ~5.83 GiB for schur_lu_)
-    with DryLBM.from_netcdf(nc_path, num_threads=1, max_truncation=256) as model:
-        assert model.truncation == 170
-        assert model.nlev == 20
-        assert model.memory_bytes < 1024 * 1024 * 1024
+    # for the default budget (1 GiB) and for an explicit smaller one. All other buffers of the
+    # handle together stay below 768 MiB.
+    for budget, threads in ((None, 4), (256 << 20, 1)):
+        with DryLBM.from_netcdf(
+            nc_path, num_threads=threads, max_truncation=256, precond_max_bytes=budget
+        ) as model:
+            assert model.truncation == 170
+            assert model.nlev == 20
+            assert model.memory_bytes < (budget or (1 << 30)) + (768 << 20)
 
 
 def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None:
@@ -930,7 +935,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
         limit = min(limit, hard)
     resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
 
-    # Raising the budget to default 256 MiB triggers a ~105 MiB Schur rebuild and must fail cleanly.
+    # Raising the budget to the 1 GiB default triggers a ~105 MiB Schur rebuild and must fail cleanly.
     rc = model._core.set_precond_max_bytes(model._handle, 0)
     err = model._lib.openlbm_last_error(model._handle).decode("utf-8", errors="replace")
     budget_after_fail = model._core.get_precond_max_bytes(model._handle)
@@ -1035,9 +1040,9 @@ def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None
             with pytest.raises(ValueError, match="max_bytes must be an integer in"):
                 m._core.set_precond_max_bytes(m._handle, bad)
 
-        # Low-level setter accepts 0 (reset to 256 MiB default), np.int64, and SIZE_MAX
+        # Low-level setter accepts 0 (reset to 1 GiB default), np.int64, and SIZE_MAX
         assert m._core.set_precond_max_bytes(m._handle, 0) == 0
-        assert m._core.get_precond_max_bytes(m._handle) == (256 << 20)
+        assert m._core.get_precond_max_bytes(m._handle) == (1 << 30)
         assert m._core.set_precond_max_bytes(m._handle, np.int64(2_000_000)) == 0
         assert m._core.get_precond_max_bytes(m._handle) == 2_000_000
         assert m._core.set_precond_max_bytes(m._handle, _SIZE_T_MAX) == 0
@@ -1269,7 +1274,7 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         assert m._core.set_precond_max_bytes(m._handle, exact_full - 1) == 0
         mem_below_full = m.memory_bytes
 
-        # Exact full budget matches the unconstrained default (256 MiB) persistent footprint
+        # Exact full budget matches the unconstrained default (1 GiB) persistent footprint
         assert m._core.set_precond_max_bytes(m._handle, exact_full) == 0
         mem_exact_full = m.memory_bytes
         assert mem_exact_full > mem_below_full
