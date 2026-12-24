@@ -342,6 +342,93 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 assert max_err / span < 1e-4
 
 
+def test_is_grib_path_suffixes() -> None:
+    """Verify shared GRIB suffix detection handles str/Path and case-insensitivity."""
+    for name in ("a.grib", "b.grib2", "c.grb", "d.grb2", "E.GRIB2", "F.Grb"):
+        assert is_grib_path(name) is True
+        assert is_grib_path(Path(name)) is True
+    for name in ("a.nc", "b.nc4", "c.txt", "no_suffix"):
+        assert is_grib_path(name) is False
+        assert is_grib_path(Path(name)) is False
+
+
+def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
+    """Verify _from_io_dict and orient_fields share bidirectional checks and skip unrelated fields."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    class _NSLatDryLBM(DryLBM):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # Simulate a model whose latitude axis runs North-to-South
+            self.lat = self.lat[::-1].copy()
+
+    class _TouchGuard:
+        """Raises if _from_io_dict tries to convert an unrelated field to float64."""
+
+        def __array__(self, dtype=None, copy=None):
+            raise AssertionError("Unrelated field in data['fields'] should not be converted")
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+        # Non-contiguous float32 views to verify contiguous float64 output
+        data_sn_lat = {
+            "fields": {
+                "u": bs["u"].astype(np.float32)[::-1, :, :],  # sigma reversed (ascending)
+                "v": bs["v"].astype(np.float32)[::-1, :, :],
+                "T": bs["T"].astype(np.float32)[::-1, :, :],
+                "ps": bs["ps"].astype(np.float32),
+                "unrelated_extra": _TouchGuard(),
+            },
+            "sigma": ref.sigma[::-1].copy(),  # ascending sigma
+            "lat": ref.lat.copy(),  # S->N lat (opposite to _NSLatDryLBM's N->S lat)
+            "lon": ref.lon.copy(),
+        }
+
+        # 1. _from_io_dict on N->S model flips S->N input lat (bidirectional check) and ignores unrelated_extra
+        with _NSLatDryLBM._from_io_dict(data_sn_lat, truncation=10) as m_ns:
+            bs_loaded = m_ns.get_basic_state()
+            for key in ("u", "v", "T"):
+                np.testing.assert_allclose(
+                    bs_loaded[key],
+                    np.flip(bs[key], axis=1),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+            np.testing.assert_allclose(
+                bs_loaded["ps"],
+                np.flip(bs["ps"], axis=0),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+            # 2. orient_fields on the same model produces identical bidirectional flips & contiguous float64
+            oriented = m_ns.orient_fields(
+                {
+                    "fields": {k: data_sn_lat["fields"][k] for k in ("u", "ps")},
+                    "sigma": data_sn_lat["sigma"],
+                    "lat": data_sn_lat["lat"],
+                }
+            )
+            assert oriented["u"].dtype == np.float64 and oriented["u"].flags["C_CONTIGUOUS"]
+            assert oriented["ps"].dtype == np.float64 and oriented["ps"].flags["C_CONTIGUOUS"]
+            np.testing.assert_allclose(oriented["u"], bs_loaded["u"], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(oriented["ps"], bs_loaded["ps"], rtol=1e-12, atol=1e-12)
+
+        # 3. Missing coordinates (sigma=None, lat=None) leave arrays unflipped but contiguous float64
+        no_coord = ref.orient_fields(
+            {
+                "fields": {"u": bs["u"][:, ::-1, ::1], "ps": bs["ps"][::-1, :]},
+                "sigma": None,
+                "lat": None,
+            }
+        )
+        assert no_coord["u"].flags["C_CONTIGUOUS"] and no_coord["u"].dtype == np.float64
+        assert no_coord["ps"].flags["C_CONTIGUOUS"] and no_coord["ps"].dtype == np.float64
+        np.testing.assert_array_equal(no_coord["u"], bs["u"][:, ::-1, :])
+        np.testing.assert_array_equal(no_coord["ps"], bs["ps"][::-1, :])
+
+
 class _StubEccodesLib:
     """Minimal stub for _EccodesLib so write_grib can be unit-tested without libeccodes."""
 
@@ -626,91 +713,70 @@ def test_write_grib_portable_fallback_without_dir_fd(
     }
 
 
-def test_is_grib_path_suffixes() -> None:
-    """Verify shared GRIB suffix detection handles str/Path and case-insensitivity."""
-    for name in ("a.grib", "b.grib2", "c.grb", "d.grb2", "E.GRIB2", "F.Grb"):
-        assert is_grib_path(name) is True
-        assert is_grib_path(Path(name)) is True
-    for name in ("a.nc", "b.nc4", "c.txt", "no_suffix"):
-        assert is_grib_path(name) is False
-        assert is_grib_path(Path(name)) is False
+def test_grib2_unicode_path_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify write_grib and read_grib round-trip files in non-ASCII Unicode paths."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=16, nlon=32)
+    unicode_dir = tmp_io_dir / "気象_αβγ_données"
+    grib_path = unicode_dir / "état_気象.grib2"
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert grib_path.exists() and grib_path.stat().st_size > 0
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+    for name, expected in fields.items():
+        assert name in data["fields"]
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(data["fields"][name] - expected)))
+        assert max_err / span < 1e-5
 
 
-def test_orientation_bidirectional_lat_and_selective_from_io_dict() -> None:
-    """Verify _from_io_dict and orient_fields share bidirectional checks and skip unrelated fields."""
-    from conftest import make_zonal_basic_state
-    from openlbm import DryLBM
+def test_grib2_missing_eccodes_raises_actionable_import_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify read_grib and write_grib raise ImportError with install guidance when eccodes is unavailable."""
+    import importlib
 
-    class _NSLatDryLBM(DryLBM):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            # Simulate a model whose latitude axis runs North-to-South
-            self.lat = self.lat[::-1].copy()
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=8, nlon=16)
+    grib_path = tmp_io_dir / "missing_eccodes.grib2"
 
-    class _TouchGuard:
-        """Raises if _from_io_dict tries to convert an unrelated field to float64."""
+    def _raise_missing(name: str, *args, **kwargs):
+        if name == "eccodes":
+            raise ModuleNotFoundError("No module named 'eccodes'")
+        return real_import(name, *args, **kwargs)
 
-        def __array__(self, dtype=None, copy=None):
-            raise AssertionError("Unrelated field in data['fields'] should not be converted")
+    real_import = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", _raise_missing)
 
-    with DryLBM(truncation=10, nlev=5) as ref:
-        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
-        # Non-contiguous float32 views to verify contiguous float64 output
-        data_sn_lat = {
-            "fields": {
-                "u": bs["u"].astype(np.float32)[::-1, :, :],  # sigma reversed (ascending)
-                "v": bs["v"].astype(np.float32)[::-1, :, :],
-                "T": bs["T"].astype(np.float32)[::-1, :, :],
-                "ps": bs["ps"].astype(np.float32),
-                "unrelated_extra": _TouchGuard(),
-            },
-            "sigma": ref.sigma[::-1].copy(),  # ascending sigma
-            "lat": ref.lat.copy(),  # S->N lat (opposite to _NSLatDryLBM's N->S lat)
-            "lon": ref.lon.copy(),
-        }
+    with pytest.raises(ImportError, match=r"openlbm\[grib\].*eccodes|eccodes.*openlbm\[grib\]"):
+        write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
 
-        # 1. _from_io_dict on N->S model flips S->N input lat (bidirectional check) and ignores unrelated_extra
-        with _NSLatDryLBM._from_io_dict(data_sn_lat, truncation=10) as m_ns:
-            bs_loaded = m_ns.get_basic_state()
-            for key in ("u", "v", "T"):
-                np.testing.assert_allclose(
-                    bs_loaded[key],
-                    np.flip(bs[key], axis=1),
-                    rtol=1e-5,
-                    atol=1e-5,
-                )
-            np.testing.assert_allclose(
-                bs_loaded["ps"],
-                np.flip(bs["ps"], axis=0),
-                rtol=1e-5,
-                atol=1e-5,
-            )
+    with pytest.raises(ImportError, match=r"openlbm\[grib\].*eccodes|eccodes.*openlbm\[grib\]"):
+        read_grib(grib_path)
 
-            # 2. orient_fields on the same model produces identical bidirectional flips & contiguous float64
-            oriented = m_ns.orient_fields(
-                {
-                    "fields": {k: data_sn_lat["fields"][k] for k in ("u", "ps")},
-                    "sigma": data_sn_lat["sigma"],
-                    "lat": data_sn_lat["lat"],
-                }
-            )
-            assert oriented["u"].dtype == np.float64 and oriented["u"].flags["C_CONTIGUOUS"]
-            assert oriented["ps"].dtype == np.float64 and oriented["ps"].flags["C_CONTIGUOUS"]
-            np.testing.assert_allclose(oriented["u"], bs_loaded["u"], rtol=1e-12, atol=1e-12)
-            np.testing.assert_allclose(oriented["ps"], bs_loaded["ps"], rtol=1e-12, atol=1e-12)
+    # Also verify native library load errors (RuntimeError/OSError) translate to ImportError
+    def _raise_native_error(name: str, *args, **kwargs):
+        if name == "eccodes":
+            raise RuntimeError("Cannot find the ecCodes library")
+        return real_import(name, *args, **kwargs)
 
-        # 3. Missing coordinates (sigma=None, lat=None) leave arrays unflipped but contiguous float64
-        no_coord = ref.orient_fields(
-            {
-                "fields": {"u": bs["u"][:, ::-1, ::1], "ps": bs["ps"][::-1, :]},
-                "sigma": None,
-                "lat": None,
-            }
-        )
-        assert no_coord["u"].flags["C_CONTIGUOUS"] and no_coord["u"].dtype == np.float64
-        assert no_coord["ps"].flags["C_CONTIGUOUS"] and no_coord["ps"].dtype == np.float64
-        np.testing.assert_array_equal(no_coord["u"], bs["u"][:, ::-1, :])
-        np.testing.assert_array_equal(no_coord["ps"], bs["ps"][::-1, :])
+    monkeypatch.setattr(importlib, "import_module", _raise_native_error)
+
+    with pytest.raises(ImportError, match=r"openlbm\[grib\]"):
+        write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    with pytest.raises(ImportError, match=r"openlbm\[grib\]"):
+        read_grib(grib_path)
 
 
 @pytest.mark.parametrize(
@@ -791,7 +857,9 @@ def test_single_point_grid_remains_valid(tmp_io_dir: Path) -> None:
 
 
 class _FakeEccodes:
-    """Minimal _EccodesLib stub for testing read_grib metadata validation."""
+    """Minimal eccodes module stub for testing read_grib metadata validation."""
+
+    CodesInternalError = RuntimeError
 
     def __init__(
         self,
@@ -804,39 +872,23 @@ class _FakeEccodes:
         self._missing = set(missing) if missing else set()
         self._consumed = False
 
-        class _FakeLibc:
-            @staticmethod
-            def fopen(_path: bytes, _mode: bytes) -> int:
-                return 1
+    def codes_grib_new_from_file(self, _fin) -> int | None:
+        if self._consumed:
+            return None
+        self._consumed = True
+        return 1
 
-            @staticmethod
-            def fclose(_fp: int) -> int:
-                return 0
+    @staticmethod
+    def codes_release(_h: int) -> None:
+        return None
 
-        class _FakeLib:
-            def __init__(self, outer: _FakeEccodes) -> None:
-                self._outer = outer
-
-            def codes_handle_new_from_file(self, _ctx, _fp, _prod, _err_ref) -> int:
-                if self._outer._consumed:
-                    return 0
-                self._outer._consumed = True
-                return 1
-
-            @staticmethod
-            def codes_handle_delete(_h: int) -> int:
-                return 0
-
-        self.libc = _FakeLibc()
-        self.lib = _FakeLib(self)
-
-    def is_missing(self, _h: int, key: str) -> bool:
+    def codes_is_missing(self, _h: int, key: str) -> bool:
         return key in self._missing
 
-    def get_long(self, _h: int, key: str) -> int:
+    def codes_get_long(self, _h: int, key: str) -> int:
         return self._longs[key]
 
-    def get_double(self, _h: int, key: str) -> float:
+    def codes_get_double(self, _h: int, key: str) -> float:
         return {
             "latitudeOfFirstGridPointInDegrees": 0.0,
             "latitudeOfLastGridPointInDegrees": 0.0,
@@ -844,9 +896,10 @@ class _FakeEccodes:
             "longitudeOfLastGridPointInDegrees": 0.0,
         }[key]
 
-    def get_double_array(self, _h: int, key: str) -> np.ndarray:
-        if key == "values":
-            return self._values
+    def codes_get_values(self, _h: int) -> np.ndarray:
+        return self._values
+
+    def codes_get_double_array(self, _h: int, key: str) -> np.ndarray:
         raise RuntimeError(f"unsupported key {key}")
 
 
@@ -898,7 +951,7 @@ def test_read_grib_rejects_invalid_metadata(
     }
     longs.update(overrides)
 
-    monkeypatch.setattr(io_mod, "_get_eccodes", lambda: _FakeEccodes(longs, values, missing))
+    monkeypatch.setattr(io_mod, "_import_eccodes", lambda: _FakeEccodes(longs, values, missing))
 
     with pytest.raises(ValueError, match=match):
         read_grib(dummy)
@@ -911,35 +964,35 @@ def _make_patched_sigma_grib2(
     scaled_value_bytes: bytes,
 ) -> Path:
     """Create a real ecCodes GRIB2 sigma-surface message with exact Section 4 octets."""
-    from openlbm.io import _get_eccodes
+    from openlbm.io import _import_eccodes
 
     assert len(scaled_value_bytes) == 4
-    ec = _get_eccodes()
-    h = ec.lib.codes_grib_handle_new_from_samples(None, b"GRIB2")
-    if not h:
+    ec = _import_eccodes()
+    h = ec.codes_grib_new_from_samples("GRIB2")
+    if h is None:
         raise RuntimeError("Failed to create GRIB2 handle from samples")
     try:
-        ec.set_string(h, "gridType", "regular_ll")
-        ec.set_long(h, "Ni", 2)
-        ec.set_long(h, "Nj", 2)
-        ec.set_double(h, "latitudeOfFirstGridPointInDegrees", 10.0)
-        ec.set_double(h, "latitudeOfLastGridPointInDegrees", -10.0)
-        ec.set_double(h, "longitudeOfFirstGridPointInDegrees", 0.0)
-        ec.set_double(h, "longitudeOfLastGridPointInDegrees", 180.0)
-        ec.set_double(h, "iDirectionIncrementInDegrees", 180.0)
-        ec.set_double(h, "jDirectionIncrementInDegrees", 20.0)
-        ec.set_long(h, "jScansPositively", 0)
-        ec.set_long(h, "discipline", 0)
-        ec.set_long(h, "parameterCategory", 2)
-        ec.set_long(h, "parameterNumber", 2)
-        ec.set_long(h, "typeOfFirstFixedSurface", 104)
-        ec.set_long(h, "scaleFactorOfFirstFixedSurface", 10)
-        ec.set_long(h, "scaledValueOfFirstFixedSurface", 0x12345678)
-        ec.set_long(h, "bitsPerValue", 24)
-        ec.set_double_array(h, "values", np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
-        msg = bytearray(ec.get_message_bytes(h))
+        ec.codes_set_string(h, "gridType", "regular_ll")
+        ec.codes_set_long(h, "Ni", 2)
+        ec.codes_set_long(h, "Nj", 2)
+        ec.codes_set_double(h, "latitudeOfFirstGridPointInDegrees", 10.0)
+        ec.codes_set_double(h, "latitudeOfLastGridPointInDegrees", -10.0)
+        ec.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", 0.0)
+        ec.codes_set_double(h, "longitudeOfLastGridPointInDegrees", 180.0)
+        ec.codes_set_double(h, "iDirectionIncrementInDegrees", 180.0)
+        ec.codes_set_double(h, "jDirectionIncrementInDegrees", 20.0)
+        ec.codes_set_long(h, "jScansPositively", 0)
+        ec.codes_set_long(h, "discipline", 0)
+        ec.codes_set_long(h, "parameterCategory", 2)
+        ec.codes_set_long(h, "parameterNumber", 2)
+        ec.codes_set_long(h, "typeOfFirstFixedSurface", 104)
+        ec.codes_set_long(h, "scaleFactorOfFirstFixedSurface", 10)
+        ec.codes_set_long(h, "scaledValueOfFirstFixedSurface", 0x12345678)
+        ec.codes_set_long(h, "bitsPerValue", 24)
+        ec.codes_set_values(h, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
+        msg = bytearray(ec.codes_get_message(h))
     finally:
-        ec.lib.codes_handle_delete(h)
+        ec.codes_release(h)
 
     marker = bytes([104, 10, 0x12, 0x34, 0x56, 0x78])
     idx = msg.index(marker)
