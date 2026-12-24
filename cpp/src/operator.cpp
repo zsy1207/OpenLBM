@@ -510,6 +510,33 @@ void LinearOperator::swap_state(LinearOperator& other) noexcept {
 }
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
+    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+    if (bs.T0.size() != K) {
+        throw std::invalid_argument(
+            "LinearOperator::set_basic_state: BasicState::T0 size does not match grid.nlev"
+        );
+    }
+    if (bs.omega_bar.size() != K) {
+        throw std::invalid_argument(
+            "LinearOperator::set_basic_state: BasicState::omega_bar size does not match grid.nlev"
+        );
+    }
+    if (!bs.is_rest) {
+        const std::size_t n2d =
+            static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+        const std::size_t n3d = K * n2d;
+        const std::size_t n3d_half = (K + 1) * n2d;
+        if (bs.u.size() != n3d || bs.v.size() != n3d || bs.abs_vor.size() != n3d ||
+            bs.div.size() != n3d || bs.T.size() != n3d || bs.omega_over_p.size() != n3d ||
+            bs.sigdot_half_tb.size() != n3d_half || bs.dpi_dx.size() != n2d ||
+            bs.dpi_dy.size() != n2d) {
+            throw std::invalid_argument(
+                "LinearOperator::set_basic_state: non-resting BasicState has unallocated or "
+                "mismatched 2D/3D grid buffers (call allocate_3d() or allocate() before binding)"
+            );
+        }
+    }
+
     if (bs_ != nullptr) {
         LinearOperator candidate(grid_, spec_, cfg_);
         candidate.set_basic_state(bs);
@@ -576,19 +603,16 @@ void LinearOperator::ensure_apply_workspace(int nthreads) const {
         next.dpi_p_dy.assign(n2d, 0.0);
         next.Fu.allocate(n3d, stagger(5));
         next.Fv.allocate(n3d, stagger(6));
-        next.KE_p.allocate(n3d, stagger(7));
-        next.T_flux_x.allocate(n3d, stagger(8));
-        next.T_flux_y.allocate(n3d, stagger(9));
-        next.T_src.allocate(n3d, stagger(10));
+        next.T_flux_x.allocate(n3d, stagger(7));
+        next.T_flux_y.allocate(n3d, stagger(8));
 
-        next.bs_u.allocate(n3d, stagger(11));
-        next.bs_v.allocate(n3d, stagger(12));
-        next.bs_abs_vor.allocate(n3d, stagger(13));
-        next.bs_div.allocate(n3d, stagger(14));
-        next.bs_T.allocate(n3d, stagger(15));
-        next.bs_T_anom.allocate(n3d, stagger(16));
-        next.bs_omega_over_p.allocate(n3d, stagger(17));
-        next.bs_sigdot_half_tb.allocate(n3d_half, stagger(18));
+        next.bs_u.allocate(n3d, stagger(9));
+        next.bs_v.allocate(n3d, stagger(10));
+        next.bs_abs_vor.allocate(n3d, stagger(11));
+        next.bs_div.allocate(n3d, stagger(12));
+        next.bs_T.allocate(n3d, stagger(13));
+        next.bs_omega_over_p.allocate(n3d, stagger(14));
+        next.bs_sigdot_half_tb.allocate(n3d_half, stagger(15));
 
         next.dpi_dt_grid.assign(n2d, 0.0);
         next.ke_spec.assign(K * nm, 0.0);
@@ -682,7 +706,6 @@ void LinearOperator::pack_basic_state() {
     pack_3d(bs_->abs_vor, ws_.bs_abs_vor, K);
     pack_3d(bs_->div, ws_.bs_div, K);
     pack_3d(bs_->T, ws_.bs_T, K);
-    pack_3d(bs_->T_anom, ws_.bs_T_anom, K);
     pack_3d(bs_->omega_over_p, ws_.bs_omega_over_p, K);
     pack_3d(bs_->sigdot_half_tb, ws_.bs_sigdot_half_tb, K + 1);
 }
@@ -1066,10 +1089,8 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* OPENLBM_RESTRICT dpi_p_dy = ws_.dpi_p_dy.data();
     double* OPENLBM_RESTRICT Fu = ws_.Fu.data();
     double* OPENLBM_RESTRICT Fv = ws_.Fv.data();
-    double* OPENLBM_RESTRICT KE_p = ws_.KE_p.data();
     double* OPENLBM_RESTRICT T_flux_x = ws_.T_flux_x.data();
     double* OPENLBM_RESTRICT T_flux_y = ws_.T_flux_y.data();
-    double* OPENLBM_RESTRICT T_src = ws_.T_src.data();
     double* OPENLBM_RESTRICT dpi_dt_grid = ws_.dpi_dt_grid.data();
     double* OPENLBM_RESTRICT ke_spec = ws_.ke_spec.data();
     double* OPENLBM_RESTRICT t_div_spec = ws_.t_div_spec.data();
@@ -1081,7 +1102,6 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* OPENLBM_RESTRICT bs_abs_vor = ws_.bs_abs_vor.data();
     const double* OPENLBM_RESTRICT bs_div = ws_.bs_div.data();
     const double* OPENLBM_RESTRICT bs_T = ws_.bs_T.data();
-    const double* OPENLBM_RESTRICT bs_T_anom = ws_.bs_T_anom.data();
     const double* OPENLBM_RESTRICT bs_dpx = bs_->dpi_dx.data();
     const double* OPENLBM_RESTRICT bs_dpy = bs_->dpi_dy.data();
     const double* OPENLBM_RESTRICT bs_sd = ws_.bs_sigdot_half_tb.data();
@@ -1205,19 +1225,19 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double inv_2ds = 0.5 / grid_.dsigma_tb[p];
                 const double r_gas = grid_.r_gas;
                 const double kappa = grid_.kappa;
+                const double T0_k = bs_->T0[k];
 
                 const double* OPENLBM_RESTRICT ub = bs_u + base;
                 const double* OPENLBM_RESTRICT vb = bs_v + base;
                 const double* OPENLBM_RESTRICT etab = bs_abs_vor + base;
                 const double* OPENLBM_RESTRICT db = bs_div + base;
                 const double* OPENLBM_RESTRICT Tb = bs_T + base;
-                const double* OPENLBM_RESTRICT Tab = bs_T_anom + base;
                 const double* OPENLBM_RESTRICT opb = bs_op + base;
 
                 const double* OPENLBM_RESTRICT up = u_p + base;
                 const double* OPENLBM_RESTRICT vp = v_p + base;
-                const double* OPENLBM_RESTRICT zp = vor_p + base;
-                const double* OPENLBM_RESTRICT dp = div_p + base;
+                double* OPENLBM_RESTRICT vor_ke = vor_p + base;
+                double* OPENLBM_RESTRICT div_tsr = div_p + base;
                 const double* OPENLBM_RESTRICT Tp = T_p + base;
                 const double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
@@ -1265,21 +1285,22 @@ void LinearOperator::apply(const double* x, double* y) const {
 
                 double* OPENLBM_RESTRICT Fu_k = Fu + base;
                 double* OPENLBM_RESTRICT Fv_k = Fv + base;
-                double* OPENLBM_RESTRICT KE_k = KE_p + base;
                 double* OPENLBM_RESTRICT Tfx_k = T_flux_x + base;
                 double* OPENLBM_RESTRICT Tfy_k = T_flux_y + base;
-                double* OPENLBM_RESTRICT Tsr_k = T_src + base;
 
                 for (int t = 0; t < len; ++t) {
-                    Fu_k[t] = etab[t] * vp[t] + zp[t] * vb[t] - inv_2ds * vadv_u[t]
-                            - r_gas * (Tp[t] * dpx_b[t] + Tab[t] * dpx_p[t]);
-                    Fv_k[t] = -etab[t] * up[t] - zp[t] * ub[t] - inv_2ds * vadv_v[t]
-                            - r_gas * (Tp[t] * dpy_b[t] + Tab[t] * dpy_p[t]);
-                    KE_k[t] = ub[t] * up[t] + vb[t] * vp[t];
-                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * Tab[t];
-                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * Tab[t];
-                    Tsr_k[t] = Tp[t] * db[t] + Tab[t] * dp[t] - inv_2ds * vadv_T[t]
-                             + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
+                    const double zp_t = vor_ke[t];
+                    const double dp_t = div_tsr[t];
+                    const double tab = Tb[t] - T0_k;
+                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - inv_2ds * vadv_u[t]
+                            - r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
+                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - inv_2ds * vadv_v[t]
+                            - r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
+                    vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
+                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
+                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
+                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - inv_2ds * vadv_T[t]
+                               + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
                 }
             }
         }  // implicit barrier before Phase 3
@@ -1290,10 +1311,10 @@ void LinearOperator::apply(const double* x, double* y) const {
             const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
             spec_.curl_div_batch(
                 Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count, level_stride);
-            spec_.g2s_batch(KE_p + goff, ke_spec + soff, k_count, level_stride);
+            spec_.g2s_batch(vor_p + goff, ke_spec + soff, k_count, level_stride);
             spec_.curl_div_batch(
                 T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count, level_stride);
-            spec_.g2s_batch(T_src + goff, y_T + soff, k_count, level_stride);
+            spec_.g2s_batch(div_p + goff, y_T + soff, k_count, level_stride);
             const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
             double* OPENLBM_RESTRICT yTk = y_T + soff;
             const double* OPENLBM_RESTRICT tdk = t_div_spec + soff;
@@ -3265,12 +3286,11 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
         bytes += ws_.u_p.capacity_bytes() + ws_.v_p.capacity_bytes()
                + ws_.vor_p.capacity_bytes() + ws_.div_p.capacity_bytes()
                + ws_.T_p.capacity_bytes() + vbytes(ws_.dpi_p_dx) + vbytes(ws_.dpi_p_dy)
-               + ws_.Fu.capacity_bytes() + ws_.Fv.capacity_bytes() + ws_.KE_p.capacity_bytes()
+               + ws_.Fu.capacity_bytes() + ws_.Fv.capacity_bytes()
                + ws_.T_flux_x.capacity_bytes() + ws_.T_flux_y.capacity_bytes()
-               + ws_.T_src.capacity_bytes()
                + ws_.bs_u.capacity_bytes() + ws_.bs_v.capacity_bytes()
                + ws_.bs_abs_vor.capacity_bytes() + ws_.bs_div.capacity_bytes()
-               + ws_.bs_T.capacity_bytes() + ws_.bs_T_anom.capacity_bytes()
+               + ws_.bs_T.capacity_bytes()
                + ws_.bs_omega_over_p.capacity_bytes() + ws_.bs_sigdot_half_tb.capacity_bytes()
                + vbytes(ws_.dpi_dt_grid) + vbytes(ws_.ke_spec) + vbytes(ws_.t_div_spec)
                + vbytes(ws_.A_p) + vbytes(ws_.DA_p) + vbytes(ws_.sigdot_p_tb) + vbytes(ws_.omega_p);

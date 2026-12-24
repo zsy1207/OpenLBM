@@ -225,13 +225,14 @@ else()
     include(CTest)
     if(BUILD_TESTING)
         enable_language(C)
+        find_package(Threads REQUIRED)
 
         function(_openlbm_add_cpp_test test_name source_file link_target)
             if(NOT EXISTS "${source_file}")
                 return()
             endif()
             add_executable(${test_name} "${source_file}")
-            target_link_libraries(${test_name} PRIVATE ${link_target})
+            target_link_libraries(${test_name} PRIVATE ${link_target} Threads::Threads)
             target_compile_features(${test_name} PRIVATE cxx_std_20)
             set_target_properties(${test_name} PROPERTIES
                 CXX_STANDARD 20
