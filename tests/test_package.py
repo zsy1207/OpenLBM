@@ -181,6 +181,128 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
         assert np.all(np.isfinite(out_data["fields"][var]))
 
 
+def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
+    """Verify `openlbm solve` exit codes and stderr warnings on non-convergence and convergence."""
+    import shutil
+    import subprocess
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    with DryLBM(truncation=10, nlev=5) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        bs_nc = tmp_io_dir / "basic_state_t10l5.nc"
+        forcing_nc = tmp_io_dir / "forcing_conv_t10l5.nc"
+        write_netcdf(bs_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    # 1. Non-converged run without --allow-nonconverged -> exit code 2, stderr warning, output kept
+    nonconv_nc = tmp_io_dir / "nonconv_t10l5.nc"
+    proc_nonconv = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(nonconv_nc),
+            "--tol",
+            "1e-12",
+            "--max-iter",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_nonconv.returncode == 2, (
+        f"Expected exit code 2 on non-convergence, got {proc_nonconv.returncode}\n"
+        f"stdout: {proc_nonconv.stdout}\nstderr: {proc_nonconv.stderr}"
+    )
+    assert "converged=False" in proc_nonconv.stdout
+    assert "gmres" in proc_nonconv.stderr
+    assert "did not converge" in proc_nonconv.stderr
+    assert "rel_res=" in proc_nonconv.stderr
+    assert nonconv_nc.exists() and nonconv_nc.stat().st_size > 0
+    nonconv_data = read_netcdf(nonconv_nc)
+    for var in ("u", "v", "T", "ps"):
+        assert var in nonconv_data["fields"]
+        assert np.all(np.isfinite(nonconv_data["fields"][var]))
+
+    # 2. Non-converged run with --allow-nonconverged -> exit code 0, stderr warning, output kept
+    allowed_nc = tmp_io_dir / "nonconv_allowed_t10l5.nc"
+    proc_allowed = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(allowed_nc),
+            "--tol",
+            "1e-12",
+            "--max-iter",
+            "1",
+            "--allow-nonconverged",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_allowed.returncode == 0, (
+        f"Expected exit code 0 with --allow-nonconverged, got {proc_allowed.returncode}\n"
+        f"stdout: {proc_allowed.stdout}\nstderr: {proc_allowed.stderr}"
+    )
+    assert "converged=False" in proc_allowed.stdout
+    assert "did not converge" in proc_allowed.stderr
+    assert allowed_nc.exists() and allowed_nc.stat().st_size > 0
+
+    # 3. Converged run -> exit code 0, no non-convergence warning on stderr
+    conv_nc = tmp_io_dir / "conv_t10l5.nc"
+    proc_conv = subprocess.run(
+        [
+            cli,
+            "solve",
+            "-T",
+            "10",
+            "-L",
+            "5",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(conv_nc),
+            "--tol",
+            "1e-8",
+            "--max-iter",
+            "300",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_conv.returncode == 0, (
+        f"Expected exit code 0 on converged run, got {proc_conv.returncode}\n"
+        f"stdout: {proc_conv.stdout}\nstderr: {proc_conv.stderr}"
+    )
+    assert "converged=True" in proc_conv.stdout
+    assert proc_conv.stderr == ""
+    assert conv_nc.exists() and conv_nc.stat().st_size > 0
+
+
 def test_non_editable_install_bundles_library(tmp_path) -> None:
     """Verify `pip install --no-deps --target` bundles libopenlbm.so and works without OPENLBM_LIB."""
     import importlib.util
@@ -384,5 +506,4 @@ def test_wheel_build_isolates_native_dir_and_honors_arch_flags(tmp_path) -> None
         "Expected wheel built with overridden ARCH_FLAGS to contain a freshly recompiled binary"
     )
     assert local_lib.stat().st_mtime_ns == local_mtime_ns
-
 
