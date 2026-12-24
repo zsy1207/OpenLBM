@@ -486,3 +486,85 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
     monkeypatch.setattr(cli_mod, "_run_command", _boom)
     with pytest.raises(TypeError, match="internal bug"):
         cli_mod.main(["info"])
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_error"),
+    [
+        ({"truncation": 0, "nlev": 5}, "truncation must be >= 1"),
+        ({"truncation": 4, "nlev": 5, "nlat": 15}, "nlat must be even and >= T + 1"),
+        ({"truncation": 4, "nlev": 5, "nlon": 30}, "nlon must be a power of 2 and >= 2*T + 2"),
+        (
+            {"truncation": 4, "nlev": 2, "sigma": np.array([0.0, 1.0])},
+            "all sigma levels must be strictly in (0, 1)",
+        ),
+        (
+            {"truncation": 4, "nlev": 3, "sigma": np.array([0.9, 0.5, 0.7])},
+            "sigma levels must be strictly monotonic",
+        ),
+    ],
+)
+def test_drylbm_creation_error_propagation(kwargs: dict, expected_error: str) -> None:
+    import re
+
+    with pytest.raises(RuntimeError, match=re.escape(expected_error)):
+        DryLBM(**kwargs)
+
+
+def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+
+    # Trigger a creation error and verify thread-local buffer holds the message
+    with pytest.raises(RuntimeError, match="truncation must be >= 1"):
+        DryLBM(truncation=0, nlev=5)
+    assert lib.openlbm_last_error(None) == b"truncation must be >= 1"
+
+    # A subsequent valid DryLBM creation must clear the thread-local error buffer
+    with DryLBM(truncation=4, nlev=5):
+        pass
+    assert lib.openlbm_last_error(None) == b"null handle"
+
+    # Passing NULL config to openlbm_create must record "null config"
+    assert not lib.openlbm_create(None)
+    assert lib.openlbm_last_error(None) == b"null config"
+
+    # Clean up thread-local error state with a valid creation
+    with DryLBM(truncation=4, nlev=5):
+        pass
+    assert lib.openlbm_last_error(None) == b"null handle"
+
+
+def test_creation_error_thread_local_isolation() -> None:
+    import threading
+    from openlbm.core import get_lib
+
+    lib = get_lib().lib
+    barrier = threading.Barrier(2, timeout=5.0)
+    results: dict[str, bytes] = {}
+    errors: dict[str, BaseException] = {}
+
+    def worker(name: str, kwargs: dict) -> None:
+        try:
+            with pytest.raises(RuntimeError):
+                DryLBM(**kwargs)
+            barrier.wait()
+            results[name] = lib.openlbm_last_error(None)
+            with DryLBM(truncation=4, nlev=5):
+                pass
+        except BaseException as exc:
+            errors[name] = exc
+            barrier.abort()
+
+    t1 = threading.Thread(target=worker, args=("t1", {"truncation": 0, "nlev": 5}))
+    t2 = threading.Thread(target=worker, args=("t2", {"truncation": 4, "nlev": 5, "nlat": 15}))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
+    assert not errors, f"worker thread failed: {errors}"
+    assert results["t1"] == b"truncation must be >= 1"
+    assert results["t2"] == b"nlat must be even and >= T + 1"
