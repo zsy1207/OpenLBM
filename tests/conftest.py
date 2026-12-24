@@ -14,73 +14,16 @@ import pytest
 # Ensure openlbm python package is importable even before editable install
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PYTHON_DIR = REPO_ROOT / "python"
+BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
+if str(BENCHMARKS_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCHMARKS_DIR))
 
-
-def make_gill_heating(
-    lat_deg: np.ndarray,
-    lon_deg: np.ndarray,
-    sigma: np.ndarray,
-    lon0_deg: float = 120.0,
-    lat0_deg: float = 0.0,
-    dlon_deg: float = 25.0,
-    dlat_deg: float = 10.0,
-    amplitude_k_per_day: float = 2.0,
-) -> np.ndarray:
-    """Create a localized Gill-type tropical diabatic heating profile Q(k, j, i) in K/s.
-
-    Vertical structure peaks in the mid-troposphere (~sigma=0.45) and vanishes at
-    the top and surface (sin(pi * sigma)), matching the classic baroclinic mode.
-    """
-    n_lev = len(sigma)
-    n_lat = len(lat_deg)
-    n_lon = len(lon_deg)
-
-    # Periodic longitudinal distance in degrees
-    dlon = ((lon_deg - lon0_deg + 180.0) % 360.0) - 180.0
-    dlat = lat_deg - lat0_deg
-
-    # Horizontal Gaussian envelope (n_lat, n_lon)
-    horiz = np.exp(-0.5 * (dlat[:, None] / dlat_deg) ** 2 - 0.5 * (dlon[None, :] / dlon_deg) ** 2)
-
-    # First baroclinic vertical structure: peak near sigma=0.45-0.5
-    vert = np.sin(np.pi * np.clip(sigma, 0.0, 1.0))
-
-    amp_k_per_sec = amplitude_k_per_day / 86400.0
-    Q = amp_k_per_sec * vert[:, None, None] * horiz[None, :, :]
-    assert Q.shape == (n_lev, n_lat, n_lon)
-    return np.ascontiguousarray(Q, dtype=np.float64)
-
-
-def make_zonal_basic_state(
-    lat_deg: np.ndarray,
-    lon_deg: np.ndarray,
-    sigma: np.ndarray,
-    u_jet_ms: float = 25.0,
-    t_surf_k: float = 288.0,
-) -> dict[str, np.ndarray]:
-    """Create a smooth, physically realistic zonal-mean basic state on (lev, lat, lon)."""
-    n_lev = len(sigma)
-    n_lat = len(lat_deg)
-    n_lon = len(lon_deg)
-    lat_rad = np.deg2rad(lat_deg)
-
-    # Mid-latitude westerly jet peaking around 35 deg N/S and sigma ~ 0.25
-    vert_jet = np.exp(-0.5 * ((sigma - 0.25) / 0.18) ** 2)
-    lat_jet = np.sin(2.0 * lat_rad) ** 2
-    u_2d = u_jet_ms * vert_jet[:, None] * lat_jet[None, :]
-    u = np.broadcast_to(u_2d[:, :, None], (n_lev, n_lat, n_lon)).copy()
-    v = np.zeros((n_lev, n_lat, n_lon), dtype=np.float64)
-
-    # Standard-atmosphere-like lapse rate + equator-to-pole gradient
-    t_vert = t_surf_k * (np.clip(sigma, 0.01, 1.0) ** 0.19)
-    t_lat = -20.0 * (np.sin(lat_rad) ** 2)
-    T_2d = t_vert[:, None] + t_lat[None, :]
-    T = np.broadcast_to(T_2d[:, :, None], (n_lev, n_lat, n_lon)).copy()
-
-    ps = np.full((n_lat, n_lon), 101325.0, dtype=np.float64)
-    return {"u": u, "v": v, "T": T, "ps": ps}
+from synthetic_atmosphere import (
+    make_gill_heating as make_gill_heating,
+    make_zonal_basic_state as make_zonal_basic_state,
+)
 
 
 def make_3d_basic_state(

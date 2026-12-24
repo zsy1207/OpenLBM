@@ -16,7 +16,8 @@ from pathlib import Path, PureWindowsPath
 
 import pytest
 
-from conftest import resolve_openlbm_cli
+from conftest import make_gill_heating, resolve_openlbm_cli
+from openlbm import DryLBM, write_netcdf
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
@@ -151,23 +152,9 @@ def test_readme_python_and_cli_snippets_run() -> None:
         forcing_nc = Path(tmpdir) / "forcing.nc"
         resp_nc = Path(tmpdir) / "response.nc"
         trans_nc = Path(tmpdir) / "transient.nc"
-        gen_forcing = (
-            "import numpy as np; from openlbm import DryLBM, write_netcdf; "
-            "m = DryLBM(21, 20); "
-            "dlon = ((m.lon - 120.0 + 180.0) % 360.0) - 180.0; "
-            "h = np.exp(-0.5*(m.lat[:,None]/10.0)**2 - 0.5*(dlon[None,:]/25.0)**2); "
-            "v = np.sin(np.pi * np.clip(m.sigma, 0.0, 1.0)); "
-            "Q = (2.0/86400.0)*v[:,None,None]*h[None,:,:]; "
-            f"write_netcdf({repr(str(forcing_nc))}, {{'forcing_T': Q}}, sigma=m.sigma, lat=m.lat, lon=m.lon); m.close()"
-        )
-        p_gen = subprocess.run(
-            [sys.executable, "-c", gen_forcing],
-            cwd=tmpdir,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert p_gen.returncode == 0, f"Forcing prep failed: {p_gen.stderr}"
+        with DryLBM(21, 20) as m:
+            Q = make_gill_heating(m.lat, m.lon, m.sigma)
+            write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m.sigma, lat=m.lat, lon=m.lon)
 
         for cmd in (
             [*cli, "solve", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(resp_nc), "--tol", "1e-9", "--restart", "60"],
