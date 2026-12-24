@@ -232,6 +232,87 @@ def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
     assert expected_msg in run.stdout
 
 
+def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
+    """Verify v0.1 OpenLBMSolveInfo* and extended OpenLBMSolveInfoEx* C++ solver entry points."""
+    prebuilt = _find_ctest_binary("cpp_solver_compat_test")
+    if prebuilt is not None:
+        run = _run_cpp_binary(prebuilt)
+        assert run.returncode == 0, (
+            f"Prebuilt C++ solver compatibility test binary failed ({prebuilt}):\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ solver compatibility tests passed." in run.stdout
+
+        prebuilt_static = _find_ctest_binary("cpp_solver_compat_test_static")
+        if prebuilt_static is not None:
+            run_static = _run_cpp_binary(prebuilt_static)
+            assert run_static.returncode == 0, (
+                f"Prebuilt static C++ solver compatibility test binary failed ({prebuilt_static}):\n"
+                f"stderr:\n{run_static.stderr}\n"
+                f"stdout:\n{run_static.stdout}"
+            )
+            assert "All C++ solver compatibility tests passed." in run_static.stdout
+        return
+
+    if sys.platform == "win32":
+        exe_path = _build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
+        run = _run_cpp_binary(exe_path)
+        assert run.returncode == 0, (
+            f"CMake-built C++ solver compatibility test binary failed:\n"
+            f"stderr:\n{run.stderr}\n"
+            f"stdout:\n{run.stdout}"
+        )
+        assert "All C++ solver compatibility tests passed." in run.stdout
+        return
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        if shutil.which("cmake") is not None:
+            exe_path = _build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
+            run = _run_cpp_binary(exe_path)
+            assert run.returncode == 0, f"CMake-built C++ solver test failed:\n{run.stdout}\n{run.stderr}"
+            assert "All C++ solver compatibility tests passed." in run.stdout
+            return
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_src = REPO_ROOT / "tests" / "cpp_solver_compat_test.cpp"
+    exe_path = tmp_path / "cpp_solver_compat_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile downstream C++ solver compatibility test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"Downstream C++ solver compatibility test binary failed:\n"
+        f"stderr:\n{run.stderr}\n"
+        f"stdout:\n{run.stdout}"
+    )
+    assert "All C++ solver compatibility tests passed." in run.stdout
+
+
 def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
     """Verify an external installed-package CMake consumer can use OPENLBM_RESTRICT without PRIVATE definitions."""
     cmake = shutil.which("cmake")

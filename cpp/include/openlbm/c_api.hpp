@@ -67,7 +67,7 @@ typedef struct OpenLBMConfig {
     const double* rayleigh_vor;  /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
     const double* rayleigh_div;  /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */
     const double* newtonian_T;   /* Optional length-nlev Newtonian cooling [s^-1] for T; NULL = default */
-    double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
+    double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for all n>=0 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
 } OpenLBMConfig;
@@ -106,7 +106,7 @@ typedef struct OpenLBMConfigV2 {
     const double* rayleigh_vor;  /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
     const double* rayleigh_div;  /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */
     const double* newtonian_T;   /* Optional length-nlev Newtonian cooling [s^-1] for T; NULL = default */
-    double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
+    double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for all n>=0 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
 
@@ -125,12 +125,13 @@ typedef struct OpenLBMConfigV2 {
 #define OPENLBM_CONFIG_V2_MIN_SIZE (offsetof(OpenLBMConfigV2, num_threads) + sizeof(int))
 
 /**
- * Diagnostic summary returned by steady and time-integration solvers.
+ * Diagnostic summary returned by steady and time-integration solvers (v0.1 ABI).
  *
- * For steady solves, rel_residual and abs_residual report the convergence-gating
- * residual norm:
+ * For steady solves, converged, rel_residual, and abs_residual report the true
+ * physical operator residual L(x) + f in the active convergence-gating norm:
  *   - Legacy v0.1 entry points (openlbm_solve_steady_spec, openlbm_solve_steady_grid)
- *     preserve the raw Euclidean 2-norm tol contract (OPENLBM_NORM_UNSCALED):
+ *     and openlbm_solve_steady_{spec,grid}_ex preserve the raw Euclidean 2-norm
+ *     tol contract (OPENLBM_NORM_UNSCALED):
  *       abs_residual = ||L(x) + f||_2
  *       rel_residual = ||L(x) + f||_2 / ||f||_2
  *   - Explicit norm entry points (openlbm_solve_steady_spec_with_norm,
@@ -149,16 +150,40 @@ typedef struct OpenLBMConfigV2 {
  *   - rel_residual = ||L(x) + f||_2 / ||f||_2 when ||f||_2 > 0, else abs_residual
  */
 typedef struct OpenLBMSolveInfo {
-    int converged;               /* 1 if tolerance reached (or time integration completed), 0 otherwise */
+    int converged;               /* 1 if physical residual in active norm <= tol (or time integration completed cleanly), 0 otherwise */
     int iterations;              /* Krylov iterations or time steps executed */
     int matvecs;                 /* Number of linear operator L(x) evaluations */
-    double rel_residual;         /* Active convergence-norm (steady) or raw Euclidean (integrate) relative residual */
-    double abs_residual;         /* Active convergence-norm (steady) or raw Euclidean (integrate) absolute residual */
+    double rel_residual;         /* Physical relative residual in active convergence norm (steady) or raw Euclidean (integrate) */
+    double abs_residual;         /* Physical absolute residual in active convergence norm (steady) or raw Euclidean (integrate) */
     double elapsed_sec;          /* Wall-clock duration [s] */
 } OpenLBMSolveInfo;
 
 /**
- * Per-equation energy-scaled and unscaled residual diagnostics for L(x) + f = 0.
+ * Extended diagnostic summary returned directly by openlbm_solve_steady_spec_ex(),
+ * openlbm_solve_steady_grid_ex(), openlbm_solve_steady_spec_with_norm(),
+ * openlbm_solve_steady_grid_with_norm(), openlbm_integrate_spec_ex(), and
+ * openlbm_integrate_grid_ex().
+ * Both physical (rel_residual, abs_residual) and gauge-pinned
+ * (pinned_rel_residual, pinned_abs_residual) residuals are scaled consistently
+ * with the selected residual_norm.
+ * Callers MUST initialize struct_size = sizeof(OpenLBMSolveInfoEx) before calling
+ * so future library versions can append fields safely without breaking ABI compatibility.
+ */
+typedef struct OpenLBMSolveInfoEx {
+    size_t struct_size;          /* Caller MUST set to sizeof(OpenLBMSolveInfoEx) before calling */
+    int converged;               /* 1 if physical residual in selected norm <= tol (or time integration completed cleanly), 0 otherwise */
+    int iterations;              /* Krylov iterations or time steps executed */
+    int matvecs;                 /* Number of linear operator L(x) evaluations */
+    double rel_residual;         /* Physical relative residual in selected norm */
+    double abs_residual;         /* Physical absolute residual in selected norm */
+    double elapsed_sec;          /* Wall-clock duration [s] */
+    int pinned_converged;        /* 1 if gauge-pinned residual in selected norm <= tol (equals converged when unpinned or time-integrated), 0 otherwise */
+    double pinned_rel_residual;  /* Gauge-pinned relative residual in selected norm */
+    double pinned_abs_residual;  /* Gauge-pinned absolute residual in selected norm */
+} OpenLBMSolveInfoEx;
+
+/**
+ * Per-equation energy-scaled and unscaled physical residual diagnostics for L(x) + f = 0.
  *
  * Energy-scaled residuals apply the physical nondimensionalization weights D_L
  * (balancing vor/div, T, and pi equations to O(1) energy units). All weights are
@@ -483,13 +508,20 @@ OPENLBM_API int openlbm_apply_operator(
  * Preserves the v0.1 unscaled Euclidean 2-norm tol contract (OPENLBM_NORM_UNSCALED);
  * use openlbm_solve_steady_spec_with_norm() with OPENLBM_NORM_ENERGY_SCALED for
  * physically balanced energy-scaled convergence gating.
+ * When cfg.pi_damping <= 1e-12, the Krylov solver internally pins the singular n=0
+ * surface-pressure null mode (L_pinned(x) = L(x) - 1e-6 * x_pi[0] * e_pi0) to keep the
+ * iteration nonsingular, then evaluates both the physical residual and the gauge-pinned
+ * residual in the selected norm. info->converged is 1 only when the physical relative
+ * residual meets tol; incompatible forcing (e.g. a net mass source with no physical
+ * steady solution) is distinguished by converged == 0 while pinned_converged == 1
+ * (returned via openlbm_solve_steady_spec_ex() / openlbm_solve_steady_spec_with_norm()).
  * - f_spec[state_size]: forcing tendency vector.
  * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
  * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
- * - info: optional diagnostic output struct (may be NULL).
+ * - info: optional v0.1 diagnostic output struct (may be NULL).
  */
 OPENLBM_API int openlbm_solve_steady_spec(
     const OpenLBMHandle* handle,
@@ -503,9 +535,11 @@ OPENLBM_API int openlbm_solve_steady_spec(
 );
 
 /**
- * Same as openlbm_solve_steady_spec(), with explicit selection of the convergence
+ * Same as openlbm_solve_steady_spec_ex(), with explicit selection of the convergence
  * residual norm: OPENLBM_NORM_ENERGY_SCALED (0, physically balanced dry-energy norm)
  * or OPENLBM_NORM_UNSCALED (1, legacy raw Euclidean 2-norm tol contract).
+ * Both physical and gauge-pinned residuals in info_ex are scaled consistently with
+ * residual_norm. See openlbm_solve_steady_spec_ex() for info_ex->struct_size rules.
  */
 OPENLBM_API int openlbm_solve_steady_spec_with_norm(
     const OpenLBMHandle* handle,
@@ -516,7 +550,7 @@ OPENLBM_API int openlbm_solve_steady_spec_with_norm(
     int restart,
     int solver_type,
     int residual_norm,
-    OpenLBMSolveInfo* info
+    OpenLBMSolveInfoEx* info_ex
 );
 
 /**
@@ -565,9 +599,11 @@ OPENLBM_API int openlbm_solve_steady_grid(
 );
 
 /**
- * Same as openlbm_solve_steady_grid(), with explicit selection of the convergence
+ * Same as openlbm_solve_steady_grid_ex(), with explicit selection of the convergence
  * residual norm: OPENLBM_NORM_ENERGY_SCALED (0) or OPENLBM_NORM_UNSCALED (1),
- * and an optional residual diagnostics output struct (may be NULL).
+ * sized OpenLBMSolveInfoEx diagnostics (may be NULL), and an optional residual
+ * diagnostics output struct (may be NULL).
+ * See openlbm_solve_steady_spec_ex() for info_ex->struct_size rules.
  */
 OPENLBM_API int openlbm_solve_steady_grid_with_norm(
     const OpenLBMHandle* handle,
@@ -587,7 +623,7 @@ OPENLBM_API int openlbm_solve_steady_grid_with_norm(
     double* out_div,
     double* out_T,
     double* out_ps,
-    OpenLBMSolveInfo* info,
+    OpenLBMSolveInfoEx* info_ex,
     OpenLBMResidualDiagnostics* diag
 );
 
@@ -633,6 +669,89 @@ OPENLBM_API int openlbm_integrate_grid(
     double* out_T,
     double* out_ps,
     OpenLBMSolveInfo* info
+);
+
+/**
+ * Extended steady-state spectral solver returning sized OpenLBMSolveInfoEx diagnostics
+ * (including physical vs. gauge-pinned residual fields) directly in the same call.
+ * - info_ex: optional extended diagnostic output struct (may be NULL). When non-NULL,
+ *   the caller MUST initialize info_ex->struct_size = sizeof(OpenLBMSolveInfoEx) before
+ *   calling. At most min(info_ex->struct_size, sizeof(OpenLBMSolveInfoEx)) bytes are
+ *   written; if info_ex->struct_size exceeds sizeof(OpenLBMSolveInfoEx), trailing bytes
+ *   are zero-filled and info_ex->struct_size is updated to the number of bytes populated.
+ *   Returns -1 if info_ex != NULL and info_ex->struct_size < sizeof(size_t).
+ */
+OPENLBM_API int openlbm_solve_steady_spec_ex(
+    const OpenLBMHandle* handle,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    OpenLBMSolveInfoEx* info_ex
+);
+
+/**
+ * Extended grid-to-grid steady solver returning sized OpenLBMSolveInfoEx diagnostics
+ * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ */
+OPENLBM_API int openlbm_solve_steady_grid_ex(
+    const OpenLBMHandle* handle,
+    const double* f_vor,
+    const double* f_div,
+    const double* f_T,
+    const double* f_ps,
+    int f_ps_is_pa,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    double* out_u,
+    double* out_v,
+    double* out_vor,
+    double* out_div,
+    double* out_T,
+    double* out_ps,
+    OpenLBMSolveInfoEx* info_ex
+);
+
+/**
+ * Extended spectral time integration returning sized OpenLBMSolveInfoEx diagnostics
+ * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ */
+OPENLBM_API int openlbm_integrate_spec_ex(
+    const OpenLBMHandle* handle,
+    const double* x0_spec,
+    const double* f_spec,
+    double dt,
+    int nsteps,
+    int scheme,
+    double* x_out_spec,
+    OpenLBMSolveInfoEx* info_ex
+);
+
+/**
+ * Extended grid-to-grid time integration returning sized OpenLBMSolveInfoEx diagnostics
+ * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ */
+OPENLBM_API int openlbm_integrate_grid_ex(
+    const OpenLBMHandle* handle,
+    const double* f_vor,
+    const double* f_div,
+    const double* f_T,
+    const double* f_ps,
+    int f_ps_is_pa,
+    double dt,
+    int nsteps,
+    int scheme,
+    double* out_u,
+    double* out_v,
+    double* out_vor,
+    double* out_div,
+    double* out_T,
+    double* out_ps,
+    OpenLBMSolveInfoEx* info_ex
 );
 
 #ifdef __cplusplus

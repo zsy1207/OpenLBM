@@ -356,7 +356,7 @@ def test_direct_dense_matrix_t5l5(use_zonal_jet: bool) -> None:
 
 
 def test_steady_solver_3d_basic_state_t21l20() -> None:
-    """Verify steady-state convergence (< 1e-8) on T21L20 with a 3D zonally asymmetric basic state."""
+    """Verify physical vs gauge-pinned steady-state residuals on T21L20 with a 3D basic state."""
     with DryLBM(truncation=21, nlev=20) as model:
         bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
         model.set_basic_state(**bs)
@@ -366,10 +366,55 @@ def test_steady_solver_3d_basic_state_t21l20() -> None:
         x_spec, info = model.solve_steady_spec(
             f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
         )
-        assert info.converged, f"T21L20 3D basic state did not converge: {info}"
-        assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
-        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
-        assert true_res < 1e-8, f"T21L20 3D true residual too high: {true_res:.3e}"
+        # With pi_damping=0 on a 3D basic state with grad(ps_bar) != 0, the gauge-pinned
+        # steady system converges tightly (< 1e-8) while the unregularized physical operator
+        # has a non-zero n=0 surface-pressure residual.
+        assert info.pinned_converged, f"T21L20 3D gauge-pinned solve did not converge: {info}"
+        assert info.pinned_rel_residual < 1e-8, (
+            f"T21L20 3D pinned residual too high: {info.pinned_rel_residual:.3e}"
+        )
+        res = model.apply_operator(x_spec) + f_spec
+        weights = _build_equation_scale_weights(model)
+        f_norm = float(np.linalg.norm(f_spec))
+        f_sc_norm = float(np.linalg.norm(weights * f_spec))
+        phys_rel_res_unscaled = float(np.linalg.norm(res) / f_norm)
+        phys_abs_res_scaled = float(np.linalg.norm(weights * res))
+        phys_rel_res_scaled = phys_abs_res_scaled / f_sc_norm
+        np.testing.assert_allclose(info.rel_residual, phys_rel_res_scaled, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(info.abs_residual, phys_abs_res_scaled, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(info.unscaled_rel_residual, phys_rel_res_unscaled, rtol=1e-12, atol=0.0)
+        assert info.converged == (phys_rel_res_scaled <= 1e-9)
+
+        pi0_idx = 3 * model.nlev * model.nmodes
+        res_non_gauge = res.copy()
+        res_non_gauge[pi0_idx] = 0.0
+        non_gauge_rel_res = float(np.linalg.norm(res_non_gauge) / f_norm)
+        assert non_gauge_rel_res < 1e-8, f"T21L20 3D non-gauge residual too high: {non_gauge_rel_res:.3e}"
+        res_pinned = res.copy()
+        res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
+        pinned_rel_res_scaled = float(np.linalg.norm(weights * res_pinned) / f_sc_norm)
+        pinned_rel_res_unscaled = float(np.linalg.norm(res_pinned) / f_norm)
+        np.testing.assert_allclose(info.pinned_rel_residual, pinned_rel_res_scaled, rtol=1e-12, atol=0.0)
+        assert pinned_rel_res_scaled < 1e-8, f"T21L20 3D gauge-pinned scaled residual too high: {pinned_rel_res_scaled:.3e}"
+        assert pinned_rel_res_unscaled < 1e-8, f"T21L20 3D gauge-pinned unscaled residual too high: {pinned_rel_res_unscaled:.3e}"
+
+    # With explicit physical pi_damping > 0, physical and pinned operators coincide and both converge.
+    with DryLBM(truncation=21, nlev=20, pi_damping=1e-6) as model:
+        model.set_basic_state(**bs)
+        f_spec = model.state_grid_to_spec(T=Q)
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=500, restart=60, solver=SolverType.GMRES
+        )
+        assert info.converged and info.pinned_converged, f"T21L20 3D damped solve failed: {info}"
+        assert info.rel_residual < 1e-8
+        np.testing.assert_allclose(info.rel_residual, info.pinned_rel_residual, rtol=1e-14, atol=0.0)
+        true_res_vec = model.apply_operator(x_spec) + f_spec
+        true_res_unscaled = float(np.linalg.norm(true_res_vec) / np.linalg.norm(f_spec))
+        true_res_scaled = float(
+            np.linalg.norm(weights * true_res_vec) / np.linalg.norm(weights * f_spec)
+        )
+        np.testing.assert_allclose(info.rel_residual, true_res_scaled, rtol=1e-11, atol=0.0)
+        np.testing.assert_allclose(info.unscaled_rel_residual, true_res_unscaled, rtol=1e-11, atol=0.0)
 
 
 @pytest.mark.parametrize("use_zonal_jet", [False, True])
@@ -643,8 +688,8 @@ def test_energy_scaled_norm_vertical_storage_order_invariance() -> None:
     sigma_asc = sigma_desc[::-1].copy()
     T0_asc = T0_desc[::-1].copy()
 
-    with DryLBM(truncation=3, nlev=2, sigma=sigma_desc) as m_desc, DryLBM(
-        truncation=3, nlev=2, sigma=sigma_asc
+    with DryLBM(truncation=3, nlev=2, sigma=sigma_desc, pi_damping=1e-6) as m_desc, DryLBM(
+        truncation=3, nlev=2, sigma=sigma_asc, pi_damping=1e-6
     ) as m_asc:
         m_desc.set_basic_state_rest(T0_profile=T0_desc)
         m_asc.set_basic_state_rest(T0_profile=T0_asc)
@@ -749,7 +794,7 @@ def test_energy_scaled_norm_vertical_storage_order_invariance() -> None:
 def test_unscaled_residual_norm_opt_in_contract(solver: SolverType) -> None:
     """Opting into residual_norm='unscaled' preserves the legacy unscaled Euclidean tol contract."""
     import ctypes
-    from openlbm import OpenLBMSolveInfo, ResidualNorm
+    from openlbm import OpenLBMSolveInfoEx, ResidualNorm
 
     with DryLBM(truncation=10, nlev=5) as model:
         bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
@@ -796,7 +841,7 @@ def test_unscaled_residual_norm_opt_in_contract(solver: SolverType) -> None:
         with pytest.raises(ValueError, match="residual_norm"):
             model.solve_steady_spec(f_spec, tol=1e-6, solver=solver, residual_norm="bogus")
 
-        c_info = OpenLBMSolveInfo()
+        c_info = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
         x_buf = np.zeros(model.state_size, dtype=np.float64)
         rc = model._lib.openlbm_solve_steady_spec_with_norm(
             model._handle,
@@ -827,9 +872,9 @@ def test_legacy_c_api_preserves_unscaled_tol_contract(solver: SolverType) -> Non
     """Legacy v0.1 C entry points preserve the unscaled Euclidean tol contract; _with_norm exposes balanced norm."""
     import ctypes
     from conftest import make_3d_basic_state
-    from openlbm import OpenLBMSolveInfo, ResidualNorm
+    from openlbm import OpenLBMSolveInfo, OpenLBMSolveInfoEx, ResidualNorm
 
-    with DryLBM(truncation=5, nlev=3) as model:
+    with DryLBM(truncation=5, nlev=3, pi_damping=1e-6) as model:
         bs = make_3d_basic_state(model.lat, model.lon, model.sigma)
         model.set_basic_state(**bs)
         f_vor = _make_localized_vorticity_forcing(model.lat, model.lon, model.sigma, amplitude_s2=1e-11)
@@ -854,7 +899,7 @@ def test_legacy_c_api_preserves_unscaled_tol_contract(solver: SolverType) -> Non
 
         # Explicit _with_norm(OPENLBM_NORM_UNSCALED) matches legacy C entry point identically
         x_un = np.empty(model.state_size, dtype=np.float64)
-        info_un = OpenLBMSolveInfo()
+        info_un = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
         rc = model._lib.openlbm_solve_steady_spec_with_norm(
             model._handle,
             f_spec.ctypes.data_as(dp),
@@ -863,13 +908,14 @@ def test_legacy_c_api_preserves_unscaled_tol_contract(solver: SolverType) -> Non
         )
         assert rc == 0
         assert info_un.converged == 1
+        assert info_un.pinned_converged == 1
         assert info_un.iterations == info_legacy.iterations
         np.testing.assert_array_equal(x_un, x_legacy)
         np.testing.assert_allclose(info_un.rel_residual, info_legacy.rel_residual, rtol=1e-14)
 
         # Explicit _with_norm(OPENLBM_NORM_ENERGY_SCALED) gates on the balanced energy-scaled norm
         x_sc = np.empty(model.state_size, dtype=np.float64)
-        info_sc = OpenLBMSolveInfo()
+        info_sc = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
         rc = model._lib.openlbm_solve_steady_spec_with_norm(
             model._handle,
             f_spec.ctypes.data_as(dp),
@@ -878,6 +924,7 @@ def test_legacy_c_api_preserves_unscaled_tol_contract(solver: SolverType) -> Non
         )
         assert rc == 0
         assert info_sc.converged == 1
+        assert info_sc.pinned_converged == 1
         diag_sc = model.compute_residual_diagnostics(f_spec, x_sc)
         assert diag_sc["rel_scaled"] <= tol
         np.testing.assert_allclose(info_sc.rel_residual, diag_sc["rel_scaled"], rtol=1e-11)
@@ -933,6 +980,219 @@ def test_unforced_integrate_none_matches_zero_forcing_and_operator(scheme: TimeS
         np.testing.assert_allclose(info_none.abs_residual, info_zero.abs_residual, rtol=1e-14, atol=1e-25)
         np.testing.assert_allclose(info_none.rel_residual, direct_norm, rtol=1e-14, atol=1e-25)
         np.testing.assert_allclose(info_none.rel_residual, info_zero.rel_residual, rtol=1e-14, atol=1e-25)
+
+
+def test_inviscid_mass_conservation_and_3d_pi0_tendency() -> None:
+    """Verify 10-day inviscid dry-air mass conservation and 3D physical y_pi[0] preservation."""
+    # 1. 10-day inviscid dry-air mass conservation from a uniform +100 Pa perturbation
+    zero_prof = np.zeros(5, dtype=np.float64)
+    with DryLBM(
+        truncation=10,
+        nlev=5,
+        rayleigh_vor=zero_prof,
+        rayleigh_div=zero_prof,
+        newtonian_T=zero_prof,
+        hdiff_efold_sec=0.0,
+        pi_damping=0.0,
+    ) as model:
+        model.set_basic_state_rest()
+        ps0 = np.full((model.nlat, model.nlon), 100.0, dtype=np.float64)
+        x0 = model.state_grid_to_spec(ps=ps0)
+
+        for scheme, dt, nsteps in (
+            (TimeScheme.SEMI_IMPLICIT, 1800.0, 480),
+            (TimeScheme.RK4, 180.0, 4800),
+        ):
+            x_end, info = model.integrate_spec(
+                x0_spec=x0, dt=dt, nsteps=nsteps, scheme=scheme
+            )
+            assert info.converged
+            mean_ps = float(np.mean(model.state_spec_to_grid(x_end)["ps"]))
+            err_pa = abs(mean_ps - 100.0)
+            assert err_pa < 1e-10, (
+                f"{scheme.name} 10-day inviscid mass drift too large: "
+                f"mean(ps')={mean_ps:.15f} Pa (err={err_pa:.3e} Pa)"
+            )
+
+    # 2. Physical global-mean y_pi[0] preservation on a 3D basic state with grad(ps_bar) != 0
+    with DryLBM(truncation=10, nlev=5, pi_damping=0.0) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        # Smooth exact degree-2 spherical harmonic in ln(ps_bar) for analytical grad(ln ps_bar)
+        alpha = 0.03
+        ln_ps_anom = alpha * (np.cos(lat_rad)[:, None] ** 2) * np.cos(2.0 * lon_rad)[None, :]
+        bs["ps"] = np.ascontiguousarray(101325.0 * np.exp(ln_ps_anom), dtype=np.float64)
+        model.set_basic_state(**bs)
+
+        # Barotropic zonal wind perturbation with pi' = 0 (so x_pi[0] == 0)
+        u_2d = 5.0 * np.cos(lat_rad)[:, None] * np.sin(2.0 * lon_rad)[None, :]
+        u_p = np.broadcast_to(u_2d[None, :, :], (model.nlev, model.nlat, model.nlon)).copy()
+        v_p = np.zeros_like(u_p)
+        vor_spec, div_spec = model.uv_to_vordiv(u_p, v_p)
+        knm = model.nlev * model.nmodes
+        x_spec = np.zeros(model.state_size, dtype=np.float64)
+        x_spec[:knm] = vor_spec.ravel()
+        x_spec[knm : 2 * knm] = div_spec.ravel()
+        pi0_idx = 3 * knm
+        assert x_spec[pi0_idx] == 0.0
+
+        y_spec = model.apply_operator(x_spec)
+        y_pi0 = float(y_spec[pi0_idx])
+
+        # Analytical grad(ln ps_bar) for ln(ps_bar) = ln(p0) + alpha * cos^2(lat) * cos(2 * lon),
+        # and dpi_dt_grid = -sum_k dsigma_k * (div'_k + u'_k * d(ln ps_bar)/dx + v'_k * d(ln ps_bar)/dy).
+        a_earth = 6.371e6
+        dlnps_dx = (-2.0 * alpha / a_earth) * np.cos(lat_rad)[:, None] * np.sin(2.0 * lon_rad)[None, :]
+        dlnps_dy = (
+            (-2.0 * alpha / a_earth)
+            * (np.cos(lat_rad) * np.sin(lat_rad))[:, None]
+            * np.cos(2.0 * lon_rad)[None, :]
+        )
+        g_p = model.state_spec_to_grid(x_spec)
+        # Reconstruct exact dpi_dt_grid using model's own spectral-filtered u', v', and div'
+        # (for barotropic wind independent of k, sum_k dsigma_k = 1).
+        dpi_dt_grid = -(g_p["div"][0] + g_p["u"][0] * dlnps_dx + g_p["v"][0] * dlnps_dy)
+        expected_y_pi0 = float(model.grid_to_spec_2d(dpi_dt_grid)[0])
+
+        assert abs(expected_y_pi0) > 1e-10, f"Expected non-zero 3D y_pi[0], got {expected_y_pi0:.3e}"
+        rel_err = abs(y_pi0 - expected_y_pi0) / abs(expected_y_pi0)
+        assert rel_err < 1e-12, (
+            f"3D physical y_pi[0] mismatch: got {y_pi0:.15e}, expected {expected_y_pi0:.15e} "
+            f"(rel_err={rel_err:.3e})"
+        )
+
+    # 3. Verify explicit pi_damping > 0 is applied additively on 3D path and exactly on resting path
+    pi_damp = 2.5e-6
+    with DryLBM(truncation=10, nlev=5, pi_damping=pi_damp) as model:
+        model.set_basic_state_rest()
+        x_pi0_only = np.zeros(model.state_size, dtype=np.float64)
+        pi0_idx = 3 * model.nlev * model.nmodes
+        x_pi0_only[pi0_idx] = 1e-3
+        y_rest = model.apply_operator(x_pi0_only)
+        np.testing.assert_allclose(y_rest[pi0_idx], -pi_damp * x_pi0_only[pi0_idx], rtol=1e-14, atol=0.0)
+
+        model.set_basic_state(**bs)
+        x_with_pi0 = x_spec.copy()
+        x_with_pi0[pi0_idx] = 1e-3
+        y_3d_damped = model.apply_operator(x_with_pi0)
+        expected_damped = expected_y_pi0 - pi_damp * x_with_pi0[pi0_idx]
+        np.testing.assert_allclose(y_3d_damped[pi0_idx], expected_damped, rtol=1e-12, atol=0.0)
+
+
+@pytest.mark.parametrize("residual_norm", ["unscaled", "energy_scaled"])
+@pytest.mark.parametrize("solver", [SolverType.GMRES, SolverType.BICGSTAB])
+def test_incompatible_mass_source_forcing_not_reported_converged(
+    solver: SolverType, residual_norm: str
+) -> None:
+    """Physical and pinned residuals scale consistently across raw/energy norms for compatible & incompatible pi0.
+
+    Covers both GMRES and BiCGSTAB under both ``residual_norm='unscaled'`` and
+    ``residual_norm='energy_scaled'`` for:
+      1. Pure incompatible global-mean mass source at ``pi_damping=0``.
+      2. Mixed thermal + incompatible global-mean mass source at ``pi_damping=0``
+         (where scaled and unscaled relative residuals differ substantially).
+      3. Compatible non-zero-mode thermal forcing at ``pi_damping=0``.
+      4. Compatible global-mean mass source with explicit physical ``pi_damping=1e-6``.
+    """
+    with DryLBM(truncation=3, nlev=2, pi_damping=0.0) as model:
+        model.set_basic_state_rest()
+        weights = _build_equation_scale_weights(model)
+        pi0_idx = 3 * model.nlev * model.nmodes
+
+        def _norm_vec(v: np.ndarray) -> float:
+            if residual_norm == "energy_scaled":
+                return float(np.linalg.norm(weights * v))
+            return float(np.linalg.norm(v))
+
+        # 1. Pure incompatible global-mean mass source at pi_damping=0
+        f_pi0 = np.zeros(model.state_size, dtype=np.float64)
+        f_pi0[pi0_idx] = 1e-8
+        x_pi0, info_pi0 = model.solve_steady_spec(
+            f_pi0, tol=1e-8, max_iter=100, solver=solver, residual_norm=residual_norm
+        )
+
+        # Gauge-pinned solve sets x_pi0 = f_pi0 / 1e-6 = 0.01 with zero pinned residual,
+        # while the physical operator L(x) + f has relative residual exactly 1.0 in either norm.
+        np.testing.assert_allclose(x_pi0[pi0_idx], 0.01, rtol=1e-12, atol=0.0)
+        phys_res_vec = model.apply_operator(x_pi0) + f_pi0
+        expected_phys_abs = _norm_vec(phys_res_vec)
+        expected_phys_rel = expected_phys_abs / _norm_vec(f_pi0)
+        np.testing.assert_allclose(expected_phys_rel, 1.0, rtol=1e-14, atol=0.0)
+
+        assert info_pi0.residual_norm == residual_norm
+        assert info_pi0.converged is False, f"{solver.name}/{residual_norm} falsely reported physical convergence: {info_pi0}"
+        np.testing.assert_allclose(info_pi0.rel_residual, 1.0, rtol=1e-13, atol=0.0)
+        np.testing.assert_allclose(info_pi0.abs_residual, expected_phys_abs, rtol=1e-13, atol=0.0)
+        assert info_pi0.pinned_converged is True, f"{solver.name}/{residual_norm} pinned solve should converge: {info_pi0}"
+        assert info_pi0.pinned_rel_residual < 1e-12
+        assert info_pi0.pinned_abs_residual < 1e-18
+
+        # 2. Mixed thermal + incompatible pi0 forcing at pi_damping=0:
+        #    scaled vs unscaled physical relative residuals differ because w_pi0 (~290) >> w_T (~1.5).
+        f_mixed = np.zeros(model.state_size, dtype=np.float64)
+        f_mixed[2 * model.nlev * model.nmodes + 2] = 1e-5
+        f_mixed[pi0_idx] = 1e-8
+        x_mix, info_mix = model.solve_steady_spec(
+            f_mixed, tol=1e-8, max_iter=200, solver=solver, residual_norm=residual_norm
+        )
+        r_phys_mix = model.apply_operator(x_mix) + f_mixed
+        r_pin_mix = r_phys_mix.copy()
+        r_pin_mix[pi0_idx] -= 1e-6 * x_mix[pi0_idx]
+        exp_mix_phys_abs = _norm_vec(r_phys_mix)
+        exp_mix_phys_rel = exp_mix_phys_abs / _norm_vec(f_mixed)
+        exp_mix_pin_abs = _norm_vec(r_pin_mix)
+        exp_mix_pin_rel = exp_mix_pin_abs / _norm_vec(f_mixed)
+
+        assert info_mix.converged is False
+        assert info_mix.pinned_converged is True
+        np.testing.assert_allclose(info_mix.abs_residual, exp_mix_phys_abs, rtol=1e-11, atol=1e-22)
+        np.testing.assert_allclose(info_mix.rel_residual, exp_mix_phys_rel, rtol=1e-11, atol=1e-15)
+        np.testing.assert_allclose(info_mix.pinned_abs_residual, exp_mix_pin_abs, rtol=1e-10, atol=1e-18)
+        np.testing.assert_allclose(info_mix.pinned_rel_residual, exp_mix_pin_rel, rtol=1e-10, atol=1e-12)
+        assert info_mix.pinned_rel_residual <= 1e-8
+        assert info_mix.scaled_rel_residual is not None and info_mix.unscaled_rel_residual is not None
+        assert info_mix.scaled_rel_residual > 10.0 * info_mix.unscaled_rel_residual
+
+        # 3. Compatible non-zero-mode thermal forcing at pi_damping=0: both physical & pinned converge
+        f_compat = np.zeros(model.state_size, dtype=np.float64)
+        f_compat[2 * model.nlev * model.nmodes + 2] = 1e-5
+        x_compat, info_compat = model.solve_steady_spec(
+            f_compat, tol=1e-8, max_iter=200, solver=solver, residual_norm=residual_norm
+        )
+        r_compat = model.apply_operator(x_compat) + f_compat
+        exp_compat_abs = _norm_vec(r_compat)
+        exp_compat_rel = exp_compat_abs / _norm_vec(f_compat)
+        assert info_compat.converged is True
+        assert info_compat.pinned_converged is True
+        assert info_compat.rel_residual <= 1e-8
+        assert info_compat.pinned_rel_residual <= 1e-8
+        np.testing.assert_allclose(info_compat.abs_residual, exp_compat_abs, rtol=1e-10, atol=1e-22)
+        np.testing.assert_allclose(info_compat.rel_residual, exp_compat_rel, rtol=1e-10, atol=1e-15)
+
+    # 4. Compatible global-mean mass source with explicit physical pi_damping > 0
+    with DryLBM(truncation=3, nlev=2, pi_damping=1e-6) as model:
+        model.set_basic_state_rest()
+        weights = _build_equation_scale_weights(model)
+        pi0_idx = 3 * model.nlev * model.nmodes
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[pi0_idx] = 1e-8
+
+        x_spec, info = model.solve_steady_spec(
+            f_spec, tol=1e-8, max_iter=100, solver=solver, residual_norm=residual_norm
+        )
+        np.testing.assert_allclose(x_spec[pi0_idx], 0.01, rtol=1e-12, atol=0.0)
+        assert info.residual_norm == residual_norm
+        assert info.converged is True, f"{solver.name}/{residual_norm} damped physical solve should converge: {info}"
+        assert info.pinned_converged is True
+        assert info.rel_residual < 1e-12
+        np.testing.assert_allclose(info.rel_residual, info.pinned_rel_residual, rtol=1e-14, atol=0.0)
+        r_vec = model.apply_operator(x_spec) + f_spec
+        if residual_norm == "energy_scaled":
+            phys_rel_res = float(np.linalg.norm(weights * r_vec) / np.linalg.norm(weights * f_spec))
+        else:
+            phys_rel_res = float(np.linalg.norm(r_vec) / np.linalg.norm(f_spec))
+        assert phys_rel_res < 1e-12
 
 
 def test_preconditioner_compact_memory_and_schur_cutoff() -> None:
@@ -1097,22 +1357,35 @@ def test_mixed_schur_btd_seam_and_high_m_matches_full_schur(monkeypatch: pytest.
                     f_spec, tol=1e-8, max_iter=1000, restart=80, residual_norm="unscaled"
                 )
 
-                assert info_mixed.converged, (
-                    f"Mixed n_schur=20 did not converge for {case_name}: {info_mixed}"
+                assert info_mixed.pinned_converged, (
+                    f"Mixed n_schur=20 gauge-pinned solve did not converge for {case_name}: {info_mixed}"
                 )
-                assert info_full.converged, (
-                    f"Full-Schur reference did not converge for {case_name}: {info_full}"
+                assert info_full.pinned_converged, (
+                    f"Full-Schur reference gauge-pinned solve did not converge for {case_name}: {info_full}"
                 )
 
-                # Independently recomputed physical residual ||L(x) + f|| / ||f|| on unmodified operator
-                true_res_mixed = float(np.linalg.norm(m_mixed.apply_operator(x_mixed) + f_spec) / f_norm)
-                true_res_full = float(np.linalg.norm(m_full.apply_operator(x_full) + f_spec) / f_norm)
-                assert true_res_mixed < 1e-7, (
-                    f"Mixed physical residual too high for {case_name}: {true_res_mixed:.3e}"
-                )
-                assert true_res_full < 1e-7, (
-                    f"Full-Schur physical residual too high for {case_name}: {true_res_full:.3e}"
-                )
+                # Independently recomputed non-gauge physical and gauge-pinned residuals on unmodified operator
+                pi0_idx = 3 * K * m_mixed.nmodes
+                for label, model_ref, x_sol, info_sol in (
+                    ("Mixed", m_mixed, x_mixed, info_mixed),
+                    ("Full-Schur", m_full, x_full, info_full),
+                ):
+                    res_vec = model_ref.apply_operator(x_sol) + f_spec
+                    phys_res = float(np.linalg.norm(res_vec) / f_norm)
+                    np.testing.assert_allclose(info_sol.rel_residual, phys_res, rtol=1e-12, atol=0.0)
+                    res_non_gauge = res_vec.copy()
+                    res_non_gauge[pi0_idx] = 0.0
+                    non_gauge_res = float(np.linalg.norm(res_non_gauge) / f_norm)
+                    assert non_gauge_res < 1e-7, (
+                        f"{label} non-gauge physical residual too high for {case_name}: {non_gauge_res:.3e}"
+                    )
+                    res_pinned = res_vec.copy()
+                    res_pinned[pi0_idx] -= 1e-6 * x_sol[pi0_idx]
+                    pinned_res = float(np.linalg.norm(res_pinned) / f_norm)
+                    np.testing.assert_allclose(info_sol.pinned_rel_residual, pinned_res, rtol=1e-12, atol=0.0)
+                    assert pinned_res < 1e-7, (
+                        f"{label} gauge-pinned residual too high for {case_name}: {pinned_res:.3e}"
+                    )
 
                 # Convergence comparison against full-Schur reference
                 assert info_mixed.iterations <= int(2.0 * info_full.iterations), (
@@ -1266,10 +1539,21 @@ def test_3d_basic_state_preserves_caller_fp_state_and_parity(tmp_path: Path) -> 
         assert float(sub_f32 * np.float32(1.0)) == sub_f32_before
         assert float(sub_f64 * np.float64(1.0)) == sub_f64_before
 
-        assert info.converged, f"T21L20 3D GMRES did not converge: {info}"
-        assert info.rel_residual < 1e-8, f"T21L20 3D residual too high: {info.rel_residual:.3e}"
-        true_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / np.linalg.norm(f_spec))
-        assert true_res < 1e-8, f"T21L20 3D true residual too high: {true_res:.3e}"
+        assert info.pinned_converged, f"T21L20 3D GMRES gauge-pinned solve did not converge: {info}"
+        assert info.pinned_rel_residual is not None and info.pinned_rel_residual < 1e-8, (
+            f"T21L20 3D pinned residual too high: {info.pinned_rel_residual}"
+        )
+        res = model.apply_operator(x_spec) + f_spec
+        f_norm = float(np.linalg.norm(f_spec))
+        pi0_idx = 3 * model.nlev * model.nmodes
+        res_non_gauge = res.copy()
+        res_non_gauge[pi0_idx] = 0.0
+        non_gauge_res = float(np.linalg.norm(res_non_gauge) / f_norm)
+        assert non_gauge_res < 1e-8, f"T21L20 3D non-gauge residual too high: {non_gauge_res:.3e}"
+        res_pinned = res.copy()
+        res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
+        pinned_res = float(np.linalg.norm(res_pinned) / f_norm)
+        assert pinned_res < 1e-8, f"T21L20 3D gauge-pinned residual too high: {pinned_res:.3e}"
 
 
 def test_simmons_burridge_default_l20_vertical_discretization() -> None:
@@ -1751,22 +2035,37 @@ def test_gmres_restart_contract_convergence_3d_t16l8() -> None:
 
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
         f_spec = model.state_grid_to_spec(T=Q)
+        weights = _build_equation_scale_weights(model)
         f_norm = float(np.linalg.norm(f_spec))
+        f_sc_norm = float(np.linalg.norm(weights * f_spec))
 
+        pi0_idx = 3 * model.nlev * model.nmodes
         solutions: dict[int, np.ndarray] = {}
         for restart in (5, 30, 60):
             x_spec, info = model.solve_steady_spec(
                 f_spec, tol=1e-8, max_iter=300, restart=restart, solver=SolverType.GMRES
             )
-            true_rel_res = float(np.linalg.norm(model.apply_operator(x_spec) + f_spec) / f_norm)
-            assert info.converged, (
-                f"T16L8 3D GMRES with restart={restart} failed to converge: "
-                f"iters={info.iterations}, true_rel_res={true_rel_res:.3e}"
+            res = model.apply_operator(x_spec) + f_spec
+            phys_rel_res_scaled = float(np.linalg.norm(weights * res) / f_sc_norm)
+            phys_rel_res_unscaled = float(np.linalg.norm(res) / f_norm)
+            res_pinned = res.copy()
+            res_pinned[pi0_idx] -= 1e-6 * x_spec[pi0_idx]
+            pinned_rel_res_scaled = float(np.linalg.norm(weights * res_pinned) / f_sc_norm)
+            pinned_rel_res_unscaled = float(np.linalg.norm(res_pinned) / f_norm)
+            assert info.pinned_converged, (
+                f"T16L8 3D GMRES with restart={restart} failed to converge (pinned): "
+                f"iters={info.iterations}, pinned_rel_res_scaled={pinned_rel_res_scaled:.3e}"
             )
             assert info.iterations <= 300
-            assert true_rel_res <= 1e-8, (
-                f"T16L8 3D GMRES direct residual too high for restart={restart}: {true_rel_res:.3e}"
+            assert pinned_rel_res_scaled <= 1e-8, (
+                f"T16L8 3D GMRES direct pinned scaled residual too high for restart={restart}: {pinned_rel_res_scaled:.3e}"
             )
+            assert pinned_rel_res_unscaled <= 1e-7, (
+                f"T16L8 3D GMRES direct pinned unscaled residual too high for restart={restart}: {pinned_rel_res_unscaled:.3e}"
+            )
+            np.testing.assert_allclose(info.pinned_rel_residual, pinned_rel_res_scaled, rtol=1e-11, atol=0.0)
+            np.testing.assert_allclose(info.rel_residual, phys_rel_res_scaled, rtol=1e-11, atol=0.0)
+            np.testing.assert_allclose(info.unscaled_rel_residual, phys_rel_res_unscaled, rtol=1e-11, atol=0.0)
             solutions[restart] = x_spec
 
         ref = solutions[60]
