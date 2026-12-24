@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import math
 import operator
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,12 +13,26 @@ from typing import Any
 
 import numpy as np
 
-from .core import OpenLBMConfig, OpenLBMLib, OpenLBMSolveInfo, SolverType, TimeScheme, get_lib
+from .core import (
+    OpenLBMConfig,
+    OpenLBMConfigV2,
+    OpenLBMLib,
+    OpenLBMSolveInfo,
+    SolverType,
+    TimeScheme,
+    VerticalScheme,
+    get_lib,
+)
 from .io import (
+    BASIC_STATE_ALIASES,
+    FORCING_ALIASES,
+    METADATA_REQUIRED_FORCING_ALIASES,
+    _validate_1d_coord as _io_validate_1d_coord,
     from_xarray as _from_xarray,
     is_grib_path,
     read_grib,
     read_netcdf,
+    resolve_fields,
     to_xarray as _to_xarray,
     write_grib,
     write_netcdf,
@@ -101,10 +116,7 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
     if arr is None:
         return None
-    a = np.asarray(arr, dtype=np.float64)
-    if a.ndim != 1:
-        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {a.shape}")
-    return a
+    return _io_validate_1d_coord(arr, name)
 
 
 def _as_c_double(
@@ -148,6 +160,82 @@ class SolveInfo:
         )
 
 
+def _midpoint_sigma_half_tb(sigma: np.ndarray) -> np.ndarray:
+    """Return top-to-bottom ascending arithmetic-midpoint half-levels for full sigma."""
+    s = np.asarray(sigma, dtype=np.float64)
+    s_tb = s[::-1] if (s.size >= 2 and s[0] > s[-1]) else s
+    out = np.empty(s_tb.size + 1, dtype=np.float64)
+    out[0] = 0.0
+    out[-1] = 1.0
+    if s_tb.size > 1:
+        out[1:-1] = 0.5 * (s_tb[:-1] + s_tb[1:])
+    return out
+
+
+def _compute_legacy_midpoint_vertical_grid(
+    sigma: np.ndarray, r_gas: float = 287.05
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute legacy v0.1 arithmetic-midpoint (sigma_half, dsigma, hydro_G, omega_W) in user order.
+
+    Used as a fallback when loading an older v0.1 native library that does not export
+    ``openlbm_get_vertical_grid``.
+    """
+    s = np.asarray(sigma, dtype=np.float64)
+    k_lev = int(s.size)
+    descending = k_lev >= 2 and s[0] > s[-1]
+    s_tb = s[::-1] if descending else s
+    sh_tb = _midpoint_sigma_half_tb(s)
+    ds_tb = np.diff(sh_tb)
+
+    alpha_tb = np.log(sh_tb[1:] / s_tb)
+    beta_tb = np.zeros(k_lev, dtype=np.float64)
+    if k_lev > 1:
+        beta_tb[1:] = np.log(s_tb[1:] / sh_tb[1:-1])
+
+    g_tb = np.zeros((k_lev, k_lev), dtype=np.float64)
+    w_tb = np.zeros((k_lev, k_lev), dtype=np.float64)
+    for p in range(k_lev):
+        for q in range(p, k_lev):
+            if q == p:
+                coeff = alpha_tb[p]
+            else:
+                coeff = alpha_tb[q] + beta_tb[q]
+            g_tb[p, q] = r_gas * coeff
+            w_tb[q, p] = coeff * (ds_tb[p] / ds_tb[q])
+
+    if descending:
+        sigma_half = np.ascontiguousarray(sh_tb[::-1])
+        dsigma = np.ascontiguousarray(ds_tb[::-1])
+        hydro_g = np.ascontiguousarray(g_tb[::-1, ::-1])
+        omega_w = np.ascontiguousarray(w_tb[::-1, ::-1])
+    else:
+        sigma_half = np.ascontiguousarray(sh_tb)
+        dsigma = np.ascontiguousarray(ds_tb)
+        hydro_g = np.ascontiguousarray(g_tb)
+        omega_w = np.ascontiguousarray(w_tb)
+    return sigma_half, dsigma, hydro_g, omega_w
+
+
+def _parse_vertical_scheme(value: VerticalScheme | int | str) -> VerticalScheme:
+    """Parse a VerticalScheme enum, integer code, or case-insensitive name."""
+    if isinstance(value, VerticalScheme):
+        return value
+    if isinstance(value, str):
+        key = value.strip().upper()
+        try:
+            return VerticalScheme[key]
+        except KeyError as exc:
+            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid vertical_scheme: {value!r}")
+    if isinstance(value, (int, np.integer)):
+        try:
+            return VerticalScheme(int(value))
+        except ValueError as exc:
+            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
+    raise ValueError(f"Invalid vertical_scheme: {value!r}")
+
+
 class DryLBM:
     """Dry Linear Baroclinic Model backed by the C++20 ``libopenlbm.so`` core.
 
@@ -163,6 +251,15 @@ class DryLBM:
         Number of longitudes, power of 2 (0 = automatic).
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
+    sigma_half : np.ndarray, optional
+        Custom 1D half-level sigma interfaces of length ``nlev + 1`` with
+        endpoints ``0.0`` and ``1.0`` strictly bracketing every full level.
+    vertical_scheme : VerticalScheme or int, default VerticalScheme.SIMMONS_BURRIDGE
+        Vertical sigma-coordinate discretization scheme. Fresh models default
+        to ``VerticalScheme.SIMMONS_BURRIDGE`` (Simmons & Burridge 1981 Eq. 3.11,
+        with exact CCSR/NIES L20 interfaces when ``nlev == 20``); pass
+        ``VerticalScheme.LEGACY_MIDPOINT`` to reproduce v0.1 arithmetic-midpoint
+        discretization.
     damping_preset : {"default", "experimental_weak_ft"}, default "default"
         Named linear damping and biharmonic diffusion preset. ``"default"``
         preserves OpenLBM's standard 20-day momentum / 15-day thermal / 24-hour
@@ -194,6 +291,8 @@ class DryLBM:
         nlat: int = 0,
         nlon: int = 0,
         sigma: np.ndarray | None = None,
+        sigma_half: np.ndarray | None = None,
+        vertical_scheme: VerticalScheme | int | str = VerticalScheme.SIMMONS_BURRIDGE,
         damping_preset: str = "default",
         hdiff_order: int | None = None,
         hdiff_efold_sec: float | None = None,
@@ -224,8 +323,32 @@ class DryLBM:
         self._lib = self._core.lib
         self._handle: int | None = None
 
-        cfg = OpenLBMConfig()
-        self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
+        vscheme_enum = _parse_vertical_scheme(vertical_scheme)
+
+        use_v2 = self._core.has_config_v2
+        if not use_v2:
+            if sigma_half is not None:
+                raise RuntimeError(
+                    "The loaded native OpenLBM library does not export openlbm_create_v2 "
+                    "(required for custom sigma_half); rebuild or upgrade libopenlbm."
+                )
+            if vscheme_enum != VerticalScheme.LEGACY_MIDPOINT:
+                raise RuntimeError(
+                    "The loaded native OpenLBM library does not export openlbm_create_v2 "
+                    "(required for VerticalScheme.SIMMONS_BURRIDGE); rebuild or upgrade "
+                    "libopenlbm, or pass vertical_scheme=VerticalScheme.LEGACY_MIDPOINT."
+                )
+            cfg: OpenLBMConfig | OpenLBMConfigV2 = OpenLBMConfig()
+            self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
+        else:
+            cfg = OpenLBMConfigV2()
+            rc = self._lib.openlbm_default_config_v2(
+                ctypes.byref(cfg), ctypes.sizeof(cfg), int(truncation), int(nlev)
+            )
+            if rc != 0:
+                raw = self._lib.openlbm_last_error(None)
+                detail = raw.decode("utf-8", errors="replace") if raw else ""
+                raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
         if nlat > 0:
             cfg.nlat = int(nlat)
         if nlon > 0:
@@ -233,11 +356,30 @@ class DryLBM:
 
         # Keep numpy buffers alive during openlbm_create
         _keep = []
+        sigma_arr: np.ndarray | None = None
         sigma_ptr = _DOUBLE_P()
         if sigma is not None:
-            a, sigma_ptr = _as_c_double(sigma, (nlev,), "sigma")
-            _keep.append(a)
+            sigma_arr, sigma_ptr = _as_c_double(sigma, (nlev,), "sigma")
+            _keep.append(sigma_arr)
             cfg.sigma = sigma_ptr
+        if use_v2:
+            assert isinstance(cfg, OpenLBMConfigV2)
+            if sigma_half is not None:
+                sh_arr, p = _as_c_double(sigma_half, (nlev + 1,), "sigma_half")
+                assert sh_arr is not None
+                diffs = np.diff(sh_arr)
+                if not (np.all(diffs > 0.0) or np.all(diffs < 0.0)):
+                    raise ValueError("sigma_half must be strictly monotonic")
+                sh_tb = sh_arr[::-1] if sh_arr[0] > sh_arr[-1] else sh_arr
+                if abs(float(sh_tb[0]) - 0.0) > 1e-12 or abs(float(sh_tb[-1]) - 1.0) > 1e-12:
+                    raise ValueError("sigma_half endpoints must be 0.0 and 1.0")
+                if sigma_arr is not None:
+                    s_tb = sigma_arr[::-1] if (nlev >= 2 and sigma_arr[0] > sigma_arr[-1]) else sigma_arr
+                    if not np.all((sh_tb[:-1] < s_tb) & (s_tb < sh_tb[1:])):
+                        raise ValueError("sigma_half must strictly bracket every full sigma level")
+                _keep.append(sh_arr)
+                cfg.sigma_half = p
+            cfg.vertical_scheme = int(vscheme_enum)
 
         if preset == "experimental_weak_ft":
             preset_fn = self._core.get_experimental_weak_ft_damping_profiles_fn()
@@ -268,7 +410,6 @@ class DryLBM:
             cfg.rayleigh_div = p_r_div.ctypes.data_as(_DOUBLE_P)
             cfg.newtonian_T = p_n_T.ctypes.data_as(_DOUBLE_P)
             cfg.hdiff_efold_sec = p_hdiff.value
-
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
@@ -301,10 +442,15 @@ class DryLBM:
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
 
-        handle = self._lib.openlbm_create(ctypes.byref(cfg))
+        if use_v2:
+            handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
+        else:
+            handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
             raw = self._lib.openlbm_last_error(None)
             detail = raw.decode("utf-8", errors="replace") if raw else ""
+            if sigma_half is not None and "sigma_half" in detail:
+                raise ValueError(f"Invalid sigma_half configuration: {detail}")
             msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
             if detail:
                 msg = f"{msg}: {detail}"
@@ -318,6 +464,7 @@ class DryLBM:
         self.nmodes = int(self._lib.openlbm_get_nmodes(self._handle))
         self.state_size = int(self._lib.openlbm_get_state_size(self._handle))
         self.num_threads = int(num_threads)
+        self.vertical_scheme = vscheme_enum
         self.damping_preset = preset
         self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
 
@@ -334,6 +481,25 @@ class DryLBM:
                 self.sigma.ctypes.data_as(_DOUBLE_P),
             )
         )
+
+        if self._core.has_vertical_grid:
+            self.sigma_half = np.empty(self.nlev + 1, dtype=np.float64)
+            self.dsigma = np.empty(self.nlev, dtype=np.float64)
+            self.hydro_G = np.empty((self.nlev, self.nlev), dtype=np.float64)
+            self.omega_W = np.empty((self.nlev, self.nlev), dtype=np.float64)
+            self._check(
+                self._lib.openlbm_get_vertical_grid(
+                    self._handle,
+                    self.sigma_half.ctypes.data_as(_DOUBLE_P),
+                    self.dsigma.ctypes.data_as(_DOUBLE_P),
+                    self.hydro_G.ctypes.data_as(_DOUBLE_P),
+                    self.omega_W.ctypes.data_as(_DOUBLE_P),
+                )
+            )
+        else:
+            self.sigma_half, self.dsigma, self.hydro_G, self.omega_W = (
+                _compute_legacy_midpoint_vertical_grid(self.sigma)
+            )
 
     def _require_handle(self) -> int:
         if not self._handle:
@@ -711,6 +877,7 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         truncation: int | None = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         fields = data["fields"]
@@ -718,23 +885,17 @@ class DryLBM:
         lat = _validate_1d_coord(data.get("lat"), "lat")
         lon = _validate_1d_coord(data.get("lon"), "lon")
 
-        lower_map = {k.lower(): k for k in fields}
-
-        def _select_key(*names: str) -> str | None:
-            for nm in names:
-                key = nm if nm in fields else lower_map.get(nm.lower())
-                if key is not None:
-                    return key
-            return None
+        resolved = resolve_fields(
+            fields,
+            BASIC_STATE_ALIASES,
+            var_attrs=data.get("var_attrs"),
+            kind="basic-state",
+            allow_empty=allow_empty,
+            stacklevel=4,
+        )
 
         selected: dict[str, np.ndarray] = {}
-        for target_name, aliases in (
-            ("u", ("u", "uwind", "uwnd")),
-            ("v", ("v", "vwind", "vwnd")),
-            ("T", ("T", "t", "temp", "temperature")),
-            ("ps", ("ps", "sp", "pres", "surface_pressure")),
-        ):
-            key = _select_key(*aliases)
+        for target_name, key in resolved.items():
             if key is not None:
                 arr = np.asarray(fields[key], dtype=np.float64)
                 if arr.ndim not in (2, 3):
@@ -769,13 +930,32 @@ class DryLBM:
             else sigma
         )
 
+        init_kwargs = dict(kwargs)
+        if "sigma_half" not in init_kwargs:
+            sigma_half_raw = data.get("sigma_half")
+            if sigma_half_raw is not None:
+                sh_arr = np.asarray(sigma_half_raw, dtype=np.float64)
+                if len(sh_arr) >= 2 and float(sh_arr[0]) < float(sh_arr[-1]):
+                    sh_arr = np.ascontiguousarray(sh_arr[::-1])
+                init_kwargs["sigma_half"] = sh_arr
+
+        attrs = data.get("attrs") or {}
+        if "vertical_scheme" not in init_kwargs:
+            if "vertical_scheme" in attrs:
+                init_kwargs["vertical_scheme"] = _parse_vertical_scheme(attrs["vertical_scheme"])
+            else:
+                # Legacy v0.1 NetCDF files, external datasets without vertical_scheme
+                # metadata, and GRIB2 files default to LEGACY_MIDPOINT so existing
+                # artifacts are never silently reinterpreted under Simmons-Burridge.
+                init_kwargs["vertical_scheme"] = VerticalScheme.LEGACY_MIDPOINT
+
         model = cls(
             truncation=truncation,
             nlev=nlev,
             nlat=nlat,
             nlon=nlon,
             sigma=sigma_ordered,
-            **kwargs,
+            **init_kwargs,
         )
 
         if selected:
@@ -800,10 +980,19 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: int | None = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file."""
-        return cls._from_io_dict(read_netcdf(path), truncation=truncation, **kwargs)
+        """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
+
+        Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
+        present. Files without a ``vertical_scheme`` attribute (e.g. legacy v0.1
+        NetCDF files) default to :attr:`VerticalScheme.LEGACY_MIDPOINT`; pass
+        ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE`` explicitly to migrate.
+        """
+        return cls._from_io_dict(
+            read_netcdf(path), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     @classmethod
     def from_grib(
@@ -811,10 +1000,20 @@ class DryLBM:
         path: str | Path,
         *,
         truncation: int | None = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file."""
-        return cls._from_io_dict(read_grib(path), truncation=truncation, **kwargs)
+        """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
+
+        GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme`` or
+        ``sigma_half``), so imports default to :attr:`VerticalScheme.LEGACY_MIDPOINT`
+        with arithmetic-midpoint interfaces. Pass ``vertical_scheme=...`` and/or
+        ``sigma_half=...`` explicitly when importing non-legacy or custom-interface
+        models.
+        """
+        return cls._from_io_dict(
+            read_grib(path), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     @classmethod
     def from_xarray(
@@ -822,10 +1021,19 @@ class DryLBM:
         dataset: Any,
         *,
         truncation: int | None = None,
+        allow_empty: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``."""
-        return cls._from_io_dict(_from_xarray(dataset), truncation=truncation, **kwargs)
+        """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
+
+        Restores persisted ``vertical_scheme`` and ``sigma_half`` metadata when
+        present. Datasets without a ``vertical_scheme`` attribute default to
+        :attr:`VerticalScheme.LEGACY_MIDPOINT`; pass ``vertical_scheme=...``
+        explicitly to override.
+        """
+        return cls._from_io_dict(
+            _from_xarray(dataset), truncation=truncation, allow_empty=allow_empty, **kwargs
+        )
 
     def _resolve_longitude_permutation(
         self, lon: np.ndarray | None
@@ -938,16 +1146,44 @@ class DryLBM:
             lon=data.get("lon"),
         )
 
-    def read_forcing(self, path: str | Path) -> dict[str, np.ndarray | None]:
-        """Read and orient forcing fields from a NetCDF4 or GRIB2 file."""
+    def read_forcing(
+        self,
+        path: str | Path,
+        allow_empty: bool = False,
+    ) -> dict[str, np.ndarray | None]:
+        """Read and orient forcing fields from a NetCDF4 or GRIB2 file.
+
+        Resolves variables to ``forcing_vor``, ``forcing_div``, ``forcing_T``,
+        and ``forcing_ps`` using :data:`~openlbm.io.FORCING_ALIASES` and CF-1.8
+        tendency ``standard_name`` / SI ``units`` metadata. Short ambiguous
+        names such as ``q``/``Q`` or ``q1`` require explicit temperature-tendency
+        ``standard_name`` or SI ``units`` (``K s-1``) so metadata-free specific
+        humidity is never coerced into heating.
+
+        .. note::
+            Legacy forcing files that used bare state names (``T``, ``vor``,
+            ``div``, ``ps``) without tendency metadata are no longer accepted
+            implicitly; rename them to ``forcing_T``, ``forcing_vor``,
+            ``forcing_div``, and ``forcing_ps`` (or attach explicit CF-1.8
+            tendency ``standard_name`` and SI tendency ``units``).
+        """
         p = Path(path)
         data = read_grib(p) if is_grib_path(p) else read_netcdf(p)
+        resolved = resolve_fields(
+            data["fields"],
+            FORCING_ALIASES,
+            var_attrs=data.get("var_attrs"),
+            metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
+            kind="forcing",
+            allow_empty=allow_empty,
+            stacklevel=3,
+        )
         fields = self.orient_fields(data)
-        result = {
-            "forcing_vor": fields.get("forcing_vor", fields.get("vor")),
-            "forcing_div": fields.get("forcing_div", fields.get("div")),
-            "forcing_T": fields.get("forcing_T", fields.get("T")),
-            "forcing_ps": fields.get("forcing_ps", fields.get("ps")),
+        result: dict[str, np.ndarray | None] = {
+            "forcing_vor": fields[resolved["forcing_vor"]] if resolved["forcing_vor"] is not None else None,
+            "forcing_div": fields[resolved["forcing_div"]] if resolved["forcing_div"] is not None else None,
+            "forcing_T": fields[resolved["forcing_T"]] if resolved["forcing_T"] is not None else None,
+            "forcing_ps": fields[resolved["forcing_ps"]] if resolved["forcing_ps"] is not None else None,
         }
         for name, arr in result.items():
             if arr is not None and arr.ndim not in (2, 3):
@@ -959,7 +1195,11 @@ class DryLBM:
         return {k: v for k, v in src.items() if isinstance(v, np.ndarray)}
 
     def _extract_result_attrs(self, result: Mapping[str, Any] | None) -> dict[str, Any]:
-        meta: dict[str, Any] = {"truncation": self.truncation, "nlev": self.nlev}
+        meta: dict[str, Any] = {
+            "truncation": self.truncation,
+            "nlev": self.nlev,
+            "vertical_scheme": self.vertical_scheme.name.lower(),
+        }
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
             meta.update(
@@ -987,8 +1227,47 @@ class DryLBM:
         if attrs:
             meta.update(attrs)
         return write_netcdf(
-            path, fields, sigma=self.sigma, lat=self.lat, lon=self.lon, attrs=meta
+            path,
+            fields,
+            sigma=self.sigma,
+            sigma_half=self.sigma_half,
+            lat=self.lat,
+            lon=self.lon,
+            attrs=meta,
         )
+
+    def _warn_if_grib_nonroundtrippable(self) -> None:
+        sh_tb = (
+            self.sigma_half[::-1]
+            if self.sigma_half[0] > self.sigma_half[-1]
+            else self.sigma_half
+        )
+        midpoint_tb = _midpoint_sigma_half_tb(self.sigma)
+        has_non_midpoint_interfaces = not np.allclose(
+            sh_tb, midpoint_tb, atol=1e-12, rtol=0.0
+        )
+        is_non_legacy_scheme = self.vertical_scheme != VerticalScheme.LEGACY_MIDPOINT
+
+        if has_non_midpoint_interfaces or is_non_legacy_scheme:
+            lost: list[str] = []
+            reimport_args: list[str] = []
+            if is_non_legacy_scheme:
+                lost.append(f"vertical_scheme={self.vertical_scheme.name.lower()!r}")
+                reimport_args.append(
+                    f"vertical_scheme=VerticalScheme.{self.vertical_scheme.name}"
+                )
+            if has_non_midpoint_interfaces:
+                lost.append("non-midpoint sigma_half interfaces")
+                reimport_args.append("sigma_half=...")
+            warnings.warn(
+                f"GRIB2 output does not store {' or '.join(lost)}; reloading via "
+                f"DryLBM.from_grib() defaults to VerticalScheme.LEGACY_MIDPOINT with "
+                f"arithmetic-midpoint interfaces. Pass {', '.join(reimport_args)} "
+                f"explicitly on import, or use to_netcdf()/to_xarray() for lossless "
+                f"vertical-grid round-trips.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     def to_grib(
         self,
@@ -997,7 +1276,15 @@ class DryLBM:
         *,
         bits_per_value: int = 24,
     ) -> Path:
-        """Write model output (or current basic state) to a GRIB2 file."""
+        """Write model output (or current basic state) to a GRIB2 file.
+
+        Emits a :class:`UserWarning` when the model uses a non-legacy
+        ``vertical_scheme`` or non-midpoint ``sigma_half`` interfaces, since
+        GRIB2 stores only full-level ``sigma`` values. Pass ``vertical_scheme``
+        and/or ``sigma_half`` explicitly to :meth:`from_grib`, or use
+        :meth:`to_netcdf` / :meth:`to_xarray` for lossless round-trips.
+        """
+        self._warn_if_grib_nonroundtrippable()
         fields = self._extract_array_fields(result)
         return write_grib(
             path,
@@ -1014,6 +1301,7 @@ class DryLBM:
         return _to_xarray(
             fields,
             sigma=self.sigma,
+            sigma_half=self.sigma_half,
             lat=self.lat,
             lon=self.lon,
             attrs=self._extract_result_attrs(result),
