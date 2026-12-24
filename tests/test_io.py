@@ -1569,39 +1569,60 @@ def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
 
 
 def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
-    """Verify write_netcdf applies shared fallback coordinates (Gaussian lat for even nlat>=4) and CF-1.8 metadata."""
+    """Verify write_netcdf applies N->S Gaussian fallback for even nlat>=2 and preserves hemispheres."""
     import netCDF4
     from openlbm import DryLBM
 
-    nlev, nlat, nlon = 4, 8, 16
-    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
-    expected_sigma = np.linspace(0.05, 0.95, nlev)
-    mu, _ = np.polynomial.legendre.leggauss(nlat)
-    expected_lat = np.rad2deg(np.arcsin(mu))
-    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+    for nlev, nlat, nlon, trunc in ((4, 8, 16, 4), (2, 2, 4, 1)):
+        expected_sigma = np.linspace(0.05, 0.95, nlev)
+        mu, _ = np.polynomial.legendre.leggauss(nlat)
+        expected_lat_ns = np.rad2deg(np.arcsin(mu))[::-1]  # North-to-South
+        expected_lat_sn = expected_lat_ns[::-1]
+        expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
-    nc_path = tmp_io_dir / "fallback.nc"
-    write_netcdf(nc_path, fields)
-    nc_data = read_netcdf(nc_path)
-    np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(nc_data["lat"], expected_lat, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
+        # Asymmetric hemisphere field in N->S order (row 0 = North > 0, row -1 = South < 0)
+        lat_profile = np.linspace(20.0, -10.0, nlat, dtype=np.float64)
+        T_ns = np.broadcast_to(
+            260.0 + lat_profile[None, :, None] + np.arange(nlev)[:, None, None],
+            (nlev, nlat, nlon),
+        ).copy()
+        u_ns = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
+        ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
-    with DryLBM.from_netcdf(nc_path, truncation=4) as loaded:
-        np.testing.assert_allclose(loaded.lat, expected_lat, rtol=1e-12, atol=1e-12)
+        nc_path = tmp_io_dir / f"fallback_nlat_{nlat}.nc"
+        write_netcdf(nc_path, {"u": u_ns, "T": T_ns, "ps": ps_ns})
+        nc_data = read_netcdf(nc_path)
+        np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nc_data["lat"], expected_lat_ns, rtol=1e-12, atol=1e-12)
+        assert float(nc_data["lat"][0]) > 0.0 > float(nc_data["lat"][-1])
+        np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nc_data["fields"]["T"], T_ns, rtol=1e-12, atol=1e-12)
 
-    with netCDF4.Dataset(str(nc_path), "r") as ds:
-        assert ds.variables["sigma"].standard_name == "atmosphere_sigma_coordinate"
-        assert ds.variables["sigma"].positive == "down"
-        assert ds.variables["lat"].units == "degrees_north"
-        assert ds.variables["lon"].units == "degrees_east"
-        assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
-        assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
+        # Writer-to-model round-trip preserves NH/SH placement (model.lat is S->N, model.sigma is descending)
+        with DryLBM.from_netcdf(nc_path, truncation=trunc) as loaded:
+            np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
+            bs = loaded.get_basic_state()
+            # Sigma was ascending [0.05..0.95] -> flipped to descending; lat was N->S -> flipped to S->N
+            np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-12, atol=1e-12)
+            # Northernmost row in model (loaded.lat > 0) has the NH (+20) value, southernmost has SH (-10)
+            assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0)
+            assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0)
 
-    # Odd nlat and nlat < 4 retain uniform cell-centered fallback
-    for fallback_nlat in (1, 2, 3, 5):
+        if nlat == 8:
+            with netCDF4.Dataset(str(nc_path), "r") as ds:
+                assert ds.variables["sigma"].standard_name == "atmosphere_sigma_coordinate"
+                assert ds.variables["sigma"].positive == "down"
+                assert ds.variables["lat"].units == "degrees_north"
+                assert ds.variables["lon"].units == "degrees_east"
+                assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
+                assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
+
+    # Odd nlat retains uniform cell-centered North-to-South fallback
+    for fallback_nlat in (1, 3, 5):
         fb_fields = {"ps": np.zeros((fallback_nlat, 4), dtype=np.float64)}
-        fb_path = tmp_io_dir / f"fallback_nlat_{fallback_nlat}.nc"
+        fb_path = tmp_io_dir / f"fallback_odd_nlat_{fallback_nlat}.nc"
         write_netcdf(fb_path, fb_fields)
         fb_data = read_netcdf(fb_path)
         expected_uniform = np.linspace(
@@ -1612,25 +1633,56 @@ def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
 
 @pytest.mark.grib
 def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
-    """Verify write_grib applies the same Gaussian fallback coordinates as write_netcdf and round-trips into DryLBM."""
+    """Verify write_grib applies N->S Gaussian fallback for even nlat>=2 (including N=1) and preserves hemispheres."""
+    import eccodes as ec
     from openlbm import DryLBM
 
-    nlev, nlat, nlon = 4, 8, 16
-    fields, _, _, _ = _sample_fields(nlev=nlev, nlat=nlat, nlon=nlon)
-    expected_sigma = np.linspace(0.05, 0.95, nlev)
-    mu, _ = np.polynomial.legendre.leggauss(nlat)
-    expected_lat = np.rad2deg(np.arcsin(mu))
-    expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+    for nlev, nlat, nlon, trunc in ((4, 8, 16, 4), (2, 2, 4, 1)):
+        expected_sigma = np.linspace(0.05, 0.95, nlev)
+        mu, _ = np.polynomial.legendre.leggauss(nlat)
+        expected_lat_ns = np.rad2deg(np.arcsin(mu))[::-1]  # North-to-South
+        expected_lat_sn = expected_lat_ns[::-1]
+        expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
-    grib_path = tmp_io_dir / "fallback.grib2"
-    write_grib(grib_path, fields)
-    grib_data = read_grib(grib_path)
-    np.testing.assert_allclose(grib_data["sigma"], expected_sigma, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(grib_data["lat"], expected_lat, rtol=1e-4, atol=1e-3)
-    np.testing.assert_allclose(grib_data["lon"], expected_lon, rtol=1e-4, atol=1e-3)
+        # Asymmetric hemisphere field in N->S order (row 0 = North > 0, row -1 = South < 0)
+        lat_profile = np.linspace(20.0, -10.0, nlat, dtype=np.float64)
+        T_ns = np.broadcast_to(
+            260.0 + lat_profile[None, :, None] + np.arange(nlev)[:, None, None],
+            (nlev, nlat, nlon),
+        ).copy()
+        u_ns = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
+        ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
-    with DryLBM.from_grib(grib_path, truncation=4) as loaded:
-        np.testing.assert_allclose(loaded.lat, expected_lat, rtol=1e-12, atol=1e-12)
+        grib_path = tmp_io_dir / f"fallback_nlat_{nlat}.grib2"
+        write_grib(grib_path, {"u": u_ns, "T": T_ns, "ps": ps_ns})
+
+        # Verify GRIB2 encodes regular_gg with N = nlat // 2 (including N=1 for nlat=2)
+        with open(grib_path, "rb") as fin:
+            h = ec.codes_grib_new_from_file(fin)
+            assert h is not None
+            try:
+                assert ec.codes_get_string(h, "gridType") == "regular_gg"
+                assert ec.codes_get_long(h, "N") == nlat // 2
+                assert ec.codes_get_long(h, "jScansPositively") == 0
+            finally:
+                ec.codes_release(h)
+
+        grib_data = read_grib(grib_path)
+        np.testing.assert_allclose(grib_data["sigma"], expected_sigma, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(grib_data["lat"], expected_lat_ns, rtol=1e-4, atol=1e-3)
+        assert float(grib_data["lat"][0]) > 0.0 > float(grib_data["lat"][-1])
+        np.testing.assert_allclose(grib_data["lon"], expected_lon, rtol=1e-4, atol=1e-3)
+        np.testing.assert_allclose(grib_data["fields"]["T"], T_ns, rtol=1e-4, atol=1e-3)
+
+        # Writer-to-model round-trip preserves NH/SH placement
+        with DryLBM.from_grib(grib_path, truncation=trunc) as loaded:
+            np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
+            bs = loaded.get_basic_state()
+            np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-4, atol=1e-2)
+            assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0, abs=1e-3)
+            assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0, abs=1e-3)
 
 
 def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
@@ -3820,4 +3872,161 @@ def test_cf_vertical_metadata_rejected_in_netcdf_and_xarray(tmp_io_dir: Path) ->
             assert xr_data["attrs"]["vertical_coord_type"] == expected_type
             with pytest.raises(ValueError, match=expected_type):
                 DryLBM.from_xarray(ds_xr, truncation=7)
+
+
+def test_cf_vertical_metadata_follows_selected_fields_and_ignores_aux(
+    tmp_io_dir: Path,
+) -> None:
+    """Unrecognized pressure/hybrid aux variables must not taint attrs or reject valid selected sigma fields."""
+    import netCDF4
+    xr = pytest.importorskip("xarray")
+    from openlbm import DryLBM
+    from openlbm.io import from_xarray
+
+    with DryLBM(truncation=7, nlev=4) as model:
+        bs_ref = _make_wave1_basic_state(model.lat, model.lon, model.sigma)
+        q_ref = np.full((model.nlev, model.nlat, model.nlon), 1e-5, dtype=np.float64)
+        plevs = np.array([1000.0, 850.0, 500.0], dtype=np.float64)
+        aux_pressure = np.ones((len(plevs), model.nlat, model.nlon), dtype=np.float64)
+        aux_pressure_other_lon = np.ones((len(plevs), model.nlat, 5), dtype=np.float64)
+
+        # 1. Valid T(sigma, lat, lon) + unrecognized unrelated_aux(pressure, lat, lon) marked air_pressure/hPa
+        nc_valid_plus_aux = tmp_io_dir / "valid_T_plus_pressure_aux.nc"
+        with netCDF4.Dataset(str(nc_valid_plus_aux), "w", format="NETCDF4") as ds:
+            ds.createDimension("sigma", model.nlev)
+            ds.createDimension("pressure", len(plevs))
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            sc = ds.createVariable("sigma", "f8", ("sigma",))
+            sc.standard_name = "atmosphere_sigma_coordinate"
+            sc.units = "1"
+            sc[:] = model.sigma
+            pc = ds.createVariable("pressure", "f8", ("pressure",))
+            pc.standard_name = "air_pressure"
+            pc.units = "hPa"
+            pc[:] = plevs
+            ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+            ds.createVariable("T", "f8", ("sigma", "lat", "lon"))[:] = bs_ref["T"]
+            ds.createVariable("unrelated_aux", "f8", ("pressure", "lat", "lon"))[:] = aux_pressure
+
+        nc_data = read_netcdf(nc_valid_plus_aux)
+        assert "vertical_coord_type" not in nc_data["attrs"]
+        assert nc_data["var_vertical_coord_types"] == {"unrelated_aux": "isobaric"}
+        with DryLBM.from_netcdf(nc_valid_plus_aux, truncation=7) as loaded:
+            np.testing.assert_allclose(loaded.get_basic_state()["T"], bs_ref["T"], rtol=1e-12, atol=1e-12)
+
+        # Same check via xarray
+        ds_xr_valid = xr.Dataset(
+            data_vars={
+                "T": (("sigma", "lat", "lon"), bs_ref["T"]),
+                "unrelated_aux": (("pressure", "lat", "lon"), aux_pressure),
+            },
+            coords={
+                "sigma": ("sigma", model.sigma, {"standard_name": "atmosphere_sigma_coordinate", "units": "1"}),
+                "pressure": ("pressure", plevs, {"standard_name": "air_pressure", "units": "hPa"}),
+                "lat": model.lat,
+                "lon": model.lon,
+            },
+        )
+        xr_data = from_xarray(ds_xr_valid)
+        assert "vertical_coord_type" not in xr_data["attrs"]
+        assert xr_data["var_vertical_coord_types"] == {"unrelated_aux": "isobaric"}
+        with DryLBM.from_xarray(ds_xr_valid, truncation=7) as loaded:
+            np.testing.assert_allclose(loaded.get_basic_state()["T"], bs_ref["T"], rtol=1e-12, atol=1e-12)
+
+        # 2. Valid forcing_T(sigma, lat, lon) + unrecognized unrelated_aux(pressure, lat, aux_lon)
+        #    with shifted longitude (-180..180) exercises selective orientation in read_forcing
+        lon_shifted = np.where(model.lon >= 180.0, model.lon - 360.0, model.lon)
+        lon_order = np.argsort(lon_shifted)
+        lon_m180 = lon_shifted[lon_order]
+        q_shifted = np.take(q_ref, lon_order, axis=-1)
+        nc_forcing_plus_aux = tmp_io_dir / "valid_forcing_plus_pressure_aux.nc"
+        with netCDF4.Dataset(str(nc_forcing_plus_aux), "w", format="NETCDF4") as ds:
+            ds.createDimension("sigma", model.nlev)
+            ds.createDimension("pressure", len(plevs))
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            ds.createDimension("aux_lon", 5)
+            ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+            pc = ds.createVariable("pressure", "f8", ("pressure",))
+            pc.standard_name = "air_pressure"
+            pc.units = "hPa"
+            pc[:] = plevs
+            ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = lon_m180
+            ds.createVariable("forcing_T", "f8", ("sigma", "lat", "lon"))[:] = q_shifted
+            ds.createVariable("unrelated_aux", "f8", ("pressure", "lat", "aux_lon"))[:] = aux_pressure_other_lon
+
+        forcing = model.read_forcing(nc_forcing_plus_aux)
+        assert forcing["forcing_T"] is not None
+        np.testing.assert_allclose(forcing["forcing_T"], q_ref, rtol=1e-12, atol=1e-12)
+
+        # 3. Valid 2D ps(lat, lon) + unrecognized unrelated_aux(pressure, lat, lon) succeeds
+        nc_2d_plus_aux = tmp_io_dir / "valid_ps_plus_pressure_aux.nc"
+        with netCDF4.Dataset(str(nc_2d_plus_aux), "w", format="NETCDF4") as ds:
+            ds.createDimension("pressure", len(plevs))
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            pc = ds.createVariable("pressure", "f8", ("pressure",))
+            pc.standard_name = "air_pressure"
+            pc.units = "hPa"
+            pc[:] = plevs
+            ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+            ds.createVariable("ps", "f8", ("lat", "lon"))[:] = bs_ref["ps"]
+            ds.createVariable("unrelated_aux", "f8", ("pressure", "lat", "lon"))[:] = aux_pressure
+
+        with DryLBM.from_netcdf(nc_2d_plus_aux, truncation=7) as loaded:
+            np.testing.assert_allclose(loaded.get_basic_state()["ps"], bs_ref["ps"], rtol=1e-12, atol=1e-12)
+
+        # 4. Actually selected pressure/hybrid field is rejected even when valid sigma + sigma aux exist
+        for label, vdim, vattrs, expected_type in (
+            ("selected_pressure", "pressure", {"standard_name": "air_pressure", "units": "hPa"}, "isobaric"),
+            (
+                "selected_hybrid",
+                "hybrid",
+                {"standard_name": "atmosphere_hybrid_sigma_pressure_coordinate", "units": "1"},
+                "hybrid",
+            ),
+        ):
+            nc_bad_selected = tmp_io_dir / f"{label}_with_sigma_aux.nc"
+            with netCDF4.Dataset(str(nc_bad_selected), "w", format="NETCDF4") as ds:
+                ds.createDimension("sigma", model.nlev)
+                ds.createDimension(vdim, model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                sc = ds.createVariable("sigma", "f8", ("sigma",))
+                sc.standard_name = "atmosphere_sigma_coordinate"
+                sc[:] = model.sigma
+                vc = ds.createVariable(vdim, "f8", (vdim,))
+                for k, v in vattrs.items():
+                    setattr(vc, k, v)
+                vc[:] = np.array([1000.0, 850.0, 500.0, 200.0]) if vdim == "pressure" else model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                ds.createVariable("T", "f8", (vdim, "lat", "lon"))[:] = bs_ref["T"]
+                ds.createVariable("forcing_T", "f8", (vdim, "lat", "lon"))[:] = q_ref
+                ds.createVariable("unrelated_sigma_aux", "f8", ("sigma", "lat", "lon"))[:] = bs_ref["u"]
+
+            with pytest.raises(ValueError, match=expected_type):
+                DryLBM.from_netcdf(nc_bad_selected, truncation=7)
+            with pytest.raises(ValueError, match=expected_type):
+                model.read_forcing(nc_bad_selected)
+
+            ds_xr_bad = xr.Dataset(
+                data_vars={
+                    "T": ((vdim, "lat", "lon"), bs_ref["T"]),
+                    "unrelated_sigma_aux": (("sigma", "lat", "lon"), bs_ref["u"]),
+                },
+                coords={
+                    "sigma": ("sigma", model.sigma, {"standard_name": "atmosphere_sigma_coordinate"}),
+                    vdim: (vdim, model.sigma, vattrs),
+                    "lat": model.lat,
+                    "lon": model.lon,
+                },
+            )
+            with pytest.raises(ValueError, match=expected_type):
+                DryLBM.from_xarray(ds_xr_bad, truncation=7)
+
 

@@ -6,7 +6,7 @@ import ctypes
 import math
 import operator
 import warnings
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -63,7 +63,11 @@ _LAT_MATCH_TOL_DEG = 1e-3
 _SIGMA_MATCH_TOL = 1e-4
 
 
-def _validate_vertical_coord_type(attrs: Mapping[str, Any] | None) -> None:
+def _validate_vertical_coord_type(
+    attrs: Mapping[str, Any] | None,
+    *,
+    field_name: str | None = None,
+) -> None:
     if not attrs:
         return
     vtype = attrs.get("vertical_coord_type")
@@ -71,11 +75,31 @@ def _validate_vertical_coord_type(attrs: Mapping[str, Any] | None) -> None:
         return
     vtype_str = str(vtype).strip()
     if vtype_str and vtype_str.lower() != "sigma":
+        field_ctx = f" for field '{field_name}'" if field_name is not None else ""
         raise ValueError(
-            f"Unsupported vertical coordinate type {vtype_str!r}; "
+            f"Unsupported vertical coordinate type {vtype_str!r}{field_ctx}; "
             f"OpenLBM requires atmospheric sigma levels in (0, 1). "
             f"Interpolate the input onto sigma levels before loading."
         )
+
+
+def _validate_vertical_coord_types(
+    attrs: Mapping[str, Any] | None,
+    *,
+    var_vertical_coord_types: Mapping[str, str] | None = None,
+    selected_keys: Collection[str] | None = None,
+) -> None:
+    if var_vertical_coord_types is not None and selected_keys is not None and len(selected_keys) > 0:
+        for key in selected_keys:
+            vtype = var_vertical_coord_types.get(key)
+            if vtype is not None:
+                _validate_vertical_coord_type({"vertical_coord_type": vtype}, field_name=key)
+        return
+    if var_vertical_coord_types is not None and selected_keys is None:
+        for key, vtype in var_vertical_coord_types.items():
+            if vtype is not None:
+                _validate_vertical_coord_type({"vertical_coord_type": vtype}, field_name=key)
+    _validate_vertical_coord_type(attrs)
 
 
 def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
@@ -929,7 +953,7 @@ class DryLBM:
     ) -> DryLBM:
         fields = data["fields"]
         attrs = data.get("attrs") or {}
-        _validate_vertical_coord_type(attrs)
+        var_vtypes = data.get("var_vertical_coord_types")
         sigma = _validate_1d_coord(data.get("sigma"), "sigma")
         lat = _validate_1d_coord(data.get("lat"), "lat")
         lon = _validate_1d_coord(data.get("lon"), "lon")
@@ -943,7 +967,15 @@ class DryLBM:
             stacklevel=4,
         )
 
+        selected_source_keys = tuple(key for key in resolved.values() if key is not None)
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_source_keys,
+        )
+
         selected: dict[str, np.ndarray] = {}
+        selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
         for target_name, key in resolved.items():
             if key is not None:
                 arr = np.asarray(fields[key], dtype=np.float64)
@@ -952,6 +984,8 @@ class DryLBM:
                         f"Field '{key}' must be 2D or 3D, got shape {arr.shape}"
                     )
                 selected[target_name] = arr
+                if selected_var_vtypes is not None and key in var_vtypes:
+                    selected_var_vtypes[target_name] = var_vtypes[key]
 
         infer_arrays = tuple(selected.values()) if selected else tuple(fields.values())
         nlev = int(sigma.shape[0]) if sigma is not None else next(
@@ -1006,7 +1040,13 @@ class DryLBM:
 
         try:
             oriented = model._orient_field_mapping(
-                selected, sigma=sigma, lat=lat, lon=lon, attrs=attrs
+                selected,
+                sigma=sigma,
+                lat=lat,
+                lon=lon,
+                attrs=attrs,
+                var_vertical_coord_types=selected_var_vtypes,
+                selected_keys=tuple(selected.keys()),
             )
             if oriented:
                 model.set_basic_state(
@@ -1185,8 +1225,14 @@ class DryLBM:
         sigma: np.ndarray | None,
         *,
         attrs: Mapping[str, Any] | None = None,
+        var_vertical_coord_types: Mapping[str, str] | None = None,
+        selected_keys: Collection[str] | None = None,
     ) -> bool:
-        _validate_vertical_coord_type(attrs)
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vertical_coord_types,
+            selected_keys=selected_keys,
+        )
         if sigma is None:
             return False
 
@@ -1227,8 +1273,15 @@ class DryLBM:
         lat: np.ndarray | None,
         lon: np.ndarray | None = None,
         attrs: Mapping[str, Any] | None = None,
+        var_vertical_coord_types: Mapping[str, str] | None = None,
+        selected_keys: Collection[str] | None = None,
     ) -> dict[str, np.ndarray]:
-        flip_sigma = self._resolve_sigma_flip(sigma, attrs=attrs)
+        flip_sigma = self._resolve_sigma_flip(
+            sigma,
+            attrs=attrs,
+            var_vertical_coord_types=var_vertical_coord_types,
+            selected_keys=selected_keys,
+        )
         flip_lat = self._resolve_latitude_flip(lat)
         lon_perm = self._resolve_longitude_permutation(lon)
         oriented: dict[str, np.ndarray] = {}
@@ -1250,12 +1303,15 @@ class DryLBM:
 
     def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:
         """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
+        fields = data["fields"]
         return self._orient_field_mapping(
-            data["fields"],
+            fields,
             sigma=data.get("sigma"),
             lat=data.get("lat"),
             lon=data.get("lon"),
             attrs=data.get("attrs"),
+            var_vertical_coord_types=data.get("var_vertical_coord_types"),
+            selected_keys=tuple(fields.keys()),
         )
 
     def read_forcing(
@@ -1290,17 +1346,42 @@ class DryLBM:
             allow_empty=allow_empty,
             stacklevel=3,
         )
-        fields = self.orient_fields(data)
-        result: dict[str, np.ndarray | None] = {
-            "forcing_vor": fields[resolved["forcing_vor"]] if resolved["forcing_vor"] is not None else None,
-            "forcing_div": fields[resolved["forcing_div"]] if resolved["forcing_div"] is not None else None,
-            "forcing_T": fields[resolved["forcing_T"]] if resolved["forcing_T"] is not None else None,
-            "forcing_ps": fields[resolved["forcing_ps"]] if resolved["forcing_ps"] is not None else None,
+        attrs = data.get("attrs") or {}
+        var_vtypes = data.get("var_vertical_coord_types")
+        selected_source_keys = tuple(key for key in resolved.values() if key is not None)
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_source_keys,
+        )
+        selected: dict[str, np.ndarray] = {}
+        selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
+        for target_name, key in resolved.items():
+            if key is not None:
+                arr = np.asarray(data["fields"][key], dtype=np.float64)
+                if arr.ndim not in (2, 3):
+                    raise ValueError(
+                        f"Field '{target_name}' must be 2D or 3D, got shape {arr.shape}"
+                    )
+                selected[target_name] = arr
+                if selected_var_vtypes is not None and key in var_vtypes:
+                    selected_var_vtypes[target_name] = var_vtypes[key]
+
+        oriented = self._orient_field_mapping(
+            selected,
+            sigma=data.get("sigma"),
+            lat=data.get("lat"),
+            lon=data.get("lon"),
+            attrs=attrs,
+            var_vertical_coord_types=selected_var_vtypes,
+            selected_keys=tuple(selected.keys()),
+        )
+        return {
+            "forcing_vor": oriented.get("forcing_vor"),
+            "forcing_div": oriented.get("forcing_div"),
+            "forcing_T": oriented.get("forcing_T"),
+            "forcing_ps": oriented.get("forcing_ps"),
         }
-        for name, arr in result.items():
-            if arr is not None and arr.ndim not in (2, 3):
-                raise ValueError(f"Field '{name}' must be 2D or 3D, got shape {arr.shape}")
-        return result
 
     def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()
