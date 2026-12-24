@@ -4,10 +4,11 @@
 
 #include "kernels/solver_kernels.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#if !defined(__GNUC__) && !defined(__clang__)
 #include <memory>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -16,6 +17,15 @@
 namespace openlbm::kernels::OPENLBM_KERNEL_IMPL_NS {
 
 namespace {
+
+template <std::size_t Align, typename T>
+inline T* assume_aligned_ptr(T* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<T*>(__builtin_assume_aligned(p, Align));
+#else
+    return std::assume_aligned<Align>(p);
+#endif
+}
 
 template <bool Subtract>
 inline void update_basis_tile_4way(
@@ -26,7 +36,7 @@ inline void update_basis_tile_4way(
     std::size_t b,
     std::size_t len
 ) noexcept {
-    wb = std::assume_aligned<kSolverCacheLineBytes>(wb);
+    wb = assume_aligned_ptr<kSolverCacheLineBytes>(wb);
     const int n4 = count / 4;
     for (int g = 0; g < n4; ++g) {
         const int i0 = g * 4;
@@ -34,10 +44,10 @@ inline void update_basis_tile_4way(
         const double c1 = coeffs[i0 + 1];
         const double c2 = coeffs[i0 + 2];
         const double c3 = coeffs[i0 + 3];
-        const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kSolverCacheLineBytes>(V_cols[i0 + 0] + b);
-        const double* OPENLBM_RESTRICT v1 = std::assume_aligned<kSolverCacheLineBytes>(V_cols[i0 + 1] + b);
-        const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kSolverCacheLineBytes>(V_cols[i0 + 2] + b);
-        const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kSolverCacheLineBytes>(V_cols[i0 + 3] + b);
+        const double* OPENLBM_RESTRICT v0 = assume_aligned_ptr<kSolverCacheLineBytes>(V_cols[i0 + 0] + b);
+        const double* OPENLBM_RESTRICT v1 = assume_aligned_ptr<kSolverCacheLineBytes>(V_cols[i0 + 1] + b);
+        const double* OPENLBM_RESTRICT v2 = assume_aligned_ptr<kSolverCacheLineBytes>(V_cols[i0 + 2] + b);
+        const double* OPENLBM_RESTRICT v3 = assume_aligned_ptr<kSolverCacheLineBytes>(V_cols[i0 + 3] + b);
         for (std::size_t t = 0; t < len; ++t) {
             if constexpr (Subtract) {
                 wb[t] = wb[t] - c0 * v0[t] - c1 * v1[t] - c2 * v2[t] - c3 * v3[t];
@@ -48,7 +58,7 @@ inline void update_basis_tile_4way(
     }
     for (int i = n4 * 4; i < count; ++i) {
         const double ci = coeffs[i];
-        const double* OPENLBM_RESTRICT vi = std::assume_aligned<kSolverCacheLineBytes>(V_cols[i] + b);
+        const double* OPENLBM_RESTRICT vi = assume_aligned_ptr<kSolverCacheLineBytes>(V_cols[i] + b);
         for (std::size_t t = 0; t < len; ++t) {
             if constexpr (Subtract) {
                 wb[t] -= ci * vi[t];
@@ -60,8 +70,8 @@ inline void update_basis_tile_4way(
 }
 
 inline double dot1_simd(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b, std::size_t n) noexcept {
-    a = std::assume_aligned<kSolverCacheLineBytes>(a);
-    b = std::assume_aligned<kSolverCacheLineBytes>(b);
+    a = assume_aligned_ptr<kSolverCacheLineBytes>(a);
+    b = assume_aligned_ptr<kSolverCacheLineBytes>(b);
     double s = 0.0;
     #if defined(_OPENMP) && !defined(_MSC_VER)
     #pragma omp simd reduction(+:s)
@@ -84,11 +94,11 @@ inline void dot4_simd(
     double& out2,
     double& out3
 ) noexcept {
-    w  = std::assume_aligned<kSolverCacheLineBytes>(w);
-    v0 = std::assume_aligned<kSolverCacheLineBytes>(v0);
-    v1 = std::assume_aligned<kSolverCacheLineBytes>(v1);
-    v2 = std::assume_aligned<kSolverCacheLineBytes>(v2);
-    v3 = std::assume_aligned<kSolverCacheLineBytes>(v3);
+    w  = assume_aligned_ptr<kSolverCacheLineBytes>(w);
+    v0 = assume_aligned_ptr<kSolverCacheLineBytes>(v0);
+    v1 = assume_aligned_ptr<kSolverCacheLineBytes>(v1);
+    v2 = assume_aligned_ptr<kSolverCacheLineBytes>(v2);
+    v3 = assume_aligned_ptr<kSolverCacheLineBytes>(v3);
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
     #if defined(_OPENMP) && !defined(_MSC_VER)
     #pragma omp simd reduction(+:s0, s1, s2, s3)
@@ -262,8 +272,8 @@ double cgs2_orthogonalize_and_normalize(
                 for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                     const std::size_t b = static_cast<std::size_t>(blk) * kSolverBasisTileSize;
                     const std::size_t len = (kSolverBasisTileSize < (N - b)) ? kSolverBasisTileSize : (N - b);
-                    double* OPENLBM_RESTRICT vn = std::assume_aligned<kSolverCacheLineBytes>(vnext + b);
-                    const double* OPENLBM_RESTRICT wb = std::assume_aligned<kSolverCacheLineBytes>(wp + b);
+                    double* OPENLBM_RESTRICT vn = assume_aligned_ptr<kSolverCacheLineBytes>(vnext + b);
+                    const double* OPENLBM_RESTRICT wb = assume_aligned_ptr<kSolverCacheLineBytes>(wp + b);
                     for (std::size_t t = 0; t < len; ++t) {
                         vn[t] = wb[t] * inv_h;
                     }
@@ -273,7 +283,7 @@ double cgs2_orthogonalize_and_normalize(
                 for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                     const std::size_t b = static_cast<std::size_t>(blk) * kSolverBasisTileSize;
                     const std::size_t len = (kSolverBasisTileSize < (N - b)) ? kSolverBasisTileSize : (N - b);
-                    double* OPENLBM_RESTRICT vn = std::assume_aligned<kSolverCacheLineBytes>(vnext + b);
+                    double* OPENLBM_RESTRICT vn = assume_aligned_ptr<kSolverCacheLineBytes>(vnext + b);
                     for (std::size_t t = 0; t < len; ++t) {
                         vn[t] = 0.0;
                     }
@@ -296,7 +306,7 @@ void accumulate_basis_linear_comb(
     for (std::ptrdiff_t blk = 0; blk < nblk_omp; ++blk) {
         const std::size_t b = static_cast<std::size_t>(blk) * kSolverBasisTileSize;
         const std::size_t len = (kSolverBasisTileSize < (N - b)) ? kSolverBasisTileSize : (N - b);
-        double* OPENLBM_RESTRICT wb = std::assume_aligned<kSolverCacheLineBytes>(w + b);
+        double* OPENLBM_RESTRICT wb = assume_aligned_ptr<kSolverCacheLineBytes>(w + b);
         for (std::size_t t = 0; t < len; ++t) {
             wb[t] = 0.0;
         }

@@ -171,15 +171,16 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          for cpu in Nehalem SandyBridge; do
+          for cpu in Nehalem SandyBridge Haswell-noTSX,-popcnt Haswell-noTSX,-sse4.2 Haswell-noTSX,-fma; do
             out=$(env -u OPENLBM_DISABLE_AVX2 OPENLBM_DISPATCH_TRACE=1 \
               qemu-x86_64 -cpu "${cpu}" ./build/cpp_runtime_dispatch_test --expect=baseline 2>&1)
             echo "${cpu}: ${out}"
             echo "${out}" | grep -Fq "[openlbm] dispatch=baseline"
           done
+          env -u OPENLBM_DISABLE_AVX2 qemu-x86_64 -cpu Nehalem ./build/cpp_api_compat_test
           out=$(env -u OPENLBM_DISABLE_AVX2 OPENLBM_DISPATCH_TRACE=1 \
-            qemu-x86_64 -cpu Haswell ./build/cpp_runtime_dispatch_test --expect=avx2 2>&1)
-          echo "Haswell: ${out}"
+            qemu-x86_64 -cpu Haswell-noTSX ./build/cpp_runtime_dispatch_test --expect=avx2 2>&1)
+          echo "Haswell-noTSX: ${out}"
           echo "${out}" | grep -Fq "[openlbm] dispatch=avx2"
 
   build-wheels:

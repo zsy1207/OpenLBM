@@ -272,17 +272,20 @@ def test_runtime_dispatch_env_override_values(
 
 
 @pytest.mark.parametrize(
-    ("qemu_cpu", "expected_backend"),
+    ("qemu_cpu", "expected_backend", "run_solve"),
     [
-        ("Nehalem", "baseline"),
-        ("SandyBridge", "baseline"),
-        ("Haswell", "avx2"),
+        ("Nehalem", "baseline", True),
+        ("SandyBridge", "baseline", True),
+        ("Haswell-noTSX,-popcnt", "baseline", False),
+        ("Haswell-noTSX,-fma", "baseline", False),
+        ("Haswell-noTSX", "avx2", True),
     ],
 )
 def test_runtime_dispatch_masked_cpu_execution(
-    tmp_path: Path, qemu_cpu: str, expected_backend: str
+    tmp_path: Path, qemu_cpu: str, expected_backend: str, run_solve: bool
 ) -> None:
-    """Execute the default library (no disable env) on masked no-AVX, AVX1-only, and AVX2+FMA CPUs via qemu-x86_64."""
+    """Execute the default library (no disable env) on masked no-AVX, AVX1-only,
+    independently masked feature-bit, and AVX2+FMA CPUs via qemu-x86_64."""
     if sys.platform != "linux" or platform.machine().lower() != "x86_64":
         pytest.skip("qemu-x86_64 masked CPU test requires Linux x86-64")
     if shutil.which("qemu-x86_64") is None:
@@ -294,13 +297,14 @@ def test_runtime_dispatch_masked_cpu_execution(
     if expected_backend == "avx2" and not dispatch_expected:
         pytest.skip("Runtime AVX2 dispatch is not configured enabled in this build")
 
-    ref, _ = _run_worker(tmp_path, f"ref_{qemu_cpu}", disable_avx2="1", omp_threads=1, run_solve=False)
+    safe_tag = qemu_cpu.replace(",", "_").replace("-", "_")
+    ref, _ = _run_worker(tmp_path, f"ref_{safe_tag}", disable_avx2="1", omp_threads=1, run_solve=False)
     masked, backend = _run_worker(
         tmp_path,
-        f"qemu_{qemu_cpu}",
+        f"qemu_{safe_tag}",
         disable_avx2=None,
         omp_threads=1,
-        run_solve=True,
+        run_solve=run_solve,
         trace=True,
         qemu_cpu=qemu_cpu,
     )

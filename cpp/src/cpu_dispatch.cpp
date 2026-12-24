@@ -25,9 +25,14 @@ bool supports_avx2_fma_from_cpuid(
     }
 
     // Leaf 1 ECX bits:
+    constexpr unsigned int kSse3Bit = 1u << 0;
+    constexpr unsigned int kSsse3Bit = 1u << 9;
     constexpr unsigned int kFmaBit = 1u << 12;
+    constexpr unsigned int kSse41Bit = 1u << 19;
+    constexpr unsigned int kSse42Bit = 1u << 20;
     constexpr unsigned int kMovbeBit = 1u << 22;
     constexpr unsigned int kPopcntBit = 1u << 23;
+    constexpr unsigned int kXsaveBit = 1u << 26;
     constexpr unsigned int kOsxsaveBit = 1u << 27;
     constexpr unsigned int kAvxBit = 1u << 28;
     constexpr unsigned int kF16cBit = 1u << 29;
@@ -40,7 +45,13 @@ bool supports_avx2_fma_from_cpuid(
     // Extended leaf 0x80000001 ECX bits:
     constexpr unsigned int kLzcntBit = 1u << 5;
 
-    constexpr unsigned int kBaseLeaf1Mask = kFmaBit | kOsxsaveBit | kAvxBit;
+    // GCC/Clang `-mavx2 -mfma` (and MSVC `/arch:AVX2`) enable SSE3, SSSE3,
+    // SSE4.1, SSE4.2 (incl. CRC32), POPCNT, XSAVE, AVX, FMA, and AVX2.
+    // VM/hypervisor CPUID masks can clear any of these bits independently, so
+    // gate every ISA feature the compiler is allowed to emit.
+    constexpr unsigned int kBaseLeaf1Mask =
+        kSse3Bit | kSsse3Bit | kFmaBit | kSse41Bit | kSse42Bit |
+        kPopcntBit | kXsaveBit | kOsxsaveBit | kAvxBit;
     if ((snap.leaf1_ecx & kBaseLeaf1Mask) != kBaseLeaf1Mask) {
         return false;
     }
@@ -54,7 +65,7 @@ bool supports_avx2_fma_from_cpuid(
     }
 
     if (require_msvc_avx2_extras) {
-        constexpr unsigned int kMsvcLeaf1Mask = kMovbeBit | kPopcntBit | kF16cBit;
+        constexpr unsigned int kMsvcLeaf1Mask = kMovbeBit | kF16cBit;
         constexpr unsigned int kMsvcLeaf7Mask = kBmi1Bit | kBmi2Bit;
         if ((snap.leaf1_ecx & kMsvcLeaf1Mask) != kMsvcLeaf1Mask) {
             return false;

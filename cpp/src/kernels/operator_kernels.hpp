@@ -105,7 +105,7 @@ ATTR void apply_phase2_tile(                                                    
 
 OPENLBM_DECLARE_OPERATOR_KERNELS(baseline, OPENLBM_INTERNAL)
 
-#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
 OPENLBM_DECLARE_OPERATOR_KERNELS(avx2, OPENLBM_INTERNAL OPENLBM_NOINLINE)
 #endif
 

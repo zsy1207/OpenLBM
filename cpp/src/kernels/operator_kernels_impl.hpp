@@ -85,25 +85,97 @@ struct NoOpGuard {
     NoOpGuard() noexcept = default;
 };
 
+template <typename R>
+inline R abs_real(R v) noexcept {
+    return (v < R(0)) ? -v : v;
+}
+
+// Private layout-compatible complex type used inside ISA-specific TUs so
+// std::complex<T> inline/template methods can never emit weak COMDAT symbols
+// compiled with AVX2/FMA flags that the linker could select for baseline TUs.
+template <typename R>
+struct Complex {
+    R re;
+    R im;
+
+    constexpr Complex() noexcept : re(R(0)), im(R(0)) {}
+    constexpr explicit Complex(R r) noexcept : re(r), im(R(0)) {}
+    constexpr Complex(R r, R i) noexcept : re(r), im(i) {}
+};
+
+static_assert(
+    sizeof(Complex<double>) == sizeof(std::complex<double>) &&
+    alignof(Complex<double>) == alignof(std::complex<double>),
+    "Complex<double> must be layout-compatible with std::complex<double>"
+);
+static_assert(
+    sizeof(Complex<float>) == sizeof(std::complex<float>) &&
+    alignof(Complex<float>) == alignof(std::complex<float>),
+    "Complex<float> must be layout-compatible with std::complex<float>"
+);
+
+template <typename R>
+inline bool operator==(Complex<R> a, Complex<R> b) noexcept {
+    return a.re == b.re && a.im == b.im;
+}
+
+template <typename R>
+inline Complex<R> operator*(Complex<R> a, Complex<R> b) noexcept {
+    return Complex<R>(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re);
+}
+
+template <typename R>
+inline Complex<R>& operator-=(Complex<R>& a, Complex<R> b) noexcept {
+    a.re -= b.re;
+    a.im -= b.im;
+    return a;
+}
+
+template <typename R>
+inline Complex<R> operator/(Complex<R> a, Complex<R> b) noexcept {
+    const R abs_br = abs_real(b.re);
+    const R abs_bi = abs_real(b.im);
+    if (abs_br >= abs_bi) {
+        const R r = b.im / b.re;
+        const R d = b.re + b.im * r;
+        return Complex<R>((a.re + a.im * r) / d, (a.im - a.re * r) / d);
+    }
+    const R r = b.re / b.im;
+    const R d = b.im + b.re * r;
+    return Complex<R>((a.im + a.re * r) / d, (a.im * r - a.re) / d);
+}
+
+inline double complex_abs_double(Complex<double> z) noexcept {
+    const double ar = abs_real(z.re);
+    const double ai = abs_real(z.im);
+    const double hi = (ar >= ai) ? ar : ai;
+    const double lo = (ar >= ai) ? ai : ar;
+    if (hi == 0.0) {
+        return 0.0;
+    }
+    const double r = lo / hi;
+    return hi * std::sqrt(1.0 + r * r);
+}
+
 template <typename T>
 inline void lu_factor_impl(int n, T* A, int* piv) noexcept {
     static_assert(
         std::is_same_v<T, double> ||
-        std::is_same_v<T, std::complex<double>> ||
-        std::is_same_v<T, std::complex<float>>,
-        "lu_factor_impl supports double, std::complex<double>, and std::complex<float>"
+        std::is_same_v<T, Complex<double>> ||
+        std::is_same_v<T, Complex<float>>,
+        "lu_factor_impl supports double, Complex<double>, and Complex<float>"
     );
     [[maybe_unused]] const std::conditional_t<
-        std::is_same_v<T, std::complex<float>>,
+        std::is_same_v<T, Complex<float>>,
         ScopedFlushDenormals,
         NoOpGuard> flush_denormals;
     auto pivot_mag = [](T v) noexcept {
         if constexpr (std::is_same_v<T, double>) {
-            return std::abs(v);
-        } else if constexpr (std::is_same_v<T, std::complex<float>>) {
-            return std::abs(v.real()) + std::abs(v.imag());
+            return abs_real(v);
+        } else if constexpr (std::is_same_v<T, Complex<float>>) {
+            return abs_real(v.re) + abs_real(v.im);
         } else {
-            return std::norm(v);
+            return v.re * v.re + v.im * v.im;
         }
     };
 
@@ -132,18 +204,18 @@ inline void lu_factor_impl(int n, T* A, int* piv) noexcept {
         }
         T diag = A[static_cast<std::size_t>(k) * n + k];
         if constexpr (std::is_same_v<T, double>) {
-            if (std::abs(diag) < 1e-30) {
+            if (abs_real(diag) < 1e-30) {
                 diag = (diag >= 0.0) ? 1e-30 : -1e-30;
                 A[static_cast<std::size_t>(k) * n + k] = diag;
             }
-        } else if constexpr (std::is_same_v<T, std::complex<double>>) {
-            if (std::abs(diag) < 1e-30) {
-                diag = std::complex<double>(1e-30, 0.0);
+        } else if constexpr (std::is_same_v<T, Complex<double>>) {
+            if (complex_abs_double(diag) < 1e-30) {
+                diag = Complex<double>(1e-30, 0.0);
                 A[static_cast<std::size_t>(k) * n + k] = diag;
             }
         } else {
-            if (std::abs(diag.real()) + std::abs(diag.imag()) < 1e-25f) {
-                diag = std::complex<float>(1e-25f, 0.0f);
+            if (abs_real(diag.re) + abs_real(diag.im) < 1e-25f) {
+                diag = Complex<float>(1e-25f, 0.0f);
                 A[static_cast<std::size_t>(k) * n + k] = diag;
             }
         }
@@ -170,7 +242,7 @@ inline void lu_solve_impl(
     T* OPENLBM_RESTRICT b, T* OPENLBM_RESTRICT x
 ) noexcept {
     [[maybe_unused]] const std::conditional_t<
-        std::is_same_v<T, std::complex<float>>,
+        std::is_same_v<T, Complex<float>>,
         ScopedFlushDenormals,
         NoOpGuard> flush_denormals;
     for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
@@ -196,11 +268,11 @@ void lu_factor_double(int n, double* A, int* piv) noexcept {
 }
 
 void lu_factor_cdouble(int n, std::complex<double>* A, int* piv) noexcept {
-    lu_factor_impl(n, A, piv);
+    lu_factor_impl(n, reinterpret_cast<Complex<double>*>(A), piv);
 }
 
 void lu_factor_cfloat(int n, std::complex<float>* A, int* piv) noexcept {
-    lu_factor_impl(n, A, piv);
+    lu_factor_impl(n, reinterpret_cast<Complex<float>*>(A), piv);
 }
 
 void lu_solve_double(
@@ -214,48 +286,54 @@ void lu_solve_cdouble(
     int n, const std::complex<double>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
     std::complex<double>* OPENLBM_RESTRICT b, std::complex<double>* OPENLBM_RESTRICT x
 ) noexcept {
-    lu_solve_impl(n, LU, piv, b, x);
+    lu_solve_impl(
+        n,
+        reinterpret_cast<const Complex<double>*>(LU),
+        piv,
+        reinterpret_cast<Complex<double>*>(b),
+        reinterpret_cast<Complex<double>*>(x)
+    );
 }
 
 void lu_solve_cfloat(
     int n, const std::complex<float>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
     std::complex<float>* OPENLBM_RESTRICT b, std::complex<float>* OPENLBM_RESTRICT x
 ) noexcept {
-    lu_solve_impl(n, LU, piv, b, x);
+    lu_solve_impl(
+        n,
+        reinterpret_cast<const Complex<float>*>(LU),
+        piv,
+        reinterpret_cast<Complex<float>*>(b),
+        reinterpret_cast<Complex<float>*>(x)
+    );
 }
 
 void lu_solve_cfloat_to_cdouble(
-    int n, const std::complex<float>* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT piv,
-    std::complex<double>* OPENLBM_RESTRICT b, std::complex<double>* OPENLBM_RESTRICT x
+    int n, const std::complex<float>* OPENLBM_RESTRICT LU_in, const int* OPENLBM_RESTRICT piv,
+    std::complex<double>* OPENLBM_RESTRICT b_in, std::complex<double>* OPENLBM_RESTRICT x_in
 ) noexcept {
-    using cdouble = std::complex<double>;
+    using cdouble = Complex<double>;
+    const auto* OPENLBM_RESTRICT LU = reinterpret_cast<const Complex<float>*>(LU_in);
+    auto* OPENLBM_RESTRICT b = reinterpret_cast<cdouble*>(b_in);
+    auto* OPENLBM_RESTRICT x = reinterpret_cast<cdouble*>(x_in);
     for (int i = 0; i < n; ++i) x[i] = b[piv[i]];
     for (int i = 0; i < n; ++i) {
         cdouble sum = x[i];
-        const std::complex<float>* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
+        const Complex<float>* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
         for (int j = 0; j < i; ++j) {
-            const cdouble a(
-                static_cast<double>(row[j].real()),
-                static_cast<double>(row[j].imag())
-            );
+            const cdouble a(static_cast<double>(row[j].re), static_cast<double>(row[j].im));
             sum -= a * x[j];
         }
         x[i] = sum;
     }
     for (int i = n - 1; i >= 0; --i) {
         cdouble sum = x[i];
-        const std::complex<float>* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
+        const Complex<float>* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n;
         for (int j = i + 1; j < n; ++j) {
-            const cdouble a(
-                static_cast<double>(row[j].real()),
-                static_cast<double>(row[j].imag())
-            );
+            const cdouble a(static_cast<double>(row[j].re), static_cast<double>(row[j].im));
             sum -= a * x[j];
         }
-        const cdouble diag(
-            static_cast<double>(row[i].real()),
-            static_cast<double>(row[i].imag())
-        );
+        const cdouble diag(static_cast<double>(row[i].re), static_cast<double>(row[i].im));
         x[i] = sum / diag;
     }
     for (int i = 0; i < n; ++i) b[i] = x[i];
@@ -310,7 +388,7 @@ void solve_zonal_vor_temp_level(
     int Nm, int k, std::size_t m_mat_off, std::size_t m_piv_off,
     const std::complex<float>* Lvor_lu, const int* Lvor_piv,
     const std::complex<float>* LT_lu, const int* LT_piv, const float* CTv_im,
-    std::complex<double>* OPENLBM_RESTRICT vk, std::complex<double>* OPENLBM_RESTRICT tk,
+    std::complex<double>* OPENLBM_RESTRICT vk_in, std::complex<double>* OPENLBM_RESTRICT tk_in,
     std::complex<double>* OPENLBM_RESTRICT z_tmp
 ) noexcept {
     const std::size_t Nm_sz = static_cast<std::size_t>(Nm);
@@ -318,33 +396,39 @@ void solve_zonal_vor_temp_level(
     const std::size_t mat_off = m_mat_off + k_sz * Nm_sz * Nm_sz;
     const std::size_t piv_off = m_piv_off + k_sz * Nm_sz;
 
-    lu_solve_cfloat_to_cdouble(Nm, Lvor_lu + mat_off, Lvor_piv + piv_off, vk, z_tmp);
+    lu_solve_cfloat_to_cdouble(Nm, Lvor_lu + mat_off, Lvor_piv + piv_off, vk_in, z_tmp);
+    const auto* OPENLBM_RESTRICT vk = reinterpret_cast<const Complex<double>*>(vk_in);
+    auto* OPENLBM_RESTRICT tk = reinterpret_cast<Complex<double>*>(tk_in);
     const float* OPENLBM_RESTRICT CTv = CTv_im + mat_off;
     for (int i = 0; i < Nm; ++i) {
-        std::complex<double> rhs_t = tk[i];
+        Complex<double> rhs_t = tk[i];
         const float* OPENLBM_RESTRICT CTv_row = CTv + static_cast<std::size_t>(i) * Nm_sz;
         for (int j = 0; j < Nm; ++j) {
             const double c_im = static_cast<double>(CTv_row[j]);
-            rhs_t -= std::complex<double>(-c_im * vk[j].imag(), c_im * vk[j].real());
+            rhs_t.re += c_im * vk[j].im;
+            rhs_t.im -= c_im * vk[j].re;
         }
         tk[i] = rhs_t;
     }
-    lu_solve_cfloat_to_cdouble(Nm, LT_lu + mat_off, LT_piv + piv_off, tk, z_tmp);
+    lu_solve_cfloat_to_cdouble(Nm, LT_lu + mat_off, LT_piv + piv_off, tk_in, z_tmp);
 }
 
 void cfloat_gemm_sub(
     int dc, int dn,
-    const std::complex<float>* OPENLBM_RESTRICT C,
-    const std::complex<float>* OPENLBM_RESTRICT W,
-    std::complex<float>* OPENLBM_RESTRICT B
+    const std::complex<float>* OPENLBM_RESTRICT C_in,
+    const std::complex<float>* OPENLBM_RESTRICT W_in,
+    std::complex<float>* OPENLBM_RESTRICT B_in
 ) noexcept {
     const ScopedFlushDenormals flush_denormals;
+    const auto* OPENLBM_RESTRICT C = reinterpret_cast<const Complex<float>*>(C_in);
+    const auto* OPENLBM_RESTRICT W = reinterpret_cast<const Complex<float>*>(W_in);
+    auto* OPENLBM_RESTRICT B = reinterpret_cast<Complex<float>*>(B_in);
     for (int r = 0; r < dc; ++r) {
-        const std::complex<float>* OPENLBM_RESTRICT Crow = C + static_cast<std::size_t>(r) * dn;
-        std::complex<float>* OPENLBM_RESTRICT Brow = B + static_cast<std::size_t>(r) * dc;
+        const Complex<float>* OPENLBM_RESTRICT Crow = C + static_cast<std::size_t>(r) * dn;
+        Complex<float>* OPENLBM_RESTRICT Brow = B + static_cast<std::size_t>(r) * dc;
         for (int p = 0; p < dn; ++p) {
-            const std::complex<float> c = Crow[p];
-            const std::complex<float>* OPENLBM_RESTRICT Wrow = W + static_cast<std::size_t>(p) * dc;
+            const Complex<float> c = Crow[p];
+            const Complex<float>* OPENLBM_RESTRICT Wrow = W + static_cast<std::size_t>(p) * dc;
             for (int l = 0; l < dc; ++l) {
                 Brow[l] -= c * Wrow[l];
             }
@@ -431,9 +515,14 @@ void apply_phase2_tile(
         double* OPENLBM_RESTRICT ok = omega_p_buf + off;
         double* OPENLBM_RESTRICT sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
         const double alpha_p = params.alpha_tb[p];
+        const double carry = layer.carry;
+        const double local = layer.local;
+        const double omega_weight = layer.omega_weight;
         for (int t = 0; t < len; ++t) {
-            ok[t] = ak[t] - (layer.omega_weight * above[t] + alpha_p * dak[t]);
-            above[t] = layer.advance(above[t], dak[t]);
+            ok[t] = ak[t] - (omega_weight * above[t] + alpha_p * dak[t]);
+            // Keep ratio-first mass-flux advance directly in ISA-private kernel code
+            // instead of calling Grid::MassFluxLayer::advance (shared weak COMDAT).
+            above[t] = carry * above[t] + local * dak[t];
             if (p + 1 < K) sdn[t] = S_p[t] - above[t];
         }
     }

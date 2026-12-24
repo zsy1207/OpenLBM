@@ -4,7 +4,6 @@
 
 #include "kernels/spectral_kernels.hpp"
 
-#include <algorithm>
 #include <cstddef>
 
 namespace openlbm::kernels::OPENLBM_KERNEL_IMPL_NS {

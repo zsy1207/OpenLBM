@@ -26,9 +26,12 @@ struct CpuIdSnapshot {
 };
 
 // Pure decision helper for x86-64 AVX2+FMA feature gating.
-// Always requires CPUID max_leaf >= 7, AVX, FMA, OSXSAVE, AVX2, and XCR0 XMM+YMM (0x6).
-// When require_msvc_avx2_extras is true (used on MSVC where /arch:AVX2 also enables
-// BMI1, BMI2, F16C, LZCNT, MOVBE, and POPCNT), every one of those features is gated as well.
+// Always requires CPUID max_leaf >= 7, SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT,
+// XSAVE, OSXSAVE, AVX, FMA, AVX2, and XCR0 XMM+YMM (0x6) — covering every ISA
+// feature implied by GCC/Clang `-mavx2 -mfma`.
+// When require_msvc_avx2_extras is true (used on MSVC where `/arch:AVX2` also
+// enables BMI1, BMI2, F16C, LZCNT, and MOVBE), every one of those features is
+// gated as well.
 OPENLBM_INTERNAL bool supports_avx2_fma_from_cpuid(
     const CpuIdSnapshot& snap,
     bool require_msvc_avx2_extras

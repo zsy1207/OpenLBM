@@ -35,7 +35,7 @@ OPENLBM_INTERNAL void accumulate_basis_linear_comb(
 
 }  // namespace baseline
 
-#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
 namespace avx2 {
 
 OPENLBM_INTERNAL OPENLBM_NOINLINE double cgs2_orthogonalize_and_normalize(

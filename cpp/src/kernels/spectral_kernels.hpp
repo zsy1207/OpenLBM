@@ -137,7 +137,7 @@ ATTR void zonal_projection_matrix_impl(                                         
 
 OPENLBM_DECLARE_SPECTRAL_KERNELS(baseline, OPENLBM_INTERNAL)
 
-#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(OPENLBM_ENABLE_RUNTIME_AVX2) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
 OPENLBM_DECLARE_SPECTRAL_KERNELS(avx2, OPENLBM_INTERNAL OPENLBM_NOINLINE)
 #endif
 

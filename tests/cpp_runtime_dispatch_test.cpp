@@ -23,9 +23,14 @@ void check_impl(bool cond, const char* expr, int line) {
 openlbm::detail::CpuIdSnapshot make_full_haswell_snapshot() {
     openlbm::detail::CpuIdSnapshot snap{};
     snap.max_leaf = 7u;
-    snap.leaf1_ecx = (1u << 12) |  // FMA
+    snap.leaf1_ecx = (1u << 0) |   // SSE3
+                     (1u << 9) |   // SSSE3
+                     (1u << 12) |  // FMA
+                     (1u << 19) |  // SSE4.1
+                     (1u << 20) |  // SSE4.2
                      (1u << 22) |  // MOVBE
                      (1u << 23) |  // POPCNT
+                     (1u << 26) |  // XSAVE
                      (1u << 27) |  // OSXSAVE
                      (1u << 28) |  // AVX
                      (1u << 29);   // F16C
@@ -54,8 +59,10 @@ void test_cpuid_feature_gating() {
         CHECK(!supports_avx2_fma_from_cpuid(s, true));
     }
 
-    // Missing each base AVX2+FMA+OSXSAVE bit
-    for (unsigned int bit : {12u, 27u, 28u}) {
+    // Missing any base compiler-implied leaf 1 ECX feature bit:
+    // SSE3(0), SSSE3(9), FMA(12), SSE4.1(19), SSE4.2(20), POPCNT(23),
+    // XSAVE(26), OSXSAVE(27), AVX(28).
+    for (unsigned int bit : {0u, 9u, 12u, 19u, 20u, 23u, 26u, 27u, 28u}) {
         CpuIdSnapshot s = full;
         s.leaf1_ecx &= ~(1u << bit);
         CHECK(!supports_avx2_fma_from_cpuid(s, false));
@@ -81,7 +88,7 @@ void test_cpuid_feature_gating() {
     // Missing each MSVC /arch:AVX2 extra feature bit must be rejected when
     // require_msvc_avx2_extras=true, while GCC/Clang (-mavx2 -mfma) does not
     // require them.
-    for (unsigned int bit : {22u, 23u, 29u}) {  // MOVBE, POPCNT, F16C
+    for (unsigned int bit : {22u, 29u}) {  // MOVBE, F16C
         CpuIdSnapshot s = full;
         s.leaf1_ecx &= ~(1u << bit);
         CHECK(supports_avx2_fma_from_cpuid(s, false));
