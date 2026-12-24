@@ -128,6 +128,21 @@ public:
     /** Approximate heap memory footprint in bytes. */
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
+    /**
+     * Update the memory budget (0 = default 256 MiB) for persistent non-resting
+     * single-precision (cfloat/float) zonal-advection tables (Lvor_lu_/piv,
+     * LT_lu_/piv, CTv_im_, zonal_*_offset_), Schur-complement LU and
+     * equilibration scale tables (schur_lu_/piv, schur_*_offset_,
+     * schur_row_scale_, schur_col_scale_), and paired 2B x 2B block-tridiagonal
+     * tail tables (p2_chain_off_, p2_meta_, p2_lu_, p2_piv_, p2_sub_, p2_sup_,
+     * p2_seam_up_) and rebuild if a non-resting basic state is active. Does not
+     * bound baseline Thomas btd_* tables, gw_mat_/imex_*, persistent/transient
+     * workspaces or peak build/apply/transform/preconditioner scratch (ws_,
+     * precond_ws_pool_, TeamScratchLease), or transient transactional rebuild
+     * candidates.
+     */
+    OPENLBM_API void set_precond_max_bytes(std::size_t max_bytes);
+
 private:
     using cdouble = std::complex<double>;
 
@@ -228,8 +243,9 @@ private:
 
     // Exact (D, pi) Schur-complement LU in complex<float> for planetary/synoptic modes
     // 1 <= m <= n <= n_schur_ (captures full non-diagonal L_vor^{-1}, L_T^{-1},
-    // and L_div zonal advection within the bounded total-wavenumber Schur block),
-    // equilibrated with per-block diagonal row/column scales D_r * S * D_c.
+    // and L_div zonal advection within the bounded total-wavenumber Schur block
+    // and cfg_.precond_max_bytes budget), equilibrated with per-block diagonal
+    // row/column scales D_r * S * D_c.
     static constexpr int kDefaultSchurCutoff = 20;
     int m_schur_ = 0;
     int n_schur_ = 0;

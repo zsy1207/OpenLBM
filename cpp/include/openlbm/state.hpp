@@ -37,6 +37,15 @@ struct Config {
     std::vector<double> newtonian_T;  // [s^-1], length nlev
     double pi_damping = 0.0;          // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
+    // Budget for persistent non-resting single-precision (cfloat/float) zonal-advection
+    // tables (Lvor_lu_/piv, LT_lu_/piv, CTv_im_, zonal_*_offset_), Schur-complement LU
+    // and equilibration scale tables (schur_lu_/piv, schur_*_offset_,
+    // schur_row_scale_, schur_col_scale_), and paired 2B x 2B block-tridiagonal
+    // tail tables (p2_*); does not bound baseline Thomas btd_* tables, gw_mat_/imex_*,
+    // persistent/transient workspaces or peak scratch, rebuild candidates,
+    // grid/basic-state buffers, or GMRES Arnoldi vectors.
+    static constexpr std::size_t kDefaultPrecondMaxBytes = 256ULL << 20; // 256 MiB
+    std::size_t precond_max_bytes = kDefaultPrecondMaxBytes;
 
     OPENLBM_API void populate_default_damping();
     OPENLBM_API static Config make_default(int truncation, int nlev);
@@ -154,6 +163,10 @@ struct BasicState {
     std::vector<double> v_dot_grad_pi;  // [nlev * nlat * nlon]
     std::vector<double> sigdot_half_tb; // [(nlev + 1) * nlat * nlon]
     std::vector<double> omega_over_p;   // [nlev * nlat * nlon]
+
+    // Internal C API states store sigdot/h at interior
+    // interfaces. User-provided C++ states default to physical sigdot.
+    bool sigdot_over_sigma = false;
 
     OPENLBM_API void allocate(const Grid& g);
     OPENLBM_API void allocate_rest(const Grid& g);

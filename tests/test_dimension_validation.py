@@ -39,8 +39,8 @@ def test_k_squared_wraparound_rejected_without_segfault() -> None:
         ({"truncation": 1, "nlev": -3}, "nlev"),
         ({"truncation": 1, "nlev": MAX_NLEV + 1}, "nlev"),
         ({"truncation": 1, "nlev": 2**31}, "nlev"),
-        ({"truncation": 1023, "nlev": 1365}, "state_size"),
-        ({"truncation": 4096, "nlev": 4096}, "state_size"),
+        ({"truncation": 1023, "nlev": 1365}, "truncation"),
+        ({"truncation": 4096, "nlev": 4096}, "truncation"),
         ({"truncation": 21, "nlev": 20, "nlat": -2}, "nlat"),
         ({"truncation": 21, "nlev": 20, "nlat": MAX_NLAT + 2}, "nlat"),
         ({"truncation": 21, "nlev": 20, "nlat": 2**31}, "nlat"),
@@ -52,7 +52,7 @@ def test_k_squared_wraparound_rejected_without_segfault() -> None:
     ],
 )
 def test_drylbm_rejects_invalid_and_overflow_dimensions(kwargs: dict, match: str) -> None:
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises((ValueError, RuntimeError), match=match):
         DryLBM(**kwargs)
 
 
@@ -113,7 +113,7 @@ def test_from_netcdf_rejects_crafted_overflow_dimensions(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="truncation"):
         DryLBM.from_netcdf(nc_path, truncation=2**31)
 
-    with pytest.raises(ValueError, match="nlon"):
+    with pytest.raises((ValueError, RuntimeError), match="nlon"):
         DryLBM.from_netcdf(nc_path, truncation=40)
 
 

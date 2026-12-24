@@ -8,7 +8,7 @@ workers so Python/NumPy OpenBLAS scratch buffers do not inflate OpenLBM RSS):
      multi-threaded BLAS) to calibrate host GFLOP/s for legacy `ln_solver2.2`.
   3. OpenLBM steady-state matrix-free Krylov solve (T21L20 & T42L20 across
      rest, zonal_jet, and 3d basic states). Hard-fails if any case does not
-     converge to rel_residual < 1e-8.
+     converge to an unscaled physical relative residual < 1e-8.
   4. OpenLBM semi-implicit time integration throughput.
   5. OpenMP thread scaling (1 vs 2 vs 4 threads).
   6. NetCDF4 and GRIB2 I/O throughput at T42L20.
@@ -50,6 +50,9 @@ from legacy_baseline import (  # noqa: E402
 )
 from synthetic_atmosphere import make_gill_heating, make_zonal_basic_state  # noqa: E402
 
+# Match the Euclidean residual used by NumPy's dense reference and the
+# historical benchmarks for both physical and gauge-pinned equations.
+BENCHMARK_RESIDUAL_NORM = "unscaled"
 REQUIRED_REL_RESIDUAL = 1e-8
 
 
@@ -101,6 +104,7 @@ def _worker_measure_case(
     restart: int,
     integrate_steps: int,
     integrate_dt: float,
+    pi_damping: float = 0.0,
 ) -> dict[str, Any]:
     """Run one resolution/mode benchmark in an isolated process."""
     from openlbm import DryLBM, SolverType, TimeScheme
@@ -108,7 +112,7 @@ def _worker_measure_case(
     rss_before_mb = get_peak_rss_mb()
 
     t_init0 = time.perf_counter()
-    model = DryLBM(truncation=truncation, nlev=nlev)
+    model = DryLBM(truncation=truncation, nlev=nlev, pi_damping=pi_damping)
     _apply_basic_state(model, basic_state_mode)
     t_init = time.perf_counter() - t_init0
 
@@ -131,6 +135,7 @@ def _worker_measure_case(
         max_iter=max_iter,
         restart=restart,
         solver=SolverType.GMRES,
+        residual_norm=BENCHMARK_RESIDUAL_NORM,
     )
     steady_wall_sec = time.perf_counter() - t_s0
     s_info = res_steady["info"]
@@ -171,6 +176,7 @@ def _worker_measure_case(
         "nmodes": model.nmodes,
         "state_size": model.state_size,
         "basic_state": basic_state_mode,
+        "pi_damping": pi_damping,
         "omp_num_threads": int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1)),
         "init_sec": t_init,
         "matvec_ms": matvec_ms,
@@ -178,7 +184,10 @@ def _worker_measure_case(
             "converged": bool(s_info.converged),
             "iterations": int(s_info.iterations),
             "matvecs": int(s_info.matvecs),
+            "residual_norm": s_info.residual_norm,
             "rel_residual": float(s_info.rel_residual),
+            "pinned_converged": s_info.pinned_converged,
+            "pinned_rel_residual": s_info.pinned_rel_residual,
             "c_elapsed_sec": float(s_info.elapsed_sec),
             "wall_sec": steady_wall_sec,
         },
@@ -204,7 +213,12 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
     # 1. OpenLBM matrix-free steady solve (L(x) + f = 0)
     t0 = time.perf_counter()
     x_openlbm, s_info = model.solve_steady_spec(
-        f_spec, tol=1e-10, max_iter=500, restart=60, solver=SolverType.GMRES
+        f_spec,
+        tol=1e-10,
+        max_iter=500,
+        restart=60,
+        solver=SolverType.GMRES,
+        residual_norm=BENCHMARK_RESIDUAL_NORM,
     )
     openlbm_sec = time.perf_counter() - t0
     openlbm_handle_mib = model.memory_bytes / (1024.0 * 1024.0)
@@ -219,10 +233,16 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
         e[j] = 0.0
     assembly_sec = time.perf_counter() - t_asm0
 
-    # 3. Direct LAPACK DGESV solve for L x = -f
+    # Uniform log-pressure is a null vector of the undamped operator.
+    # Match LinearOperator::apply_steady during the solve only. Evaluate
+    # the result against the original, unregularized physical equations.
+    pi0 = 3 * nlev * model.nmodes
+    physical_diag = L[pi0, pi0]
+    L[pi0, pi0] -= 1e-6
     t_lu0 = time.perf_counter()
     x_dgesv = np.linalg.solve(L, -f_spec)
     dgesv_sec = time.perf_counter() - t_lu0
+    L[pi0, pi0] = physical_diag
 
     dense_matrix_mib = (N * N * 8) / (1024.0 * 1024.0)
     sol_rel_diff = float(np.linalg.norm(x_openlbm - x_dgesv) / max(np.linalg.norm(x_dgesv), 1e-30))
@@ -236,8 +256,11 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
         "dense_matrix_mib": dense_matrix_mib,
         "openlbm_handle_mib": openlbm_handle_mib,
         "openlbm_steady_sec": openlbm_sec,
+        "residual_norm": s_info.residual_norm,
         "openlbm_converged": bool(s_info.converged),
         "openlbm_rel_residual": float(s_info.rel_residual),
+        "openlbm_pinned_converged": s_info.pinned_converged,
+        "openlbm_pinned_rel_residual": s_info.pinned_rel_residual,
         "openlbm_iterations": int(s_info.iterations),
         "dense_assembly_sec": assembly_sec,
         "dense_dgesv_sec": dgesv_sec,
@@ -318,10 +341,10 @@ def _run_subprocess_json(
             f"Subprocess failed (rc={proc.returncode}): {' '.join(cmd)}\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
-    for raw_line in reversed(proc.stdout.splitlines()):
-        line = raw_line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            return json.loads(line)
+    for line in reversed(proc.stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            return json.loads(stripped)
     raise RuntimeError(f"Could not parse JSON output from worker:\n{proc.stdout}")
 
 
@@ -336,6 +359,7 @@ def run_case_in_subprocess(
     integrate_steps: int = 480,
     integrate_dt: float = 1800.0,
     omp_threads: int | None = None,
+    pi_damping: float = 0.0,
 ) -> dict[str, Any]:
     """Run benchmark case in a fresh subprocess with OPENBLAS_NUM_THREADS=1."""
     cmd = [
@@ -360,6 +384,8 @@ def run_case_in_subprocess(
         str(integrate_steps),
         "--integrate-dt",
         str(integrate_dt),
+        "--pi-damping",
+        str(pi_damping),
     ]
     env_overrides = {"OPENBLAS_NUM_THREADS": "1"}
     if omp_threads is not None:
@@ -464,6 +490,14 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
         ]
     )
 
+    if not (
+        head_to_head["openlbm_converged"]
+        and head_to_head["openlbm_rel_residual"] < REQUIRED_REL_RESIDUAL
+        and head_to_head["dgesv_rel_residual"] < REQUIRED_REL_RESIDUAL
+        and head_to_head["solution_rel_diff"] < 1e-7
+    ):
+        raise RuntimeError(f"Dense reference check failed: {head_to_head}")
+
     # 3. Isolated OpenLBM production benchmarks (T21L20 & T42L20: rest, zonal_jet, 3d)
     cases_spec = [
         ("T21L20_rest", 21, 20, "rest", 1e-9, 500, 60, 480, 1800.0),
@@ -475,7 +509,11 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
     ]
     openlbm_results: list[dict[str, Any]] = []
     for args in cases_spec:
-        openlbm_results.append(run_case_in_subprocess(*args))
+        # This synthetic 3D basic state has a nonzero mean mass residual
+        # without physical pressure damping. Keep the physical convergence
+        # gate for every case and record the chosen damping in the output.
+        pi_damping = 1e-6 if args[3] == "3d" else 0.0
+        openlbm_results.append(run_case_in_subprocess(*args, pi_damping=pi_damping))
 
     # 4. OpenMP thread scaling (1 vs 2 vs 4 threads) on T42L20_zonal_jet
     thread_counts = sorted({t for t in (1, 2, 4) if t <= host["cpu_count"]})
@@ -499,6 +537,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
                 "matvec_ms": r["matvec_ms"],
                 "steady_wall_sec": r["steady"]["wall_sec"],
                 "steady_converged": r["steady"]["converged"],
+                "residual_norm": r["steady"]["residual_norm"],
                 "steady_rel_residual": r["steady"]["rel_residual"],
                 "integrate_ms_per_step": r["integrate"]["ms_per_step"],
             }
@@ -555,6 +594,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
             "resolution": res_key,
             "basic_state": res["basic_state"],
             "converged_strict": conv_ok,
+            "residual_norm": res["steady"]["residual_norm"],
             "rel_residual": res["steady"]["rel_residual"],
             "legacy_matrix_mib": proj["dense_matrix_mib"],
             "legacy_matrix_gb": proj["dense_matrix_gb"],
@@ -602,6 +642,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
         f"{host['mem_total_gib']} GiB RAM)"
     )
     print(f"Live LAPACK DGESV peak throughput on host: {peak_gflops:.2f} GFLOP/s")
+    print(f"Steady convergence uses the {BENCHMARK_RESIDUAL_NORM} physical residual.")
     print("=" * 98)
     print(
         f"{'Case':<18} {'Conv':>5} {'Steady(s)':>10} {'Iters':>6} {'RelRes':>10} "
@@ -670,6 +711,7 @@ def main() -> None:
     parser.add_argument("--max-iter", type=int, default=500)
     parser.add_argument("--restart", type=int, default=60)
     parser.add_argument("--integrate-steps", type=int, default=480)
+    parser.add_argument("--pi-damping", type=float, default=0.0, help=argparse.SUPPRESS)
     parser.add_argument("--integrate-dt", type=float, default=1800.0)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
@@ -685,6 +727,7 @@ def main() -> None:
             restart=args.restart,
             integrate_steps=args.integrate_steps,
             integrate_dt=args.integrate_dt,
+            pi_damping=args.pi_damping,
         )
         print(json.dumps(res))
         return

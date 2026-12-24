@@ -57,8 +57,13 @@ void test_valid_scientific_configs() {
         int expected_nlon;
     };
     const Case cases[] = {
-        {21, 20, 32, 64},    {42, 20, 64, 128},     {85, 60, 128, 256},
-        {127, 90, 256, 512}, {255, 137, 512, 1024}, {openlbm::kMaxTruncation, 1, 8192, 16384},
+        {21, 20, 32, 64},
+        {42, 20, 64, 128},
+        {85, 60, 128, 256},
+        {127, 90, 256, 512},
+        {255, 137, 512, 1024},
+        {openlbm::kMaxTruncation, 1, 512, 1024},
+        {1, openlbm::kMaxNlev, 4, 8},
     };
     for (const auto& c : cases) {
         const auto dims = openlbm::validate_grid_dimensions(c.T, 0, 0, c.L);
@@ -151,6 +156,19 @@ void test_c_api() {
                                 " nlon=" + std::to_string(bc[2]) + " L=" + std::to_string(bc[3]));
         if (h) openlbm_destroy(h);
     }
+
+    // Boundary-only preflight check: nlev = kMaxNlev + 1 with 1-element profile pointers
+    // must be rejected before Config::make_default or copying vertical profile vectors.
+    double single_val = 0.5;
+    OpenLBMConfig boundary_cfg;
+    openlbm_default_config(&boundary_cfg, 1, openlbm::kMaxNlev + 1);
+    boundary_cfg.sigma = &single_val;
+    boundary_cfg.rayleigh_vor = &single_val;
+    boundary_cfg.rayleigh_div = &single_val;
+    boundary_cfg.newtonian_T = &single_val;
+    OpenLBMHandle* h_boundary = openlbm_create(&boundary_cfg);
+    check(h_boundary == nullptr, "openlbm_create rejected nlev=kMaxNlev+1 in preflight");
+    if (h_boundary) openlbm_destroy(h_boundary);
 
     // Valid C ABI creation still works
     OpenLBMConfig ok_cfg;

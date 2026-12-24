@@ -21,6 +21,7 @@ from openlbm import (
     VerticalScheme,
 )
 from openlbm.core import get_lib
+from openlbm.model import MAX_TRUNCATION
 
 _RLIMIT_AS_PRELUDE = """\
 import resource
@@ -1008,6 +1009,46 @@ def test_experimental_weak_ft_lazy_binding_thread_safety(monkeypatch) -> None:
         assert fn is fn_ref
 
 
+def test_cli_rejects_unstable_integration_before_writing(tmp_io_dir: Path) -> None:
+    from conftest import resolve_openlbm_cli
+    from openlbm.io import write_netcdf
+
+    forcing = tmp_io_dir / "forcing.nc"
+    out = tmp_io_dir / "previous.nc"
+    out.write_bytes(b"previous run")
+    with DryLBM(5, 3) as model:
+        q = np.random.default_rng(0).normal(size=(3, model.nlat, model.nlon)) * 1e-5
+        write_netcdf(forcing, {"forcing_T": q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    # One-day explicit steps are deliberately outside the RK4 stability region.
+    proc = subprocess.run(
+        [
+            *resolve_openlbm_cli(),
+            "integrate",
+            "-T",
+            "5",
+            "-L",
+            "3",
+            "--scheme",
+            "rk4",
+            "--dt",
+            "86400",
+            "--nsteps",
+            "100",
+            "--forcing",
+            str(forcing),
+            "--output",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "non-finite" in proc.stderr and "Integrated" not in proc.stdout
+    assert out.read_bytes() == b"previous run"
+
+
 def test_cli_integrate_real_run(tmp_io_dir) -> None:
     """Verify `openlbm integrate` runs end-to-end and writes NetCDF4 output."""
     import subprocess
@@ -1572,7 +1613,11 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("kwargs", "exc_type", "expected_error"),
     [
-        ({"truncation": 0, "nlev": 5}, ValueError, "truncation=0 is out of valid range [1, 4096]"),
+        (
+            {"truncation": 0, "nlev": 5},
+            ValueError,
+            f"truncation=0 is out of valid range [1, {MAX_TRUNCATION}]",
+        ),
         (
             {"truncation": 4, "nlev": 5, "nlat": 15},
             ValueError,
@@ -1620,7 +1665,7 @@ def _assert_native_dimension_failure(lib, kwargs: dict[str, int]) -> None:
 @pytest.mark.parametrize(
     ("kwargs", "expected"),
     [
-        ({"truncation": 0}, b"truncation must be in [1, 4096]"),
+        ({"truncation": 0}, f"truncation must be in [1, {MAX_TRUNCATION}]".encode()),
         ({"nlat": 15}, b"nlat must be even and >= T + 1"),
         ({"nlon": 30}, b"nlon must be a power of 2 and >= 2*T + 2"),
     ],
@@ -1642,7 +1687,7 @@ def test_creation_error_cleared_on_valid_create_and_null_config() -> None:
 
     # Trigger a creation error and verify thread-local buffer holds the message
     _assert_native_dimension_failure(lib, {"truncation": 0})
-    assert lib.openlbm_last_error(None) == b"truncation must be in [1, 4096]"
+    assert lib.openlbm_last_error(None) == f"truncation must be in [1, {MAX_TRUNCATION}]".encode()
 
     # A subsequent valid DryLBM creation must clear the thread-local error buffer
     with DryLBM(truncation=4, nlev=5):
@@ -1689,7 +1734,7 @@ def test_creation_error_thread_local_isolation() -> None:
 
     assert not t1.is_alive() and not t2.is_alive(), "worker thread timed out"
     assert not errors, f"worker thread failed: {errors}"
-    assert results["t1"] == b"truncation must be in [1, 4096]"
+    assert results["t1"] == f"truncation must be in [1, {MAX_TRUNCATION}]".encode()
     assert results["t2"] == b"nlat must be even and >= T + 1"
 
 

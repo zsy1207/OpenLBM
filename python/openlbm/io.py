@@ -8,6 +8,7 @@ Supports:
 from __future__ import annotations
 
 import importlib
+import operator
 import os
 import re
 import secrets
@@ -29,6 +30,58 @@ try:
     import xarray as xr
 except ImportError:  # pragma: no cover
     xr = None  # type: ignore[assignment]
+
+
+# Default resource limits to prevent OOM DoS from untrusted NetCDF4/GRIB2 files
+DEFAULT_MAX_IO_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_MAX_GRIB_MESSAGES: int = 100_000
+
+
+def _validate_positive_int_limit(value: Any, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a positive integer or None, not bool")
+    try:
+        val = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(
+            f"{name} must be a positive integer or None, got {type(value).__name__}"
+        ) from exc
+    if val <= 0:
+        raise ValueError(f"{name} must be a positive integer or None, got {val}")
+    return val
+
+
+def _validate_max_bytes(max_bytes: int | None) -> int | None:
+    return _validate_positive_int_limit(max_bytes, "max_bytes")
+
+
+def _validate_max_messages(max_messages: int | None) -> int | None:
+    return _validate_positive_int_limit(max_messages, "max_messages")
+
+
+def _checked_float64_bytes(
+    shape: tuple[int, ...],
+    *,
+    name: str,
+    max_bytes: int | None,
+) -> int:
+    """Compute float64 byte size of ``shape`` using overflow-safe Python int arithmetic."""
+    nelem = 1
+    for dim in shape:
+        d = int(dim)
+        if d < 0:
+            raise ValueError(f"Variable '{name}' has negative dimension {d} in shape {shape}")
+        nelem *= d
+    nbytes = nelem * 8
+    if max_bytes is not None and nbytes > max_bytes:
+        raise ValueError(
+            f"Variable '{name}' with shape {shape} requires {nbytes} bytes "
+            f"({nbytes / (1024**2):.2f} MiB) as float64, exceeding max_bytes={max_bytes} "
+            f"({max_bytes / (1024**2):.2f} MiB)"
+        )
+    return nbytes
 
 
 # Standard dry-LBM variable metadata
@@ -493,6 +546,7 @@ def resolve_fields(
     kind: str = "field",
     allow_empty: bool = False,
     stacklevel: int = 2,
+    warn_unrecognized: bool = True,
 ) -> dict[str, str | None]:
     """Resolve input variable names to canonical roles using aliases and CF metadata.
 
@@ -687,7 +741,7 @@ def resolve_fields(
             )
         return resolved
 
-    if unrecognized:
+    if unrecognized and warn_unrecognized:
         matched_summary = ", ".join(f"{r}='{n}'" for r, n in matched.items())
         warnings.warn(
             f"Ignoring unrecognized {kind} variable(s): {unrecognized}. "
@@ -826,18 +880,23 @@ def _sanitize_nc_attr(value: Any) -> Any:
     return value
 
 
-def _validate_1d_coord(arr: Any, name: str) -> np.ndarray:
-    """Validate that a coordinate array is 1D and return it as float64."""
-    a = np.asarray(arr, dtype=np.float64)
-    if a.ndim != 1:
-        if a.ndim >= 2 and name.lower() in ("lat", "latitude", "lon", "longitude"):
+def _validate_1d_coord_shape(shape: tuple[int, ...], name: str) -> None:
+    """Validate that a coordinate shape is 1D without materializing lazy arrays."""
+    if len(shape) != 1:
+        if len(shape) >= 2 and name.lower() in ("lat", "latitude", "lon", "longitude"):
             raise ValueError(
-                f"Coordinate '{name}' must be 1D, got shape {a.shape}. "
+                f"Coordinate '{name}' must be 1D, got shape {shape}. "
                 f"2D/curvilinear or rotated/projected grids are not directly supported; "
                 f"regrid fields onto a regular 1D geographic lat/lon grid (and rotate "
                 f"any grid-relative winds to geographic eastward_wind/northward_wind) first."
             )
-        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {a.shape}")
+        raise ValueError(f"Coordinate '{name}' must be 1D, got shape {shape}")
+
+
+def _validate_1d_coord(arr: Any, name: str) -> np.ndarray:
+    """Validate that a coordinate array is 1D and return it as float64."""
+    a = np.asarray(arr, dtype=np.float64)
+    _validate_1d_coord_shape(a.shape, name)
     return a
 
 
@@ -956,6 +1015,8 @@ def _unmask_float64(raw: Any) -> np.ndarray:
 def _extract_coord_aliases(
     container: Mapping[str, Any],
     extractor: Callable[[Any], Any],
+    *,
+    before_extract: Callable[[str, Any], None] | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Extract ``(sigma, lat, lon)`` from a container using standard coordinate aliases."""
     found: dict[str, np.ndarray | None] = {}
@@ -963,7 +1024,10 @@ def _extract_coord_aliases(
         found[key] = None
         for cname in aliases:
             if cname in container:
-                found[key] = _validate_1d_coord(_unmask_float64(extractor(container[cname])), cname)
+                item = container[cname]
+                if before_extract is not None:
+                    before_extract(cname, item)
+                found[key] = _validate_1d_coord(_unmask_float64(extractor(item)), cname)
                 break
     return found["sigma"], found["lat"], found["lon"]
 
@@ -1053,15 +1117,29 @@ def write_netcdf(
     return out_path
 
 
-def read_netcdf(path: str | Path) -> dict[str, Any]:
+def read_netcdf(
+    path: str | Path,
+    *,
+    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a NetCDF4 file.
 
     Returns a dictionary containing ``fields`` (mapping variable name to
     ``np.ndarray``), ``sigma``, ``lat``, ``lon``, and ``attrs``.
+
+    Parameters
+    ----------
+    path : str or Path
+        Input NetCDF4 file path.
+    max_bytes : int or None, default 512 MiB
+        Maximum cumulative uncompressed ``float64`` byte size allowed across
+        all coordinate and field variables loaded from the file. Set to
+        ``None`` to disable the cap.
     """
     if netCDF4 is None:
         raise ImportError("netCDF4 is required for NetCDF I/O")
 
+    limit_bytes = _validate_max_bytes(max_bytes)
     in_path = Path(path)
     fields: dict[str, np.ndarray] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
@@ -1070,13 +1148,30 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
     lat: np.ndarray | None = None
     lon: np.ndarray | None = None
     attrs: dict[str, Any] = {}
+    total_bytes = 0
+
+    def _check_var_budget(name: str, var: Any) -> None:
+        nonlocal total_bytes
+        shape = tuple(int(d) for d in getattr(var, "shape", ()))
+        nbytes = _checked_float64_bytes(shape, name=name, max_bytes=limit_bytes)
+        if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
+            raise ValueError(
+                f"Cumulative NetCDF dataset size ({total_bytes + nbytes} bytes, "
+                f"{(total_bytes + nbytes) / (1024**2):.2f} MiB) including variable "
+                f"'{name}' with shape {shape} exceeds max_bytes={limit_bytes} "
+                f"({limit_bytes / (1024**2):.2f} MiB)"
+            )
+        total_bytes += nbytes
 
     with netCDF4.Dataset(str(in_path), "r") as ds:
         for k in ds.ncattrs():
             attrs[k] = ds.getncattr(k)
 
-        sigma, lat, lon = _extract_coord_aliases(ds.variables, lambda v: v[:])
+        sigma, lat, lon = _extract_coord_aliases(
+            ds.variables, lambda v: v[:], before_extract=_check_var_budget
+        )
         if "sigma_half" in ds.variables:
+            _check_var_budget("sigma_half", ds.variables["sigma_half"])
             sigma_half = _unmask_float64(ds.variables["sigma_half"][:])
 
         sigma_coord_vtype: str | None = None
@@ -1092,6 +1187,7 @@ def read_netcdf(path: str | Path) -> dict[str, Any]:
         for name, var in ds.variables.items():
             if name in _ALL_COORD_NAMES:
                 continue
+            _check_var_budget(name, var)
             arr = _unmask_float64(var[:])
             squeezed = _squeeze_singleton_time(arr, var.dimensions)
             fields[name] = squeezed
@@ -1184,50 +1280,125 @@ def to_xarray(
     return xr.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
 
 
-def from_xarray(ds: Any) -> dict[str, Any]:
-    """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``."""
-    sigma, lat, lon = _extract_coord_aliases(ds.coords, lambda c: c.values)
-    sigma_half: np.ndarray | None = None
+def from_xarray(
+    ds: Any,
+    *,
+    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+) -> dict[str, Any]:
+    """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Input dataset (may contain lazy/dask-backed DataArrays).
+    max_bytes : int or None, default 512 MiB
+        Maximum cumulative uncompressed ``float64`` byte size allowed across
+        all selected coordinate arrays and data variables. Validated from
+        ``.shape`` metadata before touching any ``DataArray.values``. Set to
+        ``None`` to disable the cap.
+    """
+    limit_bytes = _validate_max_bytes(max_bytes)
+
+    coord_specs: dict[str, tuple[str, Any]] = {}
+    for key, aliases in _COORD_ALIASES.items():
+        for cname in aliases:
+            if cname in ds.coords:
+                coord_specs[key] = (cname, ds.coords[cname])
+                break
+
+    sigma_half_da: Any = None
     if "sigma_half" in ds.coords:
-        sigma_half = _unmask_float64(ds.coords["sigma_half"].values)
+        sigma_half_da = ds.coords["sigma_half"]
     elif "sigma_half" in ds.data_vars:
-        sigma_half = _unmask_float64(ds.data_vars["sigma_half"].values)
+        sigma_half_da = ds.data_vars["sigma_half"]
+
+    data_var_items = [
+        (str(name), da) for name, da in ds.data_vars.items() if str(name) != "sigma_half"
+    ]
+
+    # Validate individual and cumulative uncompressed float64 byte sizes from
+    # shape metadata BEFORE materializing any lazy DataArray.values.
+    total_bytes = 0
+
+    def _check_da_budget(name: str, da: Any) -> None:
+        nonlocal total_bytes
+        shape = tuple(int(d) for d in getattr(da, "shape", ()))
+        nbytes = _checked_float64_bytes(shape, name=name, max_bytes=limit_bytes)
+        if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
+            raise ValueError(
+                f"Cumulative xarray dataset size ({total_bytes + nbytes} bytes, "
+                f"{(total_bytes + nbytes) / (1024**2):.2f} MiB) including variable "
+                f"'{name}' with shape {shape} exceeds max_bytes={limit_bytes} "
+                f"({limit_bytes / (1024**2):.2f} MiB)"
+            )
+        total_bytes += nbytes
+
+    for key in _COORD_ALIASES:
+        if key in coord_specs:
+            cname, cda = coord_specs[key]
+            cshape = tuple(int(d) for d in getattr(cda, "shape", ()))
+            _validate_1d_coord_shape(cshape, cname)
+            _check_da_budget(cname, cda)
+    if sigma_half_da is not None:
+        _check_da_budget("sigma_half", sigma_half_da)
+    for name, da in data_var_items:
+        _check_da_budget(name, da)
+
+    sigma = (
+        _validate_1d_coord(_unmask_float64(coord_specs["sigma"][1].values), coord_specs["sigma"][0])
+        if "sigma" in coord_specs
+        else None
+    )
+    sigma_half: np.ndarray | None = (
+        _unmask_float64(sigma_half_da.values) if sigma_half_da is not None else None
+    )
+    lat = (
+        _validate_1d_coord(_unmask_float64(coord_specs["lat"][1].values), coord_specs["lat"][0])
+        if "lat" in coord_specs
+        else None
+    )
+    lon = (
+        _validate_1d_coord(_unmask_float64(coord_specs["lon"][1].values), coord_specs["lon"][0])
+        if "lon" in coord_specs
+        else None
+    )
 
     sigma_coord_vtype: str | None = None
     for cname in _COORD_ALIASES["sigma"]:
         if cname in ds.coords:
-            sigma_coord_vtype = _detect_cf_vertical_coord_type(ds.coords[cname].attrs)
+            sigma_coord_vtype = _detect_cf_vertical_coord_type(
+                getattr(ds.coords[cname], "attrs", {})
+            )
             break
 
+    ds_variables = getattr(ds, "variables", {})
     fields: dict[str, np.ndarray] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
     var_vertical_coord_types: dict[str, str] = {}
     three_d_var_names: list[str] = []
-    for name, da in ds.data_vars.items():
-        if str(name) == "sigma_half":
-            continue
+    for name, da in data_var_items:
         arr = _unmask_float64(da.values)
-        key = str(name)
-        squeezed = _squeeze_singleton_time(arr, da.dims)
-        fields[key] = squeezed
-        var_attrs[key] = dict(da.attrs)
+        da_dims = getattr(da, "dims", ())
+        squeezed = _squeeze_singleton_time(arr, da_dims)
+        fields[name] = squeezed
+        var_attrs[name] = dict(getattr(da, "attrs", {}))
         if squeezed.ndim == 3:
-            three_d_var_names.append(key)
+            three_d_var_names.append(name)
             vdims = tuple(
                 d
-                for i, d in enumerate(da.dims)
+                for i, d in enumerate(da_dims)
                 if not (i == 0 and d == "time" and arr.ndim == 4 and arr.shape[0] == 1)
             )
             if len(vdims) == 3 and vdims[0] in ds.coords:
-                vtype = _detect_cf_vertical_coord_type(ds.coords[vdims[0]].attrs)
-            elif len(vdims) == 3 and vdims[0] in ds.variables:
-                vtype = _detect_cf_vertical_coord_type(ds.variables[vdims[0]].attrs)
+                vtype = _detect_cf_vertical_coord_type(getattr(ds.coords[vdims[0]], "attrs", {}))
+            elif len(vdims) == 3 and vdims[0] in ds_variables:
+                vtype = _detect_cf_vertical_coord_type(getattr(ds_variables[vdims[0]], "attrs", {}))
             else:
                 vtype = sigma_coord_vtype
             if vtype is not None:
-                var_vertical_coord_types[key] = vtype
+                var_vertical_coord_types[name] = vtype
 
-    attrs = dict(ds.attrs)
+    attrs = dict(getattr(ds, "attrs", {}))
     explicit_dataset_vtype = (
         "vertical_coord_type" in attrs
         and attrs["vertical_coord_type"] is not None
@@ -1357,7 +1528,7 @@ def _atomic_temp_file_in_private_dir(
     dir_prefix: str = _NC_TEMP_PREFIX,
     filename: str = _NC_TEMP_FILENAME,
 ) -> Iterator[Path]:
-    """Yield a temp file path in a private 0o700 sibling dir and atomically replace ``out_path``.
+    """Yield a temp path in a private 0o700 sibling dir and atomically replace ``out_path``.
 
     Creates an exclusively owned ``0o700`` sibling temporary directory in
     ``out_path.parent`` (using ``dir_fd`` when supported, with a portable
@@ -1680,11 +1851,57 @@ def write_grib(
     return out_path
 
 
-def read_grib(path: str | Path) -> dict[str, Any]:
+def _eccodes_checked_array(
+    eccodes: Any,
+    h: Any,
+    key: str,
+    *,
+    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+) -> np.ndarray:
+    """Read a GRIB float64 array via official ``eccodes`` after preflighting its size."""
+    limit_bytes = _validate_max_bytes(max_bytes)
+    if hasattr(eccodes, "codes_get_size"):
+        nelem = int(eccodes.codes_get_size(h, key))
+        if nelem < 0:
+            raise ValueError(f"GRIB key '{key}' reported negative size {nelem}")
+        nbytes = nelem * 8
+        if limit_bytes is not None and nbytes > limit_bytes:
+            raise ValueError(
+                f"GRIB key '{key}' has {nelem} elements ({nbytes} bytes, "
+                f"{nbytes / (1024**2):.2f} MiB), exceeding max_bytes={limit_bytes} "
+                f"({limit_bytes / (1024**2):.2f} MiB)"
+            )
+    if key == "values":
+        return np.asarray(eccodes.codes_get_values(h), dtype=np.float64)
+    return np.asarray(eccodes.codes_get_double_array(h, key), dtype=np.float64)
+
+
+def read_grib(
+    path: str | Path,
+    *,
+    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+    max_messages: int | None = DEFAULT_MAX_GRIB_MESSAGES,
+) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
 
     Returns a dictionary with ``fields``, ``sigma``, ``lat``, ``lon``, and ``attrs``.
+
+    Parameters
+    ----------
+    path : str or Path
+        Input GRIB2 file path.
+    max_bytes : int or None, default 512 MiB
+        Maximum cumulative uncompressed ``float64`` byte size allowed across
+        all GRIB message values and coordinate/level arrays (``lat``, ``lon``,
+        per-variable ``var_sigma`` axes, and global ``sigma`` / ``levels``
+        arrays when present) loaded from the file. Set to ``None`` to disable
+        the cap.
+    max_messages : int or None, default 100000
+        Maximum number of GRIB messages allowed in the file.
     """
+    limit_bytes = _validate_max_bytes(max_bytes)
+    limit_messages = _validate_max_messages(max_messages)
+
     eccodes = _import_eccodes()
     in_path = Path(path)
     if not in_path.exists():
@@ -1697,6 +1914,8 @@ def read_grib(path: str | Path) -> dict[str, Any]:
     lat_out: np.ndarray | None = None
     lon_out: np.ndarray | None = None
     first_j_scans_pos: int | None = None
+    total_bytes = 0
+    message_count = 0
 
     with open(in_path, "rb") as fin:
         while True:
@@ -1704,6 +1923,10 @@ def read_grib(path: str | Path) -> dict[str, Any]:
             if h is None:
                 break
             try:
+                message_count += 1
+                if limit_messages is not None and message_count > limit_messages:
+                    raise ValueError(f"GRIB file exceeds max_messages={limit_messages}")
+
                 edition = int(eccodes.codes_get_long(h, "edition"))
                 if edition == 2:
                     discipline = int(eccodes.codes_get_long(h, "discipline"))
@@ -1732,36 +1955,81 @@ def read_grib(path: str | Path) -> dict[str, Any]:
                     raise ValueError(
                         f"GRIB message '{name}' has invalid grid dimensions Ni={ni}, Nj={nj}"
                     )
-                raw_vals = np.asarray(eccodes.codes_get_values(h), dtype=np.float64)
-                expected_size = ni * nj
-                if len(raw_vals) != expected_size:
+                grid_elems = ni * nj
+                msg_bytes = grid_elems * 8
+                need_coords = lat_out is None or lon_out is None
+                coord_bytes = (nj + ni) * 8 if need_coords else 0
+                if limit_bytes is not None and msg_bytes > limit_bytes:
                     raise ValueError(
-                        f"GRIB message '{name}' has {len(raw_vals)} values, "
-                        f"expected Ni*Nj={expected_size} ({nj}x{ni})"
+                        f"GRIB message '{name}' grid ({nj}, {ni}) requires {msg_bytes} bytes "
+                        f"({msg_bytes / (1024**2):.2f} MiB), exceeding max_bytes={limit_bytes} "
+                        f"({limit_bytes / (1024**2):.2f} MiB)"
+                    )
+                needed_bytes = msg_bytes + coord_bytes
+                if limit_bytes is not None and total_bytes + needed_bytes > limit_bytes:
+                    coord_note = (
+                        f" plus {coord_bytes} bytes of coordinates ({nj} lat, {ni} lon)"
+                        if coord_bytes
+                        else ""
+                    )
+                    raise ValueError(
+                        f"Cumulative GRIB dataset size ({total_bytes + needed_bytes} bytes, "
+                        f"{(total_bytes + needed_bytes) / (1024**2):.2f} MiB) including message "
+                        f"'{name}' ({nj}, {ni}){coord_note} exceeds max_bytes={limit_bytes} "
+                        f"({limit_bytes / (1024**2):.2f} MiB)"
+                    )
+                remaining_bytes = limit_bytes - total_bytes if limit_bytes is not None else None
+                raw_vals = _eccodes_checked_array(eccodes, h, "values", max_bytes=remaining_bytes)
+                if raw_vals.size != grid_elems:
+                    raise ValueError(
+                        f"GRIB message '{name}' has {raw_vals.size} values, "
+                        f"expected Ni*Nj={grid_elems} ({nj}x{ni})"
                     )
                 vals = raw_vals.reshape((nj, ni))
+                total_bytes += msg_bytes
 
                 try:
                     j_scans_pos = int(eccodes.codes_get_long(h, "jScansPositively"))
                 except (eccodes.CodesInternalError, RuntimeError):
                     j_scans_pos = 0
 
-                if lat_out is None or lon_out is None:
+                if need_coords:
                     first_j_scans_pos = j_scans_pos
                     try:
-                        dlat = np.asarray(
-                            eccodes.codes_get_double_array(h, "distinctLatitudes"),
-                            dtype=np.float64,
+                        lat_limit = limit_bytes - total_bytes if limit_bytes is not None else None
+                        dlat = _eccodes_checked_array(
+                            eccodes, h, "distinctLatitudes", max_bytes=lat_limit
                         )
-                        dlon = np.asarray(
-                            eccodes.codes_get_double_array(h, "distinctLongitudes"),
-                            dtype=np.float64,
-                        )
-                        if len(dlat) == nj and len(dlon) == ni:
-                            lat_out = dlat
-                            lon_out = dlon
+                        if len(dlat) == nj:
+                            lon_limit = (
+                                limit_bytes - total_bytes - len(dlat) * 8
+                                if limit_bytes is not None
+                                else None
+                            )
+                            dlon = _eccodes_checked_array(
+                                eccodes, h, "distinctLongitudes", max_bytes=lon_limit
+                            )
+                            if len(dlon) == ni:
+                                lat_out = dlat
+                                lon_out = dlon
                     except (eccodes.CodesInternalError, RuntimeError):
                         pass
+                    if lat_out is None or lon_out is None:
+                        lat0 = float(
+                            eccodes.codes_get_double(h, "latitudeOfFirstGridPointInDegrees")
+                        )
+                        lat1 = float(
+                            eccodes.codes_get_double(h, "latitudeOfLastGridPointInDegrees")
+                        )
+                        lon0 = float(
+                            eccodes.codes_get_double(h, "longitudeOfFirstGridPointInDegrees")
+                        )
+                        lon1 = float(
+                            eccodes.codes_get_double(h, "longitudeOfLastGridPointInDegrees")
+                        )
+                        lat_out = np.linspace(lat0, lat1, nj, dtype=np.float64)
+                        lon_out = np.linspace(lon0, lon1, ni, dtype=np.float64)
+                    total_bytes += coord_bytes
                 else:
                     if vals.shape != (len(lat_out), len(lon_out)):
                         raise ValueError(
@@ -1770,13 +2038,6 @@ def read_grib(path: str | Path) -> dict[str, Any]:
                         )
                     if first_j_scans_pos is not None and j_scans_pos != first_j_scans_pos:
                         vals = np.ascontiguousarray(vals[::-1, :])
-                if lat_out is None or lon_out is None:
-                    lat0 = float(eccodes.codes_get_double(h, "latitudeOfFirstGridPointInDegrees"))
-                    lat1 = float(eccodes.codes_get_double(h, "latitudeOfLastGridPointInDegrees"))
-                    lon0 = float(eccodes.codes_get_double(h, "longitudeOfFirstGridPointInDegrees"))
-                    lon1 = float(eccodes.codes_get_double(h, "longitudeOfLastGridPointInDegrees"))
-                    lat_out = np.linspace(lat0, lat1, nj, dtype=np.float64)
-                    lon_out = np.linspace(lon0, lon1, ni, dtype=np.float64)
 
                 if edition == 2:
                     surf_type = int(eccodes.codes_get_long(h, "typeOfFirstFixedSurface"))
@@ -1849,6 +2110,18 @@ def read_grib(path: str | Path) -> dict[str, Any]:
     vertical_coord_type_derived = False
 
     if raw_3d:
+
+        def _charge_grib_bytes(nbytes: int, desc: str) -> None:
+            nonlocal total_bytes
+            if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
+                raise ValueError(
+                    f"Cumulative GRIB dataset size ({total_bytes + nbytes} bytes, "
+                    f"{(total_bytes + nbytes) / (1024**2):.2f} MiB) including "
+                    f"{desc} exceeds max_bytes={limit_bytes} "
+                    f"({limit_bytes / (1024**2):.2f} MiB)"
+                )
+            total_bytes += nbytes
+
         # Stack each 3D variable along its own level set while aligning variables
         # that share the same (vertical_type, level_set) to a consistent
         # encountered order, rather than unioning disjoint level sets across
@@ -1867,9 +2140,12 @@ def read_grib(path: str | Path) -> dict[str, Any]:
                 group_key = (vtype, lvl_set)
                 ordered_keys = canonical_order_by_group.setdefault(group_key, list(lvl_map.keys()))
                 fields[name] = np.stack([lvl_map[k] for k in ordered_keys], axis=0)
-                lvl_arr = np.asarray([lvl for _, lvl in ordered_keys], dtype=np.float64)
                 if vtype == "sigma":
-                    var_sigma[name] = lvl_arr
+                    _charge_grib_bytes(
+                        len(ordered_keys) * 8,
+                        f"per-variable sigma axis for '{name}' ({len(ordered_keys)} levels)",
+                    )
+                    var_sigma[name] = np.asarray([lvl for _, lvl in ordered_keys], dtype=np.float64)
                     sigma_level_sets.append(lvl_set)
                     if first_sigma_levels is None:
                         first_sigma_levels = [lvl for _, lvl in ordered_keys]
@@ -1885,6 +2161,10 @@ def read_grib(path: str | Path) -> dict[str, Any]:
                     first_non_sigma_levels = [lvl for _, lvl in ordered_keys]
 
         if first_sigma_levels is not None and len(set(sigma_level_sets)) == 1:
+            _charge_grib_bytes(
+                len(first_sigma_levels) * 8,
+                f"sigma coordinate ({len(first_sigma_levels)} levels)",
+            )
             sigma_out = np.asarray(first_sigma_levels, dtype=np.float64)
 
         if vertical_types == {"sigma"}:
@@ -1894,11 +2174,19 @@ def read_grib(path: str | Path) -> dict[str, Any]:
             attrs["vertical_coord_type"] = next(iter(vertical_types))
             vertical_coord_type_derived = True
             if first_non_sigma_levels is not None and len(set(non_sigma_level_sets)) == 1:
+                _charge_grib_bytes(
+                    len(first_non_sigma_levels) * 8,
+                    f"levels coordinate ({len(first_non_sigma_levels)} levels)",
+                )
                 levels_out = np.asarray(first_non_sigma_levels, dtype=np.float64)
         else:
             attrs["vertical_coord_type"] = "mixed"
             vertical_coord_type_derived = True
             if first_non_sigma_levels is not None and len(set(non_sigma_level_sets)) == 1:
+                _charge_grib_bytes(
+                    len(first_non_sigma_levels) * 8,
+                    f"levels coordinate ({len(first_non_sigma_levels)} levels)",
+                )
                 levels_out = np.asarray(first_non_sigma_levels, dtype=np.float64)
 
     var_vertical_coord_types: dict[str, str] = {}

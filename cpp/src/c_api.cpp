@@ -1,4 +1,5 @@
 #include "openlbm/c_api.hpp"
+#include "omp_bounds.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
 #include "openlbm/solver.hpp"
@@ -252,6 +253,7 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
     spec.grad_2d(pi_s.data(), bs.dpi_dx.data(), bs.dpi_dy.data());
 
     // Column-wise v_dot_grad_pi, sigdot_half_tb, omega_over_p
+    bs.sigdot_over_sigma = true;
     std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
     std::vector<double> DA(static_cast<std::size_t>(K));
     std::vector<double> v_dot_grad_pi(static_cast<std::size_t>(K));
@@ -266,20 +268,17 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
             DA[k] = bs.div[gidx] + a;
             S += g.dsigma[k] * DA[k];
         }
-        double cum = 0.0;
-        for (int p = 0; p < K - 1; ++p) {
+        double above = 0.0;
+        for (int p = 0; p < K; ++p) {
             const int k = g.top_to_bot[p];
-            cum += g.dsigma_tb[p] * DA[k];
-            bs.sigdot_half_tb[static_cast<std::size_t>(p + 1) * n2d + idx] =
-                g.sigma_half_tb[p + 1] * S - cum;
-        }
-        for (int k = 0; k < K; ++k) {
-            const double* Wk = g.omega_W.data() + static_cast<std::size_t>(k) * K;
-            double wsum = 0.0;
-            for (int l = 0; l < K; ++l)
-                wsum += Wk[l] * DA[l];
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
-            bs.omega_over_p[gidx] = v_dot_grad_pi[k] - wsum;
+            const auto& layer = g.mass_flux_tb[p];
+            const double wd = layer.omega_weight * above + g.alpha_tb[p] * DA[k];
+            bs.omega_over_p[gidx] = v_dot_grad_pi[k] - wd;
+            above = layer.advance(above, DA[k]);
+            if (p + 1 < K) {
+                bs.sigdot_half_tb[static_cast<std::size_t>(p + 1) * n2d + idx] = S - above;
+            }
         }
     }
 }
@@ -436,6 +435,10 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
             }
         }
     }
+    if (cfg_in->num_threads < 0) {
+        set_create_error("num_threads must be >= 0");
+        return nullptr;
+    }
     const double* sigma_half_ptr =
         has_v2_field<const double*>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, sigma_half))
             ? cfg_in->sigma_half
@@ -492,7 +495,9 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         }
 
 #ifdef _OPENMP
+        const int thread_cap = openlbm::detail::omp_thread_cap();
         if (h->cfg.num_threads > 0) {
+            h->cfg.num_threads = std::min(h->cfg.num_threads, thread_cap);
             omp_set_num_threads(h->cfg.num_threads);
         }
 #endif
@@ -597,6 +602,27 @@ size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
            (handle->spec ? handle->spec->memory_bytes() : 0) +
            (handle->bs ? handle->bs->memory_bytes() : 0) +
            (handle->op ? handle->op->memory_bytes() : 0);
+}
+
+int openlbm_set_precond_max_bytes(OpenLBMHandle* h, size_t max_bytes) {
+    return guard_call(h, [&]() -> int {
+        const std::size_t resolved =
+            (max_bytes > 0) ? max_bytes : openlbm::Config::kDefaultPrecondMaxBytes;
+        if (resolved == h->cfg.precond_max_bytes) {
+            return 0;
+        }
+        if (h->op) {
+            h->op->set_precond_max_bytes(resolved);
+        }
+        // Strong exception safety: commit cfg budget only after operator rebuild succeeds.
+        h->cfg.precond_max_bytes = resolved;
+        return 0;
+    });
+}
+
+size_t openlbm_get_precond_max_bytes(const OpenLBMHandle* h) {
+    if (!h) return 0;
+    return h->cfg.precond_max_bytes;
 }
 
 int openlbm_get_truncation(const OpenLBMHandle* h) {
