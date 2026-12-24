@@ -1,4 +1,5 @@
 #include "openlbm/spectral.hpp"
+#include "openlbm/portability.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -32,17 +33,17 @@ inline void dispatch_levels_omp(const SpectralTransform& st, int nlev, Fn&& fn) 
 }
 
 inline void accumulate_grad_zonal_parity(
-    const double* __restrict__ H_table,
+    const double* OPENLBM_RESTRICT H_table,
     int offset,
     int count,
     int nh,
     int parity,
-    const double* __restrict__ f_spec,
-    double* __restrict__ yr
+    const double* OPENLBM_RESTRICT f_spec,
+    double* OPENLBM_RESTRICT yr
 ) noexcept {
     for (int i = 0; i < count; ++i) {
         const double c = f_spec[2 * i + parity];
-        const double* __restrict__ H = H_table + static_cast<std::size_t>(offset + i) * nh;
+        const double* OPENLBM_RESTRICT H = H_table + static_cast<std::size_t>(offset + i) * nh;
         for (int jh = 0; jh < nh; ++jh) {
             yr[jh] += c * H[jh];
         }
@@ -50,19 +51,19 @@ inline void accumulate_grad_zonal_parity(
 }
 
 inline void accumulate_grad_nonzonal_parity(
-    const double* __restrict__ P_table,
-    const double* __restrict__ H_table,
+    const double* OPENLBM_RESTRICT P_table,
+    const double* OPENLBM_RESTRICT H_table,
     int offset,
     int count,
     int nh,
     int rbase,
     int parity,
     double md,
-    const double* __restrict__ f_spec,
-    double* __restrict__ xr,
-    double* __restrict__ xi,
-    double* __restrict__ yr,
-    double* __restrict__ yi
+    const double* OPENLBM_RESTRICT f_spec,
+    double* OPENLBM_RESTRICT xr,
+    double* OPENLBM_RESTRICT xi,
+    double* OPENLBM_RESTRICT yr,
+    double* OPENLBM_RESTRICT yi
 ) noexcept {
     for (int i = 0; i < count; ++i) {
         const int ridx = rbase + 2 * (2 * i + parity);
@@ -71,8 +72,8 @@ inline void accumulate_grad_nonzonal_parity(
         const double mci = -md * ci;
         const double mcr = md * cr;
         const std::size_t row = static_cast<std::size_t>(offset + i) * nh;
-        const double* __restrict__ P = P_table + row;
-        const double* __restrict__ H = H_table + row;
+        const double* OPENLBM_RESTRICT P = P_table + row;
+        const double* OPENLBM_RESTRICT H = H_table + row;
         for (int jh = 0; jh < nh; ++jh) {
             const double p = P[jh];
             const double h = H[jh];
@@ -85,23 +86,23 @@ inline void accumulate_grad_nonzonal_parity(
 }
 
 inline void accumulate_vordiv_to_uv_zonal_parity(
-    const double* __restrict__ H_table,
+    const double* OPENLBM_RESTRICT H_table,
     int offset,
     int count,
     int nh,
     int parity,
-    const double* __restrict__ inv_lap,
-    const double* __restrict__ vor_spec,
-    const double* __restrict__ div_spec,
-    double* __restrict__ ur,
-    double* __restrict__ vr
+    const double* OPENLBM_RESTRICT inv_lap,
+    const double* OPENLBM_RESTRICT vor_spec,
+    const double* OPENLBM_RESTRICT div_spec,
+    double* OPENLBM_RESTRICT ur,
+    double* OPENLBM_RESTRICT vr
 ) noexcept {
     for (int i = 0; i < count; ++i) {
         const int n = 2 * i + parity;
         const double ilap = inv_lap[static_cast<std::size_t>(n)];
         const double psi = ilap * vor_spec[n];
         const double chi = ilap * div_spec[n];
-        const double* __restrict__ H = H_table + static_cast<std::size_t>(offset + i) * nh;
+        const double* OPENLBM_RESTRICT H = H_table + static_cast<std::size_t>(offset + i) * nh;
         for (int jh = 0; jh < nh; ++jh) {
             const double h = H[jh];
             ur[jh] -= psi * h;
@@ -111,8 +112,8 @@ inline void accumulate_vordiv_to_uv_zonal_parity(
 }
 
 inline void accumulate_vordiv_to_uv_nonzonal_parity(
-    const double* __restrict__ P_table,
-    const double* __restrict__ H_table,
+    const double* OPENLBM_RESTRICT P_table,
+    const double* OPENLBM_RESTRICT H_table,
     int offset,
     int count,
     int nh,
@@ -120,17 +121,17 @@ inline void accumulate_vordiv_to_uv_nonzonal_parity(
     int rbase,
     int parity,
     double md,
-    const double* __restrict__ inv_lap,
-    const double* __restrict__ vor_spec,
-    const double* __restrict__ div_spec,
-    double* __restrict__ p_ur,
-    double* __restrict__ p_ui,
-    double* __restrict__ h_ur,
-    double* __restrict__ h_ui,
-    double* __restrict__ p_vr,
-    double* __restrict__ p_vi,
-    double* __restrict__ h_vr,
-    double* __restrict__ h_vi
+    const double* OPENLBM_RESTRICT inv_lap,
+    const double* OPENLBM_RESTRICT vor_spec,
+    const double* OPENLBM_RESTRICT div_spec,
+    double* OPENLBM_RESTRICT p_ur,
+    double* OPENLBM_RESTRICT p_ui,
+    double* OPENLBM_RESTRICT h_ur,
+    double* OPENLBM_RESTRICT h_ui,
+    double* OPENLBM_RESTRICT p_vr,
+    double* OPENLBM_RESTRICT p_vi,
+    double* OPENLBM_RESTRICT h_vr,
+    double* OPENLBM_RESTRICT h_vi
 ) noexcept {
     for (int i = 0; i < count; ++i) {
         const int n = m + 2 * i + parity;
@@ -145,8 +146,8 @@ inline void accumulate_vordiv_to_uv_nonzonal_parity(
         const double m_psii = -md * psii;
         const double m_psir = md * psir;
         const std::size_t row = static_cast<std::size_t>(offset + i) * nh;
-        const double* __restrict__ P = P_table + row;
-        const double* __restrict__ H = H_table + row;
+        const double* OPENLBM_RESTRICT P = P_table + row;
+        const double* OPENLBM_RESTRICT H = H_table + row;
         for (int jh = 0; jh < nh; ++jh) {
             const double p = P[jh];
             const double h = H[jh];
@@ -163,13 +164,13 @@ inline void accumulate_vordiv_to_uv_nonzonal_parity(
 }
 
 inline void fill_zonal_projection_symmetric_block(
-    const double* __restrict__ P_block,
+    const double* OPENLBM_RESTRICT P_block,
     int count,
     int nh,
     int parity,
     std::size_t Nm_sz,
-    const double* __restrict__ g_sym,
-    double* __restrict__ M_out
+    const double* OPENLBM_RESTRICT g_sym,
+    double* OPENLBM_RESTRICT M_out
 ) noexcept {
     const std::size_t p_off = static_cast<std::size_t>(parity);
     for (int i = 0; i < count; ++i) {
