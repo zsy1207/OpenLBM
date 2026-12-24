@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -274,6 +275,11 @@ int run_grid_spectral_pipeline(
     });
 }
 
+template <typename T>
+constexpr bool has_v2_field(std::size_t struct_size, std::size_t field_offset) noexcept {
+    return struct_size >= field_offset + sizeof(T);
+}
+
 }  // namespace
 
 extern "C" {
@@ -281,6 +287,15 @@ extern "C" {
 static_assert(
     sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 || sizeof(OpenLBMConfig) == 128,
     "OpenLBMConfig v0.1 ABI size must remain 128 bytes on LP64"
+);
+
+static_assert(
+    sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
+        (sizeof(OpenLBMConfigV2) == 160 &&
+         offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
+         offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
+         offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156),
+    "OpenLBMConfigV2 unified layout must remain 160 bytes with coordinated extension offsets on 64-bit platforms"
 );
 
 void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
@@ -317,12 +332,12 @@ int openlbm_default_config_v2(
         set_create_error("null config");
         return -1;
     }
-    if (struct_size != sizeof(OpenLBMConfigV2)) {
+    if (struct_size < OPENLBM_CONFIG_V2_MIN_SIZE) {
         set_create_error("invalid config struct_size");
         return -1;
     }
-    *cfg = OpenLBMConfigV2{};
-    cfg->struct_size = sizeof(OpenLBMConfigV2);
+    std::memset(cfg, 0, struct_size);
+    cfg->struct_size = struct_size;
     cfg->abi_version = OPENLBM_CONFIG_V2_ABI_VERSION;
     cfg->truncation = truncation;
     cfg->nlat = 0;
@@ -342,8 +357,15 @@ int openlbm_default_config_v2(
     cfg->newtonian_T = nullptr;
     cfg->pi_damping = 0.0;
     cfg->num_threads = 0;
-    cfg->sigma_half = nullptr;
-    cfg->vertical_scheme = OPENLBM_VERTICAL_SIMMONS_BURRIDGE;
+    if (has_v2_field<const double*>(struct_size, offsetof(OpenLBMConfigV2, sigma_half))) {
+        cfg->sigma_half = nullptr;
+    }
+    if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, vertical_scheme))) {
+        cfg->vertical_scheme = OPENLBM_VERTICAL_SIMMONS_BURRIDGE;
+    }
+    if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))) {
+        cfg->allow_aliased_grid = 0;
+    }
     return 0;
 }
 
@@ -353,7 +375,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         set_create_error("null config");
         return nullptr;
     }
-    if (cfg_in->struct_size != sizeof(OpenLBMConfigV2)) {
+    if (cfg_in->struct_size < OPENLBM_CONFIG_V2_MIN_SIZE) {
         set_create_error("invalid config struct_size");
         return nullptr;
     }
@@ -361,6 +383,28 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         set_create_error("unsupported config abi_version");
         return nullptr;
     }
+    if (cfg_in->struct_size > sizeof(OpenLBMConfigV2)) {
+        const auto* raw = reinterpret_cast<const unsigned char*>(cfg_in);
+        for (std::size_t i = sizeof(OpenLBMConfigV2); i < cfg_in->struct_size; ++i) {
+            if (raw[i] != 0) {
+                set_create_error("unsupported non-zero trailing fields in OpenLBMConfigV2");
+                return nullptr;
+            }
+        }
+    }
+    const double* sigma_half_ptr =
+        has_v2_field<const double*>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, sigma_half))
+            ? cfg_in->sigma_half
+            : nullptr;
+    const int vertical_scheme_val =
+        has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, vertical_scheme))
+            ? cfg_in->vertical_scheme
+            : OPENLBM_VERTICAL_SIMMONS_BURRIDGE;
+    const int allow_aliased_grid_val =
+        has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, allow_aliased_grid))
+            ? cfg_in->allow_aliased_grid
+            : 0;
+    (void)allow_aliased_grid_val;
     try {
         (void)openlbm::validate_grid_dimensions(
             cfg_in->truncation, cfg_in->nlat, cfg_in->nlon, cfg_in->nlev
@@ -382,13 +426,13 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         h->cfg.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
-        if (cfg_in->vertical_scheme != OPENLBM_VERTICAL_SIMMONS_BURRIDGE &&
-            cfg_in->vertical_scheme != OPENLBM_VERTICAL_LEGACY_MIDPOINT) {
+        if (vertical_scheme_val != OPENLBM_VERTICAL_SIMMONS_BURRIDGE &&
+            vertical_scheme_val != OPENLBM_VERTICAL_LEGACY_MIDPOINT) {
             throw std::invalid_argument("invalid vertical_scheme");
         }
-        h->cfg.vertical_scheme = static_cast<openlbm::VerticalScheme>(cfg_in->vertical_scheme);
-        if (cfg_in->sigma_half) {
-            h->cfg.sigma_half.assign(cfg_in->sigma_half, cfg_in->sigma_half + cfg_in->nlev + 1);
+        h->cfg.vertical_scheme = static_cast<openlbm::VerticalScheme>(vertical_scheme_val);
+        if (sigma_half_ptr) {
+            h->cfg.sigma_half.assign(sigma_half_ptr, sigma_half_ptr + cfg_in->nlev + 1);
         }
 
 #ifdef _OPENMP
@@ -409,7 +453,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
             h->cfg.r_gas,
             h->cfg.cp,
             h->cfg.p_ref,
-            cfg_in->sigma_half ? h->cfg.sigma_half.data() : nullptr,
+            sigma_half_ptr ? h->cfg.sigma_half.data() : nullptr,
             h->cfg.vertical_scheme
         );
         if (cfg_in->sigma) {
@@ -470,6 +514,7 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
     v2.num_threads = cfg_in->num_threads;
     v2.sigma_half = nullptr;
     v2.vertical_scheme = OPENLBM_VERTICAL_LEGACY_MIDPOINT;
+    v2.allow_aliased_grid = 1;
     return openlbm_create_v2(&v2);
 }
 

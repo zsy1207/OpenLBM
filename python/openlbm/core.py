@@ -9,6 +9,7 @@ import sys
 import sysconfig
 from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
 
 class SolverType(IntEnum):
@@ -86,6 +87,7 @@ class OpenLBMConfigV2(ctypes.Structure):
         ("num_threads", ctypes.c_int),
         ("sigma_half", ctypes.POINTER(ctypes.c_double)),
         ("vertical_scheme", ctypes.c_int),
+        ("allow_aliased_grid", ctypes.c_int),
     ]
 
 
@@ -229,7 +231,23 @@ class OpenLBMLib:
 
     def __init__(self, lib_path: str | Path | None = None) -> None:
         self.path, self.lib = load_library(lib_path)
+        self.has_config_v2: bool = False
+        self.has_vertical_grid: bool = False
         self._bind()
+
+    def _bind_optional(
+        self,
+        name: str,
+        argtypes: list[Any],
+        restype: Any,
+    ) -> bool:
+        """Bind an optional symbol if exported by the loaded library."""
+        fn = getattr(self.lib, name, None)
+        if fn is None:
+            return False
+        fn.argtypes = argtypes
+        fn.restype = restype
+        return True
 
     def _bind(self) -> None:
         lib = self.lib
@@ -250,11 +268,11 @@ class OpenLBMLib:
         lib.openlbm_create.argtypes = [cfg_p]
         lib.openlbm_create.restype = c_vp
 
-        lib.openlbm_default_config_v2.argtypes = [cfg_v2_p, c_sz, c_i, c_i]
-        lib.openlbm_default_config_v2.restype = c_i
-
-        lib.openlbm_create_v2.argtypes = [cfg_v2_p]
-        lib.openlbm_create_v2.restype = c_vp
+        has_default_v2 = self._bind_optional(
+            "openlbm_default_config_v2", [cfg_v2_p, c_sz, c_i, c_i], c_i
+        )
+        has_create_v2 = self._bind_optional("openlbm_create_v2", [cfg_v2_p], c_vp)
+        self.has_config_v2 = has_default_v2 and has_create_v2
 
         lib.openlbm_destroy.argtypes = [c_vp]
         lib.openlbm_destroy.restype = None
@@ -283,8 +301,9 @@ class OpenLBMLib:
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
 
-        lib.openlbm_get_vertical_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
-        lib.openlbm_get_vertical_grid.restype = c_i
+        self.has_vertical_grid = self._bind_optional(
+            "openlbm_get_vertical_grid", [c_vp, c_dp, c_dp, c_dp, c_dp], c_i
+        )
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i

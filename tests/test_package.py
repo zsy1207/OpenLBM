@@ -390,9 +390,10 @@ def test_vertical_config_defaults_and_validation() -> None:
 
     lib = get_lib().lib
 
-    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64)
+    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) and unified V2 layout (160 bytes)
     if ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_int) == 4:
         assert ctypes.sizeof(OpenLBMConfig) == 128
+        assert ctypes.sizeof(OpenLBMConfigV2) == 160
 
     cfg_v1 = OpenLBMConfig()
     lib.openlbm_default_config(ctypes.byref(cfg_v1), 3, 20)
@@ -411,9 +412,10 @@ def test_vertical_config_defaults_and_validation() -> None:
     # 2. v2 versioned/sized config defaults to Simmons-Burridge and validates struct_size/abi_version
     cfg_zero = OpenLBMConfigV2()
     assert cfg_zero.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert cfg_zero.allow_aliased_grid == 0
     assert not bool(cfg_zero.sigma_half)
 
-    # Reject wrong struct_size in openlbm_default_config_v2 and openlbm_create_v2
+    # Reject struct_size smaller than OPENLBM_CONFIG_V2_MIN_SIZE or NULL cfg
     assert lib.openlbm_default_config_v2(ctypes.byref(cfg_zero), 128, 21, 20) == -1
     assert lib.openlbm_default_config_v2(None, ctypes.sizeof(OpenLBMConfigV2), 21, 20) == -1
 
@@ -422,6 +424,7 @@ def test_vertical_config_defaults_and_validation() -> None:
     assert cfg_def.struct_size == ctypes.sizeof(OpenLBMConfigV2)
     assert cfg_def.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION
     assert cfg_def.vertical_scheme == int(VerticalScheme.SIMMONS_BURRIDGE) == 0
+    assert cfg_def.allow_aliased_grid == 0
     assert not bool(cfg_def.sigma_half)
 
     h_v2 = lib.openlbm_create_v2(ctypes.byref(cfg_def))

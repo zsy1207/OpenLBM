@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from .core import (
+    OpenLBMConfig,
     OpenLBMConfigV2,
     OpenLBMLib,
     OpenLBMSolveInfo,
@@ -160,6 +161,50 @@ def _midpoint_sigma_half_tb(sigma: np.ndarray) -> np.ndarray:
     return out
 
 
+def _compute_legacy_midpoint_vertical_grid(
+    sigma: np.ndarray, r_gas: float = 287.05
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute legacy v0.1 arithmetic-midpoint (sigma_half, dsigma, hydro_G, omega_W) in user order.
+
+    Used as a fallback when loading an older v0.1 native library that does not export
+    ``openlbm_get_vertical_grid``.
+    """
+    s = np.asarray(sigma, dtype=np.float64)
+    k_lev = int(s.size)
+    descending = k_lev >= 2 and s[0] > s[-1]
+    s_tb = s[::-1] if descending else s
+    sh_tb = _midpoint_sigma_half_tb(s)
+    ds_tb = np.diff(sh_tb)
+
+    alpha_tb = np.log(sh_tb[1:] / s_tb)
+    beta_tb = np.zeros(k_lev, dtype=np.float64)
+    if k_lev > 1:
+        beta_tb[1:] = np.log(s_tb[1:] / sh_tb[1:-1])
+
+    g_tb = np.zeros((k_lev, k_lev), dtype=np.float64)
+    w_tb = np.zeros((k_lev, k_lev), dtype=np.float64)
+    for p in range(k_lev):
+        for q in range(p, k_lev):
+            if q == p:
+                coeff = alpha_tb[p]
+            else:
+                coeff = alpha_tb[q] + beta_tb[q]
+            g_tb[p, q] = r_gas * coeff
+            w_tb[q, p] = coeff * (ds_tb[p] / ds_tb[q])
+
+    if descending:
+        sigma_half = np.ascontiguousarray(sh_tb[::-1])
+        dsigma = np.ascontiguousarray(ds_tb[::-1])
+        hydro_g = np.ascontiguousarray(g_tb[::-1, ::-1])
+        omega_w = np.ascontiguousarray(w_tb[::-1, ::-1])
+    else:
+        sigma_half = np.ascontiguousarray(sh_tb)
+        dsigma = np.ascontiguousarray(ds_tb)
+        hydro_g = np.ascontiguousarray(g_tb)
+        omega_w = np.ascontiguousarray(w_tb)
+    return sigma_half, dsigma, hydro_g, omega_w
+
+
 def _parse_vertical_scheme(value: VerticalScheme | int | str) -> VerticalScheme:
     """Parse a VerticalScheme enum, integer code, or case-insensitive name."""
     if isinstance(value, VerticalScheme):
@@ -246,14 +291,30 @@ class DryLBM:
 
         vscheme_enum = _parse_vertical_scheme(vertical_scheme)
 
-        cfg = OpenLBMConfigV2()
-        rc = self._lib.openlbm_default_config_v2(
-            ctypes.byref(cfg), ctypes.sizeof(cfg), int(truncation), int(nlev)
-        )
-        if rc != 0:
-            raw = self._lib.openlbm_last_error(None)
-            detail = raw.decode("utf-8", errors="replace") if raw else ""
-            raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
+        use_v2 = self._core.has_config_v2
+        if not use_v2:
+            if sigma_half is not None:
+                raise RuntimeError(
+                    "The loaded native OpenLBM library does not export openlbm_create_v2 "
+                    "(required for custom sigma_half); rebuild or upgrade libopenlbm."
+                )
+            if vscheme_enum != VerticalScheme.LEGACY_MIDPOINT:
+                raise RuntimeError(
+                    "The loaded native OpenLBM library does not export openlbm_create_v2 "
+                    "(required for VerticalScheme.SIMMONS_BURRIDGE); rebuild or upgrade "
+                    "libopenlbm, or pass vertical_scheme=VerticalScheme.LEGACY_MIDPOINT."
+                )
+            cfg: OpenLBMConfig | OpenLBMConfigV2 = OpenLBMConfig()
+            self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
+        else:
+            cfg = OpenLBMConfigV2()
+            rc = self._lib.openlbm_default_config_v2(
+                ctypes.byref(cfg), ctypes.sizeof(cfg), int(truncation), int(nlev)
+            )
+            if rc != 0:
+                raw = self._lib.openlbm_last_error(None)
+                detail = raw.decode("utf-8", errors="replace") if raw else ""
+                raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
         if nlat > 0:
             cfg.nlat = int(nlat)
         if nlon > 0:
@@ -266,22 +327,24 @@ class DryLBM:
             sigma_arr, p = _as_c_double(sigma, (nlev,), "sigma")
             _keep.append(sigma_arr)
             cfg.sigma = p
-        if sigma_half is not None:
-            sh_arr, p = _as_c_double(sigma_half, (nlev + 1,), "sigma_half")
-            assert sh_arr is not None
-            diffs = np.diff(sh_arr)
-            if not (np.all(diffs > 0.0) or np.all(diffs < 0.0)):
-                raise ValueError("sigma_half must be strictly monotonic")
-            sh_tb = sh_arr[::-1] if sh_arr[0] > sh_arr[-1] else sh_arr
-            if abs(float(sh_tb[0]) - 0.0) > 1e-12 or abs(float(sh_tb[-1]) - 1.0) > 1e-12:
-                raise ValueError("sigma_half endpoints must be 0.0 and 1.0")
-            if sigma_arr is not None:
-                s_tb = sigma_arr[::-1] if (nlev >= 2 and sigma_arr[0] > sigma_arr[-1]) else sigma_arr
-                if not np.all((sh_tb[:-1] < s_tb) & (s_tb < sh_tb[1:])):
-                    raise ValueError("sigma_half must strictly bracket every full sigma level")
-            _keep.append(sh_arr)
-            cfg.sigma_half = p
-        cfg.vertical_scheme = int(vscheme_enum)
+        if use_v2:
+            assert isinstance(cfg, OpenLBMConfigV2)
+            if sigma_half is not None:
+                sh_arr, p = _as_c_double(sigma_half, (nlev + 1,), "sigma_half")
+                assert sh_arr is not None
+                diffs = np.diff(sh_arr)
+                if not (np.all(diffs > 0.0) or np.all(diffs < 0.0)):
+                    raise ValueError("sigma_half must be strictly monotonic")
+                sh_tb = sh_arr[::-1] if sh_arr[0] > sh_arr[-1] else sh_arr
+                if abs(float(sh_tb[0]) - 0.0) > 1e-12 or abs(float(sh_tb[-1]) - 1.0) > 1e-12:
+                    raise ValueError("sigma_half endpoints must be 0.0 and 1.0")
+                if sigma_arr is not None:
+                    s_tb = sigma_arr[::-1] if (nlev >= 2 and sigma_arr[0] > sigma_arr[-1]) else sigma_arr
+                    if not np.all((sh_tb[:-1] < s_tb) & (s_tb < sh_tb[1:])):
+                        raise ValueError("sigma_half must strictly bracket every full sigma level")
+                _keep.append(sh_arr)
+                cfg.sigma_half = p
+            cfg.vertical_scheme = int(vscheme_enum)
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
@@ -314,7 +377,10 @@ class DryLBM:
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
 
-        handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
+        if use_v2:
+            handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
+        else:
+            handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
             raw = self._lib.openlbm_last_error(None)
             detail = raw.decode("utf-8", errors="replace") if raw else ""
@@ -349,19 +415,24 @@ class DryLBM:
             )
         )
 
-        self.sigma_half = np.empty(self.nlev + 1, dtype=np.float64)
-        self.dsigma = np.empty(self.nlev, dtype=np.float64)
-        self.hydro_G = np.empty((self.nlev, self.nlev), dtype=np.float64)
-        self.omega_W = np.empty((self.nlev, self.nlev), dtype=np.float64)
-        self._check(
-            self._lib.openlbm_get_vertical_grid(
-                self._handle,
-                self.sigma_half.ctypes.data_as(_DOUBLE_P),
-                self.dsigma.ctypes.data_as(_DOUBLE_P),
-                self.hydro_G.ctypes.data_as(_DOUBLE_P),
-                self.omega_W.ctypes.data_as(_DOUBLE_P),
+        if self._core.has_vertical_grid:
+            self.sigma_half = np.empty(self.nlev + 1, dtype=np.float64)
+            self.dsigma = np.empty(self.nlev, dtype=np.float64)
+            self.hydro_G = np.empty((self.nlev, self.nlev), dtype=np.float64)
+            self.omega_W = np.empty((self.nlev, self.nlev), dtype=np.float64)
+            self._check(
+                self._lib.openlbm_get_vertical_grid(
+                    self._handle,
+                    self.sigma_half.ctypes.data_as(_DOUBLE_P),
+                    self.dsigma.ctypes.data_as(_DOUBLE_P),
+                    self.hydro_G.ctypes.data_as(_DOUBLE_P),
+                    self.omega_W.ctypes.data_as(_DOUBLE_P),
+                )
             )
-        )
+        else:
+            self.sigma_half, self.dsigma, self.hydro_G, self.omega_W = (
+                _compute_legacy_midpoint_vertical_grid(self.sigma)
+            )
 
     def _require_handle(self) -> int:
         if not self._handle:

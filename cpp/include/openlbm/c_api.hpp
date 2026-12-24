@@ -70,12 +70,15 @@ typedef struct OpenLBMConfig {
 #define OPENLBM_CONFIG_V2_ABI_VERSION 2u
 
 /**
- * Versioned and sized model configuration passed to openlbm_create_v2().
+ * Versioned, prefix-sized, append-only model configuration passed to openlbm_create_v2().
+ * Coordinated as a single V2 layout across PR #34 (sigma_half, vertical_scheme)
+ * and PR #35 (allow_aliased_grid). New V2 fields may only be appended at the end
+ * with zero representing the default/unused value.
  * Always initialize via openlbm_default_config_v2(cfg, sizeof(*cfg), truncation, nlev)
- * so struct_size, abi_version, and Simmons-Burridge defaults are populated.
+ * so struct_size, abi_version, and defaults are populated.
  */
 typedef struct OpenLBMConfigV2 {
-    size_t struct_size;          /* Must be sizeof(OpenLBMConfigV2) */
+    size_t struct_size;          /* Caller's sizeof(OpenLBMConfigV2); must be >= OPENLBM_CONFIG_V2_MIN_SIZE */
     uint32_t abi_version;        /* Must be OPENLBM_CONFIG_V2_ABI_VERSION (2) */
     int truncation;              /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
     int nlat;                    /* Gaussian latitudes (0 = auto: 32 for T21, 64 for T42) */
@@ -100,9 +103,20 @@ typedef struct OpenLBMConfigV2 {
     double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for n>=1 (default 0.0) */
 
     int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
+
+    /* Append-only V2 extension fields (zero = default) */
     const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
     int vertical_scheme;         /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
+    int allow_aliased_grid;      /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased grid */
 } OpenLBMConfigV2;
+
+/**
+ * Minimum valid struct_size for OpenLBMConfigV2 (base fields up through num_threads).
+ * Callers built against older or newer append-only V2 headers pass sizeof(*cfg);
+ * omitted trailing fields take their V2 defaults, and unknown non-zero trailing
+ * bytes beyond sizeof(OpenLBMConfigV2) are rejected.
+ */
+#define OPENLBM_CONFIG_V2_MIN_SIZE (offsetof(OpenLBMConfigV2, num_threads) + sizeof(int))
 
 /** Diagnostic summary returned by steady and time-integration solvers. */
 typedef struct OpenLBMSolveInfo {
@@ -130,7 +144,8 @@ OPENLBM_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 /**
  * Populate a versioned/sized v2 config with standard dry-LBM defaults
  * (including Simmons-Burridge vertical discretization) for given (truncation, nlev).
- * Returns 0 on success, -1 if cfg is NULL or struct_size != sizeof(OpenLBMConfigV2).
+ * Zeroes all struct_size bytes and populates all fields fitting within struct_size.
+ * Returns 0 on success, -1 if cfg is NULL or struct_size < OPENLBM_CONFIG_V2_MIN_SIZE.
  */
 OPENLBM_API int openlbm_default_config_v2(
     OpenLBMConfigV2* cfg,
@@ -141,7 +156,9 @@ OPENLBM_API int openlbm_default_config_v2(
 
 /**
  * Create a dry-LBM handle from a versioned/sized OpenLBMConfigV2.
- * Validates cfg->struct_size and cfg->abi_version. Returns NULL on invalid configuration.
+ * Validates cfg->struct_size (>= OPENLBM_CONFIG_V2_MIN_SIZE, with any unknown
+ * trailing bytes beyond sizeof(OpenLBMConfigV2) required to be zero) and
+ * cfg->abi_version (== OPENLBM_CONFIG_V2_ABI_VERSION). Returns NULL on invalid configuration.
  */
 OPENLBM_API OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg);
 
