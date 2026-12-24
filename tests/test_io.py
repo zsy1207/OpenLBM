@@ -74,6 +74,7 @@ def test_xarray_conversion() -> None:
     np.testing.assert_allclose(ds["ps"].values, fields["ps"])
 
 
+@pytest.mark.grib
 def test_grib2_roundtrip(tmp_io_dir: Path) -> None:
     fields, sigma, lat, lon = _sample_fields(nlev=4, nlat=16, nlon=32)
     grib_path = tmp_io_dir / "state_roundtrip.grib2"
@@ -118,6 +119,7 @@ def test_grib2_roundtrip(tmp_io_dir: Path) -> None:
         assert "edition" in proc.stdout or "messages" in proc.stdout
 
 
+@pytest.mark.grib
 def test_grib2_rejects_unknown_variable(tmp_io_dir: Path) -> None:
     with pytest.raises(ValueError, match="Unknown GRIB2 field"):
         write_grib(
@@ -131,6 +133,7 @@ def test_field_metadata_covers_dry_lbm() -> None:
         assert required in FIELD_META
 
 
+@pytest.mark.grib
 def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
     """Verify exact Gauss-Legendre latitudes round-trip via GRIB2 regular_gg."""
     rng = np.random.default_rng(2026)
@@ -164,6 +167,7 @@ def test_grib2_gaussian_grid_roundtrip(tmp_io_dir: Path) -> None:
         assert "regular_gg" in proc.stdout
 
 
+@pytest.mark.grib
 def test_cli_convert_netcdf_grib_roundtrip(tmp_io_dir: Path) -> None:
     """Verify CLI `openlbm convert` converts NetCDF4 <-> GRIB2 cleanly."""
     from openlbm.cli import main as cli_main
@@ -184,33 +188,47 @@ def test_cli_convert_netcdf_grib_roundtrip(tmp_io_dir: Path) -> None:
         assert float(np.max(np.abs(data["fields"][name] - expected))) / span < 1e-5
 
 
-def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> None:
-    """Verify DryLBM.from_netcdf / from_grib flips ascending sigma and N->S lat."""
+def _make_flipped_basic_state(ref):
     from conftest import make_zonal_basic_state
+
+    bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
+    # Flip both vertical (top-to-surface) and latitude (north-to-south)
+    sigma_asc = ref.sigma[::-1].copy()
+    lat_ns = ref.lat[::-1].copy()
+    bs_flipped = {
+        "u": np.flip(bs["u"], axis=(0, 1)).copy(),
+        "v": np.flip(bs["v"], axis=(0, 1)).copy(),
+        "T": np.flip(bs["T"], axis=(0, 1)).copy(),
+        "ps": np.flip(bs["ps"], axis=0).copy(),
+    }
+    return bs, bs_flipped, sigma_asc, lat_ns
+
+
+def test_from_netcdf_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> None:
+    """Verify DryLBM.from_netcdf flips ascending sigma and N->S lat."""
     from openlbm import DryLBM
 
     with DryLBM(truncation=21, nlev=6) as ref:
-        bs = make_zonal_basic_state(ref.lat, ref.lon, ref.sigma)
-        # Flip both vertical (top-to-surface) and latitude (north-to-south)
-        sigma_asc = ref.sigma[::-1].copy()
-        lat_ns = ref.lat[::-1].copy()
-        bs_flipped = {
-            "u": np.flip(bs["u"], axis=(0, 1)).copy(),
-            "v": np.flip(bs["v"], axis=(0, 1)).copy(),
-            "T": np.flip(bs["T"], axis=(0, 1)).copy(),
-            "ps": np.flip(bs["ps"], axis=0).copy(),
-        }
-
+        bs, bs_flipped, sigma_asc, lat_ns = _make_flipped_basic_state(ref)
         nc_path = tmp_io_dir / "flipped.nc"
-        grb_path = tmp_io_dir / "flipped.grib2"
         write_netcdf(nc_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
-        write_grib(grb_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
 
         with DryLBM.from_netcdf(nc_path, truncation=21) as m_nc:
             np.testing.assert_allclose(m_nc.sigma, ref.sigma, rtol=1e-12)
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
                 np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.grib
+def test_from_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: Path) -> None:
+    """Verify DryLBM.from_grib flips ascending sigma and N->S lat."""
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=21, nlev=6) as ref:
+        bs, bs_flipped, sigma_asc, lat_ns = _make_flipped_basic_state(ref)
+        grb_path = tmp_io_dir / "flipped.grib2"
+        write_grib(grb_path, bs_flipped, sigma=sigma_asc, lat=lat_ns, lon=ref.lon)
 
         with DryLBM.from_grib(grb_path, truncation=21) as m_grb:
             np.testing.assert_allclose(m_grb.sigma, ref.sigma, rtol=1e-5, atol=1e-6)

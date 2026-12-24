@@ -69,7 +69,7 @@ def test_drylbm_dimensions_and_grid(
         assert model.version
 
 
-def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
+def test_drylbm_basic_state_netcdf_roundtrip(tmp_io_dir) -> None:
     from conftest import make_zonal_basic_state
 
     with DryLBM(truncation=21, nlev=10) as model:
@@ -77,14 +77,24 @@ def test_drylbm_basic_state_netcdf_and_grib_roundtrip(tmp_io_dir) -> None:
         model.set_basic_state(**bs)
 
         nc_path = tmp_io_dir / "basic_state.nc"
-        grib_path = tmp_io_dir / "basic_state.grib2"
         model.to_netcdf(nc_path)
-        model.to_grib(grib_path)
 
         with DryLBM.from_netcdf(nc_path, truncation=21) as m_nc:
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
                 np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.grib
+def test_drylbm_basic_state_grib_roundtrip(tmp_io_dir) -> None:
+    from conftest import make_zonal_basic_state
+
+    with DryLBM(truncation=21, nlev=10) as model:
+        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**bs)
+
+        grib_path = tmp_io_dir / "basic_state.grib2"
+        model.to_grib(grib_path)
 
         with DryLBM.from_grib(grib_path, truncation=21) as m_grb:
             bs_grb = m_grb.get_basic_state()
@@ -108,20 +118,20 @@ def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:
 def test_package_installed_metadata_and_cli() -> None:
     import importlib.metadata
     import os
-    import shutil
     import subprocess
+    import sys
+    from conftest import resolve_openlbm_cli
 
     assert importlib.metadata.version("openlbm") == "0.1.0"
-    cli = shutil.which("openlbm")
-    assert cli is not None, "openlbm CLI script not found on PATH"
-    proc = subprocess.run([cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
+    cli = resolve_openlbm_cli()
+    proc = subprocess.run([*cli, "info", "-T", "21", "-L", "10"], capture_output=True, text=True)
     assert proc.returncode == 0, f"openlbm info failed: {proc.stderr}"
     assert "T21L10" in proc.stdout
 
     # Verify direct `import openlbm` works from /tmp without PYTHONPATH
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     imp = subprocess.run(
-        ["python3", "-c", "import openlbm; print(openlbm.__version__)"],
+        [sys.executable, "-c", "import openlbm; print(openlbm.__version__)"],
         cwd="/tmp",
         env=env,
         capture_output=True,
@@ -131,20 +141,18 @@ def test_package_installed_metadata_and_cli() -> None:
     assert "0.1.0" in imp.stdout
 
     # Verify CLI --help
-    help_proc = subprocess.run([cli, "--help"], capture_output=True, text=True)
+    help_proc = subprocess.run([*cli, "--help"], capture_output=True, text=True)
     assert help_proc.returncode == 0
     assert "solve" in help_proc.stdout and "integrate" in help_proc.stdout
 
 
 def test_cli_solve_real_run(tmp_io_dir) -> None:
     """Verify `openlbm solve` runs end-to-end on a real forcing file and writes NetCDF4 output."""
-    import shutil
     import subprocess
-    from conftest import make_gill_heating
+    from conftest import make_gill_heating, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(truncation=10, nlev=5) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
@@ -154,7 +162,7 @@ def test_cli_solve_real_run(tmp_io_dir) -> None:
 
     proc = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "-T",
             "10",

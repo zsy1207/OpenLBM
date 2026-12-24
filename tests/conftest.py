@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -107,6 +108,55 @@ def make_3d_basic_state(
     bs["T"] = np.ascontiguousarray(bs["T"] + wave_T, dtype=np.float64)
     bs["ps"] = np.ascontiguousarray(bs["ps"] + wave_ps, dtype=np.float64)
     return bs
+
+
+def resolve_openlbm_cli() -> list[str]:
+    """Return a command prefix to invoke the OpenLBM CLI using the active Python environment.
+
+    Prefers the console script installed alongside ``sys.executable`` and falls back to
+    ``[sys.executable, "-m", "openlbm.cli"]`` when the script is not present (for example,
+    in source-tree runs without an installed entry point).
+    """
+    cli_path = Path(sys.executable).parent / "openlbm"
+    if cli_path.is_file() and os.access(cli_path, os.X_OK):
+        return [str(cli_path)]
+    return [sys.executable, "-m", "openlbm.cli"]
+
+
+def has_eccodes() -> bool:
+    """Return True if the system ecCodes shared library (libeccodes.so) can be loaded."""
+    from openlbm.io import _get_eccodes
+
+    try:
+        _get_eccodes()
+    except (ImportError, OSError):
+        return False
+    return True
+
+
+def _is_truthy_env(name: str) -> bool:
+    val = os.environ.get(name, "").strip().lower()
+    return bool(val) and val not in {"0", "false", "no", "off"}
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip @pytest.mark.grib tests when libeccodes.so is absent, unless strictly required."""
+    if _is_truthy_env("OPENLBM_REQUIRE_ECCODES"):
+        return
+
+    markexpr = (config.getoption("-m", default="") or "").strip()
+    if re.search(r"(?<!not\s)\bgrib\b", markexpr):
+        return
+
+    if has_eccodes():
+        return
+
+    skip_grib = pytest.mark.skip(
+        reason="libeccodes.so not available (set OPENLBM_REQUIRE_ECCODES=1 or pass -m grib to require)"
+    )
+    for item in items:
+        if item.get_closest_marker("grib") is not None:
+            item.add_marker(skip_grib)
 
 
 @pytest.fixture

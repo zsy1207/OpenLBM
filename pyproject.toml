@@ -36,3 +36,6 @@ openlbm = ["*.so", "*.dylib", "*.dll"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "grib: tests requiring system libeccodes.so for GRIB2 I/O",
+]
