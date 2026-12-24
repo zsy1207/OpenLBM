@@ -503,3 +503,150 @@ def test_read_grib_rejects_real_missing_sigma_metadata(
     with pytest.raises(ValueError, match="missing sigma level metadata"):
         read_grib(grib_path)
 
+
+def _random_physical_state(model, rng: np.random.Generator) -> np.ndarray:
+    """Return a random spectral state vector with unphysical n=0 global-mean modes zeroed."""
+    x = rng.standard_normal(model.state_size)
+    for block in range(3 * model.nlev + 1):
+        x[block * model.nmodes] = 0.0
+    return x
+
+
+def test_default_l20_roundtrip_preserves_interfaces_scheme_and_operator(tmp_io_dir: Path) -> None:
+    """A default L20 model survives xarray, NetCDF4, and GRIB2 round-trips with identical operator."""
+    from openlbm import DryLBM, VerticalScheme
+
+    rng = np.random.default_rng(202612)
+    with DryLBM(truncation=3, nlev=20) as a:
+        x = _random_physical_state(a, rng)
+        La = a.apply_operator(x)
+
+        # 1. xarray round-trip
+        ds = a.to_xarray()
+        assert "sigma_half" in ds.coords
+        assert ds.attrs.get("vertical_scheme") == "simmons_burridge"
+        with DryLBM.from_xarray(ds, truncation=3) as b_xr:
+            assert b_xr.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            np.testing.assert_allclose(b_xr.sigma, a.sigma, atol=0.0, rtol=0.0)
+            np.testing.assert_allclose(b_xr.sigma_half, a.sigma_half, atol=0.0, rtol=0.0)
+            np.testing.assert_allclose(b_xr.dsigma, a.dsigma, atol=1e-15, rtol=0.0)
+            assert abs(float(b_xr.dsigma[-1]) - 0.02) < 1e-15
+            np.testing.assert_allclose(b_xr.hydro_G, a.hydro_G, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(b_xr.omega_W, a.omega_W, atol=1e-14, rtol=0.0)
+            Lb_xr = b_xr.apply_operator(x)
+            np.testing.assert_allclose(Lb_xr, La, rtol=1e-12, atol=1e-11)
+            assert np.linalg.norm(Lb_xr - La) / np.linalg.norm(La) < 1e-13
+
+        # 2. NetCDF4 round-trip
+        nc_path = tmp_io_dir / "l20_roundtrip.nc"
+        a.to_netcdf(nc_path)
+        with DryLBM.from_netcdf(nc_path, truncation=3) as b_nc:
+            assert b_nc.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            np.testing.assert_allclose(b_nc.sigma, a.sigma, atol=0.0, rtol=0.0)
+            np.testing.assert_allclose(b_nc.sigma_half, a.sigma_half, atol=0.0, rtol=0.0)
+            np.testing.assert_allclose(b_nc.dsigma, a.dsigma, atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(b_nc.hydro_G, a.hydro_G, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(b_nc.omega_W, a.omega_W, atol=1e-14, rtol=0.0)
+            Lb_nc = b_nc.apply_operator(x)
+            np.testing.assert_allclose(Lb_nc, La, rtol=1e-12, atol=1e-11)
+            assert np.linalg.norm(Lb_nc - La) / np.linalg.norm(La) < 1e-13
+
+        # 3. GRIB2 round-trip (no sigma_half coord in GRIB2; relies on default L20 table recognition)
+        grb_path = tmp_io_dir / "l20_roundtrip.grib2"
+        a.to_grib(grb_path)
+        with DryLBM.from_grib(grb_path, truncation=3) as b_grb:
+            assert b_grb.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            np.testing.assert_allclose(b_grb.sigma_half, a.sigma_half, atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(b_grb.dsigma, a.dsigma, atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(b_grb.hydro_G, a.hydro_G, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(b_grb.omega_W, a.omega_W, atol=1e-14, rtol=0.0)
+            Lb_grb = b_grb.apply_operator(x)
+            np.testing.assert_allclose(Lb_grb, La, rtol=1e-4, atol=1e-6)
+            assert np.linalg.norm(Lb_grb - La) / np.linalg.norm(La) < 1e-5
+
+
+@pytest.mark.parametrize(
+    "vertical_scheme",
+    ["simmons_burridge", "legacy_midpoint"],
+)
+def test_custom_sigma_half_and_scheme_roundtrip_operator(
+    tmp_io_dir: Path,
+    vertical_scheme: str,
+) -> None:
+    """Custom sigma_half and vertical_scheme survive xarray and NetCDF4 round-trips with identical operator."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM, VerticalScheme
+
+    scheme_enum = VerticalScheme[vertical_scheme.upper()]
+    sigma_desc = np.array([0.92, 0.72, 0.45, 0.20, 0.05], dtype=np.float64)
+    sh_desc = np.array([1.0, 0.84, 0.58, 0.32, 0.12, 0.0], dtype=np.float64)
+    rng = np.random.default_rng(777)
+
+    with DryLBM(
+        truncation=3,
+        nlev=5,
+        sigma=sigma_desc,
+        sigma_half=sh_desc,
+        vertical_scheme=scheme_enum,
+    ) as a:
+        bs = make_zonal_basic_state(a.lat, a.lon, a.sigma)
+        a.set_basic_state(**bs)
+        x = _random_physical_state(a, rng)
+        La = a.apply_operator(x)
+
+        # xarray round-trip
+        ds = a.to_xarray()
+        with DryLBM.from_xarray(ds, truncation=3) as b_xr:
+            assert b_xr.vertical_scheme == scheme_enum
+            np.testing.assert_allclose(b_xr.sigma_half, a.sigma_half, atol=0.0, rtol=0.0)
+            np.testing.assert_allclose(b_xr.dsigma, a.dsigma, atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(b_xr.hydro_G, a.hydro_G, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(b_xr.omega_W, a.omega_W, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(b_xr.apply_operator(x), La, rtol=1e-14, atol=1e-14)
+
+        # NetCDF4 round-trip
+        nc_path = tmp_io_dir / f"custom_{vertical_scheme}.nc"
+        a.to_netcdf(nc_path)
+        with DryLBM.from_netcdf(nc_path, truncation=3) as b_nc:
+            assert b_nc.vertical_scheme == scheme_enum
+            np.testing.assert_allclose(b_nc.sigma_half, a.sigma_half, atol=0.0, rtol=0.0)
+            np.testing.assert_allclose(b_nc.dsigma, a.dsigma, atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(b_nc.hydro_G, a.hydro_G, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(b_nc.omega_W, a.omega_W, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(b_nc.apply_operator(x), La, rtol=1e-14, atol=1e-14)
+
+        # Explicit caller kwargs override persisted metadata
+        other = (
+            VerticalScheme.LEGACY_MIDPOINT
+            if scheme_enum == VerticalScheme.SIMMONS_BURRIDGE
+            else VerticalScheme.SIMMONS_BURRIDGE
+        )
+        with DryLBM.from_xarray(ds, truncation=3, vertical_scheme=other) as b_override:
+            assert b_override.vertical_scheme == other
+
+
+def test_explicit_default_l20_sigma_recognizes_published_interfaces() -> None:
+    """Explicitly passing the default L20 full sigma table (desc or asc) uses exact CCSR/NIES interfaces."""
+    from openlbm import DryLBM
+
+    rng = np.random.default_rng(31415)
+    with DryLBM(truncation=3, nlev=20) as ref:
+        x = _random_physical_state(ref, rng)
+        L_ref = ref.apply_operator(x)
+
+        # Descending explicit default L20 sigma without sigma_half
+        with DryLBM(truncation=3, nlev=20, sigma=ref.sigma.copy()) as m_desc:
+            np.testing.assert_allclose(m_desc.sigma_half, ref.sigma_half, atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(m_desc.dsigma, ref.dsigma, atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(m_desc.hydro_G, ref.hydro_G, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(m_desc.omega_W, ref.omega_W, atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(m_desc.apply_operator(x), L_ref, rtol=1e-14, atol=1e-14)
+
+        # Ascending explicit default L20 sigma without sigma_half
+        with DryLBM(truncation=3, nlev=20, sigma=ref.sigma[::-1].copy()) as m_asc:
+            np.testing.assert_allclose(m_asc.sigma_half, ref.sigma_half[::-1], atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(m_asc.dsigma, ref.dsigma[::-1], atol=1e-15, rtol=0.0)
+            np.testing.assert_allclose(m_asc.hydro_G, ref.hydro_G[::-1, ::-1], atol=1e-14, rtol=0.0)
+            np.testing.assert_allclose(m_asc.omega_W, ref.omega_W[::-1, ::-1], atol=1e-14, rtol=0.0)
+
+

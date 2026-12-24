@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from .core import (
-    OpenLBMConfig,
+    OpenLBMConfigV2,
     OpenLBMLib,
     OpenLBMSolveInfo,
     SolverType,
@@ -73,6 +73,26 @@ class SolveInfo:
         )
 
 
+def _parse_vertical_scheme(value: VerticalScheme | int | str) -> VerticalScheme:
+    """Parse a VerticalScheme enum, integer code, or case-insensitive name."""
+    if isinstance(value, VerticalScheme):
+        return value
+    if isinstance(value, str):
+        key = value.strip().upper()
+        try:
+            return VerticalScheme[key]
+        except KeyError as exc:
+            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid vertical_scheme: {value!r}")
+    if isinstance(value, (int, np.integer)):
+        try:
+            return VerticalScheme(int(value))
+        except ValueError as exc:
+            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
+    raise ValueError(f"Invalid vertical_scheme: {value!r}")
+
+
 class DryLBM:
     """Dry Linear Baroclinic Model backed by the C++20 ``libopenlbm.so`` core.
 
@@ -114,7 +134,7 @@ class DryLBM:
         nlon: int = 0,
         sigma: np.ndarray | None = None,
         sigma_half: np.ndarray | None = None,
-        vertical_scheme: VerticalScheme | int = VerticalScheme.SIMMONS_BURRIDGE,
+        vertical_scheme: VerticalScheme | int | str = VerticalScheme.SIMMONS_BURRIDGE,
         hdiff_order: int | None = None,
         hdiff_efold_sec: float | None = None,
         rayleigh_vor: np.ndarray | None = None,
@@ -128,13 +148,16 @@ class DryLBM:
         self._lib = self._core.lib
         self._handle: int | None = None
 
-        try:
-            vscheme_enum = VerticalScheme(vertical_scheme)
-        except ValueError as exc:
-            raise ValueError(f"Invalid vertical_scheme: {vertical_scheme!r}") from exc
+        vscheme_enum = _parse_vertical_scheme(vertical_scheme)
 
-        cfg = OpenLBMConfig()
-        self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
+        cfg = OpenLBMConfigV2()
+        rc = self._lib.openlbm_default_config_v2(
+            ctypes.byref(cfg), ctypes.sizeof(cfg), int(truncation), int(nlev)
+        )
+        if rc != 0:
+            raw = self._lib.openlbm_last_error(None)
+            detail = raw.decode("utf-8", errors="replace") if raw else ""
+            raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
         if nlat > 0:
             cfg.nlat = int(nlat)
         if nlon > 0:
@@ -195,13 +218,13 @@ class DryLBM:
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
 
-        handle = self._lib.openlbm_create(ctypes.byref(cfg))
+        handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
         if not handle:
             raw = self._lib.openlbm_last_error(None)
             detail = raw.decode("utf-8", errors="replace") if raw else ""
             if sigma_half is not None and "sigma_half" in detail:
                 raise ValueError(f"Invalid sigma_half configuration: {detail}")
-            msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
+            msg = f"openlbm_create_v2 failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
             if detail:
                 msg = f"{msg}: {detail}"
             raise RuntimeError(msg)
@@ -659,13 +682,26 @@ class DryLBM:
             else sigma
         )
 
+        init_kwargs = dict(kwargs)
+        if "sigma_half" not in init_kwargs:
+            sigma_half_raw = data.get("sigma_half")
+            if sigma_half_raw is not None:
+                sh_arr = np.asarray(sigma_half_raw, dtype=np.float64)
+                if len(sh_arr) >= 2 and float(sh_arr[0]) < float(sh_arr[-1]):
+                    sh_arr = np.ascontiguousarray(sh_arr[::-1])
+                init_kwargs["sigma_half"] = sh_arr
+
+        attrs = data.get("attrs") or {}
+        if "vertical_scheme" not in init_kwargs and "vertical_scheme" in attrs:
+            init_kwargs["vertical_scheme"] = _parse_vertical_scheme(attrs["vertical_scheme"])
+
         model = cls(
             truncation=truncation,
             nlev=nlev,
             nlat=nlat,
             nlon=nlon,
             sigma=sigma_ordered,
-            **kwargs,
+            **init_kwargs,
         )
         flip_lat = (
             lat is not None
@@ -777,7 +813,11 @@ class DryLBM:
         return {k: v for k, v in src.items() if isinstance(v, np.ndarray)}
 
     def _extract_result_attrs(self, result: Mapping[str, Any] | None) -> dict[str, Any]:
-        meta: dict[str, Any] = {"truncation": self.truncation, "nlev": self.nlev}
+        meta: dict[str, Any] = {
+            "truncation": self.truncation,
+            "nlev": self.nlev,
+            "vertical_scheme": self.vertical_scheme.name.lower(),
+        }
         if result is not None and isinstance(result.get("info"), SolveInfo):
             info: SolveInfo = result["info"]
             meta.update(
@@ -805,7 +845,13 @@ class DryLBM:
         if attrs:
             meta.update(attrs)
         return write_netcdf(
-            path, fields, sigma=self.sigma, lat=self.lat, lon=self.lon, attrs=meta
+            path,
+            fields,
+            sigma=self.sigma,
+            sigma_half=self.sigma_half,
+            lat=self.lat,
+            lon=self.lon,
+            attrs=meta,
         )
 
     def to_grib(
@@ -832,6 +878,7 @@ class DryLBM:
         return _to_xarray(
             fields,
             sigma=self.sigma,
+            sigma_half=self.sigma_half,
             lat=self.lat,
             lon=self.lon,
             attrs=self._extract_result_attrs(result),

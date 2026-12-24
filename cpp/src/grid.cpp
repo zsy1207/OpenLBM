@@ -49,6 +49,25 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     }
 }
 
+bool is_default_l20_sigma_tb(const std::vector<double>& sigma_tb) {
+    if (sigma_tb.size() != 20) {
+        return false;
+    }
+    static constexpr double kDefaultL20TB[20] = {
+        0.00829901, 0.0248800, 0.0349146, 0.0449337, 0.0598005,
+        0.0846830,  0.12440,   0.17457,   0.22953,   0.29450,
+        0.36948,    0.45447,   0.54946,   0.64954,   0.74468,
+        0.82977,    0.89988,   0.94995,   0.97999,   0.99500
+    };
+    constexpr double kTol = 1e-9;
+    for (std::size_t p = 0; p < 20; ++p) {
+        if (std::abs(sigma_tb[p] - kDefaultL20TB[p]) > kTol) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 std::vector<double> default_sigma_levels(int nlev) {
@@ -345,7 +364,7 @@ Grid Grid::create(
             }
         }
     } else if (vertical_scheme == VerticalScheme::SimmonsBurridge &&
-               custom_sigma == nullptr && K == 20) {
+               is_default_l20_sigma_tb(g.sigma_tb)) {
         // Exact CCSR/NIES L20 half-level interfaces (top to surface)
         g.sigma_half_tb = {
             0.00, 0.02, 0.03, 0.04, 0.05, 0.07, 0.10, 0.15, 0.20, 0.26, 0.33,

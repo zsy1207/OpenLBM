@@ -30,10 +30,40 @@ class VerticalScheme(IntEnum):
     LEGACY_MIDPOINT = 1
 
 
+OPENLBM_CONFIG_V2_ABI_VERSION = 2
+
+
 class OpenLBMConfig(ctypes.Structure):
-    """C ABI mirror of ``struct OpenLBMConfig`` in ``c_api.hpp``."""
+    """C ABI mirror of v0.1 ``struct OpenLBMConfig`` in ``c_api.hpp``."""
 
     _fields_ = [
+        ("truncation", ctypes.c_int),
+        ("nlat", ctypes.c_int),
+        ("nlon", ctypes.c_int),
+        ("nlev", ctypes.c_int),
+        ("sigma", ctypes.POINTER(ctypes.c_double)),
+        ("radius", ctypes.c_double),
+        ("omega", ctypes.c_double),
+        ("gravity", ctypes.c_double),
+        ("r_gas", ctypes.c_double),
+        ("cp", ctypes.c_double),
+        ("p_ref", ctypes.c_double),
+        ("hdiff_order", ctypes.c_int),
+        ("hdiff_efold_sec", ctypes.c_double),
+        ("rayleigh_vor", ctypes.POINTER(ctypes.c_double)),
+        ("rayleigh_div", ctypes.POINTER(ctypes.c_double)),
+        ("newtonian_T", ctypes.POINTER(ctypes.c_double)),
+        ("pi_damping", ctypes.c_double),
+        ("num_threads", ctypes.c_int),
+    ]
+
+
+class OpenLBMConfigV2(ctypes.Structure):
+    """C ABI mirror of versioned/sized ``struct OpenLBMConfigV2`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("abi_version", ctypes.c_uint32),
         ("truncation", ctypes.c_int),
         ("nlat", ctypes.c_int),
         ("nlon", ctypes.c_int),
@@ -129,6 +159,7 @@ class OpenLBMLib:
         c_sz = ctypes.c_size_t
         c_cp = ctypes.c_char_p
         cfg_p = ctypes.POINTER(OpenLBMConfig)
+        cfg_v2_p = ctypes.POINTER(OpenLBMConfigV2)
         info_p = ctypes.POINTER(OpenLBMSolveInfo)
 
         # Lifecycle & metadata
@@ -137,6 +168,12 @@ class OpenLBMLib:
 
         lib.openlbm_create.argtypes = [cfg_p]
         lib.openlbm_create.restype = c_vp
+
+        lib.openlbm_default_config_v2.argtypes = [cfg_v2_p, c_sz, c_i, c_i]
+        lib.openlbm_default_config_v2.restype = c_i
+
+        lib.openlbm_create_v2.argtypes = [cfg_v2_p]
+        lib.openlbm_create_v2.restype = c_vp
 
         lib.openlbm_destroy.argtypes = [c_vp]
         lib.openlbm_destroy.restype = None

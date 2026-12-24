@@ -34,7 +34,14 @@ def _write_any(path: Path, data):
     if _is_grib(path):
         write_grib(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
     else:
-        write_netcdf(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
+        write_netcdf(
+            path,
+            data["fields"],
+            sigma=data["sigma"],
+            sigma_half=data.get("sigma_half"),
+            lat=data["lat"],
+            lon=data["lon"],
+        )
 
 
 def _open_model(

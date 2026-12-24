@@ -174,6 +174,11 @@ void compute_basic_state_diagnostics(OpenLBMHandle* h) {
 
 extern "C" {
 
+static_assert(
+    sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 || sizeof(OpenLBMConfig) == 128,
+    "OpenLBMConfig v0.1 ABI size must remain 128 bytes on LP64"
+);
+
 void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     if (!cfg) return;
     *cfg = OpenLBMConfig{};
@@ -195,14 +200,61 @@ void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     cfg->newtonian_T = nullptr;
     cfg->pi_damping = 0.0;
     cfg->num_threads = 0;
-    cfg->sigma_half = nullptr;
-    cfg->vertical_scheme = OPENLBM_VERTICAL_SIMMONS_BURRIDGE;
 }
 
-OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
+int openlbm_default_config_v2(
+    OpenLBMConfigV2* cfg,
+    size_t struct_size,
+    int truncation,
+    int nlev
+) {
+    clear_create_error();
+    if (!cfg) {
+        set_create_error("null config");
+        return -1;
+    }
+    if (struct_size != sizeof(OpenLBMConfigV2)) {
+        set_create_error("invalid config struct_size");
+        return -1;
+    }
+    *cfg = OpenLBMConfigV2{};
+    cfg->struct_size = sizeof(OpenLBMConfigV2);
+    cfg->abi_version = OPENLBM_CONFIG_V2_ABI_VERSION;
+    cfg->truncation = truncation;
+    cfg->nlat = 0;
+    cfg->nlon = 0;
+    cfg->nlev = nlev;
+    cfg->sigma = nullptr;
+    cfg->radius = 6.371e6;
+    cfg->omega = 7.292115e-5;
+    cfg->gravity = 9.80665;
+    cfg->r_gas = 287.05;
+    cfg->cp = 1004.64;
+    cfg->p_ref = 100000.0;
+    cfg->hdiff_order = 2;
+    cfg->hdiff_efold_sec = 86400.0;
+    cfg->rayleigh_vor = nullptr;
+    cfg->rayleigh_div = nullptr;
+    cfg->newtonian_T = nullptr;
+    cfg->pi_damping = 0.0;
+    cfg->num_threads = 0;
+    cfg->sigma_half = nullptr;
+    cfg->vertical_scheme = OPENLBM_VERTICAL_SIMMONS_BURRIDGE;
+    return 0;
+}
+
+OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
     clear_create_error();
     if (!cfg_in) {
         set_create_error("null config");
+        return nullptr;
+    }
+    if (cfg_in->struct_size != sizeof(OpenLBMConfigV2)) {
+        set_create_error("invalid config struct_size");
+        return nullptr;
+    }
+    if (cfg_in->abi_version != OPENLBM_CONFIG_V2_ABI_VERSION) {
+        set_create_error("unsupported config abi_version");
         return nullptr;
     }
     try {
@@ -275,6 +327,38 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
         set_create_error("unknown error");
         return nullptr;
     }
+}
+
+OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
+    clear_create_error();
+    if (!cfg_in) {
+        set_create_error("null config");
+        return nullptr;
+    }
+    OpenLBMConfigV2 v2{};
+    v2.struct_size = sizeof(OpenLBMConfigV2);
+    v2.abi_version = OPENLBM_CONFIG_V2_ABI_VERSION;
+    v2.truncation = cfg_in->truncation;
+    v2.nlat = cfg_in->nlat;
+    v2.nlon = cfg_in->nlon;
+    v2.nlev = cfg_in->nlev;
+    v2.sigma = cfg_in->sigma;
+    v2.radius = cfg_in->radius;
+    v2.omega = cfg_in->omega;
+    v2.gravity = cfg_in->gravity;
+    v2.r_gas = cfg_in->r_gas;
+    v2.cp = cfg_in->cp;
+    v2.p_ref = cfg_in->p_ref;
+    v2.hdiff_order = cfg_in->hdiff_order;
+    v2.hdiff_efold_sec = cfg_in->hdiff_efold_sec;
+    v2.rayleigh_vor = cfg_in->rayleigh_vor;
+    v2.rayleigh_div = cfg_in->rayleigh_div;
+    v2.newtonian_T = cfg_in->newtonian_T;
+    v2.pi_damping = cfg_in->pi_damping;
+    v2.num_threads = cfg_in->num_threads;
+    v2.sigma_half = nullptr;
+    v2.vertical_scheme = OPENLBM_VERTICAL_LEGACY_MIDPOINT;
+    return openlbm_create_v2(&v2);
 }
 
 void openlbm_destroy(OpenLBMHandle* handle) {
