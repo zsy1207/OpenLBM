@@ -6,11 +6,14 @@
 #include "openlbm/state.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _OPENMP
@@ -18,6 +21,7 @@
 #endif
 
 struct OpenLBMHandle {
+    std::uint64_t id = 0;
     openlbm::Config cfg;
     openlbm::Grid grid;
     std::unique_ptr<openlbm::SpectralTransform> spec;
@@ -27,15 +31,18 @@ struct OpenLBMHandle {
 
 namespace {
 
-thread_local std::string g_last_error;
+std::atomic<std::uint64_t> g_next_handle_id{1};
+thread_local std::unordered_map<std::uint64_t, std::string> g_last_errors;
 
 int set_err(const OpenLBMHandle* h, const std::string& msg) {
-    if (h) g_last_error = msg;
+    if (h) g_last_errors[h->id] = msg;
     return -1;
 }
 
 void clear_err(const OpenLBMHandle* h) {
-    if (h) g_last_error.clear();
+    if (h && !g_last_errors.empty()) {
+        g_last_errors.erase(h->id);
+    }
 }
 
 void compute_basic_state_diagnostics(OpenLBMHandle* h) {
@@ -185,6 +192,7 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
     if (!cfg_in) return nullptr;
     try {
         auto h = std::make_unique<OpenLBMHandle>();
+        h->id = g_next_handle_id.fetch_add(1, std::memory_order_relaxed);
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
         h->cfg.nlat = cfg_in->nlat;
         h->cfg.nlon = cfg_in->nlon;
@@ -242,11 +250,16 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
 }
 
 void openlbm_destroy(OpenLBMHandle* handle) {
-    delete handle;
+    if (handle) {
+        clear_err(handle);
+        delete handle;
+    }
 }
 
 const char* openlbm_last_error(const OpenLBMHandle* handle) {
-    return handle ? g_last_error.c_str() : "null handle";
+    if (!handle) return "null handle";
+    const auto it = g_last_errors.find(handle->id);
+    return (it != g_last_errors.end()) ? it->second.c_str() : "";
 }
 
 const char* openlbm_version(void) {

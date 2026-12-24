@@ -126,7 +126,7 @@ def test_concurrent_error_state_isolation() -> None:
 
         def error_worker() -> None:
             for _ in range(30):
-                with pytest.raises(RuntimeError, match="dt must be > 0"):
+                with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
                     model.integrate_spec(
                         dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT
                     )
@@ -153,6 +153,51 @@ def test_concurrent_error_state_isolation() -> None:
             ]
             for fut in futs:
                 fut.result()
+
+
+def test_per_handle_error_isolation_single_thread() -> None:
+    """Two live handles on one thread keep independent openlbm_last_error state."""
+    rng = np.random.default_rng(17)
+
+    with DryLBM(truncation=15, nlev=4, num_threads=1) as model_a, DryLBM(
+        truncation=15, nlev=4, num_threads=1
+    ) as model_b:
+        x_a = rng.standard_normal(model_a.state_size)
+        x_b = rng.standard_normal(model_b.state_size)
+
+        def last_err(m: DryLBM) -> str:
+            return m._lib.openlbm_last_error(m._handle).decode("utf-8")
+
+        assert last_err(model_a) == ""
+        assert last_err(model_b) == ""
+
+        # Rejected integration on A must not leak to B
+        with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
+            model_a.integrate_spec(dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
+
+        err_a = last_err(model_a)
+        assert "dt" in err_a
+        assert last_err(model_b) == ""
+
+        # Successful apply_operator on B must not clear A's error
+        y_b = model_b.apply_operator(x_b)
+        assert np.all(np.isfinite(y_b))
+        assert last_err(model_a) == err_a
+        assert last_err(model_b) == ""
+
+        # Distinct error on B must leave A's error intact
+        null_dbl = ctypes.POINTER(ctypes.c_double)()
+        rc = model_b._lib.openlbm_apply_operator(model_b._handle, null_dbl, null_dbl)
+        assert rc != 0
+        err_b = last_err(model_b)
+        assert "null pointer" in err_b
+        assert last_err(model_a) == err_a
+
+        # Successful apply_operator on A clears A's error without affecting B's error
+        y_a = model_a.apply_operator(x_a)
+        assert np.all(np.isfinite(y_a))
+        assert last_err(model_a) == ""
+        assert last_err(model_b) == err_b
 
 
 def test_set_basic_state_invalidates_imex_cache() -> None:
