@@ -130,10 +130,15 @@ public:
 
     /**
      * Update the memory budget (0 = default 256 MiB) for persistent non-resting
-     * zonal-advection and Schur-complement LU tables (Lvor_lu_/piv, LT_lu_/piv,
-     * CTv_im_, schur_lu_/piv) and rebuild if a non-resting basic state is active.
-     * Does not bound baseline Thomas btd_* tables, gw_mat_/imex_*, temporary
-     * build/apply/transform scratch, or transient transactional rebuild candidates.
+     * single-precision (cfloat/float) zonal-advection tables (Lvor_lu_/piv,
+     * LT_lu_/piv, CTv_im_, zonal_*_offset_), Schur-complement LU tables
+     * (schur_lu_/piv, schur_*_offset_), and paired 2B x 2B block-tridiagonal
+     * tail tables (p2_chain_off_, p2_meta_, p2_lu_, p2_piv_, p2_sub_, p2_sup_,
+     * p2_seam_up_) and rebuild if a non-resting basic state is active. Does not
+     * bound baseline Thomas btd_* tables, gw_mat_/imex_*, persistent/transient
+     * workspaces or peak build/apply/transform/preconditioner scratch (ws_,
+     * precond_ws_pool_, TeamScratchLease), or transient transactional rebuild
+     * candidates.
      */
     OPENLBM_API void set_precond_max_bytes(std::size_t max_bytes);
 

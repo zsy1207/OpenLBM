@@ -242,12 +242,16 @@ OPENLBM_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
 /**
  * Set the preconditioner memory budget in bytes (0 = default 256 MiB).
  *
- * Bounds persistent non-resting zonal-advection and Schur-complement LU tables
- * (Lvor_lu_, Lvor_piv_, LT_lu_, LT_piv_, CTv_im_, schur_lu_, schur_piv_),
- * falling back to the lightweight Thomas block-tridiagonal preconditioner when
- * exceeded. Does NOT bound baseline Thomas block-tridiagonal tables (btd_*),
- * gravity-wave/IMEX matrices (gw_mat_, imex_*), temporary per-thread
- * build/apply/transform scratch, transactional rebuild candidates, grid or
+ * Bounds persistent non-resting single-precision (cfloat/float) zonal-advection
+ * tables (Lvor_lu_, Lvor_piv_, LT_lu_, LT_piv_, CTv_im_, zonal_*_offset_),
+ * Schur-complement LU tables (schur_lu_, schur_piv_, schur_*_offset_), and
+ * paired 2B x 2B block-tridiagonal tail tables (p2_chain_off_, p2_meta_,
+ * p2_lu_, p2_piv_, p2_sub_, p2_sup_, p2_seam_up_), falling back to the
+ * lightweight Thomas block-tridiagonal preconditioner when exceeded. Does NOT
+ * bound baseline Thomas block-tridiagonal tables (btd_*), gravity-wave/IMEX
+ * matrices (gw_mat_, imex_*), persistent or transient per-thread workspaces and
+ * peak build/apply/transform/preconditioner scratch (ws_, precond_ws_pool_,
+ * TeamScratchLease), transient transactional rebuild candidates, grid or
  * basic-state buffers, or GMRES Arnoldi basis vectors (separate 640 MiB cap).
  *
  * If a non-resting basic state is already active, rebuilds the preconditioner

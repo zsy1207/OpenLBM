@@ -188,7 +188,7 @@ def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
 
 
 def _require_int(value: Any, name: str) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be an integer, not bool")
     try:
         return operator.index(value)
@@ -623,20 +623,26 @@ class DryLBM:
         OpenMP thread count (0 = all available cores).
     precond_max_bytes : int, optional
         Memory budget in bytes (integer in ``[1, SIZE_MAX]``; ``None`` uses
-        the native 256 MiB default) for the non-resting zonal-advection and
-        exact ``(D, pi)`` Schur-complement preconditioner LU tables
+        the native 256 MiB default) for the persistent non-resting
+        single-precision (``cfloat``/``float``) zonal-advection tables
         (``Lvor_lu_``, ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``,
-        ``schur_lu_``, ``schur_piv_``). When the cap is exceeded, higher
-        wavenumbers (or the entire zonal-advection preconditioner) fall back
-        to the lightweight Thomas block-tridiagonal preconditioner.
+        ``zonal_*_offset_``), exact ``(D, pi)`` Schur-complement LU tables
+        (``schur_lu_``, ``schur_piv_``, ``schur_*_offset_``), and paired
+        ``2B x 2B`` block-tridiagonal tail tables (``p2_chain_off_``,
+        ``p2_meta_``, ``p2_lu_``, ``p2_piv_``, ``p2_sub_``, ``p2_sup_``,
+        ``p2_seam_up_``). When the cap is exceeded, higher wavenumbers (or the
+        entire zonal-advection preconditioner) fall back to the lightweight
+        Thomas block-tridiagonal preconditioner.
 
         This cap does **not** bound the baseline Thomas block-tridiagonal
         tables (``btd_lu_``, ``btd_piv_``, ``btd_sub_``, ``btd_sup_``),
         gravity-wave/IMEX matrices (``gw_mat_``, ``imex_lu_``, ``imex_piv_``),
-        temporary per-thread build/apply/transform scratch buffers, transient
-        candidate operators allocated during transactional rebuilds, grid or
-        basic-state buffers, or GMRES Arnoldi basis vectors (which have a
-        separate 640 MiB cap).
+        persistent or transient per-thread workspaces and peak
+        build/apply/transform/preconditioner scratch (``ws_``,
+        ``precond_ws_pool_``, ``TeamScratchLease``), transient candidate
+        operators allocated during transactional rebuilds, grid or basic-state
+        buffers, or GMRES Arnoldi basis vectors (which have a separate
+        640 MiB cap).
     """
 
     def __init__(

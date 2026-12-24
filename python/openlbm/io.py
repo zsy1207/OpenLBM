@@ -40,7 +40,7 @@ DEFAULT_MAX_GRIB_MESSAGES: int = 100_000
 def _validate_positive_int_limit(value: Any, name: str) -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be a positive integer or None, not bool")
     try:
         val = operator.index(value)

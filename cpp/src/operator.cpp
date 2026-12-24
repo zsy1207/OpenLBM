@@ -747,9 +747,10 @@ void LinearOperator::build_gw_matrices() {
     // where (omega/p)_div[k] = -sum_l omega_W[k, l] * D[l]
     for (int k = 0; k < K; ++k) {
         const double coef = -grid_.kappa * bs_->T0[k];
+        const std::size_t k_row = static_cast<std::size_t>(k) * K_sz;
         for (int l = 0; l < K; ++l) {
-            C_gw_[static_cast<std::size_t>(k * K + l)] =
-                coef * grid_.omega_W[static_cast<std::size_t>(k * K + l)];
+            const std::size_t kl = k_row + static_cast<std::size_t>(l);
+            C_gw_[kl] = coef * grid_.omega_W[kl];
         }
     }
 
@@ -777,7 +778,7 @@ void LinearOperator::build_gw_matrices() {
                 const double s_up = grid_.sigma_half_tb[p] - (q <= p - 1 ? 1.0 : 0.0);
                 contrib += (dsq * s_up) * dT_up;
             }
-            C_gw_[static_cast<std::size_t>(k * K + l)] += inv_2ds * contrib;
+            C_gw_[static_cast<std::size_t>(k) * K_sz + static_cast<std::size_t>(l)] += inv_2ds * contrib;
         }
     }
 }
@@ -936,7 +937,7 @@ void LinearOperator::apply(const double* x, double* y) const {
     const std::size_t K_sz = static_cast<std::size_t>(K);
     const int nlat = grid_.nlat;
     const int nlon = grid_.nlon;
-    const int ngrid2d = nlat * nlon;
+    const std::size_t ngrid2d = static_cast<std::size_t>(nlat) * static_cast<std::size_t>(nlon);
     const int nmodes = grid_.nmodes;
     const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
     const int T = grid_.T;
@@ -1128,8 +1129,7 @@ void LinearOperator::apply(const double* x, double* y) const {
     const double* OPENLBM_RESTRICT bs_op = ws_.bs_omega_over_p.data();
 
     constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
-    const std::size_t ngrid2d_sz = static_cast<std::size_t>(ngrid2d);
-    const std::size_t ntiles = (ngrid2d_sz + TILE - 1) / TILE;
+    const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
     const std::size_t tile_k = K_sz * TILE;
     const std::size_t tile_kp1 = (K_sz + 1) * TILE;
 
@@ -1170,7 +1170,7 @@ void LinearOperator::apply(const double* x, double* y) const {
         #pragma omp for schedule(static)
         for (std::ptrdiff_t tile_idx = 0; tile_idx < ntiles_omp; ++tile_idx) {
             const std::size_t i0 = static_cast<std::size_t>(tile_idx) * TILE;
-            const int len = static_cast<int>(std::min(TILE, ngrid2d_sz - i0));
+            const int len = static_cast<int>(std::min(TILE, ngrid2d - i0));
 
             for (int t = 0; t < len; ++t) S_p[t] = 0.0;
 
@@ -1601,12 +1601,15 @@ void LinearOperator::build_coriolis_preconditioner() {
             }
         }
         if (fits) {
-            std::size_t mat_bytes = 0, piv_bytes = 0;
+            std::size_t mat_bytes = 0, piv_bytes = 0, off_bytes = 0;
             constexpr std::size_t kZonalMatElemBytes = 2 * sizeof(cfloat) + sizeof(float);
             constexpr std::size_t kZonalPivElemBytes = 2 * sizeof(int);
+            const std::size_t zonal_off_elems = 2 * static_cast<std::size_t>(T + 2);
             if (!checked_mul(zonal_mat_tot, kZonalMatElemBytes, mat_bytes) ||
                 !checked_mul(zonal_piv_tot, kZonalPivElemBytes, piv_bytes) ||
+                !checked_mul(zonal_off_elems, sizeof(std::size_t), off_bytes) ||
                 !checked_add(mat_bytes, piv_bytes, zonal_bytes) ||
+                !checked_add(zonal_bytes, off_bytes, zonal_bytes) ||
                 zonal_bytes > precond_budget) {
                 fits = false;
             }
@@ -1621,6 +1624,9 @@ void LinearOperator::build_coriolis_preconditioner() {
         const int target_n_schur = resolve_schur_cutoff(T, kDefaultSchurCutoff);
         auto compute_nonrest_tail_bytes = [&](int ns, std::size_t& out_bytes) -> bool {
             std::size_t schur_b = 0;
+            if (!checked_mul(2 * static_cast<std::size_t>(ns + 2), sizeof(std::size_t), schur_b)) {
+                return false;
+            }
             for (int m = 1; m <= ns; ++m) {
                 std::size_t Mdim = 0, mdim2 = 0, mat_b = 0, piv_b = 0, step_b = 0;
                 if (!checked_mul(B_sz, static_cast<std::size_t>(ns - m + 1), Mdim) ||
@@ -1675,12 +1681,15 @@ void LinearOperator::build_coriolis_preconditioner() {
                     }
                 }
             }
-            std::size_t p2_cf_b = 0, p2_pv_b = 0, p2_mt_b = 0, p2_b = 0;
+            std::size_t p2_cf_b = 0, p2_pv_b = 0, p2_mt_b = 0, p2_ch_b = 0, p2_b = 0;
+            const std::size_t p2_chain_elems = static_cast<std::size_t>(2 * T + 1);
             if (!checked_mul(p2_cfloat_tot, sizeof(cfloat), p2_cf_b) ||
                 !checked_mul(p2_piv_tot, sizeof(int), p2_pv_b) ||
                 !checked_mul(p2_meta_cnt, sizeof(P2BlockMeta), p2_mt_b) ||
+                !checked_mul(p2_chain_elems, sizeof(int), p2_ch_b) ||
                 !checked_add(p2_cf_b, p2_pv_b, p2_b) ||
                 !checked_add(p2_b, p2_mt_b, p2_b) ||
+                !checked_add(p2_b, p2_ch_b, p2_b) ||
                 !checked_add(schur_b, p2_b, out_bytes)) {
                 return false;
             }
@@ -1801,7 +1810,7 @@ void LinearOperator::build_coriolis_preconditioner() {
     // beta_eff(k, lat) = (d(eta_zonal)/dy) / (a cos phi) for non-resting basic states.
     const int nlat = grid_.nlat;
     const int nlon = grid_.nlon;
-    const int n2d = nlat * nlon;
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * static_cast<std::size_t>(nlon);
     std::vector<double> omega_z;
     std::vector<double> beta_eff;
     std::vector<double> dTdy_eff;

@@ -16,7 +16,9 @@ _SIZE_T_MAX: int = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 
 
 def _validate_size_t(value: Any, name: str, *, min_value: int = 0) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or (
+        type(value).__module__ == "numpy" and type(value).__name__ in ("bool", "bool_")
+    ):
         raise ValueError(f"{name} must be an integer, not bool")
     try:
         iv = operator.index(value)
@@ -319,12 +321,17 @@ class OpenLBMLib:
 
         ``max_bytes`` must be an integer in ``[0, SIZE_MAX]`` (``0`` resets to
         the native 256 MiB default). The cap bounds persistent non-resting
-        zonal-advection and Schur-complement LU tables (``Lvor_lu_``,
-        ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``, ``schur_lu_``,
-        ``schur_piv_``); it does not bound baseline Thomas block-tridiagonal
-        tables, gravity-wave/IMEX matrices, temporary per-thread build/apply
-        scratch, transactional rebuild candidates, grid/basic-state buffers, or
-        GMRES Arnoldi basis vectors.
+        single-precision (``cfloat``/``float``) zonal-advection tables
+        (``Lvor_lu_``, ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``,
+        ``zonal_*_offset_``), Schur-complement LU tables (``schur_lu_``,
+        ``schur_piv_``, ``schur_*_offset_``), and paired ``2B x 2B``
+        block-tridiagonal tail tables (``p2_chain_off_``, ``p2_meta_``,
+        ``p2_lu_``, ``p2_piv_``, ``p2_sub_``, ``p2_sup_``, ``p2_seam_up_``);
+        it does not bound baseline Thomas block-tridiagonal tables,
+        gravity-wave/IMEX matrices, persistent/transient per-thread workspaces
+        or peak build/apply/transform/preconditioner scratch (``ws_``,
+        ``precond_ws_pool_``, ``TeamScratchLease``), transactional rebuild
+        candidates, grid/basic-state buffers, or GMRES Arnoldi basis vectors.
         """
         validated = _validate_size_t(max_bytes, "max_bytes", min_value=0)
         fn = self._set_precond_max_bytes

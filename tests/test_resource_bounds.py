@@ -1121,3 +1121,123 @@ def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Pa
         num_threads=1,
     ) as m:
         assert m.nlev == 2
+
+
+def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
+    """Verify precond_max_bytes accounts for exact #75 cfloat/float zonal + paired p2 tables."""
+
+    class _P2BlockMeta(ctypes.Structure):
+        _fields_ = [
+            ("lu_off", ctypes.c_size_t),
+            ("piv_off", ctypes.c_size_t),
+            ("sub_off", ctypes.c_size_t),
+            ("sup_off", ctypes.c_size_t),
+            ("up_off", ctypes.c_size_t),
+            ("dim", ctypes.c_int),
+            ("prev_dim", ctypes.c_int),
+            ("next_dim", ctypes.c_int),
+        ]
+
+    sz_cfloat = 2 * ctypes.sizeof(ctypes.c_float)
+    sz_float = ctypes.sizeof(ctypes.c_float)
+    sz_cdouble = 2 * ctypes.sizeof(ctypes.c_double)
+    sz_double = ctypes.sizeof(ctypes.c_double)
+    sz_int = ctypes.sizeof(ctypes.c_int)
+    sz_size_t = ctypes.sizeof(ctypes.c_size_t)
+    sz_p2_meta = ctypes.sizeof(_P2BlockMeta)
+
+    T = 12
+    K = 2
+    B = K + 1
+
+    zonal_mat_tot = sum(K * (T - m + 1) ** 2 for m in range(1, T + 1))
+    zonal_piv_tot = sum(K * (T - m + 1) for m in range(1, T + 1))
+    zonal_bytes_f32 = (
+        zonal_mat_tot * (2 * sz_cfloat + sz_float)
+        + zonal_piv_tot * (2 * sz_int)
+        + 2 * (T + 2) * sz_size_t
+    )
+    old_zonal_bytes_f64 = (
+        zonal_mat_tot * (2 * sz_cdouble + sz_double) + zonal_piv_tot * (2 * sz_int)
+    )
+
+    def tail_bytes(ns: int) -> int:
+        schur_b = 2 * (ns + 2) * sz_size_t
+        for m in range(1, ns + 1):
+            mdim = B * (ns - m + 1)
+            schur_b += mdim * mdim * sz_cfloat + mdim * sz_int
+        p2_cf = 0
+        p2_piv = 0
+        p2_meta = 0
+        for m in range(1, T + 1):
+            n_btd_start = (ns + 1) if m <= ns else m
+            for parity in (0, 1):
+                n0 = n_btd_start + parity
+                if n0 > T:
+                    continue
+                nlen = (T - n0) // 2 + 1
+                ng = (nlen + 1) // 2
+                n_seam = min(2, (n0 - m) // 2) if (m <= ns and n0 - 2 >= m) else 0
+                for g in range(ng):
+                    cnt = min(2, nlen - 2 * g)
+                    dim = cnt * B
+                    prev_dim = (2 * B) if g > 0 else (n_seam * B)
+                    next_dim = (
+                        min(2, nlen - 2 * (g + 1)) * B if (g + 1 < ng) else 0
+                    )
+                    p2_cf += dim * dim + dim * prev_dim + dim * next_dim
+                    if g == 0 and prev_dim > 0:
+                        p2_cf += prev_dim * dim
+                    p2_piv += dim
+                    p2_meta += 1
+        p2_b = (
+            p2_cf * sz_cfloat
+            + p2_piv * sz_int
+            + p2_meta * sz_p2_meta
+            + (2 * T + 1) * sz_int
+        )
+        return schur_b + p2_b
+
+    min_nonrest = min(zonal_bytes_f32 + tail_bytes(ns) for ns in range(0, T + 1))
+    exact_full = zonal_bytes_f32 + tail_bytes(T)
+    # Compact #75 float32 zonal + paired p2 minimum is strictly below the old cdouble/double zonal estimate
+    assert min_nonrest < old_zonal_bytes_f64
+
+    with DryLBM(truncation=T, nlev=K, num_threads=1, precond_max_bytes=min_nonrest - 1) as m:
+        u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
+        m.set_basic_state(u=u)
+        mem_fallback = m.memory_bytes
+
+        # Exact minimum zonal(f32) + paired p2 budget enables zonal + paired tables (below old cdouble zonal size)
+        assert m._core.set_precond_max_bytes(m._handle, min_nonrest) == 0
+        mem_min_nonrest = m.memory_bytes
+        assert mem_min_nonrest > mem_fallback
+
+        # One byte below full Schur budget selects a smaller cutoff than full Schur
+        assert m._core.set_precond_max_bytes(m._handle, exact_full - 1) == 0
+        mem_below_full = m.memory_bytes
+
+        # Exact full budget matches the unconstrained default (256 MiB) persistent footprint
+        assert m._core.set_precond_max_bytes(m._handle, exact_full) == 0
+        mem_exact_full = m.memory_bytes
+        assert mem_exact_full > mem_below_full
+
+        assert m._core.set_precond_max_bytes(m._handle, 0) == 0
+        mem_default = m.memory_bytes
+        assert mem_exact_full == mem_default
+
+        # Steady solve remains accurate under fallback, min-budget, and full-Schur budgets
+        forcing_T = np.zeros((m.nlev, m.nlat, m.nlon), dtype=np.float64)
+        forcing_T[0, m.nlat // 2, m.nlon // 2] = 1e-4
+        res_full = m.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res_full["info"].converged
+
+        assert m._core.set_precond_max_bytes(m._handle, min_nonrest) == 0
+        res_min = m.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res_min["info"].converged
+        np.testing.assert_allclose(res_min["T"], res_full["T"], rtol=1e-5, atol=1e-7)
+
+        assert m._core.set_precond_max_bytes(m._handle, min_nonrest - 1) == 0
+        res_fb = m.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res_fb["info"].converged
+        np.testing.assert_allclose(res_fb["T"], res_full["T"], rtol=1e-5, atol=1e-7)
