@@ -219,3 +219,70 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 span = max(float(np.ptp(bs[key])), 1.0)
                 max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
                 assert max_err / span < 1e-4
+
+
+def test_grib2_unicode_path_roundtrip(tmp_io_dir: Path) -> None:
+    """Verify write_grib and read_grib round-trip files in non-ASCII Unicode paths."""
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=16, nlon=32)
+    unicode_dir = tmp_io_dir / "気象_αβγ_données"
+    grib_path = unicode_dir / "état_気象.grib2"
+
+    written = write_grib(
+        grib_path,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        bits_per_value=24,
+    )
+    assert written == grib_path
+    assert grib_path.exists() and grib_path.stat().st_size > 0
+
+    data = read_grib(grib_path)
+    np.testing.assert_allclose(data["sigma"], sigma, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data["lat"], lat, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(data["lon"], lon, rtol=1e-4, atol=1e-3)
+    for name, expected in fields.items():
+        assert name in data["fields"]
+        span = max(float(np.ptp(expected)), 1e-15)
+        max_err = float(np.max(np.abs(data["fields"][name] - expected)))
+        assert max_err / span < 1e-5
+
+
+def test_grib2_missing_eccodes_raises_actionable_import_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify read_grib and write_grib raise ImportError with install guidance when eccodes is unavailable."""
+    import importlib
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=8, nlon=16)
+    grib_path = tmp_io_dir / "missing_eccodes.grib2"
+
+    def _raise_missing(name: str, *args, **kwargs):
+        if name == "eccodes":
+            raise ModuleNotFoundError("No module named 'eccodes'")
+        return real_import(name, *args, **kwargs)
+
+    real_import = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", _raise_missing)
+
+    with pytest.raises(ImportError, match=r"openlbm\[grib\].*eccodes|eccodes.*openlbm\[grib\]"):
+        write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    with pytest.raises(ImportError, match=r"openlbm\[grib\].*eccodes|eccodes.*openlbm\[grib\]"):
+        read_grib(grib_path)
+
+    # Also verify native library load errors (RuntimeError/OSError) translate to ImportError
+    def _raise_native_error(name: str, *args, **kwargs):
+        if name == "eccodes":
+            raise RuntimeError("Cannot find the ecCodes library")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", _raise_native_error)
+
+    with pytest.raises(ImportError, match=r"openlbm\[grib\]"):
+        write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
+
+    with pytest.raises(ImportError, match=r"openlbm\[grib\]"):
+        read_grib(grib_path)
+
