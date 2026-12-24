@@ -636,9 +636,9 @@ int openlbm_solve_steady_spec(
         };
         h->last_solve_info = full_info;
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info);
+            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info);
         } else {
-            openlbm::solve_gmres(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, &full_info);
+            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart, &full_info);
         }
         h->last_solve_info = full_info;
         copy_solve_info_v1(full_info, info);
@@ -695,7 +695,7 @@ int openlbm_integrate_spec(
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0
         };
         h->last_solve_info = full_info;
-        openlbm::integrate_time(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec, &full_info);
+        openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec, &full_info);
         h->last_solve_info = full_info;
         copy_solve_info_v1(full_info, info);
         return 0;

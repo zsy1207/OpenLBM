@@ -201,3 +201,155 @@ int main() {
         f"stderr:\n{run.stderr}\n"
         f"stdout:\n{run.stdout}"
     )
+
+
+def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
+    """Verify v0.1 OpenLBMSolveInfo* and extended OpenLBMSolveInfoEx* C++ solver entry points."""
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run `make` first."
+
+    cpp_src = tmp_path / "downstream_cpp_solver_compat.cpp"
+    exe_path = tmp_path / "downstream_cpp_solver_compat"
+
+    cpp_src.write_text(
+        r"""
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <vector>
+
+#include "openlbm/solver.hpp"
+
+int main() {
+    using namespace openlbm;
+
+    Config cfg = Config::make_default(3, 2);
+    cfg.pi_damping = 0.0;
+    Grid g = Grid::create(
+        cfg.truncation,
+        cfg.nlat,
+        cfg.nlon,
+        cfg.nlev,
+        cfg.sigma.data(),
+        cfg.radius,
+        cfg.omega,
+        cfg.gravity,
+        cfg.r_gas,
+        cfg.cp,
+        cfg.p_ref
+    );
+
+    SpectralTransform spec(g);
+    BasicState bs;
+    bs.allocate(g);
+    bs.is_rest = true;
+    bs.T0 = default_temperature_profile(g.sigma);
+    bs.ps0 = g.p_ref;
+
+    LinearOperator op(g, spec, cfg);
+    op.set_basic_state(bs);
+
+    const std::size_t N = static_cast<std::size_t>(g.state_size);
+    const std::size_t pi0_off = static_cast<std::size_t>(g.pi_offset());
+
+    // 1. Compatible physical forcing (T perturbation on non-zero mode)
+    std::vector<double> f_compat(N, 0.0);
+    f_compat[static_cast<std::size_t>(g.temp_offset(0)) + 1] = 1e-5;
+    std::vector<double> x(N, 0.0);
+
+    // v0.1 OpenLBMSolveInfo* signatures (and nullptr) must compile and work unambiguously
+    OpenLBMSolveInfo info{};
+    openlbm::solve_gmres(g, op, f_compat.data(), x.data(), 1e-8, 200, 30, &info);
+    assert(info.converged == 1);
+    assert(info.rel_residual <= 1e-8);
+    openlbm::solve_gmres(g, op, f_compat.data(), x.data(), 1e-8, 200, 30, nullptr);
+
+    info = OpenLBMSolveInfo{};
+    openlbm::solve_bicgstab(g, op, f_compat.data(), x.data(), 1e-8, 200, &info);
+    assert(info.converged == 1);
+    assert(info.rel_residual <= 1e-8);
+    openlbm::solve_bicgstab(g, op, f_compat.data(), x.data(), 1e-8, 200, nullptr);
+
+    info = OpenLBMSolveInfo{};
+    openlbm::integrate_time(
+        g, op, nullptr, f_compat.data(), 1800.0, 2, OPENLBM_SCHEME_SEMI_IMPLICIT, x.data(), &info
+    );
+    assert(info.converged == 1);
+    assert(info.iterations == 2);
+    openlbm::integrate_time(
+        g, op, nullptr, f_compat.data(), 1800.0, 2, OPENLBM_SCHEME_RK4, x.data(), nullptr
+    );
+
+    // 2. Incompatible global-mean mass source at pi_damping=0 via both v0.1 and *_ex entry points
+    std::vector<double> f_incompat(N, 0.0);
+    f_incompat[pi0_off] = 1e-8;
+
+    info = OpenLBMSolveInfo{};
+    openlbm::solve_gmres(g, op, f_incompat.data(), x.data(), 1e-8, 200, 30, &info);
+    assert(info.converged == 0);
+    assert(std::abs(info.rel_residual - 1.0) <= 1e-12);
+
+    OpenLBMSolveInfoEx info_ex{};
+    openlbm::solve_gmres_ex(g, op, f_incompat.data(), x.data(), 1e-8, 200, 30, &info_ex);
+    assert(info_ex.struct_size == sizeof(OpenLBMSolveInfoEx));
+    assert(info_ex.converged == 0);
+    assert(std::abs(info_ex.rel_residual - 1.0) <= 1e-12);
+    assert(info_ex.pinned_converged == 1);
+    assert(info_ex.pinned_rel_residual <= 1e-12);
+
+    info_ex = OpenLBMSolveInfoEx{};
+    openlbm::solve_bicgstab_ex(g, op, f_incompat.data(), x.data(), 1e-8, 200, &info_ex);
+    assert(info_ex.struct_size == sizeof(OpenLBMSolveInfoEx));
+    assert(info_ex.converged == 0);
+    assert(std::abs(info_ex.rel_residual - 1.0) <= 1e-12);
+    assert(info_ex.pinned_converged == 1);
+    assert(info_ex.pinned_rel_residual <= 1e-12);
+
+    info_ex = OpenLBMSolveInfoEx{};
+    openlbm::integrate_time_ex(
+        g, op, nullptr, f_compat.data(), 1800.0, 2, OPENLBM_SCHEME_SEMI_IMPLICIT, x.data(), &info_ex
+    );
+    assert(info_ex.struct_size == sizeof(OpenLBMSolveInfoEx));
+    assert(info_ex.converged == 1);
+    assert(info_ex.pinned_converged == 1);
+    assert(info_ex.iterations == 2);
+
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile downstream C++ solver compatibility test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True)
+    assert run.returncode == 0, (
+        f"Downstream C++ solver compatibility test binary failed:\n"
+        f"stderr:\n{run.stderr}\n"
+        f"stdout:\n{run.stdout}"
+    )
+
