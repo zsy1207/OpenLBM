@@ -259,6 +259,11 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_solver_old_header_abi_test.cpp"
             openlbm
         )
+        _openlbm_add_cpp_test(
+            cpp_c_api_abi_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
+            openlbm
+        )
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
                 cpp_api_compat_test_static
@@ -268,6 +273,11 @@ else()
             _openlbm_add_cpp_test(
                 cpp_solver_old_header_abi_test_static
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_solver_old_header_abi_test.cpp"
+                openlbm_static
+            )
+            _openlbm_add_cpp_test(
+                cpp_c_api_abi_test_static
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
                 openlbm_static
             )
         endif()
