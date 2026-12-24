@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -11,6 +13,21 @@
 namespace openlbm {
 
 namespace {
+
+int next_power_of_two(std::uint64_t x) {
+    constexpr std::uint64_t kMaxNlonU64 = static_cast<std::uint64_t>(kMaxNlon);
+    if (x == 0) {
+        return 1;
+    }
+    if (x > kMaxNlonU64) {
+        throw std::invalid_argument("computed nlon exceeds maximum allowed nlon");
+    }
+    const std::uint64_t p = std::bit_ceil(x);
+    if (p > kMaxNlonU64) {
+        throw std::invalid_argument("computed nlon exceeds maximum allowed nlon");
+    }
+    return static_cast<int>(p);
+}
 
 // Compute Gauss-Legendre nodes mu in (-1, 1) (ascending south-to-north)
 // and weights summing to 2.0 to full IEEE-754 double precision.
@@ -22,11 +39,10 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
     for (int i = 0; i < half; ++i) {
         // Initial guess (Bogaert / Golub-Welsch asymptotic formula)
         double z = std::cos(std::numbers::pi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
-        double p1 = 0.0;
         double pp = 0.0;
         for (int iter = 0; iter < 50; ++iter) {
             double p0 = 1.0;
-            p1 = z;
+            double p1 = z;
             for (int k = 2; k <= n; ++k) {
                 double p2 = ((2.0 * k - 1.0) * z * p1 - (k - 1.0) * p0) / static_cast<double>(k);
                 p0 = p1;
@@ -51,6 +67,115 @@ void compute_gauss_legendre(int n, std::vector<double>& mu, std::vector<double>&
 
 }  // namespace
 
+std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* context) {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+        throw std::invalid_argument(std::string("size_t overflow computing ") + context);
+    }
+    return a * b;
+}
+
+int checked_mul_int(std::size_t a, std::size_t b, const char* context) {
+    const std::size_t prod = checked_mul_size(a, b, context);
+    if (prod > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument(std::string("32-bit int overflow computing ") + context);
+    }
+    return static_cast<int>(prod);
+}
+
+ValidatedGridDimensions validate_grid_dimensions(
+    int truncation,
+    int nlat_in,
+    int nlon_in,
+    int nlev_in
+) {
+    if (truncation < 1 || truncation > kMaxTruncation) {
+        throw std::invalid_argument(
+            "truncation must be in [1, " + std::to_string(kMaxTruncation) + "]"
+        );
+    }
+    if (nlev_in < 1 || nlev_in > kMaxNlev) {
+        throw std::invalid_argument(
+            "nlev must be in [1, " + std::to_string(kMaxNlev) + "]"
+        );
+    }
+
+    const std::uint64_t T64 = static_cast<std::uint64_t>(truncation);
+    int nlon = 0;
+    if (nlon_in < 0) {
+        throw std::invalid_argument("nlon must be 0 (auto) or positive");
+    } else if (nlon_in == 0) {
+        const std::uint64_t min_nlon = 3ULL * T64 + 1ULL;
+        nlon = next_power_of_two(min_nlon);
+        if (nlon < 8) nlon = 8;
+    } else {
+        if (nlon_in > kMaxNlon) {
+            throw std::invalid_argument(
+                "nlon must be <= " + std::to_string(kMaxNlon)
+            );
+        }
+        if (!std::has_single_bit(static_cast<unsigned int>(nlon_in)) ||
+            static_cast<std::uint64_t>(nlon_in) < 2ULL * T64 + 2ULL) {
+            throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
+        }
+        nlon = nlon_in;
+    }
+
+    int nlat = 0;
+    if (nlat_in < 0) {
+        throw std::invalid_argument("nlat must be 0 (auto) or positive");
+    } else if (nlat_in == 0) {
+        nlat = nlon / 2;
+        if (static_cast<std::uint64_t>(nlat) < T64 + 2ULL) {
+            nlat = static_cast<int>(((T64 + 3ULL) / 2ULL) * 2ULL);
+        }
+        if (nlat > kMaxNlat) {
+            throw std::invalid_argument(
+                "computed nlat exceeds maximum allowed nlat (" + std::to_string(kMaxNlat) + ")"
+            );
+        }
+    } else {
+        if (nlat_in > kMaxNlat) {
+            throw std::invalid_argument(
+                "nlat must be <= " + std::to_string(kMaxNlat)
+            );
+        }
+        if (static_cast<std::uint64_t>(nlat_in) < T64 + 1ULL || (nlat_in % 2) != 0) {
+            throw std::invalid_argument("nlat must be even and >= T + 1");
+        }
+        nlat = nlat_in;
+    }
+
+    const std::size_t t_plus_1 = static_cast<std::size_t>(truncation) + 1U;
+    const std::size_t t_plus_2 = static_cast<std::size_t>(truncation) + 2U;
+    const std::size_t ncomplex_sz = checked_mul_size(t_plus_1, t_plus_2, "ncomplex") / 2U;
+    if (ncomplex_sz > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("32-bit int overflow computing ncomplex");
+    }
+    const int ncomplex = static_cast<int>(ncomplex_sz);
+    const int nmodes = checked_mul_int(t_plus_1, t_plus_1, "nmodes");
+
+    const std::size_t nlev_sz = static_cast<std::size_t>(nlev_in);
+    const std::size_t nfields = checked_mul_size(3U, nlev_sz, "3 * nlev") + 1U;
+    const int state_size = checked_mul_int(nfields, static_cast<std::size_t>(nmodes), "state_size");
+
+    // Verify grid and vertical matrix products fit safely in int and size_t
+    const int ngrid2d = checked_mul_int(
+        static_cast<std::size_t>(nlat), static_cast<std::size_t>(nlon), "nlat * nlon"
+    );
+    (void)checked_mul_size(nlev_sz + 1U, static_cast<std::size_t>(ngrid2d), "(nlev + 1) * nlat * nlon");
+    (void)checked_mul_int(nlev_sz, nlev_sz, "nlev * nlev");
+
+    ValidatedGridDimensions dims;
+    dims.T = truncation;
+    dims.nlat = nlat;
+    dims.nlon = nlon;
+    dims.nlev = nlev_in;
+    dims.ncomplex = ncomplex;
+    dims.nmodes = nmodes;
+    dims.state_size = state_size;
+    return dims;
+}
+
 std::vector<double> default_sigma_levels(int nlev) {
     if (nlev == 20) {
         // Standard LBM 20-level sigma grid (surface to stratosphere)
@@ -61,8 +186,10 @@ std::vector<double> default_sigma_levels(int nlev) {
             0.0598005, 0.0449337, 0.0349146, 0.0248800, 0.00829901
         };
     }
-    if (nlev <= 0) {
-        throw std::invalid_argument("nlev must be positive");
+    if (nlev <= 0 || nlev > kMaxNlev) {
+        throw std::invalid_argument(
+            "nlev must be in [1, " + std::to_string(kMaxNlev) + "]"
+        );
     }
     if (nlev == 1) {
         return {0.5};
@@ -93,8 +220,7 @@ std::vector<double> default_temperature_profile(const std::vector<double>& sigma
         } else if (s >= 0.05) {
             // Isothermal lower stratosphere ~216.65 K
             double t_trop = kT_sfc * std::pow(0.22, kExp);
-            double w = (0.22 - s) / (0.22 - 0.05);
-            T0[k] = t_trop * (1.0 - 0.0 * w);
+            T0[k] = t_trop;
         } else {
             // Gentle stratospheric warming above 50 hPa
             double t_trop = kT_sfc * std::pow(0.22, kExp);
@@ -117,12 +243,9 @@ Grid Grid::create(
     double cp,
     double p_ref
 ) {
-    if (truncation < 1) {
-        throw std::invalid_argument("truncation must be >= 1");
-    }
-    if (nlev_in < 1) {
-        throw std::invalid_argument("nlev must be >= 1");
-    }
+    const ValidatedGridDimensions dims = validate_grid_dimensions(
+        truncation, nlat_in, nlon_in, nlev_in
+    );
     const auto is_finite_pos = [](double v) noexcept { return std::isfinite(v) && v > 0.0; };
     if (!is_finite_pos(radius) || !is_finite_pos(gravity) || !is_finite_pos(r_gas) ||
         !is_finite_pos(cp) || !is_finite_pos(p_ref)) {
@@ -133,8 +256,13 @@ Grid Grid::create(
     }
 
     Grid g;
-    g.T = truncation;
-    g.nlev = nlev_in;
+    g.T = dims.T;
+    g.nlat = dims.nlat;
+    g.nlon = dims.nlon;
+    g.nlev = dims.nlev;
+    g.ncomplex = dims.ncomplex;
+    g.nmodes = dims.nmodes;
+    g.state_size = dims.state_size;
     g.radius = radius;
     g.omega = omega;
     g.gravity = gravity;
@@ -142,34 +270,6 @@ Grid Grid::create(
     g.cp = cp;
     g.kappa = r_gas / cp;
     g.p_ref = p_ref;
-
-    // Horizontal grid sizes (quadratic aliasing-free Gaussian grid defaults)
-    if (nlon_in <= 0) {
-        g.nlon = static_cast<int>(std::bit_ceil(static_cast<unsigned int>(3 * g.T + 1)));
-        if (g.nlon < 8) g.nlon = 8;
-    } else {
-        if (!std::has_single_bit(static_cast<unsigned int>(nlon_in)) || nlon_in < 2 * g.T + 2) {
-            throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
-        }
-        g.nlon = nlon_in;
-    }
-
-    if (nlat_in <= 0) {
-        g.nlat = g.nlon / 2;
-        if (g.nlat < g.T + 2) {
-            g.nlat = ((g.T + 3) / 2) * 2;
-        }
-    } else {
-        if (nlat_in < g.T + 1 || (nlat_in % 2) != 0) {
-            throw std::invalid_argument("nlat must be even and >= T + 1");
-        }
-        g.nlat = nlat_in;
-    }
-
-    // Spectral mode counts & indexing
-    g.ncomplex = (g.T + 1) * (g.T + 2) / 2;
-    g.nmodes = (g.T + 1) * (g.T + 1);
-    g.state_size = (3 * g.nlev + 1) * g.nmodes;
 
     g.m_complex_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
     g.m_real_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
@@ -326,8 +426,9 @@ Grid Grid::create(
     // In canonical top-to-bottom order:
     //   Phi_p = R_d * [ alpha_p * T_p + sum_{q = p+1}^{K-1} (alpha_q + beta_q) * T_q ]
     //   W_{q, p} = (1 / (R_d * dsigma_q)) * G_{p, q} * dsigma_p
-    g.hydro_G.assign(static_cast<std::size_t>(K * K), 0.0);
-    g.omega_W.assign(static_cast<std::size_t>(K * K), 0.0);
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    g.hydro_G.assign(K_sz * K_sz, 0.0);
+    g.omega_W.assign(K_sz * K_sz, 0.0);
 
     for (int p = 0; p < K; ++p) {
         const int kp = g.top_to_bot[static_cast<std::size_t>(p)];
@@ -339,9 +440,9 @@ Grid Grid::create(
                 ? g.alpha_tb[static_cast<std::size_t>(p)]
                 : (g.alpha_tb[static_cast<std::size_t>(q)] + g.beta_tb[static_cast<std::size_t>(q)]);
             const double G_pq = g.r_gas * coeff;
-            g.hydro_G[static_cast<std::size_t>(kp * K + kq)] = G_pq;
+            g.hydro_G[static_cast<std::size_t>(kp) * K_sz + static_cast<std::size_t>(kq)] = G_pq;
             // Adjoint conversion: (omega / p)_div[kq] = - sum_kp W[kq, kp] * D[kp]
-            g.omega_W[static_cast<std::size_t>(kq * K + kp)] = coeff * (dp / dq);
+            g.omega_W[static_cast<std::size_t>(kq) * K_sz + static_cast<std::size_t>(kp)] = coeff * (dp / dq);
         }
     }
 
@@ -366,25 +467,19 @@ std::size_t Grid::memory_bytes() const noexcept {
         + vbytes(eps_offset) + vbytes(eps_table);
 }
 
-Config Config::make_default(int truncation, int nlev) {
-    Config cfg;
-    cfg.truncation = truncation;
-    cfg.nlat = 0;
-    cfg.nlon = 0;
-    cfg.nlev = nlev;
-    cfg.sigma = default_sigma_levels(nlev);
-
+void Config::populate_default_damping() {
     // Textbook LBM linear damping profiles (Watanabe & Kimoto 2000):
     // - Strong PBL friction & thermal damping near surface (sigma > 0.85, ~1 day)
     // - Weak free-tropospheric damping (~20 days for momentum, ~15 days for T)
     // - Upper stratospheric sponge layer (sigma < 0.05, ~2 days)
     constexpr double kDay = 86400.0;
-    cfg.rayleigh_vor.resize(static_cast<std::size_t>(nlev));
-    cfg.rayleigh_div.resize(static_cast<std::size_t>(nlev));
-    cfg.newtonian_T.resize(static_cast<std::size_t>(nlev));
+    const std::size_t n = sigma.size();
+    rayleigh_vor.resize(n);
+    rayleigh_div.resize(n);
+    newtonian_T.resize(n);
 
-    for (int k = 0; k < nlev; ++k) {
-        const double s = cfg.sigma[static_cast<std::size_t>(k)];
+    for (std::size_t k = 0; k < n; ++k) {
+        const double s = sigma[k];
         // Smooth boundary-layer ramp + free-troposphere baseline + top sponge
         double pbl = (s > 0.70) ? std::pow((s - 0.70) / 0.30, 2.0) : 0.0;
         double top = (s < 0.06) ? std::pow((0.06 - s) / 0.06, 2.0) : 0.0;
@@ -396,11 +491,21 @@ Config Config::make_default(int truncation, int nlev) {
             + pbl * (1.0 / (1.0 * kDay))
             + top * (1.0 / (2.0 * kDay));
 
-        cfg.rayleigh_vor[static_cast<std::size_t>(k)] = rate_mom;
-        cfg.rayleigh_div[static_cast<std::size_t>(k)] = rate_mom;
-        cfg.newtonian_T[static_cast<std::size_t>(k)] = rate_T;
+        rayleigh_vor[k] = rate_mom;
+        rayleigh_div[k] = rate_mom;
+        newtonian_T[k] = rate_T;
     }
+}
 
+Config Config::make_default(int truncation, int nlev) {
+    (void)validate_grid_dimensions(truncation, 0, 0, nlev);
+    Config cfg;
+    cfg.truncation = truncation;
+    cfg.nlat = 0;
+    cfg.nlon = 0;
+    cfg.nlev = nlev;
+    cfg.sigma = default_sigma_levels(nlev);
+    cfg.populate_default_damping();
     return cfg;
 }
 
