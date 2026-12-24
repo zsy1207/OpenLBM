@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -219,3 +220,92 @@ def test_from_netcdf_and_grib_normalizes_sigma_and_lat_orientation(tmp_io_dir: P
                 span = max(float(np.ptp(bs[key])), 1.0)
                 max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
                 assert max_err / span < 1e-4
+
+
+class _StubEccodesLib:
+    """Minimal stub for _EccodesLib so write_grib can be unit-tested without libeccodes."""
+
+    def __init__(self, *, payload: bytes = b"GRIB\x00\x00\x00\x02MOCK7777", fail_on_message: bool = False) -> None:
+        self.payload = payload
+        self.fail_on_message = fail_on_message
+        self.deleted_handles: list[int] = []
+
+        class _RawLib:
+            def codes_grib_handle_new_from_samples(_self, _ctx: object, _sample: bytes) -> int:
+                return 1
+
+            def codes_handle_delete(_self, h: int) -> None:
+                self.deleted_handles.append(h)
+
+        self.lib = _RawLib()
+
+    def set_string(self, _h: int, _key: str, _val: str) -> None:
+        pass
+
+    def set_long(self, _h: int, _key: str, _val: int) -> None:
+        pass
+
+    def set_double(self, _h: int, _key: str, _val: float) -> None:
+        pass
+
+    def set_double_array(self, _h: int, _key: str, _arr: np.ndarray) -> None:
+        pass
+
+    def get_message_bytes(self, _h: int) -> bytes:
+        if self.fail_on_message:
+            raise RuntimeError("simulated GRIB2 encoding failure")
+        return self.payload
+
+
+def test_write_grib_does_not_follow_predictable_tmp_symlink(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib must use an exclusive randomized temp file and never follow .<name>.tmp symlinks."""
+    stub = _StubEccodesLib()
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
+    os.symlink(canary, preexisting_symlink)
+
+    written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert written == out_path
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert preexisting_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        out_path.name,
+        preexisting_symlink.name,
+    }
+
+
+def test_write_grib_cleans_up_temp_file_on_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_grib removes its randomized temp file on failure without touching unrelated symlinks."""
+    stub = _StubEccodesLib(fail_on_message=True)
+    monkeypatch.setattr("openlbm.io._get_eccodes", lambda: stub)
+
+    canary = tmp_io_dir / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
+    out_path = tmp_io_dir / "out.grib2"
+    preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
+    os.symlink(canary, preexisting_symlink)
+
+    with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
+        write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert not out_path.exists()
+    assert canary.read_bytes() == b"CANARY_ORIGINAL_CONTENT\n"
+    assert preexisting_symlink.is_symlink()
+    assert stub.deleted_handles == [1]
+    assert {p.name for p in tmp_io_dir.iterdir()} == {
+        canary.name,
+        preexisting_symlink.name,
+    }

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
@@ -757,7 +759,7 @@ def write_grib(
     if not h:
         raise RuntimeError("Failed to create GRIB2 handle from samples")
 
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp")
+    tmp_path: Optional[Path] = None
     try:
         is_gauss = _is_gaussian_latitudes(lat_arr)
         ec.set_string(h, "gridType", "regular_gg" if is_gauss else "regular_ll")
@@ -784,7 +786,14 @@ def write_grib(
                 )
         ec.set_long(h, "jScansPositively", 1 if lat_arr[-1] > lat_arr[0] else 0)
 
-        with open(tmp_path, "wb") as fout:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fout:
+            tmp_path = Path(fout.name)
             for name, a in validated:
                 discipline, category, number = FIELD_META[name]["grib2"]
                 ec.set_long(h, "discipline", discipline)
@@ -815,10 +824,14 @@ def write_grib(
                     ec.set_double_array(h, "values", a.reshape(-1))
                     fout.write(ec.get_message_bytes(h))
 
-        tmp_path.replace(out_path)
+        os.replace(tmp_path, out_path)
+        tmp_path = None
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
         raise
     finally:
         ec.lib.codes_handle_delete(h)
