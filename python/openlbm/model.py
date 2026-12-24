@@ -571,11 +571,6 @@ class DryLBM:
         self._check(self._lib.openlbm_apply_operator(h, xp, y.ctypes.data_as(_DOUBLE_P)))
         return y
 
-    def _get_last_solve_info(self, h: int) -> SolveInfo:
-        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-        self._check(self._lib.openlbm_get_last_solve_info(h, ctypes.byref(c_info_ex)))
-        return SolveInfo.from_c_ex(c_info_ex)
-
     def solve_steady_spec(
         self,
         f_spec: np.ndarray,
@@ -601,15 +596,15 @@ class DryLBM:
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
-        c_info = OpenLBMSolveInfo()
+        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
         self._check(
-            self._lib.openlbm_solve_steady_spec(
+            self._lib.openlbm_solve_steady_spec_ex(
                 h, fp, x.ctypes.data_as(_DOUBLE_P),
                 float(tol), max_iter, restart, int(solver_enum),
-                ctypes.byref(c_info),
+                ctypes.byref(c_info_ex),
             )
         )
-        return x, self._get_last_solve_info(h)
+        return x, SolveInfo.from_c_ex(c_info_ex)
 
     def solve_steady(
         self,
@@ -639,18 +634,18 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
-        c_info = OpenLBMSolveInfo()
+        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
 
         self._check(
-            self._lib.openlbm_solve_steady_grid(
+            self._lib.openlbm_solve_steady_grid_ex(
                 h,
                 fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
                 float(tol), max_iter, restart, int(solver_enum),
                 *out_ptrs,
-                ctypes.byref(c_info),
+                ctypes.byref(c_info_ex),
             )
         )
-        return {**outputs, "info": self._get_last_solve_info(h)}
+        return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
 
     def integrate_spec(
         self,
@@ -667,14 +662,14 @@ class DryLBM:
         x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
-        c_info = OpenLBMSolveInfo()
+        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
         self._check(
-            self._lib.openlbm_integrate_spec(
+            self._lib.openlbm_integrate_spec_ex(
                 h, x0p, fp, float(dt), nsteps, int(scheme_enum),
-                x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info),
+                x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info_ex),
             )
         )
-        return x_out, self._get_last_solve_info(h)
+        return x_out, SolveInfo.from_c_ex(c_info_ex)
 
     def integrate(
         self,
@@ -696,18 +691,18 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
-        c_info = OpenLBMSolveInfo()
+        c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
 
         self._check(
-            self._lib.openlbm_integrate_grid(
+            self._lib.openlbm_integrate_grid_ex(
                 h,
                 fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
                 float(dt), nsteps, int(scheme_enum),
                 *out_ptrs,
-                ctypes.byref(c_info),
+                ctypes.byref(c_info_ex),
             )
         )
-        return {**outputs, "info": self._get_last_solve_info(h)}
+        return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex)}
 
     # ------------------------------------------------------------------
     # NetCDF4 and GRIB2 I/O helpers

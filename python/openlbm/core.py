@@ -297,6 +297,9 @@ class OpenLBMLib:
         lib.openlbm_solve_steady_spec.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_p]
         lib.openlbm_solve_steady_spec.restype = c_i
 
+        lib.openlbm_solve_steady_spec_ex.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_ex_p]
+        lib.openlbm_solve_steady_spec_ex.restype = c_i
+
         lib.openlbm_solve_steady_grid.argtypes = [
             c_vp,
             c_dp, c_dp, c_dp, c_dp, c_i,
@@ -306,8 +309,20 @@ class OpenLBMLib:
         ]
         lib.openlbm_solve_steady_grid.restype = c_i
 
+        lib.openlbm_solve_steady_grid_ex.argtypes = [
+            c_vp,
+            c_dp, c_dp, c_dp, c_dp, c_i,
+            c_d, c_i, c_i, c_i,
+            c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+            info_ex_p,
+        ]
+        lib.openlbm_solve_steady_grid_ex.restype = c_i
+
         lib.openlbm_integrate_spec.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_dp, info_p]
         lib.openlbm_integrate_spec.restype = c_i
+
+        lib.openlbm_integrate_spec_ex.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_dp, info_ex_p]
+        lib.openlbm_integrate_spec_ex.restype = c_i
 
         lib.openlbm_integrate_grid.argtypes = [
             c_vp,
@@ -318,8 +333,14 @@ class OpenLBMLib:
         ]
         lib.openlbm_integrate_grid.restype = c_i
 
-        lib.openlbm_get_last_solve_info.argtypes = [c_vp, info_ex_p]
-        lib.openlbm_get_last_solve_info.restype = c_i
+        lib.openlbm_integrate_grid_ex.argtypes = [
+            c_vp,
+            c_dp, c_dp, c_dp, c_dp, c_i,
+            c_d, c_i, c_i,
+            c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+            info_ex_p,
+        ]
+        lib.openlbm_integrate_grid_ex.restype = c_i
 
 
 _LIB_SINGLETON: OpenLBMLib | None = None

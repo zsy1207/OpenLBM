@@ -64,8 +64,15 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 31, f"Expected 31 C API declarations, found {len(all_decls)}: {all_decls}"
-    assert "openlbm_get_last_solve_info" in annotated_decls
+    assert len(all_decls) == 34, f"Expected 34 C API declarations, found {len(all_decls)}: {all_decls}"
+    for expected_ex in (
+        "openlbm_solve_steady_spec_ex",
+        "openlbm_solve_steady_grid_ex",
+        "openlbm_integrate_spec_ex",
+        "openlbm_integrate_grid_ex",
+    ):
+        assert expected_ex in annotated_decls
+    assert "openlbm_get_last_solve_info" not in all_decls
     assert annotated_decls == all_decls, (
         f"Unannotated C API declarations: {sorted(set(all_decls) - set(annotated_decls))}"
     )

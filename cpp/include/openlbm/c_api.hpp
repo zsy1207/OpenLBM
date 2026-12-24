@@ -68,7 +68,9 @@ typedef struct OpenLBMSolveInfo {
 } OpenLBMSolveInfo;
 
 /**
- * Extended diagnostic summary returned by openlbm_get_last_solve_info().
+ * Extended diagnostic summary returned directly by openlbm_solve_steady_spec_ex(),
+ * openlbm_solve_steady_grid_ex(), openlbm_integrate_spec_ex(), and
+ * openlbm_integrate_grid_ex().
  * Callers MUST initialize struct_size = sizeof(OpenLBMSolveInfoEx) before calling
  * so future library versions can append fields safely without breaking ABI compatibility.
  */
@@ -293,7 +295,7 @@ OPENLBM_API int openlbm_apply_operator(
  * gauge-pinned residual ||L_pinned(x) + f||_2. info->converged is 1 only when the physical
  * relative residual meets tol; incompatible forcing (e.g. a net mass source with no physical
  * steady solution) is distinguished by converged == 0 while pinned_converged == 1
- * (queryable via openlbm_get_last_solve_info()).
+ * (returned via openlbm_solve_steady_spec_ex() / openlbm_solve_steady_grid_ex()).
  * - f_spec[state_size]: forcing tendency vector.
  * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
  * - tol: relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
@@ -386,19 +388,85 @@ OPENLBM_API int openlbm_integrate_grid(
 );
 
 /**
- * Copy extended diagnostics from the most recent steady solve or time integration
- * on this handle into info_ex.
- * - Caller MUST initialize info_ex->struct_size = sizeof(OpenLBMSolveInfoEx)
- *   before calling.
- * - At most min(info_ex->struct_size, sizeof(OpenLBMSolveInfoEx)) bytes are
- *   copied; if info_ex->struct_size exceeds sizeof(OpenLBMSolveInfoEx), trailing
- *   bytes are zero-filled and info_ex->struct_size is updated to the number of
- *   bytes populated by this library.
- * - Returns 0 on success, -1 if handle or info_ex is NULL or
- *   info_ex->struct_size < sizeof(size_t).
+ * Extended steady-state spectral solver returning sized OpenLBMSolveInfoEx diagnostics
+ * (including physical vs. gauge-pinned residual fields) directly in the same call.
+ * - info_ex: optional extended diagnostic output struct (may be NULL). When non-NULL,
+ *   the caller MUST initialize info_ex->struct_size = sizeof(OpenLBMSolveInfoEx) before
+ *   calling. At most min(info_ex->struct_size, sizeof(OpenLBMSolveInfoEx)) bytes are
+ *   written; if info_ex->struct_size exceeds sizeof(OpenLBMSolveInfoEx), trailing bytes
+ *   are zero-filled and info_ex->struct_size is updated to the number of bytes populated.
+ *   Returns -1 if info_ex != NULL and info_ex->struct_size < sizeof(size_t).
  */
-OPENLBM_API int openlbm_get_last_solve_info(
+OPENLBM_API int openlbm_solve_steady_spec_ex(
     const OpenLBMHandle* handle,
+    const double* f_spec,
+    double* x_spec,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    OpenLBMSolveInfoEx* info_ex
+);
+
+/**
+ * Extended grid-to-grid steady solver returning sized OpenLBMSolveInfoEx diagnostics
+ * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ */
+OPENLBM_API int openlbm_solve_steady_grid_ex(
+    const OpenLBMHandle* handle,
+    const double* f_vor,
+    const double* f_div,
+    const double* f_T,
+    const double* f_ps,
+    int f_ps_is_pa,
+    double tol,
+    int max_iter,
+    int restart,
+    int solver_type,
+    double* out_u,
+    double* out_v,
+    double* out_vor,
+    double* out_div,
+    double* out_T,
+    double* out_ps,
+    OpenLBMSolveInfoEx* info_ex
+);
+
+/**
+ * Extended spectral time integration returning sized OpenLBMSolveInfoEx diagnostics
+ * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ */
+OPENLBM_API int openlbm_integrate_spec_ex(
+    const OpenLBMHandle* handle,
+    const double* x0_spec,
+    const double* f_spec,
+    double dt,
+    int nsteps,
+    int scheme,
+    double* x_out_spec,
+    OpenLBMSolveInfoEx* info_ex
+);
+
+/**
+ * Extended grid-to-grid time integration returning sized OpenLBMSolveInfoEx diagnostics
+ * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ */
+OPENLBM_API int openlbm_integrate_grid_ex(
+    const OpenLBMHandle* handle,
+    const double* f_vor,
+    const double* f_div,
+    const double* f_T,
+    const double* f_ps,
+    int f_ps_is_pa,
+    double dt,
+    int nsteps,
+    int scheme,
+    double* out_u,
+    double* out_v,
+    double* out_vor,
+    double* out_div,
+    double* out_T,
+    double* out_ps,
     OpenLBMSolveInfoEx* info_ex
 );
 
