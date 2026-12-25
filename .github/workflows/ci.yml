@@ -148,7 +148,7 @@ jobs:
         shell: bash
         run: |
           ccache -z
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --config Release --parallel
           ccache -s -v
 
@@ -156,7 +156,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON
           cmake --build build --config Release --parallel
 
       - name: Run C++ unit and API tests with CTest

@@ -52,9 +52,14 @@ openlbm info -T 7 -L 5
 
 # 3. Run the full test suite
 python -m pytest tests/
+
+# 4. Run the standalone C++ library and CTest suite with warnings as errors (matches cpp-tests CI)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-Standalone CMake (`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --parallel`) or `make` (Linux) builds remain optional for C++-only iteration.
+`OPENLBM_WERROR` defaults to `OFF` for downstream source and `sdist` builds; `make` (Linux) also remains optional for C++-only iteration.
 
 To verify sdist and wheel packaging locally:
 
