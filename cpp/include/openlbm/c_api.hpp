@@ -547,6 +547,8 @@ OPENLBM_API int openlbm_vordiv_to_uv(
  * Layout of state_spec: [vor (nlev*nmodes), div (nlev*nmodes), T (nlev*nmodes), pi (nmodes)].
  * Any input pointer may be NULL (treated as zero).
  * If ps_is_pa != 0, ps_or_pi [Pa or Pa/s] is divided by basic-state ps_bar to form pi = ps'/ps_bar.
+ * The global means of vor and div are set to zero, as for every wind field on the sphere. This
+ * also applies to the forcing of all openlbm_*_grid*() solvers and integrators.
  */
 OPENLBM_API int openlbm_state_grid_to_spec(
     const OpenLBMHandle* handle,

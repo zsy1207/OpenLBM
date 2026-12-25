@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import time
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -3329,3 +3330,43 @@ def test_unscaled_norm_converges_at_tolerance_near_rounding_level(seed: int) -> 
             )
             assert info.pinned_converged and info.pinned_rel_residual <= tol
             assert info.iterations < 100
+
+
+@pytest.mark.parametrize("basic_state", ["rest", "zonal", "3d"])
+def test_global_mean_of_vorticity_and_divergence_forcing_is_removed(basic_state: str) -> None:
+    """A uniform part of the vor/div forcing has no wind and must not change the response."""
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        if basic_state == "zonal":
+            model.set_basic_state(**make_zonal_basic_state(model.lat, model.lon, model.sigma))
+        elif basic_state == "3d":
+            model.set_basic_state(**make_3d_basic_state(model.lat, model.lon, model.sigma))
+        f_spec = np.zeros(model.state_size // (3 * model.nlev + 1))
+        f_spec[[2, 5, 25, 40]] = 1e-10
+        pattern = np.broadcast_to(
+            model.spec_to_grid_2d(f_spec), (model.nlev, model.nlat, model.nlon)
+        ).copy()
+        for name in ("forcing_vor", "forcing_div"):
+            for run in (
+                lambda **f: model.solve_steady(tol=1e-11, **f),
+                lambda **f: model.integrate(dt=1200.0, nsteps=6, **f),
+            ):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    expected = run(**{name: pattern})
+                with pytest.warns(UserWarning, match=f"{name} has a non-zero global mean"):
+                    actual = run(**{name: pattern + 3e-10})
+                for var in ("u", "v", "T", "ps"):
+                    scale = np.abs(expected[var]).max()
+                    np.testing.assert_allclose(actual[var], expected[var], rtol=0, atol=1e-8 * scale)
+        noise = pattern.copy()
+        noise[2] = 1e-25  # one level at rounding level is no reason for a warning
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            model.state_grid_to_spec(vor=noise)
+        with pytest.warns(UserWarning, match="div has a non-zero global mean"):
+            np.testing.assert_allclose(
+                model.state_grid_to_spec(div=pattern + 3e-10),
+                model.state_grid_to_spec(div=pattern),
+                rtol=0,
+                atol=1e-22,
+            )

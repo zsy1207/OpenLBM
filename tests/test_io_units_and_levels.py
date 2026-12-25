@@ -715,3 +715,89 @@ def test_allow_empty_ignores_unrelated_variables_on_other_levels(
         return
     forcing = model.read_forcing(path, allow_empty=True)
     assert all(value is None for value in forcing.values())
+
+
+@pytest.mark.grib
+def test_local_grib_parameters_of_other_centres_are_not_forcing(
+    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
+) -> None:
+    """NCEP uses 0/3/192, the number of forcing_ps in OpenLBM files, for sea-level pressure."""
+    ec = pytest.importorskip("eccodes")
+    own = tmp_path / "own.grib2"
+    fields = {"forcing_ps": 1e-3 * state["ps"] / 1e5, "forcing_T": 1e-5 * state["T"] / 300.0}
+    write_grib(own, fields, sigma=model.sigma, lat=model.lat, lon=model.lon)
+    assert set(read_grib(own)["fields"]) == set(fields)
+
+    other = tmp_path / "ncep.grib2"
+    with open(own, "rb") as fin, open(other, "wb") as fout:
+        while (h := ec.codes_grib_new_from_file(fin)) is not None:
+            ec.codes_set_long(h, "centre", 7)
+            fout.write(ec.codes_get_message(h))
+            ec.codes_release(h)
+    assert set(read_grib(other)["fields"]) == {"var_0_3_192", "var_0_0_192"}
+    with pytest.raises(ValueError, match="No recognized forcing"):
+        model.read_forcing(other)
+
+
+@pytest.mark.grib
+@pytest.mark.parametrize("key", ["dataDate", "step"])
+def test_grib_with_several_times_is_refused(
+    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray], key: str
+) -> None:
+    """Messages of a second time used to replace those of the first one silently."""
+    ec = pytest.importorskip("eccodes")
+    value = {"dataDate": 20200102, "step": 6}[key]
+
+    def add(path: Path, source: dict[str, np.ndarray]) -> None:
+        extra = tmp_path / "extra.grib2"
+        write_grib(extra, source, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        with open(extra, "rb") as fin, open(path, "ab") as fout:
+            while (h := ec.codes_grib_new_from_file(fin)) is not None:
+                ec.codes_set_long(h, key, value)
+                fout.write(ec.codes_get_message(h))
+                ec.codes_release(h)
+
+    path = tmp_path / "a.grib2"
+    for fields, name in ((state, "u"), (state, "ps"), ({"forcing_T": 1e-7 * state["T"]}, "forcing_T")):
+        write_grib(path, fields, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        add(path, {name: fields[name]})  # an exact copy does no harm
+        assert set(read_grib(path)["fields"]) == set(fields)
+        add(path, {name: 1.01 * fields[name]})
+        with pytest.raises(ValueError, match=f"several different messages for field '{name}'"):
+            read_grib(path)
+
+
+@pytest.mark.grib
+def test_repeated_auxiliary_grib_field_does_not_block_loading(
+    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
+) -> None:
+    """Two different 2 m temperatures next to T on sigma levels are not used and do not matter."""
+    paths = [
+        _write_with_extra_levels(
+            tmp_path / f"{i}.grib2", model, {**state, "ps": state["ps"] + i}, (0, 0, 0), 103, [(0, 2)]
+        )
+        for i in range(2)
+    ]
+    ec = pytest.importorskip("eccodes")
+    path = tmp_path / "both.grib2"
+    with open(paths[1], "rb") as fin:
+        messages = []
+        while (h := ec.codes_grib_new_from_file(fin)) is not None:
+            messages.append(ec.codes_get_message(h))
+            ec.codes_release(h)
+    assert messages[-1] not in paths[0].read_bytes()
+    path.write_bytes(paths[0].read_bytes() + messages[-1])
+    np.testing.assert_allclose(read_grib(path)["fields"]["T"], state["T"], rtol=1e-6)
+
+
+def test_time_dimension_is_not_called_a_vertical_coordinate(
+    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
+) -> None:
+    import netCDF4
+
+    path = _write_nc(tmp_path / "bs.nc", model, {"u": (state["u"], {"units": "m s-1"})})
+    with netCDF4.Dataset(str(path), "a") as ds:
+        ds.createDimension("time", 2)
+        ds.createVariable("ps", "f8", ("time", "lat", "lon"))[:] = state["ps"]
+    with pytest.raises(ValueError, match="for field 'ps' is time .*select one entry"):
+        DryLBM.from_netcdf(path, truncation=5)
