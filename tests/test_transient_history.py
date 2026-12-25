@@ -802,3 +802,244 @@ def test_read_state_handles_generalized_time_dim_and_rejects_multi_time_as_verti
 
         with pytest.raises(ValueError, match="multi-timestep leading time dimension"):
             model.read_state(bad_nc)
+
+
+def test_read_state_equivalent_separate_lev_alt_multi_time_and_singleton(
+    tmp_path: Path,
+) -> None:
+    """Equivalent separate lev_alt coordinate works for both singleton and multi-time 4D fields."""
+    nc4 = pytest.importorskip("netCDF4")
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        pert = model.integrate(forcing_T=_make_forcing(model), dt=1800.0, nsteps=2)
+
+        def _write_lev_alt_file(
+            path: Path,
+            ntime: int,
+            lev_alt_vals: np.ndarray,
+            lev_alt_units: str = "1",
+        ) -> None:
+            with nc4.Dataset(str(path), "w", format="NETCDF4") as ds:
+                ds.createDimension("time", ntime)
+                ds.createDimension("sigma", model.nlev)
+                ds.createDimension("lev_alt", model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                tv_coord = ds.createVariable("time", "f8", ("time",))
+                tv_coord.units = "seconds since 2000-01-01 00:00:00"
+                tv_coord.calendar = "proleptic_gregorian"
+                tv_coord[:] = np.arange(ntime, dtype=np.float64) * 1800.0
+                sv = ds.createVariable("sigma", "f8", ("sigma",))
+                sv.units = "1"
+                sv[:] = model.sigma
+                lav = ds.createVariable("lev_alt", "f8", ("lev_alt",))
+                lav.units = lev_alt_units
+                lav[:] = lev_alt_vals
+                latv = ds.createVariable("lat", "f8", ("lat",))
+                latv[:] = model.lat
+                lonv = ds.createVariable("lon", "f8", ("lon",))
+                lonv[:] = model.lon
+                tvar = ds.createVariable("T", "f8", ("time", "lev_alt", "lat", "lon"))
+                psvar = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+                for t in range(ntime):
+                    tvar[t] = (t + 1) * pert["T"]
+                    psvar[t] = (t + 1) * pert["ps"]
+
+        # 1. Singleton time with equivalent lev_alt
+        singleton_nc = tmp_path / "singleton_lev_alt.nc"
+        _write_lev_alt_file(singleton_nc, ntime=1, lev_alt_vals=model.sigma)
+        loaded_single = model.read_state(singleton_nc, time_index=-1)
+        np.testing.assert_allclose(loaded_single["T"], pert["T"])
+        np.testing.assert_allclose(loaded_single["ps"], pert["ps"])
+
+        # 2. Multi-time trajectory with equivalent lev_alt must also be accepted
+        multi_nc = tmp_path / "multi_lev_alt.nc"
+        _write_lev_alt_file(multi_nc, ntime=2, lev_alt_vals=model.sigma)
+        loaded_multi = model.read_state(multi_nc, time_index=-1)
+        np.testing.assert_allclose(loaded_multi["T"], 2.0 * pert["T"])
+        np.testing.assert_allclose(loaded_multi["ps"], 2.0 * pert["ps"])
+
+        # 3. Multi-time trajectory with non-equivalent numeric levels must be rejected
+        diff_levels_nc = tmp_path / "multi_lev_alt_diff_vals.nc"
+        _write_lev_alt_file(
+            diff_levels_nc,
+            ntime=2,
+            lev_alt_vals=model.sigma * 0.5,
+        )
+        with pytest.raises(ValueError, match="lev_alt"):
+            model.read_state(diff_levels_nc, time_index=-1)
+
+        # 4. Multi-time trajectory with non-sigma units on lev_alt must be rejected
+        diff_units_nc = tmp_path / "multi_lev_alt_pressure_units.nc"
+        _write_lev_alt_file(
+            diff_units_nc,
+            ntime=2,
+            lev_alt_vals=model.sigma,
+            lev_alt_units="hPa",
+        )
+        with pytest.raises(ValueError, match=r"isobaric|sigma"):
+            model.read_state(diff_units_nc, time_index=-1)
+
+
+def test_read_state_and_loaders_require_coherent_time_axes(tmp_path: Path) -> None:
+    """Mixed time axes must have provably equivalent coordinates before selecting or discarding."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        pert = model.integrate(forcing_T=_make_forcing(model), dt=1800.0, nsteps=2)
+
+        def _write_mixed_time_nc(
+            path: Path,
+            t1_vals: np.ndarray | None,
+            t2_vals: np.ndarray | None,
+            *,
+            t1_len: int | None = None,
+            t2_len: int | None = None,
+            t1_attrs: dict[str, str] | None = None,
+            t2_attrs: dict[str, str] | None = None,
+            t2_name: str = "valid_time",
+            include_unrelated_aux: bool = False,
+        ) -> None:
+            n1 = len(t1_vals) if t1_vals is not None else int(t1_len or 2)
+            n2 = len(t2_vals) if t2_vals is not None else int(t2_len or 2)
+            with nc4.Dataset(str(path), "w", format="NETCDF4") as ds:
+                ds.createDimension("time", n1)
+                ds.createDimension(t2_name, n2)
+                ds.createDimension("sigma", model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                if t1_vals is not None:
+                    v1 = ds.createVariable("time", "f8", ("time",))
+                    for k, v in (t1_attrs or {}).items():
+                        setattr(v1, k, v)
+                    v1[:] = t1_vals
+                if t2_vals is not None:
+                    v2 = ds.createVariable(t2_name, "f8", (t2_name,))
+                    for k, v in (t2_attrs or {}).items():
+                        setattr(v2, k, v)
+                    v2[:] = t2_vals
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                tvar = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+                for t in range(n1):
+                    tvar[t] = (t + 1) * pert["T"]
+                ps_tdim = "time" if include_unrelated_aux else t2_name
+                ps_n = n1 if include_unrelated_aux else n2
+                psvar = ds.createVariable("ps", "f8", (ps_tdim, "lat", "lon"))
+                for t in range(ps_n):
+                    psvar[t] = (t + 1) * pert["ps"]
+                if include_unrelated_aux:
+                    aux = ds.createVariable("unrelated_diag", "f8", (t2_name, "lat", "lon"))
+                    for t in range(n2):
+                        aux[t] = pert["ps"]
+
+        cf_ref = {
+            "units": "seconds since 2000-01-01 00:00:00",
+            "calendar": "proleptic_gregorian",
+            "standard_name": "time",
+            "axis": "T",
+        }
+
+        # 1. Exact review case: T on time [0, 1800] vs ps on valid_time [86400, 88200]
+        days_apart_nc = tmp_path / "days_apart.nc"
+        _write_mixed_time_nc(
+            days_apart_nc,
+            np.array([0.0, 1800.0]),
+            np.array([86400.0, 88200.0]),
+            t1_attrs=cf_ref,
+            t2_attrs=cf_ref,
+        )
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(days_apart_nc, time_index=-1)
+
+        # 2. Singleton mixed time axes (days apart) must be rejected before discarding time axes
+        singleton_apart_nc = tmp_path / "singleton_days_apart.nc"
+        _write_mixed_time_nc(
+            singleton_apart_nc,
+            np.array([0.0]),
+            np.array([86400.0]),
+            t1_attrs=cf_ref,
+            t2_attrs=cf_ref,
+        )
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(singleton_apart_nc, time_index=-1)
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            DryLBM.from_netcdf(singleton_apart_nc, truncation=5)
+        with xr.open_dataset(singleton_apart_nc, decode_cf=True) as xr_decoded:
+            with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+                DryLBM.from_xarray(xr_decoded, truncation=5)
+        with xr.open_dataset(singleton_apart_nc, decode_cf=False) as xr_raw:
+            with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+                DryLBM.from_xarray(xr_raw, truncation=5)
+
+        # 3. Unproven equivalence: missing units on both time coordinates
+        unitless_nc = tmp_path / "unitless_mixed_time.nc"
+        _write_mixed_time_nc(
+            unitless_nc,
+            np.array([0.0, 1800.0]),
+            np.array([0.0, 1800.0]),
+            t1_attrs={"axis": "T"},
+            t2_attrs={"axis": "T"},
+        )
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(unitless_nc, time_index=-1)
+
+        # 4. Unproven equivalence: missing coordinate variables on both time dimensions
+        no_coords_nc = tmp_path / "no_coords_mixed_time.nc"
+        _write_mixed_time_nc(no_coords_nc, None, None, t1_len=2, t2_len=2)
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(no_coords_nc, time_index=-1)
+
+        # 5. Incompatible calendars on distinct time dimensions
+        bad_cal_nc = tmp_path / "bad_cal_mixed_time.nc"
+        _write_mixed_time_nc(
+            bad_cal_nc,
+            np.array([0.0, 1800.0]),
+            np.array([0.0, 1800.0]),
+            t1_attrs={**cf_ref, "calendar": "360_day"},
+            t2_attrs={**cf_ref, "calendar": "proleptic_gregorian"},
+        )
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(bad_cal_nc, time_index=-1)
+
+        # 6. Different time lengths (multi-time T vs singleton valid_time ps)
+        diff_len_nc = tmp_path / "diff_len_mixed_time.nc"
+        _write_mixed_time_nc(
+            diff_len_nc,
+            np.array([0.0, 1800.0]),
+            np.array([1800.0]),
+            t1_attrs=cf_ref,
+            t2_attrs=cf_ref,
+        )
+        with pytest.raises(ValueError, match="incoherent time dimensions"):
+            model.read_state(diff_len_nc, time_index=-1)
+
+        # 7. Provably equivalent CF time coordinates (seconds since vs hours since) are accepted
+        equiv_nc = tmp_path / "equiv_mixed_time.nc"
+        _write_mixed_time_nc(
+            equiv_nc,
+            np.array([0.0, 1800.0]),
+            np.array([0.0, 0.5]),
+            t1_attrs=cf_ref,
+            t2_attrs={**cf_ref, "units": "hours since 2000-01-01 00:00:00"},
+        )
+        loaded_equiv = model.read_state(equiv_nc, time_index=-1)
+        np.testing.assert_allclose(loaded_equiv["T"], 2.0 * pert["T"])
+        np.testing.assert_allclose(loaded_equiv["ps"], 2.0 * pert["ps"])
+
+        # 8. Unselected auxiliary variable on another time axis must not block valid selected fields
+        aux_nc = tmp_path / "unrelated_aux_time.nc"
+        _write_mixed_time_nc(
+            aux_nc,
+            np.array([0.0, 1800.0]),
+            np.array([86400.0, 88200.0]),
+            t1_attrs=cf_ref,
+            t2_attrs=cf_ref,
+            include_unrelated_aux=True,
+        )
+        with pytest.warns(UserWarning, match="Ignoring unrecognized state variable"):
+            loaded_aux = model.read_state(aux_nc, time_index=-1)
+        np.testing.assert_allclose(loaded_aux["T"], 2.0 * pert["T"])
+        np.testing.assert_allclose(loaded_aux["ps"], 2.0 * pert["ps"])

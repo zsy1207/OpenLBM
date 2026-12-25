@@ -41,6 +41,7 @@ from .io import (
     _is_time_dim,
     _unmask_float64,
     _validate_io_field_axes,
+    _validate_selected_time_axes,
     is_grib_path,
     read_grib,
     read_netcdf,
@@ -2893,6 +2894,11 @@ class DryLBM:
         attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
         orig_var_dims = data.get("var_dims") or {}
         time_dims = data.get("time_dims")
+
+        _validate_selected_time_axes(
+            data,
+            tuple(key for key in resolved.values() if key is not None),
+        )
 
         selected: dict[str, np.ndarray] = {}
         source_key_by_target: dict[str, str] = {}
