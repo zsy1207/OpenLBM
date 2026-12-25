@@ -1080,10 +1080,45 @@ _COORD_ALIASES: dict[str, tuple[str, ...]] = {
     "lon": ("lon", "longitude"),
 }
 
+_DEFAULT_TIME_DIMS: frozenset[str] = frozenset({"time", "valid_time"})
+
 _ALL_COORD_NAMES = {alias for aliases in _COORD_ALIASES.values() for alias in aliases} | {
     "sigma_half",
-    "time",
+    *_DEFAULT_TIME_DIMS,
 }
+
+
+def _is_time_coord_attrs(attrs: Mapping[str, Any] | None) -> bool:
+    """Return True if CF attributes identify a time coordinate variable."""
+    if not attrs:
+        return False
+    axis = (_decode_str_attr(attrs.get("axis")) or "").strip().upper()
+    std = (_decode_str_attr(attrs.get("standard_name")) or "").strip().lower()
+    return axis == "T" or std == "time"
+
+
+def _collect_time_dims(
+    variables: Mapping[str, Any],
+    get_attrs: Callable[[Any], Mapping[str, Any]],
+) -> set[str]:
+    """Collect dimension names representing a time axis from names and CF metadata."""
+    time_dims: set[str] = set(_DEFAULT_TIME_DIMS)
+    for name, var in variables.items():
+        dims = tuple(getattr(var, "dimensions", getattr(var, "dims", ())))
+        for dim in dims:
+            if dim in _DEFAULT_TIME_DIMS:
+                time_dims.add(dim)
+        if len(dims) == 1:
+            attrs = get_attrs(var)
+            if name in _DEFAULT_TIME_DIMS or _is_time_coord_attrs(attrs):
+                time_dims.add(dims[0])
+    return time_dims
+
+
+def _is_time_dim(dim: str, time_dims: Collection[str] | None = None) -> bool:
+    """Return True if ``dim`` is a recognized time dimension name."""
+    return dim in _DEFAULT_TIME_DIMS or (time_dims is not None and dim in time_dims)
+
 
 _PRESSURE_UNITS = frozenset(
     {
@@ -1294,6 +1329,28 @@ def _field_dims_and_attrs(name: str, ndim: int) -> tuple[tuple[str, ...], dict[s
     return dims, vattrs
 
 
+def _resolve_field_var_attrs(
+    name: str,
+    ndim: int,
+    var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    sanitize_nc: bool = False,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Return CF-1.8 dims and merged per-variable attributes for a 2D/3D field."""
+    dims, vattrs = _field_dims_and_attrs(name, ndim)
+    if var_attrs is not None and name in var_attrs:
+        given = var_attrs[name]
+        units = _decode_str_attr(given.get("units"))
+        if _contradicts_field(name, given) or (
+            units is not None and not _is_si_unit(units, vattrs.get("units", ""))
+        ):
+            vattrs = {}
+        for k in (*_CF_FIELD_ATTR_KEYS, "cell_methods", "units_metadata"):
+            if given.get(k) not in (None, ""):
+                vattrs[k] = _sanitize_nc_attr(given[k]) if sanitize_nc else given[k]
+    return dims, vattrs
+
+
 def _unmask_float64(raw: Any) -> np.ndarray:
     """Convert an array or masked array to float64, filling masked values with NaN."""
     if np.ma.isMaskedArray(raw):
@@ -1439,6 +1496,7 @@ def _io_coordinate_info(
                     break
     if "sigma_half" in variables:
         coord_attrs["sigma_half"] = get_attrs(variables["sigma_half"])
+    time_dims = _collect_time_dims(variables, get_attrs)
     return {
         "coord_dims": axes,
         "explicit_coord_dims": explicit_dims,
@@ -1446,14 +1504,20 @@ def _io_coordinate_info(
         "coord_attrs": coord_attrs,
         "grid_mapping_types": mappings,
         "physical_coords": physical,
+        "time_dims": time_dims,
     }
 
 
-def _io_field_dims(arr: np.ndarray, dims: Sequence[str]) -> tuple[str, ...]:
+def _io_field_dims(
+    arr: np.ndarray,
+    dims: Sequence[str],
+    *,
+    time_dims: Collection[str] | None = None,
+) -> tuple[str, ...]:
     dims = tuple(dims)
     return (
         dims[1:]
-        if arr.ndim in (3, 4) and dims and dims[0] == "time" and arr.shape[0] == 1
+        if arr.ndim in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and arr.shape[0] == 1
         else dims
     )
 
@@ -1560,9 +1624,14 @@ def _validate_io_field_axes(data: Mapping[str, Any], selected: Collection[str]) 
                 )
 
 
-def _squeeze_singleton_time(arr: np.ndarray, dims: Sequence[str]) -> np.ndarray:
-    """Squeeze a leading singleton ``time`` dimension from 3D/4D arrays."""
-    if arr.ndim in (3, 4) and dims and dims[0] == "time" and arr.shape[0] == 1:
+def _squeeze_singleton_time(
+    arr: np.ndarray,
+    dims: Sequence[str],
+    *,
+    time_dims: Collection[str] | None = None,
+) -> np.ndarray:
+    """Squeeze a leading singleton time dimension from 3D/4D arrays."""
+    if arr.ndim in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and arr.shape[0] == 1:
         arr = arr[0]
     return np.ascontiguousarray(arr)
 
@@ -1642,17 +1711,7 @@ def write_netcdf(
 
             for name, arr in fields.items():
                 a = _unmask_float64(arr)
-                dims, vattrs = _field_dims_and_attrs(name, a.ndim)
-                if var_attrs is not None and name in var_attrs:
-                    given = var_attrs[name]
-                    units = _decode_str_attr(given.get("units"))
-                    if _contradicts_field(name, given) or (
-                        units is not None and not _is_si_unit(units, vattrs.get("units", ""))
-                    ):
-                        vattrs = {}
-                    for k in (*_CF_FIELD_ATTR_KEYS, "cell_methods", "units_metadata"):
-                        if given.get(k) not in (None, ""):
-                            vattrs[k] = _sanitize_nc_attr(given[k])
+                dims, vattrs = _resolve_field_var_attrs(name, a.ndim, var_attrs, sanitize_nc=True)
                 var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
                 for attr_k, attr_v in vattrs.items():
                     setattr(var, attr_k, attr_v)
@@ -1731,17 +1790,24 @@ def read_netcdf(
                 sigma_coord_vtype = _detect_cf_vertical_coord_type(cattrs)
                 break
 
+        time_dims = coord_info["time_dims"]
         var_vertical_coord_types: dict[str, str] = {}
         three_d_var_names: list[str] = []
         for name, var in ds.variables.items():
             if name in _ALL_COORD_NAMES:
                 continue
+            v_attrs = {attr_name: var.getncattr(attr_name) for attr_name in var.ncattrs()}
+            if len(var.dimensions) == 1 and (
+                (name == var.dimensions[0] and _is_time_dim(name, time_dims))
+                or _is_time_coord_attrs(v_attrs)
+            ):
+                continue
             _check_var_budget(name, var)
             arr = _unmask_float64(var[:])
-            squeezed = _squeeze_singleton_time(arr, var.dimensions)
+            squeezed = _squeeze_singleton_time(arr, var.dimensions, time_dims=time_dims)
             fields[name] = squeezed
-            var_attrs[name] = {attr_name: var.getncattr(attr_name) for attr_name in var.ncattrs()}
-            var_dims[name] = _io_field_dims(arr, var.dimensions)
+            var_attrs[name] = v_attrs
+            var_dims[name] = _io_field_dims(arr, var.dimensions, time_dims=time_dims)
             if squeezed.ndim == 3:
                 three_d_var_names.append(name)
 
@@ -1823,31 +1889,55 @@ def to_xarray(
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
+    var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
 ):
-    """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``."""
+    """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``.
+
+    Parameters
+    ----------
+    fields : Mapping[str, np.ndarray]
+        Dictionary of 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
+    sigma : np.ndarray, optional
+        1D vertical sigma coordinates of shape ``(nlev,)``. Required for 3D fields.
+    sigma_half : np.ndarray, optional
+        1D vertical half-level sigma interfaces of shape ``(nlev + 1,)``.
+    lat : np.ndarray, optional
+        1D latitude coordinates in degrees of shape ``(nlat,)``.
+    lon : np.ndarray, optional
+        1D longitude coordinates in degrees of shape ``(nlon,)``.
+    attrs : Mapping[str, Any], optional
+        Global attributes to attach to the dataset.
+    var_attrs : Mapping[str, Mapping[str, Any]], optional
+        ``long_name``, ``standard_name`` and ``units`` per variable, as returned by
+        :func:`read_netcdf` or :func:`from_xarray`. The defaults of :data:`FIELD_META`
+        fill in what is missing, except for variables whose attributes given here
+        describe another quantity or unit. Values are not converted.
+    """
     if xr is None:
         raise ImportError("xarray is required for to_xarray()")
 
-    _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
+    nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
+    sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
+    sh_arr = _unmask_float64(sigma_half) if sigma_half is not None else None
 
     coords: dict[str, Any] = {}
     for cname, cvals in (
-        ("sigma", sigma),
-        ("sigma_half", sigma_half),
-        ("lat", lat),
-        ("lon", lon),
+        ("sigma", sig_arr),
+        ("sigma_half", sh_arr),
+        ("lat", lat_arr),
+        ("lon", lon_arr),
     ):
         if cvals is not None:
             coords[cname] = (
                 cname,
-                np.asarray(cvals, dtype=np.float64),
+                cvals,
                 dict(_COORD_META[cname]),
             )
 
     data_vars: dict[str, Any] = {}
     for name, arr in fields.items():
         a = _unmask_float64(arr)
-        dims, vattrs = _field_dims_and_attrs(name, a.ndim)
+        dims, vattrs = _resolve_field_var_attrs(name, a.ndim, var_attrs)
         data_vars[name] = (dims, a, vattrs)
 
     ds_attrs = {"Conventions": "CF-1.8", "source": "OpenLBM"}
@@ -1922,6 +2012,7 @@ def from_xarray(
 
     variables = getattr(ds, "variables", {**ds.coords, **ds.data_vars})
     coord_info = _io_coordinate_info(ds.coords, variables, lambda v: getattr(v, "attrs", {}))
+    time_dims = coord_info["time_dims"]
     alt_coords: dict[str, Any] = {}
     if "sigma" in coord_specs:
         _sig_name, sig_da = coord_specs["sigma"]
@@ -1932,7 +2023,7 @@ def from_xarray(
         for _, da in data_var_items:
             shape = tuple(da.shape)
             dims = tuple(getattr(da, "dims", ()))
-            if len(shape) in (3, 4) and dims and dims[0] == "time" and shape[0] == 1:
+            if len(shape) in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and shape[0] == 1:
                 shape, dims = shape[1:], dims[1:]
             if len(shape) != 3 or len(dims) != 3:
                 continue
@@ -2001,10 +2092,10 @@ def from_xarray(
     for name, da in data_var_items:
         arr = _unmask_float64(da.values)
         da_dims = getattr(da, "dims", ())
-        squeezed = _squeeze_singleton_time(arr, da_dims)
+        squeezed = _squeeze_singleton_time(arr, da_dims, time_dims=time_dims)
         fields[name] = squeezed
         var_attrs[name] = dict(getattr(da, "attrs", {}))
-        var_dims[name] = _io_field_dims(arr, da_dims)
+        var_dims[name] = _io_field_dims(arr, da_dims, time_dims=time_dims)
         if _has_undecoded_cf_attrs(var_attrs[name]):
             packed_fields.add(name)
         refs = _decode_str_attr(var_attrs[name].get("coordinates")) or _decode_str_attr(

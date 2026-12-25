@@ -848,3 +848,133 @@ def test_time_dimension_is_not_called_a_vertical_coordinate(
         ds.createVariable("ps", "f8", ("time", "lat", "lon"))[:] = state["ps"]
     with pytest.raises(ValueError, match="for field 'ps' is time .*select one entry"):
         DryLBM.from_netcdf(path, truncation=5)
+
+
+@pytest.mark.parametrize(
+    ("time_dim", "time_attrs"),
+    [
+        ("time", {}),
+        ("valid_time", {}),
+        ("t", {"axis": "T"}),
+        ("forecast_time", {"standard_name": "time"}),
+    ],
+)
+def test_multi_timestep_4d_raises_actionable_error_netcdf_and_xarray(
+    tmp_path: Path,
+    model: DryLBM,
+    state: dict[str, np.ndarray],
+    time_dim: str,
+    time_attrs: dict[str, str],
+) -> None:
+    import netCDF4
+
+    xr = pytest.importorskip("xarray")
+
+    u4d = np.stack([state["u"], state["u"]], axis=0)
+    q4d = np.stack([state["T"] * 1e-6, state["T"] * 2e-6], axis=0)
+
+    # 1. NetCDF basic state & forcing
+    nc_bs = tmp_path / f"multi4d_bs_{time_dim}.nc"
+    with netCDF4.Dataset(str(nc_bs), "w", format="NETCDF4") as ds:
+        ds.createDimension(time_dim, 2)
+        ds.createDimension("sigma", model.nlev)
+        ds.createDimension("lat", model.nlat)
+        ds.createDimension("lon", model.nlon)
+        vt = ds.createVariable(time_dim, "f8", (time_dim,))
+        for k, v in time_attrs.items():
+            setattr(vt, k, v)
+        vt[:] = [0.0, 1.0]
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+        vu = ds.createVariable("u", "f8", (time_dim, "sigma", "lat", "lon"))
+        vu.units = "m s-1"
+        vu[:] = u4d
+
+    expected_re = (
+        rf"multi-timestep leading time dimension '{time_dim}' of length 2.*isel\({time_dim}=0\)"
+    )
+    with pytest.raises(ValueError, match=expected_re):
+        DryLBM.from_netcdf(nc_bs, truncation=5)
+
+    nc_f = tmp_path / f"multi4d_f_{time_dim}.nc"
+    with netCDF4.Dataset(str(nc_f), "w", format="NETCDF4") as ds:
+        ds.createDimension(time_dim, 2)
+        ds.createDimension("sigma", model.nlev)
+        ds.createDimension("lat", model.nlat)
+        ds.createDimension("lon", model.nlon)
+        vt = ds.createVariable(time_dim, "f8", (time_dim,))
+        for k, v in time_attrs.items():
+            setattr(vt, k, v)
+        vt[:] = [0.0, 1.0]
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+        vq = ds.createVariable("forcing_T", "f8", (time_dim, "sigma", "lat", "lon"))
+        vq.units = "K s-1"
+        vq[:] = q4d
+
+    with pytest.raises(ValueError, match=expected_re):
+        model.read_forcing(nc_f)
+
+    # 2. xarray basic state & forcing
+    ds_bs_xr = xr.Dataset(
+        data_vars={"u": ((time_dim, "sigma", "lat", "lon"), u4d, {"units": "m s-1"})},
+        coords={
+            time_dim: (time_dim, np.array([0.0, 1.0]), dict(time_attrs)),
+            "sigma": ("sigma", model.sigma),
+            "lat": ("lat", model.lat),
+            "lon": ("lon", model.lon),
+        },
+    )
+    with pytest.raises(ValueError, match=expected_re):
+        DryLBM.from_xarray(ds_bs_xr, truncation=5)
+
+    ds_f_xr = xr.Dataset(
+        data_vars={"forcing_T": ((time_dim, "sigma", "lat", "lon"), q4d, {"units": "K s-1"})},
+        coords={
+            time_dim: (time_dim, np.array([0.0, 1.0]), dict(time_attrs)),
+            "sigma": ("sigma", model.sigma),
+            "lat": ("lat", model.lat),
+            "lon": ("lon", model.lon),
+        },
+    )
+    with pytest.raises(ValueError, match=expected_re):
+        model.read_forcing_xarray(ds_f_xr)
+
+
+def test_from_xarray_4d_time_error_is_lazy(model: DryLBM) -> None:
+    """DryLBM.from_xarray rejects multi-timestep 4D arrays from metadata without touching .values."""
+
+    class _ExplodingArray:
+        def __init__(self, shape: tuple[int, ...], dims: tuple[str, ...], attrs: dict[str, str]):
+            self.shape = shape
+            self.dims = dims
+            self.attrs = attrs
+
+        @property
+        def values(self) -> np.ndarray:
+            raise AssertionError("Lazy DataArray.values should not be accessed")
+
+    class _LazyDataset:
+        def __init__(self) -> None:
+            self.coords = {
+                "valid_time": _ExplodingArray((3,), ("valid_time",), {}),
+                "sigma": _ExplodingArray((model.nlev,), ("sigma",), {}),
+                "lat": _ExplodingArray((model.nlat,), ("lat",), {}),
+                "lon": _ExplodingArray((model.nlon,), ("lon",), {}),
+            }
+            self.data_vars = {
+                "u": _ExplodingArray(
+                    (3, model.nlev, model.nlat, model.nlon),
+                    ("valid_time", "sigma", "lat", "lon"),
+                    {"units": "m s-1"},
+                )
+            }
+            self.attrs: dict[str, object] = {}
+
+    with pytest.raises(
+        ValueError,
+        match=r"multi-timestep leading time dimension 'valid_time' of length 3.*isel\(valid_time=0\)",
+    ):
+        DryLBM.from_xarray(_LazyDataset(), truncation=5)
