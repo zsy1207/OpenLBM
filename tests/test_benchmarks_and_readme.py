@@ -245,6 +245,9 @@ def test_readme_python_and_cli_snippets_run() -> None:
             assert proc.returncode == 0, (
                 f"README Python snippet #{idx + 1} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
+            assert "Input metadata is missing" not in proc.stderr, (
+                f"README Python snippet #{idx + 1} emitted unexpected legacy fallback warning:\n{proc.stderr}"
+            )
 
         # Also test the README CLI commands end-to-end
         proc_info = subprocess.run(
@@ -332,6 +335,9 @@ def test_readme_grib2_snippets_and_cli_convert_run() -> None:
             )
             assert proc.returncode == 0, (
                 f"README Python snippet #{idx + 1} (with GRIB2) failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+            assert "Input metadata is missing" not in proc.stderr, (
+                f"README Python snippet #{idx + 1} (with GRIB2) emitted unexpected legacy fallback warning:\n{proc.stderr}"
             )
 
         resp_nc = Path(tmpdir) / "openlbm_response.nc"

@@ -17,7 +17,11 @@ from openlbm.io import write_netcdf
 write_netcdf(
     "basic.nc", {"u": u_native, "v": v_native, "T": T_native, "ps": ps_native},
     sigma=sigma_full, sigma_half=sigma_interfaces, lat=lat_gaussian, lon=lon_east,
-    attrs={"vertical_coord_type": "sigma", "vertical_scheme": "simmons_burridge"},
+    attrs={
+        "vertical_coord_type": "sigma",
+        "vertical_scheme": "simmons_burridge",
+        "hdiff_momentum_mode": "shifted",
+    },
 )
 ~~~
 

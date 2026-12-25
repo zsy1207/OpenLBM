@@ -2770,6 +2770,171 @@ def test_legacy_v01_netcdf_and_xarray_without_scheme_default_to_legacy(tmp_io_di
             assert np.linalg.norm(L_xr - L_ref) / np.linalg.norm(L_ref) < 1e-13
 
 
+def test_legacy_fallback_warnings_on_untagged_io_and_suppression(tmp_io_dir: Path) -> None:
+    """Untagged NetCDF/xarray/GRIB2 imports warn once on legacy fallback; explicit overrides or full attrs stay silent."""
+    import warnings
+
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+
+    with DryLBM(truncation=3, nlev=5) as model:
+        bs = model.get_basic_state()
+        untagged_nc = tmp_io_dir / "untagged_bs.nc"
+        write_netcdf(
+            untagged_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"truncation": 3, "nlev": 5},
+        )
+        tagged_nc = tmp_io_dir / "tagged_bs.nc"
+        model.to_netcdf(tagged_nc)
+
+        reanalysis_nc = tmp_io_dir / "reanalysis_bs.nc"
+        write_netcdf(
+            reanalysis_nc,
+            bs,
+            sigma=model.sigma,
+            sigma_half=model.sigma_half,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={
+                "vertical_coord_type": "sigma",
+                "vertical_scheme": "simmons_burridge",
+                "hdiff_momentum_mode": "shifted",
+            },
+        )
+
+        only_vscheme_nc = tmp_io_dir / "only_vscheme_bs.nc"
+        write_netcdf(
+            only_vscheme_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"vertical_scheme": "simmons_burridge"},
+        )
+
+        only_hdiff_nc = tmp_io_dir / "only_hdiff_bs.nc"
+        write_netcdf(
+            only_hdiff_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"hdiff_momentum_mode": "shifted"},
+        )
+
+        untagged_ds = to_xarray(
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"truncation": 3, "nlev": 5},
+        )
+        tagged_ds = model.to_xarray(bs)
+
+        untagged_grib = tmp_io_dir / "untagged_bs.grib2"
+        write_grib(untagged_grib, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    # 1. Untagged NetCDF emits one consolidated UserWarning pointing to caller
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(untagged_nc, truncation=3) as m_nc:
+            assert m_nc.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+            assert m_nc.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+    fallback_warns = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(fallback_warns) == 1
+    msg = str(fallback_warns[0].message)
+    assert "vertical_scheme" in msg
+    assert "hdiff_momentum_mode" in msg
+    assert "VerticalScheme.LEGACY_MIDPOINT" in msg
+    assert "HdiffMomentumMode.LEGACY" in msg
+    assert "vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE" in msg
+    assert "hdiff_momentum_mode=HdiffMomentumMode.SHIFTED" in msg
+    assert Path(fallback_warns[0].filename).resolve() == Path(__file__).resolve()
+
+    # 2. Untagged xarray emits one consolidated UserWarning pointing to caller
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_xarray(untagged_ds, truncation=3) as m_xr:
+            assert m_xr.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+            assert m_xr.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+    fallback_warns = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(fallback_warns) == 1
+    assert "VerticalScheme.LEGACY_MIDPOINT" in str(fallback_warns[0].message)
+    assert "HdiffMomentumMode.LEGACY" in str(fallback_warns[0].message)
+    assert Path(fallback_warns[0].filename).resolve() == Path(__file__).resolve()
+
+    # 3. GRIB2 without explicit overrides emits one consolidated UserWarning pointing to caller
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_grib(untagged_grib, truncation=3) as m_grb:
+            assert m_grb.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+            assert m_grb.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+    fallback_warns = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(fallback_warns) == 1
+    assert "VerticalScheme.LEGACY_MIDPOINT" in str(fallback_warns[0].message)
+    assert "HdiffMomentumMode.LEGACY" in str(fallback_warns[0].message)
+    assert Path(fallback_warns[0].filename).resolve() == Path(__file__).resolve()
+
+    # 4. Partial metadata warns only about the missing attribute
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(only_vscheme_nc, truncation=3) as m_part1:
+            assert m_part1.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_part1.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+    assert len(caught) == 1
+    assert "hdiff_momentum_mode" in str(caught[0].message)
+    assert "vertical_scheme=" not in str(caught[0].message)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(only_hdiff_nc, truncation=3) as m_part2:
+            assert m_part2.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+            assert m_part2.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+    assert len(caught) == 1
+    assert "vertical_scheme" in str(caught[0].message)
+    assert "hdiff_momentum_mode=" not in str(caught[0].message)
+
+    # 5. Explicit kwargs or full metadata (to_netcdf / to_xarray / reanalysis attrs) emit NO warning
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with DryLBM.from_netcdf(tagged_nc, truncation=3) as m_tagged:
+            assert m_tagged.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_tagged.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_netcdf(reanalysis_nc, truncation=3) as m_rean:
+            assert m_rean.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_rean.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_xarray(tagged_ds, truncation=3) as m_xr_tagged:
+            assert m_xr_tagged.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_xr_tagged.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_netcdf(
+            untagged_nc,
+            truncation=3,
+            vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        ) as m_nc_exp:
+            assert m_nc_exp.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_nc_exp.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_xarray(
+            untagged_ds,
+            truncation=3,
+            vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        ) as m_xr_exp:
+            assert m_xr_exp.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_xr_exp.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_grib(
+            untagged_grib,
+            truncation=3,
+            vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        ) as m_grb_exp:
+            assert m_grb_exp.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_grb_exp.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+
+
 def test_custom_legacy_grib2_export_warns_and_supports_explicit_import(tmp_io_dir: Path) -> None:
     """Custom sigma_half GRIB2 export warns; standard legacy midpoint + legacy hdiff export does not warn."""
     import warnings
