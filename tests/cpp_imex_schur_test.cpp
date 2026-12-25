@@ -839,6 +839,92 @@ void verify_concurrent_host_calls() {
     }
 }
 
+void verify_multithread_and_edge_parity(VerticalScheme scheme, const std::string& label) {
+    // T42L20 guarantees N = 112789 >= 4096 (activates OpenMP in integrate_time_ex)
+    // and 2*T + 1 = 85 > kImexBatchTile = 64 (exercises multi-tile pair gather/scatter).
+    Config cfg = Config::make_default(42, 20);
+    Grid grid =
+        Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(), cfg.radius,
+                     cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref, nullptr, scheme);
+    SpectralTransform spec(grid);
+    BasicState bs = make_3d_basic_state(grid);
+
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs);
+
+    const std::size_t N = static_cast<std::size_t>(grid.state_size);
+    const double dt = 1800.0;
+    const double half_dt = 0.5 * dt;
+    const std::vector<double> rhs = make_synthetic_state(grid, 1.0, 0.013);
+    const std::vector<double> x0 = make_synthetic_state(grid, 0.5, 0.017);
+    const std::vector<double> f = make_synthetic_state(grid, 1e-4, 0.011);
+
+    // Direct residual & in-place aliasing check on multi-tile T42L20 grid
+    verify_solve_imex_residual(grid, op, half_dt, rhs, label);
+
+    // Unforced (f_spec == nullptr) and zero-initial-condition (x0_spec == nullptr)
+    // trajectory checks against reference_integrate_semi_implicit
+    {
+        std::vector<double> x_unforced(N, 0.0), x_unforced_ref;
+        OpenLBMSolveInfo info{};
+        integrate_time(grid, op, x0.data(), nullptr, dt, 5, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                       x_unforced.data(), &info);
+        reference_integrate_semi_implicit(grid, op, x0.data(), nullptr, dt, 5, x_unforced_ref);
+        CHECK(l2_rel_err(x_unforced, x_unforced_ref) < 1e-12);
+        CHECK(info.converged == 1);
+        CHECK(info.iterations == 5);
+        CHECK(info.matvecs == 11);
+    }
+    {
+        std::vector<double> x_zero(N, 1.0);
+        OpenLBMSolveInfo info{};
+        integrate_time(grid, op, nullptr, nullptr, dt, 3, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                       x_zero.data(), &info);
+        CHECK(l2_norm(x_zero) == 0.0);
+        CHECK(info.converged == 1);
+    }
+
+#ifdef _OPENMP
+    const int orig_threads = omp_get_max_threads();
+    auto run_with_threads = [&](int nt, std::vector<double>& sol_oop, std::vector<double>& sol_ip,
+                                std::vector<double>& traj_forced,
+                                std::vector<double>& traj_unforced,
+                                std::vector<double>& traj_null_x0) {
+        omp_set_num_threads(nt);
+        sol_oop.assign(N, 0.0);
+        op.solve_imex_step(half_dt, rhs.data(), sol_oop.data());
+
+        sol_ip = rhs;
+        op.solve_imex_step(half_dt, sol_ip.data(), sol_ip.data());
+
+        traj_forced.assign(N, 0.0);
+        integrate_time(grid, op, x0.data(), f.data(), dt, 5, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                       traj_forced.data(), nullptr);
+
+        traj_unforced.assign(N, 0.0);
+        integrate_time(grid, op, x0.data(), nullptr, dt, 5, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                       traj_unforced.data(), nullptr);
+
+        traj_null_x0.assign(N, 0.0);
+        integrate_time(grid, op, nullptr, f.data(), dt, 5, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                       traj_null_x0.data(), nullptr);
+    };
+
+    std::vector<double> sol_oop_1, sol_ip_1, traj_forced_1, traj_unforced_1, traj_null_x0_1;
+    std::vector<double> sol_oop_4, sol_ip_4, traj_forced_4, traj_unforced_4, traj_null_x0_4;
+    run_with_threads(1, sol_oop_1, sol_ip_1, traj_forced_1, traj_unforced_1, traj_null_x0_1);
+    run_with_threads(4, sol_oop_4, sol_ip_4, traj_forced_4, traj_unforced_4, traj_null_x0_4);
+    omp_set_num_threads(orig_threads);
+
+    CHECK(l2_rel_err(sol_oop_4, sol_oop_1) < 1e-14);
+    CHECK(l2_rel_err(sol_ip_4, sol_oop_1) < 1e-14);
+    CHECK(l2_rel_err(sol_ip_4, sol_ip_1) < 1e-14);
+    CHECK(l2_rel_err(traj_forced_4, traj_forced_1) < 1e-13);
+    CHECK(l2_rel_err(traj_unforced_4, traj_unforced_1) < 1e-13);
+    CHECK(l2_rel_err(traj_null_x0_4, traj_null_x0_1) < 1e-13);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -856,6 +942,11 @@ int main() {
     // pressure/thermal coefficients, including on an arbitrary full grid.
     verify_case(7, 5, false, false, true, "AS-T7L5-rest", VerticalScheme::ArakawaSuarez);
     verify_case(7, 5, true, false, true, "AS-T7L5-3d", VerticalScheme::ArakawaSuarez);
+
+    // Multi-thread parity (1 vs 4 threads), multi-tile ArakawaSuarez,
+    // f_spec == nullptr, x0_spec == nullptr, and in-place aliasing
+    verify_multithread_and_edge_parity(VerticalScheme::SimmonsBurridge, "SB-T42L20-mt");
+    verify_multithread_and_edge_parity(VerticalScheme::ArakawaSuarez, "AS-T42L20-mt");
 
     // Memory footprint, alpha invalidation, and OpenMP thread resizing
     verify_memory_and_dynamic_resizing();

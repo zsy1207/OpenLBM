@@ -1901,21 +1901,64 @@ def test_drylbm_roundtrip_grib_omitted_lat_preserves_hemispheres(tmp_io_dir: Pat
             assert loaded_peak_lat == pytest.approx(ref_peak_lat)
 
 
-def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
-    """Verify to_xarray omits None coords and attaches CF-1.8 metadata when provided."""
+def test_to_xarray_omits_none_coords_and_preserves_cf_attrs(tmp_io_dir: Path) -> None:
+    """Verify to_xarray enforces 3D sigma, populates default 2D coords, and preserves var_attrs/attrs."""
     fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=6, nlon=12)
 
-    ds_no_coords = to_xarray(fields)
-    assert "sigma" not in ds_no_coords.coords
-    assert "lat" not in ds_no_coords.coords
-    assert "lon" not in ds_no_coords.coords
-    assert ds_no_coords["u"].attrs["standard_name"] == FIELD_META["u"]["standard_name"]
-    assert ds_no_coords["ps"].attrs["units"] == FIELD_META["ps"]["units"]
+    # 3D fields require explicit sigma, matching write_netcdf
+    with pytest.raises(ValueError, match="3D fields need their sigma levels"):
+        to_xarray(fields)
 
-    ds_with_coords = to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+    # 2D fields without lat/lon receive the same default Gaussian lat and uniform lon as write_netcdf
+    ds_2d_default = to_xarray({"ps": fields["ps"]})
+    nc_2d_default = tmp_io_dir / "to_xarray_default_2d.nc"
+    write_netcdf(nc_2d_default, {"ps": fields["ps"]})
+    nc_2d_data = read_netcdf(nc_2d_default)
+    assert "sigma" not in ds_2d_default.coords
+    assert "lat" in ds_2d_default.coords
+    assert "lon" in ds_2d_default.coords
+    mu, _ = np.polynomial.legendre.leggauss(6)
+    expected_lat_sn = np.rad2deg(np.arcsin(mu))
+    np.testing.assert_allclose(ds_2d_default.coords["lat"].values, nc_2d_data["lat"])
+    np.testing.assert_allclose(np.sort(ds_2d_default.coords["lat"].values), expected_lat_sn)
+    np.testing.assert_allclose(
+        ds_2d_default.coords["lon"].values, np.linspace(0.0, 360.0 * (1.0 - 1.0 / 12), 12)
+    )
+    assert ds_2d_default.coords["lat"].attrs["axis"] == "Y"
+    assert ds_2d_default.coords["lon"].attrs["axis"] == "X"
+    assert ds_2d_default["ps"].attrs["units"] == FIELD_META["ps"]["units"]
+
+    # Compatible and incompatible var_attrs match write_netcdf behavior
+    ds_with_coords = to_xarray(
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        var_attrs={
+            "u": {"long_name": "custom zonal wind", "cell_methods": "time: mean"},
+            "T": {"units": "degC", "long_name": "air temperature in Celsius"},
+        },
+    )
     assert ds_with_coords.coords["sigma"].attrs["positive"] == "down"
     assert ds_with_coords.coords["lat"].attrs["axis"] == "Y"
     assert ds_with_coords.coords["lon"].attrs["axis"] == "X"
+    assert ds_with_coords["u"].attrs["standard_name"] == FIELD_META["u"]["standard_name"]
+    assert ds_with_coords["u"].attrs["units"] == FIELD_META["u"]["units"]
+    assert ds_with_coords["u"].attrs["long_name"] == "custom zonal wind"
+    assert ds_with_coords["u"].attrs["cell_methods"] == "time: mean"
+    assert ds_with_coords["T"].attrs["units"] == "degC"
+    assert ds_with_coords["T"].attrs["long_name"] == "air temperature in Celsius"
+    assert "standard_name" not in ds_with_coords["T"].attrs
+
+    # DryLBM.to_xarray merges custom global attrs just like DryLBM.to_netcdf
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=5, nlev=3) as model:
+        ds_model = model.to_xarray(attrs={"experiment": "enso_parity", "run_id": 42})
+        assert ds_model.attrs["experiment"] == "enso_parity"
+        assert ds_model.attrs["run_id"] == 42
+        assert ds_model.attrs["truncation"] == 5
+        assert ds_model.attrs["Conventions"] == "CF-1.8"
 
 
 def test_from_xarray_aliases_and_time_squeeze() -> None:
@@ -5914,3 +5957,170 @@ def test_persisted_damping_profile_axis_identity_validated_netcdf_and_xarray(
         np.testing.assert_allclose(
             m_lev_nc.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
         )
+
+
+def test_read_forcing_xarray_parity_and_orientation(tmp_io_dir: Path) -> None:
+    """DryLBM.read_forcing_xarray matches read_forcing for orientation, aliases, allow_empty, and max_bytes."""
+    from openlbm import DryLBM
+
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=3) as model:
+        rng = np.random.default_rng(7)
+        q_model = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 1e-5
+        fps_model = rng.standard_normal((model.nlat, model.nlon)) * 1e-3
+
+        # Reorder to ascending sigma, N->S lat, and [-180, 180) lon
+        sigma_asc = model.sigma[::-1]
+        lat_ns = model.lat[::-1]
+        lon_180 = np.where(model.lon >= 180.0, model.lon - 360.0, model.lon)
+        lon_order = np.argsort(lon_180)
+        lon_shifted = lon_180[lon_order]
+
+        q_shifted = q_model[::-1, ::-1, :][:, :, lon_order]
+        fps_shifted = fps_model[::-1, :][:, lon_order]
+
+        ds = xr.Dataset(
+            data_vars={
+                "Q": (
+                    ("sigma", "lat", "lon"),
+                    q_shifted,
+                    {
+                        "standard_name": "tendency_of_air_temperature",
+                        "units": "K s-1",
+                    },
+                ),
+                "forcing_ps": (("lat", "lon"), fps_shifted, {"units": "Pa s-1"}),
+                "extra_unused": (("lat", "lon"), np.zeros_like(fps_shifted)),
+            },
+            coords={
+                "sigma": ("sigma", sigma_asc),
+                "lat": ("lat", lat_ns),
+                "lon": ("lon", lon_shifted),
+            },
+        )
+        nc_path = tmp_io_dir / "forcing_parity.nc"
+        ds.to_netcdf(nc_path)
+
+        with pytest.warns(UserWarning, match="Ignoring unrecognized forcing variable") as rec_xr:
+            forcing_xr = model.read_forcing_xarray(ds)
+        with pytest.warns(UserWarning, match="Ignoring unrecognized forcing variable"):
+            forcing_nc = model.read_forcing(nc_path)
+
+        assert rec_xr[0].filename == __file__
+        np.testing.assert_allclose(forcing_xr["forcing_T"], q_model, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(forcing_xr["forcing_ps"], fps_model, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(forcing_xr["forcing_T"], forcing_nc["forcing_T"])
+        np.testing.assert_allclose(forcing_xr["forcing_ps"], forcing_nc["forcing_ps"])
+        assert forcing_xr["forcing_vor"] is None
+        assert forcing_xr["forcing_div"] is None
+
+        # allow_empty=True on unrecognized variables
+        ds_empty = xr.Dataset(
+            data_vars={"unrelated": (("lat", "lon"), np.zeros((model.nlat, model.nlon)))},
+            coords={"lat": ("lat", model.lat), "lon": ("lon", model.lon)},
+        )
+        with pytest.raises(ValueError, match="No recognized forcing variables"):
+            model.read_forcing_xarray(ds_empty)
+        empty = model.read_forcing_xarray(ds_empty, allow_empty=True)
+        assert all(v is None for v in empty.values())
+
+        # max_bytes is enforced
+        with pytest.raises(ValueError, match="max_bytes"):
+            model.read_forcing_xarray(ds, max_bytes=64)
+
+
+@pytest.mark.parametrize(
+    ("time_dim", "time_attrs"),
+    [
+        ("valid_time", {}),
+        ("t", {"axis": "T"}),
+        ("forecast_time", {"standard_name": "time"}),
+    ],
+)
+def test_singleton_valid_time_and_cf_time_coords_netcdf_and_xarray(
+    tmp_io_dir: Path,
+    time_dim: str,
+    time_attrs: dict[str, str],
+) -> None:
+    """Singleton valid_time and CF axis='T'/standard_name='time' dims are squeezed in NetCDF and xarray."""
+    import netCDF4
+    from openlbm import DryLBM
+
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=3) as ref:
+        bs = ref.get_basic_state()
+        q_ref = np.full_like(bs["T"], 1e-5)
+
+        # 1. NetCDF basic state & forcing with singleton custom/ERA5 time coordinate
+        nc_path = tmp_io_dir / f"singleton_{time_dim}.nc"
+        with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds_nc:
+            ds_nc.createDimension(time_dim, 1)
+            ds_nc.createDimension("sigma", ref.nlev)
+            ds_nc.createDimension("lat", ref.nlat)
+            ds_nc.createDimension("lon", ref.nlon)
+
+            v_t = ds_nc.createVariable(time_dim, "f8", (time_dim,))
+            for k, v in time_attrs.items():
+                setattr(v_t, k, v)
+            v_t[:] = [0.0]
+
+            ds_nc.createVariable("sigma", "f8", ("sigma",))[:] = ref.sigma
+            ds_nc.createVariable("lat", "f8", ("lat",))[:] = ref.lat
+            ds_nc.createVariable("lon", "f8", ("lon",))[:] = ref.lon
+
+            v_u = ds_nc.createVariable("u", "f8", (time_dim, "sigma", "lat", "lon"))
+            v_u[:] = bs["u"][None, ...]
+            v_ps = ds_nc.createVariable("ps", "f8", (time_dim, "lat", "lon"))
+            v_ps[:] = bs["ps"][None, ...]
+
+        nc_io = read_netcdf(nc_path)
+        assert time_dim not in nc_io["fields"]
+        assert time_dim in nc_io["time_dims"]
+        assert nc_io["fields"]["u"].shape == bs["u"].shape
+        assert nc_io["fields"]["ps"].shape == bs["ps"].shape
+
+        with DryLBM.from_netcdf(nc_path, truncation=5) as loaded_nc:
+            np.testing.assert_allclose(loaded_nc.get_basic_state()["u"], bs["u"])
+            np.testing.assert_allclose(loaded_nc.get_basic_state()["ps"], bs["ps"])
+
+        # 2. xarray basic state & forcing with singleton custom/ERA5 time coordinate
+        ds_xr = xr.Dataset(
+            data_vars={
+                "u": ((time_dim, "sigma", "lat", "lon"), bs["u"][None, ...]),
+                "ps": ((time_dim, "lat", "lon"), bs["ps"][None, ...]),
+            },
+            coords={
+                time_dim: (time_dim, np.array([0.0]), dict(time_attrs)),
+                "sigma": ("sigma", ref.sigma),
+                "lat": ("lat", ref.lat),
+                "lon": ("lon", ref.lon),
+            },
+        )
+        xr_io = from_xarray(ds_xr)
+        assert time_dim in xr_io["time_dims"]
+        assert xr_io["fields"]["u"].shape == bs["u"].shape
+        assert xr_io["fields"]["ps"].shape == bs["ps"].shape
+
+        with DryLBM.from_xarray(ds_xr, truncation=5) as loaded_xr:
+            np.testing.assert_allclose(loaded_xr.get_basic_state()["u"], bs["u"])
+            np.testing.assert_allclose(loaded_xr.get_basic_state()["ps"], bs["ps"])
+
+        ds_forcing = xr.Dataset(
+            data_vars={
+                "forcing_T": (
+                    (time_dim, "sigma", "lat", "lon"),
+                    q_ref[None, ...],
+                    {"units": "K s-1"},
+                ),
+            },
+            coords={
+                time_dim: (time_dim, np.array([0.0]), dict(time_attrs)),
+                "sigma": ("sigma", ref.sigma),
+                "lat": ("lat", ref.lat),
+                "lon": ("lon", ref.lon),
+            },
+        )
+        forcing = ref.read_forcing_xarray(ds_forcing)
+        np.testing.assert_allclose(forcing["forcing_T"], q_ref)
