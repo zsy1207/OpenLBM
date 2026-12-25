@@ -544,12 +544,13 @@ def test_cli_integrate_rejects_invalid_dt(tmp_path: Path, bad_dt: str) -> None:
 # ---------------------------------------------------------------------------
 
 INVALID_C_INT_PARAMS = [2**31, 2**32, 2**32 + 1, -1, True, False, 1.5]
+INVALID_POSITIVE_C_INT_PARAMS = [*INVALID_C_INT_PARAMS, 0]
 INVALID_CLI_POSITIVE_INTS = ["2147483648", "4294967296", "4294967297", "-1", "0"]
 INVALID_CLI_NONNEG_INTS = ["2147483648", "4294967296", "4294967297", "-1"]
 
 
 @pytest.mark.parametrize("param", ["max_iter", "restart"])
-@pytest.mark.parametrize("bad_val", INVALID_C_INT_PARAMS)
+@pytest.mark.parametrize("bad_val", INVALID_POSITIVE_C_INT_PARAMS)
 def test_solve_steady_rejects_invalid_int_params(param: str, bad_val: object) -> None:
     with DryLBM(truncation=4, nlev=2) as model:
         f_spec = np.zeros(model.state_size, dtype=np.float64)
@@ -889,3 +890,153 @@ def test_cli_solve_handles_malformed_netcdf_cleanly(tmp_path: Path, kind: str, m
     assert "openlbm: error:" in proc.stderr
     assert "Traceback" not in proc.stderr
     assert not out_nc.exists()
+
+
+# ---------------------------------------------------------------------------
+# 8. Standardized enum parsing and DryLBM / SolveInfo __repr__
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_val", ["unknown", "", "   ", True, False, np.bool_(True), -1, 99, 1.5, None]
+)
+def test_solver_and_residual_norm_reject_invalid_and_bool_values(bad_val: object) -> None:
+    with DryLBM(truncation=4, nlev=2) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[0] = 1e-6
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+        with pytest.raises(ValueError, match="gmres") as exc_spec:
+            model.solve_steady_spec(f_spec, solver=bad_val)  # type: ignore[arg-type]
+        assert "bicgstab" in str(exc_spec.value)
+
+        with pytest.raises(ValueError, match="gmres") as exc_grid:
+            model.solve_steady(forcing_T=Q, solver=bad_val)  # type: ignore[arg-type]
+        assert "bicgstab" in str(exc_grid.value)
+
+        with pytest.raises(ValueError, match="energy_scaled") as exc_norm_spec:
+            model.solve_steady_spec(f_spec, residual_norm=bad_val)  # type: ignore[arg-type]
+        assert "unscaled" in str(exc_norm_spec.value)
+
+        with pytest.raises(ValueError, match="energy_scaled") as exc_norm_grid:
+            model.solve_steady(forcing_T=Q, residual_norm=bad_val)  # type: ignore[arg-type]
+        assert "unscaled" in str(exc_norm_grid.value)
+
+
+@pytest.mark.parametrize(
+    "bad_val", ["unknown", "", "   ", True, False, np.bool_(True), -1, 99, 1.5, None]
+)
+def test_scheme_rejects_invalid_and_bool_values(bad_val: object) -> None:
+    with DryLBM(truncation=4, nlev=2) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+        with pytest.raises(ValueError, match="semi_implicit") as exc_spec:
+            model.integrate_spec(f_spec=f_spec, dt=600.0, nsteps=1, scheme=bad_val)  # type: ignore[arg-type]
+        assert "rk4" in str(exc_spec.value)
+
+        with pytest.raises(ValueError, match="semi_implicit") as exc_grid:
+            model.integrate(forcing_T=Q, dt=600.0, nsteps=1, scheme=bad_val)  # type: ignore[arg-type]
+        assert "rk4" in str(exc_grid.value)
+
+
+@pytest.mark.parametrize(
+    "bad_val", ["unknown", "", "   ", True, False, np.bool_(True), -1, 99, 1.5, None]
+)
+def test_vertical_scheme_rejects_invalid_and_lists_valid_choices(bad_val: object) -> None:
+    with pytest.raises(ValueError, match="vertical_scheme") as exc_info:
+        DryLBM(truncation=4, nlev=2, vertical_scheme=bad_val)  # type: ignore[arg-type]
+    msg = str(exc_info.value)
+    assert "simmons_burridge" in msg
+    assert "legacy_midpoint" in msg
+    assert "arakawa_suarez" in msg
+
+
+def test_enum_parsers_accept_whitespace_padded_strings_and_np_integers() -> None:
+    with DryLBM(truncation=4, nlev=2, vertical_scheme="  simmons_burridge  ") as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[0] = 1e-6
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+        _, info_spec = model.solve_steady_spec(
+            f_spec,
+            max_iter=5,
+            solver="  gmres  ",
+            residual_norm="  unscaled  ",
+        )
+        assert info_spec.residual_norm == "unscaled"
+
+        res_grid = model.solve_steady(
+            forcing_T=Q,
+            max_iter=5,
+            solver=np.int64(int(SolverType.BICGSTAB)),  # type: ignore[arg-type]
+            residual_norm=np.int64(1),  # type: ignore[arg-type]
+        )
+        assert res_grid["info"].residual_norm == "unscaled"
+
+        _, info_int_spec = model.integrate_spec(f_spec=f_spec, dt=600.0, nsteps=1, scheme="  rk4  ")
+        assert info_int_spec.iterations == 1
+
+        res_int_grid = model.integrate(
+            forcing_T=Q,
+            dt=600.0,
+            nsteps=1,
+            scheme=np.int64(int(TimeScheme.SEMI_IMPLICIT)),  # type: ignore[arg-type]
+        )
+        assert res_int_grid["info"].iterations == 1
+
+
+def test_drylbm_repr_open_closed_and_partial() -> None:
+    model = DryLBM(
+        truncation=4,
+        nlev=2,
+        vertical_scheme="arakawa_suarez",
+        hdiff_momentum_mode="legacy",
+    )
+    try:
+        open_repr = repr(model)
+        assert open_repr == (
+            "DryLBM(truncation=4, nlev=2, vertical_scheme='arakawa_suarez', "
+            "hdiff_momentum_mode='legacy', closed=False)"
+        )
+    finally:
+        model.close()
+
+    closed_repr = repr(model)
+    assert closed_repr == (
+        "DryLBM(truncation=4, nlev=2, vertical_scheme='arakawa_suarez', "
+        "hdiff_momentum_mode='legacy', closed=True)"
+    )
+
+    partial = DryLBM.__new__(DryLBM)
+    partial_repr = repr(partial)
+    assert partial_repr == (
+        "DryLBM(truncation=None, nlev=None, vertical_scheme=None, "
+        "hdiff_momentum_mode=None, closed=True)"
+    )
+
+
+def test_solve_info_repr_omits_none_fields() -> None:
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[0] = 1e-6
+
+        res_int = model.integrate(forcing_T=Q, dt=600.0, nsteps=1)
+        int_repr = repr(res_int["info"])
+        assert int_repr.startswith("SolveInfo(")
+        assert "iterations=1" in int_repr
+        assert "=None" not in int_repr
+        assert "vor_rel_residual" not in int_repr
+        assert "residual_norm" not in int_repr
+
+        _, info_int_spec = model.integrate_spec(f_spec=f_spec, dt=600.0, nsteps=1)
+        int_spec_repr = repr(info_int_spec)
+        assert int_spec_repr.startswith("SolveInfo(")
+        assert "=None" not in int_spec_repr
+
+        res_steady = model.solve_steady(forcing_T=Q, max_iter=10)
+        steady_repr = repr(res_steady["info"])
+        assert steady_repr.startswith("SolveInfo(")
+        assert "=None" not in steady_repr
+        assert "residual_norm='energy_scaled'" in steady_repr
