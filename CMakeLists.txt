@@ -359,6 +359,14 @@ else()
             target_link_libraries(cpp_imex_schur_test PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
         endif()
         _openlbm_add_cpp_test(
+            cpp_spectral_batch_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_spectral_batch_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_spectral_batch_test)
+            target_link_libraries(cpp_spectral_batch_test PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        _openlbm_add_cpp_test(
             cpp_c_api_abi_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
             openlbm
