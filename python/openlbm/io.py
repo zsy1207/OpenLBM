@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 import warnings
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -71,6 +72,39 @@ def _is_xarray_object(obj: Any) -> bool:
     return xr is not None and isinstance(obj, (xr.DataArray, xr.Variable, xr.Dataset))
 
 
+def _is_scipy_netcdf_variable(obj: Any) -> bool:
+    """Return True if ``obj`` is a ``scipy.io.netcdf_variable`` without importing scipy."""
+    for mod_name in ("scipy.io", "scipy.io._netcdf"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            nc_var_cls = getattr(mod, "netcdf_variable", None)
+            if nc_var_cls is not None and isinstance(obj, nc_var_cls):
+                return True
+    return False
+
+
+def _extract_scipy_netcdf_dtype(var: Any, *, label: str) -> np.dtype[Any]:
+    """Return the authoritative NumPy dtype of a ``scipy.io.netcdf_variable``.
+
+    ``scipy.io.netcdf_variable`` exposes NetCDF3 file attributes as ordinary
+    instance attributes in ``__dict__`` (including any user-defined ``datatype``
+    or ``dtype`` attribute), so we inspect the underlying ndarray layout
+    (``var.data.dtype``) rather than user-controlled attributes.
+    """
+    attrs = _get_static_attr(var, "_attributes")
+    if isinstance(attrs, Mapping) and "data" in attrs:
+        raise ValueError(
+            f"{label} scipy netcdf_variable has a file attribute shadowing 'data'; "
+            f"cannot establish authoritative dtype"
+        )
+    data = _get_static_attr(var, "data")
+    if isinstance(data, np.ndarray):
+        return data.dtype
+    raise ValueError(
+        f"{label} scipy netcdf_variable does not expose an authoritative ndarray layout"
+    )
+
+
 def _get_static_attr(obj: Any, attr: str) -> Any:
     """Read ``attr`` only if defined on ``obj`` or its class, never via ``__getattr__``."""
     if inspect.getattr_static(obj, attr, _MISSING) is _MISSING:
@@ -93,6 +127,9 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
 
     if netCDF4 is not None and isinstance(obj, netCDF4.Variable):
         return obj.datatype
+
+    if _is_scipy_netcdf_variable(obj):
+        return _extract_scipy_netcdf_dtype(obj, label=label)
 
     if not _is_xarray_object(obj):
         static_dt = _get_static_attr(obj, "datatype")
@@ -121,6 +158,9 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
 
         if netCDF4 is not None and isinstance(cur, netCDF4.Variable):
             return cur.datatype
+
+        if _is_scipy_netcdf_variable(cur):
+            return _extract_scipy_netcdf_dtype(cur, label=label)
 
         if not _is_xarray_object(cur):
             cur_dt = _get_static_attr(cur, "datatype")
@@ -151,6 +191,9 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
 
             if netCDF4 is not None and isinstance(backend_var, netCDF4.Variable):
                 return backend_var.datatype
+
+            if _is_scipy_netcdf_variable(backend_var):
+                return _extract_scipy_netcdf_dtype(backend_var, label=label)
 
             backend_dt = _get_static_attr(backend_var, "datatype")
             if backend_dt is not _MISSING and backend_dt is not None:
@@ -233,7 +276,7 @@ def _validate_numeric_dtype(obj: Any, *, name: str) -> int:
     Returns ``max(8, dtype.itemsize)`` bytes per element.
     """
     datatype = _extract_backend_datatype(obj, name=name)
-    raw_dtype_attr = _get_static_attr(obj, "dtype")
+    raw_dtype_attr = _MISSING if _is_scipy_netcdf_variable(obj) else _get_static_attr(obj, "dtype")
     raw_dtype = None if raw_dtype_attr is _MISSING else raw_dtype_attr
 
     if raw_dtype is None and datatype is None:

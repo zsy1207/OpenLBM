@@ -1708,6 +1708,49 @@ def test_annotated_int32_dataarray_ignores_user_datatype_metadata(tmp_path: Path
         )
 
 
+def test_annotated_int32_scipy_netcdf3_roundtrip(tmp_path: Path) -> None:
+    """scipy/NetCDF3 netcdf_variable exposes file attrs on __dict__; use real numeric layout."""
+    xr = pytest.importorskip("xarray")
+    scipy_io = pytest.importorskip("scipy.io")
+    from openlbm.io import _extract_backend_datatype
+
+    # 1. Benign annotated int32 NetCDF3 roundtrip (three values) via xarray's scipy engine
+    nc3_ok = tmp_path / "annotated_int32_nc3.nc"
+    with scipy_io.netcdf_file(str(nc3_ok), "w") as ds:
+        ds.createDimension("x", 3)
+        v = ds.createVariable("obs", "i", ("x",))
+        v[:] = np.array([7, 8, 9], dtype=np.int32)
+        v.datatype = "user-defined-label"
+        v.dtype = "user-defined-dtype"
+
+    with xr.open_dataset(nc3_ok, engine="scipy") as xds:
+        assert xds["obs"].attrs["datatype"] == "user-defined-label"
+        assert xds["obs"].attrs["dtype"] == "user-defined-dtype"
+        backend_dt = _extract_backend_datatype(xds["obs"])
+        assert isinstance(backend_dt, np.dtype)
+        assert backend_dt.kind == "i"
+        assert backend_dt.itemsize == 4
+        out_scipy = from_xarray(xds, max_bytes=1024)
+    np.testing.assert_allclose(out_scipy["fields"]["obs"], [7.0, 8.0, 9.0])
+
+    # 2. Adversarial non-numeric char variable carrying datatype='float64' attr is still rejected
+    nc3_char = tmp_path / "char_spoofed_datatype_nc3.nc"
+    with scipy_io.netcdf_file(str(nc3_char), "w") as ds:
+        ds.createDimension("x", 3)
+        v_char = ds.createVariable("payload", "c", ("x",))
+        v_char[:] = np.array([b"a", b"b", b"c"], dtype="S1")
+        v_char.datatype = "float64"
+        v_char.dtype = "float64"
+
+    with xr.open_dataset(nc3_char, engine="scipy") as xds:
+        assert xds["payload"].attrs["datatype"] == "float64"
+        backend_dt = _extract_backend_datatype(xds["payload"])
+        assert isinstance(backend_dt, np.dtype)
+        assert backend_dt.kind == "S"
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=1024)
+
+
 def test_file_backed_xarray_fails_closed_when_schema_cannot_be_established() -> None:
     """File-backed lazy arrays must fail closed if backend variable inspection fails."""
     xr = pytest.importorskip("xarray")
