@@ -634,10 +634,12 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
             throw std::invalid_argument("allow_aliased_grid must be 0 or 1");
         }
         if (hdiff_momentum_mode_val != OPENLBM_HDIFF_MOMENTUM_SHIFTED &&
-            hdiff_momentum_mode_val != OPENLBM_HDIFF_MOMENTUM_LEGACY) {
+            hdiff_momentum_mode_val != OPENLBM_HDIFF_MOMENTUM_LEGACY &&
+            hdiff_momentum_mode_val != OPENLBM_HDIFF_MOMENTUM_HISTORICAL_SHIFTED) {
             throw std::invalid_argument(
-                "hdiff_momentum_mode must be OPENLBM_HDIFF_MOMENTUM_SHIFTED (0) or "
-                "OPENLBM_HDIFF_MOMENTUM_LEGACY (1)");
+                "hdiff_momentum_mode must be OPENLBM_HDIFF_MOMENTUM_SHIFTED (0), "
+                "OPENLBM_HDIFF_MOMENTUM_LEGACY (1), or "
+                "OPENLBM_HDIFF_MOMENTUM_HISTORICAL_SHIFTED (2)");
         }
         (void)openlbm::validate_grid_dimensions(cfg_in->truncation, cfg_in->nlat, cfg_in->nlon,
                                                 cfg_in->nlev);

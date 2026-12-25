@@ -31,7 +31,7 @@ struct Config {
     int hdiff_order = 2; // p in unshifted scalar -nu_T*(n(n+1)/a^2)^p and momentum hdiff
     double hdiff_efold_sec = 86400.0;
     int hdiff_momentum_mode =
-        0; // 0 = shifted solid-body-preserving (default), 1 = legacy v0.1 unshifted
+        0; // 0 = shifted (default), 1 = legacy v0.1, 2 = historical shifted normalization
     std::vector<double> rayleigh_vor; // [s^-1], length nlev
     std::vector<double> rayleigh_div; // [s^-1], length nlev
     std::vector<double> newtonian_T;  // [s^-1], length nlev

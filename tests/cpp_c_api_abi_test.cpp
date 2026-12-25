@@ -401,8 +401,20 @@ void test_v2_current_unified_header_caller() {
         REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
         openlbm_destroy(h_leg);
 
+        // Historical normalization also preserves solid body rotation at T=1.
+        cfg.hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_HISTORICAL_SHIFTED;
+        OpenLBMHandle* h_hist = openlbm_create_v2(&cfg);
+        REQUIRE(h_hist != nullptr);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(h_hist) ==
+                OPENLBM_HDIFF_MOMENTUM_HISTORICAL_SHIFTED);
+        measure_t1_n1_rates(h_hist, &vor_rate, &div_rate, &T_rate);
+        REQUIRE(vor_rate == 0.0);
+        REQUIRE(div_rate == 0.0);
+        REQUIRE(std::abs(T_rate - expected_rate) < 1e-15);
+        openlbm_destroy(h_hist);
+
         // Invalid hdiff_momentum_mode rejected
-        cfg.hdiff_momentum_mode = 2;
+        cfg.hdiff_momentum_mode = 3;
         REQUIRE(openlbm_create_v2(&cfg) == nullptr);
         REQUIRE(std::string(openlbm_last_error(nullptr)).find("hdiff_momentum_mode") !=
                 std::string::npos);

@@ -566,7 +566,22 @@ r_h^{\rm mom}(n)=
 \end{cases}
 $$
 
-For N=1 shifted momentum diffusion is identically zero. These rates
+The opt-in `HdiffMomentumMode.HISTORICAL_SHIFTED` instead keeps the scalar
+normalization while subtracting the same solid-body numerator:
+
+$$
+r_h^{\rm hist}(n)=
+\begin{cases}
+0,&n=0,1,\\
+\tau_h^{-1}\dfrac{[n(n+1)]^q-2^q}{[N(N+1)]^q},&n\ge2,\ N\ge2.
+\end{cases}
+$$
+
+It preserves the same solid-body null but its rate at N is
+\(\tau_h^{-1}(1-[2/(N(N+1))]^q)\), not exactly \(\tau_h^{-1}\).
+This linear dry option matches the normalization of the historical
+discretization; it does not alone specify a historical time-stepping algorithm.
+For N=1 both shifted momentum conventions are identically zero. These rates
 multiply the corresponding spectral coefficients with a **minus** sign.
 Temperature diffusion is unshifted; pressure is not hyper-diffused.
 The default \(q=2\) is biharmonic (\(\nabla^4\)), with \(\tau_h=86400\,s\).
