@@ -120,6 +120,70 @@ int main() {
     CHECK(info_ex.pinned_converged == 1);
     CHECK(info_ex.iterations == 2);
 
+    // Stage-buffer reuse must preserve both schemes' zero-step and in-place
+    // initial-state contracts, with and without a trailing diagnostic.
+    std::vector<double> initial(N, 0.0), zero(N, 0.0), separate(N), aliased(N), no_info(N);
+    initial[static_cast<std::size_t>(g.temp_offset(0)) + 1] = 1e-3;
+    const auto check_tendency = [&](const std::vector<double>& state,
+                                    const OpenLBMSolveInfoEx& diag) {
+        std::vector<double> residual(N);
+        op.apply(state.data(), residual.data());
+        double absolute = 0.0, forcing_norm = 0.0;
+        for (std::size_t i = 0; i < N; ++i) {
+            absolute = std::hypot(absolute, residual[i] + f_compat[i]);
+            forcing_norm = std::hypot(forcing_norm, f_compat[i]);
+        }
+        CHECK(absolute > 0.0);
+        CHECK(forcing_norm > 0.0);
+        CHECK(std::abs(diag.abs_residual - absolute) <= absolute * 1e-13);
+        CHECK(std::abs(diag.rel_residual - absolute / forcing_norm) <=
+              absolute / forcing_norm * 1e-13);
+    };
+    for (const int scheme : {OPENLBM_SCHEME_RK4, OPENLBM_SCHEME_SEMI_IMPLICIT}) {
+        info_ex = OpenLBMSolveInfoEx{};
+        openlbm::integrate_time_ex(g, op, initial.data(), f_compat.data(), 60.0, 0, scheme,
+                                   separate.data(), &info_ex);
+        CHECK(separate == initial);
+        CHECK(info_ex.struct_size == sizeof(OpenLBMSolveInfoEx));
+        CHECK(info_ex.converged == 1);
+        CHECK(info_ex.iterations == 0);
+        CHECK(info_ex.matvecs == 1);
+        CHECK(std::isfinite(info_ex.abs_residual));
+        CHECK(std::isfinite(info_ex.rel_residual));
+        check_tendency(separate, info_ex);
+        aliased = initial;
+        openlbm::integrate_time_ex(g, op, aliased.data(), f_compat.data(), 60.0, 0, scheme,
+                                   aliased.data(), nullptr);
+        CHECK(aliased == initial);
+        openlbm::integrate_time_ex(g, op, nullptr, nullptr, 60.0, 0, scheme, separate.data(),
+                                   nullptr);
+        CHECK(separate == zero);
+
+        // Repeat the integration through distinct, aliased and no-info outputs.
+        info_ex = OpenLBMSolveInfoEx{};
+        openlbm::integrate_time_ex(g, op, initial.data(), f_compat.data(), 60.0, 3, scheme,
+                                   separate.data(), &info_ex);
+        CHECK(info_ex.converged == 1);
+        CHECK(info_ex.iterations == 3);
+        CHECK(info_ex.matvecs == 3 * (scheme == OPENLBM_SCHEME_RK4 ? 4 : 2) + 1);
+        CHECK(std::isfinite(info_ex.abs_residual));
+        CHECK(std::isfinite(info_ex.rel_residual));
+        check_tendency(separate, info_ex);
+        CHECK(separate != initial);
+        const auto expected_info = info_ex;
+        aliased = initial;
+        info_ex = OpenLBMSolveInfoEx{};
+        openlbm::integrate_time_ex(g, op, aliased.data(), f_compat.data(), 60.0, 3, scheme,
+                                   aliased.data(), &info_ex);
+        CHECK(aliased == separate);
+        CHECK(info_ex.matvecs == expected_info.matvecs);
+        CHECK(info_ex.abs_residual == expected_info.abs_residual);
+        CHECK(info_ex.rel_residual == expected_info.rel_residual);
+        openlbm::integrate_time_ex(g, op, initial.data(), f_compat.data(), 60.0, 3, scheme,
+                                   no_info.data(), nullptr);
+        CHECK(no_info == separate);
+    }
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;
