@@ -1416,3 +1416,170 @@ def test_distinct_time_axes_reject_malformed_and_non_time_units(tmp_path: Path) 
             with xr.open_dataset(p_good, decode_cf=decode_cf) as xds:
                 with DryLBM.from_xarray(xds, truncation=4) as m_xr:
                     assert m_xr.nlev == nlev
+
+
+def test_multidimensional_and_unsupported_cf_time_coords_rejected(tmp_path: Path) -> None:
+    """Explicitly referenced multidimensional or off-axis CF time coords must be rejected."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=4, nlev=3) as model:
+        nlev, nlat, nlon = model.nlev, model.nlat, model.nlon
+        u_base = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+        v_base = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+        T_base = np.full((nlev, nlat, nlon), 270.0, dtype=np.float64)
+        ps_base = np.full((nlat, nlon), 1.0e5, dtype=np.float64)
+
+        def _write_2d_time_nc(
+            path: Path,
+            *,
+            ntime: int,
+            attach_to_T: bool = True,
+            attach_to_unselected: bool = False,
+            forcing_only: bool = False,
+            off_axis_1d: bool = False,
+        ) -> None:
+            with nc4.Dataset(path, "w") as ds:
+                ds.createDimension("time", ntime)
+                ds.createDimension("sigma", nlev)
+                ds.createDimension("lat", nlat)
+                ds.createDimension("lon", nlon)
+
+                t_var = ds.createVariable("time", "f8", ("time",))
+                t_var.standard_name = "time"
+                t_var.axis = "T"
+                t_var.units = "seconds since 2000-01-01 00:00:00"
+                t_var[:] = [float(i * 1800) for i in range(ntime)]
+
+                if off_axis_1d:
+                    ds.createDimension("other_time", ntime)
+                    tvt = ds.createVariable("temp_valid_time", "f8", ("other_time",))
+                    tvt.standard_name = "time"
+                    tvt.units = "seconds since 2000-01-01 00:00:00"
+                    tvt[:] = [86400.0 + float(i * 1800) for i in range(ntime)]
+                else:
+                    tvt = ds.createVariable("temp_valid_time", "f8", ("time", "sigma"))
+                    tvt.standard_name = "time"
+                    tvt.units = "seconds since 2000-01-01 00:00:00"
+                    # One day later than `time`
+                    tvt[:] = np.broadcast_to(
+                        np.asarray([86400.0 + float(i * 1800) for i in range(ntime)])[:, None],
+                        (ntime, nlev),
+                    )
+
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+
+                var_name = "forcing_T" if forcing_only else "T"
+                v_T = ds.createVariable(var_name, "f8", ("time", "sigma", "lat", "lon"))
+                if attach_to_T:
+                    v_T.coordinates = "temp_valid_time"
+                v_T[:] = np.broadcast_to(
+                    np.full((nlev, nlat, nlon), 1e-5) if forcing_only else T_base,
+                    (ntime, nlev, nlat, nlon),
+                )
+
+                if not forcing_only:
+                    ds.createVariable("u", "f8", ("time", "sigma", "lat", "lon"))[:] = (
+                        np.broadcast_to(u_base, (ntime, nlev, nlat, nlon))
+                    )
+                    ds.createVariable("v", "f8", ("time", "sigma", "lat", "lon"))[:] = (
+                        np.broadcast_to(v_base, (ntime, nlev, nlat, nlon))
+                    )
+                    ds.createVariable("ps", "f8", ("time", "lat", "lon"))[:] = np.broadcast_to(
+                        ps_base, (ntime, nlat, nlon)
+                    )
+
+                if attach_to_unselected:
+                    aux = ds.createVariable("aux_field", "f8", ("time", "sigma", "lat", "lon"))
+                    aux.coordinates = "temp_valid_time"
+                    aux[:] = 0.0
+
+        # 1. Multi-time (ntime=2) T(time,sigma,lat,lon) referencing 2D temp_valid_time(time,sigma)
+        nc_multi = tmp_path / "multidim_time_multi.nc"
+        _write_2d_time_nc(nc_multi, ntime=2)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            model.read_state(nc_multi, time_index=-1)
+
+        # 2. Singleton (ntime=1) in NetCDF and both raw/decoded xarray
+        nc_single = tmp_path / "multidim_time_single.nc"
+        _write_2d_time_nc(nc_single, ntime=1)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            DryLBM.from_netcdf(nc_single, truncation=4)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            model.read_state(nc_single)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_single, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # 3. Single selected forcing field referencing 2D temp_valid_time(time,sigma) -> REJECT
+        nc_forcing = tmp_path / "multidim_time_forcing.nc"
+        _write_2d_time_nc(nc_forcing, ntime=1, forcing_only=True)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            model.read_forcing(nc_forcing)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_forcing, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+                    model.read_forcing_xarray(xds)
+
+        # 4. 1D off-axis CF time coord temp_valid_time(other_time) referenced by T -> REJECT
+        nc_off_axis = tmp_path / "off_axis_1d_time.nc"
+        _write_2d_time_nc(nc_off_axis, ntime=1, off_axis_1d=True)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            DryLBM.from_netcdf(nc_off_axis, truncation=4)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_off_axis, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # 5. In-memory xarray Dataset with 2D temp_valid_time(time,sigma) in coords -> REJECT
+        ds_mem = xr.Dataset(
+            data_vars={
+                "u": (
+                    ("time", "sigma", "lat", "lon"),
+                    np.broadcast_to(u_base, (1, nlev, nlat, nlon)),
+                ),
+                "v": (
+                    ("time", "sigma", "lat", "lon"),
+                    np.broadcast_to(v_base, (1, nlev, nlat, nlon)),
+                ),
+                "T": (
+                    ("time", "sigma", "lat", "lon"),
+                    np.broadcast_to(T_base, (1, nlev, nlat, nlon)),
+                ),
+                "ps": (("time", "lat", "lon"), np.broadcast_to(ps_base, (1, nlat, nlon))),
+            },
+            coords={
+                "time": (
+                    "time",
+                    [0.0],
+                    {
+                        "standard_name": "time",
+                        "axis": "T",
+                        "units": "seconds since 2000-01-01 00:00:00",
+                    },
+                ),
+                "temp_valid_time": (
+                    ("time", "sigma"),
+                    np.full((1, nlev), 86400.0),
+                    {"standard_name": "time", "units": "seconds since 2000-01-01 00:00:00"},
+                ),
+                "sigma": ("sigma", model.sigma),
+                "lat": ("lat", model.lat),
+                "lon": ("lon", model.lon),
+            },
+        )
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            DryLBM.from_xarray(ds_mem, truncation=4)
+
+        # 6. Unselected variable referencing 2D temp_valid_time does NOT cause false rejection
+        nc_unselected = tmp_path / "multidim_time_unselected.nc"
+        _write_2d_time_nc(nc_unselected, ntime=1, attach_to_T=False, attach_to_unselected=True)
+        with DryLBM.from_netcdf(nc_unselected, truncation=4) as m_nc:
+            assert m_nc.nlev == nlev
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_unselected, decode_cf=decode_cf) as xds:
+                with DryLBM.from_xarray(xds, truncation=4) as m_xr:
+                    assert m_xr.nlev == nlev

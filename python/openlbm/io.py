@@ -2013,10 +2013,8 @@ def _is_time_coord_var(
     physical_coords: Mapping[str, str] | None = None,
     encoding: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Return True if ``var`` is a 0D or 1D CF time coordinate variable."""
+    """Return True if ``var`` is a CF time coordinate variable (any dimensionality)."""
     dims = tuple(getattr(var, "dimensions", getattr(var, "dims", ())))
-    if len(dims) > 1:
-        return False
     if physical_coords and name in physical_coords:
         return False
     if _is_time_coord_attrs(attrs) or name in _DEFAULT_TIME_DIMS:
@@ -2047,10 +2045,20 @@ def _var_time_coord_info(
     get_encoding: Callable[[Any], Mapping[str, Any]],
     time_dims: Collection[str] | None = None,
     physical_coords: Mapping[str, str] | None = None,
-) -> tuple[str, int, tuple[str, ...], dict[str, tuple[str, ...]]] | None:
-    """Return ``(tdim, tlen, coord_keys, expected_dims)`` for a field's time identity."""
+    extra_multidim_refs: Sequence[str] = (),
+) -> (
+    tuple[
+        str | None,
+        int | None,
+        tuple[str, ...],
+        dict[str, tuple[str, ...]],
+        tuple[tuple[str, tuple[str, ...]], ...],
+    ]
+    | None
+):
+    """Return ``(tdim, tlen, coord_keys, expected_dims, unsupported_refs)`` for a field."""
     raw_dims = tuple(dims)
-    ref_names = refs.split() if refs else ()
+    ref_names = tuple(dict.fromkeys(refs.split())) if refs else ()
     has_leading_time = (
         len(shape) in (3, 4) and bool(raw_dims) and _is_time_dim(raw_dims[0], time_dims)
     )
@@ -2058,6 +2066,7 @@ def _var_time_coord_info(
 
     aux_dim_refs: list[str] = []
     aux_scalar_refs: list[str] = []
+    unsupported_refs: list[tuple[str, tuple[str, ...]]] = []
     expected_dims: dict[str, tuple[str, ...]] = {}
     for ref in ref_names:
         rvar = lookup(ref)
@@ -2081,7 +2090,31 @@ def _var_time_coord_info(
         elif len(rdims) == 0:
             aux_scalar_refs.append(ref)
             expected_dims[ref] = ()
+        else:
+            unsupported_refs.append((ref, rdims))
 
+    for ref in extra_multidim_refs:
+        if ref in ref_names:
+            continue
+        rvar = lookup(ref)
+        if rvar is None:
+            continue
+        rdims = tuple(getattr(rvar, "dimensions", getattr(rvar, "dims", ())))
+        if len(rdims) <= 1:
+            continue
+        rattrs = get_attrs(rvar)
+        renc = get_encoding(rvar)
+        if _is_time_coord_var(
+            ref,
+            rvar,
+            rattrs,
+            time_dims=time_dims,
+            physical_coords=physical_coords,
+            encoding=renc,
+        ):
+            unsupported_refs.append((ref, rdims))
+
+    unsupported = tuple(dict.fromkeys(unsupported_refs))
     if has_leading_time and tdim is not None:
         tlen = int(shape[0])
         if aux_dim_refs:
@@ -2091,11 +2124,14 @@ def _var_time_coord_info(
             expected_dims[tdim] = (tdim,)
         if aux_scalar_refs:
             keys = keys + tuple(sorted(set(aux_scalar_refs)))
-        return tdim, tlen, keys, expected_dims
+        return tdim, tlen, keys, expected_dims, unsupported
 
     if aux_scalar_refs:
         keys = tuple(sorted(set(aux_scalar_refs)))
-        return keys[0], 1, keys, expected_dims
+        return keys[0], 1, keys, expected_dims, unsupported
+
+    if unsupported:
+        return None, None, (), expected_dims, unsupported
 
     return None
 
@@ -2188,8 +2224,20 @@ def _validate_selected_time_axes(
     selected: Collection[str],
 ) -> None:
     """Require selected fields on different time axes or auxiliary time refs to be coherent."""
+    if not selected:
+        return
+    unsupported_time_refs = data.get("var_unsupported_time_refs") or {}
+    for name in selected:
+        bad_refs = unsupported_time_refs.get(name)
+        if bad_refs:
+            ref_desc = ", ".join(f"'{rname}' with dims {rdims}" for rname, rdims in bad_refs)
+            raise ValueError(
+                f"Field '{name}' explicitly references unsupported CF time coordinate(s) "
+                f"{ref_desc}; only 0D scalar or 1D coordinates matching the field's leading "
+                f"time dimension are supported"
+            )
     var_time_dims = data.get("var_time_dims") or {}
-    if not var_time_dims or not selected:
+    if not var_time_dims:
         return
     var_time_coord_keys = data.get("var_time_coord_keys") or {}
     selected_time_axes: list[tuple[str, str, int, tuple[str, ...]]] = []
@@ -2502,6 +2550,7 @@ def read_netcdf(
         var_vertical_coord_types: dict[str, str] = {}
         var_time_dims: dict[str, tuple[str, int]] = {}
         var_time_coord_keys: dict[str, tuple[str, ...]] = {}
+        var_unsupported_time_refs: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {}
         time_coord_expected_dims: dict[str, tuple[str, ...]] = {}
         three_d_var_names: list[str] = []
         time_3d_var_names: list[str] = []
@@ -2527,10 +2576,13 @@ def read_netcdf(
                 physical_coords=coord_info["physical_coords"],
             )
             if tinfo is not None:
-                tdim, tlen, tkeys, exp_dims = tinfo
-                var_time_dims[name] = (tdim, tlen)
-                var_time_coord_keys[name] = tkeys
-                time_coord_expected_dims.update(exp_dims)
+                tdim, tlen, tkeys, exp_dims, unsupported = tinfo
+                if tdim is not None and tlen is not None:
+                    var_time_dims[name] = (tdim, tlen)
+                    var_time_coord_keys[name] = tkeys
+                    time_coord_expected_dims.update(exp_dims)
+                if unsupported:
+                    var_unsupported_time_refs[name] = unsupported
             squeezed = _squeeze_singleton_time(arr, var.dimensions, time_dims=time_dims)
             fields[name] = squeezed
             var_attrs[name] = v_attrs
@@ -2649,6 +2701,7 @@ def read_netcdf(
         "var_dims": var_dims,
         "var_time_dims": var_time_dims,
         "var_time_coord_keys": var_time_coord_keys,
+        "var_unsupported_time_refs": var_unsupported_time_refs,
         "time_coords": time_coords,
         "equivalent_sigma_fields": equivalent_sigma_fields,
         **coord_info,
@@ -2827,15 +2880,28 @@ def from_xarray(
 
     time_coord_das: dict[str, Any] = {}
     xr_var_time_info: dict[str, tuple[str, int, tuple[str, ...]]] = {}
+    var_unsupported_time_refs: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {}
     xr_time_expected_dims: dict[str, tuple[str, ...]] = {}
     distinct_xr_time_keys: set[str] = set()
+    da_coord_refs_map: dict[str, str | None] = {}
+    explicitly_referenced_coords: set[str] = set()
+    for name, da in data_var_items:
+        da_attrs = getattr(da, "attrs", {})
+        da_enc = getattr(da, "encoding", {}) or {}
+        attr_refs = _decode_str_attr(da_attrs.get("coordinates")) or ""
+        enc_refs = _decode_str_attr(da_enc.get("coordinates")) or ""
+        tokens = tuple(dict.fromkeys(f"{attr_refs} {enc_refs}".split()))
+        da_coord_refs_map[name] = " ".join(tokens) or None
+        explicitly_referenced_coords.update(tokens)
     for name, da in data_var_items:
         shape = tuple(da.shape)
         dims = tuple(getattr(da, "dims", ()))
-        da_attrs = getattr(da, "attrs", {})
-        da_enc = getattr(da, "encoding", {}) or {}
-        refs = _decode_str_attr(da_attrs.get("coordinates")) or _decode_str_attr(
-            da_enc.get("coordinates")
+        refs = da_coord_refs_map[name]
+        da_coords = getattr(da, "coords", {})
+        extra_multidim_refs = tuple(
+            str(cname)
+            for cname in da_coords
+            if str(cname) not in dims and str(cname) not in explicitly_referenced_coords
         )
         tinfo = _var_time_coord_info(
             shape,
@@ -2846,12 +2912,16 @@ def from_xarray(
             get_encoding=lambda v: getattr(v, "encoding", {}) or {},
             time_dims=time_dims,
             physical_coords=coord_info["physical_coords"],
+            extra_multidim_refs=extra_multidim_refs,
         )
         if tinfo is not None:
-            tdim, tlen, tkeys, exp_dims = tinfo
-            xr_var_time_info[name] = (tdim, tlen, tkeys)
-            xr_time_expected_dims.update(exp_dims)
-            distinct_xr_time_keys.update(tkeys)
+            tdim, tlen, tkeys, exp_dims, unsupported = tinfo
+            if tdim is not None and tlen is not None:
+                xr_var_time_info[name] = (tdim, tlen, tkeys)
+                xr_time_expected_dims.update(exp_dims)
+                distinct_xr_time_keys.update(tkeys)
+            if unsupported:
+                var_unsupported_time_refs[name] = unsupported
     already_budgeted = {name for name, _ in coord_specs.values()} | {
         name for name, _ in data_var_items
     }
@@ -3094,6 +3164,7 @@ def from_xarray(
         "var_dims": var_dims,
         "var_time_dims": var_time_dims,
         "var_time_coord_keys": var_time_coord_keys,
+        "var_unsupported_time_refs": var_unsupported_time_refs,
         "time_coords": time_coords,
         "packed_fields": packed_fields,
         "equivalent_sigma_fields": equivalent_sigma_fields,
