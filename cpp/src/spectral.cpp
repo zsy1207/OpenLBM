@@ -12,6 +12,15 @@
 #include <omp.h>
 #endif
 
+// OpenMP `simd` was standardized in OpenMP 4.0 (_OPENMP >= 201307).
+// Stable MSVC /openmp implements OpenMP 2.0 (_OPENMP == 200203) and rejects
+// `#pragma omp simd` with C7660, so fall back to plain loops when unsupported.
+#if defined(_OPENMP) && (_OPENMP >= 201307) && (!defined(_MSC_VER) || defined(__clang__))
+#define OPENLBM_OMP_SIMD _Pragma("omp simd")
+#else
+#define OPENLBM_OMP_SIMD
+#endif
+
 namespace openlbm {
 
 namespace {
@@ -1201,7 +1210,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                 const std::size_t o2 = o1 + sB;
                 const std::size_t o3 = o2 + sB;
 
-#pragma omp simd
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double b0r = src_re[i0 + bu];
@@ -1269,7 +1278,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                 const double wr = tw_r[k];
                 const double wi = Inverse ? -tw_i[k] : tw_i[k];
                 const std::size_t kB = static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-#pragma omp simd
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double a0r = sr[kB + bu];
@@ -1299,7 +1308,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                         const double wi = tw_i[k];
                         const std::size_t kB =
                             static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-#pragma omp simd
+                        OPENLBM_OMP_SIMD
                         for (int b = 0; b < B; ++b) {
                             const std::size_t bu = static_cast<std::size_t>(b);
                             const double a0r = sr[kB + bu];
@@ -1323,7 +1332,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                         const double wi = tw_i[k];
                         const std::size_t kB =
                             static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-#pragma omp simd
+                        OPENLBM_OMP_SIMD
                         for (int b = 0; b < B; ++b) {
                             const std::size_t bu = static_cast<std::size_t>(b);
                             const double a0r = sr[kB + bu];
@@ -1587,7 +1596,7 @@ void SpectralTransform::fft_inverse_batch(int jh0,
             const std::size_t o2 = o1 + b_stride;
             const std::size_t o3 = o2 + b_stride;
 
-#pragma omp simd
+            OPENLBM_OMP_SIMD
             for (int b = 0; b < B; ++b) {
                 const std::size_t bu = static_cast<std::size_t>(b);
                 const double a0r = sr[i0 + bu];
@@ -1632,7 +1641,7 @@ void SpectralTransform::fft_inverse_batch(int jh0,
                 const std::size_t o1 = o0 + b_stride;
                 const std::size_t o2 = o1 + b_stride;
                 const std::size_t o3 = o2 + b_stride;
-#pragma omp simd
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double a0r = sr[i0 + bu];
@@ -1657,7 +1666,7 @@ void SpectralTransform::fft_inverse_batch(int jh0,
                 const std::size_t o1 = o0 + b_stride;
                 const std::size_t o2 = o1 + b_stride;
                 const std::size_t o3 = o2 + b_stride;
-#pragma omp simd
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     dr[o0 + bu] = 0.0;
@@ -1683,7 +1692,7 @@ void SpectralTransform::fft_inverse_batch(int jh0,
                 const std::size_t o1 = o0 + b_stride;
                 const std::size_t o2 = o1 + b_stride;
                 const std::size_t o3 = o2 + b_stride;
-#pragma omp simd
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double a3r = sr[i3 + bu];
@@ -1712,7 +1721,7 @@ void SpectralTransform::fft_inverse_batch(int jh0,
                 const std::size_t o1 = o0 + b_stride;
                 const std::size_t o2 = o1 + b_stride;
                 const std::size_t o3 = o2 + b_stride;
-#pragma omp simd
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double a0r = sr[i0 + bu];
@@ -1744,7 +1753,7 @@ void SpectralTransform::fft_inverse_batch(int jh0,
                 const std::size_t o1 = o0 + b_stride;
                 const std::size_t o2 = o1 + b_stride;
                 const std::size_t o3 = o2 + b_stride;
-#pragma omp simd
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double a0r = sr[i0 + bu];
@@ -1784,7 +1793,7 @@ void SpectralTransform::fft_inverse_batch(int jh0,
                 const std::size_t o1 = o0 + b_stride;
                 const std::size_t o2 = o1 + b_stride;
                 const std::size_t o3 = o2 + b_stride;
-#pragma omp simd
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double a0r = sr[i0 + bu];
