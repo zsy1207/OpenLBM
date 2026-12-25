@@ -203,6 +203,7 @@ openlbm_get_nlat
 openlbm_get_nlev
 openlbm_get_nlon
 openlbm_get_nmodes
+openlbm_get_num_threads
 openlbm_get_precond_max_bytes
 openlbm_get_state_size
 openlbm_get_truncation
@@ -238,7 +239,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 47
+    assert len(EXPECTED_C_EXPORTS) == 48
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
@@ -254,7 +255,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
         exports.pop()
     elif export_problem == "cpp":
         exports.append(
-            Obj(name=b"?create@Grid@openlbm@@", ordinal=48, forwarder=None, address=0x500)
+            Obj(name=b"?create@Grid@openlbm@@", ordinal=49, forwarder=None, address=0x500)
         )
     elif export_problem == "ordinal-only":
         exports[-1].name = None
@@ -288,7 +289,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
         DIRECTORY_ENTRY_EXPORT=Obj(
             symbols=exports,
             struct=Obj(
-                NumberOfFunctions=48 if export_problem == "extra-ordinal-hole" else len(exports),
+                NumberOfFunctions=49 if export_problem == "extra-ordinal-hole" else len(exports),
                 NumberOfNames=len(exports),
             ),
         ),
@@ -303,7 +304,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     return image
 
 
-def test_actual_export_table_requires_all_47_and_exact_omp(monkeypatch):
+def test_actual_export_table_requires_all_48_and_exact_omp(monkeypatch):
     module = _load()
     _mock_pe(monkeypatch, direct=("KERNEL32.dll", "vcomp140.dll"))
     assert set(module.actual_c_exports(b"synthetic")) == EXPECTED_C_EXPORTS

@@ -408,6 +408,14 @@ OPENLBM_C_API int openlbm_get_vertical_grid(const OpenLBMHandle* handle, double*
                                             double* dsigma, double* hydro_G, double* omega_W);
 
 /**
+ * Return the effective clamped OpenMP thread count used by this handle
+ * (1..omp_thread_cap() when built with OpenMP, 1 when built without OpenMP,
+ * or 0 if handle is NULL). When created with num_threads == 0, reflects the
+ * current OpenMP default team size clamped to [1, omp_thread_cap()].
+ */
+OPENLBM_C_API int openlbm_get_num_threads(const OpenLBMHandle* handle);
+
+/**
  * Return the active momentum hyper-diffusion mode for this handle
  * (0 = SHIFTED, 1 = LEGACY, or 2 = HISTORICAL_SHIFTED),
  * or -1 if handle is NULL.

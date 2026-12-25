@@ -18,7 +18,7 @@ namespace {
 template <typename Fn>
 inline void dispatch_levels_omp(const SpectralTransform& st, int nlev, Fn&& fn) {
     if (nlev <= 0) return;
-    const int nthreads = SpectralTransform::active_team_size(nlev);
+    const int nthreads = SpectralTransform::active_team_size(nlev, st.num_threads());
     SpectralTransform::TeamScratchLease lease(st, nthreads);
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
@@ -769,38 +769,39 @@ inline SpectralTransform::ThreadScratch* get_bound_scratch(const SpectralTransfo
 
 SpectralTransform::SpectralTransform(const SpectralTransform& other)
     : grid_(other.grid_), T_(other.T_), nlat_(other.nlat_), nh_(other.nh_), nlon_(other.nlon_),
-      stage_tw_re_(other.stage_tw_re_), stage_tw_im_(other.stage_tw_im_),
-      even_offset_(other.even_offset_), odd_offset_(other.odd_offset_),
-      even_count_(other.even_count_), odd_count_(other.odd_count_), P_even_(other.P_even_),
-      P_odd_(other.P_odd_), H_even_(other.H_even_), H_odd_(other.H_odd_),
+      num_threads_(other.num_threads_), stage_tw_re_(other.stage_tw_re_),
+      stage_tw_im_(other.stage_tw_im_), even_offset_(other.even_offset_),
+      odd_offset_(other.odd_offset_), even_count_(other.even_count_), odd_count_(other.odd_count_),
+      P_even_(other.P_even_), P_odd_(other.P_odd_), H_even_(other.H_even_), H_odd_(other.H_odd_),
       w_half_nh_(other.w_half_nh_), w_vec_nh_(other.w_vec_nh_), inv_a_cos_nh_(other.inv_a_cos_nh_),
       owned_scratch_(), free_scratch_(), scratch_mutex_() {}
 
 SpectralTransform::SpectralTransform(SpectralTransform&& other) noexcept
     : grid_(other.grid_), T_(other.T_), nlat_(other.nlat_), nh_(other.nh_), nlon_(other.nlon_),
-      stage_tw_re_(std::move(other.stage_tw_re_)), stage_tw_im_(std::move(other.stage_tw_im_)),
-      even_offset_(std::move(other.even_offset_)), odd_offset_(std::move(other.odd_offset_)),
-      even_count_(std::move(other.even_count_)), odd_count_(std::move(other.odd_count_)),
-      P_even_(std::move(other.P_even_)), P_odd_(std::move(other.P_odd_)),
-      H_even_(std::move(other.H_even_)), H_odd_(std::move(other.H_odd_)),
-      w_half_nh_(std::move(other.w_half_nh_)), w_vec_nh_(std::move(other.w_vec_nh_)),
-      inv_a_cos_nh_(std::move(other.inv_a_cos_nh_)), owned_scratch_(), free_scratch_(),
-      scratch_mutex_() {}
+      num_threads_(other.num_threads_), stage_tw_re_(std::move(other.stage_tw_re_)),
+      stage_tw_im_(std::move(other.stage_tw_im_)), even_offset_(std::move(other.even_offset_)),
+      odd_offset_(std::move(other.odd_offset_)), even_count_(std::move(other.even_count_)),
+      odd_count_(std::move(other.odd_count_)), P_even_(std::move(other.P_even_)),
+      P_odd_(std::move(other.P_odd_)), H_even_(std::move(other.H_even_)),
+      H_odd_(std::move(other.H_odd_)), w_half_nh_(std::move(other.w_half_nh_)),
+      w_vec_nh_(std::move(other.w_vec_nh_)), inv_a_cos_nh_(std::move(other.inv_a_cos_nh_)),
+      owned_scratch_(), free_scratch_(), scratch_mutex_() {}
 
 SpectralTransform::~SpectralTransform() = default;
 
-int SpectralTransform::active_team_size(int work_items) noexcept {
+int SpectralTransform::active_team_size(int work_items, int requested_threads) noexcept {
 #ifdef _OPENMP
     if (omp_in_parallel()) {
         return 1;
     }
-    int max_t = detail::omp_capped_team_size();
+    int max_t = detail::omp_capped_team_size(requested_threads);
     if (work_items > 0 && work_items < max_t) {
         return work_items;
     }
     return max_t;
 #else
     (void)work_items;
+    (void)requested_threads;
     return 1;
 #endif
 }
@@ -998,8 +999,9 @@ SpectralTransform::ScopedWorkerScratch::~ScopedWorkerScratch() noexcept {
     tl_bound_scratch = prev_scratch_;
 }
 
-SpectralTransform::SpectralTransform(const Grid& grid)
-    : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon) {
+SpectralTransform::SpectralTransform(const Grid& grid, int num_threads)
+    : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon),
+      num_threads_(num_threads > 0 ? detail::omp_capped_team_size(num_threads) : 0) {
     if (nlon_ < 4 || !std::has_single_bit(static_cast<unsigned int>(nlon_))) {
         throw std::invalid_argument("nlon must be a power of 2 >= 4");
     }

@@ -1136,8 +1136,10 @@ with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec
 def test_multithreaded_spectral_scratch_allocation_failure_and_retry(headroom_kib: int) -> None:
     """OpenMP worker get_scratch() bad_alloc returns C error instead of SIGABRT and recovers on retry."""
     script = f"""
+import concurrent.futures
 import ctypes
 import resource
+import threading
 import numpy as np
 from openlbm import DryLBM
 
@@ -1153,30 +1155,56 @@ def current_vmsize_bytes() -> int:
 rng = np.random.default_rng(6302)
 soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
-# Create T63/L2 (1024x128) with one worker, then warm a small T3/L2 two-worker OpenMP team.
-with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=1) as large, \\
+# Create T63/L2 (1024x128) with two workers (pre-seeds 2 ThreadScratch slots), plus a small T3/L2
+# two-worker handle to pre-warm both pool threads' OpenMP worker teams before tightening RLIMIT_AS.
+with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large, \\
      DryLBM(truncation=3, nlev=2, num_threads=2) as small:
     small_spec = rng.standard_normal((small.nlev, small.nmodes))
-    assert np.all(np.isfinite(small.spec_to_grid_3d(small_spec)))
 
     spec_in = np.ascontiguousarray(
         rng.standard_normal((large.nlev, large.nmodes)), dtype=np.float64
     )
-    grid_out = np.empty((large.nlev, large.nlat, large.nlon), dtype=np.float64)
+    grid_out1 = np.empty((large.nlev, large.nlat, large.nlon), dtype=np.float64)
+    grid_out2 = np.empty((large.nlev, large.nlat, large.nlon), dtype=np.float64)
     spec_ptr = spec_in.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    grid_ptr = grid_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    grid1_ptr = grid_out1.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    grid2_ptr = grid_out2.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-    vm = current_vmsize_bytes()
-    cap = vm + {headroom_kib} * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
-    try:
-        rc = large._lib.openlbm_spec_to_grid_3d(large._handle, spec_ptr, grid_ptr)
-        err = large._lib.openlbm_last_error(large._handle).decode("utf-8")
-    finally:
-        resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+    warm_barrier = threading.Barrier(2, timeout=5.0)
+    run_barrier = threading.Barrier(2, timeout=5.0)
 
-    assert rc != 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
-    assert "bad_alloc" in err, f"unexpected error under +{headroom_kib} KiB cap: {{err!r}}"
+    def warmup() -> None:
+        warm_barrier.wait()
+        assert np.all(np.isfinite(small.spec_to_grid_3d(small_spec)))
+
+    def caller(grid_ptr, reps: int) -> list[tuple[int, str]]:
+        run_barrier.wait()
+        out = []
+        for _ in range(reps):
+            rc = large._lib.openlbm_spec_to_grid_3d(large._handle, spec_ptr, grid_ptr)
+            err = large._lib.openlbm_last_error(large._handle).decode("utf-8")
+            out.append((rc, err))
+        return out
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        for f in [pool.submit(warmup) for _ in range(2)]:
+            f.result(timeout=10.0)
+
+        vm = current_vmsize_bytes()
+        cap = vm + {headroom_kib} * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+        try:
+            f1 = pool.submit(caller, grid1_ptr, 6)
+            f2 = pool.submit(caller, grid2_ptr, 6)
+            res = f1.result(timeout=10.0) + f2.result(timeout=10.0)
+        finally:
+            resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+
+    failed = [(rc, err) for rc, err in res if rc != 0]
+    assert len(failed) > 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
+    assert all("bad_alloc" in err for _, err in failed), (
+        f"unexpected errors under +{headroom_kib} KiB cap: {{failed!r}}"
+    )
 
     # Retry on the active 2-worker OpenMP team after restoring RLIMIT_AS.
     grid_retry = large.spec_to_grid_3d(spec_in)
@@ -1188,10 +1216,13 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=1) as large,
     ref_norm = max(float(np.linalg.norm(ref)), 1e-30)
     assert float(np.linalg.norm(grid_retry - ref)) / ref_norm < 1e-12
 """
+    env = os.environ.copy()
+    env["MALLOC_ARENA_MAX"] = "1"
     proc = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert proc.returncode == 0, (
@@ -1828,5 +1859,179 @@ int main() {
     run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
     assert run.returncode == 0, (
         f"swap_state rollback test failed (rc={run.returncode})\n"
+        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
+
+def test_openmp_thread_count_scoped_per_handle_and_reported_accurately() -> None:
+    """DryLBM.num_threads reports effective clamped threads and handles do not mutate each other."""
+    with DryLBM(truncation=7, nlev=4, num_threads=0) as m_default:
+        assert m_default.num_threads >= 1
+        default_threads = m_default.num_threads
+
+        with DryLBM(truncation=7, nlev=4, num_threads=1) as m1:
+            assert m1.num_threads == 1
+            # Creating m1 must not change m_default's effective thread count
+            assert int(m_default._lib.openlbm_get_num_threads(m_default._handle)) == default_threads
+
+        # Failed creation with num_threads=1 must not affect default or sibling handles
+        with pytest.raises((ValueError, RuntimeError)):
+            DryLBM(truncation=7, nlev=4, nlat=3, nlon=8, num_threads=1)
+
+        assert int(m_default._lib.openlbm_get_num_threads(m_default._handle)) == default_threads
+
+        with DryLBM(truncation=7, nlev=4, num_threads=999999) as m_huge:
+            assert 1 <= m_huge.num_threads <= 256
+            assert m_huge.num_threads < 999999
+            cap = m_huge.num_threads
+
+        with DryLBM(truncation=7, nlev=4, num_threads=4) as m4:
+            assert m4.num_threads == min(4, cap)
+            with DryLBM(truncation=7, nlev=4, num_threads=1) as m1_inner:
+                assert m1_inner.num_threads == 1
+                assert int(m4._lib.openlbm_get_num_threads(m4._handle)) == min(4, cap)
+
+    # NULL handle returns 0
+    assert int(m_default._lib.openlbm_get_num_threads(None)) == 0
+
+
+def test_openmp_create_does_not_mutate_global_omp_max_threads(tmp_path: pathlib.Path) -> None:
+    """C++ harness: openlbm_create(_v2) with num_threads=1 (success & failure) leaves omp_get_max_threads() untouched."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX C++ OpenMP harness")
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = get_lib().path
+    include_dir = pathlib.Path(__file__).resolve().parent.parent / "cpp" / "include"
+    cpp_src = tmp_path / "omp_isolation_test.cpp"
+    exe_path = tmp_path / "omp_isolation_test"
+
+    cpp_src.write_text(
+        r"""
+#include <cstdio>
+#include <cstdlib>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include "openlbm/c_api.hpp"
+
+static bool require(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        return false;
+    }
+    return true;
+}
+
+int main() {
+    bool ok = true;
+#ifdef _OPENMP
+    omp_set_num_threads(4);
+    const int initial_max = omp_get_max_threads();
+    ok &= require(initial_max == 4, "initial omp_get_max_threads() == 4");
+#endif
+
+    // 1. Succeeding openlbm_create_v2 with num_threads=4 and sibling num_threads=1
+    OpenLBMConfigV2 cfg4{};
+    ok &= require(openlbm_default_config_v2(&cfg4, sizeof(cfg4), 7, 4) == 0, "default_v2 cfg4");
+    cfg4.num_threads = 4;
+    OpenLBMHandle* h4 = openlbm_create_v2(&cfg4);
+    ok &= require(h4 != nullptr, "h4 created");
+
+    OpenLBMConfigV2 cfg1{};
+    ok &= require(openlbm_default_config_v2(&cfg1, sizeof(cfg1), 7, 4) == 0, "default_v2 cfg1");
+    cfg1.num_threads = 1;
+    OpenLBMHandle* h1 = openlbm_create_v2(&cfg1);
+    ok &= require(h1 != nullptr, "h1 created");
+
+#ifdef _OPENMP
+    ok &= require(omp_get_max_threads() == initial_max,
+                  "omp_get_max_threads() unchanged after openlbm_create_v2(num_threads=1)");
+#endif
+    ok &= require(openlbm_get_num_threads(h1) == 1, "openlbm_get_num_threads(h1) == 1");
+    ok &= require(openlbm_get_num_threads(h4) >= 1, "openlbm_get_num_threads(h4) >= 1");
+#ifdef _OPENMP
+    const int expected_h4 = (4 < 2 * omp_get_num_procs()) ? 4 : (2 * omp_get_num_procs());
+    ok &= require(openlbm_get_num_threads(h4) == expected_h4,
+                  "h4 retains its own thread count after h1 creation");
+    if (expected_h4 > 1) {
+        ok &= require(openlbm_memory_bytes(h4) > openlbm_memory_bytes(h1),
+                      "h4 preallocates multi-thread scratch while h1 stays single-threaded");
+    }
+#endif
+
+    // 2. Failing openlbm_create_v2 with num_threads=1 (invalid nlon=5, not power of 2)
+    OpenLBMConfigV2 cfg_bad{};
+    ok &= require(openlbm_default_config_v2(&cfg_bad, sizeof(cfg_bad), 7, 4) == 0, "default_v2 bad");
+    cfg_bad.num_threads = 1;
+    cfg_bad.nlat = 16;
+    cfg_bad.nlon = 5;
+    OpenLBMHandle* h_bad = openlbm_create_v2(&cfg_bad);
+    ok &= require(h_bad == nullptr, "invalid config rejected");
+#ifdef _OPENMP
+    ok &= require(omp_get_max_threads() == initial_max,
+                  "omp_get_max_threads() unchanged after failed openlbm_create_v2(num_threads=1)");
+#endif
+
+    // 3. Legacy v0.1 openlbm_create with num_threads=1
+    OpenLBMConfig cfg_v1{};
+    openlbm_default_config(&cfg_v1, 7, 4);
+    cfg_v1.num_threads = 1;
+    OpenLBMHandle* h1_v1 = openlbm_create(&cfg_v1);
+    ok &= require(h1_v1 != nullptr, "h1_v1 created");
+    ok &= require(openlbm_get_num_threads(h1_v1) == 1, "openlbm_get_num_threads(h1_v1) == 1");
+#ifdef _OPENMP
+    ok &= require(omp_get_max_threads() == initial_max,
+                  "omp_get_max_threads() unchanged after openlbm_create(num_threads=1)");
+#endif
+
+    // 4. Default num_threads=0 handle reflects current omp_get_max_threads()
+    OpenLBMConfigV2 cfg0{};
+    ok &= require(openlbm_default_config_v2(&cfg0, sizeof(cfg0), 7, 4) == 0, "default_v2 cfg0");
+    cfg0.num_threads = 0;
+    OpenLBMHandle* h0 = openlbm_create_v2(&cfg0);
+    ok &= require(h0 != nullptr, "h0 created");
+#ifdef _OPENMP
+    ok &= require(openlbm_get_num_threads(h0) == expected_h4,
+                  "h0 (num_threads=0) tracks global omp_get_max_threads()");
+#endif
+
+    openlbm_destroy(h0);
+    openlbm_destroy(h1_v1);
+    openlbm_destroy(h1);
+    openlbm_destroy(h4);
+
+#ifdef _OPENMP
+    ok &= require(omp_get_max_threads() == initial_max,
+                  "omp_get_max_threads() unchanged after destroying all handles");
+#endif
+    return ok ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        f"-I{include_dir}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
+
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=30)
+    assert run.returncode == 0, (
+        f"OpenMP isolation C++ harness failed (rc={run.returncode})\n"
         f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
     )

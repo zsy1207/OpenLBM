@@ -1026,7 +1026,10 @@ class DryLBM:
             self.is_quadratic_grid = bool(self._lib.openlbm_is_grid_quadratic(self._handle))
         else:
             self.is_quadratic_grid = _is_quadratic_grid(self.truncation, self.nlat, self.nlon)
-        self.num_threads = int(num_threads)
+        if self._core.has_get_num_threads:
+            self.num_threads = int(self._lib.openlbm_get_num_threads(self._handle))
+        else:
+            self.num_threads = int(num_threads)
         self.spectral_truncate: bool = False
         if self._core.has_hdiff_momentum_mode:
             native_mode = int(self._lib.openlbm_get_hdiff_momentum_mode(self._handle))
