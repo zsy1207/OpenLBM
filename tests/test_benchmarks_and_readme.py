@@ -12,14 +12,18 @@ import subprocess
 import sys
 import tempfile
 import types
+import warnings
 from pathlib import Path, PureWindowsPath
 
+import numpy as np
 import pytest
-from conftest import make_gill_heating, resolve_openlbm_cli
-from openlbm import DryLBM, write_netcdf
+import xarray as xr
+from conftest import resolve_openlbm_cli
+from openlbm import DryLBM
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
+EXAMPLES_DIR = REPO_ROOT / "examples"
 RESULTS_JSON = BENCHMARKS_DIR / "results.json"
 README_MD = REPO_ROOT / "README.md"
 
@@ -258,13 +262,23 @@ def test_readme_python_and_cli_snippets_run() -> None:
         assert proc_info.returncode == 0, f"README `openlbm info` failed: {proc_info.stderr}"
         assert "T42L20" in proc_info.stdout
 
-        # Test `openlbm solve` and `openlbm integrate` as documented in README
+        # Generate forcing.nc via the documented quickstart script, then run README CLI commands
         forcing_nc = Path(tmpdir) / "forcing.nc"
         resp_nc = Path(tmpdir) / "response.nc"
         trans_nc = Path(tmpdir) / "transient.nc"
-        with DryLBM(21, 20) as m:
-            Q = make_gill_heating(m.lat, m.lon, m.sigma)
-            write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m.sigma, lat=m.lat, lon=m.lon)
+        quickstart_script = EXAMPLES_DIR / "matsuno_gill_quickstart.py"
+        p_qs = subprocess.run(
+            [sys.executable, str(quickstart_script), "--write-forcing", str(forcing_nc)],
+            check=False,
+            cwd=tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert p_qs.returncode == 0, (
+            f"README quickstart script failed:\n{p_qs.stdout}\n{p_qs.stderr}"
+        )
+        assert forcing_nc.exists()
 
         for cmd in (
             [
@@ -285,6 +299,22 @@ def test_readme_python_and_cli_snippets_run() -> None:
             ],
             [
                 *cli,
+                "solve",
+                "-T",
+                "21",
+                "-L",
+                "20",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(resp_nc),
+                "--tol",
+                "1e-9",
+                "--residual-norm",
+                "unscaled",
+            ],
+            [
+                *cli,
                 "integrate",
                 "-T",
                 "21",
@@ -297,7 +327,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
                 "--dt",
                 "1800",
                 "--nsteps",
-                "20",
+                "480",
             ],
         ):
             p = subprocess.run(
@@ -305,6 +335,286 @@ def test_readme_python_and_cli_snippets_run() -> None:
             )
             assert p.returncode == 0, f"README CLI command {cmd} failed:\n{p.stdout}\n{p.stderr}"
         assert resp_nc.exists() and trans_nc.exists()
+
+
+def test_matsuno_gill_quickstart_script(tmp_path: Path) -> None:
+    """Run examples/matsuno_gill_quickstart.py and verify outputs reload cleanly."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    forcing_nc = tmp_path / "forcing.nc"
+    basic_nc = tmp_path / "basic_state.nc"
+    response_nc = tmp_path / "response.nc"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(EXAMPLES_DIR / "matsuno_gill_quickstart.py"),
+            "--write-forcing",
+            str(forcing_nc),
+            "--write-basic-state",
+            str(basic_nc),
+            "--write-response",
+            str(response_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Quickstart failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "Steady solve: converged=True" in proc.stdout
+    assert "Transient integration: converged=True" in proc.stdout
+    assert forcing_nc.exists() and basic_nc.exists() and response_nc.exists()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(basic_nc) as model:
+            assert (model.truncation, model.nlev) == (21, 20)
+            forcing = model.read_forcing(forcing_nc)
+            assert forcing["forcing_T"].shape == (20, 32, 64)
+    assert not caught, (
+        f"Unexpected warnings reloading quickstart basic state: {[str(w.message) for w in caught]}"
+    )
+
+
+def test_prepare_reanalysis_basic_state_demo_and_anchor_guard(tmp_path: Path) -> None:
+    """Verify --demo prepares a valid DryLBM basic state and --no-surface-anchors rejects underground bridging."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    script = EXAMPLES_DIR / "prepare_reanalysis_basic_state.py"
+    out_nc = tmp_path / "demo_basic.nc"
+
+    proc_ok = subprocess.run(
+        [sys.executable, str(script), "--demo", "--output", str(out_nc)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ok.returncode == 0, (
+        f"prepare_reanalysis_basic_state.py --demo failed:\nSTDOUT:\n{proc_ok.stdout}\nSTDERR:\n{proc_ok.stderr}"
+    )
+    assert "Near-surface anchor coverage:" in proc_ok.stdout
+    assert "DryLBM.from_netcdf verified: T21L20" in proc_ok.stdout
+    assert out_nc.exists()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(out_nc, spectral_truncate=True) as model:
+            assert (model.truncation, model.nlev, model.nlat, model.nlon) == (21, 20, 32, 64)
+            bs = model.get_basic_state()
+            assert all(np.isfinite(arr).all() for arr in bs.values())
+    assert not caught, (
+        f"Unexpected warnings reloading prepared basic state: {[str(w.message) for w in caught]}"
+    )
+
+    proc_no_anchor = subprocess.run(
+        [sys.executable, str(script), "--demo", "--no-surface-anchors"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_no_anchor.returncode != 0
+    combined = proc_no_anchor.stdout + proc_no_anchor.stderr
+    assert "unsupported masked points" in combined
+    assert "--use-surface-anchors" in combined
+
+
+def test_prepare_reanalysis_basic_state_netcdf_inputs_and_errors(tmp_path: Path) -> None:
+    """Verify unit/axis handling on NetCDF inputs and explicit errors for missing ps, MSLP, and top extrapolation."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    script = EXAMPLES_DIR / "prepare_reanalysis_basic_state.py"
+
+    plev_hpa = np.array(
+        [
+            1000.0,
+            975.0,
+            950.0,
+            925.0,
+            900.0,
+            850.0,
+            700.0,
+            500.0,
+            300.0,
+            200.0,
+            100.0,
+            50.0,
+            20.0,
+            10.0,
+            5.0,
+            1.0,
+        ],
+        dtype=np.float64,
+    )
+    lat = np.linspace(90.0, -90.0, 37, dtype=np.float64)
+    lon = np.linspace(-180.0, 180.0, 72, endpoint=False, dtype=np.float64)
+    shape_3d = (1, plev_hpa.size, lat.size, lon.size)
+    shape_2d = (1, lat.size, lon.size)
+
+    u = np.full(shape_3d, 5.0, dtype=np.float64)
+    v = np.zeros(shape_3d, dtype=np.float64)
+    t_c = np.full(shape_3d, 10.0, dtype=np.float64)
+    ps_hpa = np.full(shape_2d, 1013.25, dtype=np.float64)
+    t2m_c = np.full(shape_2d, 15.0, dtype=np.float64)
+    u10 = np.full(shape_2d, 2.0, dtype=np.float64)
+    v10 = np.zeros(shape_2d, dtype=np.float64)
+
+    pl_nc = tmp_path / "pl.nc"
+    sfc_nc = tmp_path / "sfc.nc"
+    mslp_nc = tmp_path / "mslp.nc"
+    low_top_nc = tmp_path / "low_top.nc"
+    out_nc = tmp_path / "prepared.nc"
+
+    ds_pl = xr.Dataset(
+        data_vars={
+            "uwnd": (("time", "level", "lat", "lon"), u, {"units": "m/s"}),
+            "vwnd": (("time", "level", "lat", "lon"), v, {"units": "m/s"}),
+            "air": (("time", "level", "lat", "lon"), t_c, {"units": "degC"}),
+        },
+        coords={
+            "time": ("time", [0]),
+            "level": ("level", plev_hpa, {"units": "hPa"}),
+            "lat": ("lat", lat, {"units": "degrees_north"}),
+            "lon": ("lon", lon, {"units": "degrees_east"}),
+        },
+    )
+    ds_pl.to_netcdf(pl_nc)
+
+    ds_sfc = xr.Dataset(
+        data_vars={
+            "sp": (("time", "lat", "lon"), ps_hpa, {"units": "hPa"}),
+            "t2m": (("time", "lat", "lon"), t2m_c, {"units": "degC"}),
+            "u10": (("time", "lat", "lon"), u10, {"units": "m s-1"}),
+            "v10": (("time", "lat", "lon"), v10, {"units": "m s-1"}),
+        },
+        coords={"time": ("time", [0]), "lat": ("lat", lat), "lon": ("lon", lon)},
+    )
+    ds_sfc.to_netcdf(sfc_nc)
+
+    # 1. Valid separate pressure-level + surface files (hPa, degC, singleton time, [-180, 180) lon)
+    p_valid = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input",
+            str(pl_nc),
+            "--ps-file",
+            str(sfc_nc),
+            "--surface-file",
+            str(sfc_nc),
+            "--use-surface-anchors",
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "--verify",
+            "--output",
+            str(out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_valid.returncode == 0, f"Valid NetCDF prep failed:\n{p_valid.stdout}\n{p_valid.stderr}"
+    with DryLBM.from_netcdf(out_nc, spectral_truncate=True) as model:
+        bs = model.get_basic_state()
+        assert np.allclose(bs["ps"], 101325.0, rtol=1e-6)
+        assert np.allclose(bs["T"], 283.15, atol=5.5)
+
+    # 2. Missing true surface pressure -> clear error
+    p_no_ps = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input",
+            str(pl_nc),
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "--output",
+            str(out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_no_ps.returncode != 0
+    assert "True surface pressure" in (p_no_ps.stdout + p_no_ps.stderr)
+
+    # 3. Mean sea-level pressure only -> rejected
+    ds_mslp = xr.Dataset(
+        data_vars={
+            "msl": (
+                ("lat", "lon"),
+                ps_hpa[0] * 100.0,
+                {"units": "Pa", "standard_name": "air_pressure_at_mean_sea_level"},
+            ),
+        },
+        coords={"lat": ("lat", lat), "lon": ("lon", lon)},
+    )
+    ds_mslp.to_netcdf(mslp_nc)
+    p_mslp = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input",
+            str(pl_nc),
+            "--ps-file",
+            str(mslp_nc),
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "--output",
+            str(out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_mslp.returncode != 0
+    assert "mean sea-level pressure" in (p_mslp.stdout + p_mslp.stderr).lower()
+
+    # 4. Top extrapolation disallowed (highest input level 200 hPa < model top pressure ~8 hPa at L20)
+    ds_low_top = ds_pl.sel(level=ds_pl.level >= 200.0)
+    ds_low_top.to_netcdf(low_top_nc)
+    p_top = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input",
+            str(low_top_nc),
+            "--ps-file",
+            str(sfc_nc),
+            "--surface-file",
+            str(sfc_nc),
+            "--use-surface-anchors",
+            "-T",
+            "7",
+            "-L",
+            "20",
+            "--output",
+            str(out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_top.returncode != 0
+    assert "top extrapolation is disallowed" in (p_top.stdout + p_top.stderr).lower()
 
 
 @pytest.mark.grib

@@ -265,6 +265,9 @@ with DryLBM.from_grib("/tmp/basic_state.grib2") as m_grib:
 # Show model grid, spectral modes, DOF count, and native memory footprint
 openlbm info -T 42 -L 20
 
+# Generate a synthetic tropical Gill heating file (forcing.nc) and verify steady/transient solves
+python examples/matsuno_gill_quickstart.py --write-forcing forcing.nc
+
 # Solve steady linear response from NetCDF4 or GRIB2 forcing (and optional --basic-state)
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --restart 60
 
@@ -286,6 +289,12 @@ If integration produces a non-finite state, residual, or output field, `openlbm 
 - **Migrating from v0.1 unscaled tolerances**: Callers whose existing scripts or tolerance checks expect the legacy raw Euclidean 2-norm $\|L x + f\|_2 / \|f\|_2 \le \text{tol}$ can opt in explicitly via `residual_norm="unscaled"` (or `ResidualNorm.UNSCALED`) in Python or `--residual-norm unscaled` on `openlbm solve`.
 - **C ABI & older native-library compatibility**: The legacy v0.1 C entry points (`openlbm_solve_steady_{spec,grid}`) and PR #33 extended entry points (`openlbm_solve_steady_{spec,grid}_ex`) preserve the unscaled Euclidean 2-norm `tol` contract (`OPENLBM_NORM_UNSCALED`). C callers select the physically balanced norm via `openlbm_solve_steady_spec_with_norm` and `openlbm_solve_steady_grid_with_norm` with `OPENLBM_NORM_ENERGY_SCALED` (or `OPENLBM_NORM_UNSCALED`). In Python, `OpenLBMLib` feature-detects these symbols: against an older native library lacking `*_with_norm`, `residual_norm="unscaled"` continues to work (with `None` for unavailable diagnostics), whereas `residual_norm="energy_scaled"` (including the default) raises `NotImplementedError` rather than silently misreporting a norm.
 - **Stored residual metadata**: Steady solves populate `SolveInfo` and NetCDF4/xarray global attributes with `residual_norm` (`"energy_scaled"` or `"unscaled"`), the active-norm `rel_residual`, `abs_residual`, `pinned_converged`, `pinned_rel_residual`, and `pinned_abs_residual`, plus `scaled_rel_residual`, `scaled_abs_residual`, `unscaled_rel_residual`, `unscaled_abs_residual`, and per-equation energy-scaled residuals (`{vor,div,T,pi}_{rel,abs}_residual`). Time integration (`integrate`, `integrate_spec`) reports the raw Euclidean 2-norm trailing tendency residual $\|L x + f\|_2$ (or $\|L x\|_2$ when unforced / `f_spec=None`).
+
+## Examples
+
+- [`examples/matsuno_gill_quickstart.py`](examples/matsuno_gill_quickstart.py) — Self-contained Matsuno-Gill steady-state and transient experiment using core dependencies only (`numpy`, `openlbm`). Supports `--write-forcing`, `--write-basic-state`, and `--write-response` to generate NetCDF4 files for the `openlbm` CLI walkthrough above.
+- [`examples/prepare_reanalysis_basic_state.py`](examples/prepare_reanalysis_basic_state.py) — Converts pressure-level ERA5 or NCEP NetCDF inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` near-surface anchors) onto OpenLBM native sigma and Gaussian grids using only `numpy`, `xarray`, and `openlbm`. Run with `--demo` to test the full preparation pipeline on a synthetic pressure-level dataset with zero external downloads.
+- [`examples/reanalysis_transient.py`](examples/reanalysis_transient.py) — T42L20 transient reanalysis experiment driver consuming prepared native-sigma NetCDF basic states (see [`docs/reanalysis_experiments.md`](docs/reanalysis_experiments.md)).
 
 ## C ABI, C++ API & Versioning Policy
 
