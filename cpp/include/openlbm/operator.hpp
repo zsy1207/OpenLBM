@@ -133,6 +133,9 @@ public:
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
 
+    /** Configured per-operator OpenMP thread count (0 = OpenMP default). */
+    int num_threads() const noexcept { return cfg_.num_threads; }
+
     /** Approximate heap memory footprint in bytes. */
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 

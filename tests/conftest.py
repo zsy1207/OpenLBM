@@ -114,38 +114,9 @@ def _smoke_official_eccodes(eccodes_mod: object) -> bool:
 def has_eccodes() -> bool:
     """Return True if OpenLBM's ecCodes GRIB2 backend can create a GRIB2 sample handle."""
     try:
-        import openlbm.io as io_mod
-    except Exception:
-        return False
+        from openlbm.io import _import_eccodes
 
-    import_eccodes = getattr(io_mod, "_import_eccodes", None)
-    if callable(import_eccodes):
-        try:
-            return _smoke_official_eccodes(import_eccodes())
-        except Exception:
-            return False
-
-    get_eccodes = getattr(io_mod, "_get_eccodes", None)
-    if callable(get_eccodes):
-        h = None
-        ec = None
-        try:
-            ec = get_eccodes()
-            h = ec.lib.codes_grib_handle_new_from_samples(None, b"GRIB2")
-            return bool(h)
-        except (ImportError, OSError, RuntimeError):
-            return False
-        finally:
-            if h and ec is not None:
-                try:
-                    ec.lib.codes_handle_delete(h)
-                except Exception:
-                    pass
-
-    try:
-        import eccodes
-
-        return _smoke_official_eccodes(eccodes)
+        return _smoke_official_eccodes(_import_eccodes())
     except Exception:
         return False
 

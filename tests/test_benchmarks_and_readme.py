@@ -8,7 +8,6 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,7 @@ import types
 import warnings
 from pathlib import Path, PureWindowsPath
 
+import conftest
 import numpy as np
 import pytest
 import xarray as xr
@@ -27,11 +27,6 @@ BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
 EXAMPLES_DIR = REPO_ROOT / "examples"
 RESULTS_JSON = BENCHMARKS_DIR / "results.json"
 README_MD = REPO_ROOT / "README.md"
-
-
-def _openlbm_cli_cmd() -> list[str]:
-    cli = shutil.which("openlbm")
-    return [cli] if cli else [sys.executable, "-m", "openlbm.cli"]
 
 
 def test_benchmark_results_converged_and_meet_targets() -> None:
@@ -866,11 +861,12 @@ def _import_benchmark_modules():
 def test_openlbm_cli_cmd_fallback_and_windows_path_escaping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/openlbm")
-    assert _openlbm_cli_cmd() == ["/usr/local/bin/openlbm"]
+    installed_cli = Path("/usr/local/bin/openlbm")
+    monkeypatch.setattr(conftest, "find_installed_openlbm_cli", lambda: installed_cli)
+    assert resolve_openlbm_cli() == [str(installed_cli)]
 
-    monkeypatch.setattr(shutil, "which", lambda name: None)
-    assert _openlbm_cli_cmd() == [sys.executable, "-m", "openlbm.cli"]
+    monkeypatch.setattr(conftest, "find_installed_openlbm_cli", lambda: None)
+    assert resolve_openlbm_cli() == [sys.executable, "-m", "openlbm.cli"]
 
     win_dir = PureWindowsPath(r"C:\Users\Test User\temp")
     patched = "out = '/tmp/result.nc'".replace("/tmp/", f"{win_dir.as_posix()}/")
