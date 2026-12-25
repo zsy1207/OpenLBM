@@ -3,6 +3,7 @@
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 #include "slab_basis.hpp"
+#include "solve_info_detail.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -956,16 +957,6 @@ inline void fill_solve_info(OpenLBMSolveInfoEx* info, int converged, int iterati
     info->pinned_abs_residual = pinned_abs_residual;
 }
 
-inline void copy_solve_info_v1(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfo* dst) noexcept {
-    if (!dst) return;
-    dst->converged = src.converged;
-    dst->iterations = src.iterations;
-    dst->matvecs = src.matvecs;
-    dst->rel_residual = src.rel_residual;
-    dst->abs_residual = src.abs_residual;
-    dst->elapsed_sec = src.elapsed_sec;
-}
-
 enum class KrylovRhsStatus {
     Ready,
     ZeroForcing,
@@ -1354,7 +1345,7 @@ void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spe
     OpenLBMSolveInfoEx full_info{};
     solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr,
                    residual_norm);
-    copy_solve_info_v1(full_info, info);
+    detail::copy_solve_info_v1(full_info, info);
 }
 
 void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
@@ -1776,11 +1767,11 @@ void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double*
     std::fill(x_spec, x_spec + N, 0.0);
     const EquationScale eq(grid, op);
     std::vector<double> b(N);
-    std::vector<double> b_sc(N);
+    std::vector<double> r(N);
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
     const KrylovRhsStatus rhs_status =
-        init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm);
+        init_krylov_rhs(f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm);
     if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
@@ -1796,7 +1787,6 @@ void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double*
 
     // Normalize Krylov residuals by b_sc_norm so dot products stay O(1) even for
     // tiny forcing magnitudes whose squared norm would otherwise underflow.
-    std::vector<double> r = std::move(b_sc);
     for (double& value : r)
         value /= b_sc_norm;
     const std::vector<double> r_hat = r;
@@ -1908,7 +1898,7 @@ void solve_bicgstab(const Grid& grid, const LinearOperator& op, const double* f_
     OpenLBMSolveInfoEx full_info{};
     solve_bicgstab_ex(grid, op, f_spec, x_spec, tol, max_iter, info ? &full_info : nullptr,
                       residual_norm);
-    copy_solve_info_v1(full_info, info);
+    detail::copy_solve_info_v1(full_info, info);
 }
 
 void solve_bicgstab(const Grid& grid, const LinearOperator& op, const double* f_spec,
@@ -2164,7 +2154,7 @@ void integrate_time(const Grid& grid, const LinearOperator& op, const double* x0
     OpenLBMSolveInfoEx full_info{};
     integrate_time_ex(grid, op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
                       info ? &full_info : nullptr);
-    copy_solve_info_v1(full_info, info);
+    detail::copy_solve_info_v1(full_info, info);
 }
 
 } // namespace openlbm

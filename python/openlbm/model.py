@@ -275,6 +275,58 @@ def _validate_selected_field_shape(
     raise ValueError(f"Field '{field_name}' must be 2D or 3D, got shape {shape}")
 
 
+def _extract_and_validate_resolved_fields(
+    data: Mapping[str, Any],
+    resolved: Mapping[str, str | None],
+    *,
+    sigma: np.ndarray | None,
+    use_source_key_for_shape_errors: bool,
+    stacklevel: int = 3,
+) -> tuple[dict[str, np.ndarray], dict[str, str] | None, np.ndarray | None]:
+    """Extract, unmask, and validate resolved fields, axes, and vertical sigma."""
+    fields = data["fields"]
+    attrs = data.get("attrs") or {}
+    var_vtypes = data.get("var_vertical_coord_types")
+    attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
+    selected_source_keys = tuple(key for key in resolved.values() if key is not None)
+    _validate_vertical_coord_types(
+        attrs,
+        var_vertical_coord_types=var_vtypes,
+        selected_keys=selected_source_keys,
+        attrs_vertical_coord_type_derived=attrs_vtype_derived,
+    )
+
+    selected: dict[str, np.ndarray] = {}
+    source_key_by_target: dict[str, str] = {}
+    selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
+    var_dims = data.get("var_dims") or {}
+    time_dims = data.get("time_dims")
+    for target_name, key in resolved.items():
+        if key is not None:
+            arr = _unmask_float64(fields[key])
+            _validate_selected_field_shape(
+                key if use_source_key_for_shape_errors else target_name,
+                arr.shape,
+                dims=var_dims.get(key),
+                time_dims=time_dims,
+            )
+            selected[target_name] = arr
+            source_key_by_target[target_name] = key
+            if selected_var_vtypes is not None and key in var_vtypes:
+                selected_var_vtypes[target_name] = var_vtypes[key]
+
+    _validate_io_field_axes(data, selected_source_keys)
+
+    resolved_sigma = _resolve_selected_sigma(
+        sigma,
+        selected,
+        data.get("var_sigma"),
+        source_key_by_target,
+    )
+    _warn_if_sigma_missing(resolved_sigma, selected, stacklevel=stacklevel + 1)
+    return selected, selected_var_vtypes, resolved_sigma
+
+
 def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
     """Validate sigma finiteness, strict (0, 1) bounds, and strict monotonicity.
 
@@ -444,6 +496,48 @@ def _resolve_io_truncation(
     if saved_t is not None:
         return saved_t, saved_t
     return _infer_truncation_from_grid(nlat, nlon), None
+
+
+def _infer_and_validate_io_grid(
+    *,
+    nlev: int | None,
+    nlat: int | None,
+    nlon: int | None,
+    fallback_shapes: Sequence[tuple[int, ...]],
+    attrs: Mapping[str, Any] | None,
+    truncation: int | None,
+    max_nlev: int | None,
+    max_truncation: int | None,
+) -> tuple[int, int, int, int, int | None]:
+    """Infer fallback grid dimensions and validate limits and truncation for I/O loaders."""
+    if nlev is None:
+        nlev = next((int(s[0]) for s in fallback_shapes if len(s) == 3), 20)
+    if nlat is None:
+        nlat = next((int(s[-2]) for s in fallback_shapes if len(s) in (2, 3)), 32)
+    if nlon is None:
+        nlon = next((int(s[-1]) for s in fallback_shapes if len(s) in (2, 3)), 64)
+
+    if nlev < 1 or nlat < 2 or nlon < 4:
+        raise ValueError(
+            f"Invalid grid dimensions inferred from dataset: nlev={nlev}, nlat={nlat}, nlon={nlon}"
+        )
+    limit_nlev = _validate_positive_limit(max_nlev, "max_nlev")
+    limit_trunc = _validate_positive_limit(max_truncation, "max_truncation")
+    if limit_nlev is not None and nlev > limit_nlev:
+        raise ValueError(
+            f"Dataset nlev={nlev} exceeds max_nlev={limit_nlev}. "
+            "Pass a larger max_nlev (or max_nlev=None) to override."
+        )
+    eff_trunc, saved_truncation = _resolve_io_truncation(truncation, attrs, nlat, nlon)
+    if eff_trunc < 1:
+        raise ValueError(f"truncation must be >= 1, got {eff_trunc}")
+    if limit_trunc is not None and eff_trunc > limit_trunc:
+        raise ValueError(
+            f"Inferred or requested truncation T={eff_trunc} (from nlat={nlat}) "
+            f"exceeds max_truncation={limit_trunc}. "
+            "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."  # noqa: E501
+        )
+    return nlev, nlat, nlon, eff_trunc, saved_truncation
 
 
 def _saved_spectral_truncate(attrs: Mapping[str, Any] | None) -> bool | None:
@@ -927,6 +1021,7 @@ class DryLBM:
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
         self._handle: int | None = None
+        self._native_keeps_global_mean_cache: tuple[tuple[object, object], bool] | None = None
 
         vscheme_enum = _parse_vertical_scheme(vertical_scheme)
 
@@ -1541,13 +1636,18 @@ class DryLBM:
 
     def _native_keeps_global_mean(self) -> bool:
         """Return whether the loaded library lets a uniform divergence into the state vector."""
+        h = self._require_handle()
+        cache_key = (self._lib, getattr(self._lib, "openlbm_state_grid_to_spec", None))
+        cached = self._native_keeps_global_mean_cache
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         _ones, ones_ptr = _as_c_double(
             np.ones((self.nlev, self.nlat, self.nlon)), (self.nlev, self.nlat, self.nlon), "div"
         )
         spec = np.empty(self.state_size, dtype=np.float64)
         self._check(
             self._lib.openlbm_state_grid_to_spec(
-                self._require_handle(),
+                h,
                 None,
                 ones_ptr,
                 None,
@@ -1556,7 +1656,9 @@ class DryLBM:
                 spec.ctypes.data_as(_DOUBLE_P),
             )
         )
-        return bool(spec[self.nlev * self.nmodes] != 0.0)
+        result = bool(spec[self.nlev * self.nmodes] != 0.0)
+        self._native_keeps_global_mean_cache = (cache_key, result)
+        return result
 
     def state_grid_to_spec(
         self,
@@ -2071,7 +2173,6 @@ class DryLBM:
     ) -> DryLBM:
         fields = data["fields"]
         attrs = data.get("attrs") or {}
-        var_vtypes = data.get("var_vertical_coord_types")
         attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
         sigma = _validate_1d_coord(data.get("sigma"), "sigma")
         lat = _validate_1d_coord(data.get("lat"), "lat")
@@ -2086,84 +2187,26 @@ class DryLBM:
             stacklevel=4,
         )
 
-        selected_source_keys = tuple(key for key in resolved.values() if key is not None)
-        _validate_vertical_coord_types(
-            attrs,
-            var_vertical_coord_types=var_vtypes,
-            selected_keys=selected_source_keys,
-            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
+            data,
+            resolved,
+            sigma=sigma,
+            use_source_key_for_shape_errors=True,
+            stacklevel=3,
         )
-
-        selected: dict[str, np.ndarray] = {}
-        source_key_by_target: dict[str, str] = {}
-        selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
-        var_dims = data.get("var_dims") or {}
-        time_dims = data.get("time_dims")
-        for target_name, key in resolved.items():
-            if key is not None:
-                arr = _unmask_float64(fields[key])
-                _validate_selected_field_shape(
-                    key,
-                    arr.shape,
-                    dims=var_dims.get(key),
-                    time_dims=time_dims,
-                )
-                selected[target_name] = arr
-                source_key_by_target[target_name] = key
-                if selected_var_vtypes is not None and key in var_vtypes:
-                    selected_var_vtypes[target_name] = var_vtypes[key]
-
-        _validate_io_field_axes(data, selected_source_keys)
-
-        sigma = _resolve_selected_sigma(
-            sigma,
-            selected,
-            data.get("var_sigma"),
-            source_key_by_target,
-        )
-
-        _warn_if_sigma_missing(sigma, selected, stacklevel=3)
 
         infer_arrays = tuple(selected.values()) if selected else tuple(fields.values())
-        nlev = (
-            int(sigma.shape[0])
-            if sigma is not None
-            else next((int(a.shape[0]) for a in infer_arrays if getattr(a, "ndim", None) == 3), 20)
+        infer_shapes = tuple(a.shape for a in infer_arrays if getattr(a, "ndim", None) in (2, 3))
+        nlev, nlat, nlon, truncation, saved_truncation = _infer_and_validate_io_grid(
+            nlev=int(sigma.shape[0]) if sigma is not None else None,
+            nlat=int(lat.shape[0]) if lat is not None else None,
+            nlon=int(lon.shape[0]) if lon is not None else None,
+            fallback_shapes=infer_shapes,
+            attrs=attrs,
+            truncation=truncation,
+            max_nlev=max_nlev,
+            max_truncation=max_truncation,
         )
-        nlat = (
-            int(lat.shape[0])
-            if lat is not None
-            else next(
-                (int(a.shape[-2]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 32
-            )
-        )
-        nlon = (
-            int(lon.shape[0])
-            if lon is not None
-            else next(
-                (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
-            )
-        )
-        if nlev < 1 or nlat < 2 or nlon < 4:
-            raise ValueError(
-                f"Invalid grid dimensions inferred from dataset: nlev={nlev}, nlat={nlat}, nlon={nlon}"  # noqa: E501
-            )
-        limit_nlev = _validate_positive_limit(max_nlev, "max_nlev")
-        limit_trunc = _validate_positive_limit(max_truncation, "max_truncation")
-        if limit_nlev is not None and nlev > limit_nlev:
-            raise ValueError(
-                f"Dataset nlev={nlev} exceeds max_nlev={limit_nlev}. "
-                "Pass a larger max_nlev (or max_nlev=None) to override."
-            )
-        truncation, saved_truncation = _resolve_io_truncation(truncation, attrs, nlat, nlon)
-        if truncation < 1:
-            raise ValueError(f"truncation must be >= 1, got {truncation}")
-        if limit_trunc is not None and truncation > limit_trunc:
-            raise ValueError(
-                f"Inferred or requested truncation T={truncation} (from nlat={nlat}) "
-                f"exceeds max_truncation={limit_trunc}. "
-                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."  # noqa: E501
-            )
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma_input = False
@@ -2464,36 +2507,17 @@ class DryLBM:
             if selected_shapes
             else (tuple(meta_shapes.values()) if allow_empty else ())
         )
-
-        if nlev_meta is None:
-            nlev_meta = next((s[0] for s in infer_shapes if len(s) == 3), 20)
-        if nlat_meta is None:
-            nlat_meta = next((s[-2] for s in infer_shapes if len(s) in (2, 3)), 32)
-        if nlon_meta is None:
-            nlon_meta = next((s[-1] for s in infer_shapes if len(s) in (2, 3)), 64)
-
-        if nlev_meta < 1 or nlat_meta < 2 or nlon_meta < 4:
-            raise ValueError(
-                f"Invalid grid dimensions inferred from dataset: "
-                f"nlev={nlev_meta}, nlat={nlat_meta}, nlon={nlon_meta}"
-            )
-        limit_nlev = _validate_positive_limit(max_nlev, "max_nlev")
-        limit_trunc = _validate_positive_limit(max_truncation, "max_truncation")
-        if limit_nlev is not None and nlev_meta > limit_nlev:
-            raise ValueError(
-                f"Dataset nlev={nlev_meta} exceeds max_nlev={limit_nlev}. "
-                "Pass a larger max_nlev (or max_nlev=None) to override."
-            )
         attrs_meta = dict(getattr(dataset, "attrs", {}) or {})
-        eff_trunc, _ = _resolve_io_truncation(truncation, attrs_meta, nlat_meta, nlon_meta)
-        if eff_trunc < 1:
-            raise ValueError(f"truncation must be >= 1, got {eff_trunc}")
-        if limit_trunc is not None and eff_trunc > limit_trunc:
-            raise ValueError(
-                f"Inferred or requested truncation T={eff_trunc} (from nlat={nlat_meta}) "
-                f"exceeds max_truncation={limit_trunc}. "
-                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."  # noqa: E501
-            )
+        nlev_meta, nlat_meta, nlon_meta, eff_trunc, _ = _infer_and_validate_io_grid(
+            nlev=nlev_meta,
+            nlat=nlat_meta,
+            nlon=nlon_meta,
+            fallback_shapes=infer_shapes,
+            attrs=attrs_meta,
+            truncation=truncation,
+            max_nlev=max_nlev,
+            max_truncation=max_truncation,
+        )
         _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)
 
         return cls._from_io_dict(
@@ -2727,43 +2751,14 @@ class DryLBM:
             stacklevel=4,
         )
         attrs = data.get("attrs") or {}
-        var_vtypes = data.get("var_vertical_coord_types")
         attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
-        selected_source_keys = tuple(key for key in resolved.values() if key is not None)
-        _validate_vertical_coord_types(
-            attrs,
-            var_vertical_coord_types=var_vtypes,
-            selected_keys=selected_source_keys,
-            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
+            data,
+            resolved,
+            sigma=data.get("sigma"),
+            use_source_key_for_shape_errors=False,
+            stacklevel=3,
         )
-        selected: dict[str, np.ndarray] = {}
-        source_key_by_target: dict[str, str] = {}
-        selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
-        var_dims = data.get("var_dims") or {}
-        time_dims = data.get("time_dims")
-        for target_name, key in resolved.items():
-            if key is not None:
-                arr = _unmask_float64(data["fields"][key])
-                _validate_selected_field_shape(
-                    target_name,
-                    arr.shape,
-                    dims=var_dims.get(key),
-                    time_dims=time_dims,
-                )
-                selected[target_name] = arr
-                source_key_by_target[target_name] = key
-                if selected_var_vtypes is not None and key in var_vtypes:
-                    selected_var_vtypes[target_name] = var_vtypes[key]
-
-        _validate_io_field_axes(data, selected_source_keys)
-
-        sigma = _resolve_selected_sigma(
-            data.get("sigma"),
-            selected,
-            data.get("var_sigma"),
-            source_key_by_target,
-        )
-        _warn_if_sigma_missing(sigma, selected, stacklevel=3)
         oriented = self._orient_field_mapping(
             selected,
             sigma=sigma,

@@ -27,7 +27,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
+from conftest import (
+    make_3d_basic_state,
+    make_gill_heating,
+    make_zonal_basic_state,
+    run_rlimit_as_subprocess,
+)
 from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme, VerticalScheme
 from openlbm.core import OpenLBMConfig, OpenLBMConfigV2, OpenLBMSolveInfo, get_lib
 
@@ -3213,24 +3218,11 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         assert res_grid["info"].converged is False
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux"
-)
 def test_gmres_bounded_slab_low_memory_and_fallback() -> None:
     """Verify large/INT_MAX restart remains bounded under tight RLIMIT_AS."""
     script = r"""
-import resource
 import numpy as np
 from openlbm import DryLBM, SolverType
-
-
-def get_vmsize_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as fp:
-        for line in fp:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
 
 # 1. T3L2 resting solve with one mean-temperature coefficient and huge/INT_MAX restart
 with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
@@ -3240,8 +3232,7 @@ with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
     f[2 * model.nlev * nmodes] = 1e-6
 
     # Cap virtual memory well below the ~854 MiB that an unbounded restart=1,000,000 slab would request
-    limit = max(128 * 1024 * 1024, get_vmsize_bytes() + 32 * 1024 * 1024)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    _apply_rlimit_as(32 * 1024 * 1024, min_limit_bytes=128 * 1024 * 1024)
 
     for restart in (30, 1_000_000, 2_147_483_647):
         x, info = model.solve_steady_spec(
@@ -3252,29 +3243,14 @@ with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
         rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
         assert rel_res < 1e-12, f"T3L2 restart={restart} rel_res too high: {rel_res:.3e}"
 """
-    proc = subprocess.run(
-        [sys.executable, "-c", script], check=False, capture_output=True, text=True
-    )
-    assert proc.returncode == 0, (
-        f"T3L2 low-memory regression failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
+    run_rlimit_as_subprocess(script, failure_context="T3L2 low-memory regression failed")
 
     # 2. T42L20 resting solve under RLIMIT_AS tighter than a 64-column (~55 MiB) slab.
     # The smaller resting-state slab fits without requiring an initial large allocation;
     # explicit SlabBasis allocation-failure fallback is tested in cpp_slab_basis_test.
     fallback_script = r"""
-import resource
 import numpy as np
 from openlbm import DryLBM, SolverType
-
-
-def get_vmsize_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as fp:
-        for line in fp:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
 
 with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     model.set_basic_state_rest()
@@ -3283,8 +3259,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     f[2 * model.nlev * nmodes] = 1e-6
 
     # 32 MiB headroom is strictly less than a 64-col (~55 MiB) T42L20 slab.
-    limit = get_vmsize_bytes() + 32 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    _apply_rlimit_as(32 * 1024 * 1024)
 
     x, info = model.solve_steady_spec(
         f, tol=1e-10, max_iter=1_000_000, restart=1_000_000, solver=SolverType.GMRES
@@ -3294,11 +3269,8 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
     assert rel_res < 1e-12, f"T42L20 fallback rel_res too high: {rel_res:.3e}"
 """
-    proc_fb = subprocess.run(
-        [sys.executable, "-c", fallback_script], check=False, capture_output=True, text=True
-    )
-    assert proc_fb.returncode == 0, (
-        f"T42L20 OOM chunk-fallback regression failed:\nstdout:\n{proc_fb.stdout}\nstderr:\n{proc_fb.stderr}"
+    run_rlimit_as_subprocess(
+        fallback_script, failure_context="T42L20 OOM chunk-fallback regression failed"
     )
 
 
@@ -3861,3 +3833,262 @@ def test_3d_vertical_flux_carry_level_counts_and_orientation(
         Lx_asc_as_desc = _flip_levels(Lx_asc)
         rel_orient = float(np.linalg.norm(Lx_asc_as_desc - Lx) / np.linalg.norm(Lx))
         assert rel_orient < 1e-13
+
+
+def test_native_keeps_global_mean_is_memoized_across_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subsequent calls reuse the cached 3D global-mean probe per bound DryLBM instance."""
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        orig_grid_to_spec = model._lib.openlbm_state_grid_to_spec
+        calls = 0
+
+        def spy_grid_to_spec(*args: object) -> int:
+            nonlocal calls
+            calls += 1
+            return orig_grid_to_spec(*args)
+
+        monkeypatch.setattr(model._lib, "openlbm_state_grid_to_spec", spy_grid_to_spec)
+
+        field = np.full((model.nlev, model.nlat, model.nlon), 3e-10, dtype=np.float64)
+        field[:, 0, 0] += 1e-10
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model.state_grid_to_spec(vor=field, div=field)
+        # 1 probe call (shared by vor and div) + 1 actual state_grid_to_spec call.
+        assert calls == 2
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model.state_grid_to_spec(vor=field, div=field)
+        # Cached probe: only the actual state_grid_to_spec call runs.
+        assert calls == 3
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model.solve_steady(tol=1e-11, forcing_vor=field, forcing_div=field)
+        assert calls == 3
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model.integrate(dt=1200.0, nsteps=2, forcing_vor=field, forcing_div=field)
+        assert calls == 3
+
+    # Also verify a fresh model starting with solve_steady/integrate probes only once.
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model2:
+        calls2 = 0
+
+        def spy_grid_to_spec2(*args: object) -> int:
+            nonlocal calls2
+            calls2 += 1
+            return orig_grid_to_spec(*args)
+
+        monkeypatch.setattr(model2._lib, "openlbm_state_grid_to_spec", spy_grid_to_spec2)
+        field2 = np.full((model2.nlev, model2.nlat, model2.nlon), 3e-10, dtype=np.float64)
+        field2[:, 0, 0] += 1e-10
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model2.solve_steady(tol=1e-11, forcing_vor=field2, forcing_div=field2)
+        assert calls2 == 1
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model2.solve_steady(tol=1e-11, forcing_vor=field2, forcing_div=field2)
+        assert calls2 == 1
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model2.integrate(dt=1200.0, nsteps=2, forcing_vor=field2, forcing_div=field2)
+        assert calls2 == 1
+
+
+def test_native_keeps_global_mean_cache_invalidates_on_monkeypatch_and_lib_swap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Swapping model._lib or monkeypatching openlbm_state_grid_to_spec invalidates the cache."""
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        orig_lib = model._lib
+        orig_grid_to_spec = orig_lib.openlbm_state_grid_to_spec
+
+        # Populate initial cache with the real native library (strips global mean).
+        assert model._native_keeps_global_mean() is False
+
+        # 1. Monkeypatching openlbm_state_grid_to_spec invalidates the cache and re-probes.
+        fake_calls = 0
+
+        def fake_keeps_mean(
+            handle: int,
+            vp: object,
+            dp: object,
+            tp: object,
+            pp: object,
+            ps_is_pa: int,
+            out_ptr: ctypes.POINTER(ctypes.c_double),
+        ) -> int:
+            nonlocal fake_calls
+            fake_calls += 1
+            rc = orig_grid_to_spec(handle, vp, dp, tp, pp, ps_is_pa, out_ptr)
+            out_ptr[model.nlev * model.nmodes] = 1.0
+            return rc
+
+        monkeypatch.setattr(model._lib, "openlbm_state_grid_to_spec", fake_keeps_mean)
+        assert model._native_keeps_global_mean() is True
+        assert fake_calls == 1
+        # Repeated call with the same monkeypatched function hits the cache.
+        assert model._native_keeps_global_mean() is True
+        assert fake_calls == 1
+
+        # 2. Failed probe raises via _check and must not populate the cache.
+        fail_calls = 0
+
+        def failing_probe(*_args: object) -> int:
+            nonlocal fail_calls
+            fail_calls += 1
+            return -1
+
+        monkeypatch.setattr(model._lib, "openlbm_state_grid_to_spec", failing_probe)
+        with pytest.raises(RuntimeError):
+            model._native_keeps_global_mean()
+        assert fail_calls == 1
+        with pytest.raises(RuntimeError):
+            model._native_keeps_global_mean()
+        assert fail_calls == 2
+
+        # 3. Replacing model._lib invalidates the cache even with the original function.
+        proxy_calls = 0
+
+        class _LibProxy:
+            def openlbm_state_grid_to_spec(self, *args: object) -> int:
+                nonlocal proxy_calls
+                proxy_calls += 1
+                return orig_grid_to_spec(*args)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(orig_lib, name)
+
+        monkeypatch.setattr(model, "_lib", _LibProxy())
+        assert model._native_keeps_global_mean() is False
+        assert proxy_calls == 1
+        assert model._native_keeps_global_mean() is False
+        assert proxy_calls == 1
+
+
+def test_native_keeps_global_mean_raises_when_model_closed() -> None:
+    """Calling _native_keeps_global_mean on a closed model raises RuntimeError even if cached."""
+    model = DryLBM(truncation=10, nlev=5, num_threads=1)
+    assert model._native_keeps_global_mean() is False
+    model.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        model._native_keeps_global_mean()
+
+
+@pytest.mark.parametrize(
+    "vertical_scheme",
+    [
+        VerticalScheme.SIMMONS_BURRIDGE,
+        VerticalScheme.LEGACY_MIDPOINT,
+        VerticalScheme.ARAKAWA_SUAREZ,
+    ],
+)
+def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
+    vertical_scheme: VerticalScheme,
+) -> None:
+    """Verify non-resting apply per field across vertical schemes, nlev==1, partial tiles, and sigma order."""
+    # Explicit T4 grid with 10x16 = 160 points (160 % 64 = 32), genuinely exercising a partial
+    # 64-point tile tail (whereas default T7 is 16x32 = 512 points with no tail).
+    truncation = 4
+    nlat = 10
+    nlon = 16
+    rng = np.random.default_rng(2026)
+
+    def _assert_state_close_per_field(
+        got: np.ndarray, expected: np.ndarray, nlev: int, nmodes: int
+    ) -> None:
+        block_size = nlev * nmodes
+        slices = (
+            slice(0, block_size),
+            slice(block_size, 2 * block_size),
+            slice(2 * block_size, 3 * block_size),
+            slice(3 * block_size, 3 * block_size + nmodes),
+        )
+        for sl in slices:
+            exp_block = expected[sl]
+            scale = max(float(np.max(np.abs(exp_block))), 1e-30)
+            np.testing.assert_allclose(got[sl], exp_block, rtol=1e-12, atol=1e-12 * scale)
+
+    # 1. Single-level (nlev == 1): no interior vertical faces; carry buffers stay zero.
+    sigma_1 = np.array([0.5], dtype=np.float64)
+    half_1 = np.array([0.0, 1.0], dtype=np.float64)
+    with DryLBM(
+        truncation=truncation,
+        nlev=1,
+        nlat=nlat,
+        nlon=nlon,
+        sigma=sigma_1,
+        sigma_half=half_1,
+        vertical_scheme=vertical_scheme,
+        num_threads=1,
+    ) as model_1:
+        assert model_1.nlat == nlat and model_1.nlon == nlon
+        assert (model_1.nlat * model_1.nlon) % 64 == 32
+        bs_1 = make_3d_basic_state(model_1.lat, model_1.lon, model_1.sigma)
+        model_1.set_basic_state(**bs_1, spectral_truncate=True)
+        x1 = rng.standard_normal(model_1.state_size) * 1e-5
+        y1 = rng.standard_normal(model_1.state_size) * 1e-5
+        Lx1 = model_1.apply_operator(x1)
+        Ly1 = model_1.apply_operator(y1)
+        assert np.isfinite(Lx1).all() and np.isfinite(Ly1).all()
+        Lab1 = model_1.apply_operator(1.7 * x1 - 0.9 * y1)
+        _assert_state_close_per_field(Lab1, 1.7 * Lx1 - 0.9 * Ly1, model_1.nlev, model_1.nmodes)
+
+    # 2. Multi-level ascending vs descending sigma order must yield identical physical tendencies.
+    sigma_asc = np.array([0.08, 0.28, 0.58, 0.88], dtype=np.float64)
+    half_asc = np.array([0.0, 0.17, 0.43, 0.74, 1.0], dtype=np.float64)
+    sigma_desc = sigma_asc[::-1].copy()
+    half_desc = half_asc[::-1].copy()
+
+    def _reverse_state_levels(state: np.ndarray, nlev: int, nmodes: int) -> np.ndarray:
+        out = state.copy()
+        for block in range(3):
+            sl = slice(block * nlev * nmodes, (block + 1) * nlev * nmodes)
+            out[sl] = state[sl].reshape(nlev, nmodes)[::-1].ravel()
+        return out
+
+    with (
+        DryLBM(
+            truncation=truncation,
+            nlev=4,
+            nlat=nlat,
+            nlon=nlon,
+            sigma=sigma_asc,
+            sigma_half=half_asc,
+            vertical_scheme=vertical_scheme,
+            num_threads=1,
+        ) as model_asc,
+        DryLBM(
+            truncation=truncation,
+            nlev=4,
+            nlat=nlat,
+            nlon=nlon,
+            sigma=sigma_desc,
+            sigma_half=half_desc,
+            vertical_scheme=vertical_scheme,
+            num_threads=1,
+        ) as model_desc,
+    ):
+        assert model_asc.nlat == nlat and model_asc.nlon == nlon
+        assert (model_asc.nlat * model_asc.nlon) % 64 == 32
+        bs_asc = make_3d_basic_state(model_asc.lat, model_asc.lon, model_asc.sigma)
+        bs_desc = {
+            "u": np.ascontiguousarray(bs_asc["u"][::-1]),
+            "v": np.ascontiguousarray(bs_asc["v"][::-1]),
+            "T": np.ascontiguousarray(bs_asc["T"][::-1]),
+            "ps": bs_asc["ps"].copy(),
+        }
+        model_asc.set_basic_state(**bs_asc, spectral_truncate=True)
+        model_desc.set_basic_state(**bs_desc, spectral_truncate=True)
+
+        x_asc = rng.standard_normal(model_asc.state_size) * 1e-5
+        x_desc = _reverse_state_levels(x_asc, model_asc.nlev, model_asc.nmodes)
+
+        y_asc = model_asc.apply_operator(x_asc)
+        y_desc = model_desc.apply_operator(x_desc)
+        y_desc_as_asc = _reverse_state_levels(y_desc, model_asc.nlev, model_asc.nmodes)
+
+        assert np.isfinite(y_asc).all() and np.isfinite(y_desc).all()
+        _assert_state_close_per_field(y_desc_as_asc, y_asc, model_asc.nlev, model_asc.nmodes)
