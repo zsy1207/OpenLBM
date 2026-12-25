@@ -60,13 +60,53 @@ option(
 find_package(OpenMP REQUIRED)
 
 set(_openlbm_sources
+    cpp/src/cpu_dispatch.cpp
     cpp/src/grid.cpp
     cpp/src/spectral.cpp
+    cpp/src/spectral_kernels.cpp
     cpp/src/operator.cpp
+    cpp/src/operator_kernels.cpp
     cpp/src/zonal_preconditioner.cpp
+    cpp/src/zonal_preconditioner_kernels.cpp
     cpp/src/solver.cpp
+    cpp/src/solver_kernels.cpp
     cpp/src/c_api.cpp
 )
+
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_processor)
+set(_openlbm_is_x86_64 FALSE)
+if(_openlbm_processor MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(_openlbm_is_x86_64 TRUE)
+endif()
+if(APPLE AND CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+    set(_openlbm_is_x86_64 FALSE)
+endif()
+
+set(_openlbm_enable_avx2_dispatch FALSE)
+if(_openlbm_is_x86_64 AND NOT OPENLBM_NATIVE_ARCH)
+    if(MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(_openlbm_enable_avx2_dispatch TRUE)
+    endif()
+endif()
+
+if(_openlbm_enable_avx2_dispatch)
+    set(_openlbm_avx2_sources
+        cpp/src/spectral_kernels_avx2.cpp
+        cpp/src/zonal_preconditioner_kernels_avx2.cpp
+        cpp/src/operator_kernels_avx2.cpp
+        cpp/src/solver_kernels_avx2.cpp
+    )
+    list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
+    if(MSVC)
+        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2"
+        )
+    else()
+        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
+            COMPILE_OPTIONS "-mavx2;-mfma"
+        )
+    endif()
+endif()
 
 set(_openlbm_version_header "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbm_version.hpp")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -100,6 +140,9 @@ function(_openlbm_configure_library target_name)
             $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
             $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
     )
+    if(_openlbm_enable_avx2_dispatch)
+        target_compile_definitions(${target_name} PRIVATE OPENLBM_ENABLE_AVX2_DISPATCH=1)
+    endif()
 
     if(MSVC)
         target_compile_options(${target_name} PRIVATE
@@ -368,6 +411,15 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_basic_state_compat_test.cpp"
             openlbm
         )
+        _openlbm_add_cpp_test(
+            cpp_simd_dispatch_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_simd_dispatch_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_simd_dispatch_test)
+            add_test(NAME cpp_simd_dispatch_test_sse2 COMMAND cpp_simd_dispatch_test)
+            set_tests_properties(cpp_simd_dispatch_test_sse2 PROPERTIES ENVIRONMENT "OPENLBM_SIMD=sse2")
+        endif()
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
                 cpp_api_compat_test_static
@@ -389,6 +441,14 @@ else()
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
                 openlbm_static
             )
+            _openlbm_add_cpp_test(
+                cpp_simd_dispatch_test_static
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_simd_dispatch_test.cpp"
+                openlbm_static
+            )
+            if(TARGET cpp_simd_dispatch_test_static)
+                target_include_directories(cpp_simd_dispatch_test_static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+            endif()
         endif()
         _openlbm_add_c_test(
             c_abi_v01_compat_test

@@ -31,6 +31,19 @@ constexpr std::size_t split_size(int rows, int cols) noexcept {
     return 2 * static_cast<std::size_t>(split_ld(rows)) * static_cast<std::size_t>(cols);
 }
 
+} // namespace openlbm::detail
+
+#ifdef OPENLBM_KERNEL_NAMESPACE
+namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE {
+using openlbm::detail::kSplitBlock;
+using openlbm::detail::kSplitPad;
+using openlbm::detail::kSplitRowTile;
+using openlbm::detail::split_ld;
+using openlbm::detail::split_size;
+#else
+namespace openlbm::detail {
+#endif
+
 // y += A(:, 0:NC) * x for NC consecutive columns; a points at the first row to update.
 template <int NC, typename R>
 inline void split_axpy_columns(int len, const R* OPENLBM_RESTRICT a, std::size_t ld, const R* xr,
@@ -286,6 +299,10 @@ void split_lu_inverse(int n, const R* a, std::size_t ld, const int* perm, R* inv
     }
 }
 
+#ifdef OPENLBM_KERNEL_NAMESPACE
+} // namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE
+#else
 } // namespace openlbm::detail
+#endif
 
 #endif // OPENLBM_SPLIT_COMPLEX_DENSE_HPP

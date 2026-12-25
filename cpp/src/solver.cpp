@@ -2,6 +2,7 @@
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 #include "slab_basis.hpp"
+#include "solver_kernels.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -27,41 +28,13 @@ using detail::checked_mul_size;
 using detail::kCacheLineBytes;
 using detail::SlabBasis;
 
-inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
-                  std::size_t n) noexcept {
-    double s = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        s += a[i] * b[i];
-    }
-    return s;
-}
-
 inline double norm2(const double* a, std::size_t n) noexcept {
-    double max_abs = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        const double v = std::abs(a[i]);
-        if (std::isnan(v)) return v;
-        if (v > max_abs) max_abs = v;
-    }
-    if (max_abs == 0.0 || std::isinf(max_abs)) {
-        return max_abs;
-    }
-    if (max_abs >= 1e-100 && max_abs <= 1e100) {
-        return std::sqrt(dot(a, a, n));
-    }
-    double sum_sq = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        const double r = a[i] / max_abs;
-        sum_sq += r * r;
-    }
-    return max_abs * std::sqrt(sum_sq);
+    return detail::dispatch_norm2(a, n);
 }
 
 inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y,
                  std::size_t n) noexcept {
-    for (std::size_t i = 0; i < n; ++i) {
-        y[i] += alpha * x[i];
-    }
+    detail::dispatch_axpy(alpha, x, y, n);
 }
 
 constexpr std::size_t kBasisTileSize = 512;
@@ -70,82 +43,14 @@ constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 inline void update_basis_tile_4way(const SlabBasis& V, const double* OPENLBM_RESTRICT coeffs,
                                    int count, double* OPENLBM_RESTRICT wb, std::size_t b,
                                    std::size_t len) noexcept {
-    wb = std::assume_aligned<kCacheLineBytes>(wb);
-    const int n4 = count / 4;
-    for (int g = 0; g < n4; ++g) {
-        const int i0 = g * 4;
-        const double c0 = coeffs[i0 + 0];
-        const double c1 = coeffs[i0 + 1];
-        const double c2 = coeffs[i0 + 2];
-        const double c3 = coeffs[i0 + 3];
-        const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 0) + b);
-        const double* OPENLBM_RESTRICT v1 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 1) + b);
-        const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 2) + b);
-        const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 3) + b);
-        for (std::size_t t = 0; t < len; ++t) {
-            wb[t] = wb[t] - c0 * v0[t] - c1 * v1[t] - c2 * v2[t] - c3 * v3[t];
-        }
-    }
-    for (int i = n4 * 4; i < count; ++i) {
-        const double ci = coeffs[i];
-        const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
-        for (std::size_t t = 0; t < len; ++t) {
-            wb[t] -= ci * vi[t];
-        }
-    }
+    detail::dispatch_update_basis_tile_4way(V, coeffs, count, wb, b, len);
 }
 
 // out[q] = V[q]^T w and out_v[q] = V[q]^T v over one tile, four basis columns at a time.
 inline void dot_basis_tile(const SlabBasis& V, int count, const double* OPENLBM_RESTRICT w,
                            const double* OPENLBM_RESTRICT v, std::size_t b, std::size_t len,
                            double* OPENLBM_RESTRICT out, double* OPENLBM_RESTRICT out_v) noexcept {
-    w = std::assume_aligned<kCacheLineBytes>(w);
-    v = std::assume_aligned<kCacheLineBytes>(v);
-    int q = 0;
-    for (; q + 4 <= count; q += 4) {
-        const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
-        const double* OPENLBM_RESTRICT v1 = std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
-        const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
-        const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        double r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd reduction(+ : s0, s1, s2, s3, r0, r1, r2, r3)
-#endif
-        for (std::size_t t = 0; t < len; ++t) {
-            const double wt = w[t];
-            const double vt = v[t];
-            s0 += v0[t] * wt;
-            s1 += v1[t] * wt;
-            s2 += v2[t] * wt;
-            s3 += v3[t] * wt;
-            r0 += v0[t] * vt;
-            r1 += v1[t] * vt;
-            r2 += v2[t] * vt;
-            r3 += v3[t] * vt;
-        }
-        out[q] = s0;
-        out[q + 1] = s1;
-        out[q + 2] = s2;
-        out[q + 3] = s3;
-        out_v[q] = r0;
-        out_v[q + 1] = r1;
-        out_v[q + 2] = r2;
-        out_v[q + 3] = r3;
-    }
-    for (; q < count; ++q) {
-        const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
-        double s = 0.0, r = 0.0;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd reduction(+ : s, r)
-#endif
-        for (std::size_t t = 0; t < len; ++t) {
-            s += vq[t] * w[t];
-            r += vq[t] * v[t];
-        }
-        out[q] = s;
-        out_v[q] = r;
-    }
+    detail::dispatch_dot_basis_tile(V, count, w, v, b, len, out, out_v);
 }
 
 // Single-precision column store on top of SlabBasis.
@@ -165,23 +70,7 @@ public:
     // out[0..len) = sum_{i < count} c[i] * column_i[b .. b + len), accumulated in double
     void combine_tile(const double* c, int count, std::size_t b, std::size_t len,
                       double* OPENLBM_RESTRICT out) const noexcept {
-        std::fill_n(out, len, 0.0);
-        int i = 0;
-        for (; i + 4 <= count; i += 4) {
-            const float* OPENLBM_RESTRICT z0 = cols_[static_cast<std::size_t>(i)] + b;
-            const float* OPENLBM_RESTRICT z1 = cols_[static_cast<std::size_t>(i) + 1] + b;
-            const float* OPENLBM_RESTRICT z2 = cols_[static_cast<std::size_t>(i) + 2] + b;
-            const float* OPENLBM_RESTRICT z3 = cols_[static_cast<std::size_t>(i) + 3] + b;
-            const double c0 = c[i], c1 = c[i + 1], c2 = c[i + 2], c3 = c[i + 3];
-            for (std::size_t t = 0; t < len; ++t) {
-                out[t] += c0 * z0[t] + c1 * z1[t] + c2 * z2[t] + c3 * z3[t];
-            }
-        }
-        for (; i < count; ++i) {
-            const float* OPENLBM_RESTRICT zi = cols_[static_cast<std::size_t>(i)] + b;
-            for (std::size_t t = 0; t < len; ++t)
-                out[t] += c[i] * zi[t];
-        }
+        detail::dispatch_float_basis_combine_tile(cols_.data(), c, count, b, len, out);
     }
 
 private:
@@ -190,14 +79,7 @@ private:
 };
 
 inline double norm2_sq_tile(const double* OPENLBM_RESTRICT a, std::size_t n) noexcept {
-    a = std::assume_aligned<kCacheLineBytes>(a);
-    double s = 0.0;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd reduction(+ : s)
-#endif
-    for (std::size_t t = 0; t < n; ++t)
-        s += a[t] * a[t];
-    return s;
+    return detail::dispatch_norm2_sq_tile(a, n);
 }
 
 // Modified Gram-Schmidt in inverse compact WY form (Swirydowicz et al. 2021,
@@ -398,22 +280,12 @@ struct EquationScale {
 
     void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
                std::size_t N) const noexcept {
-        const double* OPENLBM_RESTRICT wp = w.data();
-        const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
-        for (std::ptrdiff_t i = 0; i < n; ++i)
-            out[i] = in[i] * wp[i];
+        detail::dispatch_scale_vec(in, w.data(), out, N);
     }
 
     void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
                  std::size_t N) const noexcept {
-        const double* OPENLBM_RESTRICT iwp = inv_w.data();
-        const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
-        for (std::ptrdiff_t i = 0; i < n; ++i)
-            out[i] = in[i] * iwp[i];
+        detail::dispatch_scale_vec(in, inv_w.data(), out, N);
     }
 };
 
@@ -896,89 +768,19 @@ void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double*
         static_cast<std::size_t>(3 * grid.nlev) * static_cast<std::size_t>(grid.nmodes);
     const double pin_rate = op.steady_pi0_pinning_rate();
 
-    double rho = 1.0, alpha = 1.0, omega = 1.0;
-    int iter = 0;
-    int matvecs = 0;
-    int pinned_converged = 0;
-    double phys_abs_res = use_unscaled ? b_norm : b_sc_norm;
-    double phys_rel_res = 1.0;
-    double pinned_abs_res = use_unscaled ? b_norm : b_sc_norm;
-    double pinned_rel_res = 1.0;
-
-    auto eval_residuals = [&]() {
-        eval_physical_and_pinned_residuals(eq, op, x_spec, b.data(), b_norm, b_sc_norm,
-                                           use_unscaled, pi0_off, pin_rate, u_tmp.data(),
-                                           u_tmp.data(), N, matvecs, phys_abs_res, phys_rel_res,
-                                           pinned_abs_res, pinned_rel_res);
+    const detail::BicgstabKernelArgs args{
+        op,           N,        max_iter,  tol,         trigger_tol,     use_unscaled, pi0_off,
+        pin_rate,     b_norm,   b_sc_norm, eq.w.data(), eq.inv_w.data(), b.data(),     r_hat.data(),
+        r.data(),     p.data(), v.data(),  s.data(),    t.data(),        y.data(),     z.data(),
+        u_tmp.data(), x_spec,
     };
-
-    for (int k = 1; k <= max_iter; ++k) {
-        iter = k;
-        const double rho_new = dot(r_hat.data(), r.data(), N);
-        if (std::abs(rho_new) < 1e-300) break;
-
-        if (k == 1) {
-            p = r;
-        } else {
-            const double beta = (rho_new / rho) * (alpha / omega);
-            for (std::size_t i = 0; i < N; ++i) {
-                p[i] = r[i] + beta * (p[i] - omega * v[i]);
-            }
-        }
-        rho = rho_new;
-
-        apply_scaled_precond(eq, op, p.data(), y.data(), v.data(), u_tmp.data(), N, matvecs);
-
-        const double rv = dot(r_hat.data(), v.data(), N);
-        if (std::abs(rv) < 1e-300) break;
-        alpha = rho / rv;
-
-        for (std::size_t i = 0; i < N; ++i) {
-            s[i] = r[i] - alpha * v[i];
-        }
-        axpy(alpha * b_sc_norm, y.data(), x_spec, N);
-        if (norm2(s.data(), N) <= trigger_tol) {
-            eval_residuals();
-            if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
-                pinned_converged = 1;
-                break;
-            }
-        }
-
-        apply_scaled_precond(eq, op, s.data(), z.data(), t.data(), u_tmp.data(), N, matvecs);
-
-        const double tt = dot(t.data(), t.data(), N);
-        if (tt < 1e-300) break;
-        omega = dot(t.data(), s.data(), N) / tt;
-
-        const double omega_scaled = omega * b_sc_norm;
-        for (std::size_t i = 0; i < N; ++i) {
-            x_spec[i] += omega_scaled * z[i];
-            r[i] = s[i] - omega * t[i];
-        }
-
-        if (norm2(r.data(), N) <= trigger_tol) {
-            eval_residuals();
-            if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
-                pinned_converged = 1;
-                break;
-            }
-        }
-        if (std::abs(omega) < 1e-300) break;
-    }
-
-    if (!pinned_converged) {
-        eval_residuals();
-        if (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) {
-            pinned_converged = 1;
-        }
-    }
-    const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
+    const detail::BicgstabKernelResult res = detail::dispatch_solve_bicgstab_ex(args);
+    const int phys_converged = (std::isfinite(res.phys_rel_res) && res.phys_rel_res <= tol) ? 1 : 0;
 
     const auto t1 = std::chrono::steady_clock::now();
-    fill_solve_info(info, phys_converged, iter, matvecs, phys_rel_res, phys_abs_res,
-                    std::chrono::duration<double>(t1 - t0).count(), pinned_converged,
-                    pinned_rel_res, pinned_abs_res);
+    fill_solve_info(info, phys_converged, res.iter, res.matvecs, res.phys_rel_res, res.phys_abs_res,
+                    std::chrono::duration<double>(t1 - t0).count(), res.pinned_converged,
+                    res.pinned_rel_res, res.pinned_abs_res);
 }
 
 void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
