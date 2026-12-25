@@ -1275,9 +1275,9 @@ def _resolve_coords(
         lat_arr = _unmask_float64(lat)
     elif nlat >= 2 and (nlat % 2) == 0:
         mu, _ = np.polynomial.legendre.leggauss(nlat)
-        lat_arr = np.ascontiguousarray(np.rad2deg(np.arcsin(mu))[::-1])
+        lat_arr = np.ascontiguousarray(np.rad2deg(np.arcsin(mu)))
     else:
-        lat_arr = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
+        lat_arr = np.linspace(-90.0 + 90.0 / nlat, 90.0 - 90.0 / nlat, nlat)
     lon_arr = (
         _unmask_float64(lon)
         if lon is not None
@@ -1596,7 +1596,10 @@ def write_netcdf(
     sigma_half : np.ndarray, optional
         1D vertical half-level sigma interfaces of shape ``(nlev + 1,)``.
     lat : np.ndarray, optional
-        1D latitude coordinates in degrees of shape ``(nlat,)``.
+        1D latitude coordinates in degrees of shape ``(nlat,)``. When omitted,
+        defaults to ascending south-to-north Gaussian latitudes for even
+        ``nlat >= 2`` and uniform cell-centered south-to-north latitudes for
+        odd ``nlat``, matching ``DryLBM.lat``.
     lon : np.ndarray, optional
         1D longitude coordinates in degrees of shape ``(nlon,)``.
     attrs : Mapping[str, Any], optional
@@ -2430,7 +2433,10 @@ def write_grib(
     sigma : np.ndarray, optional
         1D sigma levels of shape ``(nlev,)``. Required for 3D fields.
     lat : np.ndarray, optional
-        1D latitudes in degrees of shape ``(nlat,)``.
+        1D latitudes in degrees of shape ``(nlat,)``. When omitted, defaults to
+        ascending south-to-north Gaussian latitudes for even ``nlat >= 2`` and
+        uniform cell-centered south-to-north latitudes for odd ``nlat``,
+        matching ``DryLBM.lat``.
     lon : np.ndarray, optional
         1D longitudes in degrees of shape ``(nlon,)``.
     bits_per_value : int, default 24
