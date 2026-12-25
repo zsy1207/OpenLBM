@@ -19,10 +19,12 @@ inline int omp_thread_cap() noexcept {
 #endif
 }
 
-inline int omp_capped_team_size() noexcept {
+inline int omp_capped_team_size(int requested_threads = 0) noexcept {
 #ifdef _OPENMP
-    return std::clamp(omp_get_max_threads(), 1, omp_thread_cap());
+    const int base = (requested_threads > 0) ? requested_threads : omp_get_max_threads();
+    return std::clamp(base, 1, omp_thread_cap());
 #else
+    (void)requested_threads;
     return 1;
 #endif
 }
