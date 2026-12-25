@@ -3874,8 +3874,12 @@ def test_3d_vertical_flux_carry_level_counts_and_orientation(
 def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
     vertical_scheme: VerticalScheme,
 ) -> None:
-    """Verify non-resting apply across vertical schemes, nlev==1, tail tiles, and sigma order."""
-    # T7 default grid is 12x24 = 288 points (288 % 64 = 32), exercising non-multiple-of-TILE tails.
+    """Verify non-resting apply per field across vertical schemes, nlev==1, partial tiles, and sigma order."""
+    # Explicit T4 grid with 10x16 = 160 points (160 % 64 = 32), genuinely exercising a partial
+    # 64-point tile tail (whereas default T7 is 16x32 = 512 points with no tail).
+    truncation = 4
+    nlat = 10
+    nlon = 16
     rng = np.random.default_rng(2026)
 
     def _assert_state_close_per_field(
@@ -3897,13 +3901,17 @@ def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
     sigma_1 = np.array([0.5], dtype=np.float64)
     half_1 = np.array([0.0, 1.0], dtype=np.float64)
     with DryLBM(
-        truncation=7,
+        truncation=truncation,
         nlev=1,
+        nlat=nlat,
+        nlon=nlon,
         sigma=sigma_1,
         sigma_half=half_1,
         vertical_scheme=vertical_scheme,
         num_threads=1,
     ) as model_1:
+        assert model_1.nlat == nlat and model_1.nlon == nlon
+        assert (model_1.nlat * model_1.nlon) % 64 == 32
         bs_1 = make_3d_basic_state(model_1.lat, model_1.lon, model_1.sigma)
         model_1.set_basic_state(**bs_1, spectral_truncate=True)
         x1 = rng.standard_normal(model_1.state_size) * 1e-5
@@ -3929,22 +3937,28 @@ def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
 
     with (
         DryLBM(
-            truncation=7,
+            truncation=truncation,
             nlev=4,
+            nlat=nlat,
+            nlon=nlon,
             sigma=sigma_asc,
             sigma_half=half_asc,
             vertical_scheme=vertical_scheme,
             num_threads=1,
         ) as model_asc,
         DryLBM(
-            truncation=7,
+            truncation=truncation,
             nlev=4,
+            nlat=nlat,
+            nlon=nlon,
             sigma=sigma_desc,
             sigma_half=half_desc,
             vertical_scheme=vertical_scheme,
             num_threads=1,
         ) as model_desc,
     ):
+        assert model_asc.nlat == nlat and model_asc.nlon == nlon
+        assert (model_asc.nlat * model_asc.nlon) % 64 == 32
         bs_asc = make_3d_basic_state(model_asc.lat, model_asc.lon, model_asc.sigma)
         bs_desc = {
             "u": np.ascontiguousarray(bs_asc["u"][::-1]),
