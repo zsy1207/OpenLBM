@@ -19,12 +19,15 @@ import subprocess
 from pathlib import Path
 
 import manifest_contract as contract
+from dry_reference import DRY_FILES, DRY_SCHEMA
 from legacy_compare import (
     allocation_guard,
+    case_input,
     case_manifest,
     digest,
     ensure_inputs_locked,
     load_json,
+    old_primary,
     sha_value,
 )
 
@@ -132,6 +135,10 @@ def register_runtime(native, mode):
 
 def exact_reference(m, known):
     """Require exact bytes and case definition from an independently supplied ledger."""
+    require(
+        known.get("schema") == DRY_SCHEMA,
+        "historical non-dry checksum ledger is excluded; new dry-only ledger required",
+    )
     entry = known["cases"][m["case"]]
     require(
         m["configuration"] == entry["configuration"] and m["constants"] == entry["constants"],
@@ -151,6 +158,11 @@ def exact_reference(m, known):
     require(
         m["old_output"]["raw_sha256"] == h["historical_gt3_fields"],
         "reference raw field checksums differ",
+    )
+    require(
+        h.get("dry_reference_evidence")
+        == {name: m["dry_reference"][name]["sha256"] for name in DRY_FILES},
+        "dry reference evidence ledger differs",
     )
     for label, section in (
         ("input_checksum_sidecar", "verified_inputs"),
@@ -195,6 +207,10 @@ def register(m, archive_root, checkout, mode, expected_ledger=None):
         p = paths["old_wind_mean_evidence.path"]
         ev["path"] = str(p)
         pin(ev, "sha256", digest(p), "old wind mean evidence")
+    for name in DRY_FILES:
+        p = paths["dry_reference." + name]
+        m["dry_reference"][name]["path"] = str(p)
+        pin(m["dry_reference"][name], "sha256", digest(p), "dry reference " + name)
     register_source(m["native"], checkout)
     register_runtime(m["native"], mode)
     ledger_sha = None
@@ -205,15 +221,17 @@ def register(m, archive_root, checkout, mode, expected_ledger=None):
         ledger_sha = digest(ledger_path)
         exact_reference(m, load_json(ledger_path))
     m["registration"] = {
-        "schema": "public-legacy-manifest-registration-1",
+        "schema": "public-legacy-manifest-registration-2",
         "mode": "exact_reference" if expected_ledger is not None else "registered_local",
         "archive_root": str(root),
         "execution_mode": mode,
         "reference_ledger_sha256": ledger_sha,
     }
     # Independently recheck archive pins and original sidecar agreement before
-    # writing a new lock. This does not parse NPZ/GT3 arrays or invoke native.
+    # writing a new lock. Dry evidence arrays are parsed, but no model is invoked.
     ensure_inputs_locked(m)
+    c = case_manifest(m)
+    old_primary(m, c, case_input(m, c))
     return m
 
 
@@ -250,7 +268,7 @@ def main():
         f.write("\n")
     print("Registered", registered["registration"]["mode"], "manifest SHA-256", digest(output))
     print(
-        "No model run or array validation; perform legacy_compare.py input preflight before integration."  # noqa: E501
+        "Dry evidence and canonical primary parity verified; no model run. Perform input preflight before integration."  # noqa: E501
     )
 
 
