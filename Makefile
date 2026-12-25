@@ -1,17 +1,23 @@
 # Thin optional CMake wrapper for local Linux development
 
-BUILD_DIR           ?= build
-CMAKE               ?= cmake
-CMAKE_BUILD_TYPE    ?= Release
-OPENLBM_NATIVE_ARCH ?= OFF
-CMAKE_ARGS          ?=
+BUILD_DIR               ?= build
+CMAKE                   ?= cmake
+CTEST                   ?= ctest
+PYTHON                  ?= python
+CMAKE_BUILD_TYPE        ?= Release
+OPENLBM_NATIVE_ARCH     ?= OFF
+OPENLBM_WERROR          ?= OFF
+OPENLBM_TEST_WERROR     ?= ON
+OPENLBM_REQUIRE_ECCODES ?= 1
+CMAKE_ARGS              ?=
 
-.PHONY: all clean rebuild test lint format format-check
+.PHONY: all clean rebuild ctest test lint format format-check
 
 all:
 	$(CMAKE) -S . -B $(BUILD_DIR) \
 		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
 		-DOPENLBM_NATIVE_ARCH=$(OPENLBM_NATIVE_ARCH) \
+		-DOPENLBM_WERROR=$(OPENLBM_WERROR) \
 		$(CMAKE_ARGS)
 	$(CMAKE) --build $(BUILD_DIR) --parallel
 
@@ -20,8 +26,18 @@ clean:
 
 rebuild: clean all
 
-test: all
-	pytest tests/
+ctest:
+	$(CMAKE) -S . -B $(BUILD_DIR) \
+		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
+		-DOPENLBM_NATIVE_ARCH=$(OPENLBM_NATIVE_ARCH) \
+		-DBUILD_TESTING=ON \
+		-DOPENLBM_WERROR=$(OPENLBM_TEST_WERROR) \
+		$(CMAKE_ARGS)
+	$(CMAKE) --build $(BUILD_DIR) --parallel
+	$(CMAKE) -E chdir $(BUILD_DIR) $(CTEST) -C $(CMAKE_BUILD_TYPE) --output-on-failure --no-tests=error
+
+test: ctest
+	OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
 # Lint/format commands are contributor checks run from a Git checkout.
 RUFF         ?= ruff

@@ -71,10 +71,10 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 48, (
-        f"Expected 48 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 49, (
+        f"Expected 49 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 48
+    assert len(set(all_decls)) == 49
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
@@ -86,6 +86,7 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_get_hdiff_momentum_mode",
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
+        "openlbm_set_basic_state_grid_checked",
         "openlbm_truncate_basic_state",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
@@ -584,6 +585,22 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
         with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
             model.solve_steady_spec(f_spec, tol=1e-10, max_iter=100, solver=SolverType.GMRES)
+        # Capability check must precede eager float(tol) coercion on older libraries
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
+            model.solve_steady_spec(
+                f_spec,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+            )
+        with pytest.raises(ValueError):
+            model.solve_steady_spec(
+                f_spec,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+                residual_norm="unscaled",
+            )
         with pytest.raises(NotImplementedError, match="openlbm_compute_residual_diagnostics"):
             model.compute_residual_diagnostics(f_spec, np.zeros_like(f_spec))
 
@@ -623,6 +640,22 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
         with pytest.raises(NotImplementedError, match="openlbm_solve_steady_grid_with_norm"):
             model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES)
+        # Capability check must precede eager float(tol) coercion on older libraries
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_grid_with_norm"):
+            model.solve_steady(
+                forcing_T=f_T,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+            )
+        with pytest.raises(ValueError):
+            model.solve_steady(
+                forcing_T=f_T,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+                residual_norm="unscaled",
+            )
 
         res_grid = model.solve_steady(
             forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES, residual_norm="unscaled"
@@ -706,6 +739,66 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         assert info_ex_int.pinned_converged is True
         assert info_ex_int.pinned_rel_residual is not None
         assert info_ex_int.pinned_abs_residual is not None
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        res_ex_grid = model.integrate(
+            forcing_T=f_T, dt=1800.0, nsteps=2, scheme=TimeScheme.SEMI_IMPLICIT
+        )
+        assert res_ex_grid["info"].pinned_converged is True
+        assert res_ex_grid["info"].pinned_rel_residual is not None
+        assert res_ex_grid["info"].pinned_abs_residual is not None
+
+    # 7. Diagnostics available alongside fallback steady-spec tiers (_ex and v0.1)
+    for hidden_steady in (
+        {"openlbm_solve_steady_spec_with_norm"},
+        {"openlbm_solve_steady_spec_with_norm", "openlbm_solve_steady_spec_ex"},
+    ):
+        diag_core = object.__new__(core.OpenLBMLib)
+        diag_core.path = real_core.path
+        diag_core.lib = _LegacyLibProxy(real_core.lib, hidden_steady)
+        diag_core._bind()
+        assert diag_core.has_solve_steady_spec_with_norm is False
+        assert diag_core.has_compute_residual_diagnostics is True
+        monkeypatch.setattr(model_mod, "get_lib", lambda _path=None, _c=diag_core: _c)
+        with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+            f_spec = np.zeros(model.state_size, dtype=np.float64)
+            f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+            _, info_fb = model.solve_steady_spec(
+                f_spec, tol=1e-10, max_iter=100, residual_norm="unscaled"
+            )
+            assert info_fb.converged is True
+            assert info_fb.residual_norm == "unscaled"
+            assert info_fb.scaled_rel_residual is not None
+            assert info_fb.per_variable_residuals is not None
+            expected_pinned = "openlbm_solve_steady_spec_ex" not in hidden_steady
+            assert (info_fb.pinned_converged is not None) is expected_pinned
+
+    # 8. Optional solver capability guard (PR #137 compatibility): when core exposes
+    # supports_solver_type returning False, reject before norm/int/tol/array validation.
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: fake_legacy_core)
+    monkeypatch.setattr(
+        fake_legacy_core,
+        "supports_solver_type",
+        lambda solver_type: int(solver_type) != int(SolverType.BICGSTAB),
+        raising=False,
+    )
+    with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+        with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+            model.solve_steady_spec(
+                np.zeros(1, dtype=np.float64),
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=-1,
+                solver="bicgstab",
+                residual_norm="invalid_norm",
+            )
+        with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+            model.solve_steady(
+                forcing_T=np.zeros((1, 1, 1), dtype=np.float64),
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=-1,
+                solver="bicgstab",
+                residual_norm="invalid_norm",
+            )
 
 
 def test_drylbm_compatibility_with_pr33_library_without_with_norm_symbols(
