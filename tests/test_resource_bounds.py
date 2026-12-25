@@ -593,6 +593,69 @@ def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None
         np.testing.assert_allclose(res_huge_restart["T"], res_normal["T"], rtol=1e-6, atol=1e-8)
 
 
+def test_gmres_float32_basis_outer_fp64_refinement_converges_to_1e9_and_1e12() -> None:
+    """Float32-stored V with outer FP64 residual refresh reaches tol=1e-9 and 1e-12 cleanly."""
+    with DryLBM(truncation=10, nlev=5, num_threads=2) as model:
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, :, :] = 1e-5 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+
+        # Resting state (exact FP64 single-column fast path)
+        model.set_basic_state_rest()
+        for tol in (1e-9, 1e-12):
+            res = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=100,
+                restart=20,
+                solver="gmres",
+                residual_norm="energy_scaled",
+            )
+            assert res["info"].pinned_converged, res["info"]
+            assert res["info"].pinned_rel_residual <= tol
+            assert res["info"].iterations == 1
+
+        # Zonal jet basic state (float32 V + outer FP64 refinement)
+        u_zonal = np.broadcast_to(
+            (20.0 * np.sin(2.0 * lat_rad) ** 2)[None, :, None],
+            (model.nlev, model.nlat, model.nlon),
+        ).copy()
+        model.set_basic_state(u=u_zonal)
+        for tol in (1e-9, 1e-12):
+            res = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=200,
+                restart=30,
+                solver="gmres",
+                residual_norm="energy_scaled",
+            )
+            assert res["info"].pinned_converged, res["info"]
+            assert res["info"].pinned_rel_residual <= tol
+
+        # 3D basic state (zonal jet + planetary wave)
+        u_3d = u_zonal + (
+            4.0 * np.cos(lat_rad)[None, :, None] * np.cos(2.0 * lon_rad)[None, None, :]
+        )
+        v_3d = np.broadcast_to(
+            (2.0 * np.cos(lat_rad)[:, None] * np.sin(2.0 * lon_rad)[None, :])[None, :, :],
+            (model.nlev, model.nlat, model.nlon),
+        ).copy()
+        model.set_basic_state(u=u_3d, v=v_3d)
+        for tol in (1e-9, 1e-12):
+            res = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=300,
+                restart=30,
+                solver="gmres",
+                residual_norm="energy_scaled",
+            )
+            assert res["info"].pinned_converged, res["info"]
+            assert res["info"].pinned_rel_residual <= tol
+
+
 def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
     """from_xarray and DryLBM.from_xarray must enforce limits before touching lazy .values."""
     from openlbm.io import from_xarray

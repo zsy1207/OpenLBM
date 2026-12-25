@@ -359,7 +359,7 @@ OPENLBM_C_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
  * gravity-wave/IMEX matrices (gw_mat_, imex_*), persistent or transient per-thread
  * workspaces and peak build/apply/transform/preconditioner scratch (ws_, precond_ws_pool_,
  * TeamScratchLease), transient transactional rebuild candidates, grid or basic-state
- * buffers, or the GMRES basis vectors (separate 640 MiB cap).
+ * buffers, or the GMRES basis vectors (separate 256 MiB cap).
  *
  * If a non-resting basic state is already active, rebuilds the preconditioner
  * under the new budget. Returns 0 on success, -1 on error.
@@ -566,7 +566,7 @@ OPENLBM_C_API int openlbm_apply_operator(const OpenLBMHandle* handle, const doub
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
- *   The Krylov space grows in steps of this size while it stays below 640 MiB (12 bytes per
+ *   The Krylov space grows in steps of this size while it stays below 256 MiB (8 bytes per
  *   state entry and iteration, allocated on demand, not included in openlbm_memory_bytes()).
  * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
  * - info: optional v0.1 diagnostic output struct (may be NULL).

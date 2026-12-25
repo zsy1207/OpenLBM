@@ -13,6 +13,7 @@ namespace openlbm::detail {
 
 constexpr std::size_t kCacheLineBytes = 64;
 constexpr std::size_t kAlignDoubles = kCacheLineBytes / sizeof(double); // 8 doubles = 64 bytes
+constexpr std::size_t kAlignFloats = kCacheLineBytes / sizeof(float);   // 16 floats = 64 bytes
 constexpr int kMaxSlabCols = 64;
 constexpr std::size_t kMaxSlabBytes = 64ULL << 20;
 
@@ -39,32 +40,44 @@ inline int checked_round_up_4(int value) noexcept {
     return ((value + 3) / 4) * 4;
 }
 
-struct AlignedDeleter {
-    void operator()(double* ptr) const noexcept {
+template <typename T> struct AlignedDeleterT {
+    void operator()(T* ptr) const noexcept {
         if (ptr) {
             ::operator delete[](ptr, std::align_val_t{kCacheLineBytes});
         }
     }
 };
 
-using AlignedPtr = std::unique_ptr<double[], AlignedDeleter>;
+template <typename T> using AlignedPtrT = std::unique_ptr<T[], AlignedDeleterT<T>>;
+
+using AlignedDeleter = AlignedDeleterT<double>;
+using AlignedPtr = AlignedPtrT<double>;
+
+template <typename T> inline AlignedPtrT<T> alloc_aligned(std::size_t count) {
+    constexpr std::size_t kAlignElems = kCacheLineBytes / sizeof(T);
+    static_assert(kAlignElems >= 1 && kCacheLineBytes % sizeof(T) == 0,
+                  "Element type must evenly divide cache line size");
+    const std::size_t padded = checked_align_up(count, kAlignElems);
+    const std::size_t bytes = checked_mul_size(padded, sizeof(T));
+    return AlignedPtrT<T>(
+        static_cast<T*>(::operator new[](bytes, std::align_val_t{kCacheLineBytes})));
+}
 
 inline AlignedPtr alloc_aligned_doubles(std::size_t count) {
-    const std::size_t padded = checked_align_up(count, kAlignDoubles);
-    const std::size_t bytes = checked_mul_size(padded, sizeof(double));
-    return AlignedPtr(
-        static_cast<double*>(::operator new[](bytes, std::align_val_t{kCacheLineBytes})));
+    return alloc_aligned<double>(count);
 }
 
 // Contiguous 64-byte cache-line aligned slab-allocated column-major Arnoldi basis.
 // Bounds chunk size independently of user-requested restart (<= kMaxSlabCols and <= kMaxSlabBytes),
 // falls back to smaller chunks on allocation failure, and never reallocates earlier slabs.
-class SlabBasis {
+template <typename T> class SlabBasisT {
 public:
-    SlabBasis(std::size_t n, int requested_slab_cols, int max_cols)
-        : n_(n), stride_(checked_align_up(n, kAlignDoubles)), slab_cols_(1),
+    static constexpr std::size_t kAlignElems = kCacheLineBytes / sizeof(T);
+
+    SlabBasisT(std::size_t n, int requested_slab_cols, int max_cols)
+        : n_(n), stride_(checked_align_up(n, kAlignElems)), slab_cols_(1),
           max_cols_(std::max(1, max_cols)) {
-        const std::size_t col_bytes = checked_mul_size(stride_, sizeof(double));
+        const std::size_t col_bytes = checked_mul_size(stride_, sizeof(T));
         const std::size_t max_cols_by_bytes = std::max<std::size_t>(1, kMaxSlabBytes / col_bytes);
         const int slab_cap = static_cast<int>(
             std::min<std::size_t>(static_cast<std::size_t>(kMaxSlabCols), max_cols_by_bytes));
@@ -74,7 +87,7 @@ public:
         slab_cols_ = std::max(1, std::min(rounded, max_cols_));
     }
 
-    double* ensure_col(int idx) {
+    T* ensure_col(int idx) {
         if (idx < 0) {
             throw std::invalid_argument("SlabBasis::ensure_col: negative column index");
         }
@@ -87,12 +100,12 @@ public:
                 std::min<std::size_t>(static_cast<std::size_t>(slab_cols_), remaining));
             chunk = std::max(1, chunk);
 
-            AlignedPtr slab;
+            AlignedPtrT<T> slab;
             while (true) {
                 try {
                     const std::size_t elems =
                         checked_mul_size(static_cast<std::size_t>(chunk), stride_);
-                    AlignedPtr attempt = alloc_aligned_doubles(elems);
+                    AlignedPtrT<T> attempt = alloc_aligned<T>(elems);
                     slabs_.reserve(slabs_.size() + 1);
                     col_ptrs_.reserve(allocated + static_cast<std::size_t>(chunk));
                     slab = std::move(attempt);
@@ -109,7 +122,7 @@ public:
                 }
             }
 
-            double* base = slab.get();
+            T* base = slab.get();
             slabs_.push_back(std::move(slab));
             for (int c = 0; c < chunk; ++c) {
                 col_ptrs_.push_back(base + static_cast<std::size_t>(c) * stride_);
@@ -119,9 +132,9 @@ public:
         return col_ptrs_[target];
     }
 
-    const double* col(int idx) const noexcept { return col_ptrs_[static_cast<std::size_t>(idx)]; }
+    const T* col(int idx) const noexcept { return col_ptrs_[static_cast<std::size_t>(idx)]; }
 
-    double* col(int idx) noexcept { return col_ptrs_[static_cast<std::size_t>(idx)]; }
+    T* col(int idx) noexcept { return col_ptrs_[static_cast<std::size_t>(idx)]; }
 
     std::size_t stride() const noexcept { return stride_; }
     std::size_t n() const noexcept { return n_; }
@@ -131,9 +144,12 @@ private:
     std::size_t stride_;
     int slab_cols_;
     int max_cols_;
-    std::vector<AlignedPtr> slabs_;
-    std::vector<double*> col_ptrs_;
+    std::vector<AlignedPtrT<T>> slabs_;
+    std::vector<T*> col_ptrs_;
 };
+
+using SlabBasis = SlabBasisT<double>;
+using FloatSlabBasis = SlabBasisT<float>;
 
 } // namespace openlbm::detail
 

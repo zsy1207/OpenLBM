@@ -329,6 +329,36 @@ int main() {
     }
     CHECK(g_tracker.live_aligned_bytes == 0);
 
+    // 6. FloatSlabBasis (4 bytes/element) preserves 64-byte alignment, half-size columns,
+    // and OOM chunk fallback from 16 -> 8 columns.
+    {
+        ScopedTracker scope;
+        openlbm::detail::FloatSlabBasis fbasis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);
+        const std::size_t fcol_bytes = fbasis.stride() * sizeof(float);
+        CHECK(fbasis.stride() % openlbm::detail::kAlignFloats == 0);
+        CHECK(fcol_bytes < openlbm::detail::checked_align_up(kN, openlbm::detail::kAlignDoubles) *
+                               sizeof(double));
+
+        g_tracker.fail_aligned_above_bytes = 8 * fcol_bytes;
+
+        float* fcol0 = fbasis.ensure_col(0);
+        g_tracker.active = false;
+
+        CHECK(fcol0 != nullptr);
+        CHECK(reinterpret_cast<std::uintptr_t>(fcol0) % kCacheLineBytes == 0);
+        CHECK(g_tracker.aligned_alloc_count == 1);
+        CHECK(g_tracker.aligned_alloc_sizes[0] == 8 * fcol_bytes);
+        CHECK(g_tracker.live_aligned_bytes == 8 * fcol_bytes);
+
+        g_tracker.active = true;
+        float* fcol7 = fbasis.ensure_col(7);
+        g_tracker.active = false;
+        CHECK(fcol7 == fcol0 + 7 * fbasis.stride());
+        CHECK(reinterpret_cast<std::uintptr_t>(fcol7) % kCacheLineBytes == 0);
+        CHECK(g_tracker.aligned_alloc_count == 1);
+    }
+    CHECK(g_tracker.live_aligned_bytes == 0);
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;
