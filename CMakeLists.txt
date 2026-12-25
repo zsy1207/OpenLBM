@@ -97,7 +97,6 @@ function(_openlbm_configure_library target_name)
 
     target_compile_definitions(${target_name}
         PRIVATE
-            $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
             $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
     )
 
