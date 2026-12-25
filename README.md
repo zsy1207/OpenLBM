@@ -183,4 +183,4 @@ For earlier recorded tables and projected dense-baseline comparisons, see [Histo
 
 ## License
 
-This distribution is available under the [MIT License](LICENSE). The separate legacy Fortran implementation and its datasets are not included; this license does not grant rights to those materials.
+This distribution is available under the [MIT License](LICENSE).
