@@ -2121,6 +2121,8 @@ def test_cli_vertical_scheme_precond_pi_damping_and_summary(tmp_io_dir: Path) ->
 
         bs_leg_nc = tmp_io_dir / "bs_vscheme_legacy.nc"
         m_leg.to_netcdf(bs_leg_nc)
+        bs_pidamp_nc = tmp_io_dir / "bs_pidamp.nc"
+        m_pidamp.to_netcdf(bs_pidamp_nc)
 
     # 1. `openlbm solve` with --vertical-scheme for all 3 schemes + summary physics check
     for scheme in ("simmons_burridge", "legacy_midpoint", "arakawa_suarez"):
@@ -2257,6 +2259,71 @@ def test_cli_vertical_scheme_precond_pi_damping_and_summary(tmp_io_dir: Path) ->
     )
     assert "vertical_scheme=arakawa_suarez" in proc_ov.stdout
     assert read_netcdf(out_bs_ov)["attrs"].get("vertical_scheme") == "arakawa_suarez"
+
+    # 3b. `--basic-state` preserves persisted pi_damping when omitted and overrides when --pi-damping is given
+    out_bs_pi_keep = tmp_io_dir / "solve_bs_pidamp_keep.nc"
+    proc_pi_keep = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_pidamp_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_pi_keep),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_pi_keep.returncode == 0, (
+        f"solve --basic-state (pi_damping keep) failed: {proc_pi_keep.stderr}\n{proc_pi_keep.stdout}"
+    )
+    data_pi_keep = read_netcdf(out_bs_pi_keep)
+    assert float(data_pi_keep["attrs"]["pi_damping"]) == pytest.approx(1e-4)
+    np.testing.assert_allclose(
+        data_pi_keep["fields"]["ps"], ref_solve_pidamp["ps"], rtol=1e-8, atol=1e-12
+    )
+
+    out_bs_pi_ov = tmp_io_dir / "solve_bs_pidamp_override.nc"
+    proc_pi_ov = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_pidamp_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_pi_ov),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--pi-damping",
+            "0.0",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_pi_ov.returncode == 0, (
+        f"solve --basic-state --pi-damping failed: {proc_pi_ov.stderr}\n{proc_pi_ov.stdout}"
+    )
+    data_pi_ov = read_netcdf(out_bs_pi_ov)
+    assert float(data_pi_ov["attrs"]["pi_damping"]) == pytest.approx(0.0)
+    np.testing.assert_allclose(
+        data_pi_ov["fields"]["ps"], ref_solve["simmons_burridge"]["ps"], rtol=1e-8, atol=1e-12
+    )
 
     # 4. `--precond-max-bytes` and `--pi-damping` on both `solve` and `integrate`
     out_solve_ctrl = tmp_io_dir / "solve_controls.nc"

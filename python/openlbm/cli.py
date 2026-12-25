@@ -358,7 +358,10 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         "--pi-damping",
         type=float,
         default=None,
-        help="Linear damping rate on surface log-pressure pi [s^-1] (>= 0; default: 0)",
+        help=(
+            "Linear damping rate on surface log-pressure pi [s^-1] (>= 0; default: 0 "
+            "for fresh runs; preserved/defaulted from --basic-state metadata when omitted)"
+        ),
     )
 
 
