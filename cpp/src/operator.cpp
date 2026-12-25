@@ -1210,11 +1210,12 @@ void LinearOperator::apply(const double* x, double* y) const {
             }
 
             // Vertical advection + momentum/thermodynamic grid tendencies.
-            // Carry unscaled interface fluxes across levels so each interior face p + 1/2
-            // is loaded and evaluated once instead of twice.
-            double flux_u[TILE] = {};
-            double flux_v[TILE] = {};
-            double flux_T[TILE] = {};
+            // Carry scaled upper-face contributions across levels so each interior face p + 1/2
+            // is loaded and differenced once instead of twice while preserving exact
+            // floating-point evaluation order (scale * sdp, scale * sdb, lower + upper).
+            double upper_vadv_u[TILE] = {};
+            double upper_vadv_v[TILE] = {};
+            double upper_vadv_T[TILE] = {};
             const bool as = grid_.uses_as();
             const double kappa = grid_.kappa;
             for (int p = 0; p < K; ++p) {
@@ -1223,7 +1224,6 @@ void LinearOperator::apply(const double* x, double* y) const {
                 // Normalized interface velocities must be multiplied by
                 // h[i]/ds[p] for each face, never by h[i] in isolation.
                 const auto& layer = grid_.mass_flux_tb[p];
-                const double upper_scale = layer.upper_scale;
                 const double lower_scale = layer.lower_scale;
                 const double r_gas = grid_.pressure_r(k);
                 const double T0_k = bs_->T0[k];
@@ -1243,7 +1243,10 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double* OPENLBM_RESTRICT ok =
                     omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
-                double vadv_u[TILE], vadv_v[TILE], vadv_T[TILE];
+                double vadv_u_buf[TILE], vadv_v_buf[TILE], vadv_T_buf[TILE];
+                const double* OPENLBM_RESTRICT vadv_u = upper_vadv_u;
+                const double* OPENLBM_RESTRICT vadv_v = upper_vadv_v;
+                const double* OPENLBM_RESTRICT vadv_T = upper_vadv_T;
                 if (p + 1 < K) {
                     const int k_dn = grid_.top_to_bot[p + 1];
                     const std::size_t bdn = static_cast<std::size_t>(k_dn) * level_stride + i0;
@@ -1257,49 +1260,63 @@ void LinearOperator::apply(const double* x, double* y) const {
                         bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
                     const double* OPENLBM_RESTRICT sdp =
                         sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
+                    const double next_upper_scale = grid_.mass_flux_tb[p + 1].upper_scale;
                     if (as) {
                         // AS upper/lower jumps differ at a shared face: apply upper_jump to
-                        // level p and carry lower_jump into flux_T for level p + 1.
+                        // level p and carry lower_jump scaled for level p + 1.
                         const auto temperature_face = grid_.temperature_face(p + 1);
                         for (int t = 0; t < len; ++t) {
                             const double sdp_t = sdp[t];
                             const double sdb_t = sdb[t];
-                            const double fu = sdp_t * (ubd[t] - ub[t]) + sdb_t * (upd[t] - up[t]);
-                            const double fv = sdp_t * (vbd[t] - vb[t]) + sdb_t * (vpd[t] - vp[t]);
-                            const double fT_up =
-                                sdp_t * temperature_face.upper_jump(Tb[t], Tbd[t]) +
-                                sdb_t * temperature_face.upper_jump(Tp[t], Tpd[t]);
-                            const double fT_dn =
-                                sdp_t * temperature_face.lower_jump(Tb[t], Tbd[t]) +
-                                sdb_t * temperature_face.lower_jump(Tp[t], Tpd[t]);
-                            vadv_u[t] = upper_scale * flux_u[t] + lower_scale * fu;
-                            vadv_v[t] = upper_scale * flux_v[t] + lower_scale * fv;
-                            vadv_T[t] = upper_scale * flux_T[t] + lower_scale * fT_up;
-                            flux_u[t] = fu;
-                            flux_v[t] = fv;
-                            flux_T[t] = fT_dn;
+                            const double dp_dn = lower_scale * sdp_t;
+                            const double db_dn = lower_scale * sdb_t;
+                            const double dp_up = next_upper_scale * sdp_t;
+                            const double db_up = next_upper_scale * sdb_t;
+
+                            const double du_b = ubd[t] - ub[t];
+                            const double du_p = upd[t] - up[t];
+                            vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
+                            upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
+
+                            const double dv_b = vbd[t] - vb[t];
+                            const double dv_p = vpd[t] - vp[t];
+                            vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
+                            upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
+
+                            const double lo_T = dp_dn * temperature_face.upper_jump(Tb[t], Tbd[t]) +
+                                                db_dn * temperature_face.upper_jump(Tp[t], Tpd[t]);
+                            vadv_T_buf[t] = lo_T + upper_vadv_T[t];
+                            upper_vadv_T[t] = dp_up * temperature_face.lower_jump(Tb[t], Tbd[t]) +
+                                              db_up * temperature_face.lower_jump(Tp[t], Tpd[t]);
                         }
                     } else {
                         for (int t = 0; t < len; ++t) {
                             const double sdp_t = sdp[t];
                             const double sdb_t = sdb[t];
-                            const double fu = sdp_t * (ubd[t] - ub[t]) + sdb_t * (upd[t] - up[t]);
-                            const double fv = sdp_t * (vbd[t] - vb[t]) + sdb_t * (vpd[t] - vp[t]);
-                            const double fT = sdp_t * (Tbd[t] - Tb[t]) + sdb_t * (Tpd[t] - Tp[t]);
-                            vadv_u[t] = upper_scale * flux_u[t] + lower_scale * fu;
-                            vadv_v[t] = upper_scale * flux_v[t] + lower_scale * fv;
-                            vadv_T[t] = upper_scale * flux_T[t] + lower_scale * fT;
-                            flux_u[t] = fu;
-                            flux_v[t] = fv;
-                            flux_T[t] = fT;
+                            const double dp_dn = lower_scale * sdp_t;
+                            const double db_dn = lower_scale * sdb_t;
+                            const double dp_up = next_upper_scale * sdp_t;
+                            const double db_up = next_upper_scale * sdb_t;
+
+                            const double du_b = ubd[t] - ub[t];
+                            const double du_p = upd[t] - up[t];
+                            vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
+                            upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
+
+                            const double dv_b = vbd[t] - vb[t];
+                            const double dv_p = vpd[t] - vp[t];
+                            vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
+                            upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
+
+                            const double dT_b = Tbd[t] - Tb[t];
+                            const double dT_p = Tpd[t] - Tp[t];
+                            vadv_T_buf[t] = (dp_dn * dT_b + db_dn * dT_p) + upper_vadv_T[t];
+                            upper_vadv_T[t] = dp_up * dT_b + db_up * dT_p;
                         }
                     }
-                } else {
-                    for (int t = 0; t < len; ++t) {
-                        vadv_u[t] = upper_scale * flux_u[t];
-                        vadv_v[t] = upper_scale * flux_v[t];
-                        vadv_T[t] = upper_scale * flux_T[t];
-                    }
+                    vadv_u = vadv_u_buf;
+                    vadv_v = vadv_v_buf;
+                    vadv_T = vadv_T_buf;
                 }
 
                 double* OPENLBM_RESTRICT Fu_k = Fu + base;
