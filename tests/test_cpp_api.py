@@ -1217,13 +1217,61 @@ void verify_set_basic_state_failure_recovery(
         g_track_allocs.store(false, std::memory_order_relaxed);
         g_fail_on_alloc.store(0, std::memory_order_relaxed);
         if (caught_bad_alloc) {
+            CHECK(op.basic_state() == &bs_old);
             op.apply_preconditioner(f, z);
             CHECK(states_equal(z, z_ref));
         } else {
+            CHECK(op.basic_state() == &bs_new);
+            op.apply_preconditioner(f, z);
             completed = true;
         }
     }
     CHECK(completed);
+}
+
+// Every allocation failure during set_precond_max_bytes() on a 3D state with an active zonal
+// preconditioner must surface as bad_alloc and keep the prior basic state and preconditioner intact.
+void verify_set_precond_max_bytes_failure_recovery(
+    const openlbm::Grid& grid,
+    openlbm::LinearOperator& op,
+    const openlbm::BasicState& bs,
+    std::size_t new_budget,
+    const openlbm::Forcing& f
+) {
+    using namespace openlbm;
+    omp_set_num_threads(2);
+    State z_ref(grid);
+    State z(grid);
+    op.set_basic_state(bs);
+    op.set_precond_max_bytes(0);
+    op.apply_preconditioner(f, z_ref);
+    const std::size_t mem_ref = op.memory_bytes();
+    bool completed = false;
+    for (std::size_t fail_at = 1; fail_at <= 400 && !completed; ++fail_at) {
+        bool caught_bad_alloc = false;
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_fail_on_alloc.store(fail_at, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+        try {
+            op.set_precond_max_bytes(new_budget);
+        } catch (const std::bad_alloc&) {
+            caught_bad_alloc = true;
+        }
+        g_track_allocs.store(false, std::memory_order_relaxed);
+        g_fail_on_alloc.store(0, std::memory_order_relaxed);
+        if (caught_bad_alloc) {
+            CHECK(op.basic_state() == &bs);
+            CHECK(op.memory_bytes() == mem_ref);
+            op.apply_preconditioner(f, z);
+            CHECK(states_equal(z, z_ref));
+        } else {
+            CHECK(op.basic_state() == &bs);
+            op.apply_preconditioner(f, z);
+            completed = true;
+        }
+    }
+    CHECK(completed);
+    op.set_precond_max_bytes(0);
 }
 
 }  // namespace
@@ -1317,6 +1365,7 @@ int main() {
     verify_growth_failure_recovery(grid, op, bs_zonal, f, 11, zonal_per_thread_bytes);
 
     verify_set_basic_state_failure_recovery(grid, op, make_zonal_jet(grid, spec, 20.0), bs_zonal, f);
+    verify_set_precond_max_bytes_failure_recovery(grid, op, bs_zonal, 1024, f);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";

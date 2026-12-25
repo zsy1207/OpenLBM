@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -179,8 +182,10 @@ def test_t42l20_memory_reduction_and_state_transitions(monkeypatch: pytest.Monke
 
         mem_3d = m.memory_bytes
         drop_3d = _BASELINE_T42L20_3D_BYTES - mem_3d
-        assert drop_3d >= 6.2 * _MIB, (
-            f"Expected >= 6.2 MiB drop on T42L20 3D handle, got {drop_3d / _MIB:.4f} MiB "
+        # Releasing the 7 redundant unpadded 3D BasicState buffers saves an additional
+        # ~8.82 MiB on top of the prior ~7.51 MiB savings (~16.33 MiB total at T42L20).
+        assert drop_3d >= 15.0 * _MIB, (
+            f"Expected >= 15.0 MiB drop on T42L20 3D handle, got {drop_3d / _MIB:.4f} MiB "
             f"(current={mem_3d}, baseline={_BASELINE_T42L20_3D_BYTES})"
         )
 
@@ -337,3 +342,164 @@ def test_lean_storage_preserved_across_truncate_and_projection_rollback() -> Non
         for key in ("u", "v", "T", "ps"):
             np.testing.assert_array_equal(m.get_basic_state()[key], bs_raw_overflow[key])
         np.testing.assert_array_equal(m.apply_operator(x), y_raw_overflow)
+
+
+def test_basic_state_getters_truncate_and_precond_budget_after_3d_release() -> None:
+    """Verify get_basic_state_grid, truncate_basic_state, and set_precond_max_bytes after 3D release."""
+    rng = np.random.default_rng(2029)
+    with DryLBM(truncation=15, nlev=5, num_threads=1) as m:
+        bs = make_3d_basic_state(m.lat, m.lon, m.sigma)
+        m.set_basic_state(**bs, spectral_truncate=False, warn_subtruncation=False)
+
+        # 1. Full and partial openlbm_get_basic_state_grid() must unpack from bs_cache_ accurately
+        got = m.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(got[key], bs[key])
+
+        lib = get_lib().lib
+        u_only = np.empty_like(bs["u"])
+        v_only = np.empty_like(bs["v"])
+        t_only = np.empty_like(bs["T"])
+        ps_only = np.empty_like(bs["ps"])
+        assert (
+            lib.openlbm_get_basic_state_grid(
+                m._handle,
+                u_only.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                None,
+                None,
+                None,
+            )
+            == 0
+        )
+        assert (
+            lib.openlbm_get_basic_state_grid(
+                m._handle,
+                None,
+                v_only.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                None,
+                None,
+            )
+            == 0
+        )
+        assert (
+            lib.openlbm_get_basic_state_grid(
+                m._handle,
+                None,
+                None,
+                t_only.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ps_only.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            == 0
+        )
+        np.testing.assert_array_equal(u_only, bs["u"])
+        np.testing.assert_array_equal(v_only, bs["v"])
+        np.testing.assert_array_equal(t_only, bs["T"])
+        np.testing.assert_array_equal(ps_only, bs["ps"])
+
+        # 2. openlbm_set_precond_max_bytes() must rebuild preconditioner from bs_cache_ cleanly
+        x = rng.standard_normal(m.state_size) * 1e-6
+        y_ref = m.apply_operator(x)
+        f = np.zeros(m.state_size, dtype=np.float64)
+        f[1] = 1e-6
+        f[2 * m.nlev * m.nmodes + 3] = 1e-6
+
+        mem_full = m.memory_bytes
+        assert m._core.set_precond_max_bytes(m._handle, 1024) == 0
+        assert m.memory_bytes < mem_full
+        np.testing.assert_array_equal(m.apply_operator(x), y_ref)
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(m.get_basic_state()[key], bs[key])
+        sol_low, _ = m.solve_steady_spec(f, max_iter=2)
+        assert np.all(np.isfinite(sol_low))
+
+        assert m._core.set_precond_max_bytes(m._handle, 0) == 0
+        assert m.memory_bytes == mem_full
+        np.testing.assert_array_equal(m.apply_operator(x), y_ref)
+        sol_full, _ = m.solve_steady_spec(f, max_iter=2)
+        assert np.all(np.isfinite(sol_full))
+
+        # 3. openlbm_truncate_basic_state() must unpack from bs_cache_ and match spectral_truncate=True
+        m.truncate_basic_state()
+        got_trunc = m.get_basic_state()
+        y_trunc = m.apply_operator(x)
+
+        with DryLBM(truncation=15, nlev=5, num_threads=1) as m_ref:
+            m_ref.set_basic_state(**bs, spectral_truncate=True)
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_array_equal(got_trunc[key], m_ref.get_basic_state()[key])
+            np.testing.assert_array_equal(y_trunc, m_ref.apply_operator(x))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="VmRSS /proc/self/status test requires Linux")
+def test_t42l20_3d_rebind_preserves_steady_state_single_operator_footprint() -> None:
+    """Transactional 3D-to-3D rebind at T42L20 must not retain duplicate 3D or scratch buffers."""
+    script = r"""
+import numpy as np
+from openlbm import DryLBM
+
+
+def read_vmrss_bytes() -> int:
+    with open("/proc/self/status", "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmRSS not found in /proc/self/status")
+
+
+def make_bs(model: DryLBM, amp: float) -> dict[str, np.ndarray]:
+    lat_r = np.deg2rad(model.lat)
+    lon_r = np.deg2rad(model.lon)
+    u = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    v = np.zeros_like(u)
+    T = np.zeros_like(u)
+    for k in range(model.nlev):
+        u[k] = amp * np.sin(np.pi * model.sigma[k]) * (np.cos(lat_r)[:, None] ** 2)
+        v[k] = 2.0 * np.cos(lat_r)[:, None] * np.sin(lon_r)[None, :]
+        T[k] = 240.0 + 40.0 * model.sigma[k] + 5.0 * np.cos(lat_r)[:, None]
+    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+    return {"u": u, "v": v, "T": T, "ps": ps}
+
+
+with DryLBM(truncation=42, nlev=20, num_threads=1) as m:
+    bs1 = make_bs(m, 20.0)
+    bs2 = make_bs(m, 35.0)
+    x = np.zeros(m.state_size, dtype=np.float64)
+    x[1] = 1e-6
+
+    m.set_basic_state(**bs1, warn_subtruncation=False)
+    y1 = m.apply_operator(x)
+    mem_first = m.memory_bytes
+    rss_first = read_vmrss_bytes()
+
+    m.set_basic_state(**bs2, warn_subtruncation=False)
+    y2 = m.apply_operator(x)
+    mem_rebind = m.memory_bytes
+    rss_rebind = read_vmrss_bytes()
+
+    assert not np.array_equal(y1, y2)
+    assert mem_rebind == mem_first, (
+        f"Expected identical steady-state memory_bytes after 3D rebind "
+        f"(first={mem_first}, rebind={mem_rebind})"
+    )
+    rss_delta_mib = (rss_rebind - rss_first) / (1024 * 1024)
+    assert rss_delta_mib < 16.0, (
+        f"Expected steady-state VmRSS delta < 16 MiB after 3D rebind, got {rss_delta_mib:.2f} MiB "
+        f"(first={rss_first / (1024 * 1024):.2f} MiB, "
+        f"rebind={rss_rebind / (1024 * 1024):.2f} MiB)"
+    )
+"""
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
+    env["MALLOC_ARENA_MAX"] = "1"
+    env["MALLOC_MMAP_THRESHOLD_"] = "131072"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"T42L20 VmRSS rebind subprocess failed (rc={proc.returncode})\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )

@@ -132,6 +132,13 @@ public:
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
 
+    /**
+     * Copy unpadded 3D basic-state fields [nlev, nlat, nlon] out of the internal
+     * padded cache. Any destination pointer may be null to skip that field.
+     * Returns false if no packed 3D basic state is currently cached.
+     */
+    OPENLBM_API bool unpack_basic_state_3d(double* u, double* v, double* T) const noexcept;
+
     /** Configured per-operator OpenMP thread count (0 = OpenMP default). */
     int num_threads() const noexcept { return cfg_.num_threads; }
 
@@ -232,7 +239,10 @@ private:
         std::size_t offset = 0;
 
         void allocate(std::size_t n_elems, std::size_t stagger_doubles) {
-            storage.assign(n_elems + stagger_doubles + 8, 0.0);
+            const std::size_t needed = n_elems + stagger_doubles + 8;
+            if (storage.size() != needed) {
+                storage.assign(needed, 0.0);
+            }
             const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(storage.data());
             const std::size_t misalign_bytes = addr & 63u;
             const std::size_t align_doubles =
@@ -385,22 +395,35 @@ private:
     mutable std::mutex imex_ws_mutex_;
     mutable std::vector<ImexWorkspace> imex_ws_pool_;
 
+    struct BtdTables {
+        std::vector<int> idx;
+        std::vector<cdouble> lu;
+        std::vector<int> piv;
+        std::vector<cdouble> sub;
+        std::vector<cdouble> sup;
+    };
+
     std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
     void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
     void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
+    void prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
+                                       const detail::ZonalPreconditioner* zonal) const;
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
-    void pack_basic_state();
+    void pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& out) const;
     ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
-    void build_gw_matrices();
-    void build_coriolis_preconditioner();
+    void build_gw_matrices_for(const BasicState& bs, std::vector<double>& out_C_gw) const;
+    void build_coriolis_preconditioner_for(
+        const BasicState& bs, const PaddedBasicStateCache& bs_cache,
+        const std::vector<double>& C_gw, std::size_t precond_max_bytes,
+        std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond, BtdTables& out_btd,
+        std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const;
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;
     std::shared_ptr<const ImexLuCache> ensure_imex_lu(double alpha) const;
-    void swap_state(LinearOperator& other);
 };
 
 } // namespace openlbm
