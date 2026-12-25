@@ -11,12 +11,12 @@
 
 namespace {
 
-#define REQUIRE(cond)                                                                          \
-    do {                                                                                       \
-        if (!(cond)) {                                                                         \
-            std::fprintf(stderr, "Assertion failed at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            std::abort();                                                                      \
-        }                                                                                      \
+#define REQUIRE(cond)                                                                              \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "Assertion failed at %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+            std::abort();                                                                          \
+        }                                                                                          \
     } while (0)
 
 // ---------------------------------------------------------------------------
@@ -48,10 +48,8 @@ struct LegacyV1Config {
     int num_threads;
 };
 
-static_assert(
-    sizeof(LegacyV1Config) == sizeof(OpenLBMConfig),
-    "LegacyV1Config must match frozen v0.1 OpenLBMConfig size"
-);
+static_assert(sizeof(LegacyV1Config) == sizeof(OpenLBMConfig),
+              "LegacyV1Config must match frozen v0.1 OpenLBMConfig size");
 
 // 2. Minimal base V2 prefix header (ends at num_threads, omits extension fields)
 struct V2BasePrefixConfig {
@@ -80,11 +78,9 @@ struct V2BasePrefixConfig {
     int num_threads;
 };
 
-static_assert(
-    sizeof(V2BasePrefixConfig) >= OPENLBM_CONFIG_V2_MIN_SIZE &&
-        sizeof(V2BasePrefixConfig) < sizeof(OpenLBMConfigV2),
-    "V2BasePrefixConfig must be a valid smaller prefix of OpenLBMConfigV2"
-);
+static_assert(sizeof(V2BasePrefixConfig) >= OPENLBM_CONFIG_V2_MIN_SIZE &&
+                  sizeof(V2BasePrefixConfig) < sizeof(OpenLBMConfigV2),
+              "V2BasePrefixConfig must be a valid smaller prefix of OpenLBMConfigV2");
 
 // 3. Coordinated #34/#35 V2 prefix header (ends at allow_aliased_grid, omits hdiff_momentum_mode)
 struct V2Coord160Config {
@@ -116,11 +112,9 @@ struct V2Coord160Config {
     int allow_aliased_grid;
 };
 
-static_assert(
-    sizeof(V2Coord160Config) >= OPENLBM_CONFIG_V2_MIN_SIZE &&
-        sizeof(V2Coord160Config) < sizeof(OpenLBMConfigV2),
-    "V2Coord160Config must be a valid smaller prefix of OpenLBMConfigV2"
-);
+static_assert(sizeof(V2Coord160Config) >= OPENLBM_CONFIG_V2_MIN_SIZE &&
+                  sizeof(V2Coord160Config) < sizeof(OpenLBMConfigV2),
+              "V2Coord160Config must be a valid smaller prefix of OpenLBMConfigV2");
 
 // 4. Future extended V2 header (appends new fields after hdiff_momentum_mode)
 struct V2FutureExtendedConfig {
@@ -129,26 +123,20 @@ struct V2FutureExtendedConfig {
     double future_param;
 };
 
-static_assert(
-    sizeof(V2FutureExtendedConfig) > sizeof(OpenLBMConfigV2),
-    "V2FutureExtendedConfig must be strictly larger than OpenLBMConfigV2"
-);
+static_assert(sizeof(V2FutureExtendedConfig) > sizeof(OpenLBMConfigV2),
+              "V2FutureExtendedConfig must be strictly larger than OpenLBMConfigV2");
 
 // Measure diagonal damping rate -(L(e_idx))[idx] on a resting T=1, L=2 handle
 // with zero Rayleigh/Newtonian damping for (m=0, n=1) vor, div, and T.
-void measure_t1_n1_rates(
-    OpenLBMHandle* h,
-    double* out_vor_rate,
-    double* out_div_rate,
-    double* out_T_rate
-) {
+void measure_t1_n1_rates(OpenLBMHandle* h, double* out_vor_rate, double* out_div_rate,
+                         double* out_T_rate) {
     const int nlev = openlbm_get_nlev(h);
     const int nmodes = openlbm_get_nmodes(h);
     const int state_size = openlbm_get_state_size(h);
     REQUIRE(nlev == 2);
     REQUIRE(nmodes == 4);
 
-    const std::size_t vor_idx = 1;  // level 0, (m=0, n=1)
+    const std::size_t vor_idx = 1; // level 0, (m=0, n=1)
     const std::size_t div_idx = static_cast<std::size_t>(nlev * nmodes) + 1;
     const std::size_t T_idx = static_cast<std::size_t>(2 * nlev * nmodes) + 1;
 
@@ -195,7 +183,8 @@ void test_v1_header_caller_with_nonzero_tail_padding() {
         guarded.cfg.newtonian_T = zeros;
         guarded.cfg.pi_damping = 0.0;
 
-        // Explicitly poison tail padding bytes inside LegacyV1Config (e.g. bytes [124..128) on LP64)
+        // Explicitly poison tail padding bytes inside LegacyV1Config (e.g. bytes [124..128) on
+        // LP64)
         const std::size_t pad_start = offsetof(LegacyV1Config, num_threads) + sizeof(int);
         auto* raw_cfg = reinterpret_cast<unsigned char*>(&guarded.cfg);
         for (std::size_t i = pad_start; i < sizeof(LegacyV1Config); ++i) {
@@ -253,7 +242,8 @@ void test_v2_base_prefix_header_caller() {
     const double efold_sec = 86400.0;
     const double expected_rate = 1.0 / efold_sec;
 
-    // 1. Minimal base V2 prefix (hdiff_momentum_mode absent) defaults to LEGACY momentum hyper-diffusion
+    // 1. Minimal base V2 prefix (hdiff_momentum_mode absent) defaults to LEGACY momentum
+    // hyper-diffusion
     {
         struct GuardedBaseV2 {
             V2BasePrefixConfig cfg;
@@ -261,12 +251,8 @@ void test_v2_base_prefix_header_caller() {
         } guarded;
         std::memset(&guarded, 0x5A, sizeof(guarded));
 
-        const int rc = openlbm_default_config_v2(
-            reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
-            sizeof(V2BasePrefixConfig),
-            1,
-            2
-        );
+        const int rc = openlbm_default_config_v2(reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
+                                                 sizeof(V2BasePrefixConfig), 1, 2);
         REQUIRE(rc == 0);
         REQUIRE(guarded.cfg.struct_size == sizeof(V2BasePrefixConfig));
         REQUIRE(guarded.cfg.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION);
@@ -280,7 +266,8 @@ void test_v2_base_prefix_header_caller() {
         guarded.cfg.rayleigh_div = zeros;
         guarded.cfg.newtonian_T = zeros;
 
-        OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
+        OpenLBMHandle* h =
+            openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
         REQUIRE(h != nullptr);
         REQUIRE(openlbm_get_hdiff_momentum_mode(h) == OPENLBM_HDIFF_MOMENTUM_LEGACY);
 
@@ -303,18 +290,15 @@ void test_v2_base_prefix_header_caller() {
         } guarded;
         std::memset(&guarded, 0x5A, sizeof(guarded));
 
-        const int rc = openlbm_default_config_v2(
-            reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
-            sizeof(V2BasePrefixConfig),
-            7,
-            20
-        );
+        const int rc = openlbm_default_config_v2(reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
+                                                 sizeof(V2BasePrefixConfig), 7, 20);
         REQUIRE(rc == 0);
         for (unsigned char b : guarded.canary) {
             REQUIRE(b == 0x5A);
         }
 
-        OpenLBMHandle* h = openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
+        OpenLBMHandle* h =
+            openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded.cfg));
         REQUIRE(h != nullptr);
         std::vector<double> dsigma(20, 0.0);
         REQUIRE(openlbm_get_vertical_grid(h, nullptr, dsigma.data(), nullptr, nullptr) == 0);
@@ -335,12 +319,8 @@ void test_v2_coord160_prefix_header_caller() {
     } guarded;
     std::memset(&guarded, 0x3C, sizeof(guarded));
 
-    const int rc = openlbm_default_config_v2(
-        reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
-        sizeof(V2Coord160Config),
-        1,
-        2
-    );
+    const int rc = openlbm_default_config_v2(reinterpret_cast<OpenLBMConfigV2*>(&guarded.cfg),
+                                             sizeof(V2Coord160Config), 1, 2);
     REQUIRE(rc == 0);
     REQUIRE(guarded.cfg.struct_size == sizeof(V2Coord160Config));
     REQUIRE(guarded.cfg.sigma_half == nullptr);
@@ -424,10 +404,12 @@ void test_v2_current_unified_header_caller() {
         // Invalid hdiff_momentum_mode rejected
         cfg.hdiff_momentum_mode = 2;
         REQUIRE(openlbm_create_v2(&cfg) == nullptr);
-        REQUIRE(std::string(openlbm_last_error(nullptr)).find("hdiff_momentum_mode") != std::string::npos);
+        REQUIRE(std::string(openlbm_last_error(nullptr)).find("hdiff_momentum_mode") !=
+                std::string::npos);
     }
 
-    // 2. Vertical scheme modes (Simmons-Burridge L20, legacy midpoint, custom sigma_half, invalid rejected)
+    // 2. Vertical scheme modes (Simmons-Burridge L20, legacy midpoint, custom sigma_half, invalid
+    // rejected)
     {
         OpenLBMConfigV2 cfg;
         std::memset(&cfg, 0xCC, sizeof(cfg));
@@ -453,14 +435,16 @@ void test_v2_current_unified_header_caller() {
         OpenLBMHandle* h_leg = openlbm_create_v2(&cfg);
         REQUIRE(h_leg != nullptr);
         std::vector<double> dsigma_leg(20, 0.0);
-        REQUIRE(openlbm_get_vertical_grid(h_leg, nullptr, dsigma_leg.data(), nullptr, nullptr) == 0);
+        REQUIRE(openlbm_get_vertical_grid(h_leg, nullptr, dsigma_leg.data(), nullptr, nullptr) ==
+                0);
         REQUIRE(std::abs(dsigma_leg[19] - 0.02) > 1e-3);
         openlbm_destroy(h_leg);
 
         // Invalid vertical_scheme rejected
         cfg.vertical_scheme = 99;
         REQUIRE(openlbm_create_v2(&cfg) == nullptr);
-        REQUIRE(std::string(openlbm_last_error(nullptr)).find("vertical_scheme") != std::string::npos);
+        REQUIRE(std::string(openlbm_last_error(nullptr)).find("vertical_scheme") !=
+                std::string::npos);
 
         // Custom sigma_half
         const double sigma3[3] = {0.85, 0.50, 0.15};
@@ -485,12 +469,8 @@ void test_v2_future_extended_header_caller() {
     std::memset(&future_cfg, 0xFF, sizeof(future_cfg));
 
     // openlbm_default_config_v2 must zero the entire larger buffer and preserve caller struct_size
-    const int rc = openlbm_default_config_v2(
-        reinterpret_cast<OpenLBMConfigV2*>(&future_cfg),
-        sizeof(V2FutureExtendedConfig),
-        7,
-        20
-    );
+    const int rc = openlbm_default_config_v2(reinterpret_cast<OpenLBMConfigV2*>(&future_cfg),
+                                             sizeof(V2FutureExtendedConfig), 7, 20);
     REQUIRE(rc == 0);
     REQUIRE(future_cfg.base.struct_size == sizeof(V2FutureExtendedConfig));
     REQUIRE(future_cfg.base.abi_version == OPENLBM_CONFIG_V2_ABI_VERSION);
@@ -525,7 +505,7 @@ void test_v2_invalid_size_and_abi_version() {
     REQUIRE(openlbm_create_v2(&cfg) == nullptr);
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     test_v1_header_caller_with_nonzero_tail_padding();

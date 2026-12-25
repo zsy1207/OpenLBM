@@ -14,28 +14,14 @@
 
 namespace openlbm {
 
-OPENLBM_API void solve_gmres(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    OpenLBMSolveInfo* info
-);
+OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                             double* x_spec, double tol, int max_iter, int restart,
+                             OpenLBMSolveInfo* info);
 
-OPENLBM_API void solve_bicgstab(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    OpenLBMSolveInfo* info
-);
+OPENLBM_API void solve_bicgstab(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                                double* x_spec, double tol, int max_iter, OpenLBMSolveInfo* info);
 
-}  // namespace openlbm
+} // namespace openlbm
 
 namespace {
 
@@ -58,25 +44,14 @@ double vec_norm2(const std::vector<double>& v) {
     return std::sqrt(s);
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     using namespace openlbm;
 
     Config cfg = Config::make_default(7, 5);
-    Grid grid = Grid::create(
-        cfg.truncation,
-        cfg.nlat,
-        cfg.nlon,
-        cfg.nlev,
-        cfg.sigma.data(),
-        cfg.radius,
-        cfg.omega,
-        cfg.gravity,
-        cfg.r_gas,
-        cfg.cp,
-        cfg.p_ref
-    );
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     SpectralTransform spec(grid);
 
     BasicState bs;
@@ -98,25 +73,10 @@ int main() {
     CHECK(f_norm > 0.0);
 
     // Verify exact v0.1 function-pointer signatures resolve against exported symbols.
-    using OldGmresFn = void (*)(
-        const Grid&,
-        const LinearOperator&,
-        const double*,
-        double*,
-        double,
-        int,
-        int,
-        OpenLBMSolveInfo*
-    );
-    using OldBicgstabFn = void (*)(
-        const Grid&,
-        const LinearOperator&,
-        const double*,
-        double*,
-        double,
-        int,
-        OpenLBMSolveInfo*
-    );
+    using OldGmresFn = void (*)(const Grid&, const LinearOperator&, const double*, double*, double,
+                                int, int, OpenLBMSolveInfo*);
+    using OldBicgstabFn = void (*)(const Grid&, const LinearOperator&, const double*, double*,
+                                   double, int, OpenLBMSolveInfo*);
 
     OldGmresFn gmres_fn = &openlbm::solve_gmres;
     OldBicgstabFn bicg_fn = &openlbm::solve_bicgstab;
@@ -132,8 +92,10 @@ int main() {
     op.apply_with_forcing(x_gmres, f, r_gmres);
     const double gmres_unscaled_abs = vec_norm2(r_gmres.data);
     const double gmres_unscaled_rel = gmres_unscaled_abs / f_norm;
-    CHECK(std::abs(info_gmres.abs_residual - gmres_unscaled_abs) <= 1e-12 * std::max(1.0, gmres_unscaled_abs));
-    CHECK(std::abs(info_gmres.rel_residual - gmres_unscaled_rel) <= 1e-12 * std::max(1.0, gmres_unscaled_rel));
+    CHECK(std::abs(info_gmres.abs_residual - gmres_unscaled_abs) <=
+          1e-12 * std::max(1.0, gmres_unscaled_abs));
+    CHECK(std::abs(info_gmres.rel_residual - gmres_unscaled_rel) <=
+          1e-12 * std::max(1.0, gmres_unscaled_rel));
 
     // 2. Old 7-argument solve_bicgstab symbol
     State x_bicg(grid);
@@ -146,8 +108,10 @@ int main() {
     op.apply_with_forcing(x_bicg, f, r_bicg);
     const double bicg_unscaled_abs = vec_norm2(r_bicg.data);
     const double bicg_unscaled_rel = bicg_unscaled_abs / f_norm;
-    CHECK(std::abs(info_bicg.abs_residual - bicg_unscaled_abs) <= 1e-12 * std::max(1.0, bicg_unscaled_abs));
-    CHECK(std::abs(info_bicg.rel_residual - bicg_unscaled_rel) <= 1e-12 * std::max(1.0, bicg_unscaled_rel));
+    CHECK(std::abs(info_bicg.abs_residual - bicg_unscaled_abs) <=
+          1e-12 * std::max(1.0, bicg_unscaled_abs));
+    CHECK(std::abs(info_bicg.rel_residual - bicg_unscaled_rel) <=
+          1e-12 * std::max(1.0, bicg_unscaled_rel));
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";

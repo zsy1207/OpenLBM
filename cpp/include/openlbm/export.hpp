@@ -14,19 +14,19 @@
  *   ABI stability across runtimes is required.
  */
 #ifndef OPENLBM_API
-#  if defined(OPENLBM_STATIC)
-#    define OPENLBM_API
-#  elif defined(_WIN32) || defined(__CYGWIN__)
-#    if defined(OPENLBM_EXPORTS) || defined(OPENLBM_BUILD_DLL)
-#      define OPENLBM_API __declspec(dllexport)
-#    else
-#      define OPENLBM_API __declspec(dllimport)
-#    endif
-#  elif defined(__GNUC__) || defined(__clang__)
-#    define OPENLBM_API __attribute__((visibility("default")))
-#  else
-#    define OPENLBM_API
-#  endif
+#if defined(OPENLBM_STATIC)
+#define OPENLBM_API
+#elif defined(_WIN32) || defined(__CYGWIN__)
+#if defined(OPENLBM_EXPORTS) || defined(OPENLBM_BUILD_DLL)
+#define OPENLBM_API __declspec(dllexport)
+#else
+#define OPENLBM_API __declspec(dllimport)
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define OPENLBM_API __attribute__((visibility("default")))
+#else
+#define OPENLBM_API
+#endif
 #endif
 
 #endif /* OPENLBM_EXPORT_HPP */

@@ -33,7 +33,9 @@ def _make_wheel(path: Path, entries: Sequence[str] | Mapping[str, str | bytes]) 
     return path
 
 
-def test_find_wheel_single_and_relative_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_find_wheel_single_and_relative_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_smoke_module()
     wheel_dir = tmp_path / "wheelhouse"
     wheel_dir.mkdir()
@@ -352,9 +354,7 @@ def test_ci_workflow_enables_delvewheel_check_only_for_cibuildwheel() -> None:
         cibw_run = next(
             step["run"] for step in steps if "cibuildwheel artifact" in step.get("name", "")
         )
-        sdist_run = next(
-            step["run"] for step in steps if "sdist-to-wheel" in step.get("name", "")
-        )
+        sdist_run = next(step["run"] for step in steps if "sdist-to-wheel" in step.get("name", ""))
     except ModuleNotFoundError:
         sections = text.split("- name: ")
         cibw_run = next(s for s in sections if "cibuildwheel artifact" in s.splitlines()[0])
@@ -380,7 +380,10 @@ def test_smoke_code_verifies_metadata_python_native_version_parity(
     exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
     out = capsys.readouterr().out
     expected_version = importlib.metadata.version("openlbm")
-    assert f"ParityCheck smoke test passed: {expected_version} {expected_version} {expected_version}" in out
+    assert (
+        f"ParityCheck smoke test passed: {expected_version} {expected_version} {expected_version}"
+        in out
+    )
 
     monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.0.0-mismatch")
     with pytest.raises(AssertionError, match="0.0.0-mismatch"):
@@ -503,5 +506,3 @@ def test_release_workflow_uses_shared_smoke_helper() -> None:
     assert ".github/scripts/smoke_test_wheel.py" in smoke_run
     assert "--check-delvewheel" in smoke_run
     assert "--expected-version" in smoke_run
-
-

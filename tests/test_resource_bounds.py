@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import ctypes
-from decimal import Decimal
-from fractions import Fraction
 import shutil
 import subprocess
 import sys
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
 import netCDF4
 import numpy as np
 import pytest
-
 from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
 from openlbm.core import _SIZE_T_MAX, OpenLBMConfig, OpenLBMLib, get_lib
 from openlbm.io import _eccodes_checked_array, from_xarray
@@ -225,7 +224,16 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
 
     # 1. Negative Ni rejected before codes_get_values
     ec_neg = _FakeEccodes(
-        [{"edition": 2, "discipline": 0, "parameterCategory": 2, "parameterNumber": 2, "Ni": -10, "Nj": 16}]
+        [
+            {
+                "edition": 2,
+                "discipline": 0,
+                "parameterCategory": 2,
+                "parameterNumber": 2,
+                "Ni": -10,
+                "Nj": 16,
+            }
+        ]
     )
     with mock.patch("openlbm.io._import_eccodes", return_value=ec_neg):
         with pytest.raises(ValueError, match="invalid grid dimensions"):
@@ -235,7 +243,16 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
 
     # 2. Single oversized Ni*Nj rejected before codes_get_values
     ec_big = _FakeEccodes(
-        [{"edition": 2, "discipline": 0, "parameterCategory": 2, "parameterNumber": 2, "Ni": 32768, "Nj": 32768}]
+        [
+            {
+                "edition": 2,
+                "discipline": 0,
+                "parameterCategory": 2,
+                "parameterNumber": 2,
+                "Ni": 32768,
+                "Nj": 32768,
+            }
+        ]
     )
     with mock.patch("openlbm.io._import_eccodes", return_value=ec_big):
         with pytest.raises(ValueError, match="exceeding max_bytes"):
@@ -245,15 +262,17 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
 
     # 3. Mismatched oversized codes_get_size("values") rejected before codes_get_values
     ec_sz = _FakeEccodes(
-        [{
-            "edition": 2,
-            "discipline": 0,
-            "parameterCategory": 2,
-            "parameterNumber": 2,
-            "Ni": 4,
-            "Nj": 4,
-            "_values_size": 100_000_000,
-        }]
+        [
+            {
+                "edition": 2,
+                "discipline": 0,
+                "parameterCategory": 2,
+                "parameterNumber": 2,
+                "Ni": 4,
+                "Nj": 4,
+                "_values_size": 100_000_000,
+            }
+        ]
     )
     with mock.patch("openlbm.io._import_eccodes", return_value=ec_sz):
         with pytest.raises(ValueError, match="exceeding max_bytes"):
@@ -371,8 +390,12 @@ def test_read_grib_real_roundtrip_coordinate_byte_boundaries(tmp_path: Path) -> 
                 eccodes.codes_set_double(h, "latitudeOfLastGridPointInDegrees", float(lat[-1]))
                 eccodes.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", float(lon[0]))
                 eccodes.codes_set_double(h, "longitudeOfLastGridPointInDegrees", float(lon[-1]))
-                eccodes.codes_set_double(h, "iDirectionIncrementInDegrees", float(abs(lon[1] - lon[0])))
-                eccodes.codes_set_double(h, "jDirectionIncrementInDegrees", float(abs(lat[1] - lat[0])))
+                eccodes.codes_set_double(
+                    h, "iDirectionIncrementInDegrees", float(abs(lon[1] - lon[0]))
+                )
+                eccodes.codes_set_double(
+                    h, "jDirectionIncrementInDegrees", float(abs(lat[1] - lat[0]))
+                )
                 eccodes.codes_set_long(h, "jScansPositively", 0)
                 eccodes.codes_set_long(h, "discipline", 0)
                 eccodes.codes_set_long(h, "parameterCategory", 2)
@@ -630,11 +653,15 @@ def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
     for bad_limit in (64, exact_bytes - 1):
         with pytest.raises(ValueError, match="max_bytes"):
             DryLBM.from_xarray(ds, max_bytes=bad_limit)
-        assert reads == [], f"Unexpected materialization on DryLBM.from_xarray(max_bytes={bad_limit}): {reads}"
+        assert reads == [], (
+            f"Unexpected materialization on DryLBM.from_xarray(max_bytes={bad_limit}): {reads}"
+        )
 
         with pytest.raises(ValueError, match="max_bytes"):
             from_xarray(ds, max_bytes=bad_limit)
-        assert reads == [], f"Unexpected materialization on from_xarray(max_bytes={bad_limit}): {reads}"
+        assert reads == [], (
+            f"Unexpected materialization on from_xarray(max_bytes={bad_limit}): {reads}"
+        )
 
     # 4. Leading singleton time dimension still checks nlev before materializing
     ds_time = _LazyDataset(
@@ -663,9 +690,9 @@ def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
 def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
     """Verify real xarray.Dataset with lazy BackendArray data never materializes on rejection."""
     xr = pytest.importorskip("xarray")
+    from openlbm.io import from_xarray
     from xarray.backends import BackendArray
     from xarray.core import indexing
-    from openlbm.io import from_xarray
 
     reads: list[str] = []
 
@@ -898,9 +925,7 @@ def test_set_precond_max_bytes_strong_exception_safety_and_reuse(headroom_mib: i
     repo_python = str(Path(__file__).resolve().parent.parent / "python")
     env = dict(os.environ)
     env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}"
-        if env.get("PYTHONPATH")
-        else repo_python
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
     )
 
     script = f"""
@@ -988,6 +1013,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
 
     proc = subprocess.run(
         [sys.executable, "-c", script],
+        check=False,
         env=env,
         capture_output=True,
         text=True,
@@ -1122,9 +1148,7 @@ def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Pa
     # Genuine integer types such as numpy.int64 remain accepted
     data_nc = read_netcdf(nc_path, max_bytes=np.int64(100_000))
     assert "T" in data_nc["fields"]
-    data_grib = read_grib(
-        grib_path, max_bytes=np.int64(100_000), max_messages=np.int64(10)
-    )
+    data_grib = read_grib(grib_path, max_bytes=np.int64(100_000), max_messages=np.int64(10))
     assert "T" in data_grib["fields"]
     with DryLBM.from_xarray(
         ds,
@@ -1217,17 +1241,15 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         return 2 * padded(rows) * cols
 
     # lap, hydro_G, C_gw, cor_minus, cor_plus and three per-m offset tables
-    zonal_bytes_f32 = (
-        (T + 1) + K * K + K * K + 2 * ncomplex
-    ) * sz_float + 3 * (T + 2) * sz_size_t
+    zonal_bytes_f32 = ((T + 1) + K * K + K * K + 2 * ncomplex) * sz_float + 3 * (T + 2) * sz_size_t
     # L_vor^{-1}, L_T^{-1} (complex) and the imaginary vorticity -> temperature coupling
     zonal_bytes_f32 += (
         sum(5 * K * padded(T - m + 1) * (T - m + 1) for m in range(1, T + 1)) * sz_float
     )
     zonal_mat_tot = sum(K * (T - m + 1) ** 2 for m in range(1, T + 1))
     zonal_piv_tot = sum(K * (T - m + 1) for m in range(1, T + 1))
-    old_zonal_bytes_f64 = (
-        zonal_mat_tot * (2 * sz_cdouble + sz_double) + zonal_piv_tot * (2 * sz_int)
+    old_zonal_bytes_f64 = zonal_mat_tot * (2 * sz_cdouble + sz_double) + zonal_piv_tot * (
+        2 * sz_int
     )
 
     def tail_bytes(ns: int) -> int:
@@ -1248,9 +1270,7 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
                 for g in range(ng):
                     dim = min(2, nlen - 2 * g) * B
                     prev_dim = (2 * B) if g > 0 else (n_seam * B)
-                    next_dim = (
-                        min(2, nlen - 2 * (g + 1)) * B if (g + 1 < ng) else 0
-                    )
+                    next_dim = min(2, nlen - 2 * (g + 1)) * B if (g + 1 < ng) else 0
                     floats = (
                         split_floats(dim, dim)
                         + split_floats(dim, next_dim)
@@ -1388,4 +1408,6 @@ def test_omp_regions_bounded_for_auto_num_threads_and_cross_thread_caller() -> N
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"Controlled OpenMP cap check failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.returncode == 0, (
+        f"Controlled OpenMP cap check failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )

@@ -49,28 +49,21 @@ int openlbm_get_nlon(const OpenLBMHandle* handle);
 int openlbm_get_nlev(const OpenLBMHandle* handle);
 int openlbm_get_nmodes(const OpenLBMHandle* handle);
 int openlbm_get_state_size(const OpenLBMHandle* handle);
-int openlbm_solve_steady_spec(
-    const OpenLBMHandle* handle, const double* f_spec, double* x_spec,
-    double tol, int max_iter, int restart, int solver_type, OpenLBMSolveInfo* info
-);
-int openlbm_solve_steady_grid(
-    const OpenLBMHandle* handle,
-    const double* f_vor, const double* f_div, const double* f_T, const double* f_ps,
-    int f_ps_is_pa, double tol, int max_iter, int restart, int solver_type,
-    double* out_u, double* out_v, double* out_vor, double* out_div, double* out_T, double* out_ps,
-    OpenLBMSolveInfo* info
-);
-int openlbm_integrate_spec(
-    const OpenLBMHandle* handle, const double* x0_spec, const double* f_spec,
-    double dt, int nsteps, int scheme, double* x_out_spec, OpenLBMSolveInfo* info
-);
-int openlbm_integrate_grid(
-    const OpenLBMHandle* handle,
-    const double* f_vor, const double* f_div, const double* f_T, const double* f_ps,
-    int f_ps_is_pa, double dt, int nsteps, int scheme,
-    double* out_u, double* out_v, double* out_vor, double* out_div, double* out_T, double* out_ps,
-    OpenLBMSolveInfo* info
-);
+int openlbm_solve_steady_spec(const OpenLBMHandle* handle, const double* f_spec, double* x_spec,
+                              double tol, int max_iter, int restart, int solver_type,
+                              OpenLBMSolveInfo* info);
+int openlbm_solve_steady_grid(const OpenLBMHandle* handle, const double* f_vor, const double* f_div,
+                              const double* f_T, const double* f_ps, int f_ps_is_pa, double tol,
+                              int max_iter, int restart, int solver_type, double* out_u,
+                              double* out_v, double* out_vor, double* out_div, double* out_T,
+                              double* out_ps, OpenLBMSolveInfo* info);
+int openlbm_integrate_spec(const OpenLBMHandle* handle, const double* x0_spec, const double* f_spec,
+                           double dt, int nsteps, int scheme, double* x_out_spec,
+                           OpenLBMSolveInfo* info);
+int openlbm_integrate_grid(const OpenLBMHandle* handle, const double* f_vor, const double* f_div,
+                           const double* f_T, const double* f_ps, int f_ps_is_pa, double dt,
+                           int nsteps, int scheme, double* out_u, double* out_v, double* out_vor,
+                           double* out_div, double* out_T, double* out_ps, OpenLBMSolveInfo* info);
 
 #define CANARY 0xA5A5A5A55A5A5A5AULL
 
@@ -82,35 +75,51 @@ typedef struct GuardedSolveInfo {
 
 static void init_guarded(GuardedSolveInfo* g) {
     memset(g, 0, sizeof(*g));
-    for (size_t i = 0; i < 4; ++i) g->guard_before[i] = CANARY;
-    for (size_t i = 0; i < 8; ++i) g->guard_after[i] = CANARY;
+    for (size_t i = 0; i < 4; ++i)
+        g->guard_before[i] = CANARY;
+    for (size_t i = 0; i < 8; ++i)
+        g->guard_after[i] = CANARY;
 }
 
 static int check_guards(const GuardedSolveInfo* g, const char* label) {
     for (size_t i = 0; i < 4; ++i) {
         if (g->guard_before[i] != CANARY) {
-            fprintf(stderr, "FAIL [%s]: guard_before[%zu] corrupted: 0x%llx\n",
-                    label, i, (unsigned long long)g->guard_before[i]);
+            fprintf(stderr, "FAIL [%s]: guard_before[%zu] corrupted: 0x%llx\n", label, i,
+                    (unsigned long long)g->guard_before[i]);
             return 1;
         }
     }
     for (size_t i = 0; i < 8; ++i) {
         if (g->guard_after[i] != CANARY) {
-            fprintf(stderr, "FAIL [%s]: guard_after[%zu] corrupted: 0x%llx\n",
-                    label, i, (unsigned long long)g->guard_after[i]);
+            fprintf(stderr, "FAIL [%s]: guard_after[%zu] corrupted: 0x%llx\n", label, i,
+                    (unsigned long long)g->guard_after[i]);
             return 1;
         }
     }
     return 0;
 }
 
-size_t v01_sizeof_solve_info(void) { return sizeof(OpenLBMSolveInfo); }
-size_t v01_offset_converged(void) { return offsetof(OpenLBMSolveInfo, converged); }
-size_t v01_offset_iterations(void) { return offsetof(OpenLBMSolveInfo, iterations); }
-size_t v01_offset_matvecs(void) { return offsetof(OpenLBMSolveInfo, matvecs); }
-size_t v01_offset_rel_residual(void) { return offsetof(OpenLBMSolveInfo, rel_residual); }
-size_t v01_offset_abs_residual(void) { return offsetof(OpenLBMSolveInfo, abs_residual); }
-size_t v01_offset_elapsed_sec(void) { return offsetof(OpenLBMSolveInfo, elapsed_sec); }
+size_t v01_sizeof_solve_info(void) {
+    return sizeof(OpenLBMSolveInfo);
+}
+size_t v01_offset_converged(void) {
+    return offsetof(OpenLBMSolveInfo, converged);
+}
+size_t v01_offset_iterations(void) {
+    return offsetof(OpenLBMSolveInfo, iterations);
+}
+size_t v01_offset_matvecs(void) {
+    return offsetof(OpenLBMSolveInfo, matvecs);
+}
+size_t v01_offset_rel_residual(void) {
+    return offsetof(OpenLBMSolveInfo, rel_residual);
+}
+size_t v01_offset_abs_residual(void) {
+    return offsetof(OpenLBMSolveInfo, abs_residual);
+}
+size_t v01_offset_elapsed_sec(void) {
+    return offsetof(OpenLBMSolveInfo, elapsed_sec);
+}
 
 int run_v01_caller_checks(void) {
     OpenLBMConfig cfg;
@@ -188,9 +197,8 @@ int run_v01_caller_checks(void) {
     /* 3. openlbm_solve_steady_grid */
     f_T[0] = 1e-5;
     init_guarded(&g);
-    if (openlbm_solve_steady_grid(
-            h, NULL, NULL, f_T, NULL, 1, 1e-8, 100, 30, 0,
-            NULL, NULL, NULL, NULL, out_T, out_ps, &g.info) != 0) {
+    if (openlbm_solve_steady_grid(h, NULL, NULL, f_T, NULL, 1, 1e-8, 100, 30, 0, NULL, NULL, NULL,
+                                  NULL, out_T, out_ps, &g.info) != 0) {
         rc = 1;
         goto cleanup;
     }
@@ -222,9 +230,8 @@ int run_v01_caller_checks(void) {
 
     /* 5. openlbm_integrate_grid */
     init_guarded(&g);
-    if (openlbm_integrate_grid(
-            h, NULL, NULL, f_T, NULL, 1, 1800.0, 2, 0,
-            NULL, NULL, NULL, NULL, out_T, out_ps, &g.info) != 0) {
+    if (openlbm_integrate_grid(h, NULL, NULL, f_T, NULL, 1, 1800.0, 2, 0, NULL, NULL, NULL, NULL,
+                               out_T, out_ps, &g.info) != 0) {
         rc = 1;
         goto cleanup;
     }

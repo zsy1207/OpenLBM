@@ -25,11 +25,11 @@ struct AllocTracker {
 
     // Metadata (unaligned operator new) fault injection
     int unaligned_calls = 0;
-    int fail_unaligned_start = 0;  // 1-based call index to start failing (0 = disabled)
+    int fail_unaligned_start = 0; // 1-based call index to start failing (0 = disabled)
     int fail_unaligned_count = 0;
 
     // Aligned slab (operator new[]) fault injection
-    std::size_t fail_aligned_above_bytes = 0;  // 0 = disabled
+    std::size_t fail_aligned_above_bytes = 0; // 0 = disabled
 
     // Live / peak aligned slab tracking
     std::size_t live_aligned_bytes = 0;
@@ -139,14 +139,15 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-}  // namespace
+} // namespace
 
 void* operator new(std::size_t size) {
     if (g_tracker.active) {
         ++g_tracker.unaligned_calls;
         if (g_tracker.fail_unaligned_start > 0 &&
             g_tracker.unaligned_calls >= g_tracker.fail_unaligned_start &&
-            g_tracker.unaligned_calls < g_tracker.fail_unaligned_start + g_tracker.fail_unaligned_count) {
+            g_tracker.unaligned_calls <
+                g_tracker.fail_unaligned_start + g_tracker.fail_unaligned_count) {
             throw std::bad_alloc();
         }
     }
@@ -166,7 +167,8 @@ void operator delete(void* ptr, std::size_t) noexcept {
 }
 
 void* operator new[](std::size_t size, std::align_val_t al) {
-    if (g_tracker.active && g_tracker.fail_aligned_above_bytes > 0 && size > g_tracker.fail_aligned_above_bytes) {
+    if (g_tracker.active && g_tracker.fail_aligned_above_bytes > 0 &&
+        size > g_tracker.fail_aligned_above_bytes) {
         throw std::bad_alloc();
     }
     void* ptr = aligned_alloc_impl(size, static_cast<std::size_t>(al));
@@ -188,12 +190,13 @@ void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
 }
 
 int main() {
-    using openlbm::detail::SlabBasis;
     using openlbm::detail::kCacheLineBytes;
+    using openlbm::detail::SlabBasis;
 
     constexpr std::size_t kN = 100;
 
-    // 1. Metadata reserve failure on slabs_.reserve() must release the 16-col slab before retrying 8 cols.
+    // 1. Metadata reserve failure on slabs_.reserve() must release the 16-col slab before retrying
+    // 8 cols.
     {
         ScopedTracker scope;
         SlabBasis basis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);

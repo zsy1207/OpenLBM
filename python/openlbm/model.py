@@ -30,23 +30,31 @@ from .core import (
     get_lib,
 )
 from .io import (
+    _OTHER_DIMENSION,
     BASIC_STATE_ALIASES,
     DEFAULT_MAX_IO_BYTES,
     FORCING_ALIASES,
     METADATA_REQUIRED_FORCING_ALIASES,
-    _OTHER_DIMENSION,
     _unmask_float64,
     _validate_io_field_axes,
-    _validate_1d_coord as _io_validate_1d_coord,
-    _validate_1d_coord_shape as _io_validate_1d_coord_shape,
-    from_xarray as _from_xarray,
     is_grib_path,
     read_grib,
     read_netcdf,
     resolve_fields,
-    to_xarray as _to_xarray,
     write_grib,
     write_netcdf,
+)
+from .io import (
+    _validate_1d_coord as _io_validate_1d_coord,
+)
+from .io import (
+    _validate_1d_coord_shape as _io_validate_1d_coord_shape,
+)
+from .io import (
+    from_xarray as _from_xarray,
+)
+from .io import (
+    to_xarray as _to_xarray,
 )
 
 DEFAULT_MAX_TRUNCATION: int = 128
@@ -110,7 +118,11 @@ def _validate_vertical_coord_types(
     selected_keys: Collection[str] | None = None,
     attrs_vertical_coord_type_derived: bool = False,
 ) -> None:
-    if var_vertical_coord_types is not None and selected_keys is not None and len(selected_keys) > 0:
+    if (
+        var_vertical_coord_types is not None
+        and selected_keys is not None
+        and len(selected_keys) > 0
+    ):
         for key in selected_keys:
             vtype = var_vertical_coord_types.get(key)
             if vtype is not None:
@@ -146,9 +158,7 @@ def _resolve_selected_sigma(
         if arr.ndim != 3:
             continue
         src_key = (
-            source_key_by_target[target_name]
-            if source_key_by_target is not None
-            else target_name
+            source_key_by_target[target_name] if source_key_by_target is not None else target_name
         )
         if src_key in var_sigma:
             selected_3d_sigmas.append((src_key, _io_validate_1d_coord(var_sigma[src_key], "sigma")))
@@ -230,15 +240,21 @@ def _validate_positive_limit(value: Any, name: str) -> int | None:
     return iv
 
 
-def _validate_c_int(value: Any, name: str, *, min_value: int = _INT32_MIN, max_value: int = _INT32_MAX) -> int:
+def _validate_c_int(
+    value: Any, name: str, *, min_value: int = _INT32_MIN, max_value: int = _INT32_MAX
+) -> int:
     iv = _require_int(value, name)
     if iv < min_value or iv > max_value:
         raise ValueError(f"{name}={iv} is out of valid range [{min_value}, {max_value}]")
     return iv
 
 
-def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tuple[int, int, int, int]:
-    t_val = _validate_c_int(truncation, "truncation", min_value=1, max_value=min(MAX_TRUNCATION, _INT32_MAX))
+def _validate_dimensions(
+    truncation: Any, nlev: Any, nlat: Any, nlon: Any
+) -> tuple[int, int, int, int]:
+    t_val = _validate_c_int(
+        truncation, "truncation", min_value=1, max_value=min(MAX_TRUNCATION, _INT32_MAX)
+    )
     k_val = _validate_c_int(nlev, "nlev", min_value=1, max_value=min(MAX_NLEV, _INT32_MAX))
     lat_val = _validate_c_int(nlat, "nlat", min_value=0, max_value=min(MAX_NLAT, _INT32_MAX))
     lon_val = _validate_c_int(nlon, "nlon", min_value=0, max_value=min(MAX_NLON, _INT32_MAX))
@@ -250,7 +266,9 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
             raise ValueError(f"computed nlon={eff_nlon} exceeds maximum allowed nlon ({MAX_NLON})")
     else:
         if (lon_val & (lon_val - 1)) != 0 or lon_val < 2 * t_val + 2:
-            raise ValueError(f"nlon={lon_val} must be a power of 2 and >= 2*T + 2 ({2 * t_val + 2})")
+            raise ValueError(
+                f"nlon={lon_val} must be a power of 2 and >= 2*T + 2 ({2 * t_val + 2})"
+            )
         eff_nlon = lon_val
 
     if lat_val == 0:
@@ -280,7 +298,7 @@ def _validate_dimensions(truncation: Any, nlev: Any, nlat: Any, nlon: Any) -> tu
 
 
 def _is_quadratic_grid(truncation: int, nlat: int, nlon: int) -> bool:
-    """Return True when ``(nlat, nlon)`` satisfies the quadratic dealiasing bound for ``truncation``."""
+    """Return True when ``(nlat, nlon)`` satisfies the quadratic dealiasing bound for ``truncation``."""  # noqa: E501
     quad_min = 3 * truncation + 1
     return nlon >= quad_min and 2 * nlat >= quad_min
 
@@ -494,9 +512,7 @@ class SolveInfo:
         c_info: OpenLBMSolveInfo | OpenLBMSolveInfoEx | None = None,
     ) -> dict[str, Any]:
         norm_name = (
-            residual_norm.name.lower()
-            if isinstance(residual_norm, ResidualNorm)
-            else residual_norm
+            residual_norm.name.lower() if isinstance(residual_norm, ResidualNorm) else residual_norm
         )
         if diag is None:
             out: dict[str, Any] = {"residual_norm": norm_name}
@@ -649,9 +665,7 @@ def _parse_hdiff_momentum_mode(
         mode_key = value.strip().upper()
         if mode_key not in HdiffMomentumMode.__members__:
             valid = ", ".join(m.name.lower() for m in HdiffMomentumMode)
-            raise ValueError(
-                f"Unknown hdiff_momentum_mode={value!r}; expected one of: {valid}"
-            )
+            raise ValueError(f"Unknown hdiff_momentum_mode={value!r}; expected one of: {valid}")
         return HdiffMomentumMode[mode_key]
     if isinstance(value, bool):
         raise ValueError("hdiff_momentum_mode must be a HdiffMomentumMode or str, not bool")
@@ -787,13 +801,15 @@ class DryLBM:
         truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
         if hdiff_order is not None:
-            hdiff_order = _validate_c_int(hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX)
+            hdiff_order = _validate_c_int(
+                hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX
+            )
         pm_val: int | None = None
         if precond_max_bytes is not None:
             pm_val = _require_int(precond_max_bytes, "precond_max_bytes")
             if pm_val < 1 or pm_val > _SIZE_T_MAX:
                 raise ValueError(
-                    f"precond_max_bytes must be a positive integer in [1, {_SIZE_T_MAX}], got {pm_val}"
+                    f"precond_max_bytes must be a positive integer in [1, {_SIZE_T_MAX}], got {pm_val}"  # noqa: E501
                 )
         if not isinstance(damping_preset, str):
             raise ValueError(
@@ -872,10 +888,10 @@ class DryLBM:
             _keep.append(sigma_arr)
             cfg.sigma = sigma_ptr
         if use_v2:
-            assert isinstance(cfg, OpenLBMConfigV2)
+            assert isinstance(cfg, OpenLBMConfigV2)  # noqa: S101
             if sigma_half is not None:
                 sh_arr, p = _as_c_double(sigma_half, (nlev + 1,), "sigma_half")
-                assert sh_arr is not None
+                assert sh_arr is not None  # noqa: S101
                 diffs = np.diff(sh_arr)
                 if not (np.all(diffs > 0.0) or np.all(diffs < 0.0)):
                     raise ValueError("sigma_half must be strictly monotonic")
@@ -883,7 +899,11 @@ class DryLBM:
                 if abs(float(sh_tb[0]) - 0.0) > 1e-12 or abs(float(sh_tb[-1]) - 1.0) > 1e-12:
                     raise ValueError("sigma_half endpoints must be 0.0 and 1.0")
                 if sigma_arr is not None:
-                    s_tb = sigma_arr[::-1] if (nlev >= 2 and sigma_arr[0] > sigma_arr[-1]) else sigma_arr
+                    s_tb = (
+                        sigma_arr[::-1]
+                        if (nlev >= 2 and sigma_arr[0] > sigma_arr[-1])
+                        else sigma_arr
+                    )
                     if not np.all((sh_tb[:-1] < s_tb) & (s_tb < sh_tb[1:])):
                         raise ValueError("sigma_half must strictly bracket every full sigma level")
                 _keep.append(sh_arr)
@@ -951,12 +971,12 @@ class DryLBM:
             cfg.pi_damping = val
         cfg.num_threads = int(num_threads)
         if use_v2:
-            assert isinstance(cfg, OpenLBMConfigV2)
+            assert isinstance(cfg, OpenLBMConfigV2)  # noqa: S101
             if has_hdiff_mode:
                 cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
             handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
         else:
-            assert isinstance(cfg, OpenLBMConfig)
+            assert isinstance(cfg, OpenLBMConfig)  # noqa: S101
             handle = self._lib.openlbm_create(ctypes.byref(cfg))
         if not handle:
             raw = self._lib.openlbm_last_error(None)
@@ -1059,7 +1079,7 @@ class DryLBM:
             self._lib.openlbm_destroy(self._handle)
             self._handle = None
 
-    def __enter__(self) -> DryLBM:
+    def __enter__(self) -> DryLBM:  # noqa: PYI034
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -1102,7 +1122,7 @@ class DryLBM:
         ps0: float = 0.0,
     ) -> None:
         h = self._require_handle()
-        t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
+        _t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
         self.spectral_truncate = False
 
@@ -1125,9 +1145,7 @@ class DryLBM:
         ps_a, ps_p = _as_c_double(ps, shape2, "ps")
         if spectral_truncate:
             self._require_set_basic_state_grid_ex()
-            self._check(
-                self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1)
-            )
+            self._check(self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1))
             self.spectral_truncate = True
             return
         if warn_subtruncation and (u_a is not None or v_a is not None):
@@ -1156,17 +1174,15 @@ class DryLBM:
                     rel_v = 0.0
                 if max(rel_u, rel_v) > 1e-6:
                     warnings.warn(
-                        f"Basic-state wind contains significant sub-truncation power beyond T{self.truncation} "
+                        f"Basic-state wind contains significant sub-truncation power beyond T{self.truncation} "  # noqa: E501
                         f"(relative L2 difference: u={rel_u:.3e}, v={rel_v:.3e}). "
-                        f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "
+                        f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "  # noqa: E501
                         f"to project the basic state onto truncation T{self.truncation}.",
                         UserWarning,
                         stacklevel=2,
                     )
         if self._core.has_set_basic_state_grid_ex:
-            self._check(
-                self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 0)
-            )
+            self._check(self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 0))
         else:
             self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
         self.spectral_truncate = False
@@ -1184,10 +1200,10 @@ class DryLBM:
     def _require_truncate_basic_state(self) -> None:
         if not self._core.has_truncate_basic_state:
             raise NotImplementedError(
-                f"Basic-state spectral truncation requires C symbol 'openlbm_truncate_basic_state', "
+                f"Basic-state spectral truncation requires C symbol 'openlbm_truncate_basic_state', "  # noqa: E501
                 f"which is not exported by the loaded native library ({self._core.path}). "
                 f"Rebuild or upgrade libopenlbm (e.g. `cmake --build build --config Release` "
-                f"or `pip install -U openlbm`), or omit spectral_truncate=True / truncate_basic_state()."
+                f"or `pip install -U openlbm`), or omit spectral_truncate=True / truncate_basic_state()."  # noqa: E501
             )
 
     def truncate_basic_state(self) -> None:
@@ -1220,28 +1236,28 @@ class DryLBM:
 
     def grid_to_spec_2d(self, grid: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        g, g_p = _as_c_double(grid, (self.nlat, self.nlon), "grid")
+        _g, g_p = _as_c_double(grid, (self.nlat, self.nlon), "grid")
         out = np.empty(self.nmodes, dtype=np.float64)
         self._check(self._lib.openlbm_grid_to_spec_2d(h, g_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def spec_to_grid_2d(self, spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        s, s_p = _as_c_double(spec, (self.nmodes,), "spec")
+        _s, s_p = _as_c_double(spec, (self.nmodes,), "spec")
         out = np.empty((self.nlat, self.nlon), dtype=np.float64)
         self._check(self._lib.openlbm_spec_to_grid_2d(h, s_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def grid_to_spec_3d(self, grid: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        g, g_p = _as_c_double(grid, (self.nlev, self.nlat, self.nlon), "grid")
+        _g, g_p = _as_c_double(grid, (self.nlev, self.nlat, self.nlon), "grid")
         out = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         self._check(self._lib.openlbm_grid_to_spec_3d(h, g_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
 
     def spec_to_grid_3d(self, spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        s, s_p = _as_c_double(spec, (self.nlev, self.nmodes), "spec")
+        _s, s_p = _as_c_double(spec, (self.nlev, self.nmodes), "spec")
         out = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         self._check(self._lib.openlbm_spec_to_grid_3d(h, s_p, out.ctypes.data_as(_DOUBLE_P)))
         return out
@@ -1249,29 +1265,35 @@ class DryLBM:
     def uv_to_vordiv(self, u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
-        ua, up = _as_c_double(u, shape3, "u")
-        va, vp = _as_c_double(v, shape3, "v")
+        _ua, up = _as_c_double(u, shape3, "u")
+        _va, vp = _as_c_double(v, shape3, "v")
         vor = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         div = np.empty((self.nlev, self.nmodes), dtype=np.float64)
         self._check(
             self._lib.openlbm_uv_to_vordiv(
-                h, up, vp,
+                h,
+                up,
+                vp,
                 vor.ctypes.data_as(_DOUBLE_P),
                 div.ctypes.data_as(_DOUBLE_P),
             )
         )
         return vor, div
 
-    def vordiv_to_uv(self, vor_spec: np.ndarray, div_spec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def vordiv_to_uv(
+        self, vor_spec: np.ndarray, div_spec: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         h = self._require_handle()
         shape_s = (self.nlev, self.nmodes)
-        va, vp = _as_c_double(vor_spec, shape_s, "vor_spec")
-        da, dp = _as_c_double(div_spec, shape_s, "div_spec")
+        _va, vp = _as_c_double(vor_spec, shape_s, "vor_spec")
+        _da, dp = _as_c_double(div_spec, shape_s, "div_spec")
         u = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         v = np.empty((self.nlev, self.nlat, self.nlon), dtype=np.float64)
         self._check(
             self._lib.openlbm_vordiv_to_uv(
-                h, vp, dp,
+                h,
+                vp,
+                dp,
                 u.ctypes.data_as(_DOUBLE_P),
                 v.ctypes.data_as(_DOUBLE_P),
             )
@@ -1313,7 +1335,13 @@ class DryLBM:
         spec = np.empty(self.state_size, dtype=np.float64)
         self._check(
             self._lib.openlbm_state_grid_to_spec(
-                self._require_handle(), None, ones_ptr, None, None, 0, spec.ctypes.data_as(_DOUBLE_P)
+                self._require_handle(),
+                None,
+                ones_ptr,
+                None,
+                None,
+                0,
+                spec.ctypes.data_as(_DOUBLE_P),
             )
         )
         return bool(spec[self.nlev * self.nmodes] != 0.0)
@@ -1337,8 +1365,8 @@ class DryLBM:
         shape2 = (self.nlat, self.nlon)
         va, vp = _as_c_double(vor, shape3, "vor")
         da, dp = _as_c_double(div, shape3, "div")
-        ta, tp = _as_c_double(T, shape3, "T")
-        pa, pp = _as_c_double(ps, shape2, "ps")
+        _ta, tp = _as_c_double(T, shape3, "T")
+        _pa, pp = _as_c_double(ps, shape2, "ps")
         va, vp = self._remove_global_mean("vor", va, vp, stacklevel=3)
         da, dp = self._remove_global_mean("div", da, dp, stacklevel=3)
         out = np.empty(self.state_size, dtype=np.float64)
@@ -1396,11 +1424,9 @@ class DryLBM:
 
     def state_spec_to_grid(self, state_spec: np.ndarray) -> dict[str, np.ndarray]:
         h = self._require_handle()
-        sa, sp = _as_c_double(state_spec, (self.state_size,), "state_spec")
+        _sa, sp = _as_c_double(state_spec, (self.state_size,), "state_spec")
         outputs, out_ptrs = self._alloc_grid_outputs()
-        self._check(
-            self._lib.openlbm_state_spec_to_grid(h, sp, *out_ptrs)
-        )
+        self._check(self._lib.openlbm_state_spec_to_grid(h, sp, *out_ptrs))
         return outputs
 
     # ------------------------------------------------------------------
@@ -1409,7 +1435,7 @@ class DryLBM:
 
     def apply_operator(self, x_spec: np.ndarray) -> np.ndarray:
         h = self._require_handle()
-        xa, xp = _as_c_double(x_spec, (self.state_size,), "x_spec")
+        _xa, xp = _as_c_double(x_spec, (self.state_size,), "x_spec")
         y = np.empty(self.state_size, dtype=np.float64)
         self._check(self._lib.openlbm_apply_operator(h, xp, y.ctypes.data_as(_DOUBLE_P)))
         return y
@@ -1427,14 +1453,10 @@ class DryLBM:
                 f"Rebuild or upgrade libopenlbm (e.g. `cmake --build build --config Release` "
                 f"or `pip install -U openlbm`)."
             )
-        fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
-        xa, xp = _as_c_double(x_spec, (self.state_size,), "x_spec")
+        _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
+        _xa, xp = _as_c_double(x_spec, (self.state_size,), "x_spec")
         c_diag = OpenLBMResidualDiagnostics()
-        self._check(
-            self._lib.openlbm_compute_residual_diagnostics(
-                h, fp, xp, ctypes.byref(c_diag)
-            )
-        )
+        self._check(self._lib.openlbm_compute_residual_diagnostics(h, fp, xp, ctypes.byref(c_diag)))
         return c_diag
 
     def compute_residual_diagnostics(
@@ -1504,8 +1526,14 @@ class DryLBM:
             c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
             self._check(
                 self._lib.openlbm_solve_steady_spec_with_norm(
-                    h, fp, x.ctypes.data_as(_DOUBLE_P),
-                    float(tol), max_iter, restart, int(solver_enum), int(norm_enum),
+                    h,
+                    fp,
+                    x.ctypes.data_as(_DOUBLE_P),
+                    float(tol),
+                    max_iter,
+                    restart,
+                    int(solver_enum),
+                    int(norm_enum),
                     ctypes.byref(c_info_ex),
                 )
             )
@@ -1527,8 +1555,13 @@ class DryLBM:
             c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
             self._check(
                 self._lib.openlbm_solve_steady_spec_ex(
-                    h, fp, x.ctypes.data_as(_DOUBLE_P),
-                    float(tol), max_iter, restart, int(solver_enum),
+                    h,
+                    fp,
+                    x.ctypes.data_as(_DOUBLE_P),
+                    float(tol),
+                    max_iter,
+                    restart,
+                    int(solver_enum),
                     ctypes.byref(c_info_ex),
                 )
             )
@@ -1541,8 +1574,13 @@ class DryLBM:
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_solve_steady_spec(
-                h, fp, x.ctypes.data_as(_DOUBLE_P),
-                float(tol), max_iter, restart, int(solver_enum),
+                h,
+                fp,
+                x.ctypes.data_as(_DOUBLE_P),
+                float(tol),
+                max_iter,
+                restart,
+                int(solver_enum),
                 ctypes.byref(c_info),
             )
         )
@@ -1601,14 +1639,25 @@ class DryLBM:
             self._check(
                 self._lib.openlbm_solve_steady_grid_with_norm(
                     h,
-                    fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                    float(tol), max_iter, restart, int(solver_enum), int(norm_enum),
+                    fvp,
+                    fdp,
+                    ftp,
+                    fpp,
+                    int(bool(forcing_ps_is_pa)),
+                    float(tol),
+                    max_iter,
+                    restart,
+                    int(solver_enum),
+                    int(norm_enum),
                     *out_ptrs,
                     ctypes.byref(c_info_ex),
                     ctypes.byref(c_diag),
                 )
             )
-            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex, c_diag, residual_norm=norm_enum)}
+            return {
+                **outputs,
+                "info": SolveInfo.from_c_ex(c_info_ex, c_diag, residual_norm=norm_enum),
+            }
         if norm_enum != ResidualNorm.UNSCALED:
             raise NotImplementedError(
                 f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
@@ -1622,24 +1671,44 @@ class DryLBM:
             self._check(
                 self._lib.openlbm_solve_steady_grid_ex(
                     h,
-                    fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                    float(tol), max_iter, restart, int(solver_enum),
+                    fvp,
+                    fdp,
+                    ftp,
+                    fpp,
+                    int(bool(forcing_ps_is_pa)),
+                    float(tol),
+                    max_iter,
+                    restart,
+                    int(solver_enum),
                     *out_ptrs,
                     ctypes.byref(c_info_ex),
                 )
             )
-            return {**outputs, "info": SolveInfo.from_c_ex(c_info_ex, None, residual_norm=ResidualNorm.UNSCALED)}
+            return {
+                **outputs,
+                "info": SolveInfo.from_c_ex(c_info_ex, None, residual_norm=ResidualNorm.UNSCALED),
+            }
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_solve_steady_grid(
                 h,
-                fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                float(tol), max_iter, restart, int(solver_enum),
+                fvp,
+                fdp,
+                ftp,
+                fpp,
+                int(bool(forcing_ps_is_pa)),
+                float(tol),
+                max_iter,
+                restart,
+                int(solver_enum),
                 *out_ptrs,
                 ctypes.byref(c_info),
             )
         )
-        return {**outputs, "info": SolveInfo.from_c(c_info, None, residual_norm=ResidualNorm.UNSCALED)}
+        return {
+            **outputs,
+            "info": SolveInfo.from_c(c_info, None, residual_norm=ResidualNorm.UNSCALED),
+        }
 
     def integrate_spec(
         self,
@@ -1660,23 +1729,35 @@ class DryLBM:
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
-        x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
-        fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
+        _x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
+        _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
         if self._core.has_integrate_spec_ex:
             c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
             self._check(
                 self._lib.openlbm_integrate_spec_ex(
-                    h, x0p, fp, float(dt), nsteps, int(scheme_enum),
-                    x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info_ex),
+                    h,
+                    x0p,
+                    fp,
+                    float(dt),
+                    nsteps,
+                    int(scheme_enum),
+                    x_out.ctypes.data_as(_DOUBLE_P),
+                    ctypes.byref(c_info_ex),
                 )
             )
             return x_out, SolveInfo.from_c_ex(c_info_ex)
         c_info = OpenLBMSolveInfo()
         self._check(
             self._lib.openlbm_integrate_spec(
-                h, x0p, fp, float(dt), nsteps, int(scheme_enum),
-                x_out.ctypes.data_as(_DOUBLE_P), ctypes.byref(c_info),
+                h,
+                x0p,
+                fp,
+                float(dt),
+                nsteps,
+                int(scheme_enum),
+                x_out.ctypes.data_as(_DOUBLE_P),
+                ctypes.byref(c_info),
             )
         )
         return x_out, SolveInfo.from_c(c_info)
@@ -1710,8 +1791,14 @@ class DryLBM:
             self._check(
                 self._lib.openlbm_integrate_grid_ex(
                     h,
-                    fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                    float(dt), nsteps, int(scheme_enum),
+                    fvp,
+                    fdp,
+                    ftp,
+                    fpp,
+                    int(bool(forcing_ps_is_pa)),
+                    float(dt),
+                    nsteps,
+                    int(scheme_enum),
                     *out_ptrs,
                     ctypes.byref(c_info_ex),
                 )
@@ -1721,8 +1808,14 @@ class DryLBM:
         self._check(
             self._lib.openlbm_integrate_grid(
                 h,
-                fvp, fdp, ftp, fpp, int(bool(forcing_ps_is_pa)),
-                float(dt), nsteps, int(scheme_enum),
+                fvp,
+                fdp,
+                ftp,
+                fpp,
+                int(bool(forcing_ps_is_pa)),
+                float(dt),
+                nsteps,
+                int(scheme_enum),
                 *out_ptrs,
                 ctypes.byref(c_info),
             )
@@ -1779,9 +1872,7 @@ class DryLBM:
             if key is not None:
                 arr = _unmask_float64(fields[key])
                 if arr.ndim not in (2, 3):
-                    raise ValueError(
-                        f"Field '{key}' must be 2D or 3D, got shape {arr.shape}"
-                    )
+                    raise ValueError(f"Field '{key}' must be 2D or 3D, got shape {arr.shape}")
                 selected[target_name] = arr
                 source_key_by_target[target_name] = key
                 if selected_var_vtypes is not None and key in var_vtypes:
@@ -1797,18 +1888,28 @@ class DryLBM:
         _warn_if_sigma_missing(sigma, selected, stacklevel=3)
 
         infer_arrays = tuple(selected.values()) if selected else tuple(fields.values())
-        nlev = int(sigma.shape[0]) if sigma is not None else next(
-            (int(a.shape[0]) for a in infer_arrays if getattr(a, "ndim", None) == 3), 20
+        nlev = (
+            int(sigma.shape[0])
+            if sigma is not None
+            else next((int(a.shape[0]) for a in infer_arrays if getattr(a, "ndim", None) == 3), 20)
         )
-        nlat = int(lat.shape[0]) if lat is not None else next(
-            (int(a.shape[-2]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 32
+        nlat = (
+            int(lat.shape[0])
+            if lat is not None
+            else next(
+                (int(a.shape[-2]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 32
+            )
         )
-        nlon = int(lon.shape[0]) if lon is not None else next(
-            (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
+        nlon = (
+            int(lon.shape[0])
+            if lon is not None
+            else next(
+                (int(a.shape[-1]) for a in infer_arrays if getattr(a, "ndim", None) in (2, 3)), 64
+            )
         )
         if nlev < 1 or nlat < 2 or nlon < 4:
             raise ValueError(
-                f"Invalid grid dimensions inferred from dataset: nlev={nlev}, nlat={nlat}, nlon={nlon}"
+                f"Invalid grid dimensions inferred from dataset: nlev={nlev}, nlat={nlat}, nlon={nlon}"  # noqa: E501
             )
         limit_nlev = _validate_positive_limit(max_nlev, "max_nlev")
         limit_trunc = _validate_positive_limit(max_truncation, "max_truncation")
@@ -1817,27 +1918,21 @@ class DryLBM:
                 f"Dataset nlev={nlev} exceeds max_nlev={limit_nlev}. "
                 "Pass a larger max_nlev (or max_nlev=None) to override."
             )
-        truncation, saved_truncation = _resolve_io_truncation(
-            truncation, attrs, nlat, nlon
-        )
+        truncation, saved_truncation = _resolve_io_truncation(truncation, attrs, nlat, nlon)
         if truncation < 1:
             raise ValueError(f"truncation must be >= 1, got {truncation}")
         if limit_trunc is not None and truncation > limit_trunc:
             raise ValueError(
                 f"Inferred or requested truncation T={truncation} (from nlat={nlat}) "
                 f"exceeds max_truncation={limit_trunc}. "
-                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."
+                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."  # noqa: E501
             )
 
         # OpenLBM C++ core uses surface-to-top (descending) sigma order.
         flip_sigma_input = False
         if sigma is not None:
             flip_sigma_input = _validate_sigma_values(sigma)
-        sigma_ordered = (
-            np.ascontiguousarray(sigma[::-1])
-            if flip_sigma_input
-            else sigma
-        )
+        sigma_ordered = np.ascontiguousarray(sigma[::-1]) if flip_sigma_input else sigma
 
         init_kwargs = dict(kwargs)
         if "sigma_half" not in init_kwargs:
@@ -2065,9 +2160,7 @@ class DryLBM:
             if key is not None:
                 shape = meta_shapes[key]
                 if len(shape) not in (2, 3):
-                    raise ValueError(
-                        f"Field '{key}' must be 2D or 3D, got shape {shape}"
-                    )
+                    raise ValueError(f"Field '{key}' must be 2D or 3D, got shape {shape}")
                 selected_shapes.append(shape)
 
         infer_shapes = (
@@ -2096,16 +2189,14 @@ class DryLBM:
                 "Pass a larger max_nlev (or max_nlev=None) to override."
             )
         attrs_meta = dict(getattr(dataset, "attrs", {}) or {})
-        eff_trunc, _ = _resolve_io_truncation(
-            truncation, attrs_meta, nlat_meta, nlon_meta
-        )
+        eff_trunc, _ = _resolve_io_truncation(truncation, attrs_meta, nlat_meta, nlon_meta)
         if eff_trunc < 1:
             raise ValueError(f"truncation must be >= 1, got {eff_trunc}")
         if limit_trunc is not None and eff_trunc > limit_trunc:
             raise ValueError(
                 f"Inferred or requested truncation T={eff_trunc} (from nlat={nlat_meta}) "
                 f"exceeds max_truncation={limit_trunc}. "
-                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."
+                "Pass an explicit truncation or a larger max_truncation (or max_truncation=None) to override."  # noqa: E501
             )
         _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)
 
@@ -2118,25 +2209,19 @@ class DryLBM:
             **kwargs,
         )
 
-    def _resolve_longitude_permutation(
-        self, lon: np.ndarray | None
-    ) -> np.ndarray | None:
+    def _resolve_longitude_permutation(self, lon: np.ndarray | None) -> np.ndarray | None:
         if lon is None:
             return None
 
         lon_arr = np.asarray(lon, dtype=np.float64)
         if lon_arr.ndim != 1:
-            raise ValueError(
-                f"Expected 1D longitude coordinate, got shape {lon_arr.shape}"
-            )
+            raise ValueError(f"Expected 1D longitude coordinate, got shape {lon_arr.shape}")
         if len(lon_arr) != self.nlon:
             raise ValueError(
                 f"Longitude coordinate length {len(lon_arr)} does not match model nlon={self.nlon}"
             )
         if not np.all(np.isfinite(lon_arr)):
-            raise ValueError(
-                "Longitude coordinate contains non-finite (NaN or Inf) values"
-            )
+            raise ValueError("Longitude coordinate contains non-finite (NaN or Inf) values")
 
         dlon = 360.0 / self.nlon
         tol = min(_LON_MATCH_TOL_DEG, 0.25 * dlon)
@@ -2183,15 +2268,13 @@ class DryLBM:
             return False
 
         lat_arr = _validate_1d_coord(lat, "lat")
-        assert lat_arr is not None
+        assert lat_arr is not None  # noqa: S101
         if len(lat_arr) != self.nlat:
             raise ValueError(
                 f"Latitude coordinate length {len(lat_arr)} does not match model nlat={self.nlat}"
             )
         if not np.all(np.isfinite(lat_arr)):
-            raise ValueError(
-                "Latitude coordinate contains non-finite (NaN or Inf) values"
-            )
+            raise ValueError("Latitude coordinate contains non-finite (NaN or Inf) values")
 
         target_lat = np.asarray(self.lat, dtype=np.float64)
         if self.nlat >= 2:
@@ -2236,7 +2319,7 @@ class DryLBM:
             return False
 
         sigma_arr = _validate_1d_coord(sigma, "sigma")
-        assert sigma_arr is not None
+        assert sigma_arr is not None  # noqa: S101
         if len(sigma_arr) != self.nlev:
             raise ValueError(
                 f"Sigma coordinate length {len(sigma_arr)} does not match model nlev={self.nlev}"
@@ -2498,14 +2581,10 @@ class DryLBM:
 
     def _warn_if_grib_nonroundtrippable(self) -> None:
         sh_tb = (
-            self.sigma_half[::-1]
-            if self.sigma_half[0] > self.sigma_half[-1]
-            else self.sigma_half
+            self.sigma_half[::-1] if self.sigma_half[0] > self.sigma_half[-1] else self.sigma_half
         )
         midpoint_tb = _midpoint_sigma_half_tb(self.sigma)
-        has_non_midpoint_interfaces = not np.allclose(
-            sh_tb, midpoint_tb, atol=1e-12, rtol=0.0
-        )
+        has_non_midpoint_interfaces = not np.allclose(sh_tb, midpoint_tb, atol=1e-12, rtol=0.0)
         is_non_legacy_scheme = self.vertical_scheme != VerticalScheme.LEGACY_MIDPOINT
         is_non_legacy_hdiff = self.hdiff_momentum_mode != HdiffMomentumMode.LEGACY
 
@@ -2514,16 +2593,12 @@ class DryLBM:
             reimport_args: list[str] = []
             if is_non_legacy_scheme:
                 lost.append(f"vertical_scheme={self.vertical_scheme.name.lower()!r}")
-                reimport_args.append(
-                    f"vertical_scheme=VerticalScheme.{self.vertical_scheme.name}"
-                )
+                reimport_args.append(f"vertical_scheme=VerticalScheme.{self.vertical_scheme.name}")
             if has_non_midpoint_interfaces:
                 lost.append("non-midpoint sigma_half interfaces")
                 reimport_args.append("sigma_half=...")
             if is_non_legacy_hdiff:
-                lost.append(
-                    f"hdiff_momentum_mode={self.hdiff_momentum_mode.name.lower()!r}"
-                )
+                lost.append(f"hdiff_momentum_mode={self.hdiff_momentum_mode.name.lower()!r}")
                 reimport_args.append(
                     f"hdiff_momentum_mode=HdiffMomentumMode.{self.hdiff_momentum_mode.name}"
                 )

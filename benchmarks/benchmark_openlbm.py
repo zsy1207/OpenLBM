@@ -155,7 +155,9 @@ def _worker_measure_case(
         if (
             not i_info.converged
             or not np.isfinite([i_info.abs_residual, i_info.rel_residual]).all()
-            or not all(np.isfinite(res_int[name]).all() for name in ("u", "v", "vor", "div", "T", "ps"))
+            or not all(
+                np.isfinite(res_int[name]).all() for name in ("u", "v", "vor", "div", "T", "ps")
+            )
         ):
             model.close()
             raise RuntimeError(
@@ -223,7 +225,11 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
     # 1. OpenLBM matrix-free steady solve (L(x) + f = 0)
     t0 = time.perf_counter()
     x_openlbm, s_info = model.solve_steady_spec(
-        f_spec, tol=1e-10, max_iter=500, restart=60, solver=SolverType.GMRES,
+        f_spec,
+        tol=1e-10,
+        max_iter=500,
+        restart=60,
+        solver=SolverType.GMRES,
         residual_norm=BENCHMARK_RESIDUAL_NORM,
     )
     openlbm_sec = time.perf_counter() - t0
@@ -251,12 +257,8 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
     L[pi0, pi0] = physical_diag
 
     dense_matrix_mib = (N * N * 8) / (1024.0 * 1024.0)
-    sol_rel_diff = float(
-        np.linalg.norm(x_openlbm - x_dgesv) / max(np.linalg.norm(x_dgesv), 1e-30)
-    )
-    dgesv_rel_res = float(
-        np.linalg.norm(L @ x_dgesv + f_spec) / max(np.linalg.norm(f_spec), 1e-30)
-    )
+    sol_rel_diff = float(np.linalg.norm(x_openlbm - x_dgesv) / max(np.linalg.norm(x_dgesv), 1e-30))
+    dgesv_rel_res = float(np.linalg.norm(L @ x_dgesv + f_spec) / max(np.linalg.norm(f_spec), 1e-30))
 
     model.close()
     return {
@@ -339,7 +341,9 @@ def _worker_io_benchmark(truncation: int, nlev: int) -> dict[str, Any]:
     return out
 
 
-def _run_subprocess_json(cmd: list[str], env_overrides: dict[str, str] | None = None) -> dict[str, Any]:
+def _run_subprocess_json(
+    cmd: list[str], env_overrides: dict[str, str] | None = None
+) -> dict[str, Any]:
     env = os.environ.copy()
     if env_overrides:
         env.update(env_overrides)
@@ -374,16 +378,26 @@ def run_case_in_subprocess(
         sys.executable,
         str(Path(__file__).resolve()),
         "--worker",
-        "--case-name", case_name,
-        "--truncation", str(truncation),
-        "--nlev", str(nlev),
-        "--basic-state", basic_state_mode,
-        "--tol", str(tol),
-        "--max-iter", str(max_iter),
-        "--restart", str(restart),
-        "--integrate-steps", str(integrate_steps),
-        "--integrate-dt", str(integrate_dt),
-        "--pi-damping", str(pi_damping),
+        "--case-name",
+        case_name,
+        "--truncation",
+        str(truncation),
+        "--nlev",
+        str(nlev),
+        "--basic-state",
+        basic_state_mode,
+        "--tol",
+        str(tol),
+        "--max-iter",
+        str(max_iter),
+        "--restart",
+        str(restart),
+        "--integrate-steps",
+        str(integrate_steps),
+        "--integrate-dt",
+        str(integrate_dt),
+        "--pi-damping",
+        str(pi_damping),
     ]
     env_overrides = {"OPENBLAS_NUM_THREADS": "1"}
     if omp_threads is not None:
@@ -393,6 +407,7 @@ def run_case_in_subprocess(
 
 def _get_windows_total_memory_gib() -> float:
     """Query total physical memory in GiB via Windows GlobalMemoryStatusEx."""
+
     class _MemoryStatusEx(ctypes.Structure):
         _fields_ = [
             ("dwLength", ctypes.c_uint32),
@@ -413,7 +428,7 @@ def _get_windows_total_memory_gib() -> float:
         status = _MemoryStatusEx()
         status.dwLength = ctypes.sizeof(status)
         if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return float(status.ullTotalPhys) / (1024.0 ** 3)
+            return float(status.ullTotalPhys) / (1024.0**3)
     except Exception:
         pass
     return 0.0
@@ -435,7 +450,7 @@ def collect_host_info() -> dict[str, Any]:
     mem_total_gib = 0.0
     if sys.platform.startswith("linux"):
         try:
-            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            with open("/proc/meminfo", encoding="utf-8") as f:
                 for line in f:
                     if line.startswith("MemTotal:"):
                         kb = float(line.split()[1])
@@ -451,7 +466,7 @@ def collect_host_info() -> dict[str, Any]:
             page_size = os.sysconf("SC_PAGE_SIZE")
             phys_pages = os.sysconf("SC_PHYS_PAGES")
             if page_size > 0 and phys_pages > 0:
-                mem_total_gib = (float(page_size) * float(phys_pages)) / (1024.0 ** 3)
+                mem_total_gib = (float(page_size) * float(phys_pages)) / (1024.0**3)
         except Exception:
             pass
 
@@ -478,7 +493,9 @@ def _require_valid_full_case(result: dict[str, Any]) -> None:
         np.isfinite(integration[key]) and integration[key] > 0.0
         for key in ("ms_per_step", "sim_days_per_sec")
     ):
-        raise RuntimeError(f"Integration benchmark {result['case']} failed; refusing to report throughput")
+        raise RuntimeError(
+            f"Integration benchmark {result['case']} failed; refusing to report throughput"
+        )
 
 
 def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
@@ -494,9 +511,12 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
             sys.executable,
             str(Path(__file__).resolve()),
             "--worker-h2h",
-            "--truncation", "7",
-            "--nlev", "5",
-            "--basic-state", "zonal_jet",
+            "--truncation",
+            "7",
+            "--nlev",
+            "5",
+            "--basic-state",
+            "zonal_jet",
         ]
     )
 
@@ -568,8 +588,10 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
             sys.executable,
             str(Path(__file__).resolve()),
             "--worker-io",
-            "--truncation", "42",
-            "--nlev", "20",
+            "--truncation",
+            "42",
+            "--nlev",
+            "20",
         ],
         env_overrides={"OPENBLAS_NUM_THREADS": "1"},
     )
@@ -665,7 +687,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
         ok = "PASS" if (c["meets_10x_mem"] and c["meets_100x_speed"]) else "FAIL"
         print(
             f"{res['case']:<18} "
-            f"{str(c['converged_strict']):>5} "
+            f"{c['converged_strict']!s:>5} "
             f"{res['steady']['wall_sec']:10.4f} "
             f"{res['steady']['iterations']:6d} "
             f"{res['steady']['rel_residual']:10.2e} "
@@ -677,8 +699,8 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
     print("-" * 98)
     print(
         f"Head-to-Head Dense vs OpenLBM ({head_to_head['resolution']}, N={head_to_head['state_size']}): "
-        f"OpenLBM={head_to_head['openlbm_steady_sec']*1e3:.2f} ms vs "
-        f"Dense(asm+DGESV)={head_to_head['dense_total_sec']*1e3:.2f} ms "
+        f"OpenLBM={head_to_head['openlbm_steady_sec'] * 1e3:.2f} ms vs "
+        f"Dense(asm+DGESV)={head_to_head['dense_total_sec'] * 1e3:.2f} ms "
         f"({head_to_head['speedup_vs_dense_total']:.1f}x speedup, "
         f"sol_rel_diff={head_to_head['solution_rel_diff']:.2e})"
     )

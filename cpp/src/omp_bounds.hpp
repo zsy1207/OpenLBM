@@ -27,4 +27,4 @@ inline int omp_capped_team_size() noexcept {
 #endif
 }
 
-}  // namespace openlbm::detail
+} // namespace openlbm::detail

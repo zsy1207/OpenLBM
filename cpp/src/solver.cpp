@@ -1,6 +1,6 @@
 #include "openlbm/solver.hpp"
-#include "openlbm/portability.hpp"
 #include "omp_bounds.hpp"
+#include "openlbm/portability.hpp"
 #include "slab_basis.hpp"
 
 #include <algorithm>
@@ -22,12 +22,13 @@ namespace openlbm {
 namespace {
 
 using detail::AlignedPtr;
-using detail::SlabBasis;
 using detail::alloc_aligned_doubles;
 using detail::checked_mul_size;
 using detail::kCacheLineBytes;
+using detail::SlabBasis;
 
-inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b, std::size_t n) noexcept {
+inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
+                  std::size_t n) noexcept {
     double s = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         s += a[i] * b[i];
@@ -56,7 +57,8 @@ inline double norm2(const double* a, std::size_t n) noexcept {
     return max_abs * std::sqrt(sum_sq);
 }
 
-inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y, std::size_t n) noexcept {
+inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y,
+                 std::size_t n) noexcept {
     for (std::size_t i = 0; i < n; ++i) {
         y[i] += alpha * x[i];
     }
@@ -65,14 +67,9 @@ inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM
 constexpr std::size_t kBasisTileSize = 512;
 constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 
-inline void update_basis_tile_4way(
-    const SlabBasis& V,
-    const double* OPENLBM_RESTRICT coeffs,
-    int count,
-    double* OPENLBM_RESTRICT wb,
-    std::size_t b,
-    std::size_t len
-) noexcept {
+inline void update_basis_tile_4way(const SlabBasis& V, const double* OPENLBM_RESTRICT coeffs,
+                                   int count, double* OPENLBM_RESTRICT wb, std::size_t b,
+                                   std::size_t len) noexcept {
     wb = std::assume_aligned<kCacheLineBytes>(wb);
     const int n4 = count / 4;
     for (int g = 0; g < n4; ++g) {
@@ -99,16 +96,9 @@ inline void update_basis_tile_4way(
 }
 
 // out[q] = V[q]^T w and out_v[q] = V[q]^T v over one tile, four basis columns at a time.
-inline void dot_basis_tile(
-    const SlabBasis& V,
-    int count,
-    const double* OPENLBM_RESTRICT w,
-    const double* OPENLBM_RESTRICT v,
-    std::size_t b,
-    std::size_t len,
-    double* OPENLBM_RESTRICT out,
-    double* OPENLBM_RESTRICT out_v
-) noexcept {
+inline void dot_basis_tile(const SlabBasis& V, int count, const double* OPENLBM_RESTRICT w,
+                           const double* OPENLBM_RESTRICT v, std::size_t b, std::size_t len,
+                           double* OPENLBM_RESTRICT out, double* OPENLBM_RESTRICT out_v) noexcept {
     w = std::assume_aligned<kCacheLineBytes>(w);
     v = std::assume_aligned<kCacheLineBytes>(v);
     int q = 0;
@@ -119,9 +109,9 @@ inline void dot_basis_tile(
         const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
         double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
         double r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0;
-        #if defined(_OPENMP) && !defined(_MSC_VER)
-        #pragma omp simd reduction(+:s0, s1, s2, s3, r0, r1, r2, r3)
-        #endif
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3, r0, r1, r2, r3)
+#endif
         for (std::size_t t = 0; t < len; ++t) {
             const double wt = w[t];
             const double vt = v[t];
@@ -146,9 +136,9 @@ inline void dot_basis_tile(
     for (; q < count; ++q) {
         const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
         double s = 0.0, r = 0.0;
-        #if defined(_OPENMP) && !defined(_MSC_VER)
-        #pragma omp simd reduction(+:s, r)
-        #endif
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s, r)
+#endif
         for (std::size_t t = 0; t < len; ++t) {
             s += vq[t] * w[t];
             r += vq[t] * v[t];
@@ -166,15 +156,15 @@ public:
 
     float* ensure_col(int j) {
         float* p = reinterpret_cast<float*>(store_.ensure_col(j));
-        if (cols_.size() <= static_cast<std::size_t>(j)) cols_.resize(static_cast<std::size_t>(j) + 1);
+        if (cols_.size() <= static_cast<std::size_t>(j))
+            cols_.resize(static_cast<std::size_t>(j) + 1);
         cols_[static_cast<std::size_t>(j)] = p;
         return p;
     }
 
     // out[0..len) = sum_{i < count} c[i] * column_i[b .. b + len), accumulated in double
-    void combine_tile(
-        const double* c, int count, std::size_t b, std::size_t len, double* OPENLBM_RESTRICT out
-    ) const noexcept {
+    void combine_tile(const double* c, int count, std::size_t b, std::size_t len,
+                      double* OPENLBM_RESTRICT out) const noexcept {
         std::fill_n(out, len, 0.0);
         int i = 0;
         for (; i + 4 <= count; i += 4) {
@@ -189,7 +179,8 @@ public:
         }
         for (; i < count; ++i) {
             const float* OPENLBM_RESTRICT zi = cols_[static_cast<std::size_t>(i)] + b;
-            for (std::size_t t = 0; t < len; ++t) out[t] += c[i] * zi[t];
+            for (std::size_t t = 0; t < len; ++t)
+                out[t] += c[i] * zi[t];
         }
     }
 
@@ -201,10 +192,11 @@ private:
 inline double norm2_sq_tile(const double* OPENLBM_RESTRICT a, std::size_t n) noexcept {
     a = std::assume_aligned<kCacheLineBytes>(a);
     double s = 0.0;
-    #if defined(_OPENMP) && !defined(_MSC_VER)
-    #pragma omp simd reduction(+:s)
-    #endif
-    for (std::size_t t = 0; t < n; ++t) s += a[t] * a[t];
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s)
+#endif
+    for (std::size_t t = 0; t < n; ++t)
+        s += a[t] * a[t];
     return s;
 }
 
@@ -231,7 +223,8 @@ public:
         coef_.resize(ncols);
         if (partial_.size() < 2 * ncols * static_cast<std::size_t>(nblk_)) {
             // Grow geometrically: j increases by one per call
-            partial_.resize(2 * std::max<std::size_t>(64, 2 * ncols) * static_cast<std::size_t>(nblk_));
+            partial_.resize(2 * std::max<std::size_t>(64, 2 * ncols) *
+                            static_cast<std::size_t>(nblk_));
         }
 
         double norm0 = 0.0;
@@ -248,11 +241,12 @@ public:
         if (vnext != nullptr) {
             const double inv = (norm1 > 1e-300) ? 1.0 / norm1 : 0.0;
             [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-            #pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
             for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
                 const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, n_ - b);
-                for (std::size_t t = b; t < b + len; ++t) vnext[t] = w[t] * inv;
+                for (std::size_t t = b; t < b + len; ++t)
+                    vnext[t] = w[t] * inv;
             }
         }
         return norm1;
@@ -267,9 +261,9 @@ private:
         double* row = gram_[static_cast<std::size_t>(j)].data();
         double* c = coef_.data();
         [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-        #pragma omp parallel num_threads(nthreads) if (n_ >= 4096)
+#pragma omp parallel num_threads(nthreads) if (n_ >= 4096)
         {
-            #pragma omp for schedule(static)
+#pragma omp for schedule(static)
             for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
                 const std::size_t blk_u = static_cast<std::size_t>(blk);
                 const std::size_t b = blk_u * kBasisTileSize;
@@ -278,7 +272,7 @@ private:
                 dot_basis_tile(V, j + 1, w + b, vj + b, b, len, out, out + ncols);
                 tile_sq0_[blk_u] = norm2_sq_tile(w + b, len);
             }
-            #pragma omp for schedule(static)
+#pragma omp for schedule(static)
             for (std::ptrdiff_t q = 0; q <= static_cast<std::ptrdiff_t>(j); ++q) {
                 double s = 0.0, r = 0.0;
                 for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
@@ -294,7 +288,8 @@ private:
         for (std::size_t p = 1; p < ncols; ++p) {
             const double* lp = gram_[p].data();
             double s = c[p];
-            for (std::size_t q = 0; q < p; ++q) s -= lp[q] * c[q];
+            for (std::size_t q = 0; q < p; ++q)
+                s -= lp[q] * c[q];
             c[p] = s;
         }
     }
@@ -303,7 +298,7 @@ private:
     void update(const SlabBasis& V, int j, double* w, double* h, double& norm) {
         const double* c = coef_.data();
         [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-        #pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
@@ -311,13 +306,15 @@ private:
             update_basis_tile_4way(V, c, j + 1, w + b, b, len);
             tile_sq_[blk_u] = norm2_sq_tile(w + b, len);
         }
-        for (int q = 0; q <= j; ++q) h[q] += c[q];
+        for (int q = 0; q <= j; ++q)
+            h[q] += c[q];
         norm = std::sqrt(sum(tile_sq_));
     }
 
     static double sum(const std::vector<double>& v) noexcept {
         double s = 0.0;
-        for (double x : v) s += x;
+        for (double x : v)
+            s += x;
         return s;
     }
 
@@ -325,7 +322,7 @@ private:
     std::ptrdiff_t nblk_;
     std::vector<double> tile_sq0_, tile_sq_;
     std::vector<double> partial_, coef_;
-    std::vector<std::vector<double>> gram_;  // row p: V[p]^T V[q] for q < p
+    std::vector<std::vector<double>> gram_; // row p: V[p]^T V[q] for q < p
 };
 
 // Physical nondimensionalization weights D_L for Krylov inner products and
@@ -354,25 +351,32 @@ struct EquationScale {
             }
         }
         const int k_sfc = g.top_to_bot.empty() ? 0 : g.top_to_bot.back();
-        const double c_ref = std::sqrt(g.r_gas * T_ref[static_cast<std::size_t>(k_sfc)]);  // ~287 m/s at surface
+        const double c_ref =
+            std::sqrt(g.r_gas * T_ref[static_cast<std::size_t>(k_sfc)]); // ~287 m/s at surface
 
         for (int m = 0; m <= T; ++m) {
             const int ncomp = (m == 0) ? 1 : 2;
             const double m_wt = (m == 0) ? 1.0 : std::sqrt(2.0);
             for (int n = m; n <= T; ++n) {
                 const int ridx0 = g.real_idx(m, n);
-                const double inv_kn = (n >= 1)
-                    ? (g.radius / std::sqrt(g.n_np1[n]))
-                    : g.radius;
+                const double inv_kn = (n >= 1) ? (g.radius / std::sqrt(g.n_np1[n])) : g.radius;
                 for (int c = 0; c < ncomp; ++c) {
                     const int idx = ridx0 + c;
                     for (int k = 0; k < K; ++k) {
                         const double ds_wt = std::sqrt(std::max(g.dsigma[k], 1e-6));
                         const double w_mom = m_wt * ds_wt * inv_kn;
                         const double w_T = m_wt * ds_wt * std::sqrt(g.cp / T_ref[k]);
-                        const std::size_t ov = static_cast<std::size_t>(k) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
-                        const std::size_t od = (static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
-                        const std::size_t ot = (2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
+                        const std::size_t ov =
+                            static_cast<std::size_t>(k) * static_cast<std::size_t>(nm) +
+                            static_cast<std::size_t>(idx);
+                        const std::size_t od =
+                            (static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) *
+                                static_cast<std::size_t>(nm) +
+                            static_cast<std::size_t>(idx);
+                        const std::size_t ot =
+                            (2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) *
+                                static_cast<std::size_t>(nm) +
+                            static_cast<std::size_t>(idx);
                         w[ov] = w_mom;
                         inv_w[ov] = 1.0 / w_mom;
                         w[od] = w_mom;
@@ -381,7 +385,9 @@ struct EquationScale {
                         inv_w[ot] = 1.0 / w_T;
                     }
                     const double w_pi = m_wt * c_ref;
-                    const std::size_t opi = 3 * static_cast<std::size_t>(K) * static_cast<std::size_t>(nm) + static_cast<std::size_t>(idx);
+                    const std::size_t opi =
+                        3 * static_cast<std::size_t>(K) * static_cast<std::size_t>(nm) +
+                        static_cast<std::size_t>(idx);
                     w[opi] = w_pi;
                     inv_w[opi] = 1.0 / w_pi;
                 }
@@ -389,35 +395,31 @@ struct EquationScale {
         }
     }
 
-    void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out, std::size_t N) const noexcept {
+    void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
+               std::size_t N) const noexcept {
         const double* OPENLBM_RESTRICT wp = w.data();
         const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
         [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-        #pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
-        for (std::ptrdiff_t i = 0; i < n; ++i) out[i] = in[i] * wp[i];
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
+        for (std::ptrdiff_t i = 0; i < n; ++i)
+            out[i] = in[i] * wp[i];
     }
 
-    void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out, std::size_t N) const noexcept {
+    void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
+                 std::size_t N) const noexcept {
         const double* OPENLBM_RESTRICT iwp = inv_w.data();
         const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
         [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-        #pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
-        for (std::ptrdiff_t i = 0; i < n; ++i) out[i] = in[i] * iwp[i];
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
+        for (std::ptrdiff_t i = 0; i < n; ++i)
+            out[i] = in[i] * iwp[i];
     }
 };
 
-inline void fill_solve_info(
-    OpenLBMSolveInfoEx* info,
-    int converged,
-    int iterations,
-    int matvecs,
-    double rel_residual,
-    double abs_residual,
-    double elapsed_sec,
-    int pinned_converged,
-    double pinned_rel_residual,
-    double pinned_abs_residual
-) noexcept {
+inline void fill_solve_info(OpenLBMSolveInfoEx* info, int converged, int iterations, int matvecs,
+                            double rel_residual, double abs_residual, double elapsed_sec,
+                            int pinned_converged, double pinned_rel_residual,
+                            double pinned_abs_residual) noexcept {
     if (!info) return;
     info->struct_size = sizeof(OpenLBMSolveInfoEx);
     info->converged = converged;
@@ -447,15 +449,10 @@ enum class KrylovRhsStatus {
     InvalidRhs,
 };
 
-inline KrylovRhsStatus init_krylov_rhs(
-    const double* OPENLBM_RESTRICT f_spec,
-    const EquationScale& eq,
-    std::size_t N,
-    double* OPENLBM_RESTRICT b,
-    double* OPENLBM_RESTRICT b_sc,
-    double& b_norm,
-    double& b_sc_norm
-) noexcept {
+inline KrylovRhsStatus init_krylov_rhs(const double* OPENLBM_RESTRICT f_spec,
+                                       const EquationScale& eq, std::size_t N,
+                                       double* OPENLBM_RESTRICT b, double* OPENLBM_RESTRICT b_sc,
+                                       double& b_norm, double& b_sc_norm) noexcept {
     bool has_nonzero = false;
     for (std::size_t i = 0; i < N; ++i) {
         const double fi = f_spec[i];
@@ -479,16 +476,9 @@ inline KrylovRhsStatus init_krylov_rhs(
     return KrylovRhsStatus::Ready;
 }
 
-inline void apply_scaled_precond(
-    const EquationScale& eq,
-    const LinearOperator& op,
-    const double* in,
-    double* precond_out,
-    double* out,
-    double* scratch,
-    std::size_t N,
-    int& matvecs
-) {
+inline void apply_scaled_precond(const EquationScale& eq, const LinearOperator& op,
+                                 const double* in, double* precond_out, double* out,
+                                 double* scratch, std::size_t N, int& matvecs) {
     eq.unscale(in, scratch, N);
     op.apply_preconditioner(scratch, precond_out);
     op.apply_steady(precond_out, scratch);
@@ -497,25 +487,13 @@ inline void apply_scaled_precond(
 }
 
 // Note: work and res_out may alias (e.g., in-place u_tmp in solve_bicgstab).
-inline void eval_physical_and_pinned_residuals(
-    const EquationScale& eq,
-    const LinearOperator& op,
-    const double* x,
-    const double* b,
-    double b_norm,
-    double b_sc_norm,
-    bool use_unscaled,
-    std::size_t pi0_off,
-    double pin_rate,
-    double* work,
-    double* res_out,
-    std::size_t N,
-    int& matvecs,
-    double& phys_abs_res,
-    double& phys_rel_res,
-    double& pinned_abs_res,
-    double& pinned_rel_res
-) {
+inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const LinearOperator& op,
+                                               const double* x, const double* b, double b_norm,
+                                               double b_sc_norm, bool use_unscaled,
+                                               std::size_t pi0_off, double pin_rate, double* work,
+                                               double* res_out, std::size_t N, int& matvecs,
+                                               double& phys_abs_res, double& phys_rel_res,
+                                               double& pinned_abs_res, double& pinned_rel_res) {
     op.apply(x, work);
     ++matvecs;
     if (use_unscaled) {
@@ -533,8 +511,8 @@ inline void eval_physical_and_pinned_residuals(
             pinned_rel_res = phys_rel_res;
         }
     } else {
-        // Save raw physical pi0 residual before res_out overwrites work (work and res_out may alias)
-        // so the gauge-pin cancellation happens in raw units before energy scaling.
+        // Save raw physical pi0 residual before res_out overwrites work (work and res_out may
+        // alias) so the gauge-pin cancellation happens in raw units before energy scaling.
         const double pi0_raw_phys =
             (pin_rate > 0.0 && pi0_off < N) ? (b[pi0_off] - work[pi0_off]) : 0.0;
         const double* wp = eq.w.data();
@@ -554,19 +532,11 @@ inline void eval_physical_and_pinned_residuals(
     }
 }
 
-}  // namespace
+} // namespace
 
-void solve_gmres_ex(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    OpenLBMSolveInfoEx* info,
-    int residual_norm
-) {
+void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                    double* x_spec, double tol, int max_iter, int restart, OpenLBMSolveInfoEx* info,
+                    int residual_norm) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
@@ -590,9 +560,8 @@ void solve_gmres_ex(
     std::vector<double> r(N);
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
-    const KrylovRhsStatus rhs_status = init_krylov_rhs(
-        f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm
-    );
+    const KrylovRhsStatus rhs_status =
+        init_krylov_rhs(f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm);
     if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
@@ -613,8 +582,7 @@ void solve_gmres_ex(
         std::max<std::size_t>(1, checked_mul_size(N, sizeof(double) + sizeof(float)));
     const std::size_t max_vecs = std::max<std::size_t>(1, kMaxKrylovBytes / col_bytes);
     const int m_mem_cap = static_cast<int>(
-        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max()))
-    );
+        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max())));
     const int m_init = std::max(1, std::min(restart, m_mem_cap));
     const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
 
@@ -666,7 +634,8 @@ void solve_gmres_ex(
     while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
         double* v0 = V.ensure_col(0);
         // Direct division also handles subnormal beta without overflowing 1/beta.
-        for (std::size_t i = 0; i < N; ++i) v0[i] = r[i] / beta;
+        for (std::size_t i = 0; i < N; ++i)
+            v0[i] = r[i] / beta;
 
         int m_cur = std::min(m_init, m_cap);
         int m_arnoldi = std::max(1, m_cur - n_aug);
@@ -687,7 +656,7 @@ void solve_gmres_ex(
                     float* zj = Z.ensure_col(j);
                     double* zd = z.data();
                     [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-                    #pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
                     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
                         zj[i] = static_cast<float>(zd[i]);
                         zd[i] = zj[i];
@@ -705,7 +674,8 @@ void solve_gmres_ex(
 
             H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
             double* h_col = H[static_cast<std::size_t>(j)].data();
-            double* vnext = (j + 1 < m_cap && total_iter < max_iter) ? V.ensure_col(j + 1) : nullptr;
+            double* vnext =
+                (j + 1 < m_cap && total_iter < max_iter) ? V.ensure_col(j + 1) : nullptr;
             const double h_next = orthogonalizer.step(V, j, w, vnext, h_col);
             h_col[j + 1] = h_next;
 
@@ -759,7 +729,8 @@ void solve_gmres_ex(
         for (int i = j - 1; i >= 0; --i) {
             double s = g[static_cast<std::size_t>(i)];
             for (int k = i + 1; k < j; ++k) {
-                s -= H[static_cast<std::size_t>(k)][static_cast<std::size_t>(i)] * y_sol[static_cast<std::size_t>(k)];
+                s -= H[static_cast<std::size_t>(k)][static_cast<std::size_t>(i)] *
+                     y_sol[static_cast<std::size_t>(k)];
             }
             const double diag = H[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
             y_sol[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
@@ -769,7 +740,7 @@ void solve_gmres_ex(
         const int j_arn = std::min(j, m_arnoldi);
         if (flexible) {
             [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-            #pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
             for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b0);
@@ -778,7 +749,8 @@ void solve_gmres_ex(
         } else if (j_arn == 1) {
             // z is still the first preconditioned basis vector. An exact
             // resting-state preconditioner typically needs just this column.
-            for (std::size_t i = 0; i < N; ++i) dx[i] = y_sol[0] * z[i];
+            for (std::size_t i = 0; i < N; ++i)
+                dx[i] = y_sol[0] * z[i];
         } else {
             std::fill(z.begin(), z.end(), 0.0);
             for (int i = 0; i < j_arn; ++i) {
@@ -789,17 +761,17 @@ void solve_gmres_ex(
         }
         for (int i = m_arnoldi; i < j; ++i) {
             const int p = i - m_arnoldi;
-            axpy(y_sol[static_cast<std::size_t>(i)], Z_aug[static_cast<std::size_t>(p)].data(), dx.data(), N);
+            axpy(y_sol[static_cast<std::size_t>(i)], Z_aug[static_cast<std::size_t>(p)].data(),
+                 dx.data(), N);
         }
         axpy(1.0, dx.data(), x_spec, N);
 
         // One physical matvec per cycle provides both diagnostics and
         // the next pinned residual. No additional final matvec is needed.
         eval_physical_and_pinned_residuals(
-            eq, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate,
-            w, use_unscaled ? u_tmp.data() : w, N, matvecs,
-            phys_abs_res, phys_rel_res, pinned_abs_res, pinned_rel_res
-        );
+            eq, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate, w,
+            use_unscaled ? u_tmp.data() : w, N, matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
+            pinned_rel_res);
         if (pinned_rel_res <= tol || !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
             break;
         }
@@ -837,67 +809,33 @@ void solve_gmres_ex(
     const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
 
     const auto t1 = std::chrono::steady_clock::now();
-    fill_solve_info(
-        info, phys_converged, total_iter, matvecs, phys_rel_res, phys_abs_res,
-        std::chrono::duration<double>(t1 - t0).count(),
-        pinned_converged, pinned_rel_res, pinned_abs_res
-    );
+    fill_solve_info(info, phys_converged, total_iter, matvecs, phys_rel_res, phys_abs_res,
+                    std::chrono::duration<double>(t1 - t0).count(), pinned_converged,
+                    pinned_rel_res, pinned_abs_res);
 }
 
-void solve_gmres_ex(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    OpenLBMSolveInfoEx* info
-) {
+void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                    double* x_spec, double tol, int max_iter, int restart,
+                    OpenLBMSolveInfoEx* info) {
     solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
 }
 
-void solve_gmres(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    OpenLBMSolveInfo* info,
-    int residual_norm
-) {
+void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
+                 double tol, int max_iter, int restart, OpenLBMSolveInfo* info, int residual_norm) {
     OpenLBMSolveInfoEx full_info{};
-    solve_gmres_ex(
-        grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr, residual_norm
-    );
+    solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr,
+                   residual_norm);
     copy_solve_info_v1(full_info, info);
 }
 
-void solve_gmres(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    OpenLBMSolveInfo* info
-) {
+void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
+                 double tol, int max_iter, int restart, OpenLBMSolveInfo* info) {
     solve_gmres(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
 }
 
-void solve_bicgstab_ex(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    OpenLBMSolveInfoEx* info,
-    int residual_norm
-) {
+void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                       double* x_spec, double tol, int max_iter, OpenLBMSolveInfoEx* info,
+                       int residual_norm) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
@@ -917,9 +855,8 @@ void solve_bicgstab_ex(
     std::vector<double> b_sc(N);
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
-    const KrylovRhsStatus rhs_status = init_krylov_rhs(
-        f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm
-    );
+    const KrylovRhsStatus rhs_status =
+        init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm);
     if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
@@ -936,7 +873,8 @@ void solve_bicgstab_ex(
     // Normalize Krylov residuals by b_sc_norm so dot products stay O(1) even for
     // tiny forcing magnitudes whose squared norm would otherwise underflow.
     std::vector<double> r = std::move(b_sc);
-    for (double& value : r) value /= b_sc_norm;
+    for (double& value : r)
+        value /= b_sc_norm;
     const std::vector<double> r_hat = r;
     std::vector<double> p(N, 0.0);
     std::vector<double> v(N, 0.0);
@@ -960,11 +898,10 @@ void solve_bicgstab_ex(
     double pinned_rel_res = 1.0;
 
     auto eval_residuals = [&]() {
-        eval_physical_and_pinned_residuals(
-            eq, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate,
-            u_tmp.data(), u_tmp.data(), N, matvecs,
-            phys_abs_res, phys_rel_res, pinned_abs_res, pinned_rel_res
-        );
+        eval_physical_and_pinned_residuals(eq, op, x_spec, b.data(), b_norm, b_sc_norm,
+                                           use_unscaled, pi0_off, pin_rate, u_tmp.data(),
+                                           u_tmp.data(), N, matvecs, phys_abs_res, phys_rel_res,
+                                           pinned_abs_res, pinned_rel_res);
     };
 
     for (int k = 1; k <= max_iter; ++k) {
@@ -1031,61 +968,32 @@ void solve_bicgstab_ex(
     const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
 
     const auto t1 = std::chrono::steady_clock::now();
-    fill_solve_info(
-        info, phys_converged, iter, matvecs, phys_rel_res, phys_abs_res,
-        std::chrono::duration<double>(t1 - t0).count(),
-        pinned_converged, pinned_rel_res, pinned_abs_res
-    );
+    fill_solve_info(info, phys_converged, iter, matvecs, phys_rel_res, phys_abs_res,
+                    std::chrono::duration<double>(t1 - t0).count(), pinned_converged,
+                    pinned_rel_res, pinned_abs_res);
 }
 
-void solve_bicgstab_ex(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    OpenLBMSolveInfoEx* info
-) {
+void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                       double* x_spec, double tol, int max_iter, OpenLBMSolveInfoEx* info) {
     solve_bicgstab_ex(grid, op, f_spec, x_spec, tol, max_iter, info, OPENLBM_NORM_UNSCALED);
 }
 
-void solve_bicgstab(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    OpenLBMSolveInfo* info,
-    int residual_norm
-) {
+void solve_bicgstab(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                    double* x_spec, double tol, int max_iter, OpenLBMSolveInfo* info,
+                    int residual_norm) {
     OpenLBMSolveInfoEx full_info{};
-    solve_bicgstab_ex(
-        grid, op, f_spec, x_spec, tol, max_iter, info ? &full_info : nullptr, residual_norm
-    );
+    solve_bicgstab_ex(grid, op, f_spec, x_spec, tol, max_iter, info ? &full_info : nullptr,
+                      residual_norm);
     copy_solve_info_v1(full_info, info);
 }
 
-void solve_bicgstab(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    OpenLBMSolveInfo* info
-) {
+void solve_bicgstab(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                    double* x_spec, double tol, int max_iter, OpenLBMSolveInfo* info) {
     solve_bicgstab(grid, op, f_spec, x_spec, tol, max_iter, info, OPENLBM_NORM_UNSCALED);
 }
 
-void compute_residual_diagnostics(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* f_spec,
-    const double* x_spec,
-    OpenLBMResidualDiagnostics* diag
-) {
+void compute_residual_diagnostics(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                                  const double* x_spec, OpenLBMResidualDiagnostics* diag) {
     if (!diag) return;
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
     const std::size_t K = static_cast<std::size_t>(grid.nlev);
@@ -1097,7 +1005,8 @@ void compute_residual_diagnostics(
     std::vector<double> f_sc(N);
 
     op.apply(x_spec, r.data());
-    for (std::size_t i = 0; i < N; ++i) r[i] += f_spec[i];
+    for (std::size_t i = 0; i < N; ++i)
+        r[i] += f_spec[i];
 
     eq.scale(r.data(), r_sc.data(), N);
     eq.scale(f_spec, f_sc.data(), N);
@@ -1129,7 +1038,8 @@ void compute_residual_diagnostics(
     diag->abs_scaled = abs_scaled;
     diag->rel_scaled = valid_f_sc ? (abs_scaled / f_sc_norm) : (has_nonzero_f ? nan : abs_scaled);
     diag->abs_unscaled = abs_unscaled;
-    diag->rel_unscaled = valid_f_raw ? (abs_unscaled / f_norm) : (has_nonzero_f ? nan : abs_unscaled);
+    diag->rel_unscaled =
+        valid_f_raw ? (abs_unscaled / f_norm) : (has_nonzero_f ? nan : abs_unscaled);
 
     diag->abs_scaled_vor = abs_vor;
     diag->abs_scaled_div = abs_div;
@@ -1142,17 +1052,9 @@ void compute_residual_diagnostics(
     diag->rel_scaled_pi = valid_f_sc ? (abs_pi / f_sc_norm) : (has_nonzero_f ? nan : abs_pi);
 }
 
-void integrate_time_ex(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* x0_spec,
-    const double* f_spec,
-    double dt,
-    int nsteps,
-    int scheme,
-    double* x_out_spec,
-    OpenLBMSolveInfoEx* info
-) {
+void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double* x0_spec,
+                       const double* f_spec, double dt, int nsteps, int scheme, double* x_out_spec,
+                       OpenLBMSolveInfoEx* info) {
     if (!std::isfinite(dt) || dt <= 0.0 || nsteps < 0) {
         throw std::invalid_argument("integrate_time: dt must be finite and > 0, and nsteps >= 0");
     }
@@ -1172,15 +1074,18 @@ void integrate_time_ex(
             op.apply(x.data(), k1.data());
             if (f_spec) axpy(1.0, f_spec, k1.data(), N);
 
-            for (std::size_t i = 0; i < N; ++i) tmp[i] = x[i] + 0.5 * dt * k1[i];
+            for (std::size_t i = 0; i < N; ++i)
+                tmp[i] = x[i] + 0.5 * dt * k1[i];
             op.apply(tmp.data(), k2.data());
             if (f_spec) axpy(1.0, f_spec, k2.data(), N);
 
-            for (std::size_t i = 0; i < N; ++i) tmp[i] = x[i] + 0.5 * dt * k2[i];
+            for (std::size_t i = 0; i < N; ++i)
+                tmp[i] = x[i] + 0.5 * dt * k2[i];
             op.apply(tmp.data(), k3.data());
             if (f_spec) axpy(1.0, f_spec, k3.data(), N);
 
-            for (std::size_t i = 0; i < N; ++i) tmp[i] = x[i] + dt * k3[i];
+            for (std::size_t i = 0; i < N; ++i)
+                tmp[i] = x[i] + dt * k3[i];
             op.apply(tmp.data(), k4.data());
             if (f_spec) axpy(1.0, f_spec, k4.data(), N);
 
@@ -1220,8 +1125,10 @@ void integrate_time_ex(
                 half_dt_L0[i] = x_pred[i] - rhs[i];
             }
 
-            // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f + 0.5*dt*L0(x)
-            //                                    = x + 0.5*dt*(L(x) + L(x_pred)) + dt*f - 0.5*dt*L0(x_pred)
+            // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f +
+            // 0.5*dt*L0(x)
+            //                                    = x + 0.5*dt*(L(x) + L(x_pred)) + dt*f -
+            //                                    0.5*dt*L0(x_pred)
             op.apply(x_pred.data(), Lx_pred.data());
             ++matvecs;
 
@@ -1253,7 +1160,8 @@ void integrate_time_ex(
         op.apply(x.data(), Lx.data());
         ++matvecs;
         if (f_spec) {
-            for (std::size_t i = 0; i < N; ++i) Lx[i] += f_spec[i];
+            for (std::size_t i = 0; i < N; ++i)
+                Lx[i] += f_spec[i];
         }
         abs_res = norm2(Lx.data(), N);
         const double fn = f_spec ? norm2(f_spec, N) : 0.0;
@@ -1272,28 +1180,18 @@ void integrate_time_ex(
             }
         }
         const int conv = all_finite ? 1 : 0;
-        fill_solve_info(
-            info, conv, nsteps, matvecs, rel_res, abs_res,
-            std::chrono::duration<double>(t1 - t0).count(),
-            conv, rel_res, abs_res
-        );
+        fill_solve_info(info, conv, nsteps, matvecs, rel_res, abs_res,
+                        std::chrono::duration<double>(t1 - t0).count(), conv, rel_res, abs_res);
     }
 }
 
-void integrate_time(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* x0_spec,
-    const double* f_spec,
-    double dt,
-    int nsteps,
-    int scheme,
-    double* x_out_spec,
-    OpenLBMSolveInfo* info
-) {
+void integrate_time(const Grid& grid, const LinearOperator& op, const double* x0_spec,
+                    const double* f_spec, double dt, int nsteps, int scheme, double* x_out_spec,
+                    OpenLBMSolveInfo* info) {
     OpenLBMSolveInfoEx full_info{};
-    integrate_time_ex(grid, op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec, info ? &full_info : nullptr);
+    integrate_time_ex(grid, op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
+                      info ? &full_info : nullptr);
     copy_solve_info_v1(full_info, info);
 }
 
-}  // namespace openlbm
+} // namespace openlbm

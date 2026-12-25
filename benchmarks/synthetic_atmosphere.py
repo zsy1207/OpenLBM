@@ -36,7 +36,7 @@ def make_gill_heating(
 
     amp_k_per_sec = amplitude_k_per_day / 86400.0
     Q = amp_k_per_sec * vert[:, None, None] * horiz[None, :, :]
-    assert Q.shape == (n_lev, n_lat, n_lon)
+    assert Q.shape == (n_lev, n_lat, n_lon)  # noqa: S101
     return np.ascontiguousarray(Q, dtype=np.float64)
 
 

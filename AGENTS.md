@@ -70,3 +70,12 @@ python -m pip wheel --no-deps --wheel-dir wheelhouse dist/openlbm-*.tar.gz
 - **GRIB2 tests**: `tests/test_io.py`, `tests/test_package.py`, and `tests/test_benchmarks_and_readme.py` exercise GRIB2 read/write via the official `eccodes` Python package (`pip install -e '.[dev,xarray,grib]'`).
 - **Explicit library override**: Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll`) only when intentionally loading a library outside `build/` or the installed package.
 - **Keep generated artifacts untracked**: Do not commit `build/`, `dist/`, `wheelhouse/`, `.venv/`, `*.egg-info/`, `.pytest_cache/`, or temporary test outputs.
+
+## Lint and formatting checks
+
+Use Ruff 0.17.6 and clang-format 18.1.8 (included in the development extras).
+Run `make lint` and `make format-check` from a Git checkout before opening a PR.
+`make format` applies formatting to tracked Python, C and C++ source/test files.
+The corresponding Lint workflow runs on pull requests and pushes to `main`.
+Optional pre-commit hooks pin the same formatter versions; inspect lint fixes
+before applying them and do not change numerical behavior to satisfy formatting.

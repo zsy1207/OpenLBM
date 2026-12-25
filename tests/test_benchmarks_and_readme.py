@@ -15,7 +15,6 @@ import types
 from pathlib import Path, PureWindowsPath
 
 import pytest
-
 from conftest import make_gill_heating, resolve_openlbm_cli
 from openlbm import DryLBM, write_netcdf
 
@@ -107,7 +106,13 @@ def test_live_dense_reference() -> None:
 def test_live_3d_physical_and_pinned_residuals(pi_damping: float) -> None:
     _, driver = _import_benchmark_modules()
     result = driver.run_case_in_subprocess(
-        "T7L5_3d", 7, 5, "3d", integrate_steps=2, omp_threads=1, pi_damping=pi_damping,
+        "T7L5_3d",
+        7,
+        5,
+        "3d",
+        integrate_steps=2,
+        omp_threads=1,
+        pi_damping=pi_damping,
     )
     assert result["pi_damping"] == pi_damping
     steady = result["steady"]
@@ -125,8 +130,13 @@ def test_live_benchmark_rejects_unstable_integration() -> None:
     _, driver = _import_benchmark_modules()
     with pytest.raises(RuntimeError, match="refusing to report throughput"):
         driver.run_case_in_subprocess(
-            "T7L5_unstable", 7, 5, "zonal_jet", integrate_steps=100,
-            integrate_dt=864000.0, omp_threads=1,
+            "T7L5_unstable",
+            7,
+            5,
+            "zonal_jet",
+            integrate_steps=100,
+            integrate_dt=864000.0,
+            omp_threads=1,
         )
 
 
@@ -138,7 +148,9 @@ def test_full_benchmark_rejects_invalid_cases_before_writing(
     """A failed worker must not replace a previous report or enter speed comparisons."""
     _, driver = _import_benchmark_modules()
     monkeypatch.setattr(driver, "collect_host_info", lambda: {"cpu_count": 1})
-    monkeypatch.setattr(driver, "run_dense_lu_probe", lambda **_: [types.SimpleNamespace(gflops=1.0)])
+    monkeypatch.setattr(
+        driver, "run_dense_lu_probe", lambda **_: [types.SimpleNamespace(gflops=1.0)]
+    )
 
     def fake_head_to_head(cmd, **_):
         assert "--worker-h2h" in cmd, "Invalid case must fail before I/O benchmarking"
@@ -152,7 +164,12 @@ def test_full_benchmark_rejects_invalid_cases_before_writing(
     def fake_case(*args, **kwargs):
         result = {
             "case": args[0] if args else kwargs["case_name"],
-            "steady": {"converged": True, "rel_residual": 1e-11, "wall_sec": 1.0, "residual_norm": "unscaled"},
+            "steady": {
+                "converged": True,
+                "rel_residual": 1e-11,
+                "wall_sec": 1.0,
+                "residual_norm": "unscaled",
+            },
             "integrate": {"converged": True, "ms_per_step": 1.0, "sim_days_per_sec": 1.0},
             "matvec_ms": 1.0,
         }
@@ -171,7 +188,11 @@ def test_full_benchmark_rejects_invalid_cases_before_writing(
     monkeypatch.setattr(driver, "run_case_in_subprocess", fake_case)
     output = tmp_path / "benchmark.json"
     output.write_text("previous measured report", encoding="utf-8")
-    expected_error = "physical steady convergence" if failure in ("steady", "residual") else "refusing to report throughput"
+    expected_error = (
+        "physical steady convergence"
+        if failure in ("steady", "residual")
+        else "refusing to report throughput"
+    )
     with pytest.raises(RuntimeError, match=expected_error):
         driver.run_full_benchmark(output)
     assert output.read_text(encoding="utf-8") == "previous measured report"
@@ -215,6 +236,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
             patched = _strip_grib_blocks(code).replace("/tmp/", f"{tmpdir_posix}/")
             proc = subprocess.run(
                 [sys.executable, "-c", patched],
+                check=False,
                 cwd=tmpdir,
                 env=env,
                 capture_output=True,
@@ -227,6 +249,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
         # Also test the README CLI commands end-to-end
         proc_info = subprocess.run(
             [*cli, "info", "-T", "42", "-L", "20"],
+            check=False,
             cwd=tmpdir,
             env=env,
             capture_output=True,
@@ -244,10 +267,42 @@ def test_readme_python_and_cli_snippets_run() -> None:
             write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m.sigma, lat=m.lat, lon=m.lon)
 
         for cmd in (
-            [*cli, "solve", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(resp_nc), "--tol", "1e-9", "--restart", "60"],
-            [*cli, "integrate", "-T", "21", "-L", "20", "--forcing", str(forcing_nc), "--output", str(trans_nc), "--dt", "1800", "--nsteps", "20"],
+            [
+                *cli,
+                "solve",
+                "-T",
+                "21",
+                "-L",
+                "20",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(resp_nc),
+                "--tol",
+                "1e-9",
+                "--restart",
+                "60",
+            ],
+            [
+                *cli,
+                "integrate",
+                "-T",
+                "21",
+                "-L",
+                "20",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(trans_nc),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "20",
+            ],
         ):
-            p = subprocess.run(cmd, cwd=tmpdir, env=env, capture_output=True, text=True)
+            p = subprocess.run(
+                cmd, check=False, cwd=tmpdir, env=env, capture_output=True, text=True
+            )
             assert p.returncode == 0, f"README CLI command {cmd} failed:\n{p.stdout}\n{p.stderr}"
         assert resp_nc.exists() and trans_nc.exists()
 
@@ -269,6 +324,7 @@ def test_readme_grib2_snippets_and_cli_convert_run() -> None:
             patched = code.replace("/tmp/", f"{tmpdir_posix}/")
             proc = subprocess.run(
                 [sys.executable, "-c", patched],
+                check=False,
                 cwd=tmpdir,
                 env=env,
                 capture_output=True,
@@ -282,7 +338,7 @@ def test_readme_grib2_snippets_and_cli_convert_run() -> None:
         resp_grb = Path(tmpdir) / "converted_response.grib2"
         assert resp_nc.exists(), "Expected README snippet #1 to produce openlbm_response.nc"
         cmd = [*cli, "convert", str(resp_nc), str(resp_grb)]
-        p = subprocess.run(cmd, cwd=tmpdir, env=env, capture_output=True, text=True)
+        p = subprocess.run(cmd, check=False, cwd=tmpdir, env=env, capture_output=True, text=True)
         assert p.returncode == 0, f"README CLI command {cmd} failed:\n{p.stdout}\n{p.stderr}"
         assert resp_grb.exists() and resp_grb.stat().st_size > 0
 
@@ -296,7 +352,9 @@ def _import_benchmark_modules():
     return legacy_baseline, benchmark_openlbm
 
 
-def test_openlbm_cli_cmd_fallback_and_windows_path_escaping(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_openlbm_cli_cmd_fallback_and_windows_path_escaping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/openlbm")
     assert _openlbm_cli_cmd() == ["/usr/local/bin/openlbm"]
 
@@ -310,7 +368,7 @@ def test_openlbm_cli_cmd_fallback_and_windows_path_escaping(monkeypatch: pytest.
     assert ns["out"] == "C:/Users/Test User/temp/result.nc"
 
     win_forcing = PureWindowsPath(r"C:\Users\Test User\temp\forcing.nc")
-    expr = f"p = {repr(str(win_forcing))}"
+    expr = f"p = {str(win_forcing)!r}"
     exec(expr, ns)
     assert ns["p"] == r"C:\Users\Test User\temp\forcing.nc"
 
@@ -410,7 +468,7 @@ def test_collect_host_info_cross_platform(monkeypatch: pytest.MonkeyPatch) -> No
     def _fake_global_mem_status(status_ptr):
         status = status_ptr._obj
         assert status.dwLength == ctypes.sizeof(status)
-        status.ullTotalPhys = 32 * (1024 ** 3)
+        status.ullTotalPhys = 32 * (1024**3)
         return 1
 
     fake_windll = types.SimpleNamespace(
@@ -432,6 +490,8 @@ def test_collect_host_info_cross_platform(monkeypatch: pytest.MonkeyPatch) -> No
 
     # 5. All queries failing on Linux -> 0.0
     monkeypatch.setattr(benchmark_openlbm.sys, "platform", "linux")
-    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("no meminfo")))
+    monkeypatch.setattr(
+        "builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("no meminfo"))
+    )
     info_fail = benchmark_openlbm.collect_host_info()
     assert info_fail["mem_total_gib"] == 0.0

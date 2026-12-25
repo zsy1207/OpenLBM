@@ -58,7 +58,7 @@ class LegacySpec:
     def dgesv_flops(self) -> float:
         # Standard LU factorization + triangular solve FLOP count: (2/3) N^3 + 2 N^2
         n = float(self.n_dof)
-        return (2.0 / 3.0) * (n ** 3) + 2.0 * (n ** 2)
+        return (2.0 / 3.0) * (n**3) + 2.0 * (n**2)
 
 
 LEGACY_SPECS: dict[str, LegacySpec] = {
@@ -99,6 +99,7 @@ LEGACY_SPECS: dict[str, LegacySpec] = {
 
 def _get_windows_peak_rss_mb() -> float:
     """Query current process PeakWorkingSetSize in MiB via Windows PSAPI."""
+
     class _ProcessMemoryCounters(ctypes.Structure):
         _fields_ = [
             ("cb", ctypes.c_uint32),
@@ -141,7 +142,7 @@ def get_peak_rss_mb() -> float:
     """
     if sys.platform.startswith("linux"):
         try:
-            with open("/proc/self/status", "r", encoding="utf-8") as f:
+            with open("/proc/self/status", encoding="utf-8") as f:
                 for line in f:
                     if line.startswith("VmHWM:"):
                         kb = float(line.split()[1])
@@ -231,9 +232,7 @@ def project_legacy_dgesv(
     (~6.94 GB write + read at T21L20, ~101.7 GB at T42L20).
     """
     dgesv_sec = spec.dgesv_flops / (measured_gflops * 1e9)
-    assembly_sec = (
-        spec.n_dof * column_apply_sec if column_apply_sec is not None else 0.0
-    )
+    assembly_sec = spec.n_dof * column_apply_sec if column_apply_sec is not None else 0.0
     return {
         "n_dof": float(spec.n_dof),
         "dense_matrix_gb": spec.dense_matrix_gb_decimal,

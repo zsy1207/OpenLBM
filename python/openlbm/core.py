@@ -12,23 +12,20 @@ import threading
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
+
 _SIZE_T_MAX: int = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 
 
 def _validate_size_t(value: Any, name: str, *, min_value: int = 0) -> int:
     np_mod = sys.modules.get("numpy")
-    if isinstance(value, bool) or (
-        np_mod is not None and isinstance(value, np_mod.bool_)
-    ):
+    if isinstance(value, bool) or (np_mod is not None and isinstance(value, np_mod.bool_)):
         raise ValueError(f"{name} must be an integer, not bool")
     try:
         iv = operator.index(value)
     except TypeError as exc:
         raise ValueError(f"{name} must be an integer, got {type(value).__name__}") from exc
     if iv < min_value or iv > _SIZE_T_MAX:
-        raise ValueError(
-            f"{name} must be an integer in [{min_value}, {_SIZE_T_MAX}], got {iv}"
-        )
+        raise ValueError(f"{name} must be an integer in [{min_value}, {_SIZE_T_MAX}], got {iv}")
     return iv
 
 
@@ -201,7 +198,7 @@ def _library_filenames(platform: str | None = None) -> tuple[str, ...]:
 
 
 def find_library() -> Path:
-    """Locate the native ``openlbm`` shared library via ``OPENLBM_LIB``, build dir, or package dir."""
+    """Locate the native ``openlbm`` shared library via ``OPENLBM_LIB``, build dir, or package dir."""  # noqa: E501
     env_lib = os.environ.get("OPENLBM_LIB")
     if env_lib:
         p = Path(env_lib)
@@ -257,9 +254,7 @@ def find_library() -> Path:
 
     system_candidates: list[Path] = []
     if not _is_windows():
-        system_candidates = [
-            Path("/usr/local/lib") / name for name in lib_names
-        ] + [
+        system_candidates = [Path("/usr/local/lib") / name for name in lib_names] + [
             Path("/usr/lib") / name for name in lib_names
         ]
     for path in system_candidates:
@@ -373,7 +368,7 @@ class OpenLBMLib:
                     "'openlbm_set_precond_max_bytes'; rebuild or upgrade libopenlbm.so "
                     "to configure precond_max_bytes."
                 )
-            fn = getattr(self.lib, "openlbm_set_precond_max_bytes")
+            fn = self.lib.openlbm_set_precond_max_bytes
             self._set_precond_max_bytes = fn
         return int(fn(handle, validated))
 
@@ -390,7 +385,7 @@ class OpenLBMLib:
                     f"Loaded OpenLBM native library ({self.path}) does not export "
                     "'openlbm_get_precond_max_bytes'; rebuild or upgrade libopenlbm.so."
                 )
-            fn = getattr(self.lib, "openlbm_get_precond_max_bytes")
+            fn = self.lib.openlbm_get_precond_max_bytes
             self._get_precond_max_bytes = fn
         return int(fn(handle))
 
@@ -466,9 +461,7 @@ class OpenLBMLib:
             getattr(lib, fn).argtypes = [c_vp]
             getattr(lib, fn).restype = c_i
 
-        self.has_is_grid_quadratic = self._bind_optional(
-            "openlbm_is_grid_quadratic", [c_vp], c_i
-        )
+        self.has_is_grid_quadratic = self._bind_optional("openlbm_is_grid_quadratic", [c_vp], c_i)
 
         lib.openlbm_get_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
         lib.openlbm_get_grid.restype = c_i
@@ -551,9 +544,21 @@ class OpenLBMLib:
 
         lib.openlbm_solve_steady_grid.argtypes = [
             c_vp,
-            c_dp, c_dp, c_dp, c_dp, c_i,
-            c_d, c_i, c_i, c_i,
-            c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_i,
+            c_d,
+            c_i,
+            c_i,
+            c_i,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
             info_p,
         ]
         lib.openlbm_solve_steady_grid.restype = c_i
@@ -562,9 +567,21 @@ class OpenLBMLib:
             "openlbm_solve_steady_grid_ex",
             [
                 c_vp,
-                c_dp, c_dp, c_dp, c_dp, c_i,
-                c_d, c_i, c_i, c_i,
-                c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_i,
+                c_d,
+                c_i,
+                c_i,
+                c_i,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
                 info_ex_p,
             ],
             c_i,
@@ -574,9 +591,22 @@ class OpenLBMLib:
             "openlbm_solve_steady_grid_with_norm",
             [
                 c_vp,
-                c_dp, c_dp, c_dp, c_dp, c_i,
-                c_d, c_i, c_i, c_i, c_i,
-                c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_i,
+                c_d,
+                c_i,
+                c_i,
+                c_i,
+                c_i,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
                 info_ex_p,
                 diag_p,
             ],
@@ -594,9 +624,20 @@ class OpenLBMLib:
 
         lib.openlbm_integrate_grid.argtypes = [
             c_vp,
-            c_dp, c_dp, c_dp, c_dp, c_i,
-            c_d, c_i, c_i,
-            c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_i,
+            c_d,
+            c_i,
+            c_i,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
+            c_dp,
             info_p,
         ]
         lib.openlbm_integrate_grid.restype = c_i
@@ -605,9 +646,20 @@ class OpenLBMLib:
             "openlbm_integrate_grid_ex",
             [
                 c_vp,
-                c_dp, c_dp, c_dp, c_dp, c_i,
-                c_d, c_i, c_i,
-                c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_i,
+                c_d,
+                c_i,
+                c_i,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
                 info_ex_p,
             ],
             c_i,
@@ -626,7 +678,7 @@ _LIB_SINGLETON: OpenLBMLib | None = None
 
 def get_lib(lib_path: str | Path | None = None) -> OpenLBMLib:
     """Return a cached :class:`OpenLBMLib` instance."""
-    global _LIB_SINGLETON
+    global _LIB_SINGLETON  # noqa: PLW0603
     if lib_path is not None:
         return OpenLBMLib(lib_path)
     if _LIB_SINGLETON is None:

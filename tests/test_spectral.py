@@ -8,9 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from openlbm import DryLBM
-
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -132,8 +130,8 @@ def test_parseval_energy_identity() -> None:
 
         # Global spherical mean of grid^2 using Gauss weights (sum(w)=2) and uniform lon
         # (1 / (4 pi)) \int f^2 dOmega = (1 / (2 * nlon)) * sum_j w_j sum_i grid[j, i]^2
-        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid ** 2))) / model.nlon
-        spec_energy = float(np.sum(weights * (spec ** 2)))
+        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid**2))) / model.nlon
+        spec_energy = float(np.sum(weights * (spec**2)))
         np.testing.assert_allclose(grid_energy, spec_energy, rtol=1e-12, atol=1e-14)
 
         # Also check inner product <f, g>_grid == <f_spec, g_spec>_w
@@ -155,7 +153,9 @@ def test_spherical_symmetry_and_div_vorticity_identities() -> None:
         # => div = (1 / (a cos phi)) d(v cos phi)/dphi = -(2 V0 / a) sin(phi), vor = 0
         v0 = 10.0
         u_div = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
-        v_div = np.broadcast_to((v0 * np.cos(phi))[None, :, None], (model.nlev, model.nlat, model.nlon)).copy()
+        v_div = np.broadcast_to(
+            (v0 * np.cos(phi))[None, :, None], (model.nlev, model.nlat, model.nlon)
+        ).copy()
 
         vor_s, div_s = model.uv_to_vordiv(u_div, v_div)
         vor_g = model.spec_to_grid_3d(vor_s)
@@ -200,9 +200,13 @@ def test_laplacian_and_gradient_identities() -> None:
         div_g = model.spec_to_grid_3d(div_s)
 
         # curl(grad(Y)) == 0
-        assert float(np.max(np.abs(vor_g))) < 1e-20, f"curl(grad(Y)) non-zero: {np.max(np.abs(vor_g)):.3e}"
+        assert float(np.max(np.abs(vor_g))) < 1e-20, (
+            f"curl(grad(Y)) non-zero: {np.max(np.abs(vor_g)):.3e}"
+        )
         # div(grad(Y)) == -6/a^2 * Y
-        lap_exact = np.broadcast_to((-6.0 / (a * a) * Y)[None, :, :], (model.nlev, model.nlat, model.nlon))
+        lap_exact = np.broadcast_to(
+            (-6.0 / (a * a) * Y)[None, :, :], (model.nlev, model.nlat, model.nlon)
+        )
         np.testing.assert_allclose(div_g, lap_exact, rtol=1e-11, atol=1e-22)
 
         # Conversely, a pure streamfunction psi = Y gives u = -(1/a) dY/dphi, v = (1/(a cos phi)) dY/dlam
@@ -340,7 +344,11 @@ def test_single_worker_scratch_independent_of_visible_cpus() -> None:
             r_all = json.loads(subprocess.check_output([sys.executable, "-c", probe], text=True))
             r_one = json.loads(
                 subprocess.check_output(
-                    [sys.executable, "-c", f"import os; os.sched_setaffinity(0, {{{cpus[0]}}})\n" + probe],
+                    [
+                        sys.executable,
+                        "-c",
+                        f"import os; os.sched_setaffinity(0, {{{cpus[0]}}})\n" + probe,
+                    ],
                     text=True,
                 )
             )
@@ -769,7 +777,7 @@ int main() {
         # Odd and even powers of 2 for nlon: 8, 16, 32, 64, 128, 256
         (3, 4, 8),
         (5, 6, 16),
-        (7, 12, 32),   # T7 with non-power-of-2 nh = 6 (tail rem = 2)
+        (7, 12, 32),  # T7 with non-power-of-2 nh = 6 (tail rem = 2)
         (10, 14, 32),  # nh = 7 (tail rem = 3)
         (15, 18, 64),  # nh = 9 (tail rem = 1)
         (21, 32, 64),
@@ -789,13 +797,15 @@ def test_batched_fft_nlon_and_nh_tail_cases(truncation: int, nlat: int, nlon: in
         grid = model.spec_to_grid_2d(spec_in)
         spec_out = model.grid_to_spec_2d(grid)
         rel_err = float(np.linalg.norm(spec_out - spec_in) / np.linalg.norm(spec_in))
-        assert rel_err < 1e-12, f"(T{truncation}, nlat={nlat}, nlon={nlon}) scalar rel err {rel_err:.3e}"
+        assert rel_err < 1e-12, (
+            f"(T{truncation}, nlat={nlat}, nlon={nlon}) scalar rel err {rel_err:.3e}"
+        )
 
         # 2. Parseval energy identity
         weights = np.full(model.nmodes, 2.0, dtype=np.float64)
         weights[: model.truncation + 1] = 1.0
-        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid ** 2))) / model.nlon
-        spec_energy = float(np.sum(weights * (spec_in ** 2)))
+        grid_energy = 0.5 * float(np.sum(model.gauss_weights[:, None] * (grid**2))) / model.nlon
+        spec_energy = float(np.sum(weights * (spec_in**2)))
         np.testing.assert_allclose(grid_energy, spec_energy, rtol=1e-12, atol=1e-14)
 
         # 3. Vector (vor, div) -> (u, v) -> (vor, div) round-trip
@@ -928,6 +938,7 @@ static_assert(sizeof(openlbm::SpectralTransform) > 0);
             "-DCMAKE_BUILD_TYPE=Release",
             f"-DOPENLBM_INCLUDE_DIR={include_dir}",
         ],
+        check=False,
         capture_output=True,
         text=True,
         timeout=120,
@@ -938,6 +949,7 @@ static_assert(sizeof(openlbm::SpectralTransform) > 0);
 
     bld = subprocess.run(
         [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=120,
@@ -970,13 +982,17 @@ def _assert_batched_3d_matches_2d(
         grid_3d = model.spec_to_grid_3d(spec_in)
         grid_2d = np.stack([model.spec_to_grid_2d(spec_in[k]) for k in range(nlev)], axis=0)
         rel_s2g = float(np.linalg.norm(grid_3d - grid_2d) / np.linalg.norm(grid_2d))
-        assert rel_s2g < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} s2g_3d rel err {rel_s2g:.3e}"
+        assert rel_s2g < 1e-13, (
+            f"T={truncation} nlon={model.nlon} K={nlev} s2g_3d rel err {rel_s2g:.3e}"
+        )
 
         # Scalar g2s_3d vs g2s_2d
         spec_3d = model.grid_to_spec_3d(grid_2d)
         spec_2d = np.stack([model.grid_to_spec_2d(grid_2d[k]) for k in range(nlev)], axis=0)
         rel_g2s = float(np.linalg.norm(spec_3d - spec_2d) / np.linalg.norm(spec_2d))
-        assert rel_g2s < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} g2s_3d rel err {rel_g2s:.3e}"
+        assert rel_g2s < 1e-13, (
+            f"T={truncation} nlon={model.nlon} K={nlev} g2s_3d rel err {rel_g2s:.3e}"
+        )
 
         # Vector vordiv_to_uv_3d vs single-level (nlev=1) reference
         vor_in = rng.standard_normal((nlev, model.nmodes)) * 1e-5
@@ -993,8 +1009,12 @@ def _assert_batched_3d_matches_2d(
             v_ref[k] = vk[0]
         rel_u = float(np.linalg.norm(u_3d - u_ref) / np.linalg.norm(u_ref))
         rel_v = float(np.linalg.norm(v_3d - v_ref) / np.linalg.norm(v_ref))
-        assert rel_u < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} vordiv_to_uv u rel err {rel_u:.3e}"
-        assert rel_v < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} vordiv_to_uv v rel err {rel_v:.3e}"
+        assert rel_u < 1e-13, (
+            f"T={truncation} nlon={model.nlon} K={nlev} vordiv_to_uv u rel err {rel_u:.3e}"
+        )
+        assert rel_v < 1e-13, (
+            f"T={truncation} nlon={model.nlon} K={nlev} vordiv_to_uv v rel err {rel_v:.3e}"
+        )
 
         # Vector uv_to_vordiv_3d vs single-level (nlev=1) reference
         vor_3d, div_3d = model.uv_to_vordiv(u_ref, v_ref)
@@ -1006,8 +1026,12 @@ def _assert_batched_3d_matches_2d(
             div_ref[k] = dk_s[0]
         rel_vor = float(np.linalg.norm(vor_3d - vor_ref) / np.linalg.norm(vor_ref))
         rel_div = float(np.linalg.norm(div_3d - div_ref) / np.linalg.norm(div_ref))
-        assert rel_vor < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} uv_to_vordiv vor rel err {rel_vor:.3e}"
-        assert rel_div < 1e-13, f"T={truncation} nlon={model.nlon} K={nlev} uv_to_vordiv div rel err {rel_div:.3e}"
+        assert rel_vor < 1e-13, (
+            f"T={truncation} nlon={model.nlon} K={nlev} uv_to_vordiv vor rel err {rel_vor:.3e}"
+        )
+        assert rel_div < 1e-13, (
+            f"T={truncation} nlon={model.nlon} K={nlev} uv_to_vordiv div rel err {rel_div:.3e}"
+        )
 
         # Optional nullptr outputs on batched uv_to_vordiv
         u_c = np.ascontiguousarray(u_ref, dtype=np.float64)
@@ -1016,12 +1040,30 @@ def _assert_batched_3d_matches_2d(
         fn = model._lib.openlbm_uv_to_vordiv
 
         div_only = np.full((nlev, model.nmodes), np.nan, dtype=np.float64)
-        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), None, div_only.ctypes.data_as(double_p)) == 0
+        assert (
+            fn(
+                h,
+                u_c.ctypes.data_as(double_p),
+                v_c.ctypes.data_as(double_p),
+                None,
+                div_only.ctypes.data_as(double_p),
+            )
+            == 0
+        )
         rel_div_only = float(np.linalg.norm(div_only - div_ref) / np.linalg.norm(div_ref))
         assert rel_div_only < 1e-13, f"K={nlev} div_only rel err {rel_div_only:.3e}"
 
         vor_only = np.full((nlev, model.nmodes), np.nan, dtype=np.float64)
-        assert fn(h, u_c.ctypes.data_as(double_p), v_c.ctypes.data_as(double_p), vor_only.ctypes.data_as(double_p), None) == 0
+        assert (
+            fn(
+                h,
+                u_c.ctypes.data_as(double_p),
+                v_c.ctypes.data_as(double_p),
+                vor_only.ctypes.data_as(double_p),
+                None,
+            )
+            == 0
+        )
         rel_vor_only = float(np.linalg.norm(vor_only - vor_ref) / np.linalg.norm(vor_ref))
         assert rel_vor_only < 1e-13, f"K={nlev} vor_only rel err {rel_vor_only:.3e}"
 
@@ -1037,10 +1079,10 @@ def test_batched_3d_matches_2d_single_level(nlev: int) -> None:
 @pytest.mark.parametrize(
     ("truncation", "nlat", "nlon"),
     [
-        (7, 12, 32),    # odd T, odd log2(nlon) -> mixed radix-4 + radix-2
-        (10, 16, 32),   # even T, odd log2(nlon) -> mixed radix-4 + radix-2
-        (10, 16, 64),   # even T, even log2(nlon) -> pure radix-4
-        (21, 32, 64),   # odd T, even log2(nlon) -> pure radix-4
+        (7, 12, 32),  # odd T, odd log2(nlon) -> mixed radix-4 + radix-2
+        (10, 16, 32),  # even T, odd log2(nlon) -> mixed radix-4 + radix-2
+        (10, 16, 64),  # even T, even log2(nlon) -> pure radix-4
+        (21, 32, 64),  # odd T, even log2(nlon) -> pure radix-4
     ],
 )
 def test_batched_3d_odd_even_truncation_and_fft_radices(
@@ -1118,12 +1160,15 @@ np.savez(out_path, **results)
         env["OMP_NUM_THREADS"] = nthreads
         proc = subprocess.run(
             [sys.executable, str(script), str(out_file)],
+            check=False,
             env=env,
             capture_output=True,
             text=True,
             timeout=60,
         )
-        assert proc.returncode == 0, f"Thread check failed for OMP_NUM_THREADS={nthreads}:\n{proc.stderr}\n{proc.stdout}"
+        assert proc.returncode == 0, (
+            f"Thread check failed for OMP_NUM_THREADS={nthreads}:\n{proc.stderr}\n{proc.stdout}"
+        )
 
     d1 = np.load(out1)
     d4 = np.load(out4)
@@ -1132,7 +1177,3 @@ np.savez(out_path, **results)
         b = d4[key]
         rel = float(np.linalg.norm(a - b) / max(1e-30, float(np.linalg.norm(a))))
         assert rel < 1e-13, f"1t vs 4t mismatch on {key}: rel err {rel:.3e}"
-
-
-
-

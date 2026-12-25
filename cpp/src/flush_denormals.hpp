@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) || \
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64) ||                                  \
     (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
 #define OPENLBM_HAS_X86_MXCSR 1
 #include <xmmintrin.h>
@@ -84,6 +84,6 @@ private:
 #endif
 };
 
-}  // namespace openlbm::detail
+} // namespace openlbm::detail
 
-#endif  // OPENLBM_FLUSH_DENORMALS_HPP
+#endif // OPENLBM_FLUSH_DENORMALS_HPP

@@ -9,7 +9,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
 from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme
 from openlbm.core import OpenLBMConfig, OpenLBMConfigV2, OpenLBMSolveInfo, get_lib
@@ -268,9 +267,7 @@ def test_set_basic_state_rejects_invalid_ps_and_preserves_state(bad_ps: float) -
         else:
             error = pytest.raises(ValueError, match=_nonfinite_array_error("ps"))
         with error:
-            model.set_basic_state(
-                u=valid_bs["u"], v=valid_bs["v"], T=valid_bs["T"], ps=bad_ps_arr
-            )
+            model.set_basic_state(u=valid_bs["u"], v=valid_bs["v"], T=valid_bs["T"], ps=bad_ps_arr)
 
         _assert_basic_state_unchanged(model, valid_bs)
 
@@ -497,6 +494,7 @@ def test_cli_solve_rejects_invalid_tol(tmp_path: Path, bad_tol: str) -> None:
             "--max-iter",
             "5",
         ],
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -532,6 +530,7 @@ def test_cli_integrate_rejects_invalid_dt(tmp_path: Path, bad_dt: str) -> None:
             "--nsteps",
             "2",
         ],
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -610,10 +609,13 @@ def test_cli_solve_rejects_invalid_int_params(tmp_path: Path, flag: str, bad_val
             str(out_nc),
             *flag_args,
         ],
+        check=False,
         capture_output=True,
         text=True,
     )
-    assert proc.returncode != 0, f"Expected non-zero exit for {flag} {bad_val}, got 0: {proc.stdout}"
+    assert proc.returncode != 0, (
+        f"Expected non-zero exit for {flag} {bad_val}, got 0: {proc.stdout}"
+    )
     assert "integer in" in proc.stderr.lower()
     assert not out_nc.exists(), f"Output file must not be written when {flag} is invalid"
 
@@ -645,10 +647,13 @@ def test_cli_integrate_rejects_invalid_nsteps(tmp_path: Path, bad_val: str) -> N
             "600",
             *flag_args,
         ],
+        check=False,
         capture_output=True,
         text=True,
     )
-    assert proc.returncode != 0, f"Expected non-zero exit for --nsteps {bad_val}, got 0: {proc.stdout}"
+    assert proc.returncode != 0, (
+        f"Expected non-zero exit for --nsteps {bad_val}, got 0: {proc.stdout}"
+    )
     assert "integer in" in proc.stderr.lower()
     assert not out_nc.exists(), "Output file must not be written when --nsteps is invalid"
 
@@ -845,9 +850,7 @@ def test_from_netcdf_and_io_dict_prefer_model_fields_over_preceding_auxiliary_ar
         ("0d_sigma", "forcing"),
     ],
 )
-def test_cli_solve_handles_malformed_netcdf_cleanly(
-    tmp_path: Path, kind: str, mode: str
-) -> None:
+def test_cli_solve_handles_malformed_netcdf_cleanly(tmp_path: Path, kind: str, mode: str) -> None:
     cli = resolve_openlbm_cli()
 
     bad_nc = _write_malformed_nc(tmp_path / f"cli_bad_{mode}_{kind}.nc", kind)
@@ -878,7 +881,7 @@ def test_cli_solve_handles_malformed_netcdf_cleanly(
             str(out_nc),
         ]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     assert proc.returncode == 1, (
         f"Expected exit code 1 for {mode}/{kind}, got {proc.returncode}: "
         f"stdout={proc.stdout!r}, stderr={proc.stderr!r}"
