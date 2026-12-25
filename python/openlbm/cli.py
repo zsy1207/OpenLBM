@@ -574,7 +574,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_solve = sub.add_parser("solve", help="Solve steady linear response L(x) + f = 0")
     _add_model_run_args(p_solve)
-    p_solve.add_argument("--solver", choices=["gmres", "bicgstab", "gmres_lowmem"], default="gmres")
+    p_solve.add_argument(
+        "--solver", choices=["gmres", "bicgstab", "gmres_lowmem", "gcrodr"], default="gmres"
+    )
     p_solve.add_argument(
         "--residual-norm",
         choices=["energy_scaled", "unscaled"],

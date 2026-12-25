@@ -1,4 +1,5 @@
 #include "openlbm/operator.hpp"
+#include "krylov_workspace.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 
@@ -874,52 +875,57 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     // -------------------------------------------------------------------------
     // Phase 2 (no-throw, zero-allocation commit): acquire all mutexes first
     // -------------------------------------------------------------------------
-    std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
-                          imex_ws_mutex_, btd_mutex_);
+    std::shared_ptr<const ImexLuCache> old_imex_lu_cache;
+    std::shared_ptr<detail::KrylovWorkspacePool> old_krylov_pool;
+    {
+        std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
+                              imex_ws_mutex_, btd_mutex_);
 
-    bs_ = &bs;
-    imex_lu_cache_.reset();
-    if (C_gw_.size() == staged_C_gw.size()) {
-        std::copy(staged_C_gw.begin(), staged_C_gw.end(), C_gw_.begin());
-    } else {
-        C_gw_.swap(staged_C_gw);
-    }
-
-    if (want_zonal) {
-        if (zonal_plan) {
-            zonal_precond_->commit_rebuild(std::move(zonal_plan));
+        bs_ = &bs;
+        imex_lu_cache_.swap(old_imex_lu_cache);
+        krylov_pool_.swap(old_krylov_pool);
+        if (C_gw_.size() == staged_C_gw.size()) {
+            std::copy(staged_C_gw.begin(), staged_C_gw.end(), C_gw_.begin());
         } else {
-            zonal_precond_ = std::move(staged_zonal);
+            C_gw_.swap(staged_C_gw);
         }
-    } else {
-        zonal_precond_.reset();
-    }
 
-    if (!bs.is_rest) {
-        if (!reuse_btd) {
-            btd_table_.swap(staged_btd);
-        }
-        fill_coriolis_btd_tables(*btd_table_, m_btd_max, btd_build_scratch);
-    } else {
-        btd_table_.reset();
-    }
-
-    precond_ws_pool_.swap(staged_precond_pool);
-
-    if (!bs.is_rest) {
-        if (has_staged_bs_cache) {
-            bs_cache_ = std::move(staged_bs_cache);
+        if (want_zonal) {
+            if (zonal_plan) {
+                zonal_precond_->commit_rebuild(std::move(zonal_plan));
+            } else {
+                zonal_precond_ = std::move(staged_zonal);
+            }
         } else {
-            pack_basic_state_into(bs, bs_cache_);
+            zonal_precond_.reset();
         }
-        if (need_initial_scratch) {
-            scratch_pool_.swap(staged_scratch_pool);
-        } else if (scratch_pool_.size() > 1) {
-            scratch_pool_.resize(1);
+
+        if (!bs.is_rest) {
+            if (!reuse_btd) {
+                btd_table_.swap(staged_btd);
+            }
+            fill_coriolis_btd_tables(*btd_table_, m_btd_max, btd_build_scratch);
+        } else {
+            btd_table_.reset();
         }
-    } else {
-        bs_cache_.clear();
-        std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
+
+        precond_ws_pool_.swap(staged_precond_pool);
+
+        if (!bs.is_rest) {
+            if (has_staged_bs_cache) {
+                bs_cache_ = std::move(staged_bs_cache);
+            } else {
+                pack_basic_state_into(bs, bs_cache_);
+            }
+            if (need_initial_scratch) {
+                scratch_pool_.swap(staged_scratch_pool);
+            } else if (scratch_pool_.size() > 1) {
+                scratch_pool_.resize(1);
+            }
+        } else {
+            bs_cache_.clear();
+            std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
+        }
     }
 }
 
@@ -2660,6 +2666,9 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
             if (scratch) {
                 bytes += scratch->memory_bytes();
             }
+        }
+        if (krylov_pool_) {
+            bytes += krylov_pool_->memory_bytes();
         }
     } catch (...) {
         // noexcept guarantee: ignore lock errors if any
