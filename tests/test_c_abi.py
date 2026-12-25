@@ -21,10 +21,11 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
-from _native_helpers import build_ctest_target_with_cmake, find_ctest_binary, run_native_binary
+from _native_helpers import find_ctest_binary, run_native_binary
 from openlbm import DryLBM, SolverType, TimeScheme
 from openlbm.core import OpenLBMSolveInfo, OpenLBMSolveInfoEx, find_library
 
@@ -42,7 +43,10 @@ def _find_c_compiler() -> str:
 
 
 def _run_c_abi_target(
-    tmp_path: Path, target_name: str, source_files: list[Path]
+    tmp_path: Path,
+    target_name: str,
+    source_files: list[Path],
+    session_cmake_build: Any,
 ) -> subprocess.CompletedProcess[str]:
     prebuilt = find_ctest_binary(target_name)
     if prebuilt is not None:
@@ -54,7 +58,7 @@ def _run_c_abi_target(
         return run
 
     if sys.platform == "win32":
-        exe = build_ctest_target_with_cmake(target_name, tmp_path)
+        exe = session_cmake_build.build_ctest_target(target_name)
         run = run_native_binary(exe)
         assert run.returncode == 0, (
             f"CMake-built C ABI test binary failed ({exe}, rc={run.returncode}):\n"
@@ -93,12 +97,13 @@ def _run_c_abi_target(
     return run
 
 
-def test_v01_header_binary_compatibility(tmp_path: Path) -> None:
+def test_v01_header_binary_compatibility(tmp_path: Path, session_cmake_build: Any) -> None:
     """Old v0.1 C header layout matches current header and never overflows caller buffers."""
     run = _run_c_abi_target(
         tmp_path,
         "c_abi_v01_compat_test",
         [TESTS_DIR / "c_abi_v01_caller.c", TESTS_DIR / "c_abi_current_header.c"],
+        session_cmake_build,
     )
     sizes: dict[str, int] = {}
     for line in run.stdout.splitlines():
@@ -110,12 +115,15 @@ def test_v01_header_binary_compatibility(tmp_path: Path) -> None:
     assert sizes["sizeof_solve_info_ex"] > sizes["sizeof_solve_info"]
 
 
-def test_extended_solve_and_integrate_size_negotiation(tmp_path: Path) -> None:
+def test_extended_solve_and_integrate_size_negotiation(
+    tmp_path: Path, session_cmake_build: Any
+) -> None:
     """Single-call openlbm_*_ex() functions enforce struct_size for exact, smaller, larger, NULL, and invalid callers."""
     _run_c_abi_target(
         tmp_path,
         "c_abi_size_neg_test",
         [TESTS_DIR / "c_abi_size_neg_test.c"],
+        session_cmake_build,
     )
 
 
