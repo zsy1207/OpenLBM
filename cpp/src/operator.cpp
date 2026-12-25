@@ -115,6 +115,13 @@ struct HydrostaticLevel {
         phi_below += full * temperature;
         return phi;
     }
+
+    inline double advance_with_base(double base, double& phi_below,
+                                    double temperature) const noexcept {
+        const double total = base + phi_below + diag * temperature;
+        phi_below += full * temperature;
+        return total;
+    }
 };
 
 inline HydrostaticLevel make_hydrostatic_level(const Grid& grid, int p, int k, double T0_k,
@@ -136,8 +143,8 @@ void add_hydrostatic_tile(const Grid& grid, int B, double scale, const double* O
         const std::size_t off = static_cast<std::size_t>(k) * B;
         const HydrostaticLevel hydro = make_hydrostatic_level(grid, p, k, T0[k], scale);
         for (int b = 0; b < B; ++b) {
-            const double phi = hydro.advance_phi(below[b], temperature[off + b]);
-            out[off + b] += hydro.c_pi * pi[b] + phi;
+            out[off + b] +=
+                hydro.advance_with_base(hydro.c_pi * pi[b], below[b], temperature[off + b]);
         }
     }
 }
@@ -180,10 +187,11 @@ inline void apply_cgw_tile(const Grid& grid, int B, const double* OPENLBM_RESTRI
                 // retain its normalized velocity, not a T jump
                 // that would silently impose a centered average.
                 const double face_velocity = p + 1 < K ? column_div[b] - above[b] : 0.0;
-                const double cgw_d = -kT * wd - (layer.lower_scale * face_velocity * as_down +
-                                                 layer.upper_scale * previous_flux[b] * as_up);
+                const double adiabatic = kT * wd;
+                const double vertical_flux = layer.lower_scale * face_velocity * as_down +
+                                             layer.upper_scale * previous_flux[b] * as_up;
                 previous_flux[b] = face_velocity;
-                on_mode(k, b, cgw_d);
+                on_mode(k, b, adiabatic, vertical_flux);
             }
         } else {
             const double dT = p + 1 < K ? T0[grid.top_to_bot[p + 1]] - T0[k] : 0.0;
@@ -192,10 +200,11 @@ inline void apply_cgw_tile(const Grid& grid, int B, const double* OPENLBM_RESTRI
                 const double wd = layer.omega_weight * above[b] + grid.alpha_tb[p] * div;
                 above[b] = layer.advance(above[b], div);
                 const double flux = dT * (column_div[b] - above[b]);
-                const double cgw_d = -kT * wd - 0.5 * (layer.lower_scale * flux +
-                                                       layer.upper_scale * previous_flux[b]);
+                const double adiabatic = kT * wd;
+                const double vertical_flux =
+                    0.5 * (layer.lower_scale * flux + layer.upper_scale * previous_flux[b]);
                 previous_flux[b] = flux;
-                on_mode(k, b, cgw_d);
+                on_mode(k, b, adiabatic, vertical_flux);
             }
         }
         on_level_done(k);
@@ -234,8 +243,9 @@ void backsub_cgw_and_scatter_tile(const Grid& grid, int B, int n, bool has_m0, i
     double T_row[Width];
     apply_cgw_tile<Width>(
         grid, B, T0, D_sol_buf, B_sz, column_div,
-        [&](int k, int b, double cgw_d) noexcept {
+        [&](int k, int b, double adiabatic, double vertical_flux) noexcept {
             const std::size_t ku = static_cast<std::size_t>(k);
+            const double cgw_d = -adiabatic - vertical_flux;
             T_row[b] =
                 rT_hat_buf[ku * B_sz + static_cast<std::size_t>(b)] + (alpha * inv_a_T[k]) * cgw_d;
         },
@@ -1165,13 +1175,13 @@ void LinearOperator::apply(const double* x, double* y) const {
                 }
 
                 // Apply C_gw in O(K) via the shared top-to-bottom prefix recurrence.
-                apply_cgw_tile<width>(grid_, B, bs_->T0.data(), x_div + first, nmodes_sz,
-                                      column_div, [&](int k, int b, double cgw_d) noexcept {
-                                          const std::size_t i =
-                                              static_cast<std::size_t>(k) * nmodes_sz + first + b;
-                                          y_T[i] =
-                                              -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[i] + cgw_d;
-                                      });
+                apply_cgw_tile<width>(
+                    grid_, B, bs_->T0.data(), x_div + first, nmodes_sz, column_div,
+                    [&](int k, int b, double adiabatic, double vertical_flux) noexcept {
+                        const std::size_t i = static_cast<std::size_t>(k) * nmodes_sz + first + b;
+                        y_T[i] =
+                            -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[i] - adiabatic - vertical_flux;
+                    });
             }
         }
         return;
