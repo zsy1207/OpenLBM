@@ -171,6 +171,7 @@ struct BasicState {
     OPENLBM_API void allocate(const Grid& g);
     OPENLBM_API void allocate_rest(const Grid& g);
     OPENLBM_API void allocate_3d(const Grid& g);
+    OPENLBM_API void release_3d_buffers() noexcept;
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 };
 

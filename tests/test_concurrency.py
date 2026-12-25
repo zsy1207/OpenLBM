@@ -781,7 +781,11 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
 """
     run_rlimit_as_subprocess(
         script,
-        env_overrides={"OMP_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "1"},
+        env_overrides={
+            "OMP_NUM_THREADS": "1",
+            "MALLOC_ARENA_MAX": "1",
+            "MALLOC_MMAP_THRESHOLD_": "131072",
+        },
         failure_context="ApplyScratch retry subprocess failed",
     )
 
@@ -807,12 +811,12 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
         reused.set_basic_state(u=u1)
         mem_non_rest = reused.memory_bytes
-        # #77-preserving layout:
-        # - Lean BasicState allocates 7 3D buffers (6*K + (K+1)) + 4 2D buffers = (7K+5) * ngrid2d * 8.
+        # Owned C API handle layout after releasing duplicate unpadded 3D BasicState buffers:
+        # - BasicState retains only 4 2D buffers (ps, pi, dpi_dx, dpi_dy) = 4 * ngrid2d * 8.
         # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
         #   + 9 pooled 3D scratch buffers (KE_p/vor_p and T_src/div_p aliased) = (16K+1) * level_stride * 8.
-        # Subtract lean BasicState allocations so they cannot mask workspace accounting.
-        bs_non_rest_bytes = (7 * reused.nlev + 5) * ngrid2d * 8
+        # Subtract retained BasicState 2D allocations so they cannot mask workspace accounting.
+        bs_non_rest_bytes = 4 * ngrid2d * 8
         min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
         assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
@@ -1687,7 +1691,7 @@ int main() {
     op.apply(x, y_tmp);
     ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "apply preserved after candidate OOM");
 
-    // 2. Lock acquisition failure (std::system_error) on each of the 4 mutexes in swap_state()
+    // 2. Lock acquisition failure (std::system_error) on each of the 4 mutexes in commit lock
     //    must propagate failure and leave op completely intact on bs1 (no partial commit).
     //    std::scoped_lock(m0, m1, m2, m3) calls m0.lock() then m1..m3.try_lock(); returning
     //    EBUSY on try_lock for mutex k (k >= 1) forces std::lock to release m0..m_{k-1} and
