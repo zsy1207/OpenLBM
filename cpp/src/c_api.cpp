@@ -743,7 +743,7 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
     v2.num_threads = cfg_in->num_threads;
     v2.sigma_half = nullptr;
     v2.vertical_scheme = OPENLBM_VERTICAL_LEGACY_MIDPOINT;
-    v2.allow_aliased_grid = 1;
+    v2.allow_aliased_grid = 0; // Reserved deprecated ABI slot (no runtime effect)
     v2.hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_LEGACY;
     return openlbm_create_v2(&v2);
 }
@@ -1242,6 +1242,10 @@ int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* h, const double* f_
             "openlbm_solve_steady_spec_with_norm: info_ex->struct_size must be >= sizeof(size_t)");
     }
     return guard_call(h, [&]() -> int {
+        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
+            throw std::invalid_argument(
+                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
+        }
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
@@ -1273,6 +1277,10 @@ int openlbm_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, doub
                               OpenLBMSolveInfo* info) {
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
     return guard_call(h, [&]() -> int {
+        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
+            throw std::invalid_argument(
+                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
+        }
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
