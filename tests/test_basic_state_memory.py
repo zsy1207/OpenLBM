@@ -15,13 +15,13 @@ from openlbm.core import get_lib
 _MIB = 1024 * 1024
 # Historical pre-optimization baseline (c01ac9b, T42L20, num_threads=1, including
 # PR #50 compact BTD/Schur cutoff, PR #39 caller/team spectral lease, PR #35, PR #40 padded
-# level-stride workspace, PR #61 field cleanup, PR #73 Stockham FFT tables, and PR #78
-# batched Legendre GEMM):
-#   resting handle: 21,709,684 bytes (20.7040 MiB) -> 8,274,708 bytes (7.8914 MiB), -12.8126 MiB
-#   3D handle after apply(): 84,583,312 bytes (80.6649 MiB) -> 76,705,072 bytes (73.1517 MiB), -7.5133 MiB
+# level-stride workspace, PR #61 field cleanup, PR #73 Stockham FFT tables, PR #78
+# batched Legendre GEMM, and PR #124 5-level Legendre panel batching [+90,048 B/slot]):
+#   resting handle: 21,799,732 bytes (20.7898 MiB) -> 8,364,756 bytes (7.9773 MiB), -12.8126 MiB
+#   3D handle after apply(): 84,673,360 bytes (80.7508 MiB) -> 76,795,120 bytes (73.2375 MiB), -7.5133 MiB
 #     (3 omitted BasicState 3D buffers + 2 aliased ApplyWorkspace buffers + 1 omitted bs_T_anom cache)
-_BASELINE_T42L20_REST_BYTES = 21_709_684
-_BASELINE_T42L20_3D_BYTES = 84_583_312
+_BASELINE_T42L20_REST_BYTES = 21_799_732
+_BASELINE_T42L20_3D_BYTES = 84_673_360
 # The historical rest threshold is a rounded MiB target for a single
 # sizeof-inclusive footprint baseline, not an exact cross-ABI payload count.
 # Allow at most one cache line of fixed metadata/accounting granularity only
