@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from _native_helpers import build_ctest_target_with_cmake, find_ctest_binary, run_native_binary
+from _native_helpers import find_ctest_binary, run_native_binary
 from openlbm import DryLBM
 from openlbm.core import OpenLBMConfig, find_library, get_lib
 from openlbm.model import MAX_NLAT, MAX_NLEV, MAX_NLON, MAX_TRUNCATION
@@ -117,7 +117,7 @@ def test_from_netcdf_rejects_crafted_overflow_dimensions(tmp_path: Path) -> None
         DryLBM.from_netcdf(nc_path, truncation=40)
 
 
-def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
+def test_cpp_grid_validation_unit_suite(tmp_path: Path, session_cmake_build: object) -> None:
     """Execute the standalone C++ unit test suite for Grid/C ABI validation."""
     prebuilt = find_ctest_binary("cpp_grid_validation_test")
     if prebuilt is not None:
@@ -129,7 +129,7 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
         return
 
     if sys.platform == "win32":
-        out_bin = build_ctest_target_with_cmake("cpp_grid_validation_test", tmp_path)
+        out_bin = session_cmake_build.build_ctest_target("cpp_grid_validation_test")  # type: ignore[attr-defined]
         run = run_native_binary(out_bin)
         assert run.returncode == 0, f"C++ test failed:\n{run.stdout}\n{run.stderr}"
         assert "All C++ grid dimension validation tests passed." in run.stdout
