@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import sys
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -512,3 +513,142 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as m:
         f"T42L20 VmRSS rebind subprocess failed (rc={proc.returncode})\n"
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
+
+
+def test_default_checked_setter_matches_unchecked_footprint_and_preserves_early_abort() -> None:
+    """Default checked setter must release duplicate 3D buffers and preserve #162 early-abort."""
+    rng = np.random.default_rng(2030)
+
+    def _make_resolved_smooth_jet(model: DryLBM, amp: float) -> dict[str, np.ndarray]:
+        lat_r = np.deg2rad(model.lat)
+        u = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        v = np.zeros_like(u)
+        T = np.zeros_like(u)
+        for k in range(model.nlev):
+            u[k] = amp * np.sin(np.pi * model.sigma[k]) * (np.cos(lat_r)[:, None] ** 3)
+            T[k] = 240.0 + 40.0 * model.sigma[k] + 5.0 * (np.cos(lat_r)[:, None] ** 2)
+        ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+        return {"u": u, "v": v, "T": T, "ps": ps}
+
+    with (
+        DryLBM(truncation=10, nlev=4, num_threads=1) as m_checked,
+        DryLBM(truncation=10, nlev=4, num_threads=1) as m_unchecked,
+        DryLBM(truncation=10, nlev=4, num_threads=1) as m_legacy,
+    ):
+        assert m_checked._core.has_set_basic_state_grid_checked is True
+        bs1 = _make_resolved_smooth_jet(m_checked, 20.0)
+        bs2 = _make_resolved_smooth_jet(m_checked, 35.0)
+        x = rng.standard_normal(m_checked.state_size) * 1e-6
+
+        # 1. Default checked success path (warn_subtruncation=True, zero warning) must match
+        # unchecked (_ex(..., 0)) and legacy openlbm_set_basic_state_grid in memory_bytes and outputs.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            m_checked.set_basic_state(**bs1)
+        m_unchecked.set_basic_state(**bs1, warn_subtruncation=False)
+
+        lib = get_lib().lib
+        assert (
+            lib.openlbm_set_basic_state_grid(
+                m_legacy._handle,
+                bs1["u"].ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bs1["v"].ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bs1["T"].ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bs1["ps"].ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            == 0
+        )
+
+        assert m_checked.memory_bytes == m_unchecked.memory_bytes
+        assert m_legacy.memory_bytes == m_unchecked.memory_bytes
+        y_checked_1 = m_checked.apply_operator(x)
+        y_unchecked_1 = m_unchecked.apply_operator(x)
+        y_legacy_1 = m_legacy.apply_operator(x)
+        np.testing.assert_array_equal(y_checked_1, y_unchecked_1)
+        np.testing.assert_array_equal(y_legacy_1, y_unchecked_1)
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(
+                m_checked.get_basic_state()[key], m_unchecked.get_basic_state()[key]
+            )
+            np.testing.assert_array_equal(
+                m_legacy.get_basic_state()[key], m_unchecked.get_basic_state()[key]
+            )
+
+        # 2. Repeated 3D-to-3D rebind through default checked path retains identical lean footprint.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            m_checked.set_basic_state(**bs2)
+        m_unchecked.set_basic_state(**bs2, warn_subtruncation=False)
+
+        assert m_checked.memory_bytes == m_unchecked.memory_bytes
+        y_checked_2 = m_checked.apply_operator(x)
+        y_unchecked_2 = m_unchecked.apply_operator(x)
+        assert not np.array_equal(y_checked_2, y_checked_1)
+        np.testing.assert_array_equal(y_checked_2, y_unchecked_2)
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(
+                m_checked.get_basic_state()[key], m_unchecked.get_basic_state()[key]
+            )
+
+        # 3. Direct checked C API with abort_on_exceed=1 must abort early without mutating state
+        # or memory footprint; abort_on_exceed=0 must commit with the same lean footprint.
+        lat_r = np.deg2rad(m_checked.lat)
+        lon_r = np.deg2rad(m_checked.lon)
+        u_unresolved = np.ascontiguousarray(
+            bs2["u"]
+            + 5.0 * ((np.cos(lat_r)[:, None] ** 2) * np.cos(12.0 * lon_r)[None, :])[None, :, :],
+            dtype=np.float64,
+        )
+        u_ptr = u_unresolved.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        v_ptr = bs2["v"].ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        t_ptr = bs2["T"].ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        ps_ptr = bs2["ps"].ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        residuals = (ctypes.c_double * 4)()
+        exceeded = ctypes.c_int(0)
+        mem_before_abort = m_checked.memory_bytes
+
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                m_checked._handle,
+                u_ptr,
+                v_ptr,
+                t_ptr,
+                ps_ptr,
+                1e-6,
+                1,
+                residuals,
+                ctypes.byref(exceeded),
+            )
+            == 0
+        )
+        assert exceeded.value == 1
+        assert residuals[0] > 1e-6
+        assert m_checked.memory_bytes == mem_before_abort
+        np.testing.assert_array_equal(m_checked.get_basic_state()["u"], bs2["u"])
+        np.testing.assert_array_equal(m_checked.apply_operator(x), y_checked_2)
+
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                m_checked._handle,
+                u_ptr,
+                v_ptr,
+                t_ptr,
+                ps_ptr,
+                1e-6,
+                0,
+                residuals,
+                ctypes.byref(exceeded),
+            )
+            == 0
+        )
+        assert exceeded.value == 1
+        m_unchecked.set_basic_state(
+            u=u_unresolved,
+            v=bs2["v"],
+            T=bs2["T"],
+            ps=bs2["ps"],
+            warn_subtruncation=False,
+        )
+        assert m_checked.memory_bytes == m_unchecked.memory_bytes
+        np.testing.assert_array_equal(m_checked.get_basic_state()["u"], u_unresolved)
+        np.testing.assert_array_equal(m_checked.apply_operator(x), m_unchecked.apply_operator(x))

@@ -759,13 +759,13 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
 
     // Build all state-dependent tables and caches into local variables before touching *this,
     // preserving the strong exception guarantee on allocation or mutex lock failure.
-    // Non-resting preconditioner tables are deferred lazily until the first
-    // apply_preconditioner() call, while OPENLBM_SCHUR_CUTOFF is snapshotted at binding time
-    // and resting-state BTD tables remain eager.
+    // Preconditioner tables (both resting-state BTD and non-resting zonal-mean / m=0) are
+    // deferred lazily until the first apply_preconditioner() call, while OPENLBM_SCHUR_CUTOFF
+    // is snapshotted at binding time.
     std::vector<double> next_C_gw;
     build_gw_matrices_for(bs, next_C_gw);
     // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
-    // constant after set-up.
+    // constant after set-up across rest <-> 3D transitions.
     spec_.ensure_scratch_capacity(
         SpectralTransform::active_team_size(grid_.T + 1, cfg_.num_threads));
 
@@ -795,15 +795,6 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     const int next_schur_cutoff = resolve_schur_cutoff(grid_.T, grid_.T);
     std::shared_ptr<const PrecondCache> next_precond_cache;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
-    if (bs.is_rest) {
-        next_precond_cache = build_preconditioner_cache(bs, next_bs_cache, next_C_gw,
-                                                        cfg_.precond_max_bytes, next_schur_cutoff);
-        auto initial_ws = std::make_unique<PrecondWorkspace>();
-        prepare_precond_workspace(*initial_ws, omp_num_slots(cfg_.num_threads),
-                                  *next_precond_cache);
-        next_precond_ws_pool.reserve(1);
-        next_precond_ws_pool.push_back(std::move(initial_ws));
-    }
     std::shared_ptr<const ImexLuCache> old_imex_lu_cache;
     std::vector<ImexWorkspace> old_imex_ws_pool;
     {
