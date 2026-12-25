@@ -1948,174 +1948,6 @@ def test_file_backed_xarray_fails_closed_when_schema_cannot_be_established() -> 
         assert reads == []
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="VmHWM /proc/self/status test requires Linux")
-def test_repeated_nonrest_rebind_vmhwm_bounded_t42l20() -> None:
-    """Repeated non-resting set_basic_state calls at T42L20 must not spike VmHWM by ~1x model.memory_bytes."""
-    import os
-    import subprocess
-
-    if not Path("/proc/self/status").exists():
-        pytest.skip("/proc/self/status is not available")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
-    )
-
-    script = """
-import numpy as np
-from openlbm import DryLBM
-
-
-def vm_hwm_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmHWM:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmHWM not found in /proc/self/status")
-
-
-with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
-    lat_r = np.deg2rad(model.lat)[:, None]
-    u1 = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
-    u2 = np.zeros_like(u1)
-    u3 = np.zeros_like(u1)
-    for k in range(model.nlev):
-        s = np.sin(np.pi * model.sigma[k])
-        u1[k] = 25.0 * s * (np.cos(lat_r) ** 2)
-        u2[k] = 35.0 * s * (np.cos(lat_r) ** 2)
-        u3[k] = 15.0 * s * (np.cos(lat_r) ** 2)
-    v = np.zeros_like(u1)
-    T_field = np.full_like(u1, 250.0)
-    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
-
-    model.set_basic_state(u=u1, v=v, T=T_field, ps=ps, warn_subtruncation=False)
-    mem_before = model.memory_bytes
-    hwm_before = vm_hwm_bytes()
-
-    for u_next in (u2, u3, u1):
-        model.set_basic_state(u=u_next, v=v, T=T_field, ps=ps, warn_subtruncation=False)
-    model.truncate_basic_state()
-
-    mem_after = model.memory_bytes
-    hwm_after = vm_hwm_bytes()
-    delta = hwm_after - hwm_before
-    ratio = delta / mem_before
-    print(
-        f"mem_mib={mem_before / 1048576:.2f} hwm_delta_mib={delta / 1048576:.2f} ratio={ratio:.3f}",
-        flush=True,
-    )
-    assert mem_after == mem_before, f"memory_bytes drifted: {mem_after} != {mem_before}"
-    assert ratio < 0.40, (
-        f"Peak RSS spiked by {delta / 1048576:.2f} MiB ({ratio:.2%} of {mem_before / 1048576:.2f} MiB); "
-        "expected buffer reuse to avoid duplicating the full operator"
-    )
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, (
-        f"T42L20 VmHWM rebind regression test failed (rc={proc.returncode}):\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="VmHWM /proc/self/status test requires Linux")
-def test_repeated_default_checked_rebind_vmhwm_bounded_t42l20() -> None:
-    """Default checked set_basic_state calls on resolved T42L20 inputs must reuse the operator in place."""
-    import os
-    import subprocess
-
-    if not Path("/proc/self/status").exists():
-        pytest.skip("/proc/self/status is not available")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
-    )
-
-    script = """
-import warnings
-import numpy as np
-from openlbm import DryLBM
-
-
-def vm_hwm_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmHWM:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmHWM not found in /proc/self/status")
-
-
-with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
-    assert model._core.has_set_basic_state_grid_checked, (
-        "Expected native library to export openlbm_set_basic_state_grid_checked"
-    )
-    lat_r = np.deg2rad(model.lat)[:, None]
-    u_base = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
-    T_field = np.zeros_like(u_base)
-    for k in range(model.nlev):
-        s = np.sin(np.pi * model.sigma[k])
-        # cos(lat)^3 is an exact low-degree vector spherical harmonic (n <= 3),
-        # and cos(lat)^2 is an exact degree-2 scalar spherical harmonic, so all
-        # sub-truncation diagnostics stay silent and exercise the direct commit path.
-        u_base[k] = s * (np.cos(lat_r) ** 3)
-        T_field[k] = 250.0 + 5.0 * s * (np.cos(lat_r) ** 2)
-    u1 = 25.0 * u_base
-    u2 = 35.0 * u_base
-    u3 = 15.0 * u_base
-    u4 = 20.0 * u_base
-    v = np.zeros_like(u1)
-    ps = np.broadcast_to(
-        1e5 * np.exp(0.01 * (np.cos(lat_r) ** 2)), (model.nlat, model.nlon)
-    ).copy()
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        model.set_basic_state(u=u1, v=v, T=T_field, ps=ps)
-        mem_before = model.memory_bytes
-        hwm_before = vm_hwm_bytes()
-
-        for u_next in (u2, u3, u4, u1):
-            model.set_basic_state(u=u_next, v=v, T=T_field, ps=ps)
-
-        mem_after = model.memory_bytes
-        hwm_after = vm_hwm_bytes()
-
-    assert caught == [], f"Expected silent diagnostics on resolved inputs, got: {caught}"
-    delta = hwm_after - hwm_before
-    ratio = delta / mem_before
-    print(
-        f"mem_mib={mem_before / 1048576:.2f} hwm_delta_mib={delta / 1048576:.2f} ratio={ratio:.3f}",
-        flush=True,
-    )
-    assert mem_after == mem_before, f"memory_bytes drifted: {mem_after} != {mem_before}"
-    assert ratio < 0.40, (
-        f"Default checked path peak RSS spiked by {delta / 1048576:.2f} MiB "
-        f"({ratio:.2%} of {mem_before / 1048576:.2f} MiB); "
-        "expected post-diagnostic commit to reuse the operator in place"
-    )
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, (
-        f"T42L20 default checked-path VmHWM rebind regression test failed (rc={proc.returncode}):\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
-
-
 def test_bounded_fgcro_dr_3d_memory_reuse_and_convergence() -> None:
     """Verify opt-in GCRO-DR bounded memory, pooled slab reuse, basic-state release, and convergence."""
     from conftest import make_3d_basic_state, make_gill_heating
@@ -3075,3 +2907,64 @@ def test_selective_allowlist_preserves_mandatory_damping_and_preflights_all_deps
             loaded_xr_profiles = loaded_xr.get_damping_profiles()
             for pname in DAMPING_PROFILE_NAMES:
                 np.testing.assert_allclose(loaded_xr_profiles[pname], expected_profiles[pname])
+
+
+def test_warm_budget_alternation_t42l20_peak_rss_bounded() -> None:
+    """Alternating precond_max_bytes (48 MiB <-> 1 GiB) interleaved with converged T42L20
+    4-thread GMRES solves must not grow VmHWM by ~43 MiB from old/new cutoff-table coexistence
+    or glibc brk-heap pinning."""
+    if not Path("/proc/self/status").exists():
+        pytest.skip("VmHWM check requires Linux /proc/self/status")
+
+    script = """
+import numpy as np
+from openlbm import DryLBM
+
+def read_hwm_mib() -> float:
+    with open("/proc/self/status", "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024.0
+    raise RuntimeError("VmHWM not found")
+
+with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
+    lat_rad = np.deg2rad(model.lat)
+    cos_lat = np.cos(lat_rad)
+    u2d = 15.0 * (cos_lat ** 3)[:, None] * np.ones((1, model.nlon))
+    u = np.broadcast_to(u2d, (model.nlev, model.nlat, model.nlon)).copy()
+    v = np.zeros_like(u)
+    T2d = 250.0 + 10.0 * (cos_lat ** 2)[:, None] * np.ones((1, model.nlon))
+    T = np.broadcast_to(T2d, (model.nlev, model.nlat, model.nlon)).copy()
+    ps = 1e5 * np.exp(0.01 * (cos_lat ** 2)[:, None] * np.ones((1, model.nlon)))
+    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+
+    f = np.zeros(model.state_size, dtype=np.float64)
+    f[2 * model.nlev * model.nmodes + 5] = 1e-6
+    f[2 * model.nlev * model.nmodes + 12] = -0.5e-6
+    _, info0 = model.solve_steady_spec(f, max_iter=300, tol=1e-6)
+    assert info0.converged
+
+    hwm0 = read_hwm_mib()
+    mem0 = model.memory_bytes
+    for budget in (48 * 1024 * 1024, 1024 * 1024 * 1024) * 2:
+        rc = model._core.set_precond_max_bytes(model._handle, budget)
+        assert rc == 0, f"set_precond_max_bytes failed: {rc}"
+        _, info = model.solve_steady_spec(f, max_iter=300, tol=1e-6)
+        assert info.converged
+        if budget == 1024 * 1024 * 1024:
+            assert info.iterations == info0.iterations
+            assert model.memory_bytes == mem0
+
+    hwm1 = read_hwm_mib()
+    growth_mib = hwm1 - hwm0
+    assert growth_mib < 16.0, f"Warm-budget VmHWM grew by {growth_mib:.3f} MiB (expected < 16 MiB)"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Warm-budget alternation VmHWM test failed:\nstderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    )

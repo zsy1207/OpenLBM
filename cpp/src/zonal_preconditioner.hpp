@@ -46,33 +46,29 @@ public:
         const std::vector<double>& T0; // [K]
     };
 
-    struct RebuildPlan;
-    struct RebuildPlanDeleter {
-        void operator()(RebuildPlan* p) const noexcept;
+    struct CutoffChangePlan;
+    struct CutoffChangePlanDeleter {
+        void operator()(CutoffChangePlan* p) const noexcept;
     };
-    using RebuildPlanPtr = std::unique_ptr<RebuildPlan, RebuildPlanDeleter>;
+    using CutoffChangePlanPtr = std::unique_ptr<CutoffChangePlan, CutoffChangePlanDeleter>;
 
     ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec, const Config& cfg,
                         const BasicStateView& bs, const Couplings& op, int schur_cutoff);
 
     /**
-     * Phase 1 (fallible staging) of a two-phase rebuild: allocates BuildInput, BuildScratch,
-     * and any resized cutoff-dependent tables without mutating *this.
-     *
-     * Always computes double-precision zonal profiles and level intermediates so the rebuilt
-     * Schur and tail tables are bit-identical to a fresh ZonalPreconditioner at the same state
-     * and cutoff. When write_level_tables is false (budget-only cutoff change on the same basic
-     * state), skips overwriting C_gw_, vor_inv_, temp_inv_, and vor_to_temp_ in place.
+     * Phase 1 (fallible staging) of a cutoff-only budget switch for the same basic state:
+     * stages BuildInput, BuildScratch, and replacement cutoff tables (with uninitialized
+     * cutoff_mat_) without mutating *this or touching physical pages of the new cutoff_mat_.
      */
-    RebuildPlanPtr prepare_rebuild(const SpectralTransform& spec, const Config& cfg,
-                                   const BasicStateView& bs, const Couplings& op, int schur_cutoff,
-                                   bool write_level_tables) const;
+    CutoffChangePlanPtr prepare_cutoff_change(const SpectralTransform& spec, const Config& cfg,
+                                              const BasicStateView& bs, const Couplings& op,
+                                              int schur_cutoff) const;
 
     /**
-     * Phase 2 (no-throw, zero-allocation commit): swaps any resized tables from plan and
-     * overwrites persistent tables in place.
+     * Phase 2 (no-throw, zero-allocation): releases old cutoff_mat_, swaps in staged cutoff
+     * tables, and populates the new cutoff_mat_ in parallel while keeping level tables intact.
      */
-    void commit_rebuild(RebuildPlanPtr plan) noexcept;
+    void commit_cutoff_change(CutoffChangePlanPtr plan) noexcept;
 
     /** Heap memory of the tables for a given cutoff in 0..T. */
     static std::size_t table_bytes(const Grid& grid, int schur_cutoff) noexcept;
@@ -110,27 +106,42 @@ private:
     struct BuildInput;
     struct BuildScratch;
 
-    // Uninitialized heap buffer for large tables written in parallel by build_wavenumber().
-    // Avoids single-threaded zero-fill and enables OpenMP parallel first-touch.
+    // Uninitialized buffer for large tables written in parallel by build_wavenumber().
+    // Avoids single-threaded zero-fill, enables OpenMP parallel first-touch, and maps large
+    // allocations directly via anonymous mmap on POSIX so releasing them returns pages to the OS
+    // immediately rather than pinning holes in the glibc brk heap.
     struct UninitFloatBuffer {
         using value_type = float;
-        std::unique_ptr<float[]> ptr;
+        float* ptr = nullptr;
         std::size_t count = 0;
 
-        void allocate(std::size_t n) {
-            ptr.reset(n > 0 ? new float[n] : nullptr);
-            count = n;
+        UninitFloatBuffer() = default;
+        ~UninitFloatBuffer() { reset(); }
+        UninitFloatBuffer(const UninitFloatBuffer&) = delete;
+        UninitFloatBuffer& operator=(const UninitFloatBuffer&) = delete;
+        UninitFloatBuffer(UninitFloatBuffer&& other) noexcept : ptr(other.ptr), count(other.count) {
+            other.ptr = nullptr;
+            other.count = 0;
         }
-        void reset() noexcept {
-            ptr.reset();
-            count = 0;
+        UninitFloatBuffer& operator=(UninitFloatBuffer&& other) noexcept {
+            if (this != &other) {
+                reset();
+                ptr = other.ptr;
+                count = other.count;
+                other.ptr = nullptr;
+                other.count = 0;
+            }
+            return *this;
         }
+
+        void allocate(std::size_t n);
+        void reset() noexcept;
         void swap(UninitFloatBuffer& other) noexcept {
-            ptr.swap(other.ptr);
+            std::swap(ptr, other.ptr);
             std::swap(count, other.count);
         }
-        float* data() noexcept { return ptr.get(); }
-        const float* data() const noexcept { return ptr.get(); }
+        float* data() noexcept { return ptr; }
+        const float* data() const noexcept { return ptr; }
         float& operator[](std::size_t i) noexcept { return ptr[i]; }
         const float& operator[](std::size_t i) const noexcept { return ptr[i]; }
         std::size_t size() const noexcept { return count; }
@@ -143,6 +154,10 @@ private:
     static void layout_cutoff_mat_into(int T, int B, int n_schur, std::size_t schur_floats,
                                        std::vector<int>& tail_offset, std::vector<TailBlock>& tail,
                                        UninitFloatBuffer& cutoff_mat);
+    static void init_build_scratch(std::vector<BuildScratch>& scratch, int K, int B, int T,
+                                   int n_schur);
+    void run_build_loop(const BuildInput& in, SpectralTransform::TeamScratchLease& lease,
+                        std::vector<BuildScratch>& scratch, bool write_level_tables) noexcept;
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
                           bool write_level_tables) noexcept;
     void solve_vor_temp(int m, const float* vor_rhs, const float* temp_rhs, float* vor, float* temp,
@@ -163,8 +178,8 @@ private:
 
     // Equilibrated dense (div, pi) Schur complement per m and tail groups of chain (m, parity)
     // packed contiguously into a single cutoff-dependent buffer (Schur LU at [0, schur_total),
-    // tail blocks at [schur_total, total)) so budget transitions release all cutoff matrices in
-    // one allocation/deallocation without fragmenting the heap.
+    // tail blocks at [schur_total, total)) so budget transitions allocate and release all cutoff
+    // matrices in one block without fragmenting the heap.
     std::vector<std::size_t> schur_offset_; // per m, floats
     std::vector<std::size_t> scale_offset_; // per m, elements
     std::vector<float> schur_row_, schur_col_;

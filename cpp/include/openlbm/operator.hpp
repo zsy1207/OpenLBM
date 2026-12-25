@@ -34,7 +34,6 @@ struct KrylovWorkspaceAccess;
 class LinearOperator {
 public:
     OPENLBM_API LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
-    OPENLBM_API ~LinearOperator() noexcept;
 
     /**
      * Bind a basic state and precompute linear gravity-wave matrices and
@@ -226,7 +225,7 @@ private:
     };
     int blk_dim_ = 0; // nlev + 1
     mutable std::mutex btd_mutex_;
-    mutable std::shared_ptr<BtdTable> btd_table_;
+    mutable std::shared_ptr<const BtdTable> btd_table_;
 
     // Zonal-mean preconditioner for m >= 1 of non-resting basic states. Its dense (div, pi)
     // Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows (T42L20
@@ -234,7 +233,7 @@ private:
     // converges more slowly.
     // Null when even the tables without a dense block exceed the budget: the block-tridiagonal
     // tables above then cover every m.
-    std::unique_ptr<detail::ZonalPreconditioner> zonal_precond_;
+    std::shared_ptr<detail::ZonalPreconditioner> zonal_precond_;
 
     static constexpr int kApplyTile = 64;
     static constexpr std::size_t kMaxPooledScratches = 8;
@@ -412,26 +411,31 @@ private:
     mutable std::mutex imex_ws_mutex_;
     mutable std::vector<ImexWorkspace> imex_ws_pool_;
 
-    struct BtdBuildScratch {
-        std::vector<cdouble> Bmat;
-        std::vector<cdouble> tmp_col;
-        std::vector<cdouble> tmp_x;
-        std::vector<cdouble> Wmat;
-    };
     std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
     void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
     void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
-    void prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads, bool need_zonal,
-                                       std::size_t zonal_scratch_floats) const;
+    void prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
+                                       const detail::ZonalPreconditioner* zonal) const;
+    void prepare_precond_workspace_with_zonal(PrecondWorkspace& ws, int nthreads, bool need_zonal,
+                                              std::size_t zonal_scratch_floats) const;
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
-    void pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& dst) const noexcept;
+    void pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& out) const;
+    void pack_basic_state_into_existing(const BasicState& bs,
+                                        PaddedBasicStateCache& dst) const noexcept;
     ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
-    void compute_gw_matrix(const BasicState& bs, std::vector<double>& out) const;
-    void fill_coriolis_btd_tables(BtdTable& dst, int m_btd_max,
-                                  std::vector<BtdBuildScratch>& build_scratch) const noexcept;
+    void build_gw_matrices_for(const BasicState& bs, std::vector<double>& out_C_gw) const;
+    void build_coriolis_preconditioner_for(
+        const BasicState& bs, const PaddedBasicStateCache* bs_cache,
+        const std::vector<double>& C_gw, std::size_t precond_max_bytes,
+        std::shared_ptr<detail::ZonalPreconditioner>& out_zonal_precond,
+        std::shared_ptr<const BtdTable>& out_btd,
+        std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const;
+    std::shared_ptr<const BtdTable>
+    build_btd_table_for(const BasicState& bs, const std::vector<double>& C_gw,
+                        const detail::ZonalPreconditioner* zonal_precond) const;
     std::shared_ptr<const BtdTable> ensure_btd_table() const;
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;

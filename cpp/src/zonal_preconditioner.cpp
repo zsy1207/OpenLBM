@@ -2,7 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <optional>
+#include <limits>
+#include <new>
 #include <type_traits>
 
 #include "damping_floor.hpp"
@@ -12,6 +13,13 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 #endif
 
 namespace openlbm::detail {
@@ -24,6 +32,13 @@ inline std::size_t usz(int v) noexcept {
 
 // Limit for the dense double-precision work matrices of all build threads together.
 constexpr std::size_t kMaxBuildScratchBytes = std::size_t{256} << 20;
+
+#if defined(__unix__) || defined(__APPLE__)
+// Large float tables (>= 1 MiB) are mapped directly via anonymous mmap so releasing them
+// returns physical pages to the OS immediately rather than pinning holes in the glibc brk heap
+// once glibc raises its dynamic mmap_threshold.
+constexpr std::size_t kMmapThresholdBytes = std::size_t{1} << 20;
+#endif
 
 // out[i] += c[0..count) . x[q * stride + i], four sources per sweep, zero groups skipped.
 template <typename R>
@@ -57,6 +72,50 @@ inline int tail_start(int m, int n_schur) noexcept {
 
 } // namespace
 
+void ZonalPreconditioner::UninitFloatBuffer::allocate(std::size_t n) {
+    if (n == 0) {
+        reset();
+        return;
+    }
+    if (n > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+        throw std::bad_alloc();
+    }
+    const std::size_t bytes = n * sizeof(float);
+    float* next = nullptr;
+#if defined(__unix__) || defined(__APPLE__)
+    if (bytes >= kMmapThresholdBytes) {
+        void* p =
+            ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        next = static_cast<float*>(p);
+    } else
+#endif
+    {
+        next = new float[n];
+    }
+    reset();
+    ptr = next;
+    count = n;
+}
+
+void ZonalPreconditioner::UninitFloatBuffer::reset() noexcept {
+    if (ptr != nullptr) {
+#if defined(__unix__) || defined(__APPLE__)
+        const std::size_t bytes = count * sizeof(float);
+        if (bytes >= kMmapThresholdBytes) {
+            ::munmap(ptr, bytes);
+        } else
+#endif
+        {
+            delete[] ptr;
+        }
+        ptr = nullptr;
+        count = 0;
+    }
+}
+
 struct ZonalPreconditioner::BuildInput {
     const SpectralTransform& spec;
     const Config& cfg;
@@ -78,78 +137,6 @@ struct ZonalPreconditioner::BuildScratch {
     std::vector<double> blk_diag, blk_upper, blk_lower, blk_prev_lower, blk_seam, blk_tmp;
     std::vector<int> perm;
 };
-
-struct ZonalPreconditioner::RebuildPlan {
-    int new_cutoff = 0;
-    bool write_level_tables = true;
-    bool resize_cutoff_tables = false;
-    int nthreads = 1;
-    BuildInput in;
-    std::optional<SpectralTransform::TeamScratchLease> lease;
-    std::vector<BuildScratch> scratch;
-
-    // Staged replacement buffers when new_cutoff != n_schur_
-    std::vector<std::size_t> schur_offset;
-    std::vector<std::size_t> scale_offset;
-    std::vector<float> schur_row;
-    std::vector<float> schur_col;
-    std::vector<int> schur_perm;
-    std::vector<int> tail_offset;
-    std::vector<TailBlock> tail;
-    UninitFloatBuffer cutoff_mat;
-
-    RebuildPlan(const SpectralTransform& spec, const Config& cfg, const BasicStateView& bs,
-                const Couplings& op, int cutoff_in, bool write_levels, bool resize_tables)
-        : new_cutoff(cutoff_in), write_level_tables(write_levels),
-          resize_cutoff_tables(resize_tables), in{spec, cfg, bs, op, {}, {}, {}, {}} {}
-};
-
-void ZonalPreconditioner::RebuildPlanDeleter::operator()(RebuildPlan* p) const noexcept {
-    delete p;
-}
-
-namespace {
-
-int choose_build_threads(int T, int B, int n_schur, int requested_threads) noexcept {
-    const std::size_t dim_max = usz(B) * usz(n_schur);
-    const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
-    const std::size_t max_workers = std::max<std::size_t>(
-        1, kMaxBuildScratchBytes / std::max<std::size_t>(1, dense_max * sizeof(double)));
-    return static_cast<int>(std::min<std::size_t>(
-        max_workers, usz(SpectralTransform::active_team_size(T, requested_threads))));
-}
-
-template <typename ScratchVec>
-void size_build_scratch(int T, int K, int B, int n_schur, ScratchVec& scratch) {
-    const std::size_t dim_max = usz(B) * usz(n_schur);
-    const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
-    const std::size_t ld = usz(split_ld(T));
-    const std::size_t level_mat = 2 * ld * usz(T);
-    const std::size_t blk = split_size(2 * B, 2 * B);
-    for (auto& sc : scratch) {
-        sc.proj_omega.resize(usz(T) * usz(T));
-        sc.proj_beta.resize(usz(T) * usz(T));
-        sc.proj_dTdy.resize(usz(T) * usz(T));
-        sc.lu.resize(level_mat);
-        sc.inv_v.resize(level_mat);
-        sc.coupled.resize(level_mat);
-        sc.inv_T.resize(usz(K) * level_mat);
-        sc.baroc.resize(usz(K) * level_mat);
-        sc.div_entry.resize(usz(K) * level_mat);
-        sc.work.resize(std::max(4 * ld, 4 * usz(split_ld(2 * B))));
-        sc.coef.resize(usz(K) * usz(K));
-        sc.perm.resize(usz(std::max(T, 2 * B)));
-        sc.dense.reserve(dense_max);
-        sc.row_scale.reserve(dim_max);
-        sc.col_scale.reserve(dim_max);
-        for (auto* v : {&sc.blk_diag, &sc.blk_upper, &sc.blk_lower, &sc.blk_prev_lower,
-                        &sc.blk_seam, &sc.blk_tmp}) {
-            v->resize(blk);
-        }
-    }
-}
-
-} // namespace
 
 // Calls visit(m, parity, block, floats) for every tail group in storage order; the offsets of
 // block are relative to its own first float.
@@ -210,6 +197,71 @@ int ZonalPreconditioner::cutoff_for_budget(const Grid& grid, int max_cutoff,
     return cutoff;
 }
 
+struct ZonalPreconditioner::CutoffChangePlan {
+    int n_schur = 0;
+    BuildInput in;
+    std::vector<std::size_t> schur_offset;
+    std::vector<std::size_t> scale_offset;
+    std::vector<float> schur_row, schur_col;
+    std::vector<int> schur_perm;
+    std::vector<int> tail_offset;
+    std::vector<TailBlock> tail;
+    UninitFloatBuffer cutoff_mat;
+    std::unique_ptr<SpectralTransform::TeamScratchLease> lease;
+    std::vector<BuildScratch> scratch;
+
+    CutoffChangePlan(int n_schur_in, const SpectralTransform& spec, const Config& cfg,
+                     const BasicStateView& bs, const Couplings& op)
+        : n_schur(n_schur_in), in{spec, cfg, bs, op, {}, {}, {}, {}} {}
+};
+
+void ZonalPreconditioner::CutoffChangePlanDeleter::operator()(CutoffChangePlan* p) const noexcept {
+    delete p;
+}
+
+namespace {
+
+int choose_build_threads(int B, int T, int n_schur, int cfg_num_threads) noexcept {
+    const std::size_t dim_max = usz(B) * usz(n_schur);
+    const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
+    const std::size_t max_workers = std::max<std::size_t>(
+        1, kMaxBuildScratchBytes / std::max<std::size_t>(1, dense_max * sizeof(double)));
+    return static_cast<int>(std::min<std::size_t>(
+        max_workers, usz(SpectralTransform::active_team_size(T, cfg_num_threads))));
+}
+
+} // namespace
+
+void ZonalPreconditioner::init_build_scratch(std::vector<BuildScratch>& scratch, int K, int B,
+                                             int T, int n_schur) {
+    const std::size_t dim_max = usz(B) * usz(n_schur);
+    const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
+    const std::size_t ld = usz(split_ld(T));
+    const std::size_t level_mat = 2 * ld * usz(T);
+    const std::size_t blk = split_size(2 * B, 2 * B);
+    for (auto& sc : scratch) {
+        sc.proj_omega.resize(usz(T) * usz(T));
+        sc.proj_beta.resize(usz(T) * usz(T));
+        sc.proj_dTdy.resize(usz(T) * usz(T));
+        sc.lu.resize(level_mat);
+        sc.inv_v.resize(level_mat);
+        sc.coupled.resize(level_mat);
+        sc.inv_T.resize(usz(K) * level_mat);
+        sc.baroc.resize(usz(K) * level_mat);
+        sc.div_entry.resize(usz(K) * level_mat);
+        sc.work.resize(std::max(4 * ld, 4 * usz(split_ld(2 * B))));
+        sc.coef.resize(usz(K) * usz(K));
+        sc.perm.resize(usz(std::max(T, 2 * B)));
+        sc.dense.reserve(dense_max);
+        sc.row_scale.resize(dim_max);
+        sc.col_scale.resize(dim_max);
+        for (auto* v : {&sc.blk_diag, &sc.blk_upper, &sc.blk_lower, &sc.blk_prev_lower,
+                        &sc.blk_seam, &sc.blk_tmp}) {
+            v->resize(blk);
+        }
+    }
+}
+
 ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec,
                                          const Config& cfg, const BasicStateView& bs,
                                          const Couplings& op, int schur_cutoff)
@@ -250,14 +302,65 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
     layout_cutoff_mat_into(T_, B_, n_schur_, schur_offset_[usz(T_ + 1)], tail_offset_, tail_,
                            cutoff_mat_);
 
-    // Every buffer is sized here: an exception must not leave the parallel region below. Each
-    // worker needs one dense double-precision block of the largest m, so large grids use fewer
-    // workers.
-    const int nthreads = choose_build_threads(T_, B_, n_schur_, cfg.num_threads);
+    const int nthreads = choose_build_threads(B_, T_, n_schur_, cfg.num_threads);
     SpectralTransform::TeamScratchLease lease(spec, nthreads);
     std::vector<BuildScratch> scratch(usz(nthreads));
-    size_build_scratch(T_, K_, B_, n_schur_, scratch);
+    init_build_scratch(scratch, K_, B_, T_, n_schur_);
+    run_build_loop(in, lease, scratch, /*write_level_tables=*/true);
+}
 
+ZonalPreconditioner::CutoffChangePlanPtr
+ZonalPreconditioner::prepare_cutoff_change(const SpectralTransform& spec, const Config& cfg,
+                                           const BasicStateView& bs, const Couplings& op,
+                                           int schur_cutoff) const {
+    const int clamped = std::clamp(schur_cutoff, 0, T_);
+    CutoffChangePlanPtr plan(new CutoffChangePlan(clamped, spec, cfg, bs, op));
+    // Compute zonal profiles before acquiring plan->lease so spec does not allocate a second
+    // team of worker scratches.
+    build_zonal_profiles(spec, plan->in);
+
+    plan->schur_offset.assign(usz(T_ + 2), 0);
+    plan->scale_offset.assign(usz(T_ + 2), 0);
+    for (int m = 1; m <= T_; ++m) {
+        const int dim = (m <= clamped) ? B_ * (clamped - m + 1) : 0;
+        plan->schur_offset[usz(m + 1)] = plan->schur_offset[usz(m)] + split_size(dim, dim);
+        plan->scale_offset[usz(m + 1)] = plan->scale_offset[usz(m)] + usz(dim);
+    }
+    plan->schur_row.assign(plan->scale_offset[usz(T_ + 1)], 1.0f);
+    plan->schur_col.assign(plan->scale_offset[usz(T_ + 1)], 1.0f);
+    plan->schur_perm.assign(plan->scale_offset[usz(T_ + 1)], 0);
+    layout_cutoff_mat_into(T_, B_, clamped, plan->schur_offset[usz(T_ + 1)], plan->tail_offset,
+                           plan->tail, plan->cutoff_mat);
+
+    const int nthreads = choose_build_threads(B_, T_, clamped, cfg.num_threads);
+    plan->lease = std::make_unique<SpectralTransform::TeamScratchLease>(spec, nthreads);
+    plan->scratch.resize(usz(nthreads));
+    // Every buffer is sized here so commit_cutoff_change() is strictly noexcept / zero-allocation.
+    init_build_scratch(plan->scratch, K_, B_, T_, clamped);
+    return plan;
+}
+
+void ZonalPreconditioner::commit_cutoff_change(CutoffChangePlanPtr plan) noexcept {
+    // Release old cutoff_mat_ before run_build_loop() faults physical pages into the new
+    // UninitFloatBuffer so old and new cutoff tables never coexist in RSS.
+    cutoff_mat_.reset();
+    n_schur_ = plan->n_schur;
+    schur_offset_.swap(plan->schur_offset);
+    scale_offset_.swap(plan->scale_offset);
+    schur_row_.swap(plan->schur_row);
+    schur_col_.swap(plan->schur_col);
+    schur_perm_.swap(plan->schur_perm);
+    tail_offset_.swap(plan->tail_offset);
+    tail_.swap(plan->tail);
+    cutoff_mat_.swap(plan->cutoff_mat);
+    run_build_loop(plan->in, *plan->lease, plan->scratch, /*write_level_tables=*/false);
+}
+
+void ZonalPreconditioner::run_build_loop(const BuildInput& in,
+                                         SpectralTransform::TeamScratchLease& lease,
+                                         std::vector<BuildScratch>& scratch,
+                                         bool write_level_tables) noexcept {
+    const int nthreads = static_cast<int>(scratch.size());
 // Dense factorizations dominate and shrink quickly with m, so large m-blocks go first.
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
@@ -270,89 +373,7 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
 #endif
 #pragma omp for schedule(dynamic, 1)
         for (int m = 1; m <= T_; ++m) {
-            build_wavenumber(m, in, scratch[usz(tid)], /*write_level_tables=*/true);
-        }
-    }
-}
-
-ZonalPreconditioner::RebuildPlanPtr
-ZonalPreconditioner::prepare_rebuild(const SpectralTransform& spec, const Config& cfg,
-                                     const BasicStateView& bs, const Couplings& op,
-                                     int schur_cutoff, bool write_level_tables) const {
-    const int new_cutoff = std::clamp(schur_cutoff, 0, T_);
-    const bool resize_tables = (new_cutoff != n_schur_);
-    RebuildPlanPtr plan(
-        new RebuildPlan(spec, cfg, bs, op, new_cutoff, write_level_tables, resize_tables));
-
-    // Populate zonal profiles first so any temporary SpectralTransform::TeamScratchLease inside
-    // build_zonal_profiles is released before leasing the build_wavenumber team scratch.
-    build_zonal_profiles(spec, plan->in);
-
-    if (resize_tables) {
-        plan->schur_offset.assign(usz(T_ + 2), 0);
-        plan->scale_offset.assign(usz(T_ + 2), 0);
-        for (int m = 1; m <= T_; ++m) {
-            const int dim = (m <= new_cutoff) ? B_ * (new_cutoff - m + 1) : 0;
-            plan->schur_offset[usz(m + 1)] = plan->schur_offset[usz(m)] + split_size(dim, dim);
-            plan->scale_offset[usz(m + 1)] = plan->scale_offset[usz(m)] + usz(dim);
-        }
-        plan->schur_row.assign(plan->scale_offset[usz(T_ + 1)], 1.0f);
-        plan->schur_col.assign(plan->scale_offset[usz(T_ + 1)], 1.0f);
-        plan->schur_perm.assign(plan->scale_offset[usz(T_ + 1)], 0);
-        layout_cutoff_mat_into(T_, B_, new_cutoff, plan->schur_offset[usz(T_ + 1)],
-                               plan->tail_offset, plan->tail, plan->cutoff_mat);
-    }
-
-    plan->nthreads = choose_build_threads(T_, B_, new_cutoff, cfg.num_threads);
-    plan->lease.emplace(spec, plan->nthreads);
-    plan->scratch.resize(usz(plan->nthreads));
-    size_build_scratch(T_, K_, B_, new_cutoff, plan->scratch);
-    return plan;
-}
-
-void ZonalPreconditioner::commit_rebuild(RebuildPlanPtr plan) noexcept {
-    if (!plan) return;
-    if (plan->resize_cutoff_tables) {
-        n_schur_ = plan->new_cutoff;
-        schur_offset_.swap(plan->schur_offset);
-        scale_offset_.swap(plan->scale_offset);
-        schur_row_.swap(plan->schur_row);
-        schur_col_.swap(plan->schur_col);
-        schur_perm_.swap(plan->schur_perm);
-        tail_offset_.swap(plan->tail_offset);
-        tail_.swap(plan->tail);
-        cutoff_mat_.swap(plan->cutoff_mat);
-
-        // Release replaced buffers before entering the compute loop.
-        std::vector<float>().swap(plan->schur_row);
-        std::vector<float>().swap(plan->schur_col);
-        std::vector<int>().swap(plan->schur_perm);
-        std::vector<TailBlock>().swap(plan->tail);
-        plan->cutoff_mat.reset();
-    }
-    if (plan->write_level_tables) {
-        const std::size_t n = C_gw_.size();
-        for (std::size_t i = 0; i < n; ++i) {
-            C_gw_[i] = static_cast<float>(plan->in.op.C_gw[i]);
-        }
-    }
-
-    const int nthreads = plan->nthreads;
-    const bool write_level_tables = plan->write_level_tables;
-    const SpectralTransform::TeamScratchLease& lease = *plan->lease;
-
-#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
-    {
-        SpectralTransform::ScopedWorkerScratch worker_scratch(lease);
-        const ScopedFlushDenormals flush_denormals;
-#ifdef _OPENMP
-        const int tid = (nthreads > 1) ? omp_get_thread_num() : 0;
-#else
-        const int tid = 0;
-#endif
-#pragma omp for schedule(dynamic, 1)
-        for (int m = 1; m <= T_; ++m) {
-            build_wavenumber(m, plan->in, plan->scratch[usz(tid)], write_level_tables);
+            build_wavenumber(m, in, scratch[usz(tid)], write_level_tables);
         }
     }
 }
@@ -362,7 +383,6 @@ void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec,
     const int nlat = grid_.nlat;
     const int nlon = grid_.nlon;
     const std::size_t n2d = usz(nlat) * usz(nlon);
-    const std::size_t stride = in.bs.level_stride;
     const std::size_t nm = usz(grid_.nmodes);
     in.omega_z.assign(usz(K_) * usz(nlat), 0.0);
     in.beta_eff.assign(usz(K_) * usz(nlat), 0.0);
@@ -387,6 +407,7 @@ void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec,
         double* deta_dy = deta_all.data() + tid * n2d;
         double* dT_dy = dT_all.data() + tid * n2d;
 
+        const std::size_t stride = in.bs.level_stride;
 #pragma omp for schedule(static)
         for (int k = 0; k < K_; ++k) {
             const double* uk = in.bs.u + usz(k) * stride;
@@ -472,14 +493,12 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
     for (int k = 0; k < K; ++k) {
         const std::size_t lat_off = usz(k) * usz(grid_.nlat);
         in.spec.zonal_projection_matrix(m, in.omega_z.data() + lat_off, sc.proj_omega.data());
+        in.spec.zonal_projection_matrix(m, in.beta_eff.data() + lat_off, sc.proj_beta.data());
+        in.spec.zonal_projection_matrix(m, in.dTdy_eff.data() + lat_off, sc.proj_dTdy.data());
 
         const std::size_t level = level_offset_[usz(m)] + usz(k) * ld * N;
         double* inv_v = sc.inv_v.data();
         double* inv_T = sc.inv_T.data() + usz(k) * mat;
-        float* vor_to_temp = vor_to_temp_.data() + level;
-
-        in.spec.zonal_projection_matrix(m, in.beta_eff.data() + lat_off, sc.proj_beta.data());
-        in.spec.zonal_projection_matrix(m, in.dTdy_eff.data() + lat_off, sc.proj_dTdy.data());
 
         const auto invert = [&](double rate, bool vorticity, double* inv, float* store) {
             std::fill_n(sc.lu.data(), mat, 0.0);
@@ -501,11 +520,12 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
             }
         };
         invert(in.cfg.rayleigh_vor[usz(k)], true, inv_v,
-               write_level_tables ? (vor_inv_.data() + 2 * level) : nullptr);
+               write_level_tables ? vor_inv_.data() + 2 * level : nullptr);
         invert(in.cfg.newtonian_T[usz(k)], false, inv_T,
-               write_level_tables ? (temp_inv_.data() + 2 * level) : nullptr);
+               write_level_tables ? temp_inv_.data() + 2 * level : nullptr);
 
         if (write_level_tables) {
+            float* vor_to_temp = vor_to_temp_.data() + level;
             for (std::size_t j = 0; j < N; ++j) {
                 for (std::size_t i = 0; i < N; ++i) {
                     vor_to_temp[j * ld + i] =
@@ -747,8 +767,8 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
 
     // Row then column equilibration: div [s^-2] and pi [s^-1] rows differ by many orders of
     // magnitude, which would otherwise mislead pivoting and waste single precision.
-    sc.row_scale.assign(usz(dim), 0.0);
-    sc.col_scale.assign(usz(dim), 0.0);
+    std::fill_n(sc.row_scale.data(), usz(dim), 0.0);
+    std::fill_n(sc.col_scale.data(), usz(dim), 0.0);
     for (std::size_t j = 0; j < usz(dim); ++j) {
         const double* re = sc.dense.data() + 2 * j * lds;
         const double* im = re + lds;

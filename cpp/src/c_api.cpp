@@ -750,7 +750,7 @@ void commit_prepared_basic_state(OpenLBMHandle* h,
         return;
     }
 
-    // Rebind existing LinearOperator in place; strong exception safety guarantees
+    // Rebind existing LinearOperator transactionally; strong exception safety guarantees
     // h->op and h->bs remain intact on failure.
     h->op->set_basic_state(*candidate_bs);
     if (!candidate_bs->is_rest) {
