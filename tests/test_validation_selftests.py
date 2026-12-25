@@ -16,6 +16,7 @@ SINGLE_THREAD_ENV = {
     "MKL_NUM_THREADS": "1",
     "VECLIB_MAXIMUM_THREADS": "1",
     "NUMEXPR_NUM_THREADS": "1",
+    "PYTHONUTF8": "1",
 }
 
 VALIDATION_SELFTESTS = [
@@ -52,6 +53,7 @@ def test_validation_selftest(script_relpath: str, extra_args: tuple[str, ...]) -
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
+        encoding="utf-8",
         text=True,
         check=False,
         timeout=90,
