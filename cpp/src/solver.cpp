@@ -1062,14 +1062,24 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
-    std::vector<double> x(N, 0.0);
+    std::vector<double> x;
     if (x0_spec) {
-        std::copy(x0_spec, x0_spec + N, x.begin());
+        x.assign(x0_spec, x0_spec + N);
+    } else {
+        x.resize(N, 0.0);
+    }
+
+    // The first stage tendency can also hold the trailing residual. Zero-step
+    // calls without diagnostics need no stage buffers.
+    std::vector<double> Lx;
+    if (nsteps > 0 || info) {
+        Lx.resize(N);
     }
 
     int matvecs = 0;
-    if (scheme == OPENLBM_SCHEME_RK4) {
-        std::vector<double> k1(N), k2(N), k3(N), k4(N), tmp(N);
+    if (nsteps > 0 && scheme == OPENLBM_SCHEME_RK4) {
+        auto& k1 = Lx;
+        std::vector<double> k2(N), k3(N), k4(N), tmp(N);
         for (int step = 0; step < nsteps; ++step) {
             op.apply(x.data(), k1.data());
             if (f_spec) axpy(1.0, f_spec, k1.data(), N);
@@ -1095,14 +1105,14 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
             }
             matvecs += 4;
         }
-    } else {
+    } else if (nsteps > 0) {
         // IMEX Crank-Nicolson (predictor-corrector):
         // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection).
         // Track half_dt_L0 = 0.5*dt*L0(x) directly from (I - 0.5*dt*L0) x_sol = rhs
         // as x_sol - rhs to avoid dividing by half_dt (and amplifying cancellation at small dt).
         const double half_dt = 0.5 * dt;
-        std::vector<double> Lx(N), half_dt_L0(N, 0.0), rhs(N), x_pred(N), Lx_pred(N);
-        if (nsteps > 0 && x0_spec) {
+        std::vector<double> half_dt_L0(N, 0.0), rhs(N), x_pred(N);
+        if (x0_spec) {
             op.apply_linear_gw(x.data(), half_dt_L0.data());
             for (std::size_t i = 0; i < N; ++i) {
                 half_dt_L0[i] *= half_dt;
@@ -1129,12 +1139,13 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
             // 0.5*dt*L0(x)
             //                                    = x + 0.5*dt*(L(x) + L(x_pred)) + dt*f -
             //                                    0.5*dt*L0(x_pred)
-            op.apply(x_pred.data(), Lx_pred.data());
+            // The predictor RHS has been consumed; reuse it for L(x_pred).
+            op.apply(x_pred.data(), rhs.data());
             ++matvecs;
 
             for (std::size_t i = 0; i < N; ++i) {
                 const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + half_dt * (Lx[i] + Lx_pred[i]) + dt * fi - half_dt_L0[i];
+                rhs[i] = x[i] + half_dt * (Lx[i] + rhs[i]) + dt * fi - half_dt_L0[i];
             }
             op.solve_imex_step(half_dt, rhs.data(), x.data());
 
@@ -1156,7 +1167,6 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
     double abs_res = 0.0;
     double rel_res = 0.0;
     if (info) {
-        std::vector<double> Lx(N);
         op.apply(x.data(), Lx.data());
         ++matvecs;
         if (f_spec) {
