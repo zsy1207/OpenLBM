@@ -207,15 +207,15 @@ def _validate_selected_field_shape(
     dims: Sequence[str] | None = None,
     time_dims: Collection[str] | None = None,
 ) -> None:
-    """Validate that a selected field is 2D or 3D, with an actionable 4D time error."""
-    if len(shape) in (2, 3):
-        return
-    if len(shape) == 4 and dims and _is_time_dim(dims[0], time_dims) and shape[0] > 1:
+    """Validate that a selected field is 2D or 3D, rejecting multi-timestep leading dims."""
+    if len(shape) in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and shape[0] > 1:
         raise ValueError(
             f"Field '{field_name}' has a multi-timestep leading time dimension "
             f"'{dims[0]}' of length {shape[0]} (shape {shape}); "
             f"select a single timestep (e.g. ds.isel({dims[0]}=0)) before loading."
         )
+    if len(shape) in (2, 3):
+        return
     raise ValueError(f"Field '{field_name}' must be 2D or 3D, got shape {shape}")
 
 
@@ -1913,7 +1913,6 @@ class DryLBM:
             selected_keys=selected_source_keys,
             attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
-        _validate_io_field_axes(data, selected_source_keys)
 
         selected: dict[str, np.ndarray] = {}
         source_key_by_target: dict[str, str] = {}
@@ -1933,6 +1932,8 @@ class DryLBM:
                 source_key_by_target[target_name] = key
                 if selected_var_vtypes is not None and key in var_vtypes:
                     selected_var_vtypes[target_name] = var_vtypes[key]
+
+        _validate_io_field_axes(data, selected_source_keys)
 
         sigma = _resolve_selected_sigma(
             sigma,
@@ -2505,7 +2506,6 @@ class DryLBM:
             selected_keys=selected_source_keys,
             attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
-        _validate_io_field_axes(data, selected_source_keys)
         selected: dict[str, np.ndarray] = {}
         source_key_by_target: dict[str, str] = {}
         selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
@@ -2524,6 +2524,8 @@ class DryLBM:
                 source_key_by_target[target_name] = key
                 if selected_var_vtypes is not None and key in var_vtypes:
                     selected_var_vtypes[target_name] = var_vtypes[key]
+
+        _validate_io_field_axes(data, selected_source_keys)
 
         sigma = _resolve_selected_sigma(
             data.get("sigma"),

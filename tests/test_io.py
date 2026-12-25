@@ -1758,7 +1758,7 @@ def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
             assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0, abs=1e-3)
 
 
-def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
+def test_to_xarray_omits_none_coords_and_preserves_cf_attrs(tmp_io_dir: Path) -> None:
     """Verify to_xarray enforces 3D sigma, populates default 2D coords, and preserves var_attrs/attrs."""
     fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=6, nlon=12)
 
@@ -1766,13 +1766,18 @@ def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
     with pytest.raises(ValueError, match="3D fields need their sigma levels"):
         to_xarray(fields)
 
-    # 2D fields without lat/lon receive default Gaussian lat and uniform lon coordinates
+    # 2D fields without lat/lon receive the same default Gaussian lat and uniform lon as write_netcdf
     ds_2d_default = to_xarray({"ps": fields["ps"]})
+    nc_2d_default = tmp_io_dir / "to_xarray_default_2d.nc"
+    write_netcdf(nc_2d_default, {"ps": fields["ps"]})
+    nc_2d_data = read_netcdf(nc_2d_default)
     assert "sigma" not in ds_2d_default.coords
     assert "lat" in ds_2d_default.coords
     assert "lon" in ds_2d_default.coords
     mu, _ = np.polynomial.legendre.leggauss(6)
-    np.testing.assert_allclose(ds_2d_default.coords["lat"].values, np.rad2deg(np.arcsin(mu))[::-1])
+    expected_lat_sn = np.rad2deg(np.arcsin(mu))
+    np.testing.assert_allclose(ds_2d_default.coords["lat"].values, nc_2d_data["lat"])
+    np.testing.assert_allclose(np.sort(ds_2d_default.coords["lat"].values), expected_lat_sn)
     np.testing.assert_allclose(
         ds_2d_default.coords["lon"].values, np.linspace(0.0, 360.0 * (1.0 - 1.0 / 12), 12)
     )

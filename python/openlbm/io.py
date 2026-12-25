@@ -1138,7 +1138,7 @@ _PRESSURE_UNITS = frozenset(
 
 def _detect_cf_vertical_coord_type(coord_attrs: Mapping[str, Any] | None) -> str | None:
     """Return a non-sigma vertical coordinate type from CF attributes, or ``None``."""
-    if not coord_attrs:
+    if not coord_attrs or _is_time_coord_attrs(coord_attrs):
         return None
     raw_std = _decode_str_attr(coord_attrs.get("standard_name"))
     raw_units = _decode_str_attr(coord_attrs.get("units"))

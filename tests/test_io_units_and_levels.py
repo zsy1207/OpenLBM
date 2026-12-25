@@ -978,3 +978,226 @@ def test_from_xarray_4d_time_error_is_lazy(model: DryLBM) -> None:
         match=r"multi-timestep leading time dimension 'valid_time' of length 3.*isel\(valid_time=0\)",
     ):
         DryLBM.from_xarray(_LazyDataset(), truncation=5)
+
+
+@pytest.mark.parametrize(
+    ("time_dim", "time_attrs", "with_coord"),
+    [
+        ("valid_time", {}, False),
+        ("time", {}, False),
+        ("valid_time", {}, True),
+        ("t", {"axis": "T"}, True),
+        ("forecast_time", {"standard_name": "time"}, True),
+    ],
+)
+def test_multi_timestep_3d_leading_time_rejected_netcdf_and_xarray(
+    tmp_path: Path,
+    model: DryLBM,
+    state: dict[str, np.ndarray],
+    time_dim: str,
+    time_attrs: dict[str, str],
+    with_coord: bool,
+) -> None:
+    """A known multi-timestep leading dim on a rank-3 field is rejected before accepting 3D shapes."""
+    import netCDF4
+
+    xr = pytest.importorskip("xarray")
+
+    u3d = np.stack(
+        [
+            np.ones((model.nlat, model.nlon), dtype=np.float64),
+            np.full((model.nlat, model.nlon), 2.0, dtype=np.float64),
+        ],
+        axis=0,
+    )
+    ps3d = np.stack([state["ps"], state["ps"] + 10.0], axis=0)
+    q3d = np.stack(
+        [
+            np.full((model.nlat, model.nlon), 1e-6, dtype=np.float64),
+            np.full((model.nlat, model.nlon), 2e-6, dtype=np.float64),
+        ],
+        axis=0,
+    )
+    fps3d = np.stack(
+        [
+            np.full((model.nlat, model.nlon), 1e-3, dtype=np.float64),
+            np.full((model.nlat, model.nlon), 2e-3, dtype=np.float64),
+        ],
+        axis=0,
+    )
+    expected_re = (
+        rf"multi-timestep leading time dimension '{time_dim}' of length 2.*isel\({time_dim}=0\)"
+    )
+
+    def _write_rank3_nc(path: Path, var_name: str, arr: np.ndarray, units: str) -> None:
+        with netCDF4.Dataset(str(path), "w", format="NETCDF4") as ds:
+            ds.createDimension(time_dim, 2)
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            if with_coord:
+                vt = ds.createVariable(time_dim, "f8", (time_dim,))
+                for k, v in time_attrs.items():
+                    setattr(vt, k, v)
+                vt[:] = [0.0, 1.0]
+            ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+            v = ds.createVariable(var_name, "f8", (time_dim, "lat", "lon"))
+            v.units = units
+            v[:] = arr
+
+    def _make_rank3_xr(var_name: str, arr: np.ndarray, units: str):
+        coords: dict[str, object] = {
+            "lat": ("lat", model.lat),
+            "lon": ("lon", model.lon),
+        }
+        if with_coord:
+            coords[time_dim] = (time_dim, np.array([0.0, 1.0]), dict(time_attrs))
+        return xr.Dataset(
+            data_vars={var_name: ((time_dim, "lat", "lon"), arr, {"units": units})},
+            coords=coords,
+        )
+
+    # Basic state: wind u(time_dim, lat, lon) and surface pressure ps(time_dim, lat, lon)
+    for var_name, arr, units in (("u", u3d, "m s-1"), ("ps", ps3d, "Pa")):
+        nc_bs = tmp_path / f"multi3d_bs_{var_name}_{time_dim}_{with_coord}.nc"
+        _write_rank3_nc(nc_bs, var_name, arr, units)
+        with pytest.raises(ValueError, match=expected_re):
+            DryLBM.from_netcdf(nc_bs, truncation=5)
+
+        ds_bs = _make_rank3_xr(var_name, arr, units)
+        with pytest.raises(ValueError, match=expected_re):
+            DryLBM.from_xarray(ds_bs, truncation=5)
+
+    # Forcing: forcing_T(time_dim, lat, lon) and forcing_ps(time_dim, lat, lon)
+    for var_name, arr, units in (("forcing_T", q3d, "K s-1"), ("forcing_ps", fps3d, "Pa s-1")):
+        nc_f = tmp_path / f"multi3d_f_{var_name}_{time_dim}_{with_coord}.nc"
+        _write_rank3_nc(nc_f, var_name, arr, units)
+        with pytest.raises(ValueError, match=expected_re):
+            model.read_forcing(nc_f)
+
+        ds_f = _make_rank3_xr(var_name, arr, units)
+        with pytest.raises(ValueError, match=expected_re):
+            model.read_forcing_xarray(ds_f)
+
+
+def test_from_xarray_3d_time_error_is_lazy(model: DryLBM) -> None:
+    """DryLBM.from_xarray rejects multi-timestep rank-3 (valid_time, lat, lon) lazily."""
+
+    class _ExplodingArray:
+        def __init__(self, shape: tuple[int, ...], dims: tuple[str, ...], attrs: dict[str, str]):
+            self.shape = shape
+            self.dims = dims
+            self.attrs = attrs
+
+        @property
+        def values(self) -> np.ndarray:
+            raise AssertionError("Lazy DataArray.values should not be accessed")
+
+    class _LazyDataset:
+        def __init__(self) -> None:
+            self.coords = {
+                "lat": _ExplodingArray((model.nlat,), ("lat",), {}),
+                "lon": _ExplodingArray((model.nlon,), ("lon",), {}),
+            }
+            self.data_vars = {
+                "u": _ExplodingArray(
+                    (2, model.nlat, model.nlon),
+                    ("valid_time", "lat", "lon"),
+                    {"units": "m s-1"},
+                )
+            }
+            self.attrs: dict[str, object] = {}
+
+    with pytest.raises(
+        ValueError,
+        match=r"multi-timestep leading time dimension 'valid_time' of length 2.*isel\(valid_time=0\)",
+    ):
+        DryLBM.from_xarray(_LazyDataset(), truncation=5)
+
+
+def test_singleton_valid_time_without_coord_retained_netcdf_and_xarray(
+    tmp_path: Path,
+    model: DryLBM,
+    state: dict[str, np.ndarray],
+) -> None:
+    """Singleton valid_time without an explicit coordinate is still squeezed for state and forcing."""
+    import netCDF4
+
+    xr = pytest.importorskip("xarray")
+
+    q_ref = np.full_like(state["T"], 1e-5)
+    fps_ref = np.full_like(state["ps"], 1e-3)
+
+    # NetCDF basic state & forcing with singleton valid_time and no valid_time coord variable
+    nc_bs = tmp_path / "singleton_valid_time_no_coord_bs.nc"
+    with netCDF4.Dataset(str(nc_bs), "w", format="NETCDF4") as ds:
+        ds.createDimension("valid_time", 1)
+        ds.createDimension("sigma", model.nlev)
+        ds.createDimension("lat", model.nlat)
+        ds.createDimension("lon", model.nlon)
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+        ds.createVariable("u", "f8", ("valid_time", "sigma", "lat", "lon"))[:] = state["u"][
+            None, ...
+        ]
+        ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))[:] = state["ps"][None, ...]
+
+    with DryLBM.from_netcdf(nc_bs, truncation=5) as loaded_nc:
+        np.testing.assert_allclose(loaded_nc.get_basic_state()["u"], state["u"])
+        np.testing.assert_allclose(loaded_nc.get_basic_state()["ps"], state["ps"])
+
+    nc_f = tmp_path / "singleton_valid_time_no_coord_f.nc"
+    with netCDF4.Dataset(str(nc_f), "w", format="NETCDF4") as ds:
+        ds.createDimension("valid_time", 1)
+        ds.createDimension("sigma", model.nlev)
+        ds.createDimension("lat", model.nlat)
+        ds.createDimension("lon", model.nlon)
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+        vq = ds.createVariable("forcing_T", "f8", ("valid_time", "sigma", "lat", "lon"))
+        vq.units = "K s-1"
+        vq[:] = q_ref[None, ...]
+        vfps = ds.createVariable("forcing_ps", "f8", ("valid_time", "lat", "lon"))
+        vfps.units = "Pa s-1"
+        vfps[:] = fps_ref[None, ...]
+
+    forcing_nc = model.read_forcing(nc_f)
+    np.testing.assert_allclose(forcing_nc["forcing_T"], q_ref)
+    np.testing.assert_allclose(forcing_nc["forcing_ps"], fps_ref)
+
+    # xarray basic state & forcing with singleton valid_time and no valid_time coord variable
+    ds_bs = xr.Dataset(
+        data_vars={
+            "u": (("valid_time", "sigma", "lat", "lon"), state["u"][None, ...]),
+            "ps": (("valid_time", "lat", "lon"), state["ps"][None, ...]),
+        },
+        coords={
+            "sigma": ("sigma", model.sigma),
+            "lat": ("lat", model.lat),
+            "lon": ("lon", model.lon),
+        },
+    )
+    with DryLBM.from_xarray(ds_bs, truncation=5) as loaded_xr:
+        np.testing.assert_allclose(loaded_xr.get_basic_state()["u"], state["u"])
+        np.testing.assert_allclose(loaded_xr.get_basic_state()["ps"], state["ps"])
+
+    ds_f = xr.Dataset(
+        data_vars={
+            "forcing_T": (
+                ("valid_time", "sigma", "lat", "lon"),
+                q_ref[None, ...],
+                {"units": "K s-1"},
+            ),
+            "forcing_ps": (("valid_time", "lat", "lon"), fps_ref[None, ...], {"units": "Pa s-1"}),
+        },
+        coords={
+            "sigma": ("sigma", model.sigma),
+            "lat": ("lat", model.lat),
+            "lon": ("lon", model.lon),
+        },
+    )
+    forcing_xr = model.read_forcing_xarray(ds_f)
+    np.testing.assert_allclose(forcing_xr["forcing_T"], q_ref)
+    np.testing.assert_allclose(forcing_xr["forcing_ps"], fps_ref)
