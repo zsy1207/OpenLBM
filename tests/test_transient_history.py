@@ -669,3 +669,136 @@ def test_cli_integrate_requires_forcing_or_initial_state(tmp_path: Path) -> None
     )
     assert proc.returncode != 0
     assert "--forcing" in proc.stderr and "--initial-state" in proc.stderr
+
+
+def test_transient_to_xarray_and_write_netcdf_preserve_var_attrs_and_default_coords(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("xarray")
+    nc4 = pytest.importorskip("netCDF4")
+
+    time_vals = np.array([0.0, 1800.0, 3600.0], dtype=np.float64)
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    fields = {
+        "T": np.zeros((3, 3, 4, 8), dtype=np.float64),
+        "ps": np.zeros((3, 4, 8), dtype=np.float64),
+    }
+    var_attrs = {
+        "T": {"long_name": "custom temperature", "cell_methods": "time: point"},
+        "ps": {"units": "hPa", "long_name": "non-SI surface pressure"},
+    }
+
+    # 4D fields require sigma in to_xarray just as in write_netcdf
+    with pytest.raises(ValueError, match="sigma"):
+        to_xarray(fields, time=time_vals)
+
+    ds = to_xarray(
+        fields,
+        sigma=sigma,
+        time=time_vals,
+        time_origin="2000-01-01 00:00:00",
+        var_attrs=var_attrs,
+    )
+    assert ds["T"].dims == ("time", "sigma", "lat", "lon")
+    assert ds["ps"].dims == ("time", "lat", "lon")
+    assert "lat" in ds.coords and "lon" in ds.coords
+    assert ds["T"].attrs["long_name"] == "custom temperature"
+    assert ds["T"].attrs["standard_name"] == "air_temperature"
+    assert ds["T"].attrs["units"] == "K"
+    assert ds["T"].attrs["cell_methods"] == "time: point"
+    # Non-SI var_attrs strips default SI standard_name while preserving given attrs
+    assert ds["ps"].attrs["units"] == "hPa"
+    assert "standard_name" not in ds["ps"].attrs
+    assert ds["time"].attrs["units"] == "seconds since 2000-01-01 00:00:00"
+    assert ds["time"].attrs["standard_name"] == "time"
+    assert ds["time"].attrs["axis"] == "T"
+
+    nc_path = tmp_path / "traj_var_attrs.nc"
+    write_netcdf(
+        nc_path,
+        fields,
+        sigma=sigma,
+        time=time_vals,
+        time_origin="2000-01-01 00:00:00",
+        var_attrs=var_attrs,
+    )
+    with nc4.Dataset(str(nc_path), "r") as ncds:
+        assert ncds.variables["T"].dimensions == ("time", "sigma", "lat", "lon")
+        assert ncds.variables["T"].getncattr("long_name") == "custom temperature"
+        assert ncds.variables["T"].getncattr("standard_name") == "air_temperature"
+        assert ncds.variables["T"].getncattr("cell_methods") == "time: point"
+        assert ncds.variables["ps"].getncattr("units") == "hPa"
+        assert "standard_name" not in ncds.variables["ps"].ncattrs()
+
+    # DryLBM.to_xarray merges custom attrs with transient provenance and time_origin
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        res = model.integrate(
+            forcing_T=_make_forcing(model),
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+        )
+        xr_ds = model.to_xarray(
+            res,
+            time_origin="2000-01-01 00:00:00",
+            attrs={"experiment": "transient-merged"},
+        )
+        assert xr_ds.attrs["mode"] == "transient"
+        assert xr_ds.attrs["experiment"] == "transient-merged"
+        assert xr_ds["time"].attrs["units"] == "seconds since 2000-01-01 00:00:00"
+        assert xr_ds["T"].dims == ("time", "sigma", "lat", "lon")
+
+
+def test_read_state_handles_generalized_time_dim_and_rejects_multi_time_as_vertical(
+    tmp_path: Path,
+) -> None:
+    nc4 = pytest.importorskip("netCDF4")
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        pert = model.integrate(forcing_T=_make_forcing(model), dt=1800.0, nsteps=2)
+        # 1. Generalized ERA5-style valid_time trajectory should slice cleanly
+        valid_time_nc = tmp_path / "valid_time_traj.nc"
+        with nc4.Dataset(str(valid_time_nc), "w", format="NETCDF4") as ds:
+            ds.createDimension("valid_time", 2)
+            ds.createDimension("sigma", model.nlev)
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+            vt.axis = "T"
+            vt.standard_name = "time"
+            vt[:] = [0.0, 1800.0]
+            sv = ds.createVariable("sigma", "f8", ("sigma",))
+            sv[:] = model.sigma
+            latv = ds.createVariable("lat", "f8", ("lat",))
+            latv[:] = model.lat
+            lonv = ds.createVariable("lon", "f8", ("lon",))
+            lonv[:] = model.lon
+            tv = ds.createVariable("T", "f8", ("valid_time", "sigma", "lat", "lon"))
+            tv[0] = pert["T"]
+            tv[1] = 2.0 * pert["T"]
+            psv = ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))
+            psv[0] = pert["ps"]
+            psv[1] = 2.0 * pert["ps"]
+
+        loaded = model.read_state(valid_time_nc, time_index=1)
+        np.testing.assert_allclose(loaded["T"], 2.0 * pert["T"])
+        np.testing.assert_allclose(loaded["ps"], 2.0 * pert["ps"])
+
+        # 2. Multi-timestep rank-3 (time, lat, lon) must NOT masquerade as 3D (sigma, lat, lon)
+        bad_nc = tmp_path / "multi_time_as_vertical.nc"
+        with nc4.Dataset(str(bad_nc), "w", format="NETCDF4") as ds:
+            ds.createDimension("valid_time", model.nlev)
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+            vt.axis = "T"
+            vt[:] = np.arange(model.nlev, dtype=np.float64) * 3600.0
+            latv = ds.createVariable("lat", "f8", ("lat",))
+            latv[:] = model.lat
+            lonv = ds.createVariable("lon", "f8", ("lon",))
+            lonv[:] = model.lon
+            tv = ds.createVariable("T", "f8", ("valid_time", "lat", "lon"))
+            tv[:] = pert["T"]
+
+        with pytest.raises(ValueError, match="multi-timestep leading time dimension"):
+            model.read_state(bad_nc)
