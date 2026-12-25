@@ -359,6 +359,15 @@ else()
             target_link_libraries(cpp_imex_schur_test PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
         endif()
         _openlbm_add_cpp_test(
+            cpp_lazy_resting_btd_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_lazy_resting_btd_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_lazy_resting_btd_test)
+            find_package(Threads REQUIRED)
+            target_link_libraries(cpp_lazy_resting_btd_test PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
+        endif()
+        _openlbm_add_cpp_test(
             cpp_c_api_abi_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
             openlbm
