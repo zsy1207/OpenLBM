@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "ready_after_pr_review": false,
+  "repo": "/ABSOLUTE/REVIEWED/CHECKOUT",
+  "git_commit": "FILL_FINAL_COMMIT",
+  "git_tree": "FILL_FINAL_TREE",
+  "library": "/ABSOLUTE/VERIFIED/libopenlbm.so",
+  "native_sha256": "FILL",
+  "build_record": "/ABSOLUTE/VERIFIED/build_record.json",
+  "build_record_sha256": "FILL",
+  "oracle_sha256": "7bd131a0a4237dbe39ef1b0abe5de711b14c7d854ba12efbcad200214a6225b9",
+  "adapter_sha256": "26491065bbf4242627515ea8edee6e533e77069d04ccf82808f7a49799ada920",
+  "runner_sha256": "615af7320b149fb447f894f4957ac99d070e617cd8194df299a55fb5854d3f0c",
+  "suite": "smoke",
+  "policy": {
+    "relative_tolerance": 1e-07,
+    "absolute_floors": {
+      "vor": 1e-18,
+      "div": 1e-18,
+      "temp": 1e-12,
+      "pi": 1e-14
+    },
+    "epsilon": [
+      0.1,
+      0.05,
+      0.025,
+      0.0125,
+      0.00625,
+      0.003125,
+      0.001,
+      0.0003,
+      0.0001,
+      1e-05,
+      1e-06,
+      1e-07
+    ],
+    "roundoff_factor": 64,
+    "roundoff_budget_fraction": 0.25,
+    "minimum_adjacent_passes": 2,
+    "central_order_range": [
+      1.5,
+      2.5
+    ],
+    "central_order_resolution_multiplier": 10.0,
+    "order_model": "independent analytic atmospheric cubic coefficient",
+    "resolved_cubic_vector_relative_max": 0.1,
+    "zero_cubic_drift": "sum of existing field budgets",
+    "mixed_requires_at_least_one_resolved_cubic_triplet": true,
+    "order_signal": "independent cubic-bearing centered term difference; raw total and degree<=2 drift checked",
+    "cubic_bearing_roundoff": "sum of individual cubic-bearing F term magnitudes",
+    "cubic_bearing_terms": [
+      "vertical_momentum_advection",
+      "vertical_temperature",
+      "adiabatic_temperature"
+    ]
+  }
+}
