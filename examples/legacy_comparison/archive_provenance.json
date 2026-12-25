@@ -1,0 +1,104 @@
+{
+  "schema": "legacy-lbm-validation-provenance-1",
+  "scope": "Historical archive identity only; no archive filenames, native paths or model output disclosed. This is not an execution manifest.",
+  "validation": {
+    "archive_hashes": "all checked against pinned SHA-256 values",
+    "inputs": "finite and shape checked",
+    "forcing_vor_div_dlnps": "all exactly zero in both cases",
+    "independent_grid_check": "Separate data-only Slurm check: Gaussian latitudes, longitudes and normalized weights confirmed"
+  },
+  "cases": {
+    "T21": {
+      "configuration": {
+        "days": 30,
+        "dt_sec": 2400,
+        "hdiff_efold_sec": 43200.0,
+        "hdiff_momentum_mode": 0,
+        "hdiff_order": 2,
+        "nlat": 32,
+        "nlev": 20,
+        "nlon": 64,
+        "nsteps": 1080,
+        "pi_damping": 0.0,
+        "truncation": 21,
+        "vertical_scheme": 0
+      },
+      "constants": {
+        "cp": 1004.5999755859375,
+        "gravity": 9.800000190734863,
+        "omega": 7.27220521664304e-05,
+        "p_ref": 100000.0,
+        "r_gas": 287.0400085449219,
+        "radius": 6370000.0
+      },
+      "projection": {
+        "basic_state": "raw",
+        "wind_tendency_mean": "remove_n0_audit"
+      },
+      "startup_modes": [
+        "clock_matched",
+        "zero_clock"
+      ],
+      "sha256": {
+        "verified_input_npz": "662ebc5488f75b3a9b2954da86514b904c37e852c248e837bd3fd40fc733fdf2",
+        "historical_reference_npz": "cdc3cb970cf423036a03de571e4724f0ad7788d499438cf232ed9963bd284f02",
+        "historical_sysin": "f35daf3b9ce249ef414b685e007e9587fd1757f4a2e63a85db5f97075d48e7f9",
+        "historical_gt3_fields": {
+          "p": "bc6d529909e47fcbec9f9dcee8f63f96a789afb14fe83b6405b0134b776bec33",
+          "t": "7db5a80ee3735de62433ab5fff5e431c536be049426c0ffd448ef613e2626335",
+          "u": "ca704ec6db0fb52664a566a66582e303fd5115e43fc8a27ee3407ca72aa2f151",
+          "v": "d94f1d25ef4db67ff2756baf50fc832def9d3e556a3c07c435e633f198f83be8"
+        },
+        "input_checksum_sidecar": "6152b295abb48fe3bf35e76ec103d47e3f7367635bf16a78c3c98202ec1bfd19",
+        "raw_checksum_sidecar": "cb4686e7083588b4b4e89e87e5b7929f53566841f1641685dadeaec46c731446"
+      },
+      "reference_npz_validation_policy": "provenance checksum only; verified raw GT3 is the comparison reference"
+    },
+    "T42": {
+      "configuration": {
+        "days": 12,
+        "dt_sec": 1200,
+        "hdiff_efold_sec": 7197.12,
+        "hdiff_momentum_mode": 0,
+        "hdiff_order": 2,
+        "nlat": 64,
+        "nlev": 20,
+        "nlon": 128,
+        "nsteps": 864,
+        "pi_damping": 0.0,
+        "truncation": 42,
+        "vertical_scheme": 0
+      },
+      "constants": {
+        "cp": 1004.5999755859375,
+        "gravity": 9.800000190734863,
+        "omega": 7.27220521664304e-05,
+        "p_ref": 100000.0,
+        "r_gas": 287.0400085449219,
+        "radius": 6370000.0
+      },
+      "projection": {
+        "basic_state": "raw",
+        "wind_tendency_mean": "remove_n0_audit"
+      },
+      "startup_modes": [
+        "clock_matched",
+        "zero_clock"
+      ],
+      "sha256": {
+        "verified_input_npz": "9e6330374f143bbe58b10104c653a05b99bbc0f2b328bad2935eb4f59486aae6",
+        "historical_reference_npz": "45e4b55448bc465d5b4be335450baf59ab00c29e8ea6f44559a4e155e94d7cef",
+        "historical_sysin": "5dbeb53d7d90baf270bbc2846421d57877c6816dd1106533e68c350e228f1092",
+        "historical_gt3_fields": {
+          "p": "2dbb94192ffdbf7fe21023a684e05cd9d8a1d1a25d62d07b04601bb752a267ad",
+          "t": "60ce1779c993b0264dc9afff8d3876528a389729a50342db01946df8c8446d7e",
+          "u": "aa9c5f247ca219cd39c5a18db7de69faa9f6085db3f4c8d800cbb066425e866e",
+          "v": "8f4dc4925afb66df742e60f464bd82cd942acbaf382d6eb92d733e70c3fbb448"
+        },
+        "input_checksum_sidecar": "3939de748bb86d6f196cbaee7b18e7a44aa65382146496c3e201b42381bcb49c",
+        "raw_checksum_sidecar": "3939de748bb86d6f196cbaee7b18e7a44aa65382146496c3e201b42381bcb49c"
+      },
+      "reference_npz_validation_policy": "exact raw equality required in execution preflight"
+    }
+  }
+}

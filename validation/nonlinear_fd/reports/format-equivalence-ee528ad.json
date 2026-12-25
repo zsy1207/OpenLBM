@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "scope": "mechanical formatting and specifically annotated lint diagnostics; no change to any Python AST or numerical policy; actual numerical evidence was generated before formatting",
+  "source_base_commit": "ee528ad11335eaf19b0da456279433db85acbee1",
+  "source_base_tree": "b3e15e42556a0b938ccfa300678f834ce0b537a3",
+  "ruff_version": "0.17.6",
+  "ruff_project_config_sha256": "68b6a81e628a484f8242510a19aa17113f9e2ed6fc9d2d170ed37439d3aee4cb",
+  "ast_parser_python": "3.12.16",
+  "ast_method": "ast.parse(source, type_comments=True, feature_version=(3,10)), ast.dump(include_attributes=False), SHA-256 UTF-8 dump; full module AST exact equality",
+  "reviewed_original_archive_sha256": "b312ef44cb01013cfce95e7687d464fb1c3119137d2baf47d4f000b76054f315",
+  "original_final_acceptance_sha256": "5652a8e32ef3adac038c914bec68555c27d6ceff565a2c705927d1b1ac817638",
+  "original_provisional_result_digest_sha256": "5a46d410b0284518b54986e9450a960e9cb9027eebd09b636ff3481c98a70786",
+  "repo_manifest_template_sha256": "d9976ea8182118de3004ea59361c1a3f66d3664cb1ff1ac96b785b261c2e7b0d",
+  "files": {
+    "adapter_preparation.py": {
+      "reviewed_original_sha256": "7d291fc7b7930445fcac0a023ed35173079f67b5b4dccd139ac67c4b4e066dc6",
+      "repo_formatted_sha256": "26491065bbf4242627515ea8edee6e533e77069d04ccf82808f7a49799ada920",
+      "canonical_python310_ast_sha256": "188c8e4843e002a9701ec0c3843ec778505c14676e68f918990efd1e4a74f3dd",
+      "complete_ast_equal": true
+    },
+    "fd_runner.py": {
+      "reviewed_original_sha256": "df153b1da10cd999cd3f5d8304cc4fd6ae5036daa5598a58524cf8c610bad780",
+      "repo_formatted_sha256": "615af7320b149fb447f894f4957ac99d070e617cd8194df299a55fb5854d3f0c",
+      "canonical_python310_ast_sha256": "fce7a37edc2f1b8a2f0e54102b2a361d3bdb69c3a7489037e01bedc7d45ffc0e",
+      "complete_ast_equal": true
+    },
+    "nonlinear_reference.py": {
+      "reviewed_original_sha256": "9ee68f59b89b224e254190b3284165db5953d627bdf36a008bb744ed4b57aa71",
+      "repo_formatted_sha256": "7bd131a0a4237dbe39ef1b0abe5de711b14c7d854ba12efbcad200214a6225b9",
+      "canonical_python310_ast_sha256": "bddc46ee269c251dd32582ab4c0ed427bb69c65423e6ebc09c14cb805c7d76a7",
+      "complete_ast_equal": true
+    },
+    "selftest_adapter.py": {
+      "reviewed_original_sha256": "90015463b5e82c0310d35d47f9310a8b831bc448aa0b4a616773725710a61ea3",
+      "repo_formatted_sha256": "19a9b9cfd014f811f75009493e34139f5d7bfbb6109cc28aec6ed4a523e675e3",
+      "canonical_python310_ast_sha256": "b7ff0b99d4bba3a6dcb71cf9f7bc3de69515379046d2c45bacfea01ac09e0b65",
+      "complete_ast_equal": true
+    },
+    "selftest_checkpoint.py": {
+      "reviewed_original_sha256": "95c09b2600135d01675892d304b8317f47da96a12da5c11001c7b9cf7bccefda",
+      "repo_formatted_sha256": "231ce188e16a6f88209bf2bb274c61fad4cf4c5faad80e92b571ae30de795c8f",
+      "canonical_python310_ast_sha256": "7899c5bde1144753baae813f82b5ea6a51cb6541363a6d699cb4530b78569264",
+      "complete_ast_equal": true
+    },
+    "selftest_reference.py": {
+      "reviewed_original_sha256": "2f17d6a57750db486e47f6b97c869f8572df3c59b1a1586971e8b554a57fdc77",
+      "repo_formatted_sha256": "f7e2577a2af387b6ce3752ddcfa00dd469e9dbaf8f97104372e83a6508b01ca5",
+      "canonical_python310_ast_sha256": "eb05de70554c3472b996d672e8b6de129867bbe6041d5da34c969bcbb9ab6a91",
+      "complete_ast_equal": true
+    },
+    "selftest_runner.py": {
+      "reviewed_original_sha256": "2e357ef08775eb8648f5b539fe908c296f6bd999274d92db53340ffa54af36e2",
+      "repo_formatted_sha256": "7d827888f98f890ac17c5b1a5a3ab8938ee0ef97e2c829d888e6f567ef511f33",
+      "canonical_python310_ast_sha256": "bb8a658b9603d8c652de7ec0bdd3a24c70f849c3f48407350f73e4c853f13e1d",
+      "complete_ast_equal": true
+    },
+    "summarize_run.py": {
+      "reviewed_original_sha256": "43774c5af05d7c4817767b42e5b7ff296f72b8ccf86e0e4ecb724dd490e50477",
+      "repo_formatted_sha256": "c906f05bd8ad6d7dca3ee7748e30a4ad18c72cbccaceb864d565263aa192209c",
+      "canonical_python310_ast_sha256": "408b5472015271d33c842d6c6188dabfb0406966eb7c422cbde344b37d2b37a1",
+      "complete_ast_equal": true
+    }
+  },
+  "checks": {
+    "standalone_reference_adapter_runner_checkpoint_selftests": "passed",
+    "suite_plan_json_byte_identical": [
+      "smoke",
+      "core",
+      "quadrature"
+    ],
+    "historical_smoke_digest_byte_identical": true,
+    "whole_project_make_lint": "passed on actual ee528ad plus staged verification/docs and README only",
+    "whole_project_make_format_check": "passed; 35 tracked Python files plus C/C++ formatter",
+    "clang_format_version": "18.1.8",
+    "pure_selftest_log_sha256": "0ce369acac258aefbff49c78e65cd2df66220982d95b9f5303cbc04a3d2ddc10",
+    "full_project_lint_log_sha256": "1d6ca1930be26a8465edebb204ef5a5d71d006b9a50b5bbf360fba1529b751ca",
+    "full_project_format_log_sha256": "85fe055c0dad1ef0aaceda4a219edeb7a2e72f0dba6100cdb8a7561df719e5b7",
+    "no_actual_native_reexecution": true
+  }
+}

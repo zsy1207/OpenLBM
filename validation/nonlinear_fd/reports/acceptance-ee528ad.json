@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "status": "accepted_for_defined_independent_FD_suite",
+  "observed_utc": "2026-12-25T04:52:38.948492+00:00",
+  "git_commit": "ee528ad11335eaf19b0da456279433db85acbee1",
+  "git_tree": "b3e15e42556a0b938ccfa300678f834ce0b537a3",
+  "native_sha256": "e327d6b5a64c1a91be140126b94722486e973663b5dd9dc70f9818e4c136a89c",
+  "candidate_build_commit": "c9373db628b585d23d25b5ae09b0ac64f882db4c",
+  "candidate_build_tree_identical": true,
+  "source_diff_empty": true,
+  "runner_sha256": "df153b1da10cd999cd3f5d8304cc4fd6ae5036daa5598a58524cf8c610bad780",
+  "oracle_sha256": "9ee68f59b89b224e254190b3284165db5953d627bdf36a008bb744ed4b57aa71",
+  "adapter_sha256": "7d291fc7b7930445fcac0a023ed35173079f67b5b4dccd139ac67c4b4e066dc6",
+  "build_record_sha256": "7930dcdc662a361ff1a2e6368d6a5b0e31cd3427b1746c7deeedc18b57b2342c",
+  "pr_ci": {
+    "build_run_id": 51725219971,
+    "passed_jobs": 10,
+    "total_jobs": 10,
+    "status": "success",
+    "lint_run_id": 51725219985,
+    "lint_status": "success"
+  },
+  "actual_main_push_ci": {
+    "git_commit": "ee528ad11335eaf19b0da456279433db85acbee1",
+    "build_run_id": 51726352177,
+    "passed_jobs": 10,
+    "total_jobs": 10,
+    "status": "completed_success",
+    "lint_run_id": 51726352225,
+    "lint_passed_jobs": 1,
+    "lint_total_jobs": 1,
+    "lint_status": "completed_success",
+    "verified_by": "independent reviewer and coordinating review"
+  },
+  "original_execution_status_retained": "authorized provisional while actual main push pending; subsequent actual matching CI success now confirmed",
+  "original_result_digest_sha256": "5a46d410b0284518b54986e9450a960e9cb9027eebd09b636ff3481c98a70786",
+  "original_result_report_sha256": "7219c5ff231f11cabc0dec9fee4aec05dcd855b4490d4bc2ae05c8ee6f68c0c7",
+  "original_runs": {
+    "smoke": {
+      "raw_run_json_sha256": "c7a78c55685cd4ff830920e3181f5c509fcb7e238c937b3bcc76326806be2959",
+      "manifest_sha256": "f122984c00d321ee2bfe02bf292476361c43ba475e8b82946e52f98f070af731",
+      "summary_sha256": "0da111c73fa5295a1f84ee14800a3a668a7d0d43dd4589ce0d4011445238ccee",
+      "execution_receipt_sha256": "7117d267feb74745af4640e9a903cecfd2bd306dde4e347c88c480add1504250",
+      "cases": 5,
+      "directions_passed": 50,
+      "directions_total": 50
+    },
+    "core": {
+      "raw_run_json_sha256": "50de3aad3e5e11afb679b7a87775c2764a736c348f47815965a9c837505b5c16",
+      "manifest_sha256": "a0a7649b65f14c2a889878f71b28ec739b338cf5b3a7fcb94414876a84ce77c0",
+      "summary_sha256": "3e696e4e3761e9a67ebb5b2484a40db3801be95006ef847fa4906e4eca878e30",
+      "execution_receipt_sha256": "98ada2d2c121da7a80c7f2621748373ae58a397652e4e55927e1cde3f076390c",
+      "cases": 84,
+      "directions_passed": 504,
+      "directions_total": 504
+    },
+    "quadrature": {
+      "raw_run_json_sha256": "be333cdc7f0da84ba45b22ed69f787be6e1add08cf9db0649a0f27d249429f78",
+      "manifest_sha256": "1a750af559c011f49d70ff9e4b73454d075f50ff987441b332ed6056f9c083a9",
+      "summary_sha256": "7c694494950f6e16aad7debb5630b1fb8826f44f78c060ad5b1d7451146e2997",
+      "execution_receipt_sha256": "d2f119489b2eb1820a3cec8a61318fd248d007a262f65de341ad7512416d2420",
+      "cases": 8,
+      "directions_passed": 48,
+      "directions_total": 48
+    }
+  },
+  "independent_raw_review": {
+    "all_original_raw_json_checksums_match": true,
+    "cases": 97,
+    "directions": 602,
+    "selected_epsilon_points": 1204,
+    "each_direction_common_selected_epsilon": [
+      0.1,
+      0.05
+    ],
+    "resolved_cubic_triplets": 1122,
+    "reliable_drift_triplets_checked_against_unchanged_budgets": 9632,
+    "quadrature_field_checks": 192,
+    "overall_pass": true
+  },
+  "array_checksums_verified": 97,
+  "reexecution_needed": false,
+  "scope": "low-degree dry hydrostatic discrete physical unpinned tangent-linear operator; not a general model validation, old-LBM or published-case agreement, or independent discrete mass-conservation proof"
+}

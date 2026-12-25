@@ -4,6 +4,8 @@
 
 OpenLBM applies its linear operator without assembling a dense matrix. It provides steady-state GMRES/BiCGSTAB solvers, transient semi-implicit/RK4 integration, a C ABI and a Python command-line interface. The scientific model is a **dry linear baroclinic model**, not a nonlinear general circulation model or an operational forecasting system.
 
+For the model equations, vertical discretization, physical sign and unit conventions, see [Dry primitive equations and linearization](docs/equations.md). The [independent nonlinear finite-difference validation](validation/nonlinear_fd/README.md) documents the standalone reference and exact-commit test results.
+
 ## Features
 
 - Matrix-free steady solves with spectral preconditioning for resting, zonal and zonally asymmetric basic states.

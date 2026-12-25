@@ -1,0 +1,138 @@
+{
+  "actual_main_push": {
+    "ci_conclusion": "success",
+    "ci_jobs_failure": 0,
+    "ci_jobs_success": 10,
+    "ci_jobs_total": 10,
+    "ci_run_id": "51726352177",
+    "ci_url": "https://github.com/zsy1207/OpenLBM/actions/runs/51726352177",
+    "head_sha": "ee528ad11335eaf19b0da456279433db85acbee1",
+    "lint_conclusion": "success",
+    "lint_jobs_failure": 0,
+    "lint_jobs_success": 1,
+    "lint_jobs_total": 1,
+    "lint_run_id": "51726352225",
+    "lint_url": "https://github.com/zsy1207/OpenLBM/actions/runs/51726352225"
+  },
+  "cases": {
+    "T21": {
+      "actual_cpu_affinity": [
+        12
+      ],
+      "address_space_limit_bytes": 2147483648,
+      "archive_hashes": {
+        "old_raw_p": "bc6d529909e47fcbec9f9dcee8f63f96a789afb14fe83b6405b0134b776bec33",
+        "old_raw_t": "7db5a80ee3735de62433ab5fff5e431c536be049426c0ffd448ef613e2626335",
+        "old_raw_u": "ca704ec6db0fb52664a566a66582e303fd5115e43fc8a27ee3407ca72aa2f151",
+        "old_raw_v": "d94f1d25ef4db67ff2756baf50fc832def9d3e556a3c07c435e633f198f83be8",
+        "old_reference": "cdc3cb970cf423036a03de571e4724f0ad7788d499438cf232ed9963bd284f02",
+        "old_sysin": "f35daf3b9ce249ef414b685e007e9587fd1757f4a2e63a85db5f97075d48e7f9",
+        "raw_sidecar": "cb4686e7083588b4b4e89e87e5b7929f53566841f1641685dadeaec46c731446",
+        "verified_inputs": "662ebc5488f75b3a9b2954da86514b904c37e852c248e837bd3fd40fc733fdf2",
+        "verified_sidecar": "6152b295abb48fe3bf35e76ec103d47e3f7367635bf16a78c3c98202ec1bfd19"
+      },
+      "binding_sha256": "6e16458681436be1b29690d45b07aaea7fabd8beb1dfb7c99fc42057ba502002",
+      "configuration": {
+        "days": 30,
+        "dt_sec": 2400,
+        "hdiff_efold_sec": 43200.0,
+        "hdiff_momentum_mode": 0,
+        "hdiff_order": 2,
+        "nlat": 32,
+        "nlev": 20,
+        "nlon": 64,
+        "nsteps": 1080,
+        "pi_damping": 0.0,
+        "truncation": 21,
+        "vertical_scheme": 0
+      },
+      "constants": {
+        "cp": 1004.5999755859375,
+        "gravity": 9.800000190734863,
+        "omega": 7.27220521664304e-05,
+        "p_ref": 100000.0,
+        "r_gas": 287.0400085449219,
+        "radius": 6370000.0
+      },
+      "driver_sha256": "2214758caf7c55dc89ef9a02d5323a33cc06dc274e601e5a86d05d95cfbbb308",
+      "elapsed_sec": 10.315297934997943,
+      "execution_mode": "wsl",
+      "locked_manifest_sha256": "70b7cd74006aaaba8f6ab6e74ba533c2368d26a8ad519cf9789aed971d93642b",
+      "max_trailing_abs_tendency": 1.1140953603621562e-05,
+      "metric_rows": 4154,
+      "native_sha256": "e327d6b5a64c1a91be140126b94722486e973663b5dd9dc70f9818e4c136a89c",
+      "native_steps": 1081,
+      "packed_forcing_sha256": "62e5db3fed8a33a5578ae2ac08d0344d9bf670415ca12397b6bf76a5bc5ad53f",
+      "primary_metrics_sha256": "1dd711005b40d020a5f97e279fff850d85da7debc46ba58b68909ec8c1e989da",
+      "run_sha256": "08c1d70a28b622101e349a58e036e60b8ef4ea7ff34682a8cf1488b13e864152",
+      "runtime_sha256": {
+        "libgcc_s.so.1": "96c052980c61f341ed58c5286b8c4f14d798ddfd83bd72a2e80a4a8262b0a76f",
+        "libgomp.so.1": "9764c1d108d206ca681320d9111fbba20797e85e021198354dbc75a256dd1402",
+        "libstdc++.so.6": "a0a19f42e7000e42d63823b037626f771c2ee79be75869aed9bb16b011cc70e1"
+      },
+      "source_git_sha": "ee528ad11335eaf19b0da456279433db85acbee1",
+      "source_git_tree": "b3e15e42556a0b938ccfa300678f834ce0b537a3"
+    },
+    "T42": {
+      "actual_cpu_affinity": [
+        13
+      ],
+      "address_space_limit_bytes": 2147483648,
+      "archive_hashes": {
+        "old_raw_p": "2dbb94192ffdbf7fe21023a684e05cd9d8a1d1a25d62d07b04601bb752a267ad",
+        "old_raw_t": "60ce1779c993b0264dc9afff8d3876528a389729a50342db01946df8c8446d7e",
+        "old_raw_u": "aa9c5f247ca219cd39c5a18db7de69faa9f6085db3f4c8d800cbb066425e866e",
+        "old_raw_v": "8f4dc4925afb66df742e60f464bd82cd942acbaf382d6eb92d733e70c3fbb448",
+        "old_reference": "45e4b55448bc465d5b4be335450baf59ab00c29e8ea6f44559a4e155e94d7cef",
+        "old_sysin": "5dbeb53d7d90baf270bbc2846421d57877c6816dd1106533e68c350e228f1092",
+        "raw_sidecar": "3939de748bb86d6f196cbaee7b18e7a44aa65382146496c3e201b42381bcb49c",
+        "verified_inputs": "9e6330374f143bbe58b10104c653a05b99bbc0f2b328bad2935eb4f59486aae6",
+        "verified_sidecar": "3939de748bb86d6f196cbaee7b18e7a44aa65382146496c3e201b42381bcb49c"
+      },
+      "binding_sha256": "6e16458681436be1b29690d45b07aaea7fabd8beb1dfb7c99fc42057ba502002",
+      "configuration": {
+        "days": 12,
+        "dt_sec": 1200,
+        "hdiff_efold_sec": 7197.12,
+        "hdiff_momentum_mode": 0,
+        "hdiff_order": 2,
+        "nlat": 64,
+        "nlev": 20,
+        "nlon": 128,
+        "nsteps": 864,
+        "pi_damping": 0.0,
+        "truncation": 42,
+        "vertical_scheme": 0
+      },
+      "constants": {
+        "cp": 1004.5999755859375,
+        "gravity": 9.800000190734863,
+        "omega": 7.27220521664304e-05,
+        "p_ref": 100000.0,
+        "r_gas": 287.0400085449219,
+        "radius": 6370000.0
+      },
+      "driver_sha256": "2214758caf7c55dc89ef9a02d5323a33cc06dc274e601e5a86d05d95cfbbb308",
+      "elapsed_sec": 31.01526047301013,
+      "execution_mode": "wsl",
+      "locked_manifest_sha256": "6bbcbbf3b9b99a897c828f54d5045017ea7c1eb4cca07bffd824409c6545f7de",
+      "max_trailing_abs_tendency": 5.385009550560643e-06,
+      "metric_rows": 1742,
+      "native_sha256": "e327d6b5a64c1a91be140126b94722486e973663b5dd9dc70f9818e4c136a89c",
+      "native_steps": 865,
+      "packed_forcing_sha256": "5411ab678f5518dddfb92fb87f493c861ab7378e254a9be8c2cb3b21a0487a62",
+      "primary_metrics_sha256": "20f02b3dbe89ad6b5694b2a1abecabf5cadfbcf57a31038238aadc8f83fd59b1",
+      "run_sha256": "03ca7341435c21a41108475c7b8411479c8f8f44d91ca98bd407856db87538a5",
+      "runtime_sha256": {
+        "libgcc_s.so.1": "96c052980c61f341ed58c5286b8c4f14d798ddfd83bd72a2e80a4a8262b0a76f",
+        "libgomp.so.1": "9764c1d108d206ca681320d9111fbba20797e85e021198354dbc75a256dd1402",
+        "libstdc++.so.6": "a0a19f42e7000e42d63823b037626f771c2ee79be75869aed9bb16b011cc70e1"
+      },
+      "source_git_sha": "ee528ad11335eaf19b0da456279433db85acbee1",
+      "source_git_tree": "b3e15e42556a0b938ccfa300678f834ce0b537a3"
+    }
+  },
+  "execution_lock_sha256": "3b4974579032728160ebd6986614b9088961fb5426020de1a09e656d32c4aae6",
+  "independent_actual_main_acceptance_record_sha256": "0ab1f36e2156c459f79b231f9287a59b843dfcbccffbb32392847942399f0393",
+  "status": "actual-main source/run accepted; scientific comparison is finite-time, not release of the package or physical equivalence"
+}
