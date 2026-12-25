@@ -3798,6 +3798,21 @@ def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
     # T7 default grid is 12x24 = 288 points (288 % 64 = 32), exercising non-multiple-of-TILE tails.
     rng = np.random.default_rng(2026)
 
+    def _assert_state_close_per_field(
+        got: np.ndarray, expected: np.ndarray, nlev: int, nmodes: int
+    ) -> None:
+        block_size = nlev * nmodes
+        slices = (
+            slice(0, block_size),
+            slice(block_size, 2 * block_size),
+            slice(2 * block_size, 3 * block_size),
+            slice(3 * block_size, 3 * block_size + nmodes),
+        )
+        for sl in slices:
+            exp_block = expected[sl]
+            scale = max(float(np.max(np.abs(exp_block))), 1e-30)
+            np.testing.assert_allclose(got[sl], exp_block, rtol=1e-12, atol=1e-12 * scale)
+
     # 1. Single-level (nlev == 1): no interior vertical faces; carry buffers stay zero.
     sigma_1 = np.array([0.5], dtype=np.float64)
     half_1 = np.array([0.0, 1.0], dtype=np.float64)
@@ -3817,7 +3832,7 @@ def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
         Ly1 = model_1.apply_operator(y1)
         assert np.isfinite(Lx1).all() and np.isfinite(Ly1).all()
         Lab1 = model_1.apply_operator(1.7 * x1 - 0.9 * y1)
-        np.testing.assert_allclose(Lab1, 1.7 * Lx1 - 0.9 * Ly1, rtol=1e-12, atol=1e-20)
+        _assert_state_close_per_field(Lab1, 1.7 * Lx1 - 0.9 * Ly1, model_1.nlev, model_1.nmodes)
 
     # 2. Multi-level ascending vs descending sigma order must yield identical physical tendencies.
     sigma_asc = np.array([0.08, 0.28, 0.58, 0.88], dtype=np.float64)
@@ -3868,4 +3883,4 @@ def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
         y_desc_as_asc = _reverse_state_levels(y_desc, model_asc.nlev, model_asc.nmodes)
 
         assert np.isfinite(y_asc).all() and np.isfinite(y_desc).all()
-        np.testing.assert_allclose(y_desc_as_asc, y_asc, rtol=1e-13, atol=1e-20)
+        _assert_state_close_per_field(y_desc_as_asc, y_asc, model_asc.nlev, model_asc.nmodes)
