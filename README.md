@@ -76,6 +76,11 @@ python examples/matsuno_gill_quickstart.py --write-forcing forcing.nc
 # Solve steady linear response from NetCDF4 or GRIB2 forcing (and optional --basic-state)
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --restart 60
 
+# Override vertical physics, momentum hyper-diffusion, preconditioner memory budget, or pi damping
+openlbm solve --basic-state basic_state.nc --forcing forcing.nc --output response.nc \
+  --vertical-scheme simmons_burridge --hdiff-momentum-mode shifted \
+  --precond-max-bytes 268435456 --pi-damping 1e-6
+
 # Opt into legacy v0.1 raw Euclidean 2-norm convergence gating when migrating existing tolerances
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --residual-norm unscaled
 
@@ -85,6 +90,8 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 # Convert between NetCDF4 and GRIB2
 openlbm convert response.nc response.grib2
 ```
+
+Both `openlbm solve` and `openlbm integrate` accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode` (`shifted`, `legacy`, `historical_shifted`), `--precond-max-bytes`, and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary.
 
 If integration produces a non-finite state, residual, or output field, `openlbm integrate` exits with status 2 before writing the output. Any existing output file is preserved. Try reducing `--dt`.
 
@@ -100,12 +107,11 @@ If integration produces a non-finite state, residual, or output field, `openlbm 
 OpenLBM supports **NetCDF4**, **xarray**, and **GRIB2** (`eccodes`) input and output out of the box:
 
 ```python
-import numpy as np
-from openlbm import DryLBM, read_netcdf, write_netcdf, read_grib, write_grib
+from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme, read_grib, read_netcdf, write_grib
 
 with DryLBM(truncation=21, nlev=20) as model:
     bs = model.get_basic_state()
-    write_netcdf("/tmp/basic_state.nc", bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+    model.to_netcdf("/tmp/basic_state.nc")
     write_grib("/tmp/basic_state.grib2", bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
 
     # Load back as dict or construct DryLBM directly from NetCDF4 / GRIB2 / xarray
@@ -113,10 +119,14 @@ with DryLBM(truncation=21, nlev=20) as model:
     data_grib = read_grib("/tmp/basic_state.grib2")
 
 with DryLBM.from_netcdf("/tmp/basic_state.nc") as m_nc:
+    assert m_nc.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+    assert m_nc.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
     ds = m_nc.to_xarray(m_nc.get_basic_state())
 
-with DryLBM.from_grib("/tmp/basic_state.grib2") as m_grib:
+with DryLBM.from_grib("/tmp/basic_state.grib2", vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE, hdiff_momentum_mode=HdiffMomentumMode.SHIFTED) as m_grib:
     assert m_grib.truncation == 21
+    assert m_grib.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+    assert m_grib.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
 ```
 
 ### Variable Naming, CF Metadata & Forcing Migration
