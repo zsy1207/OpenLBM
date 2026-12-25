@@ -18,8 +18,10 @@ typedef struct OpenLBMHandle OpenLBMHandle;
 
 /** Steady linear solver selection for L(x) + f = 0 (i.e. L(x) = -f). */
 enum OpenLBMSolverType {
-    OPENLBM_SOLVER_GMRES = 0,   /* Right-preconditioned restarted GMRES */
-    OPENLBM_SOLVER_BICGSTAB = 1 /* Right-preconditioned BiCGSTAB */
+    OPENLBM_SOLVER_GMRES = 0,    /* Right-preconditioned restarted GMRES (default) */
+    OPENLBM_SOLVER_BICGSTAB = 1, /* Right-preconditioned BiCGSTAB */
+    /* 2 reserved for OPENLBM_SOLVER_GMRES_LOWMEM (#137) */
+    OPENLBM_SOLVER_GCRODR = 3 /* Opt-in bounded-restart flexible GCRO-DR (128 MiB cap) */
 };
 
 /** Convergence residual norm used to gate steady-state solves against tol. */
@@ -565,11 +567,14 @@ OPENLBM_C_API int openlbm_apply_operator(const OpenLBMHandle* handle, const doub
  * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
- * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
- *   Each cycle is bounded to `restart` columns (clamped by max_iter and a 128 MiB Krylov
- *   memory cap, allocated on demand, not included in openlbm_memory_bytes()) and recycles
- *   a compact harmonic Ritz deflation subspace (flexible GCRO-DR) across restart cycles.
- * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
+ * - restart: GMRES/GCRO-DR Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
+ *   For default OPENLBM_SOLVER_GMRES, the Krylov space grows in steps of this size while it stays
+ *   below 640 MiB (12 bytes per state entry and iteration, allocated on demand, not included in
+ *   openlbm_memory_bytes()). For opt-in OPENLBM_SOLVER_GCRODR, each cycle is bounded under a
+ *   128 MiB cap covering Krylov bases, recycled harmonic Ritz subspaces, dense workspace, and
+ *   per-thread worker scratch.
+ * - solver_type: OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or
+ *   OPENLBM_SOLVER_GCRODR (3).
  * - info: optional v0.1 diagnostic output struct (may be NULL).
  */
 OPENLBM_C_API int openlbm_solve_steady_spec(const OpenLBMHandle* handle, const double* f_spec,

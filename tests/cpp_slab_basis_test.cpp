@@ -396,76 +396,106 @@ int main() {
         CHECK(compute_gmres_mem_cap(kMedN, true, 0) == 1);
     }
 
-    // 7. GCRO-DR recycled subspace columns (U_k and V[m]) are budgeted alongside V, Z, H, gram_,
-    // and partial_ across cycles under the 128 MiB kMaxKrylovBytes cap.
+    // 7. Default GMRES LGMRES augmentation budget remains 640 MiB (preserved from main).
     {
         using openlbm::detail::compute_gmres_budget;
-        using openlbm::detail::gcrodr_recycle_depth;
+        using openlbm::detail::gmres_aug_bytes;
         using openlbm::detail::gmres_krylov_bytes;
-        using openlbm::detail::gmres_recycle_bytes;
         using openlbm::detail::GmresBudget;
-        using openlbm::detail::kBasisTileSize;
         using openlbm::detail::kMaxKrylovBytes;
+        using openlbm::detail::lgmres_aug_depth;
 
-        CHECK(kMaxKrylovBytes == (116ULL << 20));
-
-        // Flexible T42/L20 grid: N = 112,789, restart=60 fits under 128 MiB with k_recycle=35.
+        CHECK(kMaxKrylovBytes == (640ULL << 20));
         constexpr std::size_t kT42L20N = 112789;
         const GmresBudget b_t42 = compute_gmres_budget(kT42L20N, /*restart=*/60, true);
         CHECK(b_t42.m_mem_cap >= 60);
+        CHECK(b_t42.k_aug == lgmres_aug_depth(60));
+        CHECK(gmres_krylov_bytes(kT42L20N, 60, true, static_cast<std::size_t>(b_t42.k_aug)) <=
+              kMaxKrylovBytes);
+        CHECK(gmres_aug_bytes(kT42L20N, static_cast<std::size_t>(b_t42.k_aug)) > 0);
+
+        const GmresBudget b_overflow =
+            compute_gmres_budget(std::numeric_limits<std::size_t>::max(), 30, true);
+        CHECK(b_overflow.m_mem_cap == 1 && b_overflow.k_aug == 0);
+    }
+
+    // 8. Opt-in GCRO-DR budget: V, Z, U, BasisOrthogonalizer, cross_partial, H/H_raw/B_cols,
+    //    simultaneous harmonic Ritz dense buffers, and nthreads-scaled worker tile scratch
+    //    are all accounted under the aligned 128 MiB kMaxGcroDrKrylovBytes cap.
+    {
+        using openlbm::detail::compute_gcrodr_budget;
+        using openlbm::detail::gcrodr_krylov_bytes;
+        using openlbm::detail::gcrodr_recycle_bytes;
+        using openlbm::detail::gcrodr_recycle_depth;
+        using openlbm::detail::GcroDrBudget;
+        using openlbm::detail::kMaxGcroDrKrylovBytes;
+
+        CHECK(kMaxGcroDrKrylovBytes == (128ULL << 20));
+
+        // Flexible T42/L20 grid: N = 112,789, restart=60 fits under 128 MiB with k_recycle=35.
+        constexpr std::size_t kT42L20N = 112789;
+        const GcroDrBudget b_t42 = compute_gcrodr_budget(kT42L20N, /*restart=*/60, true, 4);
+        CHECK(b_t42.m_mem_cap >= 60);
         CHECK(b_t42.k_recycle == 35);
-        CHECK(gmres_krylov_bytes(kT42L20N, 60, true, 35) <= (120ULL << 20));
+        CHECK(gcrodr_krylov_bytes(kT42L20N, 60, true, 35, 4) <= kMaxGcroDrKrylovBytes);
+
+        // Worker scratch and orthogonalizer partials scale monotonically with nthreads.
+        const std::size_t bytes_1t = gcrodr_krylov_bytes(kT42L20N, 60, true, 35, 1);
+        const std::size_t bytes_16t = gcrodr_krylov_bytes(kT42L20N, 60, true, 35, 16);
+        CHECK(bytes_16t > bytes_1t);
 
         // Flexible T63/L20 grid: N = 249,856, restart=60 is clamped below 128 MiB.
         constexpr std::size_t kT63L20N = 249856;
-        const GmresBudget b_t63 = compute_gmres_budget(kT63L20N, /*restart=*/60, true);
+        const GcroDrBudget b_t63 = compute_gcrodr_budget(kT63L20N, /*restart=*/60, true, 4);
         CHECK(b_t63.m_mem_cap < 60);
         CHECK(b_t63.k_recycle == gcrodr_recycle_depth(std::min(60, b_t63.m_mem_cap), true));
-        CHECK(gmres_krylov_bytes(kT63L20N, static_cast<std::size_t>(b_t63.m_mem_cap), true,
-                                 static_cast<std::size_t>(b_t63.k_recycle)) <= kMaxKrylovBytes);
-        CHECK(gmres_krylov_bytes(kT63L20N, static_cast<std::size_t>(b_t63.m_mem_cap) + 1, true,
-                                 static_cast<std::size_t>(gcrodr_recycle_depth(
-                                     std::min(60, b_t63.m_mem_cap + 1), true))) > kMaxKrylovBytes);
+        CHECK(gcrodr_krylov_bytes(kT63L20N, static_cast<std::size_t>(b_t63.m_mem_cap), true,
+                                  static_cast<std::size_t>(b_t63.k_recycle),
+                                  4) <= kMaxGcroDrKrylovBytes);
+        CHECK(gcrodr_krylov_bytes(kT63L20N, static_cast<std::size_t>(b_t63.m_mem_cap) + 1, true,
+                                  static_cast<std::size_t>(gcrodr_recycle_depth(
+                                      std::min(60, b_t63.m_mem_cap + 1), true)),
+                                  4) > kMaxGcroDrKrylovBytes);
 
         // Non-flexible (resting state) uses k_recycle == 0.
-        const GmresBudget b_rest = compute_gmres_budget(kT63L20N, /*restart=*/60, false);
+        const GcroDrBudget b_rest = compute_gcrodr_budget(kT63L20N, /*restart=*/60, false, 4);
         CHECK(b_rest.k_recycle == 0);
         CHECK(b_rest.m_mem_cap > b_t63.m_mem_cap);
 
         // Small restart (< 3) has k_recycle == 0 and incurs zero recycle reservation overhead.
         constexpr std::size_t kT127L20N = 999424;
-        const GmresBudget b_r2 = compute_gmres_budget(kT127L20N, /*restart=*/2, true);
+        const GcroDrBudget b_r2 = compute_gcrodr_budget(kT127L20N, /*restart=*/2, true, 4);
         CHECK(b_r2.k_recycle == 0);
         CHECK(b_r2.m_mem_cap >= 1);
-        CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r2.m_mem_cap), true, 0) <=
-              kMaxKrylovBytes);
+        CHECK(gcrodr_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r2.m_mem_cap), true, 0,
+                                  4) <= kMaxGcroDrKrylovBytes);
 
         // Boundary transition at m_init = 3 where k_recycle jumps from 0 to 2:
         constexpr std::size_t kSmallBudgetN = 512;
-        const std::size_t bytes_m2_k0 = gmres_krylov_bytes(kSmallBudgetN, 2, true, 0);
-        const std::size_t bytes_m3_k2 = gmres_krylov_bytes(kSmallBudgetN, 3, true, 2);
+        const std::size_t bytes_m2_k0 = gcrodr_krylov_bytes(kSmallBudgetN, 2, true, 0, 1);
+        const std::size_t bytes_m3_k2 = gcrodr_krylov_bytes(kSmallBudgetN, 3, true, 2, 1);
         CHECK(bytes_m2_k0 < bytes_m3_k2);
         const std::size_t tight_budget = bytes_m3_k2 - 1;
-        const GmresBudget b_tight =
-            compute_gmres_budget(kSmallBudgetN, /*restart=*/30, true, tight_budget);
+        const GcroDrBudget b_tight =
+            compute_gcrodr_budget(kSmallBudgetN, /*restart=*/30, true, 1, tight_budget);
         CHECK(b_tight.m_mem_cap == 2);
         CHECK(b_tight.k_recycle == 0);
-        CHECK(gmres_krylov_bytes(kSmallBudgetN, static_cast<std::size_t>(b_tight.m_mem_cap), true,
-                                 static_cast<std::size_t>(b_tight.k_recycle)) <= tight_budget);
+        CHECK(gcrodr_krylov_bytes(kSmallBudgetN, static_cast<std::size_t>(b_tight.m_mem_cap), true,
+                                  static_cast<std::size_t>(b_tight.k_recycle), 1) <= tight_budget);
 
         // Small-budget multi-cycle slab-reuse regression:
         // V (m_init + 1 cols), Z (m_init cols), and U (k_recycle cols) reuse slabs across
         // cycles without reallocation and stay within max_bytes.
-        constexpr std::size_t kMultiBudgetBytes = 256ULL << 10; // 256 KiB
+        constexpr std::size_t kMultiBudgetBytes = 512ULL << 10; // 512 KiB
         constexpr int kMultiRestart = 15;
-        const GmresBudget b_multi =
-            compute_gmres_budget(kSmallBudgetN, kMultiRestart, true, kMultiBudgetBytes);
+        const GcroDrBudget b_multi =
+            compute_gcrodr_budget(kSmallBudgetN, kMultiRestart, true, 2, kMultiBudgetBytes);
         CHECK(b_multi.m_mem_cap >= kMultiRestart);
         CHECK(b_multi.k_recycle ==
               std::min(gcrodr_recycle_depth(kMultiRestart, true), b_multi.m_mem_cap - 1));
         const std::size_t predicted_bytes =
-            gmres_krylov_bytes(kSmallBudgetN, static_cast<std::size_t>(kMultiRestart), true,
-                               static_cast<std::size_t>(b_multi.k_recycle));
+            gcrodr_krylov_bytes(kSmallBudgetN, static_cast<std::size_t>(kMultiRestart), true,
+                                static_cast<std::size_t>(b_multi.k_recycle), 2);
         CHECK(predicted_bytes <= kMultiBudgetBytes);
 
         {
@@ -487,27 +517,27 @@ int main() {
             const std::size_t basis_bytes = g_tracker.live_aligned_bytes;
             CHECK(basis_bytes <= predicted_bytes);
             CHECK(g_tracker.peak_aligned_bytes == basis_bytes);
-            CHECK(gmres_recycle_bytes(kSmallBudgetN, static_cast<std::size_t>(k_max), true) ==
+            CHECK(gcrodr_recycle_bytes(kSmallBudgetN, static_cast<std::size_t>(k_max), true) ==
                   static_cast<std::size_t>(k_max + 1) * V.stride() * sizeof(double));
         }
         CHECK(g_tracker.live_aligned_bytes == 0);
 
-        // Edge cases for compute_gmres_budget
-        const GmresBudget b_zero_budget = compute_gmres_budget(kT127L20N, 30, true, 0);
+        // Edge cases and overflow saturation for compute_gcrodr_budget
+        const GcroDrBudget b_zero_budget = compute_gcrodr_budget(kT127L20N, 30, true, 4, 0);
         CHECK(b_zero_budget.m_mem_cap == 1 && b_zero_budget.k_recycle == 0);
-        const GmresBudget b_huge = compute_gmres_budget(100'000'000, 30, true);
+        const GcroDrBudget b_huge = compute_gcrodr_budget(100'000'000, 30, true, 4);
         CHECK(b_huge.m_mem_cap == 1 && b_huge.k_recycle == 0);
-        const GmresBudget b_overflow =
-            compute_gmres_budget(std::numeric_limits<std::size_t>::max(), 30, true);
+        const GcroDrBudget b_overflow =
+            compute_gcrodr_budget(std::numeric_limits<std::size_t>::max(), 30, true, 4);
         CHECK(b_overflow.m_mem_cap == 1 && b_overflow.k_recycle == 0);
-        const GmresBudget b_nonpos_restart = compute_gmres_budget(kSmallBudgetN, 0, true);
+        const GcroDrBudget b_nonpos_restart = compute_gcrodr_budget(kSmallBudgetN, 0, true, 4);
         CHECK(b_nonpos_restart.m_mem_cap == static_cast<int>(kSmallBudgetN) &&
               b_nonpos_restart.k_recycle == 0);
     }
 
-    // 8. Compact harmonic Ritz solver (harmonic_ritz.hpp): verifies orthonormality Q^T Q = I,
-    //    pencil identity G * S = Q, complex-conjugate pair preservation, and rank-deficient
-    //    fallback.
+    // 9. Compact harmonic Ritz solver (harmonic_ritz.hpp): verifies orthonormality Q^T Q = I,
+    //    pencil identity G * S = Q, complex-conjugate pair preservation, rank-deficient
+    //    fallback, and checked input sizing.
     {
         using openlbm::detail::compute_harmonic_ritz_recycle;
         using openlbm::detail::HarmonicRitzResult;
@@ -561,6 +591,11 @@ int main() {
         std::vector<double> G_zero(mp1 * m, 0.0);
         const HarmonicRitzResult hr_zero = compute_harmonic_ritz_recycle(G_zero, M, m, 4);
         CHECK(hr_zero.k_actual == 0);
+
+        // Mismatched/truncated input dimensions fail safely with k_actual == 0.
+        std::vector<double> G_short(4, 1.0);
+        const HarmonicRitzResult hr_short = compute_harmonic_ritz_recycle(G_short, M, m, 4);
+        CHECK(hr_short.k_actual == 0);
     }
 
     if (g_failures > 0) {

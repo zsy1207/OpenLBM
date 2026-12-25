@@ -537,14 +537,15 @@ void test_invalid_solver_type_and_scheme_enums() {
     OpenLBMSolveInfoEx info_ex{};
     OpenLBMResidualDiagnostics diag{};
 
-    const int bad_enums[2] = {-1, 2};
+    const int bad_solvers[3] = {-1, 2, 4};
 
-    for (int bad_solver : bad_enums) {
+    for (int bad_solver : bad_solvers) {
         auto check_solver_err = [h]() {
             const std::string err = openlbm_last_error(h);
             REQUIRE(!err.empty());
             REQUIRE(err.find("OPENLBM_SOLVER_GMRES") != std::string::npos);
             REQUIRE(err.find("OPENLBM_SOLVER_BICGSTAB") != std::string::npos);
+            REQUIRE(err.find("OPENLBM_SOLVER_GCRODR") != std::string::npos);
         };
 
         REQUIRE(openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5, bad_solver,
@@ -584,6 +585,16 @@ void test_invalid_solver_type_and_scheme_enums() {
                                                     nullptr, &info_ex, &diag) == -1);
         check_solver_err();
     }
+
+    // Positive check: opt-in OPENLBM_SOLVER_GCRODR (3) is accepted.
+    info_ex = OpenLBMSolveInfoEx{};
+    info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+    REQUIRE(openlbm_solve_steady_spec_with_norm(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
+                                                OPENLBM_SOLVER_GCRODR, OPENLBM_NORM_ENERGY_SCALED,
+                                                &info_ex) == 0);
+    REQUIRE(info_ex.converged == 1);
+
+    const int bad_enums[2] = {-1, 2};
 
     const int step_counts[2] = {0, 1};
     for (int nsteps : step_counts) {

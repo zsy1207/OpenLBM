@@ -9,10 +9,7 @@
 namespace openlbm {
 
 /**
- * Right-preconditioned flexible GMRES with bounded restart and GCRO-DR harmonic Ritz
- * subspace recycling for L(x) + f = 0 (L(x) = -f).
- * Each cycle is bounded to `restart` columns (clamped by max_iter and a 128 MiB Krylov
- * memory cap) and recycles a compact harmonic Ritz deflation subspace across cycles.
+ * Right-preconditioned restarted GMRES for L(x) + f = 0 (L(x) = -f).
  * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default);
  * see solve_gmres_ex() for extended physical-vs-pinned diagnostics.
  */
@@ -21,10 +18,7 @@ OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const d
                              OpenLBMSolveInfo* info);
 
 /**
- * Right-preconditioned flexible GMRES with bounded restart and GCRO-DR harmonic Ritz
- * subspace recycling for L(x) + f = 0 (L(x) = -f).
- * Each cycle is bounded to `restart` columns (clamped by max_iter and a 128 MiB Krylov
- * memory cap) and recycles a compact harmonic Ritz deflation subspace across cycles.
+ * Right-preconditioned restarted GMRES for L(x) + f = 0 (L(x) = -f).
  * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec,
@@ -32,7 +26,7 @@ OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const d
                              OpenLBMSolveInfo* info, int residual_norm);
 
 /**
- * Extended right-preconditioned flexible GMRES (see solve_gmres) populating OpenLBMSolveInfoEx
+ * Extended right-preconditioned restarted GMRES populating OpenLBMSolveInfoEx
  * (including physical vs. gauge-pinned residual diagnostics) with OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
@@ -40,13 +34,34 @@ OPENLBM_API void solve_gmres_ex(const Grid& grid, const LinearOperator& op, cons
                                 OpenLBMSolveInfoEx* info);
 
 /**
- * Extended right-preconditioned flexible GMRES (see solve_gmres) populating OpenLBMSolveInfoEx
+ * Extended right-preconditioned restarted GMRES populating OpenLBMSolveInfoEx
  * with explicit residual_norm (OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED)
  * scaling both physical and gauge-pinned residuals consistently.
  */
 OPENLBM_API void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
                                 double* x_spec, double tol, int max_iter, int restart,
                                 OpenLBMSolveInfoEx* info, int residual_norm);
+
+/**
+ * Opt-in bounded-restart flexible GCRO-DR (harmonic Ritz subspace recycling) for
+ * L(x) + f = 0 (L(x) = -f), populating OpenLBMSolveInfoEx with OPENLBM_NORM_UNSCALED.
+ * Each cycle is bounded under a 128 MiB cap covering Krylov bases, recycled subspaces,
+ * dense harmonic Ritz workspace, and per-thread worker scratch.
+ */
+OPENLBM_API void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                                 double* x_spec, double tol, int max_iter, int restart,
+                                 OpenLBMSolveInfoEx* info);
+
+/**
+ * Opt-in bounded-restart flexible GCRO-DR (harmonic Ritz subspace recycling) for
+ * L(x) + f = 0 (L(x) = -f), populating OpenLBMSolveInfoEx with explicit residual_norm
+ * (OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED).
+ * Each cycle is bounded under a 128 MiB cap covering Krylov bases, recycled subspaces,
+ * dense harmonic Ritz workspace, and per-thread worker scratch.
+ */
+OPENLBM_API void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                                 double* x_spec, double tol, int max_iter, int restart,
+                                 OpenLBMSolveInfoEx* info, int residual_norm);
 
 /**
  * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).

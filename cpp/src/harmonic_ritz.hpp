@@ -5,11 +5,26 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <vector>
 
 namespace openlbm::detail {
 
 namespace hr_internal {
+
+inline std::size_t hr_checked_mul(std::size_t a, std::size_t b) {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+        throw std::bad_alloc();
+    }
+    return a * b;
+}
+
+inline std::size_t hr_checked_add(std::size_t a, std::size_t b) {
+    if (a > std::numeric_limits<std::size_t>::max() - b) {
+        throw std::bad_alloc();
+    }
+    return a + b;
+}
 
 inline double& at(std::vector<double>& a, int ld, int r, int c) noexcept {
     return a[static_cast<std::size_t>(r) * static_cast<std::size_t>(ld) +
@@ -49,7 +64,8 @@ inline void householder_vec(std::vector<double>& v, int len, double& beta, doubl
 // Reduce m x m matrix A to upper Hessenberg form H = Q^T A Q (in-place on A),
 // accumulating the orthogonal matrix Q (m x m, initialized to identity).
 inline void hessenberg_reduce(std::vector<double>& A, std::vector<double>& Q, int m) {
-    Q.assign(static_cast<std::size_t>(m) * static_cast<std::size_t>(m), 0.0);
+    const std::size_t m_sz = static_cast<std::size_t>(m);
+    Q.assign(hr_checked_mul(m_sz, m_sz), 0.0);
     for (int i = 0; i < m; ++i) {
         at(Q, m, i, i) = 1.0;
     }
@@ -623,9 +639,13 @@ inline HarmonicRitzResult compute_harmonic_ritz_recycle(const std::vector<double
                                                         int k_max) {
     using namespace hr_internal;
     HarmonicRitzResult res;
-    if (m < 2 || k_max < 1) return res;
+    if (m < 2 || m >= std::numeric_limits<int>::max() || k_max < 1) return res;
     const int k_cap = std::min(k_max, m - 1);
     const int mp1 = m + 1;
+    const std::size_t m_sz = static_cast<std::size_t>(m);
+    const std::size_t mp1_sz = hr_checked_add(m_sz, 1);
+    const std::size_t gm_elems = hr_checked_mul(mp1_sz, m_sz);
+    if (G.size() != gm_elems || M.size() != gm_elems) return res;
 
     // 1. Householder QR of G (mp1 x m) -> R_G (m x m), applying Q_G^T to M -> B (m x m)
     std::vector<double> R = G;
@@ -681,7 +701,7 @@ inline HarmonicRitzResult compute_harmonic_ritz_recycle(const std::vector<double
     }
 
     // Form K = R_G^{-1} * B[0:m, 0:m] by back-substitution
-    std::vector<double> K(static_cast<std::size_t>(m) * static_cast<std::size_t>(m), 0.0);
+    std::vector<double> K(hr_checked_mul(m_sz, m_sz), 0.0);
     for (int col = 0; col < m; ++col) {
         for (int row = m - 1; row >= 0; --row) {
             double s = at(B, m, row, col);
@@ -754,7 +774,8 @@ inline HarmonicRitzResult compute_harmonic_ritz_recycle(const std::vector<double
     if (k_actual < 1) return res;
 
     // 5. Compute Y = G * P_k where P_k = Q_S[:, 0..k_actual-1] (mp1 x k_actual)
-    std::vector<double> Y(static_cast<std::size_t>(mp1) * static_cast<std::size_t>(k_actual), 0.0);
+    const std::size_t k_sz = static_cast<std::size_t>(k_actual);
+    std::vector<double> Y(hr_checked_mul(mp1_sz, k_sz), 0.0);
     for (int r = 0; r < mp1; ++r) {
         for (int c = 0; c < k_actual; ++c) {
             double s = 0.0;
@@ -766,8 +787,7 @@ inline HarmonicRitzResult compute_harmonic_ritz_recycle(const std::vector<double
     }
 
     // 6. Reduced Householder QR of Y (mp1 x k_actual) -> Q_new (mp1 x k_actual), R_new (k x k)
-    std::vector<double> R_new(
-        static_cast<std::size_t>(k_actual) * static_cast<std::size_t>(k_actual), 0.0);
+    std::vector<double> R_new(hr_checked_mul(k_sz, k_sz), 0.0);
     std::vector<std::vector<double>> house_vs(static_cast<std::size_t>(k_actual));
     std::vector<double> house_taus(static_cast<std::size_t>(k_actual), 0.0);
 
@@ -819,8 +839,7 @@ inline HarmonicRitzResult compute_harmonic_ritz_recycle(const std::vector<double
 
     // Form Q_new (mp1 x k_actual) by applying stored Householder reflectors in reverse to I_{mp1,
     // k}
-    std::vector<double> Q_new(static_cast<std::size_t>(mp1) * static_cast<std::size_t>(k_actual),
-                              0.0);
+    std::vector<double> Q_new(hr_checked_mul(mp1_sz, k_sz), 0.0);
     for (int i = 0; i < k_actual; ++i) {
         at(Q_new, k_actual, i, i) = 1.0;
     }
@@ -843,8 +862,7 @@ inline HarmonicRitzResult compute_harmonic_ritz_recycle(const std::vector<double
 
     // 7. Form S_new = P_k * R_new^{-1} (m x k_actual) by forward substitution on columns
     //    S_new[:, c] = (P_k[:, c] - sum_{j < c} S_new[:, j] * R_new[j, c]) / R_new[c, c]
-    std::vector<double> S_new(static_cast<std::size_t>(m) * static_cast<std::size_t>(k_actual),
-                              0.0);
+    std::vector<double> S_new(hr_checked_mul(m_sz, k_sz), 0.0);
     double s_max_abs = 0.0;
     for (int c = 0; c < k_actual; ++c) {
         const double diag = at(R_new, k_actual, c, c);

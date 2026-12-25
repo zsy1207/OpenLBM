@@ -1875,3 +1875,29 @@ def test_file_backed_xarray_fails_closed_when_schema_cannot_be_established() -> 
         with pytest.raises(ValueError, match="bad"):
             from_xarray(ds, max_bytes=1024)
         assert reads == []
+
+
+def test_opt_in_gcrodr_converges_and_matches_default_gmres_3d() -> None:
+    """Opt-in solver='gcrodr' (SolverType.GCRODR == 3) converges and matches default GMRES."""
+    from conftest import make_3d_basic_state, make_gill_heating
+    from openlbm.core import SolverType
+
+    assert int(SolverType.GCRODR) == 3
+
+    with DryLBM(truncation=15, nlev=5) as model:
+        bs = make_3d_basic_state(model.lat, model.lon, model.sigma)
+        model.set_basic_state(**bs, spectral_truncate=True)
+        q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+
+        res_gmres = model.solve_steady(
+            forcing_T=q, solver="gmres", tol=1e-9, restart=15, max_iter=200
+        )
+        res_gcrodr = model.solve_steady(
+            forcing_T=q, solver="gcrodr", tol=1e-9, restart=15, max_iter=200
+        )
+
+    assert res_gmres["info"].pinned_converged
+    assert res_gcrodr["info"].pinned_converged
+    assert res_gcrodr["info"].pinned_rel_residual < 1e-8
+    np.testing.assert_allclose(res_gcrodr["T"], res_gmres["T"], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(res_gcrodr["u"], res_gmres["u"], rtol=1e-6, atol=1e-6)

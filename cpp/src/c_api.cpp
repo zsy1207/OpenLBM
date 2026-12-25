@@ -1242,15 +1242,20 @@ int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* h, const double* f_
             "openlbm_solve_steady_spec_with_norm: info_ex->struct_size must be >= sizeof(size_t)");
     }
     return guard_call(h, [&]() -> int {
-        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
-            throw std::invalid_argument(
-                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
+        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB &&
+            solver_type != OPENLBM_SOLVER_GCRODR) {
+            throw std::invalid_argument("solver_type must be OPENLBM_SOLVER_GMRES (0), "
+                                        "OPENLBM_SOLVER_BICGSTAB (1), or "
+                                        "OPENLBM_SOLVER_GCRODR (3)");
         }
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
             openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
                                        residual_norm);
+        } else if (solver_type == OPENLBM_SOLVER_GCRODR) {
+            openlbm::solve_gcrodr_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
+                                     &full_info, residual_norm);
         } else {
             openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
                                     &full_info, residual_norm);
@@ -1277,15 +1282,20 @@ int openlbm_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, doub
                               OpenLBMSolveInfo* info) {
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
     return guard_call(h, [&]() -> int {
-        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
-            throw std::invalid_argument(
-                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
+        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB &&
+            solver_type != OPENLBM_SOLVER_GCRODR) {
+            throw std::invalid_argument("solver_type must be OPENLBM_SOLVER_GMRES (0), "
+                                        "OPENLBM_SOLVER_BICGSTAB (1), or "
+                                        "OPENLBM_SOLVER_GCRODR (3)");
         }
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
             openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
                                        OPENLBM_NORM_UNSCALED);
+        } else if (solver_type == OPENLBM_SOLVER_GCRODR) {
+            openlbm::solve_gcrodr_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
+                                     &full_info, OPENLBM_NORM_UNSCALED);
         } else {
             openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
                                     &full_info, OPENLBM_NORM_UNSCALED);

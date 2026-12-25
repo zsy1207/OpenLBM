@@ -34,6 +34,7 @@ class SolverType(IntEnum):
 
     GMRES = 0
     BICGSTAB = 1
+    GCRODR = 3
 
 
 class ResidualNorm(IntEnum):
