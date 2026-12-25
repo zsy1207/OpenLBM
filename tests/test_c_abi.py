@@ -15,7 +15,6 @@ Verifies that:
 from __future__ import annotations
 
 import ctypes
-import os
 import shutil
 import subprocess
 import sys
@@ -25,84 +24,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _native_helpers import build_ctest_target_with_cmake, find_ctest_binary, run_native_binary
 from openlbm import DryLBM, SolverType, TimeScheme
 from openlbm.core import OpenLBMSolveInfo, OpenLBMSolveInfoEx, find_library
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIR = REPO_ROOT / "cpp" / "include"
 TESTS_DIR = REPO_ROOT / "tests"
-
-
-def _find_ctest_binary(target_name: str, build_dir: Path | None = None) -> Path | None:
-    root = build_dir if build_dir is not None else (REPO_ROOT / "build")
-    exe_name = f"{target_name}.exe" if sys.platform == "win32" else target_name
-    candidates = [
-        root / "Release" / exe_name,
-        root / exe_name,
-        root / "RelWithDebInfo" / exe_name,
-        root / "Debug" / exe_name,
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
-
-
-def _run_c_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    if sys.platform == "win32":
-        dll_dirs = [
-            str(exe_path.parent),
-            str(REPO_ROOT / "build" / "Release"),
-            str(REPO_ROOT / "build"),
-        ]
-        existing_path = env.get("PATH", "")
-        env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
-    return subprocess.run(
-        [str(exe_path)], check=False, env=env, capture_output=True, text=True, timeout=30
-    )
-
-
-def _build_ctest_target_with_cmake(target_name: str, tmp_path: Path) -> Path:
-    cmake = shutil.which("cmake")
-    assert cmake is not None, (
-        "cmake is required to build C ABI tests when prebuilt CTest binaries are absent"
-    )
-    build_dir = tmp_path / "cmake_build"
-    cfg = subprocess.run(
-        [
-            cmake,
-            "-S",
-            str(REPO_ROOT),
-            "-B",
-            str(build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DBUILD_TESTING=ON",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert cfg.returncode == 0, f"CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
-    bld = subprocess.run(
-        [
-            cmake,
-            "--build",
-            str(build_dir),
-            "--config",
-            "Release",
-            "--target",
-            target_name,
-            "--parallel",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert bld.returncode == 0, f"CMake build failed for {target_name}:\n{bld.stdout}\n{bld.stderr}"
-    exe_path = _find_ctest_binary(target_name, build_dir=build_dir)
-    assert exe_path is not None, f"Built target '{target_name}' not found under {build_dir}"
-    return exe_path
 
 
 def _find_c_compiler() -> str:
@@ -116,9 +44,9 @@ def _find_c_compiler() -> str:
 def _run_c_abi_target(
     tmp_path: Path, target_name: str, source_files: list[Path]
 ) -> subprocess.CompletedProcess[str]:
-    prebuilt = _find_ctest_binary(target_name)
+    prebuilt = find_ctest_binary(target_name)
     if prebuilt is not None:
-        run = _run_c_binary(prebuilt)
+        run = run_native_binary(prebuilt)
         assert run.returncode == 0, (
             f"Prebuilt C ABI test binary failed ({prebuilt}, rc={run.returncode}):\n"
             f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
@@ -126,8 +54,8 @@ def _run_c_abi_target(
         return run
 
     if sys.platform == "win32":
-        exe = _build_ctest_target_with_cmake(target_name, tmp_path)
-        run = _run_c_binary(exe)
+        exe = build_ctest_target_with_cmake(target_name, tmp_path)
+        run = run_native_binary(exe)
         assert run.returncode == 0, (
             f"CMake-built C ABI test binary failed ({exe}, rc={run.returncode}):\n"
             f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
@@ -157,7 +85,7 @@ def _run_c_abi_target(
         f"CMD: {' '.join(cmd)}\nSTDOUT:\n{build.stdout}\nSTDERR:\n{build.stderr}"
     )
 
-    run = _run_c_binary(exe)
+    run = run_native_binary(exe)
     assert run.returncode == 0, (
         f"C ABI test binary failed (rc={run.returncode}):\n"
         f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"

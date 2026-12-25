@@ -3,22 +3,12 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from _native_helpers import configure_cmake
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _configure(cmake: str, src: Path, build: Path, *args: str) -> None:
-    proc = subprocess.run(
-        [cmake, "-S", str(src), "-B", str(build), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, f"CMake configure failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 def test_cmake_package_version_compatibility(tmp_path: Path) -> None:
@@ -52,7 +42,7 @@ endif()
         "1.2.3": [("1.1.0", True), ("1.2.3", True), ("2.0.0", False)],
     }
     for installed, requests in cases.items():
-        _configure(
+        configure_cmake(
             cmake,
             REPO_ROOT,
             build,
@@ -71,7 +61,7 @@ endif()
         # behavior; the actual version file is unchanged.
         (pkg_dir / "openlbmConfig.cmake").write_text("# version probe only\n", encoding="utf-8")
         for i, (request, accepted) in enumerate(requests):
-            _configure(
+            configure_cmake(
                 cmake,
                 consumer,
                 tmp_path / f"request-{installed}-{i}",

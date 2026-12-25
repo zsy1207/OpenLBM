@@ -97,7 +97,6 @@ function(_openlbm_configure_library target_name)
 
     target_compile_definitions(${target_name}
         PRIVATE
-            $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
             $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
     )
 
@@ -374,6 +373,14 @@ else()
         )
         if(TARGET cpp_precond_m0_fp_test)
             target_link_libraries(cpp_precond_m0_fp_test PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        _openlbm_add_cpp_test(
+            cpp_spectral_batch_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_spectral_batch_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_spectral_batch_test)
+            target_link_libraries(cpp_spectral_batch_test PRIVATE OpenMP::OpenMP_CXX)
         endif()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test
