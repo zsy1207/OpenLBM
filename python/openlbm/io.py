@@ -8,11 +8,13 @@ Supports:
 from __future__ import annotations
 
 import importlib
+import inspect
 import operator
 import os
 import re
 import secrets
 import stat
+import sys
 import warnings
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -61,6 +63,236 @@ def _validate_max_messages(max_messages: int | None) -> int | None:
     return _validate_positive_int_limit(max_messages, "max_messages")
 
 
+_ALLOWED_NUMERIC_DTYPE_KINDS: tuple[str, ...] = ("b", "i", "u", "f")
+_MISSING: Any = object()
+
+
+def _is_xarray_object(obj: Any) -> bool:
+    """Return True if ``obj`` is an xarray DataArray, Variable, or Dataset."""
+    return xr is not None and isinstance(obj, (xr.DataArray, xr.Variable, xr.Dataset))
+
+
+def _is_scipy_netcdf_variable(obj: Any) -> bool:
+    """Return True if ``obj`` is a ``scipy.io.netcdf_variable`` without importing scipy."""
+    for mod_name in ("scipy.io", "scipy.io._netcdf"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            nc_var_cls = getattr(mod, "netcdf_variable", None)
+            if nc_var_cls is not None and isinstance(obj, nc_var_cls):
+                return True
+    return False
+
+
+def _extract_scipy_netcdf_dtype(var: Any, *, label: str) -> np.dtype[Any]:
+    """Return the authoritative NumPy dtype of a ``scipy.io.netcdf_variable``.
+
+    ``scipy.io.netcdf_variable`` exposes NetCDF3 file attributes as ordinary
+    instance attributes in ``__dict__`` (including any user-defined ``datatype``
+    or ``dtype`` attribute), so we inspect the underlying ndarray layout
+    (``var.data.dtype``) rather than user-controlled attributes.
+    """
+    attrs = _get_static_attr(var, "_attributes")
+    if isinstance(attrs, Mapping) and "data" in attrs:
+        raise ValueError(
+            f"{label} scipy netcdf_variable has a file attribute shadowing 'data'; "
+            f"cannot establish authoritative dtype"
+        )
+    data = _get_static_attr(var, "data")
+    if isinstance(data, np.ndarray):
+        return data.dtype
+    raise ValueError(
+        f"{label} scipy netcdf_variable does not expose an authoritative ndarray layout"
+    )
+
+
+def _get_static_attr(obj: Any, attr: str) -> Any:
+    """Read ``attr`` only if defined on ``obj`` or its class, never via ``__getattr__``."""
+    if inspect.getattr_static(obj, attr, _MISSING) is _MISSING:
+        return _MISSING
+    try:
+        return getattr(obj, attr)
+    except AttributeError:
+        return _MISSING
+
+
+def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
+    """Return authoritative backend datatype metadata without materializing lazy arrays.
+
+    Distinguishes authoritative backend schema (such as ``netCDF4.Variable.datatype``)
+    from xarray user-defined ``attrs`` exposed via dynamic ``__getattr__``. For
+    file-backed xarray arrays, inspects the underlying backend variable and fails
+    closed with ``ValueError`` if a fixed-width layout cannot be established.
+    """
+    label = f"Variable '{name}'" if name is not None else "Variable"
+
+    if netCDF4 is not None and isinstance(obj, netCDF4.Variable):
+        return obj.datatype
+
+    if _is_scipy_netcdf_variable(obj):
+        return _extract_scipy_netcdf_dtype(obj, label=label)
+
+    if not _is_xarray_object(obj):
+        static_dt = _get_static_attr(obj, "datatype")
+        if static_dt is not _MISSING and static_dt is not None:
+            return static_dt
+
+    # xarray's DataArray.__getattr__ delegates unknown attributes (including
+    # ``datatype``) to user-defined ``attrs``, and NetCDF4ArrayWrapper exposes
+    # var.dtype (e.g. int32) for VLType variables rather than var.datatype.
+    # Unwrap lazy array adapters without indexing to inspect the real backend
+    # variable's schema.
+    if xr is not None and isinstance(obj, xr.Variable):
+        variable: Any = obj
+    else:
+        variable = _get_static_attr(obj, "variable")
+        if variable is _MISSING:
+            variable = None
+
+    cur = _get_static_attr(variable, "_data") if variable is not None else _MISSING
+    if cur is _MISSING:
+        cur = None
+
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+
+        if netCDF4 is not None and isinstance(cur, netCDF4.Variable):
+            return cur.datatype
+
+        if _is_scipy_netcdf_variable(cur):
+            return _extract_scipy_netcdf_dtype(cur, label=label)
+
+        if not _is_xarray_object(cur):
+            cur_dt = _get_static_attr(cur, "datatype")
+            if cur_dt is not _MISSING and cur_dt is not None:
+                return cur_dt
+
+        has_datastore = _get_static_attr(cur, "datastore") is not _MISSING
+        has_manager = _get_static_attr(cur, "manager") is not _MISSING
+        get_array = _get_static_attr(cur, "get_array")
+        get_variable = _get_static_attr(cur, "get_variable")
+        if has_datastore or has_manager or callable(get_array) or callable(get_variable):
+            getter = (
+                get_array
+                if callable(get_array)
+                else (get_variable if callable(get_variable) else None)
+            )
+            if getter is None:
+                raise ValueError(
+                    f"{label} is backed by {type(cur).__name__} whose backend schema "
+                    f"cannot be inspected without materializing data"
+                )
+            try:
+                backend_var = getter()
+            except Exception as exc:
+                raise ValueError(
+                    f"{label} failed backend schema inspection via {type(cur).__name__}: {exc}"
+                ) from exc
+
+            if netCDF4 is not None and isinstance(backend_var, netCDF4.Variable):
+                return backend_var.datatype
+
+            if _is_scipy_netcdf_variable(backend_var):
+                return _extract_scipy_netcdf_dtype(backend_var, label=label)
+
+            backend_dt = _get_static_attr(backend_var, "datatype")
+            if backend_dt is not _MISSING and backend_dt is not None:
+                return backend_dt
+
+            backend_dtype = _get_static_attr(backend_var, "dtype")
+            if backend_dtype is not _MISSING and backend_dtype is not None:
+                return backend_dtype
+
+            backend_data = _get_static_attr(backend_var, "data")
+            if backend_data is not _MISSING and backend_data is not None:
+                data_dtype = _get_static_attr(backend_data, "dtype")
+                if data_dtype is not _MISSING and data_dtype is not None:
+                    return data_dtype
+
+            raise ValueError(
+                f"{label} backend variable {type(backend_var).__name__} does not expose "
+                f"an authoritative datatype or dtype"
+            )
+
+        next_cur = _get_static_attr(cur, "array")
+        cur = None if next_cur is _MISSING else next_cur
+
+    return None
+
+
+def _has_numeric_dtype(obj: Any) -> bool:
+    """Return True if ``obj`` passes :func:`_validate_numeric_dtype`."""
+    try:
+        _validate_numeric_dtype(obj, name="<coord>")
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve_numeric_np_dtype(dtype_candidate: Any, *, name: str) -> np.dtype[Any]:
+    """Validate a single dtype candidate as fixed-width numeric and return ``np.dtype``."""
+    if dtype_candidate is str:
+        raise ValueError(
+            f"Variable '{name}' has unsupported non-numeric variable-length string dtype {str!r}"
+        )
+
+    if netCDF4 is not None:
+        vl_type = getattr(netCDF4, "VLType", None)
+        if vl_type is not None and isinstance(dtype_candidate, vl_type):
+            raise ValueError(
+                f"Variable '{name}' has unsupported variable-length NetCDF4 datatype "
+                f"{dtype_candidate!r}"
+            )
+        compound_type = getattr(netCDF4, "CompoundType", None)
+        if compound_type is not None and isinstance(dtype_candidate, compound_type):
+            raise ValueError(
+                f"Variable '{name}' has unsupported compound NetCDF4 datatype {dtype_candidate!r}"
+            )
+        enum_type = getattr(netCDF4, "EnumType", None)
+        if enum_type is not None and isinstance(dtype_candidate, enum_type):
+            dtype_candidate = getattr(dtype_candidate, "dtype", None)
+
+    try:
+        resolved = np.dtype(dtype_candidate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Variable '{name}' has unsupported non-numeric dtype {dtype_candidate!r}"
+        ) from exc
+
+    if resolved.kind not in _ALLOWED_NUMERIC_DTYPE_KINDS:
+        raise ValueError(
+            f"Variable '{name}' has unsupported non-numeric dtype {resolved!r} "
+            f"(kind={resolved.kind!r}); expected boolean, integer, or real floating-point"
+        )
+
+    return resolved
+
+
+def _validate_numeric_dtype(obj: Any, *, name: str) -> int:
+    """Validate that ``obj`` has a fixed-width numeric dtype and return budgeted itemsize.
+
+    Rejects variable-length, compound, string, bytes, complex, datetime,
+    timedelta, object, and void dtypes before any data is materialized.
+    Returns ``max(8, dtype.itemsize)`` bytes per element.
+    """
+    datatype = _extract_backend_datatype(obj, name=name)
+    raw_dtype_attr = _MISSING if _is_scipy_netcdf_variable(obj) else _get_static_attr(obj, "dtype")
+    raw_dtype = None if raw_dtype_attr is _MISSING else raw_dtype_attr
+
+    if raw_dtype is None and datatype is None:
+        return 8
+
+    element_bytes = 8
+    if datatype is not None:
+        resolved_backend = _resolve_numeric_np_dtype(datatype, name=name)
+        element_bytes = max(element_bytes, int(resolved_backend.itemsize))
+    if raw_dtype is not None:
+        resolved_raw = _resolve_numeric_np_dtype(raw_dtype, name=name)
+        element_bytes = max(element_bytes, int(resolved_raw.itemsize))
+
+    return element_bytes
+
+
 def _checked_float64_bytes(
     shape: tuple[int, ...],
     *,
@@ -68,17 +300,30 @@ def _checked_float64_bytes(
     max_bytes: int | None,
 ) -> int:
     """Compute float64 byte size of ``shape`` using overflow-safe Python int arithmetic."""
+    return _checked_var_bytes(None, shape, name=name, max_bytes=max_bytes)
+
+
+def _checked_var_bytes(
+    obj: Any,
+    shape: tuple[int, ...],
+    *,
+    name: str,
+    max_bytes: int | None,
+) -> int:
+    """Validate numeric dtype and compute budgeted byte size of ``shape``."""
+    element_bytes = _validate_numeric_dtype(obj, name=name) if obj is not None else 8
     nelem = 1
     for dim in shape:
         d = int(dim)
         if d < 0:
             raise ValueError(f"Variable '{name}' has negative dimension {d} in shape {shape}")
         nelem *= d
-    nbytes = nelem * 8
+    nbytes = nelem * element_bytes
     if max_bytes is not None and nbytes > max_bytes:
+        unit_desc = "as float64" if element_bytes == 8 else f"at {element_bytes} bytes/element"
         raise ValueError(
             f"Variable '{name}' with shape {shape} requires {nbytes} bytes "
-            f"({nbytes / (1024**2):.2f} MiB) as float64, exceeding max_bytes={max_bytes} "
+            f"({nbytes / (1024**2):.2f} MiB) {unit_desc}, exceeding max_bytes={max_bytes} "
             f"({max_bytes / (1024**2):.2f} MiB)"
         )
     return nbytes
@@ -1700,7 +1945,7 @@ def read_netcdf(
     def _check_var_budget(name: str, var: Any) -> None:
         nonlocal total_bytes
         shape = tuple(int(d) for d in getattr(var, "shape", ()))
-        nbytes = _checked_float64_bytes(shape, name=name, max_bytes=limit_bytes)
+        nbytes = _checked_var_bytes(var, shape, name=name, max_bytes=limit_bytes)
         if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
             raise ValueError(
                 f"Cumulative NetCDF dataset size ({total_bytes + nbytes} bytes, "
@@ -1770,7 +2015,7 @@ def read_netcdf(
                 ):
                     if vdim in fields:
                         cached[vdim] = fields[vdim]
-                    else:
+                    elif _has_numeric_dtype(own):
                         _check_var_budget(vdim, own)
                         cached[vdim] = _unmask_float64(own[:])
             vtype = _vertical_type_of_field(
@@ -1902,7 +2147,7 @@ def from_xarray(
     def _check_da_budget(name: str, da: Any) -> None:
         nonlocal total_bytes
         shape = tuple(int(d) for d in getattr(da, "shape", ()))
-        nbytes = _checked_float64_bytes(shape, name=name, max_bytes=limit_bytes)
+        nbytes = _checked_var_bytes(da, shape, name=name, max_bytes=limit_bytes)
         if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
             raise ValueError(
                 f"Cumulative xarray dataset size ({total_bytes + nbytes} bytes, "
@@ -1948,6 +2193,7 @@ def from_xarray(
                 tuple(own.shape) == tuple(sig_da.shape)
                 and _detect_cf_vertical_coord_type(own_attrs) is None
                 and not _has_undecoded_cf_attrs(own_attrs)
+                and _has_numeric_dtype(own)
             ):
                 _check_da_budget(vdim, own)
                 charged.add(vdim)
