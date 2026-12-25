@@ -65,7 +65,6 @@ public:
 
     std::size_t memory_bytes() const noexcept;
 
-private:
     // One group of up to two consecutive same-parity modes of the tail (dim = modes * (K + 1)),
     // ordered from the smallest n. prev is the group (or, for the first one, the dense block)
     // with smaller n, next the group with larger n.
@@ -79,6 +78,8 @@ private:
         std::size_t lower = 0; // B^{-1} * coupling below [dim x prev_dim]
         std::size_t seam = 0;  // coupling dense -> first group [prev_dim x dim], first group only
     };
+
+private:
     struct BuildInput;
     struct BuildScratch;
 
@@ -106,8 +107,6 @@ private:
     static void for_each_tail_block(int T, int B, int n_schur, Visit&& visit);
     void layout_tail();
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc);
-    void solve_vor_temp(int m, const float* vor_rhs, const float* temp_rhs, float* vor, float* temp,
-                        float* tmp) const noexcept;
 
     const Grid& grid_;
     int K_ = 0;

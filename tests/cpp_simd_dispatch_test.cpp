@@ -1,0 +1,286 @@
+#include <cmath>
+#include <cstddef>
+#include <iostream>
+#include <vector>
+
+#include "openlbm/operator.hpp"
+#include "openlbm/solver.hpp"
+#include "openlbm/spectral.hpp"
+
+#ifdef OPENLBM_STATIC
+#include "cpu_dispatch.hpp"
+#endif
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "FAIL at line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+double rel_l2_diff(const std::vector<double>& a, const std::vector<double>& b) {
+    double diff_sq = 0.0;
+    double ref_sq = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double d = a[i] - b[i];
+        diff_sq += d * d;
+        ref_sq += b[i] * b[i];
+    }
+    return std::sqrt(diff_sq) / std::max(std::sqrt(ref_sq), 1e-30);
+}
+
+struct DispatchRunResult {
+    std::vector<double> s2g_out;
+    std::vector<double> g2s_out;
+    std::vector<double> uv_u;
+    std::vector<double> uv_v;
+    std::vector<double> curl_out;
+    std::vector<double> div_out;
+    std::vector<double> op_apply;
+    std::vector<double> op_gw;
+    std::vector<double> gmres_x;
+    std::vector<double> bicgstab_x;
+    OpenLBMSolveInfoEx gmres_info{};
+    OpenLBMSolveInfoEx bicgstab_info{};
+};
+
+DispatchRunResult run_workload() {
+    using namespace openlbm;
+
+    Config cfg = Config::make_default(10, 5);
+    cfg.pi_damping = 0.0;
+    Grid g = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                          cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    SpectralTransform spec(g);
+
+    BasicState bs;
+    bs.allocate(g);
+    bs.is_rest = false;
+    bs.T0 = default_temperature_profile(g.sigma);
+    bs.ps0 = g.p_ref;
+
+    const int K = g.nlev;
+    const int nlat = g.nlat;
+    const int nlon = g.nlon;
+    for (int k = 0; k < K; ++k) {
+        const double s = g.sigma[static_cast<std::size_t>(k)];
+        const double vert = std::sin(3.14159265358979323846 * s);
+        for (int j = 0; j < nlat; ++j) {
+            const double phi = g.lat_rad[static_cast<std::size_t>(j)];
+            const double c = std::cos(phi);
+            const double s2 = std::sin(2.0 * phi);
+            for (int i = 0; i < nlon; ++i) {
+                const double lon = g.lon_rad[static_cast<std::size_t>(i)];
+                const std::size_t idx = static_cast<std::size_t>((k * nlat + j) * nlon + i);
+                bs.u[idx] = 25.0 * vert * s2 * s2 * (1.0 + 0.1 * std::cos(2.0 * lon));
+                bs.v[idx] = 1.5 * vert * c * std::sin(2.0 * lon);
+                bs.T[idx] = bs.T0[static_cast<std::size_t>(k)] + 10.0 * (c * c - 0.5) +
+                            2.0 * c * std::cos(lon);
+                bs.T_anom[idx] = bs.T[idx] - bs.T0[static_cast<std::size_t>(k)];
+                bs.vor[idx] = 1e-5 * vert * std::sin(phi) * (1.0 + 0.1 * std::cos(lon));
+                bs.abs_vor[idx] = g.coriolis[static_cast<std::size_t>(j)] + bs.vor[idx];
+                bs.div[idx] = 1e-6 * vert * c * std::sin(2.0 * lon);
+            }
+        }
+    }
+    for (int j = 0; j < nlat; ++j) {
+        for (int i = 0; i < nlon; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(j * nlon + i);
+            bs.ps[idx] =
+                bs.ps0 * (1.0 + 0.01 * std::cos(2.0 * g.lat_rad[static_cast<std::size_t>(j)]));
+            bs.pi[idx] = std::log(bs.ps[idx] / g.p_ref);
+        }
+    }
+
+    LinearOperator op(g, spec, cfg);
+    op.set_basic_state(bs);
+
+    DispatchRunResult res;
+    const std::size_t nmodes = static_cast<std::size_t>(g.nmodes);
+    const std::size_t ngrid = static_cast<std::size_t>(nlat * nlon);
+    const std::size_t N = static_cast<std::size_t>(g.state_size);
+
+    // Deterministic spectral input for spectral batch kernels
+    std::vector<double> vor_s(static_cast<std::size_t>(K) * nmodes, 0.0);
+    std::vector<double> div_s(static_cast<std::size_t>(K) * nmodes, 0.0);
+    for (int k = 0; k < K; ++k) {
+        for (std::size_t m = 1; m < nmodes; ++m) {
+            const double a = static_cast<double>((k + 1) * (static_cast<int>(m) % 13 - 6));
+            vor_s[static_cast<std::size_t>(k) * nmodes + m] = 1e-6 * a / static_cast<double>(m + 3);
+            div_s[static_cast<std::size_t>(k) * nmodes + m] =
+                -0.5e-6 * a / static_cast<double>(m + 5);
+        }
+    }
+
+    res.s2g_out.assign(static_cast<std::size_t>(K) * ngrid, 0.0);
+    res.g2s_out.assign(static_cast<std::size_t>(K) * nmodes, 0.0);
+    res.uv_u.assign(static_cast<std::size_t>(K) * ngrid, 0.0);
+    res.uv_v.assign(static_cast<std::size_t>(K) * ngrid, 0.0);
+    res.curl_out.assign(static_cast<std::size_t>(K) * nmodes, 0.0);
+    res.div_out.assign(static_cast<std::size_t>(K) * nmodes, 0.0);
+
+    spec.s2g_batch(vor_s.data(), res.s2g_out.data(), K);
+    spec.g2s_batch(res.s2g_out.data(), res.g2s_out.data(), K);
+    spec.vordiv_to_uv_batch(vor_s.data(), div_s.data(), res.uv_u.data(), res.uv_v.data(), K);
+    spec.curl_div_batch(res.uv_u.data(), res.uv_v.data(), res.curl_out.data(), res.div_out.data(),
+                        K);
+
+    // Forcing vector (smooth localized heating in spectral space)
+    std::vector<double> rhs(N, 0.0);
+    for (int k = 0; k < K; ++k) {
+        const std::size_t t_off = static_cast<std::size_t>(g.temp_offset(k));
+        for (std::size_t m = 1; m < std::min<std::size_t>(nmodes, 25); ++m) {
+            rhs[t_off + m] = 1e-5 * std::sin(static_cast<double>((k + 1) * (m + 1))) /
+                             static_cast<double>(m + 1);
+        }
+    }
+
+    res.op_apply.assign(N, 0.0);
+    res.op_gw.assign(N, 0.0);
+    op.apply(rhs.data(), res.op_apply.data());
+    op.apply_linear_gw(rhs.data(), res.op_gw.data());
+
+    res.gmres_x.assign(N, 0.0);
+    openlbm::solve_gmres_ex(g, op, rhs.data(), res.gmres_x.data(), 1e-10, 200, 40, &res.gmres_info);
+
+    res.bicgstab_x.assign(N, 0.0);
+    openlbm::solve_bicgstab_ex(g, op, rhs.data(), res.bicgstab_x.data(), 1e-10, 200,
+                               &res.bicgstab_info);
+
+    return res;
+}
+
+} // namespace
+
+int main() {
+    DispatchRunResult default_res = run_workload();
+    CHECK(default_res.gmres_info.pinned_converged == 1);
+    CHECK(default_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(default_res.bicgstab_info.pinned_converged == 1);
+    CHECK(default_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+    CHECK(rel_l2_diff(default_res.gmres_x, default_res.bicgstab_x) < 1e-8);
+
+#ifdef OPENLBM_STATIC
+    // Verify CPUID/XCR0 capability gating for both GCC/Clang (-mavx2 -mfma)
+    // and MSVC (/arch:AVX2, which also allows F16C, MOVBE, POPCNT, BMI1, BMI2, LZCNT).
+    {
+        using openlbm::detail::cpuid_features_support_avx2_dispatch;
+        using openlbm::detail::CpuIdFeatures;
+
+        constexpr std::uint32_t kSse3 = 1u << 0;
+        constexpr std::uint32_t kSsse3 = 1u << 9;
+        constexpr std::uint32_t kFma = 1u << 12;
+        constexpr std::uint32_t kSse41 = 1u << 19;
+        constexpr std::uint32_t kSse42 = 1u << 20;
+        constexpr std::uint32_t kMovbe = 1u << 22;
+        constexpr std::uint32_t kPopcnt = 1u << 23;
+        constexpr std::uint32_t kOsxsave = 1u << 27;
+        constexpr std::uint32_t kAvx = 1u << 28;
+        constexpr std::uint32_t kF16c = 1u << 29;
+        constexpr std::uint32_t kBmi1 = 1u << 3;
+        constexpr std::uint32_t kAvx2 = 1u << 5;
+        constexpr std::uint32_t kBmi2 = 1u << 8;
+        constexpr std::uint32_t kLzcnt = 1u << 5;
+
+        const CpuIdFeatures full_msvc{
+            7u,
+            kSse3 | kSsse3 | kFma | kSse41 | kSse42 | kMovbe | kPopcnt | kOsxsave | kAvx | kF16c,
+            0x6ULL,
+            kBmi1 | kAvx2 | kBmi2,
+            0x80000001u,
+            kLzcnt,
+        };
+        CHECK(cpuid_features_support_avx2_dispatch(full_msvc, false));
+        CHECK(cpuid_features_support_avx2_dispatch(full_msvc, true));
+
+        // Missing any core AVX2+FMA / OSXSAVE / XCR0 bit must fail in both modes.
+        {
+            auto f = full_msvc;
+            f.max_basic_leaf = 6u;
+            CHECK(!cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        for (const std::uint32_t bit :
+             {kSse3, kSsse3, kFma, kSse41, kSse42, kPopcnt, kOsxsave, kAvx}) {
+            auto f = full_msvc;
+            f.leaf1_ecx &= ~bit;
+            CHECK(!cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        for (const std::uint64_t bad_xcr0 : {0x0ULL, 0x2ULL, 0x4ULL}) {
+            auto f = full_msvc;
+            f.xcr0 = bad_xcr0;
+            CHECK(!cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        {
+            auto f = full_msvc;
+            f.leaf7_ebx &= ~kAvx2;
+            CHECK(!cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+
+        // Missing any MSVC /arch:AVX2 extra extension must fail when MSVC mode is required,
+        // while still passing when only GCC/Clang -mavx2 -mfma bits are required.
+        for (const std::uint32_t bit : {kMovbe, kF16c}) {
+            auto f = full_msvc;
+            f.leaf1_ecx &= ~bit;
+            CHECK(cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        for (const std::uint32_t bit : {kBmi1, kBmi2}) {
+            auto f = full_msvc;
+            f.leaf7_ebx &= ~bit;
+            CHECK(cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        {
+            auto f = full_msvc;
+            f.max_ext_leaf = 0x80000000u;
+            CHECK(cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        {
+            auto f = full_msvc;
+            f.ext1_ecx &= ~kLzcnt;
+            CHECK(cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+    }
+
+    // Exercise both runtime-dispatched AVX2+FMA (when supported) and forced SSE2 baseline
+    // in the same process and verify numerical parity across every hot kernel.
+    openlbm::detail::set_force_baseline_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma());
+    DispatchRunResult baseline_res = run_workload();
+    openlbm::detail::set_force_baseline_for_testing(false);
+
+    CHECK(baseline_res.gmres_info.pinned_converged == 1);
+    CHECK(baseline_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(baseline_res.bicgstab_info.pinned_converged == 1);
+    CHECK(baseline_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(rel_l2_diff(default_res.s2g_out, baseline_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(default_res.g2s_out, baseline_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(default_res.uv_u, baseline_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(default_res.uv_v, baseline_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(default_res.curl_out, baseline_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(default_res.div_out, baseline_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(default_res.op_apply, baseline_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(default_res.op_gw, baseline_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(default_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(default_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+#endif
+
+    if (g_failures > 0) {
+        std::cerr << g_failures << " check(s) failed.\n";
+        return 1;
+    }
+    return 0;
+}
