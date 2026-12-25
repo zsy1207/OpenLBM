@@ -116,8 +116,10 @@ typedef struct OpenLBMConfig {
 /**
  * Versioned, prefix-sized, append-only model configuration passed to openlbm_create_v2().
  * Coordinated as a single V2 layout across PR #34 (sigma_half, vertical_scheme),
- * PR #35 (allow_aliased_grid), and PR #30 (hdiff_momentum_mode). New V2 fields may
- * only be appended at the end with zero representing the default/unused value.
+ * PR #35 (reserved deprecated no-op slot allow_aliased_grid; linear grid bounds remain active
+ * and callers can check quadratic dealiasing via openlbm_is_grid_quadratic()), and PR #30
+ * (hdiff_momentum_mode). New V2 fields may only be appended at the end with zero representing
+ * the default/unused value.
  * Always initialize via openlbm_default_config_v2(cfg, sizeof(*cfg), truncation, nlev)
  * so struct_size, abi_version, and defaults are populated.
  */
@@ -166,8 +168,9 @@ typedef struct OpenLBMConfigV2 {
     const double*
         sigma_half; /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
     int vertical_scheme;     /* OpenLBMVerticalScheme (0 = SB, 1 = legacy midpoint, 2 = AS) */
-    int allow_aliased_grid;  /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased
-                                grid */
+    int allow_aliased_grid;  /* Reserved deprecated ABI slot (must be 0 or 1; no runtime effect).
+                                Linear grid bounds remain active; call openlbm_is_grid_quadratic()
+                                to check quadratic dealiasing. */
     int hdiff_momentum_mode; /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 =
                                 LEGACY (v0.1 unshifted; default when field is absent in older V2
                                 prefixes), 2 = HISTORICAL_SHIFTED */
