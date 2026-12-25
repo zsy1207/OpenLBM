@@ -2539,11 +2539,20 @@ int main() {
             const std::size_t stride = ((n2d * sizeof(double)) % 4096 == 0) ? (n2d + 8) : n2d;
             const std::size_t delta = nonrest_bytes - rest_bytes;
 
+            const std::size_t tile_threads = static_cast<std::size_t>(
+                SpectralTransform::active_team_size(0, cfg.num_threads));
+            const std::size_t non_3d_scratch =
+                3 * n2d * sizeof(double) +
+                2 * K * static_cast<std::size_t>(grid.nmodes) * sizeof(double) +
+                tile_threads * (4 * K + 1) * 64 * sizeof(double);
+
             // 7 PaddedBasicStateCache 3D buffers (6*K + (K+1)) + 6 ApplyScratch 3D buffers (6*K)
-            // = (13*K + 1) * stride * 8, strictly below 14*K (would be >= 16*K with 9 scratch buffers).
-            const std::size_t min_expected = (13 * K + 1) * stride * sizeof(double);
+            // = (13*K + 1) * stride * 8 plus non-3D scratch (2D, spectral, per-thread tile buffers),
+            // strictly below 14*K 3D buffers (would be >= 16*K with 9 scratch buffers).
+            const std::size_t min_expected =
+                (13 * K + 1) * stride * sizeof(double) + non_3d_scratch;
             const std::size_t max_expected =
-                (14 * K + 1) * stride * sizeof(double) + 128 * 1024;
+                (14 * K + 1) * stride * sizeof(double) + non_3d_scratch + 64 * 1024;
             CHECK(delta >= min_expected);
             CHECK(delta < max_expected);
 
