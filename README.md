@@ -6,6 +6,8 @@ OpenLBM applies its linear operator without assembling a dense matrix. It provid
 
 For the model equations, vertical discretization, physical sign and unit conventions, see [Dry primitive equations and linearization](docs/equations.md). The [independent nonlinear finite-difference validation](validation/nonlinear_fd/README.md) documents the standalone reference and exact-commit test results.
 
+See also [reanalysis-driven transient experiments and reconstruction limits](docs/reanalysis_experiments.md), including October 2010 stability diagnostics, Fu et al. (2024) figure-derived heating candidates, and user-supplied-data examples.
+
 ## Features
 
 - Matrix-free steady solves with spectral preconditioning for resting, zonal and zonally asymmetric basic states.
