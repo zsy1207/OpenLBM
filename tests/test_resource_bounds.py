@@ -593,6 +593,66 @@ def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None
         np.testing.assert_allclose(res_huge_restart["T"], res_normal["T"], rtol=1e-6, atol=1e-8)
 
 
+def test_gmres_quadratic_krylov_memory_stays_bounded_on_small_grid() -> None:
+    """Small grids must cap Krylov dimension by N and quadratic H/gram memory instead of growing
+    unboundedly via automatic subspace extension or large restart."""
+    import os
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
+    )
+
+    script = """
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+def get_hwm_mib():
+    if sys.platform != "linux":
+        return None
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024.0
+    return None
+
+with DryLBM(truncation=4, nlev=1, num_threads=1) as m:
+    rng = np.random.default_rng(42)
+    u = 20.0 + 15.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    v = 10.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    T = 280.0 + 10.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    ps = 100000.0 + 1000.0 * rng.standard_normal((m.nlat, m.nlon))
+    m.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+    f = rng.standard_normal(m.state_size)
+
+    hwm_before = get_hwm_mib()
+    x, info = m.solve_steady_spec(f, tol=1e-15, max_iter=3000, restart=30)
+    hwm_after = get_hwm_mib()
+
+    assert info.iterations <= 3000
+    assert np.all(np.isfinite(x))
+    if hwm_before is not None and hwm_after is not None:
+        delta_mib = hwm_after - hwm_before
+        # Previously, auto-extension on N=100 grew m to 3000 (~72 MiB in H + gram_ alone);
+        # with the N and quadratic budget cap, m_mem_cap == 100 and HWM delta stays < 16 MiB.
+        assert delta_mib < 16.0, f"Unexpected GMRES HWM delta on T=4, nlev=1: {delta_mib:.2f} MiB"
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Small-grid GMRES quadratic memory bound test failed:\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
 def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
     """from_xarray and DryLBM.from_xarray must enforce limits before touching lazy .values."""
     from openlbm.io import from_xarray
