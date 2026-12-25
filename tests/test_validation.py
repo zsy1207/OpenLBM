@@ -11,7 +11,14 @@ import numpy as np
 import pytest
 from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
 from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme
-from openlbm.core import OpenLBMConfig, OpenLBMConfigV2, OpenLBMSolveInfo, get_lib
+from openlbm.core import (
+    OpenLBMConfig,
+    OpenLBMConfigV2,
+    OpenLBMResidualDiagnostics,
+    OpenLBMSolveInfo,
+    OpenLBMSolveInfoEx,
+    get_lib,
+)
 from openlbm.io import write_netcdf
 
 NON_FINITE_FLOATS = [float("nan"), float("inf"), float("-inf")]
@@ -1040,3 +1047,207 @@ def test_solve_info_repr_omits_none_fields() -> None:
         assert steady_repr.startswith("SolveInfo(")
         assert "=None" not in steady_repr
         assert "residual_norm='energy_scaled'" in steady_repr
+
+
+@pytest.mark.parametrize("bad_solver", [-1, 2])
+def test_c_api_steady_solvers_reject_invalid_solver_type(bad_solver: int) -> None:
+    lib = get_lib().lib
+    with DryLBM(truncation=4, nlev=2) as model:
+        h = model._handle
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        x_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_ptr = f_spec.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        x_ptr = x_spec.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        info = OpenLBMSolveInfo()
+        diag = OpenLBMResidualDiagnostics()
+
+        def _assert_err() -> None:
+            raw = lib.openlbm_last_error(h)
+            msg = raw.decode("utf-8", errors="replace") if raw else ""
+            assert "OPENLBM_SOLVER_GMRES" in msg
+            assert "OPENLBM_SOLVER_BICGSTAB" in msg
+
+        assert (
+            lib.openlbm_solve_steady_spec(
+                h, f_ptr, x_ptr, 1e-6, 10, 5, bad_solver, ctypes.byref(info)
+            )
+            == -1
+        )
+        _assert_err()
+
+        info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        assert (
+            lib.openlbm_solve_steady_spec_ex(
+                h, f_ptr, x_ptr, 1e-6, 10, 5, bad_solver, ctypes.byref(info_ex)
+            )
+            == -1
+        )
+        _assert_err()
+
+        info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        assert (
+            lib.openlbm_solve_steady_spec_with_norm(
+                h, f_ptr, x_ptr, 1e-6, 10, 5, bad_solver, 0, ctypes.byref(info_ex)
+            )
+            == -1
+        )
+        _assert_err()
+
+        assert (
+            lib.openlbm_solve_steady_grid(
+                h,
+                None,
+                None,
+                None,
+                None,
+                1,
+                1e-6,
+                10,
+                5,
+                bad_solver,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                ctypes.byref(info),
+            )
+            == -1
+        )
+        _assert_err()
+
+        info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        assert (
+            lib.openlbm_solve_steady_grid_ex(
+                h,
+                None,
+                None,
+                None,
+                None,
+                1,
+                1e-6,
+                10,
+                5,
+                bad_solver,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                ctypes.byref(info_ex),
+            )
+            == -1
+        )
+        _assert_err()
+
+        info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        assert (
+            lib.openlbm_solve_steady_grid_with_norm(
+                h,
+                None,
+                None,
+                None,
+                None,
+                1,
+                1e-6,
+                10,
+                5,
+                bad_solver,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                ctypes.byref(info_ex),
+                ctypes.byref(diag),
+            )
+            == -1
+        )
+        _assert_err()
+
+
+@pytest.mark.parametrize("nsteps", [0, 1])
+@pytest.mark.parametrize("bad_scheme", [-1, 2])
+def test_c_api_integrators_reject_invalid_scheme(nsteps: int, bad_scheme: int) -> None:
+    lib = get_lib().lib
+    with DryLBM(truncation=4, nlev=2) as model:
+        h = model._handle
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        x_out = np.zeros(model.state_size, dtype=np.float64)
+        f_ptr = f_spec.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        x_ptr = x_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        info = OpenLBMSolveInfo()
+
+        def _assert_err() -> None:
+            raw = lib.openlbm_last_error(h)
+            msg = raw.decode("utf-8", errors="replace") if raw else ""
+            assert "OPENLBM_SCHEME_SEMI_IMPLICIT" in msg
+            assert "OPENLBM_SCHEME_RK4" in msg
+
+        assert (
+            lib.openlbm_integrate_spec(
+                h, None, f_ptr, 1800.0, nsteps, bad_scheme, x_ptr, ctypes.byref(info)
+            )
+            == -1
+        )
+        _assert_err()
+
+        info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        assert (
+            lib.openlbm_integrate_spec_ex(
+                h, None, f_ptr, 1800.0, nsteps, bad_scheme, x_ptr, ctypes.byref(info_ex)
+            )
+            == -1
+        )
+        _assert_err()
+
+        assert (
+            lib.openlbm_integrate_grid(
+                h,
+                None,
+                None,
+                None,
+                None,
+                1,
+                1800.0,
+                nsteps,
+                bad_scheme,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                ctypes.byref(info),
+            )
+            == -1
+        )
+        _assert_err()
+
+        info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+        assert (
+            lib.openlbm_integrate_grid_ex(
+                h,
+                None,
+                None,
+                None,
+                None,
+                1,
+                1800.0,
+                nsteps,
+                bad_scheme,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                ctypes.byref(info_ex),
+            )
+            == -1
+        )
+        _assert_err()
