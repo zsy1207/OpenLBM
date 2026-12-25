@@ -994,6 +994,86 @@ int main() {
         }
     }
 
+    // 12. GcroDrRecycleScratch preallocates exact-capacity projection and OpenMP worker scratch
+    // once so transitioning k from k_target to k_max_allowed = k_target + 1 performs zero
+    // dynamic std::vector reallocations or temporary old/new buffer allocations.
+    {
+        using openlbm::detail::compute_gcrodr_budget;
+        using openlbm::detail::gcrodr_krylov_bytes;
+        using openlbm::detail::GcroDrBudget;
+        using openlbm::detail::GcroDrRecycleScratch;
+        using openlbm::detail::kBasisTileSize;
+
+        // 12a. Zero-recycle case performs zero heap allocations.
+        {
+            ScopedTracker scope;
+            GcroDrRecycleScratch empty_scratch(8192, /*k_max_allowed=*/0, /*nthreads=*/4);
+            g_tracker.active = false;
+            CHECK(g_tracker.unaligned_calls == 0);
+            CHECK(empty_scratch.memory_bytes() == 0);
+        }
+
+        // 12b. Multi-threaded (n >= 4096) exact-capacity preallocation and zero-alloc reuse
+        // across k_target -> k_max_allowed.
+        constexpr std::size_t kRecN = 8192;
+        constexpr std::size_t kRecThreads = 4;
+        const GcroDrBudget b_rec =
+            compute_gcrodr_budget(kRecN, 30, /*flexible=*/true, 8ULL << 20, kRecThreads);
+        CHECK(b_rec.fits_budget);
+        CHECK(b_rec.k_recycle > 0);
+        CHECK(b_rec.k_max_allowed == b_rec.k_recycle + 1);
+
+        const std::size_t k_target = static_cast<std::size_t>(b_rec.k_recycle);
+        const std::size_t k_max = static_cast<std::size_t>(b_rec.k_max_allowed);
+        const std::size_t nblk = (kRecN + kBasisTileSize - 1) / kBasisTileSize;
+        const std::size_t expected_proj_elems = k_max * nblk;
+        const std::size_t expected_worker_elems = 3 * kRecThreads * kBasisTileSize * k_max;
+
+        GcroDrRecycleScratch scratch(kRecN, k_max, kRecThreads);
+        CHECK(scratch.proj_partial.size() == expected_proj_elems);
+        CHECK(scratch.proj_partial.capacity() == expected_proj_elems);
+        CHECK(scratch.proj_tile_sq.size() == nblk);
+        CHECK(scratch.proj_tile_sq.capacity() == nblk);
+        CHECK(scratch.cross_partial.size() == expected_proj_elems);
+        CHECK(scratch.cross_partial.capacity() == expected_proj_elems);
+        CHECK(scratch.recycle_scratch.size() == expected_worker_elems);
+        CHECK(scratch.recycle_scratch.capacity() == expected_worker_elems);
+        CHECK(scratch.c_proj.capacity() == k_max);
+        CHECK(scratch.c_step.capacity() == k_max);
+
+        // Exact byte total matches budgeted rec_partial_doubles (excluding D_k) +
+        // worker_scratch_doubles in gcrodr_krylov_bytes.
+        const std::size_t expected_scratch_bytes =
+            (2 * k_max * nblk + nblk + 2 * k_max + expected_worker_elems) * sizeof(double);
+        CHECK(scratch.memory_bytes() == expected_scratch_bytes);
+
+        // Fail ALL heap allocations while exercising k = k_target and then k = k_max_allowed.
+        {
+            ScopedTracker scope;
+            g_tracker.fail_unaligned_start = 1;
+            g_tracker.fail_unaligned_count = 1000;
+            scratch.c_proj.assign(k_target, 1.0);
+            scratch.c_step.assign(k_target, 2.0);
+            scratch.c_proj.assign(k_max, 3.0);
+            scratch.c_step.assign(k_max, 4.0);
+            scratch.proj_partial[expected_proj_elems - 1] = 5.0;
+            scratch.cross_partial[expected_proj_elems - 1] = 6.0;
+            scratch.proj_tile_sq[nblk - 1] = 7.0;
+            scratch.recycle_scratch[expected_worker_elems - 1] = 8.0;
+            g_tracker.active = false;
+            CHECK(g_tracker.unaligned_calls == 0);
+        }
+        CHECK(scratch.c_proj.capacity() == k_max);
+        CHECK(scratch.c_step.capacity() == k_max);
+        CHECK(scratch.recycle_scratch.capacity() == expected_worker_elems);
+
+        // 12c. Small-N (n < 4096) caps worker scratch to 1 thread (strictly <= budgeted nthreads).
+        GcroDrRecycleScratch small_scratch(512, k_max, kRecThreads);
+        CHECK(small_scratch.recycle_scratch.size() == 3 * kBasisTileSize * k_max);
+        CHECK(small_scratch.recycle_scratch.capacity() == 3 * kBasisTileSize * k_max);
+        CHECK(small_scratch.memory_bytes() <= expected_scratch_bytes);
+    }
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

@@ -235,6 +235,28 @@ public:
         : n_(n), nblk_(static_cast<std::ptrdiff_t>((n + kBasisTileSize - 1) / kBasisTileSize)),
           tile_sq0_(static_cast<std::size_t>(nblk_)), tile_sq_(static_cast<std::size_t>(nblk_)) {}
 
+    // Preallocate exact-capacity orthogonalization buffers for up to max_cols columns
+    // so GCRO-DR never triggers geometric std::vector growth or temporary old/new buffers
+    // during Arnoldi steps.
+    void reserve_max_cols(int max_cols) {
+        if (max_cols <= 0) return;
+        const std::size_t max_u = static_cast<std::size_t>(max_cols);
+        const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
+        const std::size_t partial_elems =
+            detail::checked_mul_size(detail::checked_mul_size(2, max_u), nblk_u);
+        if (partial_.size() < partial_elems) {
+            partial_.resize(partial_elems);
+        }
+        coef_.reserve(max_u);
+        gram_.reserve(max_u);
+        if (gram_.size() < max_u) {
+            gram_.resize(max_u);
+        }
+        for (std::size_t p = 0; p < max_u; ++p) {
+            gram_[p].reserve(p);
+        }
+    }
+
     void reset_orthonormal_prefix(int k) {
         const std::size_t ku = static_cast<std::size_t>(k);
         if (gram_.size() < ku) gram_.resize(ku);
@@ -566,17 +588,21 @@ inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const Li
 // Project r onto the orthogonal complement of C_k = V[0..k-1] in fixed tile-summation order.
 // Accumulates c_out = C_k^T r_orig, updates r <- r - C_k c_out (with one reorthogonalization
 // pass on cancellation), and returns ||r||_2 after projection.
-// Requires r to be kCacheLineBytes-aligned (satisfied by ws.r_buf / local_r_buf).
+// Requires r to be kCacheLineBytes-aligned (satisfied by ws.r_buf / local_r_buf) and all scratch
+// vectors to be preallocated to at least the checked maximum capacity (no dynamic growth).
 inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::size_t N,
                                    std::ptrdiff_t nblk, std::vector<double>& c_out,
-                                   std::vector<double>& partial, std::vector<double>& tile_sq) {
+                                   std::vector<double>& c_step, std::vector<double>& partial,
+                                   std::vector<double>& tile_sq) {
     const std::size_t ku = static_cast<std::size_t>(k);
     const std::size_t nblk_u = static_cast<std::size_t>(nblk);
+    const std::size_t needed_partial = detail::checked_mul_size(ku, nblk_u);
+    if (partial.size() < needed_partial || tile_sq.size() < nblk_u || c_out.capacity() < ku ||
+        c_step.capacity() < ku) {
+        throw std::logic_error("project_out_recycled: preallocated scratch capacity exceeded");
+    }
     c_out.assign(ku, 0.0);
-    if (partial.size() < ku * nblk_u) partial.resize(ku * nblk_u);
-    if (tile_sq.size() < nblk_u) tile_sq.resize(nblk_u);
-
-    std::vector<double> c_step(ku, 0.0);
+    c_step.assign(ku, 0.0);
     auto do_pass = [&](double& norm_before, double& norm_after) {
         [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
 #pragma omp parallel num_threads(nthreads) if (N >= 4096)
@@ -643,8 +669,10 @@ inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, in
 
     const std::size_t ku = static_cast<std::size_t>(k_old);
     const std::size_t nblk_u = static_cast<std::size_t>(nblk);
-    const std::size_t needed = nblk_u * ku;
-    if (partial.size() < needed) partial.resize(needed);
+    const std::size_t needed = detail::checked_mul_size(nblk_u, ku);
+    if (partial.size() < needed) {
+        throw std::logic_error("build_cross_matrix: preallocated scratch capacity exceeded");
+    }
 
     [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
     for (int i = 0; i < m + 1; ++i) {
@@ -723,7 +751,8 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
     const std::size_t total_scratch_elems =
         detail::checked_mul_size(static_cast<std::size_t>(nthreads), per_thread_elems);
     if (recycle_scratch.size() < total_scratch_elems) {
-        recycle_scratch.resize(total_scratch_elems);
+        throw std::logic_error(
+            "update_recycled_bases_inplace: preallocated scratch capacity exceeded");
     }
     double* const scratch_base = recycle_scratch.data();
 
@@ -1329,6 +1358,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
     BasisOrthogonalizer orthogonalizer(N);
+    orthogonalizer.reserve_max_cols(m_max);
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
 
@@ -1339,18 +1369,18 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     //   U_k     stored in Z->col(0..k_cur-1) [FP32]
     //   Vtilde  stored in V_tilde->col(0..k_cur-1) [FP32]
     //   A * U_k = C_k * diag(D_k)
+    // Preallocate all checked-maximum recycling projection and worker scratch once so no
+    // std::vector grows dynamically or holds temporary old/new buffers across restarts.
     int k_cur = 0;
     std::vector<double> D_k;
-    std::vector<double> c_proj;
-    std::vector<double> proj_partial;
-    std::vector<double> proj_tile_sq;
-    std::vector<double> cross_partial;
-    std::vector<double> recycle_scratch;
+    detail::GcroDrRecycleScratch rec_scratch(
+        N, flexible ? static_cast<std::size_t>(k_max_allowed) : 0, recycle_nthreads);
 
     // Unrotated column-major blocks for the current cycle:
     //   B_cols[j][0..k_cur-1]   = C_k^T (A z_j)
     //   H_raw[j][0..j+1]        = V_{0..j+1}^T (A z_j)
     //   H_rot[j][0..j+1]        = Givens-rotated upper-triangular copy of H_raw
+    const std::size_t m_max_u = static_cast<std::size_t>(m_max);
     std::vector<std::vector<double>> B_cols;
     std::vector<std::vector<double>> H_raw;
     std::vector<std::vector<double>> H_rot;
@@ -1360,6 +1390,15 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     std::vector<double> g;
     std::vector<double> y2;
     std::vector<double> y_full;
+    B_cols.reserve(m_max_u);
+    H_raw.reserve(m_max_u);
+    H_rot.reserve(m_max_u);
+    h_work.reserve(m_max_u + 1);
+    cs.reserve(m_max_u);
+    sn.reserve(m_max_u);
+    g.reserve(m_max_u + 1);
+    y2.reserve(m_max_u);
+    y_full.reserve(m_max_u);
 
     int total_iter = 0;
     int matvecs = 0;
@@ -1373,9 +1412,11 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
 
     while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
         // Project current residual onto C_k^\perp when recycling is active.
-        c_proj.clear();
+        rec_scratch.c_proj.clear();
         if (k_cur > 0) {
-            beta = project_out_recycled(V, k_cur, r, N, nblk, c_proj, proj_partial, proj_tile_sq);
+            beta =
+                project_out_recycled(V, k_cur, r, N, nblk, rec_scratch.c_proj, rec_scratch.c_step,
+                                     rec_scratch.proj_partial, rec_scratch.proj_tile_sq);
         }
 
         const int m_arn = std::max(1, m_max - k_cur);
@@ -1500,7 +1541,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
         const int m_total = k_cur + j;
         y_full.assign(static_cast<std::size_t>(m_total), 0.0);
         for (int i = 0; i < k_cur; ++i) {
-            double s = c_proj[static_cast<std::size_t>(i)];
+            double s = rec_scratch.c_proj[static_cast<std::size_t>(i)];
             for (int l = 0; l < j; ++l) {
                 s -= B_cols[static_cast<std::size_t>(l)][static_cast<std::size_t>(i)] *
                      y2[static_cast<std::size_t>(l)];
@@ -1578,12 +1619,13 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
             }
 
             DenseMatrix M_cross;
-            build_cross_matrix(V, *V_tilde, k_cur, j, N, nblk, M_cross, cross_partial);
+            build_cross_matrix(V, *V_tilde, k_cur, j, N, nblk, M_cross, rec_scratch.cross_partial);
 
             HarmonicRitzResult hr;
             if (detail::compute_harmonic_ritz_update(G_m, M_cross, k_target, k_max_allowed, hr)) {
                 update_recycled_bases_inplace(V, *Z, *V_tilde, k_cur, j, hr, N, nblk,
-                                              static_cast<int>(recycle_nthreads), recycle_scratch);
+                                              static_cast<int>(recycle_nthreads),
+                                              rec_scratch.recycle_scratch);
                 k_cur = hr.k_eff;
                 D_k = std::move(hr.D);
             } else {

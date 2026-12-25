@@ -185,6 +185,48 @@ struct KrylovWorkspace {
     }
 };
 
+// Preallocated exact-capacity recycling projection and OpenMP worker scratch for a single
+// solve_gcrodr_ex call. Sized once up front to the checked maximum (k_max_allowed, nthreads)
+// so std::vector never grows dynamically or holds temporary old/new buffers across restarts
+// (e.g., when k_cur grows from k_target to k_max_allowed = k_target + 1).
+struct GcroDrRecycleScratch {
+    std::vector<double> proj_partial;
+    std::vector<double> proj_tile_sq;
+    std::vector<double> cross_partial;
+    std::vector<double> recycle_scratch;
+    std::vector<double> c_proj;
+    std::vector<double> c_step;
+
+    GcroDrRecycleScratch() = default;
+
+    GcroDrRecycleScratch(std::size_t n, std::size_t k_max_allowed, std::size_t nthreads) {
+        if (k_max_allowed == 0) {
+            return;
+        }
+        const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
+        const std::size_t nt = (n >= 4096) ? std::max<std::size_t>(1, nthreads) : 1;
+        const std::size_t proj_elems = checked_mul_size(k_max_allowed, nblk);
+        const std::size_t worker_slot = checked_mul_size(kBasisTileSize, k_max_allowed);
+        const std::size_t worker_per_thread = checked_mul_size(3, worker_slot);
+        const std::size_t worker_elems = checked_mul_size(nt, worker_per_thread);
+
+        proj_partial.resize(proj_elems);
+        proj_tile_sq.resize(nblk);
+        cross_partial.resize(proj_elems);
+        recycle_scratch.resize(worker_elems);
+        c_proj.reserve(k_max_allowed);
+        c_step.reserve(k_max_allowed);
+    }
+
+    std::size_t memory_bytes() const noexcept {
+        auto vbytes = [](const std::vector<double>& v) noexcept {
+            return v.capacity() * sizeof(double);
+        };
+        return vbytes(proj_partial) + vbytes(proj_tile_sq) + vbytes(cross_partial) +
+               vbytes(recycle_scratch) + vbytes(c_proj) + vbytes(c_step);
+    }
+};
+
 struct KrylovWorkspacePool {
     static constexpr std::size_t kMaxPooled = 4;
     static constexpr std::size_t kMaxRetainedBytes = kMaxGcroDrKrylovBytes; // 128 MiB idle cap
