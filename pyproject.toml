@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.10"]
+requires = ["scikit-build-core>=0.11"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -7,8 +7,8 @@ name = "openlbm"
 version = "0.2.0"
 description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF/GRIB2 I/O"
 readme = "README.md"
-license = {file = "LICENSE"}
-classifiers = ["License :: OSI Approved :: MIT License"]
+license = "MIT"
+license-files = ["LICENSE", "NOTICE", "licenses/GCC-COPYING3", "licenses/GCC-COPYING.RUNTIME"]
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
@@ -32,7 +32,6 @@ cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["python/openlbm"]
 wheel.py-api = "py3"
-wheel.license-files = ["LICENSE", "NOTICE", "licenses/GCC-COPYING3", "licenses/GCC-COPYING.RUNTIME"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
