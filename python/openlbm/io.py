@@ -2085,20 +2085,55 @@ def _read_netcdf_dataset(
             (name, var, v_attrs) for name, var, v_attrs in data_var_entries if name in selected_vars
         ]
 
-    # Validate numeric dtypes and cumulative byte budgets from metadata BEFORE
-    # reading any NetCDF variable slices.
+    # Validate 1D coordinate shapes, numeric dtypes, and cumulative byte budgets
+    # from metadata BEFORE reading any NetCDF variable slices.
     coord_specs: dict[str, tuple[str, Any]] = {}
     for key, aliases in _COORD_ALIASES.items():
         for cname in aliases:
             if cname in ds.variables:
-                coord_specs[key] = (cname, ds.variables[cname])
-                _check_var_budget(cname, ds.variables[cname])
+                cvar = ds.variables[cname]
+                coord_specs[key] = (cname, cvar)
+                cshape = tuple(int(d) for d in getattr(cvar, "shape", ()))
+                _validate_1d_coord_shape(cshape, cname)
+                _check_var_budget(cname, cvar)
                 break
     sigma_half_var = ds.variables["sigma_half"] if "sigma_half" in ds.variables else None
     if sigma_half_var is not None:
         _check_var_budget("sigma_half", sigma_half_var)
     for name, var, _ in data_var_entries:
         _check_var_budget(name, var)
+
+    alt_coords: dict[str, Any] = {}
+    if "sigma" in coord_specs:
+        _sig_name, sig_var = coord_specs["sigma"]
+        sig_shape = tuple(int(d) for d in getattr(sig_var, "shape", ()))
+        sig_dims = tuple(getattr(sig_var, "dimensions", ()))
+        charged = {cname for cname, _ in coord_specs.values()} | {
+            name for name, _, _ in data_var_entries
+        }
+        if sigma_half_var is not None:
+            charged.add("sigma_half")
+        for _, var, _ in data_var_entries:
+            shape = tuple(int(d) for d in getattr(var, "shape", ()))
+            dims = tuple(getattr(var, "dimensions", ()))
+            if len(shape) in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and shape[0] == 1:
+                shape, dims = shape[1:], dims[1:]
+            if len(shape) != 3 or len(dims) != 3:
+                continue
+            vdim = dims[0]
+            if vdim in sig_dims or vdim in charged or vdim not in ds.variables:
+                continue
+            own = ds.variables[vdim]
+            own_attrs = {k: own.getncattr(k) for k in own.ncattrs()}
+            own_shape = tuple(int(d) for d in getattr(own, "shape", ()))
+            if (
+                own_shape == sig_shape
+                and _detect_cf_vertical_coord_type(own_attrs) is None
+                and _has_numeric_dtype(own)
+            ):
+                _check_var_budget(vdim, own)
+                charged.add(vdim)
+                alt_coords[vdim] = own
 
     sigma = (
         _validate_1d_coord(_unmask_float64(coord_specs["sigma"][1][:]), coord_specs["sigma"][0])
@@ -2139,7 +2174,9 @@ def _read_netcdf_dataset(
         if squeezed.ndim == 3:
             three_d_var_names.append(name)
 
-    cached = {}
+    cached: dict[str, np.ndarray] = {
+        name: _unmask_float64(var[:]) for name, var in alt_coords.items()
+    }
     for role, axis in (("sigma", sigma), ("lat", lat), ("lon", lon)):
         cname = coord_info["chosen_coords"].get(role)
         if cname is not None and axis is not None:
@@ -2147,18 +2184,8 @@ def _read_netcdf_dataset(
     for name in three_d_var_names:
         dims = var_dims[name]
         vdim = dims[0] if len(dims) == 3 else None
-        if vdim is not None and vdim not in cached and vdim in ds.variables and sigma is not None:
-            own = ds.variables[vdim]
-            own_attrs = {k: own.getncattr(k) for k in own.ncattrs()}
-            if (
-                tuple(own.shape) == tuple(sigma.shape)
-                and _detect_cf_vertical_coord_type(own_attrs) is None
-            ):
-                if vdim in fields:
-                    cached[vdim] = fields[vdim]
-                elif _has_numeric_dtype(own):
-                    _check_var_budget(vdim, own)
-                    cached[vdim] = _unmask_float64(own[:])
+        if vdim is not None and vdim in fields:
+            cached.setdefault(vdim, fields[vdim])
         vtype = _vertical_type_of_field(
             vdim,
             ds.variables,

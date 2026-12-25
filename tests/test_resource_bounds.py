@@ -2063,6 +2063,202 @@ def test_io_loaders_variable_allowlist_preserves_alt_vertical_coord(tmp_path: Pa
         DryLBM.from_netcdf(nc_diff, truncation=2, num_threads=1)
 
 
+def test_io_loaders_alt_vertical_coord_budgeted_before_any_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Alternate 1D vertical coordinates must be budgeted before any array slicing or reads."""
+    xr = pytest.importorskip("xarray")
+    netCDF4 = pytest.importorskip("netCDF4")
+    import openlbm.io as io_mod
+    from openlbm.io import from_xarray, read_netcdf
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    alt_same = sigma.copy()
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    T = np.full((3, 4, 8), 250.0, dtype=np.float64)
+    u = np.full((3, 4, 8), 5.0, dtype=np.float64)
+    # 3*8 + 4*8 + 8*8 + 96*8 + 3*8 = 912 bytes
+    exact_budget = (sigma.size + lat.size + lon.size + T.size + alt_same.size) * 8
+    assert exact_budget == 912
+
+    # 1. NetCDF: ordinary data variable alternate vertical coord outside variables
+    nc_alt = tmp_path / "alt_lev_budget.nc"
+    with netCDF4.Dataset(nc_alt, "w") as ds:
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("alt_lev", len(alt_same))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("alt_lev", "f8", ("alt_lev",))[:] = alt_same
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        ds.createVariable("T", "f8", ("alt_lev", "lat", "lon"))[:] = T
+        ds.createVariable("u", "f8", ("sigma", "lat", "lon"))[:] = u
+
+    # 2. NetCDF: alternate vertical coord using a secondary sigma alias ("lev")
+    nc_alias = tmp_path / "alt_lev_alias_budget.nc"
+    with netCDF4.Dataset(nc_alias, "w") as ds:
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lev", len(alt_same))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lev", "f8", ("lev",))[:] = alt_same
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        ds.createVariable("T", "f8", ("lev", "lat", "lon"))[:] = T
+
+    nc_reads: list[str] = []
+    real_dataset_cls = netCDF4.Dataset
+
+    class _SpyVar:
+        def __init__(self, name: str, inner: object) -> None:
+            self._name = name
+            self._inner = inner
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __getitem__(self, item):
+            nc_reads.append(self._name)
+            return self._inner[item]
+
+    class _SpyDataset:
+        def __init__(self, *args, **kwargs) -> None:
+            self._inner = real_dataset_cls(*args, **kwargs)
+            self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+
+    # max_bytes=911 must reject BEFORE reading sigma, lat, lon, T, or alt_lev
+    with pytest.raises(ValueError, match="exceeds max_bytes=911"):
+        read_netcdf(nc_alt, max_bytes=exact_budget - 1, variables=("T",))
+    assert nc_reads == []
+
+    # max_bytes=912 succeeds and reads only required coords + T + alt_lev (not u)
+    out_nc = read_netcdf(nc_alt, max_bytes=exact_budget, variables=("T",))
+    assert set(out_nc["fields"].keys()) == {"T"}
+    assert "T" in out_nc["equivalent_sigma_fields"]
+    assert set(nc_reads) == {"sigma", "lat", "lon", "T", "alt_lev"}
+    assert "u" not in nc_reads
+
+    # Same zero-read guarantee with variables=None and a secondary sigma alias ("lev")
+    nc_reads.clear()
+    with pytest.raises(ValueError, match="exceeds max_bytes=911"):
+        read_netcdf(nc_alias, max_bytes=exact_budget - 1)
+    assert nc_reads == []
+
+    out_nc_alias = read_netcdf(nc_alias, max_bytes=exact_budget)
+    assert set(out_nc_alias["fields"].keys()) == {"T"}
+    assert "T" in out_nc_alias["equivalent_sigma_fields"]
+    assert set(nc_reads) == {"sigma", "lat", "lon", "T", "lev"}
+
+    # 3. xarray: lazy DataArrays with alternate vertical coord outside variables
+    xr_reads: list[str] = []
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data, dtype=np.float64)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            xr_reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    def _lazy(name: str, dims: tuple[str, ...], arr: np.ndarray):
+        return xr.Variable(dims, indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)))
+
+    ds_xr = xr.Dataset(
+        coords={
+            "sigma": _lazy("sigma", ("sigma",), sigma),
+            "lat": _lazy("lat", ("lat",), lat),
+            "lon": _lazy("lon", ("lon",), lon),
+        },
+        data_vars={
+            "alt_lev": _lazy("alt_lev", ("alt_lev",), alt_same),
+            "T": _lazy("T", ("alt_lev", "lat", "lon"), T),
+            "u": _lazy("u", ("sigma", "lat", "lon"), u),
+        },
+    )
+    xr_reads.clear()
+
+    with pytest.raises(ValueError, match="exceeds max_bytes=911"):
+        from_xarray(ds_xr, max_bytes=exact_budget - 1, variables=("T",))
+    assert xr_reads == []
+
+    out_xr = from_xarray(ds_xr, max_bytes=exact_budget, variables=("T",))
+    assert set(out_xr["fields"].keys()) == {"T"}
+    assert "T" in out_xr["equivalent_sigma_fields"]
+    # xarray eagerly indexes 1D dimension coords (sigma/lat/lon/alt_lev) on Dataset construction
+    assert xr_reads == ["T"]
+    assert "u" not in xr_reads
+
+    # 4. Fully lazy xarray-like dataset where 1D coords and alt_lev are also lazy
+    lazy_reads: list[str] = []
+
+    class _LazyDA:
+        def __init__(self, name: str, arr: np.ndarray, dims: tuple[str, ...]) -> None:
+            self._name = name
+            self._arr = np.asarray(arr, dtype=np.float64)
+            self.shape = self._arr.shape
+            self.dtype = self._arr.dtype
+            self.dims = dims
+            self.attrs: dict[str, str] = {}
+
+        @property
+        def values(self) -> np.ndarray:
+            lazy_reads.append(self._name)
+            return self._arr
+
+    class _LazyDS:
+        def __init__(self) -> None:
+            self.coords = {
+                "sigma": _LazyDA("sigma", sigma, ("sigma",)),
+                "lat": _LazyDA("lat", lat, ("lat",)),
+                "lon": _LazyDA("lon", lon, ("lon",)),
+            }
+            self.data_vars = {
+                "alt_lev": _LazyDA("alt_lev", alt_same, ("alt_lev",)),
+                "T": _LazyDA("T", T, ("alt_lev", "lat", "lon")),
+                "u": _LazyDA("u", u, ("sigma", "lat", "lon")),
+            }
+            self.attrs: dict[str, str] = {}
+
+    lazy_ds = _LazyDS()
+    with pytest.raises(ValueError, match="exceeds max_bytes=911"):
+        from_xarray(lazy_ds, max_bytes=exact_budget - 1, variables=("T",))
+    assert lazy_reads == []
+
+    out_lazy = from_xarray(lazy_ds, max_bytes=exact_budget, variables=("T",))
+    assert set(out_lazy["fields"].keys()) == {"T"}
+    assert "T" in out_lazy["equivalent_sigma_fields"]
+    assert set(lazy_reads) == {"sigma", "lat", "lon", "T", "alt_lev"}
+    assert "u" not in lazy_reads
+
+
 def test_drylbm_20_var_metadata_first_selective_loading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
