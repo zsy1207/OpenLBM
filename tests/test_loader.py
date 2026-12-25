@@ -82,6 +82,7 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_set_precond_max_bytes",
         "openlbm_get_precond_max_bytes",
         "openlbm_get_vertical_grid",
+        "openlbm_get_num_threads",
         "openlbm_get_hdiff_momentum_mode",
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
@@ -799,6 +800,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
         "openlbm_default_config_v2",
         "openlbm_create_v2",
         "openlbm_get_vertical_grid",
+        "openlbm_get_num_threads",
         "openlbm_get_hdiff_momentum_mode",
     }
 
@@ -819,6 +821,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
     wrapper = core.OpenLBMLib(so_path)
     assert wrapper.has_config_v2 is False
     assert wrapper.has_vertical_grid is False
+    assert wrapper.has_get_num_threads is False
     assert wrapper.has_hdiff_momentum_mode is False
 
 
@@ -832,6 +835,7 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     real_core = core.get_lib()
     assert real_core.has_config_v2 is True
     assert real_core.has_vertical_grid is True
+    assert real_core.has_get_num_threads is True
     assert real_core.has_hdiff_momentum_mode is True
 
     # Reference legacy midpoint vertical grid from the native library
@@ -845,6 +849,7 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
         "openlbm_default_config_v2",
         "openlbm_create_v2",
         "openlbm_get_vertical_grid",
+        "openlbm_get_num_threads",
         "openlbm_get_hdiff_momentum_mode",
     }
 
@@ -862,10 +867,12 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     fake_legacy_core.lib = _LegacyLibProxy(real_core.lib)
     fake_legacy_core.has_config_v2 = False
     fake_legacy_core.has_vertical_grid = False
+    fake_legacy_core.has_get_num_threads = False
     fake_legacy_core.has_hdiff_momentum_mode = False
     fake_legacy_core._bind()
     assert fake_legacy_core.has_config_v2 is False
     assert fake_legacy_core.has_vertical_grid is False
+    assert fake_legacy_core.has_get_num_threads is False
     assert fake_legacy_core.has_hdiff_momentum_mode is False
 
     import openlbm.model as model_mod
@@ -895,12 +902,25 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     ) as m_old:
         assert m_old.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
         assert m_old.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert m_old.num_threads == 0
         assert np.max(np.abs(m_old.sigma_half - ref_sigma_half)) < 1e-14
         assert np.max(np.abs(m_old.dsigma - ref_dsigma)) < 1e-14
         assert np.max(np.abs(m_old.hydro_G - ref_hydro_g)) < 1e-13
         assert np.max(np.abs(m_old.omega_W - ref_omega_w)) < 1e-14
         y = m_old.apply_operator(np.zeros(m_old.state_size, dtype=np.float64))
         assert np.all(y == 0.0)
+
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = m_old.num_threads
+
+    with DryLBM(
+        truncation=7,
+        nlev=20,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        num_threads=3,
+    ) as m_old_explicit:
+        assert m_old_explicit.num_threads == 3
 
 
 def test_pyproject_configures_windows_delvewheel_repair() -> None:
