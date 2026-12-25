@@ -120,11 +120,13 @@ def test_agents_and_makefile_ci_parity():
 
     assert "CTEST" in makefile
     assert "PYTHON" in makefile
-    assert "OPENLBM_TEST_WERROR     ?= ON" in makefile
-    assert "OPENLBM_REQUIRE_ECCODES ?= 1" in makefile
+    assert re.search(r"^OPENLBM_WERROR\s*\?=\s*OFF$", makefile, re.MULTILINE)
+    assert re.search(r"^OPENLBM_TEST_WERROR\s*\?=\s*ON$", makefile, re.MULTILINE)
+    assert re.search(r"^OPENLBM_REQUIRE_ECCODES\s*\?=\s*1$", makefile, re.MULTILINE)
 
     all_recipe = _makefile_recipe(makefile, "all")
-    assert "OPENLBM_WERROR" not in all_recipe
+    assert "-DOPENLBM_WERROR=$(OPENLBM_WERROR)" in all_recipe
+    assert "-DOPENLBM_WERROR=ON" not in all_recipe
     assert "BUILD_TESTING=ON" not in all_recipe
 
     ctest_recipe = _makefile_recipe(makefile, "ctest")
@@ -212,7 +214,9 @@ def test_makefile_ctest_preexisting_build_testing_off_cache(tmp_path):
     assert reconfigure_and_test.returncode == 0, (
         reconfigure_and_test.stdout + reconfigure_and_test.stderr
     )
-    assert "BUILD_TESTING:BOOL=ON" in cache_path.read_text(encoding="utf-8")
+    cache_after_ctest = cache_path.read_text(encoding="utf-8")
+    assert "BUILD_TESTING:BOOL=ON" in cache_after_ctest
+    assert re.search(r"^OPENLBM_WERROR:[^=]+=ON$", cache_after_ctest, re.MULTILINE)
     assert "100% tests passed" in reconfigure_and_test.stdout
 
     listed = subprocess.run(
@@ -223,7 +227,39 @@ def test_makefile_ctest_preexisting_build_testing_off_cache(tmp_path):
         check=False,
     )
     assert listed.returncode == 0, listed.stdout + listed.stderr
-    assert "Total Tests: 15" in listed.stdout
+    total_match = re.search(r"Total Tests:\s*(\d+)", listed.stdout)
+    assert total_match is not None, listed.stdout
+    assert int(total_match.group(1)) >= 15, listed.stdout
+    for required_test in (
+        "cpp_grid_validation_test",
+        "cpp_api_compat_test",
+        "cpp_solver_compat_test",
+        "cpp_imex_schur_test",
+        "cpp_c_api_abi_test",
+        "c_abi_v01_compat_test",
+        "cpp_slab_basis_test",
+        "cpp_split_dense_test",
+    ):
+        assert re.search(rf":\s*{re.escape(required_test)}\b", listed.stdout), listed.stdout
+
+    # 2b. Reusing the same BUILD_DIR for an ordinary `make all` build must reset
+    #     OPENLBM_WERROR back to OFF in the shared cache (while remaining overridable).
+    ordinary_build = subprocess.run(
+        [
+            "make",
+            "all",
+            f"BUILD_DIR={build_dir}",
+            f"CMAKE={cmake_wrapper}",
+        ],
+        cwd=repo_root,
+        env={**os.environ, "SKIP_BUILD": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ordinary_build.returncode == 0, ordinary_build.stdout + ordinary_build.stderr
+    cache_after_all = cache_path.read_text(encoding="utf-8")
+    assert re.search(r"^OPENLBM_WERROR:[^=]+=OFF$", cache_after_all, re.MULTILINE)
 
     # 3. Explicitly disabling BUILD_TESTING must fail via `ctest --no-tests=error`
     #    rather than exiting 0 with "No tests were found!!!".

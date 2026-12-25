@@ -6,6 +6,7 @@ CTEST                   ?= ctest
 PYTHON                  ?= python
 CMAKE_BUILD_TYPE        ?= Release
 OPENLBM_NATIVE_ARCH     ?= OFF
+OPENLBM_WERROR          ?= OFF
 OPENLBM_TEST_WERROR     ?= ON
 OPENLBM_REQUIRE_ECCODES ?= 1
 CMAKE_ARGS              ?=
@@ -16,6 +17,7 @@ all:
 	$(CMAKE) -S . -B $(BUILD_DIR) \
 		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
 		-DOPENLBM_NATIVE_ARCH=$(OPENLBM_NATIVE_ARCH) \
+		-DOPENLBM_WERROR=$(OPENLBM_WERROR) \
 		$(CMAKE_ARGS)
 	$(CMAKE) --build $(BUILD_DIR) --parallel
 
