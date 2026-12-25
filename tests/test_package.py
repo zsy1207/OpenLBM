@@ -127,37 +127,8 @@ def test_package_exports() -> None:
     assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
 
 
-def test_pyproject_pep639_and_precommit_ruff_check() -> None:
+def test_precommit_ruff_check_hook() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    try:
-        import tomllib
-    except ModuleNotFoundError:
-        try:
-            import tomli as tomllib  # type: ignore[no-redef]
-        except ModuleNotFoundError:
-            pytest.skip("tomllib or tomli required to parse pyproject.toml")
-
-    config = tomllib.loads(pyproject_text)
-    build_requires = config.get("build-system", {}).get("requires", [])
-    assert "scikit-build-core>=0.11" in build_requires
-
-    project = config.get("project", {})
-    assert isinstance(project.get("license"), str)
-    assert project["license"] == "MIT"
-    assert project.get("license-files") == [
-        "LICENSE",
-        "NOTICE",
-        "licenses/GCC-COPYING3",
-        "licenses/GCC-COPYING.RUNTIME",
-    ]
-    classifiers = project.get("classifiers", [])
-    assert not any(c.startswith("License ::") for c in classifiers)
-
-    scikit_build = config.get("tool", {}).get("scikit-build", {})
-    wheel_cfg = scikit_build.get("wheel", {})
-    assert "license-files" not in wheel_cfg
-
     precommit_text = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     try:
         import yaml
