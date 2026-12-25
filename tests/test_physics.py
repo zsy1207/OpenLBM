@@ -2240,6 +2240,9 @@ with DryLBM(truncation=12, nlev=5, num_threads=1) as model:
 
     def footprint():
         model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+        f_warm = np.zeros(model.state_size, dtype=np.float64)
+        f_warm[0] = 1e-5
+        model.solve_steady_spec(f_warm, max_iter=1)
         return model.memory_bytes
 
     small = footprint()  # inherited zero before Python imported the native DLL
@@ -2475,11 +2478,15 @@ def test_mixed_schur_btd_seam_and_high_m_matches_full_schur(
     with DryLBM(truncation=T, nlev=K) as m_mixed:
         bs = build_strong_nonzonal_state(m_mixed.lat, m_mixed.lon, m_mixed.sigma)
         m_mixed.set_basic_state(**bs)
+        f_warm = np.zeros(m_mixed.state_size, dtype=np.float64)
+        f_warm[0] = 1e-5
+        m_mixed.solve_steady_spec(f_warm, max_iter=1)
         mem_mixed = m_mixed.memory_bytes
 
         monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", str(T))
         with DryLBM(truncation=T, nlev=K) as m_full:
             m_full.set_basic_state(**bs)
+            m_full.solve_steady_spec(f_warm, max_iter=1)
             mem_full = m_full.memory_bytes
             assert mem_mixed < mem_full, (
                 f"Expected mixed n_schur=20 memory ({mem_mixed}) < full-Schur memory ({mem_full})"

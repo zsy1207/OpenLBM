@@ -430,12 +430,27 @@ def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
     with DryLBM(truncation=21, nlev=10, num_threads=1, precond_max_bytes=1_000_000) as m:
         assert m._core.get_precond_max_bytes(m._handle) == 1_000_000
 
-        # Non-resting basic state respects the tight budget and can be updated dynamically
+        # Non-resting basic state defers preconditioner build until first steady solve
         u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
         m.set_basic_state(u=u)
-        mem_tight = m.memory_bytes
+        mem_cold = m.memory_bytes
 
-        # Resetting to 0 restores the 1 GiB default and rebuilds the preconditioner
+        # Updating budget while cold updates the stored limit without building tables
+        assert m._core.set_precond_max_bytes(m._handle, 2_000_000) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == 2_000_000
+        assert m.memory_bytes == mem_cold
+
+        # Restore tight budget while cold, then warm the preconditioner with a 1-iter solve
+        assert m._core.set_precond_max_bytes(m._handle, 1_000_000) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == 1_000_000
+        assert m.memory_bytes == mem_cold
+        f_warm = np.zeros(m.state_size, dtype=np.float64)
+        f_warm[0] = 1e-5
+        m.solve_steady_spec(f_warm, max_iter=1)
+        mem_tight = m.memory_bytes
+        assert mem_tight > mem_cold
+
+        # Resetting to 0 restores the 1 GiB default and rebuilds the warm preconditioner
         assert m._core.set_precond_max_bytes(m._handle, 0) == 0
         assert m._core.get_precond_max_bytes(m._handle) == (1 << 30)
         mem_default = m.memory_bytes
@@ -1004,6 +1019,11 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
     ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
     model.set_basic_state(u=u, v=v, T=T, ps=ps)
 
+    # Warm the lazy preconditioner so subsequent set_precond_max_bytes triggers a transactional rebuild.
+    f_warm = np.zeros(model.state_size, dtype=np.float64)
+    f_warm[0] = 1e-5
+    model.solve_steady_spec(f_warm, max_iter=1)
+
     probe = np.zeros(model.state_size, dtype=np.float64)
     probe[0] = 1e-4
     probe[model.nlev * model.nmodes + 1] = 1e-6
@@ -1349,6 +1369,9 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
     with DryLBM(truncation=T, nlev=K, num_threads=1, precond_max_bytes=min_nonrest - 1) as m:
         u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
         m.set_basic_state(u=u)
+        f_warm = np.zeros(m.state_size, dtype=np.float64)
+        f_warm[0] = 1e-5
+        m.solve_steady_spec(f_warm, max_iter=1)
         mem_fallback = m.memory_bytes
 
         # Exact minimum budget: level operators + tail tables without a dense block
