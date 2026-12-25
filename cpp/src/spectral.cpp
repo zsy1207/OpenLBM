@@ -12,6 +12,15 @@
 #include <omp.h>
 #endif
 
+// OpenMP `simd` was standardized in OpenMP 4.0 (_OPENMP >= 201307).
+// Stable MSVC /openmp implements OpenMP 2.0 (_OPENMP == 200203) and rejects
+// `#pragma omp simd` with C7660, so fall back to plain loops when unsupported.
+#if defined(_OPENMP) && (_OPENMP >= 201307) && (!defined(_MSC_VER) || defined(__clang__))
+#define OPENLBM_OMP_SIMD _Pragma("omp simd")
+#else
+#define OPENLBM_OMP_SIMD
+#endif
+
 namespace openlbm {
 
 namespace {
@@ -1181,6 +1190,7 @@ inv_stage0_range(int p_begin, int p_end, std::size_t q_stride4,
         double* OPENLBM_RESTRICT d0r = buf1_re + o0;
         double* OPENLBM_RESTRICT d0i = buf1_im + o0;
 
+        OPENLBM_OMP_SIMD
         for (int b = 0; b < B; ++b) {
             const std::size_t bu = static_cast<std::size_t>(b);
             const double a0r = Has0 ? s0r[bu] : 0.0;
@@ -1239,6 +1249,7 @@ fwd_final_r4_range(int k_begin, int k_end, std::size_t q_stride4, std::size_t sB
         const double* OPENLBM_RESTRICT twr_k = tw_r + 3 * k;
         const double* OPENLBM_RESTRICT twi_k = tw_i + 3 * k;
 
+        OPENLBM_OMP_SIMD
         for (int b = 0; b < B; ++b) {
             const std::size_t bu = static_cast<std::size_t>(b);
             const double b0r = s0r[bu];
@@ -1323,6 +1334,7 @@ fwd_final_r2_range(int k_begin, int k_end, std::size_t q_stride2, std::size_t sB
         double* OPENLBM_RESTRICT d0r = dst_re + kB_off;
         double* OPENLBM_RESTRICT d0i = dst_im + kB_off;
 
+        OPENLBM_OMP_SIMD
         for (int b = 0; b < B; ++b) {
             const std::size_t bu = static_cast<std::size_t>(b);
             const double a0r = s0r[bu];
@@ -1485,6 +1497,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                 double* OPENLBM_RESTRICT d0r = dst_re + out_p;
                 double* OPENLBM_RESTRICT d0i = dst_im + out_p;
 
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double b0r = s0r[bu];
@@ -1534,6 +1547,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
 
                 // Load w2, w1, w3 on demand and compute (b0, b2) -> (t0, t1) before (b1, b3)
                 // to keep peak SIMD register pressure low.
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double b0r = s0r[bu];
@@ -1600,6 +1614,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
         const std::size_t sB = static_cast<std::size_t>(s) * kB;
         if constexpr (!Inverse) {
             // Peel twiddle-free k == 0 (only bin 0 is active; bin s == N/2 is discarded)
+            OPENLBM_OMP_SIMD
             for (int b = 0; b < B; ++b) {
                 const std::size_t bu = static_cast<std::size_t>(b);
                 dst_re[bu] = src_re[bu] + src_re[bu + q_stride2];
@@ -1619,6 +1634,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                                                dst_re, dst_im);
         } else {
             // Full unpruned final radix-2 stage for Inverse == true
+            OPENLBM_OMP_SIMD
             for (int b = 0; b < B; ++b) {
                 const std::size_t bu = static_cast<std::size_t>(b);
                 const double a0r = src_re[bu];
@@ -1639,6 +1655,7 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                 double* OPENLBM_RESTRICT d0r = dst_re + kB_off;
                 double* OPENLBM_RESTRICT d0i = dst_im + kB_off;
 
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
                     const std::size_t bu = static_cast<std::size_t>(b);
                     const double a0r = s0r[bu];
