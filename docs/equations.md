@@ -32,83 +32,83 @@ oracle; OpenLBM's production operator does not evaluate that nonlinear model.
 ## 1. Coordinates, variables and units
 
 Let longitude λ increase eastward, latitude φ increase northward, a be the
-planetary radius, and Ω the rotation rate. Surface pressure is \(p_s\), and
+planetary radius, and Ω the rotation rate. Surface pressure is $p_s$, and
 
-$$
+```math
 \sigma=p/p_s,\qquad \pi=\ln(p_s/p_{\rm ref}),\qquad f=2\Omega\sin\varphi .
-$$
+```
 
 All horizontal derivatives in the equations are evaluated at **fixed σ**.
-Let the eastward/northward wind be \(\mathbf V=(u,v)\) and let T be the
+Let the eastward/northward wind be $\mathbf V=(u,v)$ and let T be the
 absolute dry-air temperature. Define the horizontal gradient, divergence
 and radial curl on the sphere:
 
-$$
+```math
 \nabla_\sigma q=\left(
-  \frac{1}{a\cos\varphi}\partial_\lambda q,\
+  \frac{1}{a\cos\varphi}\partial_\lambda q,
   \frac{1}{a}\partial_\varphi q\right),
-$$
+```
 
-$$
+```math
 D=\frac{\partial_\lambda u+\partial_\varphi(v\cos\varphi)}
         {a\cos\varphi},\qquad
 \zeta=\frac{\partial_\lambda v-\partial_\varphi(u\cos\varphi)}
         {a\cos\varphi}.
-$$
+```
 
-Here ζ is **relative** vorticity. Absolute vorticity is \(\eta=\zeta+f\).
-Use \(\Delta=\nabla_\sigma\cdot\nabla_\sigma\) for the spherical scalar
+Here ζ is **relative** vorticity. Absolute vorticity is $\eta=\zeta+f$.
+Use $\Delta=\nabla_\sigma\cdot\nabla_\sigma$ for the spherical scalar
 Laplacian. With streamfunction ψ and velocity potential χ:
 
-$$
+```math
 \Delta\psi=\zeta,\qquad \Delta\chi=D,\qquad
 \mathbf V=\nabla_\sigma\chi+\hat{\mathbf k}\times\nabla_\sigma\psi,
-$$
+```
 
-$$
+```math
 u=\partial_x\chi-\partial_y\psi,\qquad
 v=\partial_y\chi+\partial_x\psi.
-$$
+```
 
 The physical state vector consists of (ζ,D,T,π). An overbar denotes a fixed
 basic-state value and a prime denotes a perturbation, not a time derivative.
 The absolute state in the underlying nonlinear equations is
-\(B=(\bar\zeta,\bar D,\bar T,\bar\pi)\); the production perturbation is x.
+$B=(\bar\zeta,\bar D,\bar T,\bar\pi)$; the production perturbation is x.
 
 | Quantity | State units | Tendency / forcing units |
 |---|---|---|
-| \(\zeta,D\) | s⁻¹ | s⁻² |
-| \(T\) | K | K s⁻¹ |
-| \(\pi=\ln(p_s/p_{\rm ref})\) | 1 | s⁻¹ |
-| \(p_s\) | Pa | Pa s⁻¹ |
-| \(u,v\) | m s⁻¹ | m s⁻² |
-| geopotential \(\Phi\) | m² s⁻² | — |
-| \(\dot\sigma\) | s⁻¹ | — |
-| pressure velocity \(\omega=Dp/Dt\) | Pa s⁻¹ | — |
-| \(\omega/p\) | s⁻¹ | — |
+| $\zeta,D$ | s⁻¹ | s⁻² |
+| $T$ | K | K s⁻¹ |
+| $\pi=\ln(p_s/p_{\rm ref})$ | 1 | s⁻¹ |
+| $p_s$ | Pa | Pa s⁻¹ |
+| $u,v$ | m s⁻¹ | m s⁻² |
+| geopotential $\Phi$ | m² s⁻² | — |
+| $\dot\sigma$ | s⁻¹ | — |
+| pressure velocity $\omega=Dp/Dt$ | Pa s⁻¹ | — |
+| $\omega/p$ | s⁻¹ | — |
 
 The current native default constants are:
-\(a=6371000\ {\rm m}\), \(\Omega=7.292115\times10^{-5}\ {\rm s^{-1}}\),
-\(g=9.80665\ {\rm m\,s^{-2}}\), \(R_d=287.05\ {\rm J\,kg^{-1}\,K^{-1}}\),
-\(c_p=1004.64\ {\rm J\,kg^{-1}\,K^{-1}}\),
-\(p_{\rm ref}=100000\ {\rm Pa}\), and \(\kappa=R_d/c_p\).
+$a=6371000\ {\rm m}$, $\Omega=7.292115\times10^{-5}\ {\rm s^{-1}}$,
+$g=9.80665\ {\rm m\thinspace s^{-2}}$, $R_d=287.05\ {\rm J\thinspace kg^{-1}\thinspace K^{-1}}$,
+$c_p=1004.64\ {\rm J\thinspace kg^{-1}\thinspace K^{-1}}$,
+$p_{\rm ref}=100000\ {\rm Pa}$, and $\kappa=R_d/c_p$.
 The sized C ABI permits explicitly configured constants. Do not assume the
 defaults of a legacy executable are numerically identical.
 
 For infinitesimal pressure perturbations,
 
-$$
+```math
 \pi'=\delta p_s/\bar p_s .
-$$
+```
 
 The native grid interface accepts Pa or Pa s⁻¹ and divides by the effective
-basic-state surface pressure (locally varying \(\bar p_s(\lambda,\varphi)\),
+basic-state surface pressure (locally varying $\bar p_s(\lambda,\varphi)$,
 or the scalar resting-state value). If the interface declares log-pressure
-units (\(ps\_is\_pa=false\), C flag zero), the input is already π or its
+units (`ps_is_pa=false`, C flag zero), the input is already π or its
 tendency. Native grid pressure outputs are the **linear** diagnostic
-\(\delta p_s=\bar p_s\pi'\). For a finite perturbation of the exact logarithmic
+$\delta p_s=\bar p_s\pi'$. For a finite perturbation of the exact logarithmic
 variable the nonlinear pressure difference would instead be
-\(\bar p_s\,\operatorname{expm1}(\pi')\); these are distinct diagnostics.
+$\bar p_s\thinspace\operatorname{expm1}(\pi')$; these are distinct diagnostics.
 
 ## 2. Continuity, vertical mass flux and hydrostatic balance
 
@@ -116,126 +116,126 @@ variable the nonlinear pressure difference would instead be
 
 Define
 
-$$
+```math
 A(\sigma)=\mathbf V(\sigma)\cdot\nabla_\sigma\pi,\quad
 M(\sigma)=D(\sigma)+A(\sigma),\quad
 S=\int_0^1 M(s)\,ds .
-$$
+```
 
 Integrating mass continuity in the column, with no mass flux across the
 coordinate boundaries, gives
 
-$$
+```math
 \partial_t\pi=-S,\qquad
 \dot\sigma(\sigma)=\sigma S-\int_0^\sigma M(s)\,ds,
 \qquad \dot\sigma(0)=\dot\sigma(1)=0 .
-$$
+```
 
-Since \(p=\sigma p_s\), along the flow,
+Since $p=\sigma p_s$, along the flow,
 
-$$
+```math
 \frac{\omega}{p}=\partial_t\pi+A+\frac{\dot\sigma}{\sigma}
 =A-\frac{1}{\sigma}\int_0^\sigma M(s)\,ds .
-$$
+```
 
 Hydrostatic balance in dry air is
 
-$$
+```math
 \partial_{\ln\sigma}\Phi=-R_d T ,
-$$
+```
 
-with fixed lower-boundary geopotential \(\Phi_s\). Its perturbation is zero:
+with fixed lower-boundary geopotential $\Phi_s$. Its perturbation is zero:
 there is no independent prognostic lower-boundary geopotential in this model.
 
 ### 2.2 Layer mass and interface velocity
 
 Let K be the number of layers. For formulas in this document use **canonical
-top-to-bottom** order, with full levels \(s_k\) for \(k=0,\ldots,K-1\), interfaces
-\(h_k\) for \(k=0,\ldots,K\), and layer thickness \(d_k\):
+top-to-bottom** order, with full levels $s_k$ for $k=0,\ldots,K-1$, interfaces
+$h_k$ for $k=0,\ldots,K$, and layer thickness $d_k$:
 
-$$
+```math
 0=h_0<h_1<\dots<h_K=1,\quad
 h_k<s_k<h_{k+1},\quad d_k=h_{k+1}-h_k>0,\quad\sum_k d_k=1.
-$$
+```
 
 The public API accepts either monotonic vertical order and returns data in
 that same user order. Internally a mapping to canonical order makes the
 above formulas orientation independent. Full and half levels, damping
 profiles and every three-dimensional field must be consistently ordered.
 
-$$
+```math
 S=\sum_{k=0}^{K-1}d_k M_k,\qquad
 \dot\sigma_i=h_i S-\sum_{q<i}d_q M_q,\qquad
 \partial_t\pi=-S .
-$$
+```
 
 The two boundary interface velocities are exactly zero. A centered
 mass-layer discretization of vertical transport of any full-level scalar or
 eastward/northward velocity component X is
 
-$$
+```math
 \mathcal C_k(X;\dot\sigma)=
 \frac{\dot\sigma_{k+1}(X_{k+1}-X_k)+
       \dot\sigma_k(X_k-X_{k-1})}{2d_k},
-$$
+```
 
 omitting the term with an absent neighbour at the top or bottom.
-This is the positive \(\dot\sigma\,\partial_\sigma X\) contribution;
+This is the positive $\dot\sigma\thinspace\partial_\sigma X$ contribution;
 the tendency equations subtract it. A one-layer column has no internal
 vertical advection.
 
 ### 2.3 Full-level hydrostatic and pressure-velocity discretization
 
-For every interior layer \(k>0\), let
+For every interior layer $k\gt 0$, let
 
-$$
+```math
 \ell_k=\ln(h_{k+1}/h_k).
-$$
+```
 
 The **Simmons–Burridge** scheme uses
 
-$$
+```math
 \alpha_0=\ln 2,\qquad
 \alpha_k=1-\frac{h_k}{d_k}\ell_k \quad(k>0),\qquad
 \beta_k=\ell_k-\alpha_k .
-$$
+```
 
 The **legacy midpoint** scheme uses
 
-$$
+```math
 \alpha_k=\ln(h_{k+1}/s_k),\qquad
 \beta_k=\ln(s_k/h_k)\quad(k>0).
-$$
+```
 
-In either case set the top-layer full-interval coefficient and \(\beta_0\)
-to zero: no term \(\ln(h_1/h_0)\) is evaluated. For legacy midpoint the top
-\(\alpha_0=\ln(h_1/s_0)\) is finite on ordinary valid levels. The schemes
+In either case set the top-layer full-interval coefficient and $\beta_0$
+to zero: no term $\ln(h_1/h_0)$ is evaluated. For legacy midpoint the top
+$\alpha_0=\ln(h_1/s_0)$ is finite on ordinary valid levels. The schemes
 may have distinct coefficients on the same full and half coordinates.
 For Simmons–Burridge the interior α is independent of the exact position of
 the full level inside a specified layer.
 
 Using a fixed lower-boundary geopotential,
 
-$$
+```math
 \Phi_k-\Phi_s=R_d\left(\alpha_k T_k+
                     \sum_{q>k}\ell_q T_q\right)=(GT)_k.
-$$
+```
 
 In canonical order define
 
-$$
+```math
 G_{kq}=R_d
 \begin{cases}
 0,&q<k,\\
 \alpha_k,&q=k,\\
 \ell_q,&q>k .
 \end{cases}
-$$
+```
 
-The discrete \(\omega/p\) conversion uses the layer-mass adjoint W of
+The discrete $\omega/p$ conversion uses the layer-mass adjoint W of
 hydrostatic integration:
 
-$$
+```math
 W_{kq}=\frac{d_q G_{qk}}{R_d d_k}=
 \begin{cases}
 (d_q/d_k)\ell_k,&q<k,\\
@@ -243,14 +243,14 @@ W_{kq}=\frac{d_q G_{qk}}{R_d d_k}=
 0,&q>k ,
 \end{cases}
 \qquad (\omega/p)_k=A_k-(WM)_k .
-$$
+```
 
 Consequently for arbitrary layer vectors D and T,
 
-$$
+```math
 \sum_k d_k D_k(GT)_k
 =R_d\sum_k d_k T_k(WD)_k .
-$$
+```
 
 This is the discrete hydrostatic/adiabatic adjoint relation; it is not a
 claim that the complete forced, damped, truncated time integrator conserves
@@ -266,11 +266,11 @@ physical constants when reproducing an experiment.
 
 For the same canonical geometry, set
 
-$$
+```math
 a_k=\left(\frac{h_{k+1}}{s_k}\right)^\kappa-1,
 \qquad b_k=1-\left(\frac{h_k}{s_k}\right)^\kappa,
 \qquad \alpha_k=\frac{a_k}{\kappa},\quad \beta_k=\frac{b_k}{\kappa}.
-$$
+```
 
 The hydrostatic matrix above is defined with the normalized full interval
 $\ell_k=\alpha_k+\beta_k$ rather than a logarithmic interval. At the top
@@ -278,10 +278,10 @@ there is no hydrostatic row above the layer, and $h_0 b_0=0$. This makes
 storage of the top-layer $\beta_0$ unnecessary. The mass adjoint W remains
 valid. Define the pressure-gradient/adiabatic coefficient
 
-$$
+```math
 \widehat\kappa_k=\frac{h_{k+1}a_k+h_k b_k}{d_k},
 \qquad \lambda_k=\widehat\kappa_k/\kappa .
-$$
+```
 
 The momentum pressure-gradient factor becomes $R_d\lambda_k T_k$ and
 compression in the thermodynamic equation becomes
@@ -293,20 +293,20 @@ arbitrary valid grid it need not be equal.
 At an internal face $i$ between upper level $u=i-1$ and lower level $l=i$,
 let
 
-$$
+```math
 w_u=\frac{a_u}{1-(s_u/s_l)^\kappa},\qquad
 w_l=\frac{b_l}{(s_l/s_u)^\kappa-1},\qquad
 T_i^*=w_u T_u+w_l T_l .
-$$
+```
 
 These are the AS temperature weights, **not** normalized averaging weights.
 The compatibility option uses $w_u=w_l=1/2$ at the top internal face
 ($i=1$), a historical boundary convention. The temperature transport is
 
-$$
+```math
 \frac{\dot\sigma_{k+1}(T_{k+1}^*-T_k)
  +\dot\sigma_k(T_k-T_k^*)}{d_k},
-$$
+```
 
 omitting both closed-boundary terms. It enters the temperature tendency
 with a minus sign. Momentum uses the existing centered face transport.
@@ -323,24 +323,24 @@ and the [public DCPAM sigma-coordinate equations (3.57–3.77)](https://www.gfd-
 ### 2.5 Equivalent normalized scan and grid validity
 
 The production operator uses an algebraically equivalent O(K) vertical scan
-instead of applying a dense W at every grid point. Define \(a_k\), the
+instead of applying a dense W at every grid point. Define $a_k$, the
 mass-weighted mean M above the upper interface, by
 
-$$
+```math
 a_0=0,\qquad
 a_{k+1}=\frac{h_k}{h_{k+1}}a_k+
          \frac{d_k}{h_{k+1}}M_k .
-$$
+```
 
 Then the normalized internal interface velocity and the adiabatic term are
 
-$$
+```math
 \dot\sigma_i/h_i=S-a_i\quad(0<i<K),\qquad
 (WM)_k=\alpha_k M_k+\ell_k\frac{h_k}{d_k}a_k .
-$$
+```
 
-At top use no \(\ell_0 h_0/d_0\) term. For vertical transport compute
-\(\dot\sigma_i/d_k=(h_i/d_k)(S-a_i)\) directly, omitting boundary faces.
+At top use no $\ell_0 h_0/d_0$ term. For vertical transport compute
+$\dot\sigma_i/d_k=(h_i/d_k)(S-a_i)$ directly, omitting boundary faces.
 For hydrostatic integration use a running sum from the surface upward.
 These ratio-first formulas avoid some avoidable underflow from computing
 a very small absolute mass flux and subsequently dividing by a thin layer.
@@ -365,7 +365,7 @@ CCSR/NIES L20 full profile (in top-to-bottom order),
 0.82977    0.89988   0.94995   0.97999   0.99500
 ```
 
-the default SB half interfaces are
+the default SB/AS half interfaces are
 
 ```text
 0.00 0.02 0.03 0.04 0.05 0.07 0.10 0.15 0.20 0.26 0.33
@@ -381,29 +381,29 @@ GRIB full-level coordinates alone do not encode this information.
 
 ## 3. Nonlinear dry equations from which L is derived
 
-Let \(T_*(k)\) be any fixed horizontally uniform reference temperature
+Let $T_{\ast}(k)$ be any fixed horizontally uniform reference temperature
 profile. In the implemented split it is the area-weighted effective
-basic temperature \(\langle\bar T_k\rangle\), fixed for both basic
+basic temperature $\langle\bar T_k\rangle$, fixed for both basic
 and perturbed evaluations. Let
 
-$$
+```math
 \theta_k=T_k-T_{*,k},\quad E_k=\tfrac12 |\mathbf V_k|^2,
 \quad \eta_k=\zeta_k+2\Omega\sin\varphi .
-$$
+```
 
 At each layer introduce the momentum tendency flux-vector and scalar:
 
-$$
+```math
 \mathbf Q_k=(\eta_k v_k,-\eta_k u_k)
              -\mathcal C_k(\mathbf V;\dot\sigma)
              -R_d\theta_k\nabla_\sigma\pi ,
 \qquad
 H_k=\Phi_k+E_k+R_d T_{*,k}\pi .
-$$
+```
 
 The inviscid, dry physical tendencies are
 
-$$
+```math
 \begin{aligned}
 \partial_t\zeta_k &= (\nabla_\sigma\times\mathbf Q_k)\cdot\hat{\mathbf k},\\
 \partial_t D_k &= \nabla_\sigma\cdot\mathbf Q_k-\Delta H_k,\\
@@ -412,13 +412,13 @@ $$
  +\kappa T_k(\omega/p)_k,\\
 \partial_t\pi &= -S .
 \end{aligned}
-$$
+```
 
 The pressure split is an identity
-\(-R_d T\nabla_\sigma\pi=-R_d\theta\nabla_\sigma\pi
--\nabla_\sigma(R_dT_*\pi)\); the thermal flux split is the advective identity
-\(-\mathbf V\cdot\nabla_\sigma T=-\nabla_\sigma\cdot(\mathbf V\theta)+\theta D\)
-because \(T_*\) is horizontally constant. These identities also organize the
+$-R_d T\nabla_\sigma\pi=-R_d\theta\nabla_\sigma\pi-\nabla_\sigma(R_d T_{\ast}\pi)$;
+the thermal flux split is the advective identity
+$-\mathbf V\cdot\nabla_\sigma T=-\nabla_\sigma\cdot(\mathbf V\theta)+\theta D$
+because $T_{\ast}$ is horizontally constant. These identities also organize the
 discrete spectral implementation. Products are transformed/projected at the
 stated finite spectral truncation; a discrete product rule is not assumed
 after arbitrary spectral projection.
@@ -430,14 +430,14 @@ production system. The reference is not a nonlinear climate model.
 
 ## 4. Tangent-linear operator about a fixed basic state
 
-Choose a prescribed basic state \(B\). It need not be a steady solution of
+Choose a prescribed basic state $B$. It need not be a steady solution of
 the inviscid nonlinear equations: the background is held fixed and the
 linear perturbation equation does not integrate the basic-state tendency
-\(F(B)\). Define \(L=F'(B)\) on the physical spectral state subspace.
+$F(B)$. Define $L=F'(B)$ on the physical spectral state subspace.
 
 First differentiate the pressure-advection and mass diagnostics:
 
-$$
+```math
 \begin{aligned}
 A'_k&=\bar{\mathbf V}_k\cdot\nabla_\sigma\pi'
     +\mathbf V'_k\cdot\nabla_\sigma\bar\pi,\\
@@ -446,20 +446,20 @@ M'_k&=D'_k+A'_k,\qquad S'=\sum_k d_k M'_k,\\
 (\omega/p)'_k=A'_k-(WM')_k,\\
 \Phi'_k&=(GT')_k .
 \end{aligned}
-$$
+```
 
-In the following, \(\mathcal C\) is bilinear in X and the given interface
+In the following, $\mathcal C$ is bilinear in X and the given interface
 velocity. Thus
 
-$$
+```math
 \delta\mathcal C_k(X)=\mathcal C_k(\bar X;\dot\sigma')
                        +\mathcal C_k(X';\bar{\dot\sigma}).
-$$
+```
 
-Let \(\bar\eta_k=\bar\zeta_k+f\) and
-\(\bar\theta_k=\bar T_k-T_{*,k}\). The linear momentum vector and scalar are
+Let $\bar\eta_k=\bar\zeta_k+f$ and
+$\bar\theta_k=\bar T_k-T_{\ast,k}$. The linear momentum vector and scalar are
 
-$$
+```math
 \begin{aligned}
 \mathbf Q'_k={}&(\bar\eta_k v'_k+\zeta'_k\bar v_k,
                   -\bar\eta_k u'_k-\zeta'_k\bar u_k)\\
@@ -467,12 +467,12 @@ $$
 &-R_d(T'_k\nabla_\sigma\bar\pi+\bar\theta_k\nabla_\sigma\pi'),\\
 H'_k={}&(GT')_k+\bar u_k u'_k+\bar v_k v'_k+R_dT_{*,k}\pi'.
 \end{aligned}
-$$
+```
 
 The complete dry perturbation tendencies, before explicit linear damping and
 forcing, are
 
-$$
+```math
 \begin{aligned}
 L_\zeta(x)_k&=(\nabla_\sigma\times\mathbf Q'_k)\cdot\hat{\mathbf k},\\
 L_D(x)_k&=\nabla_\sigma\cdot\mathbf Q'_k-\Delta H'_k,\\
@@ -484,17 +484,17 @@ L_T(x)_k&=-\nabla_\sigma\cdot(\bar{\mathbf V}_k T'_k
                     +T'_k\overline{(\omega/p)}_k\right],\\
 L_\pi(x)&=-S' .
 \end{aligned}
-$$
+```
 
 Coriolis appears through the absolute-vorticity term—there is no additional
 separate Coriolis term to add to these equations. Hydrostatic integration
 acts on **temperature perturbations**. Include both factors of each
 linearized nonlinear product; in particular the background sigma velocity
-and \(\overline{\omega/p}\) terms do not in general vanish for a 3D basic
+and $\overline{\omega/p}$ terms do not in general vanish for a 3D basic
 state.
 
-A resting basic state has no wind, zero horizontal \(\nabla\bar\pi\),
-no background \(\dot\sigma\) or \(\omega/p\), and horizontally constant
+A resting basic state has no wind, zero horizontal $\nabla\bar\pi$,
+no background $\dot\sigma$ or $\omega/p$, and horizontally constant
 temperature on each layer. Its vertical temperature stratification, gravity
 waves and Coriolis remain active. The native resting-state route uses
 equivalent spectral equations without grid transforms. Do not equate a
@@ -513,7 +513,7 @@ log-pressure consistently and reconstructs pressure from the projected
 logarithm. For source-to-source scientific comparisons archive both input
 and effective readback, and quantify the difference.
 
-For ordinary atmospheric pressure, \(\bar\pi=\ln\bar p_s-\ln p_{\rm ref}\).
+For ordinary atmospheric pressure, $\bar\pi=\ln\bar p_s-\ln p_{\rm ref}$.
 The historical raw-grid path currently clamps input pressure below 1 Pa
 before forming its base log-pressure, whereas the opt-in projected path
 does not perform that clamp. Do not use such non-atmospheric edge inputs
@@ -521,25 +521,25 @@ as though their basic states were identical.
 
 ## 5. Explicit linear damping and horizontal diffusion
 
-Subtract \(r_\zeta(k)\zeta'_k,\ r_D(k)D'_k,\ r_T(k)T'_k\) from the first
-three tendencies, and \(r_\pi\pi'\) from the pressure tendency. The optional
+Subtract $r_\zeta(k)\zeta_k'$, $r_D(k)D_k'$, $r_T(k)T_k'$ from the first
+three tendencies, and $r_\pi\pi'$ from the pressure tendency. The optional
 `pi_damping` rate applies to **all** pressure modes (including the spatial
 mean), default zero. It changes the physical equations and must be recorded
 separately from an auxiliary steady pin.
 
 The default Rayleigh/Newtonian damping comprises baseline and smooth top/
-bottom ramps. With \(d_{\rm day}=86400\,{\rm s}\),
+bottom ramps. With $d_{\rm day}=86400\thinspace{\rm s}$,
 
-$$
+```math
 b(\sigma)=\left[\max(0,(\sigma-0.70)/0.30)\right]^2,\qquad
 s(\sigma)=\left[\max(0,(0.06-\sigma)/0.06)\right]^2 ,
-$$
+```
 
-$$
+```math
 r_\zeta=r_D=(20d_{\rm day})^{-1}
  +b/d_{\rm day}+s/(2d_{\rm day}),\qquad
 r_T=(15d_{\rm day})^{-1}+b/d_{\rm day}+s/(2d_{\rm day}).
-$$
+```
 
 Explicit rates in s⁻¹ override these defaults. A named experimental weak
 free-tropospheric preset has its own profile; it does not by itself certify
@@ -547,77 +547,77 @@ equivalence to a published legacy experiment.
 
 For truncation N (often denoted T in such labels as T42L20), total
 wavenumber n, integer hyper-diffusion power q, and truncation-scale
-e-folding time \(\tau_h>0\), the scalar temperature rate is
+e-folding time $\tau_h\gt 0$, the scalar temperature rate is
 
-$$
+```math
 r_h^T(n)=\tau_h^{-1}
    \left[\frac{n(n+1)}{N(N+1)}\right]^q .
-$$
+```
 
 The same rate applies to vorticity/divergence in legacy momentum mode.
 The default shifted momentum mode instead preserves solid-body rotation:
 
-$$
+```math
 r_h^{\rm mom}(n)=
 \begin{cases}
 0,&n=0,1,\\
 \tau_h^{-1}\dfrac{[n(n+1)]^q-2^q}{[N(N+1)]^q-2^q},
     &n\ge2,\ N\ge2.
 \end{cases}
-$$
+```
 
 The opt-in `HdiffMomentumMode.HISTORICAL_SHIFTED` instead keeps the scalar
 normalization while subtracting the same solid-body numerator:
 
-$$
+```math
 r_h^{\rm hist}(n)=
 \begin{cases}
 0,&n=0,1,\\
 \tau_h^{-1}\dfrac{[n(n+1)]^q-2^q}{[N(N+1)]^q},&n\ge2,\ N\ge2.
 \end{cases}
-$$
+```
 
 It preserves the same solid-body null but its rate at N is
-\(\tau_h^{-1}(1-[2/(N(N+1))]^q)\), not exactly \(\tau_h^{-1}\).
+$\tau_h^{-1}(1-[2/(N(N+1))]^q)$, not exactly $\tau_h^{-1}$.
 This linear dry option matches the normalization of the historical
 discretization; it does not alone specify a historical time-stepping algorithm.
 For N=1 both shifted momentum conventions are identically zero. These rates
 multiply the corresponding spectral coefficients with a **minus** sign.
 Temperature diffusion is unshifted; pressure is not hyper-diffused.
-The default \(q=2\) is biharmonic (\(\nabla^4\)), with \(\tau_h=86400\,s\).
-Nonpositive \(\tau_h\) or q<1 disables the rate in current implementation.
+The default $q=2$ is biharmonic ($\nabla^4$), with $\tau_h=86400\thinspace{\rm s}$.
+Nonpositive $\tau_h$ or q<1 disables the rate in current implementation.
 Use explicit units: an order-four legacy diffusion operator corresponds
 to q=2 here, and input e-folding times are seconds, not days.
 
 ## 6. Horizontal spectral discretization and admissible modes
 
 OpenLBM uses triangular spherical harmonic truncation
-\(0\le m\le n\le N\), with \(M=(N+1)^2\) real coefficients per scalar field.
-Set \(\mu=\sin\varphi\). The sphere-normalized associated Legendre functions
-satisfy \(P_0^0=1\) and use the positive diagonal \(P_m^m\) (no
-Condon–Shortley phase). For m>0 the contribution of \(c_{mn}=c^R+i c^I\)
+$0\le m\le n\le N$, with $M=(N+1)^2$ real coefficients per scalar field.
+Set $\mu=\sin\varphi$. The sphere-normalized associated Legendre functions
+satisfy $P_0^0=1$ and use the positive diagonal $P_m^m$ (no
+Condon–Shortley phase). For m>0 the contribution of $c_{mn}=c^R+i c^I$
 to a real scalar field is
 
-$$
+```math
 2P_n^m(\mu)\left[c^R_{mn}\cos(m\lambda)
                       -c^I_{mn}\sin(m\lambda)\right].
-$$
+```
 
 For m=0 only real coefficients occur. The Laplacian eigenvalue is
-\(-n(n+1)/a^2\); inverse for nonzero n is \(-a^2/[n(n+1)]\), with zero
+$-n(n+1)/a^2$; inverse for nonzero n is $-a^2/[n(n+1)]$, with zero
 inverse for n=0. The Gaussian latitude nodes are south-to-north and the
 longitudes begin at zero and increase eastward, with wrap at 360°.
-Latitude quadrature weights sum to 2; for \(N_\lambda\) longitudes the
+Latitude quadrature weights sum to 2; for $N_\lambda$ longitudes the
 normalized global area mean is
 
-$$
+```math
 \langle q\rangle=
 \frac{1}{2N_\lambda}\sum_{j,i}w_jq(\mu_j,\lambda_i).
-$$
+```
 
 The coefficient Parseval weight for an area-normalized squared norm is 1
 for m=0 and 2 for each real/imaginary component of m>0. Physical mass-
-weighted layer diagnostics additionally need \(d_k\bar p_s/g\) at each
+weighted layer diagnostics additionally need $d_k\bar p_s/g$ at each
 grid cell. Gaussian area × layer thickness alone is a useful σ-volume
 weight, not the full variable column mass weight.
 
@@ -625,12 +625,12 @@ Native real packing is m-major: the m=0 values n=0…N first; then
 m=1…N, each n=m…N with consecutive real and imaginary components.
 For m>0 the first index at order m is
 
-$$
+```math
 j_m=(N+1)+2\sum_{r=1}^{m-1}(N-r+1),
-$$
+```
 
-and the real index for degree n is \(j_m+2(n-m)\), followed by its
-imaginary index. The flat perturbation contains \((3K+1)M\) doubles:
+and the real index for degree n is $j_m+2(n-m)$, followed by its
+imaginary index. The flat perturbation contains $(3K+1)M$ doubles:
 all K ζ layers, all K D layers, all K T layers, then one π field. Within
 each layer coefficients follow the above ordering. Grid data are
 [K,latitude,longitude] in row-major order, pressure is [latitude,longitude].
@@ -639,11 +639,11 @@ already represent dimensionless log-pressure.
 
 The native minimum sampling is an even latitude count at least N+1 and
 power-of-two longitude count at least 2N+2. A quadratic-product grid has
-\(2N_\varphi\ge 3N+1\) and \(N_\lambda\ge 3N+1\); the default is chosen
+$2N_\varphi\ge 3N+1$ and $N_\lambda\ge 3N+1$; the default is chosen
 accordingly and the Python API warns for a smaller aliased grid.
 For independent nonlinear cubic-product finite differences use a common
-oversampled grid initially satisfying \(2N_\varphi\ge4N+1\) and
-\(N_\lambda\ge4N+1\), then check doubling it. Products involving
+oversampled grid initially satisfying $2N_\varphi\ge4N+1$ and
+$N_\lambda\ge4N+1$, then check doubling it. Products involving
 metric factors or exact pressure exponential do not generally become
 band-limited merely by meeting these bounds.
 
@@ -652,10 +652,10 @@ band-limited merely by meeting these bounds.
 The global area integrals of a smooth tangent vector's curl and divergence
 vanish on a closed sphere:
 
-$$
+```math
 \int_{\mathbb S^2}\zeta\,dA=0,\qquad
 \int_{\mathbb S^2}D\,dA=0.
-$$
+```
 
 Hence the ζ and D n=m=0 coefficient on every level is not a physical
 wind degree of freedom. The scalar grid packing interface
@@ -683,28 +683,28 @@ has been established.
 ### 6.2 Log-pressure mean and mass conservation
 
 Absent explicit pressure damping, a spatially constant additive
-\(\pi'\) has no horizontal gradient and is a right-null physical gauge
+$\pi'$ has no horizontal gradient and is a right-null physical gauge
 direction. This does not imply that every physical tendency has zero
 mean log-pressure. In a non-resting background the circulation and pressure
-gradient interactions may generate a mean \(\partial_t\pi'\).
+gradient interactions may generate a mean $\partial_t\pi'$.
 
 Continuously, with smooth closed-sphere fields, no pressure damping and
 no external mass source,
 
-$$
+```math
 \langle p_s\,F_\pi(B)\rangle=0,
-$$
+```
 
-equivalently the integral of \(p_s/g\) is conserved. The linearized identity
+equivalently the integral of $p_s/g$ is conserved. The linearized identity
 about a **nonsteady** B is
 
-$$
+```math
 \left\langle\bar p_s\left[L_\pi(x)+\pi' F_\pi(B)\right]\right\rangle=0 .
-$$
+```
 
 Do not omit the second term unless the relevant basic-state pressure
 tendency vanishes. This continuous identity must be distinguished from
-a projected discrete equation. Exact \(p_s=p_{\rm ref}e^\pi\) is not a
+a projected discrete equation. Exact $p_s=p_{\rm ref}e^\pi$ is not a
 band-limited function of a band-limited π; truncating a log-pressure
 tendency may leave a nonzero projected mass diagnostic. The independent
 validation reports unprojected and projected diagnostics, with damping
@@ -715,9 +715,9 @@ has exactly zero mass integral.
 
 With specified additive forcing f,
 
-$$
+```math
 \dot x=Lx+f,\qquad\hbox{steady: }Lx+f=0\quad (Lx=-f).
-$$
+```
 
 Grid forcing data are SI tendencies; do not substitute a state variable or
 an accumulated temperature change into a tendency field. A fixed additive
@@ -727,18 +727,18 @@ conversion or nonlinear heating would require a different linearization.
 The public native `apply_operator` returns **physical** L (plus the stated
 auxiliary diagonal on inadmissible mean ζ/D). It does not apply a steady
 pressure pin. The undamped or practically undamped π mean makes steady
-Krylov inversion singular: when \(r_\pi\le10^{-12}\ {\rm s^{-1}}\), the
-current steady path adds an auxiliary decay \(10^{-6}\ {\rm s^{-1}}\)
+Krylov inversion singular: when $r_\pi\le10^{-12}\ {\rm s^{-1}}$, the
+current steady path adds an auxiliary decay $10^{-6}\ {\rm s^{-1}}$
 on the uniform π coefficient, i.e.
 
-$$
+```math
 L_{\rm pinned}x=Lx-r_{\rm pin}e_{\pi0}x_{\pi0}.
-$$
+```
 
 This modifies the auxiliary algebraic solve, not physical L. It is a weak
 diagonal, not an assertion that the actual physical pressure mean is
-identically zero. A small residual of \(L_{\rm pinned}x+f\) can coexist
-with a large physical residual \(Lx+f\), for instance a forcing incompatible
+identically zero. A small residual of $L_{\rm pinned}x+f$ can coexist
+with a large physical residual $Lx+f$, for instance a forcing incompatible
 with the undamped mean equation. Report physical and pinned residuals
 separately. If physical convergence is required, a merely pinned-converged
 solution must not be reported as a physically converged steady response.
@@ -748,21 +748,21 @@ single-precision preconditioner) and BiCGSTAB. They use a preconditioner to
 accelerate inversion; its approximations do not define L. The chosen
 convergence norm is either raw Euclidean coefficient indexing or the
 energy-scaled weighting. The latter uses, for each m/n coefficient,
-\(s_m=1\) if m=0 else \(\sqrt2\),
-\(T_r(k)=\max(T_*(k),100\ {\rm K})\),
-\(d_r(k)=\max(d_k,10^{-6})\), and
-\(c_r=\sqrt{R_d T_r(k_{\rm surface})}\):
+$s_m=1$ if m=0 else $\sqrt2$,
+$T_r(k)=\max(T_{\ast}(k),100\ {\rm K})$,
+$d_r(k)=\max(d_k,10^{-6})$, and
+$c_r=\sqrt{R_d T_r(k_{\rm surface})}$:
 
-$$
+```math
 w_{\zeta,D}=s_m\sqrt{d_r(k)}\,\frac{a}{\sqrt{n(n+1)}}
 \quad(n>0),\quad
 w_T=s_m\sqrt{d_r(k)}\sqrt{\frac{c_p}{T_r(k)}},\quad
 w_\pi=s_m c_r .
-$$
+```
 
-The auxiliary n=0 momentum weight uses a instead of \(a/\sqrt{n(n+1)}\).
+The auxiliary n=0 momentum weight uses a instead of $a/\sqrt{n(n+1)}$.
 Thus the scaled tendency components have comparable acceleration units;
-the **relative** residual \(\|W_L(Lx+f)\|_2/\|W_L f\|_2\) is dimensionless.
+the **relative** residual $\lVert W_L(Lx+f)\rVert_2/\lVert W_L f\rVert_2$ is dimensionless.
 Use only the physical residual in the selected norm for the public
 `converged` flag. When f=0 the zero-forcing path is treated separately.
 Never equate a small residual norm with guaranteed pointwise solution
@@ -774,18 +774,18 @@ a norm selector preserve the unscaled contract.
 
 The time integrator uses the physical L, with no steady pressure pin.
 One available explicit scheme is RK4. The semi-implicit method splits
-\(L=L_0+L_e\), where \(L_0\) contains the horizontally homogeneous gravity
-wave couplings and a reference linear damping, and \(L_e\) is the
-remainder. With \(a_h=\Delta t/2\) and \(A_h=I-a_hL_0\), the implemented
+$L=L_0+L_e$, where $L_0$ contains the horizontally homogeneous gravity
+wave couplings and a reference linear damping, and $L_e$ is the
+remainder. With $a_h=\Delta t/2$ and $A_h=I-a_hL_0$, the implemented
 predictor/corrector is
 
-$$
+```math
 A_h x^*=x+\Delta t(Lx+f)-a_hL_0x,
-$$
+```
 
-$$
+```math
 A_h x_{\rm next}=x+a_h(Lx+Lx^*)+\Delta t f-a_hL_0x^* .
-$$
+```
 
 This is an IMEX Crank–Nicolson/explicit predictor-corrector construction,
 not the old LBM leapfrog/Asselin time method. The implicit solve is based
@@ -830,7 +830,7 @@ comparison (specific legacy metadata must be independently checked):
   globally uniform base pressure. Confirm old spectral treatment of the
   mean vorticity/divergence forcing.
 - If the old archived pressure perturbation was output as
-  \(\bar p_s\operatorname{expm1}(\pi')\) for each history sample,
+  $\bar p_s\operatorname{expm1}(\pi')$ for each history sample,
   transform **each corresponding new sample** before taking its daily
   mean. This is not the same as exponentiating daily mean π; retain
   separate native linear pressure outputs.
@@ -863,7 +863,7 @@ build; no production FD results are asserted by this equation document.
    call the production SHT, G/W or derivatives to calculate F. A production
    transform may be compared only as a separate boundary identity, with
    its output excluded from the oracle.
-2. Use the same effective band-limited B, fixed \(T_*\), explicit unequal
+2. Use the same effective band-limited B, fixed $T_{\ast}$, explicit unequal
    half levels, both storage orders and vertical schemes. Test rest,
    stratified rest, zonal and genuinely divergent/asymmetric 3D basic
    states, plus a representable raw case. Test individual ζ,D,T,π
@@ -872,14 +872,12 @@ build; no production FD results are asserted by this equation document.
    positive physical π damping and shifted/legacy momentum diffusion.
 3. For a physical perturbation h, evaluate **independently**
 
-   $$
-   D_\epsilon F(B)[h]=\frac{F(B+\epsilon h)-F(B-\epsilon h)}{2\epsilon}
-   $$
+   $$D_\epsilon F(B)[h]=\frac{F(B+\epsilon h)-F(B-\epsilon h)}{2\epsilon}$$
 
-   and compare against one native physical \(Lh\). Sweep a range of
+   and compare against one native physical $Lh$. Sweep a range of
    ε with realistic state scales (approximately 1 m/s wind, 1 K temperature,
-   \(10^{-3}\) log-pressure). Also record the forward remainder
-   \(F(B+\epsilon h)-F(B)-\epsilon Lh\). At fixed resolved grid, genuine
+   $10^{-3}$ log-pressure). Also record the forward remainder
+   $F(B+\epsilon h)-F(B)-\epsilon Lh$. At fixed resolved grid, genuine
    cubic centered terms should show order-two error before roundoff;
    quadratic/linear terms may already be roundoff-limited. Do not require
    a slope from an analytically zero cubic term.
