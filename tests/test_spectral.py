@@ -860,7 +860,7 @@ def test_spectral_header_downstream_compile(tmp_path: Path) -> None:
 
     Guards against non-portable compiler extensions (such as bare ``__restrict__``)
     leaking into the installed public header, including on Windows/MSVC where
-    ``__restrict__=__restrict`` is only a PRIVATE compile definition on ``openlbm``.
+    ``__restrict__`` is not a built-in keyword.
     """
     spectral_hpp = REPO_ROOT / "cpp" / "include" / "openlbm" / "spectral.hpp"
     assert "__restrict__" not in spectral_hpp.read_text(encoding="utf-8"), (
