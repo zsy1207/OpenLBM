@@ -27,7 +27,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
+from conftest import (
+    make_3d_basic_state,
+    make_gill_heating,
+    make_zonal_basic_state,
+    run_rlimit_as_subprocess,
+)
 from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme, VerticalScheme
 from openlbm.core import OpenLBMConfig, OpenLBMConfigV2, OpenLBMSolveInfo, get_lib
 
@@ -3213,24 +3218,11 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         assert res_grid["info"].converged is False
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux"
-)
 def test_gmres_bounded_slab_low_memory_and_fallback() -> None:
     """Verify large/INT_MAX restart remains bounded under tight RLIMIT_AS."""
     script = r"""
-import resource
 import numpy as np
 from openlbm import DryLBM, SolverType
-
-
-def get_vmsize_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as fp:
-        for line in fp:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
 
 # 1. T3L2 resting solve with one mean-temperature coefficient and huge/INT_MAX restart
 with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
@@ -3240,8 +3232,7 @@ with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
     f[2 * model.nlev * nmodes] = 1e-6
 
     # Cap virtual memory well below the ~854 MiB that an unbounded restart=1,000,000 slab would request
-    limit = max(128 * 1024 * 1024, get_vmsize_bytes() + 32 * 1024 * 1024)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    _apply_rlimit_as(32 * 1024 * 1024, min_limit_bytes=128 * 1024 * 1024)
 
     for restart in (30, 1_000_000, 2_147_483_647):
         x, info = model.solve_steady_spec(
@@ -3252,29 +3243,14 @@ with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
         rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
         assert rel_res < 1e-12, f"T3L2 restart={restart} rel_res too high: {rel_res:.3e}"
 """
-    proc = subprocess.run(
-        [sys.executable, "-c", script], check=False, capture_output=True, text=True
-    )
-    assert proc.returncode == 0, (
-        f"T3L2 low-memory regression failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
+    run_rlimit_as_subprocess(script, failure_context="T3L2 low-memory regression failed")
 
     # 2. T42L20 resting solve under RLIMIT_AS tighter than a 64-column (~55 MiB) slab.
     # The smaller resting-state slab fits without requiring an initial large allocation;
     # explicit SlabBasis allocation-failure fallback is tested in cpp_slab_basis_test.
     fallback_script = r"""
-import resource
 import numpy as np
 from openlbm import DryLBM, SolverType
-
-
-def get_vmsize_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as fp:
-        for line in fp:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
 
 with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     model.set_basic_state_rest()
@@ -3283,8 +3259,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     f[2 * model.nlev * nmodes] = 1e-6
 
     # 32 MiB headroom is strictly less than a 64-col (~55 MiB) T42L20 slab.
-    limit = get_vmsize_bytes() + 32 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    _apply_rlimit_as(32 * 1024 * 1024)
 
     x, info = model.solve_steady_spec(
         f, tol=1e-10, max_iter=1_000_000, restart=1_000_000, solver=SolverType.GMRES
@@ -3294,11 +3269,8 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
     assert rel_res < 1e-12, f"T42L20 fallback rel_res too high: {rel_res:.3e}"
 """
-    proc_fb = subprocess.run(
-        [sys.executable, "-c", fallback_script], check=False, capture_output=True, text=True
-    )
-    assert proc_fb.returncode == 0, (
-        f"T42L20 OOM chunk-fallback regression failed:\nstdout:\n{proc_fb.stdout}\nstderr:\n{proc_fb.stderr}"
+    run_rlimit_as_subprocess(
+        fallback_script, failure_context="T42L20 OOM chunk-fallback regression failed"
     )
 
 
