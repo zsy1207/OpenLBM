@@ -7,9 +7,10 @@ import math
 import operator
 import warnings
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from enum import IntEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -434,25 +435,39 @@ def _as_c_double(
     return a, a.ctypes.data_as(_DOUBLE_P)
 
 
-def _parse_residual_norm(residual_norm: ResidualNorm | str) -> ResidualNorm:
-    if isinstance(residual_norm, ResidualNorm):
-        return residual_norm
-    if isinstance(residual_norm, str):
-        key = residual_norm.strip().upper()
+_EnumT = TypeVar("_EnumT", bound=IntEnum)
+
+
+def _parse_enum(value: Any, enum_cls: type[_EnumT], name: str) -> _EnumT:
+    if isinstance(value, enum_cls):
+        return value
+    valid = ", ".join(m.name.lower() for m in enum_cls)
+    if isinstance(value, str):
+        key = value.strip().upper()
         try:
-            return ResidualNorm[key]
+            return enum_cls[key]
         except KeyError as exc:
-            valid = ", ".join(m.name.lower() for m in ResidualNorm)
-            raise ValueError(
-                f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
-            ) from exc
-    try:
-        return ResidualNorm(residual_norm)
-    except ValueError as exc:
-        valid = ", ".join(m.name.lower() for m in ResidualNorm)
-        raise ValueError(
-            f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
-        ) from exc
+            raise ValueError(f"Unknown {name} {value!r}; expected one of: {valid}") from exc
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"Invalid {name} {value!r}; expected one of: {valid}")
+    if isinstance(value, (int, np.integer)):
+        try:
+            return enum_cls(int(value))
+        except ValueError as exc:
+            raise ValueError(f"Unknown {name} {value!r}; expected one of: {valid}") from exc
+    raise ValueError(f"Invalid {name} {value!r}; expected one of: {valid}")
+
+
+def _parse_residual_norm(residual_norm: ResidualNorm | int | str) -> ResidualNorm:
+    return _parse_enum(residual_norm, ResidualNorm, "residual_norm")
+
+
+def _parse_solver_type(solver: SolverType | int | str) -> SolverType:
+    return _parse_enum(solver, SolverType, "solver")
+
+
+def _parse_time_scheme(scheme: TimeScheme | int | str) -> TimeScheme:
+    return _parse_enum(scheme, TimeScheme, "scheme")
 
 
 @dataclass
@@ -507,6 +522,14 @@ class SolveInfo:
     residual_norm: str | None = None
     scaled_rel_residual: float | None = None
     scaled_abs_residual: float | None = None
+
+    def __repr__(self) -> str:
+        parts = [
+            f"{f.name}={val!r}"
+            for f in fields(self)
+            if f.repr and (val := getattr(self, f.name)) is not None
+        ]
+        return f"{type(self).__name__}({', '.join(parts)})"
 
     @property
     def per_variable_residuals(self) -> dict[str, float] | None:
@@ -656,22 +679,7 @@ def _compute_legacy_midpoint_vertical_grid(
 
 def _parse_vertical_scheme(value: VerticalScheme | int | str) -> VerticalScheme:
     """Parse a VerticalScheme enum, integer code, or case-insensitive name."""
-    if isinstance(value, VerticalScheme):
-        return value
-    if isinstance(value, str):
-        key = value.strip().upper()
-        try:
-            return VerticalScheme[key]
-        except KeyError as exc:
-            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
-    if isinstance(value, bool):
-        raise ValueError(f"Invalid vertical_scheme: {value!r}")
-    if isinstance(value, (int, np.integer)):
-        try:
-            return VerticalScheme(int(value))
-        except ValueError as exc:
-            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
-    raise ValueError(f"Invalid vertical_scheme: {value!r}")
+    return _parse_enum(value, VerticalScheme, "vertical_scheme")
 
 
 def _parse_hdiff_momentum_mode(
@@ -1138,6 +1146,25 @@ class DryLBM:
     def __del__(self) -> None:
         self.close()
 
+    def __repr__(self) -> str:
+        truncation = getattr(self, "truncation", None)
+        nlev = getattr(self, "nlev", None)
+        vscheme = getattr(self, "vertical_scheme", None)
+        vscheme_val = vscheme.name.lower() if isinstance(vscheme, VerticalScheme) else vscheme
+        hdiff_mode = getattr(self, "hdiff_momentum_mode", None)
+        hdiff_val = (
+            hdiff_mode.name.lower() if isinstance(hdiff_mode, HdiffMomentumMode) else hdiff_mode
+        )
+        closed = getattr(self, "_handle", None) is None
+        return (
+            f"{type(self).__name__}("
+            f"truncation={truncation!r}, "
+            f"nlev={nlev!r}, "
+            f"vertical_scheme={vscheme_val!r}, "
+            f"hdiff_momentum_mode={hdiff_val!r}, "
+            f"closed={closed!r})"
+        )
+
     @property
     def memory_bytes(self) -> int:
         return int(self._lib.openlbm_memory_bytes(self._require_handle()))
@@ -1198,7 +1225,9 @@ class DryLBM:
             self._check(self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1))
             self.spectral_truncate = True
             return
-        if warn_subtruncation and (u_a is not None or v_a is not None):
+        if warn_subtruncation and (
+            u_a is not None or v_a is not None or t_a is not None or ps_a is not None
+        ):
             inputs_valid = (
                 (u_a is None or bool(np.all(np.isfinite(u_a))))
                 and (v_a is None or bool(np.all(np.isfinite(v_a))))
@@ -1206,26 +1235,60 @@ class DryLBM:
                 and (ps_a is None or bool(np.all(np.isfinite(ps_a) & (ps_a > 0.0))))
             )
             if inputs_valid:
+                rel_u = 0.0
+                rel_v = 0.0
+                rel_T = 0.0
+                rel_ps = 0.0
                 try:
-                    u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
-                    v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
-                    vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
-                    u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
-                    u_norm = float(np.linalg.norm(u_raw))
-                    v_norm = float(np.linalg.norm(v_raw))
-                    u_trunc -= u_raw
-                    v_trunc -= v_raw
-                    rel_u = float(np.linalg.norm(u_trunc)) / u_norm if u_norm > 0.0 else 0.0
-                    rel_v = float(np.linalg.norm(v_trunc)) / v_norm if v_norm > 0.0 else 0.0
+                    if u_a is not None or v_a is not None:
+                        u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
+                        v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
+                        vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
+                        u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
+                        u_norm = float(np.linalg.norm(u_raw))
+                        v_norm = float(np.linalg.norm(v_raw))
+                        u_trunc -= u_raw
+                        v_trunc -= v_raw
+                        rel_u = float(np.linalg.norm(u_trunc)) / u_norm if u_norm > 0.0 else 0.0
+                        rel_v = float(np.linalg.norm(v_trunc)) / v_norm if v_norm > 0.0 else 0.0
+                    if t_a is not None:
+                        t_mean = np.mean(t_a, axis=(1, 2), keepdims=True)
+                        t_anom = t_a - t_mean
+                        t_norm = float(np.linalg.norm(t_a))
+                        t_anom_norm = float(np.linalg.norm(t_anom))
+                        if t_anom_norm > 1e-12 * max(t_norm, 1.0):
+                            t_trunc = self.spec_to_grid_3d(self.grid_to_spec_3d(t_anom))
+                            t_trunc -= t_anom
+                            rel_T = float(np.linalg.norm(t_trunc)) / t_anom_norm
+                    if ps_a is not None:
+                        log_ps = np.log(ps_a)
+                        pi_anom = log_ps - np.mean(log_ps)
+                        log_ps_norm = float(np.linalg.norm(log_ps))
+                        pi_anom_norm = float(np.linalg.norm(pi_anom))
+                        if pi_anom_norm > 1e-12 * max(log_ps_norm, 1.0):
+                            pi_trunc = self.spec_to_grid_2d(self.grid_to_spec_2d(pi_anom))
+                            pi_trunc -= pi_anom
+                            rel_ps = float(np.linalg.norm(pi_trunc)) / pi_anom_norm
                 except MemoryError:
                     # Fall through to the native setter so real OOM conditions report
                     # the C API bad_alloc RuntimeError without mutating state.
                     rel_u = 0.0
                     rel_v = 0.0
-                if max(rel_u, rel_v) > 1e-6:
+                    rel_T = 0.0
+                    rel_ps = 0.0
+                if max(rel_u, rel_v, rel_T, rel_ps) > 1e-6:
+                    residuals: list[str] = []
+                    if u_a is not None:
+                        residuals.append(f"u={rel_u:.3e}")
+                    if v_a is not None:
+                        residuals.append(f"v={rel_v:.3e}")
+                    if t_a is not None:
+                        residuals.append(f"T={rel_T:.3e}")
+                    if ps_a is not None:
+                        residuals.append(f"ps={rel_ps:.3e}")
                     warnings.warn(
-                        f"Basic-state wind contains significant sub-truncation power beyond T{self.truncation} "  # noqa: E501
-                        f"(relative L2 difference: u={rel_u:.3e}, v={rel_v:.3e}). "
+                        f"Basic state contains significant sub-truncation power beyond T{self.truncation} "  # noqa: E501
+                        f"(relative L2 difference: {', '.join(residuals)}). "
                         f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "  # noqa: E501
                         f"to project the basic state onto truncation T{self.truncation}.",
                         UserWarning,
@@ -1566,7 +1629,7 @@ class DryLBM:
         ``info.pinned_converged is True``.
         """
         h = self._require_handle()
-        solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        solver_enum = _parse_solver_type(solver)
         if not self._core.supports_solver_type(solver_enum):
             raise NotImplementedError(
                 f"Solver {solver_enum.name.lower()!r} is not supported by the loaded native "
@@ -1577,8 +1640,8 @@ class DryLBM:
                 f"or pass solver='gmres' or solver='bicgstab'."
             )
         norm_enum = _parse_residual_norm(residual_norm)
-        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
-        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
         if self._core.has_solve_steady_spec_with_norm:
@@ -1684,7 +1747,7 @@ class DryLBM:
         :meth:`to_xarray`.
         """
         h = self._require_handle()
-        solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        solver_enum = _parse_solver_type(solver)
         if not self._core.supports_solver_type(solver_enum):
             raise NotImplementedError(
                 f"Solver {solver_enum.name.lower()!r} is not supported by the loaded native "
@@ -1695,8 +1758,8 @@ class DryLBM:
                 f"or pass solver='gmres' or solver='bicgstab'."
             )
         norm_enum = _parse_residual_norm(residual_norm)
-        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
-        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
@@ -1795,7 +1858,7 @@ class DryLBM:
         ``||f||_2 > 0`` (otherwise ``rel_residual = abs_residual``).
         """
         h = self._require_handle()
-        scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        scheme_enum = _parse_time_scheme(scheme)
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         _x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
@@ -1848,7 +1911,7 @@ class DryLBM:
         :meth:`solve_steady`.
         """
         h = self._require_handle()
-        scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        scheme_enum = _parse_time_scheme(scheme)
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
