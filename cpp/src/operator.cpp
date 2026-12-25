@@ -240,8 +240,8 @@ inline double safe_imex_denom(double val) noexcept {
 // eliminated pivots are >= 1.0, so this threshold only triggers for negative alpha
 // near or at a damping pole, switching that wavenumber to pivoted (2K+1)x(2K+1) LU.
 constexpr double kImexSchurPivotTol = 0.1;
-inline int omp_num_slots() noexcept {
-    return detail::omp_capped_team_size();
+inline int omp_num_slots(int requested_threads = 0) noexcept {
+    return detail::omp_capped_team_size(requested_threads);
 }
 
 inline int omp_tid() noexcept {
@@ -728,7 +728,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
             auto initial_scratch = std::make_unique<ApplyScratch>();
             initial_scratch->allocate(
                 n2d, K, bs_cache_.level_stride, k_nm,
-                static_cast<std::size_t>(SpectralTransform::active_team_size(0)));
+                static_cast<std::size_t>(SpectralTransform::active_team_size(0, cfg_.num_threads)));
             std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
             scratch_pool_.clear();
             scratch_pool_.reserve(kMaxPooledScratches);
@@ -1062,7 +1062,7 @@ void LinearOperator::apply(const double* x, double* y) const {
 
         // Each order m occupies a contiguous range of real coefficients.
         // Sweep adjacent coefficients together, excluding the mean mode.
-        [[maybe_unused]] const int nthreads = omp_num_slots();
+        [[maybe_unused]] const int nthreads = omp_num_slots(cfg_.num_threads);
 #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (nthreads > 1)
         for (int m = 0; m <= grid_.T; ++m) {
             const int first_n = std::max(m, 1);
@@ -1178,7 +1178,7 @@ void LinearOperator::apply(const double* x, double* y) const {
     // General 3D (or zonal-mean) basic state path (zero-alloc in steady state,
     // caller-exclusive leased padded scratch, immutable padded basic-state cache)
     // -------------------------------------------------------------------------
-    const int nthreads = SpectralTransform::active_team_size(0);
+    const int nthreads = SpectralTransform::active_team_size(0, cfg_.num_threads);
     ScratchLease lease = lease_apply_scratch(static_cast<std::size_t>(nthreads));
     SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
     ApplyScratch& ws = lease.get();
@@ -1312,16 +1312,23 @@ void LinearOperator::apply(const double* x, double* y) const {
                 }
             }
 
-            // Vertical advection + momentum/thermodynamic grid tendencies
+            // Vertical advection + momentum/thermodynamic grid tendencies.
+            // Carry scaled upper-face contributions across levels so each interior face p + 1/2
+            // is loaded and differenced once instead of twice while preserving exact
+            // floating-point evaluation order (scale * sdp, scale * sdb, lower + upper).
+            double upper_vadv_u[TILE] = {};
+            double upper_vadv_v[TILE] = {};
+            double upper_vadv_T[TILE] = {};
+            const bool as = grid_.uses_as();
+            const double kappa = grid_.kappa;
             for (int p = 0; p < K; ++p) {
                 const int k = grid_.top_to_bot[p];
                 const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
                 // Normalized interface velocities must be multiplied by
                 // h[i]/ds[p] for each face, never by h[i] in isolation.
                 const auto& layer = grid_.mass_flux_tb[p];
+                const double lower_scale = layer.lower_scale;
                 const double r_gas = grid_.pressure_r(k);
-                const double kappa = grid_.kappa;
-                const bool as = grid_.uses_as();
                 const double T0_k = bs_->T0[k];
 
                 const double* OPENLBM_RESTRICT ub = bs_u + base;
@@ -1339,13 +1346,10 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double* OPENLBM_RESTRICT ok =
                     omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
-                double vadv_u[TILE], vadv_v[TILE], vadv_T[TILE];
-                for (int t = 0; t < len; ++t) {
-                    vadv_u[t] = 0.0;
-                    vadv_v[t] = 0.0;
-                    vadv_T[t] = 0.0;
-                }
-
+                double vadv_u_buf[TILE], vadv_v_buf[TILE], vadv_T_buf[TILE];
+                const double* OPENLBM_RESTRICT vadv_u = upper_vadv_u;
+                const double* OPENLBM_RESTRICT vadv_v = upper_vadv_v;
+                const double* OPENLBM_RESTRICT vadv_T = upper_vadv_T;
                 if (p + 1 < K) {
                     const int k_dn = grid_.top_to_bot[p + 1];
                     const std::size_t bdn = static_cast<std::size_t>(k_dn) * level_stride + i0;
@@ -1359,48 +1363,63 @@ void LinearOperator::apply(const double* x, double* y) const {
                         bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
                     const double* OPENLBM_RESTRICT sdp =
                         sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
-                    const double scale = layer.lower_scale;
-                    const auto temperature_face = grid_.temperature_face(p + 1);
-                    for (int t = 0; t < len; ++t) {
-                        const double dp = scale * sdp[t];
-                        const double dbasic = scale * sdb[t];
-                        vadv_u[t] += dp * (ubd[t] - ub[t]) + dbasic * (upd[t] - up[t]);
-                        vadv_v[t] += dp * (vbd[t] - vb[t]) + dbasic * (vpd[t] - vp[t]);
-                        if (as) {
-                            vadv_T[t] += dp * temperature_face.upper_jump(Tb[t], Tbd[t]) +
-                                         dbasic * temperature_face.upper_jump(Tp[t], Tpd[t]);
-                        } else {
-                            vadv_T[t] += dp * (Tbd[t] - Tb[t]) + dbasic * (Tpd[t] - Tp[t]);
+                    const double next_upper_scale = grid_.mass_flux_tb[p + 1].upper_scale;
+                    if (as) {
+                        // AS upper/lower jumps differ at a shared face: apply upper_jump to
+                        // level p and carry lower_jump scaled for level p + 1.
+                        const auto temperature_face = grid_.temperature_face(p + 1);
+                        for (int t = 0; t < len; ++t) {
+                            const double sdp_t = sdp[t];
+                            const double sdb_t = sdb[t];
+                            const double dp_dn = lower_scale * sdp_t;
+                            const double db_dn = lower_scale * sdb_t;
+                            const double dp_up = next_upper_scale * sdp_t;
+                            const double db_up = next_upper_scale * sdb_t;
+
+                            const double du_b = ubd[t] - ub[t];
+                            const double du_p = upd[t] - up[t];
+                            vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
+                            upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
+
+                            const double dv_b = vbd[t] - vb[t];
+                            const double dv_p = vpd[t] - vp[t];
+                            vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
+                            upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
+
+                            const double lo_T = dp_dn * temperature_face.upper_jump(Tb[t], Tbd[t]) +
+                                                db_dn * temperature_face.upper_jump(Tp[t], Tpd[t]);
+                            vadv_T_buf[t] = lo_T + upper_vadv_T[t];
+                            upper_vadv_T[t] = dp_up * temperature_face.lower_jump(Tb[t], Tbd[t]) +
+                                              db_up * temperature_face.lower_jump(Tp[t], Tpd[t]);
+                        }
+                    } else {
+                        for (int t = 0; t < len; ++t) {
+                            const double sdp_t = sdp[t];
+                            const double sdb_t = sdb[t];
+                            const double dp_dn = lower_scale * sdp_t;
+                            const double db_dn = lower_scale * sdb_t;
+                            const double dp_up = next_upper_scale * sdp_t;
+                            const double db_up = next_upper_scale * sdb_t;
+
+                            const double du_b = ubd[t] - ub[t];
+                            const double du_p = upd[t] - up[t];
+                            vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
+                            upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
+
+                            const double dv_b = vbd[t] - vb[t];
+                            const double dv_p = vpd[t] - vp[t];
+                            vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
+                            upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
+
+                            const double dT_b = Tbd[t] - Tb[t];
+                            const double dT_p = Tpd[t] - Tp[t];
+                            vadv_T_buf[t] = (dp_dn * dT_b + db_dn * dT_p) + upper_vadv_T[t];
+                            upper_vadv_T[t] = dp_up * dT_b + db_up * dT_p;
                         }
                     }
-                }
-                if (p > 0) {
-                    const int k_up = grid_.top_to_bot[p - 1];
-                    const std::size_t bup = static_cast<std::size_t>(k_up) * level_stride + i0;
-                    const double* OPENLBM_RESTRICT ubu = bs_u + bup;
-                    const double* OPENLBM_RESTRICT vbu = bs_v + bup;
-                    const double* OPENLBM_RESTRICT Tbu = bs_T + bup;
-                    const double* OPENLBM_RESTRICT upu = u_p + bup;
-                    const double* OPENLBM_RESTRICT vpu = v_p + bup;
-                    const double* OPENLBM_RESTRICT Tpu = T_p + bup;
-                    const double* OPENLBM_RESTRICT sdb =
-                        bs_sd + static_cast<std::size_t>(p) * level_stride + i0;
-                    const double* OPENLBM_RESTRICT sdp =
-                        sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
-                    const double scale = layer.upper_scale;
-                    const auto temperature_face = grid_.temperature_face(p);
-                    for (int t = 0; t < len; ++t) {
-                        const double dp = scale * sdp[t];
-                        const double dbasic = scale * sdb[t];
-                        vadv_u[t] += dp * (ub[t] - ubu[t]) + dbasic * (up[t] - upu[t]);
-                        vadv_v[t] += dp * (vb[t] - vbu[t]) + dbasic * (vp[t] - vpu[t]);
-                        if (as) {
-                            vadv_T[t] += dp * temperature_face.lower_jump(Tbu[t], Tb[t]) +
-                                         dbasic * temperature_face.lower_jump(Tpu[t], Tp[t]);
-                        } else {
-                            vadv_T[t] += dp * (Tb[t] - Tbu[t]) + dbasic * (Tp[t] - Tpu[t]);
-                        }
-                    }
+                    vadv_u = vadv_u_buf;
+                    vadv_v = vadv_v_buf;
+                    vadv_T = vadv_T_buf;
                 }
 
                 double* OPENLBM_RESTRICT Fu_k = Fu + base;
@@ -1537,7 +1556,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
         return;
     }
 
-    const int nthreads = omp_num_slots();
+    const int nthreads = omp_num_slots(cfg_.num_threads);
     ImexWorkspaceLease ws_lease(*this, nthreads);
     ImexWorkspace& imex_ws = ws_lease.ws;
 
@@ -1549,7 +1568,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     const int* __restrict__ m_real_offset = grid_.m_real_offset.data();
     const double d_pi = -cfg_.pi_damping;
 
-#pragma omp parallel num_threads(nthreads)
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
         const std::size_t tid = static_cast<std::size_t>(omp_tid());
         double* __restrict__ D_buf = imex_ws.buf_d.data() + tid * k_tile;
@@ -1693,7 +1712,7 @@ void LinearOperator::build_coriolis_preconditioner() {
 
     // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
     // constant after set-up
-    spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1));
+    spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1, cfg_.num_threads));
 
     btd_idx_.assign(static_cast<std::size_t>(nc), -1);
     int n_btd_modes = 0;
@@ -1720,7 +1739,7 @@ void LinearOperator::build_coriolis_preconditioner() {
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> Wmat;
     };
-    const int nthreads_build = SpectralTransform::active_team_size(m_btd_max + 1);
+    const int nthreads_build = SpectralTransform::active_team_size(m_btd_max + 1, cfg_.num_threads);
     std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
     for (auto& sc : build_scratch) {
         sc.Bmat.resize(B_sz * B_sz);
@@ -1851,7 +1870,7 @@ void LinearOperator::build_coriolis_preconditioner() {
 
     // Reset workspace pool and pre-warm one workspace for the current preconditioner mode
     auto initial_ws = std::make_unique<PrecondWorkspace>();
-    prepare_precond_workspace(*initial_ws, omp_num_slots());
+    prepare_precond_workspace(*initial_ws, omp_num_slots(cfg_.num_threads));
     {
         std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
         precond_ws_pool_.clear();
@@ -2005,30 +2024,12 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         PrecondWorkspaceLease& operator=(const PrecondWorkspaceLease&) = delete;
     };
 
-    const int team = omp_num_slots();
+    const int team = omp_num_slots(cfg_.num_threads);
     PrecondWorkspaceLease ws_lease(this, acquire_precond_workspace());
     prepare_precond_workspace(*ws_lease.ws, team);
     auto& active_threads = ws_lease.ws->threads;
 
-    // m >= 1 of non-resting states
-    if (zonal_precond_) {
-#pragma omp parallel num_threads(team) if (team > 1)
-        {
-            const detail::ScopedFlushDenormals flush_denormals;
-            float* scratch = active_threads[static_cast<std::size_t>(omp_tid())].zonal.data();
-#pragma omp for schedule(dynamic, 1)
-            for (int m = 1; m <= T; ++m) {
-                zonal_precond_->apply(m, r, z, scratch);
-            }
-        }
-    }
-
-    const int m_btd_max = zonal_precond_ ? 0 : T;
-    const int nthreads = zonal_precond_ ? 1 : team;
-
-#pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads) if (nthreads > 1)
-    for (int m = 0; m <= m_btd_max; ++m) {
-        auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+    auto solve_btd = [&](int m, auto& tws) {
         auto& y_chain = tws.y_chain;
         auto& tmp_x = tws.tmp_x;
         auto& rhs = tws.rhs;
@@ -2153,6 +2154,34 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 set_c(z_vor, m, n, k, v_rhs / precond_vor_diag(m, n, k));
             }
         }
+    };
+
+    if (zonal_precond_) {
+#pragma omp parallel num_threads(team) if (team > 1)
+        {
+            auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+            float* scratch = tws.zonal.data();
+#pragma omp master
+            {
+                // Run the double-precision m = 0 BTD solve on the calling thread
+                // with its original FP control state (outside FTZ/DAZ), while
+                // worker threads immediately begin m >= 1 under FTZ/DAZ.
+                solve_btd(0, tws);
+            }
+            {
+                const detail::ScopedFlushDenormals flush_denormals;
+#pragma omp for schedule(dynamic, 1)
+                for (int m = 1; m <= T; ++m) {
+                    zonal_precond_->apply(m, r, z, scratch);
+                }
+            }
+        }
+    } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(team) if (team > 1)
+        for (int m = 0; m <= T; ++m) {
+            auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+            solve_btd(m, tws);
+        }
     }
 }
 
@@ -2194,7 +2223,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
         return;
     }
 
-    const int nthreads = omp_num_slots();
+    const int nthreads = omp_num_slots(cfg_.num_threads);
     ImexWorkspaceLease ws_lease(*this, nthreads);
     ImexWorkspace& imex_ws = ws_lease.ws;
 
@@ -2210,7 +2239,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     const std::size_t dim_sz = static_cast<std::size_t>(dim);
     const ImexLuCache& lu_data = *lu_cache;
 
-#pragma omp parallel num_threads(nthreads)
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
         // Contiguous diagonal vorticity update by level k and zonal wavenumber m
         // (independent of div/T/pi, so nowait allows immediate transition to gravity-wave solve).
