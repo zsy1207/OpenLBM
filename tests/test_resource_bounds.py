@@ -207,7 +207,7 @@ def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path)
             return float(self._msg(h)[key])
 
         def codes_get_string(self, h: int, key: str) -> str:
-            return str(self._msg(h).get(key, "u"))
+            return str(self._msg(h).get(key, "regular_ll" if key == "gridType" else "u"))
 
         def codes_get_size(self, h: int, key: str) -> int:
             m = self._msg(h)
@@ -371,6 +371,8 @@ def test_read_grib_real_roundtrip_coordinate_byte_boundaries(tmp_path: Path) -> 
                 eccodes.codes_set_double(h, "latitudeOfLastGridPointInDegrees", float(lat[-1]))
                 eccodes.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", float(lon[0]))
                 eccodes.codes_set_double(h, "longitudeOfLastGridPointInDegrees", float(lon[-1]))
+                eccodes.codes_set_double(h, "iDirectionIncrementInDegrees", float(abs(lon[1] - lon[0])))
+                eccodes.codes_set_double(h, "jDirectionIncrementInDegrees", float(abs(lat[1] - lat[0])))
                 eccodes.codes_set_long(h, "jScansPositively", 0)
                 eccodes.codes_set_long(h, "discipline", 0)
                 eccodes.codes_set_long(h, "parameterCategory", 2)

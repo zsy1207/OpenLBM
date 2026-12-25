@@ -35,6 +35,8 @@ from .io import (
     FORCING_ALIASES,
     METADATA_REQUIRED_FORCING_ALIASES,
     _OTHER_DIMENSION,
+    _unmask_float64,
+    _validate_io_field_axes,
     _validate_1d_coord as _io_validate_1d_coord,
     _validate_1d_coord_shape as _io_validate_1d_coord_shape,
     from_xarray as _from_xarray,
@@ -382,7 +384,7 @@ def _as_c_double(
 ) -> tuple[np.ndarray | None, _DOUBLE_P]:
     if arr is None:
         return None, _DOUBLE_P()
-    a = np.ascontiguousarray(arr, dtype=np.float64)
+    a = np.ascontiguousarray(_unmask_float64(arr))
     if expected_shape is not None and a.shape != expected_shape:
         raise ValueError(f"Expected '{name}' to have shape {expected_shape}, got {a.shape}")
     finite = np.isfinite(a)
@@ -1768,13 +1770,14 @@ class DryLBM:
             selected_keys=selected_source_keys,
             attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
+        _validate_io_field_axes(data, selected_source_keys)
 
         selected: dict[str, np.ndarray] = {}
         source_key_by_target: dict[str, str] = {}
         selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
         for target_name, key in resolved.items():
             if key is not None:
-                arr = np.asarray(fields[key], dtype=np.float64)
+                arr = _unmask_float64(fields[key])
                 if arr.ndim not in (2, 3):
                     raise ValueError(
                         f"Field '{key}' must be 2D or 3D, got shape {arr.shape}"
@@ -2284,7 +2287,7 @@ class DryLBM:
         lon_perm = self._resolve_longitude_permutation(lon)
         oriented: dict[str, np.ndarray] = {}
         for name, val in fields.items():
-            arr = np.asarray(val, dtype=np.float64)
+            arr = _unmask_float64(val)
             if flip_sigma and arr.ndim == 3:
                 arr = np.flip(arr, axis=0)
             if flip_lat and arr.ndim >= 2:
@@ -2312,9 +2315,10 @@ class DryLBM:
             selected_keys=selected_keys,
             attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
+        _validate_io_field_axes(data, selected_keys)
         sigma = _resolve_selected_sigma(
             data.get("sigma"),
-            {k: np.asarray(v, dtype=np.float64) for k, v in fields.items()},
+            {k: _unmask_float64(v) for k, v in fields.items()},
             data.get("var_sigma"),
         )
         return self._orient_field_mapping(
@@ -2376,12 +2380,13 @@ class DryLBM:
             selected_keys=selected_source_keys,
             attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
+        _validate_io_field_axes(data, selected_source_keys)
         selected: dict[str, np.ndarray] = {}
         source_key_by_target: dict[str, str] = {}
         selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
         for target_name, key in resolved.items():
             if key is not None:
-                arr = np.asarray(data["fields"][key], dtype=np.float64)
+                arr = _unmask_float64(data["fields"][key])
                 if arr.ndim not in (2, 3):
                     raise ValueError(
                         f"Field '{target_name}' must be 2D or 3D, got shape {arr.shape}"

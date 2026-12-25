@@ -2445,12 +2445,17 @@ class _FakeEccodes:
     def codes_get_long(self, _h: int, key: str) -> int:
         return self._longs[key]
 
+    def codes_get_string(self, _h: int, key: str) -> str:
+        if key == "gridType":
+            return "regular_ll"
+        raise RuntimeError(f"unsupported key {key}")
+
     def codes_get_double(self, _h: int, key: str) -> float:
         return {
-            "latitudeOfFirstGridPointInDegrees": 0.0,
-            "latitudeOfLastGridPointInDegrees": 0.0,
+            "latitudeOfFirstGridPointInDegrees": 30.0,
+            "latitudeOfLastGridPointInDegrees": -30.0,
             "longitudeOfFirstGridPointInDegrees": 0.0,
-            "longitudeOfLastGridPointInDegrees": 0.0,
+            "longitudeOfLastGridPointInDegrees": 180.0,
         }[key]
 
     def codes_get_values(self, _h: int) -> np.ndarray:
@@ -4212,6 +4217,11 @@ def test_read_grib1_vertical_coord_types_via_stub(
             {
                 "edition": 1,
                 "shortName": "t",
+                "gridType": "regular_ll",
+                "latitudeOfFirstGridPointInDegrees": -30.0,
+                "latitudeOfLastGridPointInDegrees": 30.0,
+                "longitudeOfFirstGridPointInDegrees": 0.0,
+                "longitudeOfLastGridPointInDegrees": 270.0,
                 "Ni": 4,
                 "Nj": 2,
                 "values": np.ones(8, dtype=np.float64) * (250.0 + idx),
