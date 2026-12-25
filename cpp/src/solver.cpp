@@ -1066,6 +1066,11 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
     if (!std::isfinite(dt) || dt <= 0.0 || nsteps < 0) {
         throw std::invalid_argument("integrate_time: dt must be finite and > 0, and nsteps >= 0");
     }
+    if (scheme != OPENLBM_SCHEME_SEMI_IMPLICIT && scheme != OPENLBM_SCHEME_RK4) {
+        throw std::invalid_argument(
+            "integrate_time: scheme must be OPENLBM_SCHEME_SEMI_IMPLICIT (0) or "
+            "OPENLBM_SCHEME_RK4 (1)");
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
