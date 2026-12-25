@@ -3786,7 +3786,7 @@ def test_global_mean_of_vorticity_and_divergence_forcing_is_removed(basic_state:
 def test_native_keeps_global_mean_is_memoized_across_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The 3D global-mean probe should run at most once per bound DryLBM instance."""
+    """Subsequent calls reuse the cached 3D global-mean probe per bound DryLBM instance."""
     with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
         orig_grid_to_spec = model._lib.openlbm_state_grid_to_spec
         calls = 0
