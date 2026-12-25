@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <vector>
@@ -33,6 +34,7 @@ struct FieldDiffStats {
     double max_ref = 0.0;
     double rel = 0.0;
     int worst_level = -1;
+    bool has_nonfinite = false;
 };
 
 FieldDiffStats compute_strided_diff(const std::vector<double>& actual,
@@ -41,16 +43,26 @@ FieldDiffStats compute_strided_diff(const std::vector<double>& actual,
     FieldDiffStats s;
     const std::size_t expected = static_cast<std::size_t>(nlev) * stride;
     if (actual.size() != expected || ref.size() != expected) {
-        s.max_abs = 1e30;
-        s.rel = 1e30;
+        s.max_abs = std::numeric_limits<double>::infinity();
+        s.rel = std::numeric_limits<double>::infinity();
         return s;
     }
     for (int k = 0; k < nlev; ++k) {
         const std::size_t base = static_cast<std::size_t>(k) * stride;
         for (std::size_t i = 0; i < active_len; ++i) {
-            const double r = std::abs(ref[base + i]);
+            const double a = actual[base + i];
+            const double b = ref[base + i];
+            const double diff = a - b;
+            if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(diff)) {
+                s.has_nonfinite = true;
+                s.max_abs = std::numeric_limits<double>::infinity();
+                s.rel = std::numeric_limits<double>::infinity();
+                s.worst_level = k;
+                return s;
+            }
+            const double r = std::abs(b);
             if (r > s.max_ref) s.max_ref = r;
-            const double d = std::abs(actual[base + i] - ref[base + i]);
+            const double d = std::abs(diff);
             if (d > s.max_abs) {
                 s.max_abs = d;
                 s.worst_level = k;
@@ -59,6 +71,10 @@ FieldDiffStats compute_strided_diff(const std::vector<double>& actual,
     }
     const double scale = std::max(1.0, s.max_ref);
     s.rel = s.max_abs / scale;
+    if (!std::isfinite(s.max_abs) || !std::isfinite(s.max_ref) || !std::isfinite(s.rel)) {
+        s.has_nonfinite = true;
+        s.rel = std::numeric_limits<double>::infinity();
+    }
     return s;
 }
 
@@ -66,8 +82,16 @@ FieldDiffStats compute_relative_diff_scaled(const std::vector<double>& actual,
                                             const std::vector<double>& ref, int nlev,
                                             std::size_t active_len, std::size_t stride) {
     FieldDiffStats s = compute_strided_diff(actual, ref, nlev, active_len, stride);
+    if (s.has_nonfinite) {
+        s.rel = std::numeric_limits<double>::infinity();
+        return s;
+    }
     if (s.max_ref > 0.0) {
         s.rel = s.max_abs / s.max_ref;
+        if (!std::isfinite(s.rel)) {
+            s.has_nonfinite = true;
+            s.rel = std::numeric_limits<double>::infinity();
+        }
     }
     return s;
 }
@@ -93,10 +117,12 @@ void check_padding_untouched(const std::vector<double>& buf, int nlev, std::size
 
 void check_rel_close(const FieldDiffStats& s, double rel_tol, const char* label, int T, int nlev,
                      int nfields, int field, std::size_t active_len, std::size_t stride, int line) {
-    if (!(s.rel < rel_tol)) {
+    if (s.has_nonfinite || !std::isfinite(s.max_abs) || !std::isfinite(s.max_ref) ||
+        !std::isfinite(s.rel) || !(s.rel < rel_tol)) {
         std::cerr << "FAIL at line " << line << " [" << label << " T=" << T << " nlev=" << nlev
                   << " nfields=" << nfields << " field=" << field << " span=" << active_len << "/"
-                  << stride << " worst_level=" << s.worst_level << "]: max_abs=" << std::scientific
+                  << stride << " worst_level=" << s.worst_level
+                  << (s.has_nonfinite ? " nonfinite=true" : "") << "]: max_abs=" << std::scientific
                   << std::setprecision(4) << s.max_abs << " max_ref=" << s.max_ref
                   << " rel=" << s.rel << " >= tol=" << rel_tol << "\n";
         ++g_failures;
@@ -104,12 +130,61 @@ void check_rel_close(const FieldDiffStats& s, double rel_tol, const char* label,
 }
 
 double max_abs_diff(const std::vector<double>& a, const std::vector<double>& b) {
-    if (a.size() != b.size()) return 1e30;
+    if (a.size() != b.size()) return std::numeric_limits<double>::infinity();
     double m = 0.0;
     for (std::size_t i = 0; i < a.size(); ++i) {
-        m = std::max(m, std::abs(a[i] - b[i]));
+        const double d = a[i] - b[i];
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || !std::isfinite(d)) {
+            return std::numeric_limits<double>::infinity();
+        }
+        m = std::max(m, std::abs(d));
     }
     return m;
+}
+
+void test_diff_comparators_reject_nonfinite() {
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const double ninf = -std::numeric_limits<double>::infinity();
+    const double dmax = std::numeric_limits<double>::max();
+
+    struct NonFiniteCase {
+        std::vector<double> actual;
+        std::vector<double> ref;
+        int expected_level;
+    };
+    const std::vector<NonFiniteCase> cases = {
+        // NaN in actual (level 1)
+        {{1.0, 2.0, -999.0, 3.0, qnan, -999.0}, {1.0, 2.0, -999.0, 3.0, 4.0, -999.0}, 1},
+        // NaN in ref (level 0)
+        {{1.0, 2.0, -999.0, 3.0, 4.0, -999.0}, {1.0, qnan, -999.0, 3.0, 4.0, -999.0}, 0},
+        // +Inf in both actual and ref (diff is NaN, max_ref would be +Inf)
+        {{1.0, pinf, -999.0, 3.0, 4.0, -999.0}, {1.0, pinf, -999.0, 3.0, 4.0, -999.0}, 0},
+        // -Inf in actual
+        {{1.0, 2.0, -999.0, ninf, 4.0, -999.0}, {1.0, 2.0, -999.0, 3.0, 4.0, -999.0}, 1},
+        // Finite operands whose difference overflows to +Inf
+        {{1.0, dmax, -999.0, 3.0, 4.0, -999.0}, {1.0, -dmax, -999.0, 3.0, 4.0, -999.0}, 0},
+    };
+
+    for (const auto& c : cases) {
+        const FieldDiffStats s_strided = compute_strided_diff(c.actual, c.ref, 2, 2, 3);
+        CHECK(s_strided.has_nonfinite);
+        CHECK(s_strided.worst_level == c.expected_level);
+        CHECK(!std::isfinite(s_strided.max_abs));
+        CHECK(!std::isfinite(s_strided.rel));
+        CHECK(!(s_strided.rel < 1e-14));
+
+        const FieldDiffStats s_scaled = compute_relative_diff_scaled(c.actual, c.ref, 2, 2, 3);
+        CHECK(s_scaled.has_nonfinite);
+        CHECK(s_scaled.worst_level == c.expected_level);
+        CHECK(!std::isfinite(s_scaled.rel));
+        CHECK(!(s_scaled.rel < 1e-13));
+
+        const double d_max = max_abs_diff(c.actual, c.ref);
+        CHECK(!std::isfinite(d_max));
+        CHECK(!(d_max == 0.0));
+        CHECK(!(d_max < 1e-15));
+    }
 }
 
 void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
@@ -480,6 +555,8 @@ void test_operator_omp_determinism_and_zero_worker_alloc(int T, int nlev) {
 } // namespace
 
 int main() {
+    test_diff_comparators_reject_nonfinite();
+
     // Edge-case null/empty/negative no-ops and checked size_t multiplication guard
     {
         openlbm::Config cfg = openlbm::Config::make_default(21, 5);
