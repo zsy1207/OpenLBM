@@ -2706,21 +2706,21 @@ def _preserve_existing_regular_file_mode(
 
 
 @contextmanager
-def _atomic_temp_file_in_private_dir(
+def _private_staging_file(
     out_path: Path,
     *,
-    dir_prefix: str = _NC_TEMP_PREFIX,
-    filename: str = _NC_TEMP_FILENAME,
-) -> Iterator[Path]:
-    """Yield a file path inside a private 0o700 sibling temp dir and atomically replace ``out_path``.
+    dir_prefix: str,
+    dir_suffix: str = "",
+    filename: str,
+    preserve_mode: bool = True,
+) -> Iterator[tuple[int | None, str | None, Path]]:
+    """Create a private 0o700 sibling staging dir, yield staging metadata, and atomically replace.
 
-    Creates an exclusively owned ``0o700`` sibling temporary directory in
-    ``out_path.parent`` (using ``dir_fd`` when supported, with a portable
-    path-based fallback), yields a path inside it for disk-backed writers such
-    as ``netCDF4.Dataset``, and atomically moves the completed file onto
-    ``out_path`` with ``os.replace``. Cleans up temporary artifacts on both
-    success and failure.
-    """  # noqa: E501
+    Opens a parent directory descriptor (``dir_fd``) when supported so relative
+    directory creation, mode preservation, atomic replacement, and cleanup
+    avoid ``PATH_MAX`` failures on deep valid parent paths, with a portable
+    path-based fallback on platforms without ``dir_fd`` support.
+    """
     dir_fd: int | None = None
     if _supports_dir_fd_mkdir() and out_path.name:
         dir_open_flags = (
@@ -2741,7 +2741,7 @@ def _atomic_temp_file_in_private_dir(
     try:
         if dir_fd is not None:
             for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_name = f"{dir_prefix}{secrets.token_hex(8)}"
+                candidate_name = f"{dir_prefix}{secrets.token_hex(8)}{dir_suffix}"
                 try:
                     os.mkdir(candidate_name, 0o700, dir_fd=dir_fd)
                 except FileExistsError:
@@ -2761,7 +2761,7 @@ def _atomic_temp_file_in_private_dir(
                 )
         else:
             for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_dir = out_path.parent / f"{dir_prefix}{secrets.token_hex(8)}"
+                candidate_dir = out_path.parent / f"{dir_prefix}{secrets.token_hex(8)}{dir_suffix}"
                 try:
                     os.mkdir(candidate_dir, 0o700)
                 except FileExistsError:
@@ -2779,14 +2779,15 @@ def _atomic_temp_file_in_private_dir(
                     f"Could not create an exclusive temporary directory in {out_path.parent}"
                 )
 
-        yield tmp_file_path
+        yield dir_fd, rel_file, tmp_file_path
 
-        _preserve_existing_regular_file_mode(
-            out_path,
-            tmp_file_path,
-            dir_fd=dir_fd,
-            rel_file=rel_file,
-        )
+        if preserve_mode:
+            _preserve_existing_regular_file_mode(
+                out_path,
+                tmp_file_path,
+                dir_fd=dir_fd,
+                rel_file=rel_file,
+            )
 
         if dir_fd is not None:
             assert rel_file is not None  # noqa: S101
@@ -2828,6 +2829,31 @@ def _atomic_temp_file_in_private_dir(
 
 
 @contextmanager
+def _atomic_temp_file_in_private_dir(
+    out_path: Path,
+    *,
+    dir_prefix: str = _NC_TEMP_PREFIX,
+    filename: str = _NC_TEMP_FILENAME,
+) -> Iterator[Path]:
+    """Yield a file path inside a private 0o700 sibling temp dir and atomically replace ``out_path``.
+
+    Creates an exclusively owned ``0o700`` sibling temporary directory in
+    ``out_path.parent`` (using ``dir_fd`` when supported, with a portable
+    path-based fallback), yields a path inside it for disk-backed writers such
+    as ``netCDF4.Dataset``, and atomically moves the completed file onto
+    ``out_path`` with ``os.replace``. Cleans up temporary artifacts on both
+    success and failure.
+    """  # noqa: E501
+    with _private_staging_file(
+        out_path,
+        dir_prefix=dir_prefix,
+        filename=filename,
+        preserve_mode=True,
+    ) as (_dir_fd, _rel_file, tmp_file_path):
+        yield tmp_file_path
+
+
+@contextmanager
 def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
     """Yield an exclusively created temp file in a private 0o700 sibling dir and replace ``out_path``.
 
@@ -2836,26 +2862,15 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
     ``PATH_MAX`` failures on deep valid parent paths, with a portable
     path-based fallback on platforms without ``dir_fd`` support.
     """  # noqa: E501
-    dir_fd: int | None = None
-    if _supports_dir_fd_mkdir() and out_path.name:
-        dir_open_flags = (
-            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        try:
-            dir_fd = os.open(out_path.parent, dir_open_flags)
-        except (NotImplementedError, OSError):
-            dir_fd = None
-
-    tmp_dir_name: str | None = None
-    tmp_dir_path: Path | None = None
-    rel_file: str | None = None
-    tmp_file_path: Path | None = None
-    replaced = False
-    try:
-        fout: BinaryIO | None = None
+    with _private_staging_file(
+        out_path,
+        dir_prefix=_TEMP_PREFIX,
+        dir_suffix=_TEMP_SUFFIX,
+        filename=_GRIB_TEMP_FILENAME,
+        preserve_mode=False,
+    ) as (dir_fd, rel_file, tmp_file_path):
         if dir_fd is not None:
+            assert rel_file is not None  # noqa: S101
             open_flags = (
                 os.O_WRONLY
                 | os.O_CREAT
@@ -2863,55 +2878,14 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
                 | getattr(os, "O_BINARY", 0)
                 | getattr(os, "O_CLOEXEC", 0)
             )
-            for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_name = f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
-                try:
-                    os.mkdir(candidate_name, 0o700, dir_fd=dir_fd)
-                except FileExistsError:
-                    continue
-                tmp_dir_name = candidate_name
-                _ensure_private_staging_dir_mode(
-                    out_path.parent / candidate_name,
-                    dir_fd=dir_fd,
-                    dir_name=candidate_name,
-                )
-                candidate_rel_file = f"{candidate_name}/{_GRIB_TEMP_FILENAME}"
-                fd = os.open(candidate_rel_file, open_flags, 0o666, dir_fd=dir_fd)
-                rel_file = candidate_rel_file
-                tmp_file_path = out_path.parent / candidate_name / _GRIB_TEMP_FILENAME
-                try:
-                    fout = os.fdopen(fd, "wb")
-                except BaseException:
-                    os.close(fd)
-                    raise
-                break
-            if fout is None or tmp_dir_name is None or rel_file is None or tmp_file_path is None:
-                raise FileExistsError(
-                    f"Could not create an exclusive temporary directory in {out_path.parent}"
-                )
+            fd = os.open(rel_file, open_flags, 0o666, dir_fd=dir_fd)
+            try:
+                fout: BinaryIO = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
         else:
-            for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_dir = (
-                    out_path.parent / f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
-                )
-                try:
-                    os.mkdir(candidate_dir, 0o700)
-                except FileExistsError:
-                    continue
-                tmp_dir_path = candidate_dir
-                _ensure_private_staging_dir_mode(
-                    candidate_dir,
-                    dir_fd=None,
-                    dir_name=None,
-                )
-                candidate_file = candidate_dir / _GRIB_TEMP_FILENAME
-                fout = open(candidate_file, "xb")
-                tmp_file_path = candidate_file
-                break
-            if fout is None or tmp_dir_path is None or tmp_file_path is None:
-                raise FileExistsError(
-                    f"Could not create an exclusive temporary directory in {out_path.parent}"
-                )
+            fout = open(tmp_file_path, "xb")
 
         with fout:
             yield fout
@@ -2922,44 +2896,6 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
                 rel_file=rel_file,
                 tmp_fd=fout.fileno(),
             )
-
-        if dir_fd is not None:
-            assert rel_file is not None  # noqa: S101
-            os.replace(
-                rel_file,
-                out_path.name,
-                src_dir_fd=dir_fd,
-                dst_dir_fd=dir_fd,
-            )
-        else:
-            os.replace(tmp_file_path, out_path)
-        replaced = True
-    finally:
-        try:
-            if not replaced:
-                if dir_fd is not None and rel_file is not None:
-                    try:
-                        os.unlink(rel_file, dir_fd=dir_fd)
-                    except OSError:
-                        pass
-                elif tmp_file_path is not None:
-                    try:
-                        tmp_file_path.unlink()
-                    except OSError:
-                        pass
-            if dir_fd is not None and tmp_dir_name is not None:
-                try:
-                    os.rmdir(tmp_dir_name, dir_fd=dir_fd)
-                except OSError:
-                    pass
-            elif tmp_dir_path is not None:
-                try:
-                    tmp_dir_path.rmdir()
-                except OSError:
-                    pass
-        finally:
-            if dir_fd is not None:
-                os.close(dir_fd)
 
 
 def _validate_grib_write_coords(sigma: np.ndarray | None, lat: np.ndarray, lon: np.ndarray) -> None:
