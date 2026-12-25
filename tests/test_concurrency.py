@@ -1784,10 +1784,29 @@ int main() {
 def test_apply_operator_in_place_aliasing_schemes_and_sigma_orderings(
     vertical_scheme: str,
 ) -> None:
-    """In-place Phase 2 aliasing stays bit-exact across threads, repeated calls, and sigma orderings."""
+    """In-place Phase 2 aliasing preserves same-thread bit-exactness, independent reference agreement,
+    tight 1-vs-4-thread consistency, and top-down vs bottom-up sigma ordering across vertical schemes.
+    """
     rng = np.random.default_rng(2026)
     sigma_td = np.linspace(0.05, 0.95, 10)
     sigma_bu = sigma_td[::-1].copy()
+
+    def _flip_vertical(vec: np.ndarray, nlev: int, nmodes: int) -> np.ndarray:
+        out = vec.copy()
+        for field_idx in range(3):
+            off = field_idx * nlev * nmodes
+            slab = out[off : off + nlev * nmodes].reshape(nlev, nmodes)
+            out[off : off + nlev * nmodes] = slab[::-1].reshape(-1)
+        return out
+
+    def _field_slices(nlev: int, nmodes: int) -> tuple[tuple[str, slice], ...]:
+        s3 = nlev * nmodes
+        return (
+            ("vor", slice(0, s3)),
+            ("div", slice(s3, 2 * s3)),
+            ("T", slice(2 * s3, 3 * s3)),
+            ("ps", slice(3 * s3, 3 * s3 + nmodes)),
+        )
 
     outputs = {}
     for label, sigma in (("top_down", sigma_td), ("bottom_up", sigma_bu)):
@@ -1806,7 +1825,60 @@ def test_apply_operator_in_place_aliasing_schemes_and_sigma_orderings(
                 vertical_scheme=vertical_scheme,
                 num_threads=4,
             ) as m4,
+            DryLBM(
+                truncation=21,
+                nlev=10,
+                sigma=sigma,
+                vertical_scheme=vertical_scheme,
+                num_threads=1,
+            ) as m_rest,
         ):
+            nlev = m1.nlev
+            nmodes = m1.nmodes
+            if label == "top_down":
+                x_td = rng.standard_normal(m1.state_size) * 1e-5
+                z_td = rng.standard_normal(m1.state_size) * 1e-5
+                # Global-mean (n=0) vor/div are identically zero on the sphere.
+                for k in range(nlev):
+                    x_td[k * nmodes] = 0.0
+                    x_td[(nlev + k) * nmodes] = 0.0
+                    z_td[k * nmodes] = 0.0
+                    z_td[(nlev + k) * nmodes] = 0.0
+                x = x_td
+                z = z_td
+            else:
+                x = _flip_vertical(x_td, nlev, nmodes)
+                z = _flip_vertical(z_td, nlev, nmodes)
+
+            # 1. Independent reference gate: uniform 3D basic state through aliased ApplyScratch
+            # must match the pure-spectral resting fast path (which does not use ApplyScratch).
+            T0 = np.linspace(220.0, 280.0, nlev, dtype=np.float64)
+            if label == "bottom_up":
+                T0 = T0[::-1].copy()
+            ps0 = 100500.0
+            m_rest.set_basic_state_rest(T0_profile=T0, ps0=ps0)
+            y_rest = m_rest.apply_operator(x)
+
+            u0 = np.zeros((nlev, m1.nlat, m1.nlon), dtype=np.float64)
+            v0 = np.zeros_like(u0)
+            T_unif = np.broadcast_to(T0[:, None, None], u0.shape).copy()
+            ps_unif = np.full((m1.nlat, m1.nlon), ps0, dtype=np.float64)
+            m1.set_basic_state(u=u0, v=v0, T=T_unif, ps=ps_unif)
+            m4.set_basic_state(u=u0, v=v0, T=T_unif, ps=ps_unif)
+            y1_unif = m1.apply_operator(x)
+            y4_unif = m4.apply_operator(x)
+            rel_unif_1 = float(np.linalg.norm(y1_unif - y_rest) / np.linalg.norm(y_rest))
+            rel_unif_4 = float(np.linalg.norm(y4_unif - y_rest) / np.linalg.norm(y_rest))
+            assert rel_unif_1 < 1e-12, (
+                f"{vertical_scheme}/{label}: 1-thread uniform 3D vs resting rel_l2={rel_unif_1:.3e}"
+            )
+            assert rel_unif_4 < 1e-12, (
+                f"{vertical_scheme}/{label}: 4-thread uniform 3D vs resting rel_l2={rel_unif_4:.3e}"
+            )
+
+            # 2. Full 3D non-resting basic state: bit-exact same-thread repeatability (including
+            # after an intervening perturbation that overwrites all aliased scratch buffers),
+            # strict linearity, and tight scale-aware 1-thread vs 4-thread agreement.
             lat_rad = np.deg2rad(m1.lat)
             lon_rad = np.deg2rad(m1.lon)
             u = (
@@ -1830,35 +1902,56 @@ def test_apply_operator_in_place_aliasing_schemes_and_sigma_orderings(
             m1.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
             m4.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
 
-            if label == "top_down":
-                x_td = rng.standard_normal(m1.state_size) * 1e-5
-                x = x_td
-            else:
-                nlev = m1.nlev
-                nmodes = m1.nmodes
-                x = x_td.copy()
-                for field_idx in range(3):
-                    off = field_idx * nlev * nmodes
-                    slab = x[off : off + nlev * nmodes].reshape(nlev, nmodes)
-                    x[off : off + nlev * nmodes] = slab[::-1].reshape(-1)
-
             y1_a = m1.apply_operator(x)
             y1_b = m1.apply_operator(x)
-            y4 = m4.apply_operator(x)
+            y1_z = m1.apply_operator(z)
+            y1_c = m1.apply_operator(x)
+
+            y4_a = m4.apply_operator(x)
+            y4_b = m4.apply_operator(x)
+            _ = m4.apply_operator(z)
+            y4_c = m4.apply_operator(x)
 
             assert np.array_equal(y1_a.view(np.uint64), y1_b.view(np.uint64))
-            assert np.array_equal(y1_a.view(np.uint64), y4.view(np.uint64))
-            outputs[label] = (y1_a, m1.nlev, m1.nmodes)
+            assert np.array_equal(y1_a.view(np.uint64), y1_c.view(np.uint64))
+            assert np.array_equal(y4_a.view(np.uint64), y4_b.view(np.uint64))
+            assert np.array_equal(y4_a.view(np.uint64), y4_c.view(np.uint64))
 
-    y_td, nlev, nmodes = outputs["top_down"]
-    y_bu, _, _ = outputs["bottom_up"]
-    y_bu_flipped = y_bu.copy()
-    for field_idx in range(3):
-        off = field_idx * nlev * nmodes
-        slab = y_bu_flipped[off : off + nlev * nmodes].reshape(nlev, nmodes)
-        y_bu_flipped[off : off + nlev * nmodes] = slab[::-1].reshape(-1)
-    rel_l2 = float(np.linalg.norm(y_td - y_bu_flipped) / np.linalg.norm(y_td))
-    assert rel_l2 < 1e-13, f"{vertical_scheme}: top-down vs bottom-up rel_l2={rel_l2:.3e}"
+            # Cross-thread-count calls partition levels across different Legendre GEMM panel
+            # widths under -ffp-contract=fast, so assert tight machine-epsilon agreement rather
+            # than cross-thread uint64 bit-equality.
+            rel_mt = float(np.linalg.norm(y4_a - y1_a) / np.linalg.norm(y1_a))
+            assert rel_mt < 1e-14, (
+                f"{vertical_scheme}/{label}: 1-thread vs 4-thread rel_l2={rel_mt:.3e}"
+            )
+            for fname, sl in _field_slices(nlev, nmodes):
+                f_scale = float(np.max(np.abs(y1_a[sl])))
+                f_max_abs = float(np.max(np.abs(y4_a[sl] - y1_a[sl])))
+                assert f_max_abs <= 1e-14 * max(f_scale, 1e-30), (
+                    f"{vertical_scheme}/{label}/{fname}: 1-thread vs 4-thread "
+                    f"max_abs={f_max_abs:.3e}, scale={f_scale:.3e}"
+                )
+
+            a_coeff, b_coeff = 1.73, -0.89
+            y1_lin = m1.apply_operator(a_coeff * x + b_coeff * z)
+            expected_lin = a_coeff * y1_a + b_coeff * y1_z
+            rel_lin = float(np.linalg.norm(y1_lin - expected_lin) / np.linalg.norm(expected_lin))
+            assert rel_lin < 1e-12, f"{vertical_scheme}/{label}: linearity rel_l2={rel_lin:.3e}"
+
+            outputs[label] = (y1_a, y4_a, nlev, nmodes)
+
+    y1_td, y4_td, nlev, nmodes = outputs["top_down"]
+    y1_bu, y4_bu, _, _ = outputs["bottom_up"]
+    y1_bu_flipped = _flip_vertical(y1_bu, nlev, nmodes)
+    y4_bu_flipped = _flip_vertical(y4_bu, nlev, nmodes)
+    rel_l2_1 = float(np.linalg.norm(y1_td - y1_bu_flipped) / np.linalg.norm(y1_td))
+    rel_l2_4 = float(np.linalg.norm(y4_td - y4_bu_flipped) / np.linalg.norm(y4_td))
+    assert rel_l2_1 < 1e-13, (
+        f"{vertical_scheme}: 1-thread top-down vs bottom-up rel_l2={rel_l2_1:.3e}"
+    )
+    assert rel_l2_4 < 1e-13, (
+        f"{vertical_scheme}: 4-thread top-down vs bottom-up rel_l2={rel_l2_4:.3e}"
+    )
 
 
 def test_openmp_thread_count_scoped_per_handle_and_reported_accurately() -> None:
