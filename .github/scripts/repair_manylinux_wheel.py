@@ -32,6 +32,7 @@ _INSN_RE = re.compile(r"^\s*([0-9a-f]+):\t[^\t]+\t(.+)$")
 _SECTION_RE = re.compile(
     r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)\s+[0-9a-f]+\s+(\S+)"
 )
+_SYMTAB_RE = re.compile(r"^\s*\[\s*\d+\]\s+\.symtab\b")
 IMAGE_X86_64 = (
     "quay.io/pypa/manylinux_2_28_x86_64@sha256:"
     "7d89e036b9493f94a0bb252c1db4ab3f71f5b83874cb274f85b3c40be712f513"
@@ -81,6 +82,18 @@ def _run_quiet(*command: str) -> str:
     return proc.stdout
 
 
+def _parse_nm_ranges(nm_out: str) -> list[tuple[int, int, str]]:
+    ranges: list[tuple[int, int, str]] = []
+    for line in nm_out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[2] in ("T", "W", "t", "w"):
+            addr = int(parts[0], 16)
+            size = int(parts[1], 16)
+            if size > 0:
+                ranges.append((addr, addr + size, parts[3]))
+    return ranges
+
+
 def audit_x86_64_isa_isolation(path: Path) -> dict[str, object]:
     """Fail-closed full-section ELF ISA isolation audit for shipped x86-64 libopenlbm.so."""
     readelf = shutil.which("readelf")
@@ -91,7 +104,10 @@ def audit_x86_64_isa_isolation(path: Path) -> dict[str, object]:
 
     sh_out = _run_quiet(readelf, "-SW", str(path))
     exec_sections: dict[str, tuple[int, int]] = {}
+    has_symtab = False
     for line in sh_out.splitlines():
+        if _SYMTAB_RE.match(line):
+            has_symtab = True
         m = _SECTION_RE.match(line)
         if not m:
             continue
@@ -111,22 +127,17 @@ def audit_x86_64_isa_isolation(path: Path) -> dict[str, object]:
     avx2_start, avx2_end = exec_sections[AVX2_SECTION_NAME]
     require(avx2_end > avx2_start, f"empty {AVX2_SECTION_NAME} section in {path}")
 
-    nm_out = _run_quiet(nm, "-D", "-S", "-C", "--defined-only", str(path))
-    dynsym_ranges: list[tuple[int, int, str]] = []
-    for line in nm_out.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) == 4 and parts[2] in ("T", "W", "t", "w"):
-            addr = int(parts[0], 16)
-            size = int(parts[1], 16)
-            if size > 0:
-                dynsym_ranges.append((addr, addr + size, parts[3]))
+    dynsym_ranges = _parse_nm_ranges(_run_quiet(nm, "-D", "-S", "-C", "--defined-only", str(path)))
+    require(bool(dynsym_ranges), f"no exported dynamic function symbols in {path}")
 
+    # Internal AVX2 kernels are intentionally hidden under -fvisibility=hidden.
+    # If any avx2 symbol is exported, it must stay within .text.openlbm.avx2, and
+    # no non-avx2 exported public symbol may overlap .text.openlbm.avx2.
     avx2_dynsyms = [
         (start, end, name)
         for start, end, name in dynsym_ranges
         if "openlbm::kernels::avx2::" in name
     ]
-    require(bool(avx2_dynsyms), f"no exported openlbm::kernels::avx2::* symbols in {path}")
     misplaced_avx2 = [
         name for start, end, name in avx2_dynsyms if not (avx2_start <= start and end <= avx2_end)
     ]
@@ -143,6 +154,43 @@ def audit_x86_64_isa_isolation(path: Path) -> dict[str, object]:
         not non_avx2_in_avx2_sec,
         f"non-avx2 symbols placed inside {AVX2_SECTION_NAME}: {non_avx2_in_avx2_sec[:5]}",
     )
+
+    # When pre-strip .symtab is present, also prove all local/global AVX2 kernel
+    # symbols reside strictly inside .text.openlbm.avx2 and no baseline/dispatch
+    # symbols overlap it.
+    if has_symtab:
+        symtab_ranges = _parse_nm_ranges(_run_quiet(nm, "-S", "-C", "--defined-only", str(path)))
+        avx2_symtab = [
+            (start, end, name)
+            for start, end, name in symtab_ranges
+            if "openlbm::kernels::avx2::" in name
+        ]
+        require(bool(avx2_symtab), f"no openlbm::kernels::avx2::* symbols in .symtab of {path}")
+        misplaced_local_avx2 = [
+            name
+            for start, end, name in avx2_symtab
+            if not (avx2_start <= start and end <= avx2_end)
+        ]
+        require(
+            not misplaced_local_avx2,
+            f"symtab avx2 symbols outside {AVX2_SECTION_NAME}: {misplaced_local_avx2[:5]}",
+        )
+        baseline_in_avx2_sec = [
+            name
+            for start, end, name in symtab_ranges
+            if (
+                "openlbm::kernels::baseline::" in name
+                or "cpu_supports_avx2_fma" in name
+                or "use_avx2_fma" in name
+            )
+            and start < avx2_end
+            and end > avx2_start
+        ]
+        require(
+            not baseline_in_avx2_sec,
+            f"baseline/dispatch symbols placed inside {AVX2_SECTION_NAME}: "
+            f"{baseline_in_avx2_sec[:5]}",
+        )
 
     section_counts: dict[str, tuple[int, int, int, int]] = {}
     for sec_name in sorted(exec_sections):
@@ -174,6 +222,9 @@ def audit_x86_64_isa_isolation(path: Path) -> dict[str, object]:
         not leaks,
         f"VEX/YMM/FMA instructions leaked outside {AVX2_SECTION_NAME} in {path}: {leaks}",
     )
+
+    text_total = section_counts[".text"][0]
+    require(text_total > 0, f"expected executable instructions in .text of {path}")
 
     avx2_total, avx2_ymm, avx2_fma, _ = section_counts[AVX2_SECTION_NAME]
     require(

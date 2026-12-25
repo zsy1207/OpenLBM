@@ -187,6 +187,45 @@ def test_release_audit_x86_64_isa_isolation_fail_closed(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match=r"missing dedicated \.text\.openlbm\.avx2"):
         module.audit_x86_64_isa_isolation(fake_so)
 
+    # Hidden-visibility stripped DSO (only public symbols in .dynsym, zero exported
+    # openlbm::kernels::avx2::* symbols, and YMM+FMA confined to .text.openlbm.avx2)
+    # must pass without requiring private kernels to be exported.
+    def _hidden_clean_run(*cmd):
+        tool = Path(cmd[0]).name
+        if tool == "readelf":
+            return (
+                "  [14] .text PROGBITS 0000000000001000 001000 000100 00 AX 0 0 16\n"
+                "  [15] .text.openlbm.avx2 PROGBITS 0000000000002000 002000 000100 00 AX 0 0 16\n"
+            )
+        if tool == "nm":
+            return "0000000000001000 0000000000000040 T openlbm_create\n"
+        if tool == "objdump":
+            sec = cmd[3]
+            if sec == ".text":
+                return "  1000:\t48 89 e5\tmov %rsp,%rbp\n"
+            return (
+                "  2000:\tc5 fc 28 00\tvmovaps (%rax),%ymm0\n"
+                "  2004:\tc4 e2 e5 b8 c1\tvfmadd231pd %ymm1,%ymm3,%ymm0\n"
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(module, "_run_quiet", _hidden_clean_run)
+    hidden_summary = module.audit_x86_64_isa_isolation(fake_so)
+    assert hidden_summary["avx2_section"] == ".text.openlbm.avx2"
+    assert hidden_summary["non_avx2_leaks"] == 0
+    assert hidden_summary["avx2_ymm_instructions"] == 2
+    assert hidden_summary["avx2_fma_instructions"] == 1
+
+    # Non-AVX2 exported public symbol overlapping .text.openlbm.avx2 must fail closed.
+    def _overlap_run(*cmd):
+        if Path(cmd[0]).name == "nm":
+            return "0000000000002000 0000000000000040 T openlbm_create\n"
+        return _hidden_clean_run(*cmd)
+
+    monkeypatch.setattr(module, "_run_quiet", _overlap_run)
+    with pytest.raises(RuntimeError, match="non-avx2 symbols placed inside"):
+        module.audit_x86_64_isa_isolation(fake_so)
+
     # Any VEX/YMM/FMA instruction leaked into .text must fail closed.
     def _leaked_run(*cmd):
         tool = Path(cmd[0]).name
@@ -196,7 +235,7 @@ def test_release_audit_x86_64_isa_isolation_fail_closed(tmp_path, monkeypatch):
                 "  [15] .text.openlbm.avx2 PROGBITS 0000000000002000 002000 000100 00 AX 0 0 16\n"
             )
         if tool == "nm":
-            return "0000000000002000 0000000000000040 T openlbm::kernels::avx2::g2s_batch_impl()\n"
+            return "0000000000001000 0000000000000040 T openlbm_create\n"
         if tool == "objdump":
             sec = cmd[3]
             if sec == ".text":
