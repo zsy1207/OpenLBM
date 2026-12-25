@@ -141,7 +141,25 @@ void check(bool cond, const char* expr, int line) {
 
 } // namespace
 
-void* operator new(std::size_t size) {
+#if defined(__has_attribute)
+#if __has_attribute(noipa)
+#define OPENLBM_TEST_NOINLINE __attribute__((noipa))
+#elif __has_attribute(noinline)
+#define OPENLBM_TEST_NOINLINE __attribute__((noinline))
+#else
+#define OPENLBM_TEST_NOINLINE
+#endif
+#elif defined(_MSC_VER)
+#define OPENLBM_TEST_NOINLINE __declspec(noinline)
+#else
+#define OPENLBM_TEST_NOINLINE
+#endif
+
+// Prevent the compiler from inlining these test-local overrides (especially the
+// one-line operator delete into std::free) at call sites such as std::vector
+// growth, which otherwise triggers GCC 14+ -Wmismatched-new-delete when
+// operator new remains out-of-line.
+OPENLBM_TEST_NOINLINE void* operator new(std::size_t size) {
     if (g_tracker.active) {
         ++g_tracker.unaligned_calls;
         if (g_tracker.fail_unaligned_start > 0 &&
@@ -158,15 +176,15 @@ void* operator new(std::size_t size) {
     return ptr;
 }
 
-void operator delete(void* ptr) noexcept {
+OPENLBM_TEST_NOINLINE void operator delete(void* ptr) noexcept {
     std::free(ptr);
 }
 
-void operator delete(void* ptr, std::size_t) noexcept {
+OPENLBM_TEST_NOINLINE void operator delete(void* ptr, std::size_t) noexcept {
     std::free(ptr);
 }
 
-void* operator new[](std::size_t size, std::align_val_t al) {
+OPENLBM_TEST_NOINLINE void* operator new[](std::size_t size, std::align_val_t al) {
     if (g_tracker.active && g_tracker.fail_aligned_above_bytes > 0 &&
         size > g_tracker.fail_aligned_above_bytes) {
         throw std::bad_alloc();
@@ -179,12 +197,12 @@ void* operator new[](std::size_t size, std::align_val_t al) {
     return ptr;
 }
 
-void operator delete[](void* ptr, std::align_val_t) noexcept {
+OPENLBM_TEST_NOINLINE void operator delete[](void* ptr, std::align_val_t) noexcept {
     g_tracker.record_aligned_free(ptr);
     aligned_free_impl(ptr);
 }
 
-void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
+OPENLBM_TEST_NOINLINE void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
     g_tracker.record_aligned_free(ptr);
     aligned_free_impl(ptr);
 }
