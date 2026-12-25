@@ -447,7 +447,8 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
             const std::size_t gidx = static_cast<std::size_t>(k) * n2d + idx;
             const auto& layer = g.mass_flux_tb[p];
             const double wd = layer.omega_weight * above + g.alpha_tb[p] * DA[k];
-            bs.omega_over_p[gidx] = v_dot_grad_pi[k] - wd;
+            bs.omega_over_p[gidx] =
+                g.uses_as() ? g.pressure_factor(k) * v_dot_grad_pi[k] - wd : v_dot_grad_pi[k] - wd;
             above = layer.advance(above, DA[k]);
             if (p + 1 < K) {
                 bs.sigdot_half_tb[static_cast<std::size_t>(p + 1) * n2d + idx] = S - above;
@@ -660,7 +661,8 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         h->cfg.pi_damping = cfg_in->pi_damping;
         h->cfg.num_threads = cfg_in->num_threads;
         if (vertical_scheme_val != OPENLBM_VERTICAL_SIMMONS_BURRIDGE &&
-            vertical_scheme_val != OPENLBM_VERTICAL_LEGACY_MIDPOINT) {
+            vertical_scheme_val != OPENLBM_VERTICAL_LEGACY_MIDPOINT &&
+            vertical_scheme_val != OPENLBM_VERTICAL_ARAKAWA_SUAREZ) {
             throw std::invalid_argument("invalid vertical_scheme");
         }
         h->cfg.vertical_scheme = static_cast<openlbm::VerticalScheme>(vertical_scheme_val);

@@ -11,7 +11,8 @@ namespace openlbm {
 /** Vertical sigma-coordinate discretization scheme. */
 enum class VerticalScheme : int {
     SimmonsBurridge = 0, // Simmons & Burridge (1981) Eq. (3.11)
-    LegacyMidpoint = 1   // Legacy arithmetic midpoint + ln(sh_bot / s_full)
+    LegacyMidpoint = 1,  // Legacy arithmetic midpoint + ln(sh_bot / s_full)
+    ArakawaSuarez = 2    // AS Exner hydrostatics and temperature faces, historical top face
 };
 
 // Explicit upper bounds on grid dimensions to prevent 32-bit integer overflow
@@ -97,9 +98,8 @@ struct Grid {
     std::vector<double> sigma_tb;      // length nlev, strictly increasing
     std::vector<double> sigma_half_tb; // length nlev + 1, [0, ..., 1]
     std::vector<double> dsigma_tb;     // length nlev, sum = 1.0
-    std::vector<double> alpha_tb;      // Simmons-Burridge Eq. (3.11) or legacy ln(sh_bot / s_full)
-    std::vector<double> beta_tb;       // ln(sh_bot / sh_top) - alpha_tb[p] (or legacy ln(s_full /
-                                       // sh_top)) for p>=1, 0 for p=0
+    std::vector<double> alpha_tb;      // normalized hydrostatic diagonal (AS Exner / kappa)
+    std::vector<double> beta_tb;       // remaining interval above full level; zero at top
 
     // Let h[p] be the upper interface and A[p] the mass-weighted mean
     // divergence above layer p, with A[0] = 0. Carry A instead of h*A:
@@ -117,6 +117,40 @@ struct Grid {
     };
     std::vector<MassFluxLayer> mass_flux_tb;
 
+    // Only allocated for the opt-in Arakawa--Suarez discretization. The
+    // dimensionless pressure coefficient is kappa_hat/kappa in user order.
+    // Temperature face coefficients are in canonical top-to-bottom order.
+    // Unlike centered interpolation their sum need not be one.
+    struct TemperatureFace {
+        double upper = 0.5, lower = 0.5, sum_minus_one = 0.0;
+        // Temperature at the face minus the upper level (positive downward).
+        double upper_jump(double t_up, double t_down) const noexcept {
+            return lower * (t_down - t_up) + sum_minus_one * t_up;
+        }
+        // Lower level minus the face, with the same downward sign.
+        double lower_jump(double t_up, double t_down) const noexcept {
+            return upper * (t_down - t_up) - sum_minus_one * t_down;
+        }
+    };
+    // One optional vector keeps the default Grid allocation footprint small.
+    // pressure_factor indexes user layers; face indexes canonical interfaces.
+    struct ASVerticalEntry {
+        double pressure_factor = 1.0;
+        TemperatureFace face;
+    };
+    std::vector<ASVerticalEntry> as_vertical;
+
+    bool uses_as() const noexcept { return vertical_scheme == VerticalScheme::ArakawaSuarez; }
+    double pressure_factor(int k) const noexcept {
+        return uses_as() ? as_vertical[static_cast<std::size_t>(k)].pressure_factor : 1.0;
+    }
+    double pressure_r(int k) const noexcept {
+        return uses_as() ? r_gas * as_vertical[static_cast<std::size_t>(k)].pressure_factor : r_gas;
+    }
+    TemperatureFace temperature_face(int i) const noexcept {
+        return uses_as() ? as_vertical[static_cast<std::size_t>(i)].face : TemperatureFace{};
+    }
+
     // Same vertical thickness in user index order k = 0..nlev-1
     std::vector<double> dsigma; // length nlev, sum = 1.0
 
@@ -125,7 +159,8 @@ struct Grid {
     std::vector<double> hydro_G;
 
     // Adjoint adiabatic conversion matrix W [nlev x nlev] (row-major, user order):
-    //   (omega / p)_div[k] = - sum_l W[k * nlev + l] * D[l]
+    //   discrete adiabatic term / (kappa T), part due to divergence:
+    //     -sum_l W[k * nlev + l] * D[l]
     // Satisfies sum_k dsigma[k] * D[k] * (G T)[k] == sum_k dsigma[k] * R * T[k] * (W D)[k].
     std::vector<double> omega_W;
 
@@ -156,8 +191,9 @@ struct Grid {
            const double* custom_sigma_half = nullptr,
            VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge);
 
-    // In canonical order, each layer contributes this coefficient to
-    // every hydrostatic row above it. No row lies above the model top.
+    // In canonical order, each layer contributes this normalized hydrostatic
+    // interval to every row above it. It is a log interval for SB/midpoint,
+    // an Exner interval divided by kappa for AS. No row lies above the top.
     double full_log_interval(int p) const noexcept {
         return p == 0 ? 0.0 : alpha_tb[p] + beta_tb[p];
     }

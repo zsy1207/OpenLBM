@@ -62,6 +62,7 @@ class VerticalScheme(IntEnum):
 
     SIMMONS_BURRIDGE = 0
     LEGACY_MIDPOINT = 1
+    ARAKAWA_SUAREZ = 2
 
 
 OPENLBM_CONFIG_V2_ABI_VERSION = 2

@@ -14,6 +14,21 @@ namespace openlbm {
 
 namespace {
 
+// For strictly positive hi >= lo, preserve small relative intervals and
+// avoid overflow when the ratio itself cannot be represented.
+double positive_log_ratio(double hi, double lo) noexcept {
+    const double ratio = (hi - lo) / lo;
+    return std::isfinite(ratio) ? std::log1p(ratio) : std::log(hi) - std::log(lo);
+}
+
+// expm1(kappa*x)/kappa, evaluated in normalized logarithmic units.
+double exner_interval(double kappa, double x) noexcept {
+    const double y = kappa * x;
+    if (y == 0.0) return x;
+    if (std::abs(y) < 0.01) return (std::expm1(y) / y) * x;
+    return std::expm1(y) / kappa;
+}
+
 int next_power_of_two(std::uint64_t x) {
     constexpr std::uint64_t kMaxNlonU64 = static_cast<std::uint64_t>(kMaxNlon);
     if (x == 0) {
@@ -246,7 +261,8 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
     }
 
     if (vertical_scheme != VerticalScheme::SimmonsBurridge &&
-        vertical_scheme != VerticalScheme::LegacyMidpoint) {
+        vertical_scheme != VerticalScheme::LegacyMidpoint &&
+        vertical_scheme != VerticalScheme::ArakawaSuarez) {
         throw std::invalid_argument("invalid vertical_scheme");
     }
 
@@ -265,6 +281,9 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
     g.r_gas = r_gas;
     g.cp = cp;
     g.kappa = r_gas / cp;
+    if (g.uses_as() && !is_finite_pos(g.kappa)) {
+        throw std::invalid_argument("Arakawa-Suarez requires a representable positive R/Cp");
+    }
     g.p_ref = p_ref;
 
     g.m_complex_offset.resize(static_cast<std::size_t>(g.T + 2), 0);
@@ -423,7 +442,7 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
                     "sigma_half must strictly bracket every full sigma level");
             }
         }
-    } else if (vertical_scheme == VerticalScheme::SimmonsBurridge &&
+    } else if ((vertical_scheme == VerticalScheme::SimmonsBurridge || g.uses_as()) &&
                is_default_l20_sigma_tb(g.sigma_tb)) {
         // Exact CCSR/NIES L20 half-level interfaces (top to surface)
         g.sigma_half_tb = {0.00, 0.02, 0.03, 0.04, 0.05, 0.07, 0.10, 0.15, 0.20, 0.26, 0.33,
@@ -450,6 +469,9 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
     g.alpha_tb.resize(static_cast<std::size_t>(K));
     g.beta_tb.resize(static_cast<std::size_t>(K), 0.0);
     g.dsigma.resize(static_cast<std::size_t>(K));
+    if (g.uses_as()) {
+        g.as_vertical.resize(static_cast<std::size_t>(K + 1));
+    }
 
     for (int p = 0; p < K; ++p) {
         const std::size_t pu = static_cast<std::size_t>(p);
@@ -479,6 +501,23 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
                 }
                 g.beta_tb[pu] = ln_ratio - g.alpha_tb[pu];
             }
+        } else if (g.uses_as()) {
+            // Arakawa & Suarez (1983). Integrate the Exner representation
+            // of hydrostatic balance from each full level to its faces.
+            // Divide by kappa so G retains its existing R-scaled convention.
+            if (!(sh_top < s_full && s_full < sh_bot)) {
+                throw std::invalid_argument("AS sigma_half must strictly bracket full levels");
+            }
+            g.alpha_tb[pu] = exner_interval(g.kappa, positive_log_ratio(sh_bot, s_full));
+            g.beta_tb[pu] =
+                p > 0 ? -exner_interval(g.kappa, -positive_log_ratio(s_full, sh_top)) : 0.0;
+            const double d = g.dsigma_tb[pu];
+            const double factor = (sh_bot / d) * g.alpha_tb[pu] + (sh_top / d) * g.beta_tb[pu];
+            if (!is_finite_pos(g.alpha_tb[pu]) || !std::isfinite(g.beta_tb[pu]) ||
+                !is_finite_pos(factor) || !is_finite_pos(g.r_gas * factor)) {
+                throw std::invalid_argument("unrepresentable Arakawa-Suarez sigma coefficients");
+            }
+            g.as_vertical[static_cast<std::size_t>(g.top_to_bot[pu])].pressure_factor = factor;
         } else {
             g.alpha_tb[pu] = std::log(sh_bot / s_full);
             g.beta_tb[pu] = (p > 0) ? std::log(s_full / sh_top) : 0.0;
@@ -488,6 +527,34 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
         const double upper = sh_top / ds;
         g.mass_flux_tb[pu] = {sh_top / sh_bot, ds / sh_bot, g.full_log_interval(p) * upper, upper,
                               sh_bot / ds};
+    }
+
+    if (g.uses_as()) {
+        // AS interface temperature weights. The historical model uses
+        // centered interpolation at the top internal face (i == 1).
+        // At other faces, do not normalize the two weights: the Exner
+        // discretization gives a different invariant than constant T.
+        for (int i = 2; i < K; ++i) {
+            const std::size_t up = static_cast<std::size_t>(i - 1);
+            const std::size_t dn = static_cast<std::size_t>(i);
+            const double log_ratio = positive_log_ratio(g.sigma_tb[dn], g.sigma_tb[up]);
+            const double denom_up = -exner_interval(g.kappa, -log_ratio);
+            const double denom_dn = exner_interval(g.kappa, log_ratio);
+            const double wu = g.alpha_tb[up] / denom_up;
+            const double wd = g.beta_tb[dn] / denom_dn;
+            if (!is_finite_pos(denom_up) || !is_finite_pos(denom_dn) || !is_finite_pos(wu) ||
+                !is_finite_pos(wd) || !std::isfinite(wu + wd)) {
+                throw std::invalid_argument("unrepresentable Arakawa-Suarez temperature weights");
+            }
+            g.as_vertical[dn].face = {wu, wd, (wu + wd) - 1.0};
+        }
+        for (const auto& f : g.mass_flux_tb) {
+            if (!std::isfinite(f.omega_weight) || !std::isfinite(f.upper_scale) ||
+                !std::isfinite(f.lower_scale)) {
+                throw std::invalid_argument(
+                    "unrepresentable Arakawa-Suarez mass flux coefficients");
+            }
+        }
     }
 
     // Energy-conserving hydrostatic matrix G and adjoint adiabatic matrix W (in user order)
@@ -510,8 +577,11 @@ Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const d
             const double G_pq = g.r_gas * coeff;
             g.hydro_G[static_cast<std::size_t>(kp) * K_sz + static_cast<std::size_t>(kq)] = G_pq;
             // Adjoint conversion: (omega / p)_div[kq] = - sum_kp W[kq, kp] * D[kp]
-            g.omega_W[static_cast<std::size_t>(kq) * K_sz + static_cast<std::size_t>(kp)] =
-                coeff * (dp / dq);
+            const double W_qp = coeff * (dp / dq);
+            if (g.uses_as() && (!std::isfinite(G_pq) || !std::isfinite(W_qp))) {
+                throw std::invalid_argument("unrepresentable Arakawa-Suarez hydrostatic matrix");
+            }
+            g.omega_W[static_cast<std::size_t>(kq) * K_sz + static_cast<std::size_t>(kp)] = W_qp;
         }
     }
 
@@ -526,9 +596,9 @@ std::size_t Grid::memory_bytes() const noexcept {
            vbytes(lat_deg) + vbytes(coriolis) + vbytes(lon_rad) + vbytes(lon_deg) + vbytes(sigma) +
            vbytes(sigma_half) + vbytes(top_to_bot) + vbytes(sigma_tb) + vbytes(sigma_half_tb) +
            vbytes(dsigma_tb) + vbytes(alpha_tb) + vbytes(beta_tb) + vbytes(dsigma) +
-           vbytes(mass_flux_tb) + vbytes(hydro_G) + vbytes(omega_W) + vbytes(m_complex_offset) +
-           vbytes(m_real_offset) + vbytes(lap) + vbytes(inv_lap) + vbytes(n_np1) +
-           vbytes(eps_offset) + vbytes(eps_table);
+           vbytes(mass_flux_tb) + vbytes(as_vertical) + vbytes(hydro_G) + vbytes(omega_W) +
+           vbytes(m_complex_offset) + vbytes(m_real_offset) + vbytes(lap) + vbytes(inv_lap) +
+           vbytes(n_np1) + vbytes(eps_offset) + vbytes(eps_table);
 }
 
 void Config::populate_default_damping() {

@@ -2919,9 +2919,25 @@ def test_vertical_sweeps_match_dense_matrices(scheme: VerticalScheme, direction:
         flux = ds[:, None] * div[::direction]
         sigma_dot = m.sigma_half[::direction, None] * flux.sum(axis=0)
         sigma_dot[1:] -= np.cumsum(flux, axis=0)
-        adv = sigma_dot[1:-1] * np.diff(profile[::direction])[:, None]
-        expected_temp[::direction][:-1] -= adv / (2 * ds[:-1, None])
-        expected_temp[::direction][1:] -= adv / (2 * ds[1:, None])
+        if scheme == VerticalScheme.ARAKAWA_SUAREZ:
+            # Independent Exner temperature interpolation, including the
+            # intentionally centered historical top internal face.
+            cp, R = 1004.64, 287.05
+            p = levels[::direction] ** (R / cp)
+            pf = m.sigma_half[::direction][1:-1] ** (R / cp)
+            weights_up = (pf / p[:-1] - 1) / (1 - p[:-1] / p[1:])
+            weights_down = (1 - pf / p[1:]) / (p[1:] / p[:-1] - 1)
+            weights_up[0] = weights_down[0] = 0.5
+            t = profile[::direction]
+            tf = weights_up * t[:-1] + weights_down * t[1:]
+            expected_temp[::direction][:-1] -= (
+                sigma_dot[1:-1] * (tf - t[:-1])[:, None] / ds[:-1, None]
+            )
+            expected_temp[::direction][1:] -= sigma_dot[1:-1] * (t[1:] - tf)[:, None] / ds[1:, None]
+        else:
+            adv = sigma_dot[1:-1] * np.diff(profile[::direction])[:, None]
+            expected_temp[::direction][:-1] -= adv / (2 * ds[:-1, None])
+            expected_temp[::direction][1:] -= adv / (2 * ds[1:, None])
 
         for use_grid in (False, True):
             if use_grid:

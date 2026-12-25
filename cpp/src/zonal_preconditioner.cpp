@@ -471,7 +471,7 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
         double* re = dst + 2 * (c0 + usz(K)) * ldb + r0;
         double* im = re + ldb;
         for (int k = 0; k < K; ++k) {
-            re[k] = (i == j) ? -lap[i] * grid_.r_gas * in.bs.T0[usz(k)] : 0.0;
+            re[k] = (i == j) ? -lap[i] * grid_.pressure_r(k) * in.bs.T0[usz(k)] : 0.0;
             im[k] = 0.0;
         }
         re[K] = (i == j) ? -in.cfg.pi_damping : 0.0;
@@ -522,7 +522,7 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
             double* re = sc.dense.data() + 2 * (usz(K) * usz(Ns) + usz(j)) * lds;
             double* im = re + lds;
             for (int k = 0; k < K; ++k) {
-                re[usz(k) * usz(Ns) + usz(j)] = -lap[j] * grid_.r_gas * in.bs.T0[usz(k)];
+                re[usz(k) * usz(Ns) + usz(j)] = -lap[j] * grid_.pressure_r(k) * in.bs.T0[usz(k)];
             }
             for (int i = 0; i < Ns; ++i) {
                 im[usz(K) * usz(Ns) + usz(i)] = -md * mean_adv[usz(i) * N + usz(j)];

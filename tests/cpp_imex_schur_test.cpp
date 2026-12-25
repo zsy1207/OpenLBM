@@ -203,7 +203,8 @@ void verify_solve_imex_residual(const Grid& grid, const LinearOperator& op, doub
 }
 
 void verify_case(int truncation, int nlev, bool is_3d, bool zero_rayleigh, bool also_test_null_x0,
-                 const std::string& label) {
+                 const std::string& label,
+                 VerticalScheme scheme = VerticalScheme::SimmonsBurridge) {
     Config cfg = Config::make_default(truncation, nlev);
     if (zero_rayleigh) {
         std::fill(cfg.rayleigh_vor.begin(), cfg.rayleigh_vor.end(), 0.0);
@@ -212,8 +213,9 @@ void verify_case(int truncation, int nlev, bool is_3d, bool zero_rayleigh, bool 
         cfg.pi_damping = 0.0;
     }
 
-    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
-                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    Grid grid =
+        Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(), cfg.radius,
+                     cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref, nullptr, scheme);
     SpectralTransform spec(grid);
     BasicState bs = is_3d ? make_3d_basic_state(grid) : make_rest_basic_state(grid);
 
@@ -357,7 +359,7 @@ std::vector<double> solve_dense_pivoted(int dim, std::vector<double> A, std::vec
     return x;
 }
 
-void verify_negative_alpha_poles() {
+void verify_negative_alpha_poles(VerticalScheme scheme = VerticalScheme::SimmonsBurridge) {
     const int T = 7;
     const int nlev = 5;
     Config cfg = Config::make_default(T, nlev);
@@ -370,8 +372,9 @@ void verify_negative_alpha_poles() {
         cfg.newtonian_T[k] = 1.0 / ((2.5 + 0.6 * k) * 86400.0);
     }
 
-    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
-                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    Grid grid =
+        Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(), cfg.radius,
+                     cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref, nullptr, scheme);
     SpectralTransform spec(grid);
     BasicState bs = make_rest_basic_state(grid);
 
@@ -529,9 +532,10 @@ void verify_negative_alpha_poles() {
             cfg_mt.rayleigh_div[k] = 1.0 / ((5.0 + 0.9 * k) * 86400.0);
             cfg_mt.newtonian_T[k] = 1.0 / ((2.5 + 0.6 * k) * 86400.0);
         }
-        Grid grid_mt = Grid::create(cfg_mt.truncation, cfg_mt.nlat, cfg_mt.nlon, cfg_mt.nlev,
-                                    cfg_mt.sigma.data(), cfg_mt.radius, cfg_mt.omega,
-                                    cfg_mt.gravity, cfg_mt.r_gas, cfg_mt.cp, cfg_mt.p_ref);
+        Grid grid_mt =
+            Grid::create(cfg_mt.truncation, cfg_mt.nlat, cfg_mt.nlon, cfg_mt.nlev,
+                         cfg_mt.sigma.data(), cfg_mt.radius, cfg_mt.omega, cfg_mt.gravity,
+                         cfg_mt.r_gas, cfg_mt.cp, cfg_mt.p_ref, nullptr, scheme);
         SpectralTransform spec_mt(grid_mt);
         BasicState bs_mt = make_rest_basic_state(grid_mt);
         LinearOperator op_mt(grid_mt, spec_mt, cfg_mt);
@@ -848,11 +852,17 @@ int main() {
     verify_case(42, 20, true, false, true, "T42L20-3d");
     verify_case(42, 20, false, true, false, "T42L20-rest-zero-rayleigh");
 
+    // AS vertical compatibility mode must use the same explicit and implicit
+    // pressure/thermal coefficients, including on an arbitrary full grid.
+    verify_case(7, 5, false, false, true, "AS-T7L5-rest", VerticalScheme::ArakawaSuarez);
+    verify_case(7, 5, true, false, true, "AS-T7L5-3d", VerticalScheme::ArakawaSuarez);
+
     // Memory footprint, alpha invalidation, and OpenMP thread resizing
     verify_memory_and_dynamic_resizing();
 
     // Near/exact damping-pole pivoted full-block fallback against dense reference
     verify_negative_alpha_poles();
+    verify_negative_alpha_poles(VerticalScheme::ArakawaSuarez);
 
     // Very small positive dt + large 3D background-state trajectory regression
     verify_small_dt_large_background_trajectory();

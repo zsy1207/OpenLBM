@@ -38,7 +38,8 @@ enum OpenLBMTimeScheme {
 /** Vertical sigma-coordinate discretization scheme selection. */
 enum OpenLBMVerticalScheme {
     OPENLBM_VERTICAL_SIMMONS_BURRIDGE = 0, /* Simmons & Burridge (1981) Eq. (3.11) (default) */
-    OPENLBM_VERTICAL_LEGACY_MIDPOINT = 1   /* Legacy arithmetic midpoint + ln(sh_bot / s_full) */
+    OPENLBM_VERTICAL_LEGACY_MIDPOINT = 1,  /* Legacy arithmetic midpoint + ln(sh_bot / s_full) */
+    OPENLBM_VERTICAL_ARAKAWA_SUAREZ = 2 /* AS Exner differencing, historical top temperature face */
 };
 
 /**
@@ -155,7 +156,7 @@ typedef struct OpenLBMConfigV2 {
     /* Append-only V2 extension fields (zero = default) */
     const double*
         sigma_half; /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
-    int vertical_scheme;     /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
+    int vertical_scheme;     /* OpenLBMVerticalScheme (0 = SB, 1 = legacy midpoint, 2 = AS) */
     int allow_aliased_grid;  /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased
                                 grid */
     int hdiff_momentum_mode; /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 =
