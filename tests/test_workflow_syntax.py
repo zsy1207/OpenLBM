@@ -116,7 +116,8 @@ def test_agents_and_makefile_ci_parity():
     assert "--test-dir" not in agents_md
     assert "OPENLBM_REQUIRE_ECCODES=1" in agents_md
     assert pytest_warning_flag in agents_md
-    assert "validation/nonlinear_fd/selftest_reference.py" in agents_md
+    assert "tests/test_validation_selftests.py" in agents_md
+    assert "tests/test_dry_reference_gate.py" in agents_md
 
     assert "CTEST" in makefile
     assert "PYTHON" in makefile

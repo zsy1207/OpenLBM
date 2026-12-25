@@ -50,7 +50,9 @@ python -m pip install -e '.[dev,xarray,grib]'
 openlbm --help
 openlbm info -T 7 -L 5
 
-# 3. Run the full Python test suite with strict CI flags
+# 3. Run the full Python test suite with strict CI flags (includes the four
+#    validation self-tests under validation/nonlinear_fd/ and
+#    examples/legacy_comparison/test_legacy_method.py)
 OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
 # 4. Build standalone C++ libraries/tests with warnings as errors and run all CTest targets
@@ -62,11 +64,8 @@ cmake -E chdir build ctest -C Release --output-on-failure --no-tests=error
 For fast local iteration on the standalone validation self-tests and legacy comparison regressions (see `validation/nonlinear_fd/README.md` and `examples/legacy_comparison/`):
 
 ```bash
+python -m pytest -v tests/test_validation_selftests.py
 python -m pytest -v tests/test_dry_reference_gate.py
-python validation/nonlinear_fd/selftest_reference.py
-python validation/nonlinear_fd/selftest_adapter.py
-python validation/nonlinear_fd/fd_runner.py --self-test
-python validation/nonlinear_fd/selftest_checkpoint.py
 ```
 
 `OPENLBM_WERROR` defaults to `OFF` for ordinary library, downstream source, and `sdist` builds (`make` / `make all` retains that default). On Linux, `make test` runs both the standalone CMake build + CTest (`make ctest`, which configures `-DBUILD_TESTING=ON -DOPENLBM_WERROR=ON` and runs `ctest --no-tests=error`) and the strict `pytest` suite (`OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/`). Use `make ctest` for C++-only iteration without Python extras, or `make test OPENLBM_REQUIRE_ECCODES=0` only when working locally without ecCodes.
