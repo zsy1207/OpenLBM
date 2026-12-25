@@ -3781,3 +3781,145 @@ def test_global_mean_of_vorticity_and_divergence_forcing_is_removed(basic_state:
                 rtol=0,
                 atol=1e-22,
             )
+
+
+def test_native_keeps_global_mean_is_memoized_across_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 3D global-mean probe should run at most once per bound DryLBM instance."""
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        orig_grid_to_spec = model._lib.openlbm_state_grid_to_spec
+        calls = 0
+
+        def spy_grid_to_spec(*args: object) -> int:
+            nonlocal calls
+            calls += 1
+            return orig_grid_to_spec(*args)
+
+        monkeypatch.setattr(model._lib, "openlbm_state_grid_to_spec", spy_grid_to_spec)
+
+        field = np.full((model.nlev, model.nlat, model.nlon), 3e-10, dtype=np.float64)
+        field[:, 0, 0] += 1e-10
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model.state_grid_to_spec(vor=field, div=field)
+        # 1 probe call (shared by vor and div) + 1 actual state_grid_to_spec call.
+        assert calls == 2
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model.state_grid_to_spec(vor=field, div=field)
+        # Cached probe: only the actual state_grid_to_spec call runs.
+        assert calls == 3
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model.solve_steady(tol=1e-11, forcing_vor=field, forcing_div=field)
+        assert calls == 3
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model.integrate(dt=1200.0, nsteps=2, forcing_vor=field, forcing_div=field)
+        assert calls == 3
+
+    # Also verify a fresh model starting with solve_steady/integrate probes only once.
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model2:
+        calls2 = 0
+
+        def spy_grid_to_spec2(*args: object) -> int:
+            nonlocal calls2
+            calls2 += 1
+            return orig_grid_to_spec(*args)
+
+        monkeypatch.setattr(model2._lib, "openlbm_state_grid_to_spec", spy_grid_to_spec2)
+        field2 = np.full((model2.nlev, model2.nlat, model2.nlon), 3e-10, dtype=np.float64)
+        field2[:, 0, 0] += 1e-10
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model2.solve_steady(tol=1e-11, forcing_vor=field2, forcing_div=field2)
+        assert calls2 == 1
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model2.solve_steady(tol=1e-11, forcing_vor=field2, forcing_div=field2)
+        assert calls2 == 1
+
+        with pytest.warns(UserWarning, match="has a non-zero global mean"):
+            model2.integrate(dt=1200.0, nsteps=2, forcing_vor=field2, forcing_div=field2)
+        assert calls2 == 1
+
+
+def test_native_keeps_global_mean_cache_invalidates_on_monkeypatch_and_lib_swap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Swapping model._lib or monkeypatching openlbm_state_grid_to_spec invalidates the cache."""
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        orig_lib = model._lib
+        orig_grid_to_spec = orig_lib.openlbm_state_grid_to_spec
+
+        # Populate initial cache with the real native library (strips global mean).
+        assert model._native_keeps_global_mean() is False
+
+        # 1. Monkeypatching openlbm_state_grid_to_spec invalidates the cache and re-probes.
+        fake_calls = 0
+
+        def fake_keeps_mean(
+            handle: int,
+            vp: object,
+            dp: object,
+            tp: object,
+            pp: object,
+            ps_is_pa: int,
+            out_ptr: ctypes.POINTER(ctypes.c_double),
+        ) -> int:
+            nonlocal fake_calls
+            fake_calls += 1
+            rc = orig_grid_to_spec(handle, vp, dp, tp, pp, ps_is_pa, out_ptr)
+            out_ptr[model.nlev * model.nmodes] = 1.0
+            return rc
+
+        monkeypatch.setattr(model._lib, "openlbm_state_grid_to_spec", fake_keeps_mean)
+        assert model._native_keeps_global_mean() is True
+        assert fake_calls == 1
+        # Repeated call with the same monkeypatched function hits the cache.
+        assert model._native_keeps_global_mean() is True
+        assert fake_calls == 1
+
+        # 2. Failed probe raises via _check and must not populate the cache.
+        fail_calls = 0
+
+        def failing_probe(*_args: object) -> int:
+            nonlocal fail_calls
+            fail_calls += 1
+            return -1
+
+        monkeypatch.setattr(model._lib, "openlbm_state_grid_to_spec", failing_probe)
+        with pytest.raises(RuntimeError):
+            model._native_keeps_global_mean()
+        assert fail_calls == 1
+        with pytest.raises(RuntimeError):
+            model._native_keeps_global_mean()
+        assert fail_calls == 2
+
+        # 3. Replacing model._lib invalidates the cache even with the original function.
+        proxy_calls = 0
+
+        class _LibProxy:
+            def openlbm_state_grid_to_spec(self, *args: object) -> int:
+                nonlocal proxy_calls
+                proxy_calls += 1
+                return orig_grid_to_spec(*args)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(orig_lib, name)
+
+        monkeypatch.setattr(model, "_lib", _LibProxy())
+        assert model._native_keeps_global_mean() is False
+        assert proxy_calls == 1
+        assert model._native_keeps_global_mean() is False
+        assert proxy_calls == 1
+
+
+def test_native_keeps_global_mean_raises_when_model_closed() -> None:
+    """Calling _native_keeps_global_mean on a closed model raises RuntimeError even if cached."""
+    model = DryLBM(truncation=10, nlev=5, num_threads=1)
+    assert model._native_keeps_global_mean() is False
+    model.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        model._native_keeps_global_mean()

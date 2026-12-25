@@ -842,6 +842,7 @@ class DryLBM:
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
         self._handle: int | None = None
+        self._native_keeps_global_mean_cache: tuple[tuple[object, object], bool] | None = None
 
         vscheme_enum = _parse_vertical_scheme(vertical_scheme)
 
@@ -1358,13 +1359,18 @@ class DryLBM:
 
     def _native_keeps_global_mean(self) -> bool:
         """Return whether the loaded library lets a uniform divergence into the state vector."""
+        h = self._require_handle()
+        cache_key = (self._lib, getattr(self._lib, "openlbm_state_grid_to_spec", None))
+        cached = self._native_keeps_global_mean_cache
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         _ones, ones_ptr = _as_c_double(
             np.ones((self.nlev, self.nlat, self.nlon)), (self.nlev, self.nlat, self.nlon), "div"
         )
         spec = np.empty(self.state_size, dtype=np.float64)
         self._check(
             self._lib.openlbm_state_grid_to_spec(
-                self._require_handle(),
+                h,
                 None,
                 ones_ptr,
                 None,
@@ -1373,7 +1379,9 @@ class DryLBM:
                 spec.ctypes.data_as(_DOUBLE_P),
             )
         )
-        return bool(spec[self.nlev * self.nmodes] != 0.0)
+        result = bool(spec[self.nlev * self.nmodes] != 0.0)
+        self._native_keeps_global_mean_cache = (cache_key, result)
+        return result
 
     def state_grid_to_spec(
         self,
