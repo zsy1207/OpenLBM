@@ -83,16 +83,30 @@ jobs:
               }
             }
           }
-          if (-not (Get-Command sccache -ErrorAction SilentlyContinue)) {
-            choco install sccache -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "choco install sccache failed" }
+          $sccacheVersion = "0.23.0"
+          $sccacheSha256 = "7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e"
+          $sccacheTag = "v$sccacheVersion"
+          $sccacheArchive = "sccache-$sccacheTag-x86_64-pc-windows-msvc.zip"
+          $sccacheUrl = "https://github.com/mozilla/sccache/releases/download/$sccacheTag/$sccacheArchive"
+          $sccacheZip = Join-Path $env:RUNNER_TEMP $sccacheArchive
+          $sccacheExtractDir = Join-Path $env:RUNNER_TEMP "sccache-extract"
+          Invoke-WebRequest -Uri $sccacheUrl -OutFile $sccacheZip
+          $actualHash = (Get-FileHash -Path $sccacheZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $sccacheSha256) {
+            throw "sccache SHA-256 mismatch: expected $sccacheSha256, got $actualHash"
           }
-          $chocoBin = Join-Path $env:ProgramData "chocolatey\bin"
-          if ((Test-Path $chocoBin) -and ($existingPath -notcontains $chocoBin)) {
-            Add-Content -Path $env:GITHUB_PATH -Value $chocoBin
-            $env:PATH = "$chocoBin;$env:PATH"
+          if (Test-Path $sccacheExtractDir) { Remove-Item -Recurse -Force $sccacheExtractDir }
+          Expand-Archive -Path $sccacheZip -DestinationPath $sccacheExtractDir -Force
+          $sccacheBinDir = Join-Path $sccacheExtractDir "sccache-$sccacheTag-x86_64-pc-windows-msvc"
+          $sccacheExe = Join-Path $sccacheBinDir "sccache.exe"
+          if (-not (Test-Path $sccacheExe)) { throw "Pinned sccache.exe not found at $sccacheExe" }
+          Add-Content -Path $env:GITHUB_PATH -Value $sccacheBinDir
+          $env:PATH = "$sccacheBinDir;$env:PATH"
+          $installedVersion = (& sccache --version).Trim()
+          Write-Output $installedVersion
+          if ($installedVersion -ne "sccache $sccacheVersion") {
+            throw "Expected sccache $sccacheVersion, got: $installedVersion"
           }
-          sccache --version
           ninja --version
           $sccacheDir = Join-Path $env:RUNNER_TEMP "sccache"
           New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
@@ -151,6 +165,7 @@ jobs:
         env:
           CMAKE_ARGS: -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
         run: |
+          test "$(sccache --version | tr -d '\r')" = "sccache 0.23.0"
           sccache --start-server || true
           sccache --zero-stats
           python -m pip install -e ".[dev,xarray,grib]"
@@ -242,16 +257,30 @@ jobs:
               }
             }
           }
-          if (-not (Get-Command sccache -ErrorAction SilentlyContinue)) {
-            choco install sccache -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "choco install sccache failed" }
+          $sccacheVersion = "0.23.0"
+          $sccacheSha256 = "7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e"
+          $sccacheTag = "v$sccacheVersion"
+          $sccacheArchive = "sccache-$sccacheTag-x86_64-pc-windows-msvc.zip"
+          $sccacheUrl = "https://github.com/mozilla/sccache/releases/download/$sccacheTag/$sccacheArchive"
+          $sccacheZip = Join-Path $env:RUNNER_TEMP $sccacheArchive
+          $sccacheExtractDir = Join-Path $env:RUNNER_TEMP "sccache-extract"
+          Invoke-WebRequest -Uri $sccacheUrl -OutFile $sccacheZip
+          $actualHash = (Get-FileHash -Path $sccacheZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $sccacheSha256) {
+            throw "sccache SHA-256 mismatch: expected $sccacheSha256, got $actualHash"
           }
-          $chocoBin = Join-Path $env:ProgramData "chocolatey\bin"
-          if ((Test-Path $chocoBin) -and ($existingPath -notcontains $chocoBin)) {
-            Add-Content -Path $env:GITHUB_PATH -Value $chocoBin
-            $env:PATH = "$chocoBin;$env:PATH"
+          if (Test-Path $sccacheExtractDir) { Remove-Item -Recurse -Force $sccacheExtractDir }
+          Expand-Archive -Path $sccacheZip -DestinationPath $sccacheExtractDir -Force
+          $sccacheBinDir = Join-Path $sccacheExtractDir "sccache-$sccacheTag-x86_64-pc-windows-msvc"
+          $sccacheExe = Join-Path $sccacheBinDir "sccache.exe"
+          if (-not (Test-Path $sccacheExe)) { throw "Pinned sccache.exe not found at $sccacheExe" }
+          Add-Content -Path $env:GITHUB_PATH -Value $sccacheBinDir
+          $env:PATH = "$sccacheBinDir;$env:PATH"
+          $installedVersion = (& sccache --version).Trim()
+          Write-Output $installedVersion
+          if ($installedVersion -ne "sccache $sccacheVersion") {
+            throw "Expected sccache $sccacheVersion, got: $installedVersion"
           }
-          sccache --version
           ninja --version
           $sccacheDir = Join-Path $env:RUNNER_TEMP "sccache"
           New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
@@ -297,6 +326,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          test "$(sccache --version | tr -d '\r')" = "sccache 0.23.0"
           sccache --start-server || true
           sccache --zero-stats
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded

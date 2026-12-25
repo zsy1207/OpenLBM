@@ -31,7 +31,7 @@ sudo apt-get install -y --no-install-recommends \
 
 OpenLBM builds with CMake, MSVC (Visual Studio Build Tools with C++20 and OpenMP), and Python 3.10+. Install the `[grib]` extra (`eccodes` / `eccodeslib`) for GRIB2 I/O support.
 
-Optionally, install `sccache` (for example via `choco install sccache`) and use Ninja from an x64 MSVC Developer Prompt to mirror Windows CI compiler caching:
+Optionally, install `sccache` (Windows CI pins the official `mozilla/sccache` `v0.23.0` release archive with SHA-256 verification) and use Ninja from an x64 MSVC Developer Prompt to mirror Windows CI compiler caching:
 
 ```powershell
 $env:CMAKE_GENERATOR = "Ninja"

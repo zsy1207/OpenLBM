@@ -6,7 +6,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _native_helpers import configure_cmake, find_ctest_binary
 from conftest import SessionCMakeBuild
+from conftest import configure_cmake as conftest_configure_cmake
+from conftest import find_ctest_binary as conftest_find_ctest_binary
+
+
+def test_session_cmake_build_uses_shared_native_helpers() -> None:
+    """SessionCMakeBuild reuses discovery and configure helpers from _native_helpers."""
+    assert conftest_find_ctest_binary is find_ctest_binary
+    assert conftest_configure_cmake is configure_cmake
 
 
 def test_session_cmake_build_configures_once_and_forwards_launchers(
