@@ -7,9 +7,10 @@ import math
 import operator
 import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from enum import IntEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -434,25 +435,39 @@ def _as_c_double(
     return a, a.ctypes.data_as(_DOUBLE_P)
 
 
-def _parse_residual_norm(residual_norm: ResidualNorm | str) -> ResidualNorm:
-    if isinstance(residual_norm, ResidualNorm):
-        return residual_norm
-    if isinstance(residual_norm, str):
-        key = residual_norm.strip().upper()
+_EnumT = TypeVar("_EnumT", bound=IntEnum)
+
+
+def _parse_enum(value: Any, enum_cls: type[_EnumT], name: str) -> _EnumT:
+    if isinstance(value, enum_cls):
+        return value
+    valid = ", ".join(m.name.lower() for m in enum_cls)
+    if isinstance(value, str):
+        key = value.strip().upper()
         try:
-            return ResidualNorm[key]
+            return enum_cls[key]
         except KeyError as exc:
-            valid = ", ".join(m.name.lower() for m in ResidualNorm)
-            raise ValueError(
-                f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
-            ) from exc
-    try:
-        return ResidualNorm(residual_norm)
-    except ValueError as exc:
-        valid = ", ".join(m.name.lower() for m in ResidualNorm)
-        raise ValueError(
-            f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
-        ) from exc
+            raise ValueError(f"Unknown {name} {value!r}; expected one of: {valid}") from exc
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"Invalid {name} {value!r}; expected one of: {valid}")
+    if isinstance(value, (int, np.integer)):
+        try:
+            return enum_cls(int(value))
+        except ValueError as exc:
+            raise ValueError(f"Unknown {name} {value!r}; expected one of: {valid}") from exc
+    raise ValueError(f"Invalid {name} {value!r}; expected one of: {valid}")
+
+
+def _parse_residual_norm(residual_norm: ResidualNorm | int | str) -> ResidualNorm:
+    return _parse_enum(residual_norm, ResidualNorm, "residual_norm")
+
+
+def _parse_solver_type(solver: SolverType | int | str) -> SolverType:
+    return _parse_enum(solver, SolverType, "solver")
+
+
+def _parse_time_scheme(scheme: TimeScheme | int | str) -> TimeScheme:
+    return _parse_enum(scheme, TimeScheme, "scheme")
 
 
 @dataclass
@@ -507,6 +522,14 @@ class SolveInfo:
     residual_norm: str | None = None
     scaled_rel_residual: float | None = None
     scaled_abs_residual: float | None = None
+
+    def __repr__(self) -> str:
+        parts = [
+            f"{f.name}={val!r}"
+            for f in fields(self)
+            if f.repr and (val := getattr(self, f.name)) is not None
+        ]
+        return f"{type(self).__name__}({', '.join(parts)})"
 
     @property
     def per_variable_residuals(self) -> dict[str, float] | None:
@@ -656,22 +679,7 @@ def _compute_legacy_midpoint_vertical_grid(
 
 def _parse_vertical_scheme(value: VerticalScheme | int | str) -> VerticalScheme:
     """Parse a VerticalScheme enum, integer code, or case-insensitive name."""
-    if isinstance(value, VerticalScheme):
-        return value
-    if isinstance(value, str):
-        key = value.strip().upper()
-        try:
-            return VerticalScheme[key]
-        except KeyError as exc:
-            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
-    if isinstance(value, bool):
-        raise ValueError(f"Invalid vertical_scheme: {value!r}")
-    if isinstance(value, (int, np.integer)):
-        try:
-            return VerticalScheme(int(value))
-        except ValueError as exc:
-            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
-    raise ValueError(f"Invalid vertical_scheme: {value!r}")
+    return _parse_enum(value, VerticalScheme, "vertical_scheme")
 
 
 def _parse_hdiff_momentum_mode(
@@ -1138,6 +1146,25 @@ class DryLBM:
     def __del__(self) -> None:
         self.close()
 
+    def __repr__(self) -> str:
+        truncation = getattr(self, "truncation", None)
+        nlev = getattr(self, "nlev", None)
+        vscheme = getattr(self, "vertical_scheme", None)
+        vscheme_val = vscheme.name.lower() if isinstance(vscheme, VerticalScheme) else vscheme
+        hdiff_mode = getattr(self, "hdiff_momentum_mode", None)
+        hdiff_val = (
+            hdiff_mode.name.lower() if isinstance(hdiff_mode, HdiffMomentumMode) else hdiff_mode
+        )
+        closed = getattr(self, "_handle", None) is None
+        return (
+            f"{type(self).__name__}("
+            f"truncation={truncation!r}, "
+            f"nlev={nlev!r}, "
+            f"vertical_scheme={vscheme_val!r}, "
+            f"hdiff_momentum_mode={hdiff_val!r}, "
+            f"closed={closed!r})"
+        )
+
     @property
     def memory_bytes(self) -> int:
         return int(self._lib.openlbm_memory_bytes(self._require_handle()))
@@ -1569,12 +1596,12 @@ class DryLBM:
 
     def _parse_steady_args(
         self,
-        solver: SolverType | str,
-        residual_norm: ResidualNorm | str,
+        solver: SolverType | int | str,
+        residual_norm: ResidualNorm | int | str,
         max_iter: int,
         restart: int,
     ) -> tuple[SolverType, ResidualNorm, int, int]:
-        solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        solver_enum = _parse_solver_type(solver)
         supports_solver = getattr(self._core, "supports_solver_type", None)
         if supports_solver is not None and not supports_solver(solver_enum):
             raise NotImplementedError(
@@ -1586,16 +1613,16 @@ class DryLBM:
                 f"or pass solver='gmres' or solver='bicgstab'."
             )
         norm_enum = _parse_residual_norm(residual_norm)
-        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
-        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
         return solver_enum, norm_enum, max_iter, restart
 
     @staticmethod
     def _parse_integrate_args(
-        scheme: TimeScheme | str,
+        scheme: TimeScheme | int | str,
         nsteps: int,
     ) -> tuple[TimeScheme, int]:
-        scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        scheme_enum = _parse_time_scheme(scheme)
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         return scheme_enum, nsteps
 
