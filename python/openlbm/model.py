@@ -6,7 +6,7 @@ import ctypes
 import math
 import operator
 import warnings
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +35,8 @@ from .io import (
     DEFAULT_MAX_IO_BYTES,
     FORCING_ALIASES,
     METADATA_REQUIRED_FORCING_ALIASES,
+    _collect_time_dims,
+    _is_time_dim,
     _unmask_float64,
     _validate_io_field_axes,
     is_grib_path,
@@ -196,6 +198,25 @@ def _warn_if_sigma_missing(
             UserWarning,
             stacklevel=stacklevel + 1,
         )
+
+
+def _validate_selected_field_shape(
+    field_name: str,
+    shape: tuple[int, ...],
+    *,
+    dims: Sequence[str] | None = None,
+    time_dims: Collection[str] | None = None,
+) -> None:
+    """Validate that a selected field is 2D or 3D, rejecting multi-timestep leading dims."""
+    if len(shape) in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and shape[0] > 1:
+        raise ValueError(
+            f"Field '{field_name}' has a multi-timestep leading time dimension "
+            f"'{dims[0]}' of length {shape[0]} (shape {shape}); "
+            f"select a single timestep (e.g. ds.isel({dims[0]}=0)) before loading."
+        )
+    if len(shape) in (2, 3):
+        return
+    raise ValueError(f"Field '{field_name}' must be 2D or 3D, got shape {shape}")
 
 
 def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
@@ -1177,7 +1198,9 @@ class DryLBM:
             self._check(self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1))
             self.spectral_truncate = True
             return
-        if warn_subtruncation and (u_a is not None or v_a is not None):
+        if warn_subtruncation and (
+            u_a is not None or v_a is not None or t_a is not None or ps_a is not None
+        ):
             inputs_valid = (
                 (u_a is None or bool(np.all(np.isfinite(u_a))))
                 and (v_a is None or bool(np.all(np.isfinite(v_a))))
@@ -1185,26 +1208,60 @@ class DryLBM:
                 and (ps_a is None or bool(np.all(np.isfinite(ps_a) & (ps_a > 0.0))))
             )
             if inputs_valid:
+                rel_u = 0.0
+                rel_v = 0.0
+                rel_T = 0.0
+                rel_ps = 0.0
                 try:
-                    u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
-                    v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
-                    vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
-                    u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
-                    u_norm = float(np.linalg.norm(u_raw))
-                    v_norm = float(np.linalg.norm(v_raw))
-                    u_trunc -= u_raw
-                    v_trunc -= v_raw
-                    rel_u = float(np.linalg.norm(u_trunc)) / u_norm if u_norm > 0.0 else 0.0
-                    rel_v = float(np.linalg.norm(v_trunc)) / v_norm if v_norm > 0.0 else 0.0
+                    if u_a is not None or v_a is not None:
+                        u_raw = u_a if u_a is not None else np.zeros(shape3, dtype=np.float64)
+                        v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
+                        vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
+                        u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
+                        u_norm = float(np.linalg.norm(u_raw))
+                        v_norm = float(np.linalg.norm(v_raw))
+                        u_trunc -= u_raw
+                        v_trunc -= v_raw
+                        rel_u = float(np.linalg.norm(u_trunc)) / u_norm if u_norm > 0.0 else 0.0
+                        rel_v = float(np.linalg.norm(v_trunc)) / v_norm if v_norm > 0.0 else 0.0
+                    if t_a is not None:
+                        t_mean = np.mean(t_a, axis=(1, 2), keepdims=True)
+                        t_anom = t_a - t_mean
+                        t_norm = float(np.linalg.norm(t_a))
+                        t_anom_norm = float(np.linalg.norm(t_anom))
+                        if t_anom_norm > 1e-12 * max(t_norm, 1.0):
+                            t_trunc = self.spec_to_grid_3d(self.grid_to_spec_3d(t_anom))
+                            t_trunc -= t_anom
+                            rel_T = float(np.linalg.norm(t_trunc)) / t_anom_norm
+                    if ps_a is not None:
+                        log_ps = np.log(ps_a)
+                        pi_anom = log_ps - np.mean(log_ps)
+                        log_ps_norm = float(np.linalg.norm(log_ps))
+                        pi_anom_norm = float(np.linalg.norm(pi_anom))
+                        if pi_anom_norm > 1e-12 * max(log_ps_norm, 1.0):
+                            pi_trunc = self.spec_to_grid_2d(self.grid_to_spec_2d(pi_anom))
+                            pi_trunc -= pi_anom
+                            rel_ps = float(np.linalg.norm(pi_trunc)) / pi_anom_norm
                 except MemoryError:
                     # Fall through to the native setter so real OOM conditions report
                     # the C API bad_alloc RuntimeError without mutating state.
                     rel_u = 0.0
                     rel_v = 0.0
-                if max(rel_u, rel_v) > 1e-6:
+                    rel_T = 0.0
+                    rel_ps = 0.0
+                if max(rel_u, rel_v, rel_T, rel_ps) > 1e-6:
+                    residuals: list[str] = []
+                    if u_a is not None:
+                        residuals.append(f"u={rel_u:.3e}")
+                    if v_a is not None:
+                        residuals.append(f"v={rel_v:.3e}")
+                    if t_a is not None:
+                        residuals.append(f"T={rel_T:.3e}")
+                    if ps_a is not None:
+                        residuals.append(f"ps={rel_ps:.3e}")
                     warnings.warn(
-                        f"Basic-state wind contains significant sub-truncation power beyond T{self.truncation} "  # noqa: E501
-                        f"(relative L2 difference: u={rel_u:.3e}, v={rel_v:.3e}). "
+                        f"Basic state contains significant sub-truncation power beyond T{self.truncation} "  # noqa: E501
+                        f"(relative L2 difference: {', '.join(residuals)}). "
                         f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "  # noqa: E501
                         f"to project the basic state onto truncation T{self.truncation}.",
                         UserWarning,
@@ -1892,20 +1949,27 @@ class DryLBM:
             selected_keys=selected_source_keys,
             attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
-        _validate_io_field_axes(data, selected_source_keys)
 
         selected: dict[str, np.ndarray] = {}
         source_key_by_target: dict[str, str] = {}
         selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
+        var_dims = data.get("var_dims") or {}
+        time_dims = data.get("time_dims")
         for target_name, key in resolved.items():
             if key is not None:
                 arr = _unmask_float64(fields[key])
-                if arr.ndim not in (2, 3):
-                    raise ValueError(f"Field '{key}' must be 2D or 3D, got shape {arr.shape}")
+                _validate_selected_field_shape(
+                    key,
+                    arr.shape,
+                    dims=var_dims.get(key),
+                    time_dims=time_dims,
+                )
                 selected[target_name] = arr
                 source_key_by_target[target_name] = key
                 if selected_var_vtypes is not None and key in var_vtypes:
                     selected_var_vtypes[target_name] = var_vtypes[key]
+
+        _validate_io_field_axes(data, selected_source_keys)
 
         sigma = _resolve_selected_sigma(
             sigma,
@@ -2161,17 +2225,22 @@ class DryLBM:
 
         # Resolve basic-state roles from metadata (names + attrs) only, without
         # touching .values, so dimension inference matches _from_io_dict.
+        variables_meta = getattr(dataset, "variables", {**coords, **data_vars})
+        time_dims = _collect_time_dims(variables_meta, lambda v: getattr(v, "attrs", {}))
         meta_shapes: dict[str, tuple[int, ...]] = {}
+        meta_dims: dict[str, tuple[str, ...]] = {}
         meta_attrs: dict[str, dict[str, Any]] = {}
         for name, da in data_vars.items():
             var_name = str(name)
             if var_name == "sigma_half":
                 continue
             shape = tuple(int(d) for d in getattr(da, "shape", ()))
-            dims = getattr(da, "dims", ())
-            if len(shape) in (3, 4) and dims and dims[0] == "time" and shape[0] == 1:
+            dims = tuple(getattr(da, "dims", ()))
+            if len(shape) in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and shape[0] == 1:
                 shape = shape[1:]
+                dims = dims[1:]
             meta_shapes[var_name] = shape
+            meta_dims[var_name] = dims
             meta_attrs[var_name] = dict(getattr(da, "attrs", {}))
 
         resolved_meta = resolve_fields(
@@ -2188,8 +2257,12 @@ class DryLBM:
         for key in resolved_meta.values():
             if key is not None:
                 shape = meta_shapes[key]
-                if len(shape) not in (2, 3):
-                    raise ValueError(f"Field '{key}' must be 2D or 3D, got shape {shape}")
+                _validate_selected_field_shape(
+                    key,
+                    shape,
+                    dims=meta_dims.get(key),
+                    time_dims=time_dims,
+                )
                 selected_shapes.append(shape)
 
         infer_shapes = (
@@ -2444,6 +2517,76 @@ class DryLBM:
             attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
 
+    def _read_forcing_from_io_dict(
+        self,
+        data: Mapping[str, Any],
+        *,
+        allow_empty: bool = False,
+    ) -> dict[str, np.ndarray | None]:
+        resolved = resolve_fields(
+            data["fields"],
+            FORCING_ALIASES,
+            var_attrs=data.get("var_attrs"),
+            metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
+            kind="forcing",
+            allow_empty=allow_empty,
+            stacklevel=4,
+        )
+        attrs = data.get("attrs") or {}
+        var_vtypes = data.get("var_vertical_coord_types")
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
+        selected_source_keys = tuple(key for key in resolved.values() if key is not None)
+        _validate_vertical_coord_types(
+            attrs,
+            var_vertical_coord_types=var_vtypes,
+            selected_keys=selected_source_keys,
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        )
+        selected: dict[str, np.ndarray] = {}
+        source_key_by_target: dict[str, str] = {}
+        selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
+        var_dims = data.get("var_dims") or {}
+        time_dims = data.get("time_dims")
+        for target_name, key in resolved.items():
+            if key is not None:
+                arr = _unmask_float64(data["fields"][key])
+                _validate_selected_field_shape(
+                    target_name,
+                    arr.shape,
+                    dims=var_dims.get(key),
+                    time_dims=time_dims,
+                )
+                selected[target_name] = arr
+                source_key_by_target[target_name] = key
+                if selected_var_vtypes is not None and key in var_vtypes:
+                    selected_var_vtypes[target_name] = var_vtypes[key]
+
+        _validate_io_field_axes(data, selected_source_keys)
+
+        sigma = _resolve_selected_sigma(
+            data.get("sigma"),
+            selected,
+            data.get("var_sigma"),
+            source_key_by_target,
+        )
+        _warn_if_sigma_missing(sigma, selected, stacklevel=3)
+        oriented = self._orient_field_mapping(
+            selected,
+            sigma=sigma,
+            lat=data.get("lat"),
+            lon=data.get("lon"),
+            attrs=attrs,
+            var_vertical_coord_types=selected_var_vtypes,
+            selected_keys=tuple(selected.keys()),
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        )
+        return {
+            "forcing_vor": oriented.get("forcing_vor"),
+            "forcing_div": oriented.get("forcing_div"),
+            "forcing_T": oriented.get("forcing_T"),
+            "forcing_ps": oriented.get("forcing_ps"),
+        }
+
     def read_forcing(
         self,
         path: str | Path,
@@ -2473,64 +2616,24 @@ class DryLBM:
             if is_grib_path(p)
             else read_netcdf(p, max_bytes=max_bytes)
         )
-        resolved = resolve_fields(
-            data["fields"],
-            FORCING_ALIASES,
-            var_attrs=data.get("var_attrs"),
-            metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
-            kind="forcing",
-            allow_empty=allow_empty,
-            stacklevel=3,
-        )
-        attrs = data.get("attrs") or {}
-        var_vtypes = data.get("var_vertical_coord_types")
-        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
-        selected_source_keys = tuple(key for key in resolved.values() if key is not None)
-        _validate_vertical_coord_types(
-            attrs,
-            var_vertical_coord_types=var_vtypes,
-            selected_keys=selected_source_keys,
-            attrs_vertical_coord_type_derived=attrs_vtype_derived,
-        )
-        _validate_io_field_axes(data, selected_source_keys)
-        selected: dict[str, np.ndarray] = {}
-        source_key_by_target: dict[str, str] = {}
-        selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
-        for target_name, key in resolved.items():
-            if key is not None:
-                arr = _unmask_float64(data["fields"][key])
-                if arr.ndim not in (2, 3):
-                    raise ValueError(
-                        f"Field '{target_name}' must be 2D or 3D, got shape {arr.shape}"
-                    )
-                selected[target_name] = arr
-                source_key_by_target[target_name] = key
-                if selected_var_vtypes is not None and key in var_vtypes:
-                    selected_var_vtypes[target_name] = var_vtypes[key]
+        return self._read_forcing_from_io_dict(data, allow_empty=allow_empty)
 
-        sigma = _resolve_selected_sigma(
-            data.get("sigma"),
-            selected,
-            data.get("var_sigma"),
-            source_key_by_target,
-        )
-        _warn_if_sigma_missing(sigma, selected, stacklevel=2)
-        oriented = self._orient_field_mapping(
-            selected,
-            sigma=sigma,
-            lat=data.get("lat"),
-            lon=data.get("lon"),
-            attrs=attrs,
-            var_vertical_coord_types=selected_var_vtypes,
-            selected_keys=tuple(selected.keys()),
-            attrs_vertical_coord_type_derived=attrs_vtype_derived,
-        )
-        return {
-            "forcing_vor": oriented.get("forcing_vor"),
-            "forcing_div": oriented.get("forcing_div"),
-            "forcing_T": oriented.get("forcing_T"),
-            "forcing_ps": oriented.get("forcing_ps"),
-        }
+    def read_forcing_xarray(
+        self,
+        dataset: Any,
+        allow_empty: bool = False,
+        *,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+    ) -> dict[str, np.ndarray | None]:
+        """Read and orient forcing fields from an ``xarray.Dataset``.
+
+        Resolves variables to ``forcing_vor``, ``forcing_div``, ``forcing_T``,
+        and ``forcing_ps`` using :data:`~openlbm.io.FORCING_ALIASES` and CF-1.8
+        tendency ``standard_name`` / SI ``units`` metadata, applying the same
+        axis, unit, and orientation checks as :meth:`read_forcing`.
+        """
+        data = _from_xarray(dataset, max_bytes=max_bytes)
+        return self._read_forcing_from_io_dict(data, allow_empty=allow_empty)
 
     def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()
@@ -2668,14 +2771,22 @@ class DryLBM:
             bits_per_value=bits_per_value,
         )
 
-    def to_xarray(self, result: Mapping[str, Any] | None = None):
+    def to_xarray(
+        self,
+        result: Mapping[str, Any] | None = None,
+        *,
+        attrs: Mapping[str, Any] | None = None,
+    ):
         """Convert model output (or current basic state) to an ``xarray.Dataset``."""
         fields = self._extract_array_fields(result)
+        meta = self._extract_result_attrs(result)
+        if attrs:
+            meta.update(attrs)
         return _to_xarray(
             fields,
             sigma=self.sigma,
             sigma_half=self.sigma_half,
             lat=self.lat,
             lon=self.lon,
-            attrs=self._extract_result_attrs(result),
+            attrs=meta,
         )
