@@ -17,7 +17,9 @@ namespace openlbm {
 
 namespace detail {
 class ZonalPreconditioner;
-}
+struct KrylovWorkspacePool;
+struct KrylovWorkspaceAccess;
+} // namespace detail
 
 /**
  * Linearized dry primitive-equation tendency operator L(x) in sigma-coordinates,
@@ -307,8 +309,9 @@ private:
         std::size_t tile_threads = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
-        PaddedBuffer Fu, Fv, T_flux_x, T_flux_y;
+        // Phase 2 outputs: Fu -> u_p, Fv -> v_p, KE_p -> vor_p, T_src -> div_p, and
+        // T_flux_x -> T_p are aliased in place during Loop 3; only T_flux_y needs its own buffer.
+        PaddedBuffer T_flux_y;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
@@ -360,6 +363,14 @@ private:
     mutable std::mutex scratch_pool_mutex_;
     mutable std::vector<std::unique_ptr<ApplyScratch>> scratch_pool_;
     mutable std::size_t leased_scratch_bytes_ = 0;
+    // Lazy pool of reusable Krylov workspaces for opt-in solve_gcrodr_ex() (bounded separately
+    // for retained idle bytes and leased in-flight bytes; released on set_basic_state()).
+    // C++ ABI note: adding this shared_ptr member changes sizeof(LinearOperator), so
+    // downstream C++ consumers compiling directly against openlbm/operator.hpp must rebuild
+    // against matching headers; the opaque C ABI (OpenLBMHandle*) remains binary-compatible.
+    mutable std::shared_ptr<detail::KrylovWorkspacePool> krylov_pool_;
+
+    friend struct detail::KrylovWorkspaceAccess;
 
     // Reusable per-invocation scratch workspaces for apply_preconditioner().
     // Each call leases an exclusive PrecondWorkspace from precond_ws_pool_ so concurrent

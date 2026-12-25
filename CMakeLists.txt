@@ -448,7 +448,10 @@ else()
 
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
             add_executable(cpp_slab_basis_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
-            target_include_directories(cpp_slab_basis_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+            target_include_directories(cpp_slab_basis_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src"
+            )
             target_compile_features(cpp_slab_basis_test PRIVATE cxx_std_20)
             set_target_properties(cpp_slab_basis_test PROPERTIES
                 CXX_STANDARD 20
@@ -464,6 +467,23 @@ else()
                 target_compile_options(cpp_slab_basis_test PRIVATE -Wall -Wextra -Werror)
             endif()
             add_test(NAME cpp_slab_basis_test COMMAND cpp_slab_basis_test)
+        endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_harmonic_ritz_test.cpp")
+            add_executable(cpp_harmonic_ritz_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_harmonic_ritz_test.cpp")
+            target_include_directories(cpp_harmonic_ritz_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+            target_compile_features(cpp_harmonic_ritz_test PRIVATE cxx_std_20)
+            set_target_properties(cpp_harmonic_ritz_test PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+            )
+            if(MSVC)
+                target_compile_options(cpp_harmonic_ritz_test PRIVATE /W4)
+            elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(cpp_harmonic_ritz_test PRIVATE -Wall -Wextra -Werror)
+            endif()
+            add_test(NAME cpp_harmonic_ritz_test COMMAND cpp_harmonic_ritz_test)
         endif()
 
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_split_dense_test.cpp")

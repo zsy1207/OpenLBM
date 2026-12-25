@@ -3502,8 +3502,8 @@ def test_basic_state_update_repacks_workspace() -> None:
         assert mem_non_rest > mem_non_rest_cold
         ngrid2d = len(m_reused.lat) * len(m_reused.lon)
         level_stride = ngrid2d + 8 if (ngrid2d * 8) % 4096 == 0 else ngrid2d
-        # 9 scratch + 7 cached 3D basic-state buffers (one with K+1 half-levels)
-        min_ws_3d_bytes = (16 * m_reused.nlev + 1) * level_stride * 8
+        # 6 scratch + 7 cached 3D basic-state buffers (one with K+1 half-levels)
+        min_ws_3d_bytes = (13 * m_reused.nlev + 1) * level_stride * 8
         assert mem_non_rest - mem_rest >= min_ws_3d_bytes
         out_bs1 = m_reused.apply_operator(x)
         m_reused.set_basic_state_rest()
