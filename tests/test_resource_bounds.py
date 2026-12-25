@@ -14,6 +14,7 @@ from unittest import mock
 import netCDF4
 import numpy as np
 import pytest
+from conftest import run_rlimit_as_subprocess
 from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
 from openlbm.core import _SIZE_T_MAX, OpenLBMConfig, OpenLBMLib, get_lib
 from openlbm.io import _eccodes_checked_array, from_xarray
@@ -886,9 +887,10 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model.nlat == 32
             assert model.nlon == 64
             assert model.truncation == 21
-    assert len(rec) == 2
+    assert len(rec) == 3
     assert sum("unrelated_bnds" in str(w.message) for w in rec) == 1
     assert sum("No sigma coordinate found" in str(w.message) for w in rec) == 1
+    assert sum("Input metadata is missing" in str(w.message) for w in rec) == 1
     assert set(reads) == {"unrelated_bnds", "T"}
     assert len(reads) == 2
 
@@ -923,9 +925,10 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model_cf.nlat == 8
             assert model_cf.nlon == 16
             assert model_cf.truncation == 5
-    assert len(rec_cf) == 2
+    assert len(rec_cf) == 3
     assert sum("unrelated_bnds" in str(w.message) for w in rec_cf) == 1
     assert sum("No sigma coordinate found" in str(w.message) for w in rec_cf) == 1
+    assert sum("Input metadata is missing" in str(w.message) for w in rec_cf) == 1
     assert set(reads) == {"unrelated_bnds", "T_bad", "temp_cf"}
     assert len(reads) == 3
 
@@ -970,27 +973,8 @@ def test_set_precond_max_bytes_strong_exception_safety_and_reuse(headroom_mib: i
     budget, basic state, and operator must remain valid and reusable, and subsequent
     successful calls must clear last_error and commit the new budget cleanly.
     """
-    import os
-    import subprocess
-    import sys
-
-    try:
-        import resource
-    except ImportError:
-        pytest.skip("resource module not available on this platform")
-
-    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
-    )
-
     script = f"""
 import resource
-import sys
 import numpy as np
 from openlbm import DryLBM
 
@@ -1012,27 +996,15 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
     mem_before = model.memory_bytes
     assert model._core.get_precond_max_bytes(model._handle) == initial_budget
 
-    vm_now = 0
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                vm_now = int(line.split()[1]) * 1024
-                break
-    assert vm_now > 0
-
-    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-    limit = vm_now + {headroom_mib} * 1024 * 1024
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
-
-    # Raising the budget to the 1 GiB default triggers a ~105 MiB Schur rebuild and must fail cleanly.
-    rc = model._core.set_precond_max_bytes(model._handle, 0)
-    err = model._lib.openlbm_last_error(model._handle).decode("utf-8", errors="replace")
-    budget_after_fail = model._core.get_precond_max_bytes(model._handle)
-
-    # Restore RLIMIT_AS before running reuse assertions.
-    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+    soft, hard = _apply_rlimit_as({headroom_mib} * 1024 * 1024)
+    try:
+        # Raising the budget to the 1 GiB default triggers a ~105 MiB Schur rebuild and must fail cleanly.
+        rc = model._core.set_precond_max_bytes(model._handle, 0)
+        err = model._lib.openlbm_last_error(model._handle).decode("utf-8", errors="replace")
+        budget_after_fail = model._core.get_precond_max_bytes(model._handle)
+    finally:
+        # Restore RLIMIT_AS before running reuse assertions.
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
 
     assert rc == -1, f"Expected rc=-1 on OOM rebuild, got {{rc}}"
     assert "bad_alloc" in err, f"Expected bad_alloc diagnostic in last_error, got {{err!r}}"
@@ -1070,20 +1042,11 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
     assert np.all(np.isfinite(x_spec2)), "solve_steady_spec failed after successful budget raise"
     print("SETTER_REUSE_OK", flush=True)
 """
-
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        env=env,
-        capture_output=True,
-        text=True,
+    run_rlimit_as_subprocess(
+        script,
+        expected_stdout=("CAUGHT_SETTER_OOM:", "SETTER_REUSE_OK"),
+        failure_context=f"headroom=+{headroom_mib} MiB: expected exit 0 after failed set_precond_max_bytes reuse",
     )
-    assert proc.returncode == 0, (
-        f"headroom=+{headroom_mib} MiB: expected exit 0 after failed set_precond_max_bytes reuse, "
-        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert "CAUGHT_SETTER_OOM:" in proc.stdout
-    assert "SETTER_REUSE_OK" in proc.stdout
 
 
 def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None:
