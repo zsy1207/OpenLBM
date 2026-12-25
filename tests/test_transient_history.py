@@ -1043,3 +1043,94 @@ def test_read_state_and_loaders_require_coherent_time_axes(tmp_path: Path) -> No
             loaded_aux = model.read_state(aux_nc, time_index=-1)
         np.testing.assert_allclose(loaded_aux["T"], 2.0 * pert["T"])
         np.testing.assert_allclose(loaded_aux["ps"], 2.0 * pert["ps"])
+
+
+@pytest.mark.parametrize("ntime", [2, 3, 4])
+def test_exact_byte_budget_when_ntime_equals_nlev(tmp_path: Path, ntime: int) -> None:
+    """3D surface histories with leading time must not be double-counted when ntime == nlev."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    from openlbm.io import from_xarray, read_netcdf, write_netcdf
+
+    with DryLBM(truncation=4, nlev=3) as model:
+        assert (model.nlev, model.nlat, model.nlon) == (3, 8, 16)
+        times = np.arange(ntime, dtype=np.float64) * 1800.0
+        T_hist = np.zeros((ntime, model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        ps_hist = np.zeros((ntime, model.nlat, model.nlon), dtype=np.float64)
+        for idx in range(ntime):
+            T_hist[idx] = 0.1 * (idx + 1)
+            ps_hist[idx] = 5.0 * (idx + 1)
+
+        path = tmp_path / f"t4l3_nt{ntime}.nc"
+        write_netcdf(
+            path,
+            {"T": T_hist, "ps": ps_hist},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            time=times,
+            time_origin="2000-01-01 00:00:00",
+        )
+
+        # Exact float64 byte budget: sigma + lat + lon + time + T + ps
+        exact_nc_bytes = (
+            model.nlev + model.nlat + model.nlon + ntime + T_hist.size + ps_hist.size
+        ) * 8
+        if ntime == 3:
+            assert exact_nc_bytes == 12_528
+
+        data = read_netcdf(path, max_bytes=exact_nc_bytes)
+        assert data["equivalent_sigma_fields"] == set()
+        np.testing.assert_allclose(data["time"], times)
+        np.testing.assert_allclose(data["fields"]["T"], T_hist)
+        np.testing.assert_allclose(data["fields"]["ps"], ps_hist)
+
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            read_netcdf(path, max_bytes=exact_nc_bytes - 1)
+
+        state = model.read_state(path, time_index=-1, max_bytes=exact_nc_bytes)
+        np.testing.assert_allclose(state["T"], T_hist[-1])
+        np.testing.assert_allclose(state["ps"], ps_hist[-1])
+
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            model.read_state(path, time_index=-1, max_bytes=exact_nc_bytes - 1)
+
+        # from_xarray() does not read single-axis `time` coord, so budget excludes `time`
+        exact_xr_bytes = exact_nc_bytes - ntime * 8
+        with xr.open_dataset(path, decode_cf=False) as ds_xr:
+            xr_data = from_xarray(ds_xr, max_bytes=exact_xr_bytes)
+            assert xr_data["equivalent_sigma_fields"] == set()
+            np.testing.assert_allclose(xr_data["fields"]["T"], T_hist)
+            np.testing.assert_allclose(xr_data["fields"]["ps"], ps_hist)
+            with pytest.raises(ValueError, match="exceeds max_bytes"):
+                from_xarray(ds_xr, max_bytes=exact_xr_bytes - 1)
+
+        # Non-"time" CF time dimension (valid_time) with ntime == nlev must also not be
+        # treated as a candidate vertical coordinate.
+        if ntime == model.nlev:
+            vt_path = tmp_path / "t4l3_valid_time_nt3.nc"
+            with nc4.Dataset(str(vt_path), "w", format="NETCDF4") as ds:
+                ds.createDimension("valid_time", ntime)
+                ds.createDimension("sigma", model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+                vt.units = "seconds since 2000-01-01 00:00:00"
+                vt.calendar = "proleptic_gregorian"
+                vt.standard_name = "time"
+                vt.axis = "T"
+                vt[:] = times
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                ds.createVariable("T", "f8", ("valid_time", "sigma", "lat", "lon"))[:] = T_hist
+                ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))[:] = ps_hist
+
+            # valid_time is skipped from fields and not loaded for a single time axis
+            exact_vt_bytes = exact_nc_bytes - ntime * 8
+            vt_state = model.read_state(vt_path, time_index=-1, max_bytes=exact_vt_bytes)
+            np.testing.assert_allclose(vt_state["T"], T_hist[-1])
+            np.testing.assert_allclose(vt_state["ps"], ps_hist[-1])
+            with pytest.raises(ValueError, match="exceeds max_bytes"):
+                model.read_state(vt_path, time_index=-1, max_bytes=exact_vt_bytes - 1)

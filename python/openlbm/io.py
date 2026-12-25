@@ -2405,7 +2405,14 @@ def read_netcdf(
             var_attrs[name] = v_attrs
             var_dims[name] = _io_field_dims(arr, var.dimensions, time_dims=time_dims)
             if squeezed.ndim == 3:
-                three_d_var_names.append(name)
+                if var_dims[name] and _is_time_dim(var_dims[name][0], time_dims):
+                    sigma_name = coord_info["chosen_coords"].get("sigma")
+                    if sigma_name is not None:
+                        var_vertical_coord_types[name] = (
+                            f"{var_dims[name][0]} ({_OTHER_DIMENSION} '{sigma_name}')"
+                        )
+                else:
+                    three_d_var_names.append(name)
             elif (
                 squeezed.ndim == 4 and var_dims[name] and _is_time_dim(var_dims[name][0], time_dims)
             ):
@@ -2444,6 +2451,7 @@ def read_netcdf(
                 and vdim not in cached
                 and vdim in ds.variables
                 and sigma is not None
+                and not _is_time_dim(vdim, time_dims)
             ):
                 own = ds.variables[vdim]
                 own_attrs = {k: own.getncattr(k) for k in own.ncattrs()}
@@ -2722,7 +2730,12 @@ def from_xarray(
             if len(shape) != 3 or len(dims) != 3:
                 continue
             vdim = dims[0]
-            if vdim in sig_dims or vdim in charged or vdim not in ds.coords:
+            if (
+                _is_time_dim(vdim, time_dims)
+                or vdim in sig_dims
+                or vdim in charged
+                or vdim not in ds.coords
+            ):
                 continue
             own = ds.coords[vdim]
             own_attrs = getattr(own, "attrs", {})
@@ -2802,7 +2815,14 @@ def from_xarray(
         if refs is not None:
             var_coordinate_refs[name] = refs
         if squeezed.ndim == 3:
-            three_d_var_names.append(name)
+            if var_dims[name] and _is_time_dim(var_dims[name][0], time_dims):
+                sigma_name = coord_info["chosen_coords"].get("sigma")
+                if sigma_name is not None:
+                    var_vertical_coord_types[name] = (
+                        f"{var_dims[name][0]} ({_OTHER_DIMENSION} '{sigma_name}')"
+                    )
+            else:
+                three_d_var_names.append(name)
 
     time_coords: dict[str, dict[str, Any]] = {}
     if len(distinct_xr_time_dims) > 1:
