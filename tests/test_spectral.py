@@ -519,7 +519,7 @@ int main() {
         static_cast<std::size_t>(SpectralTransform::kVectorBatch) *
         (static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) + 8) *
         sizeof(double);
-    assert(base_vec_bytes == 11520);
+    assert(base_vec_bytes == 14400);
 
     const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     const std::size_t n3d = static_cast<std::size_t>(grid.nlev) * n2d;
@@ -590,7 +590,7 @@ int main() {
         const std::size_t mem_init = spec.memory_bytes();
         std::vector<double> spec_out(nm3d, 0.0);
 
-        // 2a. Fail partway through initial slot allocation (3rd 11520-byte panel vector)
+        // 2a. Fail partway through initial slot allocation (3rd 14400-byte panel vector)
         arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/3);
         bool caught_base = false;
         try {
@@ -625,7 +625,7 @@ int main() {
         assert(spec.memory_bytes() == mem_after_one);
 
         // 2c. Fail partway through ensure_scratch_capacity(4) (on the 2nd staged slot,
-        //     i.e. 12th 11520-byte panel allocation): verifies transactional rollback leaves
+        //     i.e. 12th 14400-byte panel allocation): verifies transactional rollback leaves
         //     memory_bytes() completely unchanged and subsequent retry succeeds.
         arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/12);
         bool caught_ensure = false;
@@ -1177,3 +1177,33 @@ np.savez(out_path, **results)
         b = d4[key]
         rel = float(np.linalg.norm(a - b) / max(1e-30, float(np.linalg.norm(a))))
         assert rel < 1e-13, f"1t vs 4t mismatch on {key}: rel err {rel:.3e}"
+
+
+@pytest.mark.parametrize("nlev", [1, 2, 3, 4, 5, 6, 10, 11])
+def test_batched_level_counts_and_vector_parity(nlev: int) -> None:
+    """Verify 3D batched scalar/vector transforms match 2D transforms across NB=1..5 panels."""
+    rng = np.random.default_rng(1000 + nlev)
+    with DryLBM(truncation=15, nlev=nlev) as model, DryLBM(truncation=15, nlev=1) as ref:
+        spec = rng.standard_normal((nlev, model.nmodes))
+        grid_3d = model.spec_to_grid_3d(spec)
+        spec_rt = model.grid_to_spec_3d(grid_3d)
+
+        vor = rng.standard_normal((nlev, model.nmodes)) * 1e-5
+        div = rng.standard_normal((nlev, model.nmodes)) * 1e-6
+        vor[:, 0] = 0.0
+        div[:, 0] = 0.0
+        u_3d, v_3d = model.vordiv_to_uv(vor, div)
+        vor_rt, div_rt = model.uv_to_vordiv(u_3d, v_3d)
+
+        for k in range(nlev):
+            g_ref = ref.spec_to_grid_2d(spec[k])
+            s_ref = ref.grid_to_spec_2d(g_ref)
+            u_ref, v_ref = ref.vordiv_to_uv(vor[k : k + 1], div[k : k + 1])
+            vor_ref, div_ref = ref.uv_to_vordiv(u_ref, v_ref)
+
+            assert np.linalg.norm(grid_3d[k] - g_ref) / np.linalg.norm(g_ref) < 1e-12
+            assert np.linalg.norm(spec_rt[k] - s_ref) / np.linalg.norm(s_ref) < 1e-12
+            assert np.linalg.norm(u_3d[k] - u_ref[0]) / np.linalg.norm(u_ref[0]) < 1e-12
+            assert np.linalg.norm(v_3d[k] - v_ref[0]) / np.linalg.norm(v_ref[0]) < 1e-12
+            assert np.linalg.norm(vor_rt[k] - vor_ref[0]) / np.linalg.norm(vor_ref[0]) < 1e-12
+            assert np.linalg.norm(div_rt[k] - div_ref[0]) / np.linalg.norm(div_ref[0]) < 1e-12

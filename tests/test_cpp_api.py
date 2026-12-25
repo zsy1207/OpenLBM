@@ -2077,9 +2077,12 @@ int main() {
         {21, 32, 64, 3, false},
         {21, 32, 64, 4, false},
         {21, 32, 64, 5, true},
+        {21, 32, 64, 6, false},
         {21, 32, 64, 7, false},
         {21, 32, 64, 8, false},
         {21, 32, 64, 9, true},
+        {21, 32, 64, 10, false},
+        {21, 32, 64, 11, true},
         {21, 32, 64, 20, false},
         // Odd T, odd log2 nlon (mixed radix-4 + radix-2)
         {7, 12, 32, 9, true},
@@ -2212,6 +2215,99 @@ int main() {
 
         spec.curl_div_batch(u_ref.data(), v_ref.data(), nullptr, nullptr, K);
         spec.uv_to_vordiv_3d(u_ref.data(), v_ref.data(), nullptr, nullptr);
+
+        // Zero-level / zero-field no-op edge cases
+        spec.s2g_batch(s_in.data(), g_batch.data(), 0);
+        spec.g2s_batch(g_ref.data(), s_batch.data(), 0);
+        spec.vordiv_to_uv_batch(vor_in.data(), div_in.data(), u_batch.data(), v_batch.data(), 0);
+        spec.curl_div_batch(u_ref.data(), v_ref.data(), c_batch.data(), d_batch.data(), 0);
+        spec.s2g_multi_batch(nullptr, nullptr, 0, K);
+        spec.g2s_multi_batch(nullptr, nullptr, 0, K);
+        const double* const zero_s_ptrs[1] = {s_in.data()};
+        double* const zero_g_ptrs[1] = {g_batch.data()};
+        const double* const zero_g_in_ptrs[1] = {g_ref.data()};
+        double* const zero_s_out_ptrs[1] = {s_batch.data()};
+        spec.s2g_multi_batch(zero_s_ptrs, zero_g_ptrs, 1, 0);
+        spec.g2s_multi_batch(zero_g_in_ptrs, zero_s_out_ptrs, 1, 0);
+
+        // s2g_multi_batch & g2s_multi_batch across 2 and 3 fields vs 2D reference
+        {
+            std::vector<double> f0_s(static_cast<std::size_t>(K) * nm);
+            std::vector<double> f1_s(static_cast<std::size_t>(K) * nm);
+            std::vector<double> f2_s(static_cast<std::size_t>(K) * nm);
+            for (std::size_t i = 0; i < f0_s.size(); ++i) {
+                f0_s[i] = s_in[i];
+                f1_s[i] = 0.7 * s_in[i] + 1e4 * vor_in[i];
+                f2_s[i] = -0.3 * s_in[i] + 1e5 * div_in[i];
+            }
+            std::vector<double> f0_g_ref(static_cast<std::size_t>(K) * n2d, 0.0);
+            std::vector<double> f1_g_ref(static_cast<std::size_t>(K) * n2d, 0.0);
+            std::vector<double> f2_g_ref(static_cast<std::size_t>(K) * n2d, 0.0);
+            std::vector<double> f0_s_ref(static_cast<std::size_t>(K) * nm, 0.0);
+            std::vector<double> f1_s_ref(static_cast<std::size_t>(K) * nm, 0.0);
+            std::vector<double> f2_s_ref(static_cast<std::size_t>(K) * nm, 0.0);
+            for (int k = 0; k < K; ++k) {
+                const std::size_t soff = static_cast<std::size_t>(k) * nm;
+                const std::size_t goff = static_cast<std::size_t>(k) * n2d;
+                spec.s2g_2d(f0_s.data() + soff, f0_g_ref.data() + goff);
+                spec.s2g_2d(f1_s.data() + soff, f1_g_ref.data() + goff);
+                spec.s2g_2d(f2_s.data() + soff, f2_g_ref.data() + goff);
+                spec.g2s_2d(f0_g_ref.data() + goff, f0_s_ref.data() + soff);
+                spec.g2s_2d(f1_g_ref.data() + goff, f1_s_ref.data() + soff);
+                spec.g2s_2d(f2_g_ref.data() + goff, f2_s_ref.data() + soff);
+            }
+
+            std::vector<double> f0_g(static_cast<std::size_t>(K) * n2d, 0.0);
+            std::vector<double> f1_g(static_cast<std::size_t>(K) * n2d, 0.0);
+            std::vector<double> f2_g(static_cast<std::size_t>(K) * n2d, 0.0);
+            const double* const s_in_3[3] = {f0_s.data(), f1_s.data(), f2_s.data()};
+            double* const g_out_3[3] = {f0_g.data(), f1_g.data(), f2_g.data()};
+            spec.s2g_multi_batch(s_in_3, g_out_3, 3, K);
+            assert(rel_l2(f0_g, f0_g_ref) < 1e-13);
+            assert(rel_l2(f1_g, f1_g_ref) < 1e-13);
+            assert(rel_l2(f2_g, f2_g_ref) < 1e-13);
+
+            std::vector<double> f0_s_out(static_cast<std::size_t>(K) * nm, 0.0);
+            std::vector<double> f1_s_out(static_cast<std::size_t>(K) * nm, 0.0);
+            const double* const g_in_2[2] = {f0_g.data(), f1_g.data()};
+            double* const s_out_2[2] = {f0_s_out.data(), f1_s_out.data()};
+            spec.g2s_multi_batch(g_in_2, s_out_2, 2, K);
+            assert(rel_l2(f0_s_out, f0_s_ref) < 1e-13);
+            assert(rel_l2(f1_s_out, f1_s_ref) < 1e-13);
+
+            if (tc.test_padded_stride) {
+                const std::size_t pad_stride = n2d + 16;
+                std::vector<double> p0(static_cast<std::size_t>(K) * pad_stride, -555.0);
+                std::vector<double> p1(static_cast<std::size_t>(K) * pad_stride, -555.0);
+                std::vector<double> p2(static_cast<std::size_t>(K) * pad_stride, -555.0);
+                double* const gp_3[3] = {p0.data(), p1.data(), p2.data()};
+                spec.s2g_multi_batch(s_in_3, gp_3, 3, K, pad_stride);
+                for (int k = 0; k < K; ++k) {
+                    for (std::size_t j = 0; j < n2d; ++j) {
+                        assert(std::abs(p0[static_cast<std::size_t>(k) * pad_stride + j] -
+                                        f0_g_ref[static_cast<std::size_t>(k) * n2d + j]) < 1e-12);
+                        assert(std::abs(p1[static_cast<std::size_t>(k) * pad_stride + j] -
+                                        f1_g_ref[static_cast<std::size_t>(k) * n2d + j]) < 1e-12);
+                        assert(std::abs(p2[static_cast<std::size_t>(k) * pad_stride + j] -
+                                        f2_g_ref[static_cast<std::size_t>(k) * n2d + j]) < 1e-12);
+                    }
+                    for (std::size_t j = n2d; j < pad_stride; ++j) {
+                        assert(p0[static_cast<std::size_t>(k) * pad_stride + j] == -555.0);
+                        assert(p1[static_cast<std::size_t>(k) * pad_stride + j] == -555.0);
+                        assert(p2[static_cast<std::size_t>(k) * pad_stride + j] == -555.0);
+                    }
+                }
+                std::vector<double> s0_p(static_cast<std::size_t>(K) * nm, 0.0);
+                std::vector<double> s1_p(static_cast<std::size_t>(K) * nm, 0.0);
+                std::vector<double> s2_p(static_cast<std::size_t>(K) * nm, 0.0);
+                const double* const gp_in_3[3] = {p0.data(), p1.data(), p2.data()};
+                double* const sp_out_3[3] = {s0_p.data(), s1_p.data(), s2_p.data()};
+                spec.g2s_multi_batch(gp_in_3, sp_out_3, 3, K, pad_stride);
+                assert(rel_l2(s0_p, f0_s_ref) < 1e-13);
+                assert(rel_l2(s1_p, f1_s_ref) < 1e-13);
+                assert(rel_l2(s2_p, f2_s_ref) < 1e-13);
+            }
+        }
 
         // Verify custom padded grid_stride (as used by LinearOperator::apply's ws_.level_stride)
         if (tc.test_padded_stride) {

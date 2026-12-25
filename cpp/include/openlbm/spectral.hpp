@@ -23,8 +23,8 @@ namespace openlbm {
 class SpectralTransform {
 public:
     // Level-batched panel widths (bounded to avoid SIMD register spilling)
-    static constexpr int kVectorBatch = 4;
-    static constexpr int kScalarBatch = 8;
+    static constexpr int kVectorBatch = 5;
+    static constexpr int kScalarBatch = 10;
 
     OPENLBM_API explicit SpectralTransform(const Grid& grid);
     OPENLBM_API SpectralTransform(const SpectralTransform& other);
@@ -45,6 +45,16 @@ public:
                                std::size_t grid_stride = 0) const;
     OPENLBM_API void s2g_batch(const double* spec_in, double* grid_out, int nlev,
                                std::size_t grid_stride = 0) const;
+
+    // Multi-field level-batched scalar transforms (single-threaded over `nfields` fields,
+    // each having `nlev` contiguous levels):
+    //   grid_fields[f][k * grid_stride] <-> spec_fields[f][k * nmodes]
+    //   Packs (field, level) slices into shared kScalarBatch panels to reuse Legendre tables.
+    //   If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void g2s_multi_batch(const double* const* grid_fields, double* const* spec_fields,
+                                     int nfields, int nlev, std::size_t grid_stride = 0) const;
+    OPENLBM_API void s2g_multi_batch(const double* const* spec_fields, double* const* grid_fields,
+                                     int nfields, int nlev, std::size_t grid_stride = 0) const;
 
     // 3D scalar transforms (OpenMP parallel across k = 0..nlev-1):
     //   grid[nlev * nlat * nlon] <-> spec[nlev * nmodes]
@@ -211,6 +221,12 @@ private:
                         ThreadScratch& sc) const noexcept;
     void s2g_batch_impl(const double* spec_in, double* grid_out, int nlev, std::size_t grid_stride,
                         ThreadScratch& sc) const noexcept;
+    void g2s_multi_batch_impl(const double* const* grid_fields, double* const* spec_fields,
+                              int nfields, int nlev, std::size_t grid_stride,
+                              ThreadScratch& sc) const noexcept;
+    void s2g_multi_batch_impl(const double* const* spec_fields, double* const* grid_fields,
+                              int nfields, int nlev, std::size_t grid_stride,
+                              ThreadScratch& sc) const noexcept;
     void grad_2d_impl(const double* f_spec, double* df_dx, double* df_dy,
                       ThreadScratch& sc) const noexcept;
     void vordiv_to_uv_2d_impl(const double* vor_spec, const double* div_spec, double* u_grid,

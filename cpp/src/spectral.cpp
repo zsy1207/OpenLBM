@@ -41,129 +41,49 @@ inline void dispatch_levels_omp(const SpectralTransform& st, int nlev, Fn&& fn) 
     }
 }
 
-template <int NB>
+template <bool Accumulate, int NB>
 inline void gemm_synth_panel_impl(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                                   const double* OPENLBM_RESTRICT C, double* OPENLBM_RESTRICT o0,
                                   [[maybe_unused]] double* OPENLBM_RESTRICT o1,
                                   [[maybe_unused]] double* OPENLBM_RESTRICT o2,
-                                  [[maybe_unused]] double* OPENLBM_RESTRICT o3) noexcept {
+                                  [[maybe_unused]] double* OPENLBM_RESTRICT o3,
+                                  [[maybe_unused]] double* OPENLBM_RESTRICT o4) noexcept {
     int jh = 0;
     for (; jh + 4 <= nh; jh += 4) {
         double a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
         [[maybe_unused]] double a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
         [[maybe_unused]] double a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
         [[maybe_unused]] double a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
-        const double* OPENLBM_RESTRICT Tp = T_table + jh;
-        const double* OPENLBM_RESTRICT Cp = C;
-        for (int i = 0; i < count; ++i) {
-            const double p0 = Tp[0];
-            const double p1 = Tp[1];
-            const double p2 = Tp[2];
-            const double p3 = Tp[3];
-            const double c0 = Cp[0];
-            a00 += c0 * p0;
-            a01 += c0 * p1;
-            a02 += c0 * p2;
-            a03 += c0 * p3;
+        [[maybe_unused]] double a40 = 0.0, a41 = 0.0, a42 = 0.0, a43 = 0.0;
+        if constexpr (Accumulate) {
+            a00 = o0[jh];
+            a01 = o0[jh + 1];
+            a02 = o0[jh + 2];
+            a03 = o0[jh + 3];
             if constexpr (NB > 1) {
-                const double c1 = Cp[1];
-                a10 += c1 * p0;
-                a11 += c1 * p1;
-                a12 += c1 * p2;
-                a13 += c1 * p3;
+                a10 = o1[jh];
+                a11 = o1[jh + 1];
+                a12 = o1[jh + 2];
+                a13 = o1[jh + 3];
             }
             if constexpr (NB > 2) {
-                const double c2 = Cp[2];
-                a20 += c2 * p0;
-                a21 += c2 * p1;
-                a22 += c2 * p2;
-                a23 += c2 * p3;
+                a20 = o2[jh];
+                a21 = o2[jh + 1];
+                a22 = o2[jh + 2];
+                a23 = o2[jh + 3];
             }
             if constexpr (NB > 3) {
-                const double c3 = Cp[3];
-                a30 += c3 * p0;
-                a31 += c3 * p1;
-                a32 += c3 * p2;
-                a33 += c3 * p3;
+                a30 = o3[jh];
+                a31 = o3[jh + 1];
+                a32 = o3[jh + 2];
+                a33 = o3[jh + 3];
             }
-            Tp += nh;
-            Cp += NB;
-        }
-        o0[jh] = a00;
-        o0[jh + 1] = a01;
-        o0[jh + 2] = a02;
-        o0[jh + 3] = a03;
-        if constexpr (NB > 1) {
-            o1[jh] = a10;
-            o1[jh + 1] = a11;
-            o1[jh + 2] = a12;
-            o1[jh + 3] = a13;
-        }
-        if constexpr (NB > 2) {
-            o2[jh] = a20;
-            o2[jh + 1] = a21;
-            o2[jh + 2] = a22;
-            o2[jh + 3] = a23;
-        }
-        if constexpr (NB > 3) {
-            o3[jh] = a30;
-            o3[jh + 1] = a31;
-            o3[jh + 2] = a32;
-            o3[jh + 3] = a33;
-        }
-    }
-    for (; jh < nh; ++jh) {
-        double a0 = 0.0;
-        [[maybe_unused]] double a1 = 0.0;
-        [[maybe_unused]] double a2 = 0.0;
-        [[maybe_unused]] double a3 = 0.0;
-        const double* OPENLBM_RESTRICT Tp = T_table + jh;
-        const double* OPENLBM_RESTRICT Cp = C;
-        for (int i = 0; i < count; ++i) {
-            const double p = Tp[0];
-            a0 += Cp[0] * p;
-            if constexpr (NB > 1) a1 += Cp[1] * p;
-            if constexpr (NB > 2) a2 += Cp[2] * p;
-            if constexpr (NB > 3) a3 += Cp[3] * p;
-            Tp += nh;
-            Cp += NB;
-        }
-        o0[jh] = a0;
-        if constexpr (NB > 1) o1[jh] = a1;
-        if constexpr (NB > 2) o2[jh] = a2;
-        if constexpr (NB > 3) o3[jh] = a3;
-    }
-}
-
-template <int NB>
-inline void gemm_synth_panel_add_impl(const double* OPENLBM_RESTRICT T_table, int count, int nh,
-                                      const double* OPENLBM_RESTRICT C, double* OPENLBM_RESTRICT o0,
-                                      [[maybe_unused]] double* OPENLBM_RESTRICT o1,
-                                      [[maybe_unused]] double* OPENLBM_RESTRICT o2,
-                                      [[maybe_unused]] double* OPENLBM_RESTRICT o3) noexcept {
-    int jh = 0;
-    for (; jh + 4 <= nh; jh += 4) {
-        double a00 = o0[jh], a01 = o0[jh + 1], a02 = o0[jh + 2], a03 = o0[jh + 3];
-        [[maybe_unused]] double a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
-        [[maybe_unused]] double a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
-        [[maybe_unused]] double a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
-        if constexpr (NB > 1) {
-            a10 = o1[jh];
-            a11 = o1[jh + 1];
-            a12 = o1[jh + 2];
-            a13 = o1[jh + 3];
-        }
-        if constexpr (NB > 2) {
-            a20 = o2[jh];
-            a21 = o2[jh + 1];
-            a22 = o2[jh + 2];
-            a23 = o2[jh + 3];
-        }
-        if constexpr (NB > 3) {
-            a30 = o3[jh];
-            a31 = o3[jh + 1];
-            a32 = o3[jh + 2];
-            a33 = o3[jh + 3];
+            if constexpr (NB > 4) {
+                a40 = o4[jh];
+                a41 = o4[jh + 1];
+                a42 = o4[jh + 2];
+                a43 = o4[jh + 3];
+            }
         }
         const double* OPENLBM_RESTRICT Tp = T_table + jh;
         const double* OPENLBM_RESTRICT Cp = C;
@@ -198,6 +118,13 @@ inline void gemm_synth_panel_add_impl(const double* OPENLBM_RESTRICT T_table, in
                 a32 += c3 * p2;
                 a33 += c3 * p3;
             }
+            if constexpr (NB > 4) {
+                const double c4 = Cp[4];
+                a40 += c4 * p0;
+                a41 += c4 * p1;
+                a42 += c4 * p2;
+                a43 += c4 * p3;
+            }
             Tp += nh;
             Cp += NB;
         }
@@ -223,12 +150,19 @@ inline void gemm_synth_panel_add_impl(const double* OPENLBM_RESTRICT T_table, in
             o3[jh + 2] = a32;
             o3[jh + 3] = a33;
         }
+        if constexpr (NB > 4) {
+            o4[jh] = a40;
+            o4[jh + 1] = a41;
+            o4[jh + 2] = a42;
+            o4[jh + 3] = a43;
+        }
     }
     for (; jh < nh; ++jh) {
-        double a0 = o0[jh];
-        [[maybe_unused]] double a1 = (NB > 1) ? o1[jh] : 0.0;
-        [[maybe_unused]] double a2 = (NB > 2) ? o2[jh] : 0.0;
-        [[maybe_unused]] double a3 = (NB > 3) ? o3[jh] : 0.0;
+        double a0 = Accumulate ? o0[jh] : 0.0;
+        [[maybe_unused]] double a1 = (Accumulate && NB > 1) ? o1[jh] : 0.0;
+        [[maybe_unused]] double a2 = (Accumulate && NB > 2) ? o2[jh] : 0.0;
+        [[maybe_unused]] double a3 = (Accumulate && NB > 3) ? o3[jh] : 0.0;
+        [[maybe_unused]] double a4 = (Accumulate && NB > 4) ? o4[jh] : 0.0;
         const double* OPENLBM_RESTRICT Tp = T_table + jh;
         const double* OPENLBM_RESTRICT Cp = C;
         for (int i = 0; i < count; ++i) {
@@ -237,6 +171,7 @@ inline void gemm_synth_panel_add_impl(const double* OPENLBM_RESTRICT T_table, in
             if constexpr (NB > 1) a1 += Cp[1] * p;
             if constexpr (NB > 2) a2 += Cp[2] * p;
             if constexpr (NB > 3) a3 += Cp[3] * p;
+            if constexpr (NB > 4) a4 += Cp[4] * p;
             Tp += nh;
             Cp += NB;
         }
@@ -244,6 +179,7 @@ inline void gemm_synth_panel_add_impl(const double* OPENLBM_RESTRICT T_table, in
         if constexpr (NB > 1) o1[jh] = a1;
         if constexpr (NB > 2) o2[jh] = a2;
         if constexpr (NB > 3) o3[jh] = a3;
+        if constexpr (NB > 4) o4[jh] = a4;
     }
 }
 
@@ -251,16 +187,513 @@ template <bool Accumulate, int NB>
 inline void gemm_synth_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                              const double* OPENLBM_RESTRICT C, double* out_base,
                              std::size_t level_stride) noexcept {
+    gemm_synth_panel_impl<Accumulate, NB>(T_table, count, nh, C, out_base,
+                                          (NB > 1) ? (out_base + level_stride) : nullptr,
+                                          (NB > 2) ? (out_base + 2 * level_stride) : nullptr,
+                                          (NB > 3) ? (out_base + 3 * level_stride) : nullptr,
+                                          (NB > 4) ? (out_base + 4 * level_stride) : nullptr);
+}
+
+// 2-latitude strip x 2 output components x NB levels (<= 10 128-bit SIMD accumulators for NB <= 5).
+template <bool Accumulate, int NB>
+inline void gemm_synth_pair_strip2(const double* OPENLBM_RESTRICT T_strip, int count, int nh,
+                                   const double* OPENLBM_RESTRICT C0,
+                                   const double* OPENLBM_RESTRICT C1, double* out0_base,
+                                   double* out1_base, int jh, std::size_t level_stride) noexcept {
+    double* OPENLBM_RESTRICT o0_0 = out0_base + jh;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_1 =
+        (NB > 1) ? (out0_base + level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_2 =
+        (NB > 2) ? (out0_base + 2 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_3 =
+        (NB > 3) ? (out0_base + 3 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_4 =
+        (NB > 4) ? (out0_base + 4 * level_stride + jh) : nullptr;
+
+    double* OPENLBM_RESTRICT o1_0 = out1_base + jh;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_1 =
+        (NB > 1) ? (out1_base + level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_2 =
+        (NB > 2) ? (out1_base + 2 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_3 =
+        (NB > 3) ? (out1_base + 3 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_4 =
+        (NB > 4) ? (out1_base + 4 * level_stride + jh) : nullptr;
+
+    double a00 = 0.0, a01 = 0.0;
+    [[maybe_unused]] double a10 = 0.0, a11 = 0.0;
+    [[maybe_unused]] double a20 = 0.0, a21 = 0.0;
+    [[maybe_unused]] double a30 = 0.0, a31 = 0.0;
+    [[maybe_unused]] double a40 = 0.0, a41 = 0.0;
+
+    double b00 = 0.0, b01 = 0.0;
+    [[maybe_unused]] double b10 = 0.0, b11 = 0.0;
+    [[maybe_unused]] double b20 = 0.0, b21 = 0.0;
+    [[maybe_unused]] double b30 = 0.0, b31 = 0.0;
+    [[maybe_unused]] double b40 = 0.0, b41 = 0.0;
+
     if constexpr (Accumulate) {
-        gemm_synth_panel_add_impl<NB>(T_table, count, nh, C, out_base,
-                                      (NB > 1) ? (out_base + level_stride) : nullptr,
-                                      (NB > 2) ? (out_base + 2 * level_stride) : nullptr,
-                                      (NB > 3) ? (out_base + 3 * level_stride) : nullptr);
-    } else {
-        gemm_synth_panel_impl<NB>(T_table, count, nh, C, out_base,
-                                  (NB > 1) ? (out_base + level_stride) : nullptr,
-                                  (NB > 2) ? (out_base + 2 * level_stride) : nullptr,
-                                  (NB > 3) ? (out_base + 3 * level_stride) : nullptr);
+        a00 = o0_0[0];
+        a01 = o0_0[1];
+        b00 = o1_0[0];
+        b01 = o1_0[1];
+        if constexpr (NB > 1) {
+            a10 = o0_1[0];
+            a11 = o0_1[1];
+            b10 = o1_1[0];
+            b11 = o1_1[1];
+        }
+        if constexpr (NB > 2) {
+            a20 = o0_2[0];
+            a21 = o0_2[1];
+            b20 = o1_2[0];
+            b21 = o1_2[1];
+        }
+        if constexpr (NB > 3) {
+            a30 = o0_3[0];
+            a31 = o0_3[1];
+            b30 = o1_3[0];
+            b31 = o1_3[1];
+        }
+        if constexpr (NB > 4) {
+            a40 = o0_4[0];
+            a41 = o0_4[1];
+            b40 = o1_4[0];
+            b41 = o1_4[1];
+        }
+    }
+
+    const double* OPENLBM_RESTRICT Tp = T_strip;
+    const double* OPENLBM_RESTRICT Cp0 = C0;
+    const double* OPENLBM_RESTRICT Cp1 = C1;
+    for (int i = 0; i < count; ++i) {
+        const double p0 = Tp[0];
+        const double p1 = Tp[1];
+
+        const double c00 = Cp0[0];
+        const double c10 = Cp1[0];
+        a00 += c00 * p0;
+        a01 += c00 * p1;
+        b00 += c10 * p0;
+        b01 += c10 * p1;
+
+        if constexpr (NB > 1) {
+            const double c01 = Cp0[1];
+            const double c11 = Cp1[1];
+            a10 += c01 * p0;
+            a11 += c01 * p1;
+            b10 += c11 * p0;
+            b11 += c11 * p1;
+        }
+        if constexpr (NB > 2) {
+            const double c02 = Cp0[2];
+            const double c12 = Cp1[2];
+            a20 += c02 * p0;
+            a21 += c02 * p1;
+            b20 += c12 * p0;
+            b21 += c12 * p1;
+        }
+        if constexpr (NB > 3) {
+            const double c03 = Cp0[3];
+            const double c13 = Cp1[3];
+            a30 += c03 * p0;
+            a31 += c03 * p1;
+            b30 += c13 * p0;
+            b31 += c13 * p1;
+        }
+        if constexpr (NB > 4) {
+            const double c04 = Cp0[4];
+            const double c14 = Cp1[4];
+            a40 += c04 * p0;
+            a41 += c04 * p1;
+            b40 += c14 * p0;
+            b41 += c14 * p1;
+        }
+        Tp += nh;
+        Cp0 += NB;
+        Cp1 += NB;
+    }
+
+    o0_0[0] = a00;
+    o0_0[1] = a01;
+    o1_0[0] = b00;
+    o1_0[1] = b01;
+    if constexpr (NB > 1) {
+        o0_1[0] = a10;
+        o0_1[1] = a11;
+        o1_1[0] = b10;
+        o1_1[1] = b11;
+    }
+    if constexpr (NB > 2) {
+        o0_2[0] = a20;
+        o0_2[1] = a21;
+        o1_2[0] = b20;
+        o1_2[1] = b21;
+    }
+    if constexpr (NB > 3) {
+        o0_3[0] = a30;
+        o0_3[1] = a31;
+        o1_3[0] = b30;
+        o1_3[1] = b31;
+    }
+    if constexpr (NB > 4) {
+        o0_4[0] = a40;
+        o0_4[1] = a41;
+        o1_4[0] = b40;
+        o1_4[1] = b41;
+    }
+}
+
+#if defined(__AVX__)
+// 4-latitude strip x 2 output components x NB levels (<= 10 AVX YMM accumulators for NB <= 5).
+template <bool Accumulate, int NB>
+inline void gemm_synth_pair_strip4(const double* OPENLBM_RESTRICT T_strip, int count, int nh,
+                                   const double* OPENLBM_RESTRICT C0,
+                                   const double* OPENLBM_RESTRICT C1, double* out0_base,
+                                   double* out1_base, int jh, std::size_t level_stride) noexcept {
+    double* OPENLBM_RESTRICT o0_0 = out0_base + jh;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_1 =
+        (NB > 1) ? (out0_base + level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_2 =
+        (NB > 2) ? (out0_base + 2 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_3 =
+        (NB > 3) ? (out0_base + 3 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_4 =
+        (NB > 4) ? (out0_base + 4 * level_stride + jh) : nullptr;
+
+    double* OPENLBM_RESTRICT o1_0 = out1_base + jh;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_1 =
+        (NB > 1) ? (out1_base + level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_2 =
+        (NB > 2) ? (out1_base + 2 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_3 =
+        (NB > 3) ? (out1_base + 3 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_4 =
+        (NB > 4) ? (out1_base + 4 * level_stride + jh) : nullptr;
+
+    double a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    [[maybe_unused]] double a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    [[maybe_unused]] double a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    [[maybe_unused]] double a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
+    [[maybe_unused]] double a40 = 0.0, a41 = 0.0, a42 = 0.0, a43 = 0.0;
+
+    double b00 = 0.0, b01 = 0.0, b02 = 0.0, b03 = 0.0;
+    [[maybe_unused]] double b10 = 0.0, b11 = 0.0, b12 = 0.0, b13 = 0.0;
+    [[maybe_unused]] double b20 = 0.0, b21 = 0.0, b22 = 0.0, b23 = 0.0;
+    [[maybe_unused]] double b30 = 0.0, b31 = 0.0, b32 = 0.0, b33 = 0.0;
+    [[maybe_unused]] double b40 = 0.0, b41 = 0.0, b42 = 0.0, b43 = 0.0;
+
+    if constexpr (Accumulate) {
+        a00 = o0_0[0];
+        a01 = o0_0[1];
+        a02 = o0_0[2];
+        a03 = o0_0[3];
+        b00 = o1_0[0];
+        b01 = o1_0[1];
+        b02 = o1_0[2];
+        b03 = o1_0[3];
+        if constexpr (NB > 1) {
+            a10 = o0_1[0];
+            a11 = o0_1[1];
+            a12 = o0_1[2];
+            a13 = o0_1[3];
+            b10 = o1_1[0];
+            b11 = o1_1[1];
+            b12 = o1_1[2];
+            b13 = o1_1[3];
+        }
+        if constexpr (NB > 2) {
+            a20 = o0_2[0];
+            a21 = o0_2[1];
+            a22 = o0_2[2];
+            a23 = o0_2[3];
+            b20 = o1_2[0];
+            b21 = o1_2[1];
+            b22 = o1_2[2];
+            b23 = o1_2[3];
+        }
+        if constexpr (NB > 3) {
+            a30 = o0_3[0];
+            a31 = o0_3[1];
+            a32 = o0_3[2];
+            a33 = o0_3[3];
+            b30 = o1_3[0];
+            b31 = o1_3[1];
+            b32 = o1_3[2];
+            b33 = o1_3[3];
+        }
+        if constexpr (NB > 4) {
+            a40 = o0_4[0];
+            a41 = o0_4[1];
+            a42 = o0_4[2];
+            a43 = o0_4[3];
+            b40 = o1_4[0];
+            b41 = o1_4[1];
+            b42 = o1_4[2];
+            b43 = o1_4[3];
+        }
+    }
+
+    const double* OPENLBM_RESTRICT Tp = T_strip;
+    const double* OPENLBM_RESTRICT Cp0 = C0;
+    const double* OPENLBM_RESTRICT Cp1 = C1;
+    for (int i = 0; i < count; ++i) {
+        const double p0 = Tp[0];
+        const double p1 = Tp[1];
+        const double p2 = Tp[2];
+        const double p3 = Tp[3];
+
+        const double c00 = Cp0[0];
+        const double c10 = Cp1[0];
+        a00 += c00 * p0;
+        a01 += c00 * p1;
+        a02 += c00 * p2;
+        a03 += c00 * p3;
+        b00 += c10 * p0;
+        b01 += c10 * p1;
+        b02 += c10 * p2;
+        b03 += c10 * p3;
+
+        if constexpr (NB > 1) {
+            const double c01 = Cp0[1];
+            const double c11 = Cp1[1];
+            a10 += c01 * p0;
+            a11 += c01 * p1;
+            a12 += c01 * p2;
+            a13 += c01 * p3;
+            b10 += c11 * p0;
+            b11 += c11 * p1;
+            b12 += c11 * p2;
+            b13 += c11 * p3;
+        }
+        if constexpr (NB > 2) {
+            const double c02 = Cp0[2];
+            const double c12 = Cp1[2];
+            a20 += c02 * p0;
+            a21 += c02 * p1;
+            a22 += c02 * p2;
+            a23 += c02 * p3;
+            b20 += c12 * p0;
+            b21 += c12 * p1;
+            b22 += c12 * p2;
+            b23 += c12 * p3;
+        }
+        if constexpr (NB > 3) {
+            const double c03 = Cp0[3];
+            const double c13 = Cp1[3];
+            a30 += c03 * p0;
+            a31 += c03 * p1;
+            a32 += c03 * p2;
+            a33 += c03 * p3;
+            b30 += c13 * p0;
+            b31 += c13 * p1;
+            b32 += c13 * p2;
+            b33 += c13 * p3;
+        }
+        if constexpr (NB > 4) {
+            const double c04 = Cp0[4];
+            const double c14 = Cp1[4];
+            a40 += c04 * p0;
+            a41 += c04 * p1;
+            a42 += c04 * p2;
+            a43 += c04 * p3;
+            b40 += c14 * p0;
+            b41 += c14 * p1;
+            b42 += c14 * p2;
+            b43 += c14 * p3;
+        }
+        Tp += nh;
+        Cp0 += NB;
+        Cp1 += NB;
+    }
+
+    o0_0[0] = a00;
+    o0_0[1] = a01;
+    o0_0[2] = a02;
+    o0_0[3] = a03;
+    o1_0[0] = b00;
+    o1_0[1] = b01;
+    o1_0[2] = b02;
+    o1_0[3] = b03;
+    if constexpr (NB > 1) {
+        o0_1[0] = a10;
+        o0_1[1] = a11;
+        o0_1[2] = a12;
+        o0_1[3] = a13;
+        o1_1[0] = b10;
+        o1_1[1] = b11;
+        o1_1[2] = b12;
+        o1_1[3] = b13;
+    }
+    if constexpr (NB > 2) {
+        o0_2[0] = a20;
+        o0_2[1] = a21;
+        o0_2[2] = a22;
+        o0_2[3] = a23;
+        o1_2[0] = b20;
+        o1_2[1] = b21;
+        o1_2[2] = b22;
+        o1_2[3] = b23;
+    }
+    if constexpr (NB > 3) {
+        o0_3[0] = a30;
+        o0_3[1] = a31;
+        o0_3[2] = a32;
+        o0_3[3] = a33;
+        o1_3[0] = b30;
+        o1_3[1] = b31;
+        o1_3[2] = b32;
+        o1_3[3] = b33;
+    }
+    if constexpr (NB > 4) {
+        o0_4[0] = a40;
+        o0_4[1] = a41;
+        o0_4[2] = a42;
+        o0_4[3] = a43;
+        o1_4[0] = b40;
+        o1_4[1] = b41;
+        o1_4[2] = b42;
+        o1_4[3] = b43;
+    }
+}
+#endif
+
+template <bool Accumulate, int NB>
+inline void gemm_synth_pair_strip1(const double* OPENLBM_RESTRICT T_strip, int count, int nh,
+                                   const double* OPENLBM_RESTRICT C0,
+                                   const double* OPENLBM_RESTRICT C1, double* out0_base,
+                                   double* out1_base, int jh, std::size_t level_stride) noexcept {
+    double* OPENLBM_RESTRICT o0_0 = out0_base + jh;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_1 =
+        (NB > 1) ? (out0_base + level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_2 =
+        (NB > 2) ? (out0_base + 2 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_3 =
+        (NB > 3) ? (out0_base + 3 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o0_4 =
+        (NB > 4) ? (out0_base + 4 * level_stride + jh) : nullptr;
+
+    double* OPENLBM_RESTRICT o1_0 = out1_base + jh;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_1 =
+        (NB > 1) ? (out1_base + level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_2 =
+        (NB > 2) ? (out1_base + 2 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_3 =
+        (NB > 3) ? (out1_base + 3 * level_stride + jh) : nullptr;
+    [[maybe_unused]] double* OPENLBM_RESTRICT o1_4 =
+        (NB > 4) ? (out1_base + 4 * level_stride + jh) : nullptr;
+
+    double a0 = Accumulate ? o0_0[0] : 0.0;
+    [[maybe_unused]] double a1 = (Accumulate && NB > 1) ? o0_1[0] : 0.0;
+    [[maybe_unused]] double a2 = (Accumulate && NB > 2) ? o0_2[0] : 0.0;
+    [[maybe_unused]] double a3 = (Accumulate && NB > 3) ? o0_3[0] : 0.0;
+    [[maybe_unused]] double a4 = (Accumulate && NB > 4) ? o0_4[0] : 0.0;
+
+    double b0 = Accumulate ? o1_0[0] : 0.0;
+    [[maybe_unused]] double b1 = (Accumulate && NB > 1) ? o1_1[0] : 0.0;
+    [[maybe_unused]] double b2 = (Accumulate && NB > 2) ? o1_2[0] : 0.0;
+    [[maybe_unused]] double b3 = (Accumulate && NB > 3) ? o1_3[0] : 0.0;
+    [[maybe_unused]] double b4 = (Accumulate && NB > 4) ? o1_4[0] : 0.0;
+
+    const double* OPENLBM_RESTRICT Tp = T_strip;
+    const double* OPENLBM_RESTRICT Cp0 = C0;
+    const double* OPENLBM_RESTRICT Cp1 = C1;
+    for (int i = 0; i < count; ++i) {
+        const double p = Tp[0];
+        a0 += Cp0[0] * p;
+        b0 += Cp1[0] * p;
+        if constexpr (NB > 1) {
+            a1 += Cp0[1] * p;
+            b1 += Cp1[1] * p;
+        }
+        if constexpr (NB > 2) {
+            a2 += Cp0[2] * p;
+            b2 += Cp1[2] * p;
+        }
+        if constexpr (NB > 3) {
+            a3 += Cp0[3] * p;
+            b3 += Cp1[3] * p;
+        }
+        if constexpr (NB > 4) {
+            a4 += Cp0[4] * p;
+            b4 += Cp1[4] * p;
+        }
+        Tp += nh;
+        Cp0 += NB;
+        Cp1 += NB;
+    }
+
+    o0_0[0] = a0;
+    o1_0[0] = b0;
+    if constexpr (NB > 1) {
+        o0_1[0] = a1;
+        o1_1[0] = b1;
+    }
+    if constexpr (NB > 2) {
+        o0_2[0] = a2;
+        o1_2[0] = b2;
+    }
+    if constexpr (NB > 3) {
+        o0_3[0] = a3;
+        o1_3[0] = b3;
+    }
+    if constexpr (NB > 4) {
+        o0_4[0] = a4;
+        o1_4[0] = b4;
+    }
+}
+
+template <bool Accumulate, int NB>
+inline void gemm_synth_pair_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                                  const double* OPENLBM_RESTRICT C0,
+                                  const double* OPENLBM_RESTRICT C1, double* out0_base,
+                                  double* out1_base, std::size_t level_stride) noexcept {
+    int jh = 0;
+#if defined(__AVX__)
+    for (; jh + 4 <= nh; jh += 4) {
+        gemm_synth_pair_strip4<Accumulate, NB>(T_table + jh, count, nh, C0, C1, out0_base,
+                                               out1_base, jh, level_stride);
+    }
+#endif
+    for (; jh + 2 <= nh; jh += 2) {
+        gemm_synth_pair_strip2<Accumulate, NB>(T_table + jh, count, nh, C0, C1, out0_base,
+                                               out1_base, jh, level_stride);
+    }
+    for (; jh < nh; ++jh) {
+        gemm_synth_pair_strip1<Accumulate, NB>(T_table + jh, count, nh, C0, C1, out0_base,
+                                               out1_base, jh, level_stride);
+    }
+}
+
+template <bool Accumulate, int NB>
+inline void
+gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                      const double* OPENLBM_RESTRICT C0, const double* OPENLBM_RESTRICT C1,
+                      const double* OPENLBM_RESTRICT C2, const double* OPENLBM_RESTRICT C3,
+                      double* out0_base, double* out1_base, double* out2_base, double* out3_base,
+                      std::size_t level_stride) noexcept {
+    // Tile latitude strips to match native SIMD register width (4 doubles on AVX, 2 on SSE2/NEON)
+    // so active SIMD accumulators stay <= 12 registers and never spill to the stack.
+    int jh = 0;
+#if defined(__AVX__)
+    for (; jh + 4 <= nh; jh += 4) {
+        gemm_synth_pair_strip4<Accumulate, NB>(T_table + jh, count, nh, C0, C1, out0_base,
+                                               out1_base, jh, level_stride);
+        gemm_synth_pair_strip4<Accumulate, NB>(T_table + jh, count, nh, C2, C3, out2_base,
+                                               out3_base, jh, level_stride);
+    }
+#endif
+    for (; jh + 2 <= nh; jh += 2) {
+        gemm_synth_pair_strip2<Accumulate, NB>(T_table + jh, count, nh, C0, C1, out0_base,
+                                               out1_base, jh, level_stride);
+        gemm_synth_pair_strip2<Accumulate, NB>(T_table + jh, count, nh, C2, C3, out2_base,
+                                               out3_base, jh, level_stride);
+    }
+    for (; jh < nh; ++jh) {
+        gemm_synth_pair_strip1<Accumulate, NB>(T_table + jh, count, nh, C0, C1, out0_base,
+                                               out1_base, jh, level_stride);
+        gemm_synth_pair_strip1<Accumulate, NB>(T_table + jh, count, nh, C2, C3, out2_base,
+                                               out3_base, jh, level_stride);
     }
 }
 
@@ -270,6 +703,7 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
                                  [[maybe_unused]] const double* OPENLBM_RESTRICT in1,
                                  [[maybe_unused]] const double* OPENLBM_RESTRICT in2,
                                  [[maybe_unused]] const double* OPENLBM_RESTRICT in3,
+                                 [[maybe_unused]] const double* OPENLBM_RESTRICT in4,
                                  double* OPENLBM_RESTRICT out) noexcept {
     int i = 0;
     for (; i + 2 <= count; i += 2) {
@@ -279,6 +713,7 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
         [[maybe_unused]] double a01 = 0.0, a11 = 0.0;
         [[maybe_unused]] double a02 = 0.0, a12 = 0.0;
         [[maybe_unused]] double a03 = 0.0, a13 = 0.0;
+        [[maybe_unused]] double a04 = 0.0, a14 = 0.0;
         for (int jh = 0; jh < nh; ++jh) {
             const double t0 = T0[jh];
             const double t1 = T1[jh];
@@ -300,6 +735,11 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
                 a03 += t0 * x3;
                 a13 += t1 * x3;
             }
+            if constexpr (NB > 4) {
+                const double x4 = in4[jh];
+                a04 += t0 * x4;
+                a14 += t1 * x4;
+            }
         }
         double* dst0 = out + static_cast<std::size_t>(i) * NB;
         double* dst1 = dst0 + NB;
@@ -318,6 +758,10 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
                 dst0[3] += alpha * a03;
                 dst1[3] += alpha * a13;
             }
+            if constexpr (NB > 4) {
+                dst0[4] += alpha * a04;
+                dst1[4] += alpha * a14;
+            }
         } else {
             dst0[0] = alpha * a00;
             dst1[0] = alpha * a10;
@@ -333,6 +777,10 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
                 dst0[3] = alpha * a03;
                 dst1[3] = alpha * a13;
             }
+            if constexpr (NB > 4) {
+                dst0[4] = alpha * a04;
+                dst1[4] = alpha * a14;
+            }
         }
     }
     if (i < count) {
@@ -341,12 +789,14 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
         [[maybe_unused]] double a01 = 0.0;
         [[maybe_unused]] double a02 = 0.0;
         [[maybe_unused]] double a03 = 0.0;
+        [[maybe_unused]] double a04 = 0.0;
         for (int jh = 0; jh < nh; ++jh) {
             const double t0 = T0[jh];
             a00 += t0 * in0[jh];
             if constexpr (NB > 1) a01 += t0 * in1[jh];
             if constexpr (NB > 2) a02 += t0 * in2[jh];
             if constexpr (NB > 3) a03 += t0 * in3[jh];
+            if constexpr (NB > 4) a04 += t0 * in4[jh];
         }
         double* dst0 = out + static_cast<std::size_t>(i) * NB;
         if constexpr (Accumulate) {
@@ -354,11 +804,94 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
             if constexpr (NB > 1) dst0[1] += alpha * a01;
             if constexpr (NB > 2) dst0[2] += alpha * a02;
             if constexpr (NB > 3) dst0[3] += alpha * a03;
+            if constexpr (NB > 4) dst0[4] += alpha * a04;
         } else {
             dst0[0] = alpha * a00;
             if constexpr (NB > 1) dst0[1] = alpha * a01;
             if constexpr (NB > 2) dst0[2] = alpha * a02;
             if constexpr (NB > 3) dst0[3] = alpha * a03;
+            if constexpr (NB > 4) dst0[4] = alpha * a04;
+        }
+    }
+}
+
+template <bool Accumulate, int NB>
+inline void gemm_anal_pair_row(const double* OPENLBM_RESTRICT T0, int nh, double alphaR,
+                               double alphaI, const double* OPENLBM_RESTRICT r0,
+                               [[maybe_unused]] const double* OPENLBM_RESTRICT r1,
+                               [[maybe_unused]] const double* OPENLBM_RESTRICT r2,
+                               [[maybe_unused]] const double* OPENLBM_RESTRICT r3,
+                               [[maybe_unused]] const double* OPENLBM_RESTRICT r4,
+                               const double* OPENLBM_RESTRICT i0,
+                               [[maybe_unused]] const double* OPENLBM_RESTRICT i1,
+                               [[maybe_unused]] const double* OPENLBM_RESTRICT i2,
+                               [[maybe_unused]] const double* OPENLBM_RESTRICT i3,
+                               [[maybe_unused]] const double* OPENLBM_RESTRICT i4,
+                               double* OPENLBM_RESTRICT dstR,
+                               double* OPENLBM_RESTRICT dstI) noexcept {
+    double ar0 = 0.0, ai0 = 0.0;
+    [[maybe_unused]] double ar1 = 0.0, ai1 = 0.0;
+    [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0;
+    [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0;
+    [[maybe_unused]] double ar4 = 0.0, ai4 = 0.0;
+    for (int jh = 0; jh < nh; ++jh) {
+        const double t = T0[jh];
+        ar0 += t * r0[jh];
+        ai0 += t * i0[jh];
+        if constexpr (NB > 1) {
+            ar1 += t * r1[jh];
+            ai1 += t * i1[jh];
+        }
+        if constexpr (NB > 2) {
+            ar2 += t * r2[jh];
+            ai2 += t * i2[jh];
+        }
+        if constexpr (NB > 3) {
+            ar3 += t * r3[jh];
+            ai3 += t * i3[jh];
+        }
+        if constexpr (NB > 4) {
+            ar4 += t * r4[jh];
+            ai4 += t * i4[jh];
+        }
+    }
+    if constexpr (Accumulate) {
+        dstR[0] += alphaR * ar0;
+        dstI[0] += alphaI * ai0;
+        if constexpr (NB > 1) {
+            dstR[1] += alphaR * ar1;
+            dstI[1] += alphaI * ai1;
+        }
+        if constexpr (NB > 2) {
+            dstR[2] += alphaR * ar2;
+            dstI[2] += alphaI * ai2;
+        }
+        if constexpr (NB > 3) {
+            dstR[3] += alphaR * ar3;
+            dstI[3] += alphaI * ai3;
+        }
+        if constexpr (NB > 4) {
+            dstR[4] += alphaR * ar4;
+            dstI[4] += alphaI * ai4;
+        }
+    } else {
+        dstR[0] = alphaR * ar0;
+        dstI[0] = alphaI * ai0;
+        if constexpr (NB > 1) {
+            dstR[1] = alphaR * ar1;
+            dstI[1] = alphaI * ai1;
+        }
+        if constexpr (NB > 2) {
+            dstR[2] = alphaR * ar2;
+            dstI[2] = alphaI * ai2;
+        }
+        if constexpr (NB > 3) {
+            dstR[3] = alphaR * ar3;
+            dstI[3] = alphaI * ai3;
+        }
+        if constexpr (NB > 4) {
+            dstR[4] = alphaR * ar4;
+            dstI[4] = alphaI * ai4;
         }
     }
 }
@@ -369,8 +902,7 @@ inline void gemm_anal_pair_panel(const double* OPENLBM_RESTRICT T_table, int cou
                                  const double* inI_base, std::size_t level_stride,
                                  double* OPENLBM_RESTRICT outR,
                                  double* OPENLBM_RESTRICT outI) noexcept {
-    // 1 mode row x 2 components (Re, Im) x NB levels = 2*NB accumulators (max 8 for NB=4).
-    // Sweeps T_table once for both real and imaginary components across all NB levels.
+    // 1 mode row x 2 components x NB levels = 2*NB accumulators (max 10 for NB=5).
     const double* OPENLBM_RESTRICT r0 = inR_base;
     [[maybe_unused]] const double* OPENLBM_RESTRICT r1 =
         (NB > 1) ? (inR_base + level_stride) : nullptr;
@@ -378,6 +910,8 @@ inline void gemm_anal_pair_panel(const double* OPENLBM_RESTRICT T_table, int cou
         (NB > 2) ? (inR_base + 2 * level_stride) : nullptr;
     [[maybe_unused]] const double* OPENLBM_RESTRICT r3 =
         (NB > 3) ? (inR_base + 3 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT r4 =
+        (NB > 4) ? (inR_base + 4 * level_stride) : nullptr;
     const double* OPENLBM_RESTRICT i0 = inI_base;
     [[maybe_unused]] const double* OPENLBM_RESTRICT i1 =
         (NB > 1) ? (inI_base + level_stride) : nullptr;
@@ -385,62 +919,137 @@ inline void gemm_anal_pair_panel(const double* OPENLBM_RESTRICT T_table, int cou
         (NB > 2) ? (inI_base + 2 * level_stride) : nullptr;
     [[maybe_unused]] const double* OPENLBM_RESTRICT i3 =
         (NB > 3) ? (inI_base + 3 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT i4 =
+        (NB > 4) ? (inI_base + 4 * level_stride) : nullptr;
 
     for (int i = 0; i < count; ++i) {
         const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
-        double ar0 = 0.0, ai0 = 0.0;
-        [[maybe_unused]] double ar1 = 0.0, ai1 = 0.0;
-        [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0;
-        [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0;
-        for (int jh = 0; jh < nh; ++jh) {
-            const double t = T0[jh];
-            ar0 += t * r0[jh];
-            ai0 += t * i0[jh];
-            if constexpr (NB > 1) {
-                ar1 += t * r1[jh];
-                ai1 += t * i1[jh];
+        gemm_anal_pair_row<Accumulate, NB>(T0, nh, alphaR, alphaI, r0, r1, r2, r3, r4, i0, i1, i2,
+                                           i3, i4, outR + static_cast<std::size_t>(i) * NB,
+                                           outI + static_cast<std::size_t>(i) * NB);
+    }
+}
+
+template <bool Accumulate, int NB>
+inline void gemm_anal_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                                 double alpha0, double alpha1, double alpha2, double alpha3,
+                                 const double* in0_base, const double* in1_base,
+                                 const double* in2_base, const double* in3_base,
+                                 std::size_t level_stride, double* OPENLBM_RESTRICT out0,
+                                 double* OPENLBM_RESTRICT out1, double* OPENLBM_RESTRICT out2,
+                                 double* OPENLBM_RESTRICT out3) noexcept {
+    // Reuses each mode row T0[0..nh-1] across 4 outputs (curl_re, curl_im, div_re, div_im).
+    // For NB <= 3, all 4*NB <= 12 accumulators stay in registers in a single jh sweep.
+    // For NB >= 4, splits each L1-resident row T0 into two 2*NB <= 10 accumulator passes.
+    const double* OPENLBM_RESTRICT x0_0 = in0_base;
+    const double* OPENLBM_RESTRICT x1_0 = in1_base;
+    const double* OPENLBM_RESTRICT x2_0 = in2_base;
+    const double* OPENLBM_RESTRICT x3_0 = in3_base;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x0_1 =
+        (NB > 1) ? (in0_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x1_1 =
+        (NB > 1) ? (in1_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x2_1 =
+        (NB > 1) ? (in2_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x3_1 =
+        (NB > 1) ? (in3_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x0_2 =
+        (NB > 2) ? (in0_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x1_2 =
+        (NB > 2) ? (in1_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x2_2 =
+        (NB > 2) ? (in2_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x3_2 =
+        (NB > 2) ? (in3_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x0_3 =
+        (NB > 3) ? (in0_base + 3 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x1_3 =
+        (NB > 3) ? (in1_base + 3 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x2_3 =
+        (NB > 3) ? (in2_base + 3 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x3_3 =
+        (NB > 3) ? (in3_base + 3 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x0_4 =
+        (NB > 4) ? (in0_base + 4 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x1_4 =
+        (NB > 4) ? (in1_base + 4 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x2_4 =
+        (NB > 4) ? (in2_base + 4 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT x3_4 =
+        (NB > 4) ? (in3_base + 4 * level_stride) : nullptr;
+
+    for (int i = 0; i < count; ++i) {
+        const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
+        const std::size_t doff = static_cast<std::size_t>(i) * NB;
+        if constexpr (NB <= 3) {
+            double a0 = 0.0, b0 = 0.0, c0 = 0.0, d0 = 0.0;
+            [[maybe_unused]] double a1 = 0.0, b1 = 0.0, c1 = 0.0, d1 = 0.0;
+            [[maybe_unused]] double a2 = 0.0, b2 = 0.0, c2 = 0.0, d2 = 0.0;
+            for (int jh = 0; jh < nh; ++jh) {
+                const double t = T0[jh];
+                a0 += t * x0_0[jh];
+                b0 += t * x1_0[jh];
+                c0 += t * x2_0[jh];
+                d0 += t * x3_0[jh];
+                if constexpr (NB > 1) {
+                    a1 += t * x0_1[jh];
+                    b1 += t * x1_1[jh];
+                    c1 += t * x2_1[jh];
+                    d1 += t * x3_1[jh];
+                }
+                if constexpr (NB > 2) {
+                    a2 += t * x0_2[jh];
+                    b2 += t * x1_2[jh];
+                    c2 += t * x2_2[jh];
+                    d2 += t * x3_2[jh];
+                }
             }
-            if constexpr (NB > 2) {
-                ar2 += t * r2[jh];
-                ai2 += t * i2[jh];
-            }
-            if constexpr (NB > 3) {
-                ar3 += t * r3[jh];
-                ai3 += t * i3[jh];
-            }
-        }
-        double* dstR = outR + static_cast<std::size_t>(i) * NB;
-        double* dstI = outI + static_cast<std::size_t>(i) * NB;
-        if constexpr (Accumulate) {
-            dstR[0] += alphaR * ar0;
-            dstI[0] += alphaI * ai0;
-            if constexpr (NB > 1) {
-                dstR[1] += alphaR * ar1;
-                dstI[1] += alphaI * ai1;
-            }
-            if constexpr (NB > 2) {
-                dstR[2] += alphaR * ar2;
-                dstI[2] += alphaI * ai2;
-            }
-            if constexpr (NB > 3) {
-                dstR[3] += alphaR * ar3;
-                dstI[3] += alphaI * ai3;
+            double* dst0 = out0 + doff;
+            double* dst1 = out1 + doff;
+            double* dst2 = out2 + doff;
+            double* dst3 = out3 + doff;
+            if constexpr (Accumulate) {
+                dst0[0] += alpha0 * a0;
+                dst1[0] += alpha1 * b0;
+                dst2[0] += alpha2 * c0;
+                dst3[0] += alpha3 * d0;
+                if constexpr (NB > 1) {
+                    dst0[1] += alpha0 * a1;
+                    dst1[1] += alpha1 * b1;
+                    dst2[1] += alpha2 * c1;
+                    dst3[1] += alpha3 * d1;
+                }
+                if constexpr (NB > 2) {
+                    dst0[2] += alpha0 * a2;
+                    dst1[2] += alpha1 * b2;
+                    dst2[2] += alpha2 * c2;
+                    dst3[2] += alpha3 * d2;
+                }
+            } else {
+                dst0[0] = alpha0 * a0;
+                dst1[0] = alpha1 * b0;
+                dst2[0] = alpha2 * c0;
+                dst3[0] = alpha3 * d0;
+                if constexpr (NB > 1) {
+                    dst0[1] = alpha0 * a1;
+                    dst1[1] = alpha1 * b1;
+                    dst2[1] = alpha2 * c1;
+                    dst3[1] = alpha3 * d1;
+                }
+                if constexpr (NB > 2) {
+                    dst0[2] = alpha0 * a2;
+                    dst1[2] = alpha1 * b2;
+                    dst2[2] = alpha2 * c2;
+                    dst3[2] = alpha3 * d2;
+                }
             }
         } else {
-            dstR[0] = alphaR * ar0;
-            dstI[0] = alphaI * ai0;
-            if constexpr (NB > 1) {
-                dstR[1] = alphaR * ar1;
-                dstI[1] = alphaI * ai1;
-            }
-            if constexpr (NB > 2) {
-                dstR[2] = alphaR * ar2;
-                dstI[2] = alphaI * ai2;
-            }
-            if constexpr (NB > 3) {
-                dstR[3] = alphaR * ar3;
-                dstI[3] = alphaI * ai3;
-            }
+            gemm_anal_pair_row<Accumulate, NB>(T0, nh, alpha0, alpha1, x0_0, x0_1, x0_2, x0_3, x0_4,
+                                               x1_0, x1_1, x1_2, x1_3, x1_4, out0 + doff,
+                                               out1 + doff);
+            gemm_anal_pair_row<Accumulate, NB>(T0, nh, alpha2, alpha3, x2_0, x2_1, x2_2, x2_3, x2_4,
+                                               x3_0, x3_1, x3_2, x3_3, x3_4, out2 + doff,
+                                               out3 + doff);
         }
     }
 }
@@ -452,7 +1061,8 @@ inline void gemm_anal_panel(const double* OPENLBM_RESTRICT T_table, int count, i
     gemm_anal_panel_impl<Accumulate, NB>(T_table, count, nh, alpha, in_base,
                                          (NB > 1) ? (in_base + level_stride) : nullptr,
                                          (NB > 2) ? (in_base + 2 * level_stride) : nullptr,
-                                         (NB > 3) ? (in_base + 3 * level_stride) : nullptr, out);
+                                         (NB > 3) ? (in_base + 3 * level_stride) : nullptr,
+                                         (NB > 4) ? (in_base + 4 * level_stride) : nullptr, out);
 }
 
 template <bool DoCurl, bool DoDiv, int NB>
@@ -463,7 +1073,20 @@ inline void accumulate_curl_div_batch_zonal_parity(
     [[maybe_unused]] double* div_spec, double* OPENLBM_RESTRICT c_pack) noexcept {
     if (count <= 0) return;
     const double* H = H_table + static_cast<std::size_t>(offset) * nh;
-    if constexpr (DoCurl) {
+    if constexpr (DoCurl && DoDiv) {
+        double* curl_buf = c_pack;
+        double* div_buf = c_pack + static_cast<std::size_t>(count) * NB;
+        gemm_anal_pair_panel<false, NB>(H, count, nh, 1.0, -1.0, Ar_base, Br_base, level_stride,
+                                        curl_buf, div_buf);
+        for (int i = 0; i < count; ++i) {
+            const int n = 2 * i + parity;
+            for (int b = 0; b < NB; ++b) {
+                const std::size_t off = static_cast<std::size_t>(b) * nm + n;
+                curl_spec[off] = curl_buf[i * NB + b];
+                div_spec[off] = div_buf[i * NB + b];
+            }
+        }
+    } else if constexpr (DoCurl) {
         gemm_anal_panel<false, NB>(H, count, nh, 1.0, Ar_base, level_stride, c_pack);
         for (int i = 0; i < count; ++i) {
             const int n = 2 * i + parity;
@@ -471,8 +1094,7 @@ inline void accumulate_curl_div_batch_zonal_parity(
                 curl_spec[static_cast<std::size_t>(b) * nm + n] = c_pack[i * NB + b];
             }
         }
-    }
-    if constexpr (DoDiv) {
+    } else if constexpr (DoDiv) {
         gemm_anal_panel<false, NB>(H, count, nh, -1.0, Br_base, level_stride, c_pack);
         for (int i = 0; i < count; ++i) {
             const int n = 2 * i + parity;
@@ -504,16 +1126,27 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
     double* dr_buf = ci_buf + csz;
     double* di_buf = dr_buf + csz;
 
-    // Sweep P once per output field (re+im fused), then sweep H once per output field (re+im fused)
-    if constexpr (DoCurl) {
+    if constexpr (DoCurl && DoDiv) {
+        // Single fused sweep over P and single fused sweep over H for all 4 outputs
+        gemm_anal_quad_panel<false, NB>(P, count, nh, -md, md, -md, md, pBi, pBr, pAi, pAr,
+                                        level_stride, cr_buf, ci_buf, dr_buf, di_buf);
+        gemm_anal_quad_panel<true, NB>(H, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi, hBr, hBi,
+                                       level_stride, cr_buf, ci_buf, dr_buf, di_buf);
+        for (int i = 0; i < count; ++i) {
+            const int ridx = rbase + 2 * (2 * i + parity);
+            for (int b = 0; b < NB; ++b) {
+                const std::size_t boff = static_cast<std::size_t>(b) * nm + ridx;
+                double* cdst = curl_spec + boff;
+                double* ddst = div_spec + boff;
+                cdst[0] = cr_buf[i * NB + b];
+                cdst[1] = ci_buf[i * NB + b];
+                ddst[0] = dr_buf[i * NB + b];
+                ddst[1] = di_buf[i * NB + b];
+            }
+        }
+    } else if constexpr (DoCurl) {
         gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pBi, pBr, level_stride, cr_buf,
                                         ci_buf);
-    }
-    if constexpr (DoDiv) {
-        gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pAi, pAr, level_stride, dr_buf,
-                                        di_buf);
-    }
-    if constexpr (DoCurl) {
         gemm_anal_pair_panel<true, NB>(H, count, nh, 1.0, 1.0, hAr, hAi, level_stride, cr_buf,
                                        ci_buf);
         for (int i = 0; i < count; ++i) {
@@ -524,8 +1157,9 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
                 dst[1] = ci_buf[i * NB + b];
             }
         }
-    }
-    if constexpr (DoDiv) {
+    } else if constexpr (DoDiv) {
+        gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pAi, pAr, level_stride, dr_buf,
+                                        di_buf);
         gemm_anal_pair_panel<true, NB>(H, count, nh, -1.0, -1.0, hBr, hBi, level_stride, dr_buf,
                                        di_buf);
         for (int i = 0; i < count; ++i) {
@@ -539,8 +1173,11 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
     }
 }
 
-template <typename Fn> inline void dispatch_nb4(int nb, Fn&& fn) {
+template <typename Fn> inline void dispatch_nb5(int nb, Fn&& fn) {
     switch (nb) {
+    case 5:
+        fn.template operator()<5>();
+        break;
     case 4:
         fn.template operator()<4>();
         break;
@@ -1831,6 +2468,38 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
         g2s_2d_impl(grid_in, spec_out, sc);
         return;
     }
+    const double* const grid_fields[1] = {grid_in};
+    double* const spec_fields[1] = {spec_out};
+    g2s_multi_batch_impl(grid_fields, spec_fields, 1, nlev, grid_stride, sc);
+}
+
+void SpectralTransform::g2s_multi_batch(const double* const* grid_fields,
+                                        double* const* spec_fields, int nfields, int nlev,
+                                        std::size_t grid_stride) const {
+    if (nfields <= 0 || nlev <= 0 || !grid_fields || !spec_fields) return;
+    if (nfields == 1 && nlev == 1) {
+        g2s_2d(grid_fields[0], spec_fields[0]);
+        return;
+    }
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
+        g2s_multi_batch_impl(grid_fields, spec_fields, nfields, nlev, grid_stride, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1);
+    g2s_multi_batch_impl(grid_fields, spec_fields, nfields, nlev, grid_stride,
+                         lease.for_current_thread());
+}
+
+void SpectralTransform::g2s_multi_batch_impl(const double* const* grid_fields,
+                                             double* const* spec_fields, int nfields, int nlev,
+                                             std::size_t grid_stride,
+                                             ThreadScratch& sc) const noexcept {
+    if (nfields <= 0 || nlev <= 0 || !grid_fields || !spec_fields) return;
+    const std::size_t total = static_cast<std::size_t>(nfields) * static_cast<std::size_t>(nlev);
+    if (total == 1) {
+        g2s_2d_impl(grid_fields[0], spec_fields[0], sc);
+        return;
+    }
     const int N = nlon_;
     const int nh = nh_;
     const double inv_n = 1.0 / static_cast<double>(N);
@@ -1840,6 +2509,7 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
     const std::size_t level_stride =
         static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh) + 8;
+    const std::size_t nlev_sz = static_cast<std::size_t>(nlev);
 
     double* sA_re = sc.sA_re.data();
     double* sA_im = sc.sA_im.data();
@@ -1851,26 +2521,35 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
     double* aB_im = sc.aB_im.data();
     double* c_pack = sc.c_pack.data();
 
-    for (int k0 = 0; k0 < nlev; k0 += kScalarBatch) {
-        const int nb = std::min(kScalarBatch, nlev - k0);
+    for (std::size_t s0 = 0; s0 < total; s0 += static_cast<std::size_t>(kScalarBatch)) {
+        const int nb =
+            static_cast<int>(std::min(static_cast<std::size_t>(kScalarBatch), total - s0));
         const int nb0 = std::min(kVectorBatch, nb);
         const int nb1 = nb - nb0;
 
-        // Batched Stockham forward FFTs into cache-compact level-major padded panel buffers
-        for (int b = 0; b < nb0; ++b) {
-            const double* gk = grid_in + static_cast<std::size_t>(k0 + b) * gstride;
-            const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
-            fft_forward_grid(gk, w_half_nh_.data(), inv_n, sc, sA_re + boff, sA_im + boff,
-                             aA_re + boff, aA_im + boff);
-        }
-        for (int b = 0; b < nb1; ++b) {
-            const double* gk = grid_in + static_cast<std::size_t>(k0 + nb0 + b) * gstride;
-            const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
-            fft_forward_grid(gk, w_half_nh_.data(), inv_n, sc, sB_re + boff, sB_im + boff,
-                             aB_re + boff, aB_im + boff);
+        const double* slice_grid[kScalarBatch];
+        double* slice_spec[kScalarBatch];
+        for (int s = 0; s < nb; ++s) {
+            const std::size_t idx = s0 + static_cast<std::size_t>(s);
+            const std::size_t f = idx / nlev_sz;
+            const std::size_t k = idx % nlev_sz;
+            slice_grid[s] = grid_fields[f] + k * gstride;
+            slice_spec[s] = spec_fields[f] + k * nm;
         }
 
-        // Batched Legendre integration: 2x4 register-blocked GEMM per wavenumber m
+        // Batched Stockham forward FFTs into cache-compact level-major padded panel buffers
+        for (int b = 0; b < nb0; ++b) {
+            const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
+            fft_forward_grid(slice_grid[b], w_half_nh_.data(), inv_n, sc, sA_re + boff,
+                             sA_im + boff, aA_re + boff, aA_im + boff);
+        }
+        for (int b = 0; b < nb1; ++b) {
+            const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
+            fft_forward_grid(slice_grid[nb0 + b], w_half_nh_.data(), inv_n, sc, sB_re + boff,
+                             sB_im + boff, aB_re + boff, aB_im + boff);
+        }
+
+        // Batched Legendre integration per wavenumber m
         for (int m = 0; m <= T_; ++m) {
             const int eo = even_offset_[static_cast<std::size_t>(m)];
             const int oo = odd_offset_[static_cast<std::size_t>(m)];
@@ -1880,16 +2559,15 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
             const double* Pe = P_even_.data() + static_cast<std::size_t>(eo) * nh;
             const double* Po = P_odd_.data() + static_cast<std::size_t>(oo) * nh;
 
-            auto run_tile = [&](int tile_nb, double* spec_base, const double* sr_base,
+            auto run_tile = [&](int tile_nb, double* const* spec_ptrs, const double* sr_base,
                                 const double* si_base, const double* ar_base,
                                 const double* ai_base) {
-                dispatch_nb4(tile_nb, [&]<int NB>() {
+                dispatch_nb5(tile_nb, [&]<int NB>() {
                     if (m == 0) {
                         gemm_anal_panel<false, NB>(Pe, ne, nh, 1.0, sr_base, level_stride, c_pack);
                         for (int ie = 0; ie < ne; ++ie) {
                             for (int b = 0; b < NB; ++b) {
-                                spec_base[static_cast<std::size_t>(b) * nm + 2 * ie] =
-                                    c_pack[ie * NB + b];
+                                spec_ptrs[b][2 * ie] = c_pack[ie * NB + b];
                             }
                         }
                         if (no > 0) {
@@ -1897,8 +2575,7 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
                                                        c_pack);
                             for (int io = 0; io < no; ++io) {
                                 for (int b = 0; b < NB; ++b) {
-                                    spec_base[static_cast<std::size_t>(b) * nm + 2 * io + 1] =
-                                        c_pack[io * NB + b];
+                                    spec_ptrs[b][2 * io + 1] = c_pack[io * NB + b];
                                 }
                             }
                         }
@@ -1911,7 +2588,7 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
                         for (int ie = 0; ie < ne; ++ie) {
                             const int ridx = rbase + 2 * (2 * ie);
                             for (int b = 0; b < NB; ++b) {
-                                double* dst = spec_base + static_cast<std::size_t>(b) * nm + ridx;
+                                double* dst = spec_ptrs[b] + ridx;
                                 dst[0] = vr_buf[ie * NB + b];
                                 dst[1] = vi_buf[ie * NB + b];
                             }
@@ -1924,8 +2601,7 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
                             for (int io = 0; io < no; ++io) {
                                 const int ridx = rbase + 2 * (2 * io + 1);
                                 for (int b = 0; b < NB; ++b) {
-                                    double* dst =
-                                        spec_base + static_cast<std::size_t>(b) * nm + ridx;
+                                    double* dst = spec_ptrs[b] + ridx;
                                     dst[0] = or_buf[io * NB + b];
                                     dst[1] = oi_buf[io * NB + b];
                                 }
@@ -1935,11 +2611,10 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
                 });
             };
 
-            run_tile(nb0, spec_out + static_cast<std::size_t>(k0) * nm, sA_re + moff, sA_im + moff,
-                     aA_re + moff, aA_im + moff);
+            run_tile(nb0, slice_spec, sA_re + moff, sA_im + moff, aA_re + moff, aA_im + moff);
             if (nb1 > 0) {
-                run_tile(nb1, spec_out + static_cast<std::size_t>(k0 + nb0) * nm, sB_re + moff,
-                         sB_im + moff, aB_re + moff, aB_im + moff);
+                run_tile(nb1, slice_spec + nb0, sB_re + moff, sB_im + moff, aB_re + moff,
+                         aB_im + moff);
             }
         }
     }
@@ -1967,6 +2642,38 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
         s2g_2d_impl(spec_in, grid_out, sc);
         return;
     }
+    const double* const spec_fields[1] = {spec_in};
+    double* const grid_fields[1] = {grid_out};
+    s2g_multi_batch_impl(spec_fields, grid_fields, 1, nlev, grid_stride, sc);
+}
+
+void SpectralTransform::s2g_multi_batch(const double* const* spec_fields,
+                                        double* const* grid_fields, int nfields, int nlev,
+                                        std::size_t grid_stride) const {
+    if (nfields <= 0 || nlev <= 0 || !spec_fields || !grid_fields) return;
+    if (nfields == 1 && nlev == 1) {
+        s2g_2d(spec_fields[0], grid_fields[0]);
+        return;
+    }
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
+        s2g_multi_batch_impl(spec_fields, grid_fields, nfields, nlev, grid_stride, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1);
+    s2g_multi_batch_impl(spec_fields, grid_fields, nfields, nlev, grid_stride,
+                         lease.for_current_thread());
+}
+
+void SpectralTransform::s2g_multi_batch_impl(const double* const* spec_fields,
+                                             double* const* grid_fields, int nfields, int nlev,
+                                             std::size_t grid_stride,
+                                             ThreadScratch& sc) const noexcept {
+    if (nfields <= 0 || nlev <= 0 || !spec_fields || !grid_fields) return;
+    const std::size_t total = static_cast<std::size_t>(nfields) * static_cast<std::size_t>(nlev);
+    if (total == 1) {
+        s2g_2d_impl(spec_fields[0], grid_fields[0], sc);
+        return;
+    }
     const int nh = nh_;
     const std::size_t gstride =
         (grid_stride != 0) ? grid_stride
@@ -1974,6 +2681,7 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
     const std::size_t nm = static_cast<std::size_t>(grid_.nmodes);
     const std::size_t level_stride =
         static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh) + 8;
+    const std::size_t nlev_sz = static_cast<std::size_t>(nlev);
 
     double* sA_re = sc.sA_re.data();
     double* sA_im = sc.sA_im.data();
@@ -1985,12 +2693,23 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
     double* aB_im = sc.aB_im.data();
     double* c_pack = sc.c_pack.data();
 
-    for (int k0 = 0; k0 < nlev; k0 += kScalarBatch) {
-        const int nb = std::min(kScalarBatch, nlev - k0);
+    for (std::size_t s0 = 0; s0 < total; s0 += static_cast<std::size_t>(kScalarBatch)) {
+        const int nb =
+            static_cast<int>(std::min(static_cast<std::size_t>(kScalarBatch), total - s0));
         const int nb0 = std::min(kVectorBatch, nb);
         const int nb1 = nb - nb0;
 
-        // Batched Legendre synthesis: 4x4 register-blocked GEMM microkernel per wavenumber m
+        const double* slice_spec[kScalarBatch];
+        double* slice_grid[kScalarBatch];
+        for (int s = 0; s < nb; ++s) {
+            const std::size_t idx = s0 + static_cast<std::size_t>(s);
+            const std::size_t f = idx / nlev_sz;
+            const std::size_t k = idx % nlev_sz;
+            slice_spec[s] = spec_fields[f] + k * nm;
+            slice_grid[s] = grid_fields[f] + k * gstride;
+        }
+
+        // Batched Legendre synthesis per wavenumber m (Re+Im fused per table sweep)
         for (int m = 0; m <= T_; ++m) {
             const int eo = even_offset_[static_cast<std::size_t>(m)];
             const int oo = odd_offset_[static_cast<std::size_t>(m)];
@@ -2000,14 +2719,13 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
             const double* Pe = P_even_.data() + static_cast<std::size_t>(eo) * nh;
             const double* Po = P_odd_.data() + static_cast<std::size_t>(oo) * nh;
 
-            auto run_tile = [&](int tile_nb, const double* spec_base, double* sr_base,
+            auto run_tile = [&](int tile_nb, const double* const* spec_ptrs, double* sr_base,
                                 double* si_base, double* ar_base, double* ai_base) {
-                dispatch_nb4(tile_nb, [&]<int NB>() {
+                dispatch_nb5(tile_nb, [&]<int NB>() {
                     if (m == 0) {
                         for (int ie = 0; ie < ne; ++ie) {
                             for (int b = 0; b < NB; ++b) {
-                                c_pack[ie * NB + b] =
-                                    spec_base[static_cast<std::size_t>(b) * nm + 2 * ie];
+                                c_pack[ie * NB + b] = spec_ptrs[b][2 * ie];
                             }
                         }
                         gemm_synth_panel<false, NB>(Pe, ne, nh, c_pack, sr_base, level_stride);
@@ -2015,8 +2733,7 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
                         if (no > 0) {
                             for (int io = 0; io < no; ++io) {
                                 for (int b = 0; b < NB; ++b) {
-                                    c_pack[io * NB + b] =
-                                        spec_base[static_cast<std::size_t>(b) * nm + 2 * io + 1];
+                                    c_pack[io * NB + b] = spec_ptrs[b][2 * io + 1];
                                 }
                             }
                             gemm_synth_panel<false, NB>(Po, no, nh, c_pack, ar_base, level_stride);
@@ -2033,14 +2750,13 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
                         for (int ie = 0; ie < ne; ++ie) {
                             const int ridx = rbase + 2 * (2 * ie);
                             for (int b = 0; b < NB; ++b) {
-                                const double* src =
-                                    spec_base + static_cast<std::size_t>(b) * nm + ridx;
+                                const double* src = spec_ptrs[b] + ridx;
                                 cr_buf[ie * NB + b] = src[0];
                                 ci_buf[ie * NB + b] = src[1];
                             }
                         }
-                        gemm_synth_panel<false, NB>(Pe, ne, nh, cr_buf, sr_base, level_stride);
-                        gemm_synth_panel<false, NB>(Pe, ne, nh, ci_buf, si_base, level_stride);
+                        gemm_synth_pair_panel<false, NB>(Pe, ne, nh, cr_buf, ci_buf, sr_base,
+                                                         si_base, level_stride);
 
                         if (no > 0) {
                             double* or_buf = c_pack;
@@ -2048,14 +2764,13 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
                             for (int io = 0; io < no; ++io) {
                                 const int ridx = rbase + 2 * (2 * io + 1);
                                 for (int b = 0; b < NB; ++b) {
-                                    const double* src =
-                                        spec_base + static_cast<std::size_t>(b) * nm + ridx;
+                                    const double* src = spec_ptrs[b] + ridx;
                                     or_buf[io * NB + b] = src[0];
                                     oi_buf[io * NB + b] = src[1];
                                 }
                             }
-                            gemm_synth_panel<false, NB>(Po, no, nh, or_buf, ar_base, level_stride);
-                            gemm_synth_panel<false, NB>(Po, no, nh, oi_buf, ai_base, level_stride);
+                            gemm_synth_pair_panel<false, NB>(Po, no, nh, or_buf, oi_buf, ar_base,
+                                                             ai_base, level_stride);
                         } else {
                             for (int b = 0; b < NB; ++b) {
                                 const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
@@ -2067,26 +2782,23 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
                 });
             };
 
-            run_tile(nb0, spec_in + static_cast<std::size_t>(k0) * nm, sA_re + moff, sA_im + moff,
-                     aA_re + moff, aA_im + moff);
+            run_tile(nb0, slice_spec, sA_re + moff, sA_im + moff, aA_re + moff, aA_im + moff);
             if (nb1 > 0) {
-                run_tile(nb1, spec_in + static_cast<std::size_t>(k0 + nb0) * nm, sB_re + moff,
-                         sB_im + moff, aB_re + moff, aB_im + moff);
+                run_tile(nb1, slice_spec + nb0, sB_re + moff, sB_im + moff, aB_re + moff,
+                         aB_im + moff);
             }
         }
 
         // Batched Stockham inverse FFTs from cache-compact level-major padded panel buffers
         for (int b = 0; b < nb0; ++b) {
-            double* gk = grid_out + static_cast<std::size_t>(k0 + b) * gstride;
             const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
             fft_inverse_grid<false>(nullptr, sA_re + boff, sA_im + boff, aA_re + boff, aA_im + boff,
-                                    sc, gk);
+                                    sc, slice_grid[b]);
         }
         for (int b = 0; b < nb1; ++b) {
-            double* gk = grid_out + static_cast<std::size_t>(k0 + nb0 + b) * gstride;
             const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
             fft_inverse_grid<false>(nullptr, sB_re + boff, sB_im + boff, aB_re + boff, aB_im + boff,
-                                    sc, gk);
+                                    sc, slice_grid[nb0 + b]);
         }
     }
 }
@@ -2313,7 +3025,7 @@ void SpectralTransform::vordiv_to_uv_batch_impl(const double* vor_spec, const do
         const double* vor_base = vor_spec + static_cast<std::size_t>(k0) * nm;
         const double* div_base = div_spec + static_cast<std::size_t>(k0) * nm;
 
-        dispatch_nb4(nb, [&]<int NB>() {
+        dispatch_nb5(nb, [&]<int NB>() {
             for (int m = 0; m <= T_; ++m) {
                 const int eo = even_offset_[static_cast<std::size_t>(m)];
                 const int oo = odd_offset_[static_cast<std::size_t>(m)];
@@ -2342,8 +3054,8 @@ void SpectralTransform::vordiv_to_uv_batch_impl(const double* vor_spec, const do
                             c_chi[ie * NB + b] = ilap * div_base[idx];
                         }
                     }
-                    gemm_synth_panel<false, NB>(He, ne, nh, c_npsi, aur, level_stride);
-                    gemm_synth_panel<false, NB>(He, ne, nh, c_chi, avr, level_stride);
+                    gemm_synth_pair_panel<false, NB>(He, ne, nh, c_npsi, c_chi, aur, avr,
+                                                     level_stride);
 
                     if (no > 0) {
                         double* o_npsi = c_pack;
@@ -2357,8 +3069,8 @@ void SpectralTransform::vordiv_to_uv_batch_impl(const double* vor_spec, const do
                                 o_chi[io * NB + b] = ilap * div_base[idx];
                             }
                         }
-                        gemm_synth_panel<false, NB>(Ho, no, nh, o_npsi, sur, level_stride);
-                        gemm_synth_panel<false, NB>(Ho, no, nh, o_chi, svr, level_stride);
+                        gemm_synth_pair_panel<false, NB>(Ho, no, nh, o_npsi, o_chi, sur, svr,
+                                                         level_stride);
                     } else {
                         for (int b = 0; b < NB; ++b) {
                             const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
@@ -2405,14 +3117,10 @@ void SpectralTransform::vordiv_to_uv_batch_impl(const double* vor_spec, const do
                             e_chii[off] = ci;
                         }
                     }
-                    gemm_synth_panel<false, NB>(Pe, ne, nh, e_mchii, sur, level_stride);
-                    gemm_synth_panel<false, NB>(Pe, ne, nh, e_mchir, sui, level_stride);
-                    gemm_synth_panel<false, NB>(Pe, ne, nh, e_mpsii, svr, level_stride);
-                    gemm_synth_panel<false, NB>(Pe, ne, nh, e_mpsir, svi, level_stride);
-                    gemm_synth_panel<false, NB>(He, ne, nh, e_npsir, aur, level_stride);
-                    gemm_synth_panel<false, NB>(He, ne, nh, e_npsii, aui, level_stride);
-                    gemm_synth_panel<false, NB>(He, ne, nh, e_chir, avr, level_stride);
-                    gemm_synth_panel<false, NB>(He, ne, nh, e_chii, avi, level_stride);
+                    gemm_synth_quad_panel<false, NB>(Pe, ne, nh, e_mchii, e_mchir, e_mpsii, e_mpsir,
+                                                     sur, sui, svr, svi, level_stride);
+                    gemm_synth_quad_panel<false, NB>(He, ne, nh, e_npsir, e_npsii, e_chir, e_chii,
+                                                     aur, aui, avr, avi, level_stride);
 
                     // Odd modes: P -> accumulate into (aur, aui, avr, avi), H -> accumulate into
                     // (sur, sui, svr, svi)
@@ -2447,14 +3155,10 @@ void SpectralTransform::vordiv_to_uv_batch_impl(const double* vor_spec, const do
                                 o_chii[off] = ci;
                             }
                         }
-                        gemm_synth_panel<true, NB>(Po, no, nh, o_mchii, aur, level_stride);
-                        gemm_synth_panel<true, NB>(Po, no, nh, o_mchir, aui, level_stride);
-                        gemm_synth_panel<true, NB>(Po, no, nh, o_mpsii, avr, level_stride);
-                        gemm_synth_panel<true, NB>(Po, no, nh, o_mpsir, avi, level_stride);
-                        gemm_synth_panel<true, NB>(Ho, no, nh, o_npsir, sur, level_stride);
-                        gemm_synth_panel<true, NB>(Ho, no, nh, o_npsii, sui, level_stride);
-                        gemm_synth_panel<true, NB>(Ho, no, nh, o_chir, svr, level_stride);
-                        gemm_synth_panel<true, NB>(Ho, no, nh, o_chii, svi, level_stride);
+                        gemm_synth_quad_panel<true, NB>(Po, no, nh, o_mchii, o_mchir, o_mpsii,
+                                                        o_mpsir, aur, aui, avr, avi, level_stride);
+                        gemm_synth_quad_panel<true, NB>(Ho, no, nh, o_npsir, o_npsii, o_chir,
+                                                        o_chii, sur, sui, svr, svi, level_stride);
                     }
                 }
             }
@@ -2631,7 +3335,7 @@ void SpectralTransform::curl_div_batch_impl(const double* A_grid, const double* 
         double* div_base = div_spec ? (div_spec + static_cast<std::size_t>(k0) * nm) : nullptr;
 
         auto run_quadrature = [&]<bool DoCurl, bool DoDiv>() {
-            dispatch_nb4(nb, [&]<int NB>() {
+            dispatch_nb5(nb, [&]<int NB>() {
                 for (int m = 0; m <= T_; ++m) {
                     const int eo = even_offset_[static_cast<std::size_t>(m)];
                     const int oo = odd_offset_[static_cast<std::size_t>(m)];
