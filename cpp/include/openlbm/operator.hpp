@@ -34,10 +34,11 @@ public:
     OPENLBM_API LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
 
     /**
-     * Bind a basic state and precompute linear gravity-wave matrices.
-     * OPENLBM_SCHUR_CUTOFF is snapshotted at binding time, while Coriolis-coupled
-     * block-tridiagonal and zonal-mean spectral preconditioner tables are built
-     * lazily on the first apply_preconditioner() call.
+     * Bind a basic state and precompute linear gravity-wave matrices (and resting-state
+     * Coriolis block-tridiagonal preconditioner tables when bs.is_rest is true).
+     * For non-resting basic states, OPENLBM_SCHUR_CUTOFF is snapshotted at binding time
+     * and the zonal-mean / m=0 preconditioner tables are built lazily on the first
+     * apply_preconditioner() call.
      * The BasicState must remain alive while this operator is used.
      */
     OPENLBM_API void set_basic_state(const BasicState& bs);
@@ -211,8 +212,9 @@ private:
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner for every m of a
     // resting state and for m == 0 (n >= 1) of any other state, together with the optional
     // zonal-mean preconditioner for m >= 1 of non-resting basic states.
-    // Stored as an immutable shared_ptr snapshot guarded by precond_mutex_ and built lazily
-    // on the first apply_preconditioner() call so concurrent host calls serialize the first
+    // Stored as an immutable shared_ptr snapshot guarded by precond_mutex_. Populated
+    // eagerly for resting basic states and built lazily on the first apply_preconditioner()
+    // call for non-resting basic states so concurrent host calls serialize the first
     // build cleanly and share the published snapshot lock-free afterwards.
     // For each mode with dense index bidx = btd_idx[cidx] >= 0:
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)

@@ -451,12 +451,8 @@ int main() {
     LinearOperator op(grid, spec, cfg);
 
     // 1. Resting basic state: zero heap allocations across repeated apply_preconditioner calls
-    //    after initial lazy build warm-up
     op.set_basic_state(bs_rest);
-    const std::size_t rest_cold_bytes = op.memory_bytes();
-    op.apply_preconditioner(f, z);
     const std::size_t rest_bytes = op.memory_bytes();
-    CHECK(rest_bytes > rest_cold_bytes);
     g_alloc_count.store(0, std::memory_order_relaxed);
     g_track_allocs.store(true, std::memory_order_relaxed);
     for (int iter = 0; iter < 5; ++iter) {
@@ -490,12 +486,11 @@ int main() {
         bs_mem_rest.ps0 = grid_mem.p_ref;
         LinearOperator op_mem_rest(grid_mem, spec_mem, cfg_mem);
         op_mem_rest.set_basic_state(bs_mem_rest);
-        State f_mem(grid_mem), z_mem(grid_mem);
-        op_mem_rest.apply_preconditioner(f_mem, z_mem);
 
         BasicState bs_mem_zonal = make_basic_state(grid_mem, spec_mem, false);
         LinearOperator op_mem_zonal(grid_mem, spec_mem, cfg_mem);
         op_mem_zonal.set_basic_state(bs_mem_zonal);
+        State f_mem(grid_mem), z_mem(grid_mem);
         op_mem_zonal.apply_preconditioner(f_mem, z_mem);
 
         std::size_t mat_tot_m = 0;

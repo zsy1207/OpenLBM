@@ -1697,11 +1697,12 @@ def test_create_rest_state_init_failure_exposes_last_error() -> None:
 
         lib = get_lib().lib
         cfg = OpenLBMConfig()
-        # With lazy preconditioner construction, T=10, nlev=200 uses <2 MB at creation.
-        # Use T=255, nlev=20 (~146 MB for Grid + SpectralTransform + rest setup) with
-        # 30 MB RLIMIT_AS headroom so openlbm_create triggers std::bad_alloc and exposes
-        # the error through openlbm_last_error(nullptr).
-        lib.openlbm_default_config(ctypes.byref(cfg), 255, 20)
+        # For T=10, nlev=200 (nlat=16, nlon=32):
+        # Grid + SpectralTransform + BasicState + LinearOperator ctor use ~9 MB,
+        # while openlbm_set_basic_state_rest (gw_mat_ + Coriolis preconditioner) needs >50 MB.
+        # A 30 MB headroom passes construction up to openlbm_set_basic_state_rest and triggers
+        # std::bad_alloc inside initial rest-state setup.
+        lib.openlbm_default_config(ctypes.byref(cfg), 10, 200)
         cfg.num_threads = 1
 
         _apply_rlimit_as(30 * 1024 * 1024)

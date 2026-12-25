@@ -3496,7 +3496,10 @@ def test_basic_state_update_repacks_workspace() -> None:
         mem_rest = m_reused.memory_bytes
         _ = m_reused.apply_operator(x)
         m_reused.set_basic_state(**bs1)
+        mem_non_rest_cold = m_reused.memory_bytes
+        _ = m_reused.solve_steady_spec(x, max_iter=1)
         mem_non_rest = m_reused.memory_bytes
+        assert mem_non_rest > mem_non_rest_cold
         ngrid2d = len(m_reused.lat) * len(m_reused.lon)
         level_stride = ngrid2d + 8 if (ngrid2d * 8) % 4096 == 0 else ngrid2d
         # 9 scratch + 7 cached 3D basic-state buffers (one with K+1 half-levels)

@@ -811,6 +811,9 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
         reused.set_basic_state(u=u1)
         mem_non_rest = reused.memory_bytes
+        _ = reused.solve_steady_spec(x, max_iter=1)
+        mem_non_rest_warm = reused.memory_bytes
+        assert mem_non_rest_warm > mem_non_rest
         # Owned C API handle layout after releasing duplicate unpadded 3D BasicState buffers:
         # - BasicState retains only 4 2D buffers (ps, pi, dpi_dx, dpi_dy) = 4 * ngrid2d * 8.
         # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
@@ -818,7 +821,7 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         # Subtract retained BasicState 2D allocations so they cannot mask workspace accounting.
         bs_non_rest_bytes = 4 * ngrid2d * 8
         min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
-        assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
+        assert (mem_non_rest_warm - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
         out_bs1 = reused.apply_operator(x)
         # Switching back to resting state must release all 3D basic-state, cache, and scratch buffers.
