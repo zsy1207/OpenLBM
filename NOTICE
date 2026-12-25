@@ -1,10 +1,10 @@
 OpenLBM's own code is distributed under the project's MIT license.
 
-If a Windows wheel includes the unmodified Microsoft Visual C++ runtime
-redistributables msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll, and
-vcomp140.dll, those Microsoft components remain subject to the applicable
-Microsoft Software License Terms. The project's MIT license does not relicense
-them. See the distribution list for the selected Visual Studio version:
+Windows MSVC Python wheels link the Microsoft C/C++ runtime internally and
+include the original unmodified Microsoft OpenMP redistributable vcomp140.dll.
+These Microsoft components remain subject to the applicable Microsoft Software
+License Terms; OpenLBM's MIT license does not relicense them. See the distribution
+list for the selected Visual Studio version and its license terms:
 https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution
 https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
 https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
@@ -27,15 +27,13 @@ The release acceptance workflow verifies the exact source archive and signature
 and retains it separately; availability/redistribution obligations remain a
 release-owner responsibility.
 
-Windows runtime compatibility: Microsoft documents v14 binary compatibility
-with a complete Redistributable at least as new as the build tools. The latest
-complete supported official Redistributable is recommended when a system needs
-it. This is not a requirement to install an extra runtime for every wheel,
-nor a guarantee that updating the system replaces an older runtime already
-loaded by an existing Python process. Verified runtime smoke tests inspect
-actual bound Microsoft CRT files when a host process has already loaded
-trustworthy newer signed DLLs; any observed mixed versions are tested
-configurations, not a general guarantee that arbitrary mixed DLL versions
-are supported. Wheel-owned runtime DLLs remain original, unmodified bytes. See:
-https://learn.microsoft.com/en-us/cpp/porting/binary-compat-2015-2017
-https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+Windows wheel ABI: the private DLL exports only the opaque C ABI. No C++
+objects or allocation ownership cross its static-CRT boundary. The independent
+PE/runtime validation verifies the exact public C ABI exports, no dynamic CRT
+references in either wheel DLL, and exact original vcomp140.dll actual bindings.
+Standalone CMake development libraries retain their ordinary C++ API and dynamic
+CRT ABI. Other Python dependencies may load their own runtime libraries; this
+wheel's verification does not assert that the process contains no other CRT.
+Servicing a statically linked CRT requires rebuilding and redistributing the
+wheel; installing a newer system Redistributable alone cannot update this code.
+Microsoft component redistribution rights remain a release-owner responsibility.

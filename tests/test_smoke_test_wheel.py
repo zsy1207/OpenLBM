@@ -37,9 +37,6 @@ def _make_wheel(path: Path, entries: Sequence[str] | Mapping[str, str | bytes]) 
 
 def _windows_runtime_entries() -> dict[str, bytes]:
     return {
-        "openlbm.libs/msvcp140.dll": b"",
-        "openlbm.libs/vcruntime140.dll": b"",
-        "openlbm.libs/vcruntime140_1.dll": b"",
         "openlbm.libs/vcomp140.dll": b"",
     }
 
@@ -134,11 +131,22 @@ def test_check_wheel_contents_delvewheel_windows(
         {
             "openlbm/__init__.py": "# start delvewheel patch\n",
             "openlbm/openlbm.dll": b"",
-            "openlbm.libs/vcomp140.dll": b"",
         },
     )
     with pytest.raises(RuntimeError, match="exact unmodified Windows runtime DLL inventory"):
         mod.check_wheel_contents(missing_vcomp_wheel, check_delvewheel=True)
+
+    old_crt_wheel = _make_wheel(
+        tmp_path / "openlbm-0.1.0-py3-none-win_amd64_oldcrt.whl",
+        {
+            "openlbm/__init__.py": "# start delvewheel patch\n",
+            "openlbm/openlbm.dll": b"",
+            **_windows_runtime_entries(),
+            "openlbm.libs/msvcp140.dll": b"",
+        },
+    )
+    with pytest.raises(RuntimeError, match="exact unmodified Windows runtime DLL inventory"):
+        mod.check_wheel_contents(old_crt_wheel, check_delvewheel=True)
 
     missing_patch_wheel = _make_wheel(
         tmp_path / "openlbm-0.1.0-py3-none-win_amd64_nopatch.whl",

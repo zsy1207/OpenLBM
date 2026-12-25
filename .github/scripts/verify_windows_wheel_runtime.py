@@ -1,11 +1,9 @@
-"""Fail-closed verification of an exact repaired Windows wheel and its actual CRT/OpenMP IAT.
+"""Verify a Windows wheel's C-only DLL exports, static CRT, and exact OpenMP binding.
 
-Archive-only verification uses the build proof. Installed verification runs in
-an independent venv with no compiler or library path override. For each bound
-runtime import the actual loaded owner must match the exact wheel bytes or be
-an independently verified, Microsoft-signed compatible runtime loaded from the
-actual System32 or CPython app-local directory. Different, older, unsigned or
-untrusted runtime files are not presumed compatible.
+The MSVC Python wheel exports only the public opaque C ABI and has a private
+static CRT. Other dependencies may load their own CRTs; no dynamic CRT may be
+referenced by either of this wheel's two native DLLs. The original bundled
+Microsoft OpenMP DLL is independently reparsed and each actual IAT slot verified.
 """
 
 from __future__ import annotations
@@ -18,15 +16,14 @@ import hashlib
 import importlib
 import io
 import json
-import os
 import re
-import subprocess
 import sys
 import zipfile
 from pathlib import Path
 
 NATIVE = "openlbm/openlbm.dll"
-RUNTIMES = frozenset({"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll"})
+RUNTIMES = frozenset({"vcomp140.dll"})
+RUNTIME_MODE = "static-crt-c-abi-only"
 RUNTIME_MEMBERS = {name: f"openlbm.libs/{name}" for name in RUNTIMES}
 
 
@@ -64,10 +61,63 @@ def verify_record(z):
 
 
 def runtime_family(name: str) -> bool:
-    return (
-        re.fullmatch(r"(?:msvcp|vcruntime|vcomp|concrt)14[0-9][a-z0-9_]*\.dll", name.lower())
-        is not None
+    name = name.lower()
+    return bool(
+        re.fullmatch(
+            r"(?:msvcrt|msvcr[0-9a-z_]+|msvcp[0-9a-z_]+|vcruntime[0-9a-z_]+|vcomp[0-9a-z_]+|concrt[0-9a-z_]+|ucrtbase[d]?)\.dll",
+            name,
+        )
+        or re.fullmatch(r"(?:api|ext)-ms-win-crt-[a-z0-9_-]+\.dll", name)
     )
+
+
+def expected_c_exports():
+    header = Path(__file__).resolve().parents[2] / "cpp/include/openlbm/c_api.hpp"
+    names = re.findall(
+        r"\bOPENLBM_C_API\s+[^;()]+?\b(openlbm_[a-z0-9_]+)\s*\(", header.read_text(encoding="utf-8")
+    )
+    require(len(names) == 47 and len(set(names)) == 47, "review public C ABI inventory changes")
+    return sorted(names)
+
+
+def actual_c_exports(data):
+    import pefile
+
+    try:
+        image = pefile.PE(data=data)
+    except pefile.PEFormatError as exc:
+        raise RuntimeError("invalid PE member in Windows wheel") from exc
+    require(
+        image.FILE_HEADER.Machine == 0x8664 and image.OPTIONAL_HEADER.Magic == 0x20B,
+        "expected AMD64 PE32+ DLL exports",
+    )
+    directory = getattr(image, "DIRECTORY_ENTRY_EXPORT", None)
+    require(directory is not None, "missing public C ABI exports")
+    expected = expected_c_exports()
+    require(
+        directory.struct.NumberOfFunctions == directory.struct.NumberOfNames == len(expected),
+        "C ABI export directory must contain exactly the reviewed named functions",
+    )
+    names, ordinals = [], set()
+    for item in directory.symbols:
+        require(
+            item.name is not None and not item.forwarder, "ordinal-only or forwarded DLL export"
+        )
+        require(item.ordinal not in ordinals, "duplicate DLL export ordinal")
+        ordinals.add(item.ordinal)
+        section = image.get_section_by_rva(item.address)
+        require(
+            0 < item.address < image.OPTIONAL_HEADER.SizeOfImage
+            and section is not None
+            and section.Characteristics & 0x20000000,
+            "C ABI export must point to executable DLL code",
+        )
+        names.append(item.name.decode("ascii"))
+    require(
+        sorted(names) == expected,
+        "Windows wheel must export exactly the public C ABI (no C++ exports)",
+    )
+    return sorted(names)
 
 
 def parse_pe_evidence(data: bytes, *, native: bool, expected_name: str | None = None):
@@ -167,7 +217,9 @@ def parse_import_targets(data: bytes):
 def validate_archive(wheel: Path, proof_path: Path):
     proof = json.loads(proof_path.read_text(encoding="utf-8"))
     require(
-        proof.get("schema_version") == 1 and proof.get("raw_linker") == [14, 44],
+        proof.get("schema_version") == 2
+        and proof.get("runtime_mode") == RUNTIME_MODE
+        and proof.get("raw_linker") == [14, 44],
         "invalid stable MSVC repair proof",
     )
     require(re.fullmatch(r"14\.44\.\d+", str(proof.get("toolset"))), "unknown stable MSVC toolset")
@@ -196,7 +248,6 @@ def validate_archive(wheel: Path, proof_path: Path):
     )
     redist = proof.get("redist", {})
     require(set(redist) == RUNTIMES, "invalid runtime proof inventory")
-    versions = []
     for name, spec in redist.items():
         version = spec.get("version")
         require(
@@ -211,8 +262,6 @@ def validate_archive(wheel: Path, proof_path: Path):
             tuple(version) >= toolset_floor,
             f"{name} FileVersion older than selected toolset release",
         )
-        versions.append(tuple(version))
-    require(len(set(versions)) == 1, "mixed redist DLL versions")
     iat = proof.get("iat", {})
     expected_dlls = {NATIVE, *RUNTIME_MEMBERS.values()}
     require(set(iat) == expected_dlls, "invalid IAT image inventory")
@@ -235,6 +284,11 @@ def validate_archive(wheel: Path, proof_path: Path):
             )
             slots.update(rvas)
     require(set(iat[NATIVE]["imports"]) == RUNTIMES, "native runtime IAT proof is incomplete")
+    require(
+        not iat[RUNTIME_MEMBERS["vcomp140.dll"]]["imports"],
+        "OpenMP DLL unexpectedly imports dynamic CRT/OpenMP",
+    )
+    require(proof.get("exports") == expected_c_exports(), "invalid public C ABI export proof")
     with zipfile.ZipFile(wheel) as z:
         verify_record(z)
         notices = [
@@ -250,6 +304,10 @@ def validate_archive(wheel: Path, proof_path: Path):
         )
         native_data = z.read(NATIVE)
         require(proof.get("native_sha256") == sha(native_data), "native member SHA-256 mismatch")
+        require(
+            actual_c_exports(native_data) == proof["exports"],
+            "actual public C ABI export proof mismatch",
+        )
         actual_iat, linker = parse_pe_evidence(native_data, native=True)
         require(
             actual_iat == iat[NATIVE] and linker == proof["raw_linker"],
@@ -272,90 +330,50 @@ def validate_archive(wheel: Path, proof_path: Path):
     return proof
 
 
-def trusted_external_location(path: Path, system_directory: Path, python_directory: Path) -> bool:
-    # Do not accept arbitrary app-local/package/PATH directories, descendants,
-    # reparse points escaping the trusted locations, or a basename alone.
-    resolved = path.resolve()
-    return resolved.parent in {system_directory.resolve(), python_directory.resolve()}
+def verify_boundary_ownership(openlbm, np):
+    # Test opaque create/destroy and borrowed error text from independently
+    # created handles on two host threads, with Python-owned input/output arrays.
+    # The DLL must never free those buffers or require the host CRT allocator.
+    from concurrent.futures import ThreadPoolExecutor
 
+    def worker(seed):
+        for i in range(4):
+            with openlbm.DryLBM(truncation=3, nlev=2, num_threads=1) as model:
+                lib = model._lib
+                require(
+                    lib.openlbm_apply_operator(model._handle, None, None) != 0,
+                    "invalid C ABI input unexpectedly succeeded",
+                )
+                borrowed = lib.openlbm_last_error(model._handle)
+                require(
+                    bool(borrowed) and b"null pointer" in borrowed, "borrowed C ABI error missing"
+                )
+                copied = bytes(borrowed)
+                x = np.zeros(model.state_size, dtype=np.float64)
+                x[1] = (seed + i + 1) * 1e-6
+                before = x.copy()
+                y = np.full_like(x, np.nan)
+                pointer = ctypes.POINTER(ctypes.c_double)
+                rc = lib.openlbm_apply_operator(
+                    model._handle, x.ctypes.data_as(pointer), y.ctypes.data_as(pointer)
+                )
+                require(
+                    rc == 0 and np.array_equal(x, before) and np.isfinite(y).all(),
+                    "C ABI caller-owned buffer check failed",
+                )
+                require(not lib.openlbm_last_error(model._handle), "C ABI error did not clear")
+            require(
+                b"null pointer" in copied and np.array_equal(x, before) and np.isfinite(y).all(),
+                "caller buffers or copied error invalid after DLL handle destruction",
+            )
+        return 4
 
-def validate_external_evidence(
-    name, path, version, minimum, signature, system_directory, python_directory
-):
-    require(
-        name in RUNTIMES - {"vcomp140.dll"} and path.name.casefold() == name.casefold(),
-        f"external {name} is not allowed",
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        require(sum(pool.map(worker, (0, 1))) == 8, "independent C ABI handle lifecycle failed")
+    print(
+        "Verified 8 C ABI handle lifecycles with independent threads, "
+        "borrowed errors, and caller-owned arrays"
     )
-    require(
-        trusted_external_location(path, system_directory, python_directory),
-        f"external CRT in untrusted location: {path}",
-    )
-    require(
-        len(version) == 4
-        and all(type(x) is int and x >= 0 for x in version)
-        and version[0] == 14
-        and tuple(version) >= tuple(minimum),
-        f"external CRT older than selected toolset runtime: {path}: {version} < {minimum}",
-    )
-    subject = signature.get("subject") or ""
-    require(
-        signature.get("status") == "Valid"
-        and re.search(r"(?:^|,\s*)O=Microsoft Corporation(?:,|$)", subject, re.IGNORECASE),
-        f"untrusted Microsoft Authenticode signature: {path}: {signature.get('status')} {subject}",
-    )
-    require(
-        re.fullmatch(r"[0-9a-fA-F]{40}", str(signature.get("thumbprint"))),
-        f"missing trusted signer fingerprint: {path}",
-    )
-
-
-def check_bound_version(importer, importer_version, imported, owner_version, minimum):
-    # Every actual CRT must be at least the selected runtime for this OpenLBM
-    # build. Microsoft documents v14 binary compatibility, not an unrestricted
-    # guarantee for arbitrary DLL mixtures. Log a mixed-family binding only as
-    # this configuration's empirical evidence; the full runtime/I/O matrix is
-    # separately mandatory. Never downgrade the floor to match a process.
-    require(
-        owner_version[0] == 14 and tuple(owner_version) >= tuple(minimum),
-        f"bound CRT older than selected OpenLBM runtime: {imported} {owner_version} < {minimum}",
-    )
-    if tuple(owner_version[:2]) < tuple(importer_version[:2]):
-        print(
-            "Observed mixed-version CRT binding (empirical test only):",
-            importer,
-            importer_version,
-            "->",
-            imported,
-            owner_version,
-            flush=True,
-        )
-
-
-def microsoft_authenticode(path: Path, system_directory: Path):
-    # Use the actual Windows SystemDirectory returned by the OS, not PATH or a
-    # user-controlled SystemRoot. PowerShell Authenticode handles catalog signatures.
-    powershell = (system_directory / "WindowsPowerShell/v1.0/powershell.exe").resolve()
-    require(
-        powershell.is_file() and powershell.is_relative_to(system_directory),
-        "trusted Windows PowerShell not found",
-    )
-    command = (
-        "$s=Get-AuthenticodeSignature -LiteralPath $env:OPENLBM_AUTHENTICODE_PATH; "
-        "[pscustomobject]@{status=$s.Status.ToString(); "
-        "subject=$s.SignerCertificate.Subject; thumbprint=$s.SignerCertificate.Thumbprint; "
-        "issuer=$s.SignerCertificate.Issuer; signature_type=[string]$s.SignatureType} "
-        "| ConvertTo-Json -Compress"
-    )
-    env = {**os.environ, "OPENLBM_AUTHENTICODE_PATH": str(path)}
-    proc = subprocess.run(
-        [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=env,
-        timeout=45,
-    )
-    return json.loads(proc.stdout)
 
 
 def verify_installed(proof, *, openlbm_first=False):
@@ -407,17 +425,6 @@ def verify_installed(proof, *, openlbm_first=False):
     kernel.GetModuleFileNameW.restype = ctypes.c_uint32
     kernel.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     kernel.GetProcAddress.restype = ctypes.c_void_p
-    kernel.GetSystemDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
-    kernel.GetSystemDirectoryW.restype = ctypes.c_uint32
-    system_buffer = ctypes.create_unicode_buffer(32768)
-    n = kernel.GetSystemDirectoryW(system_buffer, len(system_buffer))
-    require(0 < n < len(system_buffer), "GetSystemDirectoryW failed")
-    system_directory = Path(system_buffer.value).resolve()
-    python_directory = Path(sys.base_prefix).resolve()
-    require(
-        Path(sys._base_executable).resolve().parent == python_directory,
-        "cannot establish actual CPython app-local directory",
-    )
 
     def module_path(handle):
         buf = ctypes.create_unicode_buffer(32768)
@@ -441,52 +448,6 @@ def verify_installed(proof, *, openlbm_first=False):
             else ctypes.c_void_p(symbol)
         )
         return kernel.GetProcAddress(owner, arg)
-
-    def actual_runtime_data(name, owner, path):
-        data = path.read_bytes()
-        digest = sha(data)
-        metadata, version = parse_pe_evidence(data, native=False, expected_name=name)
-        minimum = proof["redist"][name]["version"]
-        wheel_owned = path == expected_runtime[name]
-        evidence = {
-            "name": name,
-            "path": str(path),
-            "version": version,
-            "sha256": digest,
-            "wheel_owned": wheel_owned,
-        }
-        print("Actual bound runtime evidence:", json.dumps(evidence), flush=True)
-        if wheel_owned:
-            require(
-                digest == proof["redist"][name]["sha256"]
-                and version == minimum
-                and metadata == proof["iat"][RUNTIME_MEMBERS[name]],
-                f"wheel-owned runtime does not match exact official proof: {path}",
-            )
-        else:
-            require(
-                name != "vcomp140.dll"
-                and trusted_external_location(path, system_directory, python_directory),
-                f"untrusted external runtime path: {path}",
-            )
-            signature = microsoft_authenticode(path, system_directory)
-            evidence["signature"] = signature
-            print("External CRT Microsoft signature evidence:", json.dumps(evidence), flush=True)
-            validate_external_evidence(
-                name, path, version, minimum, signature, system_directory, python_directory
-            )
-            require(
-                sha(path.read_bytes()) == digest,
-                f"external runtime bytes changed during verification: {path}",
-            )
-        return {
-            "handle": owner,
-            "path": path,
-            "sha256": digest,
-            "version": version,
-            "iat": metadata,
-            "targets": parse_import_targets(data),
-        }
 
     with (
         early_model
@@ -522,96 +483,66 @@ def verify_installed(proof, *, openlbm_first=False):
             eccodes.codes_get_api_version(),
             flush=True,
         )
-        actual = {}
-        pending = [
-            (
-                NATIVE,
-                model._core.lib._handle,
-                proof["raw_linker"],
-                proof["iat"][NATIVE],
-                parse_import_targets(native.read_bytes()),
-            )
-        ]
-        processed = set()
-        while pending:
-            member, handle, importer_version, metadata, targets = pending.pop()
-            if member in processed:
-                continue
-            processed.add(member)
-            require(
-                set(targets) == set(metadata["imports"]),
-                f"incomplete actual PE symbol groups: {member}",
-            )
-            for imported, rvas in metadata["imports"].items():
-                require(
-                    set(targets[imported]) == set(rvas),
-                    f"incomplete actual PE import symbol slots: {member} -> {imported}",
-                )
-                for rva in rvas:
-                    address = ctypes.c_void_p.from_address(handle + rva).value
-                    owner, path = bound_owner(address)
-                    name = path.name.lower()
-                    require(
-                        name == imported and name in RUNTIMES,
-                        f"unreviewed bound runtime owner/forwarder: {member} -> {imported}: {path}",
-                    )
-                    symbol = targets[imported][rva]
-                    require(
-                        export_address(owner, symbol) == address,
-                        f"incorrect actual runtime import binding: {member} "
-                        f"-> {imported} {symbol!r}",
-                    )
-                    if name in actual:
-                        require(
-                            actual[name]["handle"] == owner and actual[name]["path"] == path,
-                            f"multiple runtime modules loaded for {name}",
-                        )
-                    else:
-                        evidence = actual_runtime_data(name, owner, path)
-                        actual[name] = evidence
-                        pending.append(
-                            (
-                                RUNTIME_MEMBERS[name],
-                                owner,
-                                evidence["version"],
-                                evidence["iat"],
-                                evidence["targets"],
-                            )
-                        )
-                    check_bound_version(
-                        member,
-                        importer_version,
-                        imported,
-                        actual[name]["version"],
-                        proof["redist"][name]["version"],
-                    )
+        data = native.read_bytes()
+        require(actual_c_exports(data) == proof["exports"], "installed C ABI export mismatch")
+        metadata, linker = parse_pe_evidence(data, native=True)
         require(
-            set(actual) == RUNTIMES and processed == {NATIVE, *RUNTIME_MEMBERS.values()},
-            "incomplete actual direct/transitive runtime audit",
+            metadata == proof["iat"][NATIVE] and linker == proof["raw_linker"],
+            "installed native PE differs from exact proof",
+        )
+        name = "vcomp140.dll"
+        require(set(metadata["imports"]) == {name}, "native DLL runtime import inventory changed")
+        targets = parse_import_targets(data)
+        require(
+            set(targets) == {name} and set(targets[name]) == set(metadata["imports"][name]),
+            "incomplete actual native OpenMP IAT symbols",
+        )
+        owners = set()
+        for rva in metadata["imports"][name]:
+            address = ctypes.c_void_p.from_address(model._core.lib._handle + rva).value
+            owner, path = bound_owner(address)
+            require(
+                path == expected_runtime[name],
+                f"OpenMP runtime was not loaded from the exact wheel: {path}",
+            )
+            symbol = targets[name][rva]
+            require(
+                export_address(owner, symbol) == address,
+                f"incorrect actual OpenMP import binding: {symbol!r}",
+            )
+            owners.add(owner)
+        require(len(owners) == 1, "multiple actual OpenMP runtime modules")
+        runtime = expected_runtime[name]
+        runtime_data = runtime.read_bytes()
+        require(
+            sha(runtime_data) == proof["redist"][name]["sha256"],
+            "actual OpenMP runtime SHA-256 mismatch",
+        )
+        runtime_metadata, version = parse_pe_evidence(
+            runtime_data, native=False, expected_name=name
         )
         require(
-            actual["vcomp140.dll"]["path"] == expected_runtime["vcomp140.dll"],
-            "OpenMP runtime was not loaded from the exact wheel",
+            runtime_metadata == proof["iat"][RUNTIME_MEMBERS[name]]
+            and not runtime_metadata["imports"]
+            and version == proof["redist"][name]["version"],
+            "actual OpenMP runtime PE differs from exact proof",
         )
-        for name, evidence in sorted(actual.items()):
-            require(
-                sha(evidence["path"].read_bytes()) == evidence["sha256"],
-                f"actual runtime bytes changed during IAT audit: {name}",
-            )
-        crt_versions = {
-            name: record["version"] for name, record in actual.items() if name != "vcomp140.dll"
-        }
-        if len({tuple(version) for version in crt_versions.values()}) > 1:
-            print(
-                "Mixed CRT versions in this empirically tested process "
-                "(not a general vendor guarantee):",
-                crt_versions,
-                flush=True,
-            )
-    print(
-        "Windows exact or authenticated compatible runtime IAT and actual symbols verified on",
-        sys.version,
-    )
+        print(
+            "Actual OpenMP binding:",
+            json.dumps(
+                {
+                    "path": str(runtime),
+                    "version": version,
+                    "sha256": sha(runtime_data),
+                    "verified_iat_slots": len(targets[name]),
+                    "native_exports": len(proof["exports"]),
+                    "runtime_mode": RUNTIME_MODE,
+                }
+            ),
+            flush=True,
+        )
+    verify_boundary_ownership(openlbm, np)
+    print("Windows C ABI-only static CRT and exact original OpenMP IAT verified on", sys.version)
 
 
 def main():

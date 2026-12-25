@@ -143,6 +143,21 @@ target_link_libraries(openlbm
         OpenMP::OpenMP_CXX
 )
 
+# Python wheels ship the C ABI only on MSVC Windows. Static CRT ownership is
+# private to this DLL; standalone shared/static C++ targets keep their usual
+# /MD ABI. The wheel never returns allocation ownership across the C ABI.
+if(SKBUILD AND WIN32 AND MSVC)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _openlbm_build_type)
+    if(NOT CMAKE_CONFIGURATION_TYPES AND _openlbm_build_type STREQUAL "DEBUG")
+        message(FATAL_ERROR "Debug MSVC Python wheels are not redistributable")
+    endif()
+    target_compile_definitions(openlbm PRIVATE OPENLBM_WHEEL_C_ABI_ONLY)
+    set_target_properties(openlbm PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        WINDOWS_EXPORT_ALL_SYMBOLS OFF
+    )
+endif()
+
 if(NOT SKBUILD AND OPENLBM_BUILD_STATIC)
     add_library(openlbm_static STATIC ${_openlbm_sources})
     add_library(openlbm::openlbm_static ALIAS openlbm_static)
@@ -158,6 +173,14 @@ if(NOT SKBUILD AND OPENLBM_BUILD_STATIC)
 endif()
 
 if(SKBUILD)
+    if(WIN32 AND MSVC)
+        install(CODE [[
+            string(TOUPPER "${CMAKE_INSTALL_CONFIG_NAME}" _openlbm_install_type)
+            if(_openlbm_install_type STREQUAL "DEBUG")
+                message(FATAL_ERROR "Debug MSVC Python wheels are not redistributable")
+            endif()
+        ]])
+    endif()
     install(TARGETS openlbm
         LIBRARY DESTINATION openlbm
         RUNTIME DESTINATION openlbm

@@ -114,9 +114,6 @@ def check_wheel_filename(
 
 
 WINDOWS_RUNTIME_MEMBERS = {
-    "openlbm.libs/msvcp140.dll",
-    "openlbm.libs/vcruntime140.dll",
-    "openlbm.libs/vcruntime140_1.dll",
     "openlbm.libs/vcomp140.dll",
 }
 

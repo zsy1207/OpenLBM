@@ -18,7 +18,7 @@ from .core import (
 from .io import from_xarray, read_grib, read_netcdf, to_xarray, write_grib, write_netcdf
 from .model import DryLBM, SolveInfo
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "DryLBM",

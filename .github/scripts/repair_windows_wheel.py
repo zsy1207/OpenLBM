@@ -24,10 +24,9 @@ import zipfile
 from pathlib import Path
 
 import pefile
+from verify_windows_wheel_runtime import RUNTIME_MODE, actual_c_exports, parse_pe_evidence
 
-CRT = {"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
-OMP = {"vcomp140.dll"}
-ALLOWED = CRT | OMP
+ALLOWED = {"vcomp140.dll"}
 NATIVE = "openlbm/openlbm.dll"
 
 
@@ -66,10 +65,6 @@ def path_env(name):
     p = Path(value)
     require(p.is_absolute() and p.is_dir(), f"missing initialized VS {name}")
     return p.resolve()
-
-
-def imports(p):
-    return {d.dll.decode("ascii").lower() for d in p.DIRECTORY_ENTRY_IMPORT}
 
 
 def discover_redist(linker):
@@ -127,16 +122,12 @@ def discover_redist(linker):
     # installed 14.44 compiler+redist). Do not select a generic v14x alias.
     x64 = redist / "x64"
     families = [
-        p for p in x64.iterdir() if p.is_dir() and re.fullmatch(r"Microsoft\.VC\d+\.CRT", p.name)
+        p for p in x64.iterdir() if p.is_dir() and re.fullmatch(r"Microsoft\.VC\d+\.OpenMP", p.name)
     ]
-    require(len(families) == 1, "missing/ambiguous x64 release CRT family")
-    crt = families[0].resolve()
-    omp = (x64 / (crt.name.removesuffix(".CRT") + ".OpenMP")).resolve()
-    require(
-        crt.is_relative_to(redist) and omp.is_relative_to(redist) and omp.is_dir(),
-        "not a matching official release CRT/OpenMP directory",
-    )
-    sources = {n: ((crt if n in CRT else omp) / n).resolve() for n in ALLOWED}
+    require(len(families) == 1, "missing/ambiguous x64 release OpenMP family")
+    omp = families[0].resolve()
+    require(omp.is_relative_to(redist), "not a matching official release OpenMP directory")
+    sources = {n: (omp / n).resolve() for n in ALLOWED}
     info = {}
     for name, src in sources.items():
         require(src.is_file() and src.is_relative_to(redist), f"missing exact official {name}")
@@ -148,10 +139,9 @@ def discover_redist(linker):
             f"{name} actual FileVersion {v} is older than selected toolset release {toolset_floor}",
         )
         info[name] = {"path": str(src), "sha256": sha(b), "version": v}
-    require(len({d["version"] for d in info.values()}) == 1, "mixed redist DLL releases")
     print("Selected toolset/redist (not generic PATH):", tc, redist)
     print("Developer VCToolsRedistDir recorded as:", os.environ.get("VCToolsRedistDir"))
-    return crt, omp, sources, info, compilers
+    return omp, sources, info, compilers
 
 
 def inspect_record(z):
@@ -174,34 +164,6 @@ def inspect_record(z):
                 hashlib.sha256(data).digest()
             ).decode().rstrip("=")
             require(int(size) == len(data) and digest == expect, f"bad RECORD hash: {name}")
-
-
-def iat_metadata(data):
-    p = pe(data)
-    size = int(p.OPTIONAL_HEADER.SizeOfImage)
-    groups = {}
-    slots = set()
-    for desc in p.DIRECTORY_ENTRY_IMPORT:
-        name = desc.dll.decode("ascii").lower()
-        if name not in ALLOWED:
-            continue
-        require(name not in groups, f"duplicate PE import descriptor for {name}")
-        rvas = [int(i.address - p.OPTIONAL_HEADER.ImageBase) for i in desc.imports]
-        require(
-            rvas and all(0 <= rva <= size - 8 and rva % 8 == 0 for rva in rvas),
-            "invalid IAT slot RVA",
-        )
-        require(len(rvas) == len(set(rvas)) and not slots.intersection(rvas), "duplicate IAT slot")
-        slots.update(rvas)
-        groups[name] = rvas
-    require(
-        not any(
-            d.dll.decode("ascii").lower() in ALLOWED
-            for d in getattr(p, "DIRECTORY_ENTRY_DELAY_IMPORT", [])
-        ),
-        "review delayed CRT/OpenMP imports",
-    )
-    return {"size_of_image": size, "imports": groups}
 
 
 def repair(wheel, dest):
@@ -227,18 +189,27 @@ def repair(wheel, dest):
             linker == (14, 44),
             "Windows wheels require the explicitly selected stable MSVC 14.44 toolset",
         )
+        native_iat, actual_linker = parse_pe_evidence(native, native=True)
         require(
-            imports(p) & ALLOWED == ALLOWED,
-            "review changed native MSVC runtime imports before repair",
+            actual_linker == list(linker) and set(native_iat["imports"]) == ALLOWED,
+            "native Windows wheel must import only dynamic OpenMP, not a dynamic CRT",
         )
-    crt, omp, sources, info, compilers = discover_redist(linker)
+        exports = actual_c_exports(native)
+    omp, sources, info, compilers = discover_redist(linker)
+    omp_iat, omp_version = parse_pe_evidence(
+        sources["vcomp140.dll"].read_bytes(), native=False, expected_name="vcomp140.dll"
+    )
+    require(
+        not omp_iat["imports"] and tuple(omp_version) == info["vcomp140.dll"]["version"],
+        "official OpenMP DLL unexpectedly imports dynamic CRT/OpenMP",
+    )
     env = dict(os.environ)
     root = Path(os.environ["SystemRoot"])
     env["PATH"] = os.pathsep.join(map(str, (Path(sys.executable).parent, root / "System32", root)))
     env.pop("PYTHONPATH", None)
     env["PYTHONNOUSERSITE"] = "1"
     tool = [sys.executable, "-W", "error::UserWarning:delvewheel._dll_utils", "-m", "delvewheel"]
-    flags = ["--analyze-existing", "--add-path", os.pathsep.join(map(str, (crt, omp)))]
+    flags = ["--analyze-existing", "--add-path", str(omp)]
     dest.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="openlbm-redist-repair-") as cwd:
         show = subprocess.run(
@@ -294,11 +265,12 @@ def repair(wheel, dest):
             "# start delvewheel patch" in z.read("openlbm/__init__.py").decode("utf-8"),
             "missing DLL loader patch",
         )
-        iat = {NATIVE: iat_metadata(native)}
-        iat.update({member: iat_metadata(z.read(member)) for member in vendored.values()})
+        iat = {NATIVE: native_iat, vendored["vcomp140.dll"]: omp_iat}
     require(set(iat[NATIVE]["imports"]) == ALLOWED, "unaccounted native CRT/OpenMP import groups")
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "runtime_mode": RUNTIME_MODE,
+        "exports": exports,
         "toolset": os.environ["VCToolsVersion"],
         "raw_linker": linker,
         "compilers": compilers,

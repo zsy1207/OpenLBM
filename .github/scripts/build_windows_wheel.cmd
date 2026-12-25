@@ -16,6 +16,9 @@ if exist "%OPENLBM_WINDOWS_REPAIR_PROOF%" exit /b 1
 set "CMAKE_GENERATOR=Ninja"
 set "CC=cl"
 set "CXX=cl"
+rem Record actual /MT compile/link commands in hosted CI (CIBW stdout).
+set "SKBUILD_BUILD_VERBOSE=true"
+set "CIBW_BUILD_VERBOSITY=1"
 python -m pip install --only-binary=:all: cibuildwheel==2.23.3
 if errorlevel 1 exit /b 1
 python -m cibuildwheel --output-dir wheelhouse

@@ -650,8 +650,7 @@ jobs:
               f"Missing openlbm/openlbm.dll in staged {win_wheel}: {win_names}"
           )
           expected_windows_dlls = {
-              "openlbm/openlbm.dll", "openlbm.libs/msvcp140.dll",
-              "openlbm.libs/vcruntime140.dll", "openlbm.libs/vcruntime140_1.dll",
+              "openlbm/openlbm.dll",
               "openlbm.libs/vcomp140.dll",
           }
           assert {n for n in win_names if n.lower().endswith(".dll")} == expected_windows_dlls, (

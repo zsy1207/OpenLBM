@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "openlbm"
-version = "0.1.0"
+version = "0.2.0"
 description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF/GRIB2 I/O"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -89,7 +89,7 @@ manylinux-aarch64-image = "manylinux_2_28"
 repair-wheel-command = 'python .github/scripts/repair_manylinux_wheel.py --wheel "{wheel}" --dest-dir "{dest_dir}"'
 
 [tool.cibuildwheel.windows]
-# Use the exact selected stable toolset and unmodified authorized redistributables.
+# Use the selected stable toolset: static CRT, C ABI-only DLL, original OpenMP redistributable.
 # A raw ctypes DLL requires delvewheel --analyze-existing, but never mangle Microsoft DLL bytes.
 before-build = "pip install --only-binary=:all: delvewheel==1.13.4 pefile==2024.8.26"
 repair-wheel-command = 'python .github/scripts/repair_windows_wheel.py --wheel "{wheel}" --dest-dir "{dest_dir}"'

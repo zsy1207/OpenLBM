@@ -41,7 +41,7 @@ def _touch_with_mtime(path: Path, mtime_ns: int) -> Path:
     return path
 
 
-def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
+def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> None:
     export_text = EXPORT_HEADER.read_text(encoding="utf-8")
     assert "#ifndef OPENLBM_API" in export_text
     assert "OPENLBM_STATIC" in export_text
@@ -50,17 +50,23 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
     assert '__attribute__((visibility("default")))' in export_text
     assert "OPENLBM_EXPORTS" in export_text
     assert "OPENLBM_BUILD_DLL" in export_text
+    wheel_branch, separator, ordinary_branch = export_text.partition("#else\n#ifndef OPENLBM_API")
+    assert separator
+    assert "#if defined(OPENLBM_WHEEL_C_ABI_ONLY)" in wheel_branch
+    assert "#define OPENLBM_API\n" in wheel_branch
+    assert "#define OPENLBM_C_API __declspec(dllexport)" in wheel_branch
+    assert "#define OPENLBM_C_API OPENLBM_API" in ordinary_branch
     text = C_API_HEADER.read_text(encoding="utf-8")
     assert '#include "openlbm/export.hpp"' in text
 
     # Find all function declarations starting with a return type and openlbm_*
     all_decls = re.findall(
-        r"^[ \t]*(?:OPENLBM_API[ \t]+)?(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(",
+        r"^[ \t]*(?:OPENLBM_(?:C_)?API[ \t]+)?(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(",
         text,
         flags=re.MULTILINE,
     )
     annotated_decls = re.findall(
-        r"^[ \t]*OPENLBM_API[ \t]+(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(",
+        r"^[ \t]*OPENLBM_C_API[ \t]+(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(",
         text,
         flags=re.MULTILINE,
     )
@@ -68,6 +74,7 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
     assert len(all_decls) == 47, (
         f"Expected 47 C API declarations, found {len(all_decls)}: {all_decls}"
     )
+    assert len(set(all_decls)) == 47
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
