@@ -3733,7 +3733,9 @@ def test_unscaled_norm_converges_at_tolerance_near_rounding_level(seed: int) -> 
         f_spec[nk : nk + nk // 2] *= 1e-5
         f_spec[nk + nk // 2 :] *= 1e-7
         f_spec[nk + nk // 2] = 0.0  # no net mass source
-        for tol in (1e-13, 5e-14):
+        # 6e-14 stays just above the ~5.3e-14 float64 residual floor for seed=3
+        # while still forcing a true-residual restart and second GMRES cycle.
+        for tol in (1e-13, 6e-14):
             _, info = model.solve_steady_spec(
                 f_spec, tol=tol, max_iter=200, restart=30, residual_norm="unscaled"
             )
