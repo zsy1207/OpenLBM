@@ -2725,6 +2725,85 @@ def test_write_grib_portable_fallback_without_dir_fd(
     }
 
 
+def test_open_exclusive_temp_file_closes_fd_and_cleans_up_on_fdopen_base_exception(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If os.fdopen raises BaseException, raw fd is closed and staged artifacts are removed."""
+    import openlbm.io as io_mod
+
+    if not io_mod._supports_dir_fd_mkdir():
+        pytest.skip("dir_fd mkdir/open support required for os.fdopen path")
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    opened_file_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def _tracking_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if kwargs.get("dir_fd") is not None and (flags & os.O_CREAT):
+            opened_file_fds.append(fd)
+        return fd
+
+    def _tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    class _SimulatedBaseError(BaseException):
+        pass
+
+    def _failing_fdopen(_fd: int, *_args: Any, **_kwargs: Any) -> Any:
+        raise _SimulatedBaseError("simulated BaseException in fdopen")
+
+    monkeypatch.setattr("openlbm.io.os.open", _tracking_open)
+    monkeypatch.setattr("openlbm.io.os.supports_dir_fd", os.supports_dir_fd | {_tracking_open})
+    monkeypatch.setattr("openlbm.io.os.close", _tracking_close)
+    monkeypatch.setattr("openlbm.io.os.fdopen", _failing_fdopen)
+
+    out_path = tmp_io_dir / "fdopen_fail.grib2"
+    with pytest.raises(_SimulatedBaseError, match="simulated BaseException in fdopen"):
+        write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert len(opened_file_fds) == 1
+    assert opened_file_fds[0] in closed_fds
+    assert not out_path.exists()
+    assert list(tmp_io_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_atomic_staging_exhausted_retries_raises_file_exists_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool
+) -> None:
+    """Exhausting staging directory retries raises FileExistsError with the expected message."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    monkeypatch.setattr("openlbm.io._MAX_TEMP_ATTEMPTS", 2)
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "0123456789abcdef")
+
+    grib_collision = tmp_io_dir / ".openlbm-grib-0123456789abcdef.tmp"
+    grib_collision.mkdir()
+    nc_collision = tmp_io_dir / ".openlbm-nc-0123456789abcdef"
+    nc_collision.mkdir()
+
+    expected_msg = f"Could not create an exclusive temporary directory in {tmp_io_dir}"
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+    with pytest.raises(FileExistsError) as grib_exc:
+        write_grib(tmp_io_dir / "exhausted.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
+    assert str(grib_exc.value) == expected_msg
+
+    with pytest.raises(FileExistsError) as nc_exc:
+        write_netcdf(tmp_io_dir / "exhausted.nc", {"ps": np.zeros((4, 8), dtype=np.float64)})
+    assert str(nc_exc.value) == expected_msg
+
+    assert {p.name for p in tmp_io_dir.iterdir()} == {grib_collision.name, nc_collision.name}
+
+
 @pytest.mark.grib
 def test_grib2_unicode_path_roundtrip(tmp_io_dir: Path) -> None:
     """Verify write_grib and read_grib round-trip files in non-ASCII Unicode paths."""
