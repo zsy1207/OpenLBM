@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <iomanip>
 #include <iostream>
+#include <numbers>
 #include <stdexcept>
 #include <vector>
 
@@ -26,6 +28,81 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
+struct FieldDiffStats {
+    double max_abs = 0.0;
+    double max_ref = 0.0;
+    double rel = 0.0;
+    int worst_level = -1;
+};
+
+FieldDiffStats compute_strided_diff(const std::vector<double>& actual,
+                                    const std::vector<double>& ref, int nlev,
+                                    std::size_t active_len, std::size_t stride) {
+    FieldDiffStats s;
+    const std::size_t expected = static_cast<std::size_t>(nlev) * stride;
+    if (actual.size() != expected || ref.size() != expected) {
+        s.max_abs = 1e30;
+        s.rel = 1e30;
+        return s;
+    }
+    for (int k = 0; k < nlev; ++k) {
+        const std::size_t base = static_cast<std::size_t>(k) * stride;
+        for (std::size_t i = 0; i < active_len; ++i) {
+            const double r = std::abs(ref[base + i]);
+            if (r > s.max_ref) s.max_ref = r;
+            const double d = std::abs(actual[base + i] - ref[base + i]);
+            if (d > s.max_abs) {
+                s.max_abs = d;
+                s.worst_level = k;
+            }
+        }
+    }
+    const double scale = std::max(1.0, s.max_ref);
+    s.rel = s.max_abs / scale;
+    return s;
+}
+
+FieldDiffStats compute_relative_diff_scaled(const std::vector<double>& actual,
+                                            const std::vector<double>& ref, int nlev,
+                                            std::size_t active_len, std::size_t stride) {
+    FieldDiffStats s = compute_strided_diff(actual, ref, nlev, active_len, stride);
+    if (s.max_ref > 0.0) {
+        s.rel = s.max_abs / s.max_ref;
+    }
+    return s;
+}
+
+void check_padding_untouched(const std::vector<double>& buf, int nlev, std::size_t active_len,
+                             std::size_t stride, double sentinel, const char* label, int T,
+                             int field, int line) {
+    if (stride <= active_len) return;
+    for (int k = 0; k < nlev; ++k) {
+        const std::size_t base = static_cast<std::size_t>(k) * stride;
+        for (std::size_t i = active_len; i < stride; ++i) {
+            if (buf[base + i] != sentinel) {
+                std::cerr << "FAIL at line " << line << " [" << label << " T=" << T
+                          << " nlev=" << nlev << " field=" << field << " level=" << k
+                          << " pad_idx=" << i << "]: expected sentinel " << sentinel << ", got "
+                          << buf[base + i] << "\n";
+                ++g_failures;
+                return;
+            }
+        }
+    }
+}
+
+void check_rel_close(const FieldDiffStats& s, double rel_tol, const char* label, int T, int nlev,
+                     int nfields, int field, int line) {
+    if (!(s.rel < rel_tol)) {
+        std::cerr << "FAIL at line " << line << " [" << label << " T=" << T << " nlev=" << nlev
+                  << " nfields=" << nfields << " field=" << field
+                  << " worst_level=" << s.worst_level << "]: max_abs=" << std::scientific
+                  << std::setprecision(4) << s.max_abs << " max_ref=" << s.max_ref
+                  << " rel=" << s.rel << " >= tol=" << rel_tol << "\n";
+        ++g_failures;
+    }
+}
+
 double max_abs_diff(const std::vector<double>& a, const std::vector<double>& b) {
     if (a.size() != b.size()) return 1e30;
     double m = 0.0;
@@ -48,6 +125,7 @@ void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
         static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     const std::size_t gstride = n2d + extra_stride;
     const std::size_t passed_stride = (extra_stride == 0) ? 0 : gstride;
+    constexpr double kGridSentinel = -999.0;
 
     std::vector<std::vector<double>> spec_in(static_cast<std::size_t>(nfields));
     std::vector<std::vector<double>> grid_multi(static_cast<std::size_t>(nfields));
@@ -71,8 +149,8 @@ void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
                 spec_in[fu][static_cast<std::size_t>(k) * nm + i] = std::sin(arg);
             }
         }
-        grid_multi[fu].assign(static_cast<std::size_t>(nlev) * gstride, -999.0);
-        grid_ref[fu].assign(static_cast<std::size_t>(nlev) * gstride, -999.0);
+        grid_multi[fu].assign(static_cast<std::size_t>(nlev) * gstride, kGridSentinel);
+        grid_ref[fu].assign(static_cast<std::size_t>(nlev) * gstride, kGridSentinel);
         spec_multi[fu].assign(static_cast<std::size_t>(nlev) * nm, 0.0);
         spec_ref[fu].assign(static_cast<std::size_t>(nlev) * nm, 0.0);
 
@@ -94,13 +172,26 @@ void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
     // Multi-field batched synthesis
     spec.s2g_batch_multi(spec_in_ptrs.data(), grid_multi_ptrs.data(), nfields, nlev, passed_stride);
 
+    // Note: Synthesizing O(1) across all (T+1)^2 modes produces grid magnitudes up to ~417 at T42
+    // (1 ULP = 5.68e-14) and ~917 at T63 (1 ULP = 1.14e-13). Scale-normalized relative error
+    // (< 1e-14, ~45 * DBL_EPSILON) is 10x tighter than 1e-13 at unit scale while allowing
+    // 1-3 ULP compiler FMA-contraction differences across 2D and batched microkernels.
     for (int f = 0; f < nfields; ++f) {
         const auto fu = static_cast<std::size_t>(f);
-        CHECK(max_abs_diff(grid_multi[fu], grid_ref[fu]) < 1e-13);
-        // Verify single-field s2g_batch also matches
-        std::vector<double> grid_single(static_cast<std::size_t>(nlev) * gstride, -999.0);
+        check_padding_untouched(grid_multi[fu], nlev, n2d, gstride, kGridSentinel,
+                                "s2g_batch_multi_pad", T, f, __LINE__);
+        check_rel_close(compute_strided_diff(grid_multi[fu], grid_ref[fu], nlev, n2d, gstride),
+                        1e-14, "s2g_batch_multi_vs_2d", T, nlev, nfields, f, __LINE__);
+
+        // Verify single-field s2g_batch matches both 2D reference and multi-field output
+        std::vector<double> grid_single(static_cast<std::size_t>(nlev) * gstride, kGridSentinel);
         spec.s2g_batch(spec_in[fu].data(), grid_single.data(), nlev, passed_stride);
-        CHECK(max_abs_diff(grid_single, grid_ref[fu]) < 1e-13);
+        check_padding_untouched(grid_single, nlev, n2d, gstride, kGridSentinel, "s2g_batch_pad", T,
+                                f, __LINE__);
+        check_rel_close(compute_strided_diff(grid_single, grid_ref[fu], nlev, n2d, gstride), 1e-14,
+                        "s2g_batch_vs_2d", T, nlev, nfields, f, __LINE__);
+        check_rel_close(compute_strided_diff(grid_multi[fu], grid_single, nlev, n2d, gstride),
+                        1e-14, "s2g_batch_multi_vs_single", T, nlev, nfields, f, __LINE__);
     }
 
     // Reference: separate 2D analysis per (field, level)
@@ -117,13 +208,113 @@ void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
 
     for (int f = 0; f < nfields; ++f) {
         const auto fu = static_cast<std::size_t>(f);
-        CHECK(max_abs_diff(spec_multi[fu], spec_ref[fu]) < 1e-13);
-        // Round-trip accuracy against original spectral input
-        CHECK(max_abs_diff(spec_multi[fu], spec_in[fu]) < 1e-11);
-        // Verify single-field g2s_batch also matches
+        check_rel_close(compute_strided_diff(spec_multi[fu], spec_ref[fu], nlev, nm, nm), 1e-14,
+                        "g2s_batch_multi_vs_2d", T, nlev, nfields, f, __LINE__);
+        // Independent round-trip accuracy gate against original spectral input
+        check_rel_close(compute_strided_diff(spec_multi[fu], spec_in[fu], nlev, nm, nm), 1e-12,
+                        "g2s_batch_multi_roundtrip", T, nlev, nfields, f, __LINE__);
+        // Verify single-field g2s_batch also matches 2D reference and round-trip gate
         std::vector<double> spec_single(static_cast<std::size_t>(nlev) * nm, 0.0);
         spec.g2s_batch(grid_multi[fu].data(), spec_single.data(), nlev, passed_stride);
-        CHECK(max_abs_diff(spec_single, spec_ref[fu]) < 1e-13);
+        check_rel_close(compute_strided_diff(spec_single, spec_ref[fu], nlev, nm, nm), 1e-14,
+                        "g2s_batch_vs_2d", T, nlev, nfields, f, __LINE__);
+        check_rel_close(compute_strided_diff(spec_single, spec_in[fu], nlev, nm, nm), 1e-12,
+                        "g2s_batch_roundtrip", T, nlev, nfields, f, __LINE__);
+    }
+}
+
+void test_scalar_multi_field_analytical_harmonics(int T, int nlev, int nfields,
+                                                  std::size_t extra_stride) {
+    // Independent accuracy gate: compare s2g_batch_multi and g2s_batch_multi directly against
+    // closed-form spherical harmonics without relying on s2g_2d/g2s_2d as reference.
+    using namespace openlbm;
+    Config cfg = Config::make_default(T, nlev);
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    SpectralTransform spec(grid);
+
+    const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
+    const std::size_t nlat = static_cast<std::size_t>(grid.nlat);
+    const std::size_t nlon = static_cast<std::size_t>(grid.nlon);
+    const std::size_t n2d = nlat * nlon;
+    const std::size_t gstride = n2d + extra_stride;
+    const std::size_t passed_stride = (extra_stride == 0) ? 0 : gstride;
+    constexpr double kGridSentinel = -555.0;
+
+    const std::size_t m1_base = static_cast<std::size_t>(grid.m_real_offset[1]);
+    const double sqrt3 = std::sqrt(3.0);
+    const double sqrt5 = std::sqrt(5.0);
+    const double sqrt1p5 = std::sqrt(1.5);
+
+    std::vector<std::vector<double>> spec_exact(static_cast<std::size_t>(nfields));
+    std::vector<std::vector<double>> grid_exact(static_cast<std::size_t>(nfields));
+    std::vector<std::vector<double>> grid_out(static_cast<std::size_t>(nfields));
+    std::vector<std::vector<double>> spec_out(static_cast<std::size_t>(nfields));
+
+    std::vector<const double*> spec_exact_ptrs(static_cast<std::size_t>(nfields));
+    std::vector<double*> grid_out_ptrs(static_cast<std::size_t>(nfields));
+    std::vector<const double*> grid_exact_ptrs(static_cast<std::size_t>(nfields));
+    std::vector<double*> spec_out_ptrs(static_cast<std::size_t>(nfields));
+
+    for (int f = 0; f < nfields; ++f) {
+        const auto fu = static_cast<std::size_t>(f);
+        spec_exact[fu].assign(static_cast<std::size_t>(nlev) * nm, 0.0);
+        grid_exact[fu].assign(static_cast<std::size_t>(nlev) * gstride, kGridSentinel);
+        grid_out[fu].assign(static_cast<std::size_t>(nlev) * gstride, kGridSentinel);
+        spec_out[fu].assign(static_cast<std::size_t>(nlev) * nm, 0.0);
+
+        for (int k = 0; k < nlev; ++k) {
+            const double c00 = 1.25 + 0.3 * static_cast<double>(f) - 0.1 * static_cast<double>(k);
+            const double c10 = -0.8 + 0.2 * static_cast<double>(k) + 0.15 * static_cast<double>(f);
+            const double c20 = 0.65 - 0.12 * static_cast<double>(f) + 0.05 * static_cast<double>(k);
+            const double c11r = 0.45 + 0.1 * static_cast<double>(k) - 0.07 * static_cast<double>(f);
+            const double c11i =
+                -0.35 + 0.08 * static_cast<double>(f) + 0.04 * static_cast<double>(k);
+
+            double* sk = spec_exact[fu].data() + static_cast<std::size_t>(k) * nm;
+            sk[0] = c00;
+            sk[1] = c10;
+            sk[2] = c20;
+            sk[m1_base] = c11r;
+            sk[m1_base + 1] = c11i;
+
+            double* gk = grid_exact[fu].data() + static_cast<std::size_t>(k) * gstride;
+            for (std::size_t j = 0; j < nlat; ++j) {
+                const double mu = grid.mu[j];
+                const double cos_phi = grid.coslat[j];
+                const double p00 = 1.0;
+                const double p10 = sqrt3 * mu;
+                const double p20 = sqrt5 * 0.5 * (3.0 * mu * mu - 1.0);
+                const double p11 = sqrt1p5 * cos_phi;
+                const double zonal = c00 * p00 + c10 * p10 + c20 * p20;
+                for (std::size_t l = 0; l < nlon; ++l) {
+                    const double lon =
+                        2.0 * std::numbers::pi * static_cast<double>(l) / static_cast<double>(nlon);
+                    const double wave1 = 2.0 * p11 * (c11r * std::cos(lon) - c11i * std::sin(lon));
+                    gk[j * nlon + l] = zonal + wave1;
+                }
+            }
+        }
+
+        spec_exact_ptrs[fu] = spec_exact[fu].data();
+        grid_out_ptrs[fu] = grid_out[fu].data();
+        grid_exact_ptrs[fu] = grid_exact[fu].data();
+        spec_out_ptrs[fu] = spec_out[fu].data();
+    }
+
+    spec.s2g_batch_multi(spec_exact_ptrs.data(), grid_out_ptrs.data(), nfields, nlev,
+                         passed_stride);
+    spec.g2s_batch_multi(grid_exact_ptrs.data(), spec_out_ptrs.data(), nfields, nlev,
+                         passed_stride);
+
+    for (int f = 0; f < nfields; ++f) {
+        const auto fu = static_cast<std::size_t>(f);
+        check_padding_untouched(grid_out[fu], nlev, n2d, gstride, kGridSentinel,
+                                "analytical_s2g_pad", T, f, __LINE__);
+        check_rel_close(compute_strided_diff(grid_out[fu], grid_exact[fu], nlev, n2d, gstride),
+                        1e-13, "analytical_s2g_batch_multi", T, nlev, nfields, f, __LINE__);
+        check_rel_close(compute_strided_diff(spec_out[fu], spec_exact[fu], nlev, nm, nm), 1e-13,
+                        "analytical_g2s_batch_multi", T, nlev, nfields, f, __LINE__);
     }
 }
 
@@ -139,6 +330,7 @@ void test_vector_batches_match_2d(int T, int nlev, std::size_t extra_stride) {
         static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     const std::size_t gstride = n2d + extra_stride;
     const std::size_t passed_stride = (extra_stride == 0) ? 0 : gstride;
+    constexpr double kVecSentinel = -777.0;
 
     std::vector<double> vor_in(static_cast<std::size_t>(nlev) * nm, 0.0);
     std::vector<double> div_in(static_cast<std::size_t>(nlev) * nm, 0.0);
@@ -150,10 +342,10 @@ void test_vector_batches_match_2d(int T, int nlev, std::size_t extra_stride) {
         }
     }
 
-    std::vector<double> u_batch(static_cast<std::size_t>(nlev) * gstride, -777.0);
-    std::vector<double> v_batch(static_cast<std::size_t>(nlev) * gstride, -777.0);
-    std::vector<double> u_ref(static_cast<std::size_t>(nlev) * gstride, -777.0);
-    std::vector<double> v_ref(static_cast<std::size_t>(nlev) * gstride, -777.0);
+    std::vector<double> u_batch(static_cast<std::size_t>(nlev) * gstride, kVecSentinel);
+    std::vector<double> v_batch(static_cast<std::size_t>(nlev) * gstride, kVecSentinel);
+    std::vector<double> u_ref(static_cast<std::size_t>(nlev) * gstride, kVecSentinel);
+    std::vector<double> v_ref(static_cast<std::size_t>(nlev) * gstride, kVecSentinel);
 
     spec.vordiv_to_uv_batch(vor_in.data(), div_in.data(), u_batch.data(), v_batch.data(), nlev,
                             passed_stride);
@@ -163,8 +355,14 @@ void test_vector_batches_match_2d(int T, int nlev, std::size_t extra_stride) {
                              u_ref.data() + static_cast<std::size_t>(k) * gstride,
                              v_ref.data() + static_cast<std::size_t>(k) * gstride);
     }
-    CHECK(max_abs_diff(u_batch, u_ref) < 1e-12);
-    CHECK(max_abs_diff(v_batch, v_ref) < 1e-12);
+    check_padding_untouched(u_batch, nlev, n2d, gstride, kVecSentinel, "vordiv_to_uv_u_pad", T, 0,
+                            __LINE__);
+    check_padding_untouched(v_batch, nlev, n2d, gstride, kVecSentinel, "vordiv_to_uv_v_pad", T, 1,
+                            __LINE__);
+    check_rel_close(compute_strided_diff(u_batch, u_ref, nlev, n2d, gstride), 1e-14,
+                    "vordiv_to_uv_u_vs_2d", T, nlev, 1, 0, __LINE__);
+    check_rel_close(compute_strided_diff(v_batch, v_ref, nlev, n2d, gstride), 1e-14,
+                    "vordiv_to_uv_v_vs_2d", T, nlev, 1, 1, __LINE__);
 
     // curl_div_batch: both curl+div, curl-only, div-only
     std::vector<double> curl_both(static_cast<std::size_t>(nlev) * nm, 0.0);
@@ -188,12 +386,18 @@ void test_vector_batches_match_2d(int T, int nlev, std::size_t extra_stride) {
                          div_ref.data() + static_cast<std::size_t>(k) * nm);
     }
 
-    CHECK(max_abs_diff(curl_both, curl_ref) < 1e-17);
-    CHECK(max_abs_diff(div_both, div_ref) < 1e-17);
-    CHECK(max_abs_diff(curl_only, curl_ref) < 1e-17);
-    CHECK(max_abs_diff(div_only, div_ref) < 1e-17);
-    CHECK(max_abs_diff(curl_both, vor_in) < 1e-14);
-    CHECK(max_abs_diff(div_both, div_in) < 1e-14);
+    check_rel_close(compute_relative_diff_scaled(curl_both, curl_ref, nlev, nm, nm), 1e-13,
+                    "curl_both_vs_2d", T, nlev, 1, 0, __LINE__);
+    check_rel_close(compute_relative_diff_scaled(div_both, div_ref, nlev, nm, nm), 1e-13,
+                    "div_both_vs_2d", T, nlev, 1, 1, __LINE__);
+    check_rel_close(compute_relative_diff_scaled(curl_only, curl_ref, nlev, nm, nm), 1e-13,
+                    "curl_only_vs_2d", T, nlev, 1, 0, __LINE__);
+    check_rel_close(compute_relative_diff_scaled(div_only, div_ref, nlev, nm, nm), 1e-13,
+                    "div_only_vs_2d", T, nlev, 1, 1, __LINE__);
+    check_rel_close(compute_relative_diff_scaled(curl_both, vor_in, nlev, nm, nm), 1e-11,
+                    "curl_both_roundtrip", T, nlev, 1, 0, __LINE__);
+    check_rel_close(compute_relative_diff_scaled(div_both, div_in, nlev, nm, nm), 1e-11,
+                    "div_both_roundtrip", T, nlev, 1, 1, __LINE__);
 }
 
 void test_operator_omp_determinism_and_zero_worker_alloc(int T, int nlev) {
@@ -290,6 +494,11 @@ int main() {
     test_scalar_multi_field_matches_single_field(42, 20, 3, 0);
     test_scalar_multi_field_matches_single_field(63, 5, 3, 16);
     test_scalar_multi_field_matches_single_field(63, 5, 2, 16);
+
+    // Independent analytical spherical-harmonic synthesis/analysis gate (no 2D reference)
+    test_scalar_multi_field_analytical_harmonics(21, 5, 3, 16);
+    test_scalar_multi_field_analytical_harmonics(42, 5, 3, 16);
+    test_scalar_multi_field_analytical_harmonics(63, 5, 3, 16);
 
     // Vector synthesis & analysis (paired synthesis + shared curl/div analysis)
     for (int nlev : {1, 2, 3, 4, 5, 6, 9}) {
