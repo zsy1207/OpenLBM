@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
-import sys
-import textwrap
-from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import openlbm
 import pytest
+from conftest import run_rlimit_as_subprocess
 from openlbm import (
     OPENLBM_CONFIG_V2_ABI_VERSION,
     DryLBM,
@@ -22,69 +19,6 @@ from openlbm import (
 )
 from openlbm.core import get_lib
 from openlbm.model import MAX_TRUNCATION
-
-_RLIMIT_AS_PRELUDE = """\
-import resource
-
-def _apply_rlimit_as(headroom_bytes: int) -> tuple[int, int]:
-    vm_now = 0
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                vm_now = int(line.split()[1]) * 1024
-                break
-    assert vm_now > 0
-
-    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-    limit = vm_now + headroom_bytes
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
-    return soft, hard
-"""
-
-
-def _run_rlimit_as_subprocess(
-    script: str,
-    *,
-    expected_stdout: Sequence[str] = (),
-    failure_context: str = "Expected RLIMIT_AS subprocess to exit 0",
-) -> subprocess.CompletedProcess[str]:
-    if not sys.platform.startswith("linux"):
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    try:
-        import resource
-    except ImportError:
-        pytest.skip("resource module not available on this platform")
-
-    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
-    )
-
-    full_script = f"{_RLIMIT_AS_PRELUDE}\n{textwrap.dedent(script)}"
-    proc = subprocess.run(
-        [sys.executable, "-c", full_script],
-        check=False,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, (
-        f"{failure_context}, got exit {proc.returncode}\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    for marker in expected_stdout:
-        assert marker in proc.stdout, (
-            f"Missing expected stdout marker {marker!r}\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    return proc
 
 
 def _pyproject_version() -> str:
@@ -1187,7 +1121,7 @@ def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
             print("UNEXPECTED_SUCCESS")
             sys.exit(2)
     """
-    _run_rlimit_as_subprocess(
+    run_rlimit_as_subprocess(
         script,
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "OpenLBM C API error (code=-1)"),
         failure_context="Expected RuntimeError caught cleanly (exit 0)",
@@ -1262,7 +1196,7 @@ def test_non_rest_multithreaded_bad_alloc_raises_runtime_error_not_sigabrt(case:
                 sys.exit(2)
         """
 
-    _run_rlimit_as_subprocess(
+    run_rlimit_as_subprocess(
         script,
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "OpenLBM C API error (code=-1)"),
         failure_context="Expected RuntimeError caught cleanly (exit 0)",
@@ -1778,7 +1712,7 @@ def test_create_rest_state_init_failure_exposes_last_error() -> None:
         assert "bad_alloc" in err, f"expected bad_alloc diagnostic, got {err!r}"
         sys.exit(0)
     """
-    _run_rlimit_as_subprocess(
+    run_rlimit_as_subprocess(
         script,
         expected_stdout=("CREATE_ERROR:", "bad_alloc"),
         failure_context="Expected openlbm_create to return nullptr with bad_alloc error (exit 0)",
@@ -1849,7 +1783,7 @@ def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
             assert np.all(np.isfinite(x_spec2)), "solve_steady_spec after re-setup returned non-finite values"
             print("REUSE_OK", flush=True)
     """
-    _run_rlimit_as_subprocess(
+    run_rlimit_as_subprocess(
         script,
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "REUSE_OK"),
         failure_context=f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse",

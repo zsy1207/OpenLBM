@@ -1236,6 +1236,129 @@ accumulate_curl_div_nonzonal_parity(const double* OPENLBM_RESTRICT P_table,
     }
 }
 
+template <bool Need0, bool Need3, int B>
+inline void
+fwd_final_r4_range(int k_begin, int k_end, std::size_t q_stride4, std::size_t sB3,
+                   const double* OPENLBM_RESTRICT tw_r, const double* OPENLBM_RESTRICT tw_i,
+                   const double* OPENLBM_RESTRICT src_re, const double* OPENLBM_RESTRICT src_im,
+                   double* OPENLBM_RESTRICT dst_re, double* OPENLBM_RESTRICT dst_im) noexcept {
+    if constexpr (!Need0 && !Need3) {
+        return;
+    }
+    if (k_begin >= k_end) return;
+    constexpr std::size_t kB = static_cast<std::size_t>(B);
+    const std::size_t q_stride4_2 = 2U * q_stride4;
+    const std::size_t q_stride4_3 = 3U * q_stride4;
+
+    for (int k = k_begin; k < k_end; ++k) {
+        const double w1r = tw_r[3 * k + 0];
+        const double w2r = tw_r[3 * k + 1];
+        const double w3r = tw_r[3 * k + 2];
+        const double w1i = tw_i[3 * k + 0];
+        const double w2i = tw_i[3 * k + 1];
+        const double w3i = tw_i[3 * k + 2];
+
+        const std::size_t i0 = static_cast<std::size_t>(k) * kB;
+        const std::size_t i1 = i0 + q_stride4;
+        const std::size_t i2 = i0 + q_stride4_2;
+        const std::size_t i3 = i0 + q_stride4_3;
+
+        OPENLBM_OMP_SIMD
+        for (int b = 0; b < B; ++b) {
+            const std::size_t bu = static_cast<std::size_t>(b);
+            const double b0r = src_re[i0 + bu];
+            const double b0i = src_im[i0 + bu];
+
+            const double a1r = src_re[i1 + bu];
+            const double a1i = src_im[i1 + bu];
+            const double b1r = a1r * w1r - a1i * w1i;
+            const double b1i = a1r * w1i + a1i * w1r;
+
+            const double a2r = src_re[i2 + bu];
+            const double a2i = src_im[i2 + bu];
+            const double b2r = a2r * w2r - a2i * w2i;
+            const double b2i = a2r * w2i + a2i * w2r;
+
+            const double a3r = src_re[i3 + bu];
+            const double a3i = src_im[i3 + bu];
+            const double b3r = a3r * w3r - a3i * w3i;
+            const double b3i = a3r * w3i + a3i * w3r;
+
+            if constexpr (Need0) {
+                const double t0r = b0r + b2r;
+                const double t0i = b0i + b2i;
+                const double t2r = b1r + b3r;
+                const double t2i = b1i + b3i;
+                dst_re[i0 + bu] = t0r + t2r;
+                dst_im[i0 + bu] = t0i + t2i;
+            }
+            if constexpr (Need3) {
+                const double t1r = b0r - b2r;
+                const double t1i = b0i - b2i;
+                const double t3r = b1r - b3r;
+                const double t3i = b1i - b3i;
+                dst_re[i0 + sB3 + bu] = t1r - t3i;
+                dst_im[i0 + sB3 + bu] = t1i + t3r;
+            }
+        }
+    }
+}
+
+// Pruned forward final radix-4 stage for sparse inactive-band regimes (T < s, i.e., 4 * T < N).
+// All bins in [s, 3*s) are inactive (>50% of the spectrum), so only outputs 0 (bins 0..T) and
+// 3 (bins N - T..N - 1) are ever computed, and k in [T + 1, s - T) is skipped when 2*T + 1 <= s.
+template <int B>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void fwd_final_r4_stage(int T, int s, std::size_t q_stride4, const double* OPENLBM_RESTRICT tw_r,
+                        const double* OPENLBM_RESTRICT tw_i,
+                        const double* OPENLBM_RESTRICT src_re,
+                        const double* OPENLBM_RESTRICT src_im, double* OPENLBM_RESTRICT dst_re,
+                        double* OPENLBM_RESTRICT dst_im) noexcept {
+    constexpr std::size_t kB = static_cast<std::size_t>(B);
+    const std::size_t q_stride4_2 = 2U * q_stride4;
+    const std::size_t q_stride4_3 = 3U * q_stride4;
+    const std::size_t sB3 = 3U * static_cast<std::size_t>(s) * kB;
+
+    // Peel twiddle-free k == 0 (since T < s, only bin 0 is active; bins s, 2*s, 3*s are inactive).
+    OPENLBM_OMP_SIMD
+    for (int b = 0; b < B; ++b) {
+        const std::size_t bu = static_cast<std::size_t>(b);
+        const double a0r = src_re[bu];
+        const double a0i = src_im[bu];
+        const double a1r = src_re[q_stride4 + bu];
+        const double a1i = src_im[q_stride4 + bu];
+        const double a2r = src_re[q_stride4_2 + bu];
+        const double a2i = src_im[q_stride4_2 + bu];
+        const double a3r = src_re[q_stride4_3 + bu];
+        const double a3i = src_im[q_stride4_3 + bu];
+        const double t0r = a0r + a2r;
+        const double t0i = a0i + a2i;
+        const double t2r = a1r + a3r;
+        const double t2i = a1i + a3i;
+        dst_re[bu] = t0r + t2r;
+        dst_im[bu] = t0i + t2i;
+    }
+
+    const int m0_end = T + 1;
+    const int m3_start = s - T;
+    if (m0_end <= m3_start) {
+        fwd_final_r4_range<true, false, B>(1, m0_end, q_stride4, sB3, tw_r, tw_i, src_re, src_im,
+                                           dst_re, dst_im);
+        // [m0_end, m3_start) has all 4 outputs discarded -> skipped.
+        fwd_final_r4_range<false, true, B>(m3_start, s, q_stride4, sB3, tw_r, tw_i, src_re, src_im,
+                                           dst_re, dst_im);
+    } else {
+        fwd_final_r4_range<true, false, B>(1, m3_start, q_stride4, sB3, tw_r, tw_i, src_re, src_im,
+                                           dst_re, dst_im);
+        fwd_final_r4_range<true, true, B>(m3_start, m0_end, q_stride4, sB3, tw_r, tw_i, src_re,
+                                          src_im, dst_re, dst_im);
+        fwd_final_r4_range<false, true, B>(m0_end, s, q_stride4, sB3, tw_r, tw_i, src_re, src_im,
+                                           dst_re, dst_im);
+    }
+}
+
 template <bool Inverse, int B>
 void fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPENLBM_RESTRICT in_re,
                           double* OPENLBM_RESTRICT in_im, double* OPENLBM_RESTRICT alt_re,
@@ -1252,8 +1375,13 @@ void fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPEN
     double* OPENLBM_RESTRICT dst_re = alt_re;
     double* OPENLBM_RESTRICT dst_im = alt_im;
 
+    // Restrict forward final radix-4 pruning to sparse inactive-band regimes (4 * ctx.T < N,
+    // i.e., ctx.T < s = N / 4, where >50% of output bins are inactive). Dense grids
+    // (4 * ctx.T >= N, e.g., T85/N256, T21/N64) execute the established full radix-4 loop
+    // directly with zero added branches or call overhead.
+    const int r4_end = (!Inverse && 4 * ctx.T < N) ? (N - 1) : N;
     int s = 4;
-    while (s * 4 <= N) {
+    while (s * 4 <= r4_end) {
         const int q = N / (4 * s);
         const std::size_t sB = static_cast<std::size_t>(s) * static_cast<std::size_t>(B);
         const std::size_t s4B = 4U * sB;
@@ -1335,6 +1463,15 @@ void fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPEN
         std::swap(src_re, dst_re);
         std::swap(src_im, dst_im);
         s *= 4;
+    }
+
+    if constexpr (!Inverse) {
+        if (s * 4 == N) {
+            fwd_final_r4_stage<B>(ctx.T, s, q_stride4, tw_r, tw_i, src_re, src_im, dst_re, dst_im);
+            std::swap(src_re, dst_re);
+            std::swap(src_im, dst_im);
+            s *= 4;
+        }
     }
 
     if (s < N) {
