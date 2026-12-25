@@ -197,18 +197,29 @@ private:
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner for every m of a
     // resting state and for m == 0 (n >= 1) of any other state.
-    // For each mode with dense index bidx = btd_idx_[cidx] >= 0:
+    // For each mode with dense index bidx = idx[cidx] >= 0:
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
-    //   btd_lu_[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
-    //   btd_piv_[bidx * blk_dim]:          pivot indices
-    //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
-    //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    //   lu[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
+    //   piv[bidx * blk_dim]:          pivot indices
+    //   sub[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
+    //   sup[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    struct BtdTable {
+        std::vector<int> idx;
+        std::vector<cdouble> lu;
+        std::vector<int> piv;
+        std::vector<cdouble> sub;
+        std::vector<cdouble> sup;
+
+        void swap(BtdTable& other) noexcept {
+            idx.swap(other.idx);
+            lu.swap(other.lu);
+            piv.swap(other.piv);
+            sub.swap(other.sub);
+            sup.swap(other.sup);
+        }
+    };
     int blk_dim_ = 0; // nlev + 1
-    std::vector<int> btd_idx_;
-    std::vector<cdouble> btd_lu_;
-    std::vector<int> btd_piv_;
-    std::vector<cdouble> btd_sub_;
-    std::vector<cdouble> btd_sup_;
+    BtdTable btd_;
 
     // Zonal-mean preconditioner for m >= 1 of non-resting basic states. Its dense (div, pi)
     // Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows (T42L20
@@ -401,7 +412,7 @@ private:
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
     void compute_gw_matrix(const BasicState& bs, std::vector<double>& out) const;
-    void fill_coriolis_btd_tables(int m_btd_max,
+    void fill_coriolis_btd_tables(BtdTable& dst, int m_btd_max,
                                   std::vector<BtdBuildScratch>& build_scratch) noexcept;
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;

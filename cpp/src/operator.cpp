@@ -691,14 +691,18 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     detail::ZonalPreconditioner::RebuildPlanPtr zonal_plan;
     std::unique_ptr<detail::ZonalPreconditioner> staged_zonal;
     if (want_zonal) {
+        const std::size_t n2d =
+            static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+        const detail::ZonalPreconditioner::BasicStateView bs_view{bs.u.data(), bs.abs_vor.data(),
+                                                                  bs.T.data(), n2d, bs.T0};
         const detail::ZonalPreconditioner::Couplings couplings{
             hdiff_rate_, hdiff_rate_mom_, staged_C_gw, cor_minus_, cor_plus_, cor_beta_};
         if (zonal_precond_) {
-            zonal_plan = zonal_precond_->prepare_rebuild(spec_, cfg_, bs, couplings, target_cutoff,
-                                                         /*reuse_level_ops=*/false);
+            zonal_plan = zonal_precond_->prepare_rebuild(
+                spec_, cfg_, bs_view, couplings, target_cutoff, /*write_level_tables=*/true);
         } else {
-            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(grid_, spec_, cfg_, bs,
-                                                                         couplings, target_cutoff);
+            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_, bs_view, couplings, target_cutoff);
         }
     }
 
@@ -712,20 +716,16 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         static_cast<std::size_t>((m_btd_max == 0) ? T : (grid_.ncomplex - 1));
     const std::size_t B_sz = static_cast<std::size_t>(blk_dim_);
     const bool reuse_btd =
-        (btd_idx_.size() == nc_sz) && (btd_lu_.size() == n_btd_modes * B_sz * B_sz) &&
-        (btd_piv_.size() == n_btd_modes * B_sz) && (btd_sub_.size() == n_btd_modes * K) &&
-        (btd_sup_.size() == n_btd_modes * K);
-    std::vector<int> staged_btd_idx;
-    std::vector<cdouble> staged_btd_lu;
-    std::vector<int> staged_btd_piv;
-    std::vector<cdouble> staged_btd_sub;
-    std::vector<cdouble> staged_btd_sup;
+        (btd_.idx.size() == nc_sz) && (btd_.lu.size() == n_btd_modes * B_sz * B_sz) &&
+        (btd_.piv.size() == n_btd_modes * B_sz) && (btd_.sub.size() == n_btd_modes * K) &&
+        (btd_.sup.size() == n_btd_modes * K);
+    BtdTable staged_btd;
     if (!reuse_btd) {
-        staged_btd_idx.assign(nc_sz, -1);
-        staged_btd_lu.assign(n_btd_modes * B_sz * B_sz, cdouble(0.0, 0.0));
-        staged_btd_piv.assign(n_btd_modes * B_sz, 0);
-        staged_btd_sub.assign(n_btd_modes * K, cdouble(0.0, 0.0));
-        staged_btd_sup.assign(n_btd_modes * K, cdouble(0.0, 0.0));
+        staged_btd.idx.assign(nc_sz, -1);
+        staged_btd.lu.assign(n_btd_modes * B_sz * B_sz, cdouble(0.0, 0.0));
+        staged_btd.piv.assign(n_btd_modes * B_sz, 0);
+        staged_btd.sub.assign(n_btd_modes * K, cdouble(0.0, 0.0));
+        staged_btd.sup.assign(n_btd_modes * K, cdouble(0.0, 0.0));
     }
 
     const int nthreads_btd = SpectralTransform::active_team_size(m_btd_max + 1);
@@ -811,13 +811,9 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     }
 
     if (!reuse_btd) {
-        btd_idx_.swap(staged_btd_idx);
-        btd_lu_.swap(staged_btd_lu);
-        btd_piv_.swap(staged_btd_piv);
-        btd_sub_.swap(staged_btd_sub);
-        btd_sup_.swap(staged_btd_sup);
+        btd_.swap(staged_btd);
     }
-    fill_coriolis_btd_tables(m_btd_max, btd_build_scratch);
+    fill_coriolis_btd_tables(btd_, m_btd_max, btd_build_scratch);
 
     precond_ws_pool_.swap(staged_precond_pool);
 
@@ -829,6 +825,8 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
         if (need_initial_scratch) {
             scratch_pool_.swap(staged_scratch_pool);
+        } else if (scratch_pool_.size() > 1) {
+            scratch_pool_.resize(1);
         }
     } else {
         bs_cache_.clear();
@@ -865,26 +863,24 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     detail::ZonalPreconditioner::RebuildPlanPtr zonal_plan;
     std::unique_ptr<detail::ZonalPreconditioner> staged_zonal;
     if (want_zonal) {
+        const detail::ZonalPreconditioner::BasicStateView bs_view{
+            bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
+            bs_cache_.level_stride, bs_->T0};
         const detail::ZonalPreconditioner::Couplings couplings{
             hdiff_rate_, hdiff_rate_mom_, C_gw_, cor_minus_, cor_plus_, cor_beta_};
         if (zonal_precond_) {
-            zonal_plan =
-                zonal_precond_->prepare_rebuild(spec_, cfg_, *bs_, couplings, target_cutoff,
-                                                /*reuse_level_ops=*/true);
+            zonal_plan = zonal_precond_->prepare_rebuild(
+                spec_, cfg_, bs_view, couplings, target_cutoff, /*write_level_tables=*/false);
         } else {
-            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(grid_, spec_, cfg_, *bs_,
-                                                                         couplings, target_cutoff);
+            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_, bs_view, couplings, target_cutoff);
         }
     }
 
     spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1));
 
     const int m_btd_max = want_zonal ? 0 : T;
-    std::vector<int> staged_btd_idx;
-    std::vector<cdouble> staged_btd_lu;
-    std::vector<int> staged_btd_piv;
-    std::vector<cdouble> staged_btd_sub;
-    std::vector<cdouble> staged_btd_sup;
+    BtdTable staged_btd;
     std::vector<BtdBuildScratch> btd_build_scratch;
     if (rebuild_btd) {
         const std::size_t K = static_cast<std::size_t>(grid_.nlev);
@@ -892,11 +888,11 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         const std::size_t nc_sz = static_cast<std::size_t>(grid_.ncomplex);
         const std::size_t n_btd_modes =
             static_cast<std::size_t>((m_btd_max == 0) ? T : (grid_.ncomplex - 1));
-        staged_btd_idx.assign(nc_sz, -1);
-        staged_btd_lu.assign(n_btd_modes * B_sz * B_sz, cdouble(0.0, 0.0));
-        staged_btd_piv.assign(n_btd_modes * B_sz, 0);
-        staged_btd_sub.assign(n_btd_modes * K, cdouble(0.0, 0.0));
-        staged_btd_sup.assign(n_btd_modes * K, cdouble(0.0, 0.0));
+        staged_btd.idx.assign(nc_sz, -1);
+        staged_btd.lu.assign(n_btd_modes * B_sz * B_sz, cdouble(0.0, 0.0));
+        staged_btd.piv.assign(n_btd_modes * B_sz, 0);
+        staged_btd.sub.assign(n_btd_modes * K, cdouble(0.0, 0.0));
+        staged_btd.sup.assign(n_btd_modes * K, cdouble(0.0, 0.0));
 
         const int nthreads_btd = SpectralTransform::active_team_size(m_btd_max + 1);
         btd_build_scratch.resize(static_cast<std::size_t>(nthreads_btd));
@@ -937,12 +933,8 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     }
 
     if (rebuild_btd) {
-        btd_idx_.swap(staged_btd_idx);
-        btd_lu_.swap(staged_btd_lu);
-        btd_piv_.swap(staged_btd_piv);
-        btd_sub_.swap(staged_btd_sub);
-        btd_sup_.swap(staged_btd_sup);
-        fill_coriolis_btd_tables(m_btd_max, btd_build_scratch);
+        btd_.swap(staged_btd);
+        fill_coriolis_btd_tables(btd_, m_btd_max, btd_build_scratch);
     }
 
     precond_ws_pool_.swap(staged_precond_pool);
@@ -1847,24 +1839,24 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
 }
 
 void LinearOperator::fill_coriolis_btd_tables(
-    int m_btd_max, std::vector<BtdBuildScratch>& build_scratch) noexcept {
+    BtdTable& dst, int m_btd_max, std::vector<BtdBuildScratch>& build_scratch) noexcept {
     const int K = grid_.nlev;
     const std::size_t K_sz = static_cast<std::size_t>(K);
     const int T = grid_.T;
     const int B = blk_dim_; // K + 1
     const std::size_t B_sz = static_cast<std::size_t>(B);
 
-    std::fill(btd_idx_.begin(), btd_idx_.end(), -1);
+    std::fill(dst.idx.begin(), dst.idx.end(), -1);
     int n_btd_modes = 0;
     for (int m = 0; m <= m_btd_max; ++m) {
         const int n_start = std::max(1, m);
         for (int n = n_start; n <= T; ++n) {
-            btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n))] = n_btd_modes++;
+            dst.idx[static_cast<std::size_t>(grid_.complex_idx(m, n))] = n_btd_modes++;
         }
     }
 
-    std::fill(btd_sub_.begin(), btd_sub_.end(), cdouble(0.0, 0.0));
-    std::fill(btd_sup_.begin(), btd_sup_.end(), cdouble(0.0, 0.0));
+    std::fill(dst.sub.begin(), dst.sub.end(), cdouble(0.0, 0.0));
+    std::fill(dst.sup.begin(), dst.sup.end(), cdouble(0.0, 0.0));
 
     const int nthreads_build = static_cast<int>(build_scratch.size());
 
@@ -1884,7 +1876,7 @@ void LinearOperator::fill_coriolis_btd_tables(
             int n_prev = -1;
             for (int n = n_min + parity; n <= T; n += 2) {
                 const int cidx = grid_.complex_idx(m, n);
-                const int bidx = btd_idx_[static_cast<std::size_t>(cidx)];
+                const int bidx = dst.idx[static_cast<std::size_t>(cidx)];
                 const double lam = grid_.lap[n];
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
@@ -1920,8 +1912,8 @@ void LinearOperator::fill_coriolis_btd_tables(
 
                 // Eliminate vorticity modes vor_{n-1} and vor_{n+1} -> block-tridiagonal in
                 // D_{n-2}, D_n, D_{n+2}
-                cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(bidx) * K_sz;
-                cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(bidx) * K_sz;
+                cdouble* sub_k = dst.sub.data() + static_cast<std::size_t>(bidx) * K_sz;
+                cdouble* sup_k = dst.sup.data() + static_cast<std::size_t>(bidx) * K_sz;
 
                 if (cm != 0.0 && n - 1 >= n_min) {
                     const int cidx_nm1 = grid_.complex_idx(m, n - 1);
@@ -1952,13 +1944,13 @@ void LinearOperator::fill_coriolis_btd_tables(
                 // * C_{j-1}
                 if (n_prev >= 0) {
                     const int bidx_prev =
-                        btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n_prev))];
+                        dst.idx[static_cast<std::size_t>(grid_.complex_idx(m, n_prev))];
                     const cdouble* LU_prev =
-                        btd_lu_.data() + static_cast<std::size_t>(bidx_prev) * B_sz * B_sz;
+                        dst.lu.data() + static_cast<std::size_t>(bidx_prev) * B_sz * B_sz;
                     const int* piv_prev =
-                        btd_piv_.data() + static_cast<std::size_t>(bidx_prev) * B_sz;
+                        dst.piv.data() + static_cast<std::size_t>(bidx_prev) * B_sz;
                     const cdouble* sup_prev =
-                        btd_sup_.data() + static_cast<std::size_t>(bidx_prev) * K_sz;
+                        dst.sup.data() + static_cast<std::size_t>(bidx_prev) * K_sz;
 
                     // Solve B_tilde_{j-1} * W[:, l] = e_l * sup_prev[l] for l = 0..K-1
                     for (int l = 0; l < K; ++l) {
@@ -1978,8 +1970,8 @@ void LinearOperator::fill_coriolis_btd_tables(
                     }
                 }
 
-                cdouble* LU_cur = btd_lu_.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
-                int* piv_cur = btd_piv_.data() + static_cast<std::size_t>(bidx) * B_sz;
+                cdouble* LU_cur = dst.lu.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
+                int* piv_cur = dst.piv.data() + static_cast<std::size_t>(bidx) * B_sz;
                 std::copy(Bmat.begin(), Bmat.end(), LU_cur);
                 lu_factor(B, LU_cur, piv_cur);
 
@@ -2147,25 +2139,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     prepare_precond_workspace(*ws_lease.ws, team);
     auto& active_threads = ws_lease.ws->threads;
 
-    // m >= 1 of non-resting states
-    if (zonal_precond_) {
-#pragma omp parallel num_threads(team) if (team > 1)
-        {
-            const detail::ScopedFlushDenormals flush_denormals;
-            float* scratch = active_threads[static_cast<std::size_t>(omp_tid())].zonal.data();
-#pragma omp for schedule(dynamic, 1)
-            for (int m = 1; m <= T; ++m) {
-                zonal_precond_->apply(m, r, z, scratch);
-            }
-        }
-    }
-
-    const int m_btd_max = zonal_precond_ ? 0 : T;
-    const int nthreads = zonal_precond_ ? 1 : team;
-
-#pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads) if (nthreads > 1)
-    for (int m = 0; m <= m_btd_max; ++m) {
-        auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+    auto solve_btd = [&](int m, auto& tws) {
         auto& y_chain = tws.y_chain;
         auto& tmp_x = tws.tmp_x;
         auto& rhs = tws.rhs;
@@ -2184,7 +2158,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
             for (int j = 0; j < nlen; ++j) {
                 const int n = n_list[j];
                 const int cidx = grid_.complex_idx(m, n);
-                const int bidx = btd_idx_[static_cast<std::size_t>(cidx)];
+                const int bidx = btd_.idx[static_cast<std::size_t>(cidx)];
                 const double lam = grid_.lap[n];
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
@@ -2215,7 +2189,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     }
                     if (j > 0) {
                         const cdouble* sub_k =
-                            btd_sub_.data() + static_cast<std::size_t>(bidx) * K_sz;
+                            btd_.sub.data() + static_cast<std::size_t>(bidx) * K_sz;
                         const cdouble* yprev =
                             y_chain.data() + static_cast<std::size_t>(j - 1) * B_sz;
                         val -= sub_k[k] * yprev[k];
@@ -2224,8 +2198,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 }
                 rhs[K] = get_pi(r_pi, m, n);
 
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(bidx) * B_sz;
+                const cdouble* LU = btd_.lu.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
+                const int* piv = btd_.piv.data() + static_cast<std::size_t>(bidx) * B_sz;
                 lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
 
                 cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
@@ -2235,16 +2209,16 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
             // Back substitution
             for (int j = nlen - 2; j >= 0; --j) {
                 const int n = n_list[j];
-                const int bidx = btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n))];
-                const cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(bidx) * K_sz;
+                const int bidx = btd_.idx[static_cast<std::size_t>(grid_.complex_idx(m, n))];
+                const cdouble* sup_k = btd_.sup.data() + static_cast<std::size_t>(bidx) * K_sz;
                 const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B_sz;
 
                 for (int k = 0; k < K; ++k)
                     rhs[k] = sup_k[k] * xnext[k];
                 rhs[K] = cdouble(0.0, 0.0);
 
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(bidx) * B_sz;
+                const cdouble* LU = btd_.lu.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
+                const int* piv = btd_.piv.data() + static_cast<std::size_t>(bidx) * B_sz;
                 lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
 
                 cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
@@ -2289,6 +2263,34 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 }
                 set_c(z_vor, m, n, k, v_rhs / precond_vor_diag(m, n, k));
             }
+        }
+    };
+
+    if (zonal_precond_) {
+#pragma omp parallel num_threads(team) if (team > 1)
+        {
+            auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+            float* scratch = tws.zonal.data();
+#pragma omp master
+            {
+                // Run the double-precision m = 0 BTD solve on the calling thread
+                // with its original FP control state (outside FTZ/DAZ), while
+                // worker threads immediately begin m >= 1 under FTZ/DAZ.
+                solve_btd(0, tws);
+            }
+            {
+                const detail::ScopedFlushDenormals flush_denormals;
+#pragma omp for schedule(dynamic, 1)
+                for (int m = 1; m <= T; ++m) {
+                    zonal_precond_->apply(m, r, z, scratch);
+                }
+            }
+        }
+    } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(team) if (team > 1)
+        for (int m = 0; m <= T; ++m) {
+            auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+            solve_btd(m, tws);
         }
     }
 }
@@ -2543,8 +2545,8 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
     };
     std::size_t bytes = sizeof(*this) + vbytes(hdiff_rate_) + vbytes(hdiff_rate_mom_) +
                         vbytes(C_gw_) + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_) +
-                        vbytes(btd_idx_) + vbytes(btd_lu_) + vbytes(btd_piv_) + vbytes(btd_sub_) +
-                        vbytes(btd_sup_) + (zonal_precond_ ? zonal_precond_->memory_bytes() : 0) +
+                        vbytes(btd_.idx) + vbytes(btd_.lu) + vbytes(btd_.piv) + vbytes(btd_.sub) +
+                        vbytes(btd_.sup) + (zonal_precond_ ? zonal_precond_->memory_bytes() : 0) +
                         bs_cache_.memory_bytes();
     try {
         std::lock_guard<std::mutex> lock(scratch_pool_mutex_);

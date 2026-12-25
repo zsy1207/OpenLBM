@@ -2713,6 +2713,86 @@ int main() {
     op.apply(f, y_cur);
     CHECK(states_bit_equal(y_cur, y_old));
 
+    // 4. Ordinary T12L5 non-resting state: budget-only cutoff transitions must be bit-identical
+    //    (0/2704 differing entries) and match memory_bytes() of a fresh operator at the same
+    //    state and budget in every direction (full -> cutoff3, cutoff3 -> full, via BTD fallback).
+    {
+        Config cfg12 = Config::make_default(12, 5);
+        Grid grid12 = Grid::create(
+            cfg12.truncation, cfg12.nlat, cfg12.nlon, cfg12.nlev,
+            cfg12.sigma.data(), cfg12.radius, cfg12.omega, cfg12.gravity,
+            cfg12.r_gas, cfg12.cp, cfg12.p_ref
+        );
+        SpectralTransform spec12(grid12);
+        BasicState bs12 = make_zonal_jet(grid12, spec12, 30.0);
+
+        Forcing f12(grid12);
+        for (std::size_t i = 0; i < f12.data.size(); ++i) {
+            f12.data[i] = 1e-6 * std::sin(0.037 * static_cast<double>(i + 1));
+        }
+        CHECK(f12.data.size() == 2704);
+
+        const std::size_t budget_full = 0;
+        const std::size_t budget_cutoff3 = 212000;  // T12L5 cutoff=3 (211224 B) < 212000 < cutoff=4 (214392 B)
+        const std::size_t budget_btd = 1024;
+
+        // Fresh reference at full cutoff
+        LinearOperator op12_fresh_full(grid12, spec12, cfg12);
+        op12_fresh_full.set_basic_state(bs12);
+        State z12_fresh_full(grid12), y12_fresh_full(grid12);
+        op12_fresh_full.apply(f12, y12_fresh_full);
+        op12_fresh_full.apply_preconditioner(f12, z12_fresh_full);
+        const std::size_t mem12_full = op12_fresh_full.memory_bytes();
+
+        // Fresh reference at cutoff=3
+        Config cfg12_c3 = cfg12;
+        cfg12_c3.precond_max_bytes = budget_cutoff3;
+        LinearOperator op12_fresh_c3(grid12, spec12, cfg12_c3);
+        op12_fresh_c3.set_basic_state(bs12);
+        State z12_fresh_c3(grid12), y12_fresh_c3(grid12);
+        op12_fresh_c3.apply(f12, y12_fresh_c3);
+        op12_fresh_c3.apply_preconditioner(f12, z12_fresh_c3);
+        const std::size_t mem12_c3 = op12_fresh_c3.memory_bytes();
+        CHECK(mem12_c3 < mem12_full);
+        CHECK(!states_bit_equal(z12_fresh_c3, z12_fresh_full));
+
+        // Transition: full -> cutoff3 -> full -> BTD -> cutoff3 -> BTD -> full
+        LinearOperator op12(grid12, spec12, cfg12);
+        op12.set_basic_state(bs12);
+        State z12(grid12), y12(grid12);
+
+        // full -> cutoff3
+        op12.set_precond_max_bytes(budget_cutoff3);
+        CHECK(op12.memory_bytes() == mem12_c3);
+        op12.apply(f12, y12);
+        op12.apply_preconditioner(f12, z12);
+        CHECK(states_bit_equal(y12, y12_fresh_c3));
+        CHECK(states_bit_equal(z12, z12_fresh_c3));
+
+        // cutoff3 -> full
+        op12.set_precond_max_bytes(budget_full);
+        CHECK(op12.memory_bytes() == mem12_full);
+        op12.apply(f12, y12);
+        op12.apply_preconditioner(f12, z12);
+        CHECK(states_bit_equal(y12, y12_fresh_full));
+        CHECK(states_bit_equal(z12, z12_fresh_full));
+
+        // full -> BTD -> cutoff3
+        op12.set_precond_max_bytes(budget_btd);
+        CHECK(op12.memory_bytes() < mem12_c3);
+        op12.set_precond_max_bytes(budget_cutoff3);
+        CHECK(op12.memory_bytes() == mem12_c3);
+        op12.apply_preconditioner(f12, z12);
+        CHECK(states_bit_equal(z12, z12_fresh_c3));
+
+        // cutoff3 -> BTD -> full
+        op12.set_precond_max_bytes(budget_btd);
+        op12.set_precond_max_bytes(budget_full);
+        CHECK(op12.memory_bytes() == mem12_full);
+        op12.apply_preconditioner(f12, z12);
+        CHECK(states_bit_equal(z12, z12_fresh_full));
+    }
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

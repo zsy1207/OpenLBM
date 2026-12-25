@@ -37,6 +37,15 @@ public:
         const std::vector<double>& cor_beta;       // [ncomplex]
     };
 
+    /** Strided 3D basic-state fields read during preconditioner construction. */
+    struct BasicStateView {
+        const double* u = nullptr;       // [K * level_stride]
+        const double* abs_vor = nullptr; // [K * level_stride]
+        const double* T = nullptr;       // [K * level_stride]
+        std::size_t level_stride = 0;
+        const std::vector<double>& T0; // [K]
+    };
+
     struct RebuildPlan;
     struct RebuildPlanDeleter {
         void operator()(RebuildPlan* p) const noexcept;
@@ -44,19 +53,20 @@ public:
     using RebuildPlanPtr = std::unique_ptr<RebuildPlan, RebuildPlanDeleter>;
 
     ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec, const Config& cfg,
-                        const BasicState& bs, const Couplings& op, int schur_cutoff);
+                        const BasicStateView& bs, const Couplings& op, int schur_cutoff);
 
     /**
      * Phase 1 (fallible staging) of a two-phase rebuild: allocates BuildInput, BuildScratch,
      * and any resized cutoff-dependent tables without mutating *this.
      *
-     * When reuse_level_ops is true (same basic state, cutoff change only), skips computing
-     * zonal vorticity/temperature gradients and reuses existing vor_inv_, temp_inv_, and
-     * vor_to_temp_ buffers during commit_rebuild().
+     * Always computes double-precision zonal profiles and level intermediates so the rebuilt
+     * Schur and tail tables are bit-identical to a fresh ZonalPreconditioner at the same state
+     * and cutoff. When write_level_tables is false (budget-only cutoff change on the same basic
+     * state), skips overwriting C_gw_, vor_inv_, temp_inv_, and vor_to_temp_ in place.
      */
     RebuildPlanPtr prepare_rebuild(const SpectralTransform& spec, const Config& cfg,
-                                   const BasicState& bs, const Couplings& op, int schur_cutoff,
-                                   bool reuse_level_ops) const;
+                                   const BasicStateView& bs, const Couplings& op, int schur_cutoff,
+                                   bool write_level_tables) const;
 
     /**
      * Phase 2 (no-throw, zero-allocation commit): swaps any resized tables from plan and
@@ -100,15 +110,42 @@ private:
     struct BuildInput;
     struct BuildScratch;
 
-    void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in,
-                              bool need_gradients) const;
+    // Uninitialized heap buffer for large tables written in parallel by build_wavenumber().
+    // Avoids single-threaded zero-fill and enables OpenMP parallel first-touch.
+    struct UninitFloatBuffer {
+        using value_type = float;
+        std::unique_ptr<float[]> ptr;
+        std::size_t count = 0;
+
+        void allocate(std::size_t n) {
+            ptr.reset(n > 0 ? new float[n] : nullptr);
+            count = n;
+        }
+        void reset() noexcept {
+            ptr.reset();
+            count = 0;
+        }
+        void swap(UninitFloatBuffer& other) noexcept {
+            ptr.swap(other.ptr);
+            std::swap(count, other.count);
+        }
+        float* data() noexcept { return ptr.get(); }
+        const float* data() const noexcept { return ptr.get(); }
+        float& operator[](std::size_t i) noexcept { return ptr[i]; }
+        const float& operator[](std::size_t i) const noexcept { return ptr[i]; }
+        std::size_t size() const noexcept { return count; }
+        std::size_t capacity() const noexcept { return count; }
+    };
+
+    void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
     template <typename Visit>
     static void for_each_tail_block(int T, int B, int n_schur, Visit&& visit);
     static void layout_tail_into(int T, int B, int n_schur, std::vector<int>& tail_offset,
-                                 std::vector<TailBlock>& tail, std::vector<float>& tail_mat);
+                                 std::vector<TailBlock>& tail, UninitFloatBuffer& tail_mat);
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
-                          bool reuse_level_ops) noexcept;
-    void solve_vor_temp(int m, float* vor, float* temp, float* tmp) const noexcept;
+                          bool write_level_tables) noexcept;
+    void solve_vor_temp(int m, const float* vor_rhs, const float* temp_rhs, float* vor, float* temp,
+                        float* tmp) const noexcept;
 
     const Grid& grid_;
     int K_ = 0;
@@ -121,19 +158,19 @@ private:
 
     // Per (m, level): L_vor^{-1}, L_T^{-1} (split complex) and Im of the vor -> T coupling
     std::vector<std::size_t> level_offset_; // per m, in units of ld * Nm floats
-    std::vector<float> vor_inv_, temp_inv_, vor_to_temp_;
+    UninitFloatBuffer vor_inv_, temp_inv_, vor_to_temp_;
 
     // Equilibrated dense (div, pi) Schur complement per m
     std::vector<std::size_t> schur_offset_; // per m, floats
     std::vector<std::size_t> scale_offset_; // per m, elements
-    std::vector<float> schur_lu_;
+    UninitFloatBuffer schur_lu_;
     std::vector<float> schur_row_, schur_col_;
     std::vector<int> schur_perm_;
 
     // Tail groups of chain (m, parity) at [tail_offset_[2 (m - 1) + parity], next)
     std::vector<int> tail_offset_;
     std::vector<TailBlock> tail_;
-    std::vector<float> tail_mat_;
+    UninitFloatBuffer tail_mat_;
 };
 
 } // namespace openlbm::detail
