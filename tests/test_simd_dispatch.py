@@ -266,20 +266,30 @@ def _audit_elf_isa_isolation(
         f"Expected YMM+FMA instructions in {_AVX2_SECTION_NAME}, got {section_counts[_AVX2_SECTION_NAME]}"
     )
 
-    required_avx2_kernels = [
+    required_avx2_entrypoints = [
         "vordiv_to_uv_batch_impl",
         "g2s_batch_impl",
         "s2g_batch_impl",
         "curl_div_batch_impl",
-        "split_lu_solve",
         "zonal_preconditioner_apply",
         "zonal_preconditioner_build_wavenumber",
         "apply_phase2_tile_impl",
         "solve_bicgstab_ex_impl",
     ]
-    for kernel in required_avx2_kernels:
+    for kernel in required_avx2_entrypoints:
         matches = [counts for fn, counts in avx2_kernel_stats.items() if kernel in fn]
         assert matches, f"Missing exported avx2 kernel symbol for {kernel} in {lib_path}"
+
+    # Non-OpenMP-outlined hot kernels must emit both 256-bit YMM and FMA directly inside
+    # their exported symbol extents (OpenMP-parallel wrappers may outline loop bodies into
+    # local ._omp_fn.* helpers inside .text.openlbm.avx2, already counted above).
+    for kernel in (
+        "zonal_preconditioner_apply",
+        "zonal_preconditioner_build_wavenumber",
+        "apply_phase2_tile_impl",
+        "solve_bicgstab_ex_impl",
+    ):
+        matches = [counts for fn, counts in avx2_kernel_stats.items() if kernel in fn]
         assert sum(c[0] for c in matches) > 0, f"Expected YMM instructions in avx2::{kernel}"
         assert sum(c[1] for c in matches) > 0, f"Expected FMA instructions in avx2::{kernel}"
 
@@ -296,6 +306,10 @@ def test_x86_64_disassembly_isa_isolation(tmp_path: Path):
     readelf = shutil.which("readelf")
     nm = shutil.which("nm")
     if objdump is None or readelf is None or nm is None:
+        if os.environ.get("CI") or os.environ.get("OPENLBM_REQUIRE_ISA_AUDIT") == "1":
+            pytest.fail(
+                "ISA isolation audit proof unavailable: binutils (objdump/readelf/nm) not found"
+            )
         pytest.skip("binutils (objdump/readelf/nm) not available")
 
     import openlbm

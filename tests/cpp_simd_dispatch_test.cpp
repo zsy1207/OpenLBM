@@ -206,7 +206,8 @@ int main() {
             CHECK(!cpuid_features_support_avx2_dispatch(f, false));
             CHECK(!cpuid_features_support_avx2_dispatch(f, true));
         }
-        for (const std::uint32_t bit : {kSse3, kSsse3, kFma, kSse41, kSse42, kOsxsave, kAvx}) {
+        for (const std::uint32_t bit :
+             {kSse3, kSsse3, kFma, kSse41, kSse42, kPopcnt, kOsxsave, kAvx}) {
             auto f = full_msvc;
             f.leaf1_ecx &= ~bit;
             CHECK(!cpuid_features_support_avx2_dispatch(f, false));
@@ -227,7 +228,7 @@ int main() {
 
         // Missing any MSVC /arch:AVX2 extra extension must fail when MSVC mode is required,
         // while still passing when only GCC/Clang -mavx2 -mfma bits are required.
-        for (const std::uint32_t bit : {kMovbe, kPopcnt, kF16c}) {
+        for (const std::uint32_t bit : {kMovbe, kF16c}) {
             auto f = full_msvc;
             f.leaf1_ecx &= ~bit;
             CHECK(cpuid_features_support_avx2_dispatch(f, false));

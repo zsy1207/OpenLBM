@@ -166,7 +166,7 @@ bool cpuid_features_support_avx2_dispatch(const CpuIdFeatures& features,
     constexpr std::uint32_t kBitF16c = 1u << 29;
 
     constexpr std::uint32_t kRequiredLeaf1 =
-        kBitSse3 | kBitSsse3 | kBitFma | kBitSse41 | kBitSse42 | kBitOsxsave | kBitAvx;
+        kBitSse3 | kBitSsse3 | kBitFma | kBitSse41 | kBitSse42 | kBitPopcnt | kBitOsxsave | kBitAvx;
     if ((features.leaf1_ecx & kRequiredLeaf1) != kRequiredLeaf1) {
         return false;
     }
@@ -184,9 +184,9 @@ bool cpuid_features_support_avx2_dispatch(const CpuIdFeatures& features,
     }
 
     if (require_msvc_arch_avx2_extensions) {
-        // MSVC /arch:AVX2 permits emitting F16C, MOVBE, POPCNT, BMI1, BMI2, and LZCNT
-        // in addition to SSE3..SSE4.2, AVX, FMA, and AVX2.
-        constexpr std::uint32_t kMsvcLeaf1Extra = kBitMovbe | kBitPopcnt | kBitF16c;
+        // MSVC /arch:AVX2 permits emitting F16C, MOVBE, BMI1, BMI2, and LZCNT
+        // in addition to SSE3..SSE4.2, POPCNT, AVX, FMA, and AVX2.
+        constexpr std::uint32_t kMsvcLeaf1Extra = kBitMovbe | kBitF16c;
         if ((features.leaf1_ecx & kMsvcLeaf1Extra) != kMsvcLeaf1Extra) {
             return false;
         }
