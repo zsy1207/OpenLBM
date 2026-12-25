@@ -174,10 +174,6 @@ public:
      * tables, gw_mat_/imex_*, persistent/transient workspaces or peak build/apply/transform/
      * preconditioner scratch (ws_, precond_ws_pool_, TeamScratchLease), or transient
      * transactional rebuild candidates.
-     *
-     * Thread-safety: mutates the operator configuration and preconditioner tables; callers
-     * must not invoke set_precond_max_bytes() concurrently with any other call on the same
-     * LinearOperator (matching set_basic_state()).
      */
     OPENLBM_API void set_precond_max_bytes(std::size_t max_bytes);
 
