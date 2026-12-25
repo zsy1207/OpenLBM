@@ -559,15 +559,11 @@ void LinearOperator::swap_state(LinearOperator& other) {
     // Acquire all pool/cache mutexes before mutating any member so a lock failure
     // (std::system_error) leaves *this completely intact with no partial commit.
     std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
-                          imex_ws_mutex_);
+                          imex_ws_mutex_, btd_mutex_);
     std::swap(cfg_.precond_max_bytes, other.cfg_.precond_max_bytes);
     std::swap(bs_, other.bs_);
     C_gw_.swap(other.C_gw_);
-    btd_idx_.swap(other.btd_idx_);
-    btd_lu_.swap(other.btd_lu_);
-    btd_piv_.swap(other.btd_piv_);
-    btd_sub_.swap(other.btd_sub_);
-    btd_sup_.swap(other.btd_sup_);
+    btd_table_.swap(other.btd_table_);
     zonal_precond_.swap(other.zonal_precond_);
     std::swap(bs_cache_, other.bs_cache_);
     scratch_pool_.swap(other.scratch_pool_);
@@ -613,12 +609,18 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         std::lock_guard<std::mutex> lock(imex_lu_mutex_);
         imex_lu_cache_.reset();
     }
+    {
+        std::lock_guard<std::mutex> lock(btd_mutex_);
+        btd_table_.reset();
+    }
     try {
         build_gw_matrices();
-        build_coriolis_preconditioner();
+        // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
+        // constant after set-up across rest <-> 3D transitions.
+        spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(grid_.T + 1));
         if (!bs_->is_rest) {
+            build_coriolis_preconditioner();
             pack_basic_state();
-            const std::size_t K = static_cast<std::size_t>(grid_.nlev);
             const std::size_t n2d =
                 static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
             const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
@@ -631,6 +633,8 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
             scratch_pool_.reserve(kMaxPooledScratches);
             scratch_pool_.push_back(std::move(initial_scratch));
         } else {
+            // Defer resting-state BTD factorization until the first apply_preconditioner() call.
+            zonal_precond_.reset();
             bs_cache_.clear();
             std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
             std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
@@ -639,6 +643,11 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         bs_ = nullptr;
         zonal_precond_.reset();
         bs_cache_.clear();
+        try {
+            std::lock_guard<std::mutex> lock(btd_mutex_);
+            btd_table_.reset();
+        } catch (...) {
+        }
         try {
             std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
             std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
@@ -1563,12 +1572,7 @@ void LinearOperator::build_coriolis_preconditioner() {
             "LinearOperator::build_coriolis_preconditioner: basic state not set");
     }
 
-    const int K = grid_.nlev;
-    const std::size_t K_sz = static_cast<std::size_t>(K);
     const int T = grid_.T;
-    const int nc = grid_.ncomplex;
-    const int B = blk_dim_; // K + 1
-    const std::size_t B_sz = static_cast<std::size_t>(B);
 
     // m >= 1 of a non-resting state is handled by the zonal-mean preconditioner; the
     // block-tridiagonal tables below cover the resting state, m == 0, and every m when the
@@ -1588,28 +1592,50 @@ void LinearOperator::build_coriolis_preconditioner() {
         }
     }
 
-    // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
-    // constant after set-up
-    spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1));
+    auto btd = build_btd_table();
+    {
+        std::lock_guard<std::mutex> lock(btd_mutex_);
+        btd_table_ = std::move(btd);
+    }
 
-    btd_idx_.assign(static_cast<std::size_t>(nc), -1);
+    // Reset workspace pool and pre-warm one workspace for the current preconditioner mode
+    auto initial_ws = std::make_unique<PrecondWorkspace>();
+    prepare_precond_workspace(*initial_ws, omp_num_slots());
+    {
+        std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
+        precond_ws_pool_.clear();
+        precond_ws_pool_.shrink_to_fit();
+        precond_ws_pool_.push_back(std::move(initial_ws));
+    }
+}
+
+std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::build_btd_table() const {
+    const int K = grid_.nlev;
+    const std::size_t K_sz = static_cast<std::size_t>(K);
+    const int T = grid_.T;
+    const int nc = grid_.ncomplex;
+    const int B = blk_dim_; // K + 1
+    const std::size_t B_sz = static_cast<std::size_t>(B);
+
+    auto table = std::make_shared<BtdTable>();
+    table->idx.assign(static_cast<std::size_t>(nc), -1);
     int n_btd_modes = 0;
     const int m_btd_max = zonal_precond_ ? 0 : T;
     for (int m = 0; m <= m_btd_max; ++m) {
         const int n_start = std::max(1, m);
         for (int n = n_start; n <= T; ++n) {
-            btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n))] = n_btd_modes++;
+            table->idx[static_cast<std::size_t>(grid_.complex_idx(m, n))] = n_btd_modes++;
         }
     }
 
-    btd_lu_.assign(static_cast<std::size_t>(n_btd_modes) * B * B, cdouble(0.0, 0.0));
-    btd_lu_.shrink_to_fit();
-    btd_piv_.assign(static_cast<std::size_t>(n_btd_modes) * B, 0);
-    btd_piv_.shrink_to_fit();
-    btd_sub_.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
-    btd_sub_.shrink_to_fit();
-    btd_sup_.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
-    btd_sup_.shrink_to_fit();
+    table->lu.assign(static_cast<std::size_t>(n_btd_modes) * B * B, cdouble(0.0, 0.0));
+    table->lu.shrink_to_fit();
+    table->piv.assign(static_cast<std::size_t>(n_btd_modes) * B, 0);
+    table->piv.shrink_to_fit();
+    table->sub.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
+    table->sub.shrink_to_fit();
+    table->sup.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
+    table->sup.shrink_to_fit();
 
     struct PrecondBuildScratch {
         std::vector<cdouble> Bmat;
@@ -1642,7 +1668,7 @@ void LinearOperator::build_coriolis_preconditioner() {
             int n_prev = -1;
             for (int n = n_min + parity; n <= T; n += 2) {
                 const int cidx = grid_.complex_idx(m, n);
-                const int bidx = btd_idx_[static_cast<std::size_t>(cidx)];
+                const int bidx = table->idx[static_cast<std::size_t>(cidx)];
                 const double lam = grid_.lap[n];
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
@@ -1678,8 +1704,8 @@ void LinearOperator::build_coriolis_preconditioner() {
 
                 // Eliminate vorticity modes vor_{n-1} and vor_{n+1} -> block-tridiagonal in
                 // D_{n-2}, D_n, D_{n+2}
-                cdouble* sub_k = btd_sub_.data() + static_cast<std::size_t>(bidx) * K_sz;
-                cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(bidx) * K_sz;
+                cdouble* sub_k = table->sub.data() + static_cast<std::size_t>(bidx) * K_sz;
+                cdouble* sup_k = table->sup.data() + static_cast<std::size_t>(bidx) * K_sz;
 
                 if (cm != 0.0 && n - 1 >= n_min) {
                     const int cidx_nm1 = grid_.complex_idx(m, n - 1);
@@ -1710,13 +1736,13 @@ void LinearOperator::build_coriolis_preconditioner() {
                 // * C_{j-1}
                 if (n_prev >= 0) {
                     const int bidx_prev =
-                        btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n_prev))];
+                        table->idx[static_cast<std::size_t>(grid_.complex_idx(m, n_prev))];
                     const cdouble* LU_prev =
-                        btd_lu_.data() + static_cast<std::size_t>(bidx_prev) * B_sz * B_sz;
+                        table->lu.data() + static_cast<std::size_t>(bidx_prev) * B_sz * B_sz;
                     const int* piv_prev =
-                        btd_piv_.data() + static_cast<std::size_t>(bidx_prev) * B_sz;
+                        table->piv.data() + static_cast<std::size_t>(bidx_prev) * B_sz;
                     const cdouble* sup_prev =
-                        btd_sup_.data() + static_cast<std::size_t>(bidx_prev) * K_sz;
+                        table->sup.data() + static_cast<std::size_t>(bidx_prev) * K_sz;
 
                     // Solve B_tilde_{j-1} * W[:, l] = e_l * sup_prev[l] for l = 0..K-1
                     for (int l = 0; l < K; ++l) {
@@ -1736,8 +1762,8 @@ void LinearOperator::build_coriolis_preconditioner() {
                     }
                 }
 
-                cdouble* LU_cur = btd_lu_.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
-                int* piv_cur = btd_piv_.data() + static_cast<std::size_t>(bidx) * B_sz;
+                cdouble* LU_cur = table->lu.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
+                int* piv_cur = table->piv.data() + static_cast<std::size_t>(bidx) * B_sz;
                 std::copy(Bmat.begin(), Bmat.end(), LU_cur);
                 lu_factor(B, LU_cur, piv_cur);
 
@@ -1746,15 +1772,17 @@ void LinearOperator::build_coriolis_preconditioner() {
         }
     }
 
-    // Reset workspace pool and pre-warm one workspace for the current preconditioner mode
-    auto initial_ws = std::make_unique<PrecondWorkspace>();
-    prepare_precond_workspace(*initial_ws, omp_num_slots());
-    {
-        std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
-        precond_ws_pool_.clear();
-        precond_ws_pool_.shrink_to_fit();
-        precond_ws_pool_.push_back(std::move(initial_ws));
+    return table;
+}
+
+std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table() const {
+    std::lock_guard<std::mutex> lock(btd_mutex_);
+    if (btd_table_) {
+        return btd_table_;
     }
+    auto next = build_btd_table();
+    btd_table_ = next;
+    return next;
 }
 
 std::unique_ptr<LinearOperator::PrecondWorkspace>
@@ -1842,6 +1870,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     if (!bs_) {
         throw std::runtime_error("LinearOperator::apply_preconditioner: basic state not set");
     }
+    const std::shared_ptr<const BtdTable> btd = ensure_btd_table();
 
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
@@ -1907,147 +1936,149 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     prepare_precond_workspace(*ws_lease.ws, team);
     auto& active_threads = ws_lease.ws->threads;
 
-    // m >= 1 of non-resting states
-    if (zonal_precond_) {
+    const bool use_zonal = (zonal_precond_ != nullptr);
+    const auto& btd_idx = btd->idx;
+    const auto& btd_lu = btd->lu;
+    const auto& btd_piv = btd->piv;
+    const auto& btd_sub = btd->sub;
+    const auto& btd_sup = btd->sup;
+
 #pragma omp parallel num_threads(team) if (team > 1)
-        {
-            const detail::ScopedFlushDenormals flush_denormals;
-            float* scratch = active_threads[static_cast<std::size_t>(omp_tid())].zonal.data();
-#pragma omp for schedule(dynamic, 1)
-            for (int m = 1; m <= T; ++m) {
-                zonal_precond_->apply(m, r, z, scratch);
-            }
-        }
-    }
-
-    const int m_btd_max = zonal_precond_ ? 0 : T;
-    const int nthreads = zonal_precond_ ? 1 : team;
-
-#pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads) if (nthreads > 1)
-    for (int m = 0; m <= m_btd_max; ++m) {
+    {
         auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
-        auto& y_chain = tws.y_chain;
-        auto& tmp_x = tws.tmp_x;
-        auto& rhs = tws.rhs;
-        auto& n_list = tws.n_list;
-        const int n_min = std::max(1, m);
+#pragma omp for schedule(dynamic, 1)
+        for (int m = 0; m <= T; ++m) {
+            if (use_zonal && m >= 1) {
+                const detail::ScopedFlushDenormals flush_denormals;
+                zonal_precond_->apply(m, r, z, tws.zonal.data());
+                continue;
+            }
+            auto& y_chain = tws.y_chain;
+            auto& tmp_x = tws.tmp_x;
+            auto& rhs = tws.rhs;
+            auto& n_list = tws.n_list;
+            const int n_min = std::max(1, m);
 
-        // 1. Solve for (D_n, pi_n) via Thomas block-tridiagonal per parity chain
-        for (int parity = 0; parity < 2; ++parity) {
-            n_list.clear();
-            for (int n = n_min + parity; n <= T; n += 2)
-                n_list.push_back(n);
-            const int nlen = static_cast<int>(n_list.size());
-            if (nlen == 0) continue;
+            // 1. Solve for (D_n, pi_n) via Thomas block-tridiagonal per parity chain
+            for (int parity = 0; parity < 2; ++parity) {
+                n_list.clear();
+                for (int n = n_min + parity; n <= T; n += 2)
+                    n_list.push_back(n);
+                const int nlen = static_cast<int>(n_list.size());
+                if (nlen == 0) continue;
 
-            // Forward sweep
-            for (int j = 0; j < nlen; ++j) {
-                const int n = n_list[j];
+                // Forward sweep
+                for (int j = 0; j < nlen; ++j) {
+                    const int n = n_list[j];
+                    const int cidx = grid_.complex_idx(m, n);
+                    const int bidx = btd_idx[static_cast<std::size_t>(cidx)];
+                    const double lam = grid_.lap[n];
+                    const double cm = cor_minus_[cidx];
+                    const double cp = cor_plus_[cidx];
+
+                    for (int k = 0; k < K; ++k) {
+                        cdouble val = get_c(r_div, m, n, k);
+                        // Subtract T_n contribution: +lam * G * (L_T^{-1} r_T)
+                        cdouble tsum(0.0, 0.0);
+                        for (int q = 0; q < K; ++q) {
+                            const double gkq =
+                                grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
+                            if (gkq != 0.0) {
+                                const cdouble tq = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
+                                tsum += gkq * tq;
+                            }
+                        }
+                        val += lam * tsum;
+
+                        // Subtract vor_{n-1} and vor_{n+1} contributions
+                        if (cm != 0.0 && n - 1 >= n_min) {
+                            const cdouble vm =
+                                get_c(r_vor, m, n - 1, k) / precond_vor_diag(m, n - 1, k);
+                            val -= cm * vm;
+                        }
+                        if (cp != 0.0 && n + 1 <= T) {
+                            const cdouble vp =
+                                get_c(r_vor, m, n + 1, k) / precond_vor_diag(m, n + 1, k);
+                            val -= cp * vp;
+                        }
+                        if (j > 0) {
+                            const cdouble* sub_k =
+                                btd_sub.data() + static_cast<std::size_t>(bidx) * K_sz;
+                            const cdouble* yprev =
+                                y_chain.data() + static_cast<std::size_t>(j - 1) * B_sz;
+                            val -= sub_k[k] * yprev[k];
+                        }
+                        rhs[k] = val;
+                    }
+                    rhs[K] = get_pi(r_pi, m, n);
+
+                    const cdouble* LU =
+                        btd_lu.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
+                    const int* piv = btd_piv.data() + static_cast<std::size_t>(bidx) * B_sz;
+                    lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
+
+                    cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    std::copy(rhs.begin(), rhs.end(), ycur);
+                }
+
+                // Back substitution
+                for (int j = nlen - 2; j >= 0; --j) {
+                    const int n = n_list[j];
+                    const int bidx = btd_idx[static_cast<std::size_t>(grid_.complex_idx(m, n))];
+                    const cdouble* sup_k = btd_sup.data() + static_cast<std::size_t>(bidx) * K_sz;
+                    const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B_sz;
+
+                    for (int k = 0; k < K; ++k)
+                        rhs[k] = sup_k[k] * xnext[k];
+                    rhs[K] = cdouble(0.0, 0.0);
+
+                    const cdouble* LU =
+                        btd_lu.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
+                    const int* piv = btd_piv.data() + static_cast<std::size_t>(bidx) * B_sz;
+                    lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
+
+                    cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    for (int i = 0; i < B; ++i)
+                        xcur[i] -= rhs[i];
+                }
+
+                // Scatter (D_n, pi_n) into output z
+                for (int j = 0; j < nlen; ++j) {
+                    const int n = n_list[j];
+                    const cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
+                    for (int k = 0; k < K; ++k)
+                        set_c(z_div, m, n, k, xcur[k]);
+                    set_pi(z_pi, m, n, xcur[K]);
+                }
+            }
+
+            // 2. Recover T_n and vor_n from solved D_n
+            for (int n = n_min; n <= T; ++n) {
                 const int cidx = grid_.complex_idx(m, n);
-                const int bidx = btd_idx_[static_cast<std::size_t>(cidx)];
-                const double lam = grid_.lap[n];
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
 
                 for (int k = 0; k < K; ++k) {
-                    cdouble val = get_c(r_div, m, n, k);
-                    // Subtract T_n contribution: +lam * G * (L_T^{-1} r_T)
-                    cdouble tsum(0.0, 0.0);
-                    for (int q = 0; q < K; ++q) {
-                        const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
-                        if (gkq != 0.0) {
-                            const cdouble tq = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
-                            tsum += gkq * tq;
+                    // T_n = (r_T - C_gw * D_n) / precond_temp_diag
+                    cdouble t_rhs = get_c(r_T, m, n, k);
+                    const double* Ck = C_gw_.data() + static_cast<std::size_t>(k) * K_sz;
+                    for (int l = 0; l < K; ++l) {
+                        if (Ck[l] != 0.0) {
+                            t_rhs -= Ck[l] * get_c(z_div, m, n, l);
                         }
                     }
-                    val += lam * tsum;
+                    set_c(z_T, m, n, k, t_rhs / precond_temp_diag(m, n, k));
 
-                    // Subtract vor_{n-1} and vor_{n+1} contributions
+                    // vor_n = (r_vor + cm * D_{n-1} + cp * D_{n+1}) / precond_vor_diag
+                    cdouble v_rhs = get_c(r_vor, m, n, k);
                     if (cm != 0.0 && n - 1 >= n_min) {
-                        const cdouble vm =
-                            get_c(r_vor, m, n - 1, k) / precond_vor_diag(m, n - 1, k);
-                        val -= cm * vm;
+                        v_rhs += cm * get_c(z_div, m, n - 1, k);
                     }
                     if (cp != 0.0 && n + 1 <= T) {
-                        const cdouble vp =
-                            get_c(r_vor, m, n + 1, k) / precond_vor_diag(m, n + 1, k);
-                        val -= cp * vp;
+                        v_rhs += cp * get_c(z_div, m, n + 1, k);
                     }
-                    if (j > 0) {
-                        const cdouble* sub_k =
-                            btd_sub_.data() + static_cast<std::size_t>(bidx) * K_sz;
-                        const cdouble* yprev =
-                            y_chain.data() + static_cast<std::size_t>(j - 1) * B_sz;
-                        val -= sub_k[k] * yprev[k];
-                    }
-                    rhs[k] = val;
+                    set_c(z_vor, m, n, k, v_rhs / precond_vor_diag(m, n, k));
                 }
-                rhs[K] = get_pi(r_pi, m, n);
-
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(bidx) * B_sz;
-                lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
-
-                cdouble* ycur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                std::copy(rhs.begin(), rhs.end(), ycur);
-            }
-
-            // Back substitution
-            for (int j = nlen - 2; j >= 0; --j) {
-                const int n = n_list[j];
-                const int bidx = btd_idx_[static_cast<std::size_t>(grid_.complex_idx(m, n))];
-                const cdouble* sup_k = btd_sup_.data() + static_cast<std::size_t>(bidx) * K_sz;
-                const cdouble* xnext = y_chain.data() + static_cast<std::size_t>(j + 1) * B_sz;
-
-                for (int k = 0; k < K; ++k)
-                    rhs[k] = sup_k[k] * xnext[k];
-                rhs[K] = cdouble(0.0, 0.0);
-
-                const cdouble* LU = btd_lu_.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
-                const int* piv = btd_piv_.data() + static_cast<std::size_t>(bidx) * B_sz;
-                lu_solve(B, LU, piv, rhs.data(), tmp_x.data());
-
-                cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                for (int i = 0; i < B; ++i)
-                    xcur[i] -= rhs[i];
-            }
-
-            // Scatter (D_n, pi_n) into output z
-            for (int j = 0; j < nlen; ++j) {
-                const int n = n_list[j];
-                const cdouble* xcur = y_chain.data() + static_cast<std::size_t>(j) * B_sz;
-                for (int k = 0; k < K; ++k)
-                    set_c(z_div, m, n, k, xcur[k]);
-                set_pi(z_pi, m, n, xcur[K]);
-            }
-        }
-
-        // 2. Recover T_n and vor_n from solved D_n
-        for (int n = n_min; n <= T; ++n) {
-            const int cidx = grid_.complex_idx(m, n);
-            const double cm = cor_minus_[cidx];
-            const double cp = cor_plus_[cidx];
-
-            for (int k = 0; k < K; ++k) {
-                // T_n = (r_T - C_gw * D_n) / precond_temp_diag
-                cdouble t_rhs = get_c(r_T, m, n, k);
-                const double* Ck = C_gw_.data() + static_cast<std::size_t>(k) * K_sz;
-                for (int l = 0; l < K; ++l) {
-                    if (Ck[l] != 0.0) {
-                        t_rhs -= Ck[l] * get_c(z_div, m, n, l);
-                    }
-                }
-                set_c(z_T, m, n, k, t_rhs / precond_temp_diag(m, n, k));
-
-                // vor_n = (r_vor + cm * D_{n-1} + cp * D_{n+1}) / precond_vor_diag
-                cdouble v_rhs = get_c(r_vor, m, n, k);
-                if (cm != 0.0 && n - 1 >= n_min) {
-                    v_rhs += cm * get_c(z_div, m, n - 1, k);
-                }
-                if (cp != 0.0 && n + 1 <= T) {
-                    v_rhs += cp * get_c(z_div, m, n + 1, k);
-                }
-                set_c(z_vor, m, n, k, v_rhs / precond_vor_diag(m, n, k));
             }
         }
     }
@@ -2303,9 +2334,21 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
     };
     std::size_t bytes = sizeof(*this) + vbytes(hdiff_rate_) + vbytes(hdiff_rate_mom_) +
                         vbytes(C_gw_) + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_) +
-                        vbytes(btd_idx_) + vbytes(btd_lu_) + vbytes(btd_piv_) + vbytes(btd_sub_) +
-                        vbytes(btd_sup_) + (zonal_precond_ ? zonal_precond_->memory_bytes() : 0) +
+                        (zonal_precond_ ? zonal_precond_->memory_bytes() : 0) +
                         bs_cache_.memory_bytes();
+    try {
+        std::shared_ptr<const BtdTable> btd;
+        {
+            std::lock_guard<std::mutex> lock(btd_mutex_);
+            btd = btd_table_;
+        }
+        if (btd) {
+            bytes += sizeof(BtdTable) + vbytes(btd->idx) + vbytes(btd->lu) + vbytes(btd->piv) +
+                     vbytes(btd->sub) + vbytes(btd->sup);
+        }
+    } catch (...) {
+        // noexcept guarantee: ignore lock errors if any
+    }
     try {
         std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
         bytes += vbytes(scratch_pool_) + leased_scratch_bytes_;

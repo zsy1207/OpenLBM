@@ -14,6 +14,7 @@
 #include <omp.h>
 #endif
 
+#include "openlbm/c_api.hpp"
 #include "openlbm/operator.hpp"
 #include "openlbm/solver.hpp"
 
@@ -839,6 +840,120 @@ void verify_concurrent_host_calls() {
     }
 }
 
+void verify_lazy_resting_preconditioner_concurrent() {
+    constexpr int T = 15;
+    constexpr int L = 5;
+    constexpr int kWorkers = 4;
+
+    // 1. C API: newly created resting handle -> set_precond_max_bytes -> apply_operator ->
+    //    concurrent steady solves from kWorkers threads.
+    OpenLBMConfigV2 cfg_v2{};
+    CHECK(openlbm_default_config_v2(&cfg_v2, sizeof(cfg_v2), T, L) == 0);
+    cfg_v2.pi_damping = 1e-6;
+    cfg_v2.num_threads = 1;
+    OpenLBMHandle* h = openlbm_create_v2(&cfg_v2);
+    CHECK(h != nullptr);
+    if (!h) return;
+
+    const std::size_t mem_initial = openlbm_memory_bytes(h);
+    CHECK(mem_initial > 0);
+    CHECK(openlbm_set_precond_max_bytes(h, std::size_t{64} << 20) == 0);
+    CHECK(openlbm_get_precond_max_bytes(h) == (std::size_t{64} << 20));
+    CHECK(openlbm_memory_bytes(h) == mem_initial);
+
+    const std::size_t N = static_cast<std::size_t>(openlbm_get_state_size(h));
+    std::vector<double> probe(N, 0.0), probe_out(N, 0.0);
+    for (std::size_t i = 0; i < N; ++i) {
+        probe[i] = std::sin(0.03 * static_cast<double>(i + 1)) * 1e-6;
+    }
+    CHECK(openlbm_apply_operator(h, probe.data(), probe_out.data()) == 0);
+    // Resting apply_operator must not trigger lazy BTD preconditioner build
+    CHECK(openlbm_memory_bytes(h) == mem_initial);
+
+    // Prepare distinct forcings per worker and compute single-threaded references on a separate
+    // handle
+    std::vector<std::vector<double>> forcings(kWorkers, std::vector<double>(N, 0.0));
+    std::vector<std::vector<double>> refs(kWorkers, std::vector<double>(N, 0.0));
+    OpenLBMHandle* h_ref = openlbm_create_v2(&cfg_v2);
+    CHECK(h_ref != nullptr);
+    if (h_ref) {
+        for (int w = 0; w < kWorkers; ++w) {
+            for (std::size_t i = 0; i < N; ++i) {
+                forcings[w][i] =
+                    std::sin(0.017 * static_cast<double>(w + 1) * static_cast<double>(i + 1)) *
+                    1e-7;
+            }
+            OpenLBMSolveInfoEx info{};
+            info.struct_size = sizeof(OpenLBMSolveInfoEx);
+            CHECK(openlbm_solve_steady_spec_with_norm(h_ref, forcings[w].data(), refs[w].data(),
+                                                      1e-12, 50, 20, OPENLBM_SOLVER_GMRES,
+                                                      OPENLBM_NORM_ENERGY_SCALED, &info) == 0);
+            CHECK(info.converged == 1);
+            CHECK(info.rel_residual < 1e-12);
+        }
+        openlbm_destroy(h_ref);
+    }
+
+    TwoThreadBarrier barrier(kWorkers);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+    for (int w = 0; w < kWorkers; ++w) {
+        workers.emplace_back([&, w]() {
+            std::vector<double> x_sol(N, 0.0);
+            OpenLBMSolveInfoEx info{};
+            info.struct_size = sizeof(OpenLBMSolveInfoEx);
+            if (!barrier.arrive_and_wait()) {
+                failures.fetch_add(1);
+                return;
+            }
+            const int rc = openlbm_solve_steady_spec_with_norm(h, forcings[w].data(), x_sol.data(),
+                                                               1e-12, 50, 20, OPENLBM_SOLVER_GMRES,
+                                                               OPENLBM_NORM_ENERGY_SCALED, &info);
+            if (rc != 0 || info.converged != 1 || !(info.rel_residual < 1e-12) ||
+                l2_rel_err(x_sol, refs[w]) >= 1e-13) {
+                failures.fetch_add(1);
+            }
+            if (openlbm_memory_bytes(h) <= mem_initial) {
+                failures.fetch_add(1);
+            }
+        });
+    }
+    for (auto& t : workers) {
+        t.join();
+    }
+    CHECK(failures.load() == 0);
+    CHECK(openlbm_memory_bytes(h) > mem_initial);
+    openlbm_destroy(h);
+
+    // 2. C++ API: unified m=0..T OpenMP apply_preconditioner matches 1-thread vs 4-thread on 3D
+    //    basic state (including budget-fallback pure-BTD path).
+    for (std::size_t budget : {std::size_t{0}, std::size_t{1}}) {
+        Config cfg = Config::make_default(T, L);
+        cfg.pi_damping = 1e-6;
+        cfg.precond_max_bytes = budget;
+        Grid grid = Grid::create(T, 0, 0, L, nullptr, cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas,
+                                 cfg.cp, cfg.p_ref, nullptr, cfg.vertical_scheme);
+        SpectralTransform spec(grid);
+        BasicState bs = make_3d_basic_state(grid);
+        LinearOperator op(grid, spec, cfg);
+        op.set_basic_state(bs);
+
+        const std::vector<double> r = make_synthetic_state(grid, 1.0, 1.3);
+        std::vector<double> z1(static_cast<std::size_t>(grid.state_size), 0.0);
+        std::vector<double> z4(static_cast<std::size_t>(grid.state_size), 0.0);
+#ifdef _OPENMP
+        omp_set_num_threads(1);
+#endif
+        op.apply_preconditioner(r.data(), z1.data());
+#ifdef _OPENMP
+        omp_set_num_threads(4);
+#endif
+        op.apply_preconditioner(r.data(), z4.data());
+        CHECK(l2_rel_err(z4, z1) == 0.0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -869,6 +984,9 @@ int main() {
 
     // Concurrent two-host same-dt, cold-start, and different-dt regression
     verify_concurrent_host_calls();
+
+    // Lazy resting BTD preconditioner concurrent cold-start + unified m=0..T OpenMP apply
+    verify_lazy_resting_preconditioner_concurrent();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
