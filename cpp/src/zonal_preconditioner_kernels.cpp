@@ -45,35 +45,87 @@ inline void accumulate_sources(int count, const R* c, const R* x, std::size_t st
     }
 }
 
-void solve_vor_temp(int m, const detail::ZonalApplyKernelContext& ctx, float* vor, float* temp,
-                    float* tmp) noexcept {
-    // In: right-hand sides; out: L_vor vor = rhs, L_T temp = rhs - (i c) vor
+void solve_vor_temp(int m, const detail::ZonalApplyKernelContext& ctx, const float* vor_rhs,
+                    const float* temp_rhs, float* vor, float* temp, float* tmp) noexcept {
+    // In: right-hand sides (vor_rhs, temp_rhs); out: L_vor vor = vor_rhs,
+    // L_T temp = temp_rhs - (i c) vor. Input and output buffers must not alias.
     const int Nm = ctx.T - m + 1;
     const std::size_t ld = usz(split_ld(Nm));
     const int len = static_cast<int>(ld);
     for (int k = 0; k < ctx.K; ++k) {
         const std::size_t level = ctx.level_offset[usz(m)] + usz(k) * ld * usz(Nm);
-        float* v = vor + usz(k) * 2 * ld;
-        float* t = temp + usz(k) * 2 * ld;
-        std::copy_n(v, 2 * ld, tmp);
-        std::fill_n(v, 2 * ld, 0.0f);
-        split_gemv(len, Nm, ctx.vor_inv + 2 * level, ld, tmp, tmp + ld, v, v + ld);
+        const std::size_t off = usz(k) * 2 * ld;
+        const float* vrhs = vor_rhs + off;
+        const float* trhs = temp_rhs + off;
+        float* v = vor + off;
+        float* t = temp + off;
+        split_gemv_assign(len, Nm, ctx.vor_inv + 2 * level, ld, vrhs, vrhs + ld, v, v + ld);
 
-        const float* c = ctx.vor_to_temp + level;
-        float* OPENLBM_RESTRICT tr = t;
-        float* OPENLBM_RESTRICT ti = t + ld;
-        for (int j = 0; j < Nm; ++j) {
+        const float* OPENLBM_RESTRICT c = ctx.vor_to_temp + level;
+        const float* OPENLBM_RESTRICT sr = trhs;
+        const float* OPENLBM_RESTRICT si = trhs + ld;
+        float* OPENLBM_RESTRICT tr = tmp;
+        float* OPENLBM_RESTRICT ti = tmp + ld;
+        int j = 0;
+        if (Nm >= 4) {
+            const float vr0 = v[0], vi0 = v[ld];
+            const float vr1 = v[1], vi1 = v[ld + 1];
+            const float vr2 = v[2], vi2 = v[ld + 2];
+            const float vr3 = v[3], vi3 = v[ld + 3];
+            const float* OPENLBM_RESTRICT c0 = c;
+            const float* OPENLBM_RESTRICT c1 = c + ld;
+            const float* OPENLBM_RESTRICT c2 = c + 2 * ld;
+            const float* OPENLBM_RESTRICT c3 = c + 3 * ld;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (int i = 0; i < len; ++i) {
+                tr[i] = sr[i] + c0[i] * vi0 + c1[i] * vi1 + c2[i] * vi2 + c3[i] * vi3;
+                ti[i] = si[i] - c0[i] * vr0 - c1[i] * vr1 - c2[i] * vr2 - c3[i] * vr3;
+            }
+            j = 4;
+        } else {
+            const float vr0 = v[0], vi0 = v[ld];
+            const float* OPENLBM_RESTRICT c0 = c;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (int i = 0; i < len; ++i) {
+                tr[i] = sr[i] + c0[i] * vi0;
+                ti[i] = si[i] - c0[i] * vr0;
+            }
+            j = 1;
+        }
+        for (; j + 4 <= Nm; j += 4) {
+            const float vr0 = v[j], vi0 = v[ld + usz(j)];
+            const float vr1 = v[j + 1], vi1 = v[ld + usz(j + 1)];
+            const float vr2 = v[j + 2], vi2 = v[ld + usz(j + 2)];
+            const float vr3 = v[j + 3], vi3 = v[ld + usz(j + 3)];
+            const float* OPENLBM_RESTRICT c0 = c + usz(j) * ld;
+            const float* OPENLBM_RESTRICT c1 = c0 + ld;
+            const float* OPENLBM_RESTRICT c2 = c0 + 2 * ld;
+            const float* OPENLBM_RESTRICT c3 = c0 + 3 * ld;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (int i = 0; i < len; ++i) {
+                tr[i] = tr[i] + c0[i] * vi0 + c1[i] * vi1 + c2[i] * vi2 + c3[i] * vi3;
+                ti[i] = ti[i] - c0[i] * vr0 - c1[i] * vr1 - c2[i] * vr2 - c3[i] * vr3;
+            }
+        }
+        for (; j < Nm; ++j) {
             const float vr = v[j];
             const float vi = v[ld + usz(j)];
             const float* OPENLBM_RESTRICT cj = c + usz(j) * ld;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
             for (int i = 0; i < len; ++i) {
                 tr[i] += cj[i] * vi;
                 ti[i] -= cj[i] * vr;
             }
         }
-        std::copy_n(t, 2 * ld, tmp);
-        std::fill_n(t, 2 * ld, 0.0f);
-        split_gemv(len, Nm, ctx.temp_inv + 2 * level, ld, tmp, tmp + ld, t, t + ld);
+        split_gemv_assign(len, Nm, ctx.temp_inv + 2 * level, ld, tmp, tmp + ld, t, t + ld);
     }
 }
 
@@ -137,6 +189,9 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
             for (std::size_t i = 0; i < N; ++i) {
                 vor_to_temp[j * ld + i] =
                     static_cast<float>(-md * sc.proj_dTdy[i * N + j] * inv_lap[j]);
+            }
+            for (std::size_t i = N; i < ld; ++i) {
+                vor_to_temp[j * ld + i] = 0.0f;
             }
         }
 
@@ -379,7 +434,7 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     for (std::size_t i = 0; i < usz(dim); ++i) {
         sc.row_scale[i] = (sc.row_scale[i] > 0.0) ? 1.0 / sc.row_scale[i] : 1.0;
     }
-    float* lu = ctx.schur_lu + ctx.schur_offset[usz(m)]; // zero-initialized, padding stays zero
+    float* lu = ctx.schur_lu + ctx.schur_offset[usz(m)];
     for (std::size_t j = 0; j < usz(dim); ++j) {
         const double* re = sc.dense + 2 * j * lds;
         const double* im = re + lds;
@@ -393,6 +448,10 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
         for (std::size_t i = 0; i < usz(dim); ++i) {
             dst[i] = static_cast<float>(re[i] * sc.row_scale[i] * scale);
             dst[lds + i] = static_cast<float>(im[i] * sc.row_scale[i] * scale);
+        }
+        for (std::size_t i = usz(dim); i < lds; ++i) {
+            dst[i] = 0.0f;
+            dst[lds + i] = 0.0f;
         }
     }
     const std::size_t scale_off = ctx.scale_offset[usz(m)];
@@ -467,9 +526,7 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
     load(r + 3 * field + ridx, pi);
 
     // 1. Eliminate vor and T from the divergence equation
-    std::copy_n(rhs_vor, usz(K) * 2 * ld, vor);
-    std::copy_n(rhs_temp, usz(K) * 2 * ld, temp);
-    solve_vor_temp(m, ctx, vor, temp, tmp);
+    solve_vor_temp(m, ctx, rhs_vor, rhs_temp, vor, temp, tmp);
     for (int k = 0; k < K; ++k) {
         for (int c = 0; c < 2; ++c) {
             const std::size_t part = usz(c) * ld;
@@ -596,21 +653,17 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
             std::fill_n(tmp, ld, 0.0f);
             accumulate_sources(K, ctx.C_gw + usz(k) * usz(K), div + part, 2 * ld, ld_i, tmp);
             const float* OPENLBM_RESTRICT d = div + lev + part;
-            const float* OPENLBM_RESTRICT rt = rhs_temp + lev + part;
-            const float* OPENLBM_RESTRICT rv = rhs_vor + lev + part;
-            float* OPENLBM_RESTRICT t = temp + lev + part;
-            float* OPENLBM_RESTRICT v = vor + lev + part;
+            float* OPENLBM_RESTRICT rt = rhs_temp + lev + part;
+            float* OPENLBM_RESTRICT rv = rhs_vor + lev + part;
             for (int i = 0; i < ld_i; ++i)
-                t[i] = rt[i] - tmp[i];
-            for (int i = 0; i < ld_i; ++i)
-                v[i] = rv[i];
+                rt[i] -= tmp[i];
             for (int i = 1; i < Nm; ++i)
-                v[i] += cm[i] * d[i - 1];
+                rv[i] += cm[i] * d[i - 1];
             for (int i = 0; i + 1 < Nm; ++i)
-                v[i] += cp[i] * d[i + 1];
+                rv[i] += cp[i] * d[i + 1];
         }
     }
-    solve_vor_temp(m, ctx, vor, temp, tmp);
+    solve_vor_temp(m, ctx, rhs_vor, rhs_temp, vor, temp, tmp);
 
     for (int k = 0; k < K; ++k) {
         const std::size_t off = usz(k) * nmodes + ridx;

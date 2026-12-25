@@ -144,10 +144,10 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
         scale_offset_[usz(m + 1)] = scale_offset_[usz(m)] + usz(dim);
     }
     const std::size_t level_total = level_offset_[usz(T_ + 1)];
-    vor_inv_.assign(2 * level_total, 0.0f);
-    temp_inv_.assign(2 * level_total, 0.0f);
-    vor_to_temp_.assign(level_total, 0.0f);
-    schur_lu_.assign(schur_offset_[usz(T_ + 1)], 0.0f);
+    vor_inv_.allocate(2 * level_total);
+    temp_inv_.allocate(2 * level_total);
+    vor_to_temp_.allocate(level_total);
+    schur_lu_.allocate(schur_offset_[usz(T_ + 1)]);
     schur_row_.assign(scale_offset_[usz(T_ + 1)], 1.0f);
     schur_col_.assign(scale_offset_[usz(T_ + 1)], 1.0f);
     schur_perm_.assign(scale_offset_[usz(T_ + 1)], 0);
@@ -287,7 +287,7 @@ void ZonalPreconditioner::layout_tail() {
         total += size;
         tail_.push_back(b);
     });
-    tail_mat_.assign(total, 0.0f);
+    tail_mat_.allocate(total);
 }
 
 void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScratch& sc) {
