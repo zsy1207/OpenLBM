@@ -340,6 +340,11 @@ private:
     mutable std::mutex scratch_pool_mutex_;
     mutable std::vector<std::unique_ptr<ApplyScratch>> scratch_pool_;
     mutable std::size_t leased_scratch_bytes_ = 0;
+    // Lazy pool of reusable Krylov workspaces for opt-in solve_gcrodr_ex() (bounded separately
+    // for retained idle bytes and leased in-flight bytes; released on set_basic_state()).
+    // C++ ABI note: adding this 8-byte unique_ptr member changes sizeof(LinearOperator), so
+    // downstream C++ consumers compiling directly against openlbm/operator.hpp must rebuild
+    // against matching headers; the opaque C ABI (OpenLBMHandle*) remains binary-compatible.
     mutable std::unique_ptr<detail::KrylovWorkspacePool, detail::KrylovWorkspacePoolDeleter>
         krylov_pool_;
 

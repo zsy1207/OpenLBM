@@ -15,6 +15,225 @@ constexpr std::size_t kCacheLineBytes = 64;
 constexpr std::size_t kAlignDoubles = kCacheLineBytes / sizeof(double); // 8 doubles = 64 bytes
 constexpr int kMaxSlabCols = 64;
 constexpr std::size_t kMaxSlabBytes = 64ULL << 20;
+constexpr std::size_t kBasisTileSize = 512;
+constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
+constexpr std::size_t kMaxGcroDrKrylovBytes = 128ULL << 20;
+constexpr int kMaxGcroDrRecycleCols = 36;
+
+inline std::size_t saturating_mul(std::size_t a, std::size_t b) noexcept {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+    return a * b;
+}
+
+inline std::size_t saturating_add(std::size_t a, std::size_t b) noexcept {
+    if (a > std::numeric_limits<std::size_t>::max() - b) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+    return a + b;
+}
+
+inline std::size_t saturating_align_up(std::size_t value, std::size_t alignment) noexcept {
+    if (value == 0) return alignment;
+    if (value > std::numeric_limits<std::size_t>::max() - (alignment - 1)) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+    return ((value + alignment - 1) / alignment) * alignment;
+}
+
+// Default LGMRES augmentation depth for a given initial cycle width m_init
+// (Baker, Jessup & Manteuffel 2005).
+inline int lgmres_aug_depth(int m_init) noexcept {
+    return (m_init >= 10) ? std::min(8, m_init / 5) : 0;
+}
+
+// Retained LGMRES augmentation storage (bytes) for k_aug (Z_aug, W_aug) double vector pairs.
+inline std::size_t gmres_aug_bytes(std::size_t n, std::size_t k_aug) noexcept {
+    if (k_aug == 0) return 0;
+    const std::size_t pair_bytes = saturating_mul(2, saturating_mul(n, sizeof(double)));
+    return saturating_mul(pair_bytes, k_aug);
+}
+
+// Upper bound on total GMRES Krylov allocations (bytes) for state size n, subspace dimension m,
+// and up to k_aug retained LGMRES augmentation pairs:
+// - V basis: m cache-line-aligned double columns
+// - Z basis (when flexible): m cache-line-aligned float columns stored in FloatBasis
+// - LGMRES augmentation: k_aug retained (Z_aug, W_aug) double vector pairs
+// - Upper-Hessenberg H: sum_{j=0}^{m-1} (j + 2) = m * (m + 3) / 2 doubles
+// - BasisOrthogonalizer::gram_: sum_{j=0}^{m-1} j = m * (m - 1) / 2 doubles
+// - BasisOrthogonalizer::partial_: 2 * max(64, 2 * m) * nblk doubles
+inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
+                                      std::size_t k_aug = 0) noexcept {
+    const std::size_t aug_bytes = gmres_aug_bytes(n, k_aug);
+    if (m == 0) return aug_bytes;
+
+    const std::size_t v_col_bytes =
+        saturating_mul(saturating_align_up(n, kAlignDoubles), sizeof(double));
+    const std::size_t z_doubles = (n / 2) + (n % 2);
+    const std::size_t z_col_bytes =
+        flexible ? saturating_mul(saturating_align_up(z_doubles, kAlignDoubles), sizeof(double))
+                 : 0;
+    const std::size_t vz_bytes = saturating_mul(saturating_add(v_col_bytes, z_col_bytes), m);
+
+    const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
+    const std::size_t partial_cols = std::max<std::size_t>(64, saturating_mul(2, m));
+    const std::size_t partial_doubles = saturating_mul(saturating_mul(2, partial_cols), nblk);
+    const std::size_t partial_bytes = saturating_mul(partial_doubles, sizeof(double));
+
+    const std::size_t h_doubles = (m % 2 == 0) ? saturating_mul(m / 2, saturating_add(m, 3))
+                                               : saturating_mul(m, saturating_add(m / 2, 2));
+    const std::size_t h_bytes = saturating_mul(h_doubles, sizeof(double));
+
+    const std::size_t gram_doubles =
+        (m % 2 == 0) ? saturating_mul(m / 2, m - 1) : saturating_mul(m, (m - 1) / 2);
+    const std::size_t gram_bytes = saturating_mul(gram_doubles, sizeof(double));
+
+    return saturating_add(saturating_add(saturating_add(vz_bytes, aug_bytes), partial_bytes),
+                          saturating_add(h_bytes, gram_bytes));
+}
+
+struct GmresBudget {
+    int m_mem_cap = 1;
+    int k_aug = 0;
+};
+
+// Jointly choose the largest Krylov subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)] and
+// matching LGMRES augmentation depth k_aug = lgmres_aug_depth(min(max(1, restart), m_mem_cap))
+// whose combined retained Krylov memory stays within max_bytes. Always returns m_mem_cap >= 1
+// (with k_aug = 0 if even a single Krylov column exceeds max_bytes) so very large grids still
+// make progress.
+inline GmresBudget compute_gmres_budget(std::size_t n, int restart, bool flexible,
+                                        std::size_t max_bytes = kMaxKrylovBytes) noexcept {
+    const std::size_t int_max = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const std::size_t hi_limit = std::min<std::size_t>(std::max<std::size_t>(1, n), int_max);
+    const int eff_restart = std::max(1, restart);
+    auto total_bytes = [n, eff_restart, flexible](std::size_t m) noexcept -> std::size_t {
+        const int m_init = std::min(eff_restart, static_cast<int>(m));
+        const int k_aug = lgmres_aug_depth(m_init);
+        return gmres_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k_aug));
+    };
+
+    if (total_bytes(1) > max_bytes) {
+        return GmresBudget{1, 0};
+    }
+    std::size_t lo = 1;
+    std::size_t hi = hi_limit;
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo + 1) / 2;
+        if (total_bytes(mid) <= max_bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    const int m_mem_cap = static_cast<int>(lo);
+    const int m_init = std::min(eff_restart, m_mem_cap);
+    return GmresBudget{m_mem_cap, lgmres_aug_depth(m_init)};
+}
+
+// Largest Krylov subspace dimension m in [1, min(max(1, n), INT_MAX)] whose total Krylov memory
+// (without LGMRES augmentation) stays within max_bytes. Always returns at least 1.
+inline int compute_gmres_mem_cap(std::size_t n, bool flexible,
+                                 std::size_t max_bytes = kMaxKrylovBytes) noexcept {
+    return compute_gmres_budget(n, /*restart=*/1, flexible, max_bytes).m_mem_cap;
+}
+
+// Recycled harmonic-Ritz subspace depth k for flexible GCRO-DR(m, k).
+// Returns 0 for non-flexible (resting-state) solves or very small subspace widths.
+inline int gcrodr_recycle_depth(int m_max, bool flexible) noexcept {
+    if (!flexible || m_max < 6) {
+        return 0;
+    }
+    const int half = std::max(2, m_max / 2);
+    return std::min(kMaxGcroDrRecycleCols, std::min(half, m_max - 4));
+}
+
+// Upper bound on total flexible GCRO-DR(m, k) Krylov allocations (bytes) for state size n,
+// subspace dimension m, and recycled depth k:
+// - Fixed length-n workspace vectors: 5 double vectors (b, r, z, dx, u_tmp) + 1 aligned w_buf
+// - V basis: (m + 1) cache-line-aligned double columns (holds [C_k, V_{0..m-k}])
+// - Z basis (when flexible): m cache-line-aligned float columns stored in FloatBasis
+// - V_tilde basis (when flexible and k > 0): k cache-line-aligned float columns in FloatBasis
+// - BasisOrthogonalizer::gram_: (m + 1) * m / 2 doubles
+// - BasisOrthogonalizer::partial_: 2 * max(64, 2 * (m + 1)) * nblk doubles
+// - Recycling projection/cross-product tile partials (when k > 0): 2 * k * nblk doubles
+// - Cycle Hessenberg storage (B_cols + H_raw + H_rot): upper-bounded by 2 * (m + 1) * m doubles
+// - Harmonic Ritz dense scratch (when flexible and k > 0): upper-bounded by 8 * (m + 1)^2 doubles
+inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
+                                       std::size_t k = 0) noexcept {
+    const std::size_t v_col_bytes =
+        saturating_mul(saturating_align_up(n, kAlignDoubles), sizeof(double));
+    const std::size_t vec_bytes = saturating_mul(n, sizeof(double));
+    const std::size_t fixed_ws_bytes = saturating_add(saturating_mul(5, vec_bytes), v_col_bytes);
+    if (m == 0) return fixed_ws_bytes;
+
+    const std::size_t mp1 = saturating_add(m, 1);
+    const std::size_t z_doubles = (n / 2) + (n % 2);
+    const std::size_t z_col_bytes =
+        flexible ? saturating_mul(saturating_align_up(z_doubles, kAlignDoubles), sizeof(double))
+                 : 0;
+    const std::size_t k_eff = flexible ? k : 0;
+
+    const std::size_t v_bytes = saturating_mul(v_col_bytes, mp1);
+    const std::size_t z_bytes = saturating_mul(z_col_bytes, m);
+    const std::size_t vt_bytes = saturating_mul(z_col_bytes, k_eff);
+    const std::size_t basis_bytes = saturating_add(v_bytes, saturating_add(z_bytes, vt_bytes));
+
+    const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
+    const std::size_t partial_cols = std::max<std::size_t>(64, saturating_mul(2, mp1));
+    const std::size_t ortho_partial_doubles = saturating_mul(saturating_mul(2, partial_cols), nblk);
+    const std::size_t rec_partial_doubles =
+        (k_eff > 0) ? saturating_mul(saturating_mul(2, k_eff), nblk) : 0;
+    const std::size_t partial_bytes =
+        saturating_mul(saturating_add(ortho_partial_doubles, rec_partial_doubles), sizeof(double));
+
+    const std::size_t gram_doubles =
+        (m % 2 == 0) ? saturating_mul(m / 2, mp1) : saturating_mul(m, mp1 / 2);
+    const std::size_t h_doubles = saturating_mul(2, saturating_mul(mp1, m));
+    const std::size_t ritz_doubles = (k_eff > 0) ? saturating_mul(8, saturating_mul(mp1, mp1)) : 0;
+    const std::size_t dense_bytes = saturating_mul(
+        saturating_add(gram_doubles, saturating_add(h_doubles, ritz_doubles)), sizeof(double));
+
+    return saturating_add(saturating_add(fixed_ws_bytes, basis_bytes),
+                          saturating_add(partial_bytes, dense_bytes));
+}
+
+struct GcroDrBudget {
+    int m_mem_cap = 1;
+    int k_recycle = 0;
+};
+
+// Jointly choose the largest GCRO-DR subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)]
+// and recycled depth k_recycle = gcrodr_recycle_depth(m_mem_cap, flexible) whose complete
+// workspace, aligned V/Z/V_tilde slabs, H_raw/H_rot/B_cols, Gram/partial_, and harmonic Ritz
+// dense scratch stay within max_bytes. Always returns m_mem_cap >= 1.
+inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexible,
+                                          std::size_t max_bytes = kMaxGcroDrKrylovBytes) noexcept {
+    (void)restart;
+    const std::size_t int_max = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const std::size_t hi_limit = std::min<std::size_t>(std::max<std::size_t>(1, n), int_max);
+    auto total_bytes = [n, flexible](std::size_t m) noexcept -> std::size_t {
+        const int k = gcrodr_recycle_depth(static_cast<int>(m), flexible);
+        return gcrodr_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k));
+    };
+
+    if (total_bytes(1) > max_bytes) {
+        return GcroDrBudget{1, 0};
+    }
+    std::size_t lo = 1;
+    std::size_t hi = hi_limit;
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo + 1) / 2;
+        if (total_bytes(mid) <= max_bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    const int m_mem_cap = static_cast<int>(lo);
+    return GcroDrBudget{m_mem_cap, gcrodr_recycle_depth(m_mem_cap, flexible)};
+}
 
 inline std::size_t checked_align_up(std::size_t value, std::size_t alignment) {
     if (value == 0) return alignment;
@@ -64,14 +283,7 @@ public:
     SlabBasis(std::size_t n, int requested_slab_cols, int max_cols)
         : n_(n), stride_(checked_align_up(n, kAlignDoubles)), slab_cols_(1),
           max_cols_(std::max(1, max_cols)) {
-        const std::size_t col_bytes = checked_mul_size(stride_, sizeof(double));
-        const std::size_t max_cols_by_bytes = std::max<std::size_t>(1, kMaxSlabBytes / col_bytes);
-        const int slab_cap = static_cast<int>(
-            std::min<std::size_t>(static_cast<std::size_t>(kMaxSlabCols), max_cols_by_bytes));
-        const int clamped = std::clamp(requested_slab_cols, 1, slab_cap);
-        const int rounded =
-            (clamped >= 4) ? std::min(slab_cap, checked_round_up_4(clamped)) : clamped;
-        slab_cols_ = std::max(1, std::min(rounded, max_cols_));
+        slab_cols_ = compute_slab_cols(requested_slab_cols, max_cols_);
     }
 
     double* ensure_col(int idx) {
@@ -113,7 +325,8 @@ public:
             const std::size_t slab_padded =
                 checked_align_up(static_cast<std::size_t>(chunk) * stride_, kAlignDoubles);
             const std::size_t slab_bytes = checked_mul_size(slab_padded, sizeof(double));
-            slabs_.push_back(std::move(slab));
+            slabs_.push_back(
+                SlabEntry{std::move(slab), static_cast<std::size_t>(chunk), slab_bytes});
             allocated_slab_bytes_ += slab_bytes;
             for (int c = 0; c < chunk; ++c) {
                 col_ptrs_.push_back(base + static_cast<std::size_t>(c) * stride_);
@@ -132,24 +345,78 @@ public:
     int max_cols() const noexcept { return max_cols_; }
     std::size_t allocated_cols() const noexcept { return col_ptrs_.size(); }
 
-    void set_max_cols(int max_cols) noexcept {
-        if (max_cols > max_cols_) {
-            max_cols_ = max_cols;
+    // Update target slab/column bounds. When shrinking max_cols below currently allocated
+    // columns, releases trailing slabs (or resets all slabs if a single slab exceeds the
+    // new cap) so shrinking a pooled workspace never retains oversized slabs.
+    void reconfigure(int requested_slab_cols, int max_cols) noexcept {
+        const int new_max = std::max(1, max_cols);
+        const std::size_t new_max_sz = static_cast<std::size_t>(new_max);
+        if (col_ptrs_.size() > new_max_sz) {
+            while (!slabs_.empty() && col_ptrs_.size() > new_max_sz) {
+                const std::size_t back_cols = slabs_.back().cols;
+                const std::size_t back_bytes = slabs_.back().bytes;
+                const std::size_t remaining =
+                    (col_ptrs_.size() >= back_cols) ? (col_ptrs_.size() - back_cols) : 0;
+                if (remaining == 0 && col_ptrs_.size() > new_max_sz) {
+                    // Single remaining slab exceeds new_max: release it so slabs don't stay
+                    // oversized.
+                    clear_slabs();
+                    break;
+                }
+                slabs_.pop_back();
+                col_ptrs_.resize(remaining);
+                allocated_slab_bytes_ = (allocated_slab_bytes_ >= back_bytes)
+                                            ? (allocated_slab_bytes_ - back_bytes)
+                                            : 0;
+            }
+            if (col_ptrs_.size() > new_max_sz) {
+                clear_slabs();
+            }
         }
+        max_cols_ = new_max;
+        const int next_slab = compute_slab_cols(requested_slab_cols, max_cols_);
+        slab_cols_ = col_ptrs_.empty() ? next_slab : std::min(slab_cols_, next_slab);
     }
 
+    void set_max_cols(int max_cols) noexcept { reconfigure(slab_cols_, max_cols); }
+
     std::size_t memory_bytes() const noexcept {
-        return allocated_slab_bytes_ + slabs_.capacity() * sizeof(AlignedPtr) +
+        return allocated_slab_bytes_ + slabs_.capacity() * sizeof(SlabEntry) +
                col_ptrs_.capacity() * sizeof(double*);
     }
 
 private:
+    struct SlabEntry {
+        AlignedPtr ptr;
+        std::size_t cols = 0;
+        std::size_t bytes = 0;
+    };
+
+    int compute_slab_cols(int requested_slab_cols, int max_cols) const noexcept {
+        const std::size_t col_bytes = saturating_mul(stride_, sizeof(double));
+        const std::size_t max_cols_by_bytes =
+            (col_bytes == 0) ? static_cast<std::size_t>(kMaxSlabCols)
+                             : std::max<std::size_t>(1, kMaxSlabBytes / col_bytes);
+        const int slab_cap = static_cast<int>(
+            std::min<std::size_t>(static_cast<std::size_t>(kMaxSlabCols), max_cols_by_bytes));
+        const int clamped = std::clamp(requested_slab_cols, 1, slab_cap);
+        const int rounded =
+            (clamped >= 4) ? std::min(slab_cap, checked_round_up_4(clamped)) : clamped;
+        return std::max(1, std::min(rounded, max_cols));
+    }
+
+    void clear_slabs() noexcept {
+        std::vector<SlabEntry>().swap(slabs_);
+        std::vector<double*>().swap(col_ptrs_);
+        allocated_slab_bytes_ = 0;
+    }
+
     std::size_t n_;
     std::size_t stride_;
     int slab_cols_;
     int max_cols_;
     std::size_t allocated_slab_bytes_ = 0;
-    std::vector<AlignedPtr> slabs_;
+    std::vector<SlabEntry> slabs_;
     std::vector<double*> col_ptrs_;
 };
 

@@ -404,7 +404,10 @@ else()
 
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
             add_executable(cpp_slab_basis_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
-            target_include_directories(cpp_slab_basis_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+            target_include_directories(cpp_slab_basis_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src"
+            )
             target_compile_features(cpp_slab_basis_test PRIVATE cxx_std_20)
             set_target_properties(cpp_slab_basis_test PROPERTIES
                 CXX_STANDARD 20

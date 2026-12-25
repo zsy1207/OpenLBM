@@ -537,14 +537,16 @@ void test_invalid_solver_type_and_scheme_enums() {
     OpenLBMSolveInfoEx info_ex{};
     OpenLBMResidualDiagnostics diag{};
 
+    const int bad_solvers[2] = {-1, 3};
     const int bad_enums[2] = {-1, 2};
 
-    for (int bad_solver : bad_enums) {
+    for (int bad_solver : bad_solvers) {
         auto check_solver_err = [h]() {
             const std::string err = openlbm_last_error(h);
             REQUIRE(!err.empty());
             REQUIRE(err.find("OPENLBM_SOLVER_GMRES") != std::string::npos);
             REQUIRE(err.find("OPENLBM_SOLVER_BICGSTAB") != std::string::npos);
+            REQUIRE(err.find("OPENLBM_SOLVER_GCRODR") != std::string::npos);
         };
 
         REQUIRE(openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5, bad_solver,
@@ -584,6 +586,23 @@ void test_invalid_solver_type_and_scheme_enums() {
                                                     nullptr, &info_ex, &diag) == -1);
         check_solver_err();
     }
+
+    // Capability probe openlbm_supports_solver_type() advertises valid solver enums
+    REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES) == 1);
+    REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_BICGSTAB) == 1);
+    REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_GCRODR) == 1);
+    REQUIRE(openlbm_supports_solver_type(-1) == 0);
+    REQUIRE(openlbm_supports_solver_type(3) == 0);
+    REQUIRE(openlbm_supports_solver_type(999) == 0);
+
+    // Opt-in OPENLBM_SOLVER_GCRODR (2) is accepted by steady solver C APIs
+    REQUIRE(openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
+                                      OPENLBM_SOLVER_GCRODR, &info) == 0);
+    info_ex = OpenLBMSolveInfoEx{};
+    info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+    REQUIRE(openlbm_solve_steady_spec_with_norm(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
+                                                OPENLBM_SOLVER_GCRODR, OPENLBM_NORM_ENERGY_SCALED,
+                                                &info_ex) == 0);
 
     const int step_counts[2] = {0, 1};
     for (int nsteps : step_counts) {

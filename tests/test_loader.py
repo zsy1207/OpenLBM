@@ -71,10 +71,10 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 47, (
-        f"Expected 47 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 48, (
+        f"Expected 48 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 47
+    assert len(set(all_decls)) == 48
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
@@ -86,6 +86,7 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
         "openlbm_truncate_basic_state",
+        "openlbm_supports_solver_type",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
         "openlbm_solve_steady_spec_with_norm",
@@ -1266,3 +1267,136 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
         assert abs(T_rate - expected_rate) < 1e-15
     finally:
         lib.openlbm_destroy(handle_full)
+
+
+def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit solver='gcrodr' must fail closed instead of silently falling back to GMRES."""
+    import numpy as np
+    import openlbm.model as model_mod
+    from openlbm import DryLBM, HdiffMomentumMode, SolverType, VerticalScheme
+
+    real_core = core.get_lib()
+    assert real_core.has_supports_solver_type is True
+    assert real_core.supports_solver_type(SolverType.GMRES) is True
+    assert real_core.supports_solver_type(SolverType.BICGSTAB) is True
+    assert real_core.supports_solver_type(SolverType.GCRODR) is True
+    assert real_core.supports_solver_type(-1) is False
+    assert real_core.supports_solver_type(3) is False
+
+    # 1. Faithful v0.1 library proxy: lacks openlbm_supports_solver_type, V2, *_ex, and *_with_norm
+    v01_hidden = {
+        "openlbm_supports_solver_type",
+        "openlbm_default_config_v2",
+        "openlbm_create_v2",
+        "openlbm_get_vertical_grid",
+        "openlbm_get_hdiff_momentum_mode",
+        "openlbm_solve_steady_spec_ex",
+        "openlbm_solve_steady_grid_ex",
+        "openlbm_solve_steady_spec_with_norm",
+        "openlbm_solve_steady_grid_with_norm",
+        "openlbm_compute_residual_diagnostics",
+        "openlbm_integrate_spec_ex",
+        "openlbm_integrate_grid_ex",
+    }
+    solve_calls: list[tuple[str, int]] = []
+
+    class _V01LibProxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+
+        def __getattr__(self, name: str) -> object:
+            if name in v01_hidden:
+                raise AttributeError(f"function '{name}' not found")
+            attr = getattr(self._wrapped, name)
+            if name in ("openlbm_solve_steady_spec", "openlbm_solve_steady_grid"):
+
+                def _spy(*args: object) -> object:
+                    solver_idx = 6 if name == "openlbm_solve_steady_spec" else 9
+                    solve_calls.append((name, int(args[solver_idx])))  # type: ignore[arg-type]
+                    return attr(*args)
+
+                return _spy
+            return attr
+
+    v01_core = object.__new__(core.OpenLBMLib)
+    v01_core.path = real_core.path
+    v01_core.lib = _V01LibProxy(real_core.lib)
+    v01_core._bind()
+    assert v01_core.has_supports_solver_type is False
+    assert v01_core.supports_solver_type(SolverType.GMRES) is True
+    assert v01_core.supports_solver_type(SolverType.BICGSTAB) is True
+    assert v01_core.supports_solver_type(SolverType.GCRODR) is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: v01_core)
+
+    with DryLBM(
+        truncation=7,
+        nlev=3,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        num_threads=1,
+    ) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+
+        for solver_arg in ("gcrodr", SolverType.GCRODR):
+            with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+                model.solve_steady_spec(
+                    f_spec,
+                    tol=1e-8,
+                    max_iter=50,
+                    solver=solver_arg,
+                    residual_norm="unscaled",
+                )
+            with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+                model.solve_steady(
+                    forcing_T=f_T,
+                    tol=1e-8,
+                    max_iter=50,
+                    solver=solver_arg,
+                    residual_norm="unscaled",
+                )
+        # Must not have called the native v0.1 solve functions at all (no silent fallback)
+        assert solve_calls == []
+
+        # Default GMRES and BiCGSTAB still work on the v0.1 library
+        _, info_gmres = model.solve_steady_spec(
+            f_spec, tol=1e-8, max_iter=50, solver="gmres", residual_norm="unscaled"
+        )
+        assert info_gmres.converged is True
+        res_bicg = model.solve_steady(
+            forcing_T=f_T, tol=1e-8, max_iter=50, solver="bicgstab", residual_norm="unscaled"
+        )
+        assert res_bicg["info"].converged is True
+        assert [c[1] for c in solve_calls] == [int(SolverType.GMRES), int(SolverType.BICGSTAB)]
+
+    # 2. Library exporting openlbm_supports_solver_type that reports 0 for GCRODR
+    def _no_gcrodr_probe(solver_type: int) -> int:
+        return 1 if solver_type in (0, 1) else 0
+
+    class _NoGcroDrCapabilityProxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            self.openlbm_supports_solver_type = _no_gcrodr_probe
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._wrapped, name)
+
+    no_gcrodr_core = object.__new__(core.OpenLBMLib)
+    no_gcrodr_core.path = real_core.path
+    no_gcrodr_core.lib = _NoGcroDrCapabilityProxy(real_core.lib)
+    no_gcrodr_core._bind()
+    assert no_gcrodr_core.has_supports_solver_type is True
+    assert no_gcrodr_core.supports_solver_type(SolverType.GMRES) is True
+    assert no_gcrodr_core.supports_solver_type(SolverType.GCRODR) is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: no_gcrodr_core)
+    with DryLBM(truncation=4, nlev=2, num_threads=1) as model:
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        with pytest.raises(NotImplementedError, match="gcrodr"):
+            model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=50, solver="gcrodr")

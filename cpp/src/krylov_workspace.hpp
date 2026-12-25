@@ -57,7 +57,19 @@ public:
 
     std::size_t n() const noexcept { return n_; }
     int max_cols() const noexcept { return store_.max_cols(); }
-    void set_max_cols(int max_cols) noexcept { store_.set_max_cols(max_cols); }
+    std::size_t allocated_cols() const noexcept { return store_.allocated_cols(); }
+
+    void reconfigure(int requested_slab_cols, int max_cols) noexcept {
+        store_.reconfigure(requested_slab_cols, max_cols);
+        if (cols_.size() > store_.allocated_cols()) {
+            cols_.resize(store_.allocated_cols());
+            if (cols_.empty()) {
+                std::vector<float*>().swap(cols_);
+            }
+        }
+    }
+
+    void set_max_cols(int max_cols) noexcept { reconfigure(max_cols, max_cols); }
 
     std::size_t memory_bytes() const noexcept {
         return store_.memory_bytes() + cols_.capacity() * sizeof(float*);
@@ -69,8 +81,8 @@ private:
     std::vector<float*> cols_;
 };
 
-// Reusable per-solve Krylov workspace pooled on LinearOperator.
-// Each concurrent solve_gmres_ex caller leases an exclusive workspace via KrylovWorkspaceLease.
+// Reusable per-solve Krylov workspace pooled on LinearOperator for opt-in GCRO-DR.
+// Each concurrent solve_gcrodr_ex caller leases an exclusive workspace via KrylovWorkspaceLease.
 struct KrylovWorkspace {
     std::size_t n = 0;
     std::unique_ptr<SlabBasis> V;
@@ -114,21 +126,30 @@ struct KrylovWorkspace {
         if (!V) {
             V = std::make_unique<SlabBasis>(req_n, v_slab_cols, v_max_cols);
         } else {
-            V->set_max_cols(v_max_cols);
+            V->reconfigure(v_slab_cols, v_max_cols);
         }
         if (flexible) {
-            if (!Z) {
-                Z = std::make_unique<FloatBasis>(req_n, z_max_cols, z_max_cols);
+            if (z_max_cols > 0) {
+                if (!Z) {
+                    Z = std::make_unique<FloatBasis>(req_n, z_max_cols, z_max_cols);
+                } else {
+                    Z->reconfigure(z_max_cols, z_max_cols);
+                }
             } else {
-                Z->set_max_cols(z_max_cols);
+                Z.reset();
             }
             if (vt_max_cols > 0) {
                 if (!V_tilde) {
                     V_tilde = std::make_unique<FloatBasis>(req_n, vt_max_cols, vt_max_cols);
                 } else {
-                    V_tilde->set_max_cols(vt_max_cols);
+                    V_tilde->reconfigure(vt_max_cols, vt_max_cols);
                 }
+            } else {
+                V_tilde.reset();
             }
+        } else {
+            Z.reset();
+            V_tilde.reset();
         }
     }
 
@@ -147,12 +168,21 @@ struct KrylovWorkspace {
 
 struct KrylovWorkspacePool {
     static constexpr std::size_t kMaxPooled = 4;
+    static constexpr std::size_t kMaxRetainedBytes = kMaxGcroDrKrylovBytes; // 128 MiB idle cap
+    static constexpr std::size_t kMaxLeasedBytes = 512ULL << 20;            // 512 MiB active cap
 
     mutable std::mutex mutex;
     std::vector<std::unique_ptr<KrylovWorkspace>> pool;
-    std::size_t leased_bytes = 0;
+    std::size_t retained_bytes_val = 0;
+    std::size_t leased_bytes_val = 0;
+    std::size_t max_retained_bytes_val = kMaxRetainedBytes;
+    std::size_t max_leased_bytes_val = kMaxLeasedBytes;
 
-    KrylovWorkspacePool() { pool.reserve(kMaxPooled); }
+    explicit KrylovWorkspacePool(std::size_t max_retained_bytes = kMaxRetainedBytes,
+                                 std::size_t max_leased_bytes = kMaxLeasedBytes)
+        : max_retained_bytes_val(max_retained_bytes), max_leased_bytes_val(max_leased_bytes) {
+        pool.reserve(kMaxPooled);
+    }
 
     std::unique_ptr<KrylovWorkspace> acquire(std::size_t& out_bytes) {
         std::unique_ptr<KrylovWorkspace> ws;
@@ -162,7 +192,9 @@ struct KrylovWorkspacePool {
                 ws = std::move(pool.back());
                 pool.pop_back();
                 out_bytes = ws->memory_bytes();
-                leased_bytes += out_bytes;
+                retained_bytes_val =
+                    (retained_bytes_val >= out_bytes) ? (retained_bytes_val - out_bytes) : 0;
+                leased_bytes_val = saturating_add(leased_bytes_val, out_bytes);
                 return ws;
             }
         }
@@ -170,19 +202,34 @@ struct KrylovWorkspacePool {
         out_bytes = ws->memory_bytes();
         {
             std::lock_guard<std::mutex> lock(mutex);
-            leased_bytes += out_bytes;
+            leased_bytes_val = saturating_add(leased_bytes_val, out_bytes);
         }
         return ws;
+    }
+
+    // Remaining aggregate leased-byte budget available for the caller's workspace
+    // (excluding the caller's own currently tracked bytes).
+    std::size_t available_lease_budget(std::size_t caller_tracked_bytes) const noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            const std::size_t other_leased = (leased_bytes_val >= caller_tracked_bytes)
+                                                 ? (leased_bytes_val - caller_tracked_bytes)
+                                                 : 0;
+            return (max_leased_bytes_val > other_leased) ? (max_leased_bytes_val - other_leased)
+                                                         : 0;
+        } catch (...) {
+            return 0;
+        }
     }
 
     void update_leased_bytes(std::size_t old_bytes, std::size_t new_bytes) noexcept {
         try {
             std::lock_guard<std::mutex> lock(mutex);
             if (new_bytes >= old_bytes) {
-                leased_bytes += (new_bytes - old_bytes);
+                leased_bytes_val = saturating_add(leased_bytes_val, new_bytes - old_bytes);
             } else {
                 const std::size_t diff = old_bytes - new_bytes;
-                leased_bytes = (leased_bytes >= diff) ? (leased_bytes - diff) : 0;
+                leased_bytes_val = (leased_bytes_val >= diff) ? (leased_bytes_val - diff) : 0;
             }
         } catch (...) {
             // Preserve noexcept guarantee
@@ -190,27 +237,79 @@ struct KrylovWorkspacePool {
     }
 
     void release(std::unique_ptr<KrylovWorkspace> ws, std::size_t tracked_bytes) noexcept {
+        std::vector<std::unique_ptr<KrylovWorkspace>> evicted;
         try {
             std::lock_guard<std::mutex> lock(mutex);
-            leased_bytes = (leased_bytes >= tracked_bytes) ? (leased_bytes - tracked_bytes) : 0;
-            if (ws && pool.size() < kMaxPooled) {
-                pool.push_back(std::move(ws));
+            leased_bytes_val =
+                (leased_bytes_val >= tracked_bytes) ? (leased_bytes_val - tracked_bytes) : 0;
+            if (ws) {
+                const std::size_t ws_bytes = ws->memory_bytes();
+                if (ws_bytes <= max_retained_bytes_val) {
+                    // Evict oldest retained workspaces until count and aggregate retained bytes
+                    // fit within [kMaxPooled, max_retained_bytes_val].
+                    while (!pool.empty() && (pool.size() >= kMaxPooled ||
+                                             saturating_add(retained_bytes_val, ws_bytes) >
+                                                 max_retained_bytes_val)) {
+                        const std::size_t old_bytes = pool.front()->memory_bytes();
+                        retained_bytes_val = (retained_bytes_val >= old_bytes)
+                                                 ? (retained_bytes_val - old_bytes)
+                                                 : 0;
+                        evicted.push_back(std::move(pool.front()));
+                        pool.erase(pool.begin());
+                    }
+                    if (pool.size() < kMaxPooled &&
+                        saturating_add(retained_bytes_val, ws_bytes) <= max_retained_bytes_val) {
+                        pool.push_back(std::move(ws));
+                        retained_bytes_val = saturating_add(retained_bytes_val, ws_bytes);
+                    }
+                }
             }
         } catch (...) {
-            // noexcept destructor safety: ws is destroyed on scope exit
+            // noexcept destructor safety: ws and evicted are destroyed on scope exit
+        }
+        // Destroy any unretained/evicted workspaces outside the mutex.
+        evicted.clear();
+        ws.reset();
+    }
+
+    std::size_t retained_bytes() const noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            return retained_bytes_val;
+        } catch (...) {
+            return 0;
         }
     }
+
+    std::size_t leased_bytes() const noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            return leased_bytes_val;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    std::size_t pooled_count() const noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            return pool.size();
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    std::size_t max_retained_bytes() const noexcept { return max_retained_bytes_val; }
+    std::size_t max_leased_bytes() const noexcept { return max_leased_bytes_val; }
 
     std::size_t memory_bytes() const noexcept {
         std::size_t bytes = sizeof(*this);
         try {
             std::lock_guard<std::mutex> lock(mutex);
-            bytes += pool.capacity() * sizeof(std::unique_ptr<KrylovWorkspace>) + leased_bytes;
-            for (const auto& ws : pool) {
-                if (ws) {
-                    bytes += ws->memory_bytes();
-                }
-            }
+            bytes =
+                saturating_add(bytes, pool.capacity() * sizeof(std::unique_ptr<KrylovWorkspace>));
+            bytes = saturating_add(bytes, retained_bytes_val);
+            bytes = saturating_add(bytes, leased_bytes_val);
         } catch (...) {
             // Preserve noexcept guarantee
         }
@@ -236,6 +335,10 @@ public:
     KrylovWorkspaceLease& operator=(KrylovWorkspaceLease&&) = delete;
 
     KrylovWorkspace& get() noexcept { return *ws_; }
+
+    std::size_t available_budget() const noexcept {
+        return pool_.available_lease_budget(tracked_bytes_);
+    }
 
     void sync_bytes() noexcept {
         if (!ws_) return;

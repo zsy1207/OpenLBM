@@ -37,11 +37,17 @@ namespace {
 
 using detail::AlignedPtr;
 using detail::alloc_aligned_doubles;
-using detail::checked_mul_size;
+using detail::compute_gcrodr_budget;
+using detail::compute_gmres_budget;
 using detail::DenseMatrix;
 using detail::FloatBasis;
+using detail::gcrodr_recycle_depth;
+using detail::GcroDrBudget;
+using detail::GmresBudget;
 using detail::HarmonicRitzResult;
+using detail::kBasisTileSize;
 using detail::kCacheLineBytes;
+using detail::kMaxGcroDrKrylovBytes;
 using detail::KrylovWorkspace;
 using detail::KrylovWorkspaceAccess;
 using detail::KrylovWorkspaceLease;
@@ -83,13 +89,6 @@ inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM
         y[i] += alpha * x[i];
     }
 }
-
-constexpr std::size_t kBasisTileSize = 512;
-constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
-constexpr std::size_t kTargetKrylovBytes = 104ULL << 20;
-constexpr int kMinFlexibleSubspaceCols = 68;
-constexpr int kMaxFlexibleSubspaceCols = 200;
-constexpr int kMaxRecycleCols = 36;
 
 inline void update_basis_tile_4way(const SlabBasis& V, const double* OPENLBM_RESTRICT coeffs,
                                    int count, double* OPENLBM_RESTRICT wb, std::size_t b,
@@ -891,37 +890,315 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
 
     std::fill(x_spec, x_spec + N, 0.0);
 
-    // Flexible GMRES / GCRO-DR: the non-resting preconditioner works in single precision, so
+    // Solve D_L * L(x) = D_L * b where b = -f, with right preconditioner M^{-1} D_L^{-1}
+    const EquationScale eq(grid, op);
+    std::vector<double> b(N);
+    std::vector<double> r(N);
+    double b_norm = 0.0;
+    double b_sc_norm = 0.0;
+    const KrylovRhsStatus rhs_status =
+        init_krylov_rhs(f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm);
+    if (rhs_status == KrylovRhsStatus::ZeroForcing) {
+        fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
+        return;
+    }
+    if (rhs_status == KrylovRhsStatus::InvalidRhs) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double abs_rhs = use_unscaled ? b_norm : b_sc_norm;
+        fill_solve_info(info, 0, 0, 0, nan, abs_rhs, 0.0, 0, nan, abs_rhs);
+        return;
+    }
+
+    const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
+
+    // Flexible GMRES: the preconditioner works in single precision, so M^{-1}(V y) differs
+    // from the combination of the stored vectors M^{-1} v_j by O(1e-7) relative errors that
+    // would decouple the true residual from its Arnoldi estimate. Z keeps those vectors.
+    // The preconditioner of a resting state works in double precision and needs no Z.
+    const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
+
+    // Memory-bounded maximum subspace and LGMRES(m, k_aug) augmentation depth (Baker, Jessup &
+    // Manteuffel 2005): V [double], Z [float] (when flexible), retained (Z_aug, W_aug) pairs,
+    // quadratic H and Gram matrices, and orthogonalizer partial_ workspace together stay below
+    // kMaxKrylovBytes, and never exceed the Krylov dimension N. Slabs and augmentation vectors
+    // are allocated lazily, so the memory is only used by solves that need those iterations/cycles.
+    const GmresBudget budget = compute_gmres_budget(N, restart, flexible);
+    const int m_mem_cap = budget.m_mem_cap;
+    const int m_init = std::max(1, std::min(restart, m_mem_cap));
+    const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
+    const int k_aug = budget.k_aug;
+    std::vector<double> z(N);
+    std::vector<double> dx(N);
+    std::vector<double> u_tmp(N);
+    AlignedPtr w_buf = alloc_aligned_doubles(N);
+    double* w = w_buf.get();
+
+    BasisOrthogonalizer orthogonalizer(N);
+    const std::ptrdiff_t nblk =
+        static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
+
+    // Slab-allocated 64-byte aligned Arnoldi basis. Resting-state solves normally
+    // converge in one iteration: avoid reserving a whole restart-width slab for
+    // them, while still allowing every Krylov column up to m_cap on demand.
+    // Non-resting states retain their existing chunk size and OOM fallback.
+    const int slab_cols = flexible ? m_init : 1;
+    SlabBasis V(N, slab_cols, m_cap);
+    FloatBasis Z(N, m_init, m_cap);
+
+    std::vector<std::vector<double>> Z_aug;
+    std::vector<std::vector<double>> W_aug;
+    int n_aug = 0;
+
+    // Column-major Hessenberg H[j] has length j + 2
+    std::vector<std::vector<double>> H;
+    std::vector<double> cs;
+    std::vector<double> sn;
+    std::vector<double> g;
+    std::vector<double> y_sol;
+
+    int total_iter = 0;
+    int matvecs = 0;
+    const std::size_t pi0_off = static_cast<std::size_t>(3 * grid.nlev) * grid.nmodes;
+    const double pin_rate = op.steady_pi0_pinning_rate();
+    double phys_abs_res = use_unscaled ? b_norm : b_sc_norm;
+    double phys_rel_res = 1.0;
+    double pinned_abs_res = use_unscaled ? b_norm : b_sc_norm;
+    double pinned_rel_res = 1.0;
+    double beta = b_sc_norm;
+
+    while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
+        double* v0 = V.ensure_col(0);
+        // Direct division also handles subnormal beta without overflowing 1/beta.
+        for (std::size_t i = 0; i < N; ++i)
+            v0[i] = r[i] / beta;
+
+        int m_cur = std::min(m_init, m_cap);
+        int m_arnoldi = std::max(1, m_cur - n_aug);
+
+        H.clear();
+        cs.clear();
+        sn.clear();
+        g.assign(1, beta);
+
+        int j = 0;
+        while (j < m_cur && total_iter < max_iter) {
+            if (j < m_arnoldi) {
+                const double* vj = V.col(j);
+                eq.unscale(vj, u_tmp.data(), N);
+                op.apply_preconditioner(u_tmp.data(), z.data());
+                if (flexible) {
+                    // Round before applying L so that column j of L Z matches the stored vector
+                    float* zj = Z.ensure_col(j);
+                    double* zd = z.data();
+                    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
+                    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
+                        zj[i] = static_cast<float>(zd[i]);
+                        zd[i] = zj[i];
+                    }
+                }
+                op.apply_steady(z.data(), u_tmp.data());
+                eq.scale(u_tmp.data(), w, N);
+                ++matvecs;
+                ++total_iter;
+            } else {
+                const int p = j - m_arnoldi;
+                const double* wp_aug = W_aug[static_cast<std::size_t>(p)].data();
+                std::copy(wp_aug, wp_aug + N, w);
+            }
+
+            H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
+            double* h_col = H[static_cast<std::size_t>(j)].data();
+            const double h_next = orthogonalizer.step(V, j, w, h_col);
+            h_col[j + 1] = h_next;
+
+            // Apply previous Givens rotations to column j of H
+            for (int i = 0; i < j; ++i) {
+                const double h1 = h_col[i];
+                const double h2 = h_col[i + 1];
+                h_col[i] = cs[i] * h1 + sn[i] * h2;
+                h_col[i + 1] = -sn[i] * h1 + cs[i] * h2;
+            }
+
+            // Compute new Givens rotation
+            const double hj = h_col[j];
+            const double hj1 = h_col[j + 1];
+            const double denom = std::hypot(hj, hj1);
+            double cj = 1.0, sj = 0.0;
+            if (denom > 0.0) {
+                cj = hj / denom;
+                sj = hj1 / denom;
+            }
+            cs.push_back(cj);
+            sn.push_back(sj);
+            h_col[j] = cj * hj + sj * hj1;
+            h_col[j + 1] = 0.0;
+
+            const double gj = g[static_cast<std::size_t>(j)];
+            g[static_cast<std::size_t>(j)] = cj * gj;
+            g.push_back(-sj * gj);
+
+            ++j;
+            if (!std::isfinite(g[static_cast<std::size_t>(j)]) || !std::isfinite(h_next) ||
+                !std::isfinite(denom) ||
+                std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= inner_trigger_tol) {
+                break;
+            }
+
+            // Extend the Krylov space in steps of `restart` while memory allows: discarding the
+            // basis would lose the superlinear phase of convergence. An estimate that is already
+            // below tol but not below inner_trigger_tol (unscaled norm) may have stagnated at
+            // rounding level; then continue from the true residual instead.
+            if (j == m_arnoldi && total_iter < max_iter && m_cur < m_cap) {
+                const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
+                if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
+                    const int step_grow = std::min(m_init, m_cap - m_cur);
+                    m_cur += step_grow;
+                    m_arnoldi += step_grow;
+                }
+            }
+
+            // A converged, exhausted, or restarting cycle never reads V[j].
+            // Only normalize/allocate it after the stop and extension decisions.
+            if (j < m_cur && total_iter < max_iter) {
+                orthogonalizer.store_next(w, h_next, V.ensure_col(j));
+            }
+        }
+
+        // Back-substitution for upper-triangular H[0..j-1][0..j-1] y = g[0..j-1]
+        y_sol.assign(static_cast<std::size_t>(j), 0.0);
+        for (int i = j - 1; i >= 0; --i) {
+            double s = g[static_cast<std::size_t>(i)];
+            for (int k = i + 1; k < j; ++k) {
+                s -= H[static_cast<std::size_t>(k)][static_cast<std::size_t>(i)] *
+                     y_sol[static_cast<std::size_t>(k)];
+            }
+            const double diag = H[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
+            y_sol[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
+        }
+
+        // Accumulate dx = M^{-1} V[:, 0..j_arn-1] * y + sum_p y[m_arn+p] * Z_aug[p]
+        const int j_arn = std::min(j, m_arnoldi);
+        if (flexible) {
+            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
+                const std::size_t len = std::min(kBasisTileSize, N - b0);
+                Z.combine_tile(y_sol.data(), j_arn, b0, len, dx.data() + b0);
+            }
+        } else if (j_arn == 1) {
+            // z is still the first preconditioned basis vector. An exact
+            // resting-state preconditioner typically needs just this column.
+            for (std::size_t i = 0; i < N; ++i)
+                dx[i] = y_sol[0] * z[i];
+        } else {
+            std::fill(z.begin(), z.end(), 0.0);
+            for (int i = 0; i < j_arn; ++i) {
+                axpy(y_sol[static_cast<std::size_t>(i)], V.col(i), z.data(), N);
+            }
+            eq.unscale(z.data(), u_tmp.data(), N);
+            op.apply_preconditioner(u_tmp.data(), dx.data());
+        }
+        for (int i = m_arnoldi; i < j; ++i) {
+            const int p = i - m_arnoldi;
+            axpy(y_sol[static_cast<std::size_t>(i)], Z_aug[static_cast<std::size_t>(p)].data(),
+                 dx.data(), N);
+        }
+        axpy(1.0, dx.data(), x_spec, N);
+
+        // One physical matvec per cycle provides both diagnostics and
+        // the next pinned residual. No additional final matvec is needed.
+        eval_physical_and_pinned_residuals(
+            eq, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate, w,
+            use_unscaled ? u_tmp.data() : w, N, matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
+            pinned_rel_res);
+        if (pinned_rel_res <= tol || !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
+            break;
+        }
+        // The energy-scaled path has already placed the next residual in w.
+        if (use_unscaled) eq.scale(u_tmp.data(), w, N);
+
+        // LGMRES uses the difference of the old and new scaled residuals.
+        if (k_aug > 0) {
+            const double dx_norm = norm2(dx.data(), N);
+            if (dx_norm > 1e-300) {
+                const double inv_dx = 1.0 / dx_norm;
+                if (n_aug == k_aug) {
+                    std::rotate(Z_aug.begin(), Z_aug.begin() + 1, Z_aug.end());
+                    std::rotate(W_aug.begin(), W_aug.begin() + 1, W_aug.end());
+                    --n_aug;
+                }
+                if (static_cast<int>(Z_aug.size()) <= n_aug) {
+                    Z_aug.emplace_back(N);
+                    W_aug.emplace_back(N);
+                }
+                double* zslot = Z_aug[static_cast<std::size_t>(n_aug)].data();
+                double* wslot = W_aug[static_cast<std::size_t>(n_aug)].data();
+                for (std::size_t i = 0; i < N; ++i) {
+                    zslot[i] = dx[i] * inv_dx;
+                    wslot[i] = (r[i] - w[i]) * inv_dx;
+                }
+                ++n_aug;
+            }
+        }
+        std::copy_n(w, N, r.data());
+        beta = use_unscaled ? norm2(r.data(), N) : pinned_abs_res;
+    }
+
+    const int pinned_converged = (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) ? 1 : 0;
+    const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    fill_solve_info(info, phys_converged, total_iter, matvecs, phys_rel_res, phys_abs_res,
+                    std::chrono::duration<double>(t1 - t0).count(), pinned_converged,
+                    pinned_rel_res, pinned_abs_res);
+}
+
+void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                    double* x_spec, double tol, int max_iter, int restart,
+                    OpenLBMSolveInfoEx* info) {
+    solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
+}
+
+void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
+                 double tol, int max_iter, int restart, OpenLBMSolveInfo* info, int residual_norm) {
+    OpenLBMSolveInfoEx full_info{};
+    solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr,
+                   residual_norm);
+    copy_solve_info_v1(full_info, info);
+}
+
+void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
+                 double tol, int max_iter, int restart, OpenLBMSolveInfo* info) {
+    solve_gmres(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
+}
+
+void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                     double* x_spec, double tol, int max_iter, int restart,
+                     OpenLBMSolveInfoEx* info, int residual_norm) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::size_t N = static_cast<std::size_t>(grid.state_size);
+
+    if (!std::isfinite(tol)) {
+        throw std::invalid_argument("solve_gcrodr: tol must be finite");
+    }
+    if (residual_norm != OPENLBM_NORM_ENERGY_SCALED && residual_norm != OPENLBM_NORM_UNSCALED) {
+        throw std::invalid_argument("solve_gcrodr: invalid residual_norm");
+    }
+    const bool use_unscaled = (residual_norm == OPENLBM_NORM_UNSCALED);
+    if (tol <= 0.0) tol = 1e-8;
+    if (max_iter <= 0) max_iter = 200;
+    if (restart <= 0) restart = 30;
+    restart = std::min(restart, max_iter);
+
+    std::fill(x_spec, x_spec + N, 0.0);
+
+    // Flexible GCRO-DR: the non-resting preconditioner works in single precision, so
     // M^{-1}(V y) differs from the combination of stored vectors M^{-1} v_j by O(1e-7) relative
     // errors that would decouple the true residual from its Arnoldi estimate. Z keeps those
     // vectors. The preconditioner of a resting state works in double precision and needs no Z.
     const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
-
-    // Bounded subspace width m_max and recycled harmonic Ritz dimension k_target.
-    // Flexible GCRO-DR bounds basis memory to ~kTargetKrylovBytes (at least
-    // kMinFlexibleSubspaceCols on large grids, capped at kMaxFlexibleSubspaceCols on small grids).
-    const std::size_t col_bytes =
-        std::max<std::size_t>(1, checked_mul_size(N, sizeof(double) + sizeof(float)));
-    const std::size_t max_vecs = std::max<std::size_t>(1, kMaxKrylovBytes / col_bytes);
-    const int m_mem_cap = static_cast<int>(
-        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max())));
-
-    int m_max = 1;
-    int k_target = 0;
-    int k_max_allowed = 0;
-    if (flexible) {
-        // Account for FP64 V (8 B), FP32 Z (4 B), and up to m/2 FP32 V_tilde (~2 B/col) = 14 B/col.
-        const std::size_t eff_col_bytes = std::max<std::size_t>(1, checked_mul_size(N, 14));
-        const int m_budget = static_cast<int>(
-            std::min<std::size_t>(std::max<std::size_t>(1, kTargetKrylovBytes / eff_col_bytes),
-                                  static_cast<std::size_t>(kMaxFlexibleSubspaceCols)));
-        const int m_bounded = std::max(kMinFlexibleSubspaceCols, m_budget);
-        m_max = std::max(1, std::min({m_bounded, max_iter, m_mem_cap}));
-        k_target = (m_max >= 6) ? std::min(kMaxRecycleCols, std::max(2, m_max / 2)) : 0;
-        k_max_allowed = (k_target > 0) ? std::min(k_target + 1, m_max - 2) : 0;
-    } else {
-        m_max = std::max(1, std::min({restart, max_iter, m_mem_cap}));
-    }
 
     // Lease a thread-safe reusable Krylov workspace from LinearOperator for flexible solves.
     // Resting-state solves preserve the minimal local fast path (slab_cols = 1, no Z/V_tilde,
@@ -930,6 +1207,30 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     std::vector<double> local_b, local_r, local_z, local_dx, local_u_tmp;
     AlignedPtr local_w_buf;
     std::unique_ptr<SlabBasis> local_V;
+
+    // Complete GCRO-DR memory budget accounting for aligned V (m+1 cols), aligned Z (m cols),
+    // aligned V_tilde (k cols), H_raw/H_rot/B_cols, BasisOrthogonalizer::gram_/partial_,
+    // harmonic Ritz dense scratch, fixed length-N work vectors, and remaining aggregate
+    // leased-byte capacity on LinearOperator's KrylovWorkspacePool.
+    std::size_t budget_bytes = kMaxGcroDrKrylovBytes;
+    if (flexible) {
+        ws_lease = std::make_unique<KrylovWorkspaceLease>(KrylovWorkspaceAccess::pool(op));
+        budget_bytes = std::min(kMaxGcroDrKrylovBytes, ws_lease->available_budget());
+    }
+    const GcroDrBudget budget = compute_gcrodr_budget(N, restart, flexible, budget_bytes);
+    const int m_mem_cap = budget.m_mem_cap;
+
+    int m_max = 1;
+    int k_target = 0;
+    int k_max_allowed = 0;
+    if (flexible) {
+        constexpr int kMaxFlexibleSubspaceCols = 200;
+        m_max = std::max(1, std::min({m_mem_cap, max_iter, kMaxFlexibleSubspaceCols}));
+        k_target = gcrodr_recycle_depth(m_max, /*flexible=*/true);
+        k_max_allowed = (k_target > 0) ? std::min(k_target + 1, m_max - 2) : 0;
+    } else {
+        m_max = std::max(1, std::min({restart, max_iter, m_mem_cap}));
+    }
 
     double* b = nullptr;
     double* r = nullptr;
@@ -942,7 +1243,6 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     FloatBasis* V_tilde = nullptr;
 
     if (flexible) {
-        ws_lease = std::make_unique<KrylovWorkspaceLease>(KrylovWorkspaceAccess::pool(op));
         KrylovWorkspace& ws = ws_lease->get();
         ws.prepare(N, /*flexible=*/true, m_max + 1, m_max + 1, m_max, k_max_allowed);
         ws_lease->sync_bytes();
@@ -989,7 +1289,7 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
         return;
     }
 
-    double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
+    const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
     BasisOrthogonalizer orthogonalizer(N);
     const std::ptrdiff_t nblk =
@@ -1118,31 +1418,35 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
                 g.push_back(-sj * gj);
 
                 ++j;
+                const bool non_finite = !std::isfinite(g[static_cast<std::size_t>(j)]) ||
+                                        !std::isfinite(h_next) || !std::isfinite(denom);
                 const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
-                const bool hit_tol = (cur_res / b_sc_norm <= inner_trigger_tol);
-                const bool happy_breakdown = (h_next <= 1e-300);
+                const bool hit_tol = !non_finite && (cur_res / b_sc_norm <= inner_trigger_tol);
+                const bool happy_breakdown = !non_finite && (h_next <= 1e-300);
                 // When solving to an unscaled tolerance near rounding level, the scaled Givens
                 // estimate may drop below tol without reaching inner_trigger_tol (0.05 * tol).
                 // At restart boundaries, exit to check/restart from the true residual.
-                const bool unscaled_refresh = use_unscaled && (j % restart == 0) &&
+                const bool unscaled_refresh = !non_finite && use_unscaled && (j % restart == 0) &&
                                               (cur_res / b_sc_norm <= tol) &&
                                               (cur_res <= 0.02 * beta);
 
                 // Store V[k_cur + j] if another Arnoldi step will run OR if we will need
                 // W_{m+1} = [C_k, V_{0..j}] for harmonic Ritz recycling at restart.
-                const bool need_next_v =
-                    (!hit_tol && !happy_breakdown && !unscaled_refresh && total_iter < max_iter &&
-                     (j < m_arn || (k_target > 0 && k_cur + j > k_target)));
+                const bool need_next_v = (!non_finite && !hit_tol && !happy_breakdown &&
+                                          !unscaled_refresh && total_iter < max_iter &&
+                                          (j < m_arn || (k_target > 0 && k_cur + j > k_target)));
                 if (need_next_v) {
                     orthogonalizer.store_next(w, h_next, V.ensure_col(k_cur + j));
                     stored_next_v = true;
                 }
 
-                if (hit_tol || happy_breakdown || unscaled_refresh) {
+                if (non_finite || hit_tol || happy_breakdown || unscaled_refresh) {
                     break;
                 }
             }
         }
+
+        if (ws_lease) ws_lease->sync_bytes();
 
         // Back-substitution for upper-triangular H_rot[0..j-1][0..j-1] y2 = g[0..j-1]
         y2.assign(static_cast<std::size_t>(j), 0.0);
@@ -1266,23 +1570,10 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
                     pinned_rel_res, pinned_abs_res);
 }
 
-void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
-                    double* x_spec, double tol, int max_iter, int restart,
-                    OpenLBMSolveInfoEx* info) {
-    solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
-}
-
-void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
-                 double tol, int max_iter, int restart, OpenLBMSolveInfo* info, int residual_norm) {
-    OpenLBMSolveInfoEx full_info{};
-    solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr,
-                   residual_norm);
-    copy_solve_info_v1(full_info, info);
-}
-
-void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
-                 double tol, int max_iter, int restart, OpenLBMSolveInfo* info) {
-    solve_gmres(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
+void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                     double* x_spec, double tol, int max_iter, int restart,
+                     OpenLBMSolveInfoEx* info) {
+    solve_gcrodr_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
 }
 
 void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
@@ -1567,12 +1858,17 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection).
         // Track half_dt_L0 = 0.5*dt*L0(x) directly from (I - 0.5*dt*L0) x_sol = rhs
         // as x_sol - rhs to avoid dividing by half_dt (and amplifying cancellation at small dt).
+        // After step 0 consumes the initial half_dt_L0, that buffer is reused for L(x_pred)
+        // so each step executes two fused O(N) passes instead of four.
         const double half_dt = 0.5 * dt;
+        const std::ptrdiff_t N_s = static_cast<std::ptrdiff_t>(N);
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
         std::vector<double> half_dt_L0(N, 0.0), rhs(N), x_pred(N);
         if (x0_spec) {
             op.apply_linear_gw(x.data(), half_dt_L0.data());
-            for (std::size_t i = 0; i < N; ++i) {
-                half_dt_L0[i] *= half_dt;
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+            for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                half_dt_L0[static_cast<std::size_t>(i)] *= half_dt;
             }
         }
         for (int step = 0; step < nsteps; ++step) {
@@ -1581,37 +1877,66 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
 
             // Predictor: (I - 0.5*dt*L0) x_pred = x + dt*(L_exp(x) + f) + 0.5*dt*L0(x)
             //                                   = x + dt*(L(x) + f) - 0.5*dt*L0(x)
-            for (std::size_t i = 0; i < N; ++i) {
-                const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + dt * (Lx[i] + fi) - half_dt_L0[i];
+            // For step > 0, fuse algebraic recovery h0 = x - rhs (from the previous step's
+            // corrector solve) directly into forming the predictor RHS.
+            if (step == 0) {
+                if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        rhs[iu] = x[iu] + dt * (Lx[iu] + f_spec[iu]) - half_dt_L0[iu];
+                    }
+                } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        rhs[iu] = x[iu] + dt * Lx[iu] - half_dt_L0[iu];
+                    }
+                }
+            } else {
+                if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        const double h0 = x[iu] - rhs[iu];
+                        rhs[iu] = x[iu] + dt * (Lx[iu] + f_spec[iu]) - h0;
+                    }
+                } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        const double h0 = x[iu] - rhs[iu];
+                        rhs[iu] = x[iu] + dt * Lx[iu] - h0;
+                    }
+                }
             }
             op.solve_imex_step(half_dt, rhs.data(), x_pred.data());
-
-            // Recover 0.5*dt*L0(x_pred) algebraically from (I - 0.5*dt*L0) x_pred = rhs
-            for (std::size_t i = 0; i < N; ++i) {
-                half_dt_L0[i] = x_pred[i] - rhs[i];
-            }
 
             // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f +
             // 0.5*dt*L0(x)
             //                                    = x + 0.5*dt*(L(x) + L(x_pred)) + dt*f -
             //                                    0.5*dt*L0(x_pred)
-            // The predictor RHS has been consumed; reuse it for L(x_pred).
-            op.apply(x_pred.data(), rhs.data());
+            // Keep predictor rhs intact for fused recovery h0 = x_pred - rhs; reuse half_dt_L0
+            // to hold L(x_pred).
+            op.apply(x_pred.data(), half_dt_L0.data());
             ++matvecs;
 
-            for (std::size_t i = 0; i < N; ++i) {
-                const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + half_dt * (Lx[i] + rhs[i]) + dt * fi - half_dt_L0[i];
-            }
-            op.solve_imex_step(half_dt, rhs.data(), x.data());
-
-            // Recover 0.5*dt*L0(x_{n+1}) algebraically for the next step
-            if (step + 1 < nsteps) {
-                for (std::size_t i = 0; i < N; ++i) {
-                    half_dt_L0[i] = x[i] - rhs[i];
+            if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                    const std::size_t iu = static_cast<std::size_t>(i);
+                    const double h0 = x_pred[iu] - rhs[iu];
+                    rhs[iu] = x[iu] + half_dt * (Lx[iu] + half_dt_L0[iu]) + dt * f_spec[iu] - h0;
+                }
+            } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                    const std::size_t iu = static_cast<std::size_t>(i);
+                    const double h0 = x_pred[iu] - rhs[iu];
+                    rhs[iu] = x[iu] + half_dt * (Lx[iu] + half_dt_L0[iu]) - h0;
                 }
             }
+            op.solve_imex_step(half_dt, rhs.data(), x.data());
         }
     }
 

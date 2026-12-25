@@ -9,10 +9,7 @@
 namespace openlbm {
 
 /**
- * Right-preconditioned flexible GCRO-DR / GMRES for L(x) + f = 0 (L(x) = -f).
- * Non-resting basic states use bounded flexible GCRO-DR with harmonic Ritz subspace recycling
- * and pooled Krylov slab reuse on LinearOperator; resting basic states preserve the lean
- * single-column fast path.
+ * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
  * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default);
  * see solve_gmres_ex() for extended physical-vs-pinned diagnostics.
  */
@@ -21,10 +18,7 @@ OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const d
                              OpenLBMSolveInfo* info);
 
 /**
- * Right-preconditioned flexible GCRO-DR / GMRES for L(x) + f = 0 (L(x) = -f).
- * Non-resting basic states use bounded flexible GCRO-DR with harmonic Ritz subspace recycling
- * and pooled Krylov slab reuse on LinearOperator; resting basic states preserve the lean
- * single-column fast path.
+ * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
  * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec,
@@ -47,6 +41,26 @@ OPENLBM_API void solve_gmres_ex(const Grid& grid, const LinearOperator& op, cons
 OPENLBM_API void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
                                 double* x_spec, double tol, int max_iter, int restart,
                                 OpenLBMSolveInfoEx* info, int residual_norm);
+
+/**
+ * Opt-in bounded flexible GCRO-DR(m, k) with harmonic Ritz subspace recycling and pooled
+ * Krylov slab reuse on LinearOperator for L(x) + f = 0 (L(x) = -f).
+ * Bounds all Krylov basis, Hessenberg/Gram, and harmonic Ritz allocations under 128 MiB
+ * per solve (and separately bounds aggregate retained/leased pooled bytes on LinearOperator).
+ * Resting basic states preserve the lean single-column fast path without pooling.
+ * Uses OPENLBM_NORM_UNSCALED; see overload with residual_norm.
+ */
+OPENLBM_API void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                                 double* x_spec, double tol, int max_iter, int restart,
+                                 OpenLBMSolveInfoEx* info);
+
+/**
+ * Opt-in bounded flexible GCRO-DR(m, k) with explicit residual_norm
+ * (OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED).
+ */
+OPENLBM_API void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                                 double* x_spec, double tol, int max_iter, int restart,
+                                 OpenLBMSolveInfoEx* info, int residual_norm);
 
 /**
  * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).
