@@ -683,6 +683,27 @@ def _parse_time_scheme(scheme: TimeScheme | int | str) -> TimeScheme:
     return _parse_enum(scheme, TimeScheme, "scheme")
 
 
+def _parse_transient_only(value: Any) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise TypeError("transient_only must be a boolean")
+    return bool(value)
+
+
+def _require_transient_only_native(core: OpenLBMLib) -> None:
+    if not (core.has_config_v2 and getattr(core, "has_create_v2_transient", False)):
+        raise NotImplementedError(
+            "transient_only requires a native OpenLBM library with openlbm_create_v2_transient; "
+            "rebuild or upgrade libopenlbm"
+        )
+
+
+def _preflight_transient_only_io(kwargs: Mapping[str, Any]) -> None:
+    # The explicit runtime option must fail closed before reading fields or lazy arrays.
+    # Leave the original metadata-first validation order of ordinary reloads unchanged.
+    if _parse_transient_only(kwargs.get("transient_only", False)):
+        _require_transient_only_native(get_lib(kwargs.get("lib_path")))
+
+
 @dataclass
 class SolveInfo:
     """Diagnostics returned by steady-state and time-integration solvers.
@@ -1025,8 +1046,8 @@ class DryLBM:
         tail). When the tables do not fit, the dense blocks cover fewer total
         wavenumbers, and below the size of the remaining tables the solver
         uses the lightweight Thomas block-tridiagonal preconditioner. A smaller
-        budget needs more GMRES iterations; the solution stays the same within
-        the solver tolerance.
+        budget can require more GMRES iterations or prevent convergence within
+        the iteration limit: always check the reported convergence and residual.
 
         This cap does **not** bound the baseline Thomas block-tridiagonal
         tables (``btd_lu_``, ``btd_piv_``, ``btd_sub_``, ``btd_sup_``),
@@ -1037,6 +1058,13 @@ class DryLBM:
         operators allocated during transactional rebuilds, grid or basic-state
         buffers, or the GMRES basis vectors (which have a separate 640 MiB
         cap).
+    transient_only : bool, default False
+        Explicitly disable steady solvers and preconditioner tables for models
+        used only for time integration and operator evaluation. Ordinary models
+        initialize these tables lazily; both modes have the same physical operator
+        and RK4/IMEX trajectories. This is a runtime policy, not a total memory cap
+        or persisted state option. Pass it explicitly when reopening saved state.
+        Older native libraries without the additive constructor are not supported.
     """
 
     def __init__(
@@ -1059,6 +1087,7 @@ class DryLBM:
         pi_damping: float | None = None,
         num_threads: int = 0,
         precond_max_bytes: int | None = None,
+        transient_only: bool = False,
         lib_path: str | Path | None = None,
     ) -> None:
         truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
@@ -1067,6 +1096,7 @@ class DryLBM:
             hdiff_order = _validate_c_int(
                 hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX
             )
+        self._transient_only = _parse_transient_only(transient_only)
         pm_val: int | None = None
         if precond_max_bytes is not None:
             pm_val = _require_int(precond_max_bytes, "precond_max_bytes")
@@ -1096,6 +1126,8 @@ class DryLBM:
         vscheme_enum = _parse_vertical_scheme(vertical_scheme)
 
         use_v2 = self._core.has_config_v2
+        if self._transient_only:
+            _require_transient_only_native(self._core)
         has_hdiff_mode = self._core.has_hdiff_momentum_mode
         cfg: OpenLBMConfig | OpenLBMConfigV2
         if not use_v2:
@@ -1246,7 +1278,12 @@ class DryLBM:
             assert isinstance(cfg, OpenLBMConfigV2)  # noqa: S101
             if has_hdiff_mode:
                 cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
-            handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
+            create_v2 = (
+                self._lib.openlbm_create_v2_transient
+                if self._transient_only
+                else self._lib.openlbm_create_v2
+            )
+            handle = create_v2(ctypes.byref(cfg))
         else:
             assert isinstance(cfg, OpenLBMConfig)  # noqa: S101
             handle = self._lib.openlbm_create(ctypes.byref(cfg))
@@ -1412,6 +1449,11 @@ class DryLBM:
             f"hdiff_momentum_mode={hdiff_val!r}, "
             f"closed={closed!r})"
         )
+
+    @property
+    def transient_only(self) -> bool:
+        """Whether this model explicitly prohibits steady solves and preconditioning."""
+        return getattr(self, "_transient_only", False)
 
     @property
     def memory_bytes(self) -> int:
@@ -2063,6 +2105,8 @@ class DryLBM:
         ``info.pinned_converged is True``.
         """
         h = self._require_handle()
+        if self.transient_only:
+            raise RuntimeError("steady solve unavailable on a transient-only model")
         solver_enum, norm_enum, max_iter, restart = self._parse_steady_args(
             solver, residual_norm, max_iter, restart
         )
@@ -2126,6 +2170,8 @@ class DryLBM:
         :meth:`to_xarray`.
         """
         h = self._require_handle()
+        if self.transient_only:
+            raise RuntimeError("steady solve unavailable on a transient-only model")
         solver_enum, norm_enum, max_iter, restart = self._parse_steady_args(
             solver, residual_norm, max_iter, restart
         )
@@ -2711,6 +2757,7 @@ class DryLBM:
         and/or
         ``hdiff_momentum_mode=HdiffMomentumMode.SHIFTED`` explicitly to migrate.
         """
+        _preflight_transient_only_io(kwargs)
         limit_bytes = _validate_max_bytes(max_bytes)
         with _open_netcdf_dataset(path) as ds:
             _validate_1d_coord_shapes_from_mapping(ds.variables)
@@ -2777,6 +2824,7 @@ class DryLBM:
         ``hdiff_momentum_mode=...``, and damping options explicitly when
         importing non-legacy or custom-configured models.
         """
+        _preflight_transient_only_io(kwargs)
         return cls._from_io_dict(
             read_grib(path, max_bytes=max_bytes),
             truncation=truncation,
@@ -2822,6 +2870,7 @@ class DryLBM:
         datasets without damping metadata default to standard ``DryLBM``
         damping settings; pass overrides explicitly when needed.
         """
+        _preflight_transient_only_io(kwargs)
         # Validate and inspect 1D coordinate shapes from metadata first (matching
         # _from_io_dict order so 2D lat/lon diagnostics fire before field resolution).
         limit_bytes = _validate_max_bytes(max_bytes)

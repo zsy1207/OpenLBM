@@ -328,6 +328,7 @@ class OpenLBMLib:
         self._set_precond_max_bytes: Any = None
         self._get_precond_max_bytes: Any = None
         self.has_config_v2: bool = False
+        self.has_create_v2_transient: bool = False
         self.has_vertical_grid: bool = False
         self.has_hdiff_momentum_mode: bool = False
         self.has_get_num_threads: bool = False
@@ -472,6 +473,9 @@ class OpenLBMLib:
         )
         has_create_v2 = self._bind_optional("openlbm_create_v2", [cfg_v2_p], c_vp)
         self.has_config_v2 = has_default_v2 and has_create_v2
+        self.has_create_v2_transient = self._bind_optional(
+            "openlbm_create_v2_transient", [cfg_v2_p], c_vp
+        )
 
         lib.openlbm_destroy.argtypes = [c_vp]
         lib.openlbm_destroy.restype = None

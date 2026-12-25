@@ -45,6 +45,19 @@ public:
      */
     OPENLBM_API void set_basic_state(const BasicState& bs);
 
+    /** Bind a basic state for time integration only, explicitly disabling steady solves.
+     * Like set_basic_state(), this state-changing operation must not run concurrently
+     * with computation on this operator. Ordinary set_basic_state() re-enables steady use.
+     */
+    OPENLBM_API void set_basic_state_for_transient(const BasicState& bs);
+
+    /** Whether steady preconditioning is permitted for the bound state.
+     * A steady-capable model may still have cold, unallocated preconditioner tables.
+     */
+    bool has_steady_preconditioner() const noexcept {
+        return bs_ && schur_cutoff_ != kTransientOnlySchurCutoff;
+    }
+
     /** Apply L(x) -> y (raw spectral state pointers, length grid.state_size). */
     OPENLBM_API void apply(const double* x, double* y) const;
 
@@ -232,8 +245,11 @@ private:
         std::vector<cdouble> sub;
         std::vector<cdouble> sup;
     };
-    int blk_dim_ = 0;      // nlev + 1
-    int schur_cutoff_ = 0; // OPENLBM_SCHUR_CUTOFF snapshotted during set_basic_state()
+    int blk_dim_ = 0; // nlev + 1
+    // A normal cutoff is always in [0, T]. The explicit sentinel distinguishes
+    // transient-only binding from an ordinary cold lazy cache without changing layout.
+    static constexpr int kTransientOnlySchurCutoff = -1;
+    int schur_cutoff_ = 0; // OPENLBM_SCHUR_CUTOFF snapshot, or transient-only policy
     mutable std::mutex btd_mutex_;
     mutable std::shared_ptr<const BtdTable> btd_table_;
 
@@ -437,6 +453,7 @@ private:
     ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
+    void set_basic_state_impl(const BasicState& bs, bool steady_capable);
     void build_gw_matrices_for(const BasicState& bs, std::vector<double>& out_C_gw) const;
     void build_coriolis_preconditioner_for(
         const BasicState& bs, const PaddedBasicStateCache& bs_cache,

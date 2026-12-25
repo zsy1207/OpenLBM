@@ -82,14 +82,24 @@ Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll` on Windows) at runtim
 
 ## Solver memory
 
-For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 0.1 GiB at `T42L20`, 0.3 GiB at `T63L20` and 0.8 GiB at `T85L20`. `DryLBM(..., precond_max_bytes=...)` limits them (default 1 GiB). Up to `T85L20` they fit by default; at higher resolution a non-resting state can need about 1.5 GiB in total, and up to another 1 GiB while a new state replaces an old one. When they do not fit, only the lower total wavenumbers are treated exactly, which saves memory at the price of many more GMRES iterations and changes the solution only within the solver tolerance. Lower the limit if memory is short, or raise it above `T85L20` if you have more. For a zonal jet of 25 m/s (the default of `make_zonal_basic_state` in `benchmarks/synthetic_atmosphere.py`) with the default `residual_norm`, `tol=1e-9` and `restart=60`:
+For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 0.1 GiB at `T42L20`, 0.3 GiB at `T63L20` and 0.8 GiB at `T85L20`. `DryLBM(..., precond_max_bytes=...)` limits them (default 1 GiB). These estimates are for initialized preconditioner tables. Ordinary resting and non-resting models build their steady tables lazily on first use of the preconditioner; rebinding clears those cached tables, and a warm transactional budget change may temporarily retain old and new tables. Up to `T85L20` the dense tables fit by default. When they do not fit, only the lower total wavenumbers are treated exactly, which saves memory but can require many more GMRES iterations or prevent convergence within the iteration limit. Always check the reported convergence and residual. Lower the limit if memory is short, or raise it above `T85L20` if you have more. For a zonal jet of 25 m/s (the default of `make_zonal_basic_state` in `benchmarks/synthetic_atmosphere.py`) with the default `residual_norm`, `tol=1e-9` and `restart=60`:
 
 | Case | Iterations at 256 MiB | Iterations at 1 GiB |
 | :--- | ---: | ---: |
 | `T63L20` | 182 | 19 |
 | `T85L20` | not converged after 600 | 20 |
 
-`OPENLBM_SCHUR_CUTOFF=<n>`, set before `set_basic_state()`, restricts the dense tables further to total wavenumbers up to `n`. The GMRES basis takes 12 bytes per state entry and iteration, up to 640 MiB, and is released after the solve.
+`OPENLBM_SCHUR_CUTOFF=<n>`, set before `set_basic_state()`, restricts the dense tables further to total wavenumbers up to `n`. The default GMRES basis takes 12 bytes per state entry and iteration, up to 640 MiB, and is released after the solve.
+
+### Explicit time-integration / operator-only policy
+
+```python
+with DryLBM(truncation=42, nlev=20, transient_only=True) as model:
+    result = model.integrate(forcing_T=heating, dt=60.0, nsteps=20)
+```
+
+Here `transient_only=True` explicitly prohibits all steady solves (GMRES, BiCGSTAB, low-memory GMRES, GCRO-DR, including zero forcing) and steady preconditioner use. It retains the same dry operator, RK4/IMEX integration, basic-state transforms and diagnostics. Rebinding or changing the preconditioner budget never constructs steady tables. Ordinary models already build those tables lazily, so no cold-start saving is promised compared with an ordinary handle that has never used the steady solver. This is a runtime policy, not a hard total-memory cap or a persisted model state variable. To use it with saved basic states, pass the option explicitly to `from_netcdf`, `from_xarray`, or `from_grib` each time. Older native libraries raise `NotImplementedError`; rebuild or upgrade the native library. C callers can use the additive `openlbm_create_v2_transient` constructor with the unchanged ConfigV2 layout. The library-level `openlbm_supports_solver_type` continues to describe native solver support, independently of the individual handle policy.
+
 
 ## C ABI, C++ API & Versioning Policy
 
