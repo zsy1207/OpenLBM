@@ -147,7 +147,7 @@ def _run_cpp_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
+def test_cpp_grid_validation_unit_suite(tmp_path: Path, session_cmake_build: object) -> None:
     """Execute the standalone C++ unit test suite for Grid/C ABI validation."""
     prebuilt = _find_ctest_binary("cpp_grid_validation_test")
     if prebuilt is not None:
@@ -159,42 +159,7 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
         return
 
     if sys.platform == "win32":
-        cmake = shutil.which("cmake")
-        assert cmake is not None, "cmake is required to build cpp_grid_validation_test on Windows"
-        build_dir = tmp_path / "cmake_build"
-        cfg = subprocess.run(
-            [
-                cmake,
-                "-S",
-                str(REPO_ROOT),
-                "-B",
-                str(build_dir),
-                "-DCMAKE_BUILD_TYPE=Release",
-                "-DBUILD_TESTING=ON",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert cfg.returncode == 0, f"CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
-        bld = subprocess.run(
-            [
-                cmake,
-                "--build",
-                str(build_dir),
-                "--config",
-                "Release",
-                "--target",
-                "cpp_grid_validation_test",
-                "--parallel",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert bld.returncode == 0, f"CMake build failed:\n{bld.stdout}\n{bld.stderr}"
-        out_bin = _find_ctest_binary("cpp_grid_validation_test", build_dir=build_dir)
-        assert out_bin is not None, f"Built cpp_grid_validation_test not found under {build_dir}"
+        out_bin = session_cmake_build.build_ctest_target("cpp_grid_validation_test")  # type: ignore[attr-defined]
         run = _run_cpp_binary(out_bin)
         assert run.returncode == 0, f"C++ test failed:\n{run.stdout}\n{run.stderr}"
         assert "All C++ grid dimension validation tests passed." in run.stdout

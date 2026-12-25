@@ -31,6 +31,19 @@ sudo apt-get install -y --no-install-recommends \
 
 OpenLBM builds with CMake, MSVC (Visual Studio Build Tools with C++20 and OpenMP), and Python 3.10+. Install the `[grib]` extra (`eccodes` / `eccodeslib`) for GRIB2 I/O support.
 
+Optionally, install `sccache` (for example via `choco install sccache`) and use Ninja from an x64 MSVC Developer Prompt to mirror Windows CI compiler caching:
+
+```powershell
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CC = "cl"
+$env:CXX = "cl"
+$env:CMAKE_C_COMPILER_LAUNCHER = "sccache"
+$env:CMAKE_CXX_COMPILER_LAUNCHER = "sccache"
+$env:CMAKE_MSVC_DEBUG_INFORMATION_FORMAT = "Embedded"
+```
+
+Setting `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded` avoids `/Zi` PDB server conflicts with `sccache` whenever debug information is enabled.
+
 ## Local build and verification (CI parity)
 
 From the repository root, create and activate a virtual environment so `python` and `openlbm` resolve on `PATH` from the same environment:
@@ -54,7 +67,7 @@ openlbm info -T 7 -L 5
 python -m pytest tests/
 ```
 
-Standalone CMake (`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --parallel`) or `make` (Linux) builds remain optional for C++-only iteration.
+Standalone CMake (`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --parallel`) or `make` (Linux) builds remain optional for C++-only iteration. When `build/` is absent, `pytest` lazily configures a single shared session-scoped temporary CMake build directory (via `session_cmake_build` in `tests/conftest.py`, forwarding `CMAKE_C_COMPILER_LAUNCHER` and `CMAKE_CXX_COMPILER_LAUNCHER` from the environment) and reuses its compiled objects across `tests/test_cpp_api.py`, `tests/test_c_abi.py`, and `tests/test_dimension_validation.py`; prebuilt binaries under `build/` are still preferred when present.
 
 To verify sdist and wheel packaging locally:
 
