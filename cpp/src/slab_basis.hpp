@@ -15,6 +15,127 @@ constexpr std::size_t kCacheLineBytes = 64;
 constexpr std::size_t kAlignDoubles = kCacheLineBytes / sizeof(double); // 8 doubles = 64 bytes
 constexpr int kMaxSlabCols = 64;
 constexpr std::size_t kMaxSlabBytes = 64ULL << 20;
+constexpr std::size_t kBasisTileSize = 512;
+constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
+
+inline std::size_t saturating_mul(std::size_t a, std::size_t b) noexcept {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+    return a * b;
+}
+
+inline std::size_t saturating_add(std::size_t a, std::size_t b) noexcept {
+    if (a > std::numeric_limits<std::size_t>::max() - b) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+    return a + b;
+}
+
+inline std::size_t saturating_align_up(std::size_t value, std::size_t alignment) noexcept {
+    if (value == 0) return alignment;
+    if (value > std::numeric_limits<std::size_t>::max() - (alignment - 1)) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+    return ((value + alignment - 1) / alignment) * alignment;
+}
+
+// Default LGMRES augmentation depth for a given initial cycle width m_init
+// (Baker, Jessup & Manteuffel 2005).
+inline int lgmres_aug_depth(int m_init) noexcept {
+    return (m_init >= 10) ? std::min(8, m_init / 5) : 0;
+}
+
+// Retained LGMRES augmentation storage (bytes) for k_aug (Z_aug, W_aug) double vector pairs.
+inline std::size_t gmres_aug_bytes(std::size_t n, std::size_t k_aug) noexcept {
+    if (k_aug == 0) return 0;
+    const std::size_t pair_bytes = saturating_mul(2, saturating_mul(n, sizeof(double)));
+    return saturating_mul(pair_bytes, k_aug);
+}
+
+// Upper bound on total GMRES Krylov allocations (bytes) for state size n, subspace dimension m,
+// and up to k_aug retained LGMRES augmentation pairs:
+// - V basis: m cache-line-aligned double columns
+// - Z basis (when flexible): m cache-line-aligned float columns stored in FloatBasis
+// - LGMRES augmentation: k_aug retained (Z_aug, W_aug) double vector pairs
+// - Upper-Hessenberg H: sum_{j=0}^{m-1} (j + 2) = m * (m + 3) / 2 doubles
+// - BasisOrthogonalizer::gram_: sum_{j=0}^{m-1} j = m * (m - 1) / 2 doubles
+// - BasisOrthogonalizer::partial_: 2 * max(64, 2 * m) * nblk doubles
+inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
+                                      std::size_t k_aug = 0) noexcept {
+    const std::size_t aug_bytes = gmres_aug_bytes(n, k_aug);
+    if (m == 0) return aug_bytes;
+
+    const std::size_t v_col_bytes =
+        saturating_mul(saturating_align_up(n, kAlignDoubles), sizeof(double));
+    const std::size_t z_doubles = (n / 2) + (n % 2);
+    const std::size_t z_col_bytes =
+        flexible ? saturating_mul(saturating_align_up(z_doubles, kAlignDoubles), sizeof(double))
+                 : 0;
+    const std::size_t vz_bytes = saturating_mul(saturating_add(v_col_bytes, z_col_bytes), m);
+
+    const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
+    const std::size_t partial_cols = std::max<std::size_t>(64, saturating_mul(2, m));
+    const std::size_t partial_doubles = saturating_mul(saturating_mul(2, partial_cols), nblk);
+    const std::size_t partial_bytes = saturating_mul(partial_doubles, sizeof(double));
+
+    const std::size_t h_doubles = (m % 2 == 0) ? saturating_mul(m / 2, saturating_add(m, 3))
+                                               : saturating_mul(m, saturating_add(m / 2, 2));
+    const std::size_t h_bytes = saturating_mul(h_doubles, sizeof(double));
+
+    const std::size_t gram_doubles =
+        (m % 2 == 0) ? saturating_mul(m / 2, m - 1) : saturating_mul(m, (m - 1) / 2);
+    const std::size_t gram_bytes = saturating_mul(gram_doubles, sizeof(double));
+
+    return saturating_add(saturating_add(saturating_add(vz_bytes, aug_bytes), partial_bytes),
+                          saturating_add(h_bytes, gram_bytes));
+}
+
+struct GmresBudget {
+    int m_mem_cap = 1;
+    int k_aug = 0;
+};
+
+// Jointly choose the largest Krylov subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)] and
+// matching LGMRES augmentation depth k_aug = lgmres_aug_depth(min(max(1, restart), m_mem_cap))
+// whose combined retained Krylov memory stays within max_bytes. Always returns m_mem_cap >= 1
+// (with k_aug = 0 if even a single Krylov column exceeds max_bytes) so very large grids still
+// make progress.
+inline GmresBudget compute_gmres_budget(std::size_t n, int restart, bool flexible,
+                                        std::size_t max_bytes = kMaxKrylovBytes) noexcept {
+    const std::size_t int_max = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const std::size_t hi_limit = std::min<std::size_t>(std::max<std::size_t>(1, n), int_max);
+    const int eff_restart = std::max(1, restart);
+    auto total_bytes = [n, eff_restart, flexible](std::size_t m) noexcept -> std::size_t {
+        const int m_init = std::min(eff_restart, static_cast<int>(m));
+        const int k_aug = lgmres_aug_depth(m_init);
+        return gmres_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k_aug));
+    };
+
+    if (total_bytes(1) > max_bytes) {
+        return GmresBudget{1, 0};
+    }
+    std::size_t lo = 1;
+    std::size_t hi = hi_limit;
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo + 1) / 2;
+        if (total_bytes(mid) <= max_bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    const int m_mem_cap = static_cast<int>(lo);
+    const int m_init = std::min(eff_restart, m_mem_cap);
+    return GmresBudget{m_mem_cap, lgmres_aug_depth(m_init)};
+}
+
+// Largest Krylov subspace dimension m in [1, min(max(1, n), INT_MAX)] whose total Krylov memory
+// (without LGMRES augmentation) stays within max_bytes. Always returns at least 1.
+inline int compute_gmres_mem_cap(std::size_t n, bool flexible,
+                                 std::size_t max_bytes = kMaxKrylovBytes) noexcept {
+    return compute_gmres_budget(n, /*restart=*/1, flexible, max_bytes).m_mem_cap;
+}
 
 inline std::size_t checked_align_up(std::size_t value, std::size_t alignment) {
     if (value == 0) return alignment;
