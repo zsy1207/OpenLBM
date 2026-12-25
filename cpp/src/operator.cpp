@@ -1,4 +1,5 @@
 #include "openlbm/operator.hpp"
+#include "krylov_workspace.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 
@@ -799,6 +800,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
 
     std::shared_ptr<const ImexLuCache> old_imex_lu_cache;
     std::vector<ImexWorkspace> old_imex_ws_pool;
+    std::shared_ptr<detail::KrylovWorkspacePool> old_krylov_pool;
     {
         // Acquire all pool/cache mutexes before mutating any member so a lock failure
         // (std::system_error) leaves *this completely intact with no partial commit.
@@ -814,6 +816,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         } else if (scratch_pool_.size() > 1) {
             scratch_pool_.resize(1);
         }
+        krylov_pool_.swap(old_krylov_pool);
         precond_ws_pool_.swap(next_precond_ws_pool);
         imex_lu_cache_.swap(old_imex_lu_cache);
         imex_ws_pool_.swap(old_imex_ws_pool);
@@ -2547,6 +2550,9 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
             if (scratch) {
                 bytes += scratch->memory_bytes();
             }
+        }
+        if (krylov_pool_) {
+            bytes += krylov_pool_->memory_bytes();
         }
     } catch (...) {
         // noexcept guarantee: ignore lock errors if any
