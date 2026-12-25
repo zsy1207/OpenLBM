@@ -519,7 +519,7 @@ int main() {
         static_cast<std::size_t>(SpectralTransform::kVectorBatch) *
         (static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) + 8) *
         sizeof(double);
-    assert(base_vec_bytes == 14400);
+    assert(base_vec_bytes == 11520);
 
     const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     const std::size_t n3d = static_cast<std::size_t>(grid.nlev) * n2d;
@@ -590,7 +590,7 @@ int main() {
         const std::size_t mem_init = spec.memory_bytes();
         std::vector<double> spec_out(nm3d, 0.0);
 
-        // 2a. Fail partway through initial slot allocation (3rd 14400-byte panel vector)
+        // 2a. Fail partway through initial slot allocation (3rd 11520-byte panel vector)
         arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/3);
         bool caught_base = false;
         try {
@@ -625,7 +625,7 @@ int main() {
         assert(spec.memory_bytes() == mem_after_one);
 
         // 2c. Fail partway through ensure_scratch_capacity(4) (on the 2nd staged slot,
-        //     i.e. 12th 14400-byte panel allocation): verifies transactional rollback leaves
+        //     i.e. 12th 11520-byte panel allocation): verifies transactional rollback leaves
         //     memory_bytes() completely unchanged and subsequent retry succeeds.
         arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/12);
         bool caught_ensure = false;

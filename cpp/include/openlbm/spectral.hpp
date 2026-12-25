@@ -22,9 +22,10 @@ namespace openlbm {
  */
 class SpectralTransform {
 public:
-    // Level-batched panel widths (bounded to avoid SIMD register spilling)
-    static constexpr int kVectorBatch = 5;
-    static constexpr int kScalarBatch = 10;
+    // Level-batched scratch panel widths (bounded to keep per-worker ThreadScratch compact;
+    // internal batched kernels tile NH latitudes into 2 strips when executing 5-level panels)
+    static constexpr int kVectorBatch = 4;
+    static constexpr int kScalarBatch = 8;
 
     OPENLBM_API explicit SpectralTransform(const Grid& grid);
     OPENLBM_API SpectralTransform(const SpectralTransform& other);
@@ -49,7 +50,7 @@ public:
     // Multi-field level-batched scalar transforms (single-threaded over `nfields` fields,
     // each having `nlev` contiguous levels):
     //   grid_fields[f][k * grid_stride] <-> spec_fields[f][k * nmodes]
-    //   Packs (field, level) slices into shared kScalarBatch panels to reuse Legendre tables.
+    //   Packs (field, level) slices into shared scalar panels to reuse Legendre tables.
     //   If grid_stride == 0, defaults to nlat * nlon.
     OPENLBM_API void g2s_multi_batch(const double* const* grid_fields, double* const* spec_fields,
                                      int nfields, int nlev, std::size_t grid_stride = 0) const;
@@ -248,18 +249,28 @@ private:
                               double*& out_re, double*& out_im) const noexcept;
 
     template <int B>
-    void fft_forward_batch(int jh0, const double* weights, double inv_n, const double* grid_in,
-                           ThreadScratch& sc, double* s_re, double* s_im, double* a_re,
-                           double* a_im) const noexcept;
+    void fft_forward_batch(int jh0, int buf_jh0, int buf_nh, const double* weights, double inv_n,
+                           const double* grid_in, ThreadScratch& sc, double* s_re, double* s_im,
+                           double* a_re, double* a_im) const noexcept;
+
+    void fft_forward_grid_strip(int jh_begin, int jh_len, const double* grid_in,
+                                const double* weights, double inv_n, ThreadScratch& sc,
+                                double* s_re, double* s_im, double* a_re,
+                                double* a_im) const noexcept;
 
     void fft_forward_grid(const double* grid_in, const double* weights, double inv_n,
                           ThreadScratch& sc, double* s_re, double* s_im, double* a_re,
                           double* a_im) const noexcept;
 
     template <bool Scaled, int B>
-    void fft_inverse_batch(int jh0, const double* scale, const double* s_re, const double* s_im,
-                           const double* a_re, const double* a_im, ThreadScratch& sc,
-                           double* grid_out) const noexcept;
+    void fft_inverse_batch(int jh0, int buf_jh0, int buf_nh, const double* scale,
+                           const double* s_re, const double* s_im, const double* a_re,
+                           const double* a_im, ThreadScratch& sc, double* grid_out) const noexcept;
+
+    template <bool Scaled>
+    void fft_inverse_grid_strip(int jh_begin, int jh_len, const double* scale, const double* s_re,
+                                const double* s_im, const double* a_re, const double* a_im,
+                                ThreadScratch& sc, double* grid_out) const noexcept;
 
     template <bool Scaled>
     void fft_inverse_grid(const double* scale, const double* s_re, const double* s_im,
