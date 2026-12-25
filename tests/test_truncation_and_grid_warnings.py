@@ -943,3 +943,106 @@ def test_cpp_subtruncation_residuals_match_python_and_c_api_edge_cases(
             == 0
         )
         np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
+
+
+def test_weak_pressure_modes_centered_residual_and_roundoff_threshold_across_backgrounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Centered log(ps) projection preserves #127 classification for weak resolved/unresolved modes."""
+    with DryLBM(truncation=6, nlev=3) as model:
+        lib = model._lib
+        h = model._require_handle()
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        resolved_m2 = env * np.cos(2.0 * lon_rad)[None, :]
+        unresolved_m8 = env * np.cos(8.0 * lon_rad)[None, :]
+
+        # Exact regression case from PR review: T6/L3 resolved m=2 with 70,000 Pa background
+        # and 1e-8 modulation must remain silent even under warnings-as-errors.
+        ps_weak_resolved = np.ascontiguousarray(
+            70000.0 * np.exp(1e-8 * resolved_m2), dtype=np.float64
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            model.set_basic_state(
+                ps=ps_weak_resolved, spectral_truncate=False, warn_subtruncation=True
+            )
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], ps_weak_resolved)
+
+        # Weak unresolved m=8 with 70,000 Pa background and 1e-8 modulation must still warn.
+        ps_weak_unresolved = np.ascontiguousarray(
+            70000.0 * np.exp(1e-8 * unresolved_m8), dtype=np.float64
+        )
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T6.*ps="):
+            model.set_basic_state(
+                ps=ps_weak_unresolved, spectral_truncate=False, warn_subtruncation=True
+            )
+
+        # Matrix across backgrounds, amplitudes (below and above roundoff-aware threshold),
+        # and resolved vs unresolved modes: exact classification parity with Python #127 reference.
+        backgrounds = (0.5, 1.0, 100.0, 50000.0, 70000.0, 100000.0, 101325.0)
+        amplitudes = (0.0, 1e-13, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-5, 1e-2)
+        modes = (
+            ("resolved", resolved_m2),
+            ("unresolved", unresolved_m8),
+        )
+        res = (ctypes.c_double * 4)()
+        exceeded = ctypes.c_int(0)
+
+        for mode_name, pattern in modes:
+            for bg in backgrounds:
+                for amp in amplitudes:
+                    ps = np.ascontiguousarray(bg * np.exp(amp * pattern), dtype=np.float64)
+
+                    # Centered Python reference (#127)
+                    log_ps = np.log(ps)
+                    pi_anom = log_ps - np.mean(log_ps)
+                    log_ps_norm = float(np.linalg.norm(log_ps))
+                    pi_anom_norm = float(np.linalg.norm(pi_anom))
+                    if pi_anom_norm > 1e-12 * max(log_ps_norm, 1.0):
+                        pi_trunc = model.spec_to_grid_2d(model.grid_to_spec_2d(pi_anom))
+                        rel_ref = float(np.linalg.norm(pi_trunc - pi_anom)) / pi_anom_norm
+                    else:
+                        rel_ref = 0.0
+                    ref_exceeded = rel_ref > 1e-6
+
+                    rc = lib.openlbm_set_basic_state_grid_checked(
+                        h,
+                        None,
+                        None,
+                        None,
+                        ps.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        1e-6,
+                        1,
+                        res,
+                        ctypes.byref(exceeded),
+                    )
+                    assert rc == 0
+                    assert bool(exceeded.value != 0) is ref_exceeded, (
+                        f"Classification mismatch for {mode_name} bg={bg} amp={amp}: "
+                        f"cpp={res[3]:.6e} ({exceeded.value}) vs ref={rel_ref:.6e} ({ref_exceeded})"
+                    )
+                    if mode_name == "resolved" and (amp == 0.0 or amp >= 1e-8):
+                        assert exceeded.value == 0, (
+                            f"False warning on resolved mode bg={bg} amp={amp}: rel_ps={res[3]:.6e}"
+                        )
+                    if mode_name == "unresolved" and amp >= 1e-8:
+                        assert exceeded.value == 1, (
+                            f"Missed warning on unresolved mode bg={bg} amp={amp}: rel_ps={res[3]:.6e}"
+                        )
+                    if pi_anom_norm <= 1e-12 * max(log_ps_norm, 1.0):
+                        assert res[3] == 0.0
+                        assert exceeded.value == 0
+                    else:
+                        assert res[3] == pytest.approx(rel_ref, rel=1e-6, abs=1e-8)
+
+        # End-to-end DryLBM.set_basic_state parity between C++ checked path and Python fallback
+        # on weak unresolved pressure (warning text matches).
+        with pytest.warns(UserWarning) as rec_cpp:
+            model.set_basic_state(ps=ps_weak_unresolved)
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            with pytest.warns(UserWarning) as rec_py:
+                model.set_basic_state(ps=ps_weak_unresolved)
+        assert str(rec_cpp[0].message) == str(rec_py[0].message)

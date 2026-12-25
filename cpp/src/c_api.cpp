@@ -310,12 +310,12 @@ struct SubtruncationCheckResult {
     bool exceeded = false;
 };
 
-SubtruncationCheckResult
-compute_subtruncation_residuals(const openlbm::Grid& g, const openlbm::SpectralTransform& spec,
-                                const openlbm::BasicState& bs, const std::vector<double>& vor_s,
-                                const std::vector<double>& div_s, const std::vector<double>& pi_s,
-                                double log_p_ref, bool has_sub_1pa,
-                                const SubtruncationCheckConfig& cfg) {
+SubtruncationCheckResult compute_subtruncation_residuals(const openlbm::Grid& g,
+                                                         const openlbm::SpectralTransform& spec,
+                                                         const openlbm::BasicState& bs,
+                                                         const std::vector<double>& vor_s,
+                                                         const std::vector<double>& div_s,
+                                                         const SubtruncationCheckConfig& cfg) {
     SubtruncationCheckResult res{};
     const int K = g.nlev;
     const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
@@ -490,66 +490,36 @@ compute_subtruncation_residuals(const openlbm::Grid& g, const openlbm::SpectralT
     }
 
     if (cfg.check_ps) {
-        if (!has_sub_1pa) {
-            const double pi0 = bs.pi[0];
-            double pi_delta_sum = 0.0;
-            double log_ps_norm2 = 0.0;
+        if (scratch_a.size() < n2d) scratch_a.resize(n2d);
+        const double lp0 = std::log(bs.ps[0]);
+        double lp_delta_sum = 0.0;
+        double log_ps_norm2 = 0.0;
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            const double lp = std::log(bs.ps[idx]);
+            scratch_a[idx] = lp;
+            lp_delta_sum += (lp - lp0);
+            log_ps_norm2 += lp * lp;
+        }
+        const double lp_mean = lp0 + lp_delta_sum / static_cast<double>(n2d);
+        double pi_anom_norm2 = 0.0;
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            const double anom = scratch_a[idx] - lp_mean;
+            scratch_a[idx] = anom;
+            pi_anom_norm2 += anom * anom;
+        }
+        const double log_ps_norm = std::sqrt(log_ps_norm2);
+        const double pi_anom_norm = std::sqrt(pi_anom_norm2);
+        if (pi_anom_norm > 1e-12 * std::max(log_ps_norm, 1.0)) {
+            if (scratch_b.size() < n2d) scratch_b.resize(n2d);
+            std::vector<double> pi_anom_s(nmodes);
+            spec.g2s_2d(scratch_a.data(), pi_anom_s.data());
+            spec.s2g_2d(pi_anom_s.data(), scratch_b.data());
+            double pi_diff2 = 0.0;
             for (std::size_t idx = 0; idx < n2d; ++idx) {
-                const double pi_val = bs.pi[idx];
-                pi_delta_sum += (pi_val - pi0);
-                const double lp = pi_val + log_p_ref;
-                log_ps_norm2 += lp * lp;
+                const double diff = scratch_b[idx] - scratch_a[idx];
+                pi_diff2 += diff * diff;
             }
-            const double pi_mean = pi0 + pi_delta_sum / static_cast<double>(n2d);
-            double pi_anom_norm2 = 0.0;
-            for (std::size_t idx = 0; idx < n2d; ++idx) {
-                const double anom = bs.pi[idx] - pi_mean;
-                pi_anom_norm2 += anom * anom;
-            }
-            const double log_ps_norm = std::sqrt(log_ps_norm2);
-            const double pi_anom_norm = std::sqrt(pi_anom_norm2);
-            if (pi_anom_norm > 1e-12 * std::max(log_ps_norm, 1.0)) {
-                if (scratch_a.size() < n2d) scratch_a.resize(n2d);
-                spec.s2g_2d(pi_s.data(), scratch_a.data());
-                double pi_diff2 = 0.0;
-                for (std::size_t idx = 0; idx < n2d; ++idx) {
-                    const double diff = (scratch_a[idx] - pi_mean) - (bs.pi[idx] - pi_mean);
-                    pi_diff2 += diff * diff;
-                }
-                res.rel_ps = std::sqrt(pi_diff2) / pi_anom_norm;
-            }
-        } else {
-            if (scratch_a.size() < n2d) scratch_a.resize(n2d);
-            const double lp0 = std::log(bs.ps[0]);
-            double lp_delta_sum = 0.0;
-            double log_ps_norm2 = 0.0;
-            for (std::size_t idx = 0; idx < n2d; ++idx) {
-                const double lp = std::log(bs.ps[idx]);
-                scratch_a[idx] = lp;
-                lp_delta_sum += (lp - lp0);
-                log_ps_norm2 += lp * lp;
-            }
-            const double lp_mean = lp0 + lp_delta_sum / static_cast<double>(n2d);
-            double pi_anom_norm2 = 0.0;
-            for (std::size_t idx = 0; idx < n2d; ++idx) {
-                const double anom = scratch_a[idx] - lp_mean;
-                scratch_a[idx] = anom;
-                pi_anom_norm2 += anom * anom;
-            }
-            const double log_ps_norm = std::sqrt(log_ps_norm2);
-            const double pi_anom_norm = std::sqrt(pi_anom_norm2);
-            if (pi_anom_norm > 1e-12 * std::max(log_ps_norm, 1.0)) {
-                if (scratch_b.size() < n2d) scratch_b.resize(n2d);
-                std::vector<double> pi_anom_s(nmodes);
-                spec.g2s_2d(scratch_a.data(), pi_anom_s.data());
-                spec.s2g_2d(pi_anom_s.data(), scratch_b.data());
-                double pi_diff2 = 0.0;
-                for (std::size_t idx = 0; idx < n2d; ++idx) {
-                    const double diff = scratch_b[idx] - scratch_a[idx];
-                    pi_diff2 += diff * diff;
-                }
-                res.rel_ps = std::sqrt(pi_diff2) / pi_anom_norm;
-            }
+            res.rel_ps = std::sqrt(pi_diff2) / pi_anom_norm;
         }
     }
 
@@ -582,7 +552,6 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
     // sub-1 Pa pressures are not clamped to 1 Pa; legacy raw paths retain
     // log(max(ps, 1.0) / p_ref).
     const double log_p_ref = std::log(g.p_ref);
-    bool has_sub_1pa = false;
     if (truncate_spectral) {
         for (std::size_t idx = 0; idx < n2d; ++idx) {
             if (!std::isfinite(bs.ps[idx]) || bs.ps[idx] <= 0.0) {
@@ -598,9 +567,6 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
         }
     } else {
         for (std::size_t idx = 0; idx < n2d; ++idx) {
-            if (bs.ps[idx] < 1.0) {
-                has_sub_1pa = true;
-            }
             const double pi_val = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
             if (!std::isfinite(pi_val)) {
                 throw std::invalid_argument(
@@ -615,12 +581,9 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
     std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
     spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
 
-    std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
-    spec.g2s_2d(bs.pi.data(), pi_s.data());
-
     if (subtrunc_cfg != nullptr && !truncate_spectral) {
-        const SubtruncationCheckResult res = compute_subtruncation_residuals(
-            g, spec, bs, vor_s, div_s, pi_s, log_p_ref, has_sub_1pa, *subtrunc_cfg);
+        const SubtruncationCheckResult res =
+            compute_subtruncation_residuals(g, spec, bs, vor_s, div_s, *subtrunc_cfg);
         if (subtrunc_out != nullptr) {
             *subtrunc_out = res;
         }
@@ -628,6 +591,9 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
             return;
         }
     }
+
+    std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
+    spec.g2s_2d(bs.pi.data(), pi_s.data());
 
     if (truncate_spectral) {
         // Project (u, v), T, and pi onto truncation T so D_b == div(v_b) identically
