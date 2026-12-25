@@ -301,6 +301,34 @@ int main() {
     }
     CHECK(g_tracker.live_aligned_bytes == 0);
 
+    // 5. A small requested chunk is not a cap on the number of Krylov columns.
+    // Growth through thirteen one-column chunks preserves all existing aligned
+    // pointers and values through the requested maximum.
+    {
+        ScopedTracker scope;
+        SlabBasis basis(kN, /*requested_slab_cols=*/1, /*max_cols=*/13);
+        const std::size_t col_bytes = basis.stride() * sizeof(double);
+        double* cols[13]{};
+        for (int j = 0; j < 13; ++j) {
+            cols[j] = basis.ensure_col(j);
+            cols[j][0] = static_cast<double>(j + 1);
+            cols[j][kN - 1] = -static_cast<double>(j + 1);
+        }
+        g_tracker.active = false;
+        for (int j = 0; j < 13; ++j) {
+            CHECK(basis.col(j) == cols[j]);
+            CHECK(reinterpret_cast<std::uintptr_t>(cols[j]) % kCacheLineBytes == 0);
+            CHECK(cols[j][0] == static_cast<double>(j + 1));
+            CHECK(cols[j][kN - 1] == -static_cast<double>(j + 1));
+        }
+        CHECK(g_tracker.aligned_alloc_count == 13);
+        for (int j = 0; j < 13; ++j) {
+            CHECK(g_tracker.aligned_alloc_sizes[j] == col_bytes);
+        }
+        CHECK(g_tracker.peak_aligned_bytes == 13 * col_bytes);
+    }
+    CHECK(g_tracker.live_aligned_bytes == 0);
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

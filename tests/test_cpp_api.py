@@ -1768,14 +1768,40 @@ def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
 
     cpp_src.write_text(
         r"""
+#include <algorithm>
 #include <cassert>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
+#include <new>
 #include <sys/resource.h>
 #include <vector>
 
 #include "openlbm/operator.hpp"
 #include "openlbm/solver.hpp"
+
+namespace {
+bool track_aligned = false;
+std::size_t largest_aligned = 0;
+std::size_t aligned_requests = 0;
+}
+
+// Track the actual aligned array requests, including any attempted and rejected
+// large slab, not just the committed resident memory of a successful solve.
+void* operator new[](std::size_t bytes, std::align_val_t alignment) {
+    if (track_aligned) {
+        largest_aligned = std::max(largest_aligned, bytes);
+        ++aligned_requests;
+    }
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, static_cast<std::size_t>(alignment), std::max(bytes, std::size_t{1})) != 0) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+
+void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
 
 int main() {
     using namespace openlbm;
@@ -1816,12 +1842,27 @@ int main() {
     f[static_cast<std::size_t>(grid.temp_offset(0))] = 1e-6;
     std::vector<double> x(static_cast<std::size_t>(grid.state_size), 0.0);
 
+    // Warm the ordinary operator workspace, then inspect only solve-local requests.
+    OpenLBMSolveInfo warm{};
+    solve_gmres(grid, op, f.data(), x.data(), 1e-10, 30, 30, &warm);
+    assert(warm.converged == 1);
+    const std::size_t n = static_cast<std::size_t>(grid.state_size);
+    const std::size_t stride = (n + 7U) & ~std::size_t{7};
+    const std::size_t expected_column = stride * sizeof(double);
     for (int restart : {30, 1000000, INT_MAX}) {
         OpenLBMSolveInfo info{};
+        largest_aligned = 0;
+        aligned_requests = 0;
+        track_aligned = true;
         solve_gmres(grid, op, f.data(), x.data(), 1e-10, restart, restart, &info);
+        track_aligned = false;
         assert(info.converged == 1);
         assert(info.iterations == 1);
         assert(info.rel_residual < 1e-12);
+        // Only w and the first Arnoldi direction are requested; the converged
+        // one-iteration cycle has no use for a second direction.
+        assert(largest_aligned == expected_column);
+        assert(aligned_requests == 2);
     }
 
     return 0;
