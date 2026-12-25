@@ -1181,3 +1181,47 @@ np.savez(out_path, **results)
         b = d4[key]
         rel = float(np.linalg.norm(a - b) / max(1e-30, float(np.linalg.norm(a))))
         assert rel < 1e-13, f"1t vs 4t mismatch on {key}: rel err {rel:.3e}"
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlat", "nlon"),
+    [
+        # Regime A1 (2*T + 1 <= q0): disjoint a0/a3 with all-zero middle p in Stage 0
+        (3, 6, 32),  # q0=8, T=3 < s/2=8, odd log2(nlon), nh=3 (tail B=2+1)
+        (5, 10, 64),  # q0=16, T=5, even log2(nlon), nh=5 (tail B=4+1)
+        # Regime A2 (T < q0, 2*T >= q0) with non-empty a3-only tail
+        (10, 14, 64),  # q0=16, p_a3_beg=6, p_a0_end=11, nh=7 (tail B=4+2+1)
+        (20, 26, 128),  # q0=32, s=64, T=20 < s/2=32, odd log2(nlon), nh=13 (tail B=4*3+1)
+        # Regime B2 (q0 <= T < 2*q0, 2*T >= 3*q0) with non-empty a0+a2+a3 tail
+        (13, 18, 32),  # q0=8, p_a2_beg=3, p_a1_end=6, s=16, T >= s/2, odd log2(nlon)
+        (27, 34, 64),  # q0=16, p_a2_beg=5, p_a1_end=12, even log2(nlon)
+    ],
+)
+def test_fft_band_pruning_regimes(truncation: int, nlat: int, nlon: int) -> None:
+    """Verify Stockham FFT band pruning across all Stage 0 and final radix-2 sub-range regimes."""
+    rng = np.random.default_rng(7000 + truncation * 29 + nlat * 5 + nlon)
+    with DryLBM(truncation=truncation, nlev=3, nlat=nlat, nlon=nlon) as model:
+        # Scalar 2D & 3D round-trip
+        spec_2d = rng.standard_normal(model.nmodes)
+        grid_2d = model.spec_to_grid_2d(spec_2d)
+        spec_2d_rt = model.grid_to_spec_2d(grid_2d)
+        rel_2d = float(np.linalg.norm(spec_2d_rt - spec_2d) / np.linalg.norm(spec_2d))
+        assert rel_2d < 1e-12, f"(T{truncation}, nlon={nlon}) 2D rel err {rel_2d:.3e}"
+
+        spec_3d = rng.standard_normal((model.nlev, model.nmodes))
+        grid_3d = model.spec_to_grid_3d(spec_3d)
+        spec_3d_rt = model.grid_to_spec_3d(grid_3d)
+        rel_3d = float(np.linalg.norm(spec_3d_rt - spec_3d) / np.linalg.norm(spec_3d))
+        assert rel_3d < 1e-12, f"(T{truncation}, nlon={nlon}) 3D rel err {rel_3d:.3e}"
+
+        # Vector round-trip (exercises scaled inverse FFT and forward curl/div FFT)
+        vor_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+        u, v = model.vordiv_to_uv(vor_in, div_in)
+        vor_out, div_out = model.uv_to_vordiv(u, v)
+        vor_err = float(np.linalg.norm(vor_out - vor_in) / np.linalg.norm(vor_in))
+        div_err = float(np.linalg.norm(div_out - div_in) / np.linalg.norm(div_in))
+        assert vor_err < 1e-10, f"(T{truncation}, nlon={nlon}) vor err {vor_err:.3e}"
+        assert div_err < 1e-10, f"(T{truncation}, nlon={nlon}) div err {div_err:.3e}"
