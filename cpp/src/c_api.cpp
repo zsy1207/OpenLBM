@@ -21,6 +21,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace openlbm::detail {
 
 struct ErrorTable {
@@ -321,7 +325,7 @@ SubtruncationCheckResult compute_subtruncation_residuals(const openlbm::Grid& g,
     std::vector<double> scratch_b;
 
     if (cfg.check_u || cfg.check_v) {
-        const int nthreads = openlbm::SpectralTransform::active_team_size(K);
+        const int nthreads = openlbm::SpectralTransform::active_team_size(K, spec.num_threads());
         scratch_a.resize(static_cast<std::size_t>(nthreads) * n2d);
         scratch_b.resize(static_cast<std::size_t>(nthreads) * n2d);
         std::vector<double> level_u_norm2(static_cast<std::size_t>(K), 0.0);
@@ -433,7 +437,8 @@ SubtruncationCheckResult compute_subtruncation_residuals(const openlbm::Grid& g,
         const double t_norm = std::sqrt(t_norm2);
         const double t_anom_norm = std::sqrt(t_anom_norm2);
         if (t_anom_norm > 1e-12 * std::max(t_norm, 1.0)) {
-            const int nthreads = openlbm::SpectralTransform::active_team_size(K);
+            const int nthreads =
+                openlbm::SpectralTransform::active_team_size(K, spec.num_threads());
             const std::size_t needed_grid = static_cast<std::size_t>(nthreads) * n2d;
             if (scratch_a.size() < needed_grid) scratch_a.resize(needed_grid);
             if (scratch_b.size() < needed_grid) scratch_b.resize(needed_grid);

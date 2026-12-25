@@ -71,10 +71,10 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 48, (
-        f"Expected 48 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 49, (
+        f"Expected 49 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 48
+    assert len(set(all_decls)) == 49
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
