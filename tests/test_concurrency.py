@@ -742,8 +742,8 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
     y1_ptr = y_tmp1.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
     y2_ptr = y_tmp2.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-    # Each leased ApplyScratch is ~72 MiB (9 padded 3D buffers of 32*128*256*8 B;
-    # KE_p aliases vor_p and T_src aliases div_p in place).
+    # Each leased ApplyScratch is ~48 MiB (6 padded 3D buffers of 32*128*256*8 B;
+    # Fu/u_p, Fv/v_p, KE_p/vor_p, T_src/div_p, and T_flux_x/T_p are aliased in place).
     # Single-threaded apply reuses the 1 pre-allocated pooled scratch (zero-alloc).
     # Two concurrent callers force a second ApplyScratch allocation which fails under +12 MiB.
     barrier = threading.Barrier(2)
@@ -831,10 +831,11 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         # #77-preserving layout:
         # - Lean BasicState allocates 7 3D buffers (6*K + (K+1)) + 4 2D buffers = (7K+5) * ngrid2d * 8.
         # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
-        #   + 9 pooled 3D scratch buffers (KE_p/vor_p and T_src/div_p aliased) = (16K+1) * level_stride * 8.
+        #   + 6 pooled 3D scratch buffers (Fu/u_p, Fv/v_p, KE_p/vor_p, T_src/div_p, and
+        #   T_flux_x/T_p aliased in place) = (13K+1) * level_stride * 8.
         # Subtract lean BasicState allocations so they cannot mask workspace accounting.
         bs_non_rest_bytes = (7 * reused.nlev + 5) * ngrid2d * 8
-        min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
+        min_ws_3d_bytes = (13 * reused.nlev + 1) * level_stride * 8
         assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
         out_bs1 = reused.apply_operator(x)
@@ -1022,9 +1023,9 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         assert not same_failures, "\n".join(same_failures + cross_failures)
         assert not cross_failures, "\n".join(cross_failures)
 
-        # Each additional concurrent caller retains at most one 9-buffer ApplyScratch plus
+        # Each additional concurrent caller retains at most one 6-buffer ApplyScratch plus
         # one SpectralTransform ThreadScratch (capped at 4 callers here).
-        single_caller_upper = (10 * reused.nlev) * level_stride * 8 + 2 * 1024 * 1024
+        single_caller_upper = (7 * reused.nlev) * level_stride * 8 + 2 * 1024 * 1024
         assert mem_non_rest <= reused.memory_bytes <= mem_non_rest + 3 * single_caller_upper
         assert peak_bytes <= mem_non_rest + 3 * single_caller_upper
 
@@ -1830,3 +1831,84 @@ int main() {
         f"swap_state rollback test failed (rc={run.returncode})\n"
         f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
     )
+
+
+@pytest.mark.parametrize("vertical_scheme", ["simmons_burridge", "arakawa_suarez"])
+def test_apply_operator_in_place_aliasing_schemes_and_sigma_orderings(
+    vertical_scheme: str,
+) -> None:
+    """In-place Phase 2 aliasing stays bit-exact across threads, repeated calls, and sigma orderings."""
+    rng = np.random.default_rng(2026)
+    sigma_td = np.linspace(0.05, 0.95, 10)
+    sigma_bu = sigma_td[::-1].copy()
+
+    outputs = {}
+    for label, sigma in (("top_down", sigma_td), ("bottom_up", sigma_bu)):
+        with (
+            DryLBM(
+                truncation=21,
+                nlev=10,
+                sigma=sigma,
+                vertical_scheme=vertical_scheme,
+                num_threads=1,
+            ) as m1,
+            DryLBM(
+                truncation=21,
+                nlev=10,
+                sigma=sigma,
+                vertical_scheme=vertical_scheme,
+                num_threads=4,
+            ) as m4,
+        ):
+            lat_rad = np.deg2rad(m1.lat)
+            lon_rad = np.deg2rad(m1.lon)
+            u = (
+                20.0
+                * np.sin(np.pi * m1.sigma)[:, None, None]
+                * (np.cos(lat_rad)[None, :, None] ** 2)
+                + 3.0 * np.cos(2.0 * lon_rad)[None, None, :]
+            )
+            v = (
+                2.5
+                * np.sin(2.0 * np.pi * m1.sigma)[:, None, None]
+                * np.sin(lat_rad)[None, :, None]
+                * np.sin(2.0 * lon_rad)[None, None, :]
+            )
+            T = (
+                250.0
+                + 30.0 * m1.sigma[:, None, None]
+                + 5.0 * np.cos(lat_rad)[None, :, None] * np.cos(lon_rad)[None, None, :]
+            )
+            ps = 1e5 + 500.0 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+            m1.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+            m4.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+
+            if label == "top_down":
+                x_td = rng.standard_normal(m1.state_size) * 1e-5
+                x = x_td
+            else:
+                nlev = m1.nlev
+                nmodes = m1.nmodes
+                x = x_td.copy()
+                for field_idx in range(3):
+                    off = field_idx * nlev * nmodes
+                    slab = x[off : off + nlev * nmodes].reshape(nlev, nmodes)
+                    x[off : off + nlev * nmodes] = slab[::-1].reshape(-1)
+
+            y1_a = m1.apply_operator(x)
+            y1_b = m1.apply_operator(x)
+            y4 = m4.apply_operator(x)
+
+            assert np.array_equal(y1_a.view(np.uint64), y1_b.view(np.uint64))
+            assert np.array_equal(y1_a.view(np.uint64), y4.view(np.uint64))
+            outputs[label] = (y1_a, m1.nlev, m1.nmodes)
+
+    y_td, nlev, nmodes = outputs["top_down"]
+    y_bu, _, _ = outputs["bottom_up"]
+    y_bu_flipped = y_bu.copy()
+    for field_idx in range(3):
+        off = field_idx * nlev * nmodes
+        slab = y_bu_flipped[off : off + nlev * nmodes].reshape(nlev, nmodes)
+        y_bu_flipped[off : off + nlev * nmodes] = slab[::-1].reshape(-1)
+    rel_l2 = float(np.linalg.norm(y_td - y_bu_flipped) / np.linalg.norm(y_td))
+    assert rel_l2 < 1e-13, f"{vertical_scheme}: top-down vs bottom-up rel_l2={rel_l2:.3e}"

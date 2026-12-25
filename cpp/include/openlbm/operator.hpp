@@ -281,8 +281,9 @@ private:
         std::size_t tile_threads = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
-        PaddedBuffer Fu, Fv, T_flux_x, T_flux_y;
+        // Phase 2 outputs: Fu -> u_p, Fv -> v_p, KE_p -> vor_p, T_src -> div_p, and
+        // T_flux_x -> T_p are aliased in place during Loop 3; only T_flux_y needs its own buffer.
+        PaddedBuffer T_flux_y;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
