@@ -1,0 +1,1663 @@
+"""Tests for Python transient history orchestration, grid restarts, and CF-1.8 time metadata."""
+
+from __future__ import annotations
+
+import subprocess
+import warnings
+from pathlib import Path
+
+import netCDF4
+import numpy as np
+import pytest
+import xarray as xr
+from conftest import make_gill_heating, resolve_openlbm_cli
+from openlbm import DryLBM, TimeScheme
+from openlbm.io import read_grib, read_netcdf, to_xarray, write_netcdf
+
+
+def _make_forcing(model: DryLBM) -> np.ndarray:
+    return make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+
+# ---------------------------------------------------------------------------
+# 1. DryLBM.integrate() trajectory recording & validation
+# ---------------------------------------------------------------------------
+
+
+def test_integrate_trajectory_shapes_and_time_coords() -> None:
+    """output_interval records (ntime, nlev, nlat, nlon) fields and 1D time in seconds."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        dt = 1800.0
+        nsteps = 10
+        res = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=nsteps,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+            include_initial=True,
+        )
+        # Sampled steps: 0, 4, 8, 10 -> 4 snapshots
+        expected_time = np.array([0.0, 4 * dt, 8 * dt, 10 * dt], dtype=np.float64)
+        np.testing.assert_allclose(res["time"], expected_time, rtol=0.0, atol=0.0)
+        for key in ("u", "v", "vor", "div", "T"):
+            assert res[key].shape == (4, model.nlev, model.nlat, model.nlon)
+            assert np.all(np.isfinite(res[key]))
+        assert res["ps"].shape == (4, model.nlat, model.nlon)
+        assert np.all(np.isfinite(res["ps"]))
+        # Initial state is zero perturbation
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_array_equal(res[key][0], 0.0)
+
+        info = res["info"]
+        assert info.mode == "transient"
+        assert info.dt == dt
+        assert info.nsteps == nsteps
+        assert info.scheme == "semi_implicit"
+        assert info.total_time_sec == nsteps * dt
+        assert info.output_interval == 4
+        assert info.iterations == nsteps
+
+        # include_initial=False omits t=0
+        res_no_init = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=nsteps,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+            include_initial=False,
+        )
+        np.testing.assert_allclose(res_no_init["time"], expected_time[1:], rtol=0.0, atol=0.0)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(res_no_init[key], res[key][1:], rtol=1e-14, atol=1e-14)
+
+
+def test_integrate_zero_nsteps_with_output_interval() -> None:
+    """nsteps=0 with output_interval returns t=0 when include_initial=True, else raises."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        res = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=0,
+            output_interval=4,
+            include_initial=True,
+        )
+        np.testing.assert_array_equal(res["time"], [0.0])
+        assert res["T"].shape == (1, model.nlev, model.nlat, model.nlon)
+        assert res["ps"].shape == (1, model.nlat, model.nlon)
+        assert res["info"].total_time_sec == 0.0
+
+        with pytest.raises(ValueError, match="include_initial=False"):
+            model.integrate(
+                forcing_T=Q,
+                dt=1800.0,
+                nsteps=0,
+                output_interval=4,
+                include_initial=False,
+            )
+
+
+@pytest.mark.parametrize("bad_interval", [0, -1, -5, True, False, 1.5, "4"])
+def test_integrate_rejects_invalid_output_interval(bad_interval: object) -> None:
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        with pytest.raises((ValueError, TypeError)):
+            model.integrate(dt=1800.0, nsteps=4, output_interval=bad_interval)  # type: ignore[arg-type]
+
+
+def test_integrate_stops_immediately_on_nonfinite_chunk() -> None:
+    """Chunked integration stops with a clear RuntimeError if any chunk overflows."""
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        with pytest.raises(RuntimeError, match="Non-finite"):
+            model.integrate(
+                forcing_T=Q,
+                dt=1.0e6,
+                nsteps=40,
+                scheme=TimeScheme.RK4,
+                output_interval=5,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 2. Split two-stage restart equivalence (semi_implicit and rk4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+def test_split_two_stage_restart_matches_continuous_run(scheme: TimeScheme) -> None:
+    """N1 + restart(N2) matches continuous N1+N2 for grid dicts (vor/div and u/v) and x_spec."""
+    n1, n2 = 6, 8
+    dt = 600.0
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        continuous = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=n1 + n2,
+            scheme=scheme,
+        )
+        stage1 = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=n1,
+            scheme=scheme,
+        )
+
+        # 1) Restart directly from stage1 result dict (contains vor, div, u, v, T, ps, info)
+        stage2_full = model.integrate(
+            forcing_T=Q,
+            initial_state=stage1,
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+        )
+        # 2) Restart from (vor, div, T, ps) grid dict
+        stage2_vordiv = model.integrate(
+            forcing_T=Q,
+            initial_state={k: stage1[k] for k in ("vor", "div", "T", "ps")},
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+        )
+        # 3) Restart from (u, v, T, ps) grid dict (uses uv_to_vordiv)
+        stage2_uv = model.integrate(
+            forcing_T=Q,
+            initial_state={k: stage1[k] for k in ("u", "v", "T", "ps")},
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+        )
+        # 4) Restart from 1D spectral vector
+        x1_spec = model.state_grid_to_spec(
+            vor=stage1["vor"],
+            div=stage1["div"],
+            T=stage1["T"],
+            ps=stage1["ps"],
+        )
+        stage2_spec = model.integrate(
+            forcing_T=Q,
+            initial_state=x1_spec,
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+        )
+        # 5) Restart with output_interval (trajectory mode)
+        stage2_traj = model.integrate(
+            forcing_T=Q,
+            initial_state=stage1,
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+            output_interval=4,
+            include_initial=True,
+        )
+
+        for variant in (stage2_full, stage2_vordiv, stage2_uv, stage2_spec):
+            assert "time" not in variant
+            for key in ("u", "v", "vor", "div", "T", "ps"):
+                assert variant[key].shape == continuous[key].shape
+                np.testing.assert_allclose(variant[key], continuous[key], rtol=1e-11, atol=1e-12)
+
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(stage2_traj[key][0], stage1[key], rtol=1e-12, atol=1e-13)
+            np.testing.assert_allclose(
+                stage2_traj[key][-1], continuous[key], rtol=1e-11, atol=1e-12
+            )
+
+
+def test_unforced_free_decay_from_initial_state() -> None:
+    """Integration with initial_state and no forcing runs free decay cleanly."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        seed = model.integrate(forcing_T=Q, dt=1800.0, nsteps=6, scheme=TimeScheme.SEMI_IMPLICIT)
+        decay = model.integrate(
+            initial_state=seed,
+            dt=1800.0,
+            nsteps=12,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+        )
+        assert decay["T"].shape == (4, model.nlev, model.nlat, model.nlon)
+        # Damping reduces perturbation norm over time
+        norm_start = float(np.linalg.norm(decay["T"][0]))
+        norm_end = float(np.linalg.norm(decay["T"][-1]))
+        assert norm_start > 0.0
+        assert norm_end < norm_start
+
+
+def test_initial_state_validation_errors() -> None:
+    """Invalid initial_state dicts (multi-time, bad keys, non-finite) raise ValueError."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        with pytest.raises(ValueError, match="no recognized state fields"):
+            model.integrate(initial_state={"foo": np.zeros((3, model.nlat, model.nlon))}, nsteps=1)
+
+        with pytest.raises(ValueError, match="time axis"):
+            model.integrate(
+                initial_state={"T": np.zeros((2, model.nlev, model.nlat, model.nlon))},
+                nsteps=1,
+            )
+
+        bad_T = np.zeros((model.nlev, model.nlat, model.nlon))
+        bad_T[0, 0, 0] = np.nan
+        with pytest.raises(ValueError, match="non-finite"):
+            model.integrate(initial_state={"T": bad_T}, nsteps=1)
+
+
+def test_initial_state_rejects_masked_arrays_before_native_calls() -> None:
+    """Masked arrays (including fully masked storage=7.0 on zero-step) must be rejected."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+
+        # Exact regression: entirely masked array with arbitrary underlying storage 7.0
+        # must NOT silently turn into a ~7 K perturbation on a zero-step round trip.
+        fully_masked_T = np.ma.array(np.full(shape3, 7.0, dtype=np.float64), mask=True)
+        with pytest.raises(ValueError, match=r"masked|non-finite"):
+            model.integrate(initial_state={"T": fully_masked_T}, dt=1800.0, nsteps=0)
+
+        # Partially masked grid fields across all accepted state keys
+        partial_3d = np.ma.array(np.zeros(shape3, dtype=np.float64), mask=False)
+        partial_3d.mask[0, 1, 2] = True
+        for key in ("T", "vor", "div", "u", "v"):
+            with pytest.raises(ValueError, match=r"masked|non-finite"):
+                model.integrate(initial_state={key: partial_3d}, dt=1800.0, nsteps=0)
+
+        partial_ps = np.ma.array(np.zeros(shape2, dtype=np.float64), mask=False)
+        partial_ps.mask[0, 0] = True
+        with pytest.raises(ValueError, match=r"masked|non-finite"):
+            model.integrate(initial_state={"ps": partial_ps}, dt=1800.0, nsteps=0)
+
+        # Masked 1D spectral vector
+        masked_spec = np.ma.array(np.full(model.state_size, 7.0, dtype=np.float64), mask=True)
+        with pytest.raises(ValueError, match="non-finite"):
+            model.integrate(initial_state=masked_spec, dt=1800.0, nsteps=0)
+
+        # Unmasked MaskedArray (all valid entries) still succeeds
+        unmasked_T = np.ma.array(np.zeros(shape3, dtype=np.float64), mask=False)
+        res = model.integrate(initial_state={"T": unmasked_T}, dt=1800.0, nsteps=0)
+        np.testing.assert_allclose(res["T"], 0.0, atol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# 3. CF-1.8 NetCDF4 and xarray time coordinate & transient metadata
+# ---------------------------------------------------------------------------
+
+
+def test_transient_netcdf_and_xarray_cf_time_and_metadata(tmp_path: Path) -> None:
+    """DryLBM.to_netcdf() and to_xarray() write CF-1.8 time and transient attrs without pinned_*."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        res = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=8,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+        )
+        nc_path = tmp_path / "traj.nc"
+        model.to_netcdf(nc_path, res)
+
+        with netCDF4.Dataset(str(nc_path), "r") as ds:
+            assert ds.getncattr("Conventions") == "CF-1.8"
+            assert ds.getncattr("mode") == "transient"
+            assert float(ds.getncattr("dt")) == 1800.0
+            assert int(ds.getncattr("nsteps")) == 8
+            assert ds.getncattr("scheme") == "semi_implicit"
+            assert float(ds.getncattr("total_time_sec")) == 8 * 1800.0
+            assert int(ds.getncattr("output_interval")) == 4
+
+            for forbidden in (
+                "pinned_converged",
+                "pinned_rel_residual",
+                "pinned_abs_residual",
+                "converged",
+                "iterations",
+            ):
+                assert forbidden not in ds.ncattrs()
+
+            assert "time" in ds.dimensions
+            tvar = ds.variables["time"]
+            assert tvar.dimensions == ("time",)
+            assert tvar.getncattr("long_name") == "elapsed model time"
+            assert tvar.getncattr("units") == "seconds"
+            # Duration coordinate without a calendar epoch must not claim CF §4.4 absolute time
+            assert "standard_name" not in tvar.ncattrs()
+            assert "axis" not in tvar.ncattrs()
+            np.testing.assert_allclose(tvar[:], [0.0, 7200.0, 14400.0])
+
+            assert ds.variables["T"].dimensions == ("time", "sigma", "lat", "lon")
+            assert ds.variables["ps"].dimensions == ("time", "lat", "lon")
+            np.testing.assert_allclose(ds.variables["T"][:], res["T"])
+            np.testing.assert_allclose(ds.variables["ps"][:], res["ps"])
+
+        # xarray export matches
+        ds_xr = model.to_xarray(res)
+        assert ds_xr.attrs["Conventions"] == "CF-1.8"
+        assert ds_xr.attrs["mode"] == "transient"
+        assert ds_xr.attrs["dt"] == 1800.0
+        assert ds_xr.attrs["nsteps"] == 8
+        assert ds_xr.attrs["scheme"] == "semi_implicit"
+        assert ds_xr.attrs["total_time_sec"] == 8 * 1800.0
+        assert ds_xr.attrs["output_interval"] == 4
+        assert "pinned_converged" not in ds_xr.attrs
+        assert "time" in ds_xr.coords
+        assert ds_xr.coords["time"].attrs["units"] == "seconds"
+        assert "standard_name" not in ds_xr.coords["time"].attrs
+        assert "axis" not in ds_xr.coords["time"].attrs
+        assert ds_xr["T"].dims == ("time", "sigma", "lat", "lon")
+        assert ds_xr["ps"].dims == ("time", "lat", "lon")
+        np.testing.assert_allclose(ds_xr["time"].values, [0.0, 7200.0, 14400.0])
+
+
+def test_cf18_time_independent_decoder_roundtrip(tmp_path: Path) -> None:
+    """Verify CF-1.8 §4.4 compliance with independent netCDF4.num2date and xarray decoders."""
+    nlev, nlat, nlon = 2, 4, 8
+    sigma = np.array([0.8, 0.3])
+    lat = np.linspace(60.0, -60.0, nlat)
+    lon = np.linspace(0.0, 315.0, nlon)
+    times = np.array([0.0, 10.0, 20.0], dtype=np.float64)
+    fields = {"T": np.zeros((3, nlev, nlat, nlon)), "ps": np.zeros((3, nlat, nlon))}
+
+    # 1) Default duration mode (no reference epoch): clean xarray decode_cf / decode_timedelta
+    dur_nc = tmp_path / "duration.nc"
+    write_netcdf(dur_nc, fields, sigma=sigma, lat=lat, lon=lon, time=times)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with xr.open_dataset(dur_nc, decode_cf=True, decode_timedelta=True) as ds_dur:
+            secs = ds_dur["time"].values / np.timedelta64(1, "s")
+            np.testing.assert_allclose(secs, times, rtol=0.0, atol=0.0)
+        with xr.open_dataset(dur_nc, decode_cf=True, decode_timedelta=False) as ds_dur_num:
+            np.testing.assert_allclose(ds_dur_num["time"].values, times, rtol=0.0, atol=0.0)
+            assert ds_dur_num["time"].attrs["units"] == "seconds"
+            assert "standard_name" not in ds_dur_num["time"].attrs
+            assert "axis" not in ds_dur_num["time"].attrs
+    assert not caught
+
+    # 2) Explicit CF-1.8 reference time origin: netCDF4.num2date and xarray decode cleanly
+    origin = "2000-01-01 00:00:00"
+    ref_nc = tmp_path / "reftime.nc"
+    write_netcdf(
+        ref_nc,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        time=times,
+        time_origin=origin,
+    )
+    with netCDF4.Dataset(str(ref_nc), "r") as ds:
+        assert ds.getncattr("Conventions") == "CF-1.8"
+        tvar = ds.variables["time"]
+        assert tvar.getncattr("standard_name") == "time"
+        assert tvar.getncattr("axis") == "T"
+        assert tvar.getncattr("units") == f"seconds since {origin}"
+        assert tvar.getncattr("calendar") == "proleptic_gregorian"
+        dates = netCDF4.num2date(tvar[:], tvar.units, calendar=tvar.calendar)
+        roundtrip_sec = netCDF4.date2num(dates, tvar.units, calendar=tvar.calendar)
+        np.testing.assert_allclose(roundtrip_sec, times, rtol=0.0, atol=0.0)
+
+    with warnings.catch_warnings(record=True) as caught_ref:
+        warnings.simplefilter("always")
+        with xr.open_dataset(ref_nc, decode_cf=True) as ds_ref:
+            elapsed = (
+                ds_ref["time"].values - np.datetime64("2000-01-01T00:00:00")
+            ) / np.timedelta64(1, "s")
+            np.testing.assert_allclose(elapsed, times, rtol=0.0, atol=0.0)
+    assert not caught_ref
+
+    # 3) DryLBM.to_netcdf / to_xarray forward time_origin
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        res = model.integrate(forcing_T=Q, dt=10.0, nsteps=2, output_interval=1)
+        model_nc = tmp_path / "model_reftime.nc"
+        model.to_netcdf(model_nc, res, time_origin=origin)
+        with netCDF4.Dataset(str(model_nc), "r") as ds:
+            tvar = ds.variables["time"]
+            dates = netCDF4.num2date(tvar[:], tvar.units, calendar=tvar.calendar)
+            np.testing.assert_allclose(
+                netCDF4.date2num(dates, tvar.units, calendar=tvar.calendar),
+                [0.0, 10.0, 20.0],
+                rtol=0.0,
+                atol=0.0,
+            )
+        ds_model_xr = model.to_xarray(res, time_origin=origin)
+        assert ds_model_xr.coords["time"].attrs["standard_name"] == "time"
+        assert ds_model_xr.coords["time"].attrs["axis"] == "T"
+        assert ds_model_xr.coords["time"].attrs["units"] == f"seconds since {origin}"
+
+    # 4) Invalid time_origin is rejected
+    for bad_origin in ("", "   ", "not-a-valid-date"):
+        with pytest.raises(ValueError, match="time_origin"):
+            write_netcdf(
+                tmp_path / "bad_origin.nc",
+                fields,
+                sigma=sigma,
+                lat=lat,
+                lon=lon,
+                time=times,
+                time_origin=bad_origin,
+            )
+
+
+def test_single_snapshot_transient_netcdf_metadata(tmp_path: Path) -> None:
+    """Single-snapshot integrate() exports transient attrs without pinned_* or time dim."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        res = model.integrate(forcing_T=Q, dt=900.0, nsteps=4, scheme=TimeScheme.RK4)
+        nc_path = tmp_path / "snap.nc"
+        model.to_netcdf(nc_path, res)
+        with netCDF4.Dataset(str(nc_path), "r") as ds:
+            assert "time" not in ds.dimensions
+            assert ds.getncattr("mode") == "transient"
+            assert float(ds.getncattr("dt")) == 900.0
+            assert int(ds.getncattr("nsteps")) == 4
+            assert ds.getncattr("scheme") == "rk4"
+            assert float(ds.getncattr("total_time_sec")) == 3600.0
+            assert "output_interval" not in ds.ncattrs()
+            assert "pinned_converged" not in ds.ncattrs()
+
+
+@pytest.mark.parametrize(
+    "bad_time",
+    [
+        np.array([-1.0, 0.0]),
+        np.array([0.0, np.nan]),
+        np.array([0.0, np.inf]),
+        np.array([]),
+        np.zeros((2, 2)),
+    ],
+)
+def test_write_netcdf_and_to_xarray_reject_invalid_time(
+    tmp_path: Path, bad_time: np.ndarray
+) -> None:
+    """Negative, non-finite, empty, or non-1D time coordinates are rejected."""
+    nlev, nlat, nlon = 2, 4, 8
+    sigma = np.array([0.8, 0.3])
+    lat = np.linspace(60.0, -60.0, nlat)
+    lon = np.linspace(0.0, 315.0, nlon)
+    fields = {"T": np.zeros((2, nlev, nlat, nlon)), "ps": np.zeros((2, nlat, nlon))}
+    with pytest.raises(ValueError, match="time"):
+        write_netcdf(tmp_path / "bad.nc", fields, sigma=sigma, lat=lat, lon=lon, time=bad_time)
+    with pytest.raises(ValueError, match="time"):
+        to_xarray(fields, sigma=sigma, lat=lat, lon=lon, time=bad_time)
+
+
+# ---------------------------------------------------------------------------
+# 4. DryLBM.read_state() and GRIB2 warnings
+# ---------------------------------------------------------------------------
+
+
+def test_read_state_netcdf_single_and_multistep_and_max_bytes(tmp_path: Path) -> None:
+    """DryLBM.read_state() loads single and multi-step NetCDF restarts and enforces max_bytes."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        traj = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=12,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+        )
+        traj_nc = tmp_path / "traj.nc"
+        model.to_netcdf(traj_nc, traj)
+
+        # Default time_index=-1 loads final snapshot
+        state_last = model.read_state(traj_nc)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(state_last[key], traj[key][-1])
+
+        # Explicit positive time_index=1 loads second snapshot
+        state_idx1 = model.read_state(traj_nc, time_index=1)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(state_idx1[key], traj[key][1])
+
+        # Out-of-bounds time_index raises ValueError
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.read_state(traj_nc, time_index=99)
+
+        # Enforces max_bytes guard
+        with pytest.raises(ValueError, match="max_bytes"):
+            model.read_state(traj_nc, max_bytes=64)
+
+        # Single-snapshot file rejects non-(0, -1) time_index
+        snap = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4)
+        snap_nc = tmp_path / "snap.nc"
+        model.to_netcdf(snap_nc, snap)
+        state_snap = model.read_state(snap_nc)
+        np.testing.assert_allclose(state_snap["T"], snap["T"])
+        with pytest.raises(ValueError, match="without a time dimension"):
+            model.read_state(snap_nc, time_index=1)
+
+        # Restart from NetCDF matches in-memory restart
+        cont_file = model.integrate(
+            forcing_T=Q,
+            initial_state=state_last,
+            dt=1800.0,
+            nsteps=4,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        cont_mem = model.integrate(
+            forcing_T=Q,
+            initial_state={k: traj[k][-1] for k in ("vor", "div", "T", "ps")},
+            dt=1800.0,
+            nsteps=4,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(cont_file[key], cont_mem[key], rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.grib
+def test_grib2_transient_warnings_and_read_state(tmp_path: Path) -> None:
+    """GRIB2 export warns when dropping transient/multi-step metadata, and read_state loads GRIB2."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        snap = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4)
+        grib_snap = tmp_path / "snap.grib2"
+        with pytest.warns(UserWarning, match="transient run metadata"):
+            model.to_grib(grib_snap, snap)
+
+        loaded = model.read_state(grib_snap)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            assert loaded[key] is not None
+            np.testing.assert_allclose(loaded[key], snap[key], rtol=1e-5, atol=1e-7)
+
+        traj = model.integrate(forcing_T=Q, dt=1800.0, nsteps=8, output_interval=4)
+        grib_traj = tmp_path / "traj.grib2"
+        with pytest.warns(UserWarning, match="multi-step trajectories"):
+            model.to_grib(grib_traj, traj)
+        grib_data = read_grib(grib_traj)
+        np.testing.assert_allclose(grib_data["fields"]["T"], traj["T"][-1], rtol=1e-5, atol=1e-7)
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI `openlbm integrate` with --initial-state, --time-index, --output-interval
+# ---------------------------------------------------------------------------
+
+
+def test_cli_integrate_restart_without_forcing_and_trajectory_output(tmp_path: Path) -> None:
+    """`openlbm integrate --initial-state restart.nc --output-interval 4 --nsteps 16 --output traj.nc` succeeds."""
+    cli = resolve_openlbm_cli()
+    restart_nc = tmp_path / "restart.nc"
+    traj_nc = tmp_path / "traj.nc"
+    cont_nc = tmp_path / "cont.nc"
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        seed = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4, scheme=TimeScheme.SEMI_IMPLICIT)
+        model.to_netcdf(restart_nc, seed)
+
+    # Free-decay trajectory run without --forcing
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "5",
+            "-L",
+            "3",
+            "--initial-state",
+            str(restart_nc),
+            "--output-interval",
+            "4",
+            "--nsteps",
+            "16",
+            "--dt",
+            "1800",
+            "--output",
+            str(traj_nc),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"CLI integrate failed: {proc.stderr}\n{proc.stdout}"
+    assert traj_nc.exists()
+
+    data = read_netcdf(traj_nc)
+    np.testing.assert_allclose(data["time"], np.arange(0, 17, 4, dtype=np.float64) * 1800.0)
+    assert data["fields"]["T"].shape == (5, 3, 8, 16)
+    assert data["fields"]["ps"].shape == (5, 8, 16)
+    assert data["attrs"]["mode"] == "transient"
+    assert int(data["attrs"]["nsteps"]) == 16
+    assert int(data["attrs"]["output_interval"]) == 4
+    assert "pinned_converged" not in data["attrs"]
+
+    # Restart from an intermediate slice (--time-index 2) of the trajectory file
+    proc2 = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "5",
+            "-L",
+            "3",
+            "--initial-state",
+            str(traj_nc),
+            "--time-index",
+            "2",
+            "--nsteps",
+            "4",
+            "--dt",
+            "1800",
+            "--output",
+            str(cont_nc),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc2.returncode == 0, (
+        f"CLI integrate --time-index failed: {proc2.stderr}\n{proc2.stdout}"
+    )
+    cont_data = read_netcdf(cont_nc)
+    # 4 steps from index 2 (step 8) should match index 3 (step 12) of traj_nc
+    np.testing.assert_allclose(
+        cont_data["fields"]["T"], data["fields"]["T"][3], rtol=1e-11, atol=1e-12
+    )
+
+
+def test_cli_integrate_requires_forcing_or_initial_state(tmp_path: Path) -> None:
+    cli = resolve_openlbm_cli()
+    proc = subprocess.run(
+        [*cli, "integrate", "-T", "5", "-L", "3", "--output", str(tmp_path / "out.nc")],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "--forcing" in proc.stderr and "--initial-state" in proc.stderr
+
+
+def test_transient_to_xarray_and_write_netcdf_preserve_var_attrs_and_default_coords(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("xarray")
+    nc4 = pytest.importorskip("netCDF4")
+
+    time_vals = np.array([0.0, 1800.0, 3600.0], dtype=np.float64)
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    fields = {
+        "T": np.zeros((3, 3, 4, 8), dtype=np.float64),
+        "ps": np.zeros((3, 4, 8), dtype=np.float64),
+    }
+    var_attrs = {
+        "T": {"long_name": "custom temperature", "cell_methods": "time: point"},
+        "ps": {"units": "hPa", "long_name": "non-SI surface pressure"},
+    }
+
+    # 4D fields require sigma in to_xarray just as in write_netcdf
+    with pytest.raises(ValueError, match="sigma"):
+        to_xarray(fields, time=time_vals)
+
+    ds = to_xarray(
+        fields,
+        sigma=sigma,
+        time=time_vals,
+        time_origin="2000-01-01 00:00:00",
+        var_attrs=var_attrs,
+    )
+    assert ds["T"].dims == ("time", "sigma", "lat", "lon")
+    assert ds["ps"].dims == ("time", "lat", "lon")
+    assert "lat" in ds.coords and "lon" in ds.coords
+    assert ds["T"].attrs["long_name"] == "custom temperature"
+    assert ds["T"].attrs["standard_name"] == "air_temperature"
+    assert ds["T"].attrs["units"] == "K"
+    assert ds["T"].attrs["cell_methods"] == "time: point"
+    # Non-SI var_attrs strips default SI standard_name while preserving given attrs
+    assert ds["ps"].attrs["units"] == "hPa"
+    assert "standard_name" not in ds["ps"].attrs
+    assert ds["time"].attrs["units"] == "seconds since 2000-01-01 00:00:00"
+    assert ds["time"].attrs["standard_name"] == "time"
+    assert ds["time"].attrs["axis"] == "T"
+
+    nc_path = tmp_path / "traj_var_attrs.nc"
+    write_netcdf(
+        nc_path,
+        fields,
+        sigma=sigma,
+        time=time_vals,
+        time_origin="2000-01-01 00:00:00",
+        var_attrs=var_attrs,
+    )
+    with nc4.Dataset(str(nc_path), "r") as ncds:
+        assert ncds.variables["T"].dimensions == ("time", "sigma", "lat", "lon")
+        assert ncds.variables["T"].getncattr("long_name") == "custom temperature"
+        assert ncds.variables["T"].getncattr("standard_name") == "air_temperature"
+        assert ncds.variables["T"].getncattr("cell_methods") == "time: point"
+        assert ncds.variables["ps"].getncattr("units") == "hPa"
+        assert "standard_name" not in ncds.variables["ps"].ncattrs()
+
+    # DryLBM.to_xarray merges custom attrs with transient provenance and time_origin
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        res = model.integrate(
+            forcing_T=_make_forcing(model),
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+        )
+        xr_ds = model.to_xarray(
+            res,
+            time_origin="2000-01-01 00:00:00",
+            attrs={"experiment": "transient-merged"},
+        )
+        assert xr_ds.attrs["mode"] == "transient"
+        assert xr_ds.attrs["experiment"] == "transient-merged"
+        assert xr_ds["time"].attrs["units"] == "seconds since 2000-01-01 00:00:00"
+        assert xr_ds["T"].dims == ("time", "sigma", "lat", "lon")
+
+
+def test_read_state_handles_generalized_time_dim_and_rejects_multi_time_as_vertical(
+    tmp_path: Path,
+) -> None:
+    nc4 = pytest.importorskip("netCDF4")
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        pert = model.integrate(forcing_T=_make_forcing(model), dt=1800.0, nsteps=2)
+        # 1. Generalized ERA5-style valid_time trajectory should slice cleanly
+        valid_time_nc = tmp_path / "valid_time_traj.nc"
+        with nc4.Dataset(str(valid_time_nc), "w", format="NETCDF4") as ds:
+            ds.createDimension("valid_time", 2)
+            ds.createDimension("sigma", model.nlev)
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+            vt.axis = "T"
+            vt.standard_name = "time"
+            vt[:] = [0.0, 1800.0]
+            sv = ds.createVariable("sigma", "f8", ("sigma",))
+            sv[:] = model.sigma
+            latv = ds.createVariable("lat", "f8", ("lat",))
+            latv[:] = model.lat
+            lonv = ds.createVariable("lon", "f8", ("lon",))
+            lonv[:] = model.lon
+            tv = ds.createVariable("T", "f8", ("valid_time", "sigma", "lat", "lon"))
+            tv[0] = pert["T"]
+            tv[1] = 2.0 * pert["T"]
+            psv = ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))
+            psv[0] = pert["ps"]
+            psv[1] = 2.0 * pert["ps"]
+
+        loaded = model.read_state(valid_time_nc, time_index=1)
+        np.testing.assert_allclose(loaded["T"], 2.0 * pert["T"])
+        np.testing.assert_allclose(loaded["ps"], 2.0 * pert["ps"])
+
+        # 2. Multi-timestep rank-3 (time, lat, lon) must NOT masquerade as 3D (sigma, lat, lon)
+        bad_nc = tmp_path / "multi_time_as_vertical.nc"
+        with nc4.Dataset(str(bad_nc), "w", format="NETCDF4") as ds:
+            ds.createDimension("valid_time", model.nlev)
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+            vt.axis = "T"
+            vt[:] = np.arange(model.nlev, dtype=np.float64) * 3600.0
+            latv = ds.createVariable("lat", "f8", ("lat",))
+            latv[:] = model.lat
+            lonv = ds.createVariable("lon", "f8", ("lon",))
+            lonv[:] = model.lon
+            tv = ds.createVariable("T", "f8", ("valid_time", "lat", "lon"))
+            tv[:] = pert["T"]
+
+        with pytest.raises(ValueError, match="multi-timestep leading time dimension"):
+            model.read_state(bad_nc)
+
+
+def test_read_state_equivalent_separate_lev_alt_multi_time_and_singleton(
+    tmp_path: Path,
+) -> None:
+    """Equivalent separate lev_alt coordinate works for both singleton and multi-time 4D fields."""
+    nc4 = pytest.importorskip("netCDF4")
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        pert = model.integrate(forcing_T=_make_forcing(model), dt=1800.0, nsteps=2)
+
+        def _write_lev_alt_file(
+            path: Path,
+            ntime: int,
+            lev_alt_vals: np.ndarray,
+            lev_alt_units: str = "1",
+        ) -> None:
+            with nc4.Dataset(str(path), "w", format="NETCDF4") as ds:
+                ds.createDimension("time", ntime)
+                ds.createDimension("sigma", model.nlev)
+                ds.createDimension("lev_alt", model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                tv_coord = ds.createVariable("time", "f8", ("time",))
+                tv_coord.units = "seconds since 2000-01-01 00:00:00"
+                tv_coord.calendar = "proleptic_gregorian"
+                tv_coord[:] = np.arange(ntime, dtype=np.float64) * 1800.0
+                sv = ds.createVariable("sigma", "f8", ("sigma",))
+                sv.units = "1"
+                sv[:] = model.sigma
+                lav = ds.createVariable("lev_alt", "f8", ("lev_alt",))
+                lav.units = lev_alt_units
+                lav[:] = lev_alt_vals
+                latv = ds.createVariable("lat", "f8", ("lat",))
+                latv[:] = model.lat
+                lonv = ds.createVariable("lon", "f8", ("lon",))
+                lonv[:] = model.lon
+                tvar = ds.createVariable("T", "f8", ("time", "lev_alt", "lat", "lon"))
+                psvar = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+                for t in range(ntime):
+                    tvar[t] = (t + 1) * pert["T"]
+                    psvar[t] = (t + 1) * pert["ps"]
+
+        # 1. Singleton time with equivalent lev_alt
+        singleton_nc = tmp_path / "singleton_lev_alt.nc"
+        _write_lev_alt_file(singleton_nc, ntime=1, lev_alt_vals=model.sigma)
+        loaded_single = model.read_state(singleton_nc, time_index=-1)
+        np.testing.assert_allclose(loaded_single["T"], pert["T"])
+        np.testing.assert_allclose(loaded_single["ps"], pert["ps"])
+
+        # 2. Multi-time trajectory with equivalent lev_alt must also be accepted
+        multi_nc = tmp_path / "multi_lev_alt.nc"
+        _write_lev_alt_file(multi_nc, ntime=2, lev_alt_vals=model.sigma)
+        loaded_multi = model.read_state(multi_nc, time_index=-1)
+        np.testing.assert_allclose(loaded_multi["T"], 2.0 * pert["T"])
+        np.testing.assert_allclose(loaded_multi["ps"], 2.0 * pert["ps"])
+
+        # 3. Multi-time trajectory with non-equivalent numeric levels must be rejected
+        diff_levels_nc = tmp_path / "multi_lev_alt_diff_vals.nc"
+        _write_lev_alt_file(
+            diff_levels_nc,
+            ntime=2,
+            lev_alt_vals=model.sigma * 0.5,
+        )
+        with pytest.raises(ValueError, match="lev_alt"):
+            model.read_state(diff_levels_nc, time_index=-1)
+
+        # 4. Multi-time trajectory with non-sigma units on lev_alt must be rejected
+        diff_units_nc = tmp_path / "multi_lev_alt_pressure_units.nc"
+        _write_lev_alt_file(
+            diff_units_nc,
+            ntime=2,
+            lev_alt_vals=model.sigma,
+            lev_alt_units="hPa",
+        )
+        with pytest.raises(ValueError, match=r"isobaric|sigma"):
+            model.read_state(diff_units_nc, time_index=-1)
+
+
+def test_read_state_and_loaders_require_coherent_time_axes(tmp_path: Path) -> None:
+    """Mixed time axes must have provably equivalent coordinates before selecting or discarding."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        pert = model.integrate(forcing_T=_make_forcing(model), dt=1800.0, nsteps=2)
+
+        def _write_mixed_time_nc(
+            path: Path,
+            t1_vals: np.ndarray | None,
+            t2_vals: np.ndarray | None,
+            *,
+            t1_len: int | None = None,
+            t2_len: int | None = None,
+            t1_attrs: dict[str, str] | None = None,
+            t2_attrs: dict[str, str] | None = None,
+            t2_name: str = "valid_time",
+            include_unrelated_aux: bool = False,
+        ) -> None:
+            n1 = len(t1_vals) if t1_vals is not None else int(t1_len or 2)
+            n2 = len(t2_vals) if t2_vals is not None else int(t2_len or 2)
+            with nc4.Dataset(str(path), "w", format="NETCDF4") as ds:
+                ds.createDimension("time", n1)
+                ds.createDimension(t2_name, n2)
+                ds.createDimension("sigma", model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                if t1_vals is not None:
+                    v1 = ds.createVariable("time", "f8", ("time",))
+                    for k, v in (t1_attrs or {}).items():
+                        setattr(v1, k, v)
+                    v1[:] = t1_vals
+                if t2_vals is not None:
+                    v2 = ds.createVariable(t2_name, "f8", (t2_name,))
+                    for k, v in (t2_attrs or {}).items():
+                        setattr(v2, k, v)
+                    v2[:] = t2_vals
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                tvar = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+                for t in range(n1):
+                    tvar[t] = (t + 1) * pert["T"]
+                ps_tdim = "time" if include_unrelated_aux else t2_name
+                ps_n = n1 if include_unrelated_aux else n2
+                psvar = ds.createVariable("ps", "f8", (ps_tdim, "lat", "lon"))
+                for t in range(ps_n):
+                    psvar[t] = (t + 1) * pert["ps"]
+                if include_unrelated_aux:
+                    aux = ds.createVariable("unrelated_diag", "f8", (t2_name, "lat", "lon"))
+                    for t in range(n2):
+                        aux[t] = pert["ps"]
+
+        cf_ref = {
+            "units": "seconds since 2000-01-01 00:00:00",
+            "calendar": "proleptic_gregorian",
+            "standard_name": "time",
+            "axis": "T",
+        }
+
+        # 1. Exact review case: T on time [0, 1800] vs ps on valid_time [86400, 88200]
+        days_apart_nc = tmp_path / "days_apart.nc"
+        _write_mixed_time_nc(
+            days_apart_nc,
+            np.array([0.0, 1800.0]),
+            np.array([86400.0, 88200.0]),
+            t1_attrs=cf_ref,
+            t2_attrs=cf_ref,
+        )
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(days_apart_nc, time_index=-1)
+
+        # 2. Singleton mixed time axes (days apart) must be rejected before discarding time axes
+        singleton_apart_nc = tmp_path / "singleton_days_apart.nc"
+        _write_mixed_time_nc(
+            singleton_apart_nc,
+            np.array([0.0]),
+            np.array([86400.0]),
+            t1_attrs=cf_ref,
+            t2_attrs=cf_ref,
+        )
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(singleton_apart_nc, time_index=-1)
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            DryLBM.from_netcdf(singleton_apart_nc, truncation=5)
+        with xr.open_dataset(singleton_apart_nc, decode_cf=True) as xr_decoded:
+            with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+                DryLBM.from_xarray(xr_decoded, truncation=5)
+        with xr.open_dataset(singleton_apart_nc, decode_cf=False) as xr_raw:
+            with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+                DryLBM.from_xarray(xr_raw, truncation=5)
+
+        # 3. Unproven equivalence: missing units on both time coordinates
+        unitless_nc = tmp_path / "unitless_mixed_time.nc"
+        _write_mixed_time_nc(
+            unitless_nc,
+            np.array([0.0, 1800.0]),
+            np.array([0.0, 1800.0]),
+            t1_attrs={"axis": "T"},
+            t2_attrs={"axis": "T"},
+        )
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(unitless_nc, time_index=-1)
+
+        # 4. Unproven equivalence: missing coordinate variables on both time dimensions
+        no_coords_nc = tmp_path / "no_coords_mixed_time.nc"
+        _write_mixed_time_nc(no_coords_nc, None, None, t1_len=2, t2_len=2)
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(no_coords_nc, time_index=-1)
+
+        # 5. Incompatible calendars on distinct time dimensions
+        bad_cal_nc = tmp_path / "bad_cal_mixed_time.nc"
+        _write_mixed_time_nc(
+            bad_cal_nc,
+            np.array([0.0, 1800.0]),
+            np.array([0.0, 1800.0]),
+            t1_attrs={**cf_ref, "calendar": "360_day"},
+            t2_attrs={**cf_ref, "calendar": "proleptic_gregorian"},
+        )
+        with pytest.raises(ValueError, match=r"time dimensions.*incompatible or unproven"):
+            model.read_state(bad_cal_nc, time_index=-1)
+
+        # 6. Different time lengths (multi-time T vs singleton valid_time ps)
+        diff_len_nc = tmp_path / "diff_len_mixed_time.nc"
+        _write_mixed_time_nc(
+            diff_len_nc,
+            np.array([0.0, 1800.0]),
+            np.array([1800.0]),
+            t1_attrs=cf_ref,
+            t2_attrs=cf_ref,
+        )
+        with pytest.raises(ValueError, match="incoherent time dimensions"):
+            model.read_state(diff_len_nc, time_index=-1)
+
+        # 7. Provably equivalent CF time coordinates (seconds since vs hours since) are accepted
+        equiv_nc = tmp_path / "equiv_mixed_time.nc"
+        _write_mixed_time_nc(
+            equiv_nc,
+            np.array([0.0, 1800.0]),
+            np.array([0.0, 0.5]),
+            t1_attrs=cf_ref,
+            t2_attrs={**cf_ref, "units": "hours since 2000-01-01 00:00:00"},
+        )
+        loaded_equiv = model.read_state(equiv_nc, time_index=-1)
+        np.testing.assert_allclose(loaded_equiv["T"], 2.0 * pert["T"])
+        np.testing.assert_allclose(loaded_equiv["ps"], 2.0 * pert["ps"])
+
+        # 8. Unselected auxiliary variable on another time axis must not block valid selected fields
+        aux_nc = tmp_path / "unrelated_aux_time.nc"
+        _write_mixed_time_nc(
+            aux_nc,
+            np.array([0.0, 1800.0]),
+            np.array([86400.0, 88200.0]),
+            t1_attrs=cf_ref,
+            t2_attrs=cf_ref,
+            include_unrelated_aux=True,
+        )
+        with pytest.warns(UserWarning, match="Ignoring unrecognized state variable"):
+            loaded_aux = model.read_state(aux_nc, time_index=-1)
+        np.testing.assert_allclose(loaded_aux["T"], 2.0 * pert["T"])
+        np.testing.assert_allclose(loaded_aux["ps"], 2.0 * pert["ps"])
+
+
+@pytest.mark.parametrize("ntime", [2, 3, 4])
+def test_exact_byte_budget_when_ntime_equals_nlev(tmp_path: Path, ntime: int) -> None:
+    """3D surface histories with leading time must not be double-counted when ntime == nlev."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    from openlbm.io import from_xarray, read_netcdf, write_netcdf
+
+    with DryLBM(truncation=4, nlev=3) as model:
+        assert (model.nlev, model.nlat, model.nlon) == (3, 8, 16)
+        times = np.arange(ntime, dtype=np.float64) * 1800.0
+        T_hist = np.zeros((ntime, model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        ps_hist = np.zeros((ntime, model.nlat, model.nlon), dtype=np.float64)
+        for idx in range(ntime):
+            T_hist[idx] = 0.1 * (idx + 1)
+            ps_hist[idx] = 5.0 * (idx + 1)
+
+        path = tmp_path / f"t4l3_nt{ntime}.nc"
+        write_netcdf(
+            path,
+            {"T": T_hist, "ps": ps_hist},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            time=times,
+            time_origin="2000-01-01 00:00:00",
+        )
+
+        # Exact float64 byte budget: sigma + lat + lon + time + T + ps
+        exact_nc_bytes = (
+            model.nlev + model.nlat + model.nlon + ntime + T_hist.size + ps_hist.size
+        ) * 8
+        if ntime == 3:
+            assert exact_nc_bytes == 12_528
+
+        data = read_netcdf(path, max_bytes=exact_nc_bytes)
+        assert data["equivalent_sigma_fields"] == set()
+        np.testing.assert_allclose(data["time"], times)
+        np.testing.assert_allclose(data["fields"]["T"], T_hist)
+        np.testing.assert_allclose(data["fields"]["ps"], ps_hist)
+
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            read_netcdf(path, max_bytes=exact_nc_bytes - 1)
+
+        state = model.read_state(path, time_index=-1, max_bytes=exact_nc_bytes)
+        np.testing.assert_allclose(state["T"], T_hist[-1])
+        np.testing.assert_allclose(state["ps"], ps_hist[-1])
+
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            model.read_state(path, time_index=-1, max_bytes=exact_nc_bytes - 1)
+
+        # from_xarray() does not read single-axis `time` coord, so budget excludes `time`
+        exact_xr_bytes = exact_nc_bytes - ntime * 8
+        with xr.open_dataset(path, decode_cf=False) as ds_xr:
+            xr_data = from_xarray(ds_xr, max_bytes=exact_xr_bytes)
+            assert xr_data["equivalent_sigma_fields"] == set()
+            np.testing.assert_allclose(xr_data["fields"]["T"], T_hist)
+            np.testing.assert_allclose(xr_data["fields"]["ps"], ps_hist)
+            with pytest.raises(ValueError, match="exceeds max_bytes"):
+                from_xarray(ds_xr, max_bytes=exact_xr_bytes - 1)
+
+        # Non-"time" CF time dimension (valid_time) with ntime == nlev must also not be
+        # treated as a candidate vertical coordinate.
+        if ntime == model.nlev:
+            vt_path = tmp_path / "t4l3_valid_time_nt3.nc"
+            with nc4.Dataset(str(vt_path), "w", format="NETCDF4") as ds:
+                ds.createDimension("valid_time", ntime)
+                ds.createDimension("sigma", model.nlev)
+                ds.createDimension("lat", model.nlat)
+                ds.createDimension("lon", model.nlon)
+                vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+                vt.units = "seconds since 2000-01-01 00:00:00"
+                vt.calendar = "proleptic_gregorian"
+                vt.standard_name = "time"
+                vt.axis = "T"
+                vt[:] = times
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                ds.createVariable("T", "f8", ("valid_time", "sigma", "lat", "lon"))[:] = T_hist
+                ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))[:] = ps_hist
+
+            # valid_time is skipped from fields and not loaded for a single time axis
+            exact_vt_bytes = exact_nc_bytes - ntime * 8
+            vt_state = model.read_state(vt_path, time_index=-1, max_bytes=exact_vt_bytes)
+            np.testing.assert_allclose(vt_state["T"], T_hist[-1])
+            np.testing.assert_allclose(vt_state["ps"], ps_hist[-1])
+            with pytest.raises(ValueError, match="exceeds max_bytes"):
+                model.read_state(vt_path, time_index=-1, max_bytes=exact_vt_bytes - 1)
+
+
+def test_same_dimension_per_variable_aux_cf_time_refs_netcdf_and_xarray(tmp_path: Path) -> None:
+    """Same-dimension per-variable auxiliary CF time refs must be coherent in NetCDF and xarray."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=4, nlev=3) as model:
+        nlev, nlat, nlon = model.nlev, model.nlat, model.nlon
+        u_base = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+        v_base = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+        T_base = np.full((nlev, nlat, nlon), 270.0, dtype=np.float64)
+        ps_base = np.full((nlat, nlon), 1.0e5, dtype=np.float64)
+
+        def _write_aux_nc(
+            path: Path,
+            *,
+            ntime: int,
+            t_a_vals: list[float],
+            t_a_units: str,
+            t_b_vals: list[float],
+            t_b_units: str,
+            T_coord_ref: str | None = "t_a",
+            ps_coord_ref: str | None = "t_b",
+            include_dim_time: bool = False,
+            scalar_aux: bool = False,
+        ) -> None:
+            with nc4.Dataset(path, "w") as ds:
+                if not scalar_aux:
+                    ds.createDimension("time", ntime)
+                ds.createDimension("sigma", nlev)
+                ds.createDimension("lat", nlat)
+                ds.createDimension("lon", nlon)
+                if include_dim_time and not scalar_aux:
+                    tv = ds.createVariable("time", "f8", ("time",))
+                    tv.units = t_a_units
+                    tv.calendar = "standard"
+                    tv[:] = t_a_vals
+                aux_dims = () if scalar_aux else ("time",)
+                referenced = {r for r in (T_coord_ref, ps_coord_ref) if r is not None}
+                if "t_a" in referenced:
+                    ta = ds.createVariable("t_a", "f8", aux_dims)
+                    ta.units = t_a_units
+                    ta.calendar = "standard"
+                    ta[...] = t_a_vals[0] if scalar_aux else t_a_vals
+                if "t_b" in referenced:
+                    tb = ds.createVariable("t_b", "f8", aux_dims)
+                    tb.units = t_b_units
+                    tb.calendar = "standard"
+                    tb[...] = t_b_vals[0] if scalar_aux else t_b_vals
+
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+
+                if scalar_aux:
+                    t_var = ds.createVariable("T", "f8", ("sigma", "lat", "lon"))
+                    t_var[:] = T_base
+                    u_var = ds.createVariable("u", "f8", ("sigma", "lat", "lon"))
+                    u_var[:] = u_base
+                    v_var = ds.createVariable("v", "f8", ("sigma", "lat", "lon"))
+                    v_var[:] = v_base
+                    ps_var = ds.createVariable("ps", "f8", ("lat", "lon"))
+                    ps_var[:] = ps_base
+                    ft_var = ds.createVariable("forcing_T", "f8", ("sigma", "lat", "lon"))
+                    ft_var[:] = 1.0e-5
+                    fps_var = ds.createVariable("forcing_ps", "f8", ("lat", "lon"))
+                    fps_var[:] = 1.0e-2
+                else:
+                    t_var = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+                    t_var[:] = np.broadcast_to(T_base, (ntime, nlev, nlat, nlon))
+                    u_var = ds.createVariable("u", "f8", ("time", "sigma", "lat", "lon"))
+                    u_var[:] = np.broadcast_to(u_base, (ntime, nlev, nlat, nlon))
+                    v_var = ds.createVariable("v", "f8", ("time", "sigma", "lat", "lon"))
+                    v_var[:] = np.broadcast_to(v_base, (ntime, nlev, nlat, nlon))
+                    ps_var = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+                    ps_var[:] = np.broadcast_to(ps_base, (ntime, nlat, nlon))
+                    ft_var = ds.createVariable("forcing_T", "f8", ("time", "sigma", "lat", "lon"))
+                    ft_var[:] = 1.0e-5
+                    fps_var = ds.createVariable("forcing_ps", "f8", ("time", "lat", "lon"))
+                    fps_var[:] = 1.0e-2
+                if T_coord_ref is not None:
+                    t_var.coordinates = T_coord_ref
+                    u_var.coordinates = T_coord_ref
+                    v_var.coordinates = T_coord_ref
+                    ft_var.coordinates = T_coord_ref
+                if ps_coord_ref is not None:
+                    ps_var.coordinates = ps_coord_ref
+                    fps_var.coordinates = ps_coord_ref
+
+        # 1. Multi-time (ntime=2) same dimension, auxiliary CF time refs one day apart -> REJECT
+        nc_multi_bad = tmp_path / "aux_multi_bad.nc"
+        _write_aux_nc(
+            nc_multi_bad,
+            ntime=2,
+            t_a_vals=[0.0, 1800.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0, 88200.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+        )
+        with pytest.raises(ValueError, match="different time coordinates"):
+            model.read_state(nc_multi_bad, time_index=-1)
+
+        # 2. Singleton (ntime=1) same dimension, auxiliary CF time refs one day apart -> REJECT
+        #    in NetCDF, raw xarray (decode_cf=False), and decoded xarray (decode_cf=True)
+        nc_single_bad = tmp_path / "aux_single_bad.nc"
+        _write_aux_nc(
+            nc_single_bad,
+            ntime=1,
+            t_a_vals=[0.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+        )
+        with pytest.raises(ValueError, match="different time coordinates"):
+            model.read_state(nc_single_bad)
+        with pytest.raises(ValueError, match="different time coordinates"):
+            DryLBM.from_netcdf(nc_single_bad, truncation=4)
+        with pytest.raises(ValueError, match="different time coordinates"):
+            model.read_forcing(nc_single_bad)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_single_bad, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="different time coordinates"):
+                    DryLBM.from_xarray(xds, truncation=4)
+                with pytest.raises(ValueError, match="different time coordinates"):
+                    model.read_forcing_xarray(xds)
+
+        # 3. Same dimension where T uses dim coord `time` and ps uses aux `t_b` one day apart -> REJECT
+        nc_dim_vs_aux = tmp_path / "aux_dim_vs_aux.nc"
+        _write_aux_nc(
+            nc_dim_vs_aux,
+            ntime=1,
+            t_a_vals=[0.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+            T_coord_ref=None,
+            ps_coord_ref="t_b",
+            include_dim_time=True,
+        )
+        with pytest.raises(ValueError, match="different time coordinates"):
+            DryLBM.from_netcdf(nc_dim_vs_aux, truncation=4)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_dim_vs_aux, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="different time coordinates"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # 4. 0D scalar auxiliary CF time coordinates one day apart -> REJECT
+        nc_scalar_bad = tmp_path / "aux_scalar_bad.nc"
+        _write_aux_nc(
+            nc_scalar_bad,
+            ntime=1,
+            t_a_vals=[0.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+            scalar_aux=True,
+        )
+        with pytest.raises(ValueError, match="incompatible or unproven"):
+            DryLBM.from_netcdf(nc_scalar_bad, truncation=4)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_scalar_bad, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="incompatible or unproven"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # 5. Same dimension with provably equivalent auxiliary CF time refs -> ACCEPT
+        nc_equiv = tmp_path / "aux_equiv.nc"
+        _write_aux_nc(
+            nc_equiv,
+            ntime=1,
+            t_a_vals=[1800.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[0.5],
+            t_b_units="hours since 2000-01-01 00:00:00",
+        )
+        with DryLBM.from_netcdf(nc_equiv, truncation=4) as m_nc:
+            assert m_nc.nlev == nlev
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_equiv, decode_cf=decode_cf) as xds:
+                with DryLBM.from_xarray(xds, truncation=4) as m_xr:
+                    assert m_xr.nlev == nlev
+
+        # 6. Same dimension with identical auxiliary CF time ref on all vars -> ACCEPT
+        nc_same = tmp_path / "aux_same.nc"
+        _write_aux_nc(
+            nc_same,
+            ntime=1,
+            t_a_vals=[1800.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+            T_coord_ref="t_a",
+            ps_coord_ref="t_a",
+        )
+        with DryLBM.from_netcdf(nc_same, truncation=4) as m_nc:
+            assert m_nc.nlev == nlev
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_same, decode_cf=decode_cf) as xds:
+                with DryLBM.from_xarray(xds, truncation=4) as m_xr:
+                    assert m_xr.nlev == nlev
+
+
+def test_distinct_time_axes_reject_malformed_and_non_time_units(tmp_path: Path) -> None:
+    """Distinct time axes with equal malformed or non-time units must be rejected."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=4, nlev=3) as model:
+        nlev, nlat, nlon = model.nlev, model.nlat, model.nlon
+        u_base = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+        v_base = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+        T_base = np.full((nlev, nlat, nlon), 270.0, dtype=np.float64)
+        ps_base = np.full((nlat, nlon), 1.0e5, dtype=np.float64)
+
+        def _write_distinct_axes_nc(path: Path, *, ntime: int, units: str) -> None:
+            vals = [float(i * 1800) for i in range(ntime)]
+            with nc4.Dataset(path, "w") as ds:
+                ds.createDimension("time", ntime)
+                ds.createDimension("valid_time", ntime)
+                ds.createDimension("sigma", nlev)
+                ds.createDimension("lat", nlat)
+                ds.createDimension("lon", nlon)
+
+                t1 = ds.createVariable("time", "f8", ("time",))
+                t1.units = units
+                t1.standard_name = "time"
+                t1.axis = "T"
+                t1[:] = vals
+
+                t2 = ds.createVariable("valid_time", "f8", ("valid_time",))
+                t2.units = units
+                t2.standard_name = "time"
+                t2.axis = "T"
+                t2[:] = vals
+
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                ds.createVariable("u", "f8", ("time", "sigma", "lat", "lon"))[:] = np.broadcast_to(
+                    u_base, (ntime, nlev, nlat, nlon)
+                )
+                ds.createVariable("v", "f8", ("time", "sigma", "lat", "lon"))[:] = np.broadcast_to(
+                    v_base, (ntime, nlev, nlat, nlon)
+                )
+                ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))[:] = np.broadcast_to(
+                    T_base, (ntime, nlev, nlat, nlon)
+                )
+                ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))[:] = np.broadcast_to(
+                    ps_base, (ntime, nlat, nlon)
+                )
+
+        for label, bad_units in (
+            ("malformed_ref", "kilograms since bad origin"),
+            ("bad_origin", "seconds since bad origin"),
+            ("non_time_duration", "kilograms"),
+        ):
+            # Multi-time (ntime=2)
+            p_multi = tmp_path / f"distinct_multi_{label}.nc"
+            _write_distinct_axes_nc(p_multi, ntime=2, units=bad_units)
+            with pytest.raises(ValueError, match="different time dimensions"):
+                model.read_state(p_multi, time_index=-1)
+
+            # Singleton (ntime=1): NetCDF and raw xarray
+            p_single = tmp_path / f"distinct_single_{label}.nc"
+            _write_distinct_axes_nc(p_single, ntime=1, units=bad_units)
+            with pytest.raises(ValueError, match="different time dimensions"):
+                DryLBM.from_netcdf(p_single, truncation=4)
+            with pytest.raises(ValueError, match="different time dimensions"):
+                model.read_state(p_single)
+            with xr.open_dataset(p_single, decode_cf=False) as xds:
+                with pytest.raises(ValueError, match="different time dimensions"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # Control: equal valid CF reference units on distinct axes remain accepted
+        p_good = tmp_path / "distinct_single_valid.nc"
+        _write_distinct_axes_nc(p_good, ntime=1, units="seconds since 2000-01-01 00:00:00")
+        with DryLBM.from_netcdf(p_good, truncation=4) as m_nc:
+            assert m_nc.nlev == nlev
+        for decode_cf in (False, True):
+            with xr.open_dataset(p_good, decode_cf=decode_cf) as xds:
+                with DryLBM.from_xarray(xds, truncation=4) as m_xr:
+                    assert m_xr.nlev == nlev
+
+
+def test_multidimensional_and_unsupported_cf_time_coords_rejected(tmp_path: Path) -> None:
+    """Explicitly referenced multidimensional or off-axis CF time coords must be rejected."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=4, nlev=3) as model:
+        nlev, nlat, nlon = model.nlev, model.nlat, model.nlon
+        u_base = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+        v_base = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+        T_base = np.full((nlev, nlat, nlon), 270.0, dtype=np.float64)
+        ps_base = np.full((nlat, nlon), 1.0e5, dtype=np.float64)
+
+        def _write_2d_time_nc(
+            path: Path,
+            *,
+            ntime: int,
+            attach_to_T: bool = True,
+            attach_to_unselected: bool = False,
+            forcing_only: bool = False,
+            off_axis_1d: bool = False,
+        ) -> None:
+            with nc4.Dataset(path, "w") as ds:
+                ds.createDimension("time", ntime)
+                ds.createDimension("sigma", nlev)
+                ds.createDimension("lat", nlat)
+                ds.createDimension("lon", nlon)
+
+                t_var = ds.createVariable("time", "f8", ("time",))
+                t_var.standard_name = "time"
+                t_var.axis = "T"
+                t_var.units = "seconds since 2000-01-01 00:00:00"
+                t_var[:] = [float(i * 1800) for i in range(ntime)]
+
+                if off_axis_1d:
+                    ds.createDimension("other_time", ntime)
+                    tvt = ds.createVariable("temp_valid_time", "f8", ("other_time",))
+                    tvt.standard_name = "time"
+                    tvt.units = "seconds since 2000-01-01 00:00:00"
+                    tvt[:] = [86400.0 + float(i * 1800) for i in range(ntime)]
+                else:
+                    tvt = ds.createVariable("temp_valid_time", "f8", ("time", "sigma"))
+                    tvt.standard_name = "time"
+                    tvt.units = "seconds since 2000-01-01 00:00:00"
+                    # One day later than `time`
+                    tvt[:] = np.broadcast_to(
+                        np.asarray([86400.0 + float(i * 1800) for i in range(ntime)])[:, None],
+                        (ntime, nlev),
+                    )
+
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+
+                var_name = "forcing_T" if forcing_only else "T"
+                v_T = ds.createVariable(var_name, "f8", ("time", "sigma", "lat", "lon"))
+                if attach_to_T:
+                    v_T.coordinates = "temp_valid_time"
+                v_T[:] = np.broadcast_to(
+                    np.full((nlev, nlat, nlon), 1e-5) if forcing_only else T_base,
+                    (ntime, nlev, nlat, nlon),
+                )
+
+                if not forcing_only:
+                    ds.createVariable("u", "f8", ("time", "sigma", "lat", "lon"))[:] = (
+                        np.broadcast_to(u_base, (ntime, nlev, nlat, nlon))
+                    )
+                    ds.createVariable("v", "f8", ("time", "sigma", "lat", "lon"))[:] = (
+                        np.broadcast_to(v_base, (ntime, nlev, nlat, nlon))
+                    )
+                    ds.createVariable("ps", "f8", ("time", "lat", "lon"))[:] = np.broadcast_to(
+                        ps_base, (ntime, nlat, nlon)
+                    )
+
+                if attach_to_unselected:
+                    aux = ds.createVariable("aux_field", "f8", ("time", "sigma", "lat", "lon"))
+                    aux.coordinates = "temp_valid_time"
+                    aux[:] = 0.0
+
+        # 1. Multi-time (ntime=2) T(time,sigma,lat,lon) referencing 2D temp_valid_time(time,sigma)
+        nc_multi = tmp_path / "multidim_time_multi.nc"
+        _write_2d_time_nc(nc_multi, ntime=2)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            model.read_state(nc_multi, time_index=-1)
+
+        # 2. Singleton (ntime=1) in NetCDF and both raw/decoded xarray
+        nc_single = tmp_path / "multidim_time_single.nc"
+        _write_2d_time_nc(nc_single, ntime=1)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            DryLBM.from_netcdf(nc_single, truncation=4)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            model.read_state(nc_single)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_single, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # 3. Single selected forcing field referencing 2D temp_valid_time(time,sigma) -> REJECT
+        nc_forcing = tmp_path / "multidim_time_forcing.nc"
+        _write_2d_time_nc(nc_forcing, ntime=1, forcing_only=True)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            model.read_forcing(nc_forcing)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_forcing, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+                    model.read_forcing_xarray(xds)
+
+        # 4. 1D off-axis CF time coord temp_valid_time(other_time) referenced by T -> REJECT
+        nc_off_axis = tmp_path / "off_axis_1d_time.nc"
+        _write_2d_time_nc(nc_off_axis, ntime=1, off_axis_1d=True)
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            DryLBM.from_netcdf(nc_off_axis, truncation=4)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_off_axis, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # 5. In-memory xarray Dataset with 2D temp_valid_time(time,sigma) in coords -> REJECT
+        ds_mem = xr.Dataset(
+            data_vars={
+                "u": (
+                    ("time", "sigma", "lat", "lon"),
+                    np.broadcast_to(u_base, (1, nlev, nlat, nlon)),
+                ),
+                "v": (
+                    ("time", "sigma", "lat", "lon"),
+                    np.broadcast_to(v_base, (1, nlev, nlat, nlon)),
+                ),
+                "T": (
+                    ("time", "sigma", "lat", "lon"),
+                    np.broadcast_to(T_base, (1, nlev, nlat, nlon)),
+                ),
+                "ps": (("time", "lat", "lon"), np.broadcast_to(ps_base, (1, nlat, nlon))),
+            },
+            coords={
+                "time": (
+                    "time",
+                    [0.0],
+                    {
+                        "standard_name": "time",
+                        "axis": "T",
+                        "units": "seconds since 2000-01-01 00:00:00",
+                    },
+                ),
+                "temp_valid_time": (
+                    ("time", "sigma"),
+                    np.full((1, nlev), 86400.0),
+                    {"standard_name": "time", "units": "seconds since 2000-01-01 00:00:00"},
+                ),
+                "sigma": ("sigma", model.sigma),
+                "lat": ("lat", model.lat),
+                "lon": ("lon", model.lon),
+            },
+        )
+        with pytest.raises(ValueError, match="unsupported CF time coordinate"):
+            DryLBM.from_xarray(ds_mem, truncation=4)
+
+        # 6. Unselected variable referencing 2D temp_valid_time does NOT cause false rejection
+        nc_unselected = tmp_path / "multidim_time_unselected.nc"
+        _write_2d_time_nc(nc_unselected, ntime=1, attach_to_T=False, attach_to_unselected=True)
+        with DryLBM.from_netcdf(nc_unselected, truncation=4) as m_nc:
+            assert m_nc.nlev == nlev
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_unselected, decode_cf=decode_cf) as xds:
+                with DryLBM.from_xarray(xds, truncation=4) as m_xr:
+                    assert m_xr.nlev == nlev
+
+
+def test_transient_export_preserves_damping_hdiff_cf_time_and_exact_budget(
+    tmp_path: Path,
+) -> None:
+    """Transient NetCDF/xarray exports preserve #130 damping/hdiff settings, CF time, and exact budgets."""
+    from openlbm.io import from_xarray
+
+    nlev = 3
+    custom_vor = np.array([1.0 / (2.0 * 86400.0), 1.0 / (8.0 * 86400.0), 1.0 / (15.0 * 86400.0)])
+    custom_T = np.array([1.0 / (3.0 * 86400.0), 1.0 / (10.0 * 86400.0), 1.0 / (20.0 * 86400.0)])
+    with DryLBM(
+        truncation=4,
+        nlev=nlev,
+        damping_preset="experimental_weak_ft",
+        hdiff_order=6,
+        hdiff_efold_sec=12.0 * 3600.0,
+        pi_damping=1.0 / (14.0 * 86400.0),
+        rayleigh_vor=custom_vor,
+        newtonian_T=custom_T,
+    ) as model:
+        Q = _make_forcing(model)
+        traj = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4, output_interval=2)
+        origin = "2000-01-01 00:00:00"
+
+        nc_path = tmp_path / "transient_damping_hdiff.nc"
+        model.to_netcdf(nc_path, traj, time_origin=origin)
+        ds_xr = model.to_xarray(traj, time_origin=origin)
+
+        # Verify persisted damping/hyper-diffusion attrs & profiles alongside CF-1.8 time
+        for ds_attrs in (ds_xr.attrs, read_netcdf(nc_path)["attrs"]):
+            assert ds_attrs["mode"] == "transient"
+            assert ds_attrs["damping_preset"] == "experimental_weak_ft"
+            assert int(ds_attrs["hdiff_order"]) == 6
+            assert np.isclose(float(ds_attrs["hdiff_efold_sec"]), 12.0 * 3600.0)
+            assert np.isclose(float(ds_attrs["pi_damping"]), 1.0 / (14.0 * 86400.0))
+            assert "pinned_converged" not in ds_attrs
+
+        assert ds_xr["time"].attrs["units"] == f"seconds since {origin}"
+        assert ds_xr["time"].attrs["standard_name"] == "time"
+        assert ds_xr["time"].attrs["axis"] == "T"
+        np.testing.assert_allclose(ds_xr["rayleigh_vor"].values, custom_vor)
+        np.testing.assert_allclose(ds_xr["newtonian_T"].values, custom_T)
+        assert "rayleigh_div" in ds_xr.data_vars
+
+        # Verify exact float64 byte budget accounting with persisted damping_profiles & ntime==nlev==3
+        ntime = len(traj["time"])
+        assert ntime == nlev == 3
+        nlat, nlon = model.nlat, model.nlon
+        exact_nc_bytes = (
+            nlev  # sigma
+            + (nlev + 1)  # sigma_half
+            + nlat  # lat
+            + nlon  # lon
+            + ntime  # time
+            + 3 * nlev  # rayleigh_vor, rayleigh_div, newtonian_T
+            + 5 * ntime * nlev * nlat * nlon  # u, v, vor, div, T
+            + ntime * nlat * nlon  # ps
+        ) * 8
+        data = read_netcdf(nc_path, max_bytes=exact_nc_bytes)
+        np.testing.assert_allclose(data["damping_profiles"]["rayleigh_vor"], custom_vor)
+        np.testing.assert_allclose(data["damping_profiles"]["newtonian_T"], custom_T)
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            read_netcdf(nc_path, max_bytes=exact_nc_bytes - 1)
+
+        # Restart via DryLBM.read_state() using shared validation helper and exact budget
+        restarted = model.read_state(nc_path, time_index=1, max_bytes=exact_nc_bytes)
+        np.testing.assert_allclose(restarted["T"], traj["T"][1])
+        np.testing.assert_allclose(restarted["ps"], traj["ps"][1])
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            model.read_state(nc_path, time_index=1, max_bytes=exact_nc_bytes - 1)
+
+        # xarray exact byte budget (from_xarray does not charge single-axis time coord)
+        exact_xr_bytes = exact_nc_bytes - ntime * 8
+        xr_data = from_xarray(ds_xr, max_bytes=exact_xr_bytes)
+        np.testing.assert_allclose(xr_data["damping_profiles"]["rayleigh_vor"], custom_vor)
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            from_xarray(ds_xr, max_bytes=exact_xr_bytes - 1)
