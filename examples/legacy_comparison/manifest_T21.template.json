@@ -1,0 +1,154 @@
+{
+  "case": "T21",
+  "configuration": {
+    "days": 30,
+    "dt_sec": 2400,
+    "hdiff_efold_sec": 43200.0,
+    "hdiff_momentum_mode": 0,
+    "hdiff_order": 2,
+    "nlat": 32,
+    "nlev": 20,
+    "nlon": 64,
+    "nsteps": 1080,
+    "pi_damping": 0.0,
+    "truncation": 21,
+    "vertical_scheme": 0
+  },
+  "constants": {
+    "cp": 1004.5999755859375,
+    "gravity": 9.800000190734863,
+    "omega": 7.27220521664304e-05,
+    "p_ref": 100000.0,
+    "r_gas": 287.0400085449219,
+    "radius": 6370000.0
+  },
+  "coordinate_contract": {
+    "field_dimensions": "level_latitude_longitude",
+    "forcing": "heating_only",
+    "latitude_order": "north_to_south",
+    "longitude_order": "increasing_0_to_less_than_360",
+    "pressure_dimensions": "latitude_longitude",
+    "time_labels": "historical_noon_daily_means",
+    "vertical_order": "surface_to_top"
+  },
+  "damping_profile_source": "reviewed legacy SYSIN + NMHDIF source formula; validate archive totals if present",
+  "historical_raw_units": {
+    "p": "mb",
+    "t": "K",
+    "u": "m/s",
+    "v": "m/s"
+  },
+  "input_units": {
+    "bs_T": "K",
+    "bs_ps_Pa": "Pa",
+    "bs_u": "m s-1",
+    "bs_v": "m s-1",
+    "cp": "J kg-1 K-1",
+    "forcing_T": "K s-1",
+    "forcing_div": "s-2",
+    "forcing_dlnps": "s-1",
+    "forcing_vor": "s-2",
+    "gaussian_weights": "1",
+    "gravity_mps2": "m s-2",
+    "lat_north_to_south": "degrees_north",
+    "lon": "degrees_east",
+    "omega_radps": "rad s-1",
+    "r_gas": "J kg-1 K-1",
+    "radius_m": "m",
+    "sigma": "1",
+    "sigma_half": "1"
+  },
+  "native": {
+    "checkout_path": null,
+    "git_sha": null,
+    "git_tree": null,
+    "num_threads": 1,
+    "path": null,
+    "python_core_sha256": null,
+    "runtime_env": {
+      "LD_LIBRARY_PATH": "",
+      "LD_PRELOAD": "",
+      "MKL_THREADING_LAYER": ""
+    },
+    "runtime_objects": {
+      "libgcc_s.so.1": {
+        "path": null,
+        "sha256": null
+      },
+      "libgomp.so.1": {
+        "path": null,
+        "sha256": null
+      },
+      "libstdc++.so.6": {
+        "path": null,
+        "sha256": null
+      }
+    },
+    "sha256": null
+  },
+  "notes": "Fill authorized local absolute paths, actual NPZ key names and reviewed provenance; hashes are registered locally. Null values are unfilled, not data. Exact archived-reference reproduction requires matching a known published checksum ledger, not just similar parameters. Keep filled manifests private.",
+  "old_output": {
+    "directory": null,
+    "raw_sha256": {
+      "p": null,
+      "t": null,
+      "u": null,
+      "v": null
+    },
+    "sha256_sidecar": null,
+    "sidecar_sha256": null
+  },
+  "old_reference": {
+    "compare_raw": false,
+    "path": null,
+    "sha256": null
+  },
+  "old_sysin": {
+    "path": null,
+    "sha256": null
+  },
+  "old_wind_mean_evidence": null,
+  "projection": {
+    "basic_state": "raw",
+    "wind_tendency_mean": "remove_n0_audit"
+  },
+  "registration": null,
+  "rights_and_provenance": {
+    "authorized_access": false,
+    "case_configuration_reviewed": false,
+    "description": null,
+    "redistribution_not_assumed": true,
+    "unit_schema_reviewed": false
+  },
+  "schema_version": 1,
+  "startup_modes": [
+    "clock_matched",
+    "zero_clock"
+  ],
+  "verified_inputs": {
+    "keys": {
+      "bs_T": "bs_T",
+      "bs_ps_Pa": "bs_ps_Pa",
+      "bs_u": "bs_u",
+      "bs_v": "bs_v",
+      "cp": "cp",
+      "forcing_T": "forcing_T",
+      "forcing_div": "forcing_div",
+      "forcing_dlnps": "forcing_dlnps",
+      "forcing_vor": "forcing_vor",
+      "gaussian_weights": "gaussian_weights",
+      "gravity_mps2": "gravity_mps2",
+      "lat_north_to_south": "lat_north_to_south",
+      "lon": "lon",
+      "omega_radps": "omega_radps",
+      "r_gas": "r_gas",
+      "radius_m": "radius_m",
+      "sigma": "sigma",
+      "sigma_half": "sigma_half"
+    },
+    "path": null,
+    "sha256": null,
+    "sha256_sidecar": null,
+    "sidecar_sha256": null
+  }
+}

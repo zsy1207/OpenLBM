@@ -1,0 +1,57 @@
+{
+  "files": {
+    "legacy_compare.py": {
+      "identical_protected_ast_nodes": {
+        "ARRAY_KEYS": "4f6f5b6b960739b1e14d4b320ad7bb7a1ca9cdd85f57cb998338762698a123cb",
+        "CASE": "0c88c3d7dcf51134c1e6d64514e26e9022d19b1ecc0b276fcba57849a4c8c811",
+        "CONSTANTS": "6ea86b5673b43b65a3d5a83b4906769ef01325e40eae08eb3b964594abb90136",
+        "Native": "95069ced1528ffea3090d565b8d80587a28708f40446a48b30d4a2fb3465e45d",
+        "OLD_FIELDS": "35d94509158ff2d918a0c32ce7b62bdb8ac536870e75b75e8a33332da4959351",
+        "OPTIONAL_SCALARS": "8ffa2c48c31920161588aac8ff2c55be302938e269fd1b9c9e198ec9b21f4b4a",
+        "PTR": "ab744cac5a05800009527f8ff04060e7e55e93bf045c3920079bd6ba8af8e88c",
+        "_self_test": "94d980acdc027ce00d29c8b756d172db1e30ef2b11a69353159b3c6d6aa84da6",
+        "allocation_guard": "8598e7df0e5fb582fc734550f69b0a595221370f0064bb3ac6b6108cfa9dceb8",
+        "audit_forcing_means": "427b8deee93072f8341c85cbd1d71788ec9332d4eae54e1cc7bf4c8354bb9591",
+        "case_input": "df27851fb05da65874e3bc5f585efb15de5bda4aa245b9451c96be37594662d3",
+        "case_manifest": "2d003ebaec0b5aed74f7e74b844e6f6abc5d0b813e455c771a4717a0f15a60bf",
+        "ensure_inputs_locked": "4304d0a19844e36fddd6f76182a645f8c4d4155b78aad17db0f74e4aea0c4ae3",
+        "finite": "4a518af83f122c848fceee1ff5cd5b1097c78c1f0939b33b2c29406b4e73bcac",
+        "gt3_stream": "768b60533c8c8a1199f9b00d12e206447842d6b3edf7caca4983f2847e95c475",
+        "integrate_daily": "aa63778e189f1eb10e51bae3863df0bcdb5b2ddb9a3935f323178d540a524771",
+        "old_primary": "5a4193237ea2b9b55eac10c50c4ac68288e082ddf9f692f0a0f9dcce9d8f6720",
+        "record": "af4d7993fc873ec283d84868529c64c08ae2471bc38f6f228e8914e6c6fffc3d",
+        "sampling": "1f2ebc1f8fcc1d9475e1f6413314383a49a459c1e4476a11a356af5714a1657c",
+        "stamp": "c64359cf59d475f5e62bae12b6955228d8d3e5b69a42e702ecfb41c9962a83a7",
+        "verify_wsl_runtime": "cb93c8c1f8bc4f17eddb92cf7294a3b48d440b6729136526dd18f5f14f708e00"
+      },
+      "reviewed_scientific_source_sha256": "2214758caf7c55dc89ef9a02d5323a33cc06dc274e601e5a86d05d95cfbbb308",
+      "sanitized_formatted_source_sha256": "40561a9c50ec363d0af801a2c915b9806e928e0dfe1ab0541ed4f517459266f6"
+    },
+    "primary_metrics.py": {
+      "identical_protected_ast_nodes": {
+        "AXES": "694af9ddaca61f2ff4562e72a23ba164c67f39dfb49349741833cfd5bc62c99b",
+        "CSV_FIELDS": "d75c715db4e541396fd90d989df369c67f2fea5117de683399b2de6b823a90fc",
+        "FIELD_UNITS": "361b583ac6d4db4ad8c7e6ef2ba21698ce83ad365a20f0868d701be7614409c5",
+        "PRIMARY": "2e4e6f3d6fb994055448ce6755e2c56dcaa924a84ae9613788ae412e3def7173",
+        "_self_test": "357020702218e1ec09081bdfb839040982ff94d1cfcc62c557567f0776f11132",
+        "cli": "da3785a7897c413b6609618f7999b54fd3af3203562b6907b69328bbe99efed5",
+        "compare_fields": "09790045cbaf5705feac596bfdc974589cf6a0857048eb652c8a501f6b163456",
+        "field_weights": "607bf84231ea8fe45215cd11d8aa360c2787c0cea2dac0f8558304a84fa90d75",
+        "finite_array": "6b3d6dc3cf5f62394e07df5a2e068880509d83d9306ba0aa6ee26b786d5e1471",
+        "gaussian_area_weights": "3766b8e9469c96fdfd41acf9d5e2b93ed2ee312430b07815b957ef33289467ef",
+        "load_primary": "712cffc898ed93f3e640c46ca6f275811eb058cd0ae8029ebf4ffaef8b55b55d",
+        "metrics_rows": "38ca06cfc93100bc9ff04882fd12947b6d1fb666d2393e423c9d8b7449912504",
+        "normalized_weights": "28c3c293508cd75a3a55e18fee0c6cd936a29e584211e04b29ec1f0b3573b25f",
+        "pressure_mass": "bd165c070cca01c11825c9abfdd31ff8480645d6fb1288bbab75a6d2fbab84cc",
+        "primary_metrics": "509063a70ee7f4228eb63cae4e6f40a9ac7dc913975e2d3aeaad170ab559a8c5",
+        "sigma_thickness": "611c9a2a2651565ea56e6bb269374c69b451ffaecd144d9ecdb09ff8f6273885",
+        "weighted_mean": "7a9ed1463b0146b24f423b37775fa8b976f4b1aa764a227d6a8c8bea90579270",
+        "weighted_rms": "940f3ea7f47790e938c8481f7d698ab9f9ceb5d1ab604e25b61668685a186761",
+        "weighted_time_mean": "df43b727a0ede4fc1a3f9cfec0493170f1bc0a3d774b0f9195a5e7f4e3598af6"
+      },
+      "reviewed_scientific_source_sha256": "ad70a6325aafa6891fb75e46ceb674fe79385a423e08aadc401f818b8e6d9262",
+      "sanitized_formatted_source_sha256": "3848a26d9aff651b81e03901ef3d853bf2d1efc9d967963c46b7b6db016f0f34"
+    }
+  },
+  "scope": "Preserved syntax trees excluding source positions; formatting, imports and public manifest/provenance/path guard are separate changes. This checks scientific computations, not equivalence of execution environments."
+}

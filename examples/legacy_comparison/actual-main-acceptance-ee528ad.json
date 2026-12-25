@@ -1,0 +1,36 @@
+{
+  "acceptance_status": "accepted_actual_main_push",
+  "actual_main_push": {
+    "ci_conclusion": "success",
+    "ci_jobs_failure": 0,
+    "ci_jobs_success": 10,
+    "ci_jobs_total": 10,
+    "ci_run_id": "51726352177",
+    "ci_url": "https://github.com/zsy1207/OpenLBM/actions/runs/51726352177",
+    "head_sha": "ee528ad11335eaf19b0da456279433db85acbee1",
+    "lint_conclusion": "success",
+    "lint_jobs_failure": 0,
+    "lint_jobs_success": 1,
+    "lint_jobs_total": 1,
+    "lint_run_id": "51726352225",
+    "lint_url": "https://github.com/zsy1207/OpenLBM/actions/runs/51726352225"
+  },
+  "execution_lock_sha256": "3b4974579032728160ebd6986614b9088961fb5426020de1a09e656d32c4aae6",
+  "git_sha": "ee528ad11335eaf19b0da456279433db85acbee1",
+  "git_tree": "b3e15e42556a0b938ccfa300678f834ce0b537a3",
+  "native_sha256": "e327d6b5a64c1a91be140126b94722486e973663b5dd9dc70f9818e4c136a89c",
+  "runs": {
+    "T21/clock_matched": {
+      "locked_manifest_sha256": "70b7cd74006aaaba8f6ab6e74ba533c2368d26a8ad519cf9789aed971d93642b",
+      "primary_metrics_sha256": "1dd711005b40d020a5f97e279fff850d85da7debc46ba58b68909ec8c1e989da",
+      "run_sha256": "08c1d70a28b622101e349a58e036e60b8ef4ea7ff34682a8cf1488b13e864152"
+    },
+    "T42/clock_matched": {
+      "locked_manifest_sha256": "6bbcbbf3b9b99a897c828f54d5045017ea7c1eb4cca07bffd824409c6545f7de",
+      "primary_metrics_sha256": "20f02b3dbe89ad6b5694b2a1abecabf5cadfbcf57a31038238aadc8f83fd59b1",
+      "run_sha256": "03ca7341435c21a41108475c7b8411479c8f8f44d91ca98bd407856db87538a5"
+    }
+  },
+  "schema": "legacy-wsl-main-acceptance-v1",
+  "source_of_verified_ci_status": "Independent coordinator checked actual GitHub main push and all job conclusions at this same exact head. This metadata record is separate from the original pending-at-execution lock."
+}
