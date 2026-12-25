@@ -18,8 +18,10 @@ typedef struct OpenLBMHandle OpenLBMHandle;
 
 /** Steady linear solver selection for L(x) + f = 0 (i.e. L(x) = -f). */
 enum OpenLBMSolverType {
-    OPENLBM_SOLVER_GMRES = 0,   /* Right-preconditioned restarted GMRES */
-    OPENLBM_SOLVER_BICGSTAB = 1 /* Right-preconditioned BiCGSTAB */
+    OPENLBM_SOLVER_GMRES = 0,    /* Right-preconditioned restarted GMRES (FP64 basis, 640 MiB) */
+    OPENLBM_SOLVER_BICGSTAB = 1, /* Right-preconditioned BiCGSTAB */
+    OPENLBM_SOLVER_GMRES_LOWMEM = 2, /* Low-memory GMRES (FP32 basis, blocked ortho, 256 MiB cap) */
+    OPENLBM_SOLVER_GCRODR = 3 /* Opt-in bounded flexible GCRO-DR (128 MiB cap + pooled slabs) */
 };
 
 /** Convergence residual norm used to gate steady-state solves against tol. */
@@ -116,8 +118,10 @@ typedef struct OpenLBMConfig {
 /**
  * Versioned, prefix-sized, append-only model configuration passed to openlbm_create_v2().
  * Coordinated as a single V2 layout across PR #34 (sigma_half, vertical_scheme),
- * PR #35 (allow_aliased_grid), and PR #30 (hdiff_momentum_mode). New V2 fields may
- * only be appended at the end with zero representing the default/unused value.
+ * PR #35 (reserved deprecated no-op slot allow_aliased_grid; linear grid bounds remain active
+ * and callers can check quadratic dealiasing via openlbm_is_grid_quadratic()), and PR #30
+ * (hdiff_momentum_mode). New V2 fields may only be appended at the end with zero representing
+ * the default/unused value.
  * Always initialize via openlbm_default_config_v2(cfg, sizeof(*cfg), truncation, nlev)
  * so struct_size, abi_version, and defaults are populated.
  */
@@ -166,8 +170,9 @@ typedef struct OpenLBMConfigV2 {
     const double*
         sigma_half; /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
     int vertical_scheme;     /* OpenLBMVerticalScheme (0 = SB, 1 = legacy midpoint, 2 = AS) */
-    int allow_aliased_grid;  /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased
-                                grid */
+    int allow_aliased_grid;  /* Reserved deprecated ABI slot (must be 0 or 1; no runtime effect).
+                                Linear grid bounds remain active; call openlbm_is_grid_quadratic()
+                                to check quadratic dealiasing. */
     int hdiff_momentum_mode; /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 =
                                 LEGACY (v0.1 unshifted; default when field is absent in older V2
                                 prefixes), 2 = HISTORICAL_SHIFTED */
@@ -365,12 +370,14 @@ OPENLBM_C_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
  * gravity-wave/IMEX matrices (gw_mat_, imex_*), persistent or transient per-thread
  * workspaces and peak build/apply/transform/preconditioner scratch (ws_, precond_ws_pool_,
  * TeamScratchLease), transient transactional rebuild candidates, grid or basic-state
- * buffers, or the GMRES basis vectors (separate 640 MiB cap).
+ * buffers, or the GMRES basis vectors (separate 640 MiB cap for OPENLBM_SOLVER_GMRES,
+ * 256 MiB cap for OPENLBM_SOLVER_GMRES_LOWMEM).
  *
- * If a non-resting basic state is already active on a steady-capable handle,
- * rebuilds the preconditioner under the new budget. A transient-only handle
- * stores the configured budget but does not construct any steady tables.
- * Returns 0 on success, -1 on error.
+ * A warm non-resting steady-capable handle rebuilds the preconditioner under the
+ * new budget as needed. A cold ordinary handle or a resting handle stores the
+ * resolved budget without allocating tables. A transient-only handle stores the
+ * configured budget but never constructs steady tables. Returns 0 on success,
+ * -1 on error.
  */
 OPENLBM_C_API int openlbm_set_precond_max_bytes(OpenLBMHandle* handle, size_t max_bytes);
 
@@ -417,6 +424,14 @@ OPENLBM_C_API int openlbm_get_grid(const OpenLBMHandle* handle, double* lat_deg,
  */
 OPENLBM_C_API int openlbm_get_vertical_grid(const OpenLBMHandle* handle, double* sigma_half,
                                             double* dsigma, double* hydro_G, double* omega_W);
+
+/**
+ * Return the effective clamped OpenMP thread count used by this handle
+ * (1..omp_thread_cap() when built with OpenMP, 1 when built without OpenMP,
+ * or 0 if handle is NULL). When created with num_threads == 0, reflects the
+ * current OpenMP default team size clamped to [1, omp_thread_cap()].
+ */
+OPENLBM_C_API int openlbm_get_num_threads(const OpenLBMHandle* handle);
 
 /**
  * Return the active momentum hyper-diffusion mode for this handle
@@ -484,6 +499,25 @@ OPENLBM_C_API int openlbm_set_basic_state_grid(OpenLBMHandle* handle, const doub
 OPENLBM_C_API int openlbm_set_basic_state_grid_ex(OpenLBMHandle* handle, const double* u,
                                                   const double* v, const double* T,
                                                   const double* ps, int truncate_spectral);
+
+/**
+ * Transactional grid-space basic-state setter with fused C++ sub-truncation
+ * residual checking. Reuses the spectral transforms already computed for
+ * basic-state diagnostics so resolved basic states complete in a single call.
+ * - warn_threshold: relative unweighted L2 residual threshold (e.g. 1e-6); must
+ *   be finite and >= 0.
+ * - abort_on_exceed != 0: when max residual > warn_threshold, return 0 with
+ *   *out_exceeded = 1 before building LinearOperator or mutating handle state.
+ * - out_residuals: optional length-4 buffer receiving [rel_u, rel_v, rel_T, rel_ps]
+ *   (NULL = ignore). Residuals for NULL input fields are reported as 0.0.
+ * - out_exceeded: optional output flag set to 1 if max residual > warn_threshold,
+ *   else 0 (NULL = ignore).
+ */
+OPENLBM_C_API int openlbm_set_basic_state_grid_checked(OpenLBMHandle* handle, const double* u,
+                                                       const double* v, const double* T,
+                                                       const double* ps, double warn_threshold,
+                                                       int abort_on_exceed, double* out_residuals,
+                                                       int* out_exceeded);
 
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */
 OPENLBM_C_API int openlbm_get_basic_state_grid(const OpenLBMHandle* handle, double* u, double* v,
@@ -558,6 +592,19 @@ OPENLBM_C_API int openlbm_apply_operator(const OpenLBMHandle* handle, const doub
                                          double* y_spec);
 
 /**
+ * Return 1 if the native library supports the given OpenLBMSolverType value
+ * (OPENLBM_SOLVER_GMRES, OPENLBM_SOLVER_BICGSTAB, OPENLBM_SOLVER_GMRES_LOWMEM,
+ * or OPENLBM_SOLVER_GCRODR), and 0 otherwise.
+ *
+ * Exporting this symbol advertises native support for opt-in solver modes added
+ * after v0.1 (such as OPENLBM_SOLVER_GMRES_LOWMEM and OPENLBM_SOLVER_GCRODR),
+ * allowing callers to fail
+ * explicitly rather than silently falling back to default GMRES on older v0.1
+ * libraries that ignore unknown solver_type values.
+ */
+OPENLBM_C_API int openlbm_supports_solver_type(int solver_type);
+
+/**
  * Matrix-free steady-state solver for L(x) + f = 0 (i.e. L(x) = -f) in spectral space.
  * Preserves the v0.1 unscaled Euclidean 2-norm tol contract (OPENLBM_NORM_UNSCALED);
  * use openlbm_solve_steady_spec_with_norm() with OPENLBM_NORM_ENERGY_SCALED for
@@ -573,10 +620,16 @@ OPENLBM_C_API int openlbm_apply_operator(const OpenLBMHandle* handle, const doub
  * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
- * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
- *   The Krylov space grows in steps of this size while it stays below 640 MiB (12 bytes per
- *   state entry and iteration, allocated on demand, not included in openlbm_memory_bytes()).
- * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
+ * - restart: GMRES/GCRO-DR Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
+ *   The Krylov space grows in steps of this size while retained Krylov buffers stay below
+ *   640 MiB for OPENLBM_SOLVER_GMRES (FP64 V + FP32 Z) or 256 MiB for
+ *   OPENLBM_SOLVER_GMRES_LOWMEM (FP32 V + FP32 Z with outer FP64 refresh), allocated on
+ *   demand and not included in openlbm_memory_bytes().
+ *   For OPENLBM_SOLVER_GCRODR, the bounded flexible subspace and harmonic Ritz recycling stay
+ *   below 128 MiB per solve with pooled Krylov slab reuse bounded separately for retained/leased
+ *   bytes and accounted for in openlbm_memory_bytes().
+ * - solver_type: OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1),
+ *   OPENLBM_SOLVER_GMRES_LOWMEM (2), or OPENLBM_SOLVER_GCRODR (3).
  * - info: optional v0.1 diagnostic output struct (may be NULL).
  */
 OPENLBM_C_API int openlbm_solve_steady_spec(const OpenLBMHandle* handle, const double* f_spec,

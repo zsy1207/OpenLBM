@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
-import sys
-import textwrap
-from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import openlbm
 import pytest
+from conftest import run_rlimit_as_subprocess
 from openlbm import (
     OPENLBM_CONFIG_V2_ABI_VERSION,
     DryLBM,
@@ -22,69 +19,6 @@ from openlbm import (
 )
 from openlbm.core import get_lib
 from openlbm.model import MAX_TRUNCATION
-
-_RLIMIT_AS_PRELUDE = """\
-import resource
-
-def _apply_rlimit_as(headroom_bytes: int) -> tuple[int, int]:
-    vm_now = 0
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                vm_now = int(line.split()[1]) * 1024
-                break
-    assert vm_now > 0
-
-    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-    limit = vm_now + headroom_bytes
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
-    return soft, hard
-"""
-
-
-def _run_rlimit_as_subprocess(
-    script: str,
-    *,
-    expected_stdout: Sequence[str] = (),
-    failure_context: str = "Expected RLIMIT_AS subprocess to exit 0",
-) -> subprocess.CompletedProcess[str]:
-    if not sys.platform.startswith("linux"):
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    try:
-        import resource
-    except ImportError:
-        pytest.skip("resource module not available on this platform")
-
-    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
-    )
-
-    full_script = f"{_RLIMIT_AS_PRELUDE}\n{textwrap.dedent(script)}"
-    proc = subprocess.run(
-        [sys.executable, "-c", full_script],
-        check=False,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, (
-        f"{failure_context}, got exit {proc.returncode}\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    for marker in expected_stdout:
-        assert marker in proc.stdout, (
-            f"Missing expected stdout marker {marker!r}\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    return proc
 
 
 def _pyproject_version() -> str:
@@ -125,6 +59,31 @@ def test_package_exports() -> None:
         assert hasattr(openlbm, sym), f"Missing public symbol {sym}"
     assert int(VerticalScheme.SIMMONS_BURRIDGE) == 0
     assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
+
+
+def test_precommit_ruff_check_hook() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    precommit_text = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        assert re.search(r"(?m)^\s*-\s+id:\s+ruff-check\s*$", precommit_text)
+        assert not re.search(r"(?m)^\s*-\s+id:\s+ruff\s*$", precommit_text)
+    else:
+        precommit = yaml.safe_load(precommit_text)
+        ruff_repos = [
+            repo
+            for repo in precommit.get("repos", [])
+            if "astral-sh/ruff-pre-commit" in str(repo.get("repo", ""))
+        ]
+        assert len(ruff_repos) == 1
+        hooks = ruff_repos[0].get("hooks", [])
+        hook_ids = [hook.get("id") for hook in hooks]
+        assert "ruff-check" in hook_ids
+        assert "ruff-format" in hook_ids
+        assert "ruff" not in hook_ids
+        ruff_check_hook = next(hook for hook in hooks if hook.get("id") == "ruff-check")
+        assert ruff_check_hook.get("args") == ["--fix"]
 
 
 @pytest.mark.parametrize(
@@ -1162,7 +1121,7 @@ def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
             print("UNEXPECTED_SUCCESS")
             sys.exit(2)
     """
-    _run_rlimit_as_subprocess(
+    run_rlimit_as_subprocess(
         script,
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "OpenLBM C API error (code=-1)"),
         failure_context="Expected RuntimeError caught cleanly (exit 0)",
@@ -1237,7 +1196,7 @@ def test_non_rest_multithreaded_bad_alloc_raises_runtime_error_not_sigabrt(case:
                 sys.exit(2)
         """
 
-    _run_rlimit_as_subprocess(
+    run_rlimit_as_subprocess(
         script,
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "OpenLBM C API error (code=-1)"),
         failure_context="Expected RuntimeError caught cleanly (exit 0)",
@@ -1258,7 +1217,14 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
         bs_nc = tmp_io_dir / "basic_state_t10l5.nc"
         forcing_nc = tmp_io_dir / "forcing_conv_t10l5.nc"
-        write_netcdf(bs_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        write_netcdf(
+            bs_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"vertical_scheme": "simmons_burridge", "hdiff_momentum_mode": "shifted"},
+        )
         write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
 
     # 1. Non-converged run without --allow-nonconverged -> exit code 2, stderr warning, output kept
@@ -1725,18 +1691,38 @@ def test_create_rest_state_init_failure_exposes_last_error() -> None:
     """When initial rest-state setup fails inside openlbm_create, openlbm_last_error(nullptr)
     must expose the handle-level error copied into the thread-local creation-error buffer.
     """
+    # 1. Deterministic failure inside openlbm_set_basic_state_rest -> LinearOperator ctor:
+    #    pi_damping is validated when LinearOperator is constructed inside
+    #    openlbm_set_basic_state_rest, exercising the handle->thread-local error copy path
+    #    on all platforms without relying on eager resting-state BTD allocation.
+    import ctypes
+
+    lib = get_lib().lib
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 10, 5)
+    cfg.num_threads = 1
+    cfg.pi_damping = -1.0
+
+    handle = lib.openlbm_create(ctypes.byref(cfg))
+    if handle:
+        lib.openlbm_destroy(handle)
+        pytest.fail("Expected openlbm_create to fail when pi_damping < 0")
+
+    err = lib.openlbm_last_error(None).decode("utf-8", errors="replace")
+    assert err != "null handle", "creation error was lost instead of copied from handle"
+    assert "pi_damping" in err, f"expected pi_damping diagnostic, got {err!r}"
+
+    # 2. Linux RLIMIT_AS OOM check during openlbm_create:
+    #    With resting-state BTD factorization deferred until first preconditioner apply,
+    #    T=10, nlev=200 uses ~1 MB at creation time; T=256, nlev=1 requires >100 MB during
+    #    openlbm_create and deterministically triggers std::bad_alloc under a 30 MB headroom.
     script = """
         import ctypes, sys
         from openlbm.core import OpenLBMConfig, get_lib
 
         lib = get_lib().lib
         cfg = OpenLBMConfig()
-        # For T=10, nlev=200 (nlat=16, nlon=32):
-        # Grid + SpectralTransform + BasicState + LinearOperator ctor use ~9 MB,
-        # while openlbm_set_basic_state_rest (gw_mat_ + Coriolis preconditioner) needs >50 MB.
-        # A 30 MB headroom passes construction up to openlbm_set_basic_state_rest and triggers
-        # std::bad_alloc inside initial rest-state setup.
-        lib.openlbm_default_config(ctypes.byref(cfg), 10, 200)
+        lib.openlbm_default_config(ctypes.byref(cfg), 256, 1)
         cfg.num_threads = 1
 
         _apply_rlimit_as(30 * 1024 * 1024)
@@ -1753,7 +1739,7 @@ def test_create_rest_state_init_failure_exposes_last_error() -> None:
         assert "bad_alloc" in err, f"expected bad_alloc diagnostic, got {err!r}"
         sys.exit(0)
     """
-    _run_rlimit_as_subprocess(
+    run_rlimit_as_subprocess(
         script,
         expected_stdout=("CREATE_ERROR:", "bad_alloc"),
         failure_context="Expected openlbm_create to return nullptr with bad_alloc error (exit 0)",
@@ -1824,7 +1810,7 @@ def test_handle_reuse_after_setup_bad_alloc(headroom_mib: int) -> None:
             assert np.all(np.isfinite(x_spec2)), "solve_steady_spec after re-setup returned non-finite values"
             print("REUSE_OK", flush=True)
     """
-    _run_rlimit_as_subprocess(
+    run_rlimit_as_subprocess(
         script,
         expected_stdout=("CAUGHT_RUNTIME_ERROR:", "REUSE_OK"),
         failure_context=f"headroom=+{headroom_mib} MiB: expected exit 0 after post-OOM handle reuse",
@@ -2040,6 +2026,383 @@ def test_cli_hdiff_momentum_mode_solve_integrate_and_basic_state_override(tmp_io
     assert "hdiff-momentum-mode" in proc_bad.stderr
 
 
+def test_cli_vertical_scheme_precond_pi_damping_and_summary(tmp_io_dir: Path) -> None:
+    """Verify --vertical-scheme, --precond-max-bytes, --pi-damping, and run-summary physics across CLI commands."""
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm import VerticalScheme
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    # Use L=5 with heating forcing so simmons_burridge, legacy_midpoint, and arakawa_suarez differ cleanly
+    with (
+        DryLBM(truncation=3, nlev=5, vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE) as m_sb,
+        DryLBM(truncation=3, nlev=5, vertical_scheme=VerticalScheme.LEGACY_MIDPOINT) as m_leg,
+        DryLBM(truncation=3, nlev=5, vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ) as m_as,
+        DryLBM(truncation=3, nlev=5, pi_damping=1e-4) as m_pidamp,
+    ):
+        Q = make_gill_heating(m_sb.lat, m_sb.lon, m_sb.sigma, amplitude_k_per_day=2.0)
+        forcing_nc = tmp_io_dir / "forcing_vscheme_t3l5.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_T": Q},
+            sigma=m_sb.sigma,
+            sigma_half=m_sb.sigma_half,
+            lat=m_sb.lat,
+            lon=m_sb.lon,
+        )
+
+        ref_solve = {
+            "simmons_burridge": m_sb.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200),
+            "legacy_midpoint": m_leg.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200),
+            "arakawa_suarez": m_as.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200),
+        }
+        ref_int = {
+            "simmons_burridge": m_sb.integrate(
+                forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+            ),
+            "legacy_midpoint": m_leg.integrate(
+                forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+            ),
+            "arakawa_suarez": m_as.integrate(
+                forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+            ),
+        }
+        ref_solve_pidamp = m_pidamp.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200)
+        ref_int_pidamp = m_pidamp.integrate(
+            forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+        )
+
+        bs_leg_nc = tmp_io_dir / "bs_vscheme_legacy.nc"
+        m_leg.to_netcdf(bs_leg_nc)
+        bs_pidamp_nc = tmp_io_dir / "bs_pidamp.nc"
+        m_pidamp.to_netcdf(bs_pidamp_nc)
+
+    # 1. `openlbm solve` with --vertical-scheme for all 3 schemes + summary physics check
+    for scheme in ("simmons_burridge", "legacy_midpoint", "arakawa_suarez"):
+        out_path = tmp_io_dir / f"solve_{scheme}.nc"
+        proc = subprocess.run(
+            [
+                *cli,
+                "solve",
+                "-T",
+                "3",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--tol",
+                "1e-10",
+                "--max-iter",
+                "200",
+                "--vertical-scheme",
+                scheme,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            f"solve --vertical-scheme {scheme} failed: {proc.stderr}\n{proc.stdout}"
+        )
+        assert f"vertical_scheme={scheme}" in proc.stdout
+        assert "hdiff_momentum_mode=shifted" in proc.stdout
+        data = read_netcdf(out_path)
+        assert data["attrs"].get("vertical_scheme") == scheme
+        assert data["attrs"].get("hdiff_momentum_mode") == "shifted"
+        np.testing.assert_allclose(
+            data["fields"]["T"], ref_solve[scheme]["T"], rtol=1e-8, atol=1e-12
+        )
+
+    # 2. `openlbm integrate` with --vertical-scheme + summary physics check
+    for scheme in ("simmons_burridge", "legacy_midpoint", "arakawa_suarez"):
+        out_path = tmp_io_dir / f"int_{scheme}.nc"
+        proc = subprocess.run(
+            [
+                *cli,
+                "integrate",
+                "-T",
+                "3",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                "--scheme",
+                "semi_implicit",
+                "--vertical-scheme",
+                scheme,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            f"integrate --vertical-scheme {scheme} failed: {proc.stderr}\n{proc.stdout}"
+        )
+        assert f"vertical_scheme={scheme}" in proc.stdout
+        assert "hdiff_momentum_mode=shifted" in proc.stdout
+        data = read_netcdf(out_path)
+        assert data["attrs"].get("vertical_scheme") == scheme
+        np.testing.assert_allclose(
+            data["fields"]["T"], ref_int[scheme]["T"], rtol=1e-10, atol=1e-12
+        )
+
+    # 3. `--basic-state` preserves persisted scheme when omitted and overrides when --vertical-scheme is given
+    out_bs_keep = tmp_io_dir / "solve_bs_vscheme_keep.nc"
+    proc_keep = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_leg_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_keep),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_keep.returncode == 0, (
+        f"solve --basic-state failed: {proc_keep.stderr}\n{proc_keep.stdout}"
+    )
+    assert "vertical_scheme=legacy_midpoint" in proc_keep.stdout
+    assert read_netcdf(out_bs_keep)["attrs"].get("vertical_scheme") == "legacy_midpoint"
+
+    out_bs_ov = tmp_io_dir / "solve_bs_vscheme_override.nc"
+    proc_ov = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_leg_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_ov),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--vertical-scheme",
+            "arakawa_suarez",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ov.returncode == 0, (
+        f"solve --basic-state --vertical-scheme failed: {proc_ov.stderr}\n{proc_ov.stdout}"
+    )
+    assert "vertical_scheme=arakawa_suarez" in proc_ov.stdout
+    assert read_netcdf(out_bs_ov)["attrs"].get("vertical_scheme") == "arakawa_suarez"
+
+    # 3b. `--basic-state` preserves persisted pi_damping when omitted and overrides when --pi-damping is given
+    out_bs_pi_keep = tmp_io_dir / "solve_bs_pidamp_keep.nc"
+    proc_pi_keep = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_pidamp_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_pi_keep),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_pi_keep.returncode == 0, (
+        f"solve --basic-state (pi_damping keep) failed: {proc_pi_keep.stderr}\n{proc_pi_keep.stdout}"
+    )
+    data_pi_keep = read_netcdf(out_bs_pi_keep)
+    assert float(data_pi_keep["attrs"]["pi_damping"]) == pytest.approx(1e-4)
+    np.testing.assert_allclose(
+        data_pi_keep["fields"]["ps"], ref_solve_pidamp["ps"], rtol=1e-8, atol=1e-12
+    )
+
+    out_bs_pi_ov = tmp_io_dir / "solve_bs_pidamp_override.nc"
+    proc_pi_ov = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_pidamp_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_pi_ov),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--pi-damping",
+            "0.0",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_pi_ov.returncode == 0, (
+        f"solve --basic-state --pi-damping failed: {proc_pi_ov.stderr}\n{proc_pi_ov.stdout}"
+    )
+    data_pi_ov = read_netcdf(out_bs_pi_ov)
+    assert float(data_pi_ov["attrs"]["pi_damping"]) == pytest.approx(0.0)
+    np.testing.assert_allclose(
+        data_pi_ov["fields"]["ps"], ref_solve["simmons_burridge"]["ps"], rtol=1e-8, atol=1e-12
+    )
+
+    # 4. `--precond-max-bytes` and `--pi-damping` on both `solve` and `integrate`
+    out_solve_ctrl = tmp_io_dir / "solve_controls.nc"
+    proc_sc = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_solve_ctrl),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--precond-max-bytes",
+            "1048576",
+            "--pi-damping",
+            "1e-4",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_sc.returncode == 0, f"solve controls failed: {proc_sc.stderr}\n{proc_sc.stdout}"
+    data_sc = read_netcdf(out_solve_ctrl)
+    np.testing.assert_allclose(
+        data_sc["fields"]["ps"], ref_solve_pidamp["ps"], rtol=1e-8, atol=1e-12
+    )
+    assert (
+        float(np.max(np.abs(data_sc["fields"]["ps"] - ref_solve["simmons_burridge"]["ps"]))) > 1e-6
+    )
+
+    out_int_ctrl = tmp_io_dir / "int_controls.nc"
+    proc_ic = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_int_ctrl),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--scheme",
+            "semi_implicit",
+            "--precond-max-bytes",
+            "1048576",
+            "--pi-damping",
+            "1e-4",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ic.returncode == 0, f"integrate controls failed: {proc_ic.stderr}\n{proc_ic.stdout}"
+    data_ic = read_netcdf(out_int_ctrl)
+    np.testing.assert_allclose(
+        data_ic["fields"]["ps"], ref_int_pidamp["ps"], rtol=1e-10, atol=1e-12
+    )
+
+    # 5. Invalid --precond-max-bytes and --pi-damping exit cleanly via CLI error handler (exit code 1)
+    for bad_flag, bad_val in (
+        ("--precond-max-bytes", "0"),
+        ("--precond-max-bytes", "-1"),
+        ("--pi-damping", "-1e-6"),
+        ("--pi-damping", "nan"),
+    ):
+        proc_bad_ctrl = subprocess.run(
+            [
+                *cli,
+                "solve",
+                "-T",
+                "3",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(tmp_io_dir / "bad_ctrl.nc"),
+                f"{bad_flag}={bad_val}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_bad_ctrl.returncode == 1, (
+            f"Expected exit code 1 for {bad_flag} {bad_val}, got {proc_bad_ctrl.returncode}: "
+            f"{proc_bad_ctrl.stderr}"
+        )
+        assert "openlbm: error:" in proc_bad_ctrl.stderr
+
+
+@pytest.mark.grib
+def test_cli_convert_grib_warning_mentions_cli_flags(tmp_io_dir: Path) -> None:
+    """Converting modern-physics NetCDF to GRIB2 warns with both Python kwargs and CLI flags."""
+    from conftest import resolve_openlbm_cli
+
+    cli = resolve_openlbm_cli()
+    nc_in = tmp_io_dir / "modern_bs.nc"
+    grib_out = tmp_io_dir / "modern_bs.grib2"
+    with DryLBM(truncation=3, nlev=5) as model:
+        model.to_netcdf(nc_in)
+
+    proc = subprocess.run(
+        [*cli, "convert", str(nc_in), str(grib_out)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"convert failed: {proc.stderr}\n{proc.stdout}"
+    assert "--vertical-scheme" in proc.stderr
+    assert "--hdiff-momentum-mode" in proc.stderr
+
+
 def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
     """CLI preserves raw basic-state by default and projects when --spectral-truncate is passed."""
     import subprocess
@@ -2164,3 +2527,120 @@ def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
     ) as ref_combo:
         ref_res = ref_combo.solve_steady(**ref_combo.read_forcing(forcing_nc), max_iter=50)
         np.testing.assert_allclose(combo_out["fields"]["T"], ref_res["T"], rtol=1e-12, atol=1e-12)
+
+
+def test_cli_solve_preserves_and_overrides_basic_state_damping_preset(tmp_io_dir) -> None:
+    """openlbm solve --basic-state preserves persisted damping_preset when omitted and overrides when supplied."""
+    import shutil
+    import subprocess
+    import warnings
+
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm.cli import _write_any
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    with DryLBM(
+        truncation=7,
+        nlev=5,
+        damping_preset="experimental_weak_ft",
+        hdiff_efold_sec=43200.0,
+        pi_damping=1e-7,
+    ) as m_exp:
+        bs = make_zonal_basic_state(m_exp.lat, m_exp.lon, m_exp.sigma)
+        m_exp.set_basic_state(**bs, spectral_truncate=True)
+        bs_nc = tmp_io_dir / "bs_exp.nc"
+        m_exp.to_netcdf(bs_nc)
+
+        Q = make_gill_heating(m_exp.lat, m_exp.lon, m_exp.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_t7l5.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m_exp.sigma, lat=m_exp.lat, lon=m_exp.lon)
+
+        ref_preserved = m_exp.solve_steady(forcing_T=Q, tol=1e-10, max_iter=300)
+        assert ref_preserved["info"].converged
+
+    # 1. Omitting --damping-preset preserves the persisted preset, hdiff_efold_sec, and pi_damping
+    out_preserved = tmp_io_dir / "solve_preserved.nc"
+    proc_preserved = subprocess.run(
+        [
+            cli,
+            "solve",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_preserved),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "300",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_preserved.returncode == 0, f"CLI solve failed:\n{proc_preserved.stderr}"
+    res_preserved = read_netcdf(out_preserved)
+    assert res_preserved["attrs"]["damping_preset"] == "experimental_weak_ft"
+    assert float(res_preserved["attrs"]["hdiff_efold_sec"]) == pytest.approx(43200.0)
+    assert float(res_preserved["attrs"]["pi_damping"]) == pytest.approx(1e-7)
+    for key in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(
+            res_preserved["fields"][key], ref_preserved[key], rtol=1e-9, atol=1e-9
+        )
+
+    # 2. Explicitly passing --damping-preset default overrides the persisted preset
+    out_override = tmp_io_dir / "solve_override_default.nc"
+    proc_override = subprocess.run(
+        [
+            cli,
+            "solve",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_override),
+            "--damping-preset",
+            "default",
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "300",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_override.returncode == 0, f"CLI solve override failed:\n{proc_override.stderr}"
+    res_override = read_netcdf(out_override)
+    assert res_override["attrs"]["damping_preset"] == "default"
+    assert float(res_override["attrs"]["hdiff_efold_sec"]) == pytest.approx(86400.0)
+    assert not np.allclose(res_override["fields"]["T"], res_preserved["fields"]["T"], rtol=1e-2)
+
+    # 3. CLI _write_any warns when exporting NetCDF data with non-default damping metadata to GRIB2
+    nc_data = read_netcdf(bs_nc)
+    nc_data["attrs"]["vertical_scheme"] = "legacy_midpoint"
+    nc_data["attrs"]["hdiff_momentum_mode"] = "legacy"
+    nc_data["sigma_half"] = None
+    with pytest.warns(UserWarning, match="damping/hyper-diffusion"):
+        _write_any(tmp_io_dir / "converted_exp.grib2", nc_data)
+
+    # And _write_any stays silent for default legacy NetCDF data
+    with DryLBM(
+        truncation=3,
+        nlev=2,
+        sigma=np.array([0.8, 0.2], dtype=np.float64),
+        vertical_scheme="legacy_midpoint",
+        hdiff_momentum_mode="legacy",
+    ) as std_leg:
+        nc_leg = tmp_io_dir / "std_leg_cli.nc"
+        std_leg.to_netcdf(nc_leg)
+    leg_data = read_netcdf(nc_leg)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _write_any(tmp_io_dir / "std_leg_cli.grib2", leg_data)
+    assert not caught, f"Unexpected warnings for default legacy _write_any GRIB2 export: {caught}"

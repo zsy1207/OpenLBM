@@ -10,9 +10,11 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 
 import numpy as np
 import pytest
+from conftest import run_rlimit_as_subprocess
 from openlbm import DryLBM, SolverType, TimeScheme
 from openlbm.core import find_library, get_lib
 
@@ -692,9 +694,6 @@ def test_set_basic_state_invalidates_imex_cache() -> None:
                 fut.result()
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
-)
 def test_apply_workspace_allocation_failure_and_retry() -> None:
     """Concurrent leased ApplyScratch std::bad_alloc recovers cleanly with exact memory accounting."""
     script = r"""
@@ -704,14 +703,6 @@ import resource
 import threading
 import numpy as np
 from openlbm import DryLBM
-
-
-def current_vmsize_bytes() -> int:
-    with open("/proc/self/status", "r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
 
 
 def make_jet(model: DryLBM, amp: float = 20.0) -> np.ndarray:
@@ -724,7 +715,6 @@ def make_jet(model: DryLBM, amp: float = 20.0) -> np.ndarray:
 
 
 rng = np.random.default_rng(314)
-soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
 with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a, \
      DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_b:
@@ -742,8 +732,8 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
     y1_ptr = y_tmp1.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
     y2_ptr = y_tmp2.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-    # Each leased ApplyScratch is ~72 MiB (9 padded 3D buffers of 32*128*256*8 B;
-    # KE_p aliases vor_p and T_src aliases div_p in place).
+    # Each leased ApplyScratch is ~48 MiB (6 padded 3D buffers of 32*128*256*8 B;
+    # Fu/u_p, Fv/v_p, KE_p/vor_p, T_src/div_p, and T_flux_x/T_p are aliased in place).
     # Single-threaded apply reuses the 1 pre-allocated pooled scratch (zero-alloc).
     # Two concurrent callers force a second ApplyScratch allocation which fails under +12 MiB.
     barrier = threading.Barrier(2)
@@ -765,9 +755,7 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
         for f in f_warm:
             f.result()
 
-        vm = current_vmsize_bytes()
-        cap = vm + 12 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+        soft_orig, hard_orig = _apply_rlimit_as(12 * 1024 * 1024)
         try:
             f1 = pool.submit(caller, y1_ptr, 6)
             f2 = pool.submit(caller, y2_ptr, 6)
@@ -791,19 +779,14 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
     assert float(np.linalg.norm(y_same - y_ref)) / ref_norm < 1e-12
     assert float(np.linalg.norm(y_diff - y_ref)) / ref_norm < 1e-12
 """
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    env["MALLOC_ARENA_MAX"] = "1"
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"ApplyScratch retry subprocess failed (rc={proc.returncode})\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    run_rlimit_as_subprocess(
+        script,
+        env_overrides={
+            "OMP_NUM_THREADS": "1",
+            "MALLOC_ARENA_MAX": "1",
+            "MALLOC_MMAP_THRESHOLD_": "131072",
+        },
+        failure_context="ApplyScratch retry subprocess failed",
     )
 
 
@@ -828,14 +811,20 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
         reused.set_basic_state(u=u1)
         mem_non_rest = reused.memory_bytes
-        # #77-preserving layout:
-        # - Lean BasicState allocates 7 3D buffers (6*K + (K+1)) + 4 2D buffers = (7K+5) * ngrid2d * 8.
+        # Owned C API handle layout after releasing duplicate unpadded 3D BasicState buffers:
+        # - BasicState retains only 4 2D buffers (ps, pi, dpi_dx, dpi_dy) = 4 * ngrid2d * 8.
         # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
-        #   + 9 pooled 3D scratch buffers (KE_p/vor_p and T_src/div_p aliased) = (16K+1) * level_stride * 8.
-        # Subtract lean BasicState allocations so they cannot mask workspace accounting.
-        bs_non_rest_bytes = (7 * reused.nlev + 5) * ngrid2d * 8
-        min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
+        #   + 6 pooled 3D scratch buffers (Fu/u_p, Fv/v_p, KE_p/vor_p, T_src/div_p, and
+        #   T_flux_x/T_p aliased in place) = (13K+1) * level_stride * 8.
+        # Subtract retained BasicState 2D allocations so they cannot mask workspace accounting.
+        bs_non_rest_bytes = 4 * ngrid2d * 8
+        min_ws_3d_bytes = (13 * reused.nlev + 1) * level_stride * 8
         assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
+
+        # Separately verify lazy non-resting preconditioner warm growth on first steady solve.
+        _ = reused.solve_steady_spec(x, max_iter=1)
+        mem_non_rest_warm = reused.memory_bytes
+        assert mem_non_rest_warm > mem_non_rest
 
         out_bs1 = reused.apply_operator(x)
         # Switching back to resting state must release all 3D basic-state, cache, and scratch buffers.
@@ -1022,16 +1011,13 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         assert not same_failures, "\n".join(same_failures + cross_failures)
         assert not cross_failures, "\n".join(cross_failures)
 
-        # Each additional concurrent caller retains at most one 9-buffer ApplyScratch plus
+        # Each additional concurrent caller retains at most one 6-buffer ApplyScratch plus
         # one SpectralTransform ThreadScratch (capped at 4 callers here).
-        single_caller_upper = (10 * reused.nlev) * level_stride * 8 + 2 * 1024 * 1024
+        single_caller_upper = (7 * reused.nlev) * level_stride * 8 + 2 * 1024 * 1024
         assert mem_non_rest <= reused.memory_bytes <= mem_non_rest + 3 * single_caller_upper
         assert peak_bytes <= mem_non_rest + 3 * single_caller_upper
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
-)
 def test_spectral_scratch_allocation_failure_and_retry() -> None:
     """Concurrent leased SpectralTransform::ThreadScratch bad_alloc recovers with exact memory accounting."""
     script = r"""
@@ -1043,16 +1029,7 @@ import numpy as np
 from openlbm import DryLBM
 
 
-def current_vmsize_bytes() -> int:
-    with open("/proc/self/status", "r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
-
 rng = np.random.default_rng(271)
-soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
 with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_a, \
      DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_b:
@@ -1087,9 +1064,7 @@ with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec
         for f in [pool.submit(warm_barrier.wait) for _ in range(2)]:
             f.result()
 
-        vm = current_vmsize_bytes()
-        cap = vm + 2 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+        soft_orig, hard_orig = _apply_rlimit_as(2 * 1024 * 1024)
         try:
             f1 = pool.submit(caller, sp1_ptr, 6)
             f2 = pool.submit(caller, sp2_ptr, 6)
@@ -1113,70 +1088,75 @@ with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec
     assert float(np.linalg.norm(sp_same - sp_ref)) / sp_norm < 1e-12
     assert float(np.linalg.norm(sp_diff - sp_ref)) / sp_norm < 1e-12
 """
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    env["MALLOC_ARENA_MAX"] = "1"
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"ThreadScratch retry subprocess failed (rc={proc.returncode})\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    run_rlimit_as_subprocess(
+        script,
+        env_overrides={"OMP_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "1"},
+        failure_context="ThreadScratch retry subprocess failed",
     )
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
-)
 @pytest.mark.parametrize("headroom_kib", [64, 512, 1024])
 def test_multithreaded_spectral_scratch_allocation_failure_and_retry(headroom_kib: int) -> None:
     """OpenMP worker get_scratch() bad_alloc returns C error instead of SIGABRT and recovers on retry."""
     script = f"""
+import concurrent.futures
 import ctypes
 import resource
+import threading
 import numpy as np
 from openlbm import DryLBM
 
 
-def current_vmsize_bytes() -> int:
-    with open("/proc/self/status", "r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
-
 rng = np.random.default_rng(6302)
-soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
-# Create T63/L2 (1024x128) with one worker, then warm a small T3/L2 two-worker OpenMP team.
-with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=1) as large, \\
+# Create T63/L2 (1024x128) with two workers (pre-seeds 2 ThreadScratch slots), plus a small T3/L2
+# two-worker handle to pre-warm both pool threads' OpenMP worker teams before tightening RLIMIT_AS.
+with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large, \\
      DryLBM(truncation=3, nlev=2, num_threads=2) as small:
     small_spec = rng.standard_normal((small.nlev, small.nmodes))
-    assert np.all(np.isfinite(small.spec_to_grid_3d(small_spec)))
 
     spec_in = np.ascontiguousarray(
         rng.standard_normal((large.nlev, large.nmodes)), dtype=np.float64
     )
-    grid_out = np.empty((large.nlev, large.nlat, large.nlon), dtype=np.float64)
+    grid_out1 = np.empty((large.nlev, large.nlat, large.nlon), dtype=np.float64)
+    grid_out2 = np.empty((large.nlev, large.nlat, large.nlon), dtype=np.float64)
     spec_ptr = spec_in.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    grid_ptr = grid_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    grid1_ptr = grid_out1.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    grid2_ptr = grid_out2.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-    vm = current_vmsize_bytes()
-    cap = vm + {headroom_kib} * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
-    try:
-        rc = large._lib.openlbm_spec_to_grid_3d(large._handle, spec_ptr, grid_ptr)
-        err = large._lib.openlbm_last_error(large._handle).decode("utf-8")
-    finally:
-        resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+    warm_barrier = threading.Barrier(2, timeout=5.0)
+    run_barrier = threading.Barrier(2, timeout=5.0)
 
-    assert rc != 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
-    assert "bad_alloc" in err, f"unexpected error under +{headroom_kib} KiB cap: {{err!r}}"
+    def warmup() -> None:
+        warm_barrier.wait()
+        assert np.all(np.isfinite(small.spec_to_grid_3d(small_spec)))
+
+    def caller(grid_ptr, reps: int) -> list[tuple[int, str]]:
+        run_barrier.wait()
+        out = []
+        for _ in range(reps):
+            rc = large._lib.openlbm_spec_to_grid_3d(large._handle, spec_ptr, grid_ptr)
+            err = large._lib.openlbm_last_error(large._handle).decode("utf-8")
+            out.append((rc, err))
+        return out
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        for f in [pool.submit(warmup) for _ in range(2)]:
+            f.result(timeout=10.0)
+
+        soft_orig, hard_orig = _apply_rlimit_as({headroom_kib} * 1024)
+        try:
+            f1 = pool.submit(caller, grid1_ptr, 6)
+            f2 = pool.submit(caller, grid2_ptr, 6)
+            res = f1.result(timeout=10.0) + f2.result(timeout=10.0)
+        finally:
+            resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
+
+    failed = [(rc, err) for rc, err in res if rc != 0]
+    assert len(failed) > 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
+    assert all("bad_alloc" in err for _, err in failed), (
+        f"unexpected errors under +{headroom_kib} KiB cap: {{failed!r}}"
+    )
 
     # Retry on the active 2-worker OpenMP team after restoring RLIMIT_AS.
     grid_retry = large.spec_to_grid_3d(spec_in)
@@ -1188,21 +1168,13 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=1) as large,
     ref_norm = max(float(np.linalg.norm(ref)), 1e-30)
     assert float(np.linalg.norm(grid_retry - ref)) / ref_norm < 1e-12
 """
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"Multithreaded ThreadScratch retry subprocess failed for +{headroom_kib} KiB "
-        f"(rc={proc.returncode})\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    run_rlimit_as_subprocess(
+        script,
+        env_overrides={"MALLOC_ARENA_MAX": "1"},
+        failure_context=f"Multithreaded ThreadScratch retry subprocess failed for +{headroom_kib} KiB",
     )
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
-)
 def test_handle_remains_valid_after_failed_set_basic_state() -> None:
     """Failed set_basic_state under RLIMIT_AS preserves prior basic state and handle validity."""
     script = r"""
@@ -1211,16 +1183,7 @@ import numpy as np
 from openlbm import DryLBM
 
 
-def current_vmsize_bytes() -> int:
-    with open("/proc/self/status", "r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
-
 rng = np.random.default_rng(708)
-soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
 with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     x = rng.standard_normal(model.state_size)
@@ -1234,9 +1197,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
             np.cos(np.deg2rad(model.lat))[:, None] ** 2
         )
 
-    vm = current_vmsize_bytes()
-    cap = vm + 2 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+    soft_orig, hard_orig = _apply_rlimit_as(2 * 1024 * 1024)
     caught = None
     try:
         model.set_basic_state(u=u_jet, warn_subtruncation=False)
@@ -1260,18 +1221,10 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     y_jet = model.apply_operator(x)
     assert np.all(np.isfinite(y_jet))
 """
-    env = os.environ.copy()
-    env["MALLOC_ARENA_MAX"] = "1"
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"Handle-validity subprocess failed (rc={proc.returncode})\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    run_rlimit_as_subprocess(
+        script,
+        env_overrides={"MALLOC_ARENA_MAX": "1"},
+        failure_context="Handle-validity subprocess failed",
     )
 
 
@@ -1744,14 +1697,14 @@ int main() {
     op.apply(x, y_tmp);
     ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "apply preserved after candidate OOM");
 
-    // 2. Lock acquisition failure (std::system_error) on each of the 4 mutexes in swap_state()
+    // 2. Lock acquisition failure (std::system_error) on each of the 5 mutexes in commit lock
     //    must propagate failure and leave op completely intact on bs1 (no partial commit).
-    //    std::scoped_lock(m0, m1, m2, m3) calls m0.lock() then m1..m3.try_lock(); returning
+    //    std::scoped_lock(m0, m1, m2, m3, m4) calls m0.lock() then m1..m4.try_lock(); returning
     //    EBUSY on try_lock for mutex k (k >= 1) forces std::lock to release m0..m_{k-1} and
     //    call m_k.lock(), where EAGAIN triggers std::system_error.
     const std::uintptr_t op_begin = reinterpret_cast<std::uintptr_t>(&op);
     const std::uintptr_t op_end = op_begin + sizeof(LinearOperator);
-    for (int fail_lock_idx = 0; fail_lock_idx < 4; ++fail_lock_idx) {
+    for (int fail_lock_idx = 0; fail_lock_idx < 5; ++fail_lock_idx) {
         bool sys_err_threw = false;
         g_target_begin.store(op_begin, std::memory_order_release);
         g_target_end.store(op_end, std::memory_order_release);
@@ -1828,5 +1781,756 @@ int main() {
     run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
     assert run.returncode == 0, (
         f"swap_state rollback test failed (rc={run.returncode})\n"
+        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
+
+@pytest.mark.parametrize("vertical_scheme", ["simmons_burridge", "arakawa_suarez"])
+def test_apply_operator_in_place_aliasing_schemes_and_sigma_orderings(
+    vertical_scheme: str,
+) -> None:
+    """In-place Phase 2 aliasing preserves same-thread bit-exactness, independent reference agreement,
+    tight 1-vs-4-thread consistency, and top-down vs bottom-up sigma ordering across vertical schemes.
+    """
+    rng = np.random.default_rng(2026)
+    sigma_td = np.linspace(0.05, 0.95, 10)
+    sigma_bu = sigma_td[::-1].copy()
+
+    def _flip_vertical(vec: np.ndarray, nlev: int, nmodes: int) -> np.ndarray:
+        out = vec.copy()
+        for field_idx in range(3):
+            off = field_idx * nlev * nmodes
+            slab = out[off : off + nlev * nmodes].reshape(nlev, nmodes)
+            out[off : off + nlev * nmodes] = slab[::-1].reshape(-1)
+        return out
+
+    def _field_slices(nlev: int, nmodes: int) -> tuple[tuple[str, slice], ...]:
+        s3 = nlev * nmodes
+        return (
+            ("vor", slice(0, s3)),
+            ("div", slice(s3, 2 * s3)),
+            ("T", slice(2 * s3, 3 * s3)),
+            ("ps", slice(3 * s3, 3 * s3 + nmodes)),
+        )
+
+    outputs = {}
+    for label, sigma in (("top_down", sigma_td), ("bottom_up", sigma_bu)):
+        with (
+            DryLBM(
+                truncation=21,
+                nlev=10,
+                sigma=sigma,
+                vertical_scheme=vertical_scheme,
+                num_threads=1,
+            ) as m1,
+            DryLBM(
+                truncation=21,
+                nlev=10,
+                sigma=sigma,
+                vertical_scheme=vertical_scheme,
+                num_threads=4,
+            ) as m4,
+            DryLBM(
+                truncation=21,
+                nlev=10,
+                sigma=sigma,
+                vertical_scheme=vertical_scheme,
+                num_threads=1,
+            ) as m_rest,
+        ):
+            nlev = m1.nlev
+            nmodes = m1.nmodes
+            if label == "top_down":
+                x_td = rng.standard_normal(m1.state_size) * 1e-5
+                z_td = rng.standard_normal(m1.state_size) * 1e-5
+                # Global-mean (n=0) vor/div are identically zero on the sphere.
+                for k in range(nlev):
+                    x_td[k * nmodes] = 0.0
+                    x_td[(nlev + k) * nmodes] = 0.0
+                    z_td[k * nmodes] = 0.0
+                    z_td[(nlev + k) * nmodes] = 0.0
+                x = x_td
+                z = z_td
+            else:
+                x = _flip_vertical(x_td, nlev, nmodes)
+                z = _flip_vertical(z_td, nlev, nmodes)
+
+            # 1. Independent reference gate: uniform 3D basic state through aliased ApplyScratch
+            # must match the pure-spectral resting fast path (which does not use ApplyScratch).
+            T0 = np.linspace(220.0, 280.0, nlev, dtype=np.float64)
+            if label == "bottom_up":
+                T0 = T0[::-1].copy()
+            ps0 = 100500.0
+            m_rest.set_basic_state_rest(T0_profile=T0, ps0=ps0)
+            y_rest = m_rest.apply_operator(x)
+
+            u0 = np.zeros((nlev, m1.nlat, m1.nlon), dtype=np.float64)
+            v0 = np.zeros_like(u0)
+            T_unif = np.broadcast_to(T0[:, None, None], u0.shape).copy()
+            ps_unif = np.full((m1.nlat, m1.nlon), ps0, dtype=np.float64)
+            m1.set_basic_state(u=u0, v=v0, T=T_unif, ps=ps_unif)
+            m4.set_basic_state(u=u0, v=v0, T=T_unif, ps=ps_unif)
+            y1_unif = m1.apply_operator(x)
+            y4_unif = m4.apply_operator(x)
+            rel_unif_1 = float(np.linalg.norm(y1_unif - y_rest) / np.linalg.norm(y_rest))
+            rel_unif_4 = float(np.linalg.norm(y4_unif - y_rest) / np.linalg.norm(y_rest))
+            assert rel_unif_1 < 1e-12, (
+                f"{vertical_scheme}/{label}: 1-thread uniform 3D vs resting rel_l2={rel_unif_1:.3e}"
+            )
+            assert rel_unif_4 < 1e-12, (
+                f"{vertical_scheme}/{label}: 4-thread uniform 3D vs resting rel_l2={rel_unif_4:.3e}"
+            )
+
+            # 2. Full 3D non-resting basic state: bit-exact same-thread repeatability (including
+            # after an intervening perturbation that overwrites all aliased scratch buffers),
+            # strict linearity, and tight scale-aware 1-thread vs 4-thread agreement.
+            lat_rad = np.deg2rad(m1.lat)
+            lon_rad = np.deg2rad(m1.lon)
+            u = (
+                20.0
+                * np.sin(np.pi * m1.sigma)[:, None, None]
+                * (np.cos(lat_rad)[None, :, None] ** 2)
+                + 3.0 * np.cos(2.0 * lon_rad)[None, None, :]
+            )
+            v = (
+                2.5
+                * np.sin(2.0 * np.pi * m1.sigma)[:, None, None]
+                * np.sin(lat_rad)[None, :, None]
+                * np.sin(2.0 * lon_rad)[None, None, :]
+            )
+            T = (
+                250.0
+                + 30.0 * m1.sigma[:, None, None]
+                + 5.0 * np.cos(lat_rad)[None, :, None] * np.cos(lon_rad)[None, None, :]
+            )
+            ps = 1e5 + 500.0 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+            m1.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+            m4.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+
+            y1_a = m1.apply_operator(x)
+            y1_b = m1.apply_operator(x)
+            y1_z = m1.apply_operator(z)
+            y1_c = m1.apply_operator(x)
+
+            y4_a = m4.apply_operator(x)
+            y4_b = m4.apply_operator(x)
+            _ = m4.apply_operator(z)
+            y4_c = m4.apply_operator(x)
+
+            assert np.array_equal(y1_a.view(np.uint64), y1_b.view(np.uint64))
+            assert np.array_equal(y1_a.view(np.uint64), y1_c.view(np.uint64))
+            assert np.array_equal(y4_a.view(np.uint64), y4_b.view(np.uint64))
+            assert np.array_equal(y4_a.view(np.uint64), y4_c.view(np.uint64))
+
+            # Cross-thread-count calls partition levels across different Legendre GEMM panel
+            # widths under -ffp-contract=fast, so assert tight machine-epsilon agreement rather
+            # than cross-thread uint64 bit-equality.
+            rel_mt = float(np.linalg.norm(y4_a - y1_a) / np.linalg.norm(y1_a))
+            assert rel_mt < 1e-14, (
+                f"{vertical_scheme}/{label}: 1-thread vs 4-thread rel_l2={rel_mt:.3e}"
+            )
+            for fname, sl in _field_slices(nlev, nmodes):
+                f_scale = float(np.max(np.abs(y1_a[sl])))
+                f_max_abs = float(np.max(np.abs(y4_a[sl] - y1_a[sl])))
+                assert f_max_abs <= 1e-14 * max(f_scale, 1e-30), (
+                    f"{vertical_scheme}/{label}/{fname}: 1-thread vs 4-thread "
+                    f"max_abs={f_max_abs:.3e}, scale={f_scale:.3e}"
+                )
+
+            a_coeff, b_coeff = 1.73, -0.89
+            y1_lin = m1.apply_operator(a_coeff * x + b_coeff * z)
+            expected_lin = a_coeff * y1_a + b_coeff * y1_z
+            rel_lin = float(np.linalg.norm(y1_lin - expected_lin) / np.linalg.norm(expected_lin))
+            assert rel_lin < 1e-12, f"{vertical_scheme}/{label}: linearity rel_l2={rel_lin:.3e}"
+
+            outputs[label] = (y1_a, y4_a, nlev, nmodes)
+
+    y1_td, y4_td, nlev, nmodes = outputs["top_down"]
+    y1_bu, y4_bu, _, _ = outputs["bottom_up"]
+    y1_bu_flipped = _flip_vertical(y1_bu, nlev, nmodes)
+    y4_bu_flipped = _flip_vertical(y4_bu, nlev, nmodes)
+    rel_l2_1 = float(np.linalg.norm(y1_td - y1_bu_flipped) / np.linalg.norm(y1_td))
+    rel_l2_4 = float(np.linalg.norm(y4_td - y4_bu_flipped) / np.linalg.norm(y4_td))
+    assert rel_l2_1 < 1e-13, (
+        f"{vertical_scheme}: 1-thread top-down vs bottom-up rel_l2={rel_l2_1:.3e}"
+    )
+    assert rel_l2_4 < 1e-13, (
+        f"{vertical_scheme}: 4-thread top-down vs bottom-up rel_l2={rel_l2_4:.3e}"
+    )
+
+
+def test_openmp_thread_count_scoped_per_handle_and_reported_accurately() -> None:
+    """DryLBM.num_threads reports effective clamped threads and handles do not mutate each other."""
+    with DryLBM(truncation=7, nlev=4, num_threads=0) as m_default:
+        assert m_default.num_threads >= 1
+        default_threads = m_default.num_threads
+
+        with DryLBM(truncation=7, nlev=4, num_threads=1) as m1:
+            assert m1.num_threads == 1
+            # Creating m1 must not change m_default's effective thread count
+            assert int(m_default._lib.openlbm_get_num_threads(m_default._handle)) == default_threads
+
+        # Failed creation with num_threads=1 must not affect default or sibling handles
+        with pytest.raises((ValueError, RuntimeError)):
+            DryLBM(truncation=7, nlev=4, nlat=3, nlon=8, num_threads=1)
+
+        assert int(m_default._lib.openlbm_get_num_threads(m_default._handle)) == default_threads
+
+        with DryLBM(truncation=7, nlev=4, num_threads=999999) as m_huge:
+            assert 1 <= m_huge.num_threads <= 256
+            assert m_huge.num_threads < 999999
+            cap = m_huge.num_threads
+
+        with DryLBM(truncation=7, nlev=4, num_threads=4) as m4:
+            assert m4.num_threads == min(4, cap)
+            with DryLBM(truncation=7, nlev=4, num_threads=1) as m1_inner:
+                assert m1_inner.num_threads == 1
+                assert int(m4._lib.openlbm_get_num_threads(m4._handle)) == min(4, cap)
+
+    # NULL handle returns 0
+    assert int(m_default._lib.openlbm_get_num_threads(None)) == 0
+    # Accessing num_threads after close raises RuntimeError (matching memory_bytes)
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = m_default.num_threads
+
+
+def _load_omp_runtime() -> tuple[Callable[[], int], Callable[[int], None]] | None:
+    """Return (omp_get_max_threads, omp_set_num_threads) from the active OpenMP runtime, if any."""
+    candidates: list[str] = [str(get_lib().path)]
+    if sys.platform == "win32":
+        candidates.extend(["vcomp140.dll", "vcomp140d.dll"])
+    elif sys.platform == "darwin":
+        candidates.extend(["libomp.dylib", "libgomp.1.dylib"])
+    else:
+        candidates.extend(["libgomp.so.1", "libomp.so", "libomp.so.5"])
+
+    for candidate in candidates:
+        try:
+            rt = ctypes.CDLL(candidate)
+            get_max = rt.omp_get_max_threads
+            set_num = rt.omp_set_num_threads
+        except (OSError, AttributeError):
+            continue
+        get_max.argtypes = []
+        get_max.restype = ctypes.c_int
+        set_num.argtypes = [ctypes.c_int]
+        set_num.restype = None
+        return get_max, set_num
+    return None
+
+
+def test_openmp_auto_budget_num_threads_reflects_calling_thread_dynamically() -> None:
+    """DryLBM(num_threads=0).num_threads dynamically tracks each calling thread's OpenMP limit."""
+    omp = _load_omp_runtime()
+    if omp is None:
+        pytest.skip("OpenMP runtime symbols not available via ctypes")
+    omp_get_max_threads, omp_set_num_threads = omp
+
+    with DryLBM(truncation=7, nlev=4, num_threads=999999) as m_cap:
+        cap = m_cap.num_threads
+    if cap < 2:
+        pytest.skip(f"OpenMP thread cap ({cap}) < 2; cannot distinguish per-thread limits")
+
+    limit_main = min(2, cap)
+    limit_w1 = 1
+    limit_w2 = min(3, cap)
+
+    orig_max = int(omp_get_max_threads())
+    try:
+        omp_set_num_threads(limit_main)
+        with (
+            DryLBM(truncation=7, nlev=4, num_threads=0) as model_auto,
+            DryLBM(truncation=7, nlev=4, num_threads=limit_main) as model_explicit,
+        ):
+            assert model_auto.num_threads == limit_main
+            assert model_explicit.num_threads == limit_main
+
+            # Probe whether the active OpenMP runtime scopes omp_set_num_threads()
+            # per calling thread (OpenMP >= 3.0, e.g. libgomp/libomp) or process-wide
+            # (MSVC OpenMP 2.0 vcomp140.dll).
+            def _probe_worker() -> int:
+                omp_set_num_threads(limit_w1)
+                return int(omp_get_max_threads())
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as probe_pool:
+                probe_seen = probe_pool.submit(_probe_worker).result(timeout=10.0)
+            assert probe_seen == limit_w1
+            per_thread_icv = int(omp_get_max_threads()) == limit_main
+
+            omp_set_num_threads(limit_main)
+            assert model_auto.num_threads == limit_main
+            assert model_explicit.num_threads == limit_main
+
+            if per_thread_icv:
+                barrier = threading.Barrier(2, timeout=5.0)
+
+                def worker(thread_limit: int) -> tuple[int, int, int]:
+                    omp_set_num_threads(thread_limit)
+                    barrier.wait()
+                    py_auto = model_auto.num_threads
+                    c_auto = int(model_auto._lib.openlbm_get_num_threads(model_auto._handle))
+                    py_explicit = model_explicit.num_threads
+                    return (py_auto, c_auto, py_explicit)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(worker, limit_w1)
+                    f2 = pool.submit(worker, limit_w2)
+                    res_w1 = f1.result(timeout=10.0)
+                    res_w2 = f2.result(timeout=10.0)
+
+                assert res_w1 == (limit_w1, limit_w1, limit_main)
+                assert res_w2 == (limit_w2, limit_w2, limit_main)
+                assert model_auto.num_threads == limit_main
+                assert model_explicit.num_threads == limit_main
+            else:
+                # Process-global OpenMP 2.0 runtime (e.g. MSVC vcomp140.dll):
+                # verify dynamic tracking across worker threads sequentially without
+                # racing on the shared nthreads-var ICV.
+                def seq_worker(thread_limit: int) -> tuple[int, int, int]:
+                    omp_set_num_threads(thread_limit)
+                    py_auto = model_auto.num_threads
+                    c_auto = int(model_auto._lib.openlbm_get_num_threads(model_auto._handle))
+                    py_explicit = model_explicit.num_threads
+                    return (py_auto, c_auto, py_explicit)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    assert pool.submit(seq_worker, limit_w1).result(timeout=10.0) == (
+                        limit_w1,
+                        limit_w1,
+                        limit_main,
+                    )
+                    assert pool.submit(seq_worker, limit_w2).result(timeout=10.0) == (
+                        limit_w2,
+                        limit_w2,
+                        limit_main,
+                    )
+                omp_set_num_threads(limit_main)
+                assert model_auto.num_threads == limit_main
+                assert model_explicit.num_threads == limit_main
+
+            # Changing the calling thread's OpenMP limit also updates model_auto.num_threads
+            omp_set_num_threads(limit_w1)
+            assert model_auto.num_threads == limit_w1
+            assert model_explicit.num_threads == limit_main
+    finally:
+        omp_set_num_threads(orig_max)
+
+
+def test_openmp_create_does_not_mutate_global_omp_max_threads(tmp_path: pathlib.Path) -> None:
+    """C++ harness: openlbm_create(_v2) with num_threads=1 (success & failure) leaves omp_get_max_threads() untouched."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX C++ OpenMP harness")
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = get_lib().path
+    include_dir = pathlib.Path(__file__).resolve().parent.parent / "cpp" / "include"
+    cpp_src = tmp_path / "omp_isolation_test.cpp"
+    exe_path = tmp_path / "omp_isolation_test"
+
+    cpp_src.write_text(
+        r"""
+#include <cstdio>
+#include <cstdlib>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include "openlbm/c_api.hpp"
+
+static bool require(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        return false;
+    }
+    return true;
+}
+
+int main() {
+    bool ok = true;
+#ifdef _OPENMP
+    omp_set_num_threads(4);
+    const int initial_max = omp_get_max_threads();
+    ok &= require(initial_max == 4, "initial omp_get_max_threads() == 4");
+#endif
+
+    // 1. Succeeding openlbm_create_v2 with num_threads=4 and sibling num_threads=1
+    OpenLBMConfigV2 cfg4{};
+    ok &= require(openlbm_default_config_v2(&cfg4, sizeof(cfg4), 7, 4) == 0, "default_v2 cfg4");
+    cfg4.num_threads = 4;
+    OpenLBMHandle* h4 = openlbm_create_v2(&cfg4);
+    ok &= require(h4 != nullptr, "h4 created");
+
+    OpenLBMConfigV2 cfg1{};
+    ok &= require(openlbm_default_config_v2(&cfg1, sizeof(cfg1), 7, 4) == 0, "default_v2 cfg1");
+    cfg1.num_threads = 1;
+    OpenLBMHandle* h1 = openlbm_create_v2(&cfg1);
+    ok &= require(h1 != nullptr, "h1 created");
+
+#ifdef _OPENMP
+    ok &= require(omp_get_max_threads() == initial_max,
+                  "omp_get_max_threads() unchanged after openlbm_create_v2(num_threads=1)");
+#endif
+    ok &= require(openlbm_get_num_threads(h1) == 1, "openlbm_get_num_threads(h1) == 1");
+    ok &= require(openlbm_get_num_threads(h4) >= 1, "openlbm_get_num_threads(h4) >= 1");
+#ifdef _OPENMP
+    const int expected_h4 = (4 < 2 * omp_get_num_procs()) ? 4 : (2 * omp_get_num_procs());
+    ok &= require(openlbm_get_num_threads(h4) == expected_h4,
+                  "h4 retains its own thread count after h1 creation");
+    if (expected_h4 > 1) {
+        ok &= require(openlbm_memory_bytes(h4) > openlbm_memory_bytes(h1),
+                      "h4 preallocates multi-thread scratch while h1 stays single-threaded");
+    }
+#endif
+
+    // 2. Failing openlbm_create_v2 with num_threads=1 (invalid nlon=5, not power of 2)
+    OpenLBMConfigV2 cfg_bad{};
+    ok &= require(openlbm_default_config_v2(&cfg_bad, sizeof(cfg_bad), 7, 4) == 0, "default_v2 bad");
+    cfg_bad.num_threads = 1;
+    cfg_bad.nlat = 16;
+    cfg_bad.nlon = 5;
+    OpenLBMHandle* h_bad = openlbm_create_v2(&cfg_bad);
+    ok &= require(h_bad == nullptr, "invalid config rejected");
+#ifdef _OPENMP
+    ok &= require(omp_get_max_threads() == initial_max,
+                  "omp_get_max_threads() unchanged after failed openlbm_create_v2(num_threads=1)");
+#endif
+
+    // 3. Legacy v0.1 openlbm_create with num_threads=1
+    OpenLBMConfig cfg_v1{};
+    openlbm_default_config(&cfg_v1, 7, 4);
+    cfg_v1.num_threads = 1;
+    OpenLBMHandle* h1_v1 = openlbm_create(&cfg_v1);
+    ok &= require(h1_v1 != nullptr, "h1_v1 created");
+    ok &= require(openlbm_get_num_threads(h1_v1) == 1, "openlbm_get_num_threads(h1_v1) == 1");
+#ifdef _OPENMP
+    ok &= require(omp_get_max_threads() == initial_max,
+                  "omp_get_max_threads() unchanged after openlbm_create(num_threads=1)");
+#endif
+
+    // 4. Default num_threads=0 handle reflects current omp_get_max_threads()
+    OpenLBMConfigV2 cfg0{};
+    ok &= require(openlbm_default_config_v2(&cfg0, sizeof(cfg0), 7, 4) == 0, "default_v2 cfg0");
+    cfg0.num_threads = 0;
+    OpenLBMHandle* h0 = openlbm_create_v2(&cfg0);
+    ok &= require(h0 != nullptr, "h0 created");
+#ifdef _OPENMP
+    ok &= require(openlbm_get_num_threads(h0) == expected_h4,
+                  "h0 (num_threads=0) tracks global omp_get_max_threads()");
+#endif
+
+    openlbm_destroy(h0);
+    openlbm_destroy(h1_v1);
+    openlbm_destroy(h1);
+    openlbm_destroy(h4);
+
+#ifdef _OPENMP
+    ok &= require(omp_get_max_threads() == initial_max,
+                  "omp_get_max_threads() unchanged after destroying all handles");
+#endif
+    return ok ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        f"-I{include_dir}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
+
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=30)
+    assert run.returncode == 0, (
+        f"OpenMP isolation C++ harness failed (rc={run.returncode})\n"
+        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="ELF GOMP_parallel interposition harness requires Linux"
+)
+def test_openmp_actual_worker_team_sizes_respect_handle_budget(tmp_path: pathlib.Path) -> None:
+    """Verify actual OpenMP worker-team sizes across apply, preconditioner, GMRES, and IMEX (N>=4096)."""
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = get_lib().path
+    include_dir = pathlib.Path(__file__).resolve().parent.parent / "cpp" / "include"
+    cpp_src = tmp_path / "omp_team_size_test.cpp"
+    exe_path = tmp_path / "omp_team_size_test"
+
+    cpp_src.write_text(
+        r"""
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include "openlbm/c_api.hpp"
+
+namespace {
+
+std::atomic<bool> g_recording{false};
+std::atomic<int> g_max_observed_team{0};
+std::atomic<int> g_parallel_calls{0};
+
+using GompParallelFn = void (*)(void (*)(void*), void*, unsigned, unsigned int);
+
+GompParallelFn resolve_real_gomp_parallel() {
+    static GompParallelFn fn =
+        reinterpret_cast<GompParallelFn>(dlsym(RTLD_NEXT, "GOMP_parallel"));
+    return fn;
+}
+
+struct TeamTrampolineArg {
+    void (*fn)(void*);
+    void* data;
+};
+
+void team_trampoline(void* arg) {
+    auto* wrap = static_cast<TeamTrampolineArg*>(arg);
+#ifdef _OPENMP
+    const int actual = omp_get_num_threads();
+#else
+    const int actual = 1;
+#endif
+    int cur = g_max_observed_team.load(std::memory_order_relaxed);
+    while (actual > cur && !g_max_observed_team.compare_exchange_weak(
+                               cur, actual, std::memory_order_relaxed)) {
+    }
+    wrap->fn(wrap->data);
+}
+
+void reset_probe() {
+    g_max_observed_team.store(0, std::memory_order_release);
+    g_parallel_calls.store(0, std::memory_order_release);
+    g_recording.store(true, std::memory_order_release);
+}
+
+int finish_probe() {
+    g_recording.store(false, std::memory_order_release);
+    return g_max_observed_team.load(std::memory_order_acquire);
+}
+
+bool require(bool cond, const char* msg, int observed = -1, int expected = -1) {
+    if (!cond) {
+        if (observed >= 0 || expected >= 0) {
+            std::fprintf(stderr, "FAIL: %s (observed=%d, expected=%d)\n", msg, observed, expected);
+        } else {
+            std::fprintf(stderr, "FAIL: %s\n", msg);
+        }
+        return false;
+    }
+    return true;
+}
+
+OpenLBMHandle* make_handle(int T, int L, int num_threads) {
+    OpenLBMConfigV2 cfg{};
+    if (openlbm_default_config_v2(&cfg, sizeof(cfg), T, L) != 0) {
+        return nullptr;
+    }
+    cfg.num_threads = num_threads;
+    OpenLBMHandle* h = openlbm_create_v2(&cfg);
+    if (!h) {
+        return nullptr;
+    }
+    const int nlat = openlbm_get_nlat(h);
+    const int nlon = openlbm_get_nlon(h);
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * static_cast<std::size_t>(nlon);
+    const std::size_t n3d = static_cast<std::size_t>(L) * n2d;
+    std::vector<double> u(n3d, 10.0);
+    std::vector<double> v(n3d, 0.0);
+    std::vector<double> T_grid(n3d, 250.0);
+    std::vector<double> ps(n2d, 101325.0);
+    if (openlbm_set_basic_state_grid(h, u.data(), v.data(), T_grid.data(), ps.data()) != 0) {
+        openlbm_destroy(h);
+        return nullptr;
+    }
+    return h;
+}
+
+}  // namespace
+
+extern "C" void GOMP_parallel(void (*fn)(void*), void* data, unsigned num_threads,
+                              unsigned int flags) {
+    GompParallelFn real_fn = resolve_real_gomp_parallel();
+    if (!real_fn) {
+        std::abort();
+    }
+    if (g_recording.load(std::memory_order_acquire)) {
+        g_parallel_calls.fetch_add(1, std::memory_order_relaxed);
+        TeamTrampolineArg wrap{fn, data};
+        real_fn(team_trampoline, &wrap, num_threads, flags);
+    } else {
+        real_fn(fn, data, num_threads, flags);
+    }
+}
+
+int main() {
+#ifndef _OPENMP
+    return 77;
+#else
+    if (!resolve_real_gomp_parallel()) {
+        return 77;
+    }
+
+    // T=21, L=6 => nmodes=253, state_size=(3*6+1)*253 = 4807 >= 4096 (exercises IMEX vector stages).
+    constexpr int T = 21;
+    constexpr int L = 6;
+    constexpr int caller_threads = 3;
+
+    omp_set_dynamic(0);
+    omp_set_num_threads(caller_threads);
+    OpenLBMHandle* h_cap = make_handle(7, 4, 999999);
+    if (!h_cap) {
+        std::fprintf(stderr, "FAIL: could not create h_cap\n");
+        return 1;
+    }
+    const int cap = openlbm_get_num_threads(h_cap);
+    openlbm_destroy(h_cap);
+    const int thread_limit = omp_get_thread_limit();
+    const int effective_cap = (thread_limit > 0) ? std::min(cap, thread_limit) : cap;
+    if (effective_cap < 2) {
+        return 77;
+    }
+
+    const int expected_h2 = std::min(2, effective_cap);
+    const int expected_auto = std::min(caller_threads, effective_cap);
+
+    OpenLBMHandle* h1 = make_handle(T, L, 1);
+    OpenLBMHandle* h2 = make_handle(T, L, 2);
+    OpenLBMHandle* h0 = make_handle(T, L, 0);
+    if (!h1 || !h2 || !h0) {
+        std::fprintf(stderr, "FAIL: could not create test handles\n");
+        openlbm_destroy(h1);
+        openlbm_destroy(h2);
+        openlbm_destroy(h0);
+        return 1;
+    }
+
+    const std::size_t N = static_cast<std::size_t>(openlbm_get_state_size(h1));
+    bool ok = true;
+    ok &= require(N >= 4096, "state_size >= 4096 to exercise IMEX parallel vector stages",
+                  static_cast<int>(N), 4096);
+    ok &= require(omp_get_max_threads() == caller_threads, "caller omp_get_max_threads() == 3",
+                  omp_get_max_threads(), caller_threads);
+
+    std::vector<double> x0(N, 0.0);
+    std::vector<double> f(N, 0.0);
+    std::vector<double> out(N, 0.0);
+    for (std::size_t i = 0; i < N; ++i) {
+        x0[i] = 1e-6 * static_cast<double>((static_cast<int>(i % 17) - 8));
+        f[i] = 1e-9 * static_cast<double>((static_cast<int>(i % 13) - 6));
+    }
+
+    auto check_handle = [&](OpenLBMHandle* h, const char* label, int expected_max,
+                            bool require_parallel) {
+        int max_team = 0;
+
+        reset_probe();
+        ok &= require(openlbm_apply_operator(h, x0.data(), out.data()) == 0, label);
+        max_team = finish_probe();
+        ok &= require(max_team <= expected_max, "apply_operator team <= budget", max_team,
+                      expected_max);
+        if (require_parallel) {
+            ok &= require(max_team == expected_max, "apply_operator team == budget", max_team,
+                          expected_max);
+        }
+
+        // IMEX with x0 + f and nsteps=2 covers initial L0 scale, step 0 + step>0 predictor, and corrector.
+        OpenLBMSolveInfo info{};
+        reset_probe();
+        ok &= require(openlbm_integrate_spec(h, x0.data(), f.data(), 600.0, 2,
+                                             OPENLBM_SCHEME_SEMI_IMPLICIT, out.data(), &info) == 0,
+                      label);
+        max_team = finish_probe();
+        ok &= require(max_team <= expected_max, "IMEX(x0, f) team <= budget", max_team,
+                      expected_max);
+        if (require_parallel) {
+            ok &= require(max_team == expected_max, "IMEX(x0, f) team == budget", max_team,
+                          expected_max);
+        }
+
+        // IMEX with x0=nullptr, f=nullptr and nsteps=2 covers the unforced IMEX vector branches.
+        reset_probe();
+        ok &= require(openlbm_integrate_spec(h, nullptr, nullptr, 600.0, 2,
+                                             OPENLBM_SCHEME_SEMI_IMPLICIT, out.data(), &info) == 0,
+                      label);
+        max_team = finish_probe();
+        ok &= require(max_team <= expected_max, "IMEX(unforced) team <= budget", max_team,
+                      expected_max);
+        if (require_parallel) {
+            ok &= require(max_team == expected_max, "IMEX(unforced) team == budget", max_team,
+                          expected_max);
+        }
+
+        // Steady GMRES solve (short max_iter=3) exercises preconditioner, orthogonalizer, scaling, and operator.
+        reset_probe();
+        ok &= require(openlbm_solve_steady_spec(h, f.data(), out.data(), 1e-12, 3, 3,
+                                                OPENLBM_SOLVER_GMRES, &info) == 0,
+                      label);
+        max_team = finish_probe();
+        ok &= require(max_team <= expected_max, "solve_steady(GMRES) team <= budget", max_team,
+                      expected_max);
+        if (require_parallel) {
+            ok &= require(max_team == expected_max, "solve_steady(GMRES) team == budget", max_team,
+                          expected_max);
+        }
+    };
+
+    check_handle(h1, "h1(num_threads=1)", 1, false);
+    check_handle(h2, "h2(num_threads=2)", expected_h2, expected_h2 >= 2);
+    check_handle(h0, "h0(num_threads=0/auto)", expected_auto, expected_auto >= 2);
+
+    openlbm_destroy(h0);
+    openlbm_destroy(h2);
+    openlbm_destroy(h1);
+    return ok ? 0 : 1;
+#endif
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        "-rdynamic",
+        f"-I{include_dir}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        "-ldl",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
+
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
+    if run.returncode == 77:
+        pytest.skip("GOMP_parallel interposition or >=2 OpenMP threads unavailable")
+    assert run.returncode == 0, (
+        f"OpenMP worker-team size harness failed (rc={run.returncode})\n"
         f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
     )

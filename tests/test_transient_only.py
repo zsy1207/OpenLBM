@@ -32,7 +32,7 @@ def test_transient_only_exact_operator_integration_and_rebind(
     mode: str, vertical_scheme: VerticalScheme
 ) -> None:
     with (
-        DryLBM(truncation=7, nlev=5, num_threads=1, vertical_scheme=vertical_scheme) as eager,
+        DryLBM(truncation=7, nlev=5, num_threads=1, vertical_scheme=vertical_scheme) as regular,
         DryLBM(
             truncation=7,
             nlev=5,
@@ -41,45 +41,57 @@ def test_transient_only_exact_operator_integration_and_rebind(
             transient_only=True,
         ) as transient,
     ):
-        assert not eager.transient_only
+        assert not regular.transient_only
         assert transient.transient_only
-        assert transient.memory_bytes < eager.memory_bytes
+        # Both ordinary and transient models now bind cold (including non-resting states).
+        assert transient.memory_bytes == regular.memory_bytes
         if mode != "rest":
             generator = make_zonal_basic_state if mode == "zonal" else make_3d_basic_state
-            bs = generator(eager.lat, eager.lon, eager.sigma, u_jet_ms=15.0)
-            for model in (eager, transient):
+            bs = generator(regular.lat, regular.lon, regular.sigma, u_jet_ms=15.0)
+            for model in (regular, transient):
                 model.set_basic_state(**bs, warn_subtruncation=False)
-        for key, arr in eager.get_basic_state().items():
+        for key, arr in regular.get_basic_state().items():
             np.testing.assert_array_equal(transient.get_basic_state()[key], arr)
-        assert transient.memory_bytes < eager.memory_bytes
-        forcing = make_gill_heating(eager.lat, eager.lon, eager.sigma)
-        f = eager.state_grid_to_spec(T=forcing)
+        assert transient.memory_bytes == regular.memory_bytes
+        forcing = make_gill_heating(regular.lat, regular.lon, regular.sigma)
+        f = regular.state_grid_to_spec(T=forcing)
         np.testing.assert_array_equal(transient.state_grid_to_spec(T=forcing), f)
         x0 = f * 3600.0
-        np.testing.assert_array_equal(transient.apply_operator(x0), eager.apply_operator(x0))
+        np.testing.assert_array_equal(transient.apply_operator(x0), regular.apply_operator(x0))
         for scheme in (TimeScheme.RK4, TimeScheme.SEMI_IMPLICIT):
             for nsteps in (0, 4):
-                args = {"x0_spec": x0, "f_spec": f, "dt": 60.0, "nsteps": nsteps, "scheme": scheme}
-                expected, expected_info = eager.integrate_spec(**args)
+                args = dict(x0_spec=x0, f_spec=f, dt=60.0, nsteps=nsteps, scheme=scheme)
+                expected, expected_info = regular.integrate_spec(**args)
                 actual, actual_info = transient.integrate_spec(**args)
                 np.testing.assert_array_equal(actual, expected)
                 assert _without_clock(actual_info) == _without_clock(expected_info)
-        # The warmed apply and same-dt integration must not materialize steady tables.
+        # Warmed physical apply/integration must not materialize steady tables.
         warmed_bytes = transient.memory_bytes
+        assert regular.memory_bytes == warmed_bytes
         for _ in range(3):
             transient.apply_operator(x0)
             transient.integrate_spec(x0_spec=x0, f_spec=f, dt=60.0, nsteps=4)
         assert transient.memory_bytes == warmed_bytes
-        # Existing state modifiers preserve the handle's chosen policy.
+        # Nonzero forcing ensures the ordinary model genuinely uses the preconditioner.
+        # The first actual steady solve, rather than cold construction, grows its footprint.
+        regular.solve_steady_spec(f, max_iter=1, restart=1)
+        assert regular.memory_bytes > warmed_bytes
+        assert transient.memory_bytes == warmed_bytes
+        for solver in SolverType:
+            with pytest.raises(RuntimeError, match="transient-only"):
+                transient.solve_steady_spec(np.zeros_like(f), solver=solver)
+            with pytest.raises(RuntimeError, match="transient-only"):
+                transient.solve_steady(forcing_T=forcing, solver=solver)
+        # The shared rebind clears ordinary caches and preserves the chosen policy.
         if mode != "rest":
-            eager.truncate_basic_state()
+            regular.truncate_basic_state()
             transient.truncate_basic_state()
-            assert transient.memory_bytes < eager.memory_bytes
-            np.testing.assert_array_equal(transient.apply_operator(x0), eager.apply_operator(x0))
+            assert transient.memory_bytes == regular.memory_bytes
+            np.testing.assert_array_equal(transient.apply_operator(x0), regular.apply_operator(x0))
         transient.set_basic_state_rest()
-        eager.set_basic_state_rest()
-        assert transient.memory_bytes < eager.memory_bytes
-        np.testing.assert_array_equal(transient.apply_operator(x0), eager.apply_operator(x0))
+        regular.set_basic_state_rest()
+        assert transient.memory_bytes == regular.memory_bytes
+        np.testing.assert_array_equal(transient.apply_operator(x0), regular.apply_operator(x0))
         with pytest.raises(RuntimeError, match="transient-only"):
             transient.solve_steady_spec(f)
         with pytest.raises(RuntimeError, match="transient-only"):
@@ -97,61 +109,86 @@ def test_transient_only_c_steady_outputs_unchanged_and_budget_does_not_build() -
         model._check(model._core.set_precond_max_bytes(model._handle, 0))
         assert model._core.get_precond_max_bytes(model._handle) == 1 << 30
         assert model.memory_bytes == before
-        # Check all ABI generations directly; rejected calls cannot touch output state or info.
+        # Exercise each current solver and every C ABI generation with zero and
+        # nonzero forcing, with real caller-owned state, field, and diagnostic outputs.
         fp = ctypes.POINTER(ctypes.c_double)
-        f = np.zeros(model.state_size)
-        x = np.full(model.state_size, 7.0)
-        for solver in (SolverType.GMRES, SolverType.BICGSTAB):
-            info = OpenLBMSolveInfo(iterations=12345)
-            info_ex = OpenLBMSolveInfoEx(
-                struct_size=ctypes.sizeof(OpenLBMSolveInfoEx), iterations=12345
-            )
-            expected = bytes(info)
-            expected_ex = bytes(info_ex)
-            args = (
-                model._handle,
-                f.ctypes.data_as(fp),
-                x.ctypes.data_as(fp),
-                1e-8,
-                10,
-                10,
-                int(solver),
-            )
-            assert model._lib.openlbm_solve_steady_spec(*args, ctypes.byref(info)) != 0
-            assert model._lib.openlbm_solve_steady_spec_ex(*args, ctypes.byref(info_ex)) != 0
-            assert (
-                model._lib.openlbm_solve_steady_spec_with_norm(
-                    *args, int(ResidualNorm.ENERGY_SCALED), ctypes.byref(info_ex)
+        n3d = (model.nlev, model.nlat, model.nlon)
+        n2d = (model.nlat, model.nlon)
+        forcing = make_gill_heating(model.lat, model.lon, model.sigma)
+        for solver in SolverType:
+            for nonzero in (False, True):
+                f_grid = forcing.copy() if nonzero else np.zeros(n3d)
+                f = model.state_grid_to_spec(T=f_grid)
+                x = np.full(model.state_size, 7.0)
+                info = OpenLBMSolveInfo(iterations=12345)
+                info_ex = OpenLBMSolveInfoEx(
+                    struct_size=ctypes.sizeof(OpenLBMSolveInfoEx), iterations=12345
                 )
-                != 0
-            )
-            assert b"transient-only" in model._lib.openlbm_last_error(model._handle)
-            assert bytes(info) == expected
-            assert bytes(info_ex) == expected_ex
-            np.testing.assert_array_equal(x, 7.0)
-            # All grid outputs may be omitted, but the same error precedes packing.
-            grid_args = (model._handle, None, None, None, None, 0, 1e-8, 10, 10, int(solver))
-            outs = (None,) * 6
-            diag = OpenLBMResidualDiagnostics(abs_unscaled=456.0)
-            assert model._lib.openlbm_solve_steady_grid(*grid_args, *outs, ctypes.byref(info)) != 0
-            assert (
-                model._lib.openlbm_solve_steady_grid_ex(*grid_args, *outs, ctypes.byref(info_ex))
-                != 0
-            )
-            assert (
-                model._lib.openlbm_solve_steady_grid_with_norm(
-                    *grid_args,
-                    int(ResidualNorm.ENERGY_SCALED),
-                    *outs,
-                    ctypes.byref(info_ex),
-                    ctypes.byref(diag),
+                expected = bytes(info)
+                expected_ex = bytes(info_ex)
+                args = (
+                    model._handle,
+                    f.ctypes.data_as(fp),
+                    x.ctypes.data_as(fp),
+                    1e-8,
+                    10,
+                    10,
+                    int(solver),
                 )
-                != 0
-            )
-            assert b"transient-only" in model._lib.openlbm_last_error(model._handle)
-            assert bytes(info) == expected
-            assert bytes(info_ex) == expected_ex
-            assert diag.abs_unscaled == 456.0
+                assert model._lib.openlbm_solve_steady_spec(*args, ctypes.byref(info)) != 0
+                assert model._lib.openlbm_solve_steady_spec_ex(*args, ctypes.byref(info_ex)) != 0
+                assert (
+                    model._lib.openlbm_solve_steady_spec_with_norm(
+                        *args, int(ResidualNorm.ENERGY_SCALED), ctypes.byref(info_ex)
+                    )
+                    != 0
+                )
+                assert b"transient-only" in model._lib.openlbm_last_error(model._handle)
+                assert bytes(info) == expected
+                assert bytes(info_ex) == expected_ex
+                np.testing.assert_array_equal(x, 7.0)
+                grid_args = (
+                    model._handle,
+                    None,
+                    None,
+                    f_grid.ctypes.data_as(fp),
+                    None,
+                    0,
+                    1e-8,
+                    10,
+                    10,
+                    int(solver),
+                )
+                fields = [np.full(n3d, 7.0) for _ in range(5)] + [np.full(n2d, 7.0)]
+                outs = tuple(field.ctypes.data_as(fp) for field in fields)
+                diag = OpenLBMResidualDiagnostics(abs_unscaled=456.0)
+                expected_diag = bytes(diag)
+                assert (
+                    model._lib.openlbm_solve_steady_grid(*grid_args, *outs, ctypes.byref(info)) != 0
+                )
+                assert (
+                    model._lib.openlbm_solve_steady_grid_ex(
+                        *grid_args, *outs, ctypes.byref(info_ex)
+                    )
+                    != 0
+                )
+                assert (
+                    model._lib.openlbm_solve_steady_grid_with_norm(
+                        *grid_args,
+                        int(ResidualNorm.ENERGY_SCALED),
+                        *outs,
+                        ctypes.byref(info_ex),
+                        ctypes.byref(diag),
+                    )
+                    != 0
+                )
+                assert b"transient-only" in model._lib.openlbm_last_error(model._handle)
+                assert bytes(info) == expected
+                assert bytes(info_ex) == expected_ex
+                assert bytes(diag) == expected_diag
+                for field in fields:
+                    np.testing.assert_array_equal(field, 7.0)
+                assert model.memory_bytes == before
 
 
 def test_transient_only_concurrent_apply_and_mixed_dt_integrations() -> None:
@@ -186,6 +223,81 @@ def test_transient_only_requires_native_symbol(monkeypatch: pytest.MonkeyPatch) 
         DryLBM(truncation=3, nlev=2, transient_only=True)
     with DryLBM(truncation=3, nlev=2) as regular:
         assert not regular.transient_only
+
+
+@pytest.mark.parametrize("fmt", ["xarray", "netcdf", "grib"])
+def test_transient_only_reload_requires_explicit_runtime_option(tmp_path: Path, fmt: str) -> None:
+    from openlbm import HdiffMomentumMode
+
+    if fmt == "xarray":
+        pytest.importorskip("xarray")
+    elif fmt == "netcdf":
+        pytest.importorskip("netCDF4")
+    else:
+        pytest.importorskip("eccodes")
+
+    with DryLBM(
+        truncation=7,
+        nlev=3,
+        num_threads=1,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        transient_only=True,
+    ) as source:
+        if fmt == "xarray":
+            saved = source.to_xarray()
+            assert "transient_only" not in saved.attrs
+            constructor = DryLBM.from_xarray
+        elif fmt == "netcdf":
+            saved = source.to_netcdf(tmp_path / "state.nc")
+            import netCDF4
+
+            with netCDF4.Dataset(saved) as ds:
+                assert "transient_only" not in ds.ncattrs()
+            constructor = DryLBM.from_netcdf
+        else:
+            saved = source.to_grib(tmp_path / "state.grib2")
+            constructor = DryLBM.from_grib
+        kwargs = dict(
+            truncation=source.truncation,
+            num_threads=1,
+            vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+            hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        )
+        with (
+            constructor(saved, **kwargs) as ordinary,
+            constructor(saved, **kwargs, transient_only=True) as opt_in,
+        ):
+            assert not ordinary.transient_only
+            assert opt_in.transient_only
+            for key, field in ordinary.get_basic_state().items():
+                np.testing.assert_array_equal(opt_in.get_basic_state()[key], field)
+            f = np.zeros(ordinary.state_size)
+            f[ordinary.nlev * ordinary.nmodes * 2 + 1] = 1e-5
+            x = ordinary.apply_operator(f)
+            np.testing.assert_array_equal(opt_in.apply_operator(f), x)
+            with pytest.raises(RuntimeError, match="transient-only"):
+                opt_in.solve_steady_spec(f)
+            _, _ = ordinary.solve_steady_spec(f, max_iter=1)
+
+
+def test_transient_only_flag_is_strict_and_io_preflights_native(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for invalid in (1, "true", None):
+        with pytest.raises(TypeError, match="transient_only must be a boolean"):
+            DryLBM(truncation=3, nlev=2, transient_only=invalid)
+    with DryLBM(truncation=3, nlev=2, transient_only=np.bool_(True)) as model:
+        assert model.transient_only
+    # Before opening a file or materializing data, explicitly requested policy must
+    # be verified against the native library, unlike the ordinary metadata-first path.
+    monkeypatch.setattr(get_lib(), "has_create_v2_transient", False)
+    with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
+        DryLBM.from_netcdf(tmp_path / "not-opened.nc", transient_only=True)
+    with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
+        DryLBM.from_grib(tmp_path / "not-opened.grib2", transient_only=True)
+    with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
+        DryLBM.from_xarray(None, transient_only=True)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ELF C++ allocation interposition")

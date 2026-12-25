@@ -31,8 +31,21 @@ constexpr std::size_t split_size(int rows, int cols) noexcept {
     return 2 * static_cast<std::size_t>(split_ld(rows)) * static_cast<std::size_t>(cols);
 }
 
-// y += A(:, 0:NC) * x for NC consecutive columns; a points at the first row to update.
-template <int NC, typename R>
+} // namespace openlbm::detail
+
+#ifdef OPENLBM_KERNEL_NAMESPACE
+namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE {
+using openlbm::detail::kSplitBlock;
+using openlbm::detail::kSplitPad;
+using openlbm::detail::kSplitRowTile;
+using openlbm::detail::split_ld;
+using openlbm::detail::split_size;
+#else
+namespace openlbm::detail {
+#endif
+
+// y (+)= A(:, 0:NC) * x for NC consecutive columns; a points at the first row to update.
+template <int NC, bool Accumulate = true, typename R>
 inline void split_axpy_columns(int len, const R* OPENLBM_RESTRICT a, std::size_t ld, const R* xr,
                                const R* xi, R* OPENLBM_RESTRICT yr,
                                R* OPENLBM_RESTRICT yi) noexcept {
@@ -45,8 +58,15 @@ inline void split_axpy_columns(int len, const R* OPENLBM_RESTRICT a, std::size_t
 #pragma omp simd
 #endif
         for (int t = 0; t < len; ++t) {
-            yr[t] += r0[t] * xr0 - i0[t] * xi0;
-            yi[t] += r0[t] * xi0 + i0[t] * xr0;
+            const R dr = r0[t] * xr0 - i0[t] * xi0;
+            const R di = r0[t] * xi0 + i0[t] * xr0;
+            if constexpr (Accumulate) {
+                yr[t] += dr;
+                yi[t] += di;
+            } else {
+                yr[t] = dr;
+                yi[t] = di;
+            }
         }
     } else {
         const R* OPENLBM_RESTRICT r1 = a + 2 * ld;
@@ -60,10 +80,17 @@ inline void split_axpy_columns(int len, const R* OPENLBM_RESTRICT a, std::size_t
 #pragma omp simd
 #endif
         for (int t = 0; t < len; ++t) {
-            yr[t] += r0[t] * xr0 - i0[t] * xi0 + r1[t] * xr1 - i1[t] * xi1 + r2[t] * xr2 -
-                     i2[t] * xi2 + r3[t] * xr3 - i3[t] * xi3;
-            yi[t] += r0[t] * xi0 + i0[t] * xr0 + r1[t] * xi1 + i1[t] * xr1 + r2[t] * xi2 +
-                     i2[t] * xr2 + r3[t] * xi3 + i3[t] * xr3;
+            const R dr = r0[t] * xr0 - i0[t] * xi0 + r1[t] * xr1 - i1[t] * xi1 + r2[t] * xr2 -
+                         i2[t] * xi2 + r3[t] * xr3 - i3[t] * xi3;
+            const R di = r0[t] * xi0 + i0[t] * xr0 + r1[t] * xi1 + i1[t] * xr1 + r2[t] * xi2 +
+                         i2[t] * xr2 + r3[t] * xi3 + i3[t] * xr3;
+            if constexpr (Accumulate) {
+                yr[t] += dr;
+                yi[t] += di;
+            } else {
+                yr[t] = dr;
+                yi[t] = di;
+            }
         }
     }
 }
@@ -82,6 +109,41 @@ inline void split_gemv(int rows, int cols, const R* a, std::size_t ld, const R* 
         const R cr = sign * xr[j];
         const R ci = sign * xi[j];
         split_axpy_columns<1>(rows, a + 2 * static_cast<std::size_t>(j) * ld, ld, &cr, &ci, yr, yi);
+    }
+}
+
+// y = sign * A * x (overwrites y without requiring caller zero-fill; x and y must not alias).
+template <typename R>
+inline void split_gemv_assign(int rows, int cols, const R* a, std::size_t ld, const R* xr,
+                              const R* xi, R* yr, R* yi, R sign = R(1)) noexcept {
+    if (cols <= 0) {
+        std::fill_n(yr, rows, R(0));
+        std::fill_n(yi, rows, R(0));
+        return;
+    }
+    int j = 0;
+    if (cols >= 4) {
+        const R cr[4] = {sign * xr[0], sign * xr[1], sign * xr[2], sign * xr[3]};
+        const R ci[4] = {sign * xi[0], sign * xi[1], sign * xi[2], sign * xi[3]};
+        split_axpy_columns<4, false>(rows, a, ld, cr, ci, yr, yi);
+        j = 4;
+    } else {
+        const R cr = sign * xr[0];
+        const R ci = sign * xi[0];
+        split_axpy_columns<1, false>(rows, a, ld, &cr, &ci, yr, yi);
+        j = 1;
+    }
+    for (; j + 4 <= cols; j += 4) {
+        const R cr[4] = {sign * xr[j], sign * xr[j + 1], sign * xr[j + 2], sign * xr[j + 3]};
+        const R ci[4] = {sign * xi[j], sign * xi[j + 1], sign * xi[j + 2], sign * xi[j + 3]};
+        split_axpy_columns<4, true>(rows, a + 2 * static_cast<std::size_t>(j) * ld, ld, cr, ci, yr,
+                                    yi);
+    }
+    for (; j < cols; ++j) {
+        const R cr = sign * xr[j];
+        const R ci = sign * xi[j];
+        split_axpy_columns<1, true>(rows, a + 2 * static_cast<std::size_t>(j) * ld, ld, &cr, &ci,
+                                    yr, yi);
     }
 }
 
@@ -286,6 +348,10 @@ void split_lu_inverse(int n, const R* a, std::size_t ld, const int* perm, R* inv
     }
 }
 
+#ifdef OPENLBM_KERNEL_NAMESPACE
+} // namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE
+#else
 } // namespace openlbm::detail
+#endif
 
 #endif // OPENLBM_SPLIT_COMPLEX_DENSE_HPP

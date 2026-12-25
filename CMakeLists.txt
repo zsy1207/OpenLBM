@@ -57,16 +57,90 @@ option(
     ON
 )
 
+option(
+    OPENLBM_WERROR
+    "Treat C/C++ compiler warnings as errors (-Werror on GCC/Clang, /WX on MSVC). Intended for strict CI and developer builds; leave OFF for downstream/sdist builds."
+    OFF
+)
+
 find_package(OpenMP REQUIRED)
 
-set(_openlbm_sources
+set(_openlbm_baseline_sources
+    cpp/src/cpu_dispatch.cpp
     cpp/src/grid.cpp
     cpp/src/spectral.cpp
+    cpp/src/spectral_kernels.cpp
     cpp/src/operator.cpp
+    cpp/src/operator_kernels.cpp
     cpp/src/zonal_preconditioner.cpp
+    cpp/src/zonal_preconditioner_kernels.cpp
     cpp/src/solver.cpp
+    cpp/src/solver_kernels.cpp
     cpp/src/c_api.cpp
 )
+set(_openlbm_sources ${_openlbm_baseline_sources})
+
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles(
+    "
+    #if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__aarch64__) && !defined(_M_ARM64)
+    int main() { return 0; }
+    #else
+    #error Target architecture is not native x86-64
+    #endif
+    "
+    _openlbm_target_is_x86_64
+)
+check_cxx_source_compiles(
+    "
+    #if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+    int main() { return 0; }
+    #else
+    #error Target architecture is not ARM64
+    #endif
+    "
+    _openlbm_target_is_arm64
+)
+
+set(_openlbm_is_x86_64 FALSE)
+if(_openlbm_target_is_x86_64 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(_openlbm_is_x86_64 TRUE)
+endif()
+if(APPLE AND CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+    set(_openlbm_is_x86_64 FALSE)
+endif()
+
+set(_openlbm_enable_avx2_dispatch FALSE)
+if(_openlbm_is_x86_64 AND NOT OPENLBM_NATIVE_ARCH)
+    if(MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(_openlbm_enable_avx2_dispatch TRUE)
+    endif()
+endif()
+
+if(_openlbm_enable_avx2_dispatch)
+    set(_openlbm_avx2_sources
+        cpp/src/spectral_kernels_avx2.cpp
+        cpp/src/zonal_preconditioner_kernels_avx2.cpp
+        cpp/src/operator_kernels_avx2.cpp
+        cpp/src/solver_kernels_avx2.cpp
+    )
+    list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
+    if(MSVC)
+        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2;/GL-"
+        )
+    else()
+        # Explicitly prevent baseline TUs from inheriting elevated SIMD flags
+        # (e.g., via environment CXXFLAGS) while restricting AVX2+FMA strictly
+        # to the runtime-dispatched *_avx2.cpp translation units.
+        set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
+            COMPILE_OPTIONS "-mno-sse3;-mno-avx;-mno-avx2;-mno-fma"
+        )
+        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
+            COMPILE_OPTIONS "-mavx2;-mfma;-fno-lto"
+        )
+    endif()
+endif()
 
 set(_openlbm_version_header "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbm_version.hpp")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -86,6 +160,8 @@ function(_openlbm_configure_library target_name)
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
         POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
     )
 
     target_include_directories(${target_name}
@@ -97,15 +173,20 @@ function(_openlbm_configure_library target_name)
 
     target_compile_definitions(${target_name}
         PRIVATE
-            $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
             $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
     )
+    if(_openlbm_enable_avx2_dispatch)
+        target_compile_definitions(${target_name} PRIVATE OPENLBM_ENABLE_AVX2_DISPATCH=1)
+    endif()
 
     if(MSVC)
         target_compile_options(${target_name} PRIVATE
             /W4
             /fp:precise
         )
+        if(OPENLBM_WERROR)
+            target_compile_options(${target_name} PRIVATE /WX)
+        endif()
         if(OPENLBM_NATIVE_ARCH)
             message(STATUS "OPENLBM_NATIVE_ARCH is ignored for MSVC; pass explicit /arch:* flags via CMAKE_CXX_FLAGS if desired.")
         endif()
@@ -119,13 +200,20 @@ function(_openlbm_configure_library target_name)
             -fno-trapping-math
             $<$<CXX_COMPILER_ID:GNU>:-fcx-limited-range>
         )
+        if(OPENLBM_WERROR)
+            target_compile_options(${target_name} PRIVATE -Werror)
+        endif()
         if(OPENLBM_NATIVE_ARCH)
-            string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_processor)
-            if(_openlbm_processor MATCHES "^(aarch64|arm64)")
+            if(_openlbm_target_is_arm64)
                 target_compile_options(${target_name} PRIVATE -mcpu=native)
             else()
                 target_compile_options(${target_name} PRIVATE -march=native)
             endif()
+        elseif(_openlbm_is_x86_64)
+            # Explicitly anchor portable x86-64 builds to baseline x86-64 (SSE2)
+            # so toolchains defaulting to x86-64-v3 (e.g., Ubuntu amd64v3) or
+            # inherited -march flags never emit elevated SIMD outside *_avx2.cpp.
+            target_compile_options(${target_name} PRIVATE -march=x86-64 -mtune=generic)
         endif()
     endif()
 endfunction()
@@ -142,6 +230,24 @@ target_link_libraries(openlbm
     PRIVATE
         OpenMP::OpenMP_CXX
 )
+if(_openlbm_enable_avx2_dispatch AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Place AVX2+FMA translation unit code in a dedicated executable ELF section
+    # (.text.openlbm.avx2) so stripped Linux wheels retain exact ISA isolation
+    # boundaries across all executable bytes without relying on .symtab.
+    set(_openlbm_avx2_ldscript "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbm_avx2_section.ld")
+    set(_openlbm_avx2_ldscript_content
+        "SECTIONS {\n  .text.openlbm.avx2 : {\n    *_avx2*.o(.text .text.*)\n  }\n}\nINSERT AFTER .text;\n"
+    )
+    set(_openlbm_existing_avx2_ldscript "")
+    if(EXISTS "${_openlbm_avx2_ldscript}")
+        file(READ "${_openlbm_avx2_ldscript}" _openlbm_existing_avx2_ldscript)
+    endif()
+    if(NOT "${_openlbm_existing_avx2_ldscript}" STREQUAL "${_openlbm_avx2_ldscript_content}")
+        file(WRITE "${_openlbm_avx2_ldscript}" "${_openlbm_avx2_ldscript_content}")
+    endif()
+    target_link_options(openlbm PRIVATE "LINKER:-T,${_openlbm_avx2_ldscript}")
+    set_property(TARGET openlbm APPEND PROPERTY LINK_DEPENDS "${_openlbm_avx2_ldscript}")
+endif()
 
 # Python wheels ship the C ABI only on MSVC Windows. Static CRT ownership is
 # private to this DLL; standalone shared/static C++ targets keep their usual
@@ -282,6 +388,9 @@ else()
             )
             if(MSVC)
                 target_compile_options(${test_name} PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(${test_name} PRIVATE /WX)
+                endif()
             elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                 target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
             endif()
@@ -315,6 +424,9 @@ else()
             )
             if(MSVC)
                 target_compile_options(${test_name} PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(${test_name} PRIVATE /WX)
+                endif()
             elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID MATCHES "Clang")
                 target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
             endif()
@@ -359,6 +471,31 @@ else()
             target_link_libraries(cpp_imex_schur_test PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
         endif()
         _openlbm_add_cpp_test(
+            cpp_lazy_resting_btd_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_lazy_resting_btd_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_lazy_resting_btd_test)
+            find_package(Threads REQUIRED)
+            target_link_libraries(cpp_lazy_resting_btd_test PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
+        endif()
+        _openlbm_add_cpp_test(
+            cpp_precond_m0_fp_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_precond_m0_fp_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_precond_m0_fp_test)
+            target_link_libraries(cpp_precond_m0_fp_test PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        _openlbm_add_cpp_test(
+            cpp_spectral_batch_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_spectral_batch_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_spectral_batch_test)
+            target_link_libraries(cpp_spectral_batch_test PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        _openlbm_add_cpp_test(
             cpp_c_api_abi_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
             openlbm
@@ -368,6 +505,15 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_basic_state_compat_test.cpp"
             openlbm
         )
+        _openlbm_add_cpp_test(
+            cpp_simd_dispatch_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_simd_dispatch_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_simd_dispatch_test)
+            add_test(NAME cpp_simd_dispatch_test_sse2 COMMAND cpp_simd_dispatch_test)
+            set_tests_properties(cpp_simd_dispatch_test_sse2 PROPERTIES ENVIRONMENT "OPENLBM_SIMD=sse2")
+        endif()
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
                 cpp_api_compat_test_static
@@ -389,6 +535,14 @@ else()
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_c_api_abi_test.cpp"
                 openlbm_static
             )
+            _openlbm_add_cpp_test(
+                cpp_simd_dispatch_test_static
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_simd_dispatch_test.cpp"
+                openlbm_static
+            )
+            if(TARGET cpp_simd_dispatch_test_static)
+                target_include_directories(cpp_simd_dispatch_test_static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+            endif()
         endif()
         _openlbm_add_c_test(
             c_abi_v01_compat_test
@@ -404,7 +558,10 @@ else()
 
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
             add_executable(cpp_slab_basis_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_slab_basis_test.cpp")
-            target_include_directories(cpp_slab_basis_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+            target_include_directories(cpp_slab_basis_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src"
+            )
             target_compile_features(cpp_slab_basis_test PRIVATE cxx_std_20)
             set_target_properties(cpp_slab_basis_test PROPERTIES
                 CXX_STANDARD 20
@@ -413,10 +570,30 @@ else()
             )
             if(MSVC)
                 target_compile_options(cpp_slab_basis_test PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(cpp_slab_basis_test PRIVATE /WX)
+                endif()
             elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                 target_compile_options(cpp_slab_basis_test PRIVATE -Wall -Wextra -Werror)
             endif()
             add_test(NAME cpp_slab_basis_test COMMAND cpp_slab_basis_test)
+        endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_harmonic_ritz_test.cpp")
+            add_executable(cpp_harmonic_ritz_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_harmonic_ritz_test.cpp")
+            target_include_directories(cpp_harmonic_ritz_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+            target_compile_features(cpp_harmonic_ritz_test PRIVATE cxx_std_20)
+            set_target_properties(cpp_harmonic_ritz_test PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+            )
+            if(MSVC)
+                target_compile_options(cpp_harmonic_ritz_test PRIVATE /W4)
+            elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(cpp_harmonic_ritz_test PRIVATE -Wall -Wextra -Werror)
+            endif()
+            add_test(NAME cpp_harmonic_ritz_test COMMAND cpp_harmonic_ritz_test)
         endif()
 
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_split_dense_test.cpp")
@@ -431,6 +608,14 @@ else()
                 CXX_STANDARD_REQUIRED ON
                 CXX_EXTENSIONS OFF
             )
+            if(MSVC)
+                target_compile_options(cpp_split_dense_test PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(cpp_split_dense_test PRIVATE /WX)
+                endif()
+            elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(cpp_split_dense_test PRIVATE -Wall -Wextra -Werror)
+            endif()
             add_test(NAME cpp_split_dense_test COMMAND cpp_split_dense_test)
         endif()
     endif()

@@ -34,6 +34,8 @@ class SolverType(IntEnum):
 
     GMRES = 0
     BICGSTAB = 1
+    GMRES_LOWMEM = 2
+    GCRODR = 3
 
 
 class ResidualNorm(IntEnum):
@@ -326,8 +328,10 @@ class OpenLBMLib:
         self._set_precond_max_bytes: Any = None
         self._get_precond_max_bytes: Any = None
         self.has_config_v2: bool = False
+        self.has_create_v2_transient: bool = False
         self.has_vertical_grid: bool = False
         self.has_hdiff_momentum_mode: bool = False
+        self.has_get_num_threads: bool = False
         self.has_solve_steady_spec_ex: bool = False
         self.has_solve_steady_grid_ex: bool = False
         self.has_solve_steady_spec_with_norm: bool = False
@@ -338,7 +342,9 @@ class OpenLBMLib:
         self.has_solve_info_ex: bool = False
         self.has_is_grid_quadratic: bool = False
         self.has_set_basic_state_grid_ex: bool = False
+        self.has_set_basic_state_grid_checked: bool = False
         self.has_truncate_basic_state: bool = False
+        self.has_supports_solver_type: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
         self._experimental_weak_ft_fn = None
@@ -427,10 +433,24 @@ class OpenLBMLib:
         """Whether the loaded native library exports the experimental weak-FT damping symbol."""
         return self.get_experimental_weak_ft_damping_profiles_fn() is not None
 
+    def supports_solver_type(self, solver_type: SolverType | int) -> bool:
+        """Return whether the loaded native library supports ``solver_type``.
+
+        Older v0.1 libraries lacking ``openlbm_supports_solver_type`` only support
+        ``SolverType.GMRES`` and ``SolverType.BICGSTAB``; probing prevents silent
+        fallback to default GMRES for newer opt-in modes such as ``GMRES_LOWMEM``
+        and ``GCRODR``.
+        """
+        code = int(solver_type)
+        if self.has_supports_solver_type:
+            return bool(self.lib.openlbm_supports_solver_type(code))
+        return code in (int(SolverType.GMRES), int(SolverType.BICGSTAB))
+
     def _bind(self) -> None:
         lib = self.lib
         c_vp = ctypes.c_void_p
         c_i = ctypes.c_int
+        c_ip = ctypes.POINTER(ctypes.c_int)
         c_d = ctypes.c_double
         c_dp = ctypes.POINTER(ctypes.c_double)
         c_sz = ctypes.c_size_t
@@ -494,6 +514,8 @@ class OpenLBMLib:
             "openlbm_get_hdiff_momentum_mode", [c_vp], c_i
         )
 
+        self.has_get_num_threads = self._bind_optional("openlbm_get_num_threads", [c_vp], c_i)
+
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i
 
@@ -506,6 +528,12 @@ class OpenLBMLib:
 
         self.has_set_basic_state_grid_ex = self._bind_optional(
             "openlbm_set_basic_state_grid_ex", [c_vp, c_dp, c_dp, c_dp, c_dp, c_i], c_i
+        )
+
+        self.has_set_basic_state_grid_checked = self._bind_optional(
+            "openlbm_set_basic_state_grid_checked",
+            [c_vp, c_dp, c_dp, c_dp, c_dp, c_d, c_i, c_dp, c_ip],
+            c_i,
         )
 
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
@@ -540,6 +568,10 @@ class OpenLBMLib:
         # Operator & solvers
         lib.openlbm_apply_operator.argtypes = [c_vp, c_dp, c_dp]
         lib.openlbm_apply_operator.restype = c_i
+
+        self.has_supports_solver_type = self._bind_optional(
+            "openlbm_supports_solver_type", [c_i], c_i
+        )
 
         lib.openlbm_solve_steady_spec.argtypes = [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_i, info_p]
         lib.openlbm_solve_steady_spec.restype = c_i

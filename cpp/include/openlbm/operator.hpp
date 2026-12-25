@@ -17,7 +17,9 @@ namespace openlbm {
 
 namespace detail {
 class ZonalPreconditioner;
-}
+struct KrylovWorkspacePool;
+struct KrylovWorkspaceAccess;
+} // namespace detail
 
 /**
  * Linearized dry primitive-equation tendency operator L(x) in sigma-coordinates,
@@ -34,21 +36,27 @@ public:
     OPENLBM_API LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
 
     /**
-     * Bind a basic state and precompute linear gravity-wave matrices and
-     * Coriolis-coupled block-tridiagonal spectral preconditioner LU factorizations.
+     * Bind a basic state and precompute linear gravity-wave matrices.
+     * Preconditioner tables (resting-state Coriolis block-tridiagonal tables and
+     * non-resting zonal-mean / m=0 tables) are built lazily on the first
+     * apply_preconditioner() call, while OPENLBM_SCHUR_CUTOFF is snapshotted at
+     * binding time.
      * The BasicState must remain alive while this operator is used.
      */
     OPENLBM_API void set_basic_state(const BasicState& bs);
 
-    /** Bind a basic state for time integration only, without steady-solver tables.
-     * Like set_basic_state(), this is a state-changing operation and must not be
-     * called concurrently with computation on this operator. The ordinary
-     * set_basic_state() method remains steady-capable.
+    /** Bind a basic state for time integration only, explicitly disabling steady solves.
+     * Like set_basic_state(), this state-changing operation must not run concurrently
+     * with computation on this operator. Ordinary set_basic_state() re-enables steady use.
      */
     OPENLBM_API void set_basic_state_for_transient(const BasicState& bs);
 
-    /** Whether the active state has steady-solver preconditioner tables. */
-    bool has_steady_preconditioner() const noexcept { return bs_ && !btd_idx_.empty(); }
+    /** Whether steady preconditioning is permitted for the bound state.
+     * A steady-capable model may still have cold, unallocated preconditioner tables.
+     */
+    bool has_steady_preconditioner() const noexcept {
+        return bs_ && schur_cutoff_ != kTransientOnlySchurCutoff;
+    }
 
     /** Apply L(x) -> y (raw spectral state pointers, length grid.state_size). */
     OPENLBM_API void apply(const double* x, double* y) const;
@@ -142,13 +150,25 @@ public:
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
 
+    /**
+     * Copy unpadded 3D basic-state fields [nlev, nlat, nlon] out of the internal
+     * padded cache. Any destination pointer may be null to skip that field.
+     * Returns false if no packed 3D basic state is currently cached.
+     */
+    OPENLBM_API bool unpack_basic_state_3d(double* u, double* v, double* T) const noexcept;
+
+    /** Configured per-operator OpenMP thread count (0 = OpenMP default). */
+    int num_threads() const noexcept { return cfg_.num_threads; }
+
     /** Approximate heap memory footprint in bytes. */
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
     /**
      * Update the memory budget (0 = default 1 GiB) for the persistent single-precision
      * tables of the zonal-mean preconditioner (level operators, dense Schur blocks and
-     * block-tridiagonal tail) and rebuild it if a non-resting basic state is active. When the
+     * block-tridiagonal tail). If a non-resting basic state is active and the preconditioner
+     * tables have already been initialized, rebuild them transactionally so memory shrinks or
+     * grows immediately; otherwise store the resolved budget for the next lazy build. When the
      * tables do not fit, fewer total wavenumbers are covered by the dense Schur blocks and
      * finally the block-tridiagonal btd_* tables are used alone. Does not bound the btd_*
      * tables, gw_mat_/imex_*, persistent/transient workspaces or peak build/apply/transform/
@@ -206,26 +226,37 @@ private:
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner for every m of a
     // resting state and for m == 0 (n >= 1) of any other state.
-    // For each mode with dense index bidx = btd_idx_[cidx] >= 0:
+    // For each mode with dense index bidx = idx[cidx] >= 0:
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
-    //   btd_lu_[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
-    //   btd_piv_[bidx * blk_dim]:          pivot indices
-    //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
-    //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    //   lu[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
+    //   piv[bidx * blk_dim]:          pivot indices
+    //   sub[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
+    //   sup[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    // Built lazily (thread-safely, guarded by btd_mutex_) on the first
+    // apply_preconditioner() call for both resting and non-resting states.
+    struct BtdTable {
+        std::vector<int> idx;
+        std::vector<cdouble> lu;
+        std::vector<int> piv;
+        std::vector<cdouble> sub;
+        std::vector<cdouble> sup;
+    };
     int blk_dim_ = 0; // nlev + 1
-    std::vector<int> btd_idx_;
-    std::vector<cdouble> btd_lu_;
-    std::vector<int> btd_piv_;
-    std::vector<cdouble> btd_sub_;
-    std::vector<cdouble> btd_sup_;
+    // A normal cutoff is always in [0, T]. The explicit sentinel distinguishes
+    // transient-only binding from an ordinary cold lazy cache without changing layout.
+    static constexpr int kTransientOnlySchurCutoff = -1;
+    int schur_cutoff_ = 0; // OPENLBM_SCHUR_CUTOFF snapshot, or transient-only policy
+    mutable std::mutex btd_mutex_;
+    mutable std::shared_ptr<const BtdTable> btd_table_;
 
-    // Zonal-mean preconditioner for m >= 1 of non-resting basic states. Its dense (div, pi)
-    // Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows (T42L20
-    // needs 103 MB, T63L20 340 MB and T85L20 827 MB for all of them); a truncated range
+    // Zonal-mean preconditioner for m >= 1 of non-resting basic states (guarded by btd_mutex_
+    // alongside btd_table_ and built lazily on the first apply_preconditioner() call). Its dense
+    // (div, pi) Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows
+    // (T42L20 needs 103 MB, T63L20 340 MB and T85L20 827 MB for all of them); a truncated range
     // converges more slowly.
-    // Null when even the tables without a dense block exceed the budget: the block-tridiagonal
-    // tables above then cover every m.
-    std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
+    // Null when resting or when even the tables without a dense block exceed the budget: the
+    // block-tridiagonal tables above then cover every m.
+    mutable std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
 
     static constexpr int kApplyTile = 64;
     static constexpr std::size_t kMaxPooledScratches = 8;
@@ -239,7 +270,10 @@ private:
         std::size_t offset = 0;
 
         void allocate(std::size_t n_elems, std::size_t stagger_doubles) {
-            storage.assign(n_elems + stagger_doubles + 8, 0.0);
+            const std::size_t needed = n_elems + stagger_doubles + 8;
+            if (storage.size() != needed) {
+                storage.assign(needed, 0.0);
+            }
             const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(storage.data());
             const std::size_t misalign_bytes = addr & 63u;
             const std::size_t align_doubles =
@@ -291,8 +325,9 @@ private:
         std::size_t tile_threads = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
-        // Stage 4 outputs: KE_p aliases vor_p in place, and T_src aliases div_p in place.
-        PaddedBuffer Fu, Fv, T_flux_x, T_flux_y;
+        // Phase 2 outputs: Fu -> u_p, Fv -> v_p, KE_p -> vor_p, T_src -> div_p, and
+        // T_flux_x -> T_p are aliased in place during Loop 3; only T_flux_y needs its own buffer.
+        PaddedBuffer T_flux_y;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
@@ -344,6 +379,14 @@ private:
     mutable std::mutex scratch_pool_mutex_;
     mutable std::vector<std::unique_ptr<ApplyScratch>> scratch_pool_;
     mutable std::size_t leased_scratch_bytes_ = 0;
+    // Lazy pool of reusable Krylov workspaces for opt-in solve_gcrodr_ex() (bounded separately
+    // for retained idle bytes and leased in-flight bytes; released on set_basic_state()).
+    // C++ ABI note: adding this shared_ptr member changes sizeof(LinearOperator), so
+    // downstream C++ consumers compiling directly against openlbm/operator.hpp must rebuild
+    // against matching headers; the opaque C ABI (OpenLBMHandle*) remains binary-compatible.
+    mutable std::shared_ptr<detail::KrylovWorkspacePool> krylov_pool_;
+
+    friend struct detail::KrylovWorkspaceAccess;
 
     // Reusable per-invocation scratch workspaces for apply_preconditioner().
     // Each call leases an exclusive PrecondWorkspace from precond_ws_pool_ so concurrent
@@ -360,6 +403,7 @@ private:
         std::vector<PrecondThreadWorkspace> threads;
         bool allocated = false;
         bool with_zonal = false;
+        std::size_t zonal_scratch_size = 0;
     };
     mutable std::mutex precond_ws_pool_mutex_;
     mutable std::vector<std::unique_ptr<PrecondWorkspace>> precond_ws_pool_;
@@ -393,21 +437,31 @@ private:
 
     std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
     void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
-    void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
+    void prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
+                                       const detail::ZonalPreconditioner* zonal) const;
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
-    void pack_basic_state();
+    void pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& out) const;
     ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
-    void build_gw_matrices();
-    void set_basic_state_impl(const BasicState& bs, bool build_steady);
-    void build_coriolis_preconditioner();
+    void set_basic_state_impl(const BasicState& bs, bool steady_capable);
+    void build_gw_matrices_for(const BasicState& bs, std::vector<double>& out_C_gw) const;
+    void build_coriolis_preconditioner_for(
+        const BasicState& bs, const PaddedBasicStateCache& bs_cache,
+        const std::vector<double>& C_gw, std::size_t precond_max_bytes, int schur_cutoff,
+        std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
+        std::shared_ptr<const BtdTable>& out_btd,
+        std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const;
+    std::shared_ptr<const BtdTable>
+    build_btd_table_for(const BasicState& bs, const std::vector<double>& C_gw,
+                        const detail::ZonalPreconditioner* zonal_precond) const;
+    std::shared_ptr<const BtdTable>
+    ensure_btd_table(std::shared_ptr<const detail::ZonalPreconditioner>* out_zonal = nullptr) const;
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;
     std::shared_ptr<const ImexLuCache> ensure_imex_lu(double alpha) const;
-    void swap_state(LinearOperator& other);
 };
 
 } // namespace openlbm

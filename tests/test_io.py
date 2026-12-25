@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -22,6 +23,28 @@ from openlbm.io import (
     write_grib,
     write_netcdf,
 )
+
+_WINERROR_PRIVILEGE_NOT_HELD = 1314
+
+
+def _symlink_or_skip(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+    *,
+    target_is_directory: bool = False,
+) -> None:
+    """Create a symbolic link or skip if the host lacks symlink support/privileges."""
+    symlink = getattr(os, "symlink", None)
+    if symlink is None:
+        pytest.skip("os.symlink is not available on this platform")
+    try:
+        symlink(src, dst, target_is_directory=target_is_directory)
+    except NotImplementedError as exc:
+        pytest.skip(f"Symbolic links are not supported on this platform: {exc}")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == _WINERROR_PRIVILEGE_NOT_HELD:
+            pytest.skip(f"Symbolic link creation requires elevated privileges on Windows: {exc}")
+        raise
 
 
 def _sample_fields(nlev: int = 5, nlat: int = 16, nlon: int = 32):
@@ -1642,43 +1665,42 @@ def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
 
 
 def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
-    """Verify write_netcdf applies N->S Gaussian fallback for even nlat>=2 and preserves hemispheres."""
+    """Verify write_netcdf applies S->N Gaussian fallback for even nlat>=2 and preserves hemispheres."""
     import netCDF4
     from openlbm import DryLBM
 
     for nlev, nlat, nlon, trunc in ((4, 8, 16, 4), (2, 2, 4, 1)):
         expected_sigma = np.linspace(0.05, 0.95, nlev)
         mu, _ = np.polynomial.legendre.leggauss(nlat)
-        expected_lat_ns = np.rad2deg(np.arcsin(mu))[::-1]  # North-to-South
-        expected_lat_sn = expected_lat_ns[::-1]
+        expected_lat_sn = np.rad2deg(np.arcsin(mu))  # South-to-North
         expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
-        # Asymmetric hemisphere field in N->S order (row 0 = North > 0, row -1 = South < 0)
-        lat_profile = np.linspace(20.0, -10.0, nlat, dtype=np.float64)
-        T_ns = np.broadcast_to(
+        # Asymmetric hemisphere field in S->N order (row 0 = South < 0, row -1 = North > 0)
+        lat_profile = np.linspace(-10.0, 20.0, nlat, dtype=np.float64)
+        T_sn = np.broadcast_to(
             260.0 + lat_profile[None, :, None] + np.arange(nlev)[:, None, None],
             (nlev, nlat, nlon),
         ).copy()
-        u_ns = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
-        ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
+        u_sn = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
+        ps_sn = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
         nc_path = tmp_io_dir / f"fallback_nlat_{nlat}.nc"
-        write_netcdf(nc_path, {"u": u_ns, "T": T_ns, "ps": ps_ns}, sigma=expected_sigma)
+        write_netcdf(nc_path, {"u": u_sn, "T": T_sn, "ps": ps_sn}, sigma=expected_sigma)
         nc_data = read_netcdf(nc_path)
         np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(nc_data["lat"], expected_lat_ns, rtol=1e-12, atol=1e-12)
-        assert float(nc_data["lat"][0]) > 0.0 > float(nc_data["lat"][-1])
+        np.testing.assert_allclose(nc_data["lat"], expected_lat_sn, rtol=1e-12, atol=1e-12)
+        assert float(nc_data["lat"][0]) < 0.0 < float(nc_data["lat"][-1])
         np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(nc_data["fields"]["T"], T_ns, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nc_data["fields"]["T"], T_sn, rtol=1e-12, atol=1e-12)
 
-        # Writer-to-model round-trip preserves NH/SH placement (model.lat is S->N, model.sigma is descending)
+        # Writer-to-model round-trip preserves NH/SH placement without flipping latitude
         with DryLBM.from_netcdf(nc_path, truncation=trunc) as loaded:
             np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
             bs = loaded.get_basic_state()
-            # Sigma was ascending [0.05..0.95] -> flipped to descending; lat was N->S -> flipped to S->N
-            np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
-            np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
-            np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-12, atol=1e-12)
+            # Sigma was ascending [0.05..0.95] -> flipped to descending; lat is already S->N
+            np.testing.assert_allclose(bs["T"], T_sn[::-1, :, :], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs["u"], u_sn[::-1, :, :], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs["ps"], ps_sn, rtol=1e-12, atol=1e-12)
             # Northernmost row in model (loaded.lat > 0) has the NH (+20) value, southernmost has SH (-10)
             assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0)
             assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0)
@@ -1692,87 +1714,273 @@ def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
                 assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
                 assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
 
-    # Odd nlat retains uniform cell-centered North-to-South fallback
+    # Odd nlat uses uniform cell-centered South-to-North fallback
     for fallback_nlat in (1, 3, 5):
         fb_fields = {"ps": np.zeros((fallback_nlat, 4), dtype=np.float64)}
         fb_path = tmp_io_dir / f"fallback_odd_nlat_{fallback_nlat}.nc"
         write_netcdf(fb_path, fb_fields)
         fb_data = read_netcdf(fb_path)
         expected_uniform = np.linspace(
-            90.0 - 90.0 / fallback_nlat, -90.0 + 90.0 / fallback_nlat, fallback_nlat
+            -90.0 + 90.0 / fallback_nlat, 90.0 - 90.0 / fallback_nlat, fallback_nlat
         )
         np.testing.assert_allclose(fb_data["lat"], expected_uniform, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.grib
 def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
-    """Verify write_grib applies N->S Gaussian fallback for even nlat>=2 (including N=1) and preserves hemispheres."""
+    """Verify write_grib applies S->N Gaussian fallback for even nlat>=2 (including N=1) and preserves hemispheres."""
     import eccodes as ec
     from openlbm import DryLBM
 
     for nlev, nlat, nlon, trunc in ((4, 8, 16, 4), (2, 2, 4, 1)):
         expected_sigma = np.linspace(0.05, 0.95, nlev)
         mu, _ = np.polynomial.legendre.leggauss(nlat)
-        expected_lat_ns = np.rad2deg(np.arcsin(mu))[::-1]  # North-to-South
-        expected_lat_sn = expected_lat_ns[::-1]
+        expected_lat_sn = np.rad2deg(np.arcsin(mu))  # South-to-North
         expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
-        # Asymmetric hemisphere field in N->S order (row 0 = North > 0, row -1 = South < 0)
-        lat_profile = np.linspace(20.0, -10.0, nlat, dtype=np.float64)
-        T_ns = np.broadcast_to(
+        # Asymmetric hemisphere field in S->N order (row 0 = South < 0, row -1 = North > 0)
+        lat_profile = np.linspace(-10.0, 20.0, nlat, dtype=np.float64)
+        T_sn = np.broadcast_to(
             260.0 + lat_profile[None, :, None] + np.arange(nlev)[:, None, None],
             (nlev, nlat, nlon),
         ).copy()
-        u_ns = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
-        ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
+        u_sn = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
+        ps_sn = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
         grib_path = tmp_io_dir / f"fallback_nlat_{nlat}.grib2"
-        write_grib(grib_path, {"u": u_ns, "T": T_ns, "ps": ps_ns}, sigma=expected_sigma)
+        write_grib(grib_path, {"u": u_sn, "T": T_sn, "ps": ps_sn}, sigma=expected_sigma)
 
-        # Verify GRIB2 encodes regular_gg with N = nlat // 2 (including N=1 for nlat=2)
+        # Verify GRIB2 encodes regular_gg with N = nlat // 2 and jScansPositively == 1
         with open(grib_path, "rb") as fin:
             h = ec.codes_grib_new_from_file(fin)
             assert h is not None
             try:
                 assert ec.codes_get_string(h, "gridType") == "regular_gg"
                 assert ec.codes_get_long(h, "N") == nlat // 2
-                assert ec.codes_get_long(h, "jScansPositively") == 0
+                assert ec.codes_get_long(h, "jScansPositively") == 1
             finally:
                 ec.codes_release(h)
 
         grib_data = read_grib(grib_path)
         np.testing.assert_allclose(grib_data["sigma"], expected_sigma, rtol=1e-5, atol=1e-6)
-        np.testing.assert_allclose(grib_data["lat"], expected_lat_ns, rtol=1e-4, atol=1e-3)
-        assert float(grib_data["lat"][0]) > 0.0 > float(grib_data["lat"][-1])
+        np.testing.assert_allclose(grib_data["lat"], expected_lat_sn, rtol=1e-4, atol=1e-3)
+        assert float(grib_data["lat"][0]) < 0.0 < float(grib_data["lat"][-1])
         np.testing.assert_allclose(grib_data["lon"], expected_lon, rtol=1e-4, atol=1e-3)
-        np.testing.assert_allclose(grib_data["fields"]["T"], T_ns, rtol=1e-4, atol=1e-3)
+        np.testing.assert_allclose(grib_data["fields"]["T"], T_sn, rtol=1e-4, atol=1e-3)
 
-        # Writer-to-model round-trip preserves NH/SH placement
+        # Writer-to-model round-trip preserves NH/SH placement without flipping latitude
         with DryLBM.from_grib(grib_path, truncation=trunc) as loaded:
             np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
             bs = loaded.get_basic_state()
-            np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-4, atol=1e-3)
-            np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-4, atol=1e-3)
-            np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-4, atol=1e-2)
+            np.testing.assert_allclose(bs["T"], T_sn[::-1, :, :], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(bs["u"], u_sn[::-1, :, :], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(bs["ps"], ps_sn, rtol=1e-4, atol=1e-2)
             assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0, abs=1e-3)
             assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0, abs=1e-3)
 
+    # Odd nlat uses uniform cell-centered South-to-North fallback (nlat==1 stays [0.0], jScansPositively==0)
+    for fallback_nlat in (1, 3, 5):
+        fb_fields = {"ps": np.full((fallback_nlat, 4), 101325.0, dtype=np.float64)}
+        fb_path = tmp_io_dir / f"fallback_odd_nlat_{fallback_nlat}.grib2"
+        write_grib(fb_path, fb_fields)
+        with open(fb_path, "rb") as fin:
+            h = ec.codes_grib_new_from_file(fin)
+            assert h is not None
+            try:
+                assert ec.codes_get_string(h, "gridType") == "regular_ll"
+                expected_j_scan = 1 if fallback_nlat > 1 else 0
+                assert ec.codes_get_long(h, "jScansPositively") == expected_j_scan
+            finally:
+                ec.codes_release(h)
+        fb_data = read_grib(fb_path)
+        expected_uniform = np.linspace(
+            -90.0 + 90.0 / fallback_nlat, 90.0 - 90.0 / fallback_nlat, fallback_nlat
+        )
+        np.testing.assert_allclose(fb_data["lat"], expected_uniform, rtol=1e-4, atol=1e-3)
 
-def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
-    """Verify to_xarray omits None coords and attaches CF-1.8 metadata when provided."""
+
+def test_drylbm_roundtrip_netcdf_omitted_lat_preserves_hemispheres(tmp_io_dir: Path) -> None:
+    """Exporting DryLBM basic state and forcing via write_netcdf with lat=None preserves hemispheres."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        # Build an asymmetric NH/SH basic state on the model's S->N grid
+        lat_rad = np.deg2rad(ref.lat)
+        lon_rad = np.deg2rad(ref.lon)
+        u_ref = np.broadcast_to(
+            15.0 * np.sin(lat_rad)[None, :, None]
+            + 5.0 * np.cos(lon_rad)[None, None, :]
+            + ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        v_ref = np.broadcast_to(
+            3.0 * np.sin(lat_rad)[None, :, None] * np.sin(lon_rad)[None, None, :],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        T_ref = np.broadcast_to(
+            260.0 + 25.0 * np.sin(lat_rad)[None, :, None] + 20.0 * ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        ps_ref = np.broadcast_to(
+            101325.0 + 500.0 * np.sin(lat_rad)[:, None],
+            (ref.nlat, ref.nlon),
+        ).copy()
+        ref.set_basic_state(u=u_ref, v=v_ref, T=T_ref, ps=ps_ref)
+        bs_ref = ref.get_basic_state()
+
+        # Off-equatorial Northern Hemisphere forcing peak
+        q_ref = make_gill_heating(ref.lat, ref.lon, ref.sigma, lon0_deg=180.0, lat0_deg=25.0)
+        ref_peak_lat = float(ref.lat[np.unravel_index(np.argmax(q_ref), q_ref.shape)[-2]])
+        assert ref_peak_lat > 15.0
+
+        bs_path = tmp_io_dir / "drylbm_bs_no_lat.nc"
+        forcing_path = tmp_io_dir / "drylbm_forcing_no_lat.nc"
+        write_netcdf(bs_path, bs_ref, sigma=ref.sigma)
+        write_netcdf(forcing_path, {"forcing_T": q_ref}, sigma=ref.sigma)
+
+        raw_bs = read_netcdf(bs_path)
+        np.testing.assert_allclose(raw_bs["lat"], ref.lat, rtol=1e-12, atol=1e-12)
+
+        with DryLBM.from_netcdf(bs_path, truncation=10) as loaded:
+            bs_loaded = loaded.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_loaded[key], bs_ref[key], rtol=1e-12, atol=1e-12)
+
+            f_loaded = loaded.read_forcing(forcing_path)["forcing_T"]
+            assert f_loaded is not None
+            np.testing.assert_allclose(f_loaded, q_ref, rtol=1e-12, atol=1e-15)
+            loaded_peak_lat = float(
+                loaded.lat[np.unravel_index(np.argmax(f_loaded), f_loaded.shape)[-2]]
+            )
+            assert loaded_peak_lat == pytest.approx(ref_peak_lat)
+
+
+@pytest.mark.grib
+def test_drylbm_roundtrip_grib_omitted_lat_preserves_hemispheres(tmp_io_dir: Path) -> None:
+    """Exporting DryLBM basic state and forcing via write_grib with lat=None preserves hemispheres."""
+    import eccodes as ec
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        lat_rad = np.deg2rad(ref.lat)
+        lon_rad = np.deg2rad(ref.lon)
+        u_ref = np.broadcast_to(
+            15.0 * np.sin(lat_rad)[None, :, None]
+            + 5.0 * np.cos(lon_rad)[None, None, :]
+            + ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        v_ref = np.broadcast_to(
+            3.0 * np.sin(lat_rad)[None, :, None] * np.sin(lon_rad)[None, None, :],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        T_ref = np.broadcast_to(
+            260.0 + 25.0 * np.sin(lat_rad)[None, :, None] + 20.0 * ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        ps_ref = np.broadcast_to(
+            101325.0 + 500.0 * np.sin(lat_rad)[:, None],
+            (ref.nlat, ref.nlon),
+        ).copy()
+        ref.set_basic_state(u=u_ref, v=v_ref, T=T_ref, ps=ps_ref)
+        bs_ref = ref.get_basic_state()
+
+        q_ref = make_gill_heating(ref.lat, ref.lon, ref.sigma, lon0_deg=180.0, lat0_deg=25.0)
+        ref_peak_lat = float(ref.lat[np.unravel_index(np.argmax(q_ref), q_ref.shape)[-2]])
+        assert ref_peak_lat > 15.0
+
+        bs_path = tmp_io_dir / "drylbm_bs_no_lat.grib2"
+        forcing_path = tmp_io_dir / "drylbm_forcing_no_lat.grib2"
+        write_grib(bs_path, bs_ref, sigma=ref.sigma, bits_per_value=24)
+        write_grib(forcing_path, {"forcing_T": q_ref}, sigma=ref.sigma, bits_per_value=24)
+
+        with open(bs_path, "rb") as fin:
+            h = ec.codes_grib_new_from_file(fin)
+            assert h is not None
+            try:
+                assert ec.codes_get_long(h, "jScansPositively") == 1
+            finally:
+                ec.codes_release(h)
+
+        raw_bs = read_grib(bs_path)
+        np.testing.assert_allclose(raw_bs["lat"], ref.lat, rtol=1e-4, atol=1e-3)
+
+        with DryLBM.from_grib(bs_path, truncation=10) as loaded:
+            bs_loaded = loaded.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                span = max(float(np.ptp(bs_ref[key])), 1.0)
+                assert float(np.max(np.abs(bs_loaded[key] - bs_ref[key]))) / span < 1e-4
+
+            f_loaded = loaded.read_forcing(forcing_path)["forcing_T"]
+            assert f_loaded is not None
+            span = max(float(np.ptp(q_ref)), 1e-15)
+            assert float(np.max(np.abs(f_loaded - q_ref))) / span < 1e-5
+            loaded_peak_lat = float(
+                loaded.lat[np.unravel_index(np.argmax(f_loaded), f_loaded.shape)[-2]]
+            )
+            assert loaded_peak_lat == pytest.approx(ref_peak_lat)
+
+
+def test_to_xarray_omits_none_coords_and_preserves_cf_attrs(tmp_io_dir: Path) -> None:
+    """Verify to_xarray enforces 3D sigma, populates default 2D coords, and preserves var_attrs/attrs."""
     fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=6, nlon=12)
 
-    ds_no_coords = to_xarray(fields)
-    assert "sigma" not in ds_no_coords.coords
-    assert "lat" not in ds_no_coords.coords
-    assert "lon" not in ds_no_coords.coords
-    assert ds_no_coords["u"].attrs["standard_name"] == FIELD_META["u"]["standard_name"]
-    assert ds_no_coords["ps"].attrs["units"] == FIELD_META["ps"]["units"]
+    # 3D fields require explicit sigma, matching write_netcdf
+    with pytest.raises(ValueError, match="3D fields need their sigma levels"):
+        to_xarray(fields)
 
-    ds_with_coords = to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
+    # 2D fields without lat/lon receive the same default Gaussian lat and uniform lon as write_netcdf
+    ds_2d_default = to_xarray({"ps": fields["ps"]})
+    nc_2d_default = tmp_io_dir / "to_xarray_default_2d.nc"
+    write_netcdf(nc_2d_default, {"ps": fields["ps"]})
+    nc_2d_data = read_netcdf(nc_2d_default)
+    assert "sigma" not in ds_2d_default.coords
+    assert "lat" in ds_2d_default.coords
+    assert "lon" in ds_2d_default.coords
+    mu, _ = np.polynomial.legendre.leggauss(6)
+    expected_lat_sn = np.rad2deg(np.arcsin(mu))
+    np.testing.assert_allclose(ds_2d_default.coords["lat"].values, nc_2d_data["lat"])
+    np.testing.assert_allclose(np.sort(ds_2d_default.coords["lat"].values), expected_lat_sn)
+    np.testing.assert_allclose(
+        ds_2d_default.coords["lon"].values, np.linspace(0.0, 360.0 * (1.0 - 1.0 / 12), 12)
+    )
+    assert ds_2d_default.coords["lat"].attrs["axis"] == "Y"
+    assert ds_2d_default.coords["lon"].attrs["axis"] == "X"
+    assert ds_2d_default["ps"].attrs["units"] == FIELD_META["ps"]["units"]
+
+    # Compatible and incompatible var_attrs match write_netcdf behavior
+    ds_with_coords = to_xarray(
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        var_attrs={
+            "u": {"long_name": "custom zonal wind", "cell_methods": "time: mean"},
+            "T": {"units": "degC", "long_name": "air temperature in Celsius"},
+        },
+    )
     assert ds_with_coords.coords["sigma"].attrs["positive"] == "down"
     assert ds_with_coords.coords["lat"].attrs["axis"] == "Y"
     assert ds_with_coords.coords["lon"].attrs["axis"] == "X"
+    assert ds_with_coords["u"].attrs["standard_name"] == FIELD_META["u"]["standard_name"]
+    assert ds_with_coords["u"].attrs["units"] == FIELD_META["u"]["units"]
+    assert ds_with_coords["u"].attrs["long_name"] == "custom zonal wind"
+    assert ds_with_coords["u"].attrs["cell_methods"] == "time: mean"
+    assert ds_with_coords["T"].attrs["units"] == "degC"
+    assert ds_with_coords["T"].attrs["long_name"] == "air temperature in Celsius"
+    assert "standard_name" not in ds_with_coords["T"].attrs
+
+    # DryLBM.to_xarray merges custom global attrs just like DryLBM.to_netcdf
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=5, nlev=3) as model:
+        ds_model = model.to_xarray(attrs={"experiment": "enso_parity", "run_id": 42})
+        assert ds_model.attrs["experiment"] == "enso_parity"
+        assert ds_model.attrs["run_id"] == 42
+        assert ds_model.attrs["truncation"] == 5
+        assert ds_model.attrs["Conventions"] == "CF-1.8"
 
 
 def test_from_xarray_aliases_and_time_squeeze() -> None:
@@ -2022,7 +2230,7 @@ def test_write_grib_does_not_follow_predictable_tmp_symlink(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "out.grib2"
     preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
-    os.symlink(canary, preexisting_symlink)
+    _symlink_or_skip(canary, preexisting_symlink)
 
     written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
 
@@ -2050,7 +2258,7 @@ def test_write_grib_cleans_up_temp_file_on_error(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "out.grib2"
     preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
-    os.symlink(canary, preexisting_symlink)
+    _symlink_or_skip(canary, preexisting_symlink)
 
     with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
         write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
@@ -2101,6 +2309,263 @@ def test_write_grib_preserves_umask_permissions(
     assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_preserves_existing_private_regular_file_mode(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Replacing an existing 0600 regular file must not widen its permissions under a 0022 umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02INIT7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"private_{use_dir_fd}.grib2"
+    write_grib(out_path, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(out_path, 0o600)
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+
+    updated_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02UPDT7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: updated_stub)
+
+    old_mask = os.umask(0o022)
+    try:
+        written = write_grib(out_path, {"ps": np.full((4, 8), 3.25, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert out_path.read_bytes() == updated_stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_mode_preservation_does_not_follow_destination_symlink_and_respects_stricter_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Mode preservation ignores destination symlinks and conservatively honors stricter umasks."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    # Destination symlink pointing to a 0600 target must not be followed for mode or content
+    canary = tmp_io_dir / "private_canary.txt"
+    canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
+    os.chmod(canary, 0o600)
+    symlink_out = tmp_io_dir / f"symlink_out_{use_dir_fd}.grib2"
+    os.symlink(canary, symlink_out)
+
+    old_mask = os.umask(0o022)
+    try:
+        write_grib(symlink_out, {"ps": np.ones((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert canary.read_text(encoding="utf-8") == "OPENLBM_CANARY_KEEP"
+    assert stat.S_IMODE(canary.stat().st_mode) == 0o600
+    assert not symlink_out.is_symlink() and symlink_out.is_file()
+    assert symlink_out.read_bytes() == stub.payload
+    assert stat.S_IMODE(symlink_out.stat().st_mode) == 0o644
+
+    # Existing 0644 regular file replaced under stricter 0077 umask is conservatively restricted to 0600
+    existing_out = tmp_io_dir / f"widened_existing_{use_dir_fd}.grib2"
+    write_grib(existing_out, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(existing_out, 0o644)
+
+    old_mask = os.umask(0o077)
+    try:
+        write_grib(existing_out, {"ps": np.full((4, 8), 2.0, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert stat.S_IMODE(existing_out.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_stages_temp_file_privately_during_write(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Temporary GRIB2 staging artifacts must not be group/world accessible during writes."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    observed_entries: list[tuple[str, bool, int]] = []
+
+    class _InspectingStubEccodes(_StubEccodes):
+        def codes_get_message(self, _h: int) -> bytes:
+            for entry in tmp_io_dir.iterdir():
+                if entry.name.startswith(".openlbm-grib-"):
+                    st = os.lstat(entry)
+                    observed_entries.append(
+                        (entry.name, stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))
+                    )
+            return super().codes_get_message(_h)
+
+    stub = _InspectingStubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"staged_{use_dir_fd}.grib2"
+    old_mask = os.umask(0o022)
+    try:
+        write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert len(observed_entries) == 1
+    _name, is_dir, mode = observed_entries[0]
+    assert is_dir and mode == 0o700
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o644
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+@pytest.mark.parametrize(("mask", "expected_mode"), [(0o177, 0o600), (0o137, 0o640)])
+def test_write_grib_preserves_staging_dir_traversal_under_masking_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+    mask: int,
+    expected_mode: int,
+) -> None:
+    """Private staging dir remains owner-traversable under umasks like 0177 without changing umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    observed_entries: list[tuple[str, bool, int]] = []
+
+    class _InspectingStubEccodes(_StubEccodes):
+        def codes_get_message(self, _h: int) -> bytes:
+            for entry in tmp_io_dir.iterdir():
+                if entry.name.startswith(".openlbm-grib-"):
+                    st = os.lstat(entry)
+                    observed_entries.append(
+                        (entry.name, stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))
+                    )
+            return super().codes_get_message(_h)
+
+    stub = _InspectingStubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"umask_{mask:03o}_{use_dir_fd}.grib2"
+    real_umask = os.umask
+    old_mask = real_umask(mask)
+    try:
+
+        def _forbid_umask(_mask: int) -> int:
+            raise AssertionError("write_grib must not call os.umask")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("openlbm.io.os.umask", _forbid_umask)
+            written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        real_umask(old_mask)
+
+    assert written == out_path
+    assert len(observed_entries) == 1
+    _name, is_dir, dir_mode = observed_entries[0]
+    assert is_dir and dir_mode == 0o700
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+@pytest.mark.parametrize("failure_stage", ["dest_stat", "tmp_stat"])
+def test_write_grib_fails_closed_when_existing_regular_file_mode_cannot_be_determined(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+    failure_stage: str,
+) -> None:
+    """Replacing an existing regular file must fail closed if destination or staged mode cannot be read."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    initial_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02KEEP7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: initial_stub)
+
+    out_path = tmp_io_dir / f"fail_closed_{failure_stage}_{use_dir_fd}.grib2"
+    write_grib(out_path, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(out_path, 0o600)
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+
+    updated_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02OVER7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: updated_stub)
+
+    old_mask = os.umask(0o022)
+    try:
+        with monkeypatch.context() as mp:
+            if failure_stage == "dest_stat":
+                if use_dir_fd:
+                    real_stat = os.stat
+
+                    def _failing_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                        if path == out_path.name and kwargs.get("dir_fd") is not None:
+                            raise PermissionError(errno.EACCES, "cannot stat destination")
+                        return real_stat(path, *args, **kwargs)
+
+                    mp.setattr("openlbm.io.os.stat", _failing_stat)
+                    mp.setattr(
+                        "openlbm.io.os.supports_dir_fd", os.supports_dir_fd | {_failing_stat}
+                    )
+                else:
+                    real_lstat = os.lstat
+
+                    def _failing_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                        if Path(path) == out_path:
+                            raise PermissionError(errno.EACCES, "cannot lstat destination")
+                        return real_lstat(path, *args, **kwargs)
+
+                    mp.setattr("openlbm.io.os.lstat", _failing_lstat)
+            else:
+
+                def _failing_fstat(_fd: int) -> os.stat_result:
+                    raise OSError(errno.EIO, "cannot fstat staged file")
+
+                mp.setattr("openlbm.io.os.fstat", _failing_fstat)
+
+            with pytest.raises(OSError):
+                write_grib(out_path, {"ps": np.full((4, 8), 2.0, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert out_path.read_bytes() == initial_stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
 def test_write_grib_retries_on_temp_name_collision_with_symlink(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2115,7 +2580,7 @@ def test_write_grib_retries_on_temp_name_collision_with_symlink(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "out.grib2"
     colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
-    os.symlink(canary, colliding_symlink)
+    _symlink_or_skip(canary, colliding_symlink)
 
     written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
 
@@ -2233,7 +2698,7 @@ def test_write_grib_portable_fallback_without_dir_fd(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "fallback.grib2"
     colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
-    os.symlink(canary, colliding_symlink)
+    _symlink_or_skip(canary, colliding_symlink)
 
     written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
 
@@ -2258,6 +2723,85 @@ def test_write_grib_portable_fallback_without_dir_fd(
         out_path.name,
         colliding_symlink.name,
     }
+
+
+def test_open_exclusive_temp_file_closes_fd_and_cleans_up_on_fdopen_base_exception(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If os.fdopen raises BaseException, raw fd is closed and staged artifacts are removed."""
+    import openlbm.io as io_mod
+
+    if not io_mod._supports_dir_fd_mkdir():
+        pytest.skip("dir_fd mkdir/open support required for os.fdopen path")
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    opened_file_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def _tracking_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if kwargs.get("dir_fd") is not None and (flags & os.O_CREAT):
+            opened_file_fds.append(fd)
+        return fd
+
+    def _tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    class _SimulatedBaseError(BaseException):
+        pass
+
+    def _failing_fdopen(_fd: int, *_args: Any, **_kwargs: Any) -> Any:
+        raise _SimulatedBaseError("simulated BaseException in fdopen")
+
+    monkeypatch.setattr("openlbm.io.os.open", _tracking_open)
+    monkeypatch.setattr("openlbm.io.os.supports_dir_fd", os.supports_dir_fd | {_tracking_open})
+    monkeypatch.setattr("openlbm.io.os.close", _tracking_close)
+    monkeypatch.setattr("openlbm.io.os.fdopen", _failing_fdopen)
+
+    out_path = tmp_io_dir / "fdopen_fail.grib2"
+    with pytest.raises(_SimulatedBaseError, match="simulated BaseException in fdopen"):
+        write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+
+    assert len(opened_file_fds) == 1
+    assert opened_file_fds[0] in closed_fds
+    assert not out_path.exists()
+    assert list(tmp_io_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_atomic_staging_exhausted_retries_raises_file_exists_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool
+) -> None:
+    """Exhausting staging directory retries raises FileExistsError with the expected message."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    monkeypatch.setattr("openlbm.io._MAX_TEMP_ATTEMPTS", 2)
+    monkeypatch.setattr("openlbm.io.secrets.token_hex", lambda _n: "0123456789abcdef")
+
+    grib_collision = tmp_io_dir / ".openlbm-grib-0123456789abcdef.tmp"
+    grib_collision.mkdir()
+    nc_collision = tmp_io_dir / ".openlbm-nc-0123456789abcdef"
+    nc_collision.mkdir()
+
+    expected_msg = f"Could not create an exclusive temporary directory in {tmp_io_dir}"
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+    with pytest.raises(FileExistsError) as grib_exc:
+        write_grib(tmp_io_dir / "exhausted.grib2", {"ps": np.zeros((4, 8), dtype=np.float64)})
+    assert str(grib_exc.value) == expected_msg
+
+    with pytest.raises(FileExistsError) as nc_exc:
+        write_netcdf(tmp_io_dir / "exhausted.nc", {"ps": np.zeros((4, 8), dtype=np.float64)})
+    assert str(nc_exc.value) == expected_msg
+
+    assert {p.name for p in tmp_io_dir.iterdir()} == {grib_collision.name, nc_collision.name}
 
 
 @pytest.mark.grib
@@ -2770,6 +3314,171 @@ def test_legacy_v01_netcdf_and_xarray_without_scheme_default_to_legacy(tmp_io_di
             assert np.linalg.norm(L_xr - L_ref) / np.linalg.norm(L_ref) < 1e-13
 
 
+def test_legacy_fallback_warnings_on_untagged_io_and_suppression(tmp_io_dir: Path) -> None:
+    """Untagged NetCDF/xarray/GRIB2 imports warn once on legacy fallback; explicit overrides or full attrs stay silent."""
+    import warnings
+
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+
+    with DryLBM(truncation=3, nlev=5) as model:
+        bs = model.get_basic_state()
+        untagged_nc = tmp_io_dir / "untagged_bs.nc"
+        write_netcdf(
+            untagged_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"truncation": 3, "nlev": 5},
+        )
+        tagged_nc = tmp_io_dir / "tagged_bs.nc"
+        model.to_netcdf(tagged_nc)
+
+        reanalysis_nc = tmp_io_dir / "reanalysis_bs.nc"
+        write_netcdf(
+            reanalysis_nc,
+            bs,
+            sigma=model.sigma,
+            sigma_half=model.sigma_half,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={
+                "vertical_coord_type": "sigma",
+                "vertical_scheme": "simmons_burridge",
+                "hdiff_momentum_mode": "shifted",
+            },
+        )
+
+        only_vscheme_nc = tmp_io_dir / "only_vscheme_bs.nc"
+        write_netcdf(
+            only_vscheme_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"vertical_scheme": "simmons_burridge"},
+        )
+
+        only_hdiff_nc = tmp_io_dir / "only_hdiff_bs.nc"
+        write_netcdf(
+            only_hdiff_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"hdiff_momentum_mode": "shifted"},
+        )
+
+        untagged_ds = to_xarray(
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"truncation": 3, "nlev": 5},
+        )
+        tagged_ds = model.to_xarray(bs)
+
+        untagged_grib = tmp_io_dir / "untagged_bs.grib2"
+        write_grib(untagged_grib, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    # 1. Untagged NetCDF emits one consolidated UserWarning pointing to caller
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(untagged_nc, truncation=3) as m_nc:
+            assert m_nc.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+            assert m_nc.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+    fallback_warns = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(fallback_warns) == 1
+    msg = str(fallback_warns[0].message)
+    assert "vertical_scheme" in msg
+    assert "hdiff_momentum_mode" in msg
+    assert "VerticalScheme.LEGACY_MIDPOINT" in msg
+    assert "HdiffMomentumMode.LEGACY" in msg
+    assert "vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE" in msg
+    assert "hdiff_momentum_mode=HdiffMomentumMode.SHIFTED" in msg
+    assert Path(fallback_warns[0].filename).resolve() == Path(__file__).resolve()
+
+    # 2. Untagged xarray emits one consolidated UserWarning pointing to caller
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_xarray(untagged_ds, truncation=3) as m_xr:
+            assert m_xr.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+            assert m_xr.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+    fallback_warns = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(fallback_warns) == 1
+    assert "VerticalScheme.LEGACY_MIDPOINT" in str(fallback_warns[0].message)
+    assert "HdiffMomentumMode.LEGACY" in str(fallback_warns[0].message)
+    assert Path(fallback_warns[0].filename).resolve() == Path(__file__).resolve()
+
+    # 3. GRIB2 without explicit overrides emits one consolidated UserWarning pointing to caller
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_grib(untagged_grib, truncation=3) as m_grb:
+            assert m_grb.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+            assert m_grb.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+    fallback_warns = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(fallback_warns) == 1
+    assert "VerticalScheme.LEGACY_MIDPOINT" in str(fallback_warns[0].message)
+    assert "HdiffMomentumMode.LEGACY" in str(fallback_warns[0].message)
+    assert Path(fallback_warns[0].filename).resolve() == Path(__file__).resolve()
+
+    # 4. Partial metadata warns only about the missing attribute
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(only_vscheme_nc, truncation=3) as m_part1:
+            assert m_part1.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_part1.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+    assert len(caught) == 1
+    assert "hdiff_momentum_mode" in str(caught[0].message)
+    assert "vertical_scheme=" not in str(caught[0].message)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(only_hdiff_nc, truncation=3) as m_part2:
+            assert m_part2.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
+            assert m_part2.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+    assert len(caught) == 1
+    assert "vertical_scheme" in str(caught[0].message)
+    assert "hdiff_momentum_mode=" not in str(caught[0].message)
+
+    # 5. Explicit kwargs or full metadata (to_netcdf / to_xarray / reanalysis attrs) emit NO warning
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with DryLBM.from_netcdf(tagged_nc, truncation=3) as m_tagged:
+            assert m_tagged.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_tagged.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_netcdf(reanalysis_nc, truncation=3) as m_rean:
+            assert m_rean.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_rean.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_xarray(tagged_ds, truncation=3) as m_xr_tagged:
+            assert m_xr_tagged.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_xr_tagged.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_netcdf(
+            untagged_nc,
+            truncation=3,
+            vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        ) as m_nc_exp:
+            assert m_nc_exp.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_nc_exp.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_xarray(
+            untagged_ds,
+            truncation=3,
+            vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        ) as m_xr_exp:
+            assert m_xr_exp.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_xr_exp.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+        with DryLBM.from_grib(
+            untagged_grib,
+            truncation=3,
+            vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+            hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        ) as m_grb_exp:
+            assert m_grb_exp.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert m_grb_exp.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+
+
 def test_custom_legacy_grib2_export_warns_and_supports_explicit_import(tmp_io_dir: Path) -> None:
     """Custom sigma_half GRIB2 export warns; standard legacy midpoint + legacy hdiff export does not warn."""
     import warnings
@@ -3130,7 +3839,7 @@ def test_write_netcdf_replaces_destination_symlink_without_modifying_target(
     canary = tmp_io_dir / "canary.txt"
     canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
     out_path = tmp_io_dir / "out.nc"
-    os.symlink(canary, out_path)
+    _symlink_or_skip(canary, out_path)
 
     fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=4, nlon=8)
     written = write_netcdf(out_path, fields, sigma=sigma, lat=lat, lon=lon)
@@ -3171,7 +3880,7 @@ def test_write_netcdf_retries_on_temp_dir_collision_with_symlink(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
 
     colliding_symlink = tmp_io_dir / ".openlbm-nc-deadbeefcafebabe"
-    os.symlink(canary_dir, colliding_symlink)
+    _symlink_or_skip(canary_dir, colliding_symlink, target_is_directory=True)
 
     out_path = tmp_io_dir / "out.nc"
     ps = np.full((4, 8), 101325.0, dtype=np.float64)
@@ -3221,7 +3930,7 @@ def test_write_netcdf_cleans_up_temp_artifacts_on_error(
     canary = tmp_io_dir / "canary.txt"
     canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
     out_path = tmp_io_dir / "out.nc"
-    os.symlink(canary, out_path)
+    _symlink_or_skip(canary, out_path)
 
     with pytest.raises(RuntimeError, match="simulated NetCDF4 write failure"):
         write_netcdf(
@@ -3248,9 +3957,9 @@ def test_write_netcdf_portable_fallback_without_dir_fd(
     canary = tmp_io_dir / "canary.txt"
     canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
     out_path = tmp_io_dir / "fallback.nc"
-    os.symlink(canary, out_path)
+    _symlink_or_skip(canary, out_path)
     colliding_symlink = tmp_io_dir / ".openlbm-nc-deadbeefcafebabe"
-    os.symlink(canary, colliding_symlink)
+    _symlink_or_skip(canary, colliding_symlink)
 
     ps = np.full((4, 8), 42.0, dtype=np.float64)
     written = write_netcdf(out_path, {"ps": ps})
@@ -3314,6 +4023,40 @@ def test_write_netcdf_preserves_umask_permissions(
     assert written == out_path
     assert not out_path.is_symlink() and out_path.is_file()
     assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_netcdf_preserves_staging_dir_traversal_under_masking_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """NetCDF private staging dir remains owner-traversable under umask 0177 without changing umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    out_path = tmp_io_dir / f"out_0177_{use_dir_fd}.nc"
+    real_umask = os.umask
+    old_mask = real_umask(0o177)
+    try:
+
+        def _forbid_umask(_mask: int) -> int:
+            raise AssertionError("write_netcdf must not call os.umask")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("openlbm.io.os.umask", _forbid_umask)
+            written = write_netcdf(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        real_umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
 
 
 @pytest.mark.skipif(
@@ -3417,7 +4160,7 @@ def test_cli_convert_replaces_netcdf_destination_symlink(tmp_io_dir: Path) -> No
     canary = tmp_io_dir / "canary.txt"
     canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
     out_nc = tmp_io_dir / "converted.nc"
-    os.symlink(canary, out_nc)
+    _symlink_or_skip(canary, out_nc)
 
     rc = cli_main(["convert", str(in_nc), str(out_nc)])
     assert rc == 0
@@ -3430,6 +4173,71 @@ def test_cli_convert_replaces_netcdf_destination_symlink(tmp_io_dir: Path) -> No
         canary.name,
         out_nc.name,
     }
+
+
+def test_symlink_or_skip_skips_on_windows_privilege_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_symlink_or_skip skips when Windows raises WinError 1314."""
+
+    def _raise_winerror(*_args: Any, **_kwargs: Any) -> None:
+        exc = OSError(errno.EACCES, "A required privilege is not held by the client")
+        exc.winerror = _WINERROR_PRIVILEGE_NOT_HELD
+        raise exc
+
+    monkeypatch.setattr(os, "symlink", _raise_winerror, raising=False)
+
+    with pytest.raises(pytest.skip.Exception, match="elevated privileges"):
+        _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
+
+
+def test_symlink_or_skip_skips_on_not_implemented_or_missing(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_symlink_or_skip skips on NotImplementedError or when os.symlink is unavailable."""
+
+    def _raise_not_implemented(*_args: Any, **_kwargs: Any) -> None:
+        raise NotImplementedError("symlinks unsupported")
+
+    monkeypatch.setattr(os, "symlink", _raise_not_implemented, raising=False)
+    with pytest.raises(pytest.skip.Exception, match="not supported"):
+        _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
+
+    monkeypatch.delattr(os, "symlink", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="not available"):
+        _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
+
+
+def test_symlink_or_skip_reraises_unrelated_oserror(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_symlink_or_skip re-raises non-privilege OSError exceptions such as FileExistsError."""
+
+    def _raise_file_exists(*_args: Any, **_kwargs: Any) -> None:
+        raise FileExistsError(errno.EEXIST, "File exists")
+
+    monkeypatch.setattr(os, "symlink", _raise_file_exists, raising=False)
+
+    with pytest.raises(FileExistsError):
+        _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
+
+
+def test_symlink_or_skip_forwards_target_is_directory(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_symlink_or_skip forwards target_is_directory to os.symlink."""
+    recorded: list[tuple[Any, Any, bool]] = []
+
+    def _record_symlink(src: Any, dst: Any, *, target_is_directory: bool = False) -> None:
+        recorded.append((src, dst, target_is_directory))
+
+    monkeypatch.setattr(os, "symlink", _record_symlink, raising=False)
+
+    src = tmp_io_dir / "dir_target"
+    dst = tmp_io_dir / "dir_link"
+    _symlink_or_skip(src, dst, target_is_directory=True)
+
+    assert recorded == [(src, dst, True)]
 
 
 def _make_wave1_basic_state(
@@ -4862,3 +5670,794 @@ def test_mixed_level_grib_preserves_selected_sigma_and_ignores_pressure_aux(
         _write_messages(grb_inconsistent_selected, msgs_inconsistent)
         with pytest.raises(ValueError, match="inconsistent sigma levels"):
             DryLBM.from_grib(grb_inconsistent_selected, truncation=7)
+
+
+def test_damping_preset_and_scalar_hdiff_roundtrip_netcdf_and_xarray(tmp_io_dir: Path) -> None:
+    """Non-default preset, hdiff_order, hdiff_efold_sec, and pi_damping round-trip to machine precision."""
+    import netCDF4
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm import DryLBM
+
+    rng = np.random.default_rng(2026)
+    with DryLBM(
+        truncation=7,
+        nlev=5,
+        damping_preset="experimental_weak_ft",
+        hdiff_order=2,
+        hdiff_efold_sec=43200.0,
+        pi_damping=1e-7,
+    ) as orig:
+        bs = make_zonal_basic_state(orig.lat, orig.lon, orig.sigma)
+        orig.set_basic_state(**bs, spectral_truncate=True)
+        Q = make_gill_heating(orig.lat, orig.lon, orig.sigma, amplitude_k_per_day=1.0)
+        x = _random_physical_state(orig, rng)
+        L_orig = orig.apply_operator(x)
+        sol_orig = orig.solve_steady(forcing_T=Q, tol=1e-13, max_iter=300)
+        assert sol_orig["info"].converged
+
+        nc_path = tmp_io_dir / "damping_scalar_roundtrip.nc"
+        orig.to_netcdf(nc_path)
+        ds = orig.to_xarray()
+
+        # Verify global attributes and CF-friendly 1D profile attributes in NetCDF4 and xarray
+        with netCDF4.Dataset(str(nc_path), "r") as ncds:
+            assert ncds.getncattr("damping_preset") == "experimental_weak_ft"
+            assert int(ncds.getncattr("hdiff_order")) == 2
+            assert float(ncds.getncattr("hdiff_efold_sec")) == pytest.approx(43200.0)
+            assert float(ncds.getncattr("pi_damping")) == pytest.approx(1e-7)
+            for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                assert pname in ncds.variables
+                assert ncds.variables[pname].dimensions == ("sigma",)
+                assert ncds.variables[pname].getncattr("units") == "s-1"
+                assert "long_name" in ncds.variables[pname].ncattrs()
+
+        assert ds.attrs["damping_preset"] == "experimental_weak_ft"
+        assert int(ds.attrs["hdiff_order"]) == 2
+        assert float(ds.attrs["hdiff_efold_sec"]) == pytest.approx(43200.0)
+        assert float(ds.attrs["pi_damping"]) == pytest.approx(1e-7)
+        for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+            assert pname in ds.data_vars
+            assert ds[pname].dims == ("sigma",)
+            assert ds[pname].attrs["units"] == "s-1"
+            assert "long_name" in ds[pname].attrs
+
+        # Low-level readers exclude 1D damping profiles from fields and return them separately
+        raw_nc = read_netcdf(nc_path)
+        raw_xr = from_xarray(ds)
+        for raw in (raw_nc, raw_xr):
+            for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                assert pname not in raw["fields"]
+                assert pname in raw["damping_profiles"]
+
+        # Reload via NetCDF4 and xarray and verify operator + steady-state solution match
+        with (
+            DryLBM.from_netcdf(nc_path) as m_nc,
+            DryLBM.from_xarray(ds) as m_xr,
+        ):
+            for reloaded in (m_nc, m_xr):
+                assert reloaded.damping_preset == "experimental_weak_ft"
+                assert reloaded.hdiff_order == 2
+                assert reloaded.hdiff_efold_sec == pytest.approx(43200.0)
+                assert reloaded.pi_damping == pytest.approx(1e-7)
+                np.testing.assert_allclose(
+                    reloaded.apply_operator(x), L_orig, rtol=1e-13, atol=1e-13
+                )
+                sol_re = reloaded.solve_steady(forcing_T=Q, tol=1e-13, max_iter=300)
+                assert sol_re["info"].converged
+                for key in ("u", "v", "T", "ps"):
+                    rel_l2 = float(
+                        np.linalg.norm(sol_re[key] - sol_orig[key])
+                        / max(np.linalg.norm(sol_orig[key]), 1e-30)
+                    )
+                    assert rel_l2 < 1e-13, f"Steady-state {key} rel L2 diff={rel_l2:.3e}"
+
+    # Also verify non-default hdiff_order=4 round-trips cleanly
+    with DryLBM(
+        truncation=5, nlev=4, hdiff_order=4, hdiff_efold_sec=10800.0, pi_damping=2e-6
+    ) as m4:
+        x4 = _random_physical_state(m4, rng)
+        L4 = m4.apply_operator(x4)
+        nc4 = tmp_io_dir / "hdiff_order4.nc"
+        m4.to_netcdf(nc4)
+        ds4 = m4.to_xarray()
+        with DryLBM.from_netcdf(nc4) as r_nc4, DryLBM.from_xarray(ds4) as r_xr4:
+            for r in (r_nc4, r_xr4):
+                assert r.hdiff_order == 4
+                assert r.hdiff_efold_sec == pytest.approx(10800.0)
+                assert r.pi_damping == pytest.approx(2e-6)
+                L4_re = r.apply_operator(x4)
+                assert float(np.linalg.norm(L4_re - L4) / np.linalg.norm(L4)) < 1e-13
+
+
+def test_custom_damping_profiles_roundtrip_both_sigma_orders(tmp_io_dir: Path) -> None:
+    """Custom non-uniform 1D damping profiles round-trip identically for descending and ascending sigma."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    rng = np.random.default_rng(31415)
+    # Distinct non-uniform rates per level (surface-to-top)
+    r_vor = np.array([1.2e-5, 4.5e-6, 1.1e-6, 3.0e-7, 8.0e-6], dtype=np.float64)
+    r_div = np.array([2.0e-5, 6.0e-6, 9.0e-7, 5.0e-7, 9.5e-6], dtype=np.float64)
+    n_T = np.array([1.5e-5, 3.2e-6, 2.2e-6, 7.5e-7, 6.0e-6], dtype=np.float64)
+
+    with DryLBM(
+        truncation=7,
+        nlev=5,
+        rayleigh_vor=r_vor,
+        rayleigh_div=r_div,
+        newtonian_T=n_T,
+    ) as orig:
+        bs = make_zonal_basic_state(orig.lat, orig.lon, orig.sigma)
+        orig.set_basic_state(**bs, spectral_truncate=True)
+        x = _random_physical_state(orig, rng)
+        L_orig = orig.apply_operator(x)
+        prof_orig = orig.get_damping_profiles()
+
+        # 1. Surface-to-top (descending sigma) via NetCDF4 and xarray
+        nc_desc = tmp_io_dir / "custom_profiles_desc.nc"
+        orig.to_netcdf(nc_desc)
+        ds_desc = orig.to_xarray()
+
+        # 2. Top-to-bottom (ascending sigma) via reversed xarray and NetCDF4
+        ds_asc = ds_desc.isel(sigma=slice(None, None, -1))
+        assert float(ds_asc["sigma"].values[0]) < float(ds_asc["sigma"].values[-1])
+        nc_asc = tmp_io_dir / "custom_profiles_asc.nc"
+        asc_fields = {
+            k: (v[::-1].copy() if v.ndim == 3 else v.copy())
+            for k, v in orig.get_basic_state().items()
+        }
+        asc_profiles = {k: v[::-1].copy() for k, v in prof_orig.items()}
+        write_netcdf(
+            nc_asc,
+            asc_fields,
+            sigma=orig.sigma[::-1].copy(),
+            sigma_half=orig.sigma_half[::-1].copy(),
+            lat=orig.lat,
+            lon=orig.lon,
+            attrs=orig._extract_result_attrs(None),
+            damping_profiles=asc_profiles,
+        )
+
+        for label, loader in (
+            ("nc_desc", lambda: DryLBM.from_netcdf(nc_desc)),
+            ("xr_desc", lambda: DryLBM.from_xarray(ds_desc)),
+            ("nc_asc", lambda: DryLBM.from_netcdf(nc_asc)),
+            ("xr_asc", lambda: DryLBM.from_xarray(ds_asc)),
+        ):
+            with loader() as reloaded:
+                prof_re = reloaded.get_damping_profiles()
+                for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                    np.testing.assert_allclose(
+                        prof_re[pname],
+                        prof_orig[pname],
+                        rtol=1e-15,
+                        atol=0.0,
+                        err_msg=f"Mismatch for {pname} in {label}",
+                    )
+                np.testing.assert_allclose(
+                    reloaded.apply_operator(x),
+                    L_orig,
+                    rtol=1e-13,
+                    atol=1e-13,
+                    err_msg=f"Operator mismatch in {label}",
+                )
+
+
+def test_damping_hdiff_override_precedence_and_legacy_fallback(tmp_io_dir: Path) -> None:
+    """Explicit caller kwargs override persisted settings cleanly; legacy files load with zero warnings."""
+    import warnings
+
+    from openlbm import DryLBM
+
+    custom_vor = np.array([3.0e-5, 2.0e-5, 1.0e-5, 5.0e-6], dtype=np.float64)
+    with DryLBM(
+        truncation=5,
+        nlev=4,
+        damping_preset="experimental_weak_ft",
+        hdiff_order=4,
+        hdiff_efold_sec=43200.0,
+        pi_damping=1e-6,
+    ) as exp_model:
+        nc_exp = tmp_io_dir / "exp_saved.nc"
+        exp_model.to_netcdf(nc_exp)
+        ds_exp = exp_model.to_xarray()
+
+    with DryLBM(truncation=5, nlev=4, damping_preset="default") as def_ref:
+        def_profiles = def_ref.get_damping_profiles()
+
+    # Overriding damping_preset='default' must NOT leak experimental_weak_ft's hdiff_efold_sec or profiles
+    for reloaded_cm in (
+        DryLBM.from_netcdf(nc_exp, damping_preset="default"),
+        DryLBM.from_xarray(ds_exp, damping_preset="default"),
+    ):
+        with reloaded_cm as m:
+            assert m.damping_preset == "default"
+            assert m.hdiff_efold_sec == pytest.approx(86400.0)
+            # Independent scalar attrs (hdiff_order, pi_damping) are still restored unless overridden
+            assert m.hdiff_order == 4
+            assert m.pi_damping == pytest.approx(1e-6)
+            re_prof = m.get_damping_profiles()
+            for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                np.testing.assert_allclose(re_prof[pname], def_profiles[pname], rtol=1e-14)
+
+    # Explicit scalar and profile overrides win over persisted values
+    for reloaded_cm in (
+        DryLBM.from_netcdf(
+            nc_exp,
+            hdiff_order=2,
+            hdiff_efold_sec=14400.0,
+            pi_damping=0.0,
+            rayleigh_vor=custom_vor,
+        ),
+        DryLBM.from_xarray(
+            ds_exp,
+            hdiff_order=2,
+            hdiff_efold_sec=14400.0,
+            pi_damping=0.0,
+            rayleigh_vor=custom_vor,
+        ),
+    ):
+        with reloaded_cm as m:
+            assert m.damping_preset == "experimental_weak_ft"
+            assert m.hdiff_order == 2
+            assert m.hdiff_efold_sec == pytest.approx(14400.0)
+            assert m.pi_damping == pytest.approx(0.0)
+            np.testing.assert_allclose(
+                m.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-14
+            )
+
+    # Files without damping metadata (e.g. saved before damping persistence) load with zero warnings and defaults
+    legacy_attrs = {
+        "truncation": 5,
+        "nlev": 4,
+        "vertical_scheme": "simmons_burridge",
+        "hdiff_momentum_mode": "shifted",
+    }
+    with DryLBM(truncation=5, nlev=4) as base:
+        bs = base.get_basic_state()
+        nc_legacy = tmp_io_dir / "legacy_no_damping_meta.nc"
+        write_netcdf(
+            nc_legacy,
+            bs,
+            sigma=base.sigma,
+            lat=base.lat,
+            lon=base.lon,
+            attrs=legacy_attrs,
+        )
+        ds_legacy = to_xarray(
+            bs,
+            sigma=base.sigma,
+            lat=base.lat,
+            lon=base.lon,
+            attrs=legacy_attrs,
+        )
+
+    for loader in (
+        lambda: DryLBM.from_netcdf(nc_legacy),
+        lambda: DryLBM.from_xarray(ds_legacy),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with loader() as m_leg:
+                assert m_leg.damping_preset == "default"
+                assert m_leg.hdiff_order == 2
+                assert m_leg.hdiff_efold_sec == pytest.approx(86400.0)
+                assert m_leg.pi_damping == pytest.approx(0.0)
+                for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                    np.testing.assert_allclose(
+                        m_leg.get_damping_profiles()[pname], def_profiles[pname], rtol=1e-14
+                    )
+        assert not caught, f"Unexpected warnings loading legacy dataset: {caught}"
+
+
+def test_malformed_persisted_damping_metadata_rejected(tmp_io_dir: Path) -> None:
+    """Malformed persisted damping/hyper-diffusion attrs or 1D profiles raise ValueError."""
+    xr = pytest.importorskip("xarray")
+    import netCDF4
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=5, nlev=4) as base:
+        base_ds = base.to_xarray()
+        base_nc = tmp_io_dir / "base_valid.nc"
+        base.to_netcdf(base_nc)
+
+    bad_attr_cases = [
+        ({"damping_preset": "nonexistent_preset"}, "damping_preset"),
+        ({"damping_preset": 123}, "damping_preset"),
+        ({"hdiff_order": -1}, "hdiff_order"),
+        ({"hdiff_order": 2.5}, "hdiff_order"),
+        ({"hdiff_order": "two"}, "hdiff_order"),
+        ({"hdiff_efold_sec": float("nan")}, "hdiff_efold_sec"),
+        ({"hdiff_efold_sec": float("inf")}, "hdiff_efold_sec"),
+        ({"pi_damping": -1e-6}, "pi_damping"),
+        ({"pi_damping": float("nan")}, "pi_damping"),
+        ({"pi_damping": float("inf")}, "pi_damping"),
+    ]
+
+    for bad_attrs, match in bad_attr_cases:
+        ds_bad = base_ds.copy()
+        ds_bad.attrs = {**base_ds.attrs, **bad_attrs}
+        with pytest.raises(ValueError, match=match):
+            DryLBM.from_xarray(ds_bad)
+
+    # Also verify NetCDF4 path rejects malformed global attrs
+    nc_bad_attr = tmp_io_dir / "bad_attr.nc"
+    nc_bad_attr.write_bytes(base_nc.read_bytes())
+    with netCDF4.Dataset(str(nc_bad_attr), "a") as ncds:
+        ncds.setncattr("damping_preset", "bogus_preset")
+    with pytest.raises(ValueError, match="damping_preset"):
+        DryLBM.from_netcdf(nc_bad_attr)
+
+    # Bad 1D damping profiles: wrong length, NaN, negative
+    ds_wrong_len = base_ds.drop_vars("rayleigh_vor").assign(
+        rayleigh_vor=xr.DataArray(np.ones(3, dtype=np.float64), dims=("bad_lev",))
+    )
+    with pytest.raises(ValueError, match="rayleigh_vor"):
+        DryLBM.from_xarray(ds_wrong_len)
+
+    for bad_vals in (
+        np.array([1e-5, np.nan, 1e-5, 1e-5], dtype=np.float64),
+        np.array([1e-5, -1e-6, 1e-5, 1e-5], dtype=np.float64),
+    ):
+        ds_bad_prof = base_ds.copy(deep=True)
+        ds_bad_prof["newtonian_T"] = (("sigma",), bad_vals)
+        with pytest.raises(ValueError, match="newtonian_T"):
+            DryLBM.from_xarray(ds_bad_prof)
+
+        nc_bad_prof = tmp_io_dir / f"bad_prof_{int(np.isnan(bad_vals).any())}.nc"
+        nc_bad_prof.write_bytes(base_nc.read_bytes())
+        with netCDF4.Dataset(str(nc_bad_prof), "a") as ncds:
+            ncds.variables["newtonian_T"][:] = bad_vals
+        with pytest.raises(ValueError, match="newtonian_T"):
+            DryLBM.from_netcdf(nc_bad_prof)
+
+
+def test_from_xarray_budgets_damping_profiles_before_materialization() -> None:
+    """from_xarray budgets 1D damping profiles under max_bytes without touching lazy .values."""
+    from openlbm.io import from_xarray
+
+    class _ExplodingLazyArray:
+        def __init__(self, shape: tuple[int, ...], dims: tuple[str, ...]) -> None:
+            self.shape = shape
+            self.dims = dims
+            self.attrs: dict[str, str] = {}
+
+        @property
+        def values(self) -> np.ndarray:
+            raise AssertionError(
+                "Lazy DataArray.values must not be materialized before max_bytes check"
+            )
+
+    class _FakeDataset:
+        def __init__(self) -> None:
+            self.coords = {
+                "sigma": _ExplodingLazyArray((4,), ("sigma",)),
+                "lat": _ExplodingLazyArray((4,), ("lat",)),
+                "lon": _ExplodingLazyArray((8,), ("lon",)),
+            }
+            self.data_vars = {
+                "ps": _ExplodingLazyArray((4, 8), ("lat", "lon")),
+                "rayleigh_vor": _ExplodingLazyArray((4,), ("sigma",)),
+                "rayleigh_div": _ExplodingLazyArray((4,), ("sigma",)),
+                "newtonian_T": _ExplodingLazyArray((4,), ("sigma",)),
+            }
+            self.attrs: dict[str, object] = {}
+
+    # Total bytes: sigma(32) + lat(32) + lon(64) + 3*damping(96) + ps(256) = 480 bytes.
+    # Budget of 200 bytes allows coords (128) + 2 damping profiles (64) = 192, then fails on 3rd profile!
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        from_xarray(_FakeDataset(), max_bytes=200)
+
+
+def test_grib2_warns_on_non_default_damping_and_hdiff(tmp_io_dir: Path) -> None:
+    """to_grib warns when non-default damping or hyper-diffusion settings are present, and stays silent for default legacy models."""
+    import warnings
+
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+
+    legacy_base = {
+        "truncation": 3,
+        "nlev": 2,
+        "sigma": np.array([0.8, 0.2], dtype=np.float64),
+        "vertical_scheme": VerticalScheme.LEGACY_MIDPOINT,
+        "hdiff_momentum_mode": HdiffMomentumMode.LEGACY,
+    }
+
+    cases = [
+        ("preset", {"damping_preset": "experimental_weak_ft"}, "damping_preset"),
+        ("hdiff_order", {"hdiff_order": 4}, "hdiff_order=4"),
+        ("hdiff_efold", {"hdiff_efold_sec": 43200.0}, "hdiff_efold_sec"),
+        ("pi_damping", {"pi_damping": 1e-6}, "pi_damping"),
+        (
+            "custom_prof",
+            {"rayleigh_vor": np.array([5e-5, 1e-5], dtype=np.float64)},
+            "custom 1D damping profiles",
+        ),
+    ]
+    for label, extra, match in cases:
+        with DryLBM(**legacy_base, **extra) as model:
+            with pytest.warns(UserWarning, match=match):
+                model.to_grib(tmp_io_dir / f"warn_{label}.grib2")
+
+    # Round-tripping a standard default legacy model through NetCDF4 must NOT trigger spurious GRIB2 warnings
+    with DryLBM(**legacy_base) as std_legacy:
+        nc_std = tmp_io_dir / "std_legacy_roundtrip.nc"
+        std_legacy.to_netcdf(nc_std)
+    with DryLBM.from_netcdf(nc_std, truncation=3) as reloaded_std:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            reloaded_std.to_grib(tmp_io_dir / "std_legacy_roundtrip.grib2")
+        assert not caught, (
+            f"Unexpected warnings after NetCDF round-trip of default legacy model: {caught}"
+        )
+
+
+def test_persisted_damping_profile_rate_units_validated_netcdf_and_xarray(
+    tmp_io_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both NetCDF4 and xarray paths reject non-s-1 damping rate units (e.g. day-1) and accept s-1 equivalents."""
+    xr = pytest.importorskip("xarray")
+    import netCDF4
+    from openlbm import DryLBM
+    from openlbm.cli import main as cli_main
+
+    custom_vor = np.array([1.2e-5, 4.5e-6, 1.1e-6, 3.0e-7], dtype=np.float64)
+    with DryLBM(truncation=5, nlev=4, rayleigh_vor=custom_vor) as base:
+        base_ds = base.to_xarray()
+        base_nc = tmp_io_dir / "damping_units_base.nc"
+        base.to_netcdf(base_nc)
+
+    # Non-s-1 units (including explicit day-1) must be rejected on both xarray and NetCDF4 paths
+    for bad_unit in ("day-1", "d-1", "1/day", "hr-1", "days", "K", "m s-1", "1", "", 123):
+        ds_bad = base_ds.copy(deep=True)
+        ds_bad["rayleigh_vor"].attrs = {"units": bad_unit}
+        with pytest.raises(ValueError, match="unsupported units"):
+            DryLBM.from_xarray(ds_bad)
+
+        nc_bad = tmp_io_dir / f"damping_bad_unit_{abs(hash(str(bad_unit))) % 100000}.nc"
+        nc_bad.write_bytes(base_nc.read_bytes())
+        with netCDF4.Dataset(str(nc_bad), "a") as ncds:
+            ncds.variables["rayleigh_vor"].setncattr("units", bad_unit)
+        with pytest.raises(ValueError, match="unsupported units"):
+            DryLBM.from_netcdf(nc_bad)
+
+    # CLI convert must also reject day-1 damping profiles instead of silently relabeling them as s-1
+    nc_day = tmp_io_dir / "damping_day_inv.nc"
+    nc_day.write_bytes(base_nc.read_bytes())
+    with netCDF4.Dataset(str(nc_day), "a") as ncds:
+        ncds.variables["rayleigh_vor"].setncattr("units", "day-1")
+    rc = cli_main(["convert", str(nc_day), str(tmp_io_dir / "converted_bad_unit.nc")])
+    assert rc != 0
+    assert "unsupported units" in capsys.readouterr().err
+
+    # Equivalent SI s-1 spellings and absent units attribute are accepted on both paths
+    for ok_unit in ("s-1", "1/s", "s^-1", "s**-1", "Hz", None):
+        ds_ok = base_ds.copy(deep=True)
+        if ok_unit is None:
+            ds_ok["rayleigh_vor"].attrs.pop("units", None)
+        else:
+            ds_ok["rayleigh_vor"].attrs["units"] = ok_unit
+        with DryLBM.from_xarray(ds_ok) as m_xr:
+            np.testing.assert_allclose(
+                m_xr.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
+            )
+
+        nc_ok = tmp_io_dir / f"damping_ok_unit_{ok_unit or 'none'}".replace("/", "_").replace(
+            "*", "x"
+        ).replace("^", "p")
+        nc_ok = nc_ok.with_suffix(".nc")
+        nc_ok.write_bytes(base_nc.read_bytes())
+        with netCDF4.Dataset(str(nc_ok), "a") as ncds:
+            if ok_unit is None:
+                ncds.variables["rayleigh_vor"].delncattr("units")
+            else:
+                ncds.variables["rayleigh_vor"].setncattr("units", ok_unit)
+        with DryLBM.from_netcdf(nc_ok) as m_nc:
+            np.testing.assert_allclose(
+                m_nc.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
+            )
+
+    # Explicitly overriding the profile or damping_preset bypasses the persisted profile
+    ds_day_override = base_ds.copy(deep=True)
+    ds_day_override["rayleigh_vor"] = xr.DataArray(
+        custom_vor * 86400.0, dims=("sigma",), attrs={"units": "day-1"}
+    )
+    with DryLBM.from_xarray(ds_day_override, damping_preset="default") as m_ov:
+        assert m_ov.damping_preset == "default"
+
+
+def test_persisted_damping_profile_axis_identity_validated_netcdf_and_xarray(
+    tmp_io_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both NetCDF4 and xarray paths reject damping profiles on reversed/alternate vertical axes."""
+    xr = pytest.importorskip("xarray")
+    import netCDF4
+    from openlbm import DryLBM
+    from openlbm.cli import main as cli_main
+
+    custom_vor = np.array([1.2e-5, 4.5e-6, 1.1e-6, 3.0e-7], dtype=np.float64)
+    with DryLBM(truncation=5, nlev=4, rayleigh_vor=custom_vor) as base:
+        base_ds = base.to_xarray()
+        base_nc = tmp_io_dir / "damping_axis_base.nc"
+        base.to_netcdf(base_nc)
+        sigma_desc = base.sigma.copy()
+
+    # 1. Same-length independently reversed sigma dimension (sigma_rev = sigma[::-1])
+    ds_rev_dim = base_ds.drop_vars("rayleigh_vor").assign_coords(
+        sigma_rev=("sigma_rev", sigma_desc[::-1].copy(), {"units": "1"})
+    )
+    ds_rev_dim["rayleigh_vor"] = xr.DataArray(
+        custom_vor[::-1].copy(), dims=("sigma_rev",), attrs={"units": "s-1"}
+    )
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        DryLBM.from_xarray(ds_rev_dim)
+
+    nc_rev_dim = tmp_io_dir / "damping_reversed_dim.nc"
+    with (
+        netCDF4.Dataset(str(base_nc), "r") as src,
+        netCDF4.Dataset(str(nc_rev_dim), "w", format="NETCDF4") as dst,
+    ):
+        for k in src.ncattrs():
+            dst.setncattr(k, src.getncattr(k))
+        for dname, dim in src.dimensions.items():
+            dst.createDimension(dname, len(dim))
+        dst.createDimension("sigma_rev", len(sigma_desc))
+        srev = dst.createVariable("sigma_rev", "f8", ("sigma_rev",))
+        srev.units = "1"
+        srev[:] = sigma_desc[::-1]
+        for vname, var in src.variables.items():
+            if vname == "rayleigh_vor":
+                pvar = dst.createVariable("rayleigh_vor", "f8", ("sigma_rev",))
+                pvar.units = "s-1"
+                pvar[:] = custom_vor[::-1]
+            else:
+                outv = dst.createVariable(vname, var.datatype, var.dimensions)
+                for ak in var.ncattrs():
+                    outv.setncattr(ak, var.getncattr(ak))
+                outv[:] = var[:]
+
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        DryLBM.from_netcdf(nc_rev_dim)
+
+    # CLI convert must also reject a reversed-sigma damping profile dimension
+    rc = cli_main(["convert", str(nc_rev_dim), str(tmp_io_dir / "converted_rev_dim.nc")])
+    assert rc != 0
+    assert "dimension mismatch" in capsys.readouterr().err
+
+    # 2. Same-length unrelated dimension (no coordinate variable) and 2D profile
+    ds_unlabeled = base_ds.drop_vars("rayleigh_vor")
+    ds_unlabeled["rayleigh_vor"] = xr.DataArray(
+        custom_vor.copy(), dims=("alt_z",), attrs={"units": "s-1"}
+    )
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        DryLBM.from_xarray(ds_unlabeled)
+
+    ds_2d_prof = base_ds.drop_vars("rayleigh_vor")
+    ds_2d_prof["rayleigh_vor"] = xr.DataArray(
+        np.broadcast_to(custom_vor[:, None], (len(sigma_desc), base_ds.sizes["lat"])).copy(),
+        dims=("sigma", "lat"),
+        attrs={"units": "s-1"},
+    )
+    with pytest.raises(ValueError, match="must be 1D"):
+        DryLBM.from_xarray(ds_2d_prof)
+
+    # 3. Explicit CF coordinates attribute pointing to an alternate sigma coordinate
+    ds_alt_ref = base_ds.assign_coords(
+        sigma_alt=(
+            "sigma",
+            sigma_desc[::-1].copy(),
+            {"standard_name": "atmosphere_sigma_coordinate", "units": "1"},
+        )
+    )
+    ds_alt_ref["rayleigh_vor"].attrs["coordinates"] = "sigma_alt"
+    with pytest.raises(ValueError, match="alternate sigma coordinate"):
+        DryLBM.from_xarray(ds_alt_ref)
+
+    nc_alt_ref = tmp_io_dir / "damping_alt_coord_ref.nc"
+    nc_alt_ref.write_bytes(base_nc.read_bytes())
+    with netCDF4.Dataset(str(nc_alt_ref), "a") as ncds:
+        salt = ncds.createVariable("sigma_alt", "f8", ("sigma",))
+        salt.standard_name = "atmosphere_sigma_coordinate"
+        salt.units = "1"
+        salt[:] = sigma_desc[::-1]
+        ncds.variables["rayleigh_vor"].setncattr("coordinates", "sigma_alt")
+    with pytest.raises(ValueError, match="alternate sigma coordinate"):
+        DryLBM.from_netcdf(nc_alt_ref)
+
+    # 4. Positive control: selected sigma alias ('lev', ascending) works on both NetCDF4 and xarray
+    ds_lev_asc = base_ds.rename({"sigma": "lev"}).isel(lev=slice(None, None, -1))
+    with DryLBM.from_xarray(ds_lev_asc) as m_lev_xr:
+        np.testing.assert_allclose(
+            m_lev_xr.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
+        )
+
+    nc_lev_asc = tmp_io_dir / "damping_lev_alias_asc.nc"
+    with (
+        netCDF4.Dataset(str(base_nc), "r") as src,
+        netCDF4.Dataset(str(nc_lev_asc), "w", format="NETCDF4") as dst,
+    ):
+        for k in src.ncattrs():
+            dst.setncattr(k, src.getncattr(k))
+        for dname, dim in src.dimensions.items():
+            dst.createDimension("lev" if dname == "sigma" else dname, len(dim))
+        for vname, var in src.variables.items():
+            out_name = "lev" if vname == "sigma" else vname
+            out_dims = tuple("lev" if d == "sigma" else d for d in var.dimensions)
+            outv = dst.createVariable(out_name, var.datatype, out_dims)
+            for ak in var.ncattrs():
+                outv.setncattr(ak, var.getncattr(ak))
+            arr = np.asarray(var[:])
+            if "lev" in out_dims:
+                arr = arr[::-1]
+            outv[:] = arr
+    with DryLBM.from_netcdf(nc_lev_asc) as m_lev_nc:
+        np.testing.assert_allclose(
+            m_lev_nc.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
+        )
+
+
+def test_read_forcing_xarray_parity_and_orientation(tmp_io_dir: Path) -> None:
+    """DryLBM.read_forcing_xarray matches read_forcing for orientation, aliases, allow_empty, and max_bytes."""
+    from openlbm import DryLBM
+
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=3) as model:
+        rng = np.random.default_rng(7)
+        q_model = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 1e-5
+        fps_model = rng.standard_normal((model.nlat, model.nlon)) * 1e-3
+
+        # Reorder to ascending sigma, N->S lat, and [-180, 180) lon
+        sigma_asc = model.sigma[::-1]
+        lat_ns = model.lat[::-1]
+        lon_180 = np.where(model.lon >= 180.0, model.lon - 360.0, model.lon)
+        lon_order = np.argsort(lon_180)
+        lon_shifted = lon_180[lon_order]
+
+        q_shifted = q_model[::-1, ::-1, :][:, :, lon_order]
+        fps_shifted = fps_model[::-1, :][:, lon_order]
+
+        ds = xr.Dataset(
+            data_vars={
+                "Q": (
+                    ("sigma", "lat", "lon"),
+                    q_shifted,
+                    {
+                        "standard_name": "tendency_of_air_temperature",
+                        "units": "K s-1",
+                    },
+                ),
+                "forcing_ps": (("lat", "lon"), fps_shifted, {"units": "Pa s-1"}),
+                "extra_unused": (("lat", "lon"), np.zeros_like(fps_shifted)),
+            },
+            coords={
+                "sigma": ("sigma", sigma_asc),
+                "lat": ("lat", lat_ns),
+                "lon": ("lon", lon_shifted),
+            },
+        )
+        nc_path = tmp_io_dir / "forcing_parity.nc"
+        ds.to_netcdf(nc_path)
+
+        with pytest.warns(UserWarning, match="Ignoring unrecognized forcing variable") as rec_xr:
+            forcing_xr = model.read_forcing_xarray(ds)
+        with pytest.warns(UserWarning, match="Ignoring unrecognized forcing variable"):
+            forcing_nc = model.read_forcing(nc_path)
+
+        assert rec_xr[0].filename == __file__
+        np.testing.assert_allclose(forcing_xr["forcing_T"], q_model, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(forcing_xr["forcing_ps"], fps_model, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(forcing_xr["forcing_T"], forcing_nc["forcing_T"])
+        np.testing.assert_allclose(forcing_xr["forcing_ps"], forcing_nc["forcing_ps"])
+        assert forcing_xr["forcing_vor"] is None
+        assert forcing_xr["forcing_div"] is None
+
+        # allow_empty=True on unrecognized variables
+        ds_empty = xr.Dataset(
+            data_vars={"unrelated": (("lat", "lon"), np.zeros((model.nlat, model.nlon)))},
+            coords={"lat": ("lat", model.lat), "lon": ("lon", model.lon)},
+        )
+        with pytest.raises(ValueError, match="No recognized forcing variables"):
+            model.read_forcing_xarray(ds_empty)
+        empty = model.read_forcing_xarray(ds_empty, allow_empty=True)
+        assert all(v is None for v in empty.values())
+
+        # max_bytes is enforced
+        with pytest.raises(ValueError, match="max_bytes"):
+            model.read_forcing_xarray(ds, max_bytes=64)
+
+
+@pytest.mark.parametrize(
+    ("time_dim", "time_attrs"),
+    [
+        ("valid_time", {}),
+        ("t", {"axis": "T"}),
+        ("forecast_time", {"standard_name": "time"}),
+    ],
+)
+def test_singleton_valid_time_and_cf_time_coords_netcdf_and_xarray(
+    tmp_io_dir: Path,
+    time_dim: str,
+    time_attrs: dict[str, str],
+) -> None:
+    """Singleton valid_time and CF axis='T'/standard_name='time' dims are squeezed in NetCDF and xarray."""
+    import netCDF4
+    from openlbm import DryLBM
+
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=3) as ref:
+        bs = ref.get_basic_state()
+        q_ref = np.full_like(bs["T"], 1e-5)
+
+        # 1. NetCDF basic state & forcing with singleton custom/ERA5 time coordinate
+        nc_path = tmp_io_dir / f"singleton_{time_dim}.nc"
+        with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds_nc:
+            ds_nc.createDimension(time_dim, 1)
+            ds_nc.createDimension("sigma", ref.nlev)
+            ds_nc.createDimension("lat", ref.nlat)
+            ds_nc.createDimension("lon", ref.nlon)
+
+            v_t = ds_nc.createVariable(time_dim, "f8", (time_dim,))
+            for k, v in time_attrs.items():
+                setattr(v_t, k, v)
+            v_t[:] = [0.0]
+
+            ds_nc.createVariable("sigma", "f8", ("sigma",))[:] = ref.sigma
+            ds_nc.createVariable("lat", "f8", ("lat",))[:] = ref.lat
+            ds_nc.createVariable("lon", "f8", ("lon",))[:] = ref.lon
+
+            v_u = ds_nc.createVariable("u", "f8", (time_dim, "sigma", "lat", "lon"))
+            v_u[:] = bs["u"][None, ...]
+            v_ps = ds_nc.createVariable("ps", "f8", (time_dim, "lat", "lon"))
+            v_ps[:] = bs["ps"][None, ...]
+
+        nc_io = read_netcdf(nc_path)
+        assert time_dim not in nc_io["fields"]
+        assert time_dim in nc_io["time_dims"]
+        assert nc_io["fields"]["u"].shape == bs["u"].shape
+        assert nc_io["fields"]["ps"].shape == bs["ps"].shape
+
+        with DryLBM.from_netcdf(nc_path, truncation=5) as loaded_nc:
+            np.testing.assert_allclose(loaded_nc.get_basic_state()["u"], bs["u"])
+            np.testing.assert_allclose(loaded_nc.get_basic_state()["ps"], bs["ps"])
+
+        # 2. xarray basic state & forcing with singleton custom/ERA5 time coordinate
+        ds_xr = xr.Dataset(
+            data_vars={
+                "u": ((time_dim, "sigma", "lat", "lon"), bs["u"][None, ...]),
+                "ps": ((time_dim, "lat", "lon"), bs["ps"][None, ...]),
+            },
+            coords={
+                time_dim: (time_dim, np.array([0.0]), dict(time_attrs)),
+                "sigma": ("sigma", ref.sigma),
+                "lat": ("lat", ref.lat),
+                "lon": ("lon", ref.lon),
+            },
+        )
+        xr_io = from_xarray(ds_xr)
+        assert time_dim in xr_io["time_dims"]
+        assert xr_io["fields"]["u"].shape == bs["u"].shape
+        assert xr_io["fields"]["ps"].shape == bs["ps"].shape
+
+        with DryLBM.from_xarray(ds_xr, truncation=5) as loaded_xr:
+            np.testing.assert_allclose(loaded_xr.get_basic_state()["u"], bs["u"])
+            np.testing.assert_allclose(loaded_xr.get_basic_state()["ps"], bs["ps"])
+
+        ds_forcing = xr.Dataset(
+            data_vars={
+                "forcing_T": (
+                    (time_dim, "sigma", "lat", "lon"),
+                    q_ref[None, ...],
+                    {"units": "K s-1"},
+                ),
+            },
+            coords={
+                time_dim: (time_dim, np.array([0.0]), dict(time_attrs)),
+                "sigma": ("sigma", ref.sigma),
+                "lat": ("lat", ref.lat),
+                "lon": ("lon", ref.lon),
+            },
+        )
+        forcing = ref.read_forcing_xarray(ds_forcing)
+        np.testing.assert_allclose(forcing["forcing_T"], q_ref)

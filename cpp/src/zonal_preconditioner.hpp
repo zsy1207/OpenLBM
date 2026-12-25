@@ -2,6 +2,7 @@
 #define OPENLBM_ZONAL_PRECONDITIONER_HPP
 
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 #include "openlbm/grid.hpp"
@@ -36,8 +37,17 @@ public:
         const std::vector<double>& cor_beta;       // [ncomplex]
     };
 
+    /** Strided 3D basic-state fields read during preconditioner construction. */
+    struct BasicStateView {
+        const double* u = nullptr;       // [K * level_stride]
+        const double* abs_vor = nullptr; // [K * level_stride]
+        const double* T = nullptr;       // [K * level_stride]
+        std::size_t level_stride = 0;
+        const std::vector<double>& T0; // [K]
+    };
+
     ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec, const Config& cfg,
-                        const BasicState& bs, const Couplings& op, int schur_cutoff);
+                        const BasicStateView& bs, const Couplings& op, int schur_cutoff);
 
     /** Heap memory of the tables for a given cutoff in 0..T. */
     static std::size_t table_bytes(const Grid& grid, int schur_cutoff) noexcept;
@@ -55,7 +65,6 @@ public:
 
     std::size_t memory_bytes() const noexcept;
 
-private:
     // One group of up to two consecutive same-parity modes of the tail (dim = modes * (K + 1)),
     // ordered from the smallest n. prev is the group (or, for the first one, the dense block)
     // with smaller n, next the group with larger n.
@@ -69,15 +78,35 @@ private:
         std::size_t lower = 0; // B^{-1} * coupling below [dim x prev_dim]
         std::size_t seam = 0;  // coupling dense -> first group [prev_dim x dim], first group only
     };
+
+private:
     struct BuildInput;
     struct BuildScratch;
+
+    // Uninitialized heap buffer for large tables written in parallel by build_wavenumber().
+    // Avoids single-threaded zero-fill and enables OpenMP parallel first-touch.
+    struct UninitFloatBuffer {
+        using value_type = float;
+        std::unique_ptr<float[]> ptr;
+        std::size_t count = 0;
+
+        void allocate(std::size_t n) {
+            ptr.reset(n > 0 ? new float[n] : nullptr);
+            count = n;
+        }
+        float* data() noexcept { return ptr.get(); }
+        const float* data() const noexcept { return ptr.get(); }
+        float& operator[](std::size_t i) noexcept { return ptr[i]; }
+        const float& operator[](std::size_t i) const noexcept { return ptr[i]; }
+        std::size_t size() const noexcept { return count; }
+        std::size_t capacity() const noexcept { return count; }
+    };
 
     void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
     template <typename Visit>
     static void for_each_tail_block(int T, int B, int n_schur, Visit&& visit);
     void layout_tail();
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc);
-    void solve_vor_temp(int m, float* vor, float* temp, float* tmp) const noexcept;
 
     const Grid& grid_;
     int K_ = 0;
@@ -90,19 +119,19 @@ private:
 
     // Per (m, level): L_vor^{-1}, L_T^{-1} (split complex) and Im of the vor -> T coupling
     std::vector<std::size_t> level_offset_; // per m, in units of ld * Nm floats
-    std::vector<float> vor_inv_, temp_inv_, vor_to_temp_;
+    UninitFloatBuffer vor_inv_, temp_inv_, vor_to_temp_;
 
     // Equilibrated dense (div, pi) Schur complement per m
     std::vector<std::size_t> schur_offset_; // per m, floats
     std::vector<std::size_t> scale_offset_; // per m, elements
-    std::vector<float> schur_lu_;
+    UninitFloatBuffer schur_lu_;
     std::vector<float> schur_row_, schur_col_;
     std::vector<int> schur_perm_;
 
     // Tail groups of chain (m, parity) at [tail_offset_[2 (m - 1) + parity], next)
     std::vector<int> tail_offset_;
     std::vector<TailBlock> tail_;
-    std::vector<float> tail_mat_;
+    UninitFloatBuffer tail_mat_;
 };
 
 } // namespace openlbm::detail

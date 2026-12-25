@@ -26,7 +26,7 @@ public:
     static constexpr int kVectorBatch = 4;
     static constexpr int kScalarBatch = 8;
 
-    OPENLBM_API explicit SpectralTransform(const Grid& grid);
+    OPENLBM_API explicit SpectralTransform(const Grid& grid, int num_threads = 0);
     OPENLBM_API SpectralTransform(const SpectralTransform& other);
     OPENLBM_API SpectralTransform(SpectralTransform&& other) noexcept;
     SpectralTransform& operator=(const SpectralTransform&) = delete;
@@ -45,6 +45,15 @@ public:
                                std::size_t grid_stride = 0) const;
     OPENLBM_API void s2g_batch(const double* spec_in, double* grid_out, int nlev,
                                std::size_t grid_stride = 0) const;
+
+    // Multi-field level-batched scalar transforms (single-threaded over `nfields` independent
+    // fields, each with `nlev` contiguous levels):
+    //   grid_in[f][k * grid_stride] <-> spec_out[f][k * nmodes]
+    //   If grid_stride == 0, defaults to nlat * nlon.
+    OPENLBM_API void g2s_batch_multi(const double* const* grid_in, double* const* spec_out,
+                                     int nfields, int nlev, std::size_t grid_stride = 0) const;
+    OPENLBM_API void s2g_batch_multi(const double* const* spec_in, double* const* grid_out,
+                                     int nfields, int nlev, std::size_t grid_stride = 0) const;
 
     // 3D scalar transforms (OpenMP parallel across k = 0..nlev-1):
     //   grid[nlev * nlat * nlon] <-> spec[nlev * nmodes]
@@ -103,9 +112,13 @@ public:
     // Pre-allocate at least `num_threads` per-worker scratch slots in the pool.
     OPENLBM_API void ensure_scratch_capacity(int num_threads) const;
 
+    // Configured per-instance thread count (0 = OpenMP default).
+    int num_threads() const noexcept { return num_threads_; }
+
     // Determine the active OpenMP team size for a parallel region with `work_items`
-    // independent iterations (pass 0 to query the full active team size).
-    OPENLBM_API static int active_team_size(int work_items = 0) noexcept;
+    // independent iterations (pass 0 to query the full active team size) and an optional
+    // per-handle `requested_threads` budget (0 = OpenMP default).
+    OPENLBM_API static int active_team_size(int work_items = 0, int requested_threads = 0) noexcept;
 
     struct ThreadScratch;
 
@@ -164,6 +177,7 @@ private:
     int nlat_ = 0;
     int nh_ = 0; // nlat / 2 (Northern Hemisphere latitudes)
     int nlon_ = 0;
+    int num_threads_ = 0;
 
     static constexpr int kFftBatch = 4;
 
@@ -203,6 +217,8 @@ private:
 
     void init_scratch(ThreadScratch& sc) const;
 
+    template <typename Fn> void with_scratch(Fn&& fn) const;
+
     // Noexcept 2D and level-batched transform implementations operating on a caller-supplied
     // ThreadScratch
     void g2s_2d_impl(const double* grid_in, double* spec_out, ThreadScratch& sc) const noexcept;
@@ -211,6 +227,10 @@ private:
                         ThreadScratch& sc) const noexcept;
     void s2g_batch_impl(const double* spec_in, double* grid_out, int nlev, std::size_t grid_stride,
                         ThreadScratch& sc) const noexcept;
+    void g2s_batch_multi_impl(const double* const* grid_in, double* const* spec_out, int nfields,
+                              int nlev, std::size_t grid_stride, ThreadScratch& sc) const noexcept;
+    void s2g_batch_multi_impl(const double* const* spec_in, double* const* grid_out, int nfields,
+                              int nlev, std::size_t grid_stride, ThreadScratch& sc) const noexcept;
     void grad_2d_impl(const double* f_spec, double* df_dx, double* df_dy,
                       ThreadScratch& sc) const noexcept;
     void vordiv_to_uv_2d_impl(const double* vor_spec, const double* div_spec, double* u_grid,

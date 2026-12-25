@@ -165,3 +165,110 @@ def test_official_license_checkout_bytes_and_autocrlf(tmp_path, monkeypatch):
     for name, digest in module.COPYING.items():
         assert _sha((target / "licenses" / name).read_bytes()) == digest
         assert "text: unset" in g(target, "check-attr", "text", "--", f"licenses/{name}").stdout
+
+
+def test_release_audit_x86_64_isa_isolation_fail_closed(tmp_path, monkeypatch):
+    module = _load(monkeypatch)
+    fake_so = tmp_path / "libopenlbm.so"
+    fake_so.write_bytes(b"\x7fELF")
+
+    # Missing binutils must fail closed rather than silently skipping the release audit.
+    monkeypatch.setattr(module.shutil, "which", lambda tool: None)
+    with pytest.raises(RuntimeError, match="ISA isolation proof unavailable: missing readelf"):
+        module.audit_x86_64_isa_isolation(fake_so)
+
+    # Missing dedicated .text.openlbm.avx2 section must fail closed.
+    monkeypatch.setattr(module.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    monkeypatch.setattr(
+        module,
+        "_run_quiet",
+        lambda *cmd: "  [14] .text PROGBITS 0000000000001000 001000 000100 00 AX 0 0 16\n",
+    )
+    with pytest.raises(RuntimeError, match=r"missing dedicated \.text\.openlbm\.avx2"):
+        module.audit_x86_64_isa_isolation(fake_so)
+
+    # Hidden-visibility stripped DSO (only public symbols in .dynsym, zero exported
+    # openlbm::kernels::avx2::* symbols, and YMM+FMA confined to .text.openlbm.avx2)
+    # must pass without requiring private kernels to be exported.
+    def _hidden_clean_run(*cmd):
+        tool = Path(cmd[0]).name
+        if tool == "readelf":
+            return (
+                "  [14] .text PROGBITS 0000000000001000 001000 000100 00 AX 0 0 16\n"
+                "  [15] .text.openlbm.avx2 PROGBITS 0000000000002000 002000 000100 00 AX 0 0 16\n"
+            )
+        if tool == "nm":
+            return "0000000000001000 0000000000000040 T openlbm_create\n"
+        if tool == "objdump":
+            sec = cmd[3]
+            if sec == ".text":
+                return "  1000:\t48 89 e5\tmov %rsp,%rbp\n"
+            return (
+                "  2000:\tc5 fc 28 00\tvmovaps (%rax),%ymm0\n"
+                "  2004:\tc4 e2 e5 b8 c1\tvfmadd231pd %ymm1,%ymm3,%ymm0\n"
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(module, "_run_quiet", _hidden_clean_run)
+    hidden_summary = module.audit_x86_64_isa_isolation(fake_so)
+    assert hidden_summary["avx2_section"] == ".text.openlbm.avx2"
+    assert hidden_summary["non_avx2_leaks"] == 0
+    assert hidden_summary["avx2_ymm_instructions"] == 2
+    assert hidden_summary["avx2_fma_instructions"] == 1
+
+    # Non-AVX2 exported public symbol overlapping .text.openlbm.avx2 must fail closed.
+    def _overlap_run(*cmd):
+        if Path(cmd[0]).name == "nm":
+            return "0000000000002000 0000000000000040 T openlbm_create\n"
+        return _hidden_clean_run(*cmd)
+
+    monkeypatch.setattr(module, "_run_quiet", _overlap_run)
+    with pytest.raises(RuntimeError, match="non-avx2 symbols placed inside"):
+        module.audit_x86_64_isa_isolation(fake_so)
+
+    # Any VEX/YMM/FMA instruction leaked into .text must fail closed.
+    def _leaked_run(*cmd):
+        tool = Path(cmd[0]).name
+        if tool == "readelf":
+            return (
+                "  [14] .text PROGBITS 0000000000001000 001000 000100 00 AX 0 0 16\n"
+                "  [15] .text.openlbm.avx2 PROGBITS 0000000000002000 002000 000100 00 AX 0 0 16\n"
+            )
+        if tool == "nm":
+            return "0000000000001000 0000000000000040 T openlbm_create\n"
+        if tool == "objdump":
+            sec = cmd[3]
+            if sec == ".text":
+                return "  1000:\tc5 fc 28 00\tvmovaps (%rax),%ymm0\n"
+            return (
+                "  2000:\tc5 fc 28 00\tvmovaps (%rax),%ymm0\n"
+                "  2004:\tc4 e2 e5 b8 c1\tvfmadd231pd %ymm1,%ymm3,%ymm0\n"
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(module, "_run_quiet", _leaked_run)
+    with pytest.raises(RuntimeError, match="VEX/YMM/FMA instructions leaked outside"):
+        module.audit_x86_64_isa_isolation(fake_so)
+
+
+def test_release_audit_x86_64_isa_isolation_on_stripped_dso(tmp_path, monkeypatch):
+    import platform
+    import sys
+
+    if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+        pytest.skip("Linux x86-64 ELF audit test")
+    if any(shutil.which(t) is None for t in ("readelf", "objdump", "nm", "strip")):
+        pytest.skip("binutils not available")
+
+    import openlbm
+
+    module = _load(monkeypatch)
+    loaded = Path(openlbm.find_library())
+    stripped = tmp_path / loaded.name
+    shutil.copy2(loaded, stripped)
+    subprocess.run(["strip", "--strip-all", str(stripped)], check=True)
+    summary = module.audit_x86_64_isa_isolation(stripped)
+    assert summary["avx2_section"] == ".text.openlbm.avx2"
+    assert summary["non_avx2_leaks"] == 0
+    assert summary["avx2_ymm_instructions"] > 0
+    assert summary["avx2_fma_instructions"] > 0

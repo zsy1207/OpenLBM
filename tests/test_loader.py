@@ -71,10 +71,10 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 48, (
-        f"Expected 48 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 51, (
+        f"Expected 51 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 48
+    assert len(set(all_decls)) == 51
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
@@ -83,10 +83,13 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_set_precond_max_bytes",
         "openlbm_get_precond_max_bytes",
         "openlbm_get_vertical_grid",
+        "openlbm_get_num_threads",
         "openlbm_get_hdiff_momentum_mode",
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
+        "openlbm_set_basic_state_grid_checked",
         "openlbm_truncate_basic_state",
+        "openlbm_supports_solver_type",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
         "openlbm_solve_steady_spec_with_norm",
@@ -584,6 +587,22 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
         with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
             model.solve_steady_spec(f_spec, tol=1e-10, max_iter=100, solver=SolverType.GMRES)
+        # Capability check must precede eager float(tol) coercion on older libraries
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
+            model.solve_steady_spec(
+                f_spec,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+            )
+        with pytest.raises(ValueError):
+            model.solve_steady_spec(
+                f_spec,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+                residual_norm="unscaled",
+            )
         with pytest.raises(NotImplementedError, match="openlbm_compute_residual_diagnostics"):
             model.compute_residual_diagnostics(f_spec, np.zeros_like(f_spec))
 
@@ -623,6 +642,22 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
         with pytest.raises(NotImplementedError, match="openlbm_solve_steady_grid_with_norm"):
             model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES)
+        # Capability check must precede eager float(tol) coercion on older libraries
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_grid_with_norm"):
+            model.solve_steady(
+                forcing_T=f_T,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+            )
+        with pytest.raises(ValueError):
+            model.solve_steady(
+                forcing_T=f_T,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+                residual_norm="unscaled",
+            )
 
         res_grid = model.solve_steady(
             forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES, residual_norm="unscaled"
@@ -706,6 +741,66 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         assert info_ex_int.pinned_converged is True
         assert info_ex_int.pinned_rel_residual is not None
         assert info_ex_int.pinned_abs_residual is not None
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        res_ex_grid = model.integrate(
+            forcing_T=f_T, dt=1800.0, nsteps=2, scheme=TimeScheme.SEMI_IMPLICIT
+        )
+        assert res_ex_grid["info"].pinned_converged is True
+        assert res_ex_grid["info"].pinned_rel_residual is not None
+        assert res_ex_grid["info"].pinned_abs_residual is not None
+
+    # 7. Diagnostics available alongside fallback steady-spec tiers (_ex and v0.1)
+    for hidden_steady in (
+        {"openlbm_solve_steady_spec_with_norm"},
+        {"openlbm_solve_steady_spec_with_norm", "openlbm_solve_steady_spec_ex"},
+    ):
+        diag_core = object.__new__(core.OpenLBMLib)
+        diag_core.path = real_core.path
+        diag_core.lib = _LegacyLibProxy(real_core.lib, hidden_steady)
+        diag_core._bind()
+        assert diag_core.has_solve_steady_spec_with_norm is False
+        assert diag_core.has_compute_residual_diagnostics is True
+        monkeypatch.setattr(model_mod, "get_lib", lambda _path=None, _c=diag_core: _c)
+        with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+            f_spec = np.zeros(model.state_size, dtype=np.float64)
+            f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+            _, info_fb = model.solve_steady_spec(
+                f_spec, tol=1e-10, max_iter=100, residual_norm="unscaled"
+            )
+            assert info_fb.converged is True
+            assert info_fb.residual_norm == "unscaled"
+            assert info_fb.scaled_rel_residual is not None
+            assert info_fb.per_variable_residuals is not None
+            expected_pinned = "openlbm_solve_steady_spec_ex" not in hidden_steady
+            assert (info_fb.pinned_converged is not None) is expected_pinned
+
+    # 8. Optional solver capability guard (PR #137 compatibility): when core exposes
+    # supports_solver_type returning False, reject before norm/int/tol/array validation.
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: fake_legacy_core)
+    monkeypatch.setattr(
+        fake_legacy_core,
+        "supports_solver_type",
+        lambda solver_type: int(solver_type) != int(SolverType.BICGSTAB),
+        raising=False,
+    )
+    with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+        with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+            model.solve_steady_spec(
+                np.zeros(1, dtype=np.float64),
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=-1,
+                solver="bicgstab",
+                residual_norm="invalid_norm",
+            )
+        with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+            model.solve_steady(
+                forcing_T=np.zeros((1, 1, 1), dtype=np.float64),
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=-1,
+                solver="bicgstab",
+                residual_norm="invalid_norm",
+            )
 
 
 def test_drylbm_compatibility_with_pr33_library_without_with_norm_symbols(
@@ -798,8 +893,8 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
     missing_symbols = {
         "openlbm_default_config_v2",
         "openlbm_create_v2",
-        "openlbm_create_v2_transient",
         "openlbm_get_vertical_grid",
+        "openlbm_get_num_threads",
         "openlbm_get_hdiff_momentum_mode",
     }
 
@@ -819,8 +914,8 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
 
     wrapper = core.OpenLBMLib(so_path)
     assert wrapper.has_config_v2 is False
-    assert wrapper.has_create_v2_transient is False
     assert wrapper.has_vertical_grid is False
+    assert wrapper.has_get_num_threads is False
     assert wrapper.has_hdiff_momentum_mode is False
 
 
@@ -833,8 +928,8 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
 
     real_core = core.get_lib()
     assert real_core.has_config_v2 is True
-    assert real_core.has_create_v2_transient is True
     assert real_core.has_vertical_grid is True
+    assert real_core.has_get_num_threads is True
     assert real_core.has_hdiff_momentum_mode is True
 
     # Reference legacy midpoint vertical grid from the native library
@@ -847,8 +942,8 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     hidden_symbols = {
         "openlbm_default_config_v2",
         "openlbm_create_v2",
-        "openlbm_create_v2_transient",
         "openlbm_get_vertical_grid",
+        "openlbm_get_num_threads",
         "openlbm_get_hdiff_momentum_mode",
     }
 
@@ -866,11 +961,12 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     fake_legacy_core.lib = _LegacyLibProxy(real_core.lib)
     fake_legacy_core.has_config_v2 = False
     fake_legacy_core.has_vertical_grid = False
+    fake_legacy_core.has_get_num_threads = False
     fake_legacy_core.has_hdiff_momentum_mode = False
     fake_legacy_core._bind()
     assert fake_legacy_core.has_config_v2 is False
-    assert fake_legacy_core.has_create_v2_transient is False
     assert fake_legacy_core.has_vertical_grid is False
+    assert fake_legacy_core.has_get_num_threads is False
     assert fake_legacy_core.has_hdiff_momentum_mode is False
 
     import openlbm.model as model_mod
@@ -900,12 +996,25 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     ) as m_old:
         assert m_old.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
         assert m_old.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
+        assert m_old.num_threads == 0
         assert np.max(np.abs(m_old.sigma_half - ref_sigma_half)) < 1e-14
         assert np.max(np.abs(m_old.dsigma - ref_dsigma)) < 1e-14
         assert np.max(np.abs(m_old.hydro_G - ref_hydro_g)) < 1e-13
         assert np.max(np.abs(m_old.omega_W - ref_omega_w)) < 1e-14
         y = m_old.apply_operator(np.zeros(m_old.state_size, dtype=np.float64))
         assert np.all(y == 0.0)
+
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = m_old.num_threads
+
+    with DryLBM(
+        truncation=7,
+        nlev=20,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        num_threads=3,
+    ) as m_old_explicit:
+        assert m_old_explicit.num_threads == 3
 
 
 def test_pyproject_configures_windows_delvewheel_repair() -> None:
@@ -944,7 +1053,6 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_and_falls_back_for_legacy
             if name in (
                 "openlbm_default_config_v2",
                 "openlbm_create_v2",
-                "openlbm_create_v2_transient",
                 "openlbm_get_hdiff_momentum_mode",
             ):
                 raise AttributeError(name)
@@ -1273,3 +1381,176 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
         assert abs(T_rate - expected_rate) < 1e-15
     finally:
         lib.openlbm_destroy(handle_full)
+
+
+def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit opt-in solvers ('gmres_lowmem', 'gcrodr') must fail closed on unsupported libs."""
+    import numpy as np
+    import openlbm.model as model_mod
+    from openlbm import DryLBM, HdiffMomentumMode, SolverType, VerticalScheme
+
+    real_core = core.get_lib()
+    assert int(SolverType.GMRES_LOWMEM) == 2
+    assert int(SolverType.GCRODR) == 3
+    assert real_core.has_supports_solver_type is True
+    assert real_core.supports_solver_type(SolverType.GMRES) is True
+    assert real_core.supports_solver_type(SolverType.BICGSTAB) is True
+    assert real_core.supports_solver_type(SolverType.GMRES_LOWMEM) is True
+    assert real_core.supports_solver_type(SolverType.GCRODR) is True
+    assert real_core.supports_solver_type(-1) is False
+    assert real_core.supports_solver_type(4) is False
+
+    # 1. Faithful v0.1 library proxy: lacks openlbm_supports_solver_type, V2, *_ex, and *_with_norm
+    v01_hidden = {
+        "openlbm_supports_solver_type",
+        "openlbm_default_config_v2",
+        "openlbm_create_v2",
+        "openlbm_get_vertical_grid",
+        "openlbm_get_hdiff_momentum_mode",
+        "openlbm_set_basic_state_grid_checked",
+        "openlbm_solve_steady_spec_ex",
+        "openlbm_solve_steady_grid_ex",
+        "openlbm_solve_steady_spec_with_norm",
+        "openlbm_solve_steady_grid_with_norm",
+        "openlbm_compute_residual_diagnostics",
+        "openlbm_integrate_spec_ex",
+        "openlbm_integrate_grid_ex",
+    }
+    solve_calls: list[tuple[str, int]] = []
+
+    class _V01LibProxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+
+        def __getattr__(self, name: str) -> object:
+            if name in v01_hidden:
+                raise AttributeError(f"function '{name}' not found")
+            attr = getattr(self._wrapped, name)
+            if name in ("openlbm_solve_steady_spec", "openlbm_solve_steady_grid"):
+
+                def _spy(*args: object) -> object:
+                    solver_idx = 6 if name == "openlbm_solve_steady_spec" else 9
+                    solve_calls.append((name, int(args[solver_idx])))  # type: ignore[arg-type]
+                    return attr(*args)
+
+                return _spy
+            return attr
+
+    v01_core = object.__new__(core.OpenLBMLib)
+    v01_core.path = real_core.path
+    v01_core.lib = _V01LibProxy(real_core.lib)
+    v01_core._bind()
+    assert v01_core.has_supports_solver_type is False
+    assert v01_core.supports_solver_type(SolverType.GMRES) is True
+    assert v01_core.supports_solver_type(SolverType.BICGSTAB) is True
+    assert v01_core.supports_solver_type(SolverType.GMRES_LOWMEM) is False
+    assert v01_core.supports_solver_type(SolverType.GCRODR) is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: v01_core)
+
+    with DryLBM(
+        truncation=7,
+        nlev=3,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        num_threads=1,
+    ) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+
+        # Both string and enum forms fail explicitly on both spec and grid entry points
+        for solver_arg in (
+            "gmres_lowmem",
+            SolverType.GMRES_LOWMEM,
+            "gcrodr",
+            SolverType.GCRODR,
+        ):
+            with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+                model.solve_steady_spec(
+                    f_spec,
+                    tol=1e-8,
+                    max_iter=50,
+                    solver=solver_arg,
+                    residual_norm="unscaled",
+                )
+            with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+                model.solve_steady(
+                    forcing_T=f_T,
+                    tol=1e-8,
+                    max_iter=50,
+                    solver=solver_arg,
+                    residual_norm="unscaled",
+                )
+        # Must not have called the native v0.1 solve functions at all (no silent fallback)
+        assert solve_calls == []
+
+        # Default GMRES and BiCGSTAB still work on the v0.1 library
+        _, info_gmres = model.solve_steady_spec(
+            f_spec, tol=1e-8, max_iter=50, solver="gmres", residual_norm="unscaled"
+        )
+        assert info_gmres.converged is True
+        res_bicg = model.solve_steady(
+            forcing_T=f_T, tol=1e-8, max_iter=50, solver="bicgstab", residual_norm="unscaled"
+        )
+        assert res_bicg["info"].converged is True
+        assert [c[1] for c in solve_calls] == [int(SolverType.GMRES), int(SolverType.BICGSTAB)]
+
+    # 2. Library exporting openlbm_supports_solver_type supporting (0, 1, 2) but NOT GCRODR (3)
+    def _no_gcrodr_probe(solver_type: int) -> int:
+        return 1 if solver_type in (0, 1, 2) else 0
+
+    class _NoGcroDrCapabilityProxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            self.openlbm_supports_solver_type = _no_gcrodr_probe
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._wrapped, name)
+
+    no_gcrodr_core = object.__new__(core.OpenLBMLib)
+    no_gcrodr_core.path = real_core.path
+    no_gcrodr_core.lib = _NoGcroDrCapabilityProxy(real_core.lib)
+    no_gcrodr_core._bind()
+    assert no_gcrodr_core.has_supports_solver_type is True
+    assert no_gcrodr_core.supports_solver_type(SolverType.GMRES) is True
+    assert no_gcrodr_core.supports_solver_type(SolverType.GMRES_LOWMEM) is True
+    assert no_gcrodr_core.supports_solver_type(SolverType.GCRODR) is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: no_gcrodr_core)
+    with DryLBM(truncation=4, nlev=2, num_threads=1) as model:
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        with pytest.raises(NotImplementedError, match="gcrodr"):
+            model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=50, solver="gcrodr")
+
+    # 3. Library exporting openlbm_supports_solver_type that reports 0 for GMRES_LOWMEM (2)
+    def _no_lowmem_probe(solver_type: int) -> int:
+        return 1 if solver_type in (0, 1, 3) else 0
+
+    class _NoLowMemCapabilityProxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            self.openlbm_supports_solver_type = _no_lowmem_probe
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._wrapped, name)
+
+    no_lowmem_core = object.__new__(core.OpenLBMLib)
+    no_lowmem_core.path = real_core.path
+    no_lowmem_core.lib = _NoLowMemCapabilityProxy(real_core.lib)
+    no_lowmem_core._bind()
+    assert no_lowmem_core.has_supports_solver_type is True
+    assert no_lowmem_core.supports_solver_type(SolverType.GMRES) is True
+    assert no_lowmem_core.supports_solver_type(SolverType.GMRES_LOWMEM) is False
+    assert no_lowmem_core.supports_solver_type(SolverType.GCRODR) is True
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: no_lowmem_core)
+    with DryLBM(truncation=4, nlev=2, num_threads=1) as model:
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        with pytest.raises(NotImplementedError, match="gmres_lowmem"):
+            model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=50, solver="gmres_lowmem")

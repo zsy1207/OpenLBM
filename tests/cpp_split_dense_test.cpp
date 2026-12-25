@@ -73,6 +73,39 @@ template <typename R> void test_size(int n) {
         gemv_err += std::norm(C(y[i] - b[i], y[ld + i] - b[ld + i]));
     check(std::sqrt(gemv_err / ref) < tol, "gemv", n, std::sqrt(gemv_err / ref));
 
+    // Non-accumulating GEMV overwrites pre-poisoned output and keeps padding rows zero
+    std::vector<R> y_assign(2 * ld, R(123.5));
+    split_gemv_assign(static_cast<int>(ld), n, a.data(), ld, x.data(), x.data() + ld,
+                      y_assign.data(), y_assign.data() + ld);
+    double assign_err = 0.0, assign_pad = 0.0;
+    for (std::size_t i = 0; i < ld; ++i) {
+        if (i < N) {
+            assign_err += std::norm(C(y_assign[i] - b[i], y_assign[ld + i] - b[ld + i]));
+        } else {
+            assign_pad = std::max(assign_pad, std::abs(C(y_assign[i], y_assign[ld + i])));
+        }
+    }
+    check(std::sqrt(assign_err / ref) < tol, "gemv_assign", n, std::sqrt(assign_err / ref));
+    check(assign_pad == 0.0, "gemv_assign padding", n, assign_pad);
+
+    // Non-accumulating GEMV with sign = -1 and cols = 0
+    std::fill(y_assign.begin(), y_assign.end(), R(-77.25));
+    split_gemv_assign(static_cast<int>(ld), n, a.data(), ld, x.data(), x.data() + ld,
+                      y_assign.data(), y_assign.data() + ld, R(-1));
+    double assign_neg_err = 0.0;
+    for (std::size_t i = 0; i < N; ++i)
+        assign_neg_err += std::norm(C(y_assign[i] + b[i], y_assign[ld + i] + b[ld + i]));
+    check(std::sqrt(assign_neg_err / ref) < tol, "gemv_assign neg", n,
+          std::sqrt(assign_neg_err / ref));
+
+    std::fill(y_assign.begin(), y_assign.end(), R(42.0));
+    split_gemv_assign(static_cast<int>(ld), 0, a.data(), ld, x.data(), x.data() + ld,
+                      y_assign.data(), y_assign.data() + ld);
+    double zero_col_max = 0.0;
+    for (R v : y_assign)
+        zero_col_max = std::max(zero_col_max, std::abs(static_cast<double>(v)));
+    check(zero_col_max == 0.0, "gemv_assign zero cols", n, zero_col_max);
+
     // A * A^{-1} = I through GEMM, and padding rows stay zero
     std::vector<R> inv(a.size()), prod(a.size(), R(0));
     split_lu_inverse(n, lu.data(), ld, perm.data(), inv.data(), work.data());

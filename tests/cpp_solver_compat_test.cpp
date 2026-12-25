@@ -229,36 +229,48 @@ int main() {
         CHECK(normal == transient_result);
     }
     const auto sentinel = transient_result;
-    info_ex = OpenLBMSolveInfoEx{};
-    info_ex.iterations = 12345;
-    bool threw = false;
-    try {
-        transient.apply_preconditioner(f_compat.data(), transient_result.data());
-    } catch (const std::runtime_error&) {
-        threw = true;
+    const std::vector<double> zero_forcing(N, 0.0);
+    const std::vector<double>* const forcing_cases[] = {&zero_forcing, &f_compat};
+    for (const auto* forcing : forcing_cases) {
+        info_ex = OpenLBMSolveInfoEx{};
+        info_ex.iterations = 12345;
+        bool threw = false;
+        try {
+            transient.apply_preconditioner(forcing->data(), transient_result.data());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(transient_result == sentinel);
+        // Every solver is refused before it can handle even a zero RHS or modify outputs.
+        const auto expect_rejection = [&](auto&& solve) {
+            bool rejected = false;
+            try {
+                solve();
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            CHECK(rejected);
+            CHECK(transient_result == sentinel);
+            CHECK(info_ex.iterations == 12345);
+        };
+        expect_rejection([&] {
+            openlbm::solve_gmres_ex(g, transient, forcing->data(), transient_result.data(), 1e-8,
+                                    200, 30, &info_ex);
+        });
+        expect_rejection([&] {
+            openlbm::solve_gmres_lowmem_ex(g, transient, forcing->data(), transient_result.data(),
+                                           1e-8, 200, 30, &info_ex);
+        });
+        expect_rejection([&] {
+            openlbm::solve_gcrodr_ex(g, transient, forcing->data(), transient_result.data(), 1e-8,
+                                     200, 30, &info_ex);
+        });
+        expect_rejection([&] {
+            openlbm::solve_bicgstab_ex(g, transient, forcing->data(), transient_result.data(), 1e-8,
+                                       200, &info_ex);
+        });
     }
-    CHECK(threw);
-    CHECK(transient_result == sentinel);
-    threw = false;
-    try {
-        openlbm::solve_gmres_ex(g, transient, f_compat.data(), transient_result.data(), 1e-8, 200,
-                                30, &info_ex);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    CHECK(threw);
-    CHECK(transient_result == sentinel);
-    CHECK(info_ex.iterations == 12345);
-    threw = false;
-    try {
-        openlbm::solve_bicgstab_ex(g, transient, f_compat.data(), transient_result.data(), 1e-8,
-                                   200, &info_ex);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    CHECK(threw);
-    CHECK(transient_result == sentinel);
-    CHECK(info_ex.iterations == 12345);
 
     // A second explicit transient binding stays transient. The existing named
     // steady-capable binding continues to restore the normal C++ behavior.

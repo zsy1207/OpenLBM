@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/verify_windows_wheel_runtime.py"
+REPAIR_SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/repair_windows_wheel.py"
+BUILD_CMD = Path(__file__).resolve().parents[1] / ".github/scripts/build_windows_wheel.cmd"
 NATIVE = "openlbm/openlbm.dll"
 RUNTIMES = ("vcomp140.dll",)
 
@@ -26,11 +28,25 @@ def _load():
     return module
 
 
+def _load_repair(monkeypatch, pe_factory):
+    import sys
+    from types import SimpleNamespace as Obj
+
+    verify_module = _load()
+    monkeypatch.setitem(sys.modules, "verify_windows_wheel_runtime", verify_module)
+    monkeypatch.setitem(sys.modules, "pefile", Obj(PE=pe_factory, PEFormatError=ValueError))
+    spec = importlib.util.spec_from_file_location("repair_windows_wheel", REPAIR_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-def _make_case(tmp_path: Path, *, mangled: bool = False):
+def _make_case(tmp_path: Path, *, mangled: bool = False, minor: int = 44, patch: int = 35207):
     wheel = tmp_path / "openlbm-0.1.0-py3-none-win_amd64.whl"
     proof = tmp_path / "proof.json"
     notice = (SCRIPT.parents[2] / "NOTICE").read_bytes()
@@ -65,18 +81,18 @@ def _make_case(tmp_path: Path, *, mangled: bool = False):
         "schema_version": 2,
         "runtime_mode": "static-crt-c-abi-only",
         "exports": _load().expected_c_exports(),
-        "raw_linker": [14, 44],
-        "toolset": "14.44.35207",
+        "raw_linker": [14, minor],
+        "toolset": f"14.{minor}.{patch}",
         "compilers": {
-            "cl.exe": {"file_version": [19, 44, 35230, 0], "sha256": "a" * 64},
-            "link.exe": {"file_version": [14, 44, 35230, 0], "sha256": "b" * 64},
+            "cl.exe": {"file_version": [19, minor, patch + 23, 0], "sha256": "a" * 64},
+            "link.exe": {"file_version": [14, minor, patch + 23, 0], "sha256": "b" * 64},
         },
         "repaired_sha256": _sha(wheel.read_bytes()),
         "native_sha256": _sha(files[NATIVE]),
         "notice_sha256": _sha(notice),
         "vendored_redist_bytes": "exact unmodified",
         "redist": {
-            name: {"sha256": _sha(name.encode()), "version": [14, 44, 35211, 0]}
+            name: {"sha256": _sha(name.encode()), "version": [14, minor, patch + 4, 0]}
             for name in RUNTIMES
         },
         "iat": {
@@ -111,9 +127,59 @@ def _fixture_pe_verifier(monkeypatch, spec):
     return module
 
 
-def test_exact_unmodified_archive_proof(tmp_path: Path, monkeypatch):
-    wheel, proof, spec = _make_case(tmp_path)
+@pytest.mark.parametrize(
+    "minor,patch",
+    [
+        (44, 35207),
+        (45, 35300),
+        (50, 36000),
+    ],
+)
+def test_exact_unmodified_archive_proof(tmp_path: Path, monkeypatch, minor: int, patch: int):
+    wheel, proof, spec = _make_case(tmp_path, minor=minor, patch=patch)
     assert _fixture_pe_verifier(monkeypatch, spec).validate_archive(wheel, proof) == spec
+
+
+@pytest.mark.parametrize(
+    "problem,expected",
+    [
+        ("invalid-toolset-major", "unknown stable MSVC toolset"),
+        ("invalid-toolset-format", "unknown stable MSVC toolset"),
+        ("raw-linker-mismatch", "invalid stable MSVC repair proof"),
+        ("cl-minor-mismatch", "unexpected actual cl.exe version proof"),
+        ("cl-major-mismatch", "unexpected actual cl.exe version proof"),
+        ("link-minor-mismatch", "unexpected actual link.exe version proof"),
+        ("link-major-mismatch", "unexpected actual link.exe version proof"),
+        ("redist-older-minor-mismatch", "invalid vcomp140.dll FileVersion"),
+        ("redist-newer-minor-mismatch", "invalid vcomp140.dll FileVersion"),
+    ],
+)
+def test_cross_family_mismatches_fail_closed(
+    tmp_path: Path, monkeypatch, problem: str, expected: str
+):
+    wheel, proof, spec = _make_case(tmp_path, minor=45, patch=35300)
+    module = _fixture_pe_verifier(monkeypatch, spec)
+    if problem == "invalid-toolset-major":
+        spec["toolset"] = "15.0.10000"
+    elif problem == "invalid-toolset-format":
+        spec["toolset"] = "14.45"
+    elif problem == "raw-linker-mismatch":
+        spec["raw_linker"] = [14, 44]
+    elif problem == "cl-minor-mismatch":
+        spec["compilers"]["cl.exe"]["file_version"] = [19, 44, 35323, 0]
+    elif problem == "cl-major-mismatch":
+        spec["compilers"]["cl.exe"]["file_version"] = [14, 45, 35323, 0]
+    elif problem == "link-minor-mismatch":
+        spec["compilers"]["link.exe"]["file_version"] = [14, 44, 35323, 0]
+    elif problem == "link-major-mismatch":
+        spec["compilers"]["link.exe"]["file_version"] = [19, 45, 35323, 0]
+    elif problem == "redist-older-minor-mismatch":
+        spec["redist"]["vcomp140.dll"]["version"] = [14, 44, 35304, 0]
+    elif problem == "redist-newer-minor-mismatch":
+        spec["redist"]["vcomp140.dll"]["version"] = [14, 46, 35400, 0]
+    proof.write_text(json.dumps(spec), encoding="utf-8")
+    with pytest.raises(RuntimeError, match=expected):
+        module.validate_archive(wheel, proof)
 
 
 @pytest.mark.parametrize(
@@ -204,6 +270,7 @@ openlbm_get_nlat
 openlbm_get_nlev
 openlbm_get_nlon
 openlbm_get_nmodes
+openlbm_get_num_threads
 openlbm_get_precond_max_bytes
 openlbm_get_state_size
 openlbm_get_truncation
@@ -218,6 +285,7 @@ openlbm_is_grid_quadratic
 openlbm_last_error
 openlbm_memory_bytes
 openlbm_set_basic_state_grid
+openlbm_set_basic_state_grid_checked
 openlbm_set_basic_state_grid_ex
 openlbm_set_basic_state_rest
 openlbm_set_precond_max_bytes
@@ -231,6 +299,7 @@ openlbm_spec_to_grid_2d
 openlbm_spec_to_grid_3d
 openlbm_state_grid_to_spec
 openlbm_state_spec_to_grid
+openlbm_supports_solver_type
 openlbm_truncate_basic_state
 openlbm_uv_to_vordiv
 openlbm_version
@@ -239,7 +308,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 48
+    assert len(EXPECTED_C_EXPORTS) == 51
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
@@ -253,13 +322,11 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     ]
     if export_problem == "missing":
         exports.pop()
-    elif export_problem == "missing-transient":
-        exports = [entry for entry in exports if entry.name != b"openlbm_create_v2_transient"]
     elif export_problem == "cpp":
         exports.append(
             Obj(
                 name=b"?create@Grid@openlbm@@",
-                ordinal=len(EXPECTED_C_EXPORTS) + 1,
+                ordinal=len(exports) + 1,
                 forwarder=None,
                 address=0x500,
             )
@@ -296,8 +363,9 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
         DIRECTORY_ENTRY_EXPORT=Obj(
             symbols=exports,
             struct=Obj(
-                NumberOfFunctions=len(exports)
-                + (1 if export_problem == "extra-ordinal-hole" else 0),
+                NumberOfFunctions=(
+                    len(exports) + 1 if export_problem == "extra-ordinal-hole" else len(exports)
+                ),
                 NumberOfNames=len(exports),
             ),
         ),
@@ -312,7 +380,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     return image
 
 
-def test_actual_export_table_requires_all_48_and_exact_omp(monkeypatch):
+def test_actual_export_table_requires_all_51_and_exact_omp(monkeypatch):
     module = _load()
     _mock_pe(monkeypatch, direct=("KERNEL32.dll", "vcomp140.dll"))
     assert set(module.actual_c_exports(b"synthetic")) == EXPECTED_C_EXPORTS
@@ -329,7 +397,6 @@ def test_actual_export_table_requires_all_48_and_exact_omp(monkeypatch):
     "problem",
     [
         "missing",
-        "missing-transient",
         "cpp",
         "ordinal-only",
         "duplicate-ordinal",
@@ -372,3 +439,146 @@ def test_dynamic_crt_and_debug_omp_imports_rejected(monkeypatch, name, delayed):
         RuntimeError, match=r"unreviewed Microsoft runtime import|delayed CRT/OpenMP"
     ):
         module.parse_pe_evidence(b"synthetic", native=True)
+
+
+def _setup_fake_vs_tree(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    toolset: str = "14.45.35300",
+    cl_version: tuple[int, int, int, int] = (19, 45, 35323, 0),
+    link_version: tuple[int, int, int, int] = (14, 45, 35323, 0),
+    omp_version: tuple[int, int, int, int] = (14, 45, 35304, 0),
+    redist_dir_name: str | None = None,
+):
+    from types import SimpleNamespace as Obj
+
+    vc = tmp_path / "VC"
+    tools = vc / "Tools" / "MSVC" / toolset
+    bin_dir = tools / "bin" / "Hostx64" / "x64"
+    bin_dir.mkdir(parents=True)
+    cl_path = bin_dir / "cl.exe"
+    link_path = bin_dir / "link.exe"
+    cl_path.write_bytes(b"cl")
+    link_path.write_bytes(b"link")
+
+    redist_name = redist_dir_name or toolset
+    omp_dir = vc / "Redist" / "MSVC" / redist_name / "x64" / "Microsoft.VC143.OpenMP"
+    omp_dir.mkdir(parents=True)
+    omp_path = omp_dir / "vcomp140.dll"
+    omp_path.write_bytes(b"omp")
+
+    versions = {
+        b"cl": cl_version,
+        b"link": link_version,
+        b"omp": omp_version,
+    }
+
+    def pe_factory(*, data):
+        major, minor, build, rev = versions[data]
+        return Obj(
+            FILE_HEADER=Obj(Machine=0x8664),
+            VS_FIXEDFILEINFO=[
+                Obj(FileVersionMS=(major << 16) | minor, FileVersionLS=(build << 16) | rev)
+            ],
+        )
+
+    module = _load_repair(monkeypatch, pe_factory)
+    monkeypatch.setenv("VCINSTALLDIR", str(vc))
+    monkeypatch.setenv("VCToolsInstallDir", str(tools))
+    monkeypatch.setenv("VCToolsVersion", toolset)
+    monkeypatch.setenv("VSCMD_ARG_TGT_ARCH", "x64")
+    monkeypatch.setattr(
+        module.shutil,
+        "which",
+        lambda name: str(cl_path if name == "cl.exe" else link_path),
+    )
+    return module, omp_dir, omp_path
+
+
+@pytest.mark.parametrize(
+    "minor,patch",
+    [
+        (44, 35207),
+        (45, 35300),
+        (50, 36000),
+    ],
+)
+def test_repair_discover_redist_accepts_multiple_v14x_families(
+    tmp_path: Path, monkeypatch, minor: int, patch: int
+):
+    module, omp_dir, omp_path = _setup_fake_vs_tree(
+        tmp_path,
+        monkeypatch,
+        toolset=f"14.{minor}.{patch}",
+        cl_version=(19, minor, patch + 23, 0),
+        link_version=(14, minor, patch + 23, 0),
+        omp_version=(14, minor, patch + 4, 0),
+    )
+    omp, sources, info, compilers = module.discover_redist((14, minor))
+    assert omp == omp_dir.resolve()
+    assert sources == {"vcomp140.dll": omp_path.resolve()}
+    assert info["vcomp140.dll"]["version"] == (14, minor, patch + 4, 0)
+    assert compilers["cl.exe"]["file_version"] == (19, minor, patch + 23, 0)
+    assert compilers["link.exe"]["file_version"] == (14, minor, patch + 23, 0)
+
+
+@pytest.mark.parametrize(
+    "overrides,linker,expected",
+    [
+        ({"toolset": "15.0.10000"}, (15, 0), "unknown actual MSVC toolset"),
+        ({}, (14, 44), "raw PE linker differs from selected toolset"),
+        (
+            {"cl_version": (19, 44, 35323, 0)},
+            (14, 45),
+            r"unexpected actual cl\.exe FileVersion",
+        ),
+        (
+            {"link_version": (14, 44, 35323, 0)},
+            (14, 45),
+            r"unexpected actual link\.exe FileVersion",
+        ),
+        (
+            {"omp_version": (14, 44, 35304, 0)},
+            (14, 45),
+            r"vcomp140\.dll version .* does not match toolset",
+        ),
+        (
+            {"omp_version": (14, 46, 35400, 0)},
+            (14, 45),
+            r"vcomp140\.dll version .* does not match toolset",
+        ),
+        (
+            {"omp_version": (14, 45, 35299, 0)},
+            (14, 45),
+            r"vcomp140\.dll actual FileVersion .* is older than selected toolset release",
+        ),
+    ],
+)
+def test_repair_discover_redist_rejects_mismatches(
+    tmp_path: Path, monkeypatch, overrides: dict, linker: tuple[int, int], expected: str
+):
+    module, _, _ = _setup_fake_vs_tree(tmp_path, monkeypatch, **overrides)
+    with pytest.raises(RuntimeError, match=expected):
+        module.discover_redist(linker)
+
+
+def test_windows_wheel_scripts_have_no_hardcoded_1444_or_silent_cmd_exits():
+    for path in (REPAIR_SCRIPT, SCRIPT):
+        text = path.read_text(encoding="utf-8")
+        for forbidden in ("14.44", "19.44", "(14, 44)", "(19, 44)", "[14, 44]", "[19, 44]"):
+            assert forbidden not in text, f"Found hardcoded {forbidden!r} in {path.name}"
+
+    cmd_text = BUILD_CMD.read_text(encoding="utf-8")
+    assert "Microsoft.VisualStudio.Component.VC.Tools.x86.x64" in cmd_text
+    assert "OPENLBM_MSVC_TOOLSET" in cmd_text
+    assert "-vcvars_ver=%OPENLBM_MSVC_TOOLSET%" in cmd_text
+    assert "14.44" not in cmd_text
+
+    lines = [line.strip() for line in cmd_text.splitlines()]
+    exit_indices = [idx for idx, line in enumerate(lines) if "exit /b 1" in line.lower()]
+    assert len(exit_indices) >= 10
+    for idx in exit_indices:
+        assert idx > 0 and lines[idx - 1].startswith(">&2 echo ERROR:"), (
+            f"Silent exit /b 1 at line {idx + 1} in {BUILD_CMD.name}"
+        )

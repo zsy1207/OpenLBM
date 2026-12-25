@@ -1,0 +1,319 @@
+#ifndef OPENLBM_KERNEL_NAMESPACE
+#define OPENLBM_KERNEL_NAMESPACE baseline
+#endif
+
+#include "solver_kernels.hpp"
+#include "omp_bounds.hpp"
+#include "openlbm/portability.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <memory>
+
+namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE {
+
+using detail::FloatSlabBasis;
+using detail::kCacheLineBytes;
+using detail::SlabBasis;
+
+double dot_impl(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
+                std::size_t n) noexcept {
+    double s = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
+double norm2_impl(const double* a, std::size_t n) noexcept {
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double v = std::abs(a[i]);
+        if (std::isnan(v)) return v;
+        if (v > max_abs) max_abs = v;
+    }
+    if (max_abs == 0.0 || std::isinf(max_abs)) {
+        return max_abs;
+    }
+    if (max_abs >= 1e-100 && max_abs <= 1e100) {
+        return std::sqrt(dot_impl(a, a, n));
+    }
+    double sum_sq = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double r = a[i] / max_abs;
+        sum_sq += r * r;
+    }
+    return max_abs * std::sqrt(sum_sq);
+}
+
+void axpy_impl(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y,
+               std::size_t n) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+        y[i] += alpha * x[i];
+    }
+}
+
+void scale_vec_impl(const double* OPENLBM_RESTRICT in, const double* OPENLBM_RESTRICT weights,
+                    double* OPENLBM_RESTRICT out, std::size_t n_sz, int num_threads) noexcept {
+    const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(n_sz);
+    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n >= 16384)
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        out[i] = in[i] * weights[i];
+    }
+}
+
+double norm2_sq_tile_impl(const double* OPENLBM_RESTRICT a, std::size_t n) noexcept {
+    a = std::assume_aligned<kCacheLineBytes>(a);
+    double s = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s)
+#endif
+    for (std::size_t t = 0; t < n; ++t)
+        s += a[t] * a[t];
+    return s;
+}
+
+void dot_basis_tile_impl(const SlabBasis& V, int count, const double* OPENLBM_RESTRICT w,
+                         const double* OPENLBM_RESTRICT v, std::size_t b, std::size_t len,
+                         double* OPENLBM_RESTRICT out, double* OPENLBM_RESTRICT out_v) noexcept {
+    w = std::assume_aligned<kCacheLineBytes>(w);
+    v = std::assume_aligned<kCacheLineBytes>(v);
+    int q = 0;
+    for (; q + 4 <= count; q += 4) {
+        const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+        const double* OPENLBM_RESTRICT v1 = std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+        const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+        const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        double r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3, r0, r1, r2, r3)
+#endif
+        for (std::size_t t = 0; t < len; ++t) {
+            const double wt = w[t];
+            const double vt = v[t];
+            s0 += v0[t] * wt;
+            s1 += v1[t] * wt;
+            s2 += v2[t] * wt;
+            s3 += v3[t] * wt;
+            r0 += v0[t] * vt;
+            r1 += v1[t] * vt;
+            r2 += v2[t] * vt;
+            r3 += v3[t] * vt;
+        }
+        out[q] = s0;
+        out[q + 1] = s1;
+        out[q + 2] = s2;
+        out[q + 3] = s3;
+        out_v[q] = r0;
+        out_v[q + 1] = r1;
+        out_v[q + 2] = r2;
+        out_v[q + 3] = r3;
+    }
+    for (; q < count; ++q) {
+        const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+        double s = 0.0, r = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s, r)
+#endif
+        for (std::size_t t = 0; t < len; ++t) {
+            s += vq[t] * w[t];
+            r += vq[t] * v[t];
+        }
+        out[q] = s;
+        out_v[q] = r;
+    }
+}
+
+void update_basis_tile_4way_impl(const SlabBasis& V, const double* OPENLBM_RESTRICT coeffs,
+                                 int count, double* OPENLBM_RESTRICT wb, std::size_t b,
+                                 std::size_t len) noexcept {
+    wb = std::assume_aligned<kCacheLineBytes>(wb);
+    const int n4 = count / 4;
+    for (int g = 0; g < n4; ++g) {
+        const int i0 = g * 4;
+        const double c0 = coeffs[i0 + 0];
+        const double c1 = coeffs[i0 + 1];
+        const double c2 = coeffs[i0 + 2];
+        const double c3 = coeffs[i0 + 3];
+        const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 0) + b);
+        const double* OPENLBM_RESTRICT v1 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 1) + b);
+        const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 2) + b);
+        const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(i0 + 3) + b);
+        for (std::size_t t = 0; t < len; ++t) {
+            wb[t] = wb[t] - c0 * v0[t] - c1 * v1[t] - c2 * v2[t] - c3 * v3[t];
+        }
+    }
+    for (int i = n4 * 4; i < count; ++i) {
+        const double ci = coeffs[i];
+        const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
+        for (std::size_t t = 0; t < len; ++t) {
+            wb[t] -= ci * vi[t];
+        }
+    }
+}
+
+void float_basis_combine_tile_impl(const FloatSlabBasis& store, const double* c, int count,
+                                   std::size_t b, std::size_t len,
+                                   double* OPENLBM_RESTRICT out) noexcept {
+    std::fill_n(out, len, 0.0);
+    int i = 0;
+    for (; i + 4 <= count; i += 4) {
+        const float* OPENLBM_RESTRICT z0 = std::assume_aligned<kCacheLineBytes>(store.col(i) + b);
+        const float* OPENLBM_RESTRICT z1 =
+            std::assume_aligned<kCacheLineBytes>(store.col(i + 1) + b);
+        const float* OPENLBM_RESTRICT z2 =
+            std::assume_aligned<kCacheLineBytes>(store.col(i + 2) + b);
+        const float* OPENLBM_RESTRICT z3 =
+            std::assume_aligned<kCacheLineBytes>(store.col(i + 3) + b);
+        const double c0 = c[i], c1 = c[i + 1], c2 = c[i + 2], c3 = c[i + 3];
+        for (std::size_t t = 0; t < len; ++t) {
+            out[t] += c0 * static_cast<double>(z0[t]) + c1 * static_cast<double>(z1[t]) +
+                      c2 * static_cast<double>(z2[t]) + c3 * static_cast<double>(z3[t]);
+        }
+    }
+    for (; i < count; ++i) {
+        const float* OPENLBM_RESTRICT zi = std::assume_aligned<kCacheLineBytes>(store.col(i) + b);
+        const double ci = c[i];
+        for (std::size_t t = 0; t < len; ++t)
+            out[t] += ci * static_cast<double>(zi[t]);
+    }
+}
+
+detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernelArgs& args) {
+    const std::size_t N = args.N;
+    const double* OPENLBM_RESTRICT b = args.b;
+    const double* OPENLBM_RESTRICT r_hat = args.r_hat;
+    double* OPENLBM_RESTRICT r = args.r;
+    double* OPENLBM_RESTRICT p = args.p;
+    double* OPENLBM_RESTRICT v = args.v;
+    double* OPENLBM_RESTRICT s = args.s;
+    double* OPENLBM_RESTRICT t = args.t;
+    double* OPENLBM_RESTRICT y = args.y;
+    double* OPENLBM_RESTRICT z = args.z;
+    double* OPENLBM_RESTRICT u_tmp = args.u_tmp;
+    double* OPENLBM_RESTRICT x_spec = args.x_spec;
+
+    detail::BicgstabKernelResult res;
+    res.phys_abs_res = args.use_unscaled ? args.b_norm : args.b_sc_norm;
+    res.phys_rel_res = 1.0;
+    res.pinned_abs_res = args.use_unscaled ? args.b_norm : args.b_sc_norm;
+    res.pinned_rel_res = 1.0;
+
+    const int num_threads = args.op.num_threads();
+    auto apply_scaled_precond = [&](const double* in, double* precond_out, double* out) {
+        scale_vec_impl(in, args.eq_inv_w, u_tmp, N, num_threads);
+        args.op.apply_preconditioner(u_tmp, precond_out);
+        args.op.apply_steady(precond_out, u_tmp);
+        scale_vec_impl(u_tmp, args.eq_w, out, N, num_threads);
+        ++res.matvecs;
+    };
+
+    auto eval_residuals = [&]() {
+        args.op.apply(x_spec, u_tmp);
+        ++res.matvecs;
+        if (args.use_unscaled) {
+            for (std::size_t i = 0; i < N; ++i) {
+                u_tmp[i] = b[i] - u_tmp[i];
+            }
+            res.phys_abs_res = norm2_impl(u_tmp, N);
+            res.phys_rel_res = res.phys_abs_res / args.b_norm;
+            if (args.pin_rate > 0.0) {
+                u_tmp[args.pi0_off] += args.pin_rate * x_spec[args.pi0_off];
+                res.pinned_abs_res = norm2_impl(u_tmp, N);
+                res.pinned_rel_res = res.pinned_abs_res / args.b_norm;
+            } else {
+                res.pinned_abs_res = res.phys_abs_res;
+                res.pinned_rel_res = res.phys_rel_res;
+            }
+        } else {
+            const double pi0_raw_phys = (args.pin_rate > 0.0 && args.pi0_off < N)
+                                            ? (b[args.pi0_off] - u_tmp[args.pi0_off])
+                                            : 0.0;
+            const double* OPENLBM_RESTRICT wp = args.eq_w;
+            for (std::size_t i = 0; i < N; ++i) {
+                u_tmp[i] = wp[i] * (b[i] - u_tmp[i]);
+            }
+            res.phys_abs_res = norm2_impl(u_tmp, N);
+            res.phys_rel_res = res.phys_abs_res / args.b_sc_norm;
+            if (args.pin_rate > 0.0) {
+                u_tmp[args.pi0_off] =
+                    wp[args.pi0_off] * (pi0_raw_phys + args.pin_rate * x_spec[args.pi0_off]);
+                res.pinned_abs_res = norm2_impl(u_tmp, N);
+                res.pinned_rel_res = res.pinned_abs_res / args.b_sc_norm;
+            } else {
+                res.pinned_abs_res = res.phys_abs_res;
+                res.pinned_rel_res = res.phys_rel_res;
+            }
+        }
+    };
+
+    double rho = 1.0, alpha = 1.0, omega = 1.0;
+
+    for (int k = 1; k <= args.max_iter; ++k) {
+        res.iter = k;
+        const double rho_new = dot_impl(r_hat, r, N);
+        if (std::abs(rho_new) < 1e-300) break;
+
+        if (k == 1) {
+            std::copy_n(r, N, p);
+        } else {
+            const double beta = (rho_new / rho) * (alpha / omega);
+            for (std::size_t i = 0; i < N; ++i) {
+                p[i] = r[i] + beta * (p[i] - omega * v[i]);
+            }
+        }
+        rho = rho_new;
+
+        apply_scaled_precond(p, y, v);
+
+        const double rv = dot_impl(r_hat, v, N);
+        if (std::abs(rv) < 1e-300) break;
+        alpha = rho / rv;
+
+        for (std::size_t i = 0; i < N; ++i) {
+            s[i] = r[i] - alpha * v[i];
+        }
+        axpy_impl(alpha * args.b_sc_norm, y, x_spec, N);
+        if (norm2_impl(s, N) <= args.trigger_tol) {
+            eval_residuals();
+            if (std::isfinite(res.pinned_rel_res) && res.pinned_rel_res <= args.tol) {
+                res.pinned_converged = 1;
+                break;
+            }
+        }
+
+        apply_scaled_precond(s, z, t);
+
+        const double tt = dot_impl(t, t, N);
+        if (tt < 1e-300) break;
+        omega = dot_impl(t, s, N) / tt;
+
+        const double omega_scaled = omega * args.b_sc_norm;
+        for (std::size_t i = 0; i < N; ++i) {
+            x_spec[i] += omega_scaled * z[i];
+            r[i] = s[i] - omega * t[i];
+        }
+
+        if (norm2_impl(r, N) <= args.trigger_tol) {
+            eval_residuals();
+            if (std::isfinite(res.pinned_rel_res) && res.pinned_rel_res <= args.tol) {
+                res.pinned_converged = 1;
+                break;
+            }
+        }
+        if (std::abs(omega) < 1e-300) break;
+    }
+
+    if (!res.pinned_converged) {
+        eval_residuals();
+        if (std::isfinite(res.pinned_rel_res) && res.pinned_rel_res <= args.tol) {
+            res.pinned_converged = 1;
+        }
+    }
+    return res;
+}
+
+} // namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE

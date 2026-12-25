@@ -14,6 +14,7 @@ from unittest import mock
 import netCDF4
 import numpy as np
 import pytest
+from conftest import run_rlimit_as_subprocess
 from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
 from openlbm.core import _SIZE_T_MAX, OpenLBMConfig, OpenLBMLib, get_lib
 from openlbm.io import _eccodes_checked_array, from_xarray
@@ -430,12 +431,27 @@ def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
     with DryLBM(truncation=21, nlev=10, num_threads=1, precond_max_bytes=1_000_000) as m:
         assert m._core.get_precond_max_bytes(m._handle) == 1_000_000
 
-        # Non-resting basic state respects the tight budget and can be updated dynamically
+        # Non-resting basic state defers preconditioner build until first steady solve
         u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
         m.set_basic_state(u=u)
-        mem_tight = m.memory_bytes
+        mem_cold = m.memory_bytes
 
-        # Resetting to 0 restores the 1 GiB default and rebuilds the preconditioner
+        # Updating budget while cold updates the stored limit without building tables
+        assert m._core.set_precond_max_bytes(m._handle, 2_000_000) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == 2_000_000
+        assert m.memory_bytes == mem_cold
+
+        # Restore tight budget while cold, then warm the preconditioner with a 1-iter solve
+        assert m._core.set_precond_max_bytes(m._handle, 1_000_000) == 0
+        assert m._core.get_precond_max_bytes(m._handle) == 1_000_000
+        assert m.memory_bytes == mem_cold
+        f_warm = np.zeros(m.state_size, dtype=np.float64)
+        f_warm[0] = 1e-5
+        m.solve_steady_spec(f_warm, max_iter=1)
+        mem_tight = m.memory_bytes
+        assert mem_tight > mem_cold
+
+        # Resetting to 0 restores the 1 GiB default and rebuilds the warm preconditioner
         assert m._core.set_precond_max_bytes(m._handle, 0) == 0
         assert m._core.get_precond_max_bytes(m._handle) == (1 << 30)
         mem_default = m.memory_bytes
@@ -574,6 +590,11 @@ def test_grid_dimension_upper_bounds_and_highres_basic_state(tmp_path: Path) -> 
         ) as model:
             assert model.truncation == 170
             assert model.nlev == 20
+            mem_cold = model.memory_bytes
+            f_warm = np.zeros(model.state_size, dtype=np.float64)
+            f_warm[0] = 1e-5
+            model.solve_steady_spec(f_warm, max_iter=1)
+            assert model.memory_bytes > mem_cold
             assert model.memory_bytes < (budget or (1 << 30)) + (768 << 20)
 
 
@@ -591,6 +612,181 @@ def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None
         assert res_normal["info"].converged
         assert res_huge_restart["info"].converged
         np.testing.assert_allclose(res_huge_restart["T"], res_normal["T"], rtol=1e-6, atol=1e-8)
+
+
+def test_gmres_lowmem_float32_basis_outer_fp64_refinement_converges_to_1e9_and_1e12() -> None:
+    """Opt-in low-memory GMRES (float32 V + outer FP64 refresh) reaches tol=1e-9 and 1e-12
+    cleanly and agrees with default FP64-basis GMRES."""
+    with DryLBM(truncation=10, nlev=5, num_threads=2) as model:
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, :, :] = 1e-5 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+
+        # Resting state (exact FP64 single-column fast path)
+        model.set_basic_state_rest()
+        for tol in (1e-9, 1e-12):
+            res = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=100,
+                restart=20,
+                solver="gmres_lowmem",
+                residual_norm="energy_scaled",
+            )
+            assert res["info"].pinned_converged, res["info"]
+            assert res["info"].pinned_rel_residual <= tol
+            assert res["info"].iterations == 1
+
+        # Zonal jet basic state (float32 V + outer FP64 refinement)
+        u_zonal = np.broadcast_to(
+            (20.0 * np.sin(2.0 * lat_rad) ** 2)[None, :, None],
+            (model.nlev, model.nlat, model.nlon),
+        ).copy()
+        model.set_basic_state(u=u_zonal)
+        for tol in (1e-9, 1e-12):
+            res_lm = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=200,
+                restart=30,
+                solver="gmres_lowmem",
+                residual_norm="energy_scaled",
+            )
+            res_fp64 = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=200,
+                restart=30,
+                solver="gmres",
+                residual_norm="energy_scaled",
+            )
+            assert res_lm["info"].pinned_converged, res_lm["info"]
+            assert res_lm["info"].pinned_rel_residual <= tol
+            assert res_fp64["info"].pinned_converged, res_fp64["info"]
+            np.testing.assert_allclose(res_lm["T"], res_fp64["T"], rtol=1e-7, atol=1e-10)
+
+        # 3D basic state (zonal jet + planetary wave)
+        u_3d = u_zonal + (
+            4.0 * np.cos(lat_rad)[None, :, None] * np.cos(2.0 * lon_rad)[None, None, :]
+        )
+        v_3d = np.broadcast_to(
+            (2.0 * np.cos(lat_rad)[:, None] * np.sin(2.0 * lon_rad)[None, :])[None, :, :],
+            (model.nlev, model.nlat, model.nlon),
+        ).copy()
+        model.set_basic_state(u=u_3d, v=v_3d)
+        for tol in (1e-9, 1e-12):
+            res_lm = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=300,
+                restart=30,
+                solver="gmres_lowmem",
+                residual_norm="energy_scaled",
+            )
+            res_fp64 = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=300,
+                restart=30,
+                solver="gmres",
+                residual_norm="energy_scaled",
+            )
+            assert res_lm["info"].pinned_converged, res_lm["info"]
+            assert res_lm["info"].pinned_rel_residual <= tol
+            assert res_fp64["info"].pinned_converged, res_fp64["info"]
+            np.testing.assert_allclose(res_lm["T"], res_fp64["T"], rtol=1e-7, atol=1e-10)
+
+        # Default solver="gmres" preserves single-cycle FP64 convergence under its exact
+        # double-precision iteration budget (no forced float32 refresh restart).
+        from openlbm import SolverType
+
+        res_tight_fp64 = model.solve_steady(
+            forcing_T=forcing_T,
+            tol=1e-12,
+            max_iter=res_fp64["info"].iterations,
+            restart=30,
+            solver=SolverType.GMRES,
+            residual_norm="energy_scaled",
+        )
+        assert res_tight_fp64["info"].pinned_converged, res_tight_fp64["info"]
+        assert res_tight_fp64["info"].pinned_rel_residual <= 1e-12
+
+        # Enum form SolverType.GMRES_LOWMEM also works and agrees with string form
+        res_enum_lm = model.solve_steady(
+            forcing_T=forcing_T,
+            tol=1e-9,
+            max_iter=300,
+            restart=30,
+            solver=SolverType.GMRES_LOWMEM,
+            residual_norm="energy_scaled",
+        )
+        assert res_enum_lm["info"].pinned_converged, res_enum_lm["info"]
+        assert res_enum_lm["info"].pinned_rel_residual <= 1e-9
+
+
+def test_gmres_quadratic_krylov_memory_stays_bounded_on_small_grid() -> None:
+    """Small grids must cap Krylov dimension by N and quadratic H/gram/workspace memory instead
+    of growing unboundedly via automatic subspace extension or large restart (for both default
+    gmres and opt-in gmres_lowmem)."""
+    import os
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
+    )
+
+    script = """
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+def get_hwm_mib():
+    if sys.platform != "linux":
+        return None
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024.0
+    return None
+
+with DryLBM(truncation=4, nlev=1, num_threads=1) as m:
+    rng = np.random.default_rng(42)
+    u = 20.0 + 15.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    v = 10.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    T = 280.0 + 10.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    ps = 100000.0 + 1000.0 * rng.standard_normal((m.nlat, m.nlon))
+    m.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+    f = rng.standard_normal(m.state_size)
+
+    for solver_name in ("gmres", "gmres_lowmem"):
+        hwm_before = get_hwm_mib()
+        x, info = m.solve_steady_spec(f, tol=1e-15, max_iter=3000, restart=30, solver=solver_name)
+        hwm_after = get_hwm_mib()
+
+        assert info.iterations <= 3000
+        assert np.all(np.isfinite(x))
+        if hwm_before is not None and hwm_after is not None:
+            delta_mib = hwm_after - hwm_before
+            # Previously, auto-extension on N=100 grew m to 3000 (~72 MiB in H + gram_ alone);
+            # with the N and quadratic budget cap, m_mem_cap == 100 and HWM delta stays < 16 MiB.
+            assert delta_mib < 16.0, (
+                f"Unexpected {solver_name} HWM delta on T=4, nlev=1: {delta_mib:.2f} MiB"
+            )
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Small-grid GMRES quadratic memory bound test failed:\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
@@ -798,7 +994,7 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
     # 1. No-coordinate dataset with unrelated_bnds (1, 2) first and valid T (3, 32, 64) second
     bnds = np.zeros((1, 2), dtype=np.float64)
     T = np.full((3, 32, 64), 250.0, dtype=np.float64)
-    exact_bytes = (bnds.size + T.size) * 8
+    required_bytes = T.size * 8
 
     ds_aux_first = xr.Dataset(
         data_vars={
@@ -815,22 +1011,22 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
         DryLBM.from_xarray(ds_aux_first, max_truncation=10)
     assert reads == []
 
-    # Memory budget must still account for every materialized field (including unrelated_bnds)
+    # Memory budget accounts only for selected fields (not unused unrelated_bnds)
     with pytest.raises(ValueError, match="max_bytes"):
-        DryLBM.from_xarray(ds_aux_first, max_bytes=exact_bytes - 1)
+        DryLBM.from_xarray(ds_aux_first, max_bytes=required_bytes - 1)
     assert reads == []
 
     with pytest.warns(UserWarning, match="unrelated_bnds") as rec:
-        with DryLBM.from_xarray(ds_aux_first, max_bytes=exact_bytes, num_threads=1) as model:
+        with DryLBM.from_xarray(ds_aux_first, max_bytes=required_bytes, num_threads=1) as model:
             assert model.nlev == 3
             assert model.nlat == 32
             assert model.nlon == 64
             assert model.truncation == 21
-    assert len(rec) == 2
+    assert len(rec) == 3
     assert sum("unrelated_bnds" in str(w.message) for w in rec) == 1
     assert sum("No sigma coordinate found" in str(w.message) for w in rec) == 1
-    assert set(reads) == {"unrelated_bnds", "T"}
-    assert len(reads) == 2
+    assert sum("Input metadata is missing" in str(w.message) for w in rec) == 1
+    assert reads == ["T"]
 
     # 2. Metadata-only CF standard_name/attrs resolution ignores aux + incompatible-metadata vars
     reads.clear()
@@ -863,13 +1059,13 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model_cf.nlat == 8
             assert model_cf.nlon == 16
             assert model_cf.truncation == 5
-    assert len(rec_cf) == 2
+    assert len(rec_cf) == 3
     assert sum("unrelated_bnds" in str(w.message) for w in rec_cf) == 1
     assert sum("No sigma coordinate found" in str(w.message) for w in rec_cf) == 1
-    assert set(reads) == {"unrelated_bnds", "T_bad", "temp_cf"}
-    assert len(reads) == 3
+    assert sum("Input metadata is missing" in str(w.message) for w in rec_cf) == 1
+    assert reads == ["temp_cf"]
 
-    # 3. Unrecognized-only dataset: no fallback when allow_empty=False, fallback when allow_empty=True
+    # 3. Unrecognized-only dataset: no fallback when allow_empty=False, metadata fallback when allow_empty=True
     reads.clear()
     ds_unrec = xr.Dataset(
         data_vars={
@@ -885,23 +1081,18 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             "unrelated_grid": _lazy_var("unrelated_grid", ("z", "y", "x"), T_small),
         }
     )
-    grid_bytes = T_small.size * 8
     with pytest.raises(ValueError, match="max_nlev"):
         DryLBM.from_xarray(ds_unrec_grid, allow_empty=True, max_nlev=1)
     assert reads == []
 
-    with pytest.raises(ValueError, match="max_bytes"):
-        DryLBM.from_xarray(ds_unrec_grid, allow_empty=True, max_bytes=grid_bytes - 1)
-    assert reads == []
-
     with DryLBM.from_xarray(
-        ds_unrec_grid, allow_empty=True, max_bytes=grid_bytes, num_threads=1
+        ds_unrec_grid, allow_empty=True, max_bytes=64, num_threads=1
     ) as model_empty:
         assert model_empty.nlev == 2
         assert model_empty.nlat == 8
         assert model_empty.nlon == 16
         assert model_empty.truncation == 5
-    assert reads == ["unrelated_grid"]
+    assert reads == []
 
 
 @pytest.mark.parametrize("headroom_mib", [1, 4, 8])
@@ -910,27 +1101,8 @@ def test_set_precond_max_bytes_strong_exception_safety_and_reuse(headroom_mib: i
     budget, basic state, and operator must remain valid and reusable, and subsequent
     successful calls must clear last_error and commit the new budget cleanly.
     """
-    import os
-    import subprocess
-    import sys
-
-    try:
-        import resource
-    except ImportError:
-        pytest.skip("resource module not available on this platform")
-
-    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
-        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
-
-    repo_python = str(Path(__file__).resolve().parent.parent / "python")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
-    )
-
     script = f"""
 import resource
-import sys
 import numpy as np
 from openlbm import DryLBM
 
@@ -944,6 +1116,11 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
     ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
     model.set_basic_state(u=u, v=v, T=T, ps=ps)
 
+    # Warm the lazy preconditioner so subsequent set_precond_max_bytes triggers a transactional rebuild.
+    f_warm = np.zeros(model.state_size, dtype=np.float64)
+    f_warm[0] = 1e-5
+    model.solve_steady_spec(f_warm, max_iter=1)
+
     probe = np.zeros(model.state_size, dtype=np.float64)
     probe[0] = 1e-4
     probe[model.nlev * model.nmodes + 1] = 1e-6
@@ -952,27 +1129,15 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
     mem_before = model.memory_bytes
     assert model._core.get_precond_max_bytes(model._handle) == initial_budget
 
-    vm_now = 0
-    with open("/proc/self/status", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                vm_now = int(line.split()[1]) * 1024
-                break
-    assert vm_now > 0
-
-    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-    limit = vm_now + {headroom_mib} * 1024 * 1024
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
-
-    # Raising the budget to the 1 GiB default triggers a ~105 MiB Schur rebuild and must fail cleanly.
-    rc = model._core.set_precond_max_bytes(model._handle, 0)
-    err = model._lib.openlbm_last_error(model._handle).decode("utf-8", errors="replace")
-    budget_after_fail = model._core.get_precond_max_bytes(model._handle)
-
-    # Restore RLIMIT_AS before running reuse assertions.
-    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+    soft, hard = _apply_rlimit_as({headroom_mib} * 1024 * 1024)
+    try:
+        # Raising the budget to the 1 GiB default triggers a ~105 MiB Schur rebuild and must fail cleanly.
+        rc = model._core.set_precond_max_bytes(model._handle, 0)
+        err = model._lib.openlbm_last_error(model._handle).decode("utf-8", errors="replace")
+        budget_after_fail = model._core.get_precond_max_bytes(model._handle)
+    finally:
+        # Restore RLIMIT_AS before running reuse assertions.
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
 
     assert rc == -1, f"Expected rc=-1 on OOM rebuild, got {{rc}}"
     assert "bad_alloc" in err, f"Expected bad_alloc diagnostic in last_error, got {{err!r}}"
@@ -1010,20 +1175,11 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
     assert np.all(np.isfinite(x_spec2)), "solve_steady_spec failed after successful budget raise"
     print("SETTER_REUSE_OK", flush=True)
 """
-
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        env=env,
-        capture_output=True,
-        text=True,
+    run_rlimit_as_subprocess(
+        script,
+        expected_stdout=("CAUGHT_SETTER_OOM:", "SETTER_REUSE_OK"),
+        failure_context=f"headroom=+{headroom_mib} MiB: expected exit 0 after failed set_precond_max_bytes reuse",
     )
-    assert proc.returncode == 0, (
-        f"headroom=+{headroom_mib} MiB: expected exit 0 after failed set_precond_max_bytes reuse, "
-        f"got exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert "CAUGHT_SETTER_OOM:" in proc.stdout
-    assert "SETTER_REUSE_OK" in proc.stdout
 
 
 def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None:
@@ -1289,6 +1445,9 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
     with DryLBM(truncation=T, nlev=K, num_threads=1, precond_max_bytes=min_nonrest - 1) as m:
         u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
         m.set_basic_state(u=u)
+        f_warm = np.zeros(m.state_size, dtype=np.float64)
+        f_warm[0] = 1e-5
+        m.solve_steady_spec(f_warm, max_iter=1)
         mem_fallback = m.memory_bytes
 
         # Exact minimum budget: level operators + tail tables without a dense block
@@ -1411,3 +1570,1368 @@ def test_omp_regions_bounded_for_auto_num_threads_and_cross_thread_caller() -> N
     assert proc.returncode == 0, (
         f"Controlled OpenMP cap check failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     )
+
+
+def test_rejects_nc_string_payload_before_materializing(tmp_path: Path) -> None:
+    """NC_STRING variables must be rejected before materializing variable-length payloads."""
+    import tracemalloc
+
+    xr = pytest.importorskip("xarray")
+    nc_path = tmp_path / "nc_string_bomb.nc"
+    payload_bytes = 2 * 1024 * 1024
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        v = ds.createVariable("payload", str, ("x",), zlib=True)
+        v[0] = "A" * payload_bytes
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="payload"):
+            read_netcdf(nc_path, max_bytes=1024)
+        _, peak_nc = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_nc < payload_bytes // 2, f"read_netcdf materialized NC_STRING: peak={peak_nc} bytes"
+
+    # Also rejected when max_bytes is disabled
+    with pytest.raises(ValueError, match="payload"):
+        read_netcdf(nc_path, max_bytes=None)
+
+    with xr.open_dataset(nc_path) as xds:
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="payload"):
+                from_xarray(xds, max_bytes=1024)
+            _, peak_xr = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_xr < payload_bytes // 2, (
+            f"from_xarray materialized NC_STRING: peak={peak_xr} bytes"
+        )
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=None)
+
+
+def test_rejects_vltype_compound_and_fixed_width_string_dtypes(tmp_path: Path) -> None:
+    """NetCDF4 VLType, CompoundType, and fixed-width char/string variables must be rejected."""
+    import tracemalloc
+
+    xr = pytest.importorskip("xarray")
+
+    # 1. Variable-length integer array (VLType) with 2 MiB compressed payload
+    vl_path = tmp_path / "vltype.nc"
+    vl_payload_bytes = 500_000 * 4  # 2,000,000 bytes
+    with netCDF4.Dataset(str(vl_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        vl_t = ds.createVLType(np.int32, "vl_i4")
+        v = ds.createVariable("payload", vl_t, ("x",), zlib=True)
+        v[0] = np.zeros(500_000, dtype=np.int32)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="payload"):
+            read_netcdf(vl_path, max_bytes=1024)
+        _, peak_nc = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_nc < vl_payload_bytes // 2, f"read_netcdf materialized VLType: peak={peak_nc} bytes"
+
+    with xr.open_dataset(vl_path) as xds:
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="payload"):
+                from_xarray(xds, max_bytes=1024)
+            _, peak_xr = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_xr < vl_payload_bytes // 2, (
+            f"from_xarray materialized VLType: peak={peak_xr} bytes"
+        )
+
+    # 2. Wide CompoundType variable
+    cmp_path = tmp_path / "compound.nc"
+    with netCDF4.Dataset(str(cmp_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        cmp_dt = np.dtype([("a", "f8"), ("buf", "S1024")])
+        cmp_t = ds.createCompoundType(cmp_dt, "wide_cmp")
+        ds.createVariable("payload", cmp_t, ("x",))
+
+    with pytest.raises(ValueError, match="payload"):
+        read_netcdf(cmp_path, max_bytes=1024)
+    with xr.open_dataset(cmp_path) as xds:
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=1024)
+
+    # 3. Fixed-width character array (S1 with char dim -> S1024 in xarray)
+    char_path = tmp_path / "fixed_char.nc"
+    with netCDF4.Dataset(str(char_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        ds.createDimension("strlen", 1024)
+        v_char = ds.createVariable("payload", "S1", ("x", "strlen"), zlib=True)
+        v_char[0, :] = np.frombuffer(b"A" * 1024, dtype="S1")
+
+    with pytest.raises(ValueError, match="payload"):
+        read_netcdf(char_path, max_bytes=1024)
+    with xr.open_dataset(char_path) as xds:
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=1024)
+
+
+def test_xarray_rejects_non_numeric_dtypes_without_materializing() -> None:
+    """Lazy xarray DataArrays with non-numeric dtypes must fail before indexing."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    reads: list[str] = []
+
+    class _TrackingLazyTypedArray(BackendArray):
+        def __init__(self, name: str, shape: tuple[int, ...], dtype: np.dtype) -> None:
+            self._name = name
+            self.shape = shape
+            self.dtype = np.dtype(dtype)
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append(self._name)
+            raise AssertionError(f"Lazy array {self._name!r} should not be materialized")
+
+    bad_dtypes = [
+        np.dtype("complex64"),
+        np.dtype("complex128"),
+        np.dtype("datetime64[ns]"),
+        np.dtype("timedelta64[ns]"),
+        np.dtype("S1024"),
+        np.dtype("U1024"),
+        np.dtype("O"),
+        np.dtype([("x", "f8"), ("y", "i4")]),
+    ]
+    for dt in bad_dtypes:
+        ds = xr.Dataset(
+            data_vars={
+                "bad": xr.Variable(
+                    ("x",),
+                    indexing.LazilyIndexedArray(_TrackingLazyTypedArray("bad", (2,), dt)),
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="bad"):
+            from_xarray(ds, max_bytes=1024)
+        assert reads == [], f"Unexpected materialization for dtype={dt!r}: {reads}"
+
+
+def test_xarray_budgets_wide_numeric_dtype_by_itemsize() -> None:
+    """Numeric dtypes wider than float64 must be budgeted using max(8, dtype.itemsize)."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    wide_dt = np.dtype(np.longdouble)
+    if wide_dt.itemsize <= 8:
+        pytest.skip("Platform longdouble is not wider than 8 bytes")
+
+    reads: list[str] = []
+
+    class _TrackingWideArray(BackendArray):
+        def __init__(self, data: np.ndarray) -> None:
+            self._data = data
+            self.shape = data.shape
+            self.dtype = data.dtype
+
+        def _raw_indexing_method(self, key):
+            reads.append("wide")
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    arr = np.array([1.0, 2.0, 3.0, 4.0], dtype=wide_dt)
+    ds = xr.Dataset(
+        data_vars={
+            "wide": xr.Variable(
+                ("x",),
+                indexing.LazilyIndexedArray(_TrackingWideArray(arr)),
+            )
+        }
+    )
+
+    # 4 * 8 = 32 bytes would pass under a float64-only check, but 4 * itemsize exceeds 32
+    with pytest.raises(ValueError, match="exceeding max_bytes"):
+        from_xarray(ds, max_bytes=arr.size * 8)
+    assert reads == []
+
+    # Exact itemsize budget succeeds
+    out = from_xarray(ds, max_bytes=arr.size * wide_dt.itemsize)
+    assert reads == ["wide"]
+    np.testing.assert_allclose(out["fields"]["wide"], [1.0, 2.0, 3.0, 4.0])
+
+
+def test_valid_numeric_and_enum_dtypes_remain_supported(tmp_path: Path) -> None:
+    """Numeric dtypes, masked arrays, bool, and integer-backed EnumType remain supported."""
+    xr = pytest.importorskip("xarray")
+    nc_path = tmp_path / "valid_numeric.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        v_f32 = ds.createVariable("f32", "f4", ("x",), fill_value=-999.0)
+        v_f32[:] = np.ma.masked_array([1.5, -999.0, 3.5], mask=[False, True, False])
+
+        v_f64 = ds.createVariable("f64", "f8", ("x",))
+        v_f64[:] = [10.0, 20.0, 30.0]
+
+        v_i16 = ds.createVariable("i16", "i2", ("x",))
+        v_i16[:] = [-1, 0, 2]
+
+        v_u8 = ds.createVariable("u8", "u1", ("x",))
+        v_u8[:] = [0, 1, 2]
+
+        enum_t = ds.createEnumType(np.int16, "flag_enum", {"OFF": 0, "ON": 1})
+        v_enum = ds.createVariable("enum_var", enum_t, ("x",))
+        v_enum[:] = [0, 1, 0]
+
+    nc_data = read_netcdf(nc_path, max_bytes=4096)
+    assert np.isnan(nc_data["fields"]["f32"][1])
+    np.testing.assert_allclose(nc_data["fields"]["f64"], [10.0, 20.0, 30.0])
+    np.testing.assert_allclose(nc_data["fields"]["i16"], [-1.0, 0.0, 2.0])
+    np.testing.assert_allclose(nc_data["fields"]["u8"], [0.0, 1.0, 2.0])
+    np.testing.assert_allclose(nc_data["fields"]["enum_var"], [0.0, 1.0, 0.0])
+
+    with xr.open_dataset(nc_path) as xds:
+        xr_data = from_xarray(xds, max_bytes=4096)
+    assert np.isnan(xr_data["fields"]["f32"][1])
+    np.testing.assert_allclose(xr_data["fields"]["enum_var"], [0.0, 1.0, 0.0])
+
+    # Explicit boolean DataArray in xarray
+    ds_bool = xr.Dataset(data_vars={"flag": ("x", np.array([True, False, True], dtype=np.bool_))})
+    bool_data = from_xarray(ds_bool, max_bytes=1024)
+    np.testing.assert_allclose(bool_data["fields"]["flag"], [1.0, 0.0, 1.0])
+
+
+def test_annotated_int32_dataarray_ignores_user_datatype_metadata(tmp_path: Path) -> None:
+    """User-defined ``attrs['datatype']`` must never be mistaken for backend schema."""
+    import tracemalloc
+
+    xr = pytest.importorskip("xarray")
+    from openlbm.io import _extract_backend_datatype
+
+    # 1. Benign ordinary in-memory int32 DataArray carrying a user datatype label
+    for user_label in ("user-defined-label", str):
+        da = xr.DataArray(
+            np.array([10, 20, 30], dtype=np.int32),
+            dims=("x",),
+            attrs={"datatype": user_label},
+        )
+        assert _extract_backend_datatype(da) is None
+        out = from_xarray(xr.Dataset({"obs": da}), max_bytes=1024)
+        np.testing.assert_allclose(out["fields"]["obs"], [10.0, 20.0, 30.0])
+
+    # 2. Benign file-backed NetCDF4 int32 variable carrying a user datatype attribute
+    nc_ok = tmp_path / "annotated_int32.nc"
+    with netCDF4.Dataset(str(nc_ok), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        v = ds.createVariable("obs", "i4", ("x",))
+        v[:] = [4, 5, 6]
+        v.setncattr("datatype", "user-defined-label")
+
+    with xr.open_dataset(nc_ok) as xds:
+        assert xds["obs"].attrs["datatype"] == "user-defined-label"
+        assert _extract_backend_datatype(xds["obs"]) == np.dtype("int32")
+        out_nc = from_xarray(xds, max_bytes=1024)
+    np.testing.assert_allclose(out_nc["fields"]["obs"], [4.0, 5.0, 6.0])
+
+    # 3. Adversarial NetCDF4 VLType carrying datatype='float64' attr must still be rejected
+    nc_vl = tmp_path / "vl_spoofed_datatype_attr.nc"
+    payload_bytes = 500_000 * 4
+    with netCDF4.Dataset(str(nc_vl), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        vl_t = ds.createVLType(np.int32, "vl_i4")
+        v = ds.createVariable("payload", vl_t, ("x",), zlib=True)
+        v[0] = np.zeros(500_000, dtype=np.int32)
+        v.setncattr("datatype", "float64")
+
+    with xr.open_dataset(nc_vl) as xds:
+        assert xds["payload"].attrs["datatype"] == "float64"
+        assert isinstance(_extract_backend_datatype(xds["payload"]), netCDF4.VLType)
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="payload"):
+                from_xarray(xds, max_bytes=1024)
+            _, peak_xr = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_xr < payload_bytes // 2, (
+            f"from_xarray materialized spoofed VLType: peak={peak_xr} bytes"
+        )
+
+
+def test_annotated_int32_scipy_netcdf3_roundtrip(tmp_path: Path) -> None:
+    """scipy/NetCDF3 netcdf_variable exposes file attrs on __dict__; use real numeric layout."""
+    xr = pytest.importorskip("xarray")
+    scipy_io = pytest.importorskip("scipy.io")
+    from openlbm.io import _extract_backend_datatype
+
+    # 1. Benign annotated int32 NetCDF3 roundtrip (three values) via xarray's scipy engine
+    nc3_ok = tmp_path / "annotated_int32_nc3.nc"
+    with scipy_io.netcdf_file(str(nc3_ok), "w") as ds:
+        ds.createDimension("x", 3)
+        v = ds.createVariable("obs", "i", ("x",))
+        v[:] = np.array([7, 8, 9], dtype=np.int32)
+        v.datatype = "user-defined-label"
+        v.dtype = "user-defined-dtype"
+
+    with xr.open_dataset(nc3_ok, engine="scipy") as xds:
+        assert xds["obs"].attrs["datatype"] == "user-defined-label"
+        assert xds["obs"].attrs["dtype"] == "user-defined-dtype"
+        backend_dt = _extract_backend_datatype(xds["obs"])
+        assert isinstance(backend_dt, np.dtype)
+        assert backend_dt.kind == "i"
+        assert backend_dt.itemsize == 4
+        out_scipy = from_xarray(xds, max_bytes=1024)
+    np.testing.assert_allclose(out_scipy["fields"]["obs"], [7.0, 8.0, 9.0])
+
+    # 2. Adversarial non-numeric char variable carrying datatype='float64' attr is still rejected
+    nc3_char = tmp_path / "char_spoofed_datatype_nc3.nc"
+    with scipy_io.netcdf_file(str(nc3_char), "w") as ds:
+        ds.createDimension("x", 3)
+        v_char = ds.createVariable("payload", "c", ("x",))
+        v_char[:] = np.array([b"a", b"b", b"c"], dtype="S1")
+        v_char.datatype = "float64"
+        v_char.dtype = "float64"
+
+    with xr.open_dataset(nc3_char, engine="scipy") as xds:
+        assert xds["payload"].attrs["datatype"] == "float64"
+        backend_dt = _extract_backend_datatype(xds["payload"])
+        assert isinstance(backend_dt, np.dtype)
+        assert backend_dt.kind == "S"
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=1024)
+
+
+def test_file_backed_xarray_fails_closed_when_schema_cannot_be_established() -> None:
+    """File-backed lazy arrays must fail closed if backend variable inspection fails."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    reads: list[str] = []
+
+    class _FailingGetArrayBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def get_array(self):
+            raise RuntimeError("datastore closed")
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("failing")
+            raise AssertionError("Should not materialize when schema inspection fails")
+
+    class _OpaqueVarBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def get_array(self):
+            return object()
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("opaque")
+            raise AssertionError("Should not materialize when backend variable lacks schema")
+
+    class _NoGetterDatastoreBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("nogetter")
+            raise AssertionError("Should not materialize when backend cannot be inspected")
+
+    for backend in (
+        _FailingGetArrayBackend(),
+        _OpaqueVarBackend(),
+        _NoGetterDatastoreBackend(),
+    ):
+        ds = xr.Dataset(
+            data_vars={
+                "bad": xr.Variable(
+                    ("x",),
+                    indexing.LazilyIndexedArray(backend),
+                    attrs={"datatype": "int32"},
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="bad"):
+            from_xarray(ds, max_bytes=1024)
+        assert reads == []
+
+
+def test_bounded_fgcro_dr_3d_memory_reuse_and_convergence() -> None:
+    """Verify opt-in GCRO-DR bounded memory, pooled slab reuse, basic-state release, and convergence."""
+    from conftest import make_3d_basic_state, make_gill_heating
+    from openlbm import SolverType
+
+    with DryLBM(truncation=21, nlev=10, pi_damping=1e-6, num_threads=2) as m:
+        m.set_basic_state_rest()
+        rest_mem = m.memory_bytes
+
+        bs = make_3d_basic_state(m.lat, m.lon, m.sigma, u_jet_ms=35.0)
+        m.set_basic_state(**bs, warn_subtruncation=False)
+        init_3d_mem = m.memory_bytes
+
+        Q = make_gill_heating(m.lat, m.lon, m.sigma, amplitude_k_per_day=2.0)
+        f_spec = m.state_grid_to_spec(T=Q)
+
+        # Default GMRES remains on the legacy FP64-basis path and does not populate GCRO-DR pool.
+        x_gmres, info_gmres = m.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=600, restart=60, solver=SolverType.GMRES
+        )
+        assert info_gmres.converged
+        assert info_gmres.pinned_converged
+        assert info_gmres.rel_residual <= 1e-9
+        mem_after_gmres = m.memory_bytes
+
+        # Opt-in GCRO-DR converges to the same solution with bounded pooled Krylov reuse.
+        x1, info1 = m.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=600, restart=60, solver=SolverType.GCRODR
+        )
+        assert info1.converged
+        assert info1.pinned_converged
+        assert info1.rel_residual <= 1e-9
+        np.testing.assert_allclose(x1, x_gmres, rtol=1e-7, atol=1e-10)
+        mem_after_first = m.memory_bytes
+        # Pooled Krylov workspace must be accounted for in memory_bytes and stay bounded.
+        assert mem_after_first > mem_after_gmres
+        krylov_delta = mem_after_first - mem_after_gmres
+        assert krylov_delta < 128 * 1024 * 1024
+
+        # Second opt-in GCRO-DR solve reuses the pooled slabs with no additional memory growth.
+        x2, info2 = m.solve_steady_spec(f_spec, tol=1e-9, max_iter=600, restart=60, solver="gcrodr")
+        assert info2.converged
+        assert info2.iterations == info1.iterations
+        assert m.memory_bytes == mem_after_first
+        np.testing.assert_array_equal(x2, x1)
+
+        # Thread-count invariance: 1-thread GCRO-DR solve must match 2-thread GCRO-DR solve.
+        with DryLBM(truncation=21, nlev=10, pi_damping=1e-6, num_threads=1) as m1:
+            m1.set_basic_state(**bs, warn_subtruncation=False)
+            x_1t, info_1t = m1.solve_steady_spec(
+                f_spec, tol=1e-9, max_iter=600, restart=60, solver=SolverType.GCRODR
+            )
+            assert info_1t.converged
+            assert info_1t.iterations == info1.iterations
+            np.testing.assert_allclose(x_1t, x1, rtol=1e-11, atol=1e-12)
+
+        # Switching back to resting state must release the pooled flexible Krylov workspace.
+        m.set_basic_state_rest()
+        assert m.memory_bytes <= rest_mem + 1024 * 1024
+        assert init_3d_mem > rest_mem
+
+
+def test_io_loaders_variable_allowlist_selective_materialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """read_netcdf and from_xarray with variables=... materialize only requested variables."""
+    xr = pytest.importorskip("xarray")
+    import openlbm.io as io_mod
+    from openlbm.io import from_xarray, read_netcdf
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    T = np.full((3, 4, 8), 250.0, dtype=np.float64)
+    u = np.full((3, 4, 8), 5.0, dtype=np.float64)
+    unused_big = np.zeros((3, 4, 8), dtype=np.float64)
+
+    xr_reads: list[str] = []
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            xr_reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    def _lazy(name: str, dims: tuple[str, ...], arr: np.ndarray):
+        return xr.Variable(dims, indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)))
+
+    ds = xr.Dataset(
+        coords={
+            "sigma": _lazy("sigma", ("sigma",), sigma),
+            "lat": _lazy("lat", ("lat",), lat),
+            "lon": _lazy("lon", ("lon",), lon),
+        },
+        data_vars={
+            "T": _lazy("T", ("sigma", "lat", "lon"), T),
+            "u": _lazy("u", ("sigma", "lat", "lon"), u),
+            "unused_big": _lazy("unused_big", ("sigma", "lat", "lon"), unused_big),
+        },
+    )
+    # xarray eagerly indexes 1D dimension coords on Dataset construction; track data reads from here
+    xr_reads.clear()
+
+    # Invalid variables types and missing names fail before any materialization
+    with pytest.raises(TypeError, match="not str or bytes"):
+        from_xarray(ds, variables="T")
+    with pytest.raises(ValueError, match="not found"):
+        from_xarray(ds, variables=("T", "does_not_exist"))
+    with pytest.raises(ValueError, match="not found"):
+        from_xarray(ds, variables=("lat",))
+    assert xr_reads == []
+
+    # Selective xarray load materializes only requested data variables
+    out_xr = from_xarray(ds, variables=("T",))
+    assert set(out_xr["fields"].keys()) == {"T"}
+    assert xr_reads == ["T"]
+    assert "u" not in xr_reads and "unused_big" not in xr_reads
+
+    # Mock netCDF4.Dataset read counter for read_netcdf(..., variables=...)
+    nc_reads: list[str] = []
+
+    class _MockNCVar:
+        def __init__(self, name: str, arr: np.ndarray, dims: tuple[str, ...]) -> None:
+            self._name = name
+            self._arr = np.asarray(arr)
+            self.shape = self._arr.shape
+            self.dtype = self._arr.dtype
+            self.datatype = self._arr.dtype
+            self.dimensions = dims
+
+        def ncattrs(self) -> list[str]:
+            return []
+
+        def getncattr(self, _k: str):
+            raise AttributeError(_k)
+
+        def __getitem__(self, item):
+            nc_reads.append(self._name)
+            return self._arr[item]
+
+    class _MockNCDataset:
+        def __init__(self, _path: str, _mode: str = "r") -> None:
+            self.variables = {
+                "sigma": _MockNCVar("sigma", sigma, ("sigma",)),
+                "lat": _MockNCVar("lat", lat, ("lat",)),
+                "lon": _MockNCVar("lon", lon, ("lon",)),
+                "T": _MockNCVar("T", T, ("sigma", "lat", "lon")),
+                "u": _MockNCVar("u", u, ("sigma", "lat", "lon")),
+                "unused_str": _MockNCVar("unused_str", np.array(["a", "b"]), ("s",)),
+            }
+
+        def ncattrs(self) -> list[str]:
+            return []
+
+        def getncattr(self, _k: str):
+            raise AttributeError(_k)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _MockNCDataset)
+    dummy_nc = tmp_path / "dummy.nc"
+
+    with pytest.raises(TypeError, match="not str or bytes"):
+        read_netcdf(dummy_nc, variables="T")
+    with pytest.raises(ValueError, match="not found"):
+        read_netcdf(dummy_nc, variables=("missing_var",))
+    assert nc_reads == []
+
+    # Tight budget sized for coords + T only succeeds and ignores unused_str
+    t_budget = (sigma.size + lat.size + lon.size + T.size) * 8
+    out_nc = read_netcdf(dummy_nc, max_bytes=t_budget, variables=("T",))
+    assert set(out_nc["fields"].keys()) == {"T"}
+    assert set(nc_reads) == {"sigma", "lat", "lon", "T"}
+    assert "u" not in nc_reads and "unused_str" not in nc_reads
+
+
+def test_io_loaders_variable_allowlist_preserves_alt_vertical_coord(tmp_path: Path) -> None:
+    """1D alternate vertical coords stored as ordinary data vars are still validated outside variables."""
+    xr = pytest.importorskip("xarray")
+    netCDF4 = pytest.importorskip("netCDF4")
+    from openlbm.io import from_xarray, read_netcdf
+
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    alt_same = sigma.copy()
+    alt_diff = np.array([0.9, 0.4, 0.1], dtype=np.float64)
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    T = np.full((3, 4, 8), 250.0, dtype=np.float64)
+
+    # 1. Equivalent sigma values stored as ordinary data_var outside variables
+    ds_eq = xr.Dataset(
+        coords={"sigma": ("sigma", sigma), "lat": ("lat", lat), "lon": ("lon", lon)},
+        data_vars={
+            "alt_lev": ("alt_lev", alt_same),
+            "T": (("alt_lev", "lat", "lon"), T),
+        },
+    )
+    out_eq = from_xarray(ds_eq, variables=("T",))
+    assert set(out_eq["fields"].keys()) == {"T"}
+    assert "T" in out_eq["equivalent_sigma_fields"]
+    assert "T" not in out_eq["var_vertical_coord_types"]
+
+    # 2. Mismatched alternate vertical coordinate stored as ordinary data_var outside variables
+    ds_diff = xr.Dataset(
+        coords={"sigma": ("sigma", sigma), "lat": ("lat", lat), "lon": ("lon", lon)},
+        data_vars={
+            "alt_lev": ("alt_lev", alt_diff),
+            "T": (("alt_lev", "lat", "lon"), T),
+        },
+    )
+    out_diff = from_xarray(ds_diff, variables=("T",))
+    assert set(out_diff["fields"].keys()) == {"T"}
+    assert "T" in out_diff["var_vertical_coord_types"]
+    with pytest.raises(ValueError, match="first dimension"):
+        DryLBM.from_xarray(ds_diff, truncation=2, num_threads=1)
+
+    # 3. Same check via NetCDF
+    nc_diff = tmp_path / "alt_lev_diff.nc"
+    with netCDF4.Dataset(nc_diff, "w") as ds:
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("alt_lev", len(alt_diff))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("alt_lev", "f8", ("alt_lev",))[:] = alt_diff
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        ds.createVariable("T", "f8", ("alt_lev", "lat", "lon"))[:] = T
+
+    out_nc_diff = read_netcdf(nc_diff, variables=("T",))
+    assert set(out_nc_diff["fields"].keys()) == {"T"}
+    assert "T" in out_nc_diff["var_vertical_coord_types"]
+    with pytest.raises(ValueError, match="first dimension"):
+        DryLBM.from_netcdf(nc_diff, truncation=2, num_threads=1)
+
+
+def test_io_loaders_alt_vertical_coord_budgeted_before_any_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Alternate 1D vertical coordinates must be budgeted before any array slicing or reads."""
+    xr = pytest.importorskip("xarray")
+    netCDF4 = pytest.importorskip("netCDF4")
+    import openlbm.io as io_mod
+    from openlbm.io import from_xarray, read_netcdf
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
+    alt_same = sigma.copy()
+    lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
+    lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    T = np.full((3, 4, 8), 250.0, dtype=np.float64)
+    u = np.full((3, 4, 8), 5.0, dtype=np.float64)
+    # 3*8 + 4*8 + 8*8 + 96*8 + 3*8 = 912 bytes
+    exact_budget = (sigma.size + lat.size + lon.size + T.size + alt_same.size) * 8
+    assert exact_budget == 912
+
+    # 1. NetCDF: ordinary data variable alternate vertical coord outside variables
+    nc_alt = tmp_path / "alt_lev_budget.nc"
+    with netCDF4.Dataset(nc_alt, "w") as ds:
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("alt_lev", len(alt_same))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("alt_lev", "f8", ("alt_lev",))[:] = alt_same
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        ds.createVariable("T", "f8", ("alt_lev", "lat", "lon"))[:] = T
+        ds.createVariable("u", "f8", ("sigma", "lat", "lon"))[:] = u
+
+    # 2. NetCDF: alternate vertical coord using a secondary sigma alias ("lev")
+    nc_alias = tmp_path / "alt_lev_alias_budget.nc"
+    with netCDF4.Dataset(nc_alias, "w") as ds:
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lev", len(alt_same))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lev", "f8", ("lev",))[:] = alt_same
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        ds.createVariable("T", "f8", ("lev", "lat", "lon"))[:] = T
+
+    nc_reads: list[str] = []
+    real_dataset_cls = netCDF4.Dataset
+
+    class _SpyVar:
+        def __init__(self, name: str, inner: object) -> None:
+            self._name = name
+            self._inner = inner
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __getitem__(self, item):
+            nc_reads.append(self._name)
+            return self._inner[item]
+
+    class _SpyDataset:
+        def __init__(self, *args, **kwargs) -> None:
+            self._inner = real_dataset_cls(*args, **kwargs)
+            self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+
+    # max_bytes=911 must reject BEFORE reading sigma, lat, lon, T, or alt_lev
+    with pytest.raises(ValueError, match="exceeds max_bytes=911"):
+        read_netcdf(nc_alt, max_bytes=exact_budget - 1, variables=("T",))
+    assert nc_reads == []
+
+    # max_bytes=912 succeeds and reads only required coords + T + alt_lev (not u)
+    out_nc = read_netcdf(nc_alt, max_bytes=exact_budget, variables=("T",))
+    assert set(out_nc["fields"].keys()) == {"T"}
+    assert "T" in out_nc["equivalent_sigma_fields"]
+    assert set(nc_reads) == {"sigma", "lat", "lon", "T", "alt_lev"}
+    assert "u" not in nc_reads
+
+    # Same zero-read guarantee with variables=None and a secondary sigma alias ("lev")
+    nc_reads.clear()
+    with pytest.raises(ValueError, match="exceeds max_bytes=911"):
+        read_netcdf(nc_alias, max_bytes=exact_budget - 1)
+    assert nc_reads == []
+
+    out_nc_alias = read_netcdf(nc_alias, max_bytes=exact_budget)
+    assert set(out_nc_alias["fields"].keys()) == {"T"}
+    assert "T" in out_nc_alias["equivalent_sigma_fields"]
+    assert set(nc_reads) == {"sigma", "lat", "lon", "T", "lev"}
+
+    # 3. xarray: lazy DataArrays with alternate vertical coord outside variables
+    xr_reads: list[str] = []
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data, dtype=np.float64)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            xr_reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    def _lazy(name: str, dims: tuple[str, ...], arr: np.ndarray):
+        return xr.Variable(dims, indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)))
+
+    ds_xr = xr.Dataset(
+        coords={
+            "sigma": _lazy("sigma", ("sigma",), sigma),
+            "lat": _lazy("lat", ("lat",), lat),
+            "lon": _lazy("lon", ("lon",), lon),
+        },
+        data_vars={
+            "alt_lev": _lazy("alt_lev", ("alt_lev",), alt_same),
+            "T": _lazy("T", ("alt_lev", "lat", "lon"), T),
+            "u": _lazy("u", ("sigma", "lat", "lon"), u),
+        },
+    )
+    xr_reads.clear()
+
+    with pytest.raises(ValueError, match="exceeds max_bytes=911"):
+        from_xarray(ds_xr, max_bytes=exact_budget - 1, variables=("T",))
+    assert xr_reads == []
+
+    out_xr = from_xarray(ds_xr, max_bytes=exact_budget, variables=("T",))
+    assert set(out_xr["fields"].keys()) == {"T"}
+    assert "T" in out_xr["equivalent_sigma_fields"]
+    # xarray eagerly indexes 1D dimension coords (sigma/lat/lon/alt_lev) on Dataset construction
+    assert xr_reads == ["T"]
+    assert "u" not in xr_reads
+
+    # 4. Fully lazy xarray-like dataset where 1D coords and alt_lev are also lazy
+    lazy_reads: list[str] = []
+
+    class _LazyDA:
+        def __init__(self, name: str, arr: np.ndarray, dims: tuple[str, ...]) -> None:
+            self._name = name
+            self._arr = np.asarray(arr, dtype=np.float64)
+            self.shape = self._arr.shape
+            self.dtype = self._arr.dtype
+            self.dims = dims
+            self.attrs: dict[str, str] = {}
+
+        @property
+        def values(self) -> np.ndarray:
+            lazy_reads.append(self._name)
+            return self._arr
+
+    class _LazyDS:
+        def __init__(self) -> None:
+            self.coords = {
+                "sigma": _LazyDA("sigma", sigma, ("sigma",)),
+                "lat": _LazyDA("lat", lat, ("lat",)),
+                "lon": _LazyDA("lon", lon, ("lon",)),
+            }
+            self.data_vars = {
+                "alt_lev": _LazyDA("alt_lev", alt_same, ("alt_lev",)),
+                "T": _LazyDA("T", T, ("alt_lev", "lat", "lon")),
+                "u": _LazyDA("u", u, ("sigma", "lat", "lon")),
+            }
+            self.attrs: dict[str, str] = {}
+
+    lazy_ds = _LazyDS()
+    with pytest.raises(ValueError, match="exceeds max_bytes=911"):
+        from_xarray(lazy_ds, max_bytes=exact_budget - 1, variables=("T",))
+    assert lazy_reads == []
+
+    out_lazy = from_xarray(lazy_ds, max_bytes=exact_budget, variables=("T",))
+    assert set(out_lazy["fields"].keys()) == {"T"}
+    assert "T" in out_lazy["equivalent_sigma_fields"]
+    assert set(lazy_reads) == {"sigma", "lat", "lon", "T", "alt_lev"}
+    assert "u" not in lazy_reads
+
+
+def test_drylbm_20_var_metadata_first_selective_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DryLBM loaders materialize only 1-4 resolved fields on a 20-var dataset with single NC open."""
+    xr = pytest.importorskip("xarray")
+    netCDF4 = pytest.importorskip("netCDF4")
+    import openlbm.io as io_mod
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as ref:
+        sigma = ref.sigma.copy()
+        lat = ref.lat.copy()
+        lon = ref.lon.copy()
+
+    nlev, nlat, nlon = len(sigma), len(lat), len(lon)
+    rng = np.random.default_rng(123)
+    u = rng.standard_normal((nlev, nlat, nlon)) * 5.0
+    v = rng.standard_normal((nlev, nlat, nlon)) * 2.0
+    T = 250.0 + rng.standard_normal((nlev, nlat, nlon)) * 5.0
+    ps = 101325.0 + rng.standard_normal((nlat, nlon)) * 100.0
+    forcing_T = rng.standard_normal((nlev, nlat, nlon)) * 1e-5
+
+    xr_reads: list[str] = []
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data, dtype=np.float64)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            xr_reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    def _lazy(
+        name: str, dims: tuple[str, ...], arr: np.ndarray, attrs: dict[str, str] | None = None
+    ):
+        return xr.Variable(
+            dims, indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)), attrs=attrs or {}
+        )
+
+    data_vars: dict[str, object] = {
+        "u": _lazy(
+            "u", ("sigma", "lat", "lon"), u, {"standard_name": "eastward_wind", "units": "m s-1"}
+        ),
+        "v": _lazy(
+            "v", ("sigma", "lat", "lon"), v, {"standard_name": "northward_wind", "units": "m s-1"}
+        ),
+        "T": _lazy(
+            "T", ("sigma", "lat", "lon"), T, {"standard_name": "air_temperature", "units": "K"}
+        ),
+        "ps": _lazy(
+            "ps", ("lat", "lon"), ps, {"standard_name": "surface_air_pressure", "units": "Pa"}
+        ),
+        "forcing_T": _lazy(
+            "forcing_T",
+            ("sigma", "lat", "lon"),
+            forcing_T,
+            {"standard_name": "tendency_of_air_temperature", "units": "K s-1"},
+        ),
+    }
+    for i in range(15):
+        data_vars[f"aux_{i:02d}"] = _lazy(
+            f"aux_{i:02d}", ("sigma", "lat", "lon"), np.zeros((nlev, nlat, nlon))
+        )
+
+    ds = xr.Dataset(
+        coords={
+            "sigma": _lazy("sigma", ("sigma",), sigma),
+            "lat": _lazy("lat", ("lat",), lat),
+            "lon": _lazy("lon", ("lon",), lon),
+        },
+        data_vars=data_vars,
+    )
+    xr_reads.clear()
+
+    # 1. DryLBM.from_xarray materializes only 4 basic-state vars and warns once
+    with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state") as rec_bs:
+        with DryLBM.from_xarray(ds, truncation=5, num_threads=1) as model:
+            assert set(xr_reads) == {"u", "v", "T", "ps"}
+            assert sum("Ignoring unrecognized basic-state" in str(w.message) for w in rec_bs) == 1
+            bs_warn = next(
+                w for w in rec_bs if "Ignoring unrecognized basic-state" in str(w.message)
+            )
+            assert bs_warn.filename == __file__
+
+            # 2. DryLBM.read_forcing_xarray materializes only forcing_T and warns once
+            xr_reads.clear()
+            with pytest.warns(UserWarning, match="Ignoring unrecognized forcing") as rec_f:
+                forcing = model.read_forcing_xarray(ds)
+            assert forcing["forcing_T"] is not None
+            assert xr_reads == ["forcing_T"]
+            assert sum("Ignoring unrecognized forcing" in str(w.message) for w in rec_f) == 1
+            assert rec_f[0].filename == __file__
+
+    # 3. NetCDF single-open and selective variable read verification
+    nc_path = tmp_path / "twenty_vars.nc"
+    ds.to_netcdf(nc_path)
+
+    open_count = 0
+    nc_reads: list[str] = []
+    real_dataset_cls = netCDF4.Dataset
+
+    class _SpyVar:
+        def __init__(self, name: str, inner: object) -> None:
+            self._name = name
+            self._inner = inner
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __getitem__(self, item):
+            nc_reads.append(self._name)
+            return self._inner[item]
+
+    class _SpyDataset:
+        def __init__(self, *args, **kwargs) -> None:
+            nonlocal open_count
+            open_count += 1
+            self._inner = real_dataset_cls(*args, **kwargs)
+            self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+
+    with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state") as rec_nc_bs:
+        with DryLBM.from_netcdf(nc_path, truncation=5, num_threads=1) as model_nc:
+            assert open_count == 1
+            assert set(nc_reads) == {"sigma", "lat", "lon", "u", "v", "T", "ps"}
+            assert (
+                sum("Ignoring unrecognized basic-state" in str(w.message) for w in rec_nc_bs) == 1
+            )
+
+            open_count = 0
+            nc_reads.clear()
+            with pytest.warns(UserWarning, match="Ignoring unrecognized forcing") as rec_nc_f:
+                forcing_nc = model_nc.read_forcing(nc_path)
+            assert open_count == 1
+            assert forcing_nc["forcing_T"] is not None
+            assert set(nc_reads) == {"sigma", "lat", "lon", "forcing_T"}
+            assert sum("Ignoring unrecognized forcing" in str(w.message) for w in rec_nc_f) == 1
+            assert rec_nc_f[0].filename == __file__
+
+
+def test_drylbm_ignores_unused_oversized_and_string_variables_under_tight_budget(
+    tmp_path: Path,
+) -> None:
+    """Unused 50 MiB and string variables must not fail max_bytes or dtype checks in DryLBM loaders."""
+    xr = pytest.importorskip("xarray")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as ref:
+        sigma = ref.sigma.copy()
+        lat = ref.lat.copy()
+        lon = ref.lon.copy()
+
+    nlev, nlat, nlon = len(sigma), len(lat), len(lon)
+    T = np.full((nlev, nlat, nlon), 250.0, dtype=np.float64)
+    forcing_T = np.full((nlev, nlat, nlon), 1e-5, dtype=np.float64)
+    # 50 MiB float64 equivalent: 6,553,600 elements (stored compactly as uint8)
+    oversized_shape = (256, 256, 100)
+    oversized_u8 = np.zeros(oversized_shape, dtype=np.uint8)
+    labels = np.array(["era5", "daily", "sigma"], dtype="<U8")
+
+    # Budget sized strictly for coords + 1 required 3D field (T or forcing_T)
+    tight_budget = (sigma.size + lat.size + lon.size + T.size) * 8
+
+    ds = xr.Dataset(
+        coords={
+            "sigma": ("sigma", sigma),
+            "lat": ("lat", lat),
+            "lon": ("lon", lon),
+        },
+        data_vars={
+            "T": (("sigma", "lat", "lon"), T, {"standard_name": "air_temperature", "units": "K"}),
+            "forcing_T": (
+                ("sigma", "lat", "lon"),
+                forcing_T,
+                {"standard_name": "tendency_of_air_temperature", "units": "K s-1"},
+            ),
+            "unused_50mib": (("a", "b", "c"), oversized_u8),
+            "unused_labels": (("lbl",), labels),
+        },
+    )
+
+    nc_path = tmp_path / "tight_budget_unused_vars.nc"
+    with netCDF4.Dataset(nc_path, "w") as nc:
+        nc.createDimension("sigma", nlev)
+        nc.createDimension("lat", nlat)
+        nc.createDimension("lon", nlon)
+        nc.createDimension("a", oversized_shape[0])
+        nc.createDimension("b", oversized_shape[1])
+        nc.createDimension("c", oversized_shape[2])
+        nc.createDimension("lbl", len(labels))
+        nc.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        nc.createVariable("lat", "f8", ("lat",))[:] = lat
+        nc.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = nc.createVariable("T", "f8", ("sigma", "lat", "lon"))
+        v_t.standard_name = "air_temperature"
+        v_t.units = "K"
+        v_t[:] = T
+        v_f = nc.createVariable("forcing_T", "f8", ("sigma", "lat", "lon"))
+        v_f.standard_name = "tendency_of_air_temperature"
+        v_f.units = "K s-1"
+        v_f[:] = forcing_T
+        v_big = nc.createVariable("unused_50mib", "u1", ("a", "b", "c"), zlib=True)
+        v_big[:] = 0
+        v_str = nc.createVariable("unused_labels", str, ("lbl",))
+        v_str[:] = labels
+
+    # All 4 DryLBM loaders succeed under tight_budget despite unused 50 MiB + string variables
+    with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state"):
+        with DryLBM.from_xarray(ds, truncation=5, max_bytes=tight_budget, num_threads=1) as m_xr:
+            assert m_xr.nlev == nlev
+            with pytest.warns(UserWarning, match="Ignoring unrecognized forcing"):
+                f_xr = m_xr.read_forcing_xarray(ds, max_bytes=tight_budget)
+            assert f_xr["forcing_T"] is not None
+
+    with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state"):
+        with DryLBM.from_netcdf(
+            nc_path, truncation=5, max_bytes=tight_budget, num_threads=1
+        ) as m_nc:
+            assert m_nc.nlev == nlev
+            with pytest.warns(UserWarning, match="Ignoring unrecognized forcing"):
+                f_nc = m_nc.read_forcing(nc_path, max_bytes=tight_budget)
+            assert f_nc["forcing_T"] is not None
+
+    # allow_empty=True NetCDF grid-shape fallback works without materializing unused 3D variables
+    nc_empty = tmp_path / "empty_fallback.nc"
+    with netCDF4.Dataset(nc_empty, "w") as nc:
+        nc.createDimension("z", nlev)
+        nc.createDimension("y", nlat)
+        nc.createDimension("x", nlon)
+        v_aux = nc.createVariable("unrelated_grid", "f8", ("z", "y", "x"))
+        v_aux[:] = T
+    with DryLBM.from_netcdf(nc_empty, allow_empty=True, max_bytes=64, num_threads=1) as m_empty:
+        assert (m_empty.nlev, m_empty.nlat, m_empty.nlon) == (nlev, nlat, nlon)
+
+
+def test_selective_allowlist_preserves_mandatory_damping_and_preflights_all_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Selective allow-lists preserve mandatory damping profiles and preflight all deps before reads."""
+    pytest.importorskip("xarray")
+    netCDF4 = pytest.importorskip("netCDF4")
+    import openlbm.io as io_mod
+    from openlbm import HdiffMomentumMode, VerticalScheme
+    from openlbm.io import DAMPING_PROFILE_NAMES, from_xarray, read_netcdf
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as ref:
+        sigma = ref.sigma.copy()
+        sigma_half = np.array([1.0, 0.7, 0.35, 0.0], dtype=np.float64)
+        lat = ref.lat.copy()
+        lon = ref.lon.copy()
+
+    nlev, nlat, nlon = len(sigma), len(lat), len(lon)
+    alt_same = sigma.copy()
+    T = np.full((nlev, nlat, nlon), 250.0, dtype=np.float64)
+    u = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+    damp_vor = np.array([1.0 / 86400.0, 1.0 / (20.0 * 86400.0), 1.0 / (5.0 * 86400.0)])
+    damp_div = np.array([1.0 / 86400.0, 1.0 / (15.0 * 86400.0), 1.0 / (4.0 * 86400.0)])
+    damp_T = np.array([1.0 / (2.0 * 86400.0), 1.0 / (25.0 * 86400.0), 1.0 / (6.0 * 86400.0)])
+    damping_map = {
+        "rayleigh_vor": damp_vor,
+        "rayleigh_div": damp_div,
+        "newtonian_T": damp_T,
+    }
+
+    exact_budget = (
+        sigma.size
+        + lat.size
+        + lon.size
+        + sigma_half.size
+        + sum(arr.size for arr in damping_map.values())
+        + T.size
+        + alt_same.size
+    ) * 8
+
+    # 1. Combined NetCDF fixture: coords + sigma_half + damping profiles + alt_lev + T + unused vars
+    nc_combined = tmp_path / "combined_damping_alt_lev.nc"
+    with netCDF4.Dataset(nc_combined, "w") as ds:
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("sigma_half", len(sigma_half))
+        ds.createDimension("alt_lev", nlev)
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+        ds.createDimension("lbl", 2)
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("sigma_half", "f8", ("sigma_half",))[:] = sigma_half
+        ds.createVariable("alt_lev", "f8", ("alt_lev",))[:] = alt_same
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        for pname, parr in damping_map.items():
+            pv = ds.createVariable(pname, "f8", ("sigma",))
+            pv.units = "s-1"
+            pv[:] = parr
+        ds.createVariable("T", "f8", ("alt_lev", "lat", "lon"))[:] = T
+        ds.createVariable("u", "f8", ("sigma", "lat", "lon"))[:] = u
+        v_str = ds.createVariable("unused_str", str, ("lbl",))
+        v_str[:] = np.array(["a", "b"], dtype=object)
+
+    nc_reads: list[str] = []
+    open_count = 0
+    real_dataset_cls = netCDF4.Dataset
+
+    class _SpyVar:
+        def __init__(self, name: str, inner: object) -> None:
+            self._name = name
+            self._inner = inner
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __getitem__(self, item):
+            nc_reads.append(self._name)
+            return self._inner[item]
+
+    class _SpyDataset:
+        def __init__(self, *args, **kwargs) -> None:
+            nonlocal open_count
+            open_count += 1
+            self._inner = real_dataset_cls(*args, **kwargs)
+            self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+
+    # max_bytes = exact_budget - 1 must reject with ZERO NetCDF reads
+    with pytest.raises(ValueError, match=f"exceeds max_bytes={exact_budget - 1}"):
+        read_netcdf(nc_combined, max_bytes=exact_budget - 1, variables=("T",))
+    assert nc_reads == []
+
+    # max_bytes = exact_budget succeeds, preserves mandatory damping + alt_lev, skips u/unused_str
+    out_nc = read_netcdf(nc_combined, max_bytes=exact_budget, variables=("T",))
+    assert set(out_nc["fields"].keys()) == {"T"}
+    assert "T" in out_nc["equivalent_sigma_fields"]
+    assert set(out_nc["damping_profiles"].keys()) == set(DAMPING_PROFILE_NAMES)
+    for pname, parr in damping_map.items():
+        np.testing.assert_allclose(out_nc["damping_profiles"][pname], parr)
+    np.testing.assert_allclose(out_nc["sigma_half"], sigma_half)
+    assert set(nc_reads) == {
+        "sigma",
+        "lat",
+        "lon",
+        "sigma_half",
+        *DAMPING_PROFILE_NAMES,
+        "T",
+        "alt_lev",
+    }
+    assert "u" not in nc_reads and "unused_str" not in nc_reads
+
+    # 2. Fully lazy xarray-like dataset with mandatory damping + alt_lev + unused vars
+    lazy_reads: list[str] = []
+
+    class _LazyDA:
+        def __init__(
+            self,
+            name: str,
+            arr: np.ndarray,
+            dims: tuple[str, ...],
+            attrs: dict[str, str] | None = None,
+        ) -> None:
+            self._name = name
+            self._arr = np.asarray(arr)
+            self.shape = self._arr.shape
+            self.dtype = self._arr.dtype
+            self.dims = dims
+            self.attrs = dict(attrs or {})
+
+        @property
+        def values(self) -> np.ndarray:
+            lazy_reads.append(self._name)
+            return self._arr
+
+    class _LazyDS:
+        def __init__(self) -> None:
+            self.coords = {
+                "sigma": _LazyDA("sigma", sigma, ("sigma",)),
+                "sigma_half": _LazyDA("sigma_half", sigma_half, ("sigma_half",)),
+                "lat": _LazyDA("lat", lat, ("lat",)),
+                "lon": _LazyDA("lon", lon, ("lon",)),
+            }
+            self.data_vars = {
+                "alt_lev": _LazyDA("alt_lev", alt_same, ("alt_lev",)),
+                "T": _LazyDA("T", T, ("alt_lev", "lat", "lon")),
+                "u": _LazyDA("u", u, ("sigma", "lat", "lon")),
+                "unused_str": _LazyDA("unused_str", np.array(["a", "b"], dtype="<U4"), ("lbl",)),
+                **{
+                    pname: _LazyDA(pname, parr, ("sigma",), {"units": "s-1"})
+                    for pname, parr in damping_map.items()
+                },
+            }
+            self.attrs: dict[str, str] = {}
+
+    lazy_ds = _LazyDS()
+    with pytest.raises(ValueError, match=f"exceeds max_bytes={exact_budget - 1}"):
+        from_xarray(lazy_ds, max_bytes=exact_budget - 1, variables=("T",))
+    assert lazy_reads == []
+
+    out_lazy = from_xarray(lazy_ds, max_bytes=exact_budget, variables=("T",))
+    assert set(out_lazy["fields"].keys()) == {"T"}
+    assert "T" in out_lazy["equivalent_sigma_fields"]
+    assert set(out_lazy["damping_profiles"].keys()) == set(DAMPING_PROFILE_NAMES)
+    assert set(lazy_reads) == {
+        "sigma",
+        "lat",
+        "lon",
+        "sigma_half",
+        *DAMPING_PROFILE_NAMES,
+        "T",
+        "alt_lev",
+    }
+    assert "u" not in lazy_reads and "unused_str" not in lazy_reads
+
+    # 3. DryLBM.from_netcdf & DryLBM.from_xarray roundtrip preserves damping/hdiff despite unused vars
+    monkeypatch.undo()
+    nc_model_path = tmp_path / "model_with_damping_and_unused.nc"
+    with DryLBM(
+        truncation=5,
+        nlev=nlev,
+        num_threads=1,
+        vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+        hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        hdiff_order=6,
+        hdiff_efold_sec=12.0 * 3600.0,
+        rayleigh_vor=damp_vor,
+        rayleigh_div=damp_div,
+        newtonian_T=damp_T,
+    ) as orig:
+        orig.set_basic_state(T=T)
+        orig.to_netcdf(nc_model_path)
+        xr_model_ds = orig.to_xarray()
+        expected_profiles = orig.get_damping_profiles()
+
+    # Append unused oversized & string variables to both NetCDF and xarray datasets
+    with netCDF4.Dataset(nc_model_path, "a") as ds:
+        ds.createDimension("big_a", 256)
+        ds.createDimension("big_b", 256)
+        ds.createDimension("big_c", 100)
+        ds.createDimension("lbl", 2)
+        v_big = ds.createVariable("unused_50mib", "u1", ("big_a", "big_b", "big_c"), zlib=True)
+        v_big[:] = 0
+        v_str = ds.createVariable("unused_labels", str, ("lbl",))
+        v_str[:] = np.array(["x", "y"], dtype=object)
+
+    xr_model_ds = xr_model_ds.assign(
+        unused_50mib=(("big_a", "big_b", "big_c"), np.zeros((256, 256, 100), dtype=np.uint8)),
+        unused_labels=(("lbl",), np.array(["x", "y"], dtype="<U4")),
+    )
+
+    # Budget enough for coords + sigma_half + damping profiles + 4 basic state fields, far below 50 MiB
+    tight_model_budget = 64 * 1024
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+    open_count = 0
+    nc_reads.clear()
+    with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state"):
+        with DryLBM.from_netcdf(
+            nc_model_path, max_bytes=tight_model_budget, num_threads=1
+        ) as loaded_nc:
+            assert open_count == 1
+            assert "unused_50mib" not in nc_reads and "unused_labels" not in nc_reads
+            assert loaded_nc.hdiff_order == 6
+            assert loaded_nc.hdiff_efold_sec == pytest.approx(12.0 * 3600.0)
+            assert loaded_nc.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert loaded_nc.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+            loaded_nc_profiles = loaded_nc.get_damping_profiles()
+            for pname in DAMPING_PROFILE_NAMES:
+                np.testing.assert_allclose(loaded_nc_profiles[pname], expected_profiles[pname])
+
+    with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state"):
+        with DryLBM.from_xarray(
+            xr_model_ds, max_bytes=tight_model_budget, num_threads=1
+        ) as loaded_xr:
+            assert loaded_xr.hdiff_order == 6
+            assert loaded_xr.hdiff_efold_sec == pytest.approx(12.0 * 3600.0)
+            assert loaded_xr.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert loaded_xr.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+            loaded_xr_profiles = loaded_xr.get_damping_profiles()
+            for pname in DAMPING_PROFILE_NAMES:
+                np.testing.assert_allclose(loaded_xr_profiles[pname], expected_profiles[pname])
