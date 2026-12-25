@@ -139,6 +139,9 @@ public:
      */
     OPENLBM_API bool unpack_basic_state_3d(double* u, double* v, double* T) const noexcept;
 
+    /** Configured per-operator OpenMP thread count (0 = OpenMP default). */
+    int num_threads() const noexcept { return cfg_.num_threads; }
+
     /** Approximate heap memory footprint in bytes. */
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 

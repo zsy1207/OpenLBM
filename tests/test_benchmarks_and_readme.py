@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import io
 import json
 import os
@@ -12,14 +13,18 @@ import subprocess
 import sys
 import tempfile
 import types
+import warnings
 from pathlib import Path, PureWindowsPath
 
+import numpy as np
 import pytest
-from conftest import make_gill_heating, resolve_openlbm_cli
-from openlbm import DryLBM, write_netcdf
+import xarray as xr
+from conftest import resolve_openlbm_cli
+from openlbm import DryLBM
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
+EXAMPLES_DIR = REPO_ROOT / "examples"
 RESULTS_JSON = BENCHMARKS_DIR / "results.json"
 README_MD = REPO_ROOT / "README.md"
 
@@ -258,13 +263,23 @@ def test_readme_python_and_cli_snippets_run() -> None:
         assert proc_info.returncode == 0, f"README `openlbm info` failed: {proc_info.stderr}"
         assert "T42L20" in proc_info.stdout
 
-        # Test `openlbm solve` and `openlbm integrate` as documented in README
+        # Generate forcing.nc via the documented quickstart script, then run README CLI commands
         forcing_nc = Path(tmpdir) / "forcing.nc"
         resp_nc = Path(tmpdir) / "response.nc"
         trans_nc = Path(tmpdir) / "transient.nc"
-        with DryLBM(21, 20) as m:
-            Q = make_gill_heating(m.lat, m.lon, m.sigma)
-            write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m.sigma, lat=m.lat, lon=m.lon)
+        quickstart_script = EXAMPLES_DIR / "matsuno_gill_quickstart.py"
+        p_qs = subprocess.run(
+            [sys.executable, str(quickstart_script), "--write-forcing", str(forcing_nc)],
+            check=False,
+            cwd=tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert p_qs.returncode == 0, (
+            f"README quickstart script failed:\n{p_qs.stdout}\n{p_qs.stderr}"
+        )
+        assert forcing_nc.exists()
 
         for cmd in (
             [
@@ -285,6 +300,22 @@ def test_readme_python_and_cli_snippets_run() -> None:
             ],
             [
                 *cli,
+                "solve",
+                "-T",
+                "21",
+                "-L",
+                "20",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(resp_nc),
+                "--tol",
+                "1e-9",
+                "--residual-norm",
+                "unscaled",
+            ],
+            [
+                *cli,
                 "integrate",
                 "-T",
                 "21",
@@ -297,7 +328,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
                 "--dt",
                 "1800",
                 "--nsteps",
-                "20",
+                "480",
             ],
         ):
             p = subprocess.run(
@@ -305,6 +336,486 @@ def test_readme_python_and_cli_snippets_run() -> None:
             )
             assert p.returncode == 0, f"README CLI command {cmd} failed:\n{p.stdout}\n{p.stderr}"
         assert resp_nc.exists() and trans_nc.exists()
+
+
+def test_matsuno_gill_quickstart_script(tmp_path: Path) -> None:
+    """Run examples/matsuno_gill_quickstart.py and verify outputs reload cleanly."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    forcing_nc = tmp_path / "forcing.nc"
+    basic_nc = tmp_path / "basic_state.nc"
+    response_nc = tmp_path / "response.nc"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(EXAMPLES_DIR / "matsuno_gill_quickstart.py"),
+            "--write-forcing",
+            str(forcing_nc),
+            "--write-basic-state",
+            str(basic_nc),
+            "--write-response",
+            str(response_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Quickstart failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "Steady solve: converged=True" in proc.stdout
+    assert "Transient integration: converged=True" in proc.stdout
+    assert forcing_nc.exists() and basic_nc.exists() and response_nc.exists()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(basic_nc) as model:
+            assert (model.truncation, model.nlev) == (21, 20)
+            forcing = model.read_forcing(forcing_nc)
+            assert forcing["forcing_T"].shape == (20, 32, 64)
+    assert not caught, (
+        f"Unexpected warnings reloading quickstart basic state: {[str(w.message) for w in caught]}"
+    )
+
+
+def test_prepare_reanalysis_basic_state_demo_and_anchor_guard(tmp_path: Path) -> None:
+    """Verify --demo prepares a valid DryLBM basic state and --no-surface-anchors rejects underground bridging."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    script = EXAMPLES_DIR / "prepare_reanalysis_basic_state.py"
+    out_nc = tmp_path / "demo_basic.nc"
+
+    proc_ok = subprocess.run(
+        [sys.executable, str(script), "--demo", "--output", str(out_nc)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ok.returncode == 0, (
+        f"prepare_reanalysis_basic_state.py --demo failed:\nSTDOUT:\n{proc_ok.stdout}\nSTDERR:\n{proc_ok.stderr}"
+    )
+    assert "Near-surface anchor coverage:" in proc_ok.stdout
+    assert "DryLBM.from_netcdf verified: T21L20" in proc_ok.stdout
+    assert out_nc.exists()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(out_nc, spectral_truncate=True) as model:
+            assert (model.truncation, model.nlev, model.nlat, model.nlon) == (21, 20, 32, 64)
+            bs = model.get_basic_state()
+            assert all(np.isfinite(arr).all() for arr in bs.values())
+    assert not caught, (
+        f"Unexpected warnings reloading prepared basic state: {[str(w.message) for w in caught]}"
+    )
+
+    proc_no_anchor = subprocess.run(
+        [sys.executable, str(script), "--demo", "--no-surface-anchors"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_no_anchor.returncode != 0
+    combined = proc_no_anchor.stdout + proc_no_anchor.stderr
+    assert "unsupported masked points" in combined
+    assert "--use-surface-anchors" in combined
+
+
+def test_prepare_reanalysis_basic_state_netcdf_inputs_and_errors(tmp_path: Path) -> None:
+    """Verify unit/axis handling on NetCDF inputs and explicit errors for missing ps, MSLP, and top extrapolation."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    script = EXAMPLES_DIR / "prepare_reanalysis_basic_state.py"
+
+    plev_hpa = np.array(
+        [
+            1000.0,
+            975.0,
+            950.0,
+            925.0,
+            900.0,
+            850.0,
+            700.0,
+            500.0,
+            300.0,
+            200.0,
+            100.0,
+            50.0,
+            20.0,
+            10.0,
+            5.0,
+            1.0,
+        ],
+        dtype=np.float64,
+    )
+    lat = np.linspace(90.0, -90.0, 37, dtype=np.float64)
+    lon = np.linspace(-180.0, 180.0, 72, endpoint=False, dtype=np.float64)
+    shape_3d = (1, plev_hpa.size, lat.size, lon.size)
+    shape_2d = (1, lat.size, lon.size)
+
+    u = np.full(shape_3d, 5.0, dtype=np.float64)
+    v = np.zeros(shape_3d, dtype=np.float64)
+    t_c = np.full(shape_3d, 10.0, dtype=np.float64)
+    ps_hpa = np.full(shape_2d, 1013.25, dtype=np.float64)
+    t2m_c = np.full(shape_2d, 15.0, dtype=np.float64)
+    u10 = np.full(shape_2d, 2.0, dtype=np.float64)
+    v10 = np.zeros(shape_2d, dtype=np.float64)
+
+    pl_nc = tmp_path / "pl.nc"
+    sfc_nc = tmp_path / "sfc.nc"
+    mslp_nc = tmp_path / "mslp.nc"
+    low_top_nc = tmp_path / "low_top.nc"
+    out_nc = tmp_path / "prepared.nc"
+
+    ds_pl = xr.Dataset(
+        data_vars={
+            "uwnd": (("time", "level", "lat", "lon"), u, {"units": "m/s"}),
+            "vwnd": (("time", "level", "lat", "lon"), v, {"units": "m/s"}),
+            "air": (("time", "level", "lat", "lon"), t_c, {"units": "degC"}),
+        },
+        coords={
+            "time": ("time", [0]),
+            "level": ("level", plev_hpa, {"units": "hPa"}),
+            "lat": ("lat", lat, {"units": "degrees_north"}),
+            "lon": ("lon", lon, {"units": "degrees_east"}),
+        },
+    )
+    ds_pl.to_netcdf(pl_nc)
+
+    ds_sfc = xr.Dataset(
+        data_vars={
+            "sp": (("time", "lat", "lon"), ps_hpa, {"units": "hPa"}),
+            "t2m": (("time", "lat", "lon"), t2m_c, {"units": "degC"}),
+            "u10": (("time", "lat", "lon"), u10, {"units": "m s-1"}),
+            "v10": (("time", "lat", "lon"), v10, {"units": "m s-1"}),
+        },
+        coords={"time": ("time", [0]), "lat": ("lat", lat), "lon": ("lon", lon)},
+    )
+    ds_sfc.to_netcdf(sfc_nc)
+
+    # 1. Valid separate pressure-level + surface files (hPa, degC, singleton time, [-180, 180) lon)
+    p_valid = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input",
+            str(pl_nc),
+            "--ps-file",
+            str(sfc_nc),
+            "--surface-file",
+            str(sfc_nc),
+            "--use-surface-anchors",
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "--verify",
+            "--output",
+            str(out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_valid.returncode == 0, f"Valid NetCDF prep failed:\n{p_valid.stdout}\n{p_valid.stderr}"
+    with DryLBM.from_netcdf(out_nc, spectral_truncate=True) as model:
+        bs = model.get_basic_state()
+        assert np.allclose(bs["ps"], 101325.0, rtol=1e-6)
+        assert np.allclose(bs["T"], 283.15, atol=5.5)
+
+    # 2. Missing true surface pressure -> clear error
+    p_no_ps = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input",
+            str(pl_nc),
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "--output",
+            str(out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_no_ps.returncode != 0
+    assert "True surface pressure" in (p_no_ps.stdout + p_no_ps.stderr)
+
+    # 3. Mean sea-level pressure only -> rejected
+    ds_mslp = xr.Dataset(
+        data_vars={
+            "msl": (
+                ("lat", "lon"),
+                ps_hpa[0] * 100.0,
+                {"units": "Pa", "standard_name": "air_pressure_at_mean_sea_level"},
+            ),
+        },
+        coords={"lat": ("lat", lat), "lon": ("lon", lon)},
+    )
+    ds_mslp.to_netcdf(mslp_nc)
+    p_mslp = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input",
+            str(pl_nc),
+            "--ps-file",
+            str(mslp_nc),
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "--output",
+            str(out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_mslp.returncode != 0
+    assert "mean sea-level pressure" in (p_mslp.stdout + p_mslp.stderr).lower()
+
+    # 4. Top extrapolation disallowed (highest input level 200 hPa < model top pressure ~8 hPa at L20)
+    ds_low_top = ds_pl.sel(level=ds_pl.level >= 200.0)
+    ds_low_top.to_netcdf(low_top_nc)
+    p_top = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input",
+            str(low_top_nc),
+            "--ps-file",
+            str(sfc_nc),
+            "--surface-file",
+            str(sfc_nc),
+            "--use-surface-anchors",
+            "-T",
+            "7",
+            "-L",
+            "20",
+            "--output",
+            str(out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_top.returncode != 0
+    assert "top extrapolation is disallowed" in (p_top.stdout + p_top.stderr).lower()
+
+
+def _import_prepare_reanalysis_module():
+    if str(EXAMPLES_DIR) not in sys.path:
+        sys.path.insert(0, str(EXAMPLES_DIR))
+    import prepare_reanalysis_basic_state
+
+    return prepare_reanalysis_basic_state
+
+
+def test_prepare_reanalysis_adversarial_regressions(tmp_path: Path) -> None:
+    """Adversarial regressions for regional lon, cyclic endpoints, auto MSLP, anchor gaps, and timestamps."""
+    prep = _import_prepare_reanalysis_module()
+
+    # 1a. Regional longitude must be rejected rather than extrapolated across 360 deg.
+    src_lat = np.linspace(-90.0, 90.0, 19, dtype=np.float64)
+    dst_lat = np.array([-45.0, 0.0, 45.0], dtype=np.float64)
+    dst_lon = np.array([0.0, 180.0], dtype=np.float64)
+
+    regional_lon = np.array([0.0, 10.0, 20.0], dtype=np.float64)
+    regional_field = np.broadcast_to(regional_lon[None, :], (src_lat.size, regional_lon.size))
+    with pytest.raises(ValueError, match="regional longitude extrapolation is disallowed"):
+        prep.remap_horizontal_bilinear(regional_field, src_lat, regional_lon, dst_lat, dst_lon)
+
+    # 1b. Regional longitude straddling the prime meridian ([0, 10, 350]) must also be rejected.
+    prime_meridian_regional = np.array([0.0, 10.0, 350.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="regional longitude extrapolation is disallowed"):
+        prep.remap_horizontal_bilinear(
+            regional_field, src_lat, prime_meridian_regional, dst_lat, dst_lon
+        )
+
+    # 1c. Cyclic 0..360 and -180..180 endpoints must deduplicate cleanly before wrap/sort.
+    lon_0_360 = np.linspace(0.0, 360.0, 37, dtype=np.float64)
+    field_0_360 = np.broadcast_to(
+        np.cos(np.deg2rad(lon_0_360))[None, :], (src_lat.size, lon_0_360.size)
+    ).copy()
+    arr_0, lat_0, norm_lon_0 = prep._normalize_lat_lon_grid(field_0_360, src_lat, lon_0_360)
+    assert norm_lon_0.size == 36
+    assert np.allclose(norm_lon_0, np.arange(0.0, 360.0, 10.0))
+    remapped_0 = prep.remap_horizontal_bilinear(arr_0, lat_0, norm_lon_0, dst_lat, dst_lon)
+    assert np.allclose(remapped_0[:, 0], 1.0)
+    assert np.allclose(remapped_0[:, 1], -1.0)
+
+    lon_m180_180 = np.linspace(-180.0, 180.0, 37, dtype=np.float64)
+    field_m180 = np.broadcast_to(
+        np.cos(np.deg2rad(lon_m180_180))[None, :], (src_lat.size, lon_m180_180.size)
+    ).copy()
+    arr_m, lat_m, norm_lon_m = prep._normalize_lat_lon_grid(field_m180, src_lat, lon_m180_180)
+    assert norm_lon_m.size == 36
+    assert np.allclose(norm_lon_m, np.arange(0.0, 360.0, 10.0))
+    remapped_m = prep.remap_horizontal_bilinear(arr_m, lat_m, norm_lon_m, dst_lat, dst_lon)
+    assert np.allclose(remapped_m[:, 0], 1.0)
+    assert np.allclose(remapped_m[:, 1], -1.0)
+
+    # Interior duplicate longitude must still fail even when cyclic endpoints are present.
+    dup_lon = np.array([0.0, 10.0, 10.0, 20.0, 360.0], dtype=np.float64)
+    dup_field = np.zeros((src_lat.size, dup_lon.size), dtype=np.float64)
+    with pytest.raises(ValueError, match="duplicate values"):
+        prep._normalize_lat_lon_grid(dup_field, src_lat, dup_lon)
+
+    # 2. Auto-resolved alias `pres` with MSLP standard_name must be rejected identically to --ps-var.
+    demo_ds = prep.make_synthetic_reanalysis_dataset(n_lat=19, n_lon=36)
+    ds_mslp_alias = xr.Dataset(
+        data_vars={
+            "pres": (
+                ("latitude", "longitude"),
+                demo_ds["sp"].values.copy(),
+                {"units": "Pa", "standard_name": "air_pressure_at_mean_sea_level"},
+            ),
+        },
+        coords={"latitude": demo_ds["latitude"], "longitude": demo_ds["longitude"]},
+    )
+    with pytest.raises(ValueError, match="mean sea-level pressure"):
+        prep.prepare_basic_state(
+            ds_u=demo_ds,
+            ds_v=demo_ds,
+            ds_t=demo_ds,
+            ds_ps=ds_mslp_alias,
+            ds_sfc=demo_ds,
+            truncation=7,
+            nlev=5,
+            vertical_scheme="simmons_burridge",
+            use_surface_anchors=True,
+            output_path=tmp_path / "should_not_exist.nc",
+        )
+
+    # When both MSLP `pres` and true `surface_pressure` exist, auto-resolution skips MSLP `pres`.
+    ds_both_ps = ds_mslp_alias.assign(
+        surface_pressure=(
+            ("latitude", "longitude"),
+            demo_ds["sp"].values.copy(),
+            {"units": "Pa", "standard_name": "surface_air_pressure"},
+        )
+    )
+    ok_out = tmp_path / "skip_mslp_alias.nc"
+    prep.prepare_basic_state(
+        ds_u=demo_ds,
+        ds_v=demo_ds,
+        ds_t=demo_ds,
+        ds_ps=ds_both_ps,
+        ds_sfc=demo_ds,
+        truncation=7,
+        nlev=5,
+        vertical_scheme="simmons_burridge",
+        use_surface_anchors=True,
+        output_path=ok_out,
+    )
+    assert ok_out.exists()
+
+    # 3. Anchor interpolator must NOT jump missing above-ground pressure levels (900/950 hPa).
+    plev_pa = np.array([75000.0, 90000.0, 95000.0, 105000.0], dtype=np.float64)
+    ps_pa = np.array([[100000.0]], dtype=np.float64)
+    field_missing_deepest = np.array([[[270.0]], [[np.nan]], [[np.nan]], [[305.0]]])
+    anchor_t = np.array([[295.0]], dtype=np.float64)
+    anchor_p = np.array([[99997.0]], dtype=np.float64)
+    out_missing, anchored_missing = prep.interpolate_pressure_to_sigma(
+        field_missing_deepest,
+        plev_pa,
+        ps_pa,
+        np.array([0.925, 0.98], dtype=np.float64),
+        anchor_field=anchor_t,
+        anchor_pressure_pa=anchor_p,
+    )
+    assert np.all(np.isnan(out_missing))
+    assert not np.any(anchored_missing)
+
+    # Positive control: when deepest above-ground level (950 hPa) IS valid, 980 hPa anchors
+    # cleanly while 925 hPa (bracketed by missing 900 hPa) remains NaN and unanchored.
+    field_valid_deepest = np.array([[[270.0]], [[np.nan]], [[290.0]], [[305.0]]])
+    out_partial, anchored_partial = prep.interpolate_pressure_to_sigma(
+        field_valid_deepest,
+        plev_pa,
+        ps_pa,
+        np.array([0.925, 0.98], dtype=np.float64),
+        anchor_field=anchor_t,
+        anchor_pressure_pa=anchor_p,
+    )
+    assert np.isnan(out_partial[0, 0, 0])
+    assert not anchored_partial[0, 0, 0]
+    assert np.isfinite(out_partial[1, 0, 0])
+    assert anchored_partial[1, 0, 0]
+
+    # 4. Separate files with mismatched or reversed timestamps at --time-index must be rejected.
+    times_jan_feb = np.array(["2020-01-01", "2020-02-01"], dtype="datetime64[ns]")
+    times_feb_jan = np.array(["2020-02-01", "2020-01-01"], dtype="datetime64[ns]")
+    times_jul_aug = np.array(["2020-07-01", "2020-08-01"], dtype="datetime64[ns]")
+
+    def _with_time(ds: xr.Dataset, times: np.ndarray) -> xr.Dataset:
+        return xr.concat([ds, ds], dim=xr.DataArray(times, dims="time", name="time"))
+
+    ds_pl_jf = _with_time(demo_ds[["u", "v", "t"]], times_jan_feb)
+    ds_sfc_fj = _with_time(demo_ds[["sp", "t2m", "u10", "v10"]], times_feb_jan)
+    ds_sfc_ja = _with_time(demo_ds[["sp", "t2m", "u10", "v10"]], times_jul_aug)
+    ds_sfc_jf = _with_time(demo_ds[["sp", "t2m", "u10", "v10"]], times_jan_feb)
+
+    with pytest.raises(ValueError, match="Timestamp mismatch"):
+        prep.prepare_basic_state(
+            ds_u=ds_pl_jf,
+            ds_v=ds_pl_jf,
+            ds_t=ds_pl_jf,
+            ds_ps=ds_sfc_fj,
+            ds_sfc=ds_sfc_fj,
+            truncation=7,
+            nlev=5,
+            vertical_scheme="simmons_burridge",
+            use_surface_anchors=True,
+            output_path=tmp_path / "reversed_time.nc",
+            time_index=0,
+        )
+
+    with pytest.raises(ValueError, match="Timestamp mismatch"):
+        prep.prepare_basic_state(
+            ds_u=ds_pl_jf,
+            ds_v=ds_pl_jf,
+            ds_t=ds_pl_jf,
+            ds_ps=ds_sfc_ja,
+            ds_sfc=ds_sfc_ja,
+            truncation=7,
+            nlev=5,
+            vertical_scheme="simmons_burridge",
+            use_surface_anchors=True,
+            output_path=tmp_path / "different_month.nc",
+            time_index=0,
+        )
+
+    matched_out = tmp_path / "matched_time.nc"
+    prep.prepare_basic_state(
+        ds_u=ds_pl_jf,
+        ds_v=ds_pl_jf,
+        ds_t=ds_pl_jf,
+        ds_ps=ds_sfc_jf,
+        ds_sfc=ds_sfc_jf,
+        truncation=7,
+        nlev=5,
+        vertical_scheme="simmons_burridge",
+        use_surface_anchors=True,
+        output_path=matched_out,
+        time_index=1,
+    )
+    assert matched_out.exists()
 
 
 @pytest.mark.grib
@@ -412,26 +923,75 @@ def test_get_peak_rss_mb_cross_platform(monkeypatch: pytest.MonkeyPatch) -> None
     # 5. Windows GetProcessMemoryInfo success
     monkeypatch.setattr(legacy_baseline.sys, "platform", "win32")
 
+    seen_counters_types: list[type] = []
+    windll_calls: list[tuple[str, bool]] = []
+
+    def _fake_get_current_process():
+        return 1234
+
     def _fake_get_process_memory_info(handle, counters_ptr, cb):
         counters = counters_ptr._obj
+        seen_counters_types.append(type(counters))
         assert handle == 1234
         assert cb == ctypes.sizeof(counters)
         counters.PeakWorkingSetSize = 64 * 1024 * 1024
         return 1
 
-    fake_windll = types.SimpleNamespace(
-        kernel32=types.SimpleNamespace(GetCurrentProcess=lambda: 1234),
-        psapi=types.SimpleNamespace(GetProcessMemoryInfo=_fake_get_process_memory_info),
-    )
-    monkeypatch.setattr(legacy_baseline.ctypes, "windll", fake_windll, raising=False)
+    def _fake_windll(name: str, *, use_last_error: bool = False):
+        windll_calls.append((name, use_last_error))
+        if name == "kernel32":
+            return types.SimpleNamespace(GetCurrentProcess=_fake_get_current_process)
+        if name == "psapi":
+            return types.SimpleNamespace(GetProcessMemoryInfo=_fake_get_process_memory_info)
+        raise AssertionError(f"Unexpected WinDLL request: {name}")
+
+    monkeypatch.setattr(legacy_baseline.ctypes, "WinDLL", _fake_windll, raising=False)
     assert legacy_baseline.get_peak_rss_mb() == pytest.approx(64.0)
+    assert windll_calls == [("kernel32", True), ("psapi", True)]
+    assert _fake_get_current_process.argtypes == []
+    assert _fake_get_current_process.restype is ctypes.wintypes.HANDLE
+    assert len(seen_counters_types) == 1
+    assert _fake_get_process_memory_info.argtypes == [
+        ctypes.wintypes.HANDLE,
+        ctypes.POINTER(seen_counters_types[0]),
+        ctypes.wintypes.DWORD,
+    ]
+    assert _fake_get_process_memory_info.restype is ctypes.wintypes.BOOL
 
     # 6. Windows GetProcessMemoryInfo returning 0 -> 0.0
-    fake_windll_fail = types.SimpleNamespace(
-        kernel32=types.SimpleNamespace(GetCurrentProcess=lambda: 1234),
-        psapi=types.SimpleNamespace(GetProcessMemoryInfo=lambda h, p, cb: 0),
-    )
-    monkeypatch.setattr(legacy_baseline.ctypes, "windll", fake_windll_fail, raising=False)
+    fail_windll_calls: list[tuple[str, bool]] = []
+    fail_counters_types: list[type] = []
+
+    def _fake_get_current_process_fail():
+        return 1234
+
+    def _fake_get_process_memory_info_fail(handle, counters_ptr, cb):
+        fail_counters_types.append(type(counters_ptr._obj))
+        return 0
+
+    def _fake_windll_fail(name: str, *, use_last_error: bool = False):
+        fail_windll_calls.append((name, use_last_error))
+        if name == "kernel32":
+            return types.SimpleNamespace(GetCurrentProcess=_fake_get_current_process_fail)
+        if name == "psapi":
+            return types.SimpleNamespace(GetProcessMemoryInfo=_fake_get_process_memory_info_fail)
+        raise AssertionError(f"Unexpected WinDLL request: {name}")
+
+    monkeypatch.setattr(legacy_baseline.ctypes, "WinDLL", _fake_windll_fail, raising=False)
+    assert legacy_baseline.get_peak_rss_mb() == 0.0
+    assert fail_windll_calls == [("kernel32", True), ("psapi", True)]
+    assert _fake_get_current_process_fail.argtypes == []
+    assert _fake_get_current_process_fail.restype is ctypes.wintypes.HANDLE
+    assert len(fail_counters_types) == 1
+    assert _fake_get_process_memory_info_fail.argtypes == [
+        ctypes.wintypes.HANDLE,
+        ctypes.POINTER(fail_counters_types[0]),
+        ctypes.wintypes.DWORD,
+    ]
+    assert _fake_get_process_memory_info_fail.restype is ctypes.wintypes.BOOL
+
+    # 7. Absent ctypes.WinDLL -> 0.0 without AttributeError
+    monkeypatch.delattr(legacy_baseline.ctypes, "WinDLL", raising=False)
     assert legacy_baseline.get_peak_rss_mb() == 0.0
 
 
@@ -465,33 +1025,68 @@ def test_collect_host_info_cross_platform(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(benchmark_openlbm.sys, "platform", "win32")
 
     # 3. Windows GlobalMemoryStatusEx success
+    seen_status_types: list[type] = []
+    windll_calls: list[tuple[str, bool]] = []
+
     def _fake_global_mem_status(status_ptr):
         status = status_ptr._obj
+        seen_status_types.append(type(status))
         assert status.dwLength == ctypes.sizeof(status)
         status.ullTotalPhys = 32 * (1024**3)
         return 1
 
-    fake_windll = types.SimpleNamespace(
-        kernel32=types.SimpleNamespace(GlobalMemoryStatusEx=_fake_global_mem_status),
-    )
-    monkeypatch.setattr(benchmark_openlbm.ctypes, "windll", fake_windll, raising=False)
+    def _fake_windll(name: str, *, use_last_error: bool = False):
+        windll_calls.append((name, use_last_error))
+        assert name == "kernel32"
+        return types.SimpleNamespace(GlobalMemoryStatusEx=_fake_global_mem_status)
+
+    monkeypatch.setattr(benchmark_openlbm.ctypes, "WinDLL", _fake_windll, raising=False)
     monkeypatch.delattr(benchmark_openlbm.os, "sysconf", raising=False)
     info_win = benchmark_openlbm.collect_host_info()
     assert info_win["cpu_model"] == "AMD64"
     assert info_win["mem_total_gib"] == pytest.approx(32.0)
+    assert windll_calls == [("kernel32", True)]
+    assert len(seen_status_types) == 1
+    assert _fake_global_mem_status.argtypes == [ctypes.POINTER(seen_status_types[0])]
+    assert _fake_global_mem_status.restype is ctypes.wintypes.BOOL
 
     # 4. Windows GlobalMemoryStatusEx returning 0 -> 0.0
-    fake_windll_fail = types.SimpleNamespace(
-        kernel32=types.SimpleNamespace(GlobalMemoryStatusEx=lambda p: 0),
-    )
-    monkeypatch.setattr(benchmark_openlbm.ctypes, "windll", fake_windll_fail, raising=False)
+    fail_windll_calls: list[tuple[str, bool]] = []
+    fail_status_types: list[type] = []
+
+    def _fake_global_mem_status_fail(status_ptr):
+        fail_status_types.append(type(status_ptr._obj))
+        return 0
+
+    def _fake_windll_fail(name: str, *, use_last_error: bool = False):
+        fail_windll_calls.append((name, use_last_error))
+        assert name == "kernel32"
+        return types.SimpleNamespace(GlobalMemoryStatusEx=_fake_global_mem_status_fail)
+
+    monkeypatch.setattr(benchmark_openlbm.ctypes, "WinDLL", _fake_windll_fail, raising=False)
     info_win_fail = benchmark_openlbm.collect_host_info()
     assert info_win_fail["mem_total_gib"] == 0.0
+    assert fail_windll_calls == [("kernel32", True)]
+    assert len(fail_status_types) == 1
+    assert _fake_global_mem_status_fail.argtypes == [ctypes.POINTER(fail_status_types[0])]
+    assert _fake_global_mem_status_fail.restype is ctypes.wintypes.BOOL
 
-    # 5. All queries failing on Linux -> 0.0
+    # 5. Absent ctypes.WinDLL -> 0.0 without AttributeError
+    monkeypatch.delattr(benchmark_openlbm.ctypes, "WinDLL", raising=False)
+    info_win_no_windll = benchmark_openlbm.collect_host_info()
+    assert info_win_no_windll["mem_total_gib"] == 0.0
+
+    # 6. All queries failing on Linux -> 0.0
     monkeypatch.setattr(benchmark_openlbm.sys, "platform", "linux")
     monkeypatch.setattr(
         "builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("no meminfo"))
     )
     info_fail = benchmark_openlbm.collect_host_info()
     assert info_fail["mem_total_gib"] == 0.0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only live Win32 memory helper check")
+def test_windows_memory_helpers_live() -> None:
+    legacy_baseline, benchmark_openlbm = _import_benchmark_modules()
+    assert legacy_baseline.get_peak_rss_mb() > 0.0
+    assert benchmark_openlbm._get_windows_total_memory_gib() > 0.0
