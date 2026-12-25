@@ -269,6 +269,7 @@ openlbm_get_nlat
 openlbm_get_nlev
 openlbm_get_nlon
 openlbm_get_nmodes
+openlbm_get_num_threads
 openlbm_get_precond_max_bytes
 openlbm_get_state_size
 openlbm_get_truncation
@@ -305,7 +306,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 48
+    assert len(EXPECTED_C_EXPORTS) == 49
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
@@ -377,7 +378,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     return image
 
 
-def test_actual_export_table_requires_all_48_and_exact_omp(monkeypatch):
+def test_actual_export_table_requires_all_49_and_exact_omp(monkeypatch):
     module = _load()
     _mock_pe(monkeypatch, direct=("KERNEL32.dll", "vcomp140.dll"))
     assert set(module.actual_c_exports(b"synthetic")) == EXPECTED_C_EXPORTS

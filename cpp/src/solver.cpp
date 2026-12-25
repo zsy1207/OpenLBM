@@ -231,9 +231,10 @@ inline double norm2_sq_tile(const double* OPENLBM_RESTRICT a, std::size_t n) noe
 // of threads.
 class BasisOrthogonalizer {
 public:
-    explicit BasisOrthogonalizer(std::size_t n)
+    explicit BasisOrthogonalizer(std::size_t n, int num_threads = 0)
         : n_(n), nblk_(static_cast<std::ptrdiff_t>((n + kBasisTileSize - 1) / kBasisTileSize)),
-          tile_sq0_(static_cast<std::size_t>(nblk_)), tile_sq_(static_cast<std::size_t>(nblk_)) {}
+          num_threads_(num_threads), tile_sq0_(static_cast<std::size_t>(nblk_)),
+          tile_sq_(static_cast<std::size_t>(nblk_)) {}
 
     // Preallocate exact-capacity orthogonalization buffers for up to max_cols columns
     // so GCRO-DR never triggers geometric std::vector growth or temporary old/new buffers
@@ -295,8 +296,8 @@ public:
 
     void store_next(const double* w, double norm, double* vnext) const noexcept {
         const double inv = (norm > 1e-300) ? 1.0 / norm : 0.0;
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
             const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, n_ - b);
@@ -313,8 +314,8 @@ private:
         double* partial = partial_.data();
         double* row = gram_[static_cast<std::size_t>(j)].data();
         double* c = coef_.data();
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel num_threads(nthreads) if (n_ >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1 && n_ >= 4096)
         {
 #pragma omp for schedule(static)
             for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
@@ -350,8 +351,8 @@ private:
     // w -= V * coef_, h += coef_
     void update(const SlabBasis& V, int j, double* w, double* h, double& norm) {
         const double* c = coef_.data();
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
@@ -373,6 +374,7 @@ private:
 
     std::size_t n_;
     std::ptrdiff_t nblk_;
+    int num_threads_ = 0;
     std::vector<double> tile_sq0_, tile_sq_;
     std::vector<double> partial_, coef_;
     std::vector<std::vector<double>> gram_; // row p: V[p]^T V[q] for q < p
@@ -388,10 +390,11 @@ private:
 struct EquationScale {
     std::vector<double> w;
     std::vector<double> inv_w;
+    int num_threads = 0;
 
     explicit EquationScale(const Grid& g, const LinearOperator& op)
         : w(static_cast<std::size_t>(g.state_size), 1.0),
-          inv_w(static_cast<std::size_t>(g.state_size), 1.0) {
+          inv_w(static_cast<std::size_t>(g.state_size), 1.0), num_threads(op.num_threads()) {
         const int K = g.nlev;
         const int T = g.T;
         const int nm = g.nmodes;
@@ -452,8 +455,8 @@ struct EquationScale {
                std::size_t N) const noexcept {
         const double* OPENLBM_RESTRICT wp = w.data();
         const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n >= 16384)
         for (std::ptrdiff_t i = 0; i < n; ++i)
             out[i] = in[i] * wp[i];
     }
@@ -462,8 +465,8 @@ struct EquationScale {
                  std::size_t N) const noexcept {
         const double* OPENLBM_RESTRICT iwp = inv_w.data();
         const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n >= 16384)
         for (std::ptrdiff_t i = 0; i < n; ++i)
             out[i] = in[i] * iwp[i];
     }
@@ -591,7 +594,7 @@ inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const Li
 // Requires r to be kCacheLineBytes-aligned (satisfied by ws.r_buf / local_r_buf) and all scratch
 // vectors to be preallocated to at least the checked maximum capacity (no dynamic growth).
 inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::size_t N,
-                                   std::ptrdiff_t nblk, std::vector<double>& c_out,
+                                   std::ptrdiff_t nblk, int num_threads, std::vector<double>& c_out,
                                    std::vector<double>& c_step, std::vector<double>& partial,
                                    std::vector<double>& tile_sq) {
     const std::size_t ku = static_cast<std::size_t>(k);
@@ -604,8 +607,8 @@ inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::si
     c_out.assign(ku, 0.0);
     c_step.assign(ku, 0.0);
     auto do_pass = [&](double& norm_before, double& norm_after) {
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel num_threads(nthreads) if (N >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads);
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1 && N >= 4096)
         {
 #pragma omp for schedule(static)
             for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
@@ -629,7 +632,7 @@ inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::si
             sq0 += tile_sq[i];
         norm_before = std::sqrt(sq0);
 
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
@@ -657,8 +660,8 @@ inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::si
 
 // Compute M_cross = W_{m+1}^T * [V_tilde_k, V_{0..j-1}] ((m+1) x m) in fixed tile-summation order.
 inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, int k_old, int j_cur,
-                               std::size_t N, std::ptrdiff_t nblk, DenseMatrix& M_cross,
-                               std::vector<double>& partial) {
+                               std::size_t N, std::ptrdiff_t nblk, int num_threads,
+                               DenseMatrix& M_cross, std::vector<double>& partial) {
     const int m = k_old + j_cur;
     M_cross = DenseMatrix(m + 1, m, 0.0);
     // Right block: W_{m+1}^T * V_{0..j-1} = [0_{k x j}; I_j; 0_{1 x j}]
@@ -674,9 +677,9 @@ inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, in
         throw std::logic_error("build_cross_matrix: preallocated scratch capacity exceeded");
     }
 
-    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads);
     for (int i = 0; i < m + 1; ++i) {
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
@@ -756,7 +759,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
     }
     double* const scratch_base = recycle_scratch.data();
 
-#pragma omp parallel num_threads(nthreads) if (N >= 4096)
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1 && N >= 4096)
     {
 #ifdef _OPENMP
         const std::size_t tid = static_cast<std::size_t>(omp_get_thread_num());
@@ -976,7 +979,7 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     AlignedPtr w_buf = alloc_aligned_doubles(N);
     double* w = w_buf.get();
 
-    BasisOrthogonalizer orthogonalizer(N);
+    BasisOrthogonalizer orthogonalizer(N, op.num_threads());
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
 
@@ -1033,8 +1036,9 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
                     // Round before applying L so that column j of L Z matches the stored vector
                     float* zj = Z.ensure_col(j);
                     double* zd = z.data();
-                    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
+                    [[maybe_unused]] const int nthreads =
+                        detail::omp_capped_team_size(op.num_threads());
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 16384)
                     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
                         zj[i] = static_cast<float>(zd[i]);
                         zd[i] = zj[i];
@@ -1123,8 +1127,8 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
         // Accumulate dx = M^{-1} V[:, 0..j_arn-1] * y + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
         if (flexible) {
-            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(op.num_threads());
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
             for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b0);
@@ -1253,8 +1257,11 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     AlignedPtr local_w_buf;
     std::unique_ptr<SlabBasis> local_V;
 
+    const int op_num_threads = op.num_threads();
     const std::size_t recycle_nthreads =
-        (N >= 4096) ? static_cast<std::size_t>(std::max(1, detail::omp_capped_team_size())) : 1;
+        (N >= 4096)
+            ? static_cast<std::size_t>(std::max(1, detail::omp_capped_team_size(op_num_threads)))
+            : 1;
 
     int m_max = 0;
     int k_target = 0;
@@ -1357,7 +1364,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
 
     const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
-    BasisOrthogonalizer orthogonalizer(N);
+    BasisOrthogonalizer orthogonalizer(N, op_num_threads);
     orthogonalizer.reserve_max_cols(m_max);
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
@@ -1414,9 +1421,9 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
         // Project current residual onto C_k^\perp when recycling is active.
         rec_scratch.c_proj.clear();
         if (k_cur > 0) {
-            beta =
-                project_out_recycled(V, k_cur, r, N, nblk, rec_scratch.c_proj, rec_scratch.c_step,
-                                     rec_scratch.proj_partial, rec_scratch.proj_tile_sq);
+            beta = project_out_recycled(V, k_cur, r, N, nblk, op_num_threads, rec_scratch.c_proj,
+                                        rec_scratch.c_step, rec_scratch.proj_partial,
+                                        rec_scratch.proj_tile_sq);
         }
 
         const int m_arn = std::max(1, m_max - k_cur);
@@ -1445,8 +1452,9 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
                 if (flexible) {
                     // Round before applying L so that column (k_cur + j) of L Z matches stored Z
                     float* zj = Z->ensure_col(k_cur + j);
-                    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
+                    [[maybe_unused]] const int nthreads =
+                        detail::omp_capped_team_size(op_num_threads);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 16384)
                     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
                         zj[i] = static_cast<float>(z[i]);
                         z[i] = zj[i];
@@ -1556,8 +1564,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
         // Accumulate dx = Z_hat[:, 0..m_total-1] * y_full
         if (flexible) {
             if (m_total > 0) {
-                [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(op_num_threads);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
                 for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                     const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
                     const std::size_t len = std::min(kBasisTileSize, N - b0);
@@ -1619,7 +1627,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
             }
 
             DenseMatrix M_cross;
-            build_cross_matrix(V, *V_tilde, k_cur, j, N, nblk, M_cross, rec_scratch.cross_partial);
+            build_cross_matrix(V, *V_tilde, k_cur, j, N, nblk, op_num_threads, M_cross,
+                               rec_scratch.cross_partial);
 
             HarmonicRitzResult hr;
             if (detail::compute_harmonic_ritz_update(G_m, M_cross, k_target, k_max_allowed, hr)) {
