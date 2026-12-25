@@ -5,6 +5,7 @@
 #include "openlbm/solver.hpp"
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
+#include "solve_info_detail.hpp"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,19 @@ struct ErrorTable {
     std::uint64_t fallback_seq = 0;
     std::unordered_map<std::uint64_t, std::string> by_thread;
     std::array<FallbackSlot, kFallbackSlots> fallback_slots{};
+
+    // Caller must hold `mutex`.
+    void clear_fallback_slot_locked(std::uint64_t thread_id) noexcept {
+        for (auto& slot : fallback_slots) {
+            if (slot.thread_id == thread_id) {
+                slot.thread_id = 0;
+                slot.seq = 0;
+                slot.msg[0] = '\0';
+                fallback_count.fetch_sub(1, std::memory_order_release);
+                break;
+            }
+        }
+    }
 };
 
 } // namespace openlbm::detail
@@ -81,15 +95,7 @@ struct ThreadErrorRegistry {
                 if (tbl->by_thread.erase(thread_id) > 0) {
                     tbl->active_count.fetch_sub(1, std::memory_order_release);
                 }
-                for (auto& slot : tbl->fallback_slots) {
-                    if (slot.thread_id == thread_id) {
-                        slot.thread_id = 0;
-                        slot.seq = 0;
-                        slot.msg[0] = '\0';
-                        tbl->fallback_count.fetch_sub(1, std::memory_order_release);
-                        break;
-                    }
-                }
+                tbl->clear_fallback_slot_locked(thread_id);
             }
         }
     }
@@ -158,15 +164,7 @@ int set_err(const OpenLBMHandle* h, const char* msg) noexcept {
                 tbl.active_count.fetch_add(1, std::memory_order_release);
             }
             if (tbl.fallback_count.load(std::memory_order_relaxed) > 0) {
-                for (auto& slot : tbl.fallback_slots) {
-                    if (slot.thread_id == reg.thread_id) {
-                        slot.thread_id = 0;
-                        slot.seq = 0;
-                        slot.msg[0] = '\0';
-                        tbl.fallback_count.fetch_sub(1, std::memory_order_release);
-                        break;
-                    }
-                }
+                tbl.clear_fallback_slot_locked(reg.thread_id);
             }
         }
     } catch (...) {
@@ -232,15 +230,7 @@ void clear_err(const OpenLBMHandle* h) noexcept {
             erased = true;
         }
         if (check_fb) {
-            for (auto& slot : tbl.fallback_slots) {
-                if (slot.thread_id == reg.thread_id) {
-                    slot.thread_id = 0;
-                    slot.seq = 0;
-                    slot.msg[0] = '\0';
-                    tbl.fallback_count.fetch_sub(1, std::memory_order_release);
-                    break;
-                }
-            }
+            tbl.clear_fallback_slot_locked(reg.thread_id);
         }
     } catch (...) {
     }
@@ -259,16 +249,6 @@ template <typename Fn> int guard_call(const OpenLBMHandle* h, Fn&& fn) noexcept 
     } catch (...) {
         return set_err(h, "unknown C++ exception");
     }
-}
-
-void copy_solve_info_v1(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfo* dst) noexcept {
-    if (!dst) return;
-    dst->converged = src.converged;
-    dst->iterations = src.iterations;
-    dst->matvecs = src.matvecs;
-    dst->rel_residual = src.rel_residual;
-    dst->abs_residual = src.abs_residual;
-    dst->elapsed_sec = src.elapsed_sec;
 }
 
 void write_solve_info_ex(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfoEx* dst) noexcept {
@@ -501,25 +481,8 @@ constexpr bool has_v2_field(std::size_t struct_size, std::size_t field_offset) n
     return struct_size >= field_offset + sizeof(T);
 }
 
-} // namespace
-
-extern "C" {
-
-static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
-                  sizeof(OpenLBMConfig) == 128,
-              "OpenLBMConfig v0.1 ABI size must remain 128 bytes on LP64");
-
-static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
-                  (sizeof(OpenLBMConfigV2) == 168 && offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
-                   offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
-                   offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156 &&
-                   offsetof(OpenLBMConfigV2, hdiff_momentum_mode) == 160),
-              "OpenLBMConfigV2 unified layout must remain 168 bytes with coordinated extension "
-              "offsets on 64-bit platforms");
-
-void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
-    if (!cfg) return;
-    *cfg = OpenLBMConfig{};
+template <typename ConfigT>
+void assign_default_core_config(ConfigT* cfg, int truncation, int nlev) noexcept {
     cfg->truncation = truncation;
     cfg->nlat = 0;
     cfg->nlon = 0;
@@ -540,6 +503,28 @@ void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     cfg->num_threads = 0;
 }
 
+} // namespace
+
+extern "C" {
+
+static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
+                  sizeof(OpenLBMConfig) == 128,
+              "OpenLBMConfig v0.1 ABI size must remain 128 bytes on LP64");
+
+static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
+                  (sizeof(OpenLBMConfigV2) == 168 && offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
+                   offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
+                   offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156 &&
+                   offsetof(OpenLBMConfigV2, hdiff_momentum_mode) == 160),
+              "OpenLBMConfigV2 unified layout must remain 168 bytes with coordinated extension "
+              "offsets on 64-bit platforms");
+
+void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
+    if (!cfg) return;
+    *cfg = OpenLBMConfig{};
+    assign_default_core_config(cfg, truncation, nlev);
+}
+
 int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_size, int truncation, int nlev) {
     clear_create_error();
     if (!cfg) {
@@ -553,24 +538,7 @@ int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_size, int trun
     std::memset(cfg, 0, struct_size);
     cfg->struct_size = struct_size;
     cfg->abi_version = OPENLBM_CONFIG_V2_ABI_VERSION;
-    cfg->truncation = truncation;
-    cfg->nlat = 0;
-    cfg->nlon = 0;
-    cfg->nlev = nlev;
-    cfg->sigma = nullptr;
-    cfg->radius = 6.371e6;
-    cfg->omega = 7.292115e-5;
-    cfg->gravity = 9.80665;
-    cfg->r_gas = 287.05;
-    cfg->cp = 1004.64;
-    cfg->p_ref = 100000.0;
-    cfg->hdiff_order = 2;
-    cfg->hdiff_efold_sec = 86400.0;
-    cfg->rayleigh_vor = nullptr;
-    cfg->rayleigh_div = nullptr;
-    cfg->newtonian_T = nullptr;
-    cfg->pi_damping = 0.0;
-    cfg->num_threads = 0;
+    assign_default_core_config(cfg, truncation, nlev);
     if (has_v2_field<const double*>(struct_size, offsetof(OpenLBMConfigV2, sigma_half))) {
         cfg->sigma_half = nullptr;
     }
@@ -1275,24 +1243,15 @@ int openlbm_solve_steady_spec_ex(const OpenLBMHandle* h, const double* f_spec, d
 int openlbm_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, double* x_spec,
                               double tol, int max_iter, int restart, int solver_type,
                               OpenLBMSolveInfo* info) {
-    if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
-    return guard_call(h, [&]() -> int {
-        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
-            throw std::invalid_argument(
-                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
-        }
-        OpenLBMSolveInfoEx full_info{
-            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
-        if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
-                                       OPENLBM_NORM_UNSCALED);
-        } else {
-            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
-                                    &full_info, OPENLBM_NORM_UNSCALED);
-        }
-        copy_solve_info_v1(full_info, info);
-        return 0;
-    });
+    OpenLBMSolveInfoEx full_info{};
+    full_info.struct_size = sizeof(OpenLBMSolveInfoEx);
+    const int rc =
+        openlbm_solve_steady_spec_with_norm(h, f_spec, x_spec, tol, max_iter, restart, solver_type,
+                                            OPENLBM_NORM_UNSCALED, info ? &full_info : nullptr);
+    if (rc == 0) {
+        openlbm::detail::copy_solve_info_v1(full_info, info);
+    }
+    return rc;
 }
 
 int openlbm_compute_residual_diagnostics(const OpenLBMHandle* h, const double* f_spec,
@@ -1361,15 +1320,14 @@ int openlbm_solve_steady_grid_ex(const OpenLBMHandle* h, const double* f_vor, co
 int openlbm_integrate_spec(const OpenLBMHandle* h, const double* x0_spec, const double* f_spec,
                            double dt, int nsteps, int scheme, double* x_out_spec,
                            OpenLBMSolveInfo* info) {
-    if (!h || !x_out_spec) return set_err(h, "null pointer");
-    return guard_call(h, [&]() -> int {
-        OpenLBMSolveInfoEx full_info{
-            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
-        openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
-                                   &full_info);
-        copy_solve_info_v1(full_info, info);
-        return 0;
-    });
+    OpenLBMSolveInfoEx full_info{};
+    full_info.struct_size = sizeof(OpenLBMSolveInfoEx);
+    const int rc = openlbm_integrate_spec_ex(h, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
+                                             info ? &full_info : nullptr);
+    if (rc == 0) {
+        openlbm::detail::copy_solve_info_v1(full_info, info);
+    }
+    return rc;
 }
 
 int openlbm_integrate_spec_ex(const OpenLBMHandle* h, const double* x0_spec, const double* f_spec,
