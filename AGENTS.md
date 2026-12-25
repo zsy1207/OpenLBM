@@ -55,7 +55,7 @@ openlbm info -T 7 -L 5
 #    examples/legacy_comparison/test_legacy_method.py)
 OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
-# 4. Build standalone C++ libraries/tests with warnings as errors and run all CTest targets
+# 4. Build standalone C++ libraries/tests with warnings as errors and run all CTest targets (matches cpp-tests CI)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DOPENLBM_WERROR=ON
 cmake --build build --config Release --parallel
 cmake -E chdir build ctest -C Release --output-on-failure --no-tests=error
