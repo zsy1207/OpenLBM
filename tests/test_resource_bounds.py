@@ -2515,3 +2515,255 @@ def test_drylbm_ignores_unused_oversized_and_string_variables_under_tight_budget
         v_aux[:] = T
     with DryLBM.from_netcdf(nc_empty, allow_empty=True, max_bytes=64, num_threads=1) as m_empty:
         assert (m_empty.nlev, m_empty.nlat, m_empty.nlon) == (nlev, nlat, nlon)
+
+
+def test_selective_allowlist_preserves_mandatory_damping_and_preflights_all_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Selective allow-lists preserve mandatory damping profiles and preflight all deps before reads."""
+    pytest.importorskip("xarray")
+    netCDF4 = pytest.importorskip("netCDF4")
+    import openlbm.io as io_mod
+    from openlbm import HdiffMomentumMode, VerticalScheme
+    from openlbm.io import DAMPING_PROFILE_NAMES, from_xarray, read_netcdf
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as ref:
+        sigma = ref.sigma.copy()
+        sigma_half = np.array([1.0, 0.7, 0.35, 0.0], dtype=np.float64)
+        lat = ref.lat.copy()
+        lon = ref.lon.copy()
+
+    nlev, nlat, nlon = len(sigma), len(lat), len(lon)
+    alt_same = sigma.copy()
+    T = np.full((nlev, nlat, nlon), 250.0, dtype=np.float64)
+    u = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+    damp_vor = np.array([1.0 / 86400.0, 1.0 / (20.0 * 86400.0), 1.0 / (5.0 * 86400.0)])
+    damp_div = np.array([1.0 / 86400.0, 1.0 / (15.0 * 86400.0), 1.0 / (4.0 * 86400.0)])
+    damp_T = np.array([1.0 / (2.0 * 86400.0), 1.0 / (25.0 * 86400.0), 1.0 / (6.0 * 86400.0)])
+    damping_map = {
+        "rayleigh_vor": damp_vor,
+        "rayleigh_div": damp_div,
+        "newtonian_T": damp_T,
+    }
+
+    exact_budget = (
+        sigma.size
+        + lat.size
+        + lon.size
+        + sigma_half.size
+        + sum(arr.size for arr in damping_map.values())
+        + T.size
+        + alt_same.size
+    ) * 8
+
+    # 1. Combined NetCDF fixture: coords + sigma_half + damping profiles + alt_lev + T + unused vars
+    nc_combined = tmp_path / "combined_damping_alt_lev.nc"
+    with netCDF4.Dataset(nc_combined, "w") as ds:
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("sigma_half", len(sigma_half))
+        ds.createDimension("alt_lev", nlev)
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+        ds.createDimension("lbl", 2)
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("sigma_half", "f8", ("sigma_half",))[:] = sigma_half
+        ds.createVariable("alt_lev", "f8", ("alt_lev",))[:] = alt_same
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        for pname, parr in damping_map.items():
+            pv = ds.createVariable(pname, "f8", ("sigma",))
+            pv.units = "s-1"
+            pv[:] = parr
+        ds.createVariable("T", "f8", ("alt_lev", "lat", "lon"))[:] = T
+        ds.createVariable("u", "f8", ("sigma", "lat", "lon"))[:] = u
+        v_str = ds.createVariable("unused_str", str, ("lbl",))
+        v_str[:] = np.array(["a", "b"], dtype=object)
+
+    nc_reads: list[str] = []
+    open_count = 0
+    real_dataset_cls = netCDF4.Dataset
+
+    class _SpyVar:
+        def __init__(self, name: str, inner: object) -> None:
+            self._name = name
+            self._inner = inner
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __getitem__(self, item):
+            nc_reads.append(self._name)
+            return self._inner[item]
+
+    class _SpyDataset:
+        def __init__(self, *args, **kwargs) -> None:
+            nonlocal open_count
+            open_count += 1
+            self._inner = real_dataset_cls(*args, **kwargs)
+            self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+
+    # max_bytes = exact_budget - 1 must reject with ZERO NetCDF reads
+    with pytest.raises(ValueError, match=f"exceeds max_bytes={exact_budget - 1}"):
+        read_netcdf(nc_combined, max_bytes=exact_budget - 1, variables=("T",))
+    assert nc_reads == []
+
+    # max_bytes = exact_budget succeeds, preserves mandatory damping + alt_lev, skips u/unused_str
+    out_nc = read_netcdf(nc_combined, max_bytes=exact_budget, variables=("T",))
+    assert set(out_nc["fields"].keys()) == {"T"}
+    assert "T" in out_nc["equivalent_sigma_fields"]
+    assert set(out_nc["damping_profiles"].keys()) == set(DAMPING_PROFILE_NAMES)
+    for pname, parr in damping_map.items():
+        np.testing.assert_allclose(out_nc["damping_profiles"][pname], parr)
+    np.testing.assert_allclose(out_nc["sigma_half"], sigma_half)
+    assert set(nc_reads) == {
+        "sigma",
+        "lat",
+        "lon",
+        "sigma_half",
+        *DAMPING_PROFILE_NAMES,
+        "T",
+        "alt_lev",
+    }
+    assert "u" not in nc_reads and "unused_str" not in nc_reads
+
+    # 2. Fully lazy xarray-like dataset with mandatory damping + alt_lev + unused vars
+    lazy_reads: list[str] = []
+
+    class _LazyDA:
+        def __init__(
+            self,
+            name: str,
+            arr: np.ndarray,
+            dims: tuple[str, ...],
+            attrs: dict[str, str] | None = None,
+        ) -> None:
+            self._name = name
+            self._arr = np.asarray(arr)
+            self.shape = self._arr.shape
+            self.dtype = self._arr.dtype
+            self.dims = dims
+            self.attrs = dict(attrs or {})
+
+        @property
+        def values(self) -> np.ndarray:
+            lazy_reads.append(self._name)
+            return self._arr
+
+    class _LazyDS:
+        def __init__(self) -> None:
+            self.coords = {
+                "sigma": _LazyDA("sigma", sigma, ("sigma",)),
+                "sigma_half": _LazyDA("sigma_half", sigma_half, ("sigma_half",)),
+                "lat": _LazyDA("lat", lat, ("lat",)),
+                "lon": _LazyDA("lon", lon, ("lon",)),
+            }
+            self.data_vars = {
+                "alt_lev": _LazyDA("alt_lev", alt_same, ("alt_lev",)),
+                "T": _LazyDA("T", T, ("alt_lev", "lat", "lon")),
+                "u": _LazyDA("u", u, ("sigma", "lat", "lon")),
+                "unused_str": _LazyDA("unused_str", np.array(["a", "b"], dtype="<U4"), ("lbl",)),
+                **{
+                    pname: _LazyDA(pname, parr, ("sigma",), {"units": "s-1"})
+                    for pname, parr in damping_map.items()
+                },
+            }
+            self.attrs: dict[str, str] = {}
+
+    lazy_ds = _LazyDS()
+    with pytest.raises(ValueError, match=f"exceeds max_bytes={exact_budget - 1}"):
+        from_xarray(lazy_ds, max_bytes=exact_budget - 1, variables=("T",))
+    assert lazy_reads == []
+
+    out_lazy = from_xarray(lazy_ds, max_bytes=exact_budget, variables=("T",))
+    assert set(out_lazy["fields"].keys()) == {"T"}
+    assert "T" in out_lazy["equivalent_sigma_fields"]
+    assert set(out_lazy["damping_profiles"].keys()) == set(DAMPING_PROFILE_NAMES)
+    assert set(lazy_reads) == {
+        "sigma",
+        "lat",
+        "lon",
+        "sigma_half",
+        *DAMPING_PROFILE_NAMES,
+        "T",
+        "alt_lev",
+    }
+    assert "u" not in lazy_reads and "unused_str" not in lazy_reads
+
+    # 3. DryLBM.from_netcdf & DryLBM.from_xarray roundtrip preserves damping/hdiff despite unused vars
+    monkeypatch.undo()
+    nc_model_path = tmp_path / "model_with_damping_and_unused.nc"
+    with DryLBM(
+        truncation=5,
+        nlev=nlev,
+        num_threads=1,
+        vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+        hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        hdiff_order=6,
+        hdiff_efold_sec=12.0 * 3600.0,
+        rayleigh_vor=damp_vor,
+        rayleigh_div=damp_div,
+        newtonian_T=damp_T,
+    ) as orig:
+        orig.set_basic_state(T=T)
+        orig.to_netcdf(nc_model_path)
+        xr_model_ds = orig.to_xarray()
+        expected_profiles = orig.get_damping_profiles()
+
+    # Append unused oversized & string variables to both NetCDF and xarray datasets
+    with netCDF4.Dataset(nc_model_path, "a") as ds:
+        ds.createDimension("big_a", 256)
+        ds.createDimension("big_b", 256)
+        ds.createDimension("big_c", 100)
+        ds.createDimension("lbl", 2)
+        v_big = ds.createVariable("unused_50mib", "u1", ("big_a", "big_b", "big_c"), zlib=True)
+        v_big[:] = 0
+        v_str = ds.createVariable("unused_labels", str, ("lbl",))
+        v_str[:] = np.array(["x", "y"], dtype=object)
+
+    xr_model_ds = xr_model_ds.assign(
+        unused_50mib=(("big_a", "big_b", "big_c"), np.zeros((256, 256, 100), dtype=np.uint8)),
+        unused_labels=(("lbl",), np.array(["x", "y"], dtype="<U4")),
+    )
+
+    # Budget enough for coords + sigma_half + damping profiles + 4 basic state fields, far below 50 MiB
+    tight_model_budget = 64 * 1024
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+    open_count = 0
+    nc_reads.clear()
+    with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state"):
+        with DryLBM.from_netcdf(
+            nc_model_path, max_bytes=tight_model_budget, num_threads=1
+        ) as loaded_nc:
+            assert open_count == 1
+            assert "unused_50mib" not in nc_reads and "unused_labels" not in nc_reads
+            assert loaded_nc.hdiff_order == 6
+            assert loaded_nc.hdiff_efold_sec == pytest.approx(12.0 * 3600.0)
+            assert loaded_nc.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert loaded_nc.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+            loaded_nc_profiles = loaded_nc.get_damping_profiles()
+            for pname in DAMPING_PROFILE_NAMES:
+                np.testing.assert_allclose(loaded_nc_profiles[pname], expected_profiles[pname])
+
+    with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state"):
+        with DryLBM.from_xarray(
+            xr_model_ds, max_bytes=tight_model_budget, num_threads=1
+        ) as loaded_xr:
+            assert loaded_xr.hdiff_order == 6
+            assert loaded_xr.hdiff_efold_sec == pytest.approx(12.0 * 3600.0)
+            assert loaded_xr.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
+            assert loaded_xr.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
+            loaded_xr_profiles = loaded_xr.get_damping_profiles()
+            for pname in DAMPING_PROFILE_NAMES:
+                np.testing.assert_allclose(loaded_xr_profiles[pname], expected_profiles[pname])

@@ -2386,9 +2386,10 @@ def read_netcdf(
     variables : Collection[str] or None, default None
         Optional allow-list of data variable names to load. When ``None``, all
         non-coordinate variables are validated, budgeted, and loaded. When
-        provided, only coordinates and the requested data variables (plus any
-        alternate 1D vertical coordinate referenced by a selected 3D variable)
-        are validated, budgeted, and materialized.
+        provided, only coordinates, mandatory grid/damping metadata
+        (``sigma_half`` and persisted damping profiles), and the requested data
+        variables (plus any alternate 1D vertical coordinate referenced by a
+        selected 3D variable) are validated, budgeted, and materialized.
     """
     limit_bytes = _validate_max_bytes(max_bytes)
     selected_vars = _normalize_variable_allowlist(variables)
@@ -2484,10 +2485,12 @@ def from_xarray(
         ``None`` to disable the cap.
     variables : Collection[str] or None, default None
         Optional allow-list of data variable names to load. When ``None``, all
-        data variables (except ``sigma_half``) are validated, budgeted, and
-        loaded. When provided, only coordinates and the requested data
-        variables (plus any alternate 1D vertical coordinate referenced by a
-        selected 3D variable) are validated, budgeted, and materialized.
+        data variables (except ``sigma_half`` and persisted damping profiles)
+        are validated, budgeted, and loaded. When provided, only coordinates,
+        mandatory grid/damping metadata (``sigma_half`` and persisted damping
+        profiles), and the requested data variables (plus any alternate 1D
+        vertical coordinate referenced by a selected 3D variable) are
+        validated, budgeted, and materialized.
     """
     limit_bytes = _validate_max_bytes(max_bytes)
     selected_vars = _normalize_variable_allowlist(variables)
