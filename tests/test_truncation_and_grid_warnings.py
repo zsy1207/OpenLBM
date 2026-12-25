@@ -229,7 +229,7 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     missing_symbols = {
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
-        "openlbm_set_basic_state_grid_checked",
+        "openlbm_set_basic_state_grid_v2",
         "openlbm_truncate_basic_state",
     }
 
@@ -248,7 +248,7 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     wrapper = core.OpenLBMLib(real_path)
     assert wrapper.has_is_grid_quadratic is False
     assert wrapper.has_set_basic_state_grid_ex is False
-    assert wrapper.has_set_basic_state_grid_checked is False
+    assert wrapper.has_set_basic_state_grid_v2 is False
     assert wrapper.has_truncate_basic_state is False
 
     # 2. Quadratic grid (T21 default 32x64) -> True via Python fallback, no warning
@@ -581,9 +581,7 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
             )
 
         with monkeypatch.context() as mp_native:
-            mp_native.setattr(
-                model._lib, "openlbm_set_basic_state_grid_checked", _fail_checked_setter
-            )
+            mp_native.setattr(model._lib, "openlbm_set_basic_state_grid_v2", _fail_checked_setter)
             with pytest.raises(
                 RuntimeError, match="simulated native diagnostic allocation failure"
             ):
@@ -608,7 +606,7 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
             )
 
         with monkeypatch.context() as mp_fallback:
-            mp_fallback.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            mp_fallback.setattr(model._core, "has_set_basic_state_grid_v2", False)
             with warnings.catch_warnings():
                 warnings.simplefilter("error", UserWarning)
                 with pytest.raises(UserWarning, match=r"sub-truncation.*T21"):
@@ -805,7 +803,7 @@ def test_native_subtruncation_warning_stacklevel_and_sub1_ps() -> None:
     import inspect
 
     with DryLBM(truncation=21, nlev=5) as model:
-        assert model._core.has_set_basic_state_grid_checked is True
+        assert model._core.has_set_basic_state_grid_v2 is True
         lat_rad = np.deg2rad(model.lat)
         lon_rad = np.deg2rad(model.lon)
         env = np.cos(lat_rad)[:, None] ** 2
@@ -831,7 +829,7 @@ def test_default_set_basic_state_low_python_heap_tracemalloc() -> None:
     import tracemalloc
 
     with DryLBM(truncation=42, nlev=20) as model:
-        assert model._core.has_set_basic_state_grid_checked is True
+        assert model._core.has_set_basic_state_grid_v2 is True
         lat_rad = np.deg2rad(model.lat)
         lon_rad = np.deg2rad(model.lon)
         env = np.cos(lat_rad)[:, None] ** 2
@@ -865,3 +863,61 @@ def test_default_set_basic_state_low_python_heap_tracemalloc() -> None:
         assert peak_bytes < u.nbytes // 4, (
             f"Expected peak Python heap < {u.nbytes // 4} bytes, got {peak_bytes} bytes"
         )
+
+
+def test_t6_l3_resolved_weak_pressure_m2_70000pa_is_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolved weak m=2 pressure modulation (1e-8) on 70,000 Pa background must not warn."""
+    with DryLBM(truncation=6, nlev=3) as model:
+        assert model._core.has_set_basic_state_grid_v2 is True
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        m2 = (np.cos(lat_rad)[:, None] ** 2) * np.cos(2.0 * lon_rad)[None, :]
+        ps = np.ascontiguousarray(70000.0 * (1.0 + 1e-8 * m2), dtype=np.float64)
+
+        # Native v2 path must be silent
+        with warnings.catch_warnings(record=True) as caught_native:
+            warnings.simplefilter("always")
+            model.set_basic_state(ps=ps)
+        assert [w for w in caught_native if issubclass(w.category, UserWarning)] == []
+
+        # Direct C API check confirms centered anomaly residual matches reference and exceeded == 0
+        log_ps = np.log(ps)
+        pi_anom = log_ps - np.mean(log_ps)
+        pi_trunc = model.spec_to_grid_2d(model.grid_to_spec_2d(pi_anom))
+        ref_rel = float(np.linalg.norm(pi_trunc - pi_anom)) / float(np.linalg.norm(pi_anom))
+
+        residuals = (ctypes.c_double * 4)(1.0, 1.0, 1.0, 1.0)
+        exceeded = ctypes.c_int(1)
+        opts = core.OpenLBMBasicStateOptionsV2(
+            struct_size=ctypes.sizeof(core.OpenLBMBasicStateOptionsV2),
+            abi_version=core.OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION,
+            truncate_spectral=0,
+            check_subtruncation=1,
+            warn_threshold=1e-6,
+            callback=core.SUBTRUNCATION_CALLBACK_TYPE(0),
+            user_data=None,
+            out_residuals=residuals,
+            out_exceeded=ctypes.pointer(exceeded),
+        )
+        rc = model._lib.openlbm_set_basic_state_grid_v2(
+            model._handle,
+            None,
+            None,
+            None,
+            ps.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(opts),
+        )
+        assert rc == 0
+        assert exceeded.value == 0
+        assert residuals[3] < 5e-7
+        assert abs(residuals[3] - ref_rel) < 1e-12
+
+        # Fallback path must also be silent for the exact same input
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_set_basic_state_grid_v2", False)
+            with warnings.catch_warnings(record=True) as caught_fb:
+                warnings.simplefilter("always")
+                model.set_basic_state(ps=ps)
+        assert [w for w in caught_fb if issubclass(w.category, UserWarning)] == []

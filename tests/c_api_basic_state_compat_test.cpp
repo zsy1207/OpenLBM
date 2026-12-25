@@ -436,8 +436,9 @@ int main() {
         openlbm_destroy(h_t1);
     }
 
-    // 11. openlbm_set_basic_state_grid_checked: residual accuracy, sub-1 Pa ps,
-    //     1e-14 roundoff silence, callback abort rollback, and _ex ABI compatibility.
+    // 11. openlbm_set_basic_state_grid_v2: versioned ABI validation, residual accuracy,
+    //     centered log-pressure anomaly projection (T6/L3 weak m=2 at 70,000 Pa),
+    //     sub-1 Pa ps, 1e-14 roundoff silence, callback abort rollback, and _ex ABI compatibility.
     {
         OpenLBMConfigV2 cfg_chk{};
         CHECK(openlbm_default_config_v2(&cfg_chk, sizeof(cfg_chk), 7, 3) == 0);
@@ -501,14 +502,32 @@ int main() {
                 st->rel[3] = rps;
                 return st->return_code;
             };
+            auto make_opts = [](OpenLBMSubtruncationCallback fn, void* ud, double* res,
+                                int* exceeded) {
+                OpenLBMBasicStateOptionsV2 opts{};
+                opts.struct_size = sizeof(OpenLBMBasicStateOptionsV2);
+                opts.abi_version = OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION;
+                opts.truncate_spectral = 0;
+                opts.check_subtruncation = 1;
+                opts.warn_threshold = 1e-6;
+                opts.callback = fn;
+                opts.user_data = ud;
+                opts.out_residuals = res;
+                opts.out_exceeded = exceeded;
+                return opts;
+            };
 
-            // (a) Clean resolved fields: residuals <= 1e-6, callback not invoked
+            // (a) Clean resolved fields: residuals <= 1e-6, exceeded == 0, callback not invoked
             CallbackState cb_clean;
             double res_clean[4] = {1.0, 1.0, 1.0, 1.0};
-            CHECK(openlbm_set_basic_state_grid_checked(hc, u_clean.data(), v_clean.data(),
-                                                       T_clean.data(), ps_clean.data(), 0, 1, cb,
-                                                       &cb_clean, res_clean) == 0);
+            int exceeded_clean = 1;
+            OpenLBMBasicStateOptionsV2 opts_clean =
+                make_opts(cb, &cb_clean, res_clean, &exceeded_clean);
+            CHECK(openlbm_set_basic_state_grid_v2(hc, u_clean.data(), v_clean.data(),
+                                                  T_clean.data(), ps_clean.data(),
+                                                  &opts_clean) == 0);
             CHECK(cb_clean.calls == 0);
+            CHECK(exceeded_clean == 0);
             for (int r = 0; r < 4; ++r) {
                 CHECK(res_clean[r] < 1e-6);
             }
@@ -528,10 +547,13 @@ int main() {
             CallbackState cb_abort;
             cb_abort.return_code = 1;
             double res_sub[4] = {0.0, 0.0, 0.0, 0.0};
-            CHECK(openlbm_set_basic_state_grid_checked(hc, u_sub.data(), v_sub.data(), T_sub.data(),
-                                                       ps_sub.data(), 0, 1, cb, &cb_abort,
-                                                       res_sub) == -1);
+            int exceeded_sub = 0;
+            OpenLBMBasicStateOptionsV2 opts_abort =
+                make_opts(cb, &cb_abort, res_sub, &exceeded_sub);
+            CHECK(openlbm_set_basic_state_grid_v2(hc, u_sub.data(), v_sub.data(), T_sub.data(),
+                                                  ps_sub.data(), &opts_abort) == -1);
             CHECK(cb_abort.calls == 1);
+            CHECK(exceeded_sub == 1);
             for (int r = 0; r < 4; ++r) {
                 CHECK(res_sub[r] > 0.5);
                 CHECK(std::abs(cb_abort.rel[r] - res_sub[r]) < 1e-15);
@@ -550,19 +572,61 @@ int main() {
             CHECK(openlbm_apply_operator(hc, x_spec.data(), y_after.data()) == 0);
             CHECK(y_after == y_before);
 
-            // (c) Sub-1 Pa ps with m=9 power triggers accurate rel_ps > 0.5 and NULL fields stay 0
+            // (c) ABI validation: invalid struct_size, abi_version, non-zero trailing bytes,
+            //     and negative/NaN warn_threshold must fail without mutating state.
+            OpenLBMBasicStateOptionsV2 bad_size = opts_clean;
+            bad_size.struct_size = OPENLBM_BASIC_STATE_OPTIONS_V2_MIN_SIZE - 1;
+            CHECK(openlbm_set_basic_state_grid_v2(hc, u_sub.data(), nullptr, nullptr, nullptr,
+                                                  &bad_size) == -1);
+
+            OpenLBMBasicStateOptionsV2 bad_ver = opts_clean;
+            bad_ver.abi_version = OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION + 1;
+            CHECK(openlbm_set_basic_state_grid_v2(hc, u_sub.data(), nullptr, nullptr, nullptr,
+                                                  &bad_ver) == -1);
+
+            struct ExtendedOptions {
+                OpenLBMBasicStateOptionsV2 base{};
+                int extra_field = 1;
+            } bad_ext;
+            bad_ext.base = opts_clean;
+            bad_ext.base.struct_size = sizeof(ExtendedOptions);
+            bad_ext.extra_field = 1;
+            CHECK(openlbm_set_basic_state_grid_v2(hc, u_sub.data(), nullptr, nullptr, nullptr,
+                                                  &bad_ext.base) == -1);
+
+            OpenLBMBasicStateOptionsV2 bad_thresh = opts_clean;
+            bad_thresh.warn_threshold = -1e-6;
+            CHECK(openlbm_set_basic_state_grid_v2(hc, u_sub.data(), nullptr, nullptr, nullptr,
+                                                  &bad_thresh) == -1);
+            bad_thresh.warn_threshold = std::numeric_limits<double>::quiet_NaN();
+            CHECK(openlbm_set_basic_state_grid_v2(hc, u_sub.data(), nullptr, nullptr, nullptr,
+                                                  &bad_thresh) == -1);
+
+            // Verify state still unchanged after all ABI validation rejections
+            CHECK(openlbm_get_basic_state_grid(hc, u_after.data(), v_after.data(), T_after.data(),
+                                               ps_after.data()) == 0);
+            CHECK(u_after == u_before);
+
+            // NULL options defaults cleanly to raw commit
+            CHECK(openlbm_set_basic_state_grid_v2(hc, u_clean.data(), v_clean.data(),
+                                                  T_clean.data(), ps_clean.data(), nullptr) == 0);
+
+            // (d) Sub-1 Pa ps with m=9 power triggers accurate rel_ps > 0.5 and NULL fields stay 0
             CallbackState cb_sub1;
             double res_sub1[4] = {1.0, 1.0, 1.0, 0.0};
-            CHECK(openlbm_set_basic_state_grid_checked(hc, nullptr, nullptr, nullptr,
-                                                       ps_sub1.data(), 0, 1, cb, &cb_sub1,
-                                                       res_sub1) == 0);
+            int exceeded_sub1 = 0;
+            OpenLBMBasicStateOptionsV2 opts_sub1 =
+                make_opts(cb, &cb_sub1, res_sub1, &exceeded_sub1);
+            CHECK(openlbm_set_basic_state_grid_v2(hc, nullptr, nullptr, nullptr, ps_sub1.data(),
+                                                  &opts_sub1) == 0);
             CHECK(cb_sub1.calls == 1);
+            CHECK(exceeded_sub1 == 1);
             CHECK(res_sub1[0] == 0.0);
             CHECK(res_sub1[1] == 0.0);
             CHECK(res_sub1[2] == 0.0);
             CHECK(res_sub1[3] > 0.5);
 
-            // (d) Uniform T and constant ps with ~1e-14 noise stays silent via anomaly guard
+            // (e) Uniform T and constant ps with ~1e-14 noise stays silent via anomaly guard
             std::vector<double> T_noise(n3d, 260.0);
             std::vector<double> ps_noise(n2d, 100000.0);
             for (std::size_t i = 0; i < n3d; ++i) {
@@ -573,14 +637,17 @@ int main() {
             }
             CallbackState cb_noise;
             double res_noise[4] = {1.0, 1.0, 1.0, 1.0};
-            CHECK(openlbm_set_basic_state_grid_checked(hc, nullptr, nullptr, T_noise.data(),
-                                                       ps_noise.data(), 0, 1, cb, &cb_noise,
-                                                       res_noise) == 0);
+            int exceeded_noise = 1;
+            OpenLBMBasicStateOptionsV2 opts_noise =
+                make_opts(cb, &cb_noise, res_noise, &exceeded_noise);
+            CHECK(openlbm_set_basic_state_grid_v2(hc, nullptr, nullptr, T_noise.data(),
+                                                  ps_noise.data(), &opts_noise) == 0);
             CHECK(cb_noise.calls == 0);
+            CHECK(exceeded_noise == 0);
             CHECK(res_noise[2] == 0.0);
             CHECK(res_noise[3] == 0.0);
 
-            // (e) openlbm_set_basic_state_grid_ex ABI compatibility unchanged
+            // (f) openlbm_set_basic_state_grid_ex ABI compatibility unchanged
             CHECK(openlbm_set_basic_state_grid_ex(hc, u_clean.data(), v_clean.data(),
                                                   T_clean.data(), ps_clean.data(), 0) == 0);
             CHECK(openlbm_get_basic_state_grid(hc, u_after.data(), v_after.data(), T_after.data(),
@@ -591,6 +658,58 @@ int main() {
             CHECK(ps_after == ps_clean);
 
             openlbm_destroy(hc);
+        }
+
+        // (g) Exact T6/L3 resolved weak pressure m=2 case (70,000 Pa background, 1e-8 modulation):
+        //     centered log-pressure anomaly projection residual must stay near machine epsilon
+        //     (no false warning from O(1) log(70000/100000) background offset).
+        OpenLBMConfigV2 cfg_t6{};
+        CHECK(openlbm_default_config_v2(&cfg_t6, sizeof(cfg_t6), 6, 3) == 0);
+        OpenLBMHandle* h_t6 = openlbm_create_v2(&cfg_t6);
+        CHECK(h_t6 != nullptr);
+        if (h_t6) {
+            const int nlat6 = openlbm_get_nlat(h_t6);
+            const int nlon6 = openlbm_get_nlon(h_t6);
+            const std::size_t n2d6 = static_cast<std::size_t>(nlat6) * nlon6;
+            std::vector<double> lat6(static_cast<std::size_t>(nlat6));
+            std::vector<double> lon6(static_cast<std::size_t>(nlon6));
+            CHECK(openlbm_get_grid(h_t6, lat6.data(), lon6.data(), nullptr, nullptr) == 0);
+
+            std::vector<double> ps_weak(n2d6, 70000.0);
+            for (int j = 0; j < nlat6; ++j) {
+                const double c = std::cos(lat6[j] * kDegToRad);
+                const double env = c * c;
+                for (int i = 0; i < nlon6; ++i) {
+                    const double lon = lon6[i] * kDegToRad;
+                    const double m2 = env * std::cos(2.0 * lon);
+                    ps_weak[static_cast<std::size_t>(j) * nlon6 + i] = 70000.0 * (1.0 + 1e-8 * m2);
+                }
+            }
+
+            int cb_calls = 0;
+            auto cb_weak = [](double, double, double, double, void* ud) -> int {
+                ++(*static_cast<int*>(ud));
+                return 0;
+            };
+            double res_weak[4] = {1.0, 1.0, 1.0, 1.0};
+            int exceeded_weak = 1;
+            OpenLBMBasicStateOptionsV2 opts_weak{};
+            opts_weak.struct_size = sizeof(OpenLBMBasicStateOptionsV2);
+            opts_weak.abi_version = OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION;
+            opts_weak.truncate_spectral = 0;
+            opts_weak.check_subtruncation = 1;
+            opts_weak.warn_threshold = 1e-6;
+            opts_weak.callback = cb_weak;
+            opts_weak.user_data = &cb_calls;
+            opts_weak.out_residuals = res_weak;
+            opts_weak.out_exceeded = &exceeded_weak;
+
+            CHECK(openlbm_set_basic_state_grid_v2(h_t6, nullptr, nullptr, nullptr, ps_weak.data(),
+                                                  &opts_weak) == 0);
+            CHECK(cb_calls == 0);
+            CHECK(exceeded_weak == 0);
+            CHECK(res_weak[3] < 5e-7);
+            openlbm_destroy(h_t6);
         }
     }
 

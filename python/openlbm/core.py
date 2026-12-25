@@ -67,6 +67,7 @@ class VerticalScheme(IntEnum):
 
 
 OPENLBM_CONFIG_V2_ABI_VERSION = 2
+OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION = 2
 
 SUBTRUNCATION_CALLBACK_TYPE = ctypes.CFUNCTYPE(
     ctypes.c_int,
@@ -76,6 +77,22 @@ SUBTRUNCATION_CALLBACK_TYPE = ctypes.CFUNCTYPE(
     ctypes.c_double,
     ctypes.c_void_p,
 )
+
+
+class OpenLBMBasicStateOptionsV2(ctypes.Structure):
+    """C ABI mirror of versioned/sized ``struct OpenLBMBasicStateOptionsV2`` in ``c_api.hpp``."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("abi_version", ctypes.c_uint32),
+        ("truncate_spectral", ctypes.c_int),
+        ("check_subtruncation", ctypes.c_int),
+        ("warn_threshold", ctypes.c_double),
+        ("callback", SUBTRUNCATION_CALLBACK_TYPE),
+        ("user_data", ctypes.c_void_p),
+        ("out_residuals", ctypes.POINTER(ctypes.c_double)),
+        ("out_exceeded", ctypes.POINTER(ctypes.c_int)),
+    ]
 
 
 class OpenLBMConfig(ctypes.Structure):
@@ -347,7 +364,7 @@ class OpenLBMLib:
         self.has_solve_info_ex: bool = False
         self.has_is_grid_quadratic: bool = False
         self.has_set_basic_state_grid_ex: bool = False
-        self.has_set_basic_state_grid_checked: bool = False
+        self.has_set_basic_state_grid_v2: bool = False
         self.has_truncate_basic_state: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
@@ -515,19 +532,15 @@ class OpenLBMLib:
             "openlbm_set_basic_state_grid_ex", [c_vp, c_dp, c_dp, c_dp, c_dp, c_i], c_i
         )
 
-        self.has_set_basic_state_grid_checked = self._bind_optional(
-            "openlbm_set_basic_state_grid_checked",
+        self.has_set_basic_state_grid_v2 = self._bind_optional(
+            "openlbm_set_basic_state_grid_v2",
             [
                 c_vp,
                 c_dp,
                 c_dp,
                 c_dp,
                 c_dp,
-                c_i,
-                c_i,
-                SUBTRUNCATION_CALLBACK_TYPE,
-                c_vp,
-                c_dp,
+                ctypes.POINTER(OpenLBMBasicStateOptionsV2),
             ],
             c_i,
         )

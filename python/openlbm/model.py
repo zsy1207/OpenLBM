@@ -15,9 +15,11 @@ import numpy as np
 
 from .core import (
     _SIZE_T_MAX,
+    OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION,
     OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE,
     SUBTRUNCATION_CALLBACK_TYPE,
     HdiffMomentumMode,
+    OpenLBMBasicStateOptionsV2,
     OpenLBMConfig,
     OpenLBMConfigV2,
     OpenLBMLib,
@@ -1230,7 +1232,7 @@ class DryLBM:
         if warn_subtruncation and (
             u_a is not None or v_a is not None or t_a is not None or ps_a is not None
         ):
-            if self._core.has_set_basic_state_grid_checked:
+            if self._core.has_set_basic_state_grid_v2:
                 callback_exc: list[BaseException] = []
                 has_u = u_a is not None
                 has_v = v_a is not None
@@ -1265,8 +1267,19 @@ class DryLBM:
                         return 1
 
                 cb = SUBTRUNCATION_CALLBACK_TYPE(_on_subtruncation)
-                rc = self._lib.openlbm_set_basic_state_grid_checked(
-                    h, u_p, v_p, t_p, ps_p, 0, 1, cb, None, None
+                opts = OpenLBMBasicStateOptionsV2(
+                    struct_size=ctypes.sizeof(OpenLBMBasicStateOptionsV2),
+                    abi_version=OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION,
+                    truncate_spectral=0,
+                    check_subtruncation=1,
+                    warn_threshold=1e-6,
+                    callback=cb,
+                    user_data=None,
+                    out_residuals=None,
+                    out_exceeded=None,
+                )
+                rc = self._lib.openlbm_set_basic_state_grid_v2(
+                    h, u_p, v_p, t_p, ps_p, ctypes.byref(opts)
                 )
                 if callback_exc:
                     raise callback_exc[0]

@@ -85,7 +85,7 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_get_hdiff_momentum_mode",
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
-        "openlbm_set_basic_state_grid_checked",
+        "openlbm_set_basic_state_grid_v2",
         "openlbm_truncate_basic_state",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",

@@ -395,9 +395,11 @@ struct SubtruncationCheckOptions {
     bool check_v = false;
     bool check_T = false;
     bool check_ps = false;
+    double warn_threshold = 1e-6;
     OpenLBMSubtruncationCallback callback = nullptr;
     void* user_data = nullptr;
     double* out_residuals = nullptr;
+    int* out_exceeded = nullptr;
 };
 
 constexpr double kSubtruncationWarnThreshold = 1e-6;
@@ -429,7 +431,6 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
     // sub-1 Pa pressures are not clamped to 1 Pa; legacy raw paths retain
     // log(max(ps, 1.0) / p_ref).
     const double log_p_ref = std::log(g.p_ref);
-    bool has_sub1_ps = false;
     if (truncate_spectral) {
         for (std::size_t idx = 0; idx < n2d; ++idx) {
             if (!std::isfinite(bs.ps[idx]) || bs.ps[idx] <= 0.0) {
@@ -445,9 +446,6 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
         }
     } else {
         for (std::size_t idx = 0; idx < n2d; ++idx) {
-            if (bs.ps[idx] < 1.0) {
-                has_sub1_ps = true;
-            }
             const double pi_val = std::log(std::max(bs.ps[idx], 1.0) / g.p_ref);
             if (!std::isfinite(pi_val)) {
                 throw std::invalid_argument(
@@ -493,7 +491,8 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
             bs.ps[idx] = ps_reconstructed;
         }
     } else if (check_opts && check_opts->enabled && out_residuals &&
-               (check_opts->callback != nullptr || check_opts->out_residuals != nullptr)) {
+               (check_opts->callback != nullptr || check_opts->out_residuals != nullptr ||
+                check_opts->out_exceeded != nullptr)) {
         double rel_u = 0.0;
         double rel_v = 0.0;
         double rel_T = 0.0;
@@ -615,49 +614,32 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
         }
 
         if (check_opts->check_ps && n2d > 0) {
-            if (!has_sub1_ps) {
-                // bs.pi[i] = log(ps[i]) - log(p_ref), so log(ps[i]) = bs.pi[i] + log_p_ref
-                // and pi_anom[i] = bs.pi[i] - mean(bs.pi). Reuse pi_s directly.
-                const double pi0 = bs.pi[0];
-                double pi_diff_sum = 0.0;
-                for (std::size_t i = 0; i < n2d; ++i) {
-                    pi_diff_sum += (bs.pi[i] - pi0);
-                }
-                const double pi_mean = pi0 + pi_diff_sum / static_cast<double>(n2d);
-                const double log_ps_norm =
-                    slice_shifted_norm(bs.pi.data(), -log_p_ref, n2d).value();
-                const double pi_anom_norm = slice_shifted_norm(bs.pi.data(), pi_mean, n2d).value();
-                if (pi_anom_norm > kSubtruncationAnomalyGuard * std::max(log_ps_norm, 1.0)) {
-                    std::vector<double> pi_trunc(n2d);
-                    spec.s2g_2d(pi_s.data(), pi_trunc.data());
-                    rel_ps =
-                        slice_diff_norm(pi_trunc.data(), bs.pi.data(), n2d).value() / pi_anom_norm;
-                }
-            } else {
-                // Sub-1 Pa values were clamped in bs.pi; compute rel_ps directly from log(ps).
-                std::vector<double> log_ps(n2d);
-                for (std::size_t i = 0; i < n2d; ++i) {
-                    log_ps[i] = std::log(bs.ps[i]);
-                }
-                const double lp0 = log_ps[0];
-                double lp_diff_sum = 0.0;
-                for (std::size_t i = 0; i < n2d; ++i) {
-                    lp_diff_sum += (log_ps[i] - lp0);
-                }
-                const double log_ps_mean = lp0 + lp_diff_sum / static_cast<double>(n2d);
-                const double log_ps_norm = slice_norm(log_ps.data(), n2d).value();
-                for (std::size_t i = 0; i < n2d; ++i) {
-                    log_ps[i] -= log_ps_mean;
-                }
-                const double pi_anom_norm = slice_norm(log_ps.data(), n2d).value();
-                if (pi_anom_norm > kSubtruncationAnomalyGuard * std::max(log_ps_norm, 1.0)) {
-                    std::vector<double> pi_anom_s(static_cast<std::size_t>(g.nmodes));
-                    std::vector<double> pi_trunc(n2d);
-                    spec.g2s_2d(log_ps.data(), pi_anom_s.data());
-                    spec.s2g_2d(pi_anom_s.data(), pi_trunc.data());
-                    rel_ps =
-                        slice_diff_norm(pi_trunc.data(), log_ps.data(), n2d).value() / pi_anom_norm;
-                }
+            // Compute the centered log-pressure anomaly projection residual
+            // directly from log(ps) - mean(log(ps)) so O(1) background offsets
+            // (e.g. ps != p_ref) do not inject roundoff into weak resolved anomalies
+            // and sub-1 Pa pressures are handled identically without clamping.
+            std::vector<double> log_ps(n2d);
+            for (std::size_t i = 0; i < n2d; ++i) {
+                log_ps[i] = std::log(bs.ps[i]);
+            }
+            const double lp0 = log_ps[0];
+            double lp_diff_sum = 0.0;
+            for (std::size_t i = 0; i < n2d; ++i) {
+                lp_diff_sum += (log_ps[i] - lp0);
+            }
+            const double log_ps_mean = lp0 + lp_diff_sum / static_cast<double>(n2d);
+            const double log_ps_norm = slice_norm(log_ps.data(), n2d).value();
+            for (std::size_t i = 0; i < n2d; ++i) {
+                log_ps[i] -= log_ps_mean;
+            }
+            const double pi_anom_norm = slice_norm(log_ps.data(), n2d).value();
+            if (pi_anom_norm > kSubtruncationAnomalyGuard * std::max(log_ps_norm, 1.0)) {
+                std::vector<double> pi_anom_s(static_cast<std::size_t>(g.nmodes));
+                std::vector<double> pi_trunc(n2d);
+                spec.g2s_2d(log_ps.data(), pi_anom_s.data());
+                spec.s2g_2d(pi_anom_s.data(), pi_trunc.data());
+                rel_ps =
+                    slice_diff_norm(pi_trunc.data(), log_ps.data(), n2d).value() / pi_anom_norm;
             }
         }
 
@@ -767,15 +749,17 @@ bool commit_basic_state(OpenLBMHandle* h, std::unique_ptr<openlbm::BasicState> c
         if (check_opts->out_residuals) {
             std::copy(residuals.begin(), residuals.end(), check_opts->out_residuals);
         }
-        if (check_opts->enabled && !truncate_spectral && check_opts->callback != nullptr) {
-            const double max_rel =
-                std::max({residuals[0], residuals[1], residuals[2], residuals[3]});
-            if (max_rel > kSubtruncationWarnThreshold) {
-                const int cb_rc = check_opts->callback(residuals[0], residuals[1], residuals[2],
-                                                       residuals[3], check_opts->user_data);
-                if (cb_rc != 0) {
-                    return false;
-                }
+        const bool exceeded = check_opts->enabled && !truncate_spectral &&
+                              (std::max({residuals[0], residuals[1], residuals[2], residuals[3]}) >
+                               check_opts->warn_threshold);
+        if (check_opts->out_exceeded) {
+            *check_opts->out_exceeded = exceeded ? 1 : 0;
+        }
+        if (exceeded && check_opts->callback != nullptr) {
+            const int cb_rc = check_opts->callback(residuals[0], residuals[1], residuals[2],
+                                                   residuals[3], check_opts->user_data);
+            if (cb_rc != 0) {
+                return false;
             }
         }
     }
@@ -1253,12 +1237,46 @@ int openlbm_set_basic_state_rest(OpenLBMHandle* h, const double* T0_profile, dou
     });
 }
 
-int openlbm_set_basic_state_grid_checked(OpenLBMHandle* h, const double* u, const double* v,
-                                         const double* T, const double* ps, int truncate_spectral,
-                                         int check_subtruncation,
-                                         OpenLBMSubtruncationCallback callback, void* user_data,
-                                         double* out_residuals) {
+int openlbm_set_basic_state_grid_v2(OpenLBMHandle* h, const double* u, const double* v,
+                                    const double* T, const double* ps,
+                                    const OpenLBMBasicStateOptionsV2* options) {
     return guard_call(h, [&]() -> int {
+        bool truncate_spectral = false;
+        SubtruncationCheckOptions check_opts;
+        if (options != nullptr) {
+            if (options->struct_size < OPENLBM_BASIC_STATE_OPTIONS_V2_MIN_SIZE) {
+                throw std::invalid_argument("set_basic_state_grid_v2: invalid options struct_size");
+            }
+            if (options->abi_version != OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid_v2: unsupported options abi_version");
+            }
+            if (options->struct_size > sizeof(OpenLBMBasicStateOptionsV2)) {
+                const auto* raw = reinterpret_cast<const unsigned char*>(options);
+                for (std::size_t i = sizeof(OpenLBMBasicStateOptionsV2); i < options->struct_size;
+                     ++i) {
+                    if (raw[i] != 0) {
+                        throw std::invalid_argument(
+                            "set_basic_state_grid_v2: unsupported non-zero trailing fields in "
+                            "OpenLBMBasicStateOptionsV2");
+                    }
+                }
+            }
+            if (!std::isfinite(options->warn_threshold) || options->warn_threshold < 0.0) {
+                throw std::invalid_argument(
+                    "set_basic_state_grid_v2: warn_threshold must be finite and >= 0");
+            }
+            truncate_spectral = (options->truncate_spectral != 0);
+            check_opts.enabled = (options->check_subtruncation != 0);
+            check_opts.warn_threshold = (options->warn_threshold > 0.0)
+                                            ? options->warn_threshold
+                                            : kSubtruncationWarnThreshold;
+            check_opts.callback = options->callback;
+            check_opts.user_data = options->user_data;
+            check_opts.out_residuals = options->out_residuals;
+            check_opts.out_exceeded = options->out_exceeded;
+        }
+
         const auto& g = h->grid;
         const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
         const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
@@ -1294,18 +1312,13 @@ int openlbm_set_basic_state_grid_checked(OpenLBMHandle* h, const double* u, cons
         else
             std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), g.p_ref);
 
-        SubtruncationCheckOptions check_opts;
-        check_opts.enabled = (check_subtruncation != 0);
         check_opts.check_u = (u != nullptr);
         check_opts.check_v = (v != nullptr);
         check_opts.check_T = (T != nullptr);
         check_opts.check_ps = (ps != nullptr);
-        check_opts.callback = callback;
-        check_opts.user_data = user_data;
-        check_opts.out_residuals = out_residuals;
 
-        if (!commit_basic_state(h, std::move(candidate_bs), truncate_spectral != 0, &check_opts)) {
-            return set_err(h, "set_basic_state_grid: aborted by sub-truncation callback");
+        if (!commit_basic_state(h, std::move(candidate_bs), truncate_spectral, &check_opts)) {
+            return set_err(h, "set_basic_state_grid_v2: aborted by sub-truncation callback");
         }
         return 0;
     });
@@ -1313,8 +1326,11 @@ int openlbm_set_basic_state_grid_checked(OpenLBMHandle* h, const double* u, cons
 
 int openlbm_set_basic_state_grid_ex(OpenLBMHandle* h, const double* u, const double* v,
                                     const double* T, const double* ps, int truncate_spectral) {
-    return openlbm_set_basic_state_grid_checked(h, u, v, T, ps, truncate_spectral, 0, nullptr,
-                                                nullptr, nullptr);
+    OpenLBMBasicStateOptionsV2 opts{};
+    opts.struct_size = sizeof(OpenLBMBasicStateOptionsV2);
+    opts.abi_version = OPENLBM_BASIC_STATE_OPTIONS_V2_ABI_VERSION;
+    opts.truncate_spectral = truncate_spectral;
+    return openlbm_set_basic_state_grid_v2(h, u, v, T, ps, &opts);
 }
 
 int openlbm_set_basic_state_grid(OpenLBMHandle* h, const double* u, const double* v,
