@@ -339,6 +339,7 @@ class OpenLBMLib:
         self.has_solve_info_ex: bool = False
         self.has_is_grid_quadratic: bool = False
         self.has_set_basic_state_grid_ex: bool = False
+        self.has_set_basic_state_grid_checked: bool = False
         self.has_truncate_basic_state: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
@@ -432,6 +433,7 @@ class OpenLBMLib:
         lib = self.lib
         c_vp = ctypes.c_void_p
         c_i = ctypes.c_int
+        c_ip = ctypes.POINTER(ctypes.c_int)
         c_d = ctypes.c_double
         c_dp = ctypes.POINTER(ctypes.c_double)
         c_sz = ctypes.c_size_t
@@ -506,6 +508,12 @@ class OpenLBMLib:
 
         self.has_set_basic_state_grid_ex = self._bind_optional(
             "openlbm_set_basic_state_grid_ex", [c_vp, c_dp, c_dp, c_dp, c_dp, c_i], c_i
+        )
+
+        self.has_set_basic_state_grid_checked = self._bind_optional(
+            "openlbm_set_basic_state_grid_checked",
+            [c_vp, c_dp, c_dp, c_dp, c_dp, c_d, c_i, c_dp, c_ip],
+            c_i,
         )
 
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
