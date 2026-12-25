@@ -543,10 +543,10 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
 
         int jh = 0;
         for (; jh + 4 <= nh; jh += 4) {
-            __m256d a00 = Accumulate ? _mm256_loadu_pd(o0_0 + jh) : _mm256_setzero_pd();
-            __m256d a10 = Accumulate ? _mm256_loadu_pd(o1_0 + jh) : _mm256_setzero_pd();
-            __m256d a20 = Accumulate ? _mm256_loadu_pd(o2_0 + jh) : _mm256_setzero_pd();
-            __m256d a30 = Accumulate ? _mm256_loadu_pd(o3_0 + jh) : _mm256_setzero_pd();
+            __m256d a00 = _mm256_setzero_pd();
+            __m256d a10 = _mm256_setzero_pd();
+            __m256d a20 = _mm256_setzero_pd();
+            __m256d a30 = _mm256_setzero_pd();
             [[maybe_unused]] __m256d a01 = _mm256_setzero_pd();
             [[maybe_unused]] __m256d a11 = _mm256_setzero_pd();
             [[maybe_unused]] __m256d a21 = _mm256_setzero_pd();
@@ -556,6 +556,10 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
             [[maybe_unused]] __m256d a22 = _mm256_setzero_pd();
             [[maybe_unused]] __m256d a32 = _mm256_setzero_pd();
             if constexpr (Accumulate) {
+                a00 = _mm256_loadu_pd(o0_0 + jh);
+                a10 = _mm256_loadu_pd(o1_0 + jh);
+                a20 = _mm256_loadu_pd(o2_0 + jh);
+                a30 = _mm256_loadu_pd(o3_0 + jh);
                 if constexpr (NB > 1) {
                     a01 = _mm256_loadu_pd(o0_1 + jh);
                     a11 = _mm256_loadu_pd(o1_1 + jh);
@@ -616,13 +620,14 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
             }
         }
         for (; jh < nh; ++jh) {
-            double a00 = Accumulate ? o0_0[jh] : 0.0;
-            double a10 = Accumulate ? o1_0[jh] : 0.0;
-            double a20 = Accumulate ? o2_0[jh] : 0.0;
-            double a30 = Accumulate ? o3_0[jh] : 0.0;
+            double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
             [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
             [[maybe_unused]] double a02 = 0.0, a12 = 0.0, a22 = 0.0, a32 = 0.0;
             if constexpr (Accumulate) {
+                a00 = o0_0[jh];
+                a10 = o1_0[jh];
+                a20 = o2_0[jh];
+                a30 = o3_0[jh];
                 if constexpr (NB > 1) {
                     a01 = o0_1[jh];
                     a11 = o1_1[jh];
@@ -674,7 +679,11 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                 o3_2[jh] = a32;
             }
         }
-        return;
+    } else {
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
+                                              level_stride);
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
+                                              level_stride);
     }
 #elif defined(__aarch64__)
     if constexpr (NB <= 3) {
@@ -701,14 +710,10 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
 
         int jh = 0;
         for (; jh + 4 <= nh; jh += 4) {
-            float64x2_t a00a = Accumulate ? vld1q_f64(o0_0 + jh) : vdupq_n_f64(0.0);
-            float64x2_t a00b = Accumulate ? vld1q_f64(o0_0 + jh + 2) : vdupq_n_f64(0.0);
-            float64x2_t a10a = Accumulate ? vld1q_f64(o1_0 + jh) : vdupq_n_f64(0.0);
-            float64x2_t a10b = Accumulate ? vld1q_f64(o1_0 + jh + 2) : vdupq_n_f64(0.0);
-            float64x2_t a20a = Accumulate ? vld1q_f64(o2_0 + jh) : vdupq_n_f64(0.0);
-            float64x2_t a20b = Accumulate ? vld1q_f64(o2_0 + jh + 2) : vdupq_n_f64(0.0);
-            float64x2_t a30a = Accumulate ? vld1q_f64(o3_0 + jh) : vdupq_n_f64(0.0);
-            float64x2_t a30b = Accumulate ? vld1q_f64(o3_0 + jh + 2) : vdupq_n_f64(0.0);
+            float64x2_t a00a = vdupq_n_f64(0.0), a00b = vdupq_n_f64(0.0);
+            float64x2_t a10a = vdupq_n_f64(0.0), a10b = vdupq_n_f64(0.0);
+            float64x2_t a20a = vdupq_n_f64(0.0), a20b = vdupq_n_f64(0.0);
+            float64x2_t a30a = vdupq_n_f64(0.0), a30b = vdupq_n_f64(0.0);
             [[maybe_unused]] float64x2_t a01a = vdupq_n_f64(0.0), a01b = vdupq_n_f64(0.0);
             [[maybe_unused]] float64x2_t a11a = vdupq_n_f64(0.0), a11b = vdupq_n_f64(0.0);
             [[maybe_unused]] float64x2_t a21a = vdupq_n_f64(0.0), a21b = vdupq_n_f64(0.0);
@@ -718,6 +723,14 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
             [[maybe_unused]] float64x2_t a22a = vdupq_n_f64(0.0), a22b = vdupq_n_f64(0.0);
             [[maybe_unused]] float64x2_t a32a = vdupq_n_f64(0.0), a32b = vdupq_n_f64(0.0);
             if constexpr (Accumulate) {
+                a00a = vld1q_f64(o0_0 + jh);
+                a00b = vld1q_f64(o0_0 + jh + 2);
+                a10a = vld1q_f64(o1_0 + jh);
+                a10b = vld1q_f64(o1_0 + jh + 2);
+                a20a = vld1q_f64(o2_0 + jh);
+                a20b = vld1q_f64(o2_0 + jh + 2);
+                a30a = vld1q_f64(o3_0 + jh);
+                a30b = vld1q_f64(o3_0 + jh + 2);
                 if constexpr (NB > 1) {
                     a01a = vld1q_f64(o0_1 + jh);
                     a01b = vld1q_f64(o0_1 + jh + 2);
@@ -811,13 +824,14 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
             }
         }
         for (; jh < nh; ++jh) {
-            double a00 = Accumulate ? o0_0[jh] : 0.0;
-            double a10 = Accumulate ? o1_0[jh] : 0.0;
-            double a20 = Accumulate ? o2_0[jh] : 0.0;
-            double a30 = Accumulate ? o3_0[jh] : 0.0;
+            double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
             [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
             [[maybe_unused]] double a02 = 0.0, a12 = 0.0, a22 = 0.0, a32 = 0.0;
             if constexpr (Accumulate) {
+                a00 = o0_0[jh];
+                a10 = o1_0[jh];
+                a20 = o2_0[jh];
+                a30 = o3_0[jh];
                 if constexpr (NB > 1) {
                     a01 = o0_1[jh];
                     a11 = o1_1[jh];
@@ -869,7 +883,11 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                 o3_2[jh] = a32;
             }
         }
-        return;
+    } else {
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
+                                              level_stride);
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
+                                              level_stride);
     }
 #elif defined(OPENLBM_HAS_SSE2_PAIR_KERNEL)
     if constexpr (NB <= 2) {
@@ -888,19 +906,25 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
 
         int jh = 0;
         for (; jh + 2 <= nh; jh += 2) {
-            __m128d a00 = Accumulate ? _mm_loadu_pd(o0_0 + jh) : _mm_setzero_pd();
-            __m128d a10 = Accumulate ? _mm_loadu_pd(o1_0 + jh) : _mm_setzero_pd();
-            __m128d a20 = Accumulate ? _mm_loadu_pd(o2_0 + jh) : _mm_setzero_pd();
-            __m128d a30 = Accumulate ? _mm_loadu_pd(o3_0 + jh) : _mm_setzero_pd();
+            __m128d a00 = _mm_setzero_pd();
+            __m128d a10 = _mm_setzero_pd();
+            __m128d a20 = _mm_setzero_pd();
+            __m128d a30 = _mm_setzero_pd();
             [[maybe_unused]] __m128d a01 = _mm_setzero_pd();
             [[maybe_unused]] __m128d a11 = _mm_setzero_pd();
             [[maybe_unused]] __m128d a21 = _mm_setzero_pd();
             [[maybe_unused]] __m128d a31 = _mm_setzero_pd();
-            if constexpr (Accumulate && NB > 1) {
-                a01 = _mm_loadu_pd(o0_1 + jh);
-                a11 = _mm_loadu_pd(o1_1 + jh);
-                a21 = _mm_loadu_pd(o2_1 + jh);
-                a31 = _mm_loadu_pd(o3_1 + jh);
+            if constexpr (Accumulate) {
+                a00 = _mm_loadu_pd(o0_0 + jh);
+                a10 = _mm_loadu_pd(o1_0 + jh);
+                a20 = _mm_loadu_pd(o2_0 + jh);
+                a30 = _mm_loadu_pd(o3_0 + jh);
+                if constexpr (NB > 1) {
+                    a01 = _mm_loadu_pd(o0_1 + jh);
+                    a11 = _mm_loadu_pd(o1_1 + jh);
+                    a21 = _mm_loadu_pd(o2_1 + jh);
+                    a31 = _mm_loadu_pd(o3_1 + jh);
+                }
             }
             const double* OPENLBM_RESTRICT Tp = T_table + jh;
             const double* OPENLBM_RESTRICT c0p = C0;
@@ -937,16 +961,19 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
             }
         }
         for (; jh < nh; ++jh) {
-            double a00 = Accumulate ? o0_0[jh] : 0.0;
-            double a10 = Accumulate ? o1_0[jh] : 0.0;
-            double a20 = Accumulate ? o2_0[jh] : 0.0;
-            double a30 = Accumulate ? o3_0[jh] : 0.0;
+            double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
             [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
-            if constexpr (Accumulate && NB > 1) {
-                a01 = o0_1[jh];
-                a11 = o1_1[jh];
-                a21 = o2_1[jh];
-                a31 = o3_1[jh];
+            if constexpr (Accumulate) {
+                a00 = o0_0[jh];
+                a10 = o1_0[jh];
+                a20 = o2_0[jh];
+                a30 = o3_0[jh];
+                if constexpr (NB > 1) {
+                    a01 = o0_1[jh];
+                    a11 = o1_1[jh];
+                    a21 = o2_1[jh];
+                    a31 = o3_1[jh];
+                }
             }
             const double* OPENLBM_RESTRICT Tp = T_table + jh;
             for (int k = 0; k < count; ++k) {
@@ -974,13 +1001,18 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                 o3_1[jh] = a31;
             }
         }
-        return;
+    } else {
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
+                                              level_stride);
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
+                                              level_stride);
     }
-#endif
+#else
     gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
                                           level_stride);
     gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
                                           level_stride);
+#endif
 }
 
 template <bool Accumulate, int NB>
