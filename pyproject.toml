@@ -63,7 +63,7 @@ select = [
 # Test fixtures embed C/C++ and Python snippets, regexes and diagnostic strings
 # that must not be rewritten merely to fit the formatter's line length.
 "tests/*.py" = ["S101", "S108", "S603", "S607", "E501"]
-"tests/conftest.py" = ["E402", "BLE001", "S110"] # path setup and cleanup
+"tests/conftest.py" = ["E402", "BLE001"] # path setup and ecCodes probe
 "tests/test_benchmarks_and_readme.py" = ["S102"] # embedded test code
 "tests/test_smoke_test_wheel.py" = ["S102", "RUF043"] # embedded code and existing regexes
 "tests/test_io.py" = ["RUF043", "PLW0108"] # existing regexes and callable stubs

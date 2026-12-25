@@ -27,7 +27,7 @@ public:
     static constexpr int kVectorBatch = 4;
     static constexpr int kScalarBatch = 8;
 
-    OPENLBM_API explicit SpectralTransform(const Grid& grid);
+    OPENLBM_API explicit SpectralTransform(const Grid& grid, int num_threads = 0);
     OPENLBM_API SpectralTransform(const SpectralTransform& other);
     OPENLBM_API SpectralTransform(SpectralTransform&& other) noexcept;
     SpectralTransform& operator=(const SpectralTransform&) = delete;
@@ -55,6 +55,10 @@ public:
     OPENLBM_API void g2s_multi_batch(const double* const* grid_fields, double* const* spec_fields,
                                      int nfields, int nlev, std::size_t grid_stride = 0) const;
     OPENLBM_API void s2g_multi_batch(const double* const* spec_fields, double* const* grid_fields,
+                                     int nfields, int nlev, std::size_t grid_stride = 0) const;
+    OPENLBM_API void g2s_batch_multi(const double* const* grid_in, double* const* spec_out,
+                                     int nfields, int nlev, std::size_t grid_stride = 0) const;
+    OPENLBM_API void s2g_batch_multi(const double* const* spec_in, double* const* grid_out,
                                      int nfields, int nlev, std::size_t grid_stride = 0) const;
 
     // 3D scalar transforms (OpenMP parallel across k = 0..nlev-1):
@@ -114,9 +118,13 @@ public:
     // Pre-allocate at least `num_threads` per-worker scratch slots in the pool.
     OPENLBM_API void ensure_scratch_capacity(int num_threads) const;
 
+    // Configured per-instance thread count (0 = OpenMP default).
+    int num_threads() const noexcept { return num_threads_; }
+
     // Determine the active OpenMP team size for a parallel region with `work_items`
-    // independent iterations (pass 0 to query the full active team size).
-    OPENLBM_API static int active_team_size(int work_items = 0) noexcept;
+    // independent iterations (pass 0 to query the full active team size) and an optional
+    // per-handle `requested_threads` budget (0 = OpenMP default).
+    OPENLBM_API static int active_team_size(int work_items = 0, int requested_threads = 0) noexcept;
 
     struct ThreadScratch;
 
@@ -175,6 +183,7 @@ private:
     int nlat_ = 0;
     int nh_ = 0; // nlat / 2 (Northern Hemisphere latitudes)
     int nlon_ = 0;
+    int num_threads_ = 0;
 
     static constexpr int kFftBatch = 4;
 
