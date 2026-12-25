@@ -703,22 +703,39 @@ inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, in
 //   C_new      = W_{m+1} * Q_C            -> V.col(0..k_new-1)      [FP64]
 //   U_new      = Z_hat * P_k              -> Z.col(0..k_new-1)      [FP32]
 //   Vtilde_new = [V_tilde, V_arn] * P_k   -> V_tilde.col(0..k_new-1)[FP32]
-// Reads each source column once per tile and accumulates 4-way into output tiles.
+// Reads each source column once per tile and accumulates 4-way into caller-preallocated
+// per-thread output tiles (zero heap allocations inside the OpenMP parallel region).
 inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde,
                                           int k_old, int j_cur, const HarmonicRitzResult& hr,
-                                          std::size_t N, std::ptrdiff_t nblk) {
+                                          std::size_t N, std::ptrdiff_t nblk, int budgeted_nthreads,
+                                          std::vector<double>& recycle_scratch) {
     const int m = k_old + j_cur;
     const int k_new = hr.k_eff;
     for (int r = 0; r < k_new; ++r) {
         (void)V_tilde.ensure_col(r);
     }
 
-    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+    const int nthreads = (N >= 4096) ? std::max(1, budgeted_nthreads) : 1;
+    const std::size_t slot_elems =
+        detail::checked_mul_size(kBasisTileSize, static_cast<std::size_t>(k_new));
+    const std::size_t per_thread_elems = detail::checked_mul_size(3, slot_elems);
+    const std::size_t total_scratch_elems =
+        detail::checked_mul_size(static_cast<std::size_t>(nthreads), per_thread_elems);
+    if (recycle_scratch.size() < total_scratch_elems) {
+        recycle_scratch.resize(total_scratch_elems);
+    }
+    double* const scratch_base = recycle_scratch.data();
+
 #pragma omp parallel num_threads(nthreads) if (N >= 4096)
     {
-        std::vector<double> c_tile(kBasisTileSize * static_cast<std::size_t>(k_new));
-        std::vector<double> u_tile(kBasisTileSize * static_cast<std::size_t>(k_new));
-        std::vector<double> vt_tile(kBasisTileSize * static_cast<std::size_t>(k_new));
+#ifdef _OPENMP
+        const std::size_t tid = static_cast<std::size_t>(omp_get_thread_num());
+#else
+        const std::size_t tid = 0;
+#endif
+        double* const c_tile = scratch_base + tid * per_thread_elems;
+        double* const u_tile = c_tile + slot_elems;
+        double* const vt_tile = u_tile + slot_elems;
 
 #pragma omp for schedule(static)
         for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
@@ -726,9 +743,9 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
             const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, N - b);
             const std::size_t tile_elems = len * static_cast<std::size_t>(k_new);
-            std::fill_n(c_tile.data(), tile_elems, 0.0);
-            std::fill_n(u_tile.data(), tile_elems, 0.0);
-            std::fill_n(vt_tile.data(), tile_elems, 0.0);
+            std::fill_n(c_tile, tile_elems, 0.0);
+            std::fill_n(u_tile, tile_elems, 0.0);
+            std::fill_n(vt_tile, tile_elems, 0.0);
 
             // C_new = V(0..m) * Q_C, and Vtilde_new += V(k_old..m-1) * P_k(k_old..m-1, :)
             for (int i = 0; i <= m; ++i) {
@@ -739,15 +756,14 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
                 for (; r + 4 <= k_new; r += 4) {
                     const double q0 = hr.Q_C(i, r), q1 = hr.Q_C(i, r + 1), q2 = hr.Q_C(i, r + 2),
                                  q3 = hr.Q_C(i, r + 3);
-                    double* OPENLBM_RESTRICT c0 = c_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT c0 = c_tile + static_cast<std::size_t>(r) * len;
                     double* OPENLBM_RESTRICT c1 = c0 + len;
                     double* OPENLBM_RESTRICT c2 = c1 + len;
                     double* OPENLBM_RESTRICT c3 = c2 + len;
                     if (in_varn) {
                         const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1),
                                      p2 = hr.P_k(i, r + 2), p3 = hr.P_k(i, r + 3);
-                        double* OPENLBM_RESTRICT vt0 =
-                            vt_tile.data() + static_cast<std::size_t>(r) * len;
+                        double* OPENLBM_RESTRICT vt0 = vt_tile + static_cast<std::size_t>(r) * len;
                         double* OPENLBM_RESTRICT vt1 = vt0 + len;
                         double* OPENLBM_RESTRICT vt2 = vt1 + len;
                         double* OPENLBM_RESTRICT vt3 = vt2 + len;
@@ -774,11 +790,10 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
                 }
                 for (; r < k_new; ++r) {
                     const double qr = hr.Q_C(i, r);
-                    double* OPENLBM_RESTRICT cr = c_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT cr = c_tile + static_cast<std::size_t>(r) * len;
                     if (in_varn) {
                         const double pr = hr.P_k(i, r);
-                        double* OPENLBM_RESTRICT vtr =
-                            vt_tile.data() + static_cast<std::size_t>(r) * len;
+                        double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * len;
                         for (std::size_t t = 0; t < len; ++t) {
                             const double vit = vi[t];
                             cr[t] += qr * vit;
@@ -799,7 +814,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
                 for (; r + 4 <= k_new; r += 4) {
                     const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1), p2 = hr.P_k(i, r + 2),
                                  p3 = hr.P_k(i, r + 3);
-                    double* OPENLBM_RESTRICT u0 = u_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT u0 = u_tile + static_cast<std::size_t>(r) * len;
                     double* OPENLBM_RESTRICT u1 = u0 + len;
                     double* OPENLBM_RESTRICT u2 = u1 + len;
                     double* OPENLBM_RESTRICT u3 = u2 + len;
@@ -813,7 +828,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
                 }
                 for (; r < k_new; ++r) {
                     const double pr = hr.P_k(i, r);
-                    double* OPENLBM_RESTRICT ur = u_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT ur = u_tile + static_cast<std::size_t>(r) * len;
                     for (std::size_t t = 0; t < len; ++t) {
                         ur[t] += pr * static_cast<double>(zi[t]);
                     }
@@ -827,8 +842,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
                 for (; r + 4 <= k_new; r += 4) {
                     const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1), p2 = hr.P_k(i, r + 2),
                                  p3 = hr.P_k(i, r + 3);
-                    double* OPENLBM_RESTRICT vt0 =
-                        vt_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT vt0 = vt_tile + static_cast<std::size_t>(r) * len;
                     double* OPENLBM_RESTRICT vt1 = vt0 + len;
                     double* OPENLBM_RESTRICT vt2 = vt1 + len;
                     double* OPENLBM_RESTRICT vt3 = vt2 + len;
@@ -842,8 +856,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
                 }
                 for (; r < k_new; ++r) {
                     const double pr = hr.P_k(i, r);
-                    double* OPENLBM_RESTRICT vtr =
-                        vt_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * len;
                     for (std::size_t t = 0; t < len; ++t) {
                         vtr[t] += pr * static_cast<double>(vti[t]);
                     }
@@ -852,9 +865,9 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
 
             // Write back into the first k_new columns of V, Z, and V_tilde
             for (int r = 0; r < k_new; ++r) {
-                const double* cr = c_tile.data() + static_cast<std::size_t>(r) * len;
-                const double* ur = u_tile.data() + static_cast<std::size_t>(r) * len;
-                const double* vtr = vt_tile.data() + static_cast<std::size_t>(r) * len;
+                const double* cr = c_tile + static_cast<std::size_t>(r) * len;
+                const double* ur = u_tile + static_cast<std::size_t>(r) * len;
+                const double* vtr = vt_tile + static_cast<std::size_t>(r) * len;
                 double* OPENLBM_RESTRICT vr_dst = V.col(r) + b;
                 float* OPENLBM_RESTRICT zr_dst = Z.col(r) + b;
                 float* OPENLBM_RESTRICT vtr_dst = V_tilde.col(r) + b;
@@ -1200,36 +1213,59 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     // vectors. The preconditioner of a resting state works in double precision and needs no Z.
     const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
 
-    // Lease a thread-safe reusable Krylov workspace from LinearOperator for flexible solves.
+    // Lease a thread-safe reusable Krylov workspace from LinearOperator for flexible solves
+    // with an atomic peak-byte reservation under the pool mutex.
     // Resting-state solves preserve the minimal local fast path (slab_cols = 1, no Z/V_tilde,
     // no pooled memory retained on LinearOperator).
-    std::unique_ptr<KrylovWorkspaceLease> ws_lease;
+    KrylovWorkspaceLease ws_lease;
     std::vector<double> local_b, local_r, local_z, local_dx, local_u_tmp;
     AlignedPtr local_w_buf;
     std::unique_ptr<SlabBasis> local_V;
 
-    // Complete GCRO-DR memory budget accounting for aligned V (m+1 cols), aligned Z (m cols),
-    // aligned V_tilde (k cols), H_raw/H_rot/B_cols, BasisOrthogonalizer::gram_/partial_,
-    // harmonic Ritz dense scratch, fixed length-N work vectors, and remaining aggregate
-    // leased-byte capacity on LinearOperator's KrylovWorkspacePool.
-    std::size_t budget_bytes = kMaxGcroDrKrylovBytes;
-    if (flexible) {
-        ws_lease = std::make_unique<KrylovWorkspaceLease>(KrylovWorkspaceAccess::pool(op));
-        budget_bytes = std::min(kMaxGcroDrKrylovBytes, ws_lease->available_budget());
-    }
-    const GcroDrBudget budget = compute_gcrodr_budget(N, restart, flexible, budget_bytes);
-    const int m_mem_cap = budget.m_mem_cap;
+    const std::size_t recycle_nthreads =
+        (N >= 4096) ? static_cast<std::size_t>(std::max(1, detail::omp_capped_team_size())) : 1;
 
-    int m_max = 1;
+    int m_max = 0;
     int k_target = 0;
     int k_max_allowed = 0;
     if (flexible) {
         constexpr int kMaxFlexibleSubspaceCols = 200;
-        m_max = std::max(1, std::min({m_mem_cap, max_iter, kMaxFlexibleSubspaceCols}));
-        k_target = gcrodr_recycle_depth(m_max, /*flexible=*/true);
-        k_max_allowed = (k_target > 0) ? std::min(k_target + 1, m_max - 2) : 0;
+        ws_lease = KrylovWorkspaceLease::try_acquire(
+            KrylovWorkspaceAccess::pool(op), [&](std::size_t headroom) noexcept -> std::size_t {
+                const std::size_t eff_cap = std::min(kMaxGcroDrKrylovBytes, headroom);
+                const GcroDrBudget b =
+                    compute_gcrodr_budget(N, restart, /*flexible=*/true, eff_cap, recycle_nthreads);
+                if (!b.fits_budget) {
+                    return 0;
+                }
+                const int m_sel =
+                    std::max(1, std::min({b.m_mem_cap, max_iter, kMaxFlexibleSubspaceCols}));
+                const int kt_sel = gcrodr_recycle_depth(m_sel, /*flexible=*/true);
+                const int km_sel = detail::gcrodr_max_recycle_depth(m_sel, /*flexible=*/true);
+                const std::size_t peak = detail::gcrodr_krylov_bytes(
+                    N, static_cast<std::size_t>(m_sel), /*flexible=*/true,
+                    static_cast<std::size_t>(km_sel), recycle_nthreads);
+                if (peak > eff_cap) {
+                    return 0;
+                }
+                m_max = m_sel;
+                k_target = kt_sel;
+                k_max_allowed = km_sel;
+                return peak;
+            });
+        if (!ws_lease.active()) {
+            throw std::runtime_error(
+                "solve_gcrodr: Krylov workspace pool lease budget unavailable; "
+                "reduce concurrency or use solver='bicgstab'");
+        }
     } else {
-        m_max = std::max(1, std::min({restart, max_iter, m_mem_cap}));
+        const GcroDrBudget budget =
+            compute_gcrodr_budget(N, restart, /*flexible=*/false, kMaxGcroDrKrylovBytes, 1);
+        if (!budget.fits_budget) {
+            throw std::runtime_error(
+                "solve_gcrodr: state size exceeds GCRO-DR memory budget; use solver='bicgstab'");
+        }
+        m_max = std::max(1, std::min({restart, max_iter, budget.m_mem_cap}));
     }
 
     double* b = nullptr;
@@ -1243,9 +1279,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     FloatBasis* V_tilde = nullptr;
 
     if (flexible) {
-        KrylovWorkspace& ws = ws_lease->get();
+        KrylovWorkspace& ws = ws_lease.get();
         ws.prepare(N, /*flexible=*/true, m_max + 1, m_max + 1, m_max, k_max_allowed);
-        ws_lease->sync_bytes();
         b = ws.b.data();
         r = ws.r.data();
         z = ws.z.data();
@@ -1308,6 +1343,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     std::vector<double> proj_partial;
     std::vector<double> proj_tile_sq;
     std::vector<double> cross_partial;
+    std::vector<double> recycle_scratch;
 
     // Unrotated column-major blocks for the current cycle:
     //   B_cols[j][0..k_cur-1]   = C_k^T (A z_j)
@@ -1446,8 +1482,6 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
             }
         }
 
-        if (ws_lease) ws_lease->sync_bytes();
-
         // Back-substitution for upper-triangular H_rot[0..j-1][0..j-1] y2 = g[0..j-1]
         y2.assign(static_cast<std::size_t>(j), 0.0);
         for (int i = j - 1; i >= 0; --i) {
@@ -1546,7 +1580,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
 
             HarmonicRitzResult hr;
             if (detail::compute_harmonic_ritz_update(G_m, M_cross, k_target, k_max_allowed, hr)) {
-                update_recycled_bases_inplace(V, *Z, *V_tilde, k_cur, j, hr, N, nblk);
+                update_recycled_bases_inplace(V, *Z, *V_tilde, k_cur, j, hr, N, nblk,
+                                              static_cast<int>(recycle_nthreads), recycle_scratch);
                 k_cur = hr.k_eff;
                 D_k = std::move(hr.D);
             } else {
@@ -1558,8 +1593,6 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
             D_k.clear();
         }
     }
-
-    if (ws_lease) ws_lease->sync_bytes();
 
     const int pinned_converged = (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) ? 1 : 0;
     const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;

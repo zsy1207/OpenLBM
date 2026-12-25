@@ -149,31 +149,51 @@ inline int gcrodr_recycle_depth(int m_max, bool flexible) noexcept {
     return std::min(kMaxGcroDrRecycleCols, std::min(half, m_max - 4));
 }
 
-// Upper bound on total flexible GCRO-DR(m, k) Krylov allocations (bytes) for state size n,
-// subspace dimension m, and recycled depth k:
-// - Fixed length-n workspace vectors: 5 double vectors (b, r, z, dx, u_tmp) + 1 aligned w_buf
+// Maximum recycled harmonic-Ritz subspace depth k_max_allowed, including the +1 column
+// needed when a 2x2 complex-conjugate Schur block straddles k_target.
+inline int gcrodr_max_recycle_depth(int m_max, bool flexible) noexcept {
+    const int k_target = gcrodr_recycle_depth(m_max, flexible);
+    return (k_target > 0) ? std::min(k_target + 1, m_max - 2) : 0;
+}
+
+// Upper bound on simultaneous peak flexible GCRO-DR(m, k_max) Krylov allocations (bytes) for
+// state size n, subspace dimension m, maximum recycled depth k_max (including the +1
+// complex-conjugate V_tilde column), and OpenMP worker count nthreads:
+// - Fixed length-n vectors: 5 KrylovWorkspace double vectors (b, r, z, dx, u_tmp) +
+//   1 aligned w_buf + 2 EquationScale double vectors (w, inv_w) + workspace metadata overhead
 // - V basis: (m + 1) cache-line-aligned double columns (holds [C_k, V_{0..m-k}])
 // - Z basis (when flexible): m cache-line-aligned float columns stored in FloatBasis
-// - V_tilde basis (when flexible and k > 0): k cache-line-aligned float columns in FloatBasis
-// - BasisOrthogonalizer::gram_: (m + 1) * m / 2 doubles
-// - BasisOrthogonalizer::partial_: 2 * max(64, 2 * (m + 1)) * nblk doubles
-// - Recycling projection/cross-product tile partials (when k > 0): 2 * k * nblk doubles
-// - Cycle Hessenberg storage (B_cols + H_raw + H_rot): upper-bounded by 2 * (m + 1) * m doubles
-// - Harmonic Ritz dense scratch (when flexible and k > 0): upper-bounded by 8 * (m + 1)^2 doubles
+// - V_tilde basis (when flexible and k_max > 0): k_max cache-line-aligned float columns
+// - BasisOrthogonalizer: gram_ ((m + 1) * m / 2 doubles + row headers),
+//   partial_ (2 * max(64, 2 * (m + 1)) * nblk doubles), tile_sq0_/tile_sq_ (2 * nblk), coef_ (m+1)
+// - Recycling projection & cross-product scratch (when k_max > 0):
+//   proj_partial (k_max * nblk) + cross_partial (k_max * nblk) + proj_tile_sq (nblk) +
+//   c_proj/c_step/D_k (3 * k_max)
+// - Simultaneous cycle Hessenberg storage: H_raw + H_rot (m * (m + 3)) + B_cols (m * k_max) +
+//   small cycle vectors (h_work, cs, sn, g, y2, y_full: 8 * (m + 1)) + vector headers
+// - Simultaneous harmonic Ritz dense matrices (when flexible and k_max > 0):
+//   G_m, M_cross, Q_G (3 * (m + 1) * m) + R_G, Y, S, T, Z (5 * m * m) +
+//   P_k (m * k_max) + Q_C ((m + 1) * k_max) + D/blocks (4 * (m + 1))
+// - Preallocated OpenMP worker recycling scratch (when flexible and k_max > 0):
+//   3 * max(1, nthreads) * kBasisTileSize * k_max doubles
 inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
-                                       std::size_t k = 0) noexcept {
+                                       std::size_t k_max = 0, std::size_t nthreads = 1) noexcept {
     const std::size_t v_col_bytes =
         saturating_mul(saturating_align_up(n, kAlignDoubles), sizeof(double));
     const std::size_t vec_bytes = saturating_mul(n, sizeof(double));
-    const std::size_t fixed_ws_bytes = saturating_add(saturating_mul(5, vec_bytes), v_col_bytes);
+    const std::size_t k_eff = flexible ? k_max : 0;
+    const std::size_t mp1 = saturating_add(m, 1);
+    const std::size_t meta_cols = saturating_add(mp1, saturating_add(m, k_eff));
+    const std::size_t ws_meta_bytes = saturating_add(1024, saturating_mul(meta_cols, 64));
+    // 5 KrylovWorkspace vectors + 2 EquationScale vectors + aligned w_buf + struct/vector metadata
+    const std::size_t fixed_ws_bytes =
+        saturating_add(saturating_add(saturating_mul(7, vec_bytes), v_col_bytes), ws_meta_bytes);
     if (m == 0) return fixed_ws_bytes;
 
-    const std::size_t mp1 = saturating_add(m, 1);
     const std::size_t z_doubles = (n / 2) + (n % 2);
     const std::size_t z_col_bytes =
         flexible ? saturating_mul(saturating_align_up(z_doubles, kAlignDoubles), sizeof(double))
                  : 0;
-    const std::size_t k_eff = flexible ? k : 0;
 
     const std::size_t v_bytes = saturating_mul(v_col_bytes, mp1);
     const std::size_t z_bytes = saturating_mul(z_col_bytes, m);
@@ -182,44 +202,77 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
 
     const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
     const std::size_t partial_cols = std::max<std::size_t>(64, saturating_mul(2, mp1));
-    const std::size_t ortho_partial_doubles = saturating_mul(saturating_mul(2, partial_cols), nblk);
+    const std::size_t ortho_partial_doubles =
+        saturating_add(saturating_mul(saturating_mul(2, partial_cols), nblk),
+                       saturating_add(saturating_mul(2, nblk), mp1));
     const std::size_t rec_partial_doubles =
-        (k_eff > 0) ? saturating_mul(saturating_mul(2, k_eff), nblk) : 0;
+        (k_eff > 0) ? saturating_add(saturating_mul(saturating_mul(2, k_eff), nblk),
+                                     saturating_add(nblk, saturating_mul(3, k_eff)))
+                    : 0;
     const std::size_t partial_bytes =
         saturating_mul(saturating_add(ortho_partial_doubles, rec_partial_doubles), sizeof(double));
 
     const std::size_t gram_doubles =
         (m % 2 == 0) ? saturating_mul(m / 2, mp1) : saturating_mul(m, mp1 / 2);
-    const std::size_t h_doubles = saturating_mul(2, saturating_mul(mp1, m));
-    const std::size_t ritz_doubles = (k_eff > 0) ? saturating_mul(8, saturating_mul(mp1, mp1)) : 0;
-    const std::size_t dense_bytes = saturating_mul(
-        saturating_add(gram_doubles, saturating_add(h_doubles, ritz_doubles)), sizeof(double));
+    const std::size_t h_doubles =
+        saturating_add(saturating_mul(m, saturating_add(m, 3)),
+                       saturating_add(saturating_mul(m, k_eff), saturating_mul(8, mp1)));
+    const std::size_t vec_header_bytes =
+        saturating_mul(saturating_mul(4, mp1), sizeof(std::vector<double>));
+
+    std::size_t ritz_doubles = 0;
+    std::size_t worker_scratch_doubles = 0;
+    if (k_eff > 0) {
+        const std::size_t ritz_rect = saturating_mul(3, saturating_mul(mp1, m));
+        const std::size_t ritz_sq = saturating_mul(5, saturating_mul(m, m));
+        const std::size_t ritz_rec = saturating_mul(saturating_add(saturating_mul(2, m), 1), k_eff);
+        const std::size_t ritz_aux = saturating_mul(4, mp1);
+        ritz_doubles =
+            saturating_add(saturating_add(ritz_rect, ritz_sq), saturating_add(ritz_rec, ritz_aux));
+
+        const std::size_t nt = std::max<std::size_t>(1, nthreads);
+        worker_scratch_doubles =
+            saturating_mul(saturating_mul(3, nt), saturating_mul(kBasisTileSize, k_eff));
+    }
+
+    const std::size_t dense_and_scratch_bytes = saturating_add(
+        vec_header_bytes,
+        saturating_mul(saturating_add(saturating_add(gram_doubles, h_doubles),
+                                      saturating_add(ritz_doubles, worker_scratch_doubles)),
+                       sizeof(double)));
 
     return saturating_add(saturating_add(fixed_ws_bytes, basis_bytes),
-                          saturating_add(partial_bytes, dense_bytes));
+                          saturating_add(partial_bytes, dense_and_scratch_bytes));
 }
 
 struct GcroDrBudget {
-    int m_mem_cap = 1;
+    int m_mem_cap = 0;
     int k_recycle = 0;
+    int k_max_allowed = 0;
+    std::size_t peak_bytes = 0;
+    bool fits_budget = false;
 };
 
-// Jointly choose the largest GCRO-DR subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)]
-// and recycled depth k_recycle = gcrodr_recycle_depth(m_mem_cap, flexible) whose complete
-// workspace, aligned V/Z/V_tilde slabs, H_raw/H_rot/B_cols, Gram/partial_, and harmonic Ritz
-// dense scratch stay within max_bytes. Always returns m_mem_cap >= 1.
+// Jointly choose the largest GCRO-DR subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)],
+// recycled depth k_recycle = gcrodr_recycle_depth(m_mem_cap, flexible), and conjugate-pair cap
+// k_max_allowed = gcrodr_max_recycle_depth(m_mem_cap, flexible) whose complete simultaneous peak
+// memory (including worker recycling scratch for nthreads) stays within max_bytes.
+// If even m = 1 exceeds max_bytes, returns fits_budget = false and m_mem_cap = 0 (no silent
+// over-budget allocation).
 inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexible,
-                                          std::size_t max_bytes = kMaxGcroDrKrylovBytes) noexcept {
+                                          std::size_t max_bytes = kMaxGcroDrKrylovBytes,
+                                          std::size_t nthreads = 1) noexcept {
     (void)restart;
     const std::size_t int_max = static_cast<std::size_t>(std::numeric_limits<int>::max());
     const std::size_t hi_limit = std::min<std::size_t>(std::max<std::size_t>(1, n), int_max);
-    auto total_bytes = [n, flexible](std::size_t m) noexcept -> std::size_t {
-        const int k = gcrodr_recycle_depth(static_cast<int>(m), flexible);
-        return gcrodr_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k));
+    auto total_bytes = [n, flexible, nthreads](std::size_t m) noexcept -> std::size_t {
+        const int k_max = gcrodr_max_recycle_depth(static_cast<int>(m), flexible);
+        return gcrodr_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k_max), nthreads);
     };
 
-    if (total_bytes(1) > max_bytes) {
-        return GcroDrBudget{1, 0};
+    const std::size_t min_bytes = total_bytes(1);
+    if (min_bytes > max_bytes) {
+        return GcroDrBudget{0, 0, 0, min_bytes, false};
     }
     std::size_t lo = 1;
     std::size_t hi = hi_limit;
@@ -232,7 +285,9 @@ inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexi
         }
     }
     const int m_mem_cap = static_cast<int>(lo);
-    return GcroDrBudget{m_mem_cap, gcrodr_recycle_depth(m_mem_cap, flexible)};
+    const int k_recycle = gcrodr_recycle_depth(m_mem_cap, flexible);
+    const int k_max_allowed = gcrodr_max_recycle_depth(m_mem_cap, flexible);
+    return GcroDrBudget{m_mem_cap, k_recycle, k_max_allowed, total_bytes(lo), true};
 }
 
 inline std::size_t checked_align_up(std::size_t value, std::size_t alignment) {

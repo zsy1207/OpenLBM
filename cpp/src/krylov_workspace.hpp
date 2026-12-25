@@ -184,64 +184,96 @@ struct KrylovWorkspacePool {
         pool.reserve(kMaxPooled);
     }
 
-    std::unique_ptr<KrylovWorkspace> acquire(std::size_t& out_bytes) {
+    // Atomically compute and commit a peak-byte lease reservation under the pool mutex.
+    // reserve_fn(headroom) returns the desired peak reservation in bytes (0 to decline).
+    // Never allows leased_bytes_val to exceed max_leased_bytes_val. Returns nullptr with
+    // out_reserved_bytes = 0 if headroom is insufficient or reserve_fn declines.
+    template <typename ReserveFn>
+    std::unique_ptr<KrylovWorkspace> try_acquire_reserved(ReserveFn&& reserve_fn,
+                                                          std::size_t& out_reserved_bytes) {
+        out_reserved_bytes = 0;
         std::unique_ptr<KrylovWorkspace> ws;
+        std::size_t reserved = 0;
+        bool reset_oversized = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
+            const std::size_t headroom = (max_leased_bytes_val > leased_bytes_val)
+                                             ? (max_leased_bytes_val - leased_bytes_val)
+                                             : 0;
+            reserved = reserve_fn(headroom);
+            if (reserved == 0 || reserved > headroom) {
+                return nullptr;
+            }
+            leased_bytes_val = saturating_add(leased_bytes_val, reserved);
             if (!pool.empty()) {
-                ws = std::move(pool.back());
-                pool.pop_back();
-                out_bytes = ws->memory_bytes();
+                // Prefer a retained workspace whose current footprint fits within reserved
+                // so live memory never exceeds the reservation even before prepare().
+                std::size_t pick = pool.size() - 1;
+                for (std::size_t i = pool.size(); i > 0; --i) {
+                    if (pool[i - 1]->memory_bytes() <= reserved) {
+                        pick = i - 1;
+                        break;
+                    }
+                }
+                ws = std::move(pool[pick]);
+                pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(pick));
+                const std::size_t ws_bytes = ws->memory_bytes();
                 retained_bytes_val =
-                    (retained_bytes_val >= out_bytes) ? (retained_bytes_val - out_bytes) : 0;
-                leased_bytes_val = saturating_add(leased_bytes_val, out_bytes);
-                return ws;
+                    (retained_bytes_val >= ws_bytes) ? (retained_bytes_val - ws_bytes) : 0;
+                reset_oversized = (ws_bytes > reserved);
             }
         }
-        ws = std::make_unique<KrylovWorkspace>();
-        out_bytes = ws->memory_bytes();
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            leased_bytes_val = saturating_add(leased_bytes_val, out_bytes);
+        if (reset_oversized && ws) {
+            // Release oversized slabs outside the mutex before handing workspace to caller.
+            ws->reset_all();
         }
+        if (!ws) {
+            try {
+                ws = std::make_unique<KrylovWorkspace>();
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(mutex);
+                leased_bytes_val =
+                    (leased_bytes_val >= reserved) ? (leased_bytes_val - reserved) : 0;
+                throw;
+            }
+        }
+        out_reserved_bytes = reserved;
         return ws;
     }
 
-    // Remaining aggregate leased-byte budget available for the caller's workspace
-    // (excluding the caller's own currently tracked bytes).
-    std::size_t available_lease_budget(std::size_t caller_tracked_bytes) const noexcept {
-        try {
-            std::lock_guard<std::mutex> lock(mutex);
-            const std::size_t other_leased = (leased_bytes_val >= caller_tracked_bytes)
-                                                 ? (leased_bytes_val - caller_tracked_bytes)
-                                                 : 0;
-            return (max_leased_bytes_val > other_leased) ? (max_leased_bytes_val - other_leased)
-                                                         : 0;
-        } catch (...) {
-            return 0;
-        }
+    // Convenience fixed-size checked acquisition.
+    std::unique_ptr<KrylovWorkspace> try_acquire_fixed(std::size_t required_bytes,
+                                                       std::size_t& out_reserved_bytes) {
+        return try_acquire_reserved(
+            [required_bytes](std::size_t headroom) noexcept -> std::size_t {
+                return (required_bytes > 0 && required_bytes <= headroom) ? required_bytes : 0;
+            },
+            out_reserved_bytes);
     }
 
-    void update_leased_bytes(std::size_t old_bytes, std::size_t new_bytes) noexcept {
+    // Checked reservation adjustment under the pool mutex. Returns false and leaves
+    // leased_bytes_val unchanged if growing to new_reserved would exceed max_leased_bytes_val.
+    bool try_update_reservation(std::size_t current_reserved, std::size_t new_reserved) noexcept {
         try {
             std::lock_guard<std::mutex> lock(mutex);
-            if (new_bytes >= old_bytes) {
-                leased_bytes_val = saturating_add(leased_bytes_val, new_bytes - old_bytes);
-            } else {
-                const std::size_t diff = old_bytes - new_bytes;
-                leased_bytes_val = (leased_bytes_val >= diff) ? (leased_bytes_val - diff) : 0;
+            const std::size_t other_leased =
+                (leased_bytes_val >= current_reserved) ? (leased_bytes_val - current_reserved) : 0;
+            if (saturating_add(other_leased, new_reserved) > max_leased_bytes_val) {
+                return false;
             }
+            leased_bytes_val = saturating_add(other_leased, new_reserved);
+            return true;
         } catch (...) {
-            // Preserve noexcept guarantee
+            return false;
         }
     }
 
-    void release(std::unique_ptr<KrylovWorkspace> ws, std::size_t tracked_bytes) noexcept {
+    void release(std::unique_ptr<KrylovWorkspace> ws, std::size_t reserved_bytes) noexcept {
         std::vector<std::unique_ptr<KrylovWorkspace>> evicted;
         try {
             std::lock_guard<std::mutex> lock(mutex);
             leased_bytes_val =
-                (leased_bytes_val >= tracked_bytes) ? (leased_bytes_val - tracked_bytes) : 0;
+                (leased_bytes_val >= reserved_bytes) ? (leased_bytes_val - reserved_bytes) : 0;
             if (ws) {
                 const std::size_t ws_bytes = ws->memory_bytes();
                 if (ws_bytes <= max_retained_bytes_val) {
@@ -319,39 +351,85 @@ struct KrylovWorkspacePool {
 
 class KrylovWorkspaceLease {
 public:
-    explicit KrylovWorkspaceLease(KrylovWorkspacePool& pool)
-        : pool_(pool), tracked_bytes_(0), ws_(pool.acquire(tracked_bytes_)) {}
+    KrylovWorkspaceLease() noexcept = default;
 
-    ~KrylovWorkspaceLease() noexcept {
-        if (ws_) {
-            sync_bytes();
-            pool_.release(std::move(ws_), tracked_bytes_);
+    template <typename ReserveFn>
+    static KrylovWorkspaceLease try_acquire(KrylovWorkspacePool& pool, ReserveFn&& reserve_fn) {
+        std::size_t reserved = 0;
+        std::unique_ptr<KrylovWorkspace> ws =
+            pool.try_acquire_reserved(std::forward<ReserveFn>(reserve_fn), reserved);
+        if (!ws) {
+            return KrylovWorkspaceLease{};
         }
+        return KrylovWorkspaceLease(&pool, std::move(ws), reserved);
     }
+
+    static KrylovWorkspaceLease try_acquire_bytes(KrylovWorkspacePool& pool,
+                                                  std::size_t required_bytes) {
+        std::size_t reserved = 0;
+        std::unique_ptr<KrylovWorkspace> ws = pool.try_acquire_fixed(required_bytes, reserved);
+        if (!ws) {
+            return KrylovWorkspaceLease{};
+        }
+        return KrylovWorkspaceLease(&pool, std::move(ws), reserved);
+    }
+
+    ~KrylovWorkspaceLease() noexcept { release(); }
 
     KrylovWorkspaceLease(const KrylovWorkspaceLease&) = delete;
     KrylovWorkspaceLease& operator=(const KrylovWorkspaceLease&) = delete;
-    KrylovWorkspaceLease(KrylovWorkspaceLease&&) = delete;
-    KrylovWorkspaceLease& operator=(KrylovWorkspaceLease&&) = delete;
 
-    KrylovWorkspace& get() noexcept { return *ws_; }
-
-    std::size_t available_budget() const noexcept {
-        return pool_.available_lease_budget(tracked_bytes_);
+    KrylovWorkspaceLease(KrylovWorkspaceLease&& other) noexcept
+        : pool_(other.pool_), reserved_bytes_(other.reserved_bytes_), ws_(std::move(other.ws_)) {
+        other.pool_ = nullptr;
+        other.reserved_bytes_ = 0;
     }
 
-    void sync_bytes() noexcept {
-        if (!ws_) return;
-        const std::size_t new_bytes = ws_->memory_bytes();
-        if (new_bytes != tracked_bytes_) {
-            pool_.update_leased_bytes(tracked_bytes_, new_bytes);
-            tracked_bytes_ = new_bytes;
+    KrylovWorkspaceLease& operator=(KrylovWorkspaceLease&& other) noexcept {
+        if (this != &other) {
+            release();
+            pool_ = other.pool_;
+            reserved_bytes_ = other.reserved_bytes_;
+            ws_ = std::move(other.ws_);
+            other.pool_ = nullptr;
+            other.reserved_bytes_ = 0;
         }
+        return *this;
+    }
+
+    bool active() const noexcept { return ws_ != nullptr; }
+    explicit operator bool() const noexcept { return active(); }
+
+    KrylovWorkspace& get() noexcept { return *ws_; }
+    const KrylovWorkspace& get() const noexcept { return *ws_; }
+
+    std::size_t reserved_bytes() const noexcept { return reserved_bytes_; }
+
+    bool try_update_reservation(std::size_t new_bytes) noexcept {
+        if (!pool_ || !ws_) return false;
+        if (new_bytes == reserved_bytes_) return true;
+        if (!pool_->try_update_reservation(reserved_bytes_, new_bytes)) {
+            return false;
+        }
+        reserved_bytes_ = new_bytes;
+        return true;
+    }
+
+    void release() noexcept {
+        if (pool_ && ws_) {
+            pool_->release(std::move(ws_), reserved_bytes_);
+        }
+        pool_ = nullptr;
+        reserved_bytes_ = 0;
     }
 
 private:
-    KrylovWorkspacePool& pool_;
-    std::size_t tracked_bytes_ = 0;
+    KrylovWorkspaceLease(KrylovWorkspacePool* pool, std::unique_ptr<KrylovWorkspace> ws,
+                         std::size_t reserved_bytes) noexcept
+        : pool_(pool), reserved_bytes_(reserved_bytes), ws_(std::move(ws)) {}
+
+    KrylovWorkspacePool* pool_ = nullptr;
+    std::size_t reserved_bytes_ = 0;
     std::unique_ptr<KrylovWorkspace> ws_;
 };
 

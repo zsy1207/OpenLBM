@@ -1278,12 +1278,14 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
     from openlbm import DryLBM, HdiffMomentumMode, SolverType, VerticalScheme
 
     real_core = core.get_lib()
+    assert int(SolverType.GCRODR) == 3
     assert real_core.has_supports_solver_type is True
     assert real_core.supports_solver_type(SolverType.GMRES) is True
     assert real_core.supports_solver_type(SolverType.BICGSTAB) is True
+    assert real_core.supports_solver_type(2) is False  # reserved for PR #137 GMRES_LOWMEM
     assert real_core.supports_solver_type(SolverType.GCRODR) is True
     assert real_core.supports_solver_type(-1) is False
-    assert real_core.supports_solver_type(3) is False
+    assert real_core.supports_solver_type(4) is False
 
     # 1. Faithful v0.1 library proxy: lacks openlbm_supports_solver_type, V2, *_ex, and *_with_norm
     v01_hidden = {
@@ -1374,9 +1376,10 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
         assert res_bicg["info"].converged is True
         assert [c[1] for c in solve_calls] == [int(SolverType.GMRES), int(SolverType.BICGSTAB)]
 
-    # 2. Library exporting openlbm_supports_solver_type that reports 0 for GCRODR
+    # 2. Library exporting openlbm_supports_solver_type supporting PR #137 (0, 1, 2)
+    #    but NOT GCRODR (3): must recognize the two modes distinctly and fail closed.
     def _no_gcrodr_probe(solver_type: int) -> int:
-        return 1 if solver_type in (0, 1) else 0
+        return 1 if solver_type in (0, 1, 2) else 0
 
     class _NoGcroDrCapabilityProxy:
         def __init__(self, wrapped: ctypes.CDLL) -> None:
@@ -1392,6 +1395,7 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
     no_gcrodr_core._bind()
     assert no_gcrodr_core.has_supports_solver_type is True
     assert no_gcrodr_core.supports_solver_type(SolverType.GMRES) is True
+    assert no_gcrodr_core.supports_solver_type(2) is True
     assert no_gcrodr_core.supports_solver_type(SolverType.GCRODR) is False
 
     monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: no_gcrodr_core)

@@ -20,7 +20,8 @@ typedef struct OpenLBMHandle OpenLBMHandle;
 enum OpenLBMSolverType {
     OPENLBM_SOLVER_GMRES = 0,    /* Right-preconditioned restarted GMRES (FP64 basis, 640 MiB) */
     OPENLBM_SOLVER_BICGSTAB = 1, /* Right-preconditioned BiCGSTAB */
-    OPENLBM_SOLVER_GCRODR = 2    /* Opt-in bounded flexible GCRO-DR (128 MiB cap + pooled slabs) */
+    /* 2 is reserved for OPENLBM_SOLVER_GMRES_LOWMEM (PR #137). */
+    OPENLBM_SOLVER_GCRODR = 3 /* Opt-in bounded flexible GCRO-DR (128 MiB cap + pooled slabs) */
 };
 
 /** Convergence residual norm used to gate steady-state solves against tol. */
@@ -585,7 +586,7 @@ OPENLBM_C_API int openlbm_supports_solver_type(int solver_type);
  *   below 128 MiB per solve with pooled Krylov slab reuse bounded separately for retained/leased
  *   bytes and accounted for in openlbm_memory_bytes().
  * - solver_type: OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or
- *   OPENLBM_SOLVER_GCRODR (2).
+ *   OPENLBM_SOLVER_GCRODR (3). (Value 2 is reserved for OPENLBM_SOLVER_GMRES_LOWMEM.)
  * - info: optional v0.1 diagnostic output struct (may be NULL).
  */
 OPENLBM_C_API int openlbm_solve_steady_spec(const OpenLBMHandle* handle, const double* f_spec,

@@ -1,9 +1,12 @@
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <new>
+#include <thread>
+#include <vector>
 
 #ifdef _MSC_VER
 #include <malloc.h>
@@ -582,54 +585,129 @@ int main() {
     }
     CHECK(g_tracker.live_aligned_bytes == 0);
 
-    // 9. Complete GCRO-DR memory budgeting accounts for aligned V/Z/V_tilde, H_raw/H_rot/B_cols,
-    // gram_/partial_, harmonic Ritz dense scratch, and fixed work vectors, bounded by N.
+    // 9. Complete GCRO-DR simultaneous peak memory budgeting accounts for aligned V/Z/V_tilde
+    // (including the +1 conjugate-pair V_tilde column), simultaneous H_raw/H_rot/B_cols/gram_/
+    // harmonic Ritz dense matrices, nthreads worker recycling scratch, and fixed work vectors;
+    // returns fits_budget == false (no silent m=1 fallback) when budget cannot fit m = 1.
     {
         using openlbm::detail::compute_gcrodr_budget;
         using openlbm::detail::gcrodr_krylov_bytes;
+        using openlbm::detail::gcrodr_max_recycle_depth;
         using openlbm::detail::gcrodr_recycle_depth;
         using openlbm::detail::GcroDrBudget;
+        using openlbm::detail::kBasisTileSize;
         using openlbm::detail::kMaxGcroDrKrylovBytes;
 
         // Small grid: bounded by Krylov dimension N
         constexpr std::size_t kSmallN = 100;
-        const GcroDrBudget b_small = compute_gcrodr_budget(kSmallN, 30, true);
+        const GcroDrBudget b_small = compute_gcrodr_budget(kSmallN, 30, true, kMaxGcroDrKrylovBytes,
+                                                           /*nthreads=*/4);
+        CHECK(b_small.fits_budget);
         CHECK(b_small.m_mem_cap == static_cast<int>(kSmallN));
         CHECK(b_small.k_recycle == gcrodr_recycle_depth(b_small.m_mem_cap, true));
-        CHECK(gcrodr_krylov_bytes(kSmallN, static_cast<std::size_t>(b_small.m_mem_cap), true,
-                                  static_cast<std::size_t>(b_small.k_recycle)) <=
-              kMaxGcroDrKrylovBytes);
+        CHECK(b_small.k_max_allowed == gcrodr_max_recycle_depth(b_small.m_mem_cap, true));
+        CHECK(b_small.k_max_allowed == b_small.k_recycle + 1);
+        CHECK(b_small.peak_bytes ==
+              gcrodr_krylov_bytes(kSmallN, static_cast<std::size_t>(b_small.m_mem_cap), true,
+                                  static_cast<std::size_t>(b_small.k_max_allowed), 4));
+        CHECK(b_small.peak_bytes <= kMaxGcroDrKrylovBytes);
+
+        // Worker recycling scratch scales monotonically with nthreads
+        const std::size_t bytes_1t = gcrodr_krylov_bytes(
+            kSmallN, 40, true, static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true)), 1);
+        const std::size_t bytes_8t = gcrodr_krylov_bytes(
+            kSmallN, 40, true, static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true)), 8);
+        CHECK(bytes_8t > bytes_1t);
+        const std::size_t k40_max = static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true));
+        CHECK(bytes_8t - bytes_1t == 7 * 3 * kBasisTileSize * k40_max * sizeof(double));
 
         // T42L20 grid: N = (3*20 + 1) * (42 + 1)^2 = 112789
         constexpr std::size_t kT42L20N = 112789;
-        const GcroDrBudget b_t42 = compute_gcrodr_budget(kT42L20N, 60, true);
+        const GcroDrBudget b_t42 =
+            compute_gcrodr_budget(kT42L20N, 60, true, kMaxGcroDrKrylovBytes, /*nthreads=*/4);
+        CHECK(b_t42.fits_budget);
         CHECK(b_t42.m_mem_cap >= 60);
         CHECK(b_t42.k_recycle == gcrodr_recycle_depth(b_t42.m_mem_cap, true));
-        CHECK(gcrodr_krylov_bytes(kT42L20N, static_cast<std::size_t>(b_t42.m_mem_cap), true,
-                                  static_cast<std::size_t>(b_t42.k_recycle)) <=
-              kMaxGcroDrKrylovBytes);
+        CHECK(b_t42.k_max_allowed == gcrodr_max_recycle_depth(b_t42.m_mem_cap, true));
+        CHECK(b_t42.peak_bytes <= kMaxGcroDrKrylovBytes);
         const int next_m = b_t42.m_mem_cap + 1;
         CHECK(gcrodr_krylov_bytes(kT42L20N, static_cast<std::size_t>(next_m), true,
-                                  static_cast<std::size_t>(gcrodr_recycle_depth(next_m, true))) >
-              kMaxGcroDrKrylovBytes);
+                                  static_cast<std::size_t>(gcrodr_max_recycle_depth(next_m, true)),
+                                  4) > kMaxGcroDrKrylovBytes);
 
         // Non-flexible (resting) has k_recycle == 0 and allows a wider subspace
         const GcroDrBudget b_t42_rest = compute_gcrodr_budget(kT42L20N, 60, false);
+        CHECK(b_t42_rest.fits_budget);
         CHECK(b_t42_rest.k_recycle == 0);
+        CHECK(b_t42_rest.k_max_allowed == 0);
         CHECK(b_t42_rest.m_mem_cap > b_t42.m_mem_cap);
 
-        // Degenerate / overflow / tiny budgets always return m_mem_cap >= 1 without overflow
+        // Concrete simultaneous peak accounting check: V (m+1), Z (m), V_tilde (k_max_allowed =
+        // k_target + 1), H_raw + H_rot + B_cols + gram_ + partial_ + proj/cross partials +
+        // simultaneous harmonic Ritz matrices + nthreads worker recycling scratch + workspace
+        // vectors must stay <= predicted peak_bytes <= budget.
+        constexpr std::size_t kPeakN = 512;
+        constexpr std::size_t kPeakThreads = 4;
+        constexpr std::size_t kPeakBudgetBytes = 2ULL << 20; // 2 MiB
+        const GcroDrBudget b_peak =
+            compute_gcrodr_budget(kPeakN, 30, true, kPeakBudgetBytes, kPeakThreads);
+        CHECK(b_peak.fits_budget);
+        CHECK(b_peak.m_mem_cap >= 20);
+        CHECK(b_peak.k_max_allowed > b_peak.k_recycle);
+        {
+            const std::size_t m = static_cast<std::size_t>(b_peak.m_mem_cap);
+            const std::size_t km = static_cast<std::size_t>(b_peak.k_max_allowed);
+            const std::size_t nblk = (kPeakN + kBasisTileSize - 1) / kBasisTileSize;
+
+            openlbm::detail::KrylovWorkspace ws;
+            ws.prepare(kPeakN, /*flexible=*/true, static_cast<int>(m + 1), static_cast<int>(m + 1),
+                       static_cast<int>(m), static_cast<int>(km));
+            for (std::size_t j = 0; j < m + 1; ++j)
+                (void)ws.V->ensure_col(static_cast<int>(j));
+            for (std::size_t j = 0; j < m; ++j)
+                (void)ws.Z->ensure_col(static_cast<int>(j));
+            for (std::size_t j = 0; j < km; ++j)
+                (void)ws.V_tilde->ensure_col(static_cast<int>(j));
+
+            const std::size_t eq_scale_bytes = 2 * kPeakN * sizeof(double);
+            const std::size_t ortho_bytes = (2 * std::max<std::size_t>(64, 2 * (m + 1)) * nblk +
+                                             2 * nblk + (m + 1) + m * (m - 1) / 2) *
+                                                sizeof(double) +
+                                            m * sizeof(std::vector<double>);
+            const std::size_t rec_partial_bytes = (2 * km * nblk + nblk + 3 * km) * sizeof(double);
+            const std::size_t hess_bytes = (m * (m + 3) + m * km + 7 * (m + 1)) * sizeof(double) +
+                                           3 * m * sizeof(std::vector<double>);
+            const std::size_t ritz_bytes =
+                (3 * (m + 1) * m + 5 * m * m + (2 * m + 1) * km + 3 * (m + 1)) * sizeof(double);
+            const std::size_t worker_scratch_bytes =
+                3 * kPeakThreads * kBasisTileSize * km * sizeof(double);
+
+            const std::size_t actual_peak = ws.memory_bytes() + eq_scale_bytes + ortho_bytes +
+                                            rec_partial_bytes + hess_bytes + ritz_bytes +
+                                            worker_scratch_bytes;
+            CHECK(actual_peak <= b_peak.peak_bytes);
+            CHECK(b_peak.peak_bytes <= kPeakBudgetBytes);
+        }
+
+        // Unsatisfiable / zero / overflow budgets explicitly report fits_budget == false (no
+        // silent m=1 allocation)
         const GcroDrBudget b_zero = compute_gcrodr_budget(kT42L20N, 30, true, 0);
-        CHECK(b_zero.m_mem_cap == 1 && b_zero.k_recycle == 0);
+        CHECK(!b_zero.fits_budget && b_zero.m_mem_cap == 0 && b_zero.k_recycle == 0);
+        const std::size_t min_m1 = gcrodr_krylov_bytes(kT42L20N, 1, true, 0, 1);
+        const GcroDrBudget b_just_short = compute_gcrodr_budget(kT42L20N, 30, true, min_m1 - 1);
+        CHECK(!b_just_short.fits_budget && b_just_short.m_mem_cap == 0);
+        const GcroDrBudget b_exact_m1 = compute_gcrodr_budget(kT42L20N, 30, true, min_m1);
+        CHECK(b_exact_m1.fits_budget && b_exact_m1.m_mem_cap == 1 && b_exact_m1.k_recycle == 0);
         const GcroDrBudget b_huge = compute_gcrodr_budget(100'000'000, 30, true);
-        CHECK(b_huge.m_mem_cap == 1 && b_huge.k_recycle == 0);
+        CHECK(!b_huge.fits_budget && b_huge.m_mem_cap == 0);
         const GcroDrBudget b_overflow =
             compute_gcrodr_budget(std::numeric_limits<std::size_t>::max(), 30, true);
-        CHECK(b_overflow.m_mem_cap == 1 && b_overflow.k_recycle == 0);
+        CHECK(!b_overflow.fits_budget && b_overflow.m_mem_cap == 0);
     }
 
-    // 10. KrylovWorkspacePool bounds aggregate retained (idle) and leased (active) bytes
-    // separately, and KrylovWorkspace::prepare releases oversized slabs when shrinking.
+    // 10. KrylovWorkspacePool enforces atomic checked peak lease reservations under concurrency,
+    // rejects over-cap acquire/update without allocating, bounds retained (idle) bytes separately,
+    // and releases oversized slabs when shrinking.
     {
         using openlbm::detail::KrylovWorkspaceLease;
         using openlbm::detail::KrylovWorkspacePool;
@@ -639,19 +717,19 @@ int main() {
         std::size_t single_ws_bytes = 0;
         {
             KrylovWorkspacePool probe_pool;
-            KrylovWorkspaceLease lease(probe_pool);
+            KrylovWorkspaceLease lease =
+                KrylovWorkspaceLease::try_acquire_bytes(probe_pool, 1ULL << 20);
+            CHECK(lease.active());
             lease.get().prepare(kPoolN, /*flexible=*/true, 8, 8, 8, 4);
             (void)lease.get().V->ensure_col(7);
             (void)lease.get().Z->ensure_col(7);
             (void)lease.get().V_tilde->ensure_col(3);
-            lease.sync_bytes();
             single_ws_bytes = lease.get().memory_bytes();
-            CHECK(probe_pool.leased_bytes() == single_ws_bytes);
+            CHECK(probe_pool.leased_bytes() == (1ULL << 20));
             CHECK(probe_pool.retained_bytes() == 0);
 
             // Shrinking workspace must release oversized slabs immediately
             lease.get().prepare(kPoolN, /*flexible=*/true, 2, 2, 2, 0);
-            lease.sync_bytes();
             CHECK(lease.get().V->allocated_cols() <= 2);
             CHECK(lease.get().Z->allocated_cols() <= 2);
             CHECK(lease.get().V_tilde == nullptr);
@@ -659,33 +737,41 @@ int main() {
 
             // Non-flexible prepare drops Z and V_tilde
             lease.get().prepare(kPoolN, /*flexible=*/false, 2, 2, 0, 0);
-            lease.sync_bytes();
             CHECK(lease.get().Z == nullptr);
             CHECK(lease.get().V_tilde == nullptr);
         }
 
-        // Pool with retained cap = 1.5x single workspace, leased cap = 3x single workspace
+        // Pool with retained cap = 1.5x single workspace, leased cap = 2.5x single workspace
         const std::size_t retained_cap = single_ws_bytes + single_ws_bytes / 2;
-        const std::size_t leased_cap = single_ws_bytes * 3;
+        const std::size_t leased_cap = single_ws_bytes * 2 + single_ws_bytes / 2;
         KrylovWorkspacePool pool(retained_cap, leased_cap);
         {
-            KrylovWorkspaceLease l1(pool);
+            KrylovWorkspaceLease l1 =
+                KrylovWorkspaceLease::try_acquire_bytes(pool, single_ws_bytes);
+            CHECK(l1.active());
             l1.get().prepare(kPoolN, true, 8, 8, 8, 4);
             (void)l1.get().V->ensure_col(7);
             (void)l1.get().Z->ensure_col(7);
             (void)l1.get().V_tilde->ensure_col(3);
-            l1.sync_bytes();
 
-            KrylovWorkspaceLease l2(pool);
-            // Available lease budget reflects l1's leased bytes
-            CHECK(l2.available_budget() == leased_cap - l1.get().memory_bytes());
+            KrylovWorkspaceLease l2 =
+                KrylovWorkspaceLease::try_acquire_bytes(pool, single_ws_bytes);
+            CHECK(l2.active());
             l2.get().prepare(kPoolN, true, 8, 8, 8, 4);
             (void)l2.get().V->ensure_col(7);
             (void)l2.get().Z->ensure_col(7);
             (void)l2.get().V_tilde->ensure_col(3);
-            l2.sync_bytes();
 
-            CHECK(pool.leased_bytes() == l1.get().memory_bytes() + l2.get().memory_bytes());
+            // A 3rd full lease exceeds leased_cap and must fail explicitly without allocating
+            KrylovWorkspaceLease l3 =
+                KrylovWorkspaceLease::try_acquire_bytes(pool, single_ws_bytes);
+            CHECK(!l3.active());
+            CHECK(pool.leased_bytes() == 2 * single_ws_bytes);
+
+            // Checked reservation growth past leased_cap must be rejected cleanly
+            CHECK(!l2.try_update_reservation(single_ws_bytes * 2));
+            CHECK(l2.reserved_bytes() == single_ws_bytes);
+            CHECK(pool.leased_bytes() == 2 * single_ws_bytes);
             CHECK(pool.retained_bytes() == 0);
         }
         // After both leases release, retained_bytes must stay <= retained_cap (at most 1 retained)
@@ -695,17 +781,54 @@ int main() {
 
         // A workspace larger than retained_cap is dropped on release (not retained)
         {
-            KrylovWorkspaceLease l_big(pool);
+            KrylovWorkspaceLease l_big = KrylovWorkspaceLease::try_acquire_bytes(pool, leased_cap);
+            CHECK(l_big.active());
             l_big.get().prepare(kPoolN, true, 32, 32, 32, 16);
             (void)l_big.get().V->ensure_col(31);
             (void)l_big.get().Z->ensure_col(31);
             (void)l_big.get().V_tilde->ensure_col(15);
-            l_big.sync_bytes();
             CHECK(l_big.get().memory_bytes() > retained_cap);
         }
         CHECK(pool.leased_bytes() == 0);
         CHECK(pool.retained_bytes() == 0);
         CHECK(pool.pooled_count() == 0);
+
+        // Concurrent atomic reservation stress test: 8 threads competing for a 3-slot pool
+        constexpr std::size_t kSlotBytes = 64ULL << 10;
+        constexpr std::size_t kCapBytes = 3 * kSlotBytes;
+        KrylovWorkspacePool mt_pool(kSlotBytes, kCapBytes);
+        std::atomic<int> active_leases{0};
+        std::atomic<int> max_concurrent{0};
+        std::atomic<int> rejections{0};
+        std::atomic<bool> cap_violated{false};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; ++t) {
+            workers.emplace_back([&]() {
+                for (int iter = 0; iter < 50; ++iter) {
+                    KrylovWorkspaceLease lease =
+                        KrylovWorkspaceLease::try_acquire_bytes(mt_pool, kSlotBytes);
+                    if (!lease.active()) {
+                        rejections.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    const int cur = active_leases.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    int prev = max_concurrent.load(std::memory_order_relaxed);
+                    while (cur > prev && !max_concurrent.compare_exchange_weak(prev, cur)) {
+                    }
+                    if (mt_pool.leased_bytes() > kCapBytes) {
+                        cap_violated.store(true, std::memory_order_release);
+                    }
+                    std::this_thread::yield();
+                    active_leases.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            });
+        }
+        for (auto& w : workers)
+            w.join();
+        CHECK(!cap_violated.load());
+        CHECK(max_concurrent.load() <= 3);
+        CHECK(mt_pool.leased_bytes() == 0);
+        CHECK(mt_pool.retained_bytes() <= kSlotBytes);
     }
 
     if (g_failures > 0) {

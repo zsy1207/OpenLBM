@@ -34,7 +34,8 @@ class SolverType(IntEnum):
 
     GMRES = 0
     BICGSTAB = 1
-    GCRODR = 2
+    # 2 is reserved for GMRES_LOWMEM (PR #137).
+    GCRODR = 3
 
 
 class ResidualNorm(IntEnum):

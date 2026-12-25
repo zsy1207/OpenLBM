@@ -66,10 +66,11 @@ int main(void) {
     int rc = 0;
 
     /* 0. Pure-C capability probe openlbm_supports_solver_type() */
-    if (openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES) != 1 ||
+    if (OPENLBM_SOLVER_GCRODR != 3 || openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES) != 1 ||
         openlbm_supports_solver_type(OPENLBM_SOLVER_BICGSTAB) != 1 ||
+        openlbm_supports_solver_type(2) != 0 ||
         openlbm_supports_solver_type(OPENLBM_SOLVER_GCRODR) != 1 ||
-        openlbm_supports_solver_type(-1) != 0 || openlbm_supports_solver_type(3) != 0) {
+        openlbm_supports_solver_type(-1) != 0 || openlbm_supports_solver_type(4) != 0) {
         fprintf(stderr, "FAIL: openlbm_supports_solver_type returned unexpected values\n");
         rc = 1;
         goto cleanup;

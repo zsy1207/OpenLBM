@@ -898,7 +898,7 @@ def test_cli_solve_handles_malformed_netcdf_cleanly(tmp_path: Path, kind: str, m
     assert not out_nc.exists()
 
 
-@pytest.mark.parametrize("bad_solver", [-1, 3])
+@pytest.mark.parametrize("bad_solver", [-1, 2, 4])
 def test_c_api_steady_solvers_reject_invalid_solver_type(bad_solver: int) -> None:
     lib = get_lib().lib
     with DryLBM(truncation=4, nlev=2) as model:

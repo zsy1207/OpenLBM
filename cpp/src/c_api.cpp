@@ -1253,7 +1253,7 @@ int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* h, const double* f_
             solver_type != OPENLBM_SOLVER_GCRODR) {
             throw std::invalid_argument(
                 "solver_type must be OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or "
-                "OPENLBM_SOLVER_GCRODR (2)");
+                "OPENLBM_SOLVER_GCRODR (3)");
         }
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
@@ -1293,7 +1293,7 @@ int openlbm_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, doub
             solver_type != OPENLBM_SOLVER_GCRODR) {
             throw std::invalid_argument(
                 "solver_type must be OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or "
-                "OPENLBM_SOLVER_GCRODR (2)");
+                "OPENLBM_SOLVER_GCRODR (3)");
         }
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
