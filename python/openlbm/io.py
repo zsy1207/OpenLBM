@@ -1133,9 +1133,7 @@ _COORD_META: dict[str, dict[str, str]] = {
     },
     "time": {
         "long_name": "elapsed model time",
-        "standard_name": "time",
         "units": "seconds",
-        "axis": "T",
     },
 }
 
@@ -1264,6 +1262,44 @@ def _validate_time_coord(time: Any) -> np.ndarray:
     if np.any(t < 0.0):
         raise ValueError("Coordinate 'time' must contain only non-negative values")
     return t
+
+
+def _resolve_time_meta(
+    time_origin: str | None = None,
+    calendar: str = "proleptic_gregorian",
+) -> dict[str, str]:
+    """Return CF-1.8 metadata for the ``time`` coordinate.
+
+    When ``time_origin`` is ``None`` (default for idealized runs without a calendar
+    epoch), returns duration metadata (``long_name`` and ``units='seconds'``)
+    without ``standard_name='time'`` or ``axis='T'``, complying with CF-1.8 §4.4.
+    When ``time_origin`` is provided (e.g. ``'2000-01-01 00:00:00'``), validates
+    ``seconds since <time_origin>`` against ``netCDF4.num2date`` when available
+    and returns full CF-1.8 §4.4 time-coordinate metadata.
+    """
+    if time_origin is None:
+        return dict(_COORD_META["time"])
+    if not isinstance(time_origin, str) or not time_origin.strip():
+        raise ValueError(f"time_origin must be a non-empty string or None, got {time_origin!r}")
+    if not isinstance(calendar, str) or not calendar.strip():
+        raise ValueError(f"calendar must be a non-empty string, got {calendar!r}")
+    origin = time_origin.strip()
+    cal = calendar.strip()
+    units = f"seconds since {origin}"
+    if netCDF4 is not None:
+        try:
+            netCDF4.num2date(0.0, units, calendar=cal)
+        except Exception as exc:
+            raise ValueError(
+                f"Invalid CF-1.8 time_origin/calendar ({time_origin!r}, {calendar!r}): {exc}"
+            ) from exc
+    return {
+        "long_name": "elapsed model time",
+        "standard_name": "time",
+        "units": units,
+        "calendar": cal,
+        "axis": "T",
+    }
 
 
 def _validate_and_infer_dims(
@@ -1700,6 +1736,8 @@ def write_netcdf(
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     time: np.ndarray | None = None,
+    time_origin: str | None = None,
+    calendar: str = "proleptic_gregorian",
     attrs: Mapping[str, Any] | None = None,
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Path:
@@ -1745,6 +1783,11 @@ def write_netcdf(
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
     sh_arr = _unmask_float64(sigma_half) if sigma_half is not None else None
     time_arr = _validate_time_coord(time) if time is not None else None
+    time_meta = (
+        _resolve_time_meta(time_origin, calendar)
+        if (time_arr is not None or time_origin is not None)
+        else None
+    )
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
         with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
@@ -1766,7 +1809,10 @@ def write_netcdf(
                     continue
                 ds.createDimension(cname, len(cvals))
                 cvar = ds.createVariable(cname, "f8", (cname,))
-                for attr_k, attr_v in _COORD_META[cname].items():
+                cmeta = (
+                    time_meta if cname == "time" and time_meta is not None else _COORD_META[cname]
+                )
+                for attr_k, attr_v in cmeta.items():
                     setattr(cvar, attr_k, attr_v)
                 cvar[:] = cvals
 
@@ -1979,6 +2025,8 @@ def to_xarray(
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     time: np.ndarray | None = None,
+    time_origin: str | None = None,
+    calendar: str = "proleptic_gregorian",
     attrs: Mapping[str, Any] | None = None,
 ):
     """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``."""
@@ -1987,6 +2035,11 @@ def to_xarray(
 
     _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half, time=time)
     time_arr = _validate_time_coord(time) if time is not None else None
+    time_meta = (
+        _resolve_time_meta(time_origin, calendar)
+        if (time_arr is not None or time_origin is not None)
+        else None
+    )
 
     coords: dict[str, Any] = {}
     for cname, cvals in (
@@ -1997,10 +2050,15 @@ def to_xarray(
         ("lon", lon),
     ):
         if cvals is not None:
+            cmeta = (
+                dict(time_meta)
+                if cname == "time" and time_meta is not None
+                else dict(_COORD_META[cname])
+            )
             coords[cname] = (
                 cname,
-                np.asarray(cvals, dtype=np.float64),
-                dict(_COORD_META[cname]),
+                _unmask_float64(cvals),
+                cmeta,
             )
 
     data_vars: dict[str, Any] = {}

@@ -1777,7 +1777,7 @@ class DryLBM:
                 val = present_valid.get(name)
                 if val is None:
                     return None
-                arr = np.asarray(val, dtype=np.float64)
+                arr = _unmask_float64(val)
                 if arr.ndim == len(expected_shape) + 1:
                     raise ValueError(
                         f"initial_state['{name}'] has shape {arr.shape}, which appears to include "
@@ -1789,7 +1789,9 @@ class DryLBM:
                         f"initial_state['{name}'] must have shape {expected_shape}, got {arr.shape}"
                     )
                 if not np.all(np.isfinite(arr)):
-                    raise ValueError(f"initial_state['{name}'] contains non-finite values")
+                    raise ValueError(
+                        f"initial_state['{name}'] contains non-finite or masked/missing values"
+                    )
                 return np.ascontiguousarray(arr)
 
             vor = _check_grid_field("vor", shape3)
@@ -2977,6 +2979,8 @@ class DryLBM:
         path: str | Path,
         result: Mapping[str, Any] | None = None,
         *,
+        time_origin: str | None = None,
+        calendar: str = "proleptic_gregorian",
         attrs: Mapping[str, Any] | None = None,
     ) -> Path:
         """Write model output (or current basic state) to a NetCDF4 file."""
@@ -2993,6 +2997,8 @@ class DryLBM:
             lat=self.lat,
             lon=self.lon,
             time=time,
+            time_origin=time_origin,
+            calendar=calendar,
             attrs=meta,
         )
 
@@ -3080,7 +3086,13 @@ class DryLBM:
             bits_per_value=bits_per_value,
         )
 
-    def to_xarray(self, result: Mapping[str, Any] | None = None):
+    def to_xarray(
+        self,
+        result: Mapping[str, Any] | None = None,
+        *,
+        time_origin: str | None = None,
+        calendar: str = "proleptic_gregorian",
+    ):
         """Convert model output (or current basic state) to an ``xarray.Dataset``."""
         fields = self._extract_array_fields(result)
         time = self._extract_time_coord(result)
@@ -3091,5 +3103,7 @@ class DryLBM:
             lat=self.lat,
             lon=self.lon,
             time=time,
+            time_origin=time_origin,
+            calendar=calendar,
             attrs=self._extract_result_attrs(result),
         )

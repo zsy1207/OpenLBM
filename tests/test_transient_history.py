@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+import warnings
 from pathlib import Path
 
 import netCDF4
 import numpy as np
 import pytest
+import xarray as xr
 from conftest import make_gill_heating, resolve_openlbm_cli
 from openlbm import DryLBM, TimeScheme
 from openlbm.io import read_grib, read_netcdf, to_xarray, write_netcdf
@@ -243,6 +245,41 @@ def test_initial_state_validation_errors() -> None:
             model.integrate(initial_state={"T": bad_T}, nsteps=1)
 
 
+def test_initial_state_rejects_masked_arrays_before_native_calls() -> None:
+    """Masked arrays (including fully masked storage=7.0 on zero-step) must be rejected."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+
+        # Exact regression: entirely masked array with arbitrary underlying storage 7.0
+        # must NOT silently turn into a ~7 K perturbation on a zero-step round trip.
+        fully_masked_T = np.ma.array(np.full(shape3, 7.0, dtype=np.float64), mask=True)
+        with pytest.raises(ValueError, match=r"masked|non-finite"):
+            model.integrate(initial_state={"T": fully_masked_T}, dt=1800.0, nsteps=0)
+
+        # Partially masked grid fields across all accepted state keys
+        partial_3d = np.ma.array(np.zeros(shape3, dtype=np.float64), mask=False)
+        partial_3d.mask[0, 1, 2] = True
+        for key in ("T", "vor", "div", "u", "v"):
+            with pytest.raises(ValueError, match=r"masked|non-finite"):
+                model.integrate(initial_state={key: partial_3d}, dt=1800.0, nsteps=0)
+
+        partial_ps = np.ma.array(np.zeros(shape2, dtype=np.float64), mask=False)
+        partial_ps.mask[0, 0] = True
+        with pytest.raises(ValueError, match=r"masked|non-finite"):
+            model.integrate(initial_state={"ps": partial_ps}, dt=1800.0, nsteps=0)
+
+        # Masked 1D spectral vector
+        masked_spec = np.ma.array(np.full(model.state_size, 7.0, dtype=np.float64), mask=True)
+        with pytest.raises(ValueError, match="non-finite"):
+            model.integrate(initial_state=masked_spec, dt=1800.0, nsteps=0)
+
+        # Unmasked MaskedArray (all valid entries) still succeeds
+        unmasked_T = np.ma.array(np.zeros(shape3, dtype=np.float64), mask=False)
+        res = model.integrate(initial_state={"T": unmasked_T}, dt=1800.0, nsteps=0)
+        np.testing.assert_allclose(res["T"], 0.0, atol=1e-14)
+
+
 # ---------------------------------------------------------------------------
 # 3. CF-1.8 NetCDF4 and xarray time coordinate & transient metadata
 # ---------------------------------------------------------------------------
@@ -283,9 +320,11 @@ def test_transient_netcdf_and_xarray_cf_time_and_metadata(tmp_path: Path) -> Non
             assert "time" in ds.dimensions
             tvar = ds.variables["time"]
             assert tvar.dimensions == ("time",)
-            assert tvar.getncattr("standard_name") == "time"
+            assert tvar.getncattr("long_name") == "elapsed model time"
             assert tvar.getncattr("units") == "seconds"
-            assert tvar.getncattr("axis") == "T"
+            # Duration coordinate without a calendar epoch must not claim CF §4.4 absolute time
+            assert "standard_name" not in tvar.ncattrs()
+            assert "axis" not in tvar.ncattrs()
             np.testing.assert_allclose(tvar[:], [0.0, 7200.0, 14400.0])
 
             assert ds.variables["T"].dimensions == ("time", "sigma", "lat", "lon")
@@ -305,10 +344,101 @@ def test_transient_netcdf_and_xarray_cf_time_and_metadata(tmp_path: Path) -> Non
         assert "pinned_converged" not in ds_xr.attrs
         assert "time" in ds_xr.coords
         assert ds_xr.coords["time"].attrs["units"] == "seconds"
-        assert ds_xr.coords["time"].attrs["axis"] == "T"
+        assert "standard_name" not in ds_xr.coords["time"].attrs
+        assert "axis" not in ds_xr.coords["time"].attrs
         assert ds_xr["T"].dims == ("time", "sigma", "lat", "lon")
         assert ds_xr["ps"].dims == ("time", "lat", "lon")
         np.testing.assert_allclose(ds_xr["time"].values, [0.0, 7200.0, 14400.0])
+
+
+def test_cf18_time_independent_decoder_roundtrip(tmp_path: Path) -> None:
+    """Verify CF-1.8 §4.4 compliance with independent netCDF4.num2date and xarray decoders."""
+    nlev, nlat, nlon = 2, 4, 8
+    sigma = np.array([0.8, 0.3])
+    lat = np.linspace(60.0, -60.0, nlat)
+    lon = np.linspace(0.0, 315.0, nlon)
+    times = np.array([0.0, 10.0, 20.0], dtype=np.float64)
+    fields = {"T": np.zeros((3, nlev, nlat, nlon)), "ps": np.zeros((3, nlat, nlon))}
+
+    # 1) Default duration mode (no reference epoch): clean xarray decode_cf / decode_timedelta
+    dur_nc = tmp_path / "duration.nc"
+    write_netcdf(dur_nc, fields, sigma=sigma, lat=lat, lon=lon, time=times)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with xr.open_dataset(dur_nc, decode_cf=True, decode_timedelta=True) as ds_dur:
+            secs = ds_dur["time"].values / np.timedelta64(1, "s")
+            np.testing.assert_allclose(secs, times, rtol=0.0, atol=0.0)
+        with xr.open_dataset(dur_nc, decode_cf=True, decode_timedelta=False) as ds_dur_num:
+            np.testing.assert_allclose(ds_dur_num["time"].values, times, rtol=0.0, atol=0.0)
+            assert ds_dur_num["time"].attrs["units"] == "seconds"
+            assert "standard_name" not in ds_dur_num["time"].attrs
+            assert "axis" not in ds_dur_num["time"].attrs
+    assert not caught
+
+    # 2) Explicit CF-1.8 reference time origin: netCDF4.num2date and xarray decode cleanly
+    origin = "2000-01-01 00:00:00"
+    ref_nc = tmp_path / "reftime.nc"
+    write_netcdf(
+        ref_nc,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        time=times,
+        time_origin=origin,
+    )
+    with netCDF4.Dataset(str(ref_nc), "r") as ds:
+        assert ds.getncattr("Conventions") == "CF-1.8"
+        tvar = ds.variables["time"]
+        assert tvar.getncattr("standard_name") == "time"
+        assert tvar.getncattr("axis") == "T"
+        assert tvar.getncattr("units") == f"seconds since {origin}"
+        assert tvar.getncattr("calendar") == "proleptic_gregorian"
+        dates = netCDF4.num2date(tvar[:], tvar.units, calendar=tvar.calendar)
+        roundtrip_sec = netCDF4.date2num(dates, tvar.units, calendar=tvar.calendar)
+        np.testing.assert_allclose(roundtrip_sec, times, rtol=0.0, atol=0.0)
+
+    with warnings.catch_warnings(record=True) as caught_ref:
+        warnings.simplefilter("always")
+        with xr.open_dataset(ref_nc, decode_cf=True) as ds_ref:
+            elapsed = (
+                ds_ref["time"].values - np.datetime64("2000-01-01T00:00:00")
+            ) / np.timedelta64(1, "s")
+            np.testing.assert_allclose(elapsed, times, rtol=0.0, atol=0.0)
+    assert not caught_ref
+
+    # 3) DryLBM.to_netcdf / to_xarray forward time_origin
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        res = model.integrate(forcing_T=Q, dt=10.0, nsteps=2, output_interval=1)
+        model_nc = tmp_path / "model_reftime.nc"
+        model.to_netcdf(model_nc, res, time_origin=origin)
+        with netCDF4.Dataset(str(model_nc), "r") as ds:
+            tvar = ds.variables["time"]
+            dates = netCDF4.num2date(tvar[:], tvar.units, calendar=tvar.calendar)
+            np.testing.assert_allclose(
+                netCDF4.date2num(dates, tvar.units, calendar=tvar.calendar),
+                [0.0, 10.0, 20.0],
+                rtol=0.0,
+                atol=0.0,
+            )
+        ds_model_xr = model.to_xarray(res, time_origin=origin)
+        assert ds_model_xr.coords["time"].attrs["standard_name"] == "time"
+        assert ds_model_xr.coords["time"].attrs["axis"] == "T"
+        assert ds_model_xr.coords["time"].attrs["units"] == f"seconds since {origin}"
+
+    # 4) Invalid time_origin is rejected
+    for bad_origin in ("", "   ", "not-a-valid-date"):
+        with pytest.raises(ValueError, match="time_origin"):
+            write_netcdf(
+                tmp_path / "bad_origin.nc",
+                fields,
+                sigma=sigma,
+                lat=lat,
+                lon=lon,
+                time=times,
+                time_origin=bad_origin,
+            )
 
 
 def test_single_snapshot_transient_netcdf_metadata(tmp_path: Path) -> None:
