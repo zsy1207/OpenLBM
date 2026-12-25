@@ -503,6 +503,47 @@ void assign_default_core_config(ConfigT* cfg, int truncation, int nlev) noexcept
     cfg->num_threads = 0;
 }
 
+int run_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, double* x_spec, double tol,
+                          int max_iter, int restart, int solver_type, int residual_norm,
+                          OpenLBMSolveInfoEx* out_full_info) noexcept {
+    if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
+    return guard_call(h, [&]() -> int {
+        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
+            throw std::invalid_argument(
+                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
+        }
+        OpenLBMSolveInfoEx full_info{
+            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
+        if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
+            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
+                                       residual_norm);
+        } else {
+            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
+                                    &full_info, residual_norm);
+        }
+        if (out_full_info) {
+            *out_full_info = full_info;
+        }
+        return 0;
+    });
+}
+
+int run_integrate_spec(const OpenLBMHandle* h, const double* x0_spec, const double* f_spec,
+                       double dt, int nsteps, int scheme, double* x_out_spec,
+                       OpenLBMSolveInfoEx* out_full_info) noexcept {
+    if (!h || !x_out_spec) return set_err(h, "null pointer");
+    return guard_call(h, [&]() -> int {
+        OpenLBMSolveInfoEx full_info{
+            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
+        openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
+                                   &full_info);
+        if (out_full_info) {
+            *out_full_info = full_info;
+        }
+        return 0;
+    });
+}
+
 } // namespace
 
 extern "C" {
@@ -1209,23 +1250,13 @@ int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* h, const double* f_
             h,
             "openlbm_solve_steady_spec_with_norm: info_ex->struct_size must be >= sizeof(size_t)");
     }
-    return guard_call(h, [&]() -> int {
-        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
-            throw std::invalid_argument(
-                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
-        }
-        OpenLBMSolveInfoEx full_info{
-            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
-        if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
-                                       residual_norm);
-        } else {
-            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
-                                    &full_info, residual_norm);
-        }
+    OpenLBMSolveInfoEx full_info{};
+    const int rc = run_solve_steady_spec(h, f_spec, x_spec, tol, max_iter, restart, solver_type,
+                                         residual_norm, info_ex ? &full_info : nullptr);
+    if (rc == 0 && info_ex) {
         write_solve_info_ex(full_info, info_ex);
-        return 0;
-    });
+    }
+    return rc;
 }
 
 int openlbm_solve_steady_spec_ex(const OpenLBMHandle* h, const double* f_spec, double* x_spec,
@@ -1244,11 +1275,9 @@ int openlbm_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, doub
                               double tol, int max_iter, int restart, int solver_type,
                               OpenLBMSolveInfo* info) {
     OpenLBMSolveInfoEx full_info{};
-    full_info.struct_size = sizeof(OpenLBMSolveInfoEx);
-    const int rc =
-        openlbm_solve_steady_spec_with_norm(h, f_spec, x_spec, tol, max_iter, restart, solver_type,
-                                            OPENLBM_NORM_UNSCALED, info ? &full_info : nullptr);
-    if (rc == 0) {
+    const int rc = run_solve_steady_spec(h, f_spec, x_spec, tol, max_iter, restart, solver_type,
+                                         OPENLBM_NORM_UNSCALED, info ? &full_info : nullptr);
+    if (rc == 0 && info) {
         openlbm::detail::copy_solve_info_v1(full_info, info);
     }
     return rc;
@@ -1321,10 +1350,9 @@ int openlbm_integrate_spec(const OpenLBMHandle* h, const double* x0_spec, const 
                            double dt, int nsteps, int scheme, double* x_out_spec,
                            OpenLBMSolveInfo* info) {
     OpenLBMSolveInfoEx full_info{};
-    full_info.struct_size = sizeof(OpenLBMSolveInfoEx);
-    const int rc = openlbm_integrate_spec_ex(h, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
-                                             info ? &full_info : nullptr);
-    if (rc == 0) {
+    const int rc = run_integrate_spec(h, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
+                                      info ? &full_info : nullptr);
+    if (rc == 0 && info) {
         openlbm::detail::copy_solve_info_v1(full_info, info);
     }
     return rc;
@@ -1338,14 +1366,13 @@ int openlbm_integrate_spec_ex(const OpenLBMHandle* h, const double* x0_spec, con
         return set_err(h,
                        "openlbm_integrate_spec_ex: info_ex->struct_size must be >= sizeof(size_t)");
     }
-    return guard_call(h, [&]() -> int {
-        OpenLBMSolveInfoEx full_info{
-            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
-        openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
-                                   &full_info);
+    OpenLBMSolveInfoEx full_info{};
+    const int rc = run_integrate_spec(h, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
+                                      info_ex ? &full_info : nullptr);
+    if (rc == 0 && info_ex) {
         write_solve_info_ex(full_info, info_ex);
-        return 0;
-    });
+    }
+    return rc;
 }
 
 int openlbm_integrate_grid(const OpenLBMHandle* h, const double* f_vor, const double* f_div,
