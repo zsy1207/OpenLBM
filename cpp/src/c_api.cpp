@@ -816,15 +816,20 @@ int run_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, double* 
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
     return guard_call(h, [&]() -> int {
         if (!h->op) return set_err(h, "solve_steady_spec: operator not initialized");
-        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
+        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB &&
+            solver_type != OPENLBM_SOLVER_GMRES_LOWMEM) {
             throw std::invalid_argument(
-                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
+                "solver_type must be OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or "
+                "OPENLBM_SOLVER_GMRES_LOWMEM (2)");
         }
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
             openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
                                        residual_norm);
+        } else if (solver_type == OPENLBM_SOLVER_GMRES_LOWMEM) {
+            openlbm::solve_gmres_lowmem_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
+                                           &full_info, residual_norm);
         } else {
             openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
                                     &full_info, residual_norm);
@@ -1591,6 +1596,13 @@ int openlbm_apply_operator(const OpenLBMHandle* h, const double* x_spec, double*
         h->op->apply(x_spec, y_spec);
         return 0;
     });
+}
+
+int openlbm_supports_solver_type(int solver_type) {
+    return (solver_type == OPENLBM_SOLVER_GMRES || solver_type == OPENLBM_SOLVER_BICGSTAB ||
+            solver_type == OPENLBM_SOLVER_GMRES_LOWMEM)
+               ? 1
+               : 0;
 }
 
 int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* h, const double* f_spec,

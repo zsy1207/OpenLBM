@@ -1046,3 +1046,113 @@ def test_weak_pressure_modes_centered_residual_and_roundoff_threshold_across_bac
             with pytest.warns(UserWarning) as rec_py:
                 model.set_basic_state(ps=ps_weak_unresolved)
         assert str(rec_cpp[0].message) == str(rec_py[0].message)
+
+
+def test_checked_setter_preserves_lazy_resting_memory_and_rollback() -> None:
+    """Default checked DryLBM.set_basic_state preserves lazy resting-BTD memory and rollback semantics."""
+    with DryLBM(truncation=15, nlev=5, num_threads=1, pi_damping=1e-6) as model:
+        assert model._core.has_set_basic_state_grid_checked is True
+
+        mem_rest_cold = model.memory_bytes
+        bs_rest = {k: v.copy() for k, v in model.get_basic_state().items()}
+        x_spec = _make_wavenumber4_temp_perturbation(model, amplitude_k=1e-2)
+        y_rest = model.apply_operator(x_spec)
+        assert model.memory_bytes == mem_rest_cold
+
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m2 = env * np.cos(2.0 * lon_rad)[None, :]
+        m20 = env * np.cos(20.0 * lon_rad)[None, :]
+
+        u_resolved = np.ascontiguousarray(
+            np.broadcast_to(
+                (10.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            )
+        )
+        T_resolved = bs_rest["T"] + 3.0 * m2[None, :, :]
+        ps_resolved = 100000.0 * np.exp(0.005 * m2)
+        u_unresolved = np.ascontiguousarray(
+            np.broadcast_to((10.0 * m20)[None, :, :], (model.nlev, model.nlat, model.nlon))
+        )
+
+        # 1. Ordinary rejections on cold resting handle preserve lazy memory, state, and operator
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(UserWarning, match=r"sub-truncation power beyond T15.*u="):
+                model.set_basic_state(u=u_unresolved)
+        assert model.memory_bytes == mem_rest_cold
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_rest[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_rest)
+
+        ps_neg = ps_resolved.copy()
+        ps_neg[0, 0] = -10.0
+        with pytest.raises(RuntimeError, match=r"ps must be finite and strictly positive"):
+            model.set_basic_state(u=u_resolved, T=T_resolved, ps=ps_neg)
+        assert model.memory_bytes == mem_rest_cold
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_rest[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_rest)
+
+        T_nan = T_resolved.copy()
+        T_nan[0, 0, 0] = np.nan
+        with pytest.raises(ValueError, match=r"non-finite"):
+            model.set_basic_state(u=u_resolved, T=T_nan, ps=ps_resolved)
+        assert model.memory_bytes == mem_rest_cold
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_rest[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_rest)
+
+        # 2. Normal successful checked-path commit (silent under warnings-as-errors)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            model.set_basic_state(u=u_resolved, T=T_resolved, ps=ps_resolved)
+        assert model.memory_bytes > mem_rest_cold
+        bs_3d = {k: v.copy() for k, v in model.get_basic_state().items()}
+        np.testing.assert_array_equal(bs_3d["u"], u_resolved)
+        np.testing.assert_array_equal(bs_3d["T"], T_resolved)
+        np.testing.assert_array_equal(bs_3d["ps"], ps_resolved)
+        y_3d = model.apply_operator(x_spec)
+        assert not np.array_equal(y_3d, y_rest)
+        _, info_3d = model.solve_steady_spec(x_spec, tol=1e-12, max_iter=50, restart=20)
+        assert info_3d.converged
+        assert info_3d.rel_residual < 1e-12
+        mem_3d = model.memory_bytes
+
+        # 3. Ordinary rejection on committed 3D handle rolls back cleanly
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(UserWarning, match=r"sub-truncation power beyond T15.*u="):
+                model.set_basic_state(u=u_unresolved)
+        assert model.memory_bytes == mem_3d
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_3d[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_3d)
+
+        with pytest.raises(RuntimeError, match=r"ps must be finite and strictly positive"):
+            model.set_basic_state(ps=ps_neg)
+        assert model.memory_bytes == mem_3d
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_3d[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_3d)
+
+        # 4. Returning to resting state drops back to exact cold lazy footprint
+        model.set_basic_state_rest()
+        assert model.memory_bytes == mem_rest_cold
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_rest)
+        assert model.memory_bytes == mem_rest_cold
+
+        # First resting solve lazily materializes BTD; subsequent rejection preserves it
+        _, info_rest = model.solve_steady_spec(x_spec, tol=1e-12, max_iter=50, restart=20)
+        assert info_rest.converged
+        assert info_rest.rel_residual < 1e-12
+        mem_rest_warm = model.memory_bytes
+        assert mem_rest_warm > mem_rest_cold
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(UserWarning, match=r"sub-truncation power beyond T15.*u="):
+                model.set_basic_state(u=u_unresolved)
+        assert model.memory_bytes == mem_rest_warm
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_rest)

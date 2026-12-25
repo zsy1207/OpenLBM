@@ -13,6 +13,7 @@
 
 namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE {
 
+using detail::FloatSlabBasis;
 using detail::kCacheLineBytes;
 using detail::SlabBasis;
 
@@ -154,24 +155,30 @@ void update_basis_tile_4way_impl(const SlabBasis& V, const double* OPENLBM_RESTR
     }
 }
 
-void float_basis_combine_tile_impl(float* const* cols, const double* c, int count, std::size_t b,
-                                   std::size_t len, double* OPENLBM_RESTRICT out) noexcept {
+void float_basis_combine_tile_impl(const FloatSlabBasis& store, const double* c, int count,
+                                   std::size_t b, std::size_t len,
+                                   double* OPENLBM_RESTRICT out) noexcept {
     std::fill_n(out, len, 0.0);
     int i = 0;
     for (; i + 4 <= count; i += 4) {
-        const float* OPENLBM_RESTRICT z0 = cols[static_cast<std::size_t>(i)] + b;
-        const float* OPENLBM_RESTRICT z1 = cols[static_cast<std::size_t>(i) + 1] + b;
-        const float* OPENLBM_RESTRICT z2 = cols[static_cast<std::size_t>(i) + 2] + b;
-        const float* OPENLBM_RESTRICT z3 = cols[static_cast<std::size_t>(i) + 3] + b;
+        const float* OPENLBM_RESTRICT z0 = std::assume_aligned<kCacheLineBytes>(store.col(i) + b);
+        const float* OPENLBM_RESTRICT z1 =
+            std::assume_aligned<kCacheLineBytes>(store.col(i + 1) + b);
+        const float* OPENLBM_RESTRICT z2 =
+            std::assume_aligned<kCacheLineBytes>(store.col(i + 2) + b);
+        const float* OPENLBM_RESTRICT z3 =
+            std::assume_aligned<kCacheLineBytes>(store.col(i + 3) + b);
         const double c0 = c[i], c1 = c[i + 1], c2 = c[i + 2], c3 = c[i + 3];
         for (std::size_t t = 0; t < len; ++t) {
-            out[t] += c0 * z0[t] + c1 * z1[t] + c2 * z2[t] + c3 * z3[t];
+            out[t] += c0 * static_cast<double>(z0[t]) + c1 * static_cast<double>(z1[t]) +
+                      c2 * static_cast<double>(z2[t]) + c3 * static_cast<double>(z3[t]);
         }
     }
     for (; i < count; ++i) {
-        const float* OPENLBM_RESTRICT zi = cols[static_cast<std::size_t>(i)] + b;
+        const float* OPENLBM_RESTRICT zi = std::assume_aligned<kCacheLineBytes>(store.col(i) + b);
+        const double ci = c[i];
         for (std::size_t t = 0; t < len; ++t)
-            out[t] += c[i] * zi[t];
+            out[t] += ci * static_cast<double>(zi[t]);
     }
 }
 

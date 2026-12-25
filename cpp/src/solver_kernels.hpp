@@ -59,8 +59,8 @@ void dot_basis_tile_impl(const detail::SlabBasis& V, int count, const double* w,
                          std::size_t b, std::size_t len, double* out, double* out_v) noexcept;
 void update_basis_tile_4way_impl(const detail::SlabBasis& V, const double* coeffs, int count,
                                  double* wb, std::size_t b, std::size_t len) noexcept;
-void float_basis_combine_tile_impl(float* const* cols, const double* c, int count, std::size_t b,
-                                   std::size_t len, double* out) noexcept;
+void float_basis_combine_tile_impl(const detail::FloatSlabBasis& store, const double* c, int count,
+                                   std::size_t b, std::size_t len, double* out) noexcept;
 detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernelArgs& args);
 
 } // namespace openlbm::kernels::baseline
@@ -78,8 +78,8 @@ void dot_basis_tile_impl(const detail::SlabBasis& V, int count, const double* w,
                          std::size_t b, std::size_t len, double* out, double* out_v) noexcept;
 void update_basis_tile_4way_impl(const detail::SlabBasis& V, const double* coeffs, int count,
                                  double* wb, std::size_t b, std::size_t len) noexcept;
-void float_basis_combine_tile_impl(float* const* cols, const double* c, int count, std::size_t b,
-                                   std::size_t len, double* out) noexcept;
+void float_basis_combine_tile_impl(const detail::FloatSlabBasis& store, const double* c, int count,
+                                   std::size_t b, std::size_t len, double* out) noexcept;
 detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernelArgs& args);
 
 } // namespace openlbm::kernels::avx2
@@ -152,16 +152,16 @@ inline void dispatch_update_basis_tile_4way(const SlabBasis& V, const double* co
     kernels::baseline::update_basis_tile_4way_impl(V, coeffs, count, wb, b, len);
 }
 
-inline void dispatch_float_basis_combine_tile(float* const* cols, const double* c, int count,
-                                              std::size_t b, std::size_t len,
+inline void dispatch_float_basis_combine_tile(const FloatSlabBasis& store, const double* c,
+                                              int count, std::size_t b, std::size_t len,
                                               double* out) noexcept {
 #if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
     if (use_avx2_fma()) {
-        kernels::avx2::float_basis_combine_tile_impl(cols, c, count, b, len, out);
+        kernels::avx2::float_basis_combine_tile_impl(store, c, count, b, len, out);
         return;
     }
 #endif
-    kernels::baseline::float_basis_combine_tile_impl(cols, c, count, b, len, out);
+    kernels::baseline::float_basis_combine_tile_impl(store, c, count, b, len, out);
 }
 
 inline BicgstabKernelResult dispatch_solve_bicgstab_ex(const BicgstabKernelArgs& args) {

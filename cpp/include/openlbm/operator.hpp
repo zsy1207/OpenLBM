@@ -206,18 +206,24 @@ private:
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner for every m of a
     // resting state and for m == 0 (n >= 1) of any other state.
-    // For each mode with dense index bidx = btd_idx_[cidx] >= 0:
+    // For each mode with dense index bidx = idx[cidx] >= 0:
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
-    //   btd_lu_[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
-    //   btd_piv_[bidx * blk_dim]:          pivot indices
-    //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
-    //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    //   lu[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
+    //   piv[bidx * blk_dim]:          pivot indices
+    //   sub[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
+    //   sup[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    // Built eagerly for non-resting states and lazily (thread-safely) on first
+    // apply_preconditioner() call for resting states.
+    struct BtdTable {
+        std::vector<int> idx;
+        std::vector<cdouble> lu;
+        std::vector<int> piv;
+        std::vector<cdouble> sub;
+        std::vector<cdouble> sup;
+    };
     int blk_dim_ = 0; // nlev + 1
-    std::vector<int> btd_idx_;
-    std::vector<cdouble> btd_lu_;
-    std::vector<int> btd_piv_;
-    std::vector<cdouble> btd_sub_;
-    std::vector<cdouble> btd_sup_;
+    mutable std::mutex btd_mutex_;
+    mutable std::shared_ptr<const BtdTable> btd_table_;
 
     // Zonal-mean preconditioner for m >= 1 of non-resting basic states. Its dense (div, pi)
     // Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows (T42L20
@@ -394,14 +400,6 @@ private:
     mutable std::mutex imex_ws_mutex_;
     mutable std::vector<ImexWorkspace> imex_ws_pool_;
 
-    struct BtdTables {
-        std::vector<int> idx;
-        std::vector<cdouble> lu;
-        std::vector<int> piv;
-        std::vector<cdouble> sub;
-        std::vector<cdouble> sup;
-    };
-
     std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
     void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
     void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
@@ -417,8 +415,13 @@ private:
     void build_coriolis_preconditioner_for(
         const BasicState& bs, const PaddedBasicStateCache& bs_cache,
         const std::vector<double>& C_gw, std::size_t precond_max_bytes,
-        std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond, BtdTables& out_btd,
+        std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
+        std::shared_ptr<const BtdTable>& out_btd,
         std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const;
+    std::shared_ptr<const BtdTable>
+    build_btd_table_for(const BasicState& bs, const std::vector<double>& C_gw,
+                        const detail::ZonalPreconditioner* zonal_precond) const;
+    std::shared_ptr<const BtdTable> ensure_btd_table() const;
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;
