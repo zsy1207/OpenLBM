@@ -163,13 +163,16 @@ inline std::size_t gcrodr_recycle_bytes(std::size_t n, std::size_t k_recycle,
 // - V basis: m (+ 1 when flexible && k_recycle > 0) cache-line-aligned double columns
 // - Z basis (when flexible): m cache-line-aligned float columns in FloatBasis
 // - U basis (when flexible && k_recycle > 0): k_recycle cache-line-aligned double columns
-// - BasisOrthogonalizer: tile_sq0_, tile_sq_, coef_, gram_, and partial_ (covering both
-//   step()'s 2 * max(64, 2*m) * nblk and init_recycled()'s k*(k-1)/2 * nblk)
-// - Cross-dot scratch (when flexible && k_recycle > 0): partial ((m+2)*k*nblk) + output ((m+2)*k)
-// - Dense Hessenberg & coupling: H, H_raw, B_cols, plus 1D cycle vectors
+// - BasisOrthogonalizer (preallocated once to checked maximum): tile_sq0_, tile_sq_, coef_,
+//   gram_, and partial_ (upper-bounded across step(), init_recycled(), and deflate(), with zero
+//   mid-solve vector growth or concurrent old/new reallocation buffers)
+// - Cross-dot scratch (preallocated once when flexible && k_recycle > 0):
+//   partial ((m+2)*k*nblk) + output ((m+2)*k)
+// - Dense Hessenberg & coupling (reserved upfront): H, H_raw, B_cols, plus 1D cycle vectors
 // - Simultaneous harmonic Ritz dense matrices & QR/Schur workspace:
 //   G_m, M_m, R, B, K, Q_S, Y, R_new, house_vs, Q_new, S_new, S_eff
-// - Caller-preallocated OpenMP worker tile scratch: max(1, nthreads) * k * kBasisTileSize doubles
+// - Caller-preallocated OpenMP worker tile scratch (allocated once to checked maximum):
+//   max(1, nthreads) * k * kBasisTileSize doubles
 inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
                                        std::size_t k_recycle = 0,
                                        std::size_t nthreads = 1) noexcept {

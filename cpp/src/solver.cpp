@@ -224,6 +224,36 @@ public:
           num_threads_(num_threads), tile_sq0_(static_cast<std::size_t>(nblk_)),
           tile_sq_(static_cast<std::size_t>(nblk_)) {}
 
+    // Preallocate partial_, coef_, and gram_ once to their checked maximum sizes for
+    // bounded-budget solvers (e.g., opt-in GCRO-DR), avoiding mid-solve vector capacity
+    // growth and concurrent old/new reallocation buffers.
+    void preallocate(int max_m, int max_k = 0) {
+        const std::size_t m_sz = static_cast<std::size_t>(std::max(0, max_m));
+        const std::size_t k_sz = static_cast<std::size_t>(std::max(0, max_k));
+        const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
+        const std::size_t step_cols = checked_mul_size(2, m_sz);
+        const std::size_t rec_cols =
+            (k_sz >= 2) ? ((k_sz % 2 == 0) ? checked_mul_size(k_sz / 2, k_sz - 1)
+                                           : checked_mul_size(k_sz, (k_sz - 1) / 2))
+                        : 0;
+        const std::size_t max_partial =
+            checked_mul_size(std::max(step_cols, std::max(rec_cols, k_sz)), nblk_u);
+        if (partial_.size() < max_partial) {
+            partial_.assign(max_partial, 0.0);
+        }
+        if (coef_.size() < m_sz) {
+            coef_.assign(m_sz, 0.0);
+        }
+        if (gram_.size() < m_sz) {
+            gram_.resize(m_sz);
+        }
+        for (std::size_t p = 0; p < m_sz; ++p) {
+            if (gram_[p].capacity() < p) {
+                gram_[p].reserve(p);
+            }
+        }
+    }
+
     // Orthogonalize w against V[0..j]; h receives j + 1 coefficients. Returns ||w|| after
     // orthogonalization. The caller stores a next direction only if it will be used.
     // Must be called for j = 0, 1, 2, ... of each Arnoldi cycle.
@@ -1399,6 +1429,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     double* w = w_buf.get();
 
     BasisOrthogonalizer orthogonalizer(N, op.num_threads());
+    orthogonalizer.preallocate(m_total, flexible ? k_max : 0);
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
 
@@ -1408,18 +1439,40 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     SlabBasis U(N, std::max(1, k_max), std::max(1, k_max));
     int k_cur = 0;
 
-    // Caller-owned scratch buffers reused across cycles (preallocated outside OpenMP regions).
+    // Checked maximum upfront preallocation for caller-owned recycling scratch buffers so
+    // vectors never grow or hold concurrent old/new buffers across cycles or inside OpenMP.
     std::vector<double> cross_partial;
     std::vector<double> worker_scratch;
+    if (flexible && k_max > 0) {
+        const std::size_t k_max_sz = static_cast<std::size_t>(k_max);
+        const std::size_t max_cross_per_blk =
+            checked_mul_size(checked_add_size(static_cast<std::size_t>(m_total), 2), k_max_sz);
+        cross_partial.assign(checked_mul_size(max_cross_per_blk, static_cast<std::size_t>(nblk)),
+                             0.0);
+        const std::size_t max_worker_elems =
+            checked_mul_size(static_cast<std::size_t>(std::max(1, nthreads)),
+                             checked_mul_size(k_max_sz, kBasisTileSize));
+        worker_scratch.assign(max_worker_elems, 0.0);
+    }
 
+    const std::size_t m_total_sz = static_cast<std::size_t>(m_total);
     std::vector<std::vector<double>> H;
     std::vector<std::vector<double>> H_raw;
     std::vector<std::vector<double>> B_cols;
-    std::vector<double> ortho_col(checked_add_size(static_cast<std::size_t>(m_total), 1), 0.0);
+    H.reserve(m_total_sz);
+    if (k_max > 0) {
+        H_raw.reserve(m_total_sz);
+        B_cols.reserve(m_total_sz);
+    }
+    std::vector<double> ortho_col(checked_add_size(m_total_sz, 1), 0.0);
     std::vector<double> cs;
     std::vector<double> sn;
     std::vector<double> g;
     std::vector<double> y_sol;
+    cs.reserve(m_total_sz);
+    sn.reserve(m_total_sz);
+    g.reserve(checked_add_size(m_total_sz, 1));
+    y_sol.reserve(m_total_sz);
 
     int total_iter = 0;
     int matvecs = 0;

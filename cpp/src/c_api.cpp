@@ -1229,6 +1229,13 @@ int openlbm_apply_operator(const OpenLBMHandle* h, const double* x_spec, double*
     });
 }
 
+int openlbm_supports_solver_type(int solver_type) {
+    return (solver_type == OPENLBM_SOLVER_GMRES || solver_type == OPENLBM_SOLVER_BICGSTAB ||
+            solver_type == OPENLBM_SOLVER_GCRODR)
+               ? 1
+               : 0;
+}
+
 int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* h, const double* f_spec,
                                         double* x_spec, double tol, int max_iter, int restart,
                                         int solver_type, int residual_norm,
