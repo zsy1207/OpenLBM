@@ -152,8 +152,8 @@ public:
      * Update the memory budget (0 = default 1 GiB) for the persistent single-precision
      * tables of the zonal-mean preconditioner (level operators, dense Schur blocks and
      * block-tridiagonal tail). If a non-resting basic state is active and the preconditioner
-     * cache has already been initialized, rebuild it transactionally so memory shrinks or grows
-     * immediately; otherwise store the resolved budget for the next lazy build. When the
+     * tables have already been initialized, rebuild them transactionally so memory shrinks or
+     * grows immediately; otherwise store the resolved budget for the next lazy build. When the
      * tables do not fit, fewer total wavenumbers are covered by the dense Schur blocks and
      * finally the block-tridiagonal btd_* tables are used alone. Does not bound the btd_*
      * tables, gw_mat_/imex_*, persistent/transient workspaces or peak build/apply/transform/
@@ -210,36 +210,35 @@ private:
     mutable std::shared_ptr<const ImexLuCache> imex_lu_cache_;
 
     // Exact Coriolis-coupled block-tridiagonal spectral preconditioner for every m of a
-    // resting state and for m == 0 (n >= 1) of any other state, together with the optional
-    // zonal-mean preconditioner for m >= 1 of non-resting basic states.
-    // Stored as an immutable shared_ptr snapshot guarded by precond_mutex_. Built lazily
-    // on the first apply_preconditioner() call for both resting and non-resting basic states
-    // so concurrent host calls serialize the first build cleanly and share the published
-    // snapshot lock-free afterwards.
-    // For each mode with dense index bidx = btd_idx[cidx] >= 0:
+    // resting state and for m == 0 (n >= 1) of any other state.
+    // For each mode with dense index bidx = idx[cidx] >= 0:
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
-    //   btd_lu[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
-    //   btd_piv[bidx * blk_dim]:          pivot indices
-    //   btd_sub[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
-    //   btd_sup[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
-    // Zonal-mean preconditioner (zonal_precond) for m >= 1 of non-resting basic states:
-    //   Its dense (div, pi) Schur block covers as many total wavenumbers as
-    //   cfg_.precond_max_bytes allows (T42L20 needs 103 MB, T63L20 340 MB and T85L20 827 MB
-    //   for all of them); a truncated range converges more slowly.
-    //   Null when resting or when even the tables without a dense block exceed the budget:
-    //   the block-tridiagonal tables then cover every m.
-    struct PrecondCache {
-        std::vector<int> btd_idx;
-        std::vector<cdouble> btd_lu;
-        std::vector<int> btd_piv;
-        std::vector<cdouble> btd_sub;
-        std::vector<cdouble> btd_sup;
-        std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond;
+    //   lu[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
+    //   piv[bidx * blk_dim]:          pivot indices
+    //   sub[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
+    //   sup[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
+    // Built lazily (thread-safely, guarded by btd_mutex_) on the first
+    // apply_preconditioner() call for both resting and non-resting states.
+    struct BtdTable {
+        std::vector<int> idx;
+        std::vector<cdouble> lu;
+        std::vector<int> piv;
+        std::vector<cdouble> sub;
+        std::vector<cdouble> sup;
     };
     int blk_dim_ = 0;      // nlev + 1
     int schur_cutoff_ = 0; // OPENLBM_SCHUR_CUTOFF snapshotted during set_basic_state()
-    mutable std::mutex precond_mutex_;
-    mutable std::shared_ptr<const PrecondCache> precond_cache_;
+    mutable std::mutex btd_mutex_;
+    mutable std::shared_ptr<const BtdTable> btd_table_;
+
+    // Zonal-mean preconditioner for m >= 1 of non-resting basic states (guarded by btd_mutex_
+    // alongside btd_table_ and built lazily on the first apply_preconditioner() call). Its dense
+    // (div, pi) Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows
+    // (T42L20 needs 103 MB, T63L20 340 MB and T85L20 827 MB for all of them); a truncated range
+    // converges more slowly.
+    // Null when resting or when even the tables without a dense block exceed the budget: the
+    // block-tridiagonal tables above then cover every m.
+    mutable std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
 
     static constexpr int kApplyTile = 64;
     static constexpr std::size_t kMaxPooledScratches = 8;
@@ -411,8 +410,8 @@ private:
 
     std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
     void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
-    void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads,
-                                   const PrecondCache& precond) const;
+    void prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
+                                       const detail::ZonalPreconditioner* zonal) const;
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
     void pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& out) const;
@@ -420,12 +419,17 @@ private:
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
     void build_gw_matrices_for(const BasicState& bs, std::vector<double>& out_C_gw) const;
-    std::shared_ptr<PrecondCache> build_preconditioner_cache(const BasicState& bs,
-                                                             const PaddedBasicStateCache& bs_cache,
-                                                             const std::vector<double>& C_gw,
-                                                             std::size_t precond_max_bytes,
-                                                             int schur_cutoff) const;
-    std::shared_ptr<const PrecondCache> ensure_preconditioner() const;
+    void build_coriolis_preconditioner_for(
+        const BasicState& bs, const PaddedBasicStateCache& bs_cache,
+        const std::vector<double>& C_gw, std::size_t precond_max_bytes, int schur_cutoff,
+        std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
+        std::shared_ptr<const BtdTable>& out_btd,
+        std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const;
+    std::shared_ptr<const BtdTable>
+    build_btd_table_for(const BasicState& bs, const std::vector<double>& C_gw,
+                        const detail::ZonalPreconditioner* zonal_precond) const;
+    std::shared_ptr<const BtdTable>
+    ensure_btd_table(std::shared_ptr<const detail::ZonalPreconditioner>* out_zonal = nullptr) const;
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;

@@ -759,9 +759,6 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
 
     // Build all state-dependent tables and caches into local variables before touching *this,
     // preserving the strong exception guarantee on allocation or mutex lock failure.
-    // Preconditioner tables (both resting-state BTD and non-resting zonal-mean / m=0) are
-    // deferred lazily until the first apply_preconditioner() call, while OPENLBM_SCHUR_CUTOFF
-    // is snapshotted at binding time.
     std::vector<double> next_C_gw;
     build_gw_matrices_for(bs, next_C_gw);
     // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
@@ -792,20 +789,25 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
     }
 
+    // Defer preconditioner tables (resting BTD and non-resting zonal + m=0 BTD) until the
+    // first apply_preconditioner() call, snapshotting OPENLBM_SCHUR_CUTOFF at binding time.
     const int next_schur_cutoff = resolve_schur_cutoff(grid_.T, grid_.T);
-    std::shared_ptr<const PrecondCache> next_precond_cache;
+    std::shared_ptr<const detail::ZonalPreconditioner> next_zonal_precond;
+    std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
+
     std::shared_ptr<const ImexLuCache> old_imex_lu_cache;
     std::vector<ImexWorkspace> old_imex_ws_pool;
     {
         // Acquire all pool/cache mutexes before mutating any member so a lock failure
         // (std::system_error) leaves *this completely intact with no partial commit.
-        std::scoped_lock lock(scratch_pool_mutex_, precond_mutex_, precond_ws_pool_mutex_,
-                              imex_lu_mutex_, imex_ws_mutex_);
+        std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
+                              imex_ws_mutex_, btd_mutex_);
         bs_ = &bs;
         schur_cutoff_ = next_schur_cutoff;
         C_gw_.swap(next_C_gw);
-        precond_cache_.swap(next_precond_cache);
+        btd_table_.swap(next_btd_table);
+        zonal_precond_.swap(next_zonal_precond);
         std::swap(bs_cache_, next_bs_cache);
         if (replace_scratch_pool) {
             scratch_pool_.swap(next_scratch_pool);
@@ -828,19 +830,21 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         return;
     }
 
-    std::shared_ptr<const PrecondCache> cur_precond;
+    bool is_warm = false;
+    int old_cutoff = -1;
     {
-        std::lock_guard<std::mutex> lock(precond_mutex_);
-        cur_precond = precond_cache_;
+        std::lock_guard<std::mutex> lock(btd_mutex_);
+        is_warm = (btd_table_ != nullptr);
+        old_cutoff = zonal_precond_ ? zonal_precond_->schur_cutoff() : -1;
     }
-    if (!cur_precond) {
+    if (!is_warm) {
+        // Preconditioner tables have not been built yet: store the resolved budget without
+        // allocating so it takes effect on the first apply_preconditioner() call.
         cfg_.precond_max_bytes = resolved;
         return;
     }
 
     const int T = grid_.T;
-    const int old_cutoff =
-        cur_precond->zonal_precond ? cur_precond->zonal_precond->schur_cutoff() : -1;
     const int new_cutoff =
         (T >= 1) ? detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, resolved)
                  : -1;
@@ -851,19 +855,18 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
 
     // Build replacement preconditioner tables and workspace from the retained bs_cache_ and
     // C_gw_ before touching *this, preserving strong exception safety on allocation or lock
-    // failure and preserving the binding-time schur_cutoff_.
-    std::shared_ptr<const PrecondCache> next_precond =
-        build_preconditioner_cache(*bs_, bs_cache_, C_gw_, resolved, schur_cutoff_);
-    auto initial_ws = std::make_unique<PrecondWorkspace>();
-    prepare_precond_workspace(*initial_ws, omp_num_slots(cfg_.num_threads), *next_precond);
+    // failure.
+    std::shared_ptr<const detail::ZonalPreconditioner> next_zonal_precond;
+    std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
-    next_precond_ws_pool.reserve(1);
-    next_precond_ws_pool.push_back(std::move(initial_ws));
+    build_coriolis_preconditioner_for(*bs_, bs_cache_, C_gw_, resolved, schur_cutoff_,
+                                      next_zonal_precond, next_btd_table, next_precond_ws_pool);
 
     {
-        std::scoped_lock lock(precond_mutex_, precond_ws_pool_mutex_);
+        std::scoped_lock lock(precond_ws_pool_mutex_, btd_mutex_);
         cfg_.precond_max_bytes = resolved;
-        precond_cache_.swap(next_precond);
+        zonal_precond_.swap(next_zonal_precond);
+        btd_table_.swap(next_btd_table);
         precond_ws_pool_.swap(next_precond_ws_pool);
     }
 }
@@ -1728,17 +1731,55 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     }
 }
 
-std::shared_ptr<LinearOperator::PrecondCache> LinearOperator::build_preconditioner_cache(
+void LinearOperator::build_coriolis_preconditioner_for(
     const BasicState& bs, const PaddedBasicStateCache& bs_cache, const std::vector<double>& C_gw,
-    std::size_t precond_max_bytes, int schur_cutoff) const {
+    std::size_t precond_max_bytes, int schur_cutoff,
+    std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
+    std::shared_ptr<const BtdTable>& out_btd,
+    std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const {
+    const int T = grid_.T;
+
+    // m >= 1 of a non-resting state is handled by the zonal-mean preconditioner; the
+    // block-tridiagonal tables below cover the resting state, m == 0, and every m when the
+    // zonal-mean tables exceed the memory budget.
+    out_zonal_precond.reset();
+    if (!bs.is_rest && T >= 1) {
+        const std::size_t budget =
+            (precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : precond_max_bytes;
+        const int cutoff =
+            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff, budget);
+        if (cutoff >= 0) {
+            out_zonal_precond = std::make_shared<const detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_,
+                detail::ZonalPreconditioner::BasicStateView{
+                    bs_cache.bs_u.data(), bs_cache.bs_abs_vor.data(), bs_cache.bs_T.data(),
+                    bs_cache.level_stride, bs.T0},
+                detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw,
+                                                       cor_minus_, cor_plus_, cor_beta_},
+                cutoff);
+        }
+    }
+
+    out_btd = build_btd_table_for(bs, C_gw, out_zonal_precond.get());
+
+    // Pre-warm one workspace for the replacement preconditioner mode before committing.
+    auto initial_ws = std::make_unique<PrecondWorkspace>();
+    prepare_precond_workspace_for(*initial_ws, omp_num_slots(cfg_.num_threads),
+                                  out_zonal_precond.get());
+    out_ws_pool.clear();
+    out_ws_pool.reserve(1);
+    out_ws_pool.push_back(std::move(initial_ws));
+}
+
+std::shared_ptr<const LinearOperator::BtdTable>
+LinearOperator::build_btd_table_for(const BasicState& bs, const std::vector<double>& C_gw,
+                                    const detail::ZonalPreconditioner* zonal_precond) const {
     const int K = grid_.nlev;
     const std::size_t K_sz = static_cast<std::size_t>(K);
     const int T = grid_.T;
     const int nc = grid_.ncomplex;
     const int B = blk_dim_; // K + 1
     const std::size_t B_sz = static_cast<std::size_t>(B);
-
-    auto next = std::make_shared<PrecondCache>();
 
     auto vor_diag = [&](int m, int n, int k) noexcept {
         const double re = safe_neg_diag(cfg_.rayleigh_vor[k] + hdiff_rate_mom_[n]);
@@ -1762,44 +1803,25 @@ std::shared_ptr<LinearOperator::PrecondCache> LinearOperator::build_precondition
         return cdouble(re, im);
     };
 
-    // m >= 1 of a non-resting state is handled by the zonal-mean preconditioner; the
-    // block-tridiagonal tables below cover the resting state, m == 0, and every m when the
-    // zonal-mean tables exceed the memory budget.
-    if (!bs.is_rest && T >= 1) {
-        const std::size_t budget =
-            (precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : precond_max_bytes;
-        const int cutoff =
-            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff, budget);
-        if (cutoff >= 0) {
-            next->zonal_precond = std::make_shared<const detail::ZonalPreconditioner>(
-                grid_, spec_, cfg_,
-                detail::ZonalPreconditioner::BasicStateView{
-                    bs_cache.bs_u.data(), bs_cache.bs_abs_vor.data(), bs_cache.bs_T.data(),
-                    bs_cache.level_stride, bs.T0},
-                detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw,
-                                                       cor_minus_, cor_plus_, cor_beta_},
-                cutoff);
-        }
-    }
-
-    next->btd_idx.assign(static_cast<std::size_t>(nc), -1);
+    auto table = std::make_shared<BtdTable>();
+    table->idx.assign(static_cast<std::size_t>(nc), -1);
     int n_btd_modes = 0;
-    const int m_btd_max = next->zonal_precond ? 0 : T;
+    const int m_btd_max = zonal_precond ? 0 : T;
     for (int m = 0; m <= m_btd_max; ++m) {
         const int n_start = std::max(1, m);
         for (int n = n_start; n <= T; ++n) {
-            next->btd_idx[static_cast<std::size_t>(grid_.complex_idx(m, n))] = n_btd_modes++;
+            table->idx[static_cast<std::size_t>(grid_.complex_idx(m, n))] = n_btd_modes++;
         }
     }
 
-    next->btd_lu.assign(static_cast<std::size_t>(n_btd_modes) * B * B, cdouble(0.0, 0.0));
-    next->btd_lu.shrink_to_fit();
-    next->btd_piv.assign(static_cast<std::size_t>(n_btd_modes) * B, 0);
-    next->btd_piv.shrink_to_fit();
-    next->btd_sub.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
-    next->btd_sub.shrink_to_fit();
-    next->btd_sup.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
-    next->btd_sup.shrink_to_fit();
+    table->lu.assign(static_cast<std::size_t>(n_btd_modes) * B * B, cdouble(0.0, 0.0));
+    table->lu.shrink_to_fit();
+    table->piv.assign(static_cast<std::size_t>(n_btd_modes) * B, 0);
+    table->piv.shrink_to_fit();
+    table->sub.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
+    table->sub.shrink_to_fit();
+    table->sup.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
+    table->sup.shrink_to_fit();
 
     struct PrecondBuildScratch {
         std::vector<cdouble> Bmat;
@@ -1832,7 +1854,7 @@ std::shared_ptr<LinearOperator::PrecondCache> LinearOperator::build_precondition
             int n_prev = -1;
             for (int n = n_min + parity; n <= T; n += 2) {
                 const int cidx = grid_.complex_idx(m, n);
-                const int bidx = next->btd_idx[static_cast<std::size_t>(cidx)];
+                const int bidx = table->idx[static_cast<std::size_t>(cidx)];
                 const double lam = grid_.lap[n];
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
@@ -1867,8 +1889,8 @@ std::shared_ptr<LinearOperator::PrecondCache> LinearOperator::build_precondition
 
                 // Eliminate vorticity modes vor_{n-1} and vor_{n+1} -> block-tridiagonal in
                 // D_{n-2}, D_n, D_{n+2}
-                cdouble* sub_k = next->btd_sub.data() + static_cast<std::size_t>(bidx) * K_sz;
-                cdouble* sup_k = next->btd_sup.data() + static_cast<std::size_t>(bidx) * K_sz;
+                cdouble* sub_k = table->sub.data() + static_cast<std::size_t>(bidx) * K_sz;
+                cdouble* sup_k = table->sup.data() + static_cast<std::size_t>(bidx) * K_sz;
 
                 if (cm != 0.0 && n - 1 >= n_min) {
                     const int cidx_nm1 = grid_.complex_idx(m, n - 1);
@@ -1899,13 +1921,13 @@ std::shared_ptr<LinearOperator::PrecondCache> LinearOperator::build_precondition
                 // * C_{j-1}
                 if (n_prev >= 0) {
                     const int bidx_prev =
-                        next->btd_idx[static_cast<std::size_t>(grid_.complex_idx(m, n_prev))];
+                        table->idx[static_cast<std::size_t>(grid_.complex_idx(m, n_prev))];
                     const cdouble* LU_prev =
-                        next->btd_lu.data() + static_cast<std::size_t>(bidx_prev) * B_sz * B_sz;
+                        table->lu.data() + static_cast<std::size_t>(bidx_prev) * B_sz * B_sz;
                     const int* piv_prev =
-                        next->btd_piv.data() + static_cast<std::size_t>(bidx_prev) * B_sz;
+                        table->piv.data() + static_cast<std::size_t>(bidx_prev) * B_sz;
                     const cdouble* sup_prev =
-                        next->btd_sup.data() + static_cast<std::size_t>(bidx_prev) * K_sz;
+                        table->sup.data() + static_cast<std::size_t>(bidx_prev) * K_sz;
 
                     // Solve B_tilde_{j-1} * W[:, l] = e_l * sup_prev[l] for l = 0..K-1
                     for (int l = 0; l < K; ++l) {
@@ -1925,9 +1947,8 @@ std::shared_ptr<LinearOperator::PrecondCache> LinearOperator::build_precondition
                     }
                 }
 
-                cdouble* LU_cur =
-                    next->btd_lu.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
-                int* piv_cur = next->btd_piv.data() + static_cast<std::size_t>(bidx) * B_sz;
+                cdouble* LU_cur = table->lu.data() + static_cast<std::size_t>(bidx) * B_sz * B_sz;
+                int* piv_cur = table->piv.data() + static_cast<std::size_t>(bidx) * B_sz;
                 std::copy(Bmat.begin(), Bmat.end(), LU_cur);
                 lu_factor(B, LU_cur, piv_cur);
 
@@ -1936,20 +1957,42 @@ std::shared_ptr<LinearOperator::PrecondCache> LinearOperator::build_precondition
         }
     }
 
-    return next;
+    return table;
 }
 
-std::shared_ptr<const LinearOperator::PrecondCache> LinearOperator::ensure_preconditioner() const {
-    std::lock_guard<std::mutex> lock(precond_mutex_);
-    if (precond_cache_) {
-        return precond_cache_;
+std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table(
+    std::shared_ptr<const detail::ZonalPreconditioner>* out_zonal) const {
+    std::lock_guard<std::mutex> lock(btd_mutex_);
+    if (btd_table_) {
+        if (out_zonal) {
+            *out_zonal = zonal_precond_;
+        }
+        return btd_table_;
     }
-    if (!bs_) {
-        throw std::runtime_error("LinearOperator::ensure_preconditioner: basic state not set");
+    std::shared_ptr<const detail::ZonalPreconditioner> next_zonal;
+    if (!bs_->is_rest && grid_.T >= 1) {
+        const std::size_t budget = (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes
+                                                                 : cfg_.precond_max_bytes;
+        const int cutoff =
+            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, budget);
+        if (cutoff >= 0) {
+            next_zonal = std::make_shared<const detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_,
+                detail::ZonalPreconditioner::BasicStateView{
+                    bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
+                    bs_cache_.level_stride, bs_->T0},
+                detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw_,
+                                                       cor_minus_, cor_plus_, cor_beta_},
+                cutoff);
+        }
     }
-    precond_cache_ =
-        build_preconditioner_cache(*bs_, bs_cache_, C_gw_, cfg_.precond_max_bytes, schur_cutoff_);
-    return precond_cache_;
+    auto next_btd = build_btd_table_for(*bs_, C_gw_, next_zonal.get());
+    zonal_precond_ = std::move(next_zonal);
+    btd_table_ = std::move(next_btd);
+    if (out_zonal) {
+        *out_zonal = zonal_precond_;
+    }
+    return btd_table_;
 }
 
 std::unique_ptr<LinearOperator::PrecondWorkspace>
@@ -1979,10 +2022,10 @@ void LinearOperator::release_precond_workspace(
     }
 }
 
-void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthreads,
-                                               const PrecondCache& precond) const {
-    const bool need_zonal = precond.zonal_precond != nullptr;
-    const std::size_t need_zonal_size = need_zonal ? precond.zonal_precond->scratch_size() : 0;
+void LinearOperator::prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
+                                                   const detail::ZonalPreconditioner* zonal) const {
+    const bool need_zonal = zonal != nullptr;
+    const std::size_t need_zonal_size = need_zonal ? zonal->scratch_size() : 0;
     const std::size_t req_threads = static_cast<std::size_t>(std::max(1, nthreads));
 
     if (ws.allocated && ws.threads.size() >= req_threads && ws.with_zonal == need_zonal &&
@@ -2041,14 +2084,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     if (!bs_) {
         throw std::runtime_error("LinearOperator::apply_preconditioner: basic state not set");
     }
-
-    const auto precond = ensure_preconditioner();
-    const auto& zonal_precond = precond->zonal_precond;
-    const auto& btd_idx = precond->btd_idx;
-    const auto& btd_lu = precond->btd_lu;
-    const auto& btd_piv = precond->btd_piv;
-    const auto& btd_sub = precond->btd_sub;
-    const auto& btd_sup = precond->btd_sup;
+    std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond;
+    const std::shared_ptr<const BtdTable> btd = ensure_btd_table(&zonal_precond);
 
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
@@ -2111,8 +2148,14 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
 
     const int team = omp_num_slots(cfg_.num_threads);
     PrecondWorkspaceLease ws_lease(this, acquire_precond_workspace());
-    prepare_precond_workspace(*ws_lease.ws, team, *precond);
+    prepare_precond_workspace_for(*ws_lease.ws, team, zonal_precond.get());
     auto& active_threads = ws_lease.ws->threads;
+
+    const auto& btd_idx = btd->idx;
+    const auto& btd_lu = btd->lu;
+    const auto& btd_piv = btd->piv;
+    const auto& btd_sub = btd->sub;
+    const auto& btd_sup = btd->sup;
 
     auto solve_btd = [&](int m, auto& tws) {
         auto& y_chain = tws.y_chain;
@@ -2522,16 +2565,19 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                         vbytes(C_gw_) + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_) +
                         bs_cache_.memory_bytes();
     try {
-        std::shared_ptr<const PrecondCache> precond;
+        std::shared_ptr<const BtdTable> btd;
+        std::shared_ptr<const detail::ZonalPreconditioner> zonal;
         {
-            std::lock_guard<std::mutex> lock(precond_mutex_);
-            precond = precond_cache_;
+            std::lock_guard<std::mutex> lock(btd_mutex_);
+            btd = btd_table_;
+            zonal = zonal_precond_;
         }
-        if (precond) {
-            bytes += sizeof(PrecondCache) + vbytes(precond->btd_idx) + vbytes(precond->btd_lu) +
-                     vbytes(precond->btd_piv) + vbytes(precond->btd_sub) +
-                     vbytes(precond->btd_sup) +
-                     (precond->zonal_precond ? precond->zonal_precond->memory_bytes() : 0);
+        if (btd) {
+            bytes += sizeof(BtdTable) + vbytes(btd->idx) + vbytes(btd->lu) + vbytes(btd->piv) +
+                     vbytes(btd->sub) + vbytes(btd->sup);
+        }
+        if (zonal) {
+            bytes += zonal->memory_bytes();
         }
     } catch (...) {
         // noexcept guarantee: ignore lock errors if any
