@@ -67,11 +67,20 @@ def path_env(name):
     return p.resolve()
 
 
+def parse_toolset_version(toolset: str) -> tuple[int, int, int]:
+    require(
+        re.fullmatch(r"14\.\d+\.\d+", toolset) is not None,
+        f"unknown actual MSVC toolset: {toolset!r}",
+    )
+    major, minor, patch = (int(part) for part in toolset.split("."))
+    return major, minor, patch
+
+
 def discover_redist(linker):
     tools = path_env("VCToolsInstallDir")
     vc = path_env("VCINSTALLDIR")
     tc = os.environ.get("VCToolsVersion", "")
-    require(re.fullmatch(r"14\.\d+\.\d+", tc) is not None, "unknown actual MSVC toolset")
+    major, minor, patch = parse_toolset_version(tc)
     require(
         os.environ.get("VSCMD_ARG_TGT_ARCH", "").lower() == "x64",
         "initialize x64 VS developer environment",
@@ -80,13 +89,11 @@ def discover_redist(linker):
         tools == (vc / "Tools/MSVC" / tc).resolve(),
         "VCToolsInstallDir does not belong to actual VS",
     )
-    require(
-        tuple(map(int, tc.split(".")[:2])) == linker, "raw PE linker differs from selected toolset"
-    )
+    require((major, minor) == linker, "raw PE linker differs from selected toolset")
     # Compare complete numeric selected toolset release (VC Tools directory)
     # to actual paired REDIST FileVersions, not the incidental patch of one cl.exe.
     # Official paired CRT files can legitimately have a different internal patch.
-    toolset_floor = (*map(int, tc.split(".")), 0)
+    toolset_floor = (major, minor, patch, 0)
     compilers = {}
     for name in ("cl.exe", "link.exe"):
         exe = shutil.which(name)
@@ -97,7 +104,7 @@ def discover_redist(linker):
         actual = Path(exe).resolve()
         binary = actual.read_bytes()
         file_version = version(pe(binary))
-        expected_family = (19, 44) if name == "cl.exe" else (14, 44)
+        expected_family = (19, minor) if name == "cl.exe" else (14, minor)
         require(
             file_version[:2] == expected_family,
             f"unexpected actual {name} FileVersion {file_version}",
@@ -119,7 +126,7 @@ def discover_redist(linker):
     redist = candidates[0]
     require(redist.is_relative_to(redist_parent), "redist symlink escapes official install")
     # Same toolset family, patch build numbers can differ (as in official
-    # installed 14.44 compiler+redist). Do not select a generic v14x alias.
+    # installed v14x compiler+redist). Do not select a generic v14x alias.
     x64 = redist / "x64"
     families = [
         p for p in x64.iterdir() if p.is_dir() and re.fullmatch(r"Microsoft\.VC\d+\.OpenMP", p.name)
@@ -185,9 +192,11 @@ def repair(wheel, dest):
         native = z.read(NATIVE)
         p = pe(native)
         linker = pair(p)
+        major, minor, _ = parse_toolset_version(os.environ.get("VCToolsVersion", ""))
+        expected_linker = (major, minor)
         require(
-            linker == (14, 44),
-            "Windows wheels require the explicitly selected stable MSVC 14.44 toolset",
+            linker == expected_linker,
+            f"Windows wheel PE linker {linker} differs from active MSVC toolset {expected_linker}",
         )
         native_iat, actual_linker = parse_pe_evidence(native, native=True)
         require(

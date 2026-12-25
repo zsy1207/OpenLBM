@@ -369,7 +369,7 @@ jobs:
         with:
           output-dir: wheelhouse
 
-      - name: Build Windows wheel with stable MSVC 14.44 and exact-runtime repair
+      - name: Build Windows wheel with MSVC v14x and exact-runtime repair
         if: runner.os == 'Windows'
         shell: cmd
         run: call .github\scripts\build_windows_wheel.cmd
