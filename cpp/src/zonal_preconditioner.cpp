@@ -690,7 +690,7 @@ void ZonalPreconditioner::solve_vor_temp(int m, const float* vor_rhs, const floa
 #endif
             for (int i = 0; i < len; ++i) {
                 tr[i] = sr[i] + c0[i] * vi0 + c1[i] * vi1 + c2[i] * vi2 + c3[i] * vi3;
-                ti[i] = si[i] - (c0[i] * vr0 + c1[i] * vr1 + c2[i] * vr2 + c3[i] * vr3);
+                ti[i] = si[i] - c0[i] * vr0 - c1[i] * vr1 - c2[i] * vr2 - c3[i] * vr3;
             }
             j = 4;
         } else {
@@ -718,8 +718,8 @@ void ZonalPreconditioner::solve_vor_temp(int m, const float* vor_rhs, const floa
 #pragma omp simd
 #endif
             for (int i = 0; i < len; ++i) {
-                tr[i] += c0[i] * vi0 + c1[i] * vi1 + c2[i] * vi2 + c3[i] * vi3;
-                ti[i] -= c0[i] * vr0 + c1[i] * vr1 + c2[i] * vr2 + c3[i] * vr3;
+                tr[i] = tr[i] + c0[i] * vi0 + c1[i] * vi1 + c2[i] * vi2 + c3[i] * vi3;
+                ti[i] = ti[i] - c0[i] * vr0 - c1[i] * vr1 - c2[i] * vr2 - c3[i] * vr3;
             }
         }
         for (; j < Nm; ++j) {
