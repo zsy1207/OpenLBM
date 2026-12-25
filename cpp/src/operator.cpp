@@ -608,6 +608,14 @@ void LinearOperator::release_apply_scratch(std::unique_ptr<ApplyScratch> scratch
 }
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
+    set_basic_state_impl(bs, true);
+}
+
+void LinearOperator::set_basic_state_for_transient(const BasicState& bs) {
+    set_basic_state_impl(bs, false);
+}
+
+void LinearOperator::set_basic_state_impl(const BasicState& bs, bool steady_capable) {
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
     if (bs.T0.size() != K) {
         throw std::invalid_argument(
@@ -666,7 +674,8 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
 
     // Defer preconditioner tables (resting BTD and non-resting zonal + m=0 BTD) until the
     // first apply_preconditioner() call, snapshotting OPENLBM_SCHUR_CUTOFF at binding time.
-    const int next_schur_cutoff = resolve_schur_cutoff(grid_.T, grid_.T);
+    const int next_schur_cutoff =
+        steady_capable ? resolve_schur_cutoff(grid_.T, grid_.T) : kTransientOnlySchurCutoff;
     std::shared_ptr<const detail::ZonalPreconditioner> next_zonal_precond;
     std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
@@ -702,7 +711,7 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     if (resolved == cfg_.precond_max_bytes) {
         return;
     }
-    if (!bs_ || bs_->is_rest) {
+    if (!bs_ || bs_->is_rest || !has_steady_preconditioner()) {
         cfg_.precond_max_bytes = resolved;
         return;
     }
@@ -1490,6 +1499,9 @@ LinearOperator::build_btd_table_for(const BasicState& bs, const std::vector<doub
 std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table(
     std::shared_ptr<const detail::ZonalPreconditioner>* out_zonal) const {
     std::lock_guard<std::mutex> lock(btd_mutex_);
+    if (!has_steady_preconditioner()) {
+        throw std::runtime_error("steady preconditioner unavailable on a transient-only operator");
+    }
     if (btd_table_) {
         if (out_zonal) {
             *out_zonal = zonal_precond_;

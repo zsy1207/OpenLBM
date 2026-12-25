@@ -74,6 +74,7 @@ struct OpenLBMHandle {
     std::unique_ptr<openlbm::SpectralTransform> spec;
     std::unique_ptr<openlbm::BasicState> bs;
     std::unique_ptr<openlbm::LinearOperator> op;
+    bool transient_only = false;
 };
 
 namespace {
@@ -739,9 +740,16 @@ std::unique_ptr<openlbm::BasicState> build_grid_basic_state(const openlbm::Grid&
 
 void commit_prepared_basic_state(OpenLBMHandle* h,
                                  std::unique_ptr<openlbm::BasicState> candidate_bs) {
+    auto bind_state = [&](openlbm::LinearOperator& op) {
+        if (h->transient_only) {
+            op.set_basic_state_for_transient(*candidate_bs);
+        } else {
+            op.set_basic_state(*candidate_bs);
+        }
+    };
     if (!h->op) {
         auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
-        candidate_op->set_basic_state(*candidate_bs);
+        bind_state(*candidate_op);
         if (!candidate_bs->is_rest) {
             candidate_bs->release_3d_buffers();
         }
@@ -752,7 +760,7 @@ void commit_prepared_basic_state(OpenLBMHandle* h,
 
     // Rebind existing LinearOperator transactionally; strong exception safety guarantees
     // h->op and h->bs remain intact on failure.
-    h->op->set_basic_state(*candidate_bs);
+    bind_state(*h->op);
     if (!candidate_bs->is_rest) {
         candidate_bs->release_3d_buffers();
     }
@@ -814,6 +822,7 @@ int run_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, double* 
                           int max_iter, int restart, int solver_type, int residual_norm,
                           OpenLBMSolveInfoEx* out_full_info) noexcept {
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
+    if (h->transient_only) return set_err(h, "steady solve unavailable on a transient-only handle");
     return guard_call(h, [&]() -> int {
         if (!h->op) return set_err(h, "solve_steady_spec: operator not initialized");
         if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB &&
@@ -912,7 +921,7 @@ int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_size, int trun
     return 0;
 }
 
-OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
+static OpenLBMHandle* create_v2_impl(const OpenLBMConfigV2* cfg_in, bool transient_only) {
     clear_create_error();
     if (!cfg_in) {
         set_create_error("null config");
@@ -970,6 +979,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         (void)openlbm::validate_grid_dimensions(cfg_in->truncation, cfg_in->nlat, cfg_in->nlon,
                                                 cfg_in->nlev);
         auto h = std::make_unique<OpenLBMHandle>();
+        h->transient_only = transient_only;
         h->error_table.reset(new openlbm::detail::ErrorTable());
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
         h->cfg.nlat = cfg_in->nlat;
@@ -1035,6 +1045,14 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         set_create_error("unknown error");
         return nullptr;
     }
+}
+
+OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
+    return create_v2_impl(cfg_in, false);
+}
+
+OpenLBMHandle* openlbm_create_v2_transient(const OpenLBMConfigV2* cfg_in) {
+    return create_v2_impl(cfg_in, true);
 }
 
 OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
@@ -1613,6 +1631,7 @@ int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* h, const double* f_
                                         int solver_type, int residual_norm,
                                         OpenLBMSolveInfoEx* info_ex) {
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
+    if (h->transient_only) return set_err(h, "steady solve unavailable on a transient-only handle");
     if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
         return set_err(
             h,
@@ -1631,6 +1650,7 @@ int openlbm_solve_steady_spec_ex(const OpenLBMHandle* h, const double* f_spec, d
                                  double tol, int max_iter, int restart, int solver_type,
                                  OpenLBMSolveInfoEx* info_ex) {
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
+    if (h->transient_only) return set_err(h, "steady solve unavailable on a transient-only handle");
     if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
         return set_err(
             h, "openlbm_solve_steady_spec_ex: info_ex->struct_size must be >= sizeof(size_t)");
@@ -1669,6 +1689,7 @@ int openlbm_solve_steady_grid_with_norm(const OpenLBMHandle* h, const double* f_
                                         double* out_T, double* out_ps, OpenLBMSolveInfoEx* info_ex,
                                         OpenLBMResidualDiagnostics* diag) {
     if (!h) return -1;
+    if (h->transient_only) return set_err(h, "steady solve unavailable on a transient-only handle");
     if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
         return set_err(
             h,
@@ -1692,6 +1713,8 @@ int openlbm_solve_steady_grid(const OpenLBMHandle* h, const double* f_vor, const
                               int max_iter, int restart, int solver_type, double* out_u,
                               double* out_v, double* out_vor, double* out_div, double* out_T,
                               double* out_ps, OpenLBMSolveInfo* info) {
+    if (h && h->transient_only)
+        return set_err(h, "steady solve unavailable on a transient-only handle");
     return run_grid_spectral_pipeline(
         h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, out_u, out_v, out_vor, out_div, out_T, out_ps,
         [&](const double* f_spec, double* x_spec) {
@@ -1706,6 +1729,7 @@ int openlbm_solve_steady_grid_ex(const OpenLBMHandle* h, const double* f_vor, co
                                  double* out_v, double* out_vor, double* out_div, double* out_T,
                                  double* out_ps, OpenLBMSolveInfoEx* info_ex) {
     if (!h) return -1;
+    if (h->transient_only) return set_err(h, "steady solve unavailable on a transient-only handle");
     if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
         return set_err(
             h, "openlbm_solve_steady_grid_ex: info_ex->struct_size must be >= sizeof(size_t)");

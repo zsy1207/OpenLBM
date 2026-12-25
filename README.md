@@ -64,6 +64,15 @@ with DryLBM(truncation=21, nlev=20) as model:
     model.to_grib("/tmp/openlbm_response.grib2", result)
 ```
 
+For a model that will only evaluate the dry operator or integrate in time, pass
+`transient_only=True` to `DryLBM(...)`. This explicitly disables every steady solver
+and preconditioner call (including zero forcing), while retaining the same physical
+operator and RK4/IMEX integration. Ordinary models remain steady-capable and allocate
+steady preconditioner tables lazily. Pass the option explicitly again when reloading a
+saved basic state using `from_netcdf`, `from_xarray`, or `from_grib`; it is not a
+persisted physical state or a total memory limit. Older native libraries raise
+`NotImplementedError`. See [Solver memory](docs/building-from-source.md#solver-memory).
+
 ## Command-Line Interface
 
 ```bash
