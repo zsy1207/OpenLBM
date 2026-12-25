@@ -2023,25 +2023,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     prepare_precond_workspace(*ws_lease.ws, team);
     auto& active_threads = ws_lease.ws->threads;
 
-    // m >= 1 of non-resting states
-    if (zonal_precond_) {
-#pragma omp parallel num_threads(team) if (team > 1)
-        {
-            const detail::ScopedFlushDenormals flush_denormals;
-            float* scratch = active_threads[static_cast<std::size_t>(omp_tid())].zonal.data();
-#pragma omp for schedule(dynamic, 1)
-            for (int m = 1; m <= T; ++m) {
-                zonal_precond_->apply(m, r, z, scratch);
-            }
-        }
-    }
-
-    const int m_btd_max = zonal_precond_ ? 0 : T;
-    const int nthreads = zonal_precond_ ? 1 : team;
-
-#pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads) if (nthreads > 1)
-    for (int m = 0; m <= m_btd_max; ++m) {
-        auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+    auto solve_btd = [&](int m, auto& tws) {
         auto& y_chain = tws.y_chain;
         auto& tmp_x = tws.tmp_x;
         auto& rhs = tws.rhs;
@@ -2165,6 +2147,34 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 }
                 set_c(z_vor, m, n, k, v_rhs / precond_vor_diag(m, n, k));
             }
+        }
+    };
+
+    if (zonal_precond_) {
+#pragma omp parallel num_threads(team) if (team > 1)
+        {
+            auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+            float* scratch = tws.zonal.data();
+#pragma omp master
+            {
+                // Run the double-precision m = 0 BTD solve on the calling thread
+                // with its original FP control state (outside FTZ/DAZ), while
+                // worker threads immediately begin m >= 1 under FTZ/DAZ.
+                solve_btd(0, tws);
+            }
+            {
+                const detail::ScopedFlushDenormals flush_denormals;
+#pragma omp for schedule(dynamic, 1)
+                for (int m = 1; m <= T; ++m) {
+                    zonal_precond_->apply(m, r, z, scratch);
+                }
+            }
+        }
+    } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(team) if (team > 1)
+        for (int m = 0; m <= T; ++m) {
+            auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+            solve_btd(m, tws);
         }
     }
 }
