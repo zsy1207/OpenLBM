@@ -967,8 +967,8 @@ LinearOperator::ensure_imex_lu(double alpha) const {
         //     + (alpha^2 * lam) * (G * diag(inv_a_T) * C_gw - (r_gas * T0) * inv_a_pi * dsigma^T)
         for (int k = 0; k < K; ++k) {
             const std::size_t ku = static_cast<std::size_t>(k);
-            double* __restrict__ S_row = S + ku * K_sz;
-            const double* __restrict__ G_row = G + ku * K_sz;
+            double* OPENLBM_RESTRICT S_row = S + ku * K_sz;
+            const double* OPENLBM_RESTRICT G_row = G + ku * K_sz;
             const double pi_coeff = grid_.pressure_r(k) * T0[k] * inv_a_pi;
 
             for (int l = 0; l < K; ++l) {
@@ -976,7 +976,7 @@ LinearOperator::ensure_imex_lu(double alpha) const {
             }
             for (int m = 0; m < K; ++m) {
                 const double gm = G_row[m] * inv_a_T[m];
-                const double* __restrict__ C_row = C + static_cast<std::size_t>(m) * K_sz;
+                const double* OPENLBM_RESTRICT C_row = C + static_cast<std::size_t>(m) * K_sz;
                 for (int l = 0; l < K; ++l) {
                     S_row[l] += gm * C_row[l];
                 }
@@ -1223,9 +1223,9 @@ void LinearOperator::apply(const double* x, double* y) const {
             const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
             spec_.vordiv_to_uv_batch(x_vor + soff, x_div + soff, u_p + goff, v_p + goff, k_count,
                                      level_stride);
-            spec_.s2g_batch(x_vor + soff, vor_p + goff, k_count, level_stride);
-            spec_.s2g_batch(x_div + soff, div_p + goff, k_count, level_stride);
-            spec_.s2g_batch(x_T + soff, T_p + goff, k_count, level_stride);
+            const double* const s2g_spec[3] = {x_vor + soff, x_div + soff, x_T + soff};
+            double* const s2g_grid[3] = {vor_p + goff, div_p + goff, T_p + goff};
+            spec_.s2g_batch_multi(s2g_spec, s2g_grid, 3, k_count, level_stride);
         }
 #pragma omp single
         { spec_.grad_2d(x_pi, dpi_p_dx, dpi_p_dy); } // implicit barrier before Phase 2
@@ -1445,10 +1445,11 @@ void LinearOperator::apply(const double* x, double* y) const {
             const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
             spec_.curl_div_batch(u_p + goff, v_p + goff, y_vor + soff, y_div + soff, k_count,
                                  level_stride);
-            spec_.g2s_batch(vor_p + goff, ke_spec + soff, k_count, level_stride);
             spec_.curl_div_batch(T_p + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count,
                                  level_stride);
-            spec_.g2s_batch(div_p + goff, y_T + soff, k_count, level_stride);
+            const double* const g2s_grid[2] = {vor_p + goff, div_p + goff};
+            double* const g2s_spec[2] = {ke_spec + soff, y_T + soff};
+            spec_.g2s_batch_multi(g2s_grid, g2s_spec, 2, k_count, level_stride);
             const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
             double* OPENLBM_RESTRICT yTk = y_T + soff;
             const double* OPENLBM_RESTRICT tdk = t_div_spec + soff;
@@ -1556,20 +1557,20 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
 
     const std::size_t tile = static_cast<std::size_t>(kImexBatchTile);
     const std::size_t k_tile = K_sz * tile;
-    const double* __restrict__ C = C_gw_.data();
-    const double* __restrict__ dsigma = grid_.dsigma.data();
-    const double* __restrict__ T0 = bs_->T0.data();
-    const int* __restrict__ m_real_offset = grid_.m_real_offset.data();
+    const double* OPENLBM_RESTRICT C = C_gw_.data();
+    const double* OPENLBM_RESTRICT dsigma = grid_.dsigma.data();
+    const double* OPENLBM_RESTRICT T0 = bs_->T0.data();
+    const int* OPENLBM_RESTRICT m_real_offset = grid_.m_real_offset.data();
     const double d_pi = -cfg_.pi_damping;
 
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
         const std::size_t tid = static_cast<std::size_t>(omp_tid());
-        double* __restrict__ D_buf = imex_ws.buf_d.data() + tid * k_tile;
-        double* __restrict__ T_buf = imex_ws.buf_t.data() + tid * k_tile;
-        double* __restrict__ out_buf = imex_ws.buf_aux.data() + tid * k_tile;
-        double* __restrict__ pi_buf = imex_ws.buf_pi.data() + tid * tile;
-        int* __restrict__ idx_buf = imex_ws.mode_idx.data() + tid * tile;
+        double* OPENLBM_RESTRICT D_buf = imex_ws.buf_d.data() + tid * k_tile;
+        double* OPENLBM_RESTRICT T_buf = imex_ws.buf_t.data() + tid * k_tile;
+        double* OPENLBM_RESTRICT out_buf = imex_ws.buf_aux.data() + tid * k_tile;
+        double* OPENLBM_RESTRICT pi_buf = imex_ws.buf_pi.data() + tid * tile;
+        int* OPENLBM_RESTRICT idx_buf = imex_ws.mode_idx.data() + tid * tile;
 
 #pragma omp for schedule(dynamic, 1)
         for (int n = T; n >= 1; --n) {
@@ -1600,8 +1601,8 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                     double* yv_k = y_vor + k_off;
                     const double* xd_k = x_div + k_off;
                     const double* xt_k = x_T + k_off;
-                    double* __restrict__ D_k = D_buf + static_cast<std::size_t>(k) * B_sz;
-                    double* __restrict__ T_k = T_buf + static_cast<std::size_t>(k) * B_sz;
+                    double* OPENLBM_RESTRICT D_k = D_buf + static_cast<std::size_t>(k) * B_sz;
+                    double* OPENLBM_RESTRICT T_k = T_buf + static_cast<std::size_t>(k) * B_sz;
                     for (int b = 0; b < B; ++b) {
                         const int idx = idx_buf[b];
                         yv_k[idx] = d_vor * xv_k[idx];
@@ -1615,8 +1616,8 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                 for (int k = 0; k < K; ++k) {
                     const std::size_t ku = static_cast<std::size_t>(k);
                     const double d_D = -(cfg_.rayleigh_div[k] + hd_mom);
-                    const double* __restrict__ D_k = D_buf + ku * B_sz;
-                    double* __restrict__ out_k = out_buf + ku * B_sz;
+                    const double* OPENLBM_RESTRICT D_k = D_buf + ku * B_sz;
+                    double* OPENLBM_RESTRICT out_k = out_buf + ku * B_sz;
                     for (int b = 0; b < B; ++b) {
                         out_k[b] = d_D * D_k[b];
                     }
@@ -1635,15 +1636,16 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                 for (int k = 0; k < K; ++k) {
                     const std::size_t ku = static_cast<std::size_t>(k);
                     const double d_T = -(cfg_.newtonian_T[k] + hd_T);
-                    const double* __restrict__ T_k = T_buf + ku * B_sz;
-                    double* __restrict__ out_k = out_buf + ku * B_sz;
+                    const double* OPENLBM_RESTRICT T_k = T_buf + ku * B_sz;
+                    double* OPENLBM_RESTRICT out_k = out_buf + ku * B_sz;
                     for (int b = 0; b < B; ++b) {
                         out_k[b] = d_T * T_k[b];
                     }
-                    const double* __restrict__ C_row = C + ku * K_sz;
+                    const double* OPENLBM_RESTRICT C_row = C + ku * K_sz;
                     for (int l = 0; l < K; ++l) {
                         const double coef = C_row[l];
-                        const double* __restrict__ D_l = D_buf + static_cast<std::size_t>(l) * B_sz;
+                        const double* OPENLBM_RESTRICT D_l =
+                            D_buf + static_cast<std::size_t>(l) * B_sz;
                         for (int b = 0; b < B; ++b) {
                             out_k[b] += coef * D_l[b];
                         }
@@ -1660,7 +1662,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
                 }
                 for (int l = 0; l < K; ++l) {
                     const double neg_ds = -dsigma[l];
-                    const double* __restrict__ D_l = D_buf + static_cast<std::size_t>(l) * B_sz;
+                    const double* OPENLBM_RESTRICT D_l = D_buf + static_cast<std::size_t>(l) * B_sz;
                     for (int b = 0; b < B; ++b) {
                         pi_buf[b] += neg_ds * D_l[b];
                     }
