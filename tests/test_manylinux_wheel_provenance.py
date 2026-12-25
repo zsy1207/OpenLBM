@@ -7,6 +7,8 @@ import csv
 import hashlib
 import importlib.util
 import io
+import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -85,10 +87,11 @@ def test_linux_provenance_repack_record_and_verify(tmp_path, monkeypatch):
         "image_ref": module.IMAGE_X86_64,
         "original_libgomp": {
             "sha256": _sha(b"runtime"),
-            "rpm": {"source_rpm": "fixture-only.src.rpm"},
+            "rpm": {"source_rpm": module.SOURCE_X86_64["filename"]},
         },
         "runtime_member": member,
         "elf": elf,
+        "corresponding_source": module.SOURCE_X86_64,
     }
     repaired = tmp_path / "openlbm-0.1.0-py3-none-manylinux_2_28_x86_64.whl"
     module.rewrite_with_proof(raw, repaired, proof)
@@ -117,3 +120,48 @@ def test_linux_provenance_rejects_missing_license_or_extra_elf(
     _archive(archive, notice=notice, extra=extra)
     with pytest.raises(RuntimeError, match=message):
         module.inspected_archive(archive, "x86_64")
+
+
+def test_official_license_checkout_bytes_and_autocrlf(tmp_path, monkeypatch):
+    module = _load(monkeypatch)
+    attrs = (ROOT / ".gitattributes").read_bytes()
+    for name, digest in module.COPYING.items():
+        data = (ROOT / "licenses" / name).read_bytes()
+        assert _sha(data) == digest
+        assert f"/licenses/{name} -text".encode() in attrs
+        assert _sha(data.replace(b"\n", b"\r\n")) != digest
+    git = shutil.which("git")
+    if git is None:
+        # Exact source byte/hash checks above always execute, even in an sdist.
+        return
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "licenses").mkdir()
+    (source / ".gitattributes").write_bytes(attrs)
+    for name in module.COPYING:
+        (source / "licenses" / name).write_bytes((ROOT / "licenses" / name).read_bytes())
+
+    def g(repo, *args):
+        return subprocess.run(
+            [git, "-C", str(repo), *args], check=True, capture_output=True, text=True
+        )
+
+    g(source, "init", "--quiet")
+    g(source, "config", "core.autocrlf", "false")
+    g(source, "add", ".gitattributes", "licenses")
+    g(
+        source,
+        "-c",
+        "user.name=OpenLBM Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "fixture",
+    )
+    target = tmp_path / "checkout"
+    g(tmp_path, "clone", "--quiet", "-c", "core.autocrlf=true", str(source), str(target))
+    for name, digest in module.COPYING.items():
+        assert _sha((target / "licenses" / name).read_bytes()) == digest
+        assert "text: unset" in g(target, "check-attr", "text", "--", f"licenses/{name}").stdout

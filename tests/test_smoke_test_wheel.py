@@ -371,10 +371,11 @@ def test_verify_wheel_windows_repaired_and_sdist_paths(
     mod.verify_wheel(
         repaired_wheel_dir, label="Wheel", check_delvewheel=True, windows_repair_proof=proof
     )
-    assert len(recorded) == 12
+    assert len(recorded) == 13
     assert "--archive-only" in recorded[0][0]
     assert recorded[4][0][3] == "Wheel"
     assert recorded[9][0][1] == "-I" and "--proof" in recorded[9][0]
+    assert "--openlbm-first" in recorded[10][0]
 
 
 def test_ci_workflow_enables_delvewheel_check_only_for_cibuildwheel() -> None:
@@ -525,7 +526,7 @@ def test_verify_wheel_expected_version_and_windows_runtime_omp_env(
         expected_version="0.1.0",
         windows_repair_proof=proof,
     )
-    assert len(recorded) == 12
+    assert len(recorded) == 13
     smoke_env = recorded[4][1]["env"]
     assert isinstance(smoke_env, dict)
     assert smoke_env["OPENLBM_SMOKE_EXPECTED_VERSION"] == "0.1.0"

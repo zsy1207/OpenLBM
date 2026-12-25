@@ -432,15 +432,37 @@ jobs:
           RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
         run: |
           test "${RELEASE_TAG}" = "v${VERSION}"
-          extra=()
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            extra+=(--windows-repair-proof windows-repair-proof.json)
+            # Upload exact verified archive/proof first; all real installed
+            # Windows runtime checks are mandatory in the independent matrix.
+            python .github/scripts/verify_windows_wheel_runtime.py \
+              --wheel "wheelhouse/openlbm-${VERSION}-py3-none-win_amd64.whl" \
+              --proof windows-repair-proof.json --archive-only
+          else
+            python .github/scripts/smoke_test_wheel.py \
+              --wheel-dir wheelhouse --label "Release wheel" --check-delvewheel \
+              --expected-version "${VERSION}"
           fi
-          python .github/scripts/smoke_test_wheel.py \
-            --wheel-dir wheelhouse \
-            --label "Release wheel" \
-            --check-delvewheel \
-            --expected-version "${VERSION}" "${extra[@]}"
+
+      - name: Verify exact GNU runtime corresponding source RPM and signature
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir gnu-runtime-source
+          docker run --rm --pull=never \
+            -v "$PWD/gnu-runtime-source:/source" \
+            -v "$PWD/.github/scripts/verify_libgomp_source_rpm.sh:/verify.sh:ro" \
+            quay.io/pypa/manylinux_2_28_x86_64@sha256:7d89e036b9493f94a0bb252c1db4ab3f71f5b83874cb274f85b3c40be712f513 \
+            /bin/bash /verify.sh
+
+      - name: Retain verified corresponding source separately from wheel assets
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-gnu-runtime-corresponding-source-${{ needs.verify-and-build.outputs.tag }}
+          path: gnu-runtime-source/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload built wheel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

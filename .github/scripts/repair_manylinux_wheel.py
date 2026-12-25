@@ -28,6 +28,14 @@ IMAGE_X86_64 = (
     "quay.io/pypa/manylinux_2_28_x86_64@sha256:"
     "7d89e036b9493f94a0bb252c1db4ab3f71f5b83874cb274f85b3c40be712f513"
 )
+SOURCE_X86_64 = {
+    "filename": "gcc-8.5.0-26.el8_10.alma.1.src.rpm",
+    "url": "https://ftp.gwdg.de/pub/linux/almalinux-vault/8/BaseOS/Source/Packages/"
+    "gcc-8.5.0-26.el8_10.alma.1.src.rpm",
+    "sha256": "0911864c260a75ae030f3144616e7e5e1359e04ce1c9730ab83906486e3bc79f",
+    "almalinux8_fingerprint": "BC5EDDCADF502C077F1582882AE81E8ACED7258B",
+}
+
 COPYING = {
     "GCC-COPYING3": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
     "GCC-COPYING.RUNTIME": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
@@ -226,6 +234,11 @@ def verify_final(wheel: Path):
         )
         if architecture == "x86_64":
             require(proof["image_ref"] == IMAGE_X86_64, "unexpected manylinux image provenance")
+            require(
+                origin["rpm"]["source_rpm"] == SOURCE_X86_64["filename"]
+                and proof.get("corresponding_source") == SOURCE_X86_64,
+                "unexpected exact libgomp corresponding source identity",
+            )
     runtime, elf = inspected_archive(wheel, architecture)
     require(
         proof["runtime_member"] == runtime and proof["elf"] == elf,
@@ -245,6 +258,11 @@ def repair(wheel: Path, dest: Path):
         architecture in ("x86_64", "aarch64"), "unsupported Linux architecture for verified repair"
     )
     origin = original_runtime(wheel)
+    if architecture == "x86_64":
+        require(
+            origin["rpm"]["source_rpm"] == SOURCE_X86_64["filename"],
+            "different GNU runtime source requires review",
+        )
     run("auditwheel", "show", str(wheel))
     version = run("auditwheel", "--version").strip()
     with tempfile.TemporaryDirectory(prefix="openlbm-auditwheel-") as temp:
@@ -271,6 +289,8 @@ def repair(wheel: Path, dest: Path):
             "elf": elf,
             "license_text_source": "https://github.com/gcc-mirror/gcc/tree/7c682eb0562d2a1ac21dc78f4256614826908679",
         }
+        if architecture == "x86_64":
+            proof["corresponding_source"] = SOURCE_X86_64
         dest.mkdir(parents=True, exist_ok=True)
         final = dest / repaired.name
         rewrite_with_proof(repaired, final, proof)

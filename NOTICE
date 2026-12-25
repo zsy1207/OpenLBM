@@ -18,3 +18,24 @@ Corresponding source and applicable redistribution obligations must be verified
 for the exact original runtime.
 https://gcc.gnu.org/
 https://github.com/gcc-mirror/gcc/tree/7c682eb0562d2a1ac21dc78f4256614826908679
+
+The locked x86-64 manylinux image's independently identified corresponding
+GNU runtime source package is:
+https://ftp.gwdg.de/pub/linux/almalinux-vault/8/BaseOS/Source/Packages/gcc-8.5.0-26.el8_10.alma.1.src.rpm
+SHA-256: 0911864c260a75ae030f3144616e7e5e1359e04ce1c9730ab83906486e3bc79f
+The release acceptance workflow verifies the exact source archive and signature
+and retains it separately; availability/redistribution obligations remain a
+release-owner responsibility.
+
+Windows runtime compatibility: Microsoft documents v14 binary compatibility
+with a complete Redistributable at least as new as the build tools. The latest
+complete supported official Redistributable is recommended when a system needs
+it. This is not a requirement to install an extra runtime for every wheel,
+nor a guarantee that updating the system replaces an older runtime already
+loaded by an existing Python process. Verified runtime smoke tests inspect
+actual bound Microsoft CRT files when a host process has already loaded
+trustworthy newer signed DLLs; any observed mixed versions are tested
+configurations, not a general guarantee that arbitrary mixed DLL versions
+are supported. Wheel-owned runtime DLLs remain original, unmodified bytes. See:
+https://learn.microsoft.com/en-us/cpp/porting/binary-compat-2015-2017
+https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist

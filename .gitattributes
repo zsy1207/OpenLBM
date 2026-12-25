@@ -1,0 +1,3 @@
+# Official GNU license blobs must be preserved byte-for-byte on all checkouts.
+/licenses/GCC-COPYING3 -text
+/licenses/GCC-COPYING.RUNTIME -text

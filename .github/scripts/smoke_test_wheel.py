@@ -297,20 +297,23 @@ def verify_wheel(
                 check=True,
                 env=env,
             )
-            subprocess.run(
-                [
-                    str(venv_python),
-                    "-I",
-                    str(windows_gate),
-                    "--wheel",
-                    str(wheel),
-                    "--proof",
-                    str(windows_repair_proof),
-                ],
-                cwd=tmp_dir,
-                check=True,
-                env=env,
-            )
+            gate_cmd = [
+                str(venv_python),
+                "-I",
+                str(windows_gate),
+                "--wheel",
+                str(wheel),
+                "--proof",
+                str(windows_repair_proof),
+            ]
+            errors = []
+            for extra in ([], ["--openlbm-first"]):
+                try:
+                    subprocess.run([*gate_cmd, *extra], cwd=tmp_dir, check=True, env=env)
+                except subprocess.CalledProcessError as exc:
+                    errors.append((extra, exc.returncode))
+            if errors:
+                raise RuntimeError(f"Windows IAT runtime proof failed for import orders: {errors}")
         subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
         subprocess.run(
             [str(venv_cli), "info", "-T", "7", "-L", "5"],

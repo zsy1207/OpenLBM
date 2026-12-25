@@ -88,12 +88,26 @@ def discover_redist(linker):
     require(
         tuple(map(int, tc.split(".")[:2])) == linker, "raw PE linker differs from selected toolset"
     )
+    # Compare complete numeric selected toolset release (VC Tools directory)
+    # to actual paired REDIST FileVersions, not the incidental patch of one cl.exe.
+    # Official paired CRT files can legitimately have a different internal patch.
+    toolset_floor = (*map(int, tc.split(".")), 0)
+    compilers = {}
     for name in ("cl.exe", "link.exe"):
         exe = shutil.which(name)
         require(
             exe and Path(exe).resolve().is_relative_to(tools),
             f"actual {name} not from selected toolset",
         )
+        actual = Path(exe).resolve()
+        binary = actual.read_bytes()
+        file_version = version(pe(binary))
+        expected_family = (19, 44) if name == "cl.exe" else (14, 44)
+        require(
+            file_version[:2] == expected_family,
+            f"unexpected actual {name} FileVersion {file_version}",
+        )
+        compilers[name] = {"path": str(actual), "file_version": file_version, "sha256": sha(binary)}
     # vcvars can set VCToolsRedistDir to a NEWER, different toolset than the
     # chosen compiler. Do not trust that variable without comparison. Use
     # the uniquely matching installed official x64 release directory.
@@ -129,11 +143,15 @@ def discover_redist(linker):
         b = src.read_bytes()
         v = version(pe(b))
         require(v[:2] == linker, f"{name} version {v} does not match toolset {linker}")
+        require(
+            v >= toolset_floor,
+            f"{name} actual FileVersion {v} is older than selected toolset release {toolset_floor}",
+        )
         info[name] = {"path": str(src), "sha256": sha(b), "version": v}
     require(len({d["version"] for d in info.values()}) == 1, "mixed redist DLL releases")
     print("Selected toolset/redist (not generic PATH):", tc, redist)
     print("Developer VCToolsRedistDir recorded as:", os.environ.get("VCToolsRedistDir"))
-    return crt, omp, sources, info
+    return crt, omp, sources, info, compilers
 
 
 def inspect_record(z):
@@ -213,7 +231,7 @@ def repair(wheel, dest):
             imports(p) & ALLOWED == ALLOWED,
             "review changed native MSVC runtime imports before repair",
         )
-    crt, omp, sources, info = discover_redist(linker)
+    crt, omp, sources, info, compilers = discover_redist(linker)
     env = dict(os.environ)
     root = Path(os.environ["SystemRoot"])
     env["PATH"] = os.pathsep.join(map(str, (Path(sys.executable).parent, root / "System32", root)))
@@ -283,6 +301,7 @@ def repair(wheel, dest):
         "schema_version": 1,
         "toolset": os.environ["VCToolsVersion"],
         "raw_linker": linker,
+        "compilers": compilers,
         "raw_sha256": sha(wheel.read_bytes()),
         "repaired_sha256": sha(out.read_bytes()),
         "native_sha256": sha(native),

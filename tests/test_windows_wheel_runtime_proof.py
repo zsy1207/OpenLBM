@@ -65,6 +65,10 @@ def _make_case(tmp_path: Path, *, mangled: bool = False):
         "schema_version": 1,
         "raw_linker": [14, 44],
         "toolset": "14.44.35207",
+        "compilers": {
+            "cl.exe": {"file_version": [19, 44, 35230, 0], "sha256": "a" * 64},
+            "link.exe": {"file_version": [14, 44, 35230, 0], "sha256": "b" * 64},
+        },
         "repaired_sha256": _sha(wheel.read_bytes()),
         "native_sha256": _sha(files[NATIVE]),
         "notice_sha256": _sha(notice),
@@ -93,10 +97,11 @@ def _fixture_pe_verifier(monkeypatch, spec):
     module = _load()
     immutable = copy.deepcopy(spec)
 
-    def parse(data, *, native):
+    def parse(data, *, native, expected_name=None):
         if native:
             return immutable["iat"][NATIVE], immutable["raw_linker"]
         name = data.decode()
+        assert expected_name == name
         return immutable["iat"]["openlbm.libs/" + name], immutable["redist"][name]["version"]
 
     monkeypatch.setattr(module, "parse_pe_evidence", parse)
@@ -116,6 +121,7 @@ def test_exact_unmodified_archive_proof(tmp_path: Path, monkeypatch):
         ("redist-hash", "official redist SHA-256 mismatch"),
         ("old-toolset", "invalid stable MSVC repair proof"),
         ("mixed-version", "mixed redist DLL versions"),
+        ("bundled-old-patch", "FileVersion older than selected toolset release"),
         ("incomplete-iat", "native runtime IAT proof is incomplete"),
         ("out-of-range-slot", "invalid IAT slot"),
         ("duplicated-slot", "duplicate IAT slot"),
@@ -135,6 +141,9 @@ def test_proof_fails_closed(tmp_path: Path, monkeypatch, problem: str, expected:
         spec["raw_linker"] = [14, 52]
     elif problem == "mixed-version":
         spec["redist"]["vcomp140.dll"]["version"] = [14, 44, 35210, 0]
+    elif problem == "bundled-old-patch":
+        for item in spec["redist"].values():
+            item["version"] = [14, 44, 35206, 0]
     elif problem == "incomplete-iat":
         del spec["iat"][NATIVE]["imports"]["vcomp140.dll"]
     elif problem == "out-of-range-slot":
@@ -159,3 +168,104 @@ def test_fake_pe_rejected_by_real_parser_when_available(tmp_path: Path):
     wheel, proof, _ = _make_case(tmp_path)
     with pytest.raises(RuntimeError, match="invalid PE member"):
         _load().validate_archive(wheel, proof)
+
+
+@pytest.mark.parametrize("location", ["system", "python"])
+def test_signed_compatible_external_crt(tmp_path: Path, location: str):
+    m = _load()
+    system = tmp_path / "System32"
+    python = tmp_path / "Python"
+    system.mkdir()
+    python.mkdir()
+    path = (system if location == "system" else python) / "msvcp140.dll"
+    path.touch()
+    signature = {
+        "status": "Valid",
+        "subject": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, C=US",
+        "thumbprint": "a" * 40,
+    }
+    m.validate_external_evidence(
+        "msvcp140.dll", path, [14, 52, 37029, 0], [14, 44, 35211, 0], signature, system, python
+    )
+
+
+@pytest.mark.parametrize(
+    "problem,expected",
+    [
+        ("outdated", "older than selected"),
+        ("older-patch", "older than selected"),
+        ("major", "older than selected"),
+        ("unsigned", "untrusted Microsoft Authenticode"),
+        ("wrong-organization", "untrusted Microsoft Authenticode"),
+        ("wrong-thumbprint", "missing trusted signer fingerprint"),
+        ("other-path", "untrusted location"),
+        ("nested-path", "untrusted location"),
+        ("wrong-name", "not allowed"),
+        ("vcomp", "not allowed"),
+    ],
+)
+def test_external_runtime_policy_rejects_unverified_runtime(
+    tmp_path: Path, problem: str, expected: str
+):
+    m = _load()
+    system = tmp_path / "System32"
+    python = tmp_path / "Python"
+    system.mkdir()
+    python.mkdir()
+    name = "msvcp140.dll"
+    path = system / name
+    version = [14, 52, 37029, 0]
+    signature = {
+        "status": "Valid",
+        "subject": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, C=US",
+        "thumbprint": "a" * 40,
+    }
+    if problem == "outdated":
+        version = [14, 43, 99999, 0]
+    elif problem == "older-patch":
+        version = [14, 44, 35210, 0]
+    elif problem == "major":
+        version = [15, 0, 0, 0]
+    elif problem == "unsigned":
+        signature["status"] = "NotSigned"
+    elif problem == "wrong-organization":
+        signature["subject"] = (
+            "CN=Microsoft Windows Software Compatibility Publisher, O=Impostor, C=US"
+        )
+    elif problem == "wrong-thumbprint":
+        signature["thumbprint"] = "invalid"
+    elif problem == "other-path":
+        path = tmp_path / name
+    elif problem == "nested-path":
+        (python / "site-packages").mkdir()
+        path = python / "site-packages" / name
+    elif problem == "wrong-name":
+        path = system / "imposter.dll"
+    elif problem == "vcomp":
+        name = "vcomp140.dll"
+        path = system / name
+    path.touch()
+    with pytest.raises(RuntimeError, match=expected):
+        m.validate_external_evidence(
+            name, path, version, [14, 44, 35211, 0], signature, system, python
+        )
+
+
+def test_mixed_verified_crt_family_reported_not_silently_guaranteed(capsys):
+    m = _load()
+    m.check_bound_version(
+        "msvcp140.dll",
+        [14, 52, 37029, 0],
+        "vcruntime140.dll",
+        [14, 44, 35211, 0],
+        [14, 44, 35211, 0],
+    )
+    assert "empirical test only" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match="older than selected OpenLBM runtime"):
+        m.check_bound_version(
+            "msvcp140.dll",
+            [14, 52, 37029, 0],
+            "vcruntime140.dll",
+            [14, 43, 1, 0],
+            [14, 44, 35211, 0],
+        )
