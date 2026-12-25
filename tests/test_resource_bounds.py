@@ -589,6 +589,11 @@ def test_grid_dimension_upper_bounds_and_highres_basic_state(tmp_path: Path) -> 
         ) as model:
             assert model.truncation == 170
             assert model.nlev == 20
+            mem_cold = model.memory_bytes
+            f_warm = np.zeros(model.state_size, dtype=np.float64)
+            f_warm[0] = 1e-5
+            model.solve_steady_spec(f_warm, max_iter=1)
+            assert model.memory_bytes > mem_cold
             assert model.memory_bytes < (budget or (1 << 30)) + (768 << 20)
 
 

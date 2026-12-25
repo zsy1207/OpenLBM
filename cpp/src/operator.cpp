@@ -404,7 +404,7 @@ inline void expand_by_wavenumber(int T, std::size_t i0, std::size_t len, const d
 } // namespace
 
 LinearOperator::LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg)
-    : grid_(grid), spec_(spec), cfg_(cfg), blk_dim_(grid.nlev + 1) {
+    : grid_(grid), spec_(spec), cfg_(cfg), blk_dim_(grid.nlev + 1), schur_cutoff_(grid.T) {
     const auto validate_nonneg_finite = [](double val, const char* name) {
         if (!std::isfinite(val) || val < 0.0) {
             throw std::invalid_argument(std::string(name) + " must be finite and >= 0");
@@ -665,6 +665,7 @@ void LinearOperator::swap_state(LinearOperator& other) {
                           imex_lu_mutex_, imex_ws_mutex_);
     std::swap(cfg_.precond_max_bytes, other.cfg_.precond_max_bytes);
     std::swap(bs_, other.bs_);
+    std::swap(schur_cutoff_, other.schur_cutoff_);
     C_gw_.swap(other.C_gw_);
     precond_cache_.swap(other.precond_cache_);
     std::swap(bs_cache_, other.bs_cache_);
@@ -707,6 +708,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         return;
     }
     bs_ = &bs;
+    schur_cutoff_ = resolve_schur_cutoff(grid_.T, grid_.T);
     {
         std::lock_guard<std::mutex> lock(precond_mutex_);
         precond_cache_.reset();
@@ -741,6 +743,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
     } catch (...) {
         bs_ = nullptr;
+        schur_cutoff_ = grid_.T;
         bs_cache_.clear();
         try {
             std::lock_guard<std::mutex> lock(precond_mutex_);
@@ -781,6 +784,7 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         candidate_cfg.precond_max_bytes = resolved;
         LinearOperator candidate(grid_, spec_, candidate_cfg);
         candidate.set_basic_state(*bs_);
+        candidate.schur_cutoff_ = schur_cutoff_;
         (void)candidate.ensure_preconditioner();
         swap_state(candidate);
         return;
@@ -1714,8 +1718,8 @@ std::shared_ptr<const LinearOperator::PrecondCache> LinearOperator::ensure_preco
     if (!bs_->is_rest && T >= 1) {
         const std::size_t budget = (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes
                                                                  : cfg_.precond_max_bytes;
-        const int cutoff = detail::ZonalPreconditioner::cutoff_for_budget(
-            grid_, resolve_schur_cutoff(T, T), budget);
+        const int cutoff =
+            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, budget);
         if (cutoff >= 0) {
             next->zonal_precond = std::make_shared<const detail::ZonalPreconditioner>(
                 grid_, spec_, cfg_, *bs_,
@@ -2046,25 +2050,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     prepare_precond_workspace(*ws_lease.ws, team, *precond);
     auto& active_threads = ws_lease.ws->threads;
 
-    // m >= 1 of non-resting states
-    if (zonal_precond) {
-#pragma omp parallel num_threads(team) if (team > 1)
-        {
-            const detail::ScopedFlushDenormals flush_denormals;
-            float* scratch = active_threads[static_cast<std::size_t>(omp_tid())].zonal.data();
-#pragma omp for schedule(dynamic, 1)
-            for (int m = 1; m <= T; ++m) {
-                zonal_precond->apply(m, r, z, scratch);
-            }
-        }
-    }
-
-    const int m_btd_max = zonal_precond ? 0 : T;
-    const int nthreads = zonal_precond ? 1 : team;
-
-#pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads) if (nthreads > 1)
-    for (int m = 0; m <= m_btd_max; ++m) {
-        auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+    auto solve_btd = [&](int m, auto& tws) {
         auto& y_chain = tws.y_chain;
         auto& tmp_x = tws.tmp_x;
         auto& rhs = tws.rhs;
@@ -2188,6 +2174,34 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 }
                 set_c(z_vor, m, n, k, v_rhs / precond_vor_diag(m, n, k));
             }
+        }
+    };
+
+    if (zonal_precond) {
+#pragma omp parallel num_threads(team) if (team > 1)
+        {
+            auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+            float* scratch = tws.zonal.data();
+#pragma omp master
+            {
+                // Run the double-precision m = 0 BTD solve on the calling thread
+                // with its original FP control state (outside FTZ/DAZ), while
+                // worker threads immediately begin m >= 1 under FTZ/DAZ.
+                solve_btd(0, tws);
+            }
+            {
+                const detail::ScopedFlushDenormals flush_denormals;
+#pragma omp for schedule(dynamic, 1)
+                for (int m = 1; m <= T; ++m) {
+                    zonal_precond->apply(m, r, z, scratch);
+                }
+            }
+        }
+    } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(team) if (team > 1)
+        for (int m = 0; m <= T; ++m) {
+            auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
+            solve_btd(m, tws);
         }
     }
 }

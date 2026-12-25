@@ -35,8 +35,9 @@ public:
 
     /**
      * Bind a basic state and precompute linear gravity-wave matrices.
-     * Coriolis-coupled block-tridiagonal and zonal-mean spectral preconditioner
-     * tables are built lazily on the first apply_preconditioner() call.
+     * OPENLBM_SCHUR_CUTOFF is snapshotted at binding time, while Coriolis-coupled
+     * block-tridiagonal and zonal-mean spectral preconditioner tables are built
+     * lazily on the first apply_preconditioner() call.
      * The BasicState must remain alive while this operator is used.
      */
     OPENLBM_API void set_basic_state(const BasicState& bs);
@@ -223,7 +224,8 @@ private:
         std::vector<cdouble> btd_sup;
         std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond;
     };
-    int blk_dim_ = 0; // nlev + 1
+    int blk_dim_ = 0;      // nlev + 1
+    int schur_cutoff_ = 0; // OPENLBM_SCHUR_CUTOFF snapshotted during set_basic_state()
     mutable std::mutex precond_mutex_;
     mutable std::shared_ptr<const PrecondCache> precond_cache_;
 

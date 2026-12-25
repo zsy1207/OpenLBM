@@ -127,6 +127,31 @@ def test_package_exports() -> None:
     assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
 
 
+def test_precommit_ruff_check_hook() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    precommit_text = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        assert re.search(r"(?m)^\s*-\s+id:\s+ruff-check\s*$", precommit_text)
+        assert not re.search(r"(?m)^\s*-\s+id:\s+ruff\s*$", precommit_text)
+    else:
+        precommit = yaml.safe_load(precommit_text)
+        ruff_repos = [
+            repo
+            for repo in precommit.get("repos", [])
+            if "astral-sh/ruff-pre-commit" in str(repo.get("repo", ""))
+        ]
+        assert len(ruff_repos) == 1
+        hooks = ruff_repos[0].get("hooks", [])
+        hook_ids = [hook.get("id") for hook in hooks]
+        assert "ruff-check" in hook_ids
+        assert "ruff-format" in hook_ids
+        assert "ruff" not in hook_ids
+        ruff_check_hook = next(hook for hook in hooks if hook.get("id") == "ruff-check")
+        assert ruff_check_hook.get("args") == ["--fix"]
+
+
 @pytest.mark.parametrize(
     ("truncation", "nlev", "expected_nlat", "expected_nlon"),
     [

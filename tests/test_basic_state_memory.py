@@ -161,41 +161,52 @@ def test_t42l20_memory_reduction_and_state_transitions(monkeypatch: pytest.Monke
     """
     monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
     with DryLBM(truncation=42, nlev=20, num_threads=1) as m:
-        rest_mem_initial = m.memory_bytes
-        rest_drop = _BASELINE_T42L20_REST_BYTES - rest_mem_initial
+        x = np.zeros(m.state_size, dtype=np.float64)
+        x[1] = 1e-6
+        rest_mem_cold = m.memory_bytes
+        # Warm the resting preconditioner so the historical baseline comparison includes BTD tables
+        _ = m.solve_steady_spec(x, max_iter=1)
+        rest_mem_warm = m.memory_bytes
+        assert rest_mem_warm > rest_mem_cold
+        rest_drop = _BASELINE_T42L20_REST_BYTES - rest_mem_warm
         nominal_rest_drop = math.ceil(12.8 * _MIB)
         assert rest_drop + _REST_HISTORICAL_ACCOUNTING_GRANULARITY_BYTES >= nominal_rest_drop, (
             f"Expected a nominal 12.8 MiB T42L20 rest-handle drop "
             f"({nominal_rest_drop} bytes, historical accounting granularity "
             f"{_REST_HISTORICAL_ACCOUNTING_GRANULARITY_BYTES} bytes), got {rest_drop} bytes "
-            f"(current={rest_mem_initial}, baseline={_BASELINE_T42L20_REST_BYTES})"
+            f"(current={rest_mem_warm}, baseline={_BASELINE_T42L20_REST_BYTES})"
         )
 
         bs = make_3d_basic_state(m.lat, m.lon, m.sigma)
         m.set_basic_state(**bs)
-        x = np.zeros(m.state_size, dtype=np.float64)
-        x[1] = 1e-6
         _ = m.apply_operator(x)
+        mem_3d_cold = m.memory_bytes
 
+        # Warm the 3D dense Schur tables (cutoff=20) before checking against the historical 3D baseline
+        _ = m.solve_steady_spec(x, max_iter=1)
         mem_3d = m.memory_bytes
+        assert mem_3d > mem_3d_cold
         drop_3d = _BASELINE_T42L20_3D_BYTES - mem_3d
         assert drop_3d >= 6.2 * _MIB, (
             f"Expected >= 6.2 MiB drop on T42L20 3D handle, got {drop_3d / _MIB:.4f} MiB "
             f"(current={mem_3d}, baseline={_BASELINE_T42L20_3D_BYTES})"
         )
 
-        # Switching back to resting state must release all 3D BasicState and ApplyWorkspace buffers
+        # Switching back to resting state must release all 3D BasicState, ApplyWorkspace,
+        # and lazy preconditioner buffers (returning to the cold resting footprint)
         m.set_basic_state_rest()
-        assert m.memory_bytes == rest_mem_initial
+        assert m.memory_bytes == rest_mem_cold
 
-        # Transitioning back to 3D and applying must match the first 3D footprint and output
+        # Transitioning back to 3D, applying, and warming must match the first 3D footprint and output
         y_first_ref = None
         m.set_basic_state(**bs)
         y_first_ref = m.apply_operator(x)
+        assert m.memory_bytes == mem_3d_cold
+        _ = m.solve_steady_spec(x, max_iter=1)
         assert m.memory_bytes == mem_3d
 
         m.set_basic_state_rest()
-        assert m.memory_bytes == rest_mem_initial
+        assert m.memory_bytes == rest_mem_cold
 
         m.set_basic_state(**bs)
         y_second = m.apply_operator(x)

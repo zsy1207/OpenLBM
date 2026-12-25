@@ -2276,6 +2276,62 @@ with DryLBM(truncation=12, nlev=5, num_threads=1) as model:
     assert "Verified live cutoff mutations" in result.stdout
 
 
+def test_schur_cutoff_snapshotted_at_binding_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OPENLBM_SCHUR_CUTOFF must be snapshotted during set_basic_state(), not at first solve."""
+    with (
+        DryLBM(truncation=12, nlev=5, num_threads=1) as m0,
+        DryLBM(truncation=12, nlev=5, num_threads=1) as m12,
+    ):
+        shape = (m0.nlev, m0.nlat, m0.nlon)
+        lat_rad = np.radians(m0.lat)
+        u_jet = 35.0 * (1.0 - 0.5 * m0.sigma)[:, None] * (np.sin(2.0 * lat_rad) ** 2)[None, :]
+        u = np.broadcast_to(u_jet[:, :, None], shape).copy()
+        v = np.zeros_like(u)
+        temp = np.broadcast_to((250.0 + 10.0 * m0.sigma)[:, None, None], shape).copy()
+        ps = np.full(shape[1:], 100000.0)
+
+        # Bind model 0 under cutoff=0 and model 12 under cutoff=12 (before any solve)
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "0")
+        m0.set_basic_state(u=u, v=v, T=temp, ps=ps)
+
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "12")
+        m12.set_basic_state(u=u, v=v, T=temp, ps=ps)
+
+        # Now solve BOTH models while OPENLBM_SCHUR_CUTOFF=12 is active in the environment
+        forcing_T = np.zeros(shape, dtype=np.float64)
+        forcing_T[2, m0.nlat // 2, m0.nlon // 2] = 1e-4
+
+        res0 = m0.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        res12 = m12.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+
+        assert res0["info"].converged
+        assert res12["info"].converged
+        np.testing.assert_allclose(res0["T"], res12["T"], rtol=1e-6, atol=1e-8)
+
+        # Each model must retain the cutoff snapshotted at binding time
+        mem0_warm = m0.memory_bytes
+        mem12_warm = m12.memory_bytes
+        assert mem0_warm < mem12_warm, (
+            f"Expected cutoff=0 warm memory ({mem0_warm}) < cutoff=12 warm memory ({mem12_warm})"
+        )
+        assert res0["info"].iterations > res12["info"].iterations, (
+            f"Expected cutoff=0 iterations ({res0['info'].iterations}) > "
+            f"cutoff=12 iterations ({res12['info'].iterations})"
+        )
+
+        # Updating precond_max_bytes while OPENLBM_SCHUR_CUTOFF=12 is set must preserve m0's cutoff=0
+        assert m0._core.set_precond_max_bytes(m0._handle, 512 * 1024 * 1024) == 0
+        res0_after = m0.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res0_after["info"].converged
+        assert res0_after["info"].iterations == res0["info"].iterations
+        assert m0.memory_bytes == mem0_warm
+        assert m0._core.set_precond_max_bytes(m0._handle, 0) == 0
+        res0_reset = m0.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res0_reset["info"].converged
+        assert res0_reset["info"].iterations == res0["info"].iterations
+        assert m0.memory_bytes == mem0_warm
+
+
 def test_preconditioner_compact_memory_and_schur_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify memory of the dense Schur tables at T42L20, their release, and the cutoff override."""
     mib = 1024.0 * 1024.0

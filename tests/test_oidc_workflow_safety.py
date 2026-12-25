@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -181,11 +182,17 @@ def test_stage_and_protected_publish_identity(workflow, tmp_path):
     mock = Path(env["FAKE_GH"])
     mock.write_text(json.dumps(api), encoding="utf-8")
     _run(verify, tmp_path, env)
+    for attempt in ("2", "3"):
+        _run(verify, tmp_path, {**env, "GITHUB_RUN_ATTEMPT": attempt})
     _run(release, tmp_path, env)
     for key, wrong in (
         ("GITHUB_EVENT_NAME", "workflow_dispatch"),
         ("GITHUB_REF_TYPE", "branch"),
         ("GITHUB_RUN_ID", "101"),
+        ("GITHUB_RUN_ATTEMPT", "0"),
+        ("GITHUB_RUN_ATTEMPT", "abc"),
+        ("GITHUB_RUN_ATTEMPT", ""),
+        ("GITHUB_RUN_ATTEMPT", "-1"),
         ("MANIFEST_SHA256", "0" * 64),
     ):
         _run(verify, tmp_path, {**env, key: wrong}, accepted=False)
@@ -209,6 +216,15 @@ def test_stage_and_protected_publish_identity(workflow, tmp_path):
     )
     mock.write_text(json.dumps(changed), encoding="utf-8")
     _run(verify, tmp_path, env, accepted=False)
+    # Reject a rerun attempt lower than the staged manifest's run_attempt.
+    mock.write_text(json.dumps(api), encoding="utf-8")
+    shutil.rmtree(root)
+    env_attempt2 = {**env, "GITHUB_RUN_ATTEMPT": "2"}
+    _run(stage, tmp_path, env_attempt2)
+    env_attempt2["MANIFEST_SHA256"] = _sha(root / "manifest.json")
+    _run(verify, tmp_path, env_attempt2)
+    _run(verify, tmp_path, {**env_attempt2, "GITHUB_RUN_ATTEMPT": "3"})
+    _run(verify, tmp_path, {**env_attempt2, "GITHUB_RUN_ATTEMPT": "1"}, accepted=False)
 
 
 def test_exact_gnu_source_gate_rejects_unverified_source(workflow, tmp_path):
