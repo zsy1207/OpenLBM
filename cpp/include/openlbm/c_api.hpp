@@ -487,6 +487,25 @@ OPENLBM_C_API int openlbm_set_basic_state_grid_ex(OpenLBMHandle* handle, const d
                                                   const double* v, const double* T,
                                                   const double* ps, int truncate_spectral);
 
+/**
+ * Transactional grid-space basic-state setter with fused C++ sub-truncation
+ * residual checking. Reuses the spectral transforms already computed for
+ * basic-state diagnostics so resolved basic states complete in a single call.
+ * - warn_threshold: relative unweighted L2 residual threshold (e.g. 1e-6); must
+ *   be finite and >= 0.
+ * - abort_on_exceed != 0: when max residual > warn_threshold, return 0 with
+ *   *out_exceeded = 1 before building LinearOperator or mutating handle state.
+ * - out_residuals: optional length-4 buffer receiving [rel_u, rel_v, rel_T, rel_ps]
+ *   (NULL = ignore). Residuals for NULL input fields are reported as 0.0.
+ * - out_exceeded: optional output flag set to 1 if max residual > warn_threshold,
+ *   else 0 (NULL = ignore).
+ */
+OPENLBM_C_API int openlbm_set_basic_state_grid_checked(OpenLBMHandle* handle, const double* u,
+                                                       const double* v, const double* T,
+                                                       const double* ps, double warn_threshold,
+                                                       int abort_on_exceed, double* out_residuals,
+                                                       int* out_exceeded);
+
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */
 OPENLBM_C_API int openlbm_get_basic_state_grid(const OpenLBMHandle* handle, double* u, double* v,
                                                double* T, double* ps);
@@ -592,7 +611,7 @@ OPENLBM_C_API int openlbm_supports_solver_type(int solver_type);
  *   below 640 MiB (12 bytes per state entry and iteration, allocated on demand, not included in
  *   openlbm_memory_bytes()). For opt-in OPENLBM_SOLVER_GCRODR, each cycle is bounded under a
  *   128 MiB cap covering Krylov bases, recycled harmonic Ritz subspaces, dense workspace, and
- *   per-thread worker scratch.
+ *   per-thread worker scratch (failing explicitly if even minimum-width m = 1 exceeds 128 MiB).
  * - solver_type: OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or
  *   OPENLBM_SOLVER_GCRODR (3).
  * - info: optional v0.1 diagnostic output struct (may be NULL).

@@ -259,15 +259,17 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
 }
 
 struct GcroDrBudget {
-    int m_mem_cap = 1;
+    int m_mem_cap = 0;
     int k_recycle = 0;
+    bool fits_budget = false;
 };
 
 // Jointly choose the largest GCRO-DR subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)] and
 // matching recycle depth k_recycle <= gcrodr_recycle_depth(min(max(1, restart), m_mem_cap)) whose
 // complete simultaneous Krylov, dense, recycling, and nthreads-scaled worker scratch allocations
-// stay within max_bytes (default kMaxGcroDrKrylovBytes = 128 MiB). Always returns m_mem_cap >= 1
-// (with k_recycle = 0 if even a single Krylov column exceeds max_bytes).
+// stay within max_bytes (default kMaxGcroDrKrylovBytes = 128 MiB). If even the minimum-width
+// (m = 1, k = 0) allocation exceeds max_bytes, returns {m_mem_cap = 0, k_recycle = 0,
+// fits_budget = false} so callers fail closed without exceeding the 128 MiB bound.
 inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexible,
                                           std::size_t nthreads = 1,
                                           std::size_t max_bytes = kMaxGcroDrKrylovBytes) noexcept {
@@ -282,7 +284,7 @@ inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexi
     };
 
     if (total_bytes(1) > max_bytes) {
-        return GcroDrBudget{1, 0};
+        return GcroDrBudget{0, 0, false};
     }
     std::size_t lo = 1;
     std::size_t hi = hi_limit;
@@ -297,7 +299,7 @@ inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexi
     const int m_mem_cap = static_cast<int>(lo);
     const int m_init = std::min(eff_restart, m_mem_cap);
     const int k_rec = std::min(gcrodr_recycle_depth(m_init, flexible), std::max(0, m_mem_cap - 1));
-    return GcroDrBudget{m_mem_cap, k_rec};
+    return GcroDrBudget{m_mem_cap, k_rec, true};
 }
 
 inline std::size_t checked_align_up(std::size_t value, std::size_t alignment) {

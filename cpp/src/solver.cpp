@@ -220,10 +220,10 @@ inline double norm2_sq_tile(const double* OPENLBM_RESTRICT a, std::size_t n) noe
 // of threads.
 class BasisOrthogonalizer {
 public:
-    explicit BasisOrthogonalizer(std::size_t n, int num_threads = 0)
+    explicit BasisOrthogonalizer(std::size_t n, int num_threads = 0, double reorth_tol = 1e-2)
         : n_(n), nblk_(static_cast<std::ptrdiff_t>((n + kBasisTileSize - 1) / kBasisTileSize)),
-          num_threads_(num_threads), tile_sq0_(static_cast<std::size_t>(nblk_)),
-          tile_sq_(static_cast<std::size_t>(nblk_)) {}
+          num_threads_(num_threads), reorth_tol_(reorth_tol),
+          tile_sq0_(static_cast<std::size_t>(nblk_)), tile_sq_(static_cast<std::size_t>(nblk_)) {}
 
     // Preallocate partial_, coef_, and gram_ once to their checked maximum sizes for
     // bounded-budget solvers (e.g., opt-in GCRO-DR), avoiding mid-solve vector capacity
@@ -277,7 +277,7 @@ public:
         std::fill_n(h, ncols, 0.0);
         update(V, j, w, h, norm1);
         // Severe cancellation leaves w with few correct digits: orthogonalize it once more
-        if (norm1 < 0.1 * norm0) {
+        if (norm1 < reorth_tol_ * norm0) {
             double unused = 0.0;
             dots(V, j, w, unused);
             update(V, j, w, h, norm1);
@@ -449,7 +449,7 @@ public:
             norm1 = std::sqrt(sum(tile_sq_));
             if (pass == 0) {
                 norm0 = norm_before;
-                if (!(norm1 < 0.1 * norm0 && norm1 > 0.0)) {
+                if (!(norm1 < reorth_tol_ * norm0 && norm1 > 0.0)) {
                     break;
                 }
             }
@@ -538,6 +538,7 @@ private:
     std::size_t n_;
     std::ptrdiff_t nblk_;
     int num_threads_ = 0;
+    double reorth_tol_ = 1e-2;
     std::vector<double> tile_sq0_, tile_sq_;
     std::vector<double> partial_, coef_;
     std::vector<std::vector<double>> gram_; // row p: V[p]^T V[q] for q < p
@@ -1399,9 +1400,14 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     // Opt-in bounded-restart Flexible GCRO-DR (Parks et al. 2006; Carvalho et al. 2011):
     // each cycle is strictly bounded under kMaxGcroDrKrylovBytes (128 MiB), accounting for
     // Krylov bases V/Z/U, orthogonalizer & cross-dot scratch, dense Hessenberg & harmonic Ritz
-    // workspace, and caller-preallocated nthreads-scaled worker scratch.
+    // workspace, and caller-preallocated nthreads-scaled worker scratch. Fails closed if even
+    // the minimum-width (m = 1) allocation exceeds 128 MiB.
     const GcroDrBudget budget =
         compute_gcrodr_budget(N, restart, flexible, static_cast<std::size_t>(nthreads));
+    if (!budget.fits_budget || budget.m_mem_cap < 1) {
+        throw std::runtime_error(
+            "solve_gcrodr: minimum-width (m=1) Krylov allocation exceeds 128 MiB budget");
+    }
     const int m_mem_cap = budget.m_mem_cap;
     const int m_init = std::max(1, std::min(restart, m_mem_cap));
     const int k_max = std::min(budget.k_recycle, std::max(0, m_mem_cap - 1));
@@ -1419,7 +1425,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     AlignedPtr w_buf = alloc_aligned_doubles(N);
     double* w = w_buf.get();
 
-    BasisOrthogonalizer orthogonalizer(N, op.num_threads());
+    BasisOrthogonalizer orthogonalizer(N, op.num_threads(), /*reorth_tol=*/0.1);
     orthogonalizer.preallocate(m_total, flexible ? k_max : 0);
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);

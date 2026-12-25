@@ -257,7 +257,10 @@ def _write_any(path: Path, data):
             warnings.warn(
                 "GRIB2 output does not store vertical_scheme, sigma_half interfaces, "
                 "hdiff_momentum_mode, or damping/hyper-diffusion settings; pass these "
-                "options explicitly when importing from GRIB2, "
+                "options explicitly in Python (e.g. vertical_scheme / sigma_half / "
+                "hdiff_momentum_mode) or in the CLI (--vertical-scheme / "
+                "--hdiff-momentum-mode / --damping-preset / --pi-damping) when "
+                "importing from GRIB2, "
                 "or use NetCDF4 for lossless configuration round-trips.",
                 UserWarning,
                 stacklevel=2,
@@ -284,7 +287,11 @@ def _write_model_output(model: DryLBM, path: Path, result: Mapping[str, Any]) ->
         model.to_netcdf(path, result)
 
 
-def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
+def _add_model_run_args(
+    subparser: argparse.ArgumentParser,
+    *,
+    forcing_required: bool = True,
+) -> None:
     subparser.add_argument(
         "-T",
         "--truncation",
@@ -303,7 +310,11 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         "--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state"
     )
     subparser.add_argument(
-        "--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file"
+        "--forcing",
+        type=Path,
+        required=forcing_required,
+        default=None,
+        help="NetCDF or GRIB2 forcing file",
     )
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     subparser.add_argument(
@@ -323,6 +334,17 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         ),
     )
     subparser.add_argument(
+        "--vertical-scheme",
+        choices=["simmons_burridge", "legacy_midpoint", "arakawa_suarez"],
+        default=None,
+        help=(
+            "Vertical discretization scheme: 'simmons_burridge' (default for fresh runs), "
+            "'legacy_midpoint' (v0.1 arithmetic midpoint), or 'arakawa_suarez' "
+            "(opt-in Exner-coordinate scheme); preserved/defaulted from --basic-state "
+            "metadata when omitted"
+        ),
+    )
+    subparser.add_argument(
         "--hdiff-momentum-mode",
         choices=["shifted", "legacy", "historical_shifted"],
         default=None,
@@ -332,6 +354,21 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
             ", 'legacy' (v0.1 unshifted power law), or 'historical_shifted' "
             "(shifted numerator with scalar normalization); preserved/defaulted "
             "from --basic-state metadata when omitted"
+        ),
+    )
+    subparser.add_argument(
+        "--precond-max-bytes",
+        type=int,
+        default=None,
+        help="Maximum byte budget for steady-state preconditioner tables (default: 1 GiB)",
+    )
+    subparser.add_argument(
+        "--pi-damping",
+        type=float,
+        default=None,
+        help=(
+            "Linear damping rate on surface log-pressure pi [s^-1] (>= 0; default: 0 "
+            "for fresh runs; preserved/defaulted from --basic-state metadata when omitted)"
         ),
     )
 
@@ -344,13 +381,22 @@ def _open_model(
     damping_preset: str | None = None,
     hdiff_momentum_mode: str | None = None,
     *,
+    vertical_scheme: str | None = None,
+    precond_max_bytes: int | None = None,
+    pi_damping: float | None = None,
     spectral_truncate: bool = False,
 ) -> DryLBM:
     extra_kwargs: dict[str, Any] = {}
     if damping_preset is not None:
         extra_kwargs["damping_preset"] = damping_preset
+    if vertical_scheme is not None:
+        extra_kwargs["vertical_scheme"] = vertical_scheme
     if hdiff_momentum_mode is not None:
         extra_kwargs["hdiff_momentum_mode"] = hdiff_momentum_mode
+    if precond_max_bytes is not None:
+        extra_kwargs["precond_max_bytes"] = precond_max_bytes
+    if pi_damping is not None:
+        extra_kwargs["pi_damping"] = pi_damping
 
     if basic_state is not None:
         if nlev is not None:
@@ -411,6 +457,10 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd in ("solve", "integrate"):
+        if args.cmd == "integrate" and args.forcing is None and args.initial_state is None:
+            raise ValueError(
+                "openlbm integrate requires at least one of --forcing or --initial-state"
+            )
         with _open_model(
             args.basic_state,
             args.truncation,
@@ -418,9 +468,12 @@ def _run_command(args: argparse.Namespace) -> int:
             args.threads,
             damping_preset=args.damping_preset,
             hdiff_momentum_mode=args.hdiff_momentum_mode,
+            vertical_scheme=args.vertical_scheme,
+            precond_max_bytes=args.precond_max_bytes,
+            pi_damping=args.pi_damping,
             spectral_truncate=args.spectral_truncate,
         ) as model:
-            forcing = model.read_forcing(args.forcing)
+            forcing = model.read_forcing(args.forcing) if args.forcing is not None else {}
             if args.cmd == "solve":
                 res = model.solve_steady(
                     **forcing,
@@ -433,17 +486,36 @@ def _run_command(args: argparse.Namespace) -> int:
                 info = res["info"]
                 summary = (
                     f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
+                    f"vertical_scheme={model.vertical_scheme.name.lower()}, "
+                    f"hdiff_momentum_mode={model.hdiff_momentum_mode.name.lower()}, "
                     f"converged={info.converged}, iters={info.iterations}, "
                     f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
                     f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
                 )
             else:
-                res = model.integrate(
-                    **forcing,
-                    dt=args.dt,
-                    nsteps=args.nsteps,
-                    scheme=args.scheme,
+                initial_state = (
+                    model.read_state(args.initial_state, time_index=args.time_index)
+                    if args.initial_state is not None
+                    else None
                 )
+                try:
+                    res = model.integrate(
+                        **forcing,
+                        initial_state=initial_state,
+                        dt=args.dt,
+                        nsteps=args.nsteps,
+                        scheme=args.scheme,
+                        output_interval=args.output_interval,
+                    )
+                except RuntimeError as exc:
+                    if "non-finite" in str(exc).lower():
+                        print(
+                            f"Integration failed ({args.scheme}, dt={args.dt}s, "
+                            f"nsteps={args.nsteps}): {exc} Output not written.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    raise
                 info = res["info"]
                 if not info.converged or any(
                     not np.isfinite(field).all() for name, field in res.items() if name != "info"
@@ -457,6 +529,8 @@ def _run_command(args: argparse.Namespace) -> int:
                 summary = (
                     f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
                     f"dt={args.dt}s, nsteps={args.nsteps}): "
+                    f"vertical_scheme={model.vertical_scheme.name.lower()}, "
+                    f"hdiff_momentum_mode={model.hdiff_momentum_mode.name.lower()}, "
                     f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
                 )
             _write_model_output(model, args.output, res)
@@ -520,7 +594,25 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
-    _add_model_run_args(p_int)
+    _add_model_run_args(p_int, forcing_required=False)
+    p_int.add_argument(
+        "--initial-state",
+        type=Path,
+        default=None,
+        help="NetCDF or GRIB2 initial perturbation state",
+    )
+    p_int.add_argument(
+        "--time-index",
+        type=int,
+        default=-1,
+        help="Time index to extract from multi-step --initial-state (default: -1)",
+    )
+    p_int.add_argument(
+        "--output-interval",
+        type=_c_int_range(1),
+        default=None,
+        help="Save trajectory every N steps (default: final snapshot only)",
+    )
     p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=_c_int_range(0), default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")

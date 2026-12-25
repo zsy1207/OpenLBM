@@ -89,7 +89,7 @@ For a non-resting basic state the steady-state preconditioner stores dense singl
 | `T63L20` | 182 | 19 |
 | `T85L20` | not converged after 600 | 20 |
 
-`OPENLBM_SCHUR_CUTOFF=<n>`, set before `set_basic_state()`, restricts the dense tables further to total wavenumbers up to `n`. The default GMRES basis takes 12 bytes per state entry and iteration, up to 640 MiB, and is released after the solve; opt-in `solver="gcrodr"` (`OPENLBM_SOLVER_GCRODR`) bounds Krylov, recycling, dense, and worker scratch allocations under a 128 MiB cap.
+`OPENLBM_SCHUR_CUTOFF=<n>`, set before `set_basic_state()`, restricts the dense tables further to total wavenumbers up to `n`. The default GMRES basis takes 12 bytes per state entry and iteration, up to 640 MiB, and is released after the solve; opt-in `solver="gcrodr"` (`OPENLBM_SOLVER_GCRODR`) strictly bounds Krylov, recycling, dense, and worker scratch allocations under a 128 MiB cap (failing explicitly if even minimum-width `m = 1` exceeds 128 MiB).
 
 ## C ABI, C++ API & Versioning Policy
 

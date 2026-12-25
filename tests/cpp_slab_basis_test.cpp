@@ -435,6 +435,7 @@ int main() {
         // Flexible T42/L20 grid: N = 112,789, restart=60 fits under 128 MiB with k_recycle=35.
         constexpr std::size_t kT42L20N = 112789;
         const GcroDrBudget b_t42 = compute_gcrodr_budget(kT42L20N, /*restart=*/60, true, 4);
+        CHECK(b_t42.fits_budget);
         CHECK(b_t42.m_mem_cap >= 60);
         CHECK(b_t42.k_recycle == 35);
         CHECK(gcrodr_krylov_bytes(kT42L20N, 60, true, 35, 4) <= kMaxGcroDrKrylovBytes);
@@ -447,6 +448,7 @@ int main() {
         // Flexible T63/L20 grid: N = 249,856, restart=60 is clamped below 128 MiB.
         constexpr std::size_t kT63L20N = 249856;
         const GcroDrBudget b_t63 = compute_gcrodr_budget(kT63L20N, /*restart=*/60, true, 4);
+        CHECK(b_t63.fits_budget);
         CHECK(b_t63.m_mem_cap < 60);
         CHECK(b_t63.k_recycle == gcrodr_recycle_depth(std::min(60, b_t63.m_mem_cap), true));
         CHECK(gcrodr_krylov_bytes(kT63L20N, static_cast<std::size_t>(b_t63.m_mem_cap), true,
@@ -459,12 +461,14 @@ int main() {
 
         // Non-flexible (resting state) uses k_recycle == 0.
         const GcroDrBudget b_rest = compute_gcrodr_budget(kT63L20N, /*restart=*/60, false, 4);
+        CHECK(b_rest.fits_budget);
         CHECK(b_rest.k_recycle == 0);
         CHECK(b_rest.m_mem_cap > b_t63.m_mem_cap);
 
         // Small restart (< 3) has k_recycle == 0 and incurs zero recycle reservation overhead.
         constexpr std::size_t kT127L20N = 999424;
         const GcroDrBudget b_r2 = compute_gcrodr_budget(kT127L20N, /*restart=*/2, true, 4);
+        CHECK(b_r2.fits_budget);
         CHECK(b_r2.k_recycle == 0);
         CHECK(b_r2.m_mem_cap >= 1);
         CHECK(gcrodr_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r2.m_mem_cap), true, 0,
@@ -472,12 +476,22 @@ int main() {
 
         // Boundary transition at m_init = 3 where k_recycle jumps from 0 to 2:
         constexpr std::size_t kSmallBudgetN = 512;
+        const std::size_t bytes_m1_k0 = gcrodr_krylov_bytes(kSmallBudgetN, 1, true, 0, 1);
         const std::size_t bytes_m2_k0 = gcrodr_krylov_bytes(kSmallBudgetN, 2, true, 0, 1);
         const std::size_t bytes_m3_k2 = gcrodr_krylov_bytes(kSmallBudgetN, 3, true, 2, 1);
+        CHECK(bytes_m1_k0 < bytes_m2_k0);
         CHECK(bytes_m2_k0 < bytes_m3_k2);
+        // Exact minimum-width boundary: bytes_m1_k0 fits (m=1), bytes_m1_k0 - 1 fails closed.
+        const GcroDrBudget b_m1_exact =
+            compute_gcrodr_budget(kSmallBudgetN, /*restart=*/30, true, 1, bytes_m1_k0);
+        CHECK(b_m1_exact.fits_budget && b_m1_exact.m_mem_cap == 1 && b_m1_exact.k_recycle == 0);
+        const GcroDrBudget b_m1_under =
+            compute_gcrodr_budget(kSmallBudgetN, /*restart=*/30, true, 1, bytes_m1_k0 - 1);
+        CHECK(!b_m1_under.fits_budget && b_m1_under.m_mem_cap == 0 && b_m1_under.k_recycle == 0);
         const std::size_t tight_budget = bytes_m3_k2 - 1;
         const GcroDrBudget b_tight =
             compute_gcrodr_budget(kSmallBudgetN, /*restart=*/30, true, 1, tight_budget);
+        CHECK(b_tight.fits_budget);
         CHECK(b_tight.m_mem_cap == 2);
         CHECK(b_tight.k_recycle == 0);
         CHECK(gcrodr_krylov_bytes(kSmallBudgetN, static_cast<std::size_t>(b_tight.m_mem_cap), true,
@@ -490,6 +504,7 @@ int main() {
         constexpr int kMultiRestart = 15;
         const GcroDrBudget b_multi =
             compute_gcrodr_budget(kSmallBudgetN, kMultiRestart, true, 2, kMultiBudgetBytes);
+        CHECK(b_multi.fits_budget);
         CHECK(b_multi.m_mem_cap >= kMultiRestart);
         CHECK(b_multi.k_recycle ==
               std::min(gcrodr_recycle_depth(kMultiRestart, true), b_multi.m_mem_cap - 1));
@@ -522,16 +537,19 @@ int main() {
         }
         CHECK(g_tracker.live_aligned_bytes == 0);
 
-        // Edge cases and overflow saturation for compute_gcrodr_budget
+        // Edge cases and overflow saturation for compute_gcrodr_budget:
+        // when even minimum-width (m=1) exceeds max_bytes, fail closed with fits_budget == false.
         const GcroDrBudget b_zero_budget = compute_gcrodr_budget(kT127L20N, 30, true, 4, 0);
-        CHECK(b_zero_budget.m_mem_cap == 1 && b_zero_budget.k_recycle == 0);
+        CHECK(!b_zero_budget.fits_budget && b_zero_budget.m_mem_cap == 0 &&
+              b_zero_budget.k_recycle == 0);
         const GcroDrBudget b_huge = compute_gcrodr_budget(100'000'000, 30, true, 4);
-        CHECK(b_huge.m_mem_cap == 1 && b_huge.k_recycle == 0);
+        CHECK(!b_huge.fits_budget && b_huge.m_mem_cap == 0 && b_huge.k_recycle == 0);
         const GcroDrBudget b_overflow =
             compute_gcrodr_budget(std::numeric_limits<std::size_t>::max(), 30, true, 4);
-        CHECK(b_overflow.m_mem_cap == 1 && b_overflow.k_recycle == 0);
+        CHECK(!b_overflow.fits_budget && b_overflow.m_mem_cap == 0 && b_overflow.k_recycle == 0);
         const GcroDrBudget b_nonpos_restart = compute_gcrodr_budget(kSmallBudgetN, 0, true, 4);
-        CHECK(b_nonpos_restart.m_mem_cap == static_cast<int>(kSmallBudgetN) &&
+        CHECK(b_nonpos_restart.fits_budget &&
+              b_nonpos_restart.m_mem_cap == static_cast<int>(kSmallBudgetN) &&
               b_nonpos_restart.k_recycle == 0);
     }
 
