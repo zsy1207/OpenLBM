@@ -2205,6 +2205,10 @@ class DryLBM:
                     sh_arr = np.ascontiguousarray(sh_arr[::-1])
                 init_kwargs["sigma_half"] = sh_arr
 
+        legacy_fallbacks: list[str] = []
+        missing_attrs: list[str] = []
+        override_args: list[str] = []
+
         if "vertical_scheme" not in init_kwargs:
             if "vertical_scheme" in attrs:
                 init_kwargs["vertical_scheme"] = _parse_vertical_scheme(attrs["vertical_scheme"])
@@ -2213,6 +2217,9 @@ class DryLBM:
                 # metadata, and GRIB2 files default to LEGACY_MIDPOINT so existing
                 # artifacts are never silently reinterpreted under Simmons-Burridge.
                 init_kwargs["vertical_scheme"] = VerticalScheme.LEGACY_MIDPOINT
+                missing_attrs.append("vertical_scheme")
+                legacy_fallbacks.append("vertical_scheme=VerticalScheme.LEGACY_MIDPOINT")
+                override_args.append("vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE")
 
         if "hdiff_momentum_mode" not in init_kwargs:
             if "hdiff_momentum_mode" in attrs:
@@ -2224,6 +2231,19 @@ class DryLBM:
                 # and GRIB2 files default to LEGACY so existing artifacts are never
                 # silently reinterpreted under shifted momentum hyper-diffusion.
                 init_kwargs["hdiff_momentum_mode"] = HdiffMomentumMode.LEGACY
+                missing_attrs.append("hdiff_momentum_mode")
+                legacy_fallbacks.append("hdiff_momentum_mode=HdiffMomentumMode.LEGACY")
+                override_args.append("hdiff_momentum_mode=HdiffMomentumMode.SHIFTED")
+
+        if legacy_fallbacks:
+            warnings.warn(
+                f"Input metadata is missing {', '.join(missing_attrs)}; defaulting to legacy v0.1 "
+                f"physics ({', '.join(legacy_fallbacks)}) for backward compatibility. "
+                f"Pass {', '.join(override_args)} explicitly to use modern defaults, or save "
+                f"files with model.to_netcdf()/model.to_xarray() to persist physics metadata.",
+                UserWarning,
+                stacklevel=3,
+            )
 
         caller_overrode_preset = "damping_preset" in init_kwargs
         if not caller_overrode_preset and "damping_preset" in attrs:
@@ -2341,9 +2361,11 @@ class DryLBM:
         Files without a ``vertical_scheme`` attribute default to
         :attr:`VerticalScheme.LEGACY_MIDPOINT`, files without an
         ``hdiff_momentum_mode`` attribute (e.g. legacy v0.1 NetCDF files)
-        default to :attr:`HdiffMomentumMode.LEGACY`, and files without damping
-        metadata default to standard ``DryLBM`` damping settings; pass
-        ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE`` and/or
+        default to :attr:`HdiffMomentumMode.LEGACY` (with a :class:`UserWarning`
+        when ``vertical_scheme`` or ``hdiff_momentum_mode`` is omitted), and
+        files without damping metadata default to standard ``DryLBM`` damping
+        settings; pass ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE``
+        and/or
         ``hdiff_momentum_mode=HdiffMomentumMode.SHIFTED`` explicitly to migrate.
         """
         return cls._from_io_dict(
@@ -2377,9 +2399,11 @@ class DryLBM:
         GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme``,
         ``sigma_half``, ``hdiff_momentum_mode``, or damping/hyper-diffusion
         settings), so imports default to :attr:`VerticalScheme.LEGACY_MIDPOINT`
-        with arithmetic-midpoint interfaces, :attr:`HdiffMomentumMode.LEGACY`,
-        and default damping/hyper-diffusion settings. Pass those options
-        explicitly when importing non-legacy or custom-configured models.
+        with arithmetic-midpoint interfaces and :attr:`HdiffMomentumMode.LEGACY`
+        (emitting a :class:`UserWarning`), and default damping/hyper-diffusion
+        settings. Pass ``vertical_scheme=...``, ``sigma_half=...``,
+        ``hdiff_momentum_mode=...``, and damping options explicitly when
+        importing non-legacy or custom-configured models.
         """
         return cls._from_io_dict(
             read_grib(path, max_bytes=max_bytes),
@@ -2421,9 +2445,10 @@ class DryLBM:
         dataset attributes. Datasets without a ``vertical_scheme`` attribute
         default to :attr:`VerticalScheme.LEGACY_MIDPOINT`, datasets without an
         ``hdiff_momentum_mode`` attribute default to
-        :attr:`HdiffMomentumMode.LEGACY`, and datasets without damping metadata
-        default to standard ``DryLBM`` damping settings; pass overrides
-        explicitly when needed.
+        :attr:`HdiffMomentumMode.LEGACY` (with a :class:`UserWarning` when
+        ``vertical_scheme`` or ``hdiff_momentum_mode`` is omitted), and
+        datasets without damping metadata default to standard ``DryLBM``
+        damping settings; pass overrides explicitly when needed.
         """
         # Validate and inspect 1D coordinate shapes from metadata first (matching
         # _from_io_dict order so 2D lat/lon diagnostics fire before field resolution).

@@ -257,7 +257,10 @@ def _write_any(path: Path, data):
             warnings.warn(
                 "GRIB2 output does not store vertical_scheme, sigma_half interfaces, "
                 "hdiff_momentum_mode, or damping/hyper-diffusion settings; pass these "
-                "options explicitly when importing from GRIB2, "
+                "options explicitly in Python (e.g. vertical_scheme / sigma_half / "
+                "hdiff_momentum_mode) or in the CLI (--vertical-scheme / "
+                "--hdiff-momentum-mode / --damping-preset / --pi-damping) when "
+                "importing from GRIB2, "
                 "or use NetCDF4 for lossless configuration round-trips.",
                 UserWarning,
                 stacklevel=2,
@@ -323,6 +326,17 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         ),
     )
     subparser.add_argument(
+        "--vertical-scheme",
+        choices=["simmons_burridge", "legacy_midpoint", "arakawa_suarez"],
+        default=None,
+        help=(
+            "Vertical discretization scheme: 'simmons_burridge' (default for fresh runs), "
+            "'legacy_midpoint' (v0.1 arithmetic midpoint), or 'arakawa_suarez' "
+            "(opt-in Exner-coordinate scheme); preserved/defaulted from --basic-state "
+            "metadata when omitted"
+        ),
+    )
+    subparser.add_argument(
         "--hdiff-momentum-mode",
         choices=["shifted", "legacy", "historical_shifted"],
         default=None,
@@ -332,6 +346,21 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
             ", 'legacy' (v0.1 unshifted power law), or 'historical_shifted' "
             "(shifted numerator with scalar normalization); preserved/defaulted "
             "from --basic-state metadata when omitted"
+        ),
+    )
+    subparser.add_argument(
+        "--precond-max-bytes",
+        type=int,
+        default=None,
+        help="Maximum byte budget for steady-state preconditioner tables (default: 1 GiB)",
+    )
+    subparser.add_argument(
+        "--pi-damping",
+        type=float,
+        default=None,
+        help=(
+            "Linear damping rate on surface log-pressure pi [s^-1] (>= 0; default: 0 "
+            "for fresh runs; preserved/defaulted from --basic-state metadata when omitted)"
         ),
     )
 
@@ -344,13 +373,22 @@ def _open_model(
     damping_preset: str | None = None,
     hdiff_momentum_mode: str | None = None,
     *,
+    vertical_scheme: str | None = None,
+    precond_max_bytes: int | None = None,
+    pi_damping: float | None = None,
     spectral_truncate: bool = False,
 ) -> DryLBM:
     extra_kwargs: dict[str, Any] = {}
     if damping_preset is not None:
         extra_kwargs["damping_preset"] = damping_preset
+    if vertical_scheme is not None:
+        extra_kwargs["vertical_scheme"] = vertical_scheme
     if hdiff_momentum_mode is not None:
         extra_kwargs["hdiff_momentum_mode"] = hdiff_momentum_mode
+    if precond_max_bytes is not None:
+        extra_kwargs["precond_max_bytes"] = precond_max_bytes
+    if pi_damping is not None:
+        extra_kwargs["pi_damping"] = pi_damping
 
     if basic_state is not None:
         if nlev is not None:
@@ -418,6 +456,9 @@ def _run_command(args: argparse.Namespace) -> int:
             args.threads,
             damping_preset=args.damping_preset,
             hdiff_momentum_mode=args.hdiff_momentum_mode,
+            vertical_scheme=args.vertical_scheme,
+            precond_max_bytes=args.precond_max_bytes,
+            pi_damping=args.pi_damping,
             spectral_truncate=args.spectral_truncate,
         ) as model:
             forcing = model.read_forcing(args.forcing)
@@ -433,6 +474,8 @@ def _run_command(args: argparse.Namespace) -> int:
                 info = res["info"]
                 summary = (
                     f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
+                    f"vertical_scheme={model.vertical_scheme.name.lower()}, "
+                    f"hdiff_momentum_mode={model.hdiff_momentum_mode.name.lower()}, "
                     f"converged={info.converged}, iters={info.iterations}, "
                     f"matvecs={info.matvecs}, rel_res={info.rel_residual:.2e}, "
                     f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
@@ -457,6 +500,8 @@ def _run_command(args: argparse.Namespace) -> int:
                 summary = (
                     f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
                     f"dt={args.dt}s, nsteps={args.nsteps}): "
+                    f"vertical_scheme={model.vertical_scheme.name.lower()}, "
+                    f"hdiff_momentum_mode={model.hdiff_momentum_mode.name.lower()}, "
                     f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
                 )
             _write_model_output(model, args.output, res)
