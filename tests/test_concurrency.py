@@ -2212,6 +2212,7 @@ int main() {
     constexpr int L = 6;
     constexpr int caller_threads = 3;
 
+    omp_set_dynamic(0);
     omp_set_num_threads(caller_threads);
     OpenLBMHandle* h_cap = make_handle(7, 4, 999999);
     if (!h_cap) {
@@ -2220,12 +2221,14 @@ int main() {
     }
     const int cap = openlbm_get_num_threads(h_cap);
     openlbm_destroy(h_cap);
-    if (cap < 2) {
+    const int thread_limit = omp_get_thread_limit();
+    const int effective_cap = (thread_limit > 0) ? std::min(cap, thread_limit) : cap;
+    if (effective_cap < 2) {
         return 77;
     }
 
-    const int expected_h2 = std::min(2, cap);
-    const int expected_auto = std::min(caller_threads, cap);
+    const int expected_h2 = std::min(2, effective_cap);
+    const int expected_auto = std::min(caller_threads, effective_cap);
 
     OpenLBMHandle* h1 = make_handle(T, L, 1);
     OpenLBMHandle* h2 = make_handle(T, L, 2);
