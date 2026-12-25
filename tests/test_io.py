@@ -3941,7 +3941,7 @@ def test_symlink_or_skip_skips_on_windows_privilege_error(
         exc.winerror = _WINERROR_PRIVILEGE_NOT_HELD
         raise exc
 
-    monkeypatch.setattr(os, "symlink", _raise_winerror)
+    monkeypatch.setattr(os, "symlink", _raise_winerror, raising=False)
 
     with pytest.raises(pytest.skip.Exception, match="elevated privileges"):
         _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
@@ -3955,7 +3955,7 @@ def test_symlink_or_skip_skips_on_not_implemented_or_missing(
     def _raise_not_implemented(*_args: Any, **_kwargs: Any) -> None:
         raise NotImplementedError("symlinks unsupported")
 
-    monkeypatch.setattr(os, "symlink", _raise_not_implemented)
+    monkeypatch.setattr(os, "symlink", _raise_not_implemented, raising=False)
     with pytest.raises(pytest.skip.Exception, match="not supported"):
         _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
 
@@ -3972,7 +3972,7 @@ def test_symlink_or_skip_reraises_unrelated_oserror(
     def _raise_file_exists(*_args: Any, **_kwargs: Any) -> None:
         raise FileExistsError(errno.EEXIST, "File exists")
 
-    monkeypatch.setattr(os, "symlink", _raise_file_exists)
+    monkeypatch.setattr(os, "symlink", _raise_file_exists, raising=False)
 
     with pytest.raises(FileExistsError):
         _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
@@ -3987,7 +3987,7 @@ def test_symlink_or_skip_forwards_target_is_directory(
     def _record_symlink(src: Any, dst: Any, *, target_is_directory: bool = False) -> None:
         recorded.append((src, dst, target_is_directory))
 
-    monkeypatch.setattr(os, "symlink", _record_symlink)
+    monkeypatch.setattr(os, "symlink", _record_symlink, raising=False)
 
     src = tmp_io_dir / "dir_target"
     dst = tmp_io_dir / "dir_link"
