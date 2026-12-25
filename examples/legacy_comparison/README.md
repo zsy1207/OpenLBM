@@ -1,8 +1,8 @@
-# Reproduce the two fixed historical-LBM same-input cases
+# Historical LBM comparison: dry-only protocol
 
 This is **an experiment template**, not a downloadable historical dataset, a legacy-model implementation, or a guarantee that OpenLBM and older LBM equations are identical. The separate old Fortran program and datasets are not provided or relicensed by OpenLBM's MIT license. Obtain the inputs, historical daily response files, SYSIN and checksum ledger lawfully, review the actual physical setup, and keep filled manifests/field outputs private unless their rights permit sharing. Do not paste credentials into a manifest.
 
-The template preserves the reviewed scientific computations, uses the actual archived Gaussian/sigma coordinates without interpolation, and restricts the input contract to these heating-only protocols:
+The template preserves the reviewed dry scientific computations, uses the actual Gaussian/sigma coordinates without interpolation, and restricts the input contract to these proposed dry heating-only protocols:
 
 | Case | Truncation/layers | Latitude × longitude | Nominal dt | Days | Historical diffusion e-folding |
 |---|---|---|---:|---:|---:|
@@ -11,14 +11,35 @@ The template preserves the reviewed scientific computations, uses the actual arc
 
 The prescribed physical constants, explicit damping profiles, extra altitude-dependent historical momentum Rayleigh term, horizontal diffusion normalization, raw basic state, two clock choices and old GT3 header/time conventions are fixed in the code and templates. Consult the companion **legacy comparison methods** for the detailed formulas and unmatched historical AS/leapfrog–Asselin versus modern SB/IMEX discretizations. T42 is synthetic heating, **not** a reproduction of the Fu published experiment. Neither case by itself demonstrates convergence to steady state or verifies all linearizations.
 
-## Verified reference methods and results
+## Dry-only reference status
 
-- [Full experiment methods](legacy_comparison_method.md): scientific setup, constants, damping, historical clock, metrics and limitations.
-- [Reference archive checksum ledger](archive_provenance.json): checksum identities only, not the underlying archive. Supply this file as `--expected-ledger` for an exact historical-byte replay; a different modern source/native build is a separate executed experiment.
-- [Accepted T21 and T42 primary comparison](public-method-ee528ad-certified-results.md), [separate T21 three-sensitivity supplement](T21-sensitivity-appendix-ee528ad.md), and [actual-main acceptance record](actual-main-acceptance-ee528ad.json). The sensitivity results are not replacements for the primary cases.
-- [Scrubbed source/run provenance](certified-ee528ad-scrubbed-provenance.json): actual SHA-256 identities, numerical configuration, and real runtime bounds, with no machine-local paths or original data.
+The earlier heating-only historical runs had nonzero basic-state water vapour.
+They are **excluded from all dry-only comparisons**; the old checksum ledger
+and recorded CI/source acceptance are immutable historical provenance, not an
+approved contemporary reference. No replacement dry-reference result is
+claimed yet. The current registration schema refuses old manifests, old
+exact-reference ledgers, and missing or nonzero zero-water evidence.
 
-These recorded runs executed exact `ee528ad11335eaf19b0da456279433db85acbee1` and were independently accepted after the same-source main CI/Lint passed. They describe transient comparison accuracy, not identical model discretizations, steady-state equivalence, a full legacy data distribution, or a package-release claim.
+A new dry historical run must use the same reviewed dry basic U/V/T/Ps, full
+and half sigma grid and heating-only forcing, with zero basic and initial water
+and no water forcing. Preserve the original run configuration and executable
+identity; add only the prescribed private Q verification history declaration.
+Archive complete current/previous terminal restart fields and the actual daily
+Q diagnostic to verify exact zero; do not publish these internal check arrays.
+The receipt must bind the actual executed files, old executable/build audit,
+old output and sampling, and actual job identifier. Registration independently
+checks raw GT3 basic state, heat-only classic forcing records, Q history and
+terminal restart, exact NPZ matches, and source/artifact receipt linkage. A
+self-declaration or absent Q array is not evidence. This check establishes
+consistency of supplied evidence, not authenticity of an arbitrary third-party
+run. No wet atmospheric capability is added to OpenLBM.
+
+Use the [dry-only method](legacy_comparison_method.md) and the current
+schema-2 templates. The prior [primary report notice](public-method-ee528ad-certified-results.md)
+and [sensitivity notice](T21-sensitivity-appendix-ee528ad.md) record why the
+historical reference is no longer accepted. A new exact-reference ledger must
+use schema `legacy-lbm-dry-reference-provenance-2` and bind all dry-evidence
+file SHA-256 values under each case's `sha256.dry_reference_evidence`.
 
 ## 1. Provide legitimate archives and review their schema
 
@@ -27,7 +48,7 @@ Prepare a read-only or otherwise protected copy of your allowed files under one 
 - A verified-input NPZ (non-pickle NumPy arrays, SI units below).
 - The historical native raw, big-endian Gtool/GT3 `u`, `v`, `t`, `p` output records in one directory, with exact historical grid and time labels. The driver checks 1,024-byte ASCII header records, Fortran record boundaries, variable/unit, actual dimensions, daily clock, finite fields and missing sentinels. Raw output `p` is a perturbation in mb, converted to Pa; never use absolute surface pressure or mean-sea-level pressure as that response.
 - The original historical SYSIN/configuration provenance file (hash-locked; review its actual parameters independently).
-- The archived historical reference NPZ. T42 requires exact raw-vs-NPZ readback of U/V/T/Ps and noon labels with the explicit mapping in its template. The T21 reference NPZ documents provenance; decoded GT3 fields are the reference used for metrics.
+- The new dry reference NPZ. Both T21 and T42 require exact raw-vs-NPZ readback of U/V/T/Ps in canonical SI (including one mb-to-Pa conversion), all native axes, durations/sample counts and noon labels, with explicit mapping. Registration and preflight both verify parity. The decoded GT3 fields remain the reference used for metrics.
 - Optional source checksum sidecars (the registration/driver check their contents against the named files). If a selected reference checksum ledger includes sidecar hashes, supply those exact sidecars as well.
 
 The actual copied input archive must conform to this schema. A basic state or forcing prepared for another truncation, level count, time period, pressure convention or physical parameter setting is **not** a replacement. An NPZ's array names do not establish real units. Reconcile units, coordinates and dimensions from legitimate original metadata before registration. Do not guess, silently transpose axes by shape, interpolate different grids, drop masks, or retrofit an unrelated archived output. `keys` maps canonical names to the actual array names in the supplied NPZ; adapt the explicit mapping and matching `input_units` only if necessary. Missing optional redundant fields are allowed only as documented below.
@@ -50,10 +71,13 @@ The actual copied input archive must conform to this schema. A basic state or fo
 
 Complete a **private copy** of `manifest_T21.template.json` or `manifest_T42.template.json`:
 
+Include `verified_inputs.keys.bs_q` (`kg kg-1`, exact zero only) and the ten `dry_reference` file entries (`basic_gt3`, `forcing_grd`, `input_manifest`, `original_sysin`, `q_history`, `terminal_restart`, `run_log`, `old_executable`, `old_build_config`, `receipt`). Each entry supplies an authorized absolute archive path and its SHA-256 (computed on registration or compared if supplied). The original SYSIN must have initial perturbations disabled, and the executed SYSIN must be byte-identical except for the appended line ` &nmhist item='Q', file='q', tintv=1, tavrg=1, tunit='DAY' &end`. The immutable receipt must identify a completed strict dry old reference, its actual Slurm job, old executable/build-config hashes (validated against authorized private copies, never executed or published), the recorded input/source audit, all four primary history hashes, exact Q-history and terminal GAQ/GBQ evidence, and exact sample counts and full actual old step log (2 unclocked bootstrap stages and all nominal advances). See [receipt contract](dry-reference-contract.md). Do not manufacture receipts from arrays or declarations; use the actual old run's evidence.
+
+
 1. Fill user-selected absolute paths for the files/directories named above; set `sha256_sidecar` null only if there is no sidecar. Never use the null placeholders as actual data.
 2. Explicitly confirm `rights_and_provenance` (lawful access, independently reviewed units and case configuration, redistribution not assumed) and describe the archive source. If variables use other NPZ key names, change the mapping but never the canonical physical units. The code checks declarations and physical array consistency, not legal rights or the authenticity of a self-declared dataset.
 3. Fill the native library path from an independently built, approved OpenLBM source checkout. Register exact native, Python binding, clean Git commit and tree hashes. Optionally fill expected SHA-256 values from your own independent checksum evidence **before** registration; a supplied expected hash is verified, never replaced. This is a source-based C ABI v2 experiment, not an arbitrary installed wheel API compatible with every OpenLBM version. Use a clean checkout with the binding and native implementation that supports the driver symbols and structure layout.
-4. Choose `--register-local` for independently prepared local archive bytes or `--expected-ledger /absolute/path/to/approved-reference-checksums.json` to replay the exact checksum-identified reference. The latter compares configuration, constants, projection, startup policy, actual raw/input/reference/SYSIN and applicable sidecar hashes against the chosen ledger, and registers its SHA-256. Exact-reference registration here concerns the historical input/reference bytes and case policy; it does not by itself certify that a different modern source/native build reproduces the earlier numerical comparison. Merely recording a new file's hash is not verifying its identity against a historical reference. `--register-local` never claims those bytes match the historical published archive. Use the same approved ledger again at preflight and execution as `--reference-ledger` when exact-reference mode is selected. The default templates deliberately contain no actual archive hashes or paths and no source acceptance assertion.
+4. Choose `--register-local` for independently prepared local archive bytes or `--expected-ledger /absolute/path/to/approved-reference-checksums.json` to replay the exact checksum-identified new dry reference. The latter compares configuration, constants, projection, startup policy, actual raw/input/reference/SYSIN and applicable sidecar hashes against the chosen ledger, and registers its SHA-256. Exact-reference registration here concerns the historical input/reference bytes and case policy; it does not by itself certify that a different modern source/native build reproduces a completed dry numerical comparison. Merely recording a new file's hash is not verifying its identity against a historical reference. `--register-local` never claims those bytes match a verified new dry reference archive. Use the same approved ledger again at preflight and execution as `--reference-ledger` when exact-reference mode is selected. The default templates deliberately contain no actual archive hashes or paths and no source acceptance assertion.
 
 ## 2. Configure the authorized execution environment
 
@@ -120,7 +144,7 @@ On WSL2 prepend `taskset -c "$USER_SELECTED_CPU"` to each actual command. On Slu
 
 `clock_matched` is the declared primary approximate startup; `zero_clock` requires a separate new result directory and is sensitivity only. The first historical daily mean omits nominal zero (35 or 71 samples), later days use 36 or 72. Reconstruct physical surface-pressure perturbation at every sample using local basic pressure times `expm1(log-pressure perturbation)` before averaging. Do not exponentiate an average. The independent metrics implementation checks exact shared axes, daily labels, durations, Gaussian weights, units and shape; reports bias, RMSE, relative L2, weighted Pearson and other diagnostics, both global and East Asia; includes all-level sigma-thickness and equal-layer aggregates, and per-level area metrics. Whole-column sigma thickness is not true atmospheric mass weighting. Undefined correlation/relative normalization remains blank. The run's finite-step success is not steady-state convergence.
 
-Record the actual source/tree, build/native/binding and runtime hashes, original registered manifest and driver hash, actual packed forcing hash, solver step count, wall time, job/allocation or actual WSL evidence, and output hashes. `run.json` is **private** because it intentionally records host/runtime path and execution context. The paired result artifacts `old_primary.npz`, `new_daily.npz`, `packed_forcing.npz` contain scientific arrays; do not upload them automatically. Keep original result metadata unchanged if a later independent CI/source acceptance record certifies it. Use separate labels and new result directories for sensitivities; same-source CI acceptance is not proof of physical equivalence. No original field arrays or private raw archive data are embedded; the accompanying reports contain aggregate metrics and checksum evidence only.
+Record the actual source/tree, build/native/binding and runtime hashes, original registered manifest and driver hash, actual packed forcing hash, solver step count, wall time, job/allocation or actual WSL evidence, and output hashes. `run.json` is **private** because it intentionally records host/runtime path and execution context. The paired result artifacts `old_primary.npz`, `new_daily.npz`, `packed_forcing.npz` contain scientific arrays; do not upload them automatically. Keep original result metadata unchanged if a later independent CI/source acceptance record certifies it. Use separate labels and new result directories for sensitivities; same-source CI acceptance is not proof of physical equivalence. No original field arrays or private raw archive data are embedded; the historical reports have been excluded and are not active comparison results.
 
 ## 4. Lightweight tests without any historical data or model execution
 
@@ -133,4 +157,4 @@ python test_public_template.py
 python test_legacy_method.py --driver-dir .
 ```
 
-Synthetic tests check identity registration (local vs exact ledger), incorrect units/axes and checksum or source mismatches, archive escape/symlink rejection, declared rights, a tiny artificial GT3 record, clock and duration behavior, per-sample nonlinear pressure before averaging, weighted metric arithmetic and invalid weights/axes. The preserved scientific implementation's AST checksums are in `scientific-source-audit.json`; the sanitized changes concern input/registration/path guards, source-lock verification, reporting, process-private outputs, and repository formatting, rather than numerical operators or the historical clock. Narrow lint exceptions retain reviewed scientific syntax and explicit test assertions; controlled `git`/`findmnt` invocations use the prepared trusted environment without shell evaluation. These tests do not validate actual research datasets, run a model, install programs, or prove a scientific result.
+Synthetic tests check identity registration (local vs exact ledger), incorrect units/axes and checksum or source mismatches, archive escape/symlink rejection, declared rights, a tiny artificial GT3 record, clock and duration behavior, per-sample nonlinear pressure before averaging, weighted metric arithmetic and invalid weights/axes. The immutable `scientific-source-audit.json` records the earlier reviewed implementation as historical provenance. The new dry input/evidence guards and status notices supersede that archive’s eligibility; the calculation functions and historical sampling clock remain unchanged. Narrow lint exceptions retain reviewed scientific syntax and explicit test assertions; controlled `git`/`findmnt` invocations use the prepared trusted environment without shell evaluation. These tests do not validate actual research datasets, run a model, install programs, or prove a scientific result.

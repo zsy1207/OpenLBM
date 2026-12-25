@@ -13,11 +13,14 @@ import re
 import subprocess
 from pathlib import Path
 
+from dry_reference import DRY_FILES
+
 INPUT_UNITS = {
     "bs_u": "m s-1",
     "bs_v": "m s-1",
     "bs_T": "K",
     "bs_ps_Pa": "Pa",
+    "bs_q": "kg kg-1 (zero audit only)",
     "forcing_vor": "s-2",
     "forcing_div": "s-2",
     "forcing_T": "K s-1",
@@ -51,6 +54,20 @@ COORDINATE_CONTRACT = {
     "forcing": "heating_only",
 }
 RAW_UNITS = {"u": "m/s", "v": "m/s", "t": "K", "p": "mb"}
+DRY_PRIMARY_KEYS = {
+    "u",
+    "v",
+    "T",
+    "ps_Pa",
+    "sigma",
+    "sigma_half",
+    "lat_north_to_south",
+    "lon",
+    "gaussian_weights",
+    "day_sample_count",
+    "day_duration_seconds",
+    "time_midpoint_seconds",
+}
 DATA_SECTIONS = {
     "verified_inputs": ("path", "sha256_sidecar"),
     "old_reference": ("path",),
@@ -100,6 +117,7 @@ def validate_declarations(manifest):
         "bs_v",
         "bs_T",
         "bs_ps_Pa",
+        "bs_q",
         "forcing_vor",
         "forcing_div",
         "forcing_T",
@@ -122,18 +140,17 @@ def validate_declarations(manifest):
     )
     old = manifest.get("old_reference", {})
     require(
-        old.get("compare_raw") is (case == "T42"),
-        "historical raw/reference parity policy differs from reviewed case",
+        old.get("compare_raw") is True,
+        "canonical dry primary NPZ must independently match raw GT3 for both cases",
     )
-    if case == "T42":
-        mapping = old.get("keys")
-        require(
-            isinstance(mapping, dict)
-            and set(mapping) == {"u", "v", "T", "ps_Pa", "time_midpoint_seconds"}
-            and all(isinstance(v, str) and v for v in mapping.values())
-            and len(set(mapping.values())) == len(mapping),
-            "explicit T42 raw/reference field and time mapping required",
-        )
+    mapping = old.get("keys")
+    require(
+        isinstance(mapping, dict)
+        and set(mapping) == DRY_PRIMARY_KEYS
+        and all(isinstance(v, str) and v for v in mapping.values())
+        and len(set(mapping.values())) == len(mapping),
+        "explicit canonical SI raw/reference field, axes and time mapping required",
+    )
     require(
         manifest.get("input_units") == {key: INPUT_UNITS[key] for key in keys},
         "input unit declarations must match the exact canonical array contract",
@@ -192,6 +209,20 @@ def archive_paths(manifest, archive_root, *, mode):
         p = under_archive(raw_dir / name, root, "old raw " + name)
         require(p.is_file(), f"missing raw field {name}")
         found[f"old_output.raw.{name}"] = p
+    dry = manifest.get("dry_reference")
+    require(
+        isinstance(dry, dict) and set(dry) == set(DRY_FILES),
+        "actual dry reference evidence required",
+    )
+    for name in DRY_FILES:
+        entry = dry[name]
+        require(
+            isinstance(entry, dict) and set(entry) == {"path", "sha256"},
+            "invalid dry reference file entry",
+        )
+        p = under_archive(entry.get("path"), root, "dry reference " + name)
+        require(p.is_file(), "missing required dry reference file")
+        found["dry_reference." + name] = p
     evidence = manifest.get("old_wind_mean_evidence")
     if evidence is not None:
         p = under_archive(evidence.get("path"), root, "old wind mean evidence")
@@ -220,7 +251,7 @@ def output_location(output, archive_root, *, mode):
 def verify_registration(manifest, root, execution_mode):
     r = manifest.get("registration")
     require(
-        isinstance(r, dict) and r.get("schema") == "public-legacy-manifest-registration-1",
+        isinstance(r, dict) and r.get("schema") == "public-legacy-manifest-registration-2",
         "run register_manifest.py on the authorized archive first",
     )
     require(r.get("mode") in ("registered_local", "exact_reference"), "invalid registration mode")

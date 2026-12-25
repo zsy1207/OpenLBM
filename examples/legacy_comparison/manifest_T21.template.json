@@ -32,6 +32,48 @@
     "vertical_order": "surface_to_top"
   },
   "damping_profile_source": "reviewed legacy SYSIN + NMHDIF source formula; validate archive totals if present",
+  "dry_reference": {
+    "basic_gt3": {
+      "path": null,
+      "sha256": null
+    },
+    "forcing_grd": {
+      "path": null,
+      "sha256": null
+    },
+    "input_manifest": {
+      "path": null,
+      "sha256": null
+    },
+    "old_build_config": {
+      "path": null,
+      "sha256": null
+    },
+    "old_executable": {
+      "path": null,
+      "sha256": null
+    },
+    "original_sysin": {
+      "path": null,
+      "sha256": null
+    },
+    "q_history": {
+      "path": null,
+      "sha256": null
+    },
+    "receipt": {
+      "path": null,
+      "sha256": null
+    },
+    "run_log": {
+      "path": null,
+      "sha256": null
+    },
+    "terminal_restart": {
+      "path": null,
+      "sha256": null
+    }
+  },
   "historical_raw_units": {
     "p": "mb",
     "t": "K",
@@ -41,6 +83,7 @@
   "input_units": {
     "bs_T": "K",
     "bs_ps_Pa": "Pa",
+    "bs_q": "kg kg-1 (zero audit only)",
     "bs_u": "m s-1",
     "bs_v": "m s-1",
     "cp": "J kg-1 K-1",
@@ -86,7 +129,7 @@
     },
     "sha256": null
   },
-  "notes": "Fill authorized local absolute paths, actual NPZ key names and reviewed provenance; hashes are registered locally. Null values are unfilled, not data. Exact archived-reference reproduction requires matching a known published checksum ledger, not just similar parameters. Keep filled manifests private.",
+  "notes": "Dry-only actual reference required. Fill authorized local data and receipt paths with exact zero-water proof; older non-dry archive ledgers and missing Q evidence are not accepted. Keep filled manifests private.",
   "old_output": {
     "directory": null,
     "raw_sha256": {
@@ -99,7 +142,21 @@
     "sidecar_sha256": null
   },
   "old_reference": {
-    "compare_raw": false,
+    "compare_raw": true,
+    "keys": {
+      "T": "T",
+      "day_duration_seconds": "day_duration_seconds",
+      "day_sample_count": "day_sample_count",
+      "gaussian_weights": "gaussian_weights",
+      "lat_north_to_south": "lat_north_to_south",
+      "lon": "lon",
+      "ps_Pa": "ps_Pa",
+      "sigma": "sigma",
+      "sigma_half": "sigma_half",
+      "time_midpoint_seconds": "time_midpoint_seconds",
+      "u": "u",
+      "v": "v"
+    },
     "path": null,
     "sha256": null
   },
@@ -120,7 +177,7 @@
     "redistribution_not_assumed": true,
     "unit_schema_reviewed": false
   },
-  "schema_version": 1,
+  "schema_version": 2,
   "startup_modes": [
     "clock_matched",
     "zero_clock"
@@ -129,6 +186,7 @@
     "keys": {
       "bs_T": "bs_T",
       "bs_ps_Pa": "bs_ps_Pa",
+      "bs_q": "bs_q",
       "bs_u": "bs_u",
       "bs_v": "bs_v",
       "cp": "cp",

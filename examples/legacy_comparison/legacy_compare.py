@@ -29,6 +29,7 @@ from pathlib import Path
 
 import manifest_contract as public_contract
 import numpy as np
+from dry_reference import verify_dry_reference
 
 CASE = {
     "T21": dict(
@@ -297,7 +298,10 @@ def sidecar_entries(path, want):
 
 
 def case_manifest(m):
-    require(m.get("schema_version") == 1, "unknown manifest schema")
+    require(
+        m.get("schema_version") == 2,
+        "require a new dry-only manifest; historical non-dry ledgers are excluded",
+    )
     key = m.get("case")
     require(key in CASE, "unknown fixed legacy case")
     c = CASE[key]
@@ -364,6 +368,7 @@ def ensure_inputs_locked(m):
     # Binding/source provenance checks remain independent of the Slurm wrapper.
     sha_value(native["git_sha"], "final git commit", 40)
     sha_value(native["python_core_sha256"], "Python core")
+    proof.update(verify_dry_reference(m, case_manifest(m), proof, gt3_stream))
     return proof
 
 
@@ -577,22 +582,21 @@ def old_primary(m, c, d):
         {k: d[k] for k in ("sigma", "sigma_half", "lat_north_to_south", "lon", "gaussian_weights")}
     )
     out.update(day_sample_count=count, day_duration_seconds=duration, time_midpoint_seconds=mid)
-    # T42 raw archives independently match pinned reference NPZ. T21's
-    # independently archived reference is provenance only; never guess its aliases.
+    # Both new dry references must exactly match independent raw GT3 readback,
+    # including SI pressure (native mb converted once), axes and clock.
     ref = m["old_reference"]
-    if ref.get("compare_raw"):
-        mapping = ref.get("keys")
-        require(
-            isinstance(mapping, dict)
-            and set(("u", "v", "T", "ps_Pa", "time_midpoint_seconds")) <= mapping.keys(),
-            "explicit reference schema required",
-        )
-        with np.load(ref["path"], allow_pickle=False) as f:
-            for k, src in mapping.items():
-                require(
-                    k in out and src in f.files and np.array_equal(out[k], f[src]),
-                    f"pinned raw/NPZ disagreement {k}",
-                )
+    require(ref.get("compare_raw") is True, "dry raw/reference parity is mandatory")
+    mapping = ref.get("keys")
+    require(
+        isinstance(mapping, dict) and set(mapping) == public_contract.DRY_PRIMARY_KEYS,
+        "explicit complete dry primary reference schema required",
+    )
+    with np.load(ref["path"], allow_pickle=False) as f:
+        for k, src in mapping.items():
+            require(
+                k in out and src in f.files and np.array_equal(out[k], f[src]),
+                f"pinned raw/NPZ disagreement {k}",
+            )
     return out
 
 
@@ -1057,6 +1061,7 @@ def main():
         json.dumps(
             {
                 "status": "input_preflight_passed",
+                "strict_dry_reference_verified": True,
                 "case": m["case"],
                 "registration_mode": registration["mode"],
                 "reference_ledger_sha256": registration["reference_ledger_sha256"],
@@ -1076,6 +1081,8 @@ def main():
     start = time.perf_counter()
     locked_manifest_sha = digest(args.manifest)
     driver_sha = digest(Path(__file__))
+    dry_validator = Path(__file__).with_name("dry_reference.py")
+    dry_validator_sha = digest(dry_validator)
     native = Native(m, c, d)
     actual_tree = subprocess.check_output(  # noqa: S603
         ["git", "-C", str(native.repo), "rev-parse", "HEAD^{tree}"],
@@ -1103,8 +1110,10 @@ def main():
         native.close()
     require(ensure_inputs_locked(m) == proof, "input or native bytes changed during calculation")
     require(
-        digest(args.manifest) == locked_manifest_sha and digest(Path(__file__)) == driver_sha,
-        "manifest or driver changed",
+        digest(args.manifest) == locked_manifest_sha
+        and digest(Path(__file__)) == driver_sha
+        and digest(dry_validator) == dry_validator_sha,
+        "manifest, driver or dry evidence validator changed",
     )
     require(
         digest(native.repo / "python/openlbm/core.py") == m["native"]["python_core_sha256"]
@@ -1128,6 +1137,7 @@ def main():
     np.savez_compressed(args.output / "new_daily.npz", **new)
     report = {
         "status": "completed",
+        "strict_dry_reference_verified": True,
         "case": m["case"],
         "startup": args.startup,
         "configuration": m["configuration"],
@@ -1140,6 +1150,7 @@ def main():
             "python_core_sha256": m["native"]["python_core_sha256"],
             "locked_manifest_sha256": locked_manifest_sha,
             "driver_sha256": driver_sha,
+            "dry_reference_validator_sha256": dry_validator_sha,
             "python": sys.version,
             "numpy": np.__version__,
             "hostname": socket.gethostname(),
@@ -1175,7 +1186,7 @@ def main():
         "elapsed_sec": time.perf_counter() - start,
         "clock_note": "clock_matched uses one extra whole dt before nominal zero; not exact old leapfrog/Asselin startup",  # noqa: E501
         "pressure_note": "physical perturbation Pbar*expm1(pi) each sample then mean; linear Pbar*pi supplemental",  # noqa: E501
-        "physical_scope": "same input response, SB/IMEX versus old AS/leapfrog+Asselin, not identical equations/time filter",  # noqa: E501
+        "physical_scope": "strict dry same input response, SB/IMEX versus old AS/historical two-level recurrence, not identical equations/time filter",  # noqa: E501
     }
     (args.output / "run.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
