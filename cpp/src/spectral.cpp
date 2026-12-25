@@ -557,6 +557,15 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
     kernels::baseline::s2g_batch_impl(ctx, spec_in, grid_out, nlev, grid_stride, sv);
 }
 
+template <typename Fn> void SpectralTransform::with_scratch(Fn&& fn) const {
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
+        fn(*bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1);
+    fn(lease.for_current_thread());
+}
+
 void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, double* const* grid_out,
                                              int nfields, int nlev, std::size_t grid_stride,
                                              ThreadScratch& sc) const noexcept {
@@ -668,22 +677,12 @@ void SpectralTransform::zonal_projection_matrix_impl(int m, const double* g_lat,
 
 void SpectralTransform::g2s_2d(const double* OPENLBM_RESTRICT grid_in,
                                double* OPENLBM_RESTRICT spec_out) const {
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        g2s_2d_impl(grid_in, spec_out, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    g2s_2d_impl(grid_in, spec_out, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept { g2s_2d_impl(grid_in, spec_out, sc); });
 }
 
 void SpectralTransform::s2g_2d(const double* OPENLBM_RESTRICT spec_in,
                                double* OPENLBM_RESTRICT grid_out) const {
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        s2g_2d_impl(spec_in, grid_out, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    s2g_2d_impl(spec_in, grid_out, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept { s2g_2d_impl(spec_in, grid_out, sc); });
 }
 
 void SpectralTransform::g2s_batch(const double* grid_in, double* spec_out, int nlev,
@@ -693,12 +692,9 @@ void SpectralTransform::g2s_batch(const double* grid_in, double* spec_out, int n
         g2s_2d(grid_in, spec_out);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        g2s_batch_impl(grid_in, spec_out, nlev, grid_stride, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    g2s_batch_impl(grid_in, spec_out, nlev, grid_stride, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept {
+        g2s_batch_impl(grid_in, spec_out, nlev, grid_stride, sc);
+    });
 }
 
 void SpectralTransform::g2s_batch_multi(const double* const* grid_in, double* const* spec_out,
@@ -711,12 +707,9 @@ void SpectralTransform::g2s_batch_multi(const double* const* grid_in, double* co
         g2s_2d(grid_in[0], spec_out[0]);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        g2s_batch_multi_impl(grid_in, spec_out, nfields, nlev, grid_stride, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    g2s_batch_multi_impl(grid_in, spec_out, nfields, nlev, grid_stride, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept {
+        g2s_batch_multi_impl(grid_in, spec_out, nfields, nlev, grid_stride, sc);
+    });
 }
 
 void SpectralTransform::s2g_batch(const double* spec_in, double* grid_out, int nlev,
@@ -726,12 +719,9 @@ void SpectralTransform::s2g_batch(const double* spec_in, double* grid_out, int n
         s2g_2d(spec_in, grid_out);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        s2g_batch_impl(spec_in, grid_out, nlev, grid_stride, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    s2g_batch_impl(spec_in, grid_out, nlev, grid_stride, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept {
+        s2g_batch_impl(spec_in, grid_out, nlev, grid_stride, sc);
+    });
 }
 
 void SpectralTransform::s2g_batch_multi(const double* const* spec_in, double* const* grid_out,
@@ -744,12 +734,9 @@ void SpectralTransform::s2g_batch_multi(const double* const* spec_in, double* co
         s2g_2d(spec_in[0], grid_out[0]);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        s2g_batch_multi_impl(spec_in, grid_out, nfields, nlev, grid_stride, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    s2g_batch_multi_impl(spec_in, grid_out, nfields, nlev, grid_stride, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept {
+        s2g_batch_multi_impl(spec_in, grid_out, nfields, nlev, grid_stride, sc);
+    });
 }
 
 void SpectralTransform::g2s_3d(const double* grid_in, double* spec_out) const {
@@ -778,24 +765,16 @@ void SpectralTransform::grad_2d(const double* OPENLBM_RESTRICT f_spec,
                                 double* OPENLBM_RESTRICT df_dx,
                                 double* OPENLBM_RESTRICT df_dy) const {
     if (!df_dx && !df_dy) return;
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        grad_2d_impl(f_spec, df_dx, df_dy, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    grad_2d_impl(f_spec, df_dx, df_dy, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept { grad_2d_impl(f_spec, df_dx, df_dy, sc); });
 }
 
 void SpectralTransform::vordiv_to_uv_2d(const double* OPENLBM_RESTRICT vor_spec,
                                         const double* OPENLBM_RESTRICT div_spec,
                                         double* OPENLBM_RESTRICT u_grid,
                                         double* OPENLBM_RESTRICT v_grid) const {
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        vordiv_to_uv_2d_impl(vor_spec, div_spec, u_grid, v_grid, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    vordiv_to_uv_2d_impl(vor_spec, div_spec, u_grid, v_grid, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept {
+        vordiv_to_uv_2d_impl(vor_spec, div_spec, u_grid, v_grid, sc);
+    });
 }
 
 void SpectralTransform::vordiv_to_uv_batch(const double* vor_spec, const double* div_spec,
@@ -806,13 +785,9 @@ void SpectralTransform::vordiv_to_uv_batch(const double* vor_spec, const double*
         vordiv_to_uv_2d(vor_spec, div_spec, u_grid, v_grid);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        vordiv_to_uv_batch_impl(vor_spec, div_spec, u_grid, v_grid, nlev, grid_stride, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    vordiv_to_uv_batch_impl(vor_spec, div_spec, u_grid, v_grid, nlev, grid_stride,
-                            lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept {
+        vordiv_to_uv_batch_impl(vor_spec, div_spec, u_grid, v_grid, nlev, grid_stride, sc);
+    });
 }
 
 void SpectralTransform::vordiv_to_uv_3d(const double* vor_spec, const double* div_spec,
@@ -835,12 +810,9 @@ void SpectralTransform::curl_div_2d(const double* OPENLBM_RESTRICT A_grid,
                                     double* OPENLBM_RESTRICT curl_spec,
                                     double* OPENLBM_RESTRICT div_spec) const {
     if (!curl_spec && !div_spec) return;
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept {
+        curl_div_2d_impl(A_grid, B_grid, curl_spec, div_spec, sc);
+    });
 }
 
 void SpectralTransform::curl_div_batch(const double* A_grid, const double* B_grid,
@@ -854,13 +826,9 @@ void SpectralTransform::curl_div_batch(const double* A_grid, const double* B_gri
         curl_div_2d(A_grid, B_grid, curl_spec, div_spec);
         return;
     }
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        curl_div_batch_impl(A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    curl_div_batch_impl(A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride,
-                        lease.for_current_thread());
+    with_scratch([&](ThreadScratch& sc) noexcept {
+        curl_div_batch_impl(A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride, sc);
+    });
 }
 
 void SpectralTransform::uv_to_vordiv_3d(const double* u_grid, const double* v_grid,
@@ -880,12 +848,8 @@ void SpectralTransform::uv_to_vordiv_3d(const double* u_grid, const double* v_gr
 }
 
 void SpectralTransform::zonal_projection_matrix(int m, const double* g_lat, double* M_out) const {
-    if (ThreadScratch* bound = get_bound_scratch(this)) {
-        zonal_projection_matrix_impl(m, g_lat, M_out, *bound);
-        return;
-    }
-    TeamScratchLease lease(*this, 1);
-    zonal_projection_matrix_impl(m, g_lat, M_out, lease.for_current_thread());
+    with_scratch(
+        [&](ThreadScratch& sc) noexcept { zonal_projection_matrix_impl(m, g_lat, M_out, sc); });
 }
 
 std::size_t SpectralTransform::memory_bytes() const noexcept {
