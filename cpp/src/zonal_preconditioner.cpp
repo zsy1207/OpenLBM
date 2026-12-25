@@ -55,9 +55,9 @@ void ZonalPreconditioner::UninitFloatBuffer::allocate(std::size_t n) {
     if (n > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
         throw std::bad_alloc();
     }
-    const std::size_t bytes = n * sizeof(float);
     float* next = nullptr;
 #if defined(__unix__) || defined(__APPLE__)
+    const std::size_t bytes = n * sizeof(float);
     if (bytes >= kMmapThresholdBytes) {
         void* p =
             ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
