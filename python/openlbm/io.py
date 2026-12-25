@@ -277,6 +277,8 @@ _STANDARD_NAME_TO_FIELD: dict[str, str] = {
     for name, meta in FIELD_META.items()
     if "standard_name" in meta
 }
+# Current CF name; ``atmosphere_relative_vorticity`` is its alias.
+_STANDARD_NAME_TO_FIELD["atmosphere_upward_relative_vorticity"] = "vor"
 
 # Compatible CF-1.8 standard_name and SI unit specifications per canonical role.
 # When a variable carries CF ``standard_name`` and/or ``units`` attributes,
@@ -463,6 +465,225 @@ def _normalize_unit(raw: str) -> str:
     return s.lower()
 
 
+# Units understood by ``_parse_unit``: name -> (SI base unit, exponent of seconds, factor).
+_UNIT_BASES: dict[str, tuple[str, int, float]] = {
+    **dict.fromkeys(
+        (
+            "k",
+            "kelvin",
+            "kelvins",
+            "degk",
+            "deg_k",
+            "degreek",
+            "degree_k",
+            "degree_kelvin",
+            "degreesk",
+            "degrees_k",
+            "degrees_kelvin",
+            "\N{DEGREE SIGN}k",
+        ),
+        ("K", 0, 1.0),
+    ),
+    **dict.fromkeys(("pa", "pascal", "pascals"), ("Pa", 0, 1.0)),
+    **dict.fromkeys(
+        ("hpa", "hectopascal", "hectopascals", "mb", "mbar", "millibar", "millibars"),
+        ("Pa", 0, 100.0),
+    ),
+    **dict.fromkeys(("kpa", "kilopascal", "kilopascals"), ("Pa", 0, 1000.0)),
+    **dict.fromkeys(("m", "meter", "meters", "metre", "metres"), ("m", 0, 1.0)),
+    **dict.fromkeys(("km", "kilometer", "kilometers", "kilometre", "kilometres"), ("m", 0, 1000.0)),
+    **dict.fromkeys(("s", "sec", "secs", "second", "seconds"), ("", 1, 1.0)),
+    **dict.fromkeys(("min", "mins", "minute", "minutes"), ("", 1, 60.0)),
+    **dict.fromkeys(("h", "hr", "hrs", "hour", "hours"), ("", 1, 3600.0)),
+    **dict.fromkeys(("d", "day", "days"), ("", 1, 86400.0)),
+    **dict.fromkeys(("hz", "hertz"), ("", -1, 1.0)),
+    **dict.fromkeys(("rad", "radian", "radians"), ("", 0, 1.0)),
+    **dict.fromkeys(("kt", "kts", "knot", "knots"), ("m", -1, 1852.0 / 3600.0)),
+}
+_CELSIUS_UNITS = frozenset(
+    {
+        "degc",
+        "deg_c",
+        "celsius",
+        "degreec",
+        "degreesc",
+        "degree_c",
+        "degrees_c",
+        "degree_celsius",
+        "degrees_celsius",
+        "\N{DEGREE SIGN}c",
+    }
+)
+_PASCAL_PRODUCTS = frozenset(
+    {"n m-2", "n/m2", "newton m-2", "newtons m-2", "kg m-1 s-2", "kg/m/s2"}
+)
+_DIMENSIONLESS_UNITS = frozenset(
+    {"-", "~", "none", "dimensionless", "unitless", "numeric", "ln(pa)", "log(pa)"}
+)
+_SUPERSCRIPTS = str.maketrans(
+    "\N{SUPERSCRIPT MINUS}\N{SUPERSCRIPT ONE}\N{SUPERSCRIPT TWO}", "-12"
+)
+_UNIT_NUMBER = r"[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?"
+_UNIT_TOKEN = re.compile(
+    rf"(?:(?P<number>{_UNIT_NUMBER})|(?P<name>[a-z_\N{{DEGREE SIGN}}]+))"
+    r"(?:\^?(?P<exponent>[+-]?[0-9]+))?"
+)
+
+
+def _parse_unit(raw: str) -> tuple[str, float, float] | None:
+    """Return ``(si_unit, factor, offset)`` with ``SI = factor * value + offset``.
+
+    Covers temperature, pressure, wind speed, inverse time and their tendencies.
+    Returns ``None`` for any other unit, and for scaled Celsius temperatures such as
+    ``0.1 degC``, whose zero point is ambiguous.
+    """
+    text = raw.strip().lower().replace("**", "^").replace("\N{MIDDLE DOT}", ".")
+    text = re.sub(r"\s*\^\s*", "^", text.translate(_SUPERSCRIPTS))
+    text = re.sub(r"\^[{(]([+-]?\d+)[)}]", r"^\1", text)
+    text = re.sub(r"^\(([^()]*)\)$", r"\1", text)
+    text = re.sub(r"\s*\bper\b\s*", "/", text)
+    text = re.sub(r"\bdeg(ree|rees)?\s+(c|celsius)\b", "degc", text)
+    text = re.sub(r"\bdeg(ree|rees)?\s+(k|kelvin)\b", "k", text)
+    if text in _CELSIUS_UNITS:
+        return "K", 1.0, 273.15
+    if text.replace("^", "") in _PASCAL_PRODUCTS:
+        return "Pa", 1.0, 0.0
+    if text in _DIMENSIONLESS_UNITS:
+        return "1", 1.0, 0.0
+    if text.startswith("/"):
+        text = "1" + text
+
+    factor = 1.0
+    seconds = 0
+    bases: list[str] = []
+    has_celsius = False
+    # Factors are separated by blanks, dots or "*"; "/" divides by the next factor only.
+    sign = 1
+    pos = 0
+    while pos < len(text):
+        match = _UNIT_TOKEN.match(text, pos)
+        if match is None:
+            return None
+        exponent = sign * int(match["exponent"] or 1)
+        if abs(exponent) > 9:
+            return None
+        if match["number"] is not None:
+            number = float(match["number"])
+            if number <= 0.0:
+                return None
+            factor *= number**exponent
+        else:
+            name = match["name"]
+            # A temperature tendency per degree Celsius equals one per kelvin.
+            is_celsius = name in _CELSIUS_UNITS
+            has_celsius |= is_celsius
+            base = ("K", 0, 1.0) if is_celsius else _UNIT_BASES.get(name)
+            if base is None:
+                return None
+            if base[0]:
+                if exponent != 1:
+                    return None
+                bases.append(base[0])
+            seconds += exponent * base[1]
+            factor *= base[2] ** exponent
+        pos = match.end()
+        if pos == len(text):
+            break
+        separator = re.compile(r"\s*[/*.]\s*|\s+").match(text, pos)
+        if separator is None or separator.end() == len(text):
+            return None
+        sign = -1 if "/" in separator[0] else 1
+        pos = separator.end()
+
+    if has_celsius and seconds == 0:
+        return None
+    if len(bases) > 1 or not np.isfinite(factor) or factor <= 0.0:
+        return None
+    parts = [*bases, *([] if seconds == 0 else ["s" if seconds == 1 else f"s{seconds}"])]
+    return " ".join(parts) or "1", factor, 0.0
+
+
+def _is_si_unit(raw: str, si_unit: str) -> bool:
+    """Return True if ``raw`` is another spelling of ``si_unit``."""
+    return _parse_unit(raw) == (si_unit, 1.0, 0.0)
+
+
+def _known_role(name: str, attrs: Mapping[str, Any]) -> str | None:
+    """Return the dry-LBM quantity a variable holds, from its standard_name or its name."""
+    raw_std = _decode_str_attr(attrs.get("standard_name"))
+    if raw_std is not None:
+        std_key = raw_std.lower()
+        role = _STANDARD_NAME_TO_FIELD.get(std_key)
+        if role is not None:
+            return role
+        return next((r for r in _ROLE_CF_SPECS if _matches_role_standard_name(r, std_key)), None)
+    if name in FIELD_META:
+        return name
+    key = name.lower()
+    for table in (BASIC_STATE_ALIASES, FORCING_ALIASES):
+        for role, aliases in table.items():
+            if key in (alias.lower() for alias in aliases):
+                return role
+    return None
+
+
+def _is_difference(attrs: Mapping[str, Any]) -> bool:
+    """Return True if CF metadata marks a temperature difference or spread."""
+    units_metadata = (_decode_str_attr(attrs.get("units_metadata")) or "").lower()
+    cell_methods = (_decode_str_attr(attrs.get("cell_methods")) or "").lower()
+    # CF writes "dimension: method (comment)".
+    cell_methods = re.sub(r"\([^)]*\)", "", cell_methods)
+    return "difference" in units_metadata or bool(
+        re.search(r":\s*(standard_deviation|range)\b", cell_methods)
+    )
+
+
+def _contradicts_field(name: str, attrs: Mapping[str, Any]) -> bool:
+    """Return True if ``standard_name`` names another quantity than field ``name``."""
+    raw_std = _decode_str_attr(attrs.get("standard_name"))
+    if raw_std is None or name not in FIELD_META:
+        return False
+    std_key = raw_std.lower()
+    if name in _ROLE_CF_SPECS:
+        return not _matches_role_standard_name(name, std_key)
+    return "standard_name" in FIELD_META[name] and _STANDARD_NAME_TO_FIELD.get(std_key) != name
+
+
+def convert_fields_to_si(
+    fields: Mapping[str, np.ndarray],
+    var_attrs: Mapping[str, Mapping[str, Any]] | None,
+) -> tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]:
+    """Convert basic-state, response and forcing fields to the SI units of ``FIELD_META``.
+
+    A field is converted when its name or ``standard_name`` identifies a known quantity
+    and its ``units`` can be converted (e.g. ``degC``, ``hPa``, ``K day-1``). All other
+    fields keep their values and their own ``units``. ``degC`` is taken as an absolute
+    temperature unless ``units_metadata`` or ``cell_methods`` mark a difference or spread.
+    Returns new ``(fields, var_attrs)``.
+    """
+    out_fields = dict(fields)
+    out_attrs = {name: dict(attrs) for name, attrs in (var_attrs or {}).items()}
+    for name, attrs in out_attrs.items():
+        raw_units = _decode_str_attr(attrs.get("units"))
+        role = _known_role(name, attrs) if raw_units is not None else None
+        if role is None or name not in out_fields:
+            continue
+        parsed = _parse_unit(raw_units)
+        si_unit = FIELD_META[role]["units"]
+        if role in _ROLE_CF_SPECS and _units_match_role(role, raw_units):
+            attrs["units"] = si_unit
+            continue
+        if parsed is None or parsed[0] != si_unit:
+            continue
+        _, factor, offset = parsed
+        if _is_difference(attrs):
+            offset = 0.0
+        if (factor, offset) != (1.0, 0.0):
+            out_fields[name] = np.asarray(out_fields[name], dtype=np.float64) * factor + offset
+        attrs["units"] = si_unit
+    return out_fields, out_attrs
+
+
 def _matches_role_standard_name(role: str, std_key: str) -> bool:
     spec = _ROLE_CF_SPECS.get(role)
     if spec is None:
@@ -489,6 +710,22 @@ def _grid_relative_wind_reason(std_key: str) -> str:
     )
 
 
+def _units_match_role(role: str, raw_units: str) -> bool:
+    spec = _ROLE_CF_SPECS[role]
+    return _normalize_unit(raw_units) in spec["units"] or _is_si_unit(
+        raw_units, spec["expected_units"]
+    )
+
+
+def _has_only_wrong_units(role: str, attrs: Mapping[str, Any]) -> bool:
+    """Return True if ``units`` contradict ``role`` while ``standard_name`` does not."""
+    raw_std = _decode_str_attr(attrs.get("standard_name"))
+    if raw_std is not None and not _matches_role_standard_name(role, raw_std.lower()):
+        return False
+    raw_units = _decode_str_attr(attrs.get("units"))
+    return raw_units is not None and not _units_match_role(role, raw_units)
+
+
 def _cf_metadata_incompatibility_reason(
     role: str, attrs: Mapping[str, Any] | None
 ) -> str | None:
@@ -509,7 +746,7 @@ def _cf_metadata_incompatibility_reason(
             issues.append(f"standard_name={raw_std!r}")
 
     raw_units = _decode_str_attr(attrs.get("units"))
-    if raw_units is not None and _normalize_unit(raw_units) not in spec["units"]:
+    if raw_units is not None and not _units_match_role(role, raw_units):
         issues.append(f"units={raw_units!r} (expected {spec['expected_units']!r})")
 
     if not issues:
@@ -530,7 +767,7 @@ def _has_positive_cf_metadata(role: str, attrs: Mapping[str, Any] | None) -> boo
         return True
 
     raw_units = _decode_str_attr(attrs.get("units"))
-    if raw_units is not None and _normalize_unit(raw_units) in spec["units"]:
+    if raw_units is not None and _units_match_role(role, raw_units):
         return True
 
     return False
@@ -554,6 +791,7 @@ def resolve_fields(
     allow_empty: bool = False,
     stacklevel: int = 2,
     warn_unrecognized: bool = True,
+    field_ndims: Mapping[str, int] | None = None,
 ) -> dict[str, str | None]:
     """Resolve input variable names to canonical roles using aliases and CF metadata.
 
@@ -576,11 +814,16 @@ def resolve_fields(
     ``kg kg-1`` or state ``air_temperature`` in ``K`` passed to a forcing reader)
     are rejected rather than silently coerced into the wrong physical quantity.
 
-    Raises ``ValueError`` if multiple variables match the same canonical role or
-    if zero variables match while ``allow_empty`` is ``False``. Emits a
-    ``UserWarning`` if at least one variable matches alongside unrecognized
-    extra data variables.
+    Raises ``ValueError`` if multiple variables match the same canonical role, or,
+    while ``allow_empty`` is ``False``, if zero variables match or if a role stays
+    empty because its variable has the wrong ``units``. Emits a ``UserWarning`` with
+    the reasons if variables are ignored alongside at least one match.
+    ``field_ndims`` gives the number of dimensions if ``fields`` holds no arrays.
     """
+
+    def ndim_of(name: str) -> int:
+        return field_ndims[name] if field_ndims is not None else np.ndim(fields[name])
+
     canonical_exact: dict[str, str] = {role: role for role in alias_table}
     canonical_lower: dict[str, str] = {role.lower(): role for role in alias_table}
     alias_lower: dict[str, str] = {}
@@ -599,6 +842,7 @@ def resolve_fields(
     unrecognized: list[str] = []
     rejected_metadata: dict[str, str] = {}
     grid_relative_rejected: dict[str, tuple[str, str]] = {}
+    wrong_units: dict[str, str] = {}
 
     for var_name in fields:
         attrs = var_attrs.get(var_name) if var_attrs else None
@@ -636,6 +880,12 @@ def resolve_fields(
             incompat = _cf_metadata_incompatibility_reason(role, attrs)
             if incompat is not None:
                 rejected_metadata[var_name] = incompat
+                if (
+                    (not requires_positive_metadata or raw_std is not None)
+                    and ndim_of(var_name) in (FIELD_META[role]["ndim"], 4)
+                    and _has_only_wrong_units(role, attrs)
+                ):
+                    wrong_units[var_name] = role
                 if std_key in _GRID_RELATIVE_WIND_STANDARD_NAMES:
                     target_role, _ = _GRID_RELATIVE_WIND_STANDARD_NAMES[std_key]
                     if target_role in alias_table:
@@ -664,6 +914,17 @@ def resolve_fields(
                     rejected_metadata[var_name] = reason
                     grid_relative_rejected[var_name] = (target_role, reason)
             unrecognized.append(var_name)
+
+    # Several matches: a 2D field (e.g. 2 m temperature) is not the 3D field.
+    for role, names in matches_by_role.items():
+        ndims = {v: ndim_of(v) for v in names} if len(names) > 1 else {}
+        role_ndim = FIELD_META[role]["ndim"] if role in FIELD_META else 0
+        if ndims and max(ndims.values()) == role_ndim:
+            matches_by_role[role] = [v for v in names if ndims[v] == role_ndim]
+            for v in names:
+                if ndims[v] < role_ndim:
+                    rejected_metadata[v] = f"{ndims[v]}D, but role '{role}' is {role_ndim}D"
+                    unrecognized.append(v)
 
     found_vars = list(fields.keys())
     found_display = repr(found_vars) if found_vars else "<none>"
@@ -701,6 +962,15 @@ def resolve_fields(
             f"{accepted_text}"
         )
 
+    hint = ""
+    if any(
+        (_parse_unit(str(var_attrs[v]["units"])) or ("",))[0]
+        == _ROLE_CF_SPECS[r]["expected_units"]
+        for v, r in wrong_units.items()
+    ):
+        hint = " ('openlbm convert' can convert common units in files on sigma levels)"
+    reasons = "".join(f" {v}: {reason}." for v, reason in rejected_metadata.items())
+
     if not matched:
         if not allow_empty:
             rejected_block = ""
@@ -712,6 +982,8 @@ def resolve_fields(
                     f"\nRejected variables due to missing or incompatible CF metadata:\n"
                     f"{rej_lines}"
                 )
+                if hint:
+                    rejected_block += f"\nConvert the values to the expected units{hint}."
             migration_block = ""
             if kind == "forcing":
                 legacy_hits = [
@@ -750,13 +1022,27 @@ def resolve_fields(
                 f"{meta_req_block}\n"
                 f"Pass allow_empty=True to allow empty {kind} inputs."
             )
+        if rejected_metadata and warn_unrecognized:
+            warnings.warn(
+                f"No {kind} variable was used.{reasons}", UserWarning, stacklevel=stacklevel
+            )
         return resolved
+
+    # A field with the wrong units must not be replaced silently by a default.
+    missing_by_units = {v: r for v, r in wrong_units.items() if resolved[r] is None}
+    if missing_by_units and not allow_empty:
+        details = "\n".join(f"  {v}: {rejected_metadata[v]}" for v in missing_by_units)
+        raise ValueError(
+            f"Unsupported units in {kind} variable(s):\n{details}\n"
+            f"Convert the values to the expected units{hint}, "
+            f"or remove the variable(s) to use the model default."
+        )
 
     if unrecognized and warn_unrecognized:
         matched_summary = ", ".join(f"{r}='{n}'" for r, n in matched.items())
         warnings.warn(
             f"Ignoring unrecognized {kind} variable(s): {unrecognized}. "
-            f"Matched {kind} role(s): {matched_summary}.",
+            f"Matched {kind} role(s): {matched_summary}.{reasons}",
             UserWarning,
             stacklevel=stacklevel,
         )
@@ -991,12 +1277,13 @@ def _resolve_coords(
     lat: np.ndarray | None,
     lon: np.ndarray | None,
 ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
-    """Return float64 ``(sigma, lat, lon)`` arrays, filling missing coords with defaults."""
-    sig_arr = (
-        np.asarray(sigma, dtype=np.float64)
-        if sigma is not None
-        else (np.linspace(0.05, 0.95, nlev) if nlev is not None else None)
-    )
+    """Return float64 ``(sigma, lat, lon)`` arrays, filling missing lat/lon with defaults."""
+    if sigma is None and nlev is not None:
+        raise ValueError(
+            "3D fields need their sigma levels: pass sigma=... in the vertical order of the "
+            "arrays (DryLBM arrays start at the surface, sigma=model.sigma)"
+        )
+    sig_arr = np.asarray(sigma, dtype=np.float64) if sigma is not None else None
     if lat is not None:
         lat_arr = np.asarray(lat, dtype=np.float64)
     elif nlat >= 2 and (nlat % 2) == 0:
@@ -1024,6 +1311,54 @@ def _unmask_float64(raw: Any) -> np.ndarray:
     """Convert an array or masked array to float64, filling masked values with NaN."""
     data = np.ma.filled(raw, np.nan) if np.ma.isMaskedArray(raw) else raw
     return np.asarray(data, dtype=np.float64)
+
+
+_OTHER_DIMENSION = "not the dimension of"
+
+
+def _derived_vertical_type(var_types: Mapping[str, str], n_fields: int) -> str | None:
+    """Return the vertical type of a whole dataset if every 3D field declares a non-sigma one."""
+    declared = {name: t for name, t in var_types.items() if _OTHER_DIMENSION not in t}
+    if not declared or len(declared) != n_fields:
+        return None
+    unique = set(declared.values())
+    return next(iter(unique)) if len(unique) == 1 else "mixed"
+
+
+def _vertical_type_of_field(
+    vdim: str | None,
+    variables: Mapping[str, Any],
+    coords: Mapping[str, Any],
+    get_attrs: Callable[[Any], Mapping[str, Any]],
+    get_values: Callable[[Any], Any],
+    get_dims: Callable[[Any], Sequence[str]],
+) -> str | None:
+    """Return the non-sigma vertical type of a 3D field from its first dimension ``vdim``.
+
+    The variable of that dimension is looked up in ``variables``, the sigma levels in ``coords``.
+    """
+    own = variables[vdim] if vdim is not None and vdim in variables else None
+    sigma_name = next((c for c in _COORD_ALIASES["sigma"] if c in coords), None)
+    sigma = coords[sigma_name] if sigma_name is not None else None
+    if own is not None:
+        vtype = _detect_cf_vertical_coord_type(get_attrs(own))
+        if vtype is not None:
+            return vtype
+    if sigma is None:
+        return None
+    sigma_dims = get_dims(sigma)
+    if vdim is not None and sigma_dims and vdim not in sigma_dims:
+        # The sigma levels of the file belong to another dimension than this field.
+        same_shape = own is not None and tuple(own.shape) == tuple(sigma.shape)
+        levels = np.asarray(get_values(own)) if same_shape else None
+        # The tolerance covers levels stored in single precision.
+        if (
+            levels is None
+            or not np.issubdtype(levels.dtype, np.number)
+            or not np.allclose(levels, np.asarray(get_values(sigma)), rtol=0.0, atol=1e-6)
+        ):
+            return f"{vdim} ({_OTHER_DIMENSION} '{sigma_name}')"
+    return _detect_cf_vertical_coord_type(get_attrs(sigma)) if own is None else None
 
 
 def _extract_coord_aliases(
@@ -1068,6 +1403,7 @@ def write_netcdf(
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
+    var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Path:
     """Write dry-LBM fields and coordinates to a NetCDF4 file.
 
@@ -1078,7 +1414,7 @@ def write_netcdf(
     fields : Mapping[str, np.ndarray]
         Dictionary of 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
     sigma : np.ndarray, optional
-        1D vertical sigma coordinates of shape ``(nlev,)``.
+        1D vertical sigma coordinates of shape ``(nlev,)``. Required for 3D fields.
     sigma_half : np.ndarray, optional
         1D vertical half-level sigma interfaces of shape ``(nlev + 1,)``.
     lat : np.ndarray, optional
@@ -1087,6 +1423,11 @@ def write_netcdf(
         1D longitude coordinates in degrees of shape ``(nlon,)``.
     attrs : Mapping[str, Any], optional
         Global attributes to attach to the NetCDF dataset.
+    var_attrs : Mapping[str, Mapping[str, Any]], optional
+        ``long_name``, ``standard_name`` and ``units`` per variable, as returned by
+        :func:`read_netcdf`. The defaults of :data:`FIELD_META` fill in what is missing,
+        except for variables whose attributes given here describe another quantity or
+        unit. Values are not converted.
     """
     if netCDF4 is None:
         raise ImportError("netCDF4 is required for NetCDF I/O")
@@ -1126,6 +1467,16 @@ def write_netcdf(
             for name, arr in fields.items():
                 a = np.asarray(arr, dtype=np.float64)
                 dims, vattrs = _field_dims_and_attrs(name, a.ndim)
+                if var_attrs is not None and name in var_attrs:
+                    given = var_attrs[name]
+                    units = _decode_str_attr(given.get("units"))
+                    if _contradicts_field(name, given) or (
+                        units is not None and not _is_si_unit(units, vattrs.get("units", ""))
+                    ):
+                        vattrs = {}
+                    for k in (*_CF_FIELD_ATTR_KEYS, "cell_methods", "units_metadata"):
+                        if given.get(k) not in (None, ""):
+                            vattrs[k] = _sanitize_nc_attr(given[k])
                 var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
                 for attr_k, attr_v in vattrs.items():
                     setattr(var, attr_k, attr_v)
@@ -1215,12 +1566,14 @@ def read_netcdf(
                     d for i, d in enumerate(var.dimensions)
                     if not (i == 0 and d == "time" and arr.ndim == 4 and arr.shape[0] == 1)
                 )
-                if len(vdims) == 3 and vdims[0] in ds.variables:
-                    cvar = ds.variables[vdims[0]]
-                    cattrs = {k: cvar.getncattr(k) for k in cvar.ncattrs()}
-                    vtype = _detect_cf_vertical_coord_type(cattrs)
-                else:
-                    vtype = sigma_coord_vtype
+                vtype = _vertical_type_of_field(
+                    vdims[0] if len(vdims) == 3 else None,
+                    ds.variables,
+                    ds.variables,
+                    lambda c: {k: c.getncattr(k) for k in c.ncattrs()},
+                    lambda c: c[:],
+                    lambda c: c.dimensions,
+                )
                 if vtype is not None:
                     var_vertical_coord_types[name] = vtype
 
@@ -1232,11 +1585,9 @@ def read_netcdf(
         vertical_coord_type_derived = False
         if not explicit_dataset_vtype:
             if three_d_var_names:
-                if len(var_vertical_coord_types) == len(three_d_var_names):
-                    unique_vtypes = set(var_vertical_coord_types.values())
-                    attrs["vertical_coord_type"] = (
-                        next(iter(unique_vtypes)) if len(unique_vtypes) == 1 else "mixed"
-                    )
+                derived = _derived_vertical_type(var_vertical_coord_types, len(three_d_var_names))
+                if derived is not None:
+                    attrs["vertical_coord_type"] = derived
                     vertical_coord_type_derived = True
             elif sigma_coord_vtype is not None:
                 attrs["vertical_coord_type"] = sigma_coord_vtype
@@ -1391,7 +1742,6 @@ def from_xarray(
             )
             break
 
-    ds_variables = getattr(ds, "variables", {})
     fields: dict[str, np.ndarray] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
     var_vertical_coord_types: dict[str, str] = {}
@@ -1408,16 +1758,14 @@ def from_xarray(
                 d for i, d in enumerate(da_dims)
                 if not (i == 0 and d == "time" and arr.ndim == 4 and arr.shape[0] == 1)
             )
-            if len(vdims) == 3 and vdims[0] in ds.coords:
-                vtype = _detect_cf_vertical_coord_type(
-                    getattr(ds.coords[vdims[0]], "attrs", {})
-                )
-            elif len(vdims) == 3 and vdims[0] in ds_variables:
-                vtype = _detect_cf_vertical_coord_type(
-                    getattr(ds_variables[vdims[0]], "attrs", {})
-                )
-            else:
-                vtype = sigma_coord_vtype
+            vtype = _vertical_type_of_field(
+                vdims[0] if len(vdims) == 3 else None,
+                getattr(ds, "variables", ds.coords),
+                ds.coords,
+                lambda c: getattr(c, "attrs", {}),
+                lambda c: c.values,
+                lambda c: getattr(c, "dims", ()),
+            )
             if vtype is not None:
                 var_vertical_coord_types[name] = vtype
 
@@ -1430,11 +1778,9 @@ def from_xarray(
     vertical_coord_type_derived = False
     if not explicit_dataset_vtype:
         if three_d_var_names:
-            if len(var_vertical_coord_types) == len(three_d_var_names):
-                unique_vtypes = set(var_vertical_coord_types.values())
-                attrs["vertical_coord_type"] = (
-                    next(iter(unique_vtypes)) if len(unique_vtypes) == 1 else "mixed"
-                )
+            derived = _derived_vertical_type(var_vertical_coord_types, len(three_d_var_names))
+            if derived is not None:
+                attrs["vertical_coord_type"] = derived
                 vertical_coord_type_derived = True
         elif sigma_coord_vtype is not None:
             attrs["vertical_coord_type"] = sigma_coord_vtype
@@ -1787,7 +2133,7 @@ def write_grib(
         Mapping of field names (e.g. ``u``, ``v``, ``T``, ``vor``, ``div``, ``ps``)
         to 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
     sigma : np.ndarray, optional
-        1D sigma levels of shape ``(nlev,)``.
+        1D sigma levels of shape ``(nlev,)``. Required for 3D fields.
     lat : np.ndarray, optional
         1D latitudes in degrees of shape ``(nlat,)``.
     lon : np.ndarray, optional
@@ -1940,8 +2286,7 @@ def read_grib(
         raise FileNotFoundError(f"GRIB file not found: {in_path}")
 
     raw_3d: dict[str, dict[tuple[str, float], np.ndarray]] = {}
-    raw_2d: dict[str, np.ndarray] = {}
-    vertical_types: set[str] = set()
+    raw_2d: dict[str, dict[tuple[str, float], np.ndarray]] = {}
     var_vertical_types: dict[str, set[str]] = {}
     lat_out: np.ndarray | None = None
     lon_out: np.ndarray | None = None
@@ -2099,44 +2444,69 @@ def read_grib(
                                 f"(scaleFactorOfFirstFixedSurface={sf}, "
                                 f"scaledValueOfFirstFixedSurface={sv})"
                             )
-                        vertical_types.add("sigma")
                         var_vertical_types.setdefault(name, set()).add("sigma")
                         raw_3d.setdefault(name, {})[("sigma", sig_val)] = vals
                     elif surf_type == 100:  # isobaric pressure level (Pa)
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        vertical_types.add("isobaric")
                         var_vertical_types.setdefault(name, set()).add("isobaric")
                         raw_3d.setdefault(name, {})[("isobaric", lvl_val)] = vals
                     elif surf_type == 105:  # hybrid level
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        vertical_types.add("hybrid")
                         var_vertical_types.setdefault(name, set()).add("hybrid")
                         raw_3d.setdefault(name, {})[("hybrid", lvl_val)] = vals
                     else:
-                        raw_2d[name] = vals
+                        lvl_val = 0.0
+                        if not (
+                            eccodes.codes_is_missing(h, "scaleFactorOfFirstFixedSurface")
+                            or eccodes.codes_is_missing(h, "scaledValueOfFirstFixedSurface")
+                        ):
+                            sf = int(eccodes.codes_get_long(h, "scaleFactorOfFirstFixedSurface"))
+                            sv = int(eccodes.codes_get_long(h, "scaledValueOfFirstFixedSurface"))
+                            if _GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR:
+                                lvl_val = float(sv) / (10.0 ** sf)
+                        kind = "surface" if surf_type == 1 else f"GRIB2 surface type {surf_type}"
+                        raw_2d.setdefault(name, {})[(kind, lvl_val)] = vals
                 else:
                     lvl_type = str(eccodes.codes_get_string(h, "typeOfLevel")).strip()
                     if lvl_type == "sigma":
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        vertical_types.add("sigma")
                         var_vertical_types.setdefault(name, set()).add("sigma")
                         raw_3d.setdefault(name, {})[("sigma", lvl_val)] = vals
                     elif lvl_type in ("isobaricInhPa", "isobaricInPa"):
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        vertical_types.add("isobaric")
                         var_vertical_types.setdefault(name, set()).add("isobaric")
                         raw_3d.setdefault(name, {})[("isobaric", lvl_val)] = vals
                     elif lvl_type == "hybrid":
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        vertical_types.add("hybrid")
                         var_vertical_types.setdefault(name, set()).add("hybrid")
                         raw_3d.setdefault(name, {})[("hybrid", lvl_val)] = vals
                     else:
-                        raw_2d[name] = vals
+                        lvl_val = float(eccodes.codes_get_double(h, "level"))
+                        raw_2d.setdefault(name, {})[(lvl_type, lvl_val)] = vals
             finally:
                 eccodes.codes_release(h)
 
-    fields: dict[str, np.ndarray] = dict(raw_2d)
+    fields: dict[str, np.ndarray] = {}
+    for name, lvl_map in raw_2d.items():
+        ground = {key: vals for key, vals in lvl_map.items() if key[0] == "surface"}
+        if ground and FIELD_META.get(name, {}).get("ndim") == 2:
+            raw_2d[name] = ground
+            if raw_3d.pop(name, None) is not None:
+                del var_vertical_types[name]
+    vertical_types: set[str] = set().union(*var_vertical_types.values())
+    has_vertical_type = bool(raw_3d)
+    other_level_names: set[str] = set()
+    for name, lvl_map in raw_2d.items():
+        if len(lvl_map) == 1:
+            fields[name] = next(iter(lvl_map.values()))
+        elif name not in raw_3d:
+            # Several levels of a type other than sigma, isobaric or hybrid.
+            raw_3d[name] = lvl_map
+            var_vertical_types[name] = {kind for kind, _ in lvl_map}
+            if has_vertical_type:
+                other_level_names.add(name)
+            else:
+                vertical_types |= var_vertical_types[name]
     sigma_out: np.ndarray | None = None
     levels_out: np.ndarray | None = None
     var_sigma: dict[str, np.ndarray] = {}
@@ -2188,13 +2558,15 @@ def read_grib(
                     sigma_level_sets.append(lvl_set)
                     if first_sigma_levels is None:
                         first_sigma_levels = [lvl for _, lvl in ordered_keys]
-                else:
+                elif name not in other_level_names:
                     non_sigma_level_sets.append(frozenset(ordered_keys))
                     if first_non_sigma_levels is None:
                         first_non_sigma_levels = [lvl for _, lvl in ordered_keys]
             else:
                 ordered_keys = list(lvl_map.keys())
                 fields[name] = np.stack([lvl_map[k] for k in ordered_keys], axis=0)
+                if name in other_level_names:
+                    continue
                 non_sigma_level_sets.append(frozenset(ordered_keys))
                 if first_non_sigma_levels is None:
                     first_non_sigma_levels = [lvl for _, lvl in ordered_keys]
@@ -2227,6 +2599,11 @@ def read_grib(
                     f"levels coordinate ({len(first_non_sigma_levels)} levels)",
                 )
                 levels_out = np.asarray(first_non_sigma_levels, dtype=np.float64)
+
+    if raw_3d and not has_vertical_type:
+        # Soil or similar levels describe only their own variables, not the file.
+        del attrs["vertical_coord_type"]
+        vertical_coord_type_derived = False
 
     var_vertical_coord_types: dict[str, str] = {}
     for name, vtypes in var_vertical_types.items():

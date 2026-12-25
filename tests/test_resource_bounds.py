@@ -797,7 +797,9 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model.nlat == 32
             assert model.nlon == 64
             assert model.truncation == 21
-    assert len(rec) == 1
+    assert len(rec) == 2
+    assert sum("unrelated_bnds" in str(w.message) for w in rec) == 1
+    assert sum("No sigma coordinate found" in str(w.message) for w in rec) == 1
     assert set(reads) == {"unrelated_bnds", "T"}
     assert len(reads) == 2
 
@@ -832,7 +834,9 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model_cf.nlat == 8
             assert model_cf.nlon == 16
             assert model_cf.truncation == 5
-    assert len(rec_cf) == 1
+    assert len(rec_cf) == 2
+    assert sum("unrelated_bnds" in str(w.message) for w in rec_cf) == 1
+    assert sum("No sigma coordinate found" in str(w.message) for w in rec_cf) == 1
     assert set(reads) == {"unrelated_bnds", "T_bad", "temp_cf"}
     assert len(reads) == 3
 

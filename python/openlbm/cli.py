@@ -13,8 +13,26 @@ from typing import Any
 import numpy as np
 
 from . import __version__
-from .io import is_grib_path, read_grib, read_netcdf, write_grib, write_netcdf
-from .model import DryLBM, _INT32_MAX, _midpoint_sigma_half_tb
+from .io import (
+    FIELD_META,
+    _contradicts_field,
+    _decode_str_attr,
+    _is_si_unit,
+    _known_role,
+    convert_fields_to_si,
+    is_grib_path,
+    read_grib,
+    read_netcdf,
+    write_grib,
+    write_netcdf,
+)
+from .model import (
+    DryLBM,
+    _INT32_MAX,
+    _midpoint_sigma_half_tb,
+    _resolve_selected_sigma,
+    _validate_vertical_coord_types,
+)
 
 
 def _positive_finite_float(value: str) -> float:
@@ -44,6 +62,110 @@ def _c_int_range(min_value: int, max_value: int = _INT32_MAX) -> Callable[[str],
 
 def _read_any(path: Path):
     return read_grib(path) if is_grib_path(path) else read_netcdf(path)
+
+
+def _select_sigma_fields(
+    data: Mapping[str, Any], fields: Mapping[str, np.ndarray], var_attrs: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Return ``fields``, ``sigma``, ``sigma_half`` and ``attrs`` for the output file.
+
+    Model fields on other than sigma levels are an error. Other variables that do not fit
+    the sigma levels of the model fields are left out with a warning.
+    """
+    level_types = data.get("var_vertical_coord_types") or {}
+    var_sigma = data.get("var_sigma") or {}
+
+    def validate_level_types(names: list[str]) -> None:
+        _validate_vertical_coord_types(
+            data.get("attrs"),
+            var_vertical_coord_types=level_types,
+            selected_keys=names,
+            attrs_vertical_coord_type_derived=bool(data.get("vertical_coord_type_derived")),
+        )
+
+    names_3d = [name for name, arr in fields.items() if arr.ndim == 3]
+    model_3d = [name for name in names_3d if _known_role(name, var_attrs.get(name, {}))]
+    sigma = data.get("sigma")
+    if model_3d:
+        validate_level_types(model_3d)
+        sigma = _resolve_selected_sigma(sigma, {n: fields[n] for n in model_3d}, var_sigma)
+        if sigma is None:
+            raise ValueError(f"Cannot convert 3D variable(s) {model_3d}: no sigma levels found")
+    if sigma is not None:
+        sigma = np.asarray(sigma, dtype=np.float64)
+        if not np.all((sigma >= 0.0) & (sigma <= 1.0)):
+            if model_3d:
+                raise ValueError(
+                    f"Cannot convert 3D variable(s) {model_3d}: the levels {sigma.tolist()} "
+                    f"are not sigma levels in [0, 1]"
+                )
+            sigma = None
+
+    def fits(name: str) -> bool:
+        if fields[name].ndim != 3 or name in model_3d:
+            return fields[name].ndim >= 2
+        own = np.asarray(var_sigma.get(name, sigma), dtype=np.float64)
+        return (
+            sigma is not None
+            and str(level_types.get(name) or "sigma").strip().lower() == "sigma"
+            and own.shape == sigma.shape == fields[name].shape[:1]
+            and np.allclose(own, sigma, rtol=0.0, atol=1e-12)
+        )
+
+    kept = {name: arr for name, arr in fields.items() if fits(name)}
+    left_out = [name for name in fields if name not in kept]
+    if fields and not kept:
+        validate_level_types(names_3d)
+        raise ValueError(f"No 2D variable or 3D variable on sigma levels found in {left_out}")
+    if left_out:
+        warnings.warn(
+            f"Not converted, because they are not on the sigma levels of the output: {left_out}",
+            UserWarning,
+            stacklevel=3,
+        )
+
+    attrs = dict(data.get("attrs") or {})
+    sigma_half = data.get("sigma_half")
+    has_3d = any(arr.ndim == 3 for arr in kept.values())
+    if data.get("vertical_coord_type_derived"):
+        # Derived from all variables of the input, including those left out.
+        level_type = attrs.pop("vertical_coord_type", "sigma")
+        if has_3d:
+            attrs["vertical_coord_type"] = "sigma"
+        elif level_type != "sigma":
+            sigma = None
+    if sigma is None:
+        sigma_half = None
+    return {"fields": kept, "sigma": sigma, "sigma_half": sigma_half, "attrs": attrs}
+
+
+def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any]:
+    """Convert known fields to SI units and reject data that does not fit the output."""
+    fields, var_attrs = convert_fields_to_si(data["fields"], data.get("var_attrs"))
+    output = _select_sigma_fields(data, fields, var_attrs)
+    fields = output["fields"]
+    if to_grib:
+        # A GRIB2 parameter implies its quantity and units.
+        for name in fields:
+            if _contradicts_field(name, var_attrs.get(name, {})):
+                raise ValueError(
+                    f"Cannot write '{name}' to GRIB2: its standard_name "
+                    f"{var_attrs[name]['standard_name']!r} is a different quantity"
+                )
+            units = _decode_str_attr(var_attrs.get(name, {}).get("units"))
+            expected = FIELD_META[name]["units"] if name in FIELD_META else None
+            if units is not None and expected is not None and not _is_si_unit(units, expected):
+                raise ValueError(
+                    f"Cannot write '{name}' with units {units!r} to GRIB2, "
+                    f"which stores it in {expected!r}"
+                )
+    for name, arr in fields.items():
+        if arr is not data["fields"][name]:
+            print(
+                f"Converted {name} from {data['var_attrs'][name]['units']} "
+                f"to {var_attrs[name]['units']}"
+            )
+    return {**data, **output, "var_attrs": var_attrs}
 
 
 def _write_any(path: Path, data):
@@ -83,6 +205,7 @@ def _write_any(path: Path, data):
             lat=data["lat"],
             lon=data["lon"],
             attrs=data.get("attrs"),
+            var_attrs=data.get("var_attrs"),
         )
 
 
@@ -197,7 +320,7 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "convert":
-        data = _read_any(args.input)
+        data = _prepare_conversion(_read_any(args.input), is_grib_path(args.output))
         _write_any(args.output, data)
         if not is_grib_path(args.input) and is_grib_path(args.output):
             custom_attrs = sorted(

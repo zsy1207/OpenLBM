@@ -165,6 +165,20 @@ def _resolve_selected_sigma(
     return ref_sigma
 
 
+def _warn_if_sigma_missing(
+    sigma: np.ndarray | None, selected: Mapping[str, np.ndarray], *, stacklevel: int
+) -> None:
+    names = [name for name, arr in selected.items() if arr.ndim == 3]
+    if sigma is None and names:
+        warnings.warn(
+            f"No sigma coordinate found for 3D field(s) {names}; assuming model levels "
+            f"ordered from the surface to the top. Data ordered from the top would be "
+            f"read upside down.",
+            UserWarning,
+            stacklevel=stacklevel + 1,
+        )
+
+
 def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
     """Validate sigma finiteness, strict (0, 1) bounds, and strict monotonicity.
 
@@ -1714,6 +1728,8 @@ class DryLBM:
             source_key_by_target,
         )
 
+        _warn_if_sigma_missing(sigma, selected, stacklevel=3)
+
         infer_arrays = tuple(selected.values()) if selected else tuple(fields.values())
         nlev = int(sigma.shape[0]) if sigma is not None else next(
             (int(a.shape[0]) for a in infer_arrays if getattr(a, "ndim", None) == 3), 20
@@ -1975,6 +1991,7 @@ class DryLBM:
             kind="basic-state",
             allow_empty=allow_empty,
             warn_unrecognized=False,
+            field_ndims={name: len(shape) for name, shape in meta_shapes.items()},
         )
 
         selected_shapes: list[tuple[int, ...]] = []
@@ -2317,6 +2334,7 @@ class DryLBM:
             data.get("var_sigma"),
             source_key_by_target,
         )
+        _warn_if_sigma_missing(sigma, selected, stacklevel=2)
         oriented = self._orient_field_mapping(
             selected,
             sigma=sigma,
