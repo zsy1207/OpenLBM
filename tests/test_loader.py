@@ -705,6 +705,39 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         assert info_ex_int.pinned_converged is True
         assert info_ex_int.pinned_rel_residual is not None
         assert info_ex_int.pinned_abs_residual is not None
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        res_ex_grid = model.integrate(
+            forcing_T=f_T, dt=1800.0, nsteps=2, scheme=TimeScheme.SEMI_IMPLICIT
+        )
+        assert res_ex_grid["info"].pinned_converged is True
+        assert res_ex_grid["info"].pinned_rel_residual is not None
+        assert res_ex_grid["info"].pinned_abs_residual is not None
+
+    # 7. Diagnostics available alongside fallback steady-spec tiers (_ex and v0.1)
+    for hidden_steady in (
+        {"openlbm_solve_steady_spec_with_norm"},
+        {"openlbm_solve_steady_spec_with_norm", "openlbm_solve_steady_spec_ex"},
+    ):
+        diag_core = object.__new__(core.OpenLBMLib)
+        diag_core.path = real_core.path
+        diag_core.lib = _LegacyLibProxy(real_core.lib, hidden_steady)
+        diag_core._bind()
+        assert diag_core.has_solve_steady_spec_with_norm is False
+        assert diag_core.has_compute_residual_diagnostics is True
+        monkeypatch.setattr(model_mod, "get_lib", lambda _path=None, _c=diag_core: _c)
+        with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+            f_spec = np.zeros(model.state_size, dtype=np.float64)
+            f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
+            _, info_fb = model.solve_steady_spec(
+                f_spec, tol=1e-10, max_iter=100, residual_norm="unscaled"
+            )
+            assert info_fb.converged is True
+            assert info_fb.residual_norm == "unscaled"
+            assert info_fb.scaled_rel_residual is not None
+            assert info_fb.per_variable_residuals is not None
+            expected_pinned = "openlbm_solve_steady_spec_ex" not in hidden_steady
+            assert (info_fb.pinned_converged is not None) is expected_pinned
 
 
 def test_drylbm_compatibility_with_pr33_library_without_with_norm_symbols(
