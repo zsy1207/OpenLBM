@@ -217,6 +217,8 @@ private:
 
     void init_scratch(ThreadScratch& sc) const;
 
+    template <typename Fn> void with_scratch(Fn&& fn) const;
+
     // Noexcept 2D and level-batched transform implementations operating on a caller-supplied
     // ThreadScratch
     void g2s_2d_impl(const double* grid_in, double* spec_out, ThreadScratch& sc) const noexcept;
