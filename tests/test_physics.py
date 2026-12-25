@@ -3201,7 +3201,7 @@ def test_unstable_time_integration_reports_not_converged() -> None:
     not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux"
 )
 def test_gmres_bounded_slab_low_memory_and_fallback() -> None:
-    """Verify GMRES bounds slab allocation independently of large/INT_MAX restart and falls back under tight RLIMIT_AS."""
+    """Verify large/INT_MAX restart remains bounded under tight RLIMIT_AS."""
     script = r"""
 import resource
 import numpy as np
@@ -3243,8 +3243,9 @@ with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
         f"T3L2 low-memory regression failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
 
-    # 2. T42L20 resting solve under RLIMIT_AS tighter than a single 64-column (~55 MiB) slab,
-    # verifying SlabBasis falls back to smaller chunks on std::bad_alloc.
+    # 2. T42L20 resting solve under RLIMIT_AS tighter than a 64-column (~55 MiB) slab.
+    # The smaller resting-state slab fits without requiring an initial large allocation;
+    # explicit SlabBasis allocation-failure fallback is tested in cpp_slab_basis_test.
     fallback_script = r"""
 import resource
 import numpy as np
@@ -3265,7 +3266,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     nmodes = model.state_size // (3 * model.nlev + 1)
     f[2 * model.nlev * nmodes] = 1e-6
 
-    # 32 MiB headroom is strictly less than a 64-col (~55 MiB) T42L20 slab, forcing fallback
+    # 32 MiB headroom is strictly less than a 64-col (~55 MiB) T42L20 slab.
     limit = get_vmsize_bytes() + 32 * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 

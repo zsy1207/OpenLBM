@@ -214,9 +214,9 @@ public:
           tile_sq0_(static_cast<std::size_t>(nblk_)), tile_sq_(static_cast<std::size_t>(nblk_)) {}
 
     // Orthogonalize w against V[0..j]; h receives j + 1 coefficients. Returns ||w|| after
-    // orthogonalization and stores the normalized vector in vnext (if not null).
+    // orthogonalization. The caller stores a next direction only if it will be used.
     // Must be called for j = 0, 1, 2, ... of each Arnoldi cycle.
-    double step(const SlabBasis& V, int j, double* w, double* vnext, double* h) {
+    double step(const SlabBasis& V, int j, double* w, double* h) {
         const std::size_t ncols = static_cast<std::size_t>(j) + 1;
         if (gram_.size() < ncols) gram_.resize(ncols);
         gram_[static_cast<std::size_t>(j)].resize(static_cast<std::size_t>(j));
@@ -238,18 +238,19 @@ public:
             dots(V, j, w, unused);
             update(V, j, w, h, norm1);
         }
-        if (vnext != nullptr) {
-            const double inv = (norm1 > 1e-300) ? 1.0 / norm1 : 0.0;
-            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
-            for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-                const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
-                const std::size_t len = std::min(kBasisTileSize, n_ - b);
-                for (std::size_t t = b; t < b + len; ++t)
-                    vnext[t] = w[t] * inv;
-            }
-        }
         return norm1;
+    }
+
+    void store_next(const double* w, double norm, double* vnext) const noexcept {
+        const double inv = (norm > 1e-300) ? 1.0 / norm : 0.0;
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
+        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
+            const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
+            const std::size_t len = std::min(kBasisTileSize, n_ - b);
+            for (std::size_t t = b; t < b + len; ++t)
+                vnext[t] = w[t] * inv;
+        }
     }
 
 private:
@@ -599,15 +600,18 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
 
-    // Slab-allocated 64-byte aligned contiguous Arnoldi basis V[0..m_cap-1].
-    // Chunk width is bounded independently of m_init (<= kMaxSlabCols and <= kMaxSlabBytes)
-    // with automatic fallback to smaller chunks on allocation failure.
-    SlabBasis V(N, m_init, m_cap);
     // Flexible GMRES: the preconditioner works in single precision, so M^{-1}(V y) differs
     // from the combination of the stored vectors M^{-1} v_j by O(1e-7) relative errors that
     // would decouple the true residual from its Arnoldi estimate. Z keeps those vectors.
     // The preconditioner of a resting state works in double precision and needs no Z.
     const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
+
+    // Slab-allocated 64-byte aligned Arnoldi basis. Resting-state solves normally
+    // converge in one iteration: avoid reserving a whole restart-width slab for
+    // them, while still allowing every Krylov column up to m_cap on demand.
+    // Non-resting states retain their existing chunk size and OOM fallback.
+    const int slab_cols = flexible ? m_init : 1;
+    SlabBasis V(N, slab_cols, m_cap);
     FloatBasis Z(N, m_init, m_cap);
 
     std::vector<std::vector<double>> Z_aug;
@@ -674,9 +678,7 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
 
             H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
             double* h_col = H[static_cast<std::size_t>(j)].data();
-            double* vnext =
-                (j + 1 < m_cap && total_iter < max_iter) ? V.ensure_col(j + 1) : nullptr;
-            const double h_next = orthogonalizer.step(V, j, w, vnext, h_col);
+            const double h_next = orthogonalizer.step(V, j, w, h_col);
             h_col[j + 1] = h_next;
 
             // Apply previous Givens rotations to column j of H
@@ -721,6 +723,12 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
                     m_cur += step_grow;
                     m_arnoldi += step_grow;
                 }
+            }
+
+            // A converged, exhausted, or restarting cycle never reads V[j].
+            // Only normalize/allocate it after the stop and extension decisions.
+            if (j < m_cur && total_iter < max_iter) {
+                orthogonalizer.store_next(w, h_next, V.ensure_col(j));
             }
         }
 
