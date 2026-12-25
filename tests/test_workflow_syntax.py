@@ -1,5 +1,10 @@
 """Regression for valid workflow scalar quoting and tag-only production writes."""
 
+import os
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -72,3 +77,207 @@ def test_all_workflows_yaml_and_release_gate():
             assert job.get("permissions", {}).get("id-token") != "write"
         if name != "publish-release":
             assert job.get("permissions", {}).get("contents") != "write"
+
+
+def _makefile_recipe(makefile: str, target: str) -> str:
+    match = re.search(rf"^{re.escape(target)}:[^\n]*\n((?:\t[^\n]*\n?)+)", makefile, re.MULTILINE)
+    assert match is not None, f"Target {target!r} not found in Makefile"
+    return match.group(1)
+
+
+def test_agents_and_makefile_ci_parity():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_doc = yaml.load(
+        (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+    makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
+
+    pytest_step = next(
+        s for s in ci_doc["jobs"]["build-and-test"]["steps"] if s.get("name") == "Run test suite"
+    )
+    ctest_step = next(
+        s
+        for s in ci_doc["jobs"]["cpp-tests"]["steps"]
+        if s.get("name") == "Run C++ unit and API tests with CTest"
+    )
+
+    pytest_warning_flag = "-W error::pytest.PytestUnknownMarkWarning"
+    assert pytest_step["env"]["OPENLBM_REQUIRE_ECCODES"] == "1"
+    assert pytest_warning_flag in pytest_step["run"]
+    assert "ctest --test-dir build -C Release --output-on-failure" in ctest_step["run"]
+
+    assert "cpp-tests" in agents_md
+    assert "-DBUILD_TESTING=ON" in agents_md
+    assert "-DOPENLBM_WERROR=ON" in agents_md
+    assert "cmake -E chdir build ctest -C Release --output-on-failure --no-tests=error" in agents_md
+    assert "--test-dir" not in agents_md
+    assert "OPENLBM_REQUIRE_ECCODES=1" in agents_md
+    assert pytest_warning_flag in agents_md
+    assert "tests/test_validation_selftests.py" in agents_md
+    assert "tests/test_dry_reference_gate.py" in agents_md
+
+    assert "CTEST" in makefile
+    assert "PYTHON" in makefile
+    assert re.search(r"^OPENLBM_WERROR\s*\?=\s*OFF$", makefile, re.MULTILINE)
+    assert re.search(r"^OPENLBM_TEST_WERROR\s*\?=\s*ON$", makefile, re.MULTILINE)
+    assert re.search(r"^OPENLBM_REQUIRE_ECCODES\s*\?=\s*1$", makefile, re.MULTILINE)
+
+    all_recipe = _makefile_recipe(makefile, "all")
+    assert "-DOPENLBM_WERROR=$(OPENLBM_WERROR)" in all_recipe
+    assert "-DOPENLBM_WERROR=ON" not in all_recipe
+    assert "BUILD_TESTING=ON" not in all_recipe
+
+    ctest_recipe = _makefile_recipe(makefile, "ctest")
+    assert "-DBUILD_TESTING=ON" in ctest_recipe
+    assert "-DOPENLBM_WERROR=$(OPENLBM_TEST_WERROR)" in ctest_recipe
+    assert (
+        "$(CMAKE) -E chdir $(BUILD_DIR) $(CTEST) -C $(CMAKE_BUILD_TYPE) "
+        "--output-on-failure --no-tests=error"
+    ) in ctest_recipe
+    assert "--test-dir" not in ctest_recipe
+
+    assert "test: ctest" in makefile
+    assert (
+        "OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v "
+        f"{pytest_warning_flag} tests/"
+    ) in makefile
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not all(shutil.which(cmd) for cmd in ("make", "cmake", "ctest")),
+    reason="Makefile ctest integration requires POSIX make, cmake, and ctest",
+)
+def test_makefile_ctest_preexisting_build_testing_off_cache(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    build_dir = tmp_path / "build"
+    build_dir_off = tmp_path / "build_off"
+
+    # 1. Pre-configure BUILD_DIR as a library-only build (BUILD_TESTING=OFF).
+    preconfigure = subprocess.run(
+        [
+            "cmake",
+            "-S",
+            str(repo_root),
+            "-B",
+            str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTING=OFF",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert preconfigure.returncode == 0, preconfigure.stdout + preconfigure.stderr
+    cache_path = build_dir / "CMakeCache.txt"
+    assert "BUILD_TESTING:BOOL=OFF" in cache_path.read_text(encoding="utf-8")
+
+    # Lightweight wrappers forward real `cmake` configure and real `ctest` while
+    # building/running only the standalone `cpp_slab_basis_test` target so this
+    # regression finishes in a couple of seconds in CI.
+    cmake_wrapper = tmp_path / "cmake_wrapper.sh"
+    cmake_wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--build" ]; then\n'
+        '  if [ "${SKIP_BUILD:-0}" = "1" ]; then exit 0; fi\n'
+        '  exec cmake "$@" --target cpp_slab_basis_test\n'
+        "fi\n"
+        'exec cmake "$@"\n',
+        encoding="utf-8",
+    )
+    cmake_wrapper.chmod(0o755)
+
+    ctest_wrapper = tmp_path / "ctest_wrapper.sh"
+    ctest_wrapper.write_text(
+        '#!/bin/sh\nexec ctest "$@" -R ^cpp_slab_basis_test$\n',
+        encoding="utf-8",
+    )
+    ctest_wrapper.chmod(0o755)
+
+    # 2. `make ctest` must flip BUILD_TESTING back to ON, register CTest targets,
+    #    and run real CTest with `--no-tests=error`.
+    reconfigure_and_test = subprocess.run(
+        [
+            "make",
+            "ctest",
+            f"BUILD_DIR={build_dir}",
+            f"CMAKE={cmake_wrapper}",
+            f"CTEST={ctest_wrapper}",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert reconfigure_and_test.returncode == 0, (
+        reconfigure_and_test.stdout + reconfigure_and_test.stderr
+    )
+    cache_after_ctest = cache_path.read_text(encoding="utf-8")
+    assert "BUILD_TESTING:BOOL=ON" in cache_after_ctest
+    assert re.search(r"^OPENLBM_WERROR:[^=]+=ON$", cache_after_ctest, re.MULTILINE)
+    assert "100% tests passed" in reconfigure_and_test.stdout
+
+    listed = subprocess.run(
+        ["ctest", "-N"],
+        cwd=build_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert listed.returncode == 0, listed.stdout + listed.stderr
+    total_match = re.search(r"Total Tests:\s*(\d+)", listed.stdout)
+    assert total_match is not None, listed.stdout
+    assert int(total_match.group(1)) >= 15, listed.stdout
+    for required_test in (
+        "cpp_grid_validation_test",
+        "cpp_api_compat_test",
+        "cpp_solver_compat_test",
+        "cpp_imex_schur_test",
+        "cpp_c_api_abi_test",
+        "c_abi_v01_compat_test",
+        "cpp_slab_basis_test",
+        "cpp_split_dense_test",
+    ):
+        assert re.search(rf":\s*{re.escape(required_test)}\b", listed.stdout), listed.stdout
+
+    # 2b. Reusing the same BUILD_DIR for an ordinary `make all` build must reset
+    #     OPENLBM_WERROR back to OFF in the shared cache (while remaining overridable).
+    ordinary_build = subprocess.run(
+        [
+            "make",
+            "all",
+            f"BUILD_DIR={build_dir}",
+            f"CMAKE={cmake_wrapper}",
+        ],
+        cwd=repo_root,
+        env={**os.environ, "SKIP_BUILD": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ordinary_build.returncode == 0, ordinary_build.stdout + ordinary_build.stderr
+    cache_after_all = cache_path.read_text(encoding="utf-8")
+    assert re.search(r"^OPENLBM_WERROR:[^=]+=OFF$", cache_after_all, re.MULTILINE)
+
+    # 3. Explicitly disabling BUILD_TESTING must fail via `ctest --no-tests=error`
+    #    rather than exiting 0 with "No tests were found!!!".
+    disabled_test = subprocess.run(
+        [
+            "make",
+            "ctest",
+            f"BUILD_DIR={build_dir_off}",
+            f"CMAKE={cmake_wrapper}",
+            "CMAKE_ARGS=-DBUILD_TESTING=OFF",
+        ],
+        cwd=repo_root,
+        env={**os.environ, "SKIP_BUILD": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = disabled_test.stdout + disabled_test.stderr
+    assert disabled_test.returncode != 0, combined
+    assert "No tests were found" in combined
