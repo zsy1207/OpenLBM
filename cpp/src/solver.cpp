@@ -566,6 +566,7 @@ inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const Li
 // Project r onto the orthogonal complement of C_k = V[0..k-1] in fixed tile-summation order.
 // Accumulates c_out = C_k^T r_orig, updates r <- r - C_k c_out (with one reorthogonalization
 // pass on cancellation), and returns ||r||_2 after projection.
+// Requires r to be kCacheLineBytes-aligned (satisfied by ws.r_buf / local_r_buf).
 inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::size_t N,
                                    std::ptrdiff_t nblk, std::vector<double>& c_out,
                                    std::vector<double>& partial, std::vector<double>& tile_sq) {
@@ -1218,7 +1219,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     // Resting-state solves preserve the minimal local fast path (slab_cols = 1, no Z/V_tilde,
     // no pooled memory retained on LinearOperator).
     KrylovWorkspaceLease ws_lease;
-    std::vector<double> local_b, local_r, local_z, local_dx, local_u_tmp;
+    std::vector<double> local_b, local_z, local_dx, local_u_tmp;
+    AlignedPtr local_r_buf;
     AlignedPtr local_w_buf;
     std::unique_ptr<SlabBasis> local_V;
 
@@ -1282,7 +1284,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
         KrylovWorkspace& ws = ws_lease.get();
         ws.prepare(N, /*flexible=*/true, m_max + 1, m_max + 1, m_max, k_max_allowed);
         b = ws.b.data();
-        r = ws.r.data();
+        r = ws.r_buf.get();
         z = ws.z.data();
         dx = ws.dx.data();
         u_tmp = ws.u_tmp.data();
@@ -1292,14 +1294,14 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
         V_tilde = ws.V_tilde.get();
     } else {
         local_b.resize(N);
-        local_r.resize(N);
+        local_r_buf = alloc_aligned_doubles(N);
         local_z.resize(N);
         local_dx.resize(N);
         local_u_tmp.resize(N);
         local_w_buf = alloc_aligned_doubles(N);
         local_V = std::make_unique<SlabBasis>(N, /*requested_slab_cols=*/1, m_max);
         b = local_b.data();
-        r = local_r.data();
+        r = local_r_buf.get();
         z = local_z.data();
         dx = local_dx.data();
         u_tmp = local_u_tmp.data();

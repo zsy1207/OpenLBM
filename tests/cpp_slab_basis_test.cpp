@@ -831,6 +831,169 @@ int main() {
         CHECK(mt_pool.retained_bytes() <= kSlotBytes);
     }
 
+    // 11. Aligned residual buffer (r_buf) alignment & memory accounting, allocation-free pool
+    // eviction under OOM, KrylovWorkspace::prepare rollback, and FloatBasis::ensure_col strong
+    // exception guarantee.
+    {
+        using openlbm::detail::checked_align_up;
+        using openlbm::detail::FloatBasis;
+        using openlbm::detail::gcrodr_krylov_bytes;
+        using openlbm::detail::kAlignDoubles;
+        using openlbm::detail::KrylovWorkspace;
+        using openlbm::detail::KrylovWorkspaceLease;
+        using openlbm::detail::KrylovWorkspacePool;
+
+        // 11a. Non-multiple-of-8 length: r_buf and w_buf are 64-byte aligned, padded, and
+        // accounted in both KrylovWorkspace::memory_bytes() and gcrodr_krylov_bytes().
+        constexpr std::size_t kOddN = 101;
+        const std::size_t expected_aligned_bytes =
+            checked_align_up(kOddN, kAlignDoubles) * sizeof(double);
+        CHECK(expected_aligned_bytes > kOddN * sizeof(double));
+        {
+            ScopedTracker scope;
+            KrylovWorkspace ws;
+            ws.prepare(kOddN, /*flexible=*/true, 4, 4, 4, 2);
+            g_tracker.active = false;
+
+            CHECK(ws.r_buf != nullptr);
+            CHECK(ws.w_buf != nullptr);
+            CHECK(reinterpret_cast<std::uintptr_t>(ws.r_buf.get()) % kCacheLineBytes == 0);
+            CHECK(reinterpret_cast<std::uintptr_t>(ws.w_buf.get()) % kCacheLineBytes == 0);
+            CHECK(ws.r_buf_bytes == expected_aligned_bytes);
+            CHECK(ws.w_buf_bytes == expected_aligned_bytes);
+            CHECK(g_tracker.live_aligned_bytes == 2 * expected_aligned_bytes);
+            CHECK(ws.memory_bytes() >= 2 * expected_aligned_bytes + 4 * kOddN * sizeof(double));
+
+            // gcrodr_krylov_bytes with m = 0 accounts for fixed workspace including aligned r_buf
+            // and w_buf plus EquationScale vectors.
+            CHECK(gcrodr_krylov_bytes(kOddN, 0, true, 0, 1) >=
+                  ws.memory_bytes() + 2 * kOddN * sizeof(double));
+        }
+        CHECK(g_tracker.live_aligned_bytes == 0);
+
+        // 11b. KrylovWorkspacePool::release eviction performs zero heap allocations and keeps
+        // retained_bytes() / pooled_count() / leased_bytes() exact even when operator new fails.
+        {
+            constexpr std::size_t kEvictN = 128;
+            KrylovWorkspace probe;
+            probe.prepare(kEvictN, /*flexible=*/true, 4, 4, 4, 2);
+            (void)probe.V->ensure_col(3);
+            const std::size_t small_bytes = probe.memory_bytes();
+
+            KrylovWorkspace big_probe;
+            big_probe.prepare(kEvictN, /*flexible=*/true, 16, 16, 8, 4);
+            (void)big_probe.V->ensure_col(15);
+            const std::size_t big_bytes = big_probe.memory_bytes();
+            CHECK(big_bytes > small_bytes);
+
+            // Pool that fits 4 small workspaces (kMaxPooled) OR 1 big workspace.
+            const std::size_t retained_cap = std::max(big_bytes, 4 * small_bytes);
+            const std::size_t leased_cap = 8 * big_bytes;
+            KrylovWorkspacePool pool(retained_cap, leased_cap);
+
+            // Populate pool with kMaxPooled small workspaces.
+            std::vector<KrylovWorkspaceLease> leases;
+            leases.reserve(KrylovWorkspacePool::kMaxPooled);
+            for (std::size_t i = 0; i < KrylovWorkspacePool::kMaxPooled; ++i) {
+                KrylovWorkspaceLease l = KrylovWorkspaceLease::try_acquire_bytes(pool, small_bytes);
+                CHECK(l.active());
+                l.get().prepare(kEvictN, /*flexible=*/true, 4, 4, 4, 2);
+                (void)l.get().V->ensure_col(3);
+                leases.push_back(std::move(l));
+            }
+            leases.clear();
+            CHECK(pool.leased_bytes() == 0);
+            CHECK(pool.pooled_count() == KrylovWorkspacePool::kMaxPooled);
+            CHECK(pool.retained_bytes() == KrylovWorkspacePool::kMaxPooled * small_bytes);
+
+            // Acquire a big workspace (takes 1 from pool, leaving 3 retained) and grow it.
+            KrylovWorkspaceLease big_lease =
+                KrylovWorkspaceLease::try_acquire_bytes(pool, big_bytes);
+            CHECK(big_lease.active());
+            big_lease.get().prepare(kEvictN, /*flexible=*/true, 16, 16, 8, 4);
+            (void)big_lease.get().V->ensure_col(15);
+            const std::size_t actual_big_bytes = big_lease.get().memory_bytes();
+            CHECK(actual_big_bytes <= retained_cap);
+
+            // Fail ALL unaligned heap allocations during release() eviction.
+            {
+                ScopedTracker scope;
+                g_tracker.fail_unaligned_start = 1;
+                g_tracker.fail_unaligned_count = 1000;
+                big_lease.release();
+                g_tracker.active = false;
+                CHECK(g_tracker.unaligned_calls == 0);
+            }
+            CHECK(pool.leased_bytes() == 0);
+            CHECK(pool.pooled_count() >= 1);
+            CHECK(pool.retained_bytes() <= retained_cap);
+
+            // Drain pool and verify retained_bytes() returns to exact 0 (proving no accounting
+            // drift occurred during eviction under OOM).
+            std::vector<KrylovWorkspaceLease> drained;
+            while (pool.pooled_count() > 0) {
+                KrylovWorkspaceLease l =
+                    KrylovWorkspaceLease::try_acquire_bytes(pool, retained_cap);
+                CHECK(l.active());
+                drained.push_back(std::move(l));
+            }
+            CHECK(pool.retained_bytes() == 0);
+            for (auto& l : drained) {
+                l.get().reset_all();
+            }
+            drained.clear();
+            CHECK(pool.leased_bytes() == 0);
+        }
+        CHECK(g_tracker.live_aligned_bytes == 0);
+
+        // 11c. KrylovWorkspace::prepare rolls back partial allocations on std::bad_alloc.
+        {
+            ScopedTracker scope;
+            KrylovWorkspace ws;
+            // Allow b.resize and r_buf, fail the second unaligned vector (z.resize).
+            g_tracker.fail_unaligned_start = 2;
+            g_tracker.fail_unaligned_count = 1;
+
+            bool threw = false;
+            try {
+                ws.prepare(kOddN, /*flexible=*/true, 4, 4, 4, 2);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            g_tracker.active = false;
+
+            CHECK(threw);
+            CHECK(ws.n == 0);
+            CHECK(ws.r_buf == nullptr);
+            CHECK(ws.w_buf == nullptr);
+            CHECK(ws.r_buf_bytes == 0);
+            CHECK(ws.w_buf_bytes == 0);
+            CHECK(g_tracker.live_aligned_bytes == 0);
+        }
+
+        // 11d. FloatBasis::ensure_col preserves strong exception guarantee when cols_.reserve
+        // throws std::bad_alloc (no slab allocated).
+        {
+            ScopedTracker scope;
+            FloatBasis fb(kOddN, /*requested_slab_cols=*/4, /*max_cols=*/8);
+            g_tracker.fail_unaligned_start = 1;
+            g_tracker.fail_unaligned_count = 1;
+
+            bool threw = false;
+            try {
+                (void)fb.ensure_col(0);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            g_tracker.active = false;
+
+            CHECK(threw);
+            CHECK(fb.allocated_cols() == 0);
+            CHECK(g_tracker.aligned_alloc_count == 0);
+            CHECK(g_tracker.live_aligned_bytes == 0);
+        }
+    }
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

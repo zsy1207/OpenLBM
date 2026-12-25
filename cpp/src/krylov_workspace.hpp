@@ -2,9 +2,11 @@
 #define OPENLBM_DETAIL_KRYLOV_WORKSPACE_HPP
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -20,11 +22,18 @@ public:
         : n_(n), store_((n + 1) / 2, requested_slab_cols, max_cols) {}
 
     float* ensure_col(int j) {
-        float* p = reinterpret_cast<float*>(store_.ensure_col(j));
-        if (cols_.size() <= static_cast<std::size_t>(j)) {
-            cols_.resize(static_cast<std::size_t>(j) + 1);
+        if (j < 0) {
+            throw std::invalid_argument("FloatBasis::ensure_col: negative column index");
         }
-        cols_[static_cast<std::size_t>(j)] = p;
+        const std::size_t target = static_cast<std::size_t>(j);
+        if (cols_.size() <= target) {
+            cols_.reserve(target + 1);
+        }
+        float* p = reinterpret_cast<float*>(store_.ensure_col(j));
+        if (cols_.size() <= target) {
+            cols_.resize(target + 1, nullptr);
+        }
+        cols_[target] = p;
         return p;
     }
 
@@ -89,7 +98,8 @@ struct KrylovWorkspace {
     std::unique_ptr<FloatBasis> Z;
     std::unique_ptr<FloatBasis> V_tilde;
     std::vector<double> b;
-    std::vector<double> r;
+    AlignedPtr r_buf;
+    std::size_t r_buf_bytes = 0;
     std::vector<double> z;
     std::vector<double> dx;
     std::vector<double> u_tmp;
@@ -102,7 +112,8 @@ struct KrylovWorkspace {
         Z.reset();
         V_tilde.reset();
         std::vector<double>().swap(b);
-        std::vector<double>().swap(r);
+        r_buf.reset();
+        r_buf_bytes = 0;
         std::vector<double>().swap(z);
         std::vector<double>().swap(dx);
         std::vector<double>().swap(u_tmp);
@@ -114,14 +125,22 @@ struct KrylovWorkspace {
                  int vt_max_cols) {
         if (n != req_n) {
             reset_all();
-            b.resize(req_n);
-            r.resize(req_n);
-            z.resize(req_n);
-            dx.resize(req_n);
-            u_tmp.resize(req_n);
-            w_buf = alloc_aligned_doubles(req_n);
-            w_buf_bytes = checked_mul_size(checked_align_up(req_n, kAlignDoubles), sizeof(double));
-            n = req_n;
+            try {
+                const std::size_t aligned_bytes =
+                    checked_mul_size(checked_align_up(req_n, kAlignDoubles), sizeof(double));
+                b.resize(req_n);
+                r_buf = alloc_aligned_doubles(req_n);
+                r_buf_bytes = aligned_bytes;
+                z.resize(req_n);
+                dx.resize(req_n);
+                u_tmp.resize(req_n);
+                w_buf = alloc_aligned_doubles(req_n);
+                w_buf_bytes = aligned_bytes;
+                n = req_n;
+            } catch (...) {
+                reset_all();
+                throw;
+            }
         }
         if (!V) {
             V = std::make_unique<SlabBasis>(req_n, v_slab_cols, v_max_cols);
@@ -157,7 +176,7 @@ struct KrylovWorkspace {
         auto vbytes = [](const std::vector<double>& v) noexcept {
             return v.capacity() * sizeof(double);
         };
-        std::size_t bytes = sizeof(*this) + vbytes(b) + vbytes(r) + vbytes(z) + vbytes(dx) +
+        std::size_t bytes = sizeof(*this) + vbytes(b) + r_buf_bytes + vbytes(z) + vbytes(dx) +
                             vbytes(u_tmp) + w_buf_bytes;
         if (V) bytes += sizeof(SlabBasis) + V->memory_bytes();
         if (Z) bytes += sizeof(FloatBasis) + Z->memory_bytes();
@@ -269,7 +288,10 @@ struct KrylovWorkspacePool {
     }
 
     void release(std::unique_ptr<KrylovWorkspace> ws, std::size_t reserved_bytes) noexcept {
-        std::vector<std::unique_ptr<KrylovWorkspace>> evicted;
+        // Fixed stack buffer avoids heap allocation during eviction so accounting and pool
+        // state remain strictly consistent even under std::bad_alloc / OOM.
+        std::array<std::unique_ptr<KrylovWorkspace>, kMaxPooled> evicted{};
+        std::size_t evicted_count = 0;
         try {
             std::lock_guard<std::mutex> lock(mutex);
             leased_bytes_val =
@@ -282,15 +304,20 @@ struct KrylovWorkspacePool {
                     while (!pool.empty() && (pool.size() >= kMaxPooled ||
                                              saturating_add(retained_bytes_val, ws_bytes) >
                                                  max_retained_bytes_val)) {
-                        const std::size_t old_bytes = pool.front()->memory_bytes();
+                        std::unique_ptr<KrylovWorkspace> old_ws = std::move(pool.front());
+                        pool.erase(pool.begin());
+                        const std::size_t old_bytes = old_ws ? old_ws->memory_bytes() : 0;
                         retained_bytes_val = (retained_bytes_val >= old_bytes)
                                                  ? (retained_bytes_val - old_bytes)
                                                  : 0;
-                        evicted.push_back(std::move(pool.front()));
-                        pool.erase(pool.begin());
+                        if (evicted_count < evicted.size()) {
+                            evicted[evicted_count++] = std::move(old_ws);
+                        }
                     }
                     if (pool.size() < kMaxPooled &&
                         saturating_add(retained_bytes_val, ws_bytes) <= max_retained_bytes_val) {
+                        // pool.reserve(kMaxPooled) was called in the constructor, so push_back
+                        // cannot allocate when pool.size() < kMaxPooled.
                         pool.push_back(std::move(ws));
                         retained_bytes_val = saturating_add(retained_bytes_val, ws_bytes);
                     }
@@ -300,7 +327,9 @@ struct KrylovWorkspacePool {
             // noexcept destructor safety: ws and evicted are destroyed on scope exit
         }
         // Destroy any unretained/evicted workspaces outside the mutex.
-        evicted.clear();
+        for (std::size_t i = 0; i < evicted_count; ++i) {
+            evicted[i].reset();
+        }
         ws.reset();
     }
 

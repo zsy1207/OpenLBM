@@ -159,8 +159,9 @@ inline int gcrodr_max_recycle_depth(int m_max, bool flexible) noexcept {
 // Upper bound on simultaneous peak flexible GCRO-DR(m, k_max) Krylov allocations (bytes) for
 // state size n, subspace dimension m, maximum recycled depth k_max (including the +1
 // complex-conjugate V_tilde column), and OpenMP worker count nthreads:
-// - Fixed length-n vectors: 5 KrylovWorkspace double vectors (b, r, z, dx, u_tmp) +
-//   1 aligned w_buf + 2 EquationScale double vectors (w, inv_w) + workspace metadata overhead
+// - Fixed length-n vectors: 4 KrylovWorkspace double vectors (b, z, dx, u_tmp) +
+//   2 aligned buffers (r_buf, w_buf) + 2 EquationScale double vectors (w, inv_w) +
+//   workspace metadata overhead
 // - V basis: (m + 1) cache-line-aligned double columns (holds [C_k, V_{0..m-k}])
 // - Z basis (when flexible): m cache-line-aligned float columns stored in FloatBasis
 // - V_tilde basis (when flexible and k_max > 0): k_max cache-line-aligned float columns
@@ -185,9 +186,11 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
     const std::size_t mp1 = saturating_add(m, 1);
     const std::size_t meta_cols = saturating_add(mp1, saturating_add(m, k_eff));
     const std::size_t ws_meta_bytes = saturating_add(1024, saturating_mul(meta_cols, 64));
-    // 5 KrylovWorkspace vectors + 2 EquationScale vectors + aligned w_buf + struct/vector metadata
+    // 4 KrylovWorkspace vectors + 2 EquationScale vectors + 2 aligned buffers (r_buf, w_buf) +
+    // struct/vector metadata
     const std::size_t fixed_ws_bytes =
-        saturating_add(saturating_add(saturating_mul(7, vec_bytes), v_col_bytes), ws_meta_bytes);
+        saturating_add(saturating_add(saturating_mul(6, vec_bytes), saturating_mul(2, v_col_bytes)),
+                       ws_meta_bytes);
     if (m == 0) return fixed_ws_bytes;
 
     const std::size_t z_doubles = (n / 2) + (n % 2);
