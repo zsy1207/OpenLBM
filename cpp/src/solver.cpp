@@ -1,4 +1,6 @@
 #include "openlbm/solver.hpp"
+#include "harmonic_ritz.hpp"
+#include "krylov_workspace.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 #include "slab_basis.hpp"
@@ -19,12 +21,30 @@
 
 namespace openlbm {
 
+namespace detail {
+struct KrylovWorkspaceAccess {
+    static KrylovWorkspacePool& pool(const LinearOperator& op) {
+        std::lock_guard<std::mutex> lock(op.scratch_pool_mutex_);
+        if (!op.krylov_pool_) {
+            op.krylov_pool_.reset(new KrylovWorkspacePool());
+        }
+        return *op.krylov_pool_;
+    }
+};
+} // namespace detail
+
 namespace {
 
 using detail::AlignedPtr;
 using detail::alloc_aligned_doubles;
 using detail::checked_mul_size;
+using detail::DenseMatrix;
+using detail::FloatBasis;
+using detail::HarmonicRitzResult;
 using detail::kCacheLineBytes;
+using detail::KrylovWorkspace;
+using detail::KrylovWorkspaceAccess;
+using detail::KrylovWorkspaceLease;
 using detail::SlabBasis;
 
 inline double dot(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
@@ -66,6 +86,10 @@ inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM
 
 constexpr std::size_t kBasisTileSize = 512;
 constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
+constexpr std::size_t kTargetKrylovBytes = 104ULL << 20;
+constexpr int kMinFlexibleSubspaceCols = 68;
+constexpr int kMaxFlexibleSubspaceCols = 200;
+constexpr int kMaxRecycleCols = 36;
 
 inline void update_basis_tile_4way(const SlabBasis& V, const double* OPENLBM_RESTRICT coeffs,
                                    int count, double* OPENLBM_RESTRICT wb, std::size_t b,
@@ -148,46 +172,45 @@ inline void dot_basis_tile(const SlabBasis& V, int count, const double* OPENLBM_
     }
 }
 
-// Single-precision column store on top of SlabBasis.
-class FloatBasis {
-public:
-    FloatBasis(std::size_t n, int requested_slab_cols, int max_cols)
-        : store_((n + 1) / 2, requested_slab_cols, max_cols) {}
-
-    float* ensure_col(int j) {
-        float* p = reinterpret_cast<float*>(store_.ensure_col(j));
-        if (cols_.size() <= static_cast<std::size_t>(j))
-            cols_.resize(static_cast<std::size_t>(j) + 1);
-        cols_[static_cast<std::size_t>(j)] = p;
-        return p;
-    }
-
-    // out[0..len) = sum_{i < count} c[i] * column_i[b .. b + len), accumulated in double
-    void combine_tile(const double* c, int count, std::size_t b, std::size_t len,
-                      double* OPENLBM_RESTRICT out) const noexcept {
-        std::fill_n(out, len, 0.0);
-        int i = 0;
-        for (; i + 4 <= count; i += 4) {
-            const float* OPENLBM_RESTRICT z0 = cols_[static_cast<std::size_t>(i)] + b;
-            const float* OPENLBM_RESTRICT z1 = cols_[static_cast<std::size_t>(i) + 1] + b;
-            const float* OPENLBM_RESTRICT z2 = cols_[static_cast<std::size_t>(i) + 2] + b;
-            const float* OPENLBM_RESTRICT z3 = cols_[static_cast<std::size_t>(i) + 3] + b;
-            const double c0 = c[i], c1 = c[i + 1], c2 = c[i + 2], c3 = c[i + 3];
-            for (std::size_t t = 0; t < len; ++t) {
-                out[t] += c0 * z0[t] + c1 * z1[t] + c2 * z2[t] + c3 * z3[t];
-            }
+// out[q] = V[q]^T w over one tile, four basis columns at a time.
+inline void dot_basis_tile_single(const SlabBasis& V, int count, const double* OPENLBM_RESTRICT w,
+                                  std::size_t b, std::size_t len,
+                                  double* OPENLBM_RESTRICT out) noexcept {
+    w = std::assume_aligned<kCacheLineBytes>(w);
+    int q = 0;
+    for (; q + 4 <= count; q += 4) {
+        const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+        const double* OPENLBM_RESTRICT v1 = std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+        const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+        const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
+        for (std::size_t t = 0; t < len; ++t) {
+            const double wt = w[t];
+            s0 += v0[t] * wt;
+            s1 += v1[t] * wt;
+            s2 += v2[t] * wt;
+            s3 += v3[t] * wt;
         }
-        for (; i < count; ++i) {
-            const float* OPENLBM_RESTRICT zi = cols_[static_cast<std::size_t>(i)] + b;
-            for (std::size_t t = 0; t < len; ++t)
-                out[t] += c[i] * zi[t];
-        }
+        out[q] = s0;
+        out[q + 1] = s1;
+        out[q + 2] = s2;
+        out[q + 3] = s3;
     }
-
-private:
-    SlabBasis store_;
-    std::vector<float*> cols_;
-};
+    for (; q < count; ++q) {
+        const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+        double s = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s)
+#endif
+        for (std::size_t t = 0; t < len; ++t) {
+            s += vq[t] * w[t];
+        }
+        out[q] = s;
+    }
+}
 
 inline double norm2_sq_tile(const double* OPENLBM_RESTRICT a, std::size_t n) noexcept {
     a = std::assume_aligned<kCacheLineBytes>(a);
@@ -212,6 +235,14 @@ public:
     explicit BasisOrthogonalizer(std::size_t n)
         : n_(n), nblk_(static_cast<std::ptrdiff_t>((n + kBasisTileSize - 1) / kBasisTileSize)),
           tile_sq0_(static_cast<std::size_t>(nblk_)), tile_sq_(static_cast<std::size_t>(nblk_)) {}
+
+    void reset_orthonormal_prefix(int k) {
+        const std::size_t ku = static_cast<std::size_t>(k);
+        if (gram_.size() < ku) gram_.resize(ku);
+        for (std::size_t p = 0; p < ku; ++p) {
+            gram_[p].assign(p, 0.0);
+        }
+    }
 
     // Orthogonalize w against V[0..j]; h receives j + 1 coefficients. Returns ||w|| after
     // orthogonalization. The caller stores a next direction only if it will be used.
@@ -533,6 +564,311 @@ inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const Li
     }
 }
 
+// Project r onto the orthogonal complement of C_k = V[0..k-1] in fixed tile-summation order.
+// Accumulates c_out = C_k^T r_orig, updates r <- r - C_k c_out (with one reorthogonalization
+// pass on cancellation), and returns ||r||_2 after projection.
+inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::size_t N,
+                                   std::ptrdiff_t nblk, std::vector<double>& c_out,
+                                   std::vector<double>& partial, std::vector<double>& tile_sq) {
+    const std::size_t ku = static_cast<std::size_t>(k);
+    const std::size_t nblk_u = static_cast<std::size_t>(nblk);
+    c_out.assign(ku, 0.0);
+    if (partial.size() < ku * nblk_u) partial.resize(ku * nblk_u);
+    if (tile_sq.size() < nblk_u) tile_sq.resize(nblk_u);
+
+    std::vector<double> c_step(ku, 0.0);
+    auto do_pass = [&](double& norm_before, double& norm_after) {
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+#pragma omp parallel num_threads(nthreads) if (N >= 4096)
+        {
+#pragma omp for schedule(static)
+            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t blk_u = static_cast<std::size_t>(blk);
+                const std::size_t b = blk_u * kBasisTileSize;
+                const std::size_t len = std::min(kBasisTileSize, N - b);
+                dot_basis_tile_single(V, k, r + b, b, len, partial.data() + ku * blk_u);
+                tile_sq[blk_u] = norm2_sq_tile(r + b, len);
+            }
+#pragma omp for schedule(static)
+            for (std::ptrdiff_t q = 0; q < static_cast<std::ptrdiff_t>(k); ++q) {
+                double s = 0.0;
+                for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                    s += partial[ku * static_cast<std::size_t>(blk) + static_cast<std::size_t>(q)];
+                }
+                c_step[static_cast<std::size_t>(q)] = s;
+            }
+        }
+        double sq0 = 0.0;
+        for (std::size_t i = 0; i < nblk_u; ++i)
+            sq0 += tile_sq[i];
+        norm_before = std::sqrt(sq0);
+
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t blk_u = static_cast<std::size_t>(blk);
+            const std::size_t b = blk_u * kBasisTileSize;
+            const std::size_t len = std::min(kBasisTileSize, N - b);
+            update_basis_tile_4way(V, c_step.data(), k, r + b, b, len);
+            tile_sq[blk_u] = norm2_sq_tile(r + b, len);
+        }
+        double sq1 = 0.0;
+        for (std::size_t i = 0; i < nblk_u; ++i)
+            sq1 += tile_sq[i];
+        norm_after = std::sqrt(sq1);
+        for (std::size_t q = 0; q < ku; ++q)
+            c_out[q] += c_step[q];
+    };
+
+    double norm0 = 0.0;
+    double norm1 = 0.0;
+    do_pass(norm0, norm1);
+    if (norm1 < 0.5 * norm0 && norm1 > 0.0) {
+        double unused = 0.0;
+        do_pass(unused, norm1);
+    }
+    return norm1;
+}
+
+// Compute M_cross = W_{m+1}^T * [V_tilde_k, V_{0..j-1}] ((m+1) x m) in fixed tile-summation order.
+inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, int k_old, int j_cur,
+                               std::size_t N, std::ptrdiff_t nblk, DenseMatrix& M_cross,
+                               std::vector<double>& partial) {
+    const int m = k_old + j_cur;
+    M_cross = DenseMatrix(m + 1, m, 0.0);
+    // Right block: W_{m+1}^T * V_{0..j-1} = [0_{k x j}; I_j; 0_{1 x j}]
+    for (int j = 0; j < j_cur; ++j) {
+        M_cross(k_old + j, k_old + j) = 1.0;
+    }
+    if (k_old <= 0) return;
+
+    const std::size_t ku = static_cast<std::size_t>(k_old);
+    const std::size_t nblk_u = static_cast<std::size_t>(nblk);
+    const std::size_t needed = nblk_u * ku;
+    if (partial.size() < needed) partial.resize(needed);
+
+    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+    for (int i = 0; i < m + 1; ++i) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t blk_u = static_cast<std::size_t>(blk);
+            const std::size_t b = blk_u * kBasisTileSize;
+            const std::size_t len = std::min(kBasisTileSize, N - b);
+            const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
+            double* dst_row = partial.data() + blk_u * ku;
+            int r = 0;
+            for (; r + 4 <= k_old; r += 4) {
+                const float* OPENLBM_RESTRICT vt0 = V_tilde.col(r) + b;
+                const float* OPENLBM_RESTRICT vt1 = V_tilde.col(r + 1) + b;
+                const float* OPENLBM_RESTRICT vt2 = V_tilde.col(r + 2) + b;
+                const float* OPENLBM_RESTRICT vt3 = V_tilde.col(r + 3) + b;
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
+                for (std::size_t t = 0; t < len; ++t) {
+                    const double vit = vi[t];
+                    s0 += vit * static_cast<double>(vt0[t]);
+                    s1 += vit * static_cast<double>(vt1[t]);
+                    s2 += vit * static_cast<double>(vt2[t]);
+                    s3 += vit * static_cast<double>(vt3[t]);
+                }
+                dst_row[static_cast<std::size_t>(r)] = s0;
+                dst_row[static_cast<std::size_t>(r + 1)] = s1;
+                dst_row[static_cast<std::size_t>(r + 2)] = s2;
+                dst_row[static_cast<std::size_t>(r + 3)] = s3;
+            }
+            for (; r < k_old; ++r) {
+                const float* OPENLBM_RESTRICT vtr = V_tilde.col(r) + b;
+                double s = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s)
+#endif
+                for (std::size_t t = 0; t < len; ++t) {
+                    s += vi[t] * static_cast<double>(vtr[t]);
+                }
+                dst_row[static_cast<std::size_t>(r)] = s;
+            }
+        }
+        for (int r = 0; r < k_old; ++r) {
+            double s = 0.0;
+            const std::size_t ru = static_cast<std::size_t>(r);
+            for (std::size_t blk_u = 0; blk_u < nblk_u; ++blk_u) {
+                s += partial[blk_u * ku + ru];
+            }
+            M_cross(i, r) = s;
+        }
+    }
+}
+
+// Tiled OpenMP in-place update of recycled bases at restart with zero O(N*k) allocations:
+//   C_new      = W_{m+1} * Q_C            -> V.col(0..k_new-1)      [FP64]
+//   U_new      = Z_hat * P_k              -> Z.col(0..k_new-1)      [FP32]
+//   Vtilde_new = [V_tilde, V_arn] * P_k   -> V_tilde.col(0..k_new-1)[FP32]
+// Reads each source column once per tile and accumulates 4-way into output tiles.
+inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde,
+                                          int k_old, int j_cur, const HarmonicRitzResult& hr,
+                                          std::size_t N, std::ptrdiff_t nblk) {
+    const int m = k_old + j_cur;
+    const int k_new = hr.k_eff;
+    for (int r = 0; r < k_new; ++r) {
+        (void)V_tilde.ensure_col(r);
+    }
+
+    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+#pragma omp parallel num_threads(nthreads) if (N >= 4096)
+    {
+        std::vector<double> c_tile(kBasisTileSize * static_cast<std::size_t>(k_new));
+        std::vector<double> u_tile(kBasisTileSize * static_cast<std::size_t>(k_new));
+        std::vector<double> vt_tile(kBasisTileSize * static_cast<std::size_t>(k_new));
+
+#pragma omp for schedule(static)
+        for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t blk_u = static_cast<std::size_t>(blk);
+            const std::size_t b = blk_u * kBasisTileSize;
+            const std::size_t len = std::min(kBasisTileSize, N - b);
+            const std::size_t tile_elems = len * static_cast<std::size_t>(k_new);
+            std::fill_n(c_tile.data(), tile_elems, 0.0);
+            std::fill_n(u_tile.data(), tile_elems, 0.0);
+            std::fill_n(vt_tile.data(), tile_elems, 0.0);
+
+            // C_new = V(0..m) * Q_C, and Vtilde_new += V(k_old..m-1) * P_k(k_old..m-1, :)
+            for (int i = 0; i <= m; ++i) {
+                const double* OPENLBM_RESTRICT vi =
+                    std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
+                const bool in_varn = (i >= k_old && i < m);
+                int r = 0;
+                for (; r + 4 <= k_new; r += 4) {
+                    const double q0 = hr.Q_C(i, r), q1 = hr.Q_C(i, r + 1), q2 = hr.Q_C(i, r + 2),
+                                 q3 = hr.Q_C(i, r + 3);
+                    double* OPENLBM_RESTRICT c0 = c_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT c1 = c0 + len;
+                    double* OPENLBM_RESTRICT c2 = c1 + len;
+                    double* OPENLBM_RESTRICT c3 = c2 + len;
+                    if (in_varn) {
+                        const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1),
+                                     p2 = hr.P_k(i, r + 2), p3 = hr.P_k(i, r + 3);
+                        double* OPENLBM_RESTRICT vt0 =
+                            vt_tile.data() + static_cast<std::size_t>(r) * len;
+                        double* OPENLBM_RESTRICT vt1 = vt0 + len;
+                        double* OPENLBM_RESTRICT vt2 = vt1 + len;
+                        double* OPENLBM_RESTRICT vt3 = vt2 + len;
+                        for (std::size_t t = 0; t < len; ++t) {
+                            const double vit = vi[t];
+                            c0[t] += q0 * vit;
+                            c1[t] += q1 * vit;
+                            c2[t] += q2 * vit;
+                            c3[t] += q3 * vit;
+                            vt0[t] += p0 * vit;
+                            vt1[t] += p1 * vit;
+                            vt2[t] += p2 * vit;
+                            vt3[t] += p3 * vit;
+                        }
+                    } else {
+                        for (std::size_t t = 0; t < len; ++t) {
+                            const double vit = vi[t];
+                            c0[t] += q0 * vit;
+                            c1[t] += q1 * vit;
+                            c2[t] += q2 * vit;
+                            c3[t] += q3 * vit;
+                        }
+                    }
+                }
+                for (; r < k_new; ++r) {
+                    const double qr = hr.Q_C(i, r);
+                    double* OPENLBM_RESTRICT cr = c_tile.data() + static_cast<std::size_t>(r) * len;
+                    if (in_varn) {
+                        const double pr = hr.P_k(i, r);
+                        double* OPENLBM_RESTRICT vtr =
+                            vt_tile.data() + static_cast<std::size_t>(r) * len;
+                        for (std::size_t t = 0; t < len; ++t) {
+                            const double vit = vi[t];
+                            cr[t] += qr * vit;
+                            vtr[t] += pr * vit;
+                        }
+                    } else {
+                        for (std::size_t t = 0; t < len; ++t) {
+                            cr[t] += qr * vi[t];
+                        }
+                    }
+                }
+            }
+
+            // U_new = Z(0..m-1) * P_k
+            for (int i = 0; i < m; ++i) {
+                const float* OPENLBM_RESTRICT zi = Z.col(i) + b;
+                int r = 0;
+                for (; r + 4 <= k_new; r += 4) {
+                    const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1), p2 = hr.P_k(i, r + 2),
+                                 p3 = hr.P_k(i, r + 3);
+                    double* OPENLBM_RESTRICT u0 = u_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT u1 = u0 + len;
+                    double* OPENLBM_RESTRICT u2 = u1 + len;
+                    double* OPENLBM_RESTRICT u3 = u2 + len;
+                    for (std::size_t t = 0; t < len; ++t) {
+                        const double zit = static_cast<double>(zi[t]);
+                        u0[t] += p0 * zit;
+                        u1[t] += p1 * zit;
+                        u2[t] += p2 * zit;
+                        u3[t] += p3 * zit;
+                    }
+                }
+                for (; r < k_new; ++r) {
+                    const double pr = hr.P_k(i, r);
+                    double* OPENLBM_RESTRICT ur = u_tile.data() + static_cast<std::size_t>(r) * len;
+                    for (std::size_t t = 0; t < len; ++t) {
+                        ur[t] += pr * static_cast<double>(zi[t]);
+                    }
+                }
+            }
+
+            // Vtilde_new += V_tilde(0..k_old-1) * P_k(0..k_old-1, :)
+            for (int i = 0; i < k_old; ++i) {
+                const float* OPENLBM_RESTRICT vti = V_tilde.col(i) + b;
+                int r = 0;
+                for (; r + 4 <= k_new; r += 4) {
+                    const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1), p2 = hr.P_k(i, r + 2),
+                                 p3 = hr.P_k(i, r + 3);
+                    double* OPENLBM_RESTRICT vt0 =
+                        vt_tile.data() + static_cast<std::size_t>(r) * len;
+                    double* OPENLBM_RESTRICT vt1 = vt0 + len;
+                    double* OPENLBM_RESTRICT vt2 = vt1 + len;
+                    double* OPENLBM_RESTRICT vt3 = vt2 + len;
+                    for (std::size_t t = 0; t < len; ++t) {
+                        const double vtit = static_cast<double>(vti[t]);
+                        vt0[t] += p0 * vtit;
+                        vt1[t] += p1 * vtit;
+                        vt2[t] += p2 * vtit;
+                        vt3[t] += p3 * vtit;
+                    }
+                }
+                for (; r < k_new; ++r) {
+                    const double pr = hr.P_k(i, r);
+                    double* OPENLBM_RESTRICT vtr =
+                        vt_tile.data() + static_cast<std::size_t>(r) * len;
+                    for (std::size_t t = 0; t < len; ++t) {
+                        vtr[t] += pr * static_cast<double>(vti[t]);
+                    }
+                }
+            }
+
+            // Write back into the first k_new columns of V, Z, and V_tilde
+            for (int r = 0; r < k_new; ++r) {
+                const double* cr = c_tile.data() + static_cast<std::size_t>(r) * len;
+                const double* ur = u_tile.data() + static_cast<std::size_t>(r) * len;
+                const double* vtr = vt_tile.data() + static_cast<std::size_t>(r) * len;
+                double* OPENLBM_RESTRICT vr_dst = V.col(r) + b;
+                float* OPENLBM_RESTRICT zr_dst = Z.col(r) + b;
+                float* OPENLBM_RESTRICT vtr_dst = V_tilde.col(r) + b;
+                for (std::size_t t = 0; t < len; ++t) {
+                    vr_dst[t] = cr[t];
+                    zr_dst[t] = static_cast<float>(ur[t]);
+                    vtr_dst[t] = static_cast<float>(vtr[t]);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
@@ -555,14 +891,93 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
 
     std::fill(x_spec, x_spec + N, 0.0);
 
+    // Flexible GMRES / GCRO-DR: the non-resting preconditioner works in single precision, so
+    // M^{-1}(V y) differs from the combination of stored vectors M^{-1} v_j by O(1e-7) relative
+    // errors that would decouple the true residual from its Arnoldi estimate. Z keeps those
+    // vectors. The preconditioner of a resting state works in double precision and needs no Z.
+    const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
+
+    // Bounded subspace width m_max and recycled harmonic Ritz dimension k_target.
+    // Flexible GCRO-DR bounds basis memory to ~kTargetKrylovBytes (at least
+    // kMinFlexibleSubspaceCols on large grids, capped at kMaxFlexibleSubspaceCols on small grids).
+    const std::size_t col_bytes =
+        std::max<std::size_t>(1, checked_mul_size(N, sizeof(double) + sizeof(float)));
+    const std::size_t max_vecs = std::max<std::size_t>(1, kMaxKrylovBytes / col_bytes);
+    const int m_mem_cap = static_cast<int>(
+        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+
+    int m_max = 1;
+    int k_target = 0;
+    int k_max_allowed = 0;
+    if (flexible) {
+        // Account for FP64 V (8 B), FP32 Z (4 B), and up to m/2 FP32 V_tilde (~2 B/col) = 14 B/col.
+        const std::size_t eff_col_bytes = std::max<std::size_t>(1, checked_mul_size(N, 14));
+        const int m_budget = static_cast<int>(
+            std::min<std::size_t>(std::max<std::size_t>(1, kTargetKrylovBytes / eff_col_bytes),
+                                  static_cast<std::size_t>(kMaxFlexibleSubspaceCols)));
+        const int m_bounded = std::max(kMinFlexibleSubspaceCols, m_budget);
+        m_max = std::max(1, std::min({m_bounded, max_iter, m_mem_cap}));
+        k_target = (m_max >= 6) ? std::min(kMaxRecycleCols, std::max(2, m_max / 2)) : 0;
+        k_max_allowed = (k_target > 0) ? std::min(k_target + 1, m_max - 2) : 0;
+    } else {
+        m_max = std::max(1, std::min({restart, max_iter, m_mem_cap}));
+    }
+
+    // Lease a thread-safe reusable Krylov workspace from LinearOperator for flexible solves.
+    // Resting-state solves preserve the minimal local fast path (slab_cols = 1, no Z/V_tilde,
+    // no pooled memory retained on LinearOperator).
+    std::unique_ptr<KrylovWorkspaceLease> ws_lease;
+    std::vector<double> local_b, local_r, local_z, local_dx, local_u_tmp;
+    AlignedPtr local_w_buf;
+    std::unique_ptr<SlabBasis> local_V;
+
+    double* b = nullptr;
+    double* r = nullptr;
+    double* z = nullptr;
+    double* dx = nullptr;
+    double* u_tmp = nullptr;
+    double* w = nullptr;
+    SlabBasis* V_ptr = nullptr;
+    FloatBasis* Z = nullptr;
+    FloatBasis* V_tilde = nullptr;
+
+    if (flexible) {
+        ws_lease = std::make_unique<KrylovWorkspaceLease>(KrylovWorkspaceAccess::pool(op));
+        KrylovWorkspace& ws = ws_lease->get();
+        ws.prepare(N, /*flexible=*/true, m_max + 1, m_max + 1, m_max, k_max_allowed);
+        ws_lease->sync_bytes();
+        b = ws.b.data();
+        r = ws.r.data();
+        z = ws.z.data();
+        dx = ws.dx.data();
+        u_tmp = ws.u_tmp.data();
+        w = ws.w_buf.get();
+        V_ptr = ws.V.get();
+        Z = ws.Z.get();
+        V_tilde = ws.V_tilde.get();
+    } else {
+        local_b.resize(N);
+        local_r.resize(N);
+        local_z.resize(N);
+        local_dx.resize(N);
+        local_u_tmp.resize(N);
+        local_w_buf = alloc_aligned_doubles(N);
+        local_V = std::make_unique<SlabBasis>(N, /*requested_slab_cols=*/1, m_max);
+        b = local_b.data();
+        r = local_r.data();
+        z = local_z.data();
+        dx = local_dx.data();
+        u_tmp = local_u_tmp.data();
+        w = local_w_buf.get();
+        V_ptr = local_V.get();
+    }
+
     // Solve D_L * L(x) = D_L * b where b = -f, with right preconditioner M^{-1} D_L^{-1}
     const EquationScale eq(grid, op);
-    std::vector<double> b(N);
-    std::vector<double> r(N);
+
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
-    const KrylovRhsStatus rhs_status =
-        init_krylov_rhs(f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm);
+    const KrylovRhsStatus rhs_status = init_krylov_rhs(f_spec, eq, N, b, r, b_norm, b_sc_norm);
     if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
@@ -574,56 +989,39 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
         return;
     }
 
-    const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
-
-    // Memory-bounded maximum subspace: the basis V [double] and the preconditioned basis
-    // Z = M^{-1} D_L^{-1} V [float] together stay below kMaxKrylovBytes. Slabs are allocated
-    // lazily, so the memory is only used by solves that need that many iterations.
-    const std::size_t col_bytes =
-        std::max<std::size_t>(1, checked_mul_size(N, sizeof(double) + sizeof(float)));
-    const std::size_t max_vecs = std::max<std::size_t>(1, kMaxKrylovBytes / col_bytes);
-    const int m_mem_cap = static_cast<int>(
-        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max())));
-    const int m_init = std::max(1, std::min(restart, m_mem_cap));
-    const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
-
-    // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
-    // (Baker, Jessup & Manteuffel 2005).
-    const int k_aug = (m_init >= 10) ? std::min(8, m_init / 5) : 0;
-    std::vector<double> z(N);
-    std::vector<double> dx(N);
-    std::vector<double> u_tmp(N);
-    AlignedPtr w_buf = alloc_aligned_doubles(N);
-    double* w = w_buf.get();
+    double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
     BasisOrthogonalizer orthogonalizer(N);
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
 
-    // Flexible GMRES: the preconditioner works in single precision, so M^{-1}(V y) differs
-    // from the combination of the stored vectors M^{-1} v_j by O(1e-7) relative errors that
-    // would decouple the true residual from its Arnoldi estimate. Z keeps those vectors.
-    // The preconditioner of a resting state works in double precision and needs no Z.
-    const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
+    SlabBasis& V = *V_ptr;
 
-    // Slab-allocated 64-byte aligned Arnoldi basis. Resting-state solves normally
-    // converge in one iteration: avoid reserving a whole restart-width slab for
-    // them, while still allowing every Krylov column up to m_cap on demand.
-    // Non-resting states retain their existing chunk size and OOM fallback.
-    const int slab_cols = flexible ? m_init : 1;
-    SlabBasis V(N, slab_cols, m_cap);
-    FloatBasis Z(N, m_init, m_cap);
+    // Recycled subspace state across restarts:
+    //   C_k     stored in V.col(0..k_cur-1) [FP64, orthonormal]
+    //   U_k     stored in Z->col(0..k_cur-1) [FP32]
+    //   Vtilde  stored in V_tilde->col(0..k_cur-1) [FP32]
+    //   A * U_k = C_k * diag(D_k)
+    int k_cur = 0;
+    std::vector<double> D_k;
+    std::vector<double> c_proj;
+    std::vector<double> proj_partial;
+    std::vector<double> proj_tile_sq;
+    std::vector<double> cross_partial;
 
-    std::vector<std::vector<double>> Z_aug;
-    std::vector<std::vector<double>> W_aug;
-    int n_aug = 0;
-
-    // Column-major Hessenberg H[j] has length j + 2
-    std::vector<std::vector<double>> H;
+    // Unrotated column-major blocks for the current cycle:
+    //   B_cols[j][0..k_cur-1]   = C_k^T (A z_j)
+    //   H_raw[j][0..j+1]        = V_{0..j+1}^T (A z_j)
+    //   H_rot[j][0..j+1]        = Givens-rotated upper-triangular copy of H_raw
+    std::vector<std::vector<double>> B_cols;
+    std::vector<std::vector<double>> H_raw;
+    std::vector<std::vector<double>> H_rot;
+    std::vector<double> h_work;
     std::vector<double> cs;
     std::vector<double> sn;
     std::vector<double> g;
-    std::vector<double> y_sol;
+    std::vector<double> y2;
+    std::vector<double> y_full;
 
     int total_iter = 0;
     int matvecs = 0;
@@ -636,182 +1034,228 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     double beta = b_sc_norm;
 
     while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
-        double* v0 = V.ensure_col(0);
-        // Direct division also handles subnormal beta without overflowing 1/beta.
-        for (std::size_t i = 0; i < N; ++i)
-            v0[i] = r[i] / beta;
+        // Project current residual onto C_k^\perp when recycling is active.
+        c_proj.clear();
+        if (k_cur > 0) {
+            beta = project_out_recycled(V, k_cur, r, N, nblk, c_proj, proj_partial, proj_tile_sq);
+        }
 
-        int m_cur = std::min(m_init, m_cap);
-        int m_arnoldi = std::max(1, m_cur - n_aug);
-
-        H.clear();
+        const int m_arn = std::max(1, m_max - k_cur);
+        B_cols.clear();
+        H_raw.clear();
+        H_rot.clear();
         cs.clear();
         sn.clear();
         g.assign(1, beta);
 
         int j = 0;
-        while (j < m_cur && total_iter < max_iter) {
-            if (j < m_arnoldi) {
-                const double* vj = V.col(j);
-                eq.unscale(vj, u_tmp.data(), N);
-                op.apply_preconditioner(u_tmp.data(), z.data());
+        bool stored_next_v = false;
+        if (beta > 0.0 && std::isfinite(beta)) {
+            double* v0 = V.ensure_col(k_cur);
+            // Direct division also handles subnormal beta without overflowing 1/beta.
+            for (std::size_t i = 0; i < N; ++i)
+                v0[i] = r[i] / beta;
+
+            orthogonalizer.reset_orthonormal_prefix(k_cur);
+
+            while (j < m_arn && total_iter < max_iter) {
+                stored_next_v = false;
+                const double* vj = V.col(k_cur + j);
+                eq.unscale(vj, u_tmp, N);
+                op.apply_preconditioner(u_tmp, z);
                 if (flexible) {
-                    // Round before applying L so that column j of L Z matches the stored vector
-                    float* zj = Z.ensure_col(j);
-                    double* zd = z.data();
+                    // Round before applying L so that column (k_cur + j) of L Z matches stored Z
+                    float* zj = Z->ensure_col(k_cur + j);
                     [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
 #pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
                     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
-                        zj[i] = static_cast<float>(zd[i]);
-                        zd[i] = zj[i];
+                        zj[i] = static_cast<float>(z[i]);
+                        z[i] = zj[i];
                     }
                 }
-                op.apply_steady(z.data(), u_tmp.data());
-                eq.scale(u_tmp.data(), w, N);
+                op.apply_steady(z, u_tmp);
+                eq.scale(u_tmp, w, N);
                 ++matvecs;
                 ++total_iter;
-            } else {
-                const int p = j - m_arnoldi;
-                const double* wp_aug = W_aug[static_cast<std::size_t>(p)].data();
-                std::copy(wp_aug, wp_aug + N, w);
-            }
 
-            H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
-            double* h_col = H[static_cast<std::size_t>(j)].data();
-            const double h_next = orthogonalizer.step(V, j, w, h_col);
-            h_col[j + 1] = h_next;
+                const std::size_t full_col_idx = static_cast<std::size_t>(k_cur + j);
+                h_work.assign(full_col_idx + 2, 0.0);
+                const double h_next = orthogonalizer.step(V, k_cur + j, w, h_work.data());
+                h_work[full_col_idx + 1] = h_next;
 
-            // Apply previous Givens rotations to column j of H
-            for (int i = 0; i < j; ++i) {
-                const double h1 = h_col[i];
-                const double h2 = h_col[i + 1];
-                h_col[i] = cs[i] * h1 + sn[i] * h2;
-                h_col[i + 1] = -sn[i] * h1 + cs[i] * h2;
-            }
+                // Split h_work into B_cols[j] (length k_cur) and H_raw[j] (length j + 2)
+                if (k_cur > 0) {
+                    B_cols.emplace_back(h_work.begin(), h_work.begin() + k_cur);
+                }
+                H_raw.emplace_back(h_work.begin() + k_cur, h_work.end());
+                H_rot.emplace_back(H_raw.back());
+                double* h_col = H_rot.back().data();
 
-            // Compute new Givens rotation
-            const double hj = h_col[j];
-            const double hj1 = h_col[j + 1];
-            const double denom = std::hypot(hj, hj1);
-            double cj = 1.0, sj = 0.0;
-            if (denom > 0.0) {
-                cj = hj / denom;
-                sj = hj1 / denom;
-            }
-            cs.push_back(cj);
-            sn.push_back(sj);
-            h_col[j] = cj * hj + sj * hj1;
-            h_col[j + 1] = 0.0;
+                // Apply previous Givens rotations to column j of H_rot
+                for (int i = 0; i < j; ++i) {
+                    const double h1 = h_col[i];
+                    const double h2 = h_col[i + 1];
+                    h_col[i] = cs[i] * h1 + sn[i] * h2;
+                    h_col[i + 1] = -sn[i] * h1 + cs[i] * h2;
+                }
 
-            const double gj = g[static_cast<std::size_t>(j)];
-            g[static_cast<std::size_t>(j)] = cj * gj;
-            g.push_back(-sj * gj);
+                // Compute new Givens rotation
+                const double hj = h_col[j];
+                const double hj1 = h_col[j + 1];
+                const double denom = std::hypot(hj, hj1);
+                double cj = 1.0, sj = 0.0;
+                if (denom > 0.0) {
+                    cj = hj / denom;
+                    sj = hj1 / denom;
+                }
+                cs.push_back(cj);
+                sn.push_back(sj);
+                h_col[j] = cj * hj + sj * hj1;
+                h_col[j + 1] = 0.0;
 
-            ++j;
-            if (std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= inner_trigger_tol) {
-                break;
-            }
+                const double gj = g[static_cast<std::size_t>(j)];
+                g[static_cast<std::size_t>(j)] = cj * gj;
+                g.push_back(-sj * gj);
 
-            // Extend the Krylov space in steps of `restart` while memory allows: discarding the
-            // basis would lose the superlinear phase of convergence. An estimate that is already
-            // below tol but not below inner_trigger_tol (unscaled norm) may have stagnated at
-            // rounding level; then continue from the true residual instead.
-            if (j == m_arnoldi && total_iter < max_iter && m_cur < m_cap) {
+                ++j;
                 const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
-                if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
-                    const int step_grow = std::min(m_init, m_cap - m_cur);
-                    m_cur += step_grow;
-                    m_arnoldi += step_grow;
+                const bool hit_tol = (cur_res / b_sc_norm <= inner_trigger_tol);
+                const bool happy_breakdown = (h_next <= 1e-300);
+                // When solving to an unscaled tolerance near rounding level, the scaled Givens
+                // estimate may drop below tol without reaching inner_trigger_tol (0.05 * tol).
+                // At restart boundaries, exit to check/restart from the true residual.
+                const bool unscaled_refresh = use_unscaled && (j % restart == 0) &&
+                                              (cur_res / b_sc_norm <= tol) &&
+                                              (cur_res <= 0.02 * beta);
+
+                // Store V[k_cur + j] if another Arnoldi step will run OR if we will need
+                // W_{m+1} = [C_k, V_{0..j}] for harmonic Ritz recycling at restart.
+                const bool need_next_v =
+                    (!hit_tol && !happy_breakdown && !unscaled_refresh && total_iter < max_iter &&
+                     (j < m_arn || (k_target > 0 && k_cur + j > k_target)));
+                if (need_next_v) {
+                    orthogonalizer.store_next(w, h_next, V.ensure_col(k_cur + j));
+                    stored_next_v = true;
+                }
+
+                if (hit_tol || happy_breakdown || unscaled_refresh) {
+                    break;
                 }
             }
-
-            // A converged, exhausted, or restarting cycle never reads V[j].
-            // Only normalize/allocate it after the stop and extension decisions.
-            if (j < m_cur && total_iter < max_iter) {
-                orthogonalizer.store_next(w, h_next, V.ensure_col(j));
-            }
         }
 
-        // Back-substitution for upper-triangular H[0..j-1][0..j-1] y = g[0..j-1]
-        y_sol.assign(static_cast<std::size_t>(j), 0.0);
+        // Back-substitution for upper-triangular H_rot[0..j-1][0..j-1] y2 = g[0..j-1]
+        y2.assign(static_cast<std::size_t>(j), 0.0);
         for (int i = j - 1; i >= 0; --i) {
             double s = g[static_cast<std::size_t>(i)];
-            for (int k = i + 1; k < j; ++k) {
-                s -= H[static_cast<std::size_t>(k)][static_cast<std::size_t>(i)] *
-                     y_sol[static_cast<std::size_t>(k)];
+            for (int l = i + 1; l < j; ++l) {
+                s -= H_rot[static_cast<std::size_t>(l)][static_cast<std::size_t>(i)] *
+                     y2[static_cast<std::size_t>(l)];
             }
-            const double diag = H[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
-            y_sol[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
+            const double diag = H_rot[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
+            y2[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
         }
 
-        // Accumulate dx = M^{-1} V[:, 0..j_arn-1] * y + sum_p y[m_arn+p] * Z_aug[p]
-        const int j_arn = std::min(j, m_arnoldi);
-        if (flexible) {
-            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
-            for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
-                const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
-                const std::size_t len = std::min(kBasisTileSize, N - b0);
-                Z.combine_tile(y_sol.data(), j_arn, b0, len, dx.data() + b0);
+        // Combine recycled coefficients y1 = D_k^{-1} * (c_proj - B * y2) with y2
+        const int m_total = k_cur + j;
+        y_full.assign(static_cast<std::size_t>(m_total), 0.0);
+        for (int i = 0; i < k_cur; ++i) {
+            double s = c_proj[static_cast<std::size_t>(i)];
+            for (int l = 0; l < j; ++l) {
+                s -= B_cols[static_cast<std::size_t>(l)][static_cast<std::size_t>(i)] *
+                     y2[static_cast<std::size_t>(l)];
             }
-        } else if (j_arn == 1) {
+            const double di = D_k[static_cast<std::size_t>(i)];
+            y_full[static_cast<std::size_t>(i)] = (std::abs(di) > 1e-300) ? (s / di) : 0.0;
+        }
+        for (int l = 0; l < j; ++l) {
+            y_full[static_cast<std::size_t>(k_cur + l)] = y2[static_cast<std::size_t>(l)];
+        }
+
+        // Accumulate dx = Z_hat[:, 0..m_total-1] * y_full
+        if (flexible) {
+            if (m_total > 0) {
+                [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, N - b0);
+                    Z->combine_tile(y_full.data(), m_total, b0, len, dx + b0);
+                }
+                axpy(1.0, dx, x_spec, N);
+            }
+        } else if (j == 1) {
             // z is still the first preconditioned basis vector. An exact
             // resting-state preconditioner typically needs just this column.
+            const double y0 = y2[0];
             for (std::size_t i = 0; i < N; ++i)
-                dx[i] = y_sol[0] * z[i];
-        } else {
-            std::fill(z.begin(), z.end(), 0.0);
-            for (int i = 0; i < j_arn; ++i) {
-                axpy(y_sol[static_cast<std::size_t>(i)], V.col(i), z.data(), N);
+                x_spec[i] += y0 * z[i];
+        } else if (j > 0) {
+            std::fill_n(z, N, 0.0);
+            for (int i = 0; i < j; ++i) {
+                axpy(y2[static_cast<std::size_t>(i)], V.col(i), z, N);
             }
-            eq.unscale(z.data(), u_tmp.data(), N);
-            op.apply_preconditioner(u_tmp.data(), dx.data());
+            eq.unscale(z, u_tmp, N);
+            op.apply_preconditioner(u_tmp, dx);
+            axpy(1.0, dx, x_spec, N);
         }
-        for (int i = m_arnoldi; i < j; ++i) {
-            const int p = i - m_arnoldi;
-            axpy(y_sol[static_cast<std::size_t>(i)], Z_aug[static_cast<std::size_t>(p)].data(),
-                 dx.data(), N);
-        }
-        axpy(1.0, dx.data(), x_spec, N);
 
         // One physical matvec per cycle provides both diagnostics and
         // the next pinned residual. No additional final matvec is needed.
-        eval_physical_and_pinned_residuals(
-            eq, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate, w,
-            use_unscaled ? u_tmp.data() : w, N, matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
-            pinned_rel_res);
+        eval_physical_and_pinned_residuals(eq, op, x_spec, b, b_norm, b_sc_norm, use_unscaled,
+                                           pi0_off, pin_rate, w, use_unscaled ? u_tmp : w, N,
+                                           matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
+                                           pinned_rel_res);
         if (pinned_rel_res <= tol || !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
             break;
         }
         // The energy-scaled path has already placed the next residual in w.
-        if (use_unscaled) eq.scale(u_tmp.data(), w, N);
+        if (use_unscaled) eq.scale(u_tmp, w, N);
 
-        // LGMRES uses the difference of the old and new scaled residuals.
-        if (k_aug > 0) {
-            const double dx_norm = norm2(dx.data(), N);
-            if (dx_norm > 1e-300) {
-                const double inv_dx = 1.0 / dx_norm;
-                if (n_aug == k_aug) {
-                    std::rotate(Z_aug.begin(), Z_aug.begin() + 1, Z_aug.end());
-                    std::rotate(W_aug.begin(), W_aug.begin() + 1, W_aug.end());
-                    --n_aug;
-                }
-                if (static_cast<int>(Z_aug.size()) <= n_aug) {
-                    Z_aug.emplace_back(N);
-                    W_aug.emplace_back(N);
-                }
-                double* zslot = Z_aug[static_cast<std::size_t>(n_aug)].data();
-                double* wslot = W_aug[static_cast<std::size_t>(n_aug)].data();
-                for (std::size_t i = 0; i < N; ++i) {
-                    zslot[i] = dx[i] * inv_dx;
-                    wslot[i] = (r[i] - w[i]) * inv_dx;
-                }
-                ++n_aug;
+        std::copy_n(w, N, r);
+        beta = use_unscaled ? norm2(r, N) : pinned_abs_res;
+
+        // Harmonic Ritz subspace recycling for the next cycle.
+        // Fall back cleanly to k_cur = 0 if j == 0 (no new Arnoldi steps), if V[k_cur + j]
+        // was not stored, or if the projected pencil is degenerate/near-singular.
+        const bool can_recycle =
+            (flexible && k_target > 0 && j > 0 && (k_cur + j) > k_target && stored_next_v);
+        if (can_recycle) {
+            const int m_cur = k_cur + j;
+            DenseMatrix G_m(m_cur + 1, m_cur, 0.0);
+            for (int i = 0; i < k_cur; ++i) {
+                G_m(i, i) = D_k[static_cast<std::size_t>(i)];
             }
+            for (int l = 0; l < j; ++l) {
+                for (int i = 0; i < k_cur; ++i) {
+                    G_m(i, k_cur + l) =
+                        B_cols[static_cast<std::size_t>(l)][static_cast<std::size_t>(i)];
+                }
+                const auto& hcol = H_raw[static_cast<std::size_t>(l)];
+                for (int i = 0; i <= l + 1; ++i) {
+                    G_m(k_cur + i, k_cur + l) = hcol[static_cast<std::size_t>(i)];
+                }
+            }
+
+            DenseMatrix M_cross;
+            build_cross_matrix(V, *V_tilde, k_cur, j, N, nblk, M_cross, cross_partial);
+
+            HarmonicRitzResult hr;
+            if (detail::compute_harmonic_ritz_update(G_m, M_cross, k_target, k_max_allowed, hr)) {
+                update_recycled_bases_inplace(V, *Z, *V_tilde, k_cur, j, hr, N, nblk);
+                k_cur = hr.k_eff;
+                D_k = std::move(hr.D);
+            } else {
+                k_cur = 0;
+                D_k.clear();
+            }
+        } else {
+            k_cur = 0;
+            D_k.clear();
         }
-        std::copy_n(w, N, r.data());
-        beta = use_unscaled ? norm2(r.data(), N) : pinned_abs_res;
     }
+
+    if (ws_lease) ws_lease->sync_bytes();
 
     const int pinned_converged = (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) ? 1 : 0;
     const int phys_converged = (std::isfinite(phys_rel_res) && phys_rel_res <= tol) ? 1 : 0;

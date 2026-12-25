@@ -1,4 +1,5 @@
 #include "openlbm/operator.hpp"
+#include "krylov_workspace.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 
@@ -572,6 +573,7 @@ void LinearOperator::swap_state(LinearOperator& other) {
     std::swap(bs_cache_, other.bs_cache_);
     scratch_pool_.swap(other.scratch_pool_);
     std::swap(leased_scratch_bytes_, other.leased_scratch_bytes_);
+    krylov_pool_.swap(other.krylov_pool_);
     precond_ws_pool_.swap(other.precond_ws_pool_);
     imex_lu_cache_.swap(other.imex_lu_cache_);
     imex_ws_pool_.swap(other.imex_ws_pool_);
@@ -2314,6 +2316,9 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
                 bytes += scratch->memory_bytes();
             }
         }
+        if (krylov_pool_) {
+            bytes += krylov_pool_->memory_bytes();
+        }
     } catch (...) {
         // noexcept guarantee: ignore lock errors if any
     }
@@ -2357,5 +2362,13 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
     }
     return bytes;
 }
+
+namespace detail {
+
+void KrylovWorkspacePoolDeleter::operator()(KrylovWorkspacePool* ptr) const noexcept {
+    delete ptr;
+}
+
+} // namespace detail
 
 } // namespace openlbm

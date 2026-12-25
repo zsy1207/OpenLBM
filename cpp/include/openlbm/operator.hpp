@@ -17,7 +17,13 @@ namespace openlbm {
 
 namespace detail {
 class ZonalPreconditioner;
-}
+struct KrylovWorkspacePool;
+struct KrylovWorkspaceAccess;
+
+struct KrylovWorkspacePoolDeleter {
+    OPENLBM_API void operator()(KrylovWorkspacePool* ptr) const noexcept;
+};
+} // namespace detail
 
 /**
  * Linearized dry primitive-equation tendency operator L(x) in sigma-coordinates,
@@ -334,6 +340,10 @@ private:
     mutable std::mutex scratch_pool_mutex_;
     mutable std::vector<std::unique_ptr<ApplyScratch>> scratch_pool_;
     mutable std::size_t leased_scratch_bytes_ = 0;
+    mutable std::unique_ptr<detail::KrylovWorkspacePool, detail::KrylovWorkspacePoolDeleter>
+        krylov_pool_;
+
+    friend struct detail::KrylovWorkspaceAccess;
 
     // Reusable per-invocation scratch workspaces for apply_preconditioner().
     // Each call leases an exclusive PrecondWorkspace from precond_ws_pool_ so concurrent

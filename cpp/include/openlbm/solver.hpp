@@ -9,10 +9,10 @@
 namespace openlbm {
 
 /**
- * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
- * The Krylov space grows in steps of `restart` columns up to max_iter columns or 640 MiB,
- * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, or when the
- * residual estimate is below tol but has not met the stricter inner test of the unscaled norm.
+ * Right-preconditioned flexible GCRO-DR / GMRES for L(x) + f = 0 (L(x) = -f).
+ * Non-resting basic states use bounded flexible GCRO-DR with harmonic Ritz subspace recycling
+ * and pooled Krylov slab reuse on LinearOperator; resting basic states preserve the lean
+ * single-column fast path.
  * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default);
  * see solve_gmres_ex() for extended physical-vs-pinned diagnostics.
  */
@@ -21,10 +21,10 @@ OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const d
                              OpenLBMSolveInfo* info);
 
 /**
- * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
- * The Krylov space grows in steps of `restart` columns up to max_iter columns or 640 MiB,
- * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, or when the
- * residual estimate is below tol but has not met the stricter inner test of the unscaled norm.
+ * Right-preconditioned flexible GCRO-DR / GMRES for L(x) + f = 0 (L(x) = -f).
+ * Non-resting basic states use bounded flexible GCRO-DR with harmonic Ritz subspace recycling
+ * and pooled Krylov slab reuse on LinearOperator; resting basic states preserve the lean
+ * single-column fast path.
  * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec,

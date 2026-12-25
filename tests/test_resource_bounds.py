@@ -1411,3 +1411,55 @@ def test_omp_regions_bounded_for_auto_num_threads_and_cross_thread_caller() -> N
     assert proc.returncode == 0, (
         f"Controlled OpenMP cap check failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     )
+
+
+def test_bounded_fgcro_dr_3d_memory_reuse_and_convergence() -> None:
+    """Verify bounded memory, pooled slab reuse, basic-state release, and convergence on a 3D solve."""
+    from conftest import make_3d_basic_state, make_gill_heating
+    from openlbm import SolverType
+
+    with DryLBM(truncation=21, nlev=10, pi_damping=1e-6, num_threads=2) as m:
+        m.set_basic_state_rest()
+        rest_mem = m.memory_bytes
+
+        bs = make_3d_basic_state(m.lat, m.lon, m.sigma, u_jet_ms=35.0)
+        m.set_basic_state(**bs, warn_subtruncation=False)
+        init_3d_mem = m.memory_bytes
+
+        Q = make_gill_heating(m.lat, m.lon, m.sigma, amplitude_k_per_day=2.0)
+        f_spec = m.state_grid_to_spec(T=Q)
+
+        x1, info1 = m.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=600, restart=60, solver=SolverType.GMRES
+        )
+        assert info1.converged
+        assert info1.pinned_converged
+        assert info1.rel_residual <= 1e-9
+        mem_after_first = m.memory_bytes
+        # Pooled Krylov workspace must be accounted for in memory_bytes and stay bounded.
+        assert mem_after_first > init_3d_mem
+        krylov_delta = mem_after_first - init_3d_mem
+        assert krylov_delta < 128 * 1024 * 1024
+
+        # Second solve reuses the pooled slabs with no additional memory growth.
+        x2, info2 = m.solve_steady_spec(
+            f_spec, tol=1e-9, max_iter=600, restart=60, solver=SolverType.GMRES
+        )
+        assert info2.converged
+        assert info2.iterations == info1.iterations
+        assert m.memory_bytes == mem_after_first
+        np.testing.assert_array_equal(x2, x1)
+
+        # Thread-count invariance: 1-thread solve must match 2-thread solve.
+        with DryLBM(truncation=21, nlev=10, pi_damping=1e-6, num_threads=1) as m1:
+            m1.set_basic_state(**bs, warn_subtruncation=False)
+            x_1t, info_1t = m1.solve_steady_spec(
+                f_spec, tol=1e-9, max_iter=600, restart=60, solver=SolverType.GMRES
+            )
+            assert info_1t.converged
+            assert info_1t.iterations == info1.iterations
+            np.testing.assert_allclose(x_1t, x1, rtol=1e-11, atol=1e-12)
+
+        # Switching back to resting state must release the pooled flexible Krylov workspace.
+        m.set_basic_state_rest()
+        assert m.memory_bytes <= rest_mem + 1024 * 1024

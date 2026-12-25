@@ -326,6 +326,8 @@ int main() {
             CHECK(g_tracker.aligned_alloc_sizes[j] == col_bytes);
         }
         CHECK(g_tracker.peak_aligned_bytes == 13 * col_bytes);
+        CHECK(basis.memory_bytes() >= 13 * col_bytes);
+        CHECK(basis.allocated_cols() == 13);
     }
     CHECK(g_tracker.live_aligned_bytes == 0);
 

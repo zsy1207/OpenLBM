@@ -110,7 +110,11 @@ public:
             }
 
             double* base = slab.get();
+            const std::size_t slab_padded =
+                checked_align_up(static_cast<std::size_t>(chunk) * stride_, kAlignDoubles);
+            const std::size_t slab_bytes = checked_mul_size(slab_padded, sizeof(double));
             slabs_.push_back(std::move(slab));
+            allocated_slab_bytes_ += slab_bytes;
             for (int c = 0; c < chunk; ++c) {
                 col_ptrs_.push_back(base + static_cast<std::size_t>(c) * stride_);
             }
@@ -125,12 +129,26 @@ public:
 
     std::size_t stride() const noexcept { return stride_; }
     std::size_t n() const noexcept { return n_; }
+    int max_cols() const noexcept { return max_cols_; }
+    std::size_t allocated_cols() const noexcept { return col_ptrs_.size(); }
+
+    void set_max_cols(int max_cols) noexcept {
+        if (max_cols > max_cols_) {
+            max_cols_ = max_cols;
+        }
+    }
+
+    std::size_t memory_bytes() const noexcept {
+        return allocated_slab_bytes_ + slabs_.capacity() * sizeof(AlignedPtr) +
+               col_ptrs_.capacity() * sizeof(double*);
+    }
 
 private:
     std::size_t n_;
     std::size_t stride_;
     int slab_cols_;
     int max_cols_;
+    std::size_t allocated_slab_bytes_ = 0;
     std::vector<AlignedPtr> slabs_;
     std::vector<double*> col_ptrs_;
 };
