@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -328,3 +329,84 @@ def test_x86_64_disassembly_isa_isolation(tmp_path: Path):
         assert not has_symtab, f"Expected strip --strip-all to remove .symtab from {stripped_copy}"
         stripped_counts = _audit_elf_isa_isolation(stripped_copy, objdump, readelf, nm)
         assert stripped_counts == loaded_counts
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Linux x86-64 compile_commands and elevated-CXXFLAGS ISA isolation checks",
+)
+def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: Path):
+    """Portable x86-64 builds must enforce baseline x86-64 even under elevated CXXFLAGS."""
+    cmake = shutil.which("cmake")
+    objdump = shutil.which("objdump")
+    readelf = shutil.which("readelf")
+    nm = shutil.which("nm")
+    if cmake is None or objdump is None or readelf is None or nm is None:
+        if os.environ.get("CI") or os.environ.get("OPENLBM_REQUIRE_ISA_AUDIT") == "1":
+            pytest.fail("cmake and binutils (objdump/readelf/nm) are required for ISA flag audit")
+        pytest.skip("cmake or binutils not available")
+
+    build_dir = tmp_path / "elevated-v3-build"
+    env = os.environ.copy()
+    env["CXXFLAGS"] = "-march=x86-64-v3 -mavx2 -mfma"
+    subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(build_dir),
+            "-DSKBUILD=OFF",
+            "-DBUILD_TESTING=OFF",
+            "-DOPENLBM_BUILD_STATIC=OFF",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        ],
+        env=env,
+        check=True,
+    )
+
+    compile_commands_path = build_dir / "compile_commands.json"
+    assert compile_commands_path.is_file(), f"Missing {compile_commands_path}"
+    entries = json.loads(compile_commands_path.read_text(encoding="utf-8"))
+    assert entries, "compile_commands.json is empty"
+
+    baseline_checked = 0
+    avx2_checked = 0
+    for entry in entries:
+        src_name = Path(entry["file"]).name
+        tokens = shlex.split(entry["command"])
+        march_flags = [t for t in tokens if t.startswith("-march=")]
+        assert march_flags and march_flags[-1] == "-march=x86-64", (
+            f"Expected final -march=x86-64 for {src_name}, got {march_flags}"
+        )
+        march_idx = max(i for i, t in enumerate(tokens) if t == "-march=x86-64")
+        if src_name.endswith("_avx2.cpp"):
+            avx2_checked += 1
+            for flag in ("-mavx2", "-mfma", "-fno-lto"):
+                assert flag in tokens[march_idx + 1 :], (
+                    f"Expected {flag} after -march=x86-64 for {src_name}: {tokens}"
+                )
+        else:
+            baseline_checked += 1
+            tail = tokens[march_idx + 1 :]
+            for flag in ("-mno-sse3", "-mno-avx", "-mno-avx2", "-mno-fma"):
+                assert flag in tail, f"Expected {flag} after -march=x86-64 for {src_name}: {tokens}"
+            for forbidden in ("-mavx", "-mavx2", "-mfma", "-march=native"):
+                assert forbidden not in tail, (
+                    f"Unexpected {forbidden} in baseline TU {src_name}: {tokens}"
+                )
+
+    assert baseline_checked == 11, f"Expected 11 baseline TUs, checked {baseline_checked}"
+    assert avx2_checked == 4, f"Expected 4 AVX2 TUs, checked {avx2_checked}"
+
+    # Build libopenlbm.so under elevated CXXFLAGS and verify full-section ELF ISA isolation.
+    subprocess.run(
+        [cmake, "--build", str(build_dir), "--target", "openlbm", "--parallel"],
+        env=env,
+        check=True,
+    )
+    built_lib = build_dir / "libopenlbm.so"
+    assert built_lib.is_file(), f"Missing built library {built_lib}"
+    _audit_elf_isa_isolation(built_lib, objdump, readelf, nm)

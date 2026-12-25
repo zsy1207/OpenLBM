@@ -74,8 +74,10 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
-          CMAKE_ARGS: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+          CMAKE_ARGS: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
         run: |
+          g++ -v
+          g++ -Q --help=target | grep -E '^\s*-(march|mtune|mavx|mfma|msse)' || true
           ccache -z
           python -m pip install -e ".[dev,xarray,grib]"
           ccache -s -v

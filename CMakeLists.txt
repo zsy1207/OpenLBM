@@ -59,7 +59,7 @@ option(
 
 find_package(OpenMP REQUIRED)
 
-set(_openlbm_sources
+set(_openlbm_baseline_sources
     cpp/src/cpu_dispatch.cpp
     cpp/src/grid.cpp
     cpp/src/spectral.cpp
@@ -72,6 +72,7 @@ set(_openlbm_sources
     cpp/src/solver_kernels.cpp
     cpp/src/c_api.cpp
 )
+set(_openlbm_sources ${_openlbm_baseline_sources})
 
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles(
@@ -123,6 +124,12 @@ if(_openlbm_enable_avx2_dispatch)
             COMPILE_OPTIONS "/arch:AVX2;/GL-"
         )
     else()
+        # Explicitly prevent baseline TUs from inheriting elevated SIMD flags
+        # (e.g., via environment CXXFLAGS) while restricting AVX2+FMA strictly
+        # to the runtime-dispatched *_avx2.cpp translation units.
+        set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
+            COMPILE_OPTIONS "-mno-sse3;-mno-avx;-mno-avx2;-mno-fma"
+        )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "-mavx2;-mfma;-fno-lto"
         )
@@ -189,6 +196,11 @@ function(_openlbm_configure_library target_name)
             else()
                 target_compile_options(${target_name} PRIVATE -march=native)
             endif()
+        elseif(_openlbm_is_x86_64)
+            # Explicitly anchor portable x86-64 builds to baseline x86-64 (SSE2)
+            # so toolchains defaulting to x86-64-v3 (e.g., Ubuntu amd64v3) or
+            # inherited -march flags never emit elevated SIMD outside *_avx2.cpp.
+            target_compile_options(${target_name} PRIVATE -march=x86-64 -mtune=generic)
         endif()
     endif()
 endfunction()
