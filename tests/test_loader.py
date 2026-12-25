@@ -1382,20 +1382,21 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
         lib.openlbm_destroy(handle_full)
 
 
-def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
+def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit solver='gcrodr' must fail closed instead of silently falling back to GMRES."""
+    """Explicit opt-in solvers ('gmres_lowmem', 'gcrodr') must fail closed on unsupported libs."""
     import numpy as np
     import openlbm.model as model_mod
     from openlbm import DryLBM, HdiffMomentumMode, SolverType, VerticalScheme
 
     real_core = core.get_lib()
+    assert int(SolverType.GMRES_LOWMEM) == 2
     assert int(SolverType.GCRODR) == 3
     assert real_core.has_supports_solver_type is True
     assert real_core.supports_solver_type(SolverType.GMRES) is True
     assert real_core.supports_solver_type(SolverType.BICGSTAB) is True
-    assert real_core.supports_solver_type(2) is False  # reserved for PR #137 GMRES_LOWMEM
+    assert real_core.supports_solver_type(SolverType.GMRES_LOWMEM) is True
     assert real_core.supports_solver_type(SolverType.GCRODR) is True
     assert real_core.supports_solver_type(-1) is False
     assert real_core.supports_solver_type(4) is False
@@ -1407,6 +1408,7 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
         "openlbm_create_v2",
         "openlbm_get_vertical_grid",
         "openlbm_get_hdiff_momentum_mode",
+        "openlbm_set_basic_state_grid_checked",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
         "openlbm_solve_steady_spec_with_norm",
@@ -1442,6 +1444,7 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
     assert v01_core.has_supports_solver_type is False
     assert v01_core.supports_solver_type(SolverType.GMRES) is True
     assert v01_core.supports_solver_type(SolverType.BICGSTAB) is True
+    assert v01_core.supports_solver_type(SolverType.GMRES_LOWMEM) is False
     assert v01_core.supports_solver_type(SolverType.GCRODR) is False
 
     monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: v01_core)
@@ -1458,7 +1461,13 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
         f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
         f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
 
-        for solver_arg in ("gcrodr", SolverType.GCRODR):
+        # Both string and enum forms fail explicitly on both spec and grid entry points
+        for solver_arg in (
+            "gmres_lowmem",
+            SolverType.GMRES_LOWMEM,
+            "gcrodr",
+            SolverType.GCRODR,
+        ):
             with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
                 model.solve_steady_spec(
                     f_spec,
@@ -1489,8 +1498,7 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
         assert res_bicg["info"].converged is True
         assert [c[1] for c in solve_calls] == [int(SolverType.GMRES), int(SolverType.BICGSTAB)]
 
-    # 2. Library exporting openlbm_supports_solver_type supporting PR #137 (0, 1, 2)
-    #    but NOT GCRODR (3): must recognize the two modes distinctly and fail closed.
+    # 2. Library exporting openlbm_supports_solver_type supporting (0, 1, 2) but NOT GCRODR (3)
     def _no_gcrodr_probe(solver_type: int) -> int:
         return 1 if solver_type in (0, 1, 2) else 0
 
@@ -1508,7 +1516,7 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
     no_gcrodr_core._bind()
     assert no_gcrodr_core.has_supports_solver_type is True
     assert no_gcrodr_core.supports_solver_type(SolverType.GMRES) is True
-    assert no_gcrodr_core.supports_solver_type(2) is True
+    assert no_gcrodr_core.supports_solver_type(SolverType.GMRES_LOWMEM) is True
     assert no_gcrodr_core.supports_solver_type(SolverType.GCRODR) is False
 
     monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: no_gcrodr_core)
@@ -1517,3 +1525,31 @@ def test_gcrodr_fails_explicitly_on_v01_or_unsupported_native_library(
         f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
         with pytest.raises(NotImplementedError, match="gcrodr"):
             model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=50, solver="gcrodr")
+
+    # 3. Library exporting openlbm_supports_solver_type that reports 0 for GMRES_LOWMEM (2)
+    def _no_lowmem_probe(solver_type: int) -> int:
+        return 1 if solver_type in (0, 1, 3) else 0
+
+    class _NoLowMemCapabilityProxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            self.openlbm_supports_solver_type = _no_lowmem_probe
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._wrapped, name)
+
+    no_lowmem_core = object.__new__(core.OpenLBMLib)
+    no_lowmem_core.path = real_core.path
+    no_lowmem_core.lib = _NoLowMemCapabilityProxy(real_core.lib)
+    no_lowmem_core._bind()
+    assert no_lowmem_core.has_supports_solver_type is True
+    assert no_lowmem_core.supports_solver_type(SolverType.GMRES) is True
+    assert no_lowmem_core.supports_solver_type(SolverType.GMRES_LOWMEM) is False
+    assert no_lowmem_core.supports_solver_type(SolverType.GCRODR) is True
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: no_lowmem_core)
+    with DryLBM(truncation=4, nlev=2, num_threads=1) as model:
+        f_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        with pytest.raises(NotImplementedError, match="gmres_lowmem"):
+            model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=50, solver="gmres_lowmem")

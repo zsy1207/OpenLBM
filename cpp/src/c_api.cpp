@@ -817,16 +817,19 @@ int run_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, double* 
     return guard_call(h, [&]() -> int {
         if (!h->op) return set_err(h, "solve_steady_spec: operator not initialized");
         if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB &&
-            solver_type != OPENLBM_SOLVER_GCRODR) {
+            solver_type != OPENLBM_SOLVER_GMRES_LOWMEM && solver_type != OPENLBM_SOLVER_GCRODR) {
             throw std::invalid_argument(
-                "solver_type must be OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or "
-                "OPENLBM_SOLVER_GCRODR (3)");
+                "solver_type must be OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), "
+                "OPENLBM_SOLVER_GMRES_LOWMEM (2), or OPENLBM_SOLVER_GCRODR (3)");
         }
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
         if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
             openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
                                        residual_norm);
+        } else if (solver_type == OPENLBM_SOLVER_GMRES_LOWMEM) {
+            openlbm::solve_gmres_lowmem_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
+                                           &full_info, residual_norm);
         } else if (solver_type == OPENLBM_SOLVER_GCRODR) {
             openlbm::solve_gcrodr_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
                                      &full_info, residual_norm);
@@ -1600,7 +1603,7 @@ int openlbm_apply_operator(const OpenLBMHandle* h, const double* x_spec, double*
 
 int openlbm_supports_solver_type(int solver_type) {
     return (solver_type == OPENLBM_SOLVER_GMRES || solver_type == OPENLBM_SOLVER_BICGSTAB ||
-            solver_type == OPENLBM_SOLVER_GCRODR)
+            solver_type == OPENLBM_SOLVER_GMRES_LOWMEM || solver_type == OPENLBM_SOLVER_GCRODR)
                ? 1
                : 0;
 }

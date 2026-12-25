@@ -537,7 +537,7 @@ void test_invalid_solver_type_and_scheme_enums() {
     OpenLBMSolveInfoEx info_ex{};
     OpenLBMResidualDiagnostics diag{};
 
-    const int bad_solvers[3] = {-1, 2, 4};
+    const int bad_solvers[2] = {-1, 4};
     const int bad_enums[2] = {-1, 2};
 
     for (int bad_solver : bad_solvers) {
@@ -546,6 +546,7 @@ void test_invalid_solver_type_and_scheme_enums() {
             REQUIRE(!err.empty());
             REQUIRE(err.find("OPENLBM_SOLVER_GMRES") != std::string::npos);
             REQUIRE(err.find("OPENLBM_SOLVER_BICGSTAB") != std::string::npos);
+            REQUIRE(err.find("OPENLBM_SOLVER_GMRES_LOWMEM") != std::string::npos);
             REQUIRE(err.find("OPENLBM_SOLVER_GCRODR") != std::string::npos);
         };
 
@@ -588,24 +589,27 @@ void test_invalid_solver_type_and_scheme_enums() {
     }
 
     // Capability probe openlbm_supports_solver_type() advertises valid solver enums
-    // and keeps enum value 2 reserved for PR #137's OPENLBM_SOLVER_GMRES_LOWMEM.
-    static_assert(OPENLBM_SOLVER_GCRODR == 3, "OPENLBM_SOLVER_GCRODR must be distinct from 2");
+    static_assert(OPENLBM_SOLVER_GMRES_LOWMEM == 2, "OPENLBM_SOLVER_GMRES_LOWMEM must be 2");
+    static_assert(OPENLBM_SOLVER_GCRODR == 3, "OPENLBM_SOLVER_GCRODR must be 3");
     REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES) == 1);
     REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_BICGSTAB) == 1);
-    REQUIRE(openlbm_supports_solver_type(2) == 0);
+    REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES_LOWMEM) == 1);
     REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_GCRODR) == 1);
     REQUIRE(openlbm_supports_solver_type(-1) == 0);
     REQUIRE(openlbm_supports_solver_type(4) == 0);
     REQUIRE(openlbm_supports_solver_type(999) == 0);
 
-    // Opt-in OPENLBM_SOLVER_GCRODR (3) is accepted by steady solver C APIs
-    REQUIRE(openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
-                                      OPENLBM_SOLVER_GCRODR, &info) == 0);
-    info_ex = OpenLBMSolveInfoEx{};
-    info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
-    REQUIRE(openlbm_solve_steady_spec_with_norm(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
-                                                OPENLBM_SOLVER_GCRODR, OPENLBM_NORM_ENERGY_SCALED,
-                                                &info_ex) == 0);
+    // Opt-in OPENLBM_SOLVER_GMRES_LOWMEM (2) and OPENLBM_SOLVER_GCRODR (3) are accepted by steady
+    // solver C APIs
+    for (int opt_solver : {OPENLBM_SOLVER_GMRES_LOWMEM, OPENLBM_SOLVER_GCRODR}) {
+        REQUIRE(openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5, opt_solver,
+                                          &info) == 0);
+        info_ex = OpenLBMSolveInfoEx{};
+        info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+        REQUIRE(openlbm_solve_steady_spec_with_norm(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
+                                                    opt_solver, OPENLBM_NORM_ENERGY_SCALED,
+                                                    &info_ex) == 0);
+    }
 
     const int step_counts[2] = {0, 1};
     for (int nsteps : step_counts) {

@@ -20,7 +20,7 @@ typedef struct OpenLBMHandle OpenLBMHandle;
 enum OpenLBMSolverType {
     OPENLBM_SOLVER_GMRES = 0,    /* Right-preconditioned restarted GMRES (FP64 basis, 640 MiB) */
     OPENLBM_SOLVER_BICGSTAB = 1, /* Right-preconditioned BiCGSTAB */
-    /* 2 is reserved for OPENLBM_SOLVER_GMRES_LOWMEM (PR #137). */
+    OPENLBM_SOLVER_GMRES_LOWMEM = 2, /* Low-memory GMRES (FP32 basis, blocked ortho, 256 MiB cap) */
     OPENLBM_SOLVER_GCRODR = 3 /* Opt-in bounded flexible GCRO-DR (128 MiB cap + pooled slabs) */
 };
 
@@ -361,7 +361,8 @@ OPENLBM_C_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
  * gravity-wave/IMEX matrices (gw_mat_, imex_*), persistent or transient per-thread
  * workspaces and peak build/apply/transform/preconditioner scratch (ws_, precond_ws_pool_,
  * TeamScratchLease), transient transactional rebuild candidates, grid or basic-state
- * buffers, or the GMRES basis vectors (separate 640 MiB cap).
+ * buffers, or the GMRES basis vectors (separate 640 MiB cap for OPENLBM_SOLVER_GMRES,
+ * 256 MiB cap for OPENLBM_SOLVER_GMRES_LOWMEM).
  *
  * If a non-resting basic state is already active, rebuilds the preconditioner
  * under the new budget. Returns 0 on success, -1 on error.
@@ -580,11 +581,12 @@ OPENLBM_C_API int openlbm_apply_operator(const OpenLBMHandle* handle, const doub
 
 /**
  * Return 1 if the native library supports the given OpenLBMSolverType value
- * (OPENLBM_SOLVER_GMRES, OPENLBM_SOLVER_BICGSTAB, or OPENLBM_SOLVER_GCRODR),
- * and 0 otherwise.
+ * (OPENLBM_SOLVER_GMRES, OPENLBM_SOLVER_BICGSTAB, OPENLBM_SOLVER_GMRES_LOWMEM,
+ * or OPENLBM_SOLVER_GCRODR), and 0 otherwise.
  *
  * Exporting this symbol advertises native support for opt-in solver modes added
- * after v0.1 (such as OPENLBM_SOLVER_GCRODR), allowing callers to fail
+ * after v0.1 (such as OPENLBM_SOLVER_GMRES_LOWMEM and OPENLBM_SOLVER_GCRODR),
+ * allowing callers to fail
  * explicitly rather than silently falling back to default GMRES on older v0.1
  * libraries that ignore unknown solver_type values.
  */
@@ -607,13 +609,15 @@ OPENLBM_C_API int openlbm_supports_solver_type(int solver_type);
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES/GCRO-DR Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
- *   For OPENLBM_SOLVER_GMRES, the Krylov space grows in steps of this size while retained Krylov
- *   buffers stay below 640 MiB (allocated on demand, not included in openlbm_memory_bytes()).
+ *   The Krylov space grows in steps of this size while retained Krylov buffers stay below
+ *   640 MiB for OPENLBM_SOLVER_GMRES (FP64 V + FP32 Z) or 256 MiB for
+ *   OPENLBM_SOLVER_GMRES_LOWMEM (FP32 V + FP32 Z with outer FP64 refresh), allocated on
+ *   demand and not included in openlbm_memory_bytes().
  *   For OPENLBM_SOLVER_GCRODR, the bounded flexible subspace and harmonic Ritz recycling stay
  *   below 128 MiB per solve with pooled Krylov slab reuse bounded separately for retained/leased
  *   bytes and accounted for in openlbm_memory_bytes().
- * - solver_type: OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or
- *   OPENLBM_SOLVER_GCRODR (3). (Value 2 is reserved for OPENLBM_SOLVER_GMRES_LOWMEM.)
+ * - solver_type: OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1),
+ *   OPENLBM_SOLVER_GMRES_LOWMEM (2), or OPENLBM_SOLVER_GCRODR (3).
  * - info: optional v0.1 diagnostic output struct (may be NULL).
  */
 OPENLBM_C_API int openlbm_solve_steady_spec(const OpenLBMHandle* handle, const double* f_spec,

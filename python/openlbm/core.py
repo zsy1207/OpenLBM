@@ -34,7 +34,7 @@ class SolverType(IntEnum):
 
     GMRES = 0
     BICGSTAB = 1
-    # 2 is reserved for GMRES_LOWMEM (PR #137).
+    GMRES_LOWMEM = 2
     GCRODR = 3
 
 
@@ -437,7 +437,8 @@ class OpenLBMLib:
 
         Older v0.1 libraries lacking ``openlbm_supports_solver_type`` only support
         ``SolverType.GMRES`` and ``SolverType.BICGSTAB``; probing prevents silent
-        fallback to default GMRES for newer opt-in modes such as ``GCRODR``.
+        fallback to default GMRES for newer opt-in modes such as ``GMRES_LOWMEM``
+        and ``GCRODR``.
         """
         code = int(solver_type)
         if self.has_supports_solver_type:
