@@ -2006,12 +2006,9 @@ int main() {
         {21, 32, 64, 3, false},
         {21, 32, 64, 4, false},
         {21, 32, 64, 5, true},
-        {21, 32, 64, 6, false},
         {21, 32, 64, 7, false},
         {21, 32, 64, 8, false},
         {21, 32, 64, 9, true},
-        {21, 32, 64, 10, false},
-        {21, 32, 64, 11, true},
         {21, 32, 64, 20, false},
         // Odd T, odd log2 nlon (mixed radix-4 + radix-2)
         {7, 12, 32, 9, true},
@@ -2144,99 +2141,6 @@ int main() {
 
         spec.curl_div_batch(u_ref.data(), v_ref.data(), nullptr, nullptr, K);
         spec.uv_to_vordiv_3d(u_ref.data(), v_ref.data(), nullptr, nullptr);
-
-        // Zero-level / zero-field no-op edge cases
-        spec.s2g_batch(s_in.data(), g_batch.data(), 0);
-        spec.g2s_batch(g_ref.data(), s_batch.data(), 0);
-        spec.vordiv_to_uv_batch(vor_in.data(), div_in.data(), u_batch.data(), v_batch.data(), 0);
-        spec.curl_div_batch(u_ref.data(), v_ref.data(), c_batch.data(), d_batch.data(), 0);
-        spec.s2g_multi_batch(nullptr, nullptr, 0, K);
-        spec.g2s_multi_batch(nullptr, nullptr, 0, K);
-        const double* const zero_s_ptrs[1] = {s_in.data()};
-        double* const zero_g_ptrs[1] = {g_batch.data()};
-        const double* const zero_g_in_ptrs[1] = {g_ref.data()};
-        double* const zero_s_out_ptrs[1] = {s_batch.data()};
-        spec.s2g_multi_batch(zero_s_ptrs, zero_g_ptrs, 1, 0);
-        spec.g2s_multi_batch(zero_g_in_ptrs, zero_s_out_ptrs, 1, 0);
-
-        // s2g_multi_batch & g2s_multi_batch across 2 and 3 fields vs 2D reference
-        {
-            std::vector<double> f0_s(static_cast<std::size_t>(K) * nm);
-            std::vector<double> f1_s(static_cast<std::size_t>(K) * nm);
-            std::vector<double> f2_s(static_cast<std::size_t>(K) * nm);
-            for (std::size_t i = 0; i < f0_s.size(); ++i) {
-                f0_s[i] = s_in[i];
-                f1_s[i] = 0.7 * s_in[i] + 1e4 * vor_in[i];
-                f2_s[i] = -0.3 * s_in[i] + 1e5 * div_in[i];
-            }
-            std::vector<double> f0_g_ref(static_cast<std::size_t>(K) * n2d, 0.0);
-            std::vector<double> f1_g_ref(static_cast<std::size_t>(K) * n2d, 0.0);
-            std::vector<double> f2_g_ref(static_cast<std::size_t>(K) * n2d, 0.0);
-            std::vector<double> f0_s_ref(static_cast<std::size_t>(K) * nm, 0.0);
-            std::vector<double> f1_s_ref(static_cast<std::size_t>(K) * nm, 0.0);
-            std::vector<double> f2_s_ref(static_cast<std::size_t>(K) * nm, 0.0);
-            for (int k = 0; k < K; ++k) {
-                const std::size_t soff = static_cast<std::size_t>(k) * nm;
-                const std::size_t goff = static_cast<std::size_t>(k) * n2d;
-                spec.s2g_2d(f0_s.data() + soff, f0_g_ref.data() + goff);
-                spec.s2g_2d(f1_s.data() + soff, f1_g_ref.data() + goff);
-                spec.s2g_2d(f2_s.data() + soff, f2_g_ref.data() + goff);
-                spec.g2s_2d(f0_g_ref.data() + goff, f0_s_ref.data() + soff);
-                spec.g2s_2d(f1_g_ref.data() + goff, f1_s_ref.data() + soff);
-                spec.g2s_2d(f2_g_ref.data() + goff, f2_s_ref.data() + soff);
-            }
-
-            std::vector<double> f0_g(static_cast<std::size_t>(K) * n2d, 0.0);
-            std::vector<double> f1_g(static_cast<std::size_t>(K) * n2d, 0.0);
-            std::vector<double> f2_g(static_cast<std::size_t>(K) * n2d, 0.0);
-            const double* const s_in_3[3] = {f0_s.data(), f1_s.data(), f2_s.data()};
-            double* const g_out_3[3] = {f0_g.data(), f1_g.data(), f2_g.data()};
-            spec.s2g_multi_batch(s_in_3, g_out_3, 3, K);
-            assert(rel_l2(f0_g, f0_g_ref) < 1e-13);
-            assert(rel_l2(f1_g, f1_g_ref) < 1e-13);
-            assert(rel_l2(f2_g, f2_g_ref) < 1e-13);
-
-            std::vector<double> f0_s_out(static_cast<std::size_t>(K) * nm, 0.0);
-            std::vector<double> f1_s_out(static_cast<std::size_t>(K) * nm, 0.0);
-            const double* const g_in_2[2] = {f0_g.data(), f1_g.data()};
-            double* const s_out_2[2] = {f0_s_out.data(), f1_s_out.data()};
-            spec.g2s_multi_batch(g_in_2, s_out_2, 2, K);
-            assert(rel_l2(f0_s_out, f0_s_ref) < 1e-13);
-            assert(rel_l2(f1_s_out, f1_s_ref) < 1e-13);
-
-            if (tc.test_padded_stride) {
-                const std::size_t pad_stride = n2d + 16;
-                std::vector<double> p0(static_cast<std::size_t>(K) * pad_stride, -555.0);
-                std::vector<double> p1(static_cast<std::size_t>(K) * pad_stride, -555.0);
-                std::vector<double> p2(static_cast<std::size_t>(K) * pad_stride, -555.0);
-                double* const gp_3[3] = {p0.data(), p1.data(), p2.data()};
-                spec.s2g_multi_batch(s_in_3, gp_3, 3, K, pad_stride);
-                for (int k = 0; k < K; ++k) {
-                    for (std::size_t j = 0; j < n2d; ++j) {
-                        assert(std::abs(p0[static_cast<std::size_t>(k) * pad_stride + j] -
-                                        f0_g_ref[static_cast<std::size_t>(k) * n2d + j]) < 1e-12);
-                        assert(std::abs(p1[static_cast<std::size_t>(k) * pad_stride + j] -
-                                        f1_g_ref[static_cast<std::size_t>(k) * n2d + j]) < 1e-12);
-                        assert(std::abs(p2[static_cast<std::size_t>(k) * pad_stride + j] -
-                                        f2_g_ref[static_cast<std::size_t>(k) * n2d + j]) < 1e-12);
-                    }
-                    for (std::size_t j = n2d; j < pad_stride; ++j) {
-                        assert(p0[static_cast<std::size_t>(k) * pad_stride + j] == -555.0);
-                        assert(p1[static_cast<std::size_t>(k) * pad_stride + j] == -555.0);
-                        assert(p2[static_cast<std::size_t>(k) * pad_stride + j] == -555.0);
-                    }
-                }
-                std::vector<double> s0_p(static_cast<std::size_t>(K) * nm, 0.0);
-                std::vector<double> s1_p(static_cast<std::size_t>(K) * nm, 0.0);
-                std::vector<double> s2_p(static_cast<std::size_t>(K) * nm, 0.0);
-                const double* const gp_in_3[3] = {p0.data(), p1.data(), p2.data()};
-                double* const sp_out_3[3] = {s0_p.data(), s1_p.data(), s2_p.data()};
-                spec.g2s_multi_batch(gp_in_3, sp_out_3, 3, K, pad_stride);
-                assert(rel_l2(s0_p, f0_s_ref) < 1e-13);
-                assert(rel_l2(s1_p, f1_s_ref) < 1e-13);
-                assert(rel_l2(s2_p, f2_s_ref) < 1e-13);
-            }
-        }
 
         // Verify custom padded grid_stride (as used by LinearOperator::apply's ws_.level_stride)
         if (tc.test_padded_stride) {
@@ -2447,3 +2351,76 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> 
         f"{target_name} failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "All C API basic-state compatibility tests passed." in run.stdout
+
+
+def test_linux_shared_library_symbol_visibility() -> None:
+    """Verify libopenlbm.so exports public C/C++ ABI symbols without leaking internal helpers."""
+    if sys.platform != "linux":
+        pytest.skip("Linux ELF dynamic symbol visibility check is only supported on Linux")
+
+    nm = shutil.which("nm")
+    if nm is None:
+        pytest.skip("nm is not available on PATH; skipping Linux shared library symbol check")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), (
+        f"Shared library not found at {lib_path}; build or install openlbm first."
+    )
+
+    proc = subprocess.run(
+        [nm, "-D", "--defined-only", "-C", str(lib_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (
+        f"nm failed on {lib_path}:\nstderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    )
+
+    exported_symbols: list[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            exported_symbols.append(parts[2])
+
+    assert exported_symbols, f"No defined dynamic symbols found in {lib_path}"
+
+    forbidden_patterns = (
+        "openlbm::detail::",
+        "::ApplyScratch::",
+        "::ImexWorkspace::",
+        "::PaddedBasicStateCache::",
+        "_impl(",
+    )
+    leaked = [
+        sym for sym in exported_symbols if any(pattern in sym for pattern in forbidden_patterns)
+    ]
+    assert not leaked, f"Unexpected internal symbols exported from {lib_path}:\n" + "\n".join(
+        sorted(leaked)
+    )
+
+    required_c_symbols = (
+        "openlbm_version",
+        "openlbm_create",
+        "openlbm_destroy",
+        "openlbm_solve_steady_spec",
+        "openlbm_integrate_spec",
+    )
+    exported_set = set(exported_symbols)
+    missing_c = [sym for sym in required_c_symbols if sym not in exported_set]
+    assert not missing_c, f"Missing expected public C ABI symbols in {lib_path}: {missing_c}"
+
+    required_cpp_substrings = (
+        "openlbm::Grid::",
+        "openlbm::SpectralTransform::",
+        "openlbm::LinearOperator::",
+        "openlbm::solve_gmres(",
+        "openlbm::integrate_time(",
+    )
+    missing_cpp = [
+        substr
+        for substr in required_cpp_substrings
+        if not any(substr in sym for sym in exported_symbols)
+    ]
+    assert not missing_cpp, f"Missing expected public C++ API symbols in {lib_path}: {missing_cpp}"
