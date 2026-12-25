@@ -3975,3 +3975,120 @@ def test_native_keeps_global_mean_raises_when_model_closed() -> None:
     model.close()
     with pytest.raises(RuntimeError, match="closed"):
         model._native_keeps_global_mean()
+
+
+@pytest.mark.parametrize(
+    "vertical_scheme",
+    [
+        VerticalScheme.SIMMONS_BURRIDGE,
+        VerticalScheme.LEGACY_MIDPOINT,
+        VerticalScheme.ARAKAWA_SUAREZ,
+    ],
+)
+def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
+    vertical_scheme: VerticalScheme,
+) -> None:
+    """Verify non-resting apply per field across vertical schemes, nlev==1, partial tiles, and sigma order."""
+    # Explicit T4 grid with 10x16 = 160 points (160 % 64 = 32), genuinely exercising a partial
+    # 64-point tile tail (whereas default T7 is 16x32 = 512 points with no tail).
+    truncation = 4
+    nlat = 10
+    nlon = 16
+    rng = np.random.default_rng(2026)
+
+    def _assert_state_close_per_field(
+        got: np.ndarray, expected: np.ndarray, nlev: int, nmodes: int
+    ) -> None:
+        block_size = nlev * nmodes
+        slices = (
+            slice(0, block_size),
+            slice(block_size, 2 * block_size),
+            slice(2 * block_size, 3 * block_size),
+            slice(3 * block_size, 3 * block_size + nmodes),
+        )
+        for sl in slices:
+            exp_block = expected[sl]
+            scale = max(float(np.max(np.abs(exp_block))), 1e-30)
+            np.testing.assert_allclose(got[sl], exp_block, rtol=1e-12, atol=1e-12 * scale)
+
+    # 1. Single-level (nlev == 1): no interior vertical faces; carry buffers stay zero.
+    sigma_1 = np.array([0.5], dtype=np.float64)
+    half_1 = np.array([0.0, 1.0], dtype=np.float64)
+    with DryLBM(
+        truncation=truncation,
+        nlev=1,
+        nlat=nlat,
+        nlon=nlon,
+        sigma=sigma_1,
+        sigma_half=half_1,
+        vertical_scheme=vertical_scheme,
+        num_threads=1,
+    ) as model_1:
+        assert model_1.nlat == nlat and model_1.nlon == nlon
+        assert (model_1.nlat * model_1.nlon) % 64 == 32
+        bs_1 = make_3d_basic_state(model_1.lat, model_1.lon, model_1.sigma)
+        model_1.set_basic_state(**bs_1, spectral_truncate=True)
+        x1 = rng.standard_normal(model_1.state_size) * 1e-5
+        y1 = rng.standard_normal(model_1.state_size) * 1e-5
+        Lx1 = model_1.apply_operator(x1)
+        Ly1 = model_1.apply_operator(y1)
+        assert np.isfinite(Lx1).all() and np.isfinite(Ly1).all()
+        Lab1 = model_1.apply_operator(1.7 * x1 - 0.9 * y1)
+        _assert_state_close_per_field(Lab1, 1.7 * Lx1 - 0.9 * Ly1, model_1.nlev, model_1.nmodes)
+
+    # 2. Multi-level ascending vs descending sigma order must yield identical physical tendencies.
+    sigma_asc = np.array([0.08, 0.28, 0.58, 0.88], dtype=np.float64)
+    half_asc = np.array([0.0, 0.17, 0.43, 0.74, 1.0], dtype=np.float64)
+    sigma_desc = sigma_asc[::-1].copy()
+    half_desc = half_asc[::-1].copy()
+
+    def _reverse_state_levels(state: np.ndarray, nlev: int, nmodes: int) -> np.ndarray:
+        out = state.copy()
+        for block in range(3):
+            sl = slice(block * nlev * nmodes, (block + 1) * nlev * nmodes)
+            out[sl] = state[sl].reshape(nlev, nmodes)[::-1].ravel()
+        return out
+
+    with (
+        DryLBM(
+            truncation=truncation,
+            nlev=4,
+            nlat=nlat,
+            nlon=nlon,
+            sigma=sigma_asc,
+            sigma_half=half_asc,
+            vertical_scheme=vertical_scheme,
+            num_threads=1,
+        ) as model_asc,
+        DryLBM(
+            truncation=truncation,
+            nlev=4,
+            nlat=nlat,
+            nlon=nlon,
+            sigma=sigma_desc,
+            sigma_half=half_desc,
+            vertical_scheme=vertical_scheme,
+            num_threads=1,
+        ) as model_desc,
+    ):
+        assert model_asc.nlat == nlat and model_asc.nlon == nlon
+        assert (model_asc.nlat * model_asc.nlon) % 64 == 32
+        bs_asc = make_3d_basic_state(model_asc.lat, model_asc.lon, model_asc.sigma)
+        bs_desc = {
+            "u": np.ascontiguousarray(bs_asc["u"][::-1]),
+            "v": np.ascontiguousarray(bs_asc["v"][::-1]),
+            "T": np.ascontiguousarray(bs_asc["T"][::-1]),
+            "ps": bs_asc["ps"].copy(),
+        }
+        model_asc.set_basic_state(**bs_asc, spectral_truncate=True)
+        model_desc.set_basic_state(**bs_desc, spectral_truncate=True)
+
+        x_asc = rng.standard_normal(model_asc.state_size) * 1e-5
+        x_desc = _reverse_state_levels(x_asc, model_asc.nlev, model_asc.nmodes)
+
+        y_asc = model_asc.apply_operator(x_asc)
+        y_desc = model_desc.apply_operator(x_desc)
+        y_desc_as_asc = _reverse_state_levels(y_desc, model_asc.nlev, model_asc.nmodes)
+
+        assert np.isfinite(y_asc).all() and np.isfinite(y_desc).all()
+        _assert_state_close_per_field(y_desc_as_asc, y_asc, model_asc.nlev, model_asc.nmodes)
