@@ -71,10 +71,10 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 47, (
-        f"Expected 47 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 48, (
+        f"Expected 48 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 47
+    assert len(set(all_decls)) == 48
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
@@ -85,6 +85,7 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_get_hdiff_momentum_mode",
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
+        "openlbm_set_basic_state_grid_checked",
         "openlbm_truncate_basic_state",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",

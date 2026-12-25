@@ -229,6 +229,7 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     missing_symbols = {
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
+        "openlbm_set_basic_state_grid_checked",
         "openlbm_truncate_basic_state",
     }
 
@@ -243,10 +244,11 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
 
     monkeypatch.setattr(ctypes, "CDLL", lambda _path: _V01CDLLProxy(real_cdll))
 
-    # 1. OpenLBMLib loads cleanly and feature-detects all three new symbols as absent
+    # 1. OpenLBMLib loads cleanly and feature-detects all new symbols as absent
     wrapper = core.OpenLBMLib(real_path)
     assert wrapper.has_is_grid_quadratic is False
     assert wrapper.has_set_basic_state_grid_ex is False
+    assert wrapper.has_set_basic_state_grid_checked is False
     assert wrapper.has_truncate_basic_state is False
 
     # 2. Quadratic grid (T21 default 32x64) -> True via Python fallback, no warning
@@ -572,26 +574,51 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
             np.testing.assert_array_equal(bs_after_bad_ps[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
-        # 3. Diagnostic failure (e.g. C++ bad_alloc / RuntimeError) before commit preserves previous state/operator
+        # 3a. Diagnostic failure on the default C++ checked-setter path preserves state/operator
+        def _fail_checked_setter(*_args: object) -> int:
+            raise RuntimeError(
+                "OpenLBM C API error (code=-1): simulated diagnostic allocation failure"
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(model._lib, "openlbm_set_basic_state_grid_checked", _fail_checked_setter)
+            with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
+                model.set_basic_state(
+                    u=u_m25,
+                    v=v_new,
+                    T=T_new,
+                    ps=ps_new,
+                    spectral_truncate=False,
+                    warn_subtruncation=True,
+                )
+
+        bs_after_oom = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after_oom[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 3b. Diagnostic failure on the v0.1 Python fallback path also preserves state/operator
         def _fail_uv_to_vordiv(_u: np.ndarray, _v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             raise RuntimeError(
                 "OpenLBM C API error (code=-1): simulated diagnostic allocation failure"
             )
 
-        monkeypatch.setattr(model, "uv_to_vordiv", _fail_uv_to_vordiv)
-        with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
-            model.set_basic_state(
-                u=u_m25,
-                v=v_new,
-                T=T_new,
-                ps=ps_new,
-                spectral_truncate=False,
-                warn_subtruncation=True,
-            )
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            mp.setattr(model, "uv_to_vordiv", _fail_uv_to_vordiv)
+            with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
+                model.set_basic_state(
+                    u=u_m25,
+                    v=v_new,
+                    T=T_new,
+                    ps=ps_new,
+                    spectral_truncate=False,
+                    warn_subtruncation=True,
+                )
 
-        bs_after_oom = model.get_basic_state()
+        bs_after_fallback_oom = model.get_basic_state()
         for key in ("u", "v", "T", "ps"):
-            np.testing.assert_array_equal(bs_after_oom[key], bs_before[key])
+            np.testing.assert_array_equal(bs_after_fallback_oom[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
 
@@ -752,3 +779,167 @@ def test_raw_subtruncation_warning_as_error_for_T_and_ps_preserves_state() -> No
         for key in ("u", "v", "T", "ps"):
             np.testing.assert_array_equal(model.get_basic_state()[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+
+def test_default_set_basic_state_performs_zero_python_spectral_transforms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default DryLBM.set_basic_state uses C++ checked setter with zero Python spectral transforms."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        assert model._core.has_set_basic_state_grid_checked is True
+
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m2 = env * np.cos(2.0 * lon_rad)[None, :]
+        m25 = env * np.cos(25.0 * lon_rad)[None, :]
+
+        bs_rest = model.get_basic_state()
+        u_raw = np.ascontiguousarray(
+            np.broadcast_to(
+                (15.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            )
+        )
+        v_raw = np.ascontiguousarray(
+            np.broadcast_to(
+                (3.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :],
+                (model.nlev, model.nlat, model.nlon),
+            )
+        )
+        T_clean = bs_rest["T"] + 5.0 * m2[None, :, :]
+        ps_clean = 100000.0 * np.exp(0.02 * m2)
+        ps_sub1_clean = 0.5 * np.exp(0.02 * m2)
+        model.set_basic_state(u=u_raw, v=v_raw, T=T_clean, ps=ps_clean, spectral_truncate=True)
+        bs_clean = model.get_basic_state()
+        u_clean = bs_clean["u"].copy()
+        v_clean = bs_clean["v"].copy()
+
+        u_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=10.0)
+        T_m25 = bs_rest["T"] + 5.0 * m25[None, :, :]
+        ps_m25 = 100000.0 * np.exp(0.02 * m25)
+        ps_sub1_m25 = 0.5 * np.exp(0.02 * m25)
+
+        called: list[str] = []
+        for fn_name in (
+            "uv_to_vordiv",
+            "vordiv_to_uv",
+            "grid_to_spec_3d",
+            "spec_to_grid_3d",
+            "grid_to_spec_2d",
+            "spec_to_grid_2d",
+        ):
+
+            def _make_trap(name: str):
+                def _trap(*_args: object, **_kwargs: object) -> None:
+                    called.append(name)
+                    raise AssertionError(f"Unexpected Python spectral transform call: {name}")
+
+                return _trap
+
+            monkeypatch.setattr(model, fn_name, _make_trap(fn_name))
+
+        # 1. Resolved full state, partial subsets, uniform/zero, and sub-1 Pa resolved fields
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.set_basic_state(u=u_clean, v=v_clean, T=T_clean, ps=ps_clean)
+            model.set_basic_state(u=u_raw)
+            model.set_basic_state(T=T_clean)
+            model.set_basic_state(ps=ps_clean)
+            model.set_basic_state(ps=ps_sub1_clean)
+            model.set_basic_state(T=np.zeros_like(T_clean), ps=np.ones_like(ps_clean))
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+        assert called == []
+
+        # 2. Unresolved fields still warn and commit without any Python spectral transforms
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21"):
+            model.set_basic_state(u=u_m25, T=T_m25, ps=ps_m25)
+        np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
+        np.testing.assert_array_equal(model.get_basic_state()["T"], T_m25)
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], ps_m25)
+        assert called == []
+
+        # 3. Unresolved sub-1 Pa ps warns properly via C++ fallback path
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21.*ps="):
+            model.set_basic_state(ps=ps_sub1_m25)
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], ps_sub1_m25)
+        assert called == []
+
+
+def test_cpp_subtruncation_residuals_match_python_and_c_api_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C++ openlbm_set_basic_state_grid_checked residuals match Python and handle C ABI edge cases."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        lib = model._lib
+        h = model._require_handle()
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m25 = env * np.cos(25.0 * lon_rad)[None, :]
+
+        bs_rest = model.get_basic_state()
+        u_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=10.0)
+        v_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=5.0)
+        T_m25 = bs_rest["T"] + 5.0 * m25[None, :, :]
+        ps_m25 = 100000.0 * np.exp(0.02 * m25)
+        ps_sub1_m25 = 0.5 * np.exp(0.02 * m25)
+
+        # Compare warning text formatted by C++ path vs Python fallback path
+        with pytest.warns(UserWarning) as rec_cpp:
+            model.set_basic_state(u=u_m25, v=v_m25, T=T_m25, ps=ps_m25)
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            with pytest.warns(UserWarning) as rec_py:
+                model.set_basic_state(u=u_m25, v=v_m25, T=T_m25, ps=ps_m25)
+        assert str(rec_cpp[0].message) == str(rec_py[0].message)
+
+        # Sub-1 Pa ps warning matches Python fallback too
+        with pytest.warns(UserWarning) as rec_cpp_sub1:
+            model.set_basic_state(ps=ps_sub1_m25)
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            with pytest.warns(UserWarning) as rec_py_sub1:
+                model.set_basic_state(ps=ps_sub1_m25)
+        assert str(rec_cpp_sub1[0].message) == str(rec_py_sub1[0].message)
+
+        # Direct C API edge cases: null handle and invalid warn_threshold
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                None, None, None, None, None, 1e-6, 1, None, None
+            )
+            == -1
+        )
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(h, None, None, None, None, -1.0, 1, None, None)
+            == -1
+        )
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                h, None, None, None, None, float("nan"), 1, None, None
+            )
+            == -1
+        )
+
+        # abort_on_exceed=0 commits even when exceeded; NULL out pointers are allowed
+        bs_prev = {k: v.copy() for k, v in model.get_basic_state().items()}
+        u_ptr = u_m25.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        exceeded = ctypes.c_int(0)
+        res = (ctypes.c_double * 4)()
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                h, u_ptr, None, None, None, 1e-6, 1, res, ctypes.byref(exceeded)
+            )
+            == 0
+        )
+        assert exceeded.value == 1
+        assert res[0] > 1e-6
+        assert res[1] == 0.0 and res[2] == 0.0 and res[3] == 0.0
+        np.testing.assert_array_equal(model.get_basic_state()["u"], bs_prev["u"])
+
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                h, u_ptr, None, None, None, 1e-6, 0, None, None
+            )
+            == 0
+        )
+        np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
