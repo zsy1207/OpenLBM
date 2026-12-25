@@ -1642,43 +1642,42 @@ def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
 
 
 def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
-    """Verify write_netcdf applies N->S Gaussian fallback for even nlat>=2 and preserves hemispheres."""
+    """Verify write_netcdf applies S->N Gaussian fallback for even nlat>=2 and preserves hemispheres."""
     import netCDF4
     from openlbm import DryLBM
 
     for nlev, nlat, nlon, trunc in ((4, 8, 16, 4), (2, 2, 4, 1)):
         expected_sigma = np.linspace(0.05, 0.95, nlev)
         mu, _ = np.polynomial.legendre.leggauss(nlat)
-        expected_lat_ns = np.rad2deg(np.arcsin(mu))[::-1]  # North-to-South
-        expected_lat_sn = expected_lat_ns[::-1]
+        expected_lat_sn = np.rad2deg(np.arcsin(mu))  # South-to-North
         expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
-        # Asymmetric hemisphere field in N->S order (row 0 = North > 0, row -1 = South < 0)
-        lat_profile = np.linspace(20.0, -10.0, nlat, dtype=np.float64)
-        T_ns = np.broadcast_to(
+        # Asymmetric hemisphere field in S->N order (row 0 = South < 0, row -1 = North > 0)
+        lat_profile = np.linspace(-10.0, 20.0, nlat, dtype=np.float64)
+        T_sn = np.broadcast_to(
             260.0 + lat_profile[None, :, None] + np.arange(nlev)[:, None, None],
             (nlev, nlat, nlon),
         ).copy()
-        u_ns = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
-        ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
+        u_sn = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
+        ps_sn = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
         nc_path = tmp_io_dir / f"fallback_nlat_{nlat}.nc"
-        write_netcdf(nc_path, {"u": u_ns, "T": T_ns, "ps": ps_ns}, sigma=expected_sigma)
+        write_netcdf(nc_path, {"u": u_sn, "T": T_sn, "ps": ps_sn}, sigma=expected_sigma)
         nc_data = read_netcdf(nc_path)
         np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(nc_data["lat"], expected_lat_ns, rtol=1e-12, atol=1e-12)
-        assert float(nc_data["lat"][0]) > 0.0 > float(nc_data["lat"][-1])
+        np.testing.assert_allclose(nc_data["lat"], expected_lat_sn, rtol=1e-12, atol=1e-12)
+        assert float(nc_data["lat"][0]) < 0.0 < float(nc_data["lat"][-1])
         np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(nc_data["fields"]["T"], T_ns, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nc_data["fields"]["T"], T_sn, rtol=1e-12, atol=1e-12)
 
-        # Writer-to-model round-trip preserves NH/SH placement (model.lat is S->N, model.sigma is descending)
+        # Writer-to-model round-trip preserves NH/SH placement without flipping latitude
         with DryLBM.from_netcdf(nc_path, truncation=trunc) as loaded:
             np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
             bs = loaded.get_basic_state()
-            # Sigma was ascending [0.05..0.95] -> flipped to descending; lat was N->S -> flipped to S->N
-            np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
-            np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
-            np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-12, atol=1e-12)
+            # Sigma was ascending [0.05..0.95] -> flipped to descending; lat is already S->N
+            np.testing.assert_allclose(bs["T"], T_sn[::-1, :, :], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs["u"], u_sn[::-1, :, :], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs["ps"], ps_sn, rtol=1e-12, atol=1e-12)
             # Northernmost row in model (loaded.lat > 0) has the NH (+20) value, southernmost has SH (-10)
             assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0)
             assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0)
@@ -1692,70 +1691,213 @@ def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
                 assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
                 assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
 
-    # Odd nlat retains uniform cell-centered North-to-South fallback
+    # Odd nlat uses uniform cell-centered South-to-North fallback
     for fallback_nlat in (1, 3, 5):
         fb_fields = {"ps": np.zeros((fallback_nlat, 4), dtype=np.float64)}
         fb_path = tmp_io_dir / f"fallback_odd_nlat_{fallback_nlat}.nc"
         write_netcdf(fb_path, fb_fields)
         fb_data = read_netcdf(fb_path)
         expected_uniform = np.linspace(
-            90.0 - 90.0 / fallback_nlat, -90.0 + 90.0 / fallback_nlat, fallback_nlat
+            -90.0 + 90.0 / fallback_nlat, 90.0 - 90.0 / fallback_nlat, fallback_nlat
         )
         np.testing.assert_allclose(fb_data["lat"], expected_uniform, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.grib
 def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
-    """Verify write_grib applies N->S Gaussian fallback for even nlat>=2 (including N=1) and preserves hemispheres."""
+    """Verify write_grib applies S->N Gaussian fallback for even nlat>=2 (including N=1) and preserves hemispheres."""
     import eccodes as ec
     from openlbm import DryLBM
 
     for nlev, nlat, nlon, trunc in ((4, 8, 16, 4), (2, 2, 4, 1)):
         expected_sigma = np.linspace(0.05, 0.95, nlev)
         mu, _ = np.polynomial.legendre.leggauss(nlat)
-        expected_lat_ns = np.rad2deg(np.arcsin(mu))[::-1]  # North-to-South
-        expected_lat_sn = expected_lat_ns[::-1]
+        expected_lat_sn = np.rad2deg(np.arcsin(mu))  # South-to-North
         expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
-        # Asymmetric hemisphere field in N->S order (row 0 = North > 0, row -1 = South < 0)
-        lat_profile = np.linspace(20.0, -10.0, nlat, dtype=np.float64)
-        T_ns = np.broadcast_to(
+        # Asymmetric hemisphere field in S->N order (row 0 = South < 0, row -1 = North > 0)
+        lat_profile = np.linspace(-10.0, 20.0, nlat, dtype=np.float64)
+        T_sn = np.broadcast_to(
             260.0 + lat_profile[None, :, None] + np.arange(nlev)[:, None, None],
             (nlev, nlat, nlon),
         ).copy()
-        u_ns = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
-        ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
+        u_sn = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
+        ps_sn = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
         grib_path = tmp_io_dir / f"fallback_nlat_{nlat}.grib2"
-        write_grib(grib_path, {"u": u_ns, "T": T_ns, "ps": ps_ns}, sigma=expected_sigma)
+        write_grib(grib_path, {"u": u_sn, "T": T_sn, "ps": ps_sn}, sigma=expected_sigma)
 
-        # Verify GRIB2 encodes regular_gg with N = nlat // 2 (including N=1 for nlat=2)
+        # Verify GRIB2 encodes regular_gg with N = nlat // 2 and jScansPositively == 1
         with open(grib_path, "rb") as fin:
             h = ec.codes_grib_new_from_file(fin)
             assert h is not None
             try:
                 assert ec.codes_get_string(h, "gridType") == "regular_gg"
                 assert ec.codes_get_long(h, "N") == nlat // 2
-                assert ec.codes_get_long(h, "jScansPositively") == 0
+                assert ec.codes_get_long(h, "jScansPositively") == 1
             finally:
                 ec.codes_release(h)
 
         grib_data = read_grib(grib_path)
         np.testing.assert_allclose(grib_data["sigma"], expected_sigma, rtol=1e-5, atol=1e-6)
-        np.testing.assert_allclose(grib_data["lat"], expected_lat_ns, rtol=1e-4, atol=1e-3)
-        assert float(grib_data["lat"][0]) > 0.0 > float(grib_data["lat"][-1])
+        np.testing.assert_allclose(grib_data["lat"], expected_lat_sn, rtol=1e-4, atol=1e-3)
+        assert float(grib_data["lat"][0]) < 0.0 < float(grib_data["lat"][-1])
         np.testing.assert_allclose(grib_data["lon"], expected_lon, rtol=1e-4, atol=1e-3)
-        np.testing.assert_allclose(grib_data["fields"]["T"], T_ns, rtol=1e-4, atol=1e-3)
+        np.testing.assert_allclose(grib_data["fields"]["T"], T_sn, rtol=1e-4, atol=1e-3)
 
-        # Writer-to-model round-trip preserves NH/SH placement
+        # Writer-to-model round-trip preserves NH/SH placement without flipping latitude
         with DryLBM.from_grib(grib_path, truncation=trunc) as loaded:
             np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
             bs = loaded.get_basic_state()
-            np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-4, atol=1e-3)
-            np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-4, atol=1e-3)
-            np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-4, atol=1e-2)
+            np.testing.assert_allclose(bs["T"], T_sn[::-1, :, :], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(bs["u"], u_sn[::-1, :, :], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(bs["ps"], ps_sn, rtol=1e-4, atol=1e-2)
             assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0, abs=1e-3)
             assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0, abs=1e-3)
+
+    # Odd nlat uses uniform cell-centered South-to-North fallback (nlat==1 stays [0.0], jScansPositively==0)
+    for fallback_nlat in (1, 3, 5):
+        fb_fields = {"ps": np.full((fallback_nlat, 4), 101325.0, dtype=np.float64)}
+        fb_path = tmp_io_dir / f"fallback_odd_nlat_{fallback_nlat}.grib2"
+        write_grib(fb_path, fb_fields)
+        with open(fb_path, "rb") as fin:
+            h = ec.codes_grib_new_from_file(fin)
+            assert h is not None
+            try:
+                assert ec.codes_get_string(h, "gridType") == "regular_ll"
+                expected_j_scan = 1 if fallback_nlat > 1 else 0
+                assert ec.codes_get_long(h, "jScansPositively") == expected_j_scan
+            finally:
+                ec.codes_release(h)
+        fb_data = read_grib(fb_path)
+        expected_uniform = np.linspace(
+            -90.0 + 90.0 / fallback_nlat, 90.0 - 90.0 / fallback_nlat, fallback_nlat
+        )
+        np.testing.assert_allclose(fb_data["lat"], expected_uniform, rtol=1e-4, atol=1e-3)
+
+
+def test_drylbm_roundtrip_netcdf_omitted_lat_preserves_hemispheres(tmp_io_dir: Path) -> None:
+    """Exporting DryLBM basic state and forcing via write_netcdf with lat=None preserves hemispheres."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        # Build an asymmetric NH/SH basic state on the model's S->N grid
+        lat_rad = np.deg2rad(ref.lat)
+        lon_rad = np.deg2rad(ref.lon)
+        u_ref = np.broadcast_to(
+            15.0 * np.sin(lat_rad)[None, :, None]
+            + 5.0 * np.cos(lon_rad)[None, None, :]
+            + ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        v_ref = np.broadcast_to(
+            3.0 * np.sin(lat_rad)[None, :, None] * np.sin(lon_rad)[None, None, :],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        T_ref = np.broadcast_to(
+            260.0 + 25.0 * np.sin(lat_rad)[None, :, None] + 20.0 * ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        ps_ref = np.broadcast_to(
+            101325.0 + 500.0 * np.sin(lat_rad)[:, None],
+            (ref.nlat, ref.nlon),
+        ).copy()
+        ref.set_basic_state(u=u_ref, v=v_ref, T=T_ref, ps=ps_ref)
+        bs_ref = ref.get_basic_state()
+
+        # Off-equatorial Northern Hemisphere forcing peak
+        q_ref = make_gill_heating(ref.lat, ref.lon, ref.sigma, lon0_deg=180.0, lat0_deg=25.0)
+        ref_peak_lat = float(ref.lat[np.unravel_index(np.argmax(q_ref), q_ref.shape)[-2]])
+        assert ref_peak_lat > 15.0
+
+        bs_path = tmp_io_dir / "drylbm_bs_no_lat.nc"
+        forcing_path = tmp_io_dir / "drylbm_forcing_no_lat.nc"
+        write_netcdf(bs_path, bs_ref, sigma=ref.sigma)
+        write_netcdf(forcing_path, {"forcing_T": q_ref}, sigma=ref.sigma)
+
+        raw_bs = read_netcdf(bs_path)
+        np.testing.assert_allclose(raw_bs["lat"], ref.lat, rtol=1e-12, atol=1e-12)
+
+        with DryLBM.from_netcdf(bs_path, truncation=10) as loaded:
+            bs_loaded = loaded.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_loaded[key], bs_ref[key], rtol=1e-12, atol=1e-12)
+
+            f_loaded = loaded.read_forcing(forcing_path)["forcing_T"]
+            assert f_loaded is not None
+            np.testing.assert_allclose(f_loaded, q_ref, rtol=1e-12, atol=1e-15)
+            loaded_peak_lat = float(
+                loaded.lat[np.unravel_index(np.argmax(f_loaded), f_loaded.shape)[-2]]
+            )
+            assert loaded_peak_lat == pytest.approx(ref_peak_lat)
+
+
+@pytest.mark.grib
+def test_drylbm_roundtrip_grib_omitted_lat_preserves_hemispheres(tmp_io_dir: Path) -> None:
+    """Exporting DryLBM basic state and forcing via write_grib with lat=None preserves hemispheres."""
+    import eccodes as ec
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        lat_rad = np.deg2rad(ref.lat)
+        lon_rad = np.deg2rad(ref.lon)
+        u_ref = np.broadcast_to(
+            15.0 * np.sin(lat_rad)[None, :, None]
+            + 5.0 * np.cos(lon_rad)[None, None, :]
+            + ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        v_ref = np.broadcast_to(
+            3.0 * np.sin(lat_rad)[None, :, None] * np.sin(lon_rad)[None, None, :],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        T_ref = np.broadcast_to(
+            260.0 + 25.0 * np.sin(lat_rad)[None, :, None] + 20.0 * ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        ps_ref = np.broadcast_to(
+            101325.0 + 500.0 * np.sin(lat_rad)[:, None],
+            (ref.nlat, ref.nlon),
+        ).copy()
+        ref.set_basic_state(u=u_ref, v=v_ref, T=T_ref, ps=ps_ref)
+        bs_ref = ref.get_basic_state()
+
+        q_ref = make_gill_heating(ref.lat, ref.lon, ref.sigma, lon0_deg=180.0, lat0_deg=25.0)
+        ref_peak_lat = float(ref.lat[np.unravel_index(np.argmax(q_ref), q_ref.shape)[-2]])
+        assert ref_peak_lat > 15.0
+
+        bs_path = tmp_io_dir / "drylbm_bs_no_lat.grib2"
+        forcing_path = tmp_io_dir / "drylbm_forcing_no_lat.grib2"
+        write_grib(bs_path, bs_ref, sigma=ref.sigma, bits_per_value=24)
+        write_grib(forcing_path, {"forcing_T": q_ref}, sigma=ref.sigma, bits_per_value=24)
+
+        with open(bs_path, "rb") as fin:
+            h = ec.codes_grib_new_from_file(fin)
+            assert h is not None
+            try:
+                assert ec.codes_get_long(h, "jScansPositively") == 1
+            finally:
+                ec.codes_release(h)
+
+        raw_bs = read_grib(bs_path)
+        np.testing.assert_allclose(raw_bs["lat"], ref.lat, rtol=1e-4, atol=1e-3)
+
+        with DryLBM.from_grib(bs_path, truncation=10) as loaded:
+            bs_loaded = loaded.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                span = max(float(np.ptp(bs_ref[key])), 1.0)
+                assert float(np.max(np.abs(bs_loaded[key] - bs_ref[key]))) / span < 1e-4
+
+            f_loaded = loaded.read_forcing(forcing_path)["forcing_T"]
+            assert f_loaded is not None
+            span = max(float(np.ptp(q_ref)), 1e-15)
+            assert float(np.max(np.abs(f_loaded - q_ref))) / span < 1e-5
+            loaded_peak_lat = float(
+                loaded.lat[np.unravel_index(np.argmax(f_loaded), f_loaded.shape)[-2]]
+            )
+            assert loaded_peak_lat == pytest.approx(ref_peak_lat)
 
 
 def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
