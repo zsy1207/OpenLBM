@@ -1725,18 +1725,38 @@ def test_create_rest_state_init_failure_exposes_last_error() -> None:
     """When initial rest-state setup fails inside openlbm_create, openlbm_last_error(nullptr)
     must expose the handle-level error copied into the thread-local creation-error buffer.
     """
+    # 1. Deterministic failure inside openlbm_set_basic_state_rest -> LinearOperator ctor:
+    #    pi_damping is validated when LinearOperator is constructed inside
+    #    openlbm_set_basic_state_rest, exercising the handle->thread-local error copy path
+    #    on all platforms without relying on eager resting-state BTD allocation.
+    import ctypes
+
+    lib = get_lib().lib
+    cfg = OpenLBMConfig()
+    lib.openlbm_default_config(ctypes.byref(cfg), 10, 5)
+    cfg.num_threads = 1
+    cfg.pi_damping = -1.0
+
+    handle = lib.openlbm_create(ctypes.byref(cfg))
+    if handle:
+        lib.openlbm_destroy(handle)
+        pytest.fail("Expected openlbm_create to fail when pi_damping < 0")
+
+    err = lib.openlbm_last_error(None).decode("utf-8", errors="replace")
+    assert err != "null handle", "creation error was lost instead of copied from handle"
+    assert "pi_damping" in err, f"expected pi_damping diagnostic, got {err!r}"
+
+    # 2. Linux RLIMIT_AS OOM check during openlbm_create:
+    #    With resting-state BTD factorization deferred until first preconditioner apply,
+    #    T=10, nlev=200 uses ~1 MB at creation time; T=256, nlev=1 requires >100 MB during
+    #    openlbm_create and deterministically triggers std::bad_alloc under a 30 MB headroom.
     script = """
         import ctypes, sys
         from openlbm.core import OpenLBMConfig, get_lib
 
         lib = get_lib().lib
         cfg = OpenLBMConfig()
-        # For T=10, nlev=200 (nlat=16, nlon=32):
-        # Grid + SpectralTransform + BasicState + LinearOperator ctor use ~9 MB,
-        # while openlbm_set_basic_state_rest (gw_mat_ + Coriolis preconditioner) needs >50 MB.
-        # A 30 MB headroom passes construction up to openlbm_set_basic_state_rest and triggers
-        # std::bad_alloc inside initial rest-state setup.
-        lib.openlbm_default_config(ctypes.byref(cfg), 10, 200)
+        lib.openlbm_default_config(ctypes.byref(cfg), 256, 1)
         cfg.num_threads = 1
 
         _apply_rlimit_as(30 * 1024 * 1024)
