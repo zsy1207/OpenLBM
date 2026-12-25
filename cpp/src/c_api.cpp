@@ -737,9 +737,8 @@ std::unique_ptr<openlbm::BasicState> build_grid_basic_state(const openlbm::Grid&
     return candidate_bs;
 }
 
-void commit_basic_state(OpenLBMHandle* h, std::unique_ptr<openlbm::BasicState> candidate_bs,
-                        bool truncate_spectral = false) {
-    compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, truncate_spectral);
+void bind_prepared_basic_state(OpenLBMHandle* h,
+                               std::unique_ptr<openlbm::BasicState> candidate_bs) {
     if (!h->op) {
         auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
         candidate_op->set_basic_state(*candidate_bs);
@@ -752,6 +751,12 @@ void commit_basic_state(OpenLBMHandle* h, std::unique_ptr<openlbm::BasicState> c
     // ownership of candidate_bs. If set_basic_state throws, h->op and h->bs remain intact.
     h->op->set_basic_state(*candidate_bs);
     h->bs = std::move(candidate_bs);
+}
+
+void commit_basic_state(OpenLBMHandle* h, std::unique_ptr<openlbm::BasicState> candidate_bs,
+                        bool truncate_spectral = false) {
+    compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, truncate_spectral);
+    bind_prepared_basic_state(h, std::move(candidate_bs));
 }
 
 template <typename SpectralFn>
@@ -1304,12 +1309,7 @@ int openlbm_set_basic_state_grid_checked(OpenLBMHandle* h, const double* u, cons
             return 0;
         }
 
-        auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
-        candidate_op->set_basic_state(*candidate_bs);
-
-        // Strong exception safety: commit candidate state and operator atomically.
-        h->bs = std::move(candidate_bs);
-        h->op = std::move(candidate_op);
+        bind_prepared_basic_state(h, std::move(candidate_bs));
         return 0;
     });
 }

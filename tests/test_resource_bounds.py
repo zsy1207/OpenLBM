@@ -1886,8 +1886,8 @@ with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
     mem_before = model.memory_bytes
     hwm_before = vm_hwm_bytes()
 
-    for u_next in (u2, u3, u1):
-        model.set_basic_state(u=u_next, v=v, T=T_field, ps=ps, warn_subtruncation=False)
+    for u_next, warn_sub in ((u2, False), (u3, True), (u1, True)):
+        model.set_basic_state(u=u_next, v=v, T=T_field, ps=ps, warn_subtruncation=warn_sub)
     model.truncate_basic_state()
 
     mem_after = model.memory_bytes
