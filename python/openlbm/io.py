@@ -61,6 +61,96 @@ def _validate_max_messages(max_messages: int | None) -> int | None:
     return _validate_positive_int_limit(max_messages, "max_messages")
 
 
+_ALLOWED_NUMERIC_DTYPE_KINDS: tuple[str, ...] = ("b", "i", "u", "f")
+
+
+def _extract_backend_datatype(obj: Any) -> Any:
+    """Return NetCDF-style ``datatype`` metadata without materializing lazy arrays."""
+    datatype = getattr(obj, "datatype", None)
+    if datatype is not None:
+        return datatype
+
+    # xarray's NetCDF4ArrayWrapper exposes var.dtype (e.g. int32) for VLType
+    # variables rather than var.datatype; unwrap lazy array adapters without
+    # indexing to inspect the underlying backend variable's datatype.
+    variable = getattr(obj, "variable", None)
+    cur = getattr(variable, "_data", None) if variable is not None else None
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cur_dt = getattr(cur, "datatype", None)
+        if cur_dt is not None:
+            return cur_dt
+        if (
+            hasattr(cur, "datastore")
+            and hasattr(cur, "variable_name")
+            and callable(getattr(cur, "get_array", None))
+        ):
+            try:
+                backend_var = cur.get_array()
+            except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+                return None
+            return getattr(backend_var, "datatype", None)
+        cur = getattr(cur, "array", None)
+    return None
+
+
+def _has_numeric_dtype(obj: Any) -> bool:
+    """Return True if ``obj`` passes :func:`_validate_numeric_dtype`."""
+    try:
+        _validate_numeric_dtype(obj, name="<coord>")
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_numeric_dtype(obj: Any, *, name: str) -> int:
+    """Validate that ``obj`` has a fixed-width numeric dtype and return budgeted itemsize.
+
+    Rejects variable-length, compound, string, bytes, complex, datetime,
+    timedelta, object, and void dtypes before any data is materialized.
+    Returns ``max(8, dtype.itemsize)`` bytes per element.
+    """
+    datatype = _extract_backend_datatype(obj)
+    raw_dtype = getattr(obj, "dtype", None)
+
+    if datatype is str or raw_dtype is str:
+        raise ValueError(
+            f"Variable '{name}' has unsupported non-numeric variable-length string dtype {str!r}"
+        )
+
+    if netCDF4 is not None and datatype is not None:
+        vl_type = getattr(netCDF4, "VLType", None)
+        if vl_type is not None and isinstance(datatype, vl_type):
+            raise ValueError(
+                f"Variable '{name}' has unsupported variable-length NetCDF4 datatype {datatype!r}"
+            )
+        compound_type = getattr(netCDF4, "CompoundType", None)
+        if compound_type is not None and isinstance(datatype, compound_type):
+            raise ValueError(
+                f"Variable '{name}' has unsupported compound NetCDF4 datatype {datatype!r}"
+            )
+
+    if raw_dtype is None and datatype is None:
+        return 8
+
+    dtype_candidate = raw_dtype if raw_dtype is not None else datatype
+    try:
+        resolved = np.dtype(dtype_candidate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Variable '{name}' has unsupported non-numeric dtype {dtype_candidate!r}"
+        ) from exc
+
+    if resolved.kind not in _ALLOWED_NUMERIC_DTYPE_KINDS:
+        raise ValueError(
+            f"Variable '{name}' has unsupported non-numeric dtype {resolved!r} "
+            f"(kind={resolved.kind!r}); expected boolean, integer, or real floating-point"
+        )
+
+    return max(8, int(resolved.itemsize))
+
+
 def _checked_float64_bytes(
     shape: tuple[int, ...],
     *,
@@ -68,17 +158,30 @@ def _checked_float64_bytes(
     max_bytes: int | None,
 ) -> int:
     """Compute float64 byte size of ``shape`` using overflow-safe Python int arithmetic."""
+    return _checked_var_bytes(None, shape, name=name, max_bytes=max_bytes)
+
+
+def _checked_var_bytes(
+    obj: Any,
+    shape: tuple[int, ...],
+    *,
+    name: str,
+    max_bytes: int | None,
+) -> int:
+    """Validate numeric dtype and compute budgeted byte size of ``shape``."""
+    element_bytes = _validate_numeric_dtype(obj, name=name) if obj is not None else 8
     nelem = 1
     for dim in shape:
         d = int(dim)
         if d < 0:
             raise ValueError(f"Variable '{name}' has negative dimension {d} in shape {shape}")
         nelem *= d
-    nbytes = nelem * 8
+    nbytes = nelem * element_bytes
     if max_bytes is not None and nbytes > max_bytes:
+        unit_desc = "as float64" if element_bytes == 8 else f"at {element_bytes} bytes/element"
         raise ValueError(
             f"Variable '{name}' with shape {shape} requires {nbytes} bytes "
-            f"({nbytes / (1024**2):.2f} MiB) as float64, exceeding max_bytes={max_bytes} "
+            f"({nbytes / (1024**2):.2f} MiB) {unit_desc}, exceeding max_bytes={max_bytes} "
             f"({max_bytes / (1024**2):.2f} MiB)"
         )
     return nbytes
@@ -1697,7 +1800,7 @@ def read_netcdf(
     def _check_var_budget(name: str, var: Any) -> None:
         nonlocal total_bytes
         shape = tuple(int(d) for d in getattr(var, "shape", ()))
-        nbytes = _checked_float64_bytes(shape, name=name, max_bytes=limit_bytes)
+        nbytes = _checked_var_bytes(var, shape, name=name, max_bytes=limit_bytes)
         if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
             raise ValueError(
                 f"Cumulative NetCDF dataset size ({total_bytes + nbytes} bytes, "
@@ -1767,7 +1870,7 @@ def read_netcdf(
                 ):
                     if vdim in fields:
                         cached[vdim] = fields[vdim]
-                    else:
+                    elif _has_numeric_dtype(own):
                         _check_var_budget(vdim, own)
                         cached[vdim] = _unmask_float64(own[:])
             vtype = _vertical_type_of_field(
@@ -1899,7 +2002,7 @@ def from_xarray(
     def _check_da_budget(name: str, da: Any) -> None:
         nonlocal total_bytes
         shape = tuple(int(d) for d in getattr(da, "shape", ()))
-        nbytes = _checked_float64_bytes(shape, name=name, max_bytes=limit_bytes)
+        nbytes = _checked_var_bytes(da, shape, name=name, max_bytes=limit_bytes)
         if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
             raise ValueError(
                 f"Cumulative xarray dataset size ({total_bytes + nbytes} bytes, "
@@ -1945,6 +2048,7 @@ def from_xarray(
                 tuple(own.shape) == tuple(sig_da.shape)
                 and _detect_cf_vertical_coord_type(own_attrs) is None
                 and not _has_undecoded_cf_attrs(own_attrs)
+                and _has_numeric_dtype(own)
             ):
                 _check_da_budget(vdim, own)
                 charged.add(vdim)
