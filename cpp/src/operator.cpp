@@ -763,26 +763,10 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     }
     const bool want_zonal = (target_cutoff >= 0);
 
-    detail::ZonalPreconditioner::RebuildPlanPtr zonal_plan;
-    std::unique_ptr<detail::ZonalPreconditioner> staged_zonal;
-    if (want_zonal) {
-        const std::size_t n2d =
-            static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-        const detail::ZonalPreconditioner::BasicStateView bs_view{bs.u.data(), bs.abs_vor.data(),
-                                                                  bs.T.data(), n2d, bs.T0};
-        const detail::ZonalPreconditioner::Couplings couplings{
-            hdiff_rate_, hdiff_rate_mom_, staged_C_gw, cor_minus_, cor_plus_, cor_beta_};
-        if (zonal_precond_) {
-            zonal_plan = zonal_precond_->prepare_rebuild(
-                spec_, cfg_, bs_view, couplings, target_cutoff, /*write_level_tables=*/true);
-        } else {
-            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(
-                grid_, spec_, cfg_, bs_view, couplings, target_cutoff);
-        }
-    }
-
     // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
-    // constant after set-up across rest <-> 3D transitions.
+    // constant after set-up across rest <-> 3D transitions. Stage long-lived buffers before
+    // ZonalPreconditioner::prepare_rebuild so transient BuildScratch sits at the top of the heap
+    // and can be trimmed back to the OS immediately on commit_rebuild() exit.
     spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1, cfg_.num_threads));
 
     // Resting states defer BTD construction and preconditioner workspace allocation until
@@ -872,6 +856,24 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
     }
 
+    detail::ZonalPreconditioner::RebuildPlanPtr zonal_plan;
+    std::unique_ptr<detail::ZonalPreconditioner> staged_zonal;
+    if (want_zonal) {
+        const std::size_t n2d =
+            static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+        const detail::ZonalPreconditioner::BasicStateView bs_view{bs.u.data(), bs.abs_vor.data(),
+                                                                  bs.T.data(), n2d, bs.T0};
+        const detail::ZonalPreconditioner::Couplings couplings{
+            hdiff_rate_, hdiff_rate_mom_, staged_C_gw, cor_minus_, cor_plus_, cor_beta_};
+        if (zonal_precond_) {
+            zonal_plan = zonal_precond_->prepare_rebuild(
+                spec_, cfg_, bs_view, couplings, target_cutoff, /*write_level_tables=*/true);
+        } else {
+            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_, bs_view, couplings, target_cutoff);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Phase 2 (no-throw, zero-allocation commit): acquire all mutexes first
     // -------------------------------------------------------------------------
@@ -955,23 +957,8 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     const bool old_had_zonal = (zonal_precond_ != nullptr);
     const bool rebuild_btd = (want_zonal != old_had_zonal);
 
-    detail::ZonalPreconditioner::RebuildPlanPtr zonal_plan;
-    std::unique_ptr<detail::ZonalPreconditioner> staged_zonal;
-    if (want_zonal) {
-        const detail::ZonalPreconditioner::BasicStateView bs_view{
-            bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
-            bs_cache_.level_stride, bs_->T0};
-        const detail::ZonalPreconditioner::Couplings couplings{
-            hdiff_rate_, hdiff_rate_mom_, C_gw_, cor_minus_, cor_plus_, cor_beta_};
-        if (zonal_precond_) {
-            zonal_plan = zonal_precond_->prepare_rebuild(
-                spec_, cfg_, bs_view, couplings, target_cutoff, /*write_level_tables=*/false);
-        } else {
-            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(
-                grid_, spec_, cfg_, bs_view, couplings, target_cutoff);
-        }
-    }
-
+    // Stage long-lived buffers before ZonalPreconditioner::prepare_rebuild so transient
+    // BuildScratch sits at the top of the heap and can be trimmed immediately on commit_rebuild().
     spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1, cfg_.num_threads));
 
     const int m_btd_max = want_zonal ? 0 : T;
@@ -1010,6 +997,23 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         prepare_precond_workspace_for(*initial_ws, omp_num_slots(cfg_.num_threads), want_zonal,
                                       zonal_scratch_floats);
         staged_precond_pool.push_back(std::move(initial_ws));
+    }
+
+    detail::ZonalPreconditioner::RebuildPlanPtr zonal_plan;
+    std::unique_ptr<detail::ZonalPreconditioner> staged_zonal;
+    if (want_zonal) {
+        const detail::ZonalPreconditioner::BasicStateView bs_view{
+            bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
+            bs_cache_.level_stride, bs_->T0};
+        const detail::ZonalPreconditioner::Couplings couplings{
+            hdiff_rate_, hdiff_rate_mom_, C_gw_, cor_minus_, cor_plus_, cor_beta_};
+        if (zonal_precond_) {
+            zonal_plan = zonal_precond_->prepare_rebuild(
+                spec_, cfg_, bs_view, couplings, target_cutoff, /*write_level_tables=*/false);
+        } else {
+            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_, bs_view, couplings, target_cutoff);
+        }
     }
 
     // -------------------------------------------------------------------------

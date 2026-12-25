@@ -140,8 +140,9 @@ private:
     void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
     template <typename Visit>
     static void for_each_tail_block(int T, int B, int n_schur, Visit&& visit);
-    static void layout_tail_into(int T, int B, int n_schur, std::vector<int>& tail_offset,
-                                 std::vector<TailBlock>& tail, UninitFloatBuffer& tail_mat);
+    static void layout_cutoff_mat_into(int T, int B, int n_schur, std::size_t schur_floats,
+                                       std::vector<int>& tail_offset, std::vector<TailBlock>& tail,
+                                       UninitFloatBuffer& cutoff_mat);
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
                           bool write_level_tables) noexcept;
     void solve_vor_temp(int m, const float* vor_rhs, const float* temp_rhs, float* vor, float* temp,
@@ -160,17 +161,19 @@ private:
     std::vector<std::size_t> level_offset_; // per m, in units of ld * Nm floats
     UninitFloatBuffer vor_inv_, temp_inv_, vor_to_temp_;
 
-    // Equilibrated dense (div, pi) Schur complement per m
+    // Equilibrated dense (div, pi) Schur complement per m and tail groups of chain (m, parity)
+    // packed contiguously into a single cutoff-dependent buffer (Schur LU at [0, schur_total),
+    // tail blocks at [schur_total, total)) so budget transitions release all cutoff matrices in
+    // one allocation/deallocation without fragmenting the heap.
     std::vector<std::size_t> schur_offset_; // per m, floats
     std::vector<std::size_t> scale_offset_; // per m, elements
-    UninitFloatBuffer schur_lu_;
     std::vector<float> schur_row_, schur_col_;
     std::vector<int> schur_perm_;
 
     // Tail groups of chain (m, parity) at [tail_offset_[2 (m - 1) + parity], next)
     std::vector<int> tail_offset_;
     std::vector<TailBlock> tail_;
-    UninitFloatBuffer tail_mat_;
+    UninitFloatBuffer cutoff_mat_;
 };
 
 } // namespace openlbm::detail
