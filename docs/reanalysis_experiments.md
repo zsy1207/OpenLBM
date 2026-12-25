@@ -8,9 +8,21 @@ Acquire ERA5 under applicable data-provider terms. Use true surface pressure (sp
 
 - October 2010: global 0.25 degree monthly 37-pressure-level U/V/T; average of all 31 recorded October daily true-Ps samples; same-month actual 2 m T and 10 m U/V for a near-surface anchor sensitivity. Monthly-field means are not a mean of subdaily sigma profiles.
 - Summer: 132 monthly U/V/T pressure records, true Ps, matching 2 m T and 10 m U/V, June/July/August 1979–2022 (44 complete years). Monthly true Ps exclusively from the [Planette ERA5 archive on AWS](https://registry.opendata.aws/planette_era5_reanalysis/), snapshot 6YE1Z5DKSY64170PDQ6G, accessed 25 December 2026. Separate 1979 three-month CDS/AWS pilot had maximum difference about 1.01 Pa and weighted RMSE about 0.35 Pa. Formal 132-month Ps was not a splice of sources; provider processing need not be bitwise identical.
-- At each monthly snapshot interpolate using true local Ps and valid adjacent above-ground pressure samples in log-pressure to native sigma, remap geographically to the Gaussian grid, retain masks. Do not bridge unavailable or underground endpoints. For near-surface missing brackets, the explicit anchor variant uses actual 2 m T and 10 m U/V, pressure approximated as Ps exp(-g*z/(Rd*T2m)); not original model-level measurements. Only interpolate through valid above-ground brackets, no top extrapolation. Require fully supported basics before constructing an operator; the reported full-grid runs use the anchor-prepared inputs, not the incomplete strict pressure-only diagnostic.
+- At each monthly snapshot interpolate using true local Ps and valid adjacent above-ground pressure samples in log-pressure to native sigma, remap geographically to the Gaussian grid, retain masks. Do not bridge unavailable or underground endpoints. For near-surface missing brackets, the explicit anchor variant uses actual 2 m T and 10 m U/V, pressure approximated as `Ps exp(-g*z/(Rd*T2m))`; not original model-level measurements. Only interpolate through valid above-ground brackets, no top extrapolation. Require fully supported basics before constructing an operator; the reported full-grid runs use the anchor-prepared inputs, not the incomplete strict pressure-only diagnostic.
 - October strict overlap 153,528 grid-level locations per field unchanged by anchors; lowest-three-level anchored area 94.88%, 26.17%, 1.41%, no others. Summer monthly average anchored areas: June 95.59/25.15/1.375%, July 95.56/28.08/1.374%, August 95.27/26.85/1.375%; upper 17 levels zero. Remap each month, then equal-year monthly averages, equal-duration July/August average. A pressure-first climatology over all-44-year common above-ground support was a **preprocessing sensitivity, not integrated**: full 163,840 points common, weighted U/V/T RMSE 0.0269–0.0310 m/s, 0.0232–0.0259 m/s, 0.0964–0.0986 K; local maximum T difference 8.24 K. Averaging and coordinate remapping need not commute.
-- Prepare explicit native T42L20 NetCDF: 64 Gaussian latitudes south-to-north, 128 longitudes east from zero, 20 full sigma and 21 half interfaces (specified in the example), absolute U/V (m/s), T (K), true Ps (Pa). The OpenLBM writer accepts already remapped arrays through its public interface. For example (the actual remapping is the caller’s responsibility):
+- Prepare explicit native T42L20 NetCDF: 64 Gaussian latitudes south-to-north, 128 longitudes east from zero, 20 full sigma and 21 half interfaces (specified in the example), absolute U/V (m/s), T (K), true Ps (Pa). Use [examples/prepare_reanalysis_basic_state.py](../examples/prepare_reanalysis_basic_state.py) to interpolate pressure-level ERA5 or NCEP NetCDF files in log-pressure onto `DryLBM` native sigma levels and Gaussian latitudes (with optional 2 m T and 10 m U/V near-surface anchors via `--use-surface-anchors`, or `--demo` to verify the pipeline on a synthetic dataset):
+
+~~~bash
+# Self-contained synthetic check (no external downloads required)
+python examples/prepare_reanalysis_basic_state.py --demo
+
+# Prepare a T42L20 native-sigma basic.nc from pressure-level and surface NetCDF files
+python examples/prepare_reanalysis_basic_state.py \
+    --input era5_pl.nc --ps-file era5_sfc.nc --surface-file era5_sfc.nc \
+    --use-surface-anchors -T 42 -L 20 --verify --output basic.nc
+~~~
+
+The OpenLBM writer also accepts already remapped arrays directly through its public interface:
 
 ~~~python
 from openlbm.io import write_netcdf
@@ -53,9 +65,9 @@ Idealized thermal source centered 135E/30N/sigma 0.45447, Gaussian standard devi
 
 ![Controlled October stability diagnostics](images/oct2010_stability.png)
 
-The original raw trajectory is physically invalid, despite numerically finite states: day-30 fixed-pressure supported area only 1.09% at 200 hPa and 3.97% at 850 hPa. dt/2 and independent RK4 did not remove rapid growth. A zero-forcing 0.01 K thermal seed increased the raw day-5-to-day-10 area/sigma-weighted quadratic amplitude proxy 491-fold; projected decayed, while zero initial state/zero forcing stayed exactly zero. Degree >=29 share of squared T coefficients was raw0.2414 vs projected0.00611 (not a physical-energy spectrum). This supports a spatial/basic-state representation sensitivity, not a proof of the continuous physical or discrete-operator mechanism.
+The original raw trajectory is physically invalid, despite numerically finite states: day-30 fixed-pressure supported area only 1.09% at 200 hPa and 3.97% at 850 hPa. dt/2 and independent RK4 did not remove rapid growth. A zero-forcing 0.01 K thermal seed increased the raw day-5-to-day-10 area/sigma-weighted quadratic amplitude proxy 491-fold; projected decayed, while zero initial state/zero forcing stayed exactly zero. Degree >=29 share of squared T coefficients was raw 0.2414 vs projected 0.00611 (not a physical-energy spectrum). This supports a spatial/basic-state representation sensitivity, not a proof of the continuous physical or discrete-operator mechanism.
 
-Projection is not lossless: weighted raw-to-projected RMSE U/V/T/Ps 0.4945 m/s, 0.3230 m/s, 0.973 K, 1968.85 Pa; max local Ps difference 19458 Pa. Projected day-30 **endpoint spatial max** anomalies u/v/T/Ps 38.819 m/s, 18.401 m/s, 8.919 K, 1668 Pa (max relative Ps 1.677%). Pressure area support 100% at 200 hPa and 95.438% at 850 hPa; East Asia endpoint mean height +42.189/-2.409 m. Day 26-to-30 four-field relative L2 0.187–0.224. Independent energy-scaled GMRES tol1e-9, max1500, restart60 failed both raw/projected (actual residual 0.98397/0.98289). **Neither verified steady convergence nor raw/projected equivalence.**
+Projection is not lossless: weighted raw-to-projected RMSE U/V/T/Ps 0.4945 m/s, 0.3230 m/s, 0.973 K, 1968.85 Pa; max local Ps difference 19458 Pa. Projected day-30 **endpoint spatial max** anomalies u/v/T/Ps 38.819 m/s, 18.401 m/s, 8.919 K, 1668 Pa (max relative Ps 1.677%). Pressure area support 100% at 200 hPa and 95.438% at 850 hPa; East Asia endpoint mean height +42.189/-2.409 m. Day 26-to-30 four-field relative L2 0.187–0.224. Independent energy-scaled GMRES tol 1e-9, max 1500, restart 60 failed both raw/projected (actual residual 0.98397/0.98289). **Neither verified steady convergence nor raw/projected equivalence.**
 
 ## Fu et al. (2024): reconstruction, not exact reproduction
 
@@ -70,7 +82,7 @@ python examples/reanalysis_transient.py --basic june-native.nc --fu-candidates h
 python examples/reanalysis_transient.py --basic july-august-native.nc --fu-candidates heat-candidates/forcing_candidates.npz --experiment 3 --profile classic --projection raw --dt 600 --days 30 --output fu-exp3 --steady-check
 ~~~
 
-All three shared preregistered historical alternative damping (not published Fu settings): thermal tau days surface-to-top [0.5, 0.5, 0.5, 5, fourteen 30s, 1, 0.5]; momentum rate plus (1+tanh((-8000 ln(sigma)+8000 ln(sigma_top))/7000))/(30*86400); SHIFTED order-2 horizontal e-fold 7197.12 s (0.0833 day), SB, IMEX dt600. Legacy normalization and implicit vertical diffusion differ. Same raw projection choice and 256 MiB preconditioner budget. Each actual five-day preflight passed and continued the same state to 30 days. A uniformly projected family remains a prepared, unexecuted follow-up. No parameters were changed to fit the published patterns.
+All three shared preregistered historical alternative damping (not published Fu settings): thermal tau days surface-to-top [0.5, 0.5, 0.5, 5, fourteen 30s, 1, 0.5]; momentum rate plus (1+tanh((-8000 ln(sigma)+8000 ln(sigma_top))/7000))/(30*86400); SHIFTED order-2 horizontal e-fold 7197.12 s (0.0833 day), SB, IMEX dt 600 s. Legacy normalization and implicit vertical diffusion differ. Same raw projection choice and 256 MiB preconditioner budget. Each actual five-day preflight passed and continued the same state to 30 days. A uniformly projected family remains a prepared, unexecuted follow-up. No parameters were changed to fit the published patterns.
 
 | Exp | day-30 true relative tendency | day-30 endpoint max u/v (m/s) | endpoint max T (K) | endpoint max relative Ps | GMRES true residual | verdict |
 |---|---:|---:|---:|---:|---:|---|
@@ -78,11 +90,11 @@ All three shared preregistered historical alternative damping (not published Fu 
 | 2 | 1.403169 | 49.05/19.18 | 31.160 | 0.5617% | 4.075564e-05 (not converged) | amplitude warning; physical interpretation fails |
 | 3 | 0.090819 | 3.29/1.95 | 1.026 | 0.0617% | 0.0003513419 (not converged) | bounded transient; not steady |
 
-Whole-window maxima across 120 six-hour checks per experiment (u/v/T/relative Ps): Exp1 2.800/2.380 m/s, 1.831 K, 0.09460%; Exp2 49.052/19.176 m/s, 31.160 K, 0.56174%; Exp3 4.091/2.175 m/s, 1.317 K, 0.06757%. All independent GMRES checks failed tol1e-9. Exp2 first exceeded the smaller warning at day26.5 (T≈15.45 K), then endpoint days27–30, with day30 T31.16 K. Numerical finiteness does not make this a physically validated perturbation.
+Whole-window maxima across 120 six-hour checks per experiment (u/v/T/relative Ps): Exp1 2.800/2.380 m/s, 1.831 K, 0.09460%; Exp2 49.052/19.176 m/s, 31.160 K, 0.56174%; Exp3 4.091/2.175 m/s, 1.317 K, 0.06757%. All independent GMRES checks failed tol 1e-9. Exp2 first exceeded the smaller warning at day 26.5 (T≈15.45 K), then endpoint days 27–30, with day 30 T 31.16 K. Numerical finiteness does not make this a physically validated perturbation.
 
 ### Published figure-bin comparison
 
-Independent reference from public main EPS member Pakistan/figs/fig7.eps (same CC BY archive, SHA256 73f8b1984b649734198e84ecd9b7880727f5fcf777943912e5e5251d40adb6ae, CRC32 4208284114). No original graphics or raw reference arrays are distributed. Text-only vector color-bin digitization used encoded plate-carree 0–180E/0–60N axes, 1.44 pt/degree, colorbar stripe boundaries/printed ticks, nonzero winding polygon inclusion and five-point ±1e-4 pt dither at native nodes. Retain only consistently explicit painted colors; unpainted central/unknown not zero, saturation one-sided. Hov axes cover 1–22.5 days, samples 2–22, lon1–180E.
+Independent reference from public main EPS member Pakistan/figs/fig7.eps (same CC BY archive, SHA256 73f8b1984b649734198e84ecd9b7880727f5fcf777943912e5e5251d40adb6ae, CRC32 4208284114). No original graphics or raw reference arrays are distributed. Text-only vector color-bin digitization used encoded plate-carree 0–180E/0–60N axes, 1.44 pt/degree, colorbar stripe boundaries/printed ticks, nonzero winding polygon inclusion and five-point ±1e-4 pt dither at native nodes. Retain only consistently explicit painted colors; unpainted central/unknown not zero, saturation one-sided. Hov axes cover 1–22.5 days, samples 2–22, lon 1–180E.
 
 For maps use Gaussian area weights/common finite support; Hov equal day/lon after Gaussian latitude mean. Compute interval hit for x in [lo,hi], sign agreement for definitively signed intervals, RMSE of distance max(lo-x,x-hi,0), and midpoint centered r/RMSE only on finite two-sided intervals. These are conditional image-bin diagnostics, **not full-field r or error against authors’ raw arrays**.
 
@@ -105,21 +117,21 @@ A–C: 200 hPa height; D–F: 850 hPa height; G–I: 200 hPa RWS in 10^-11 s^-2 
 
 ### Region and lag
 
-| Exp | East Asia endpoint Z200/Z850 (m) | PNWI endpoint RWS200 (10^-11 s^-2) | EA Hov day7/25 (m) | first day >= half positive day25 mean | pressure support 200/850 |
+| Exp | East Asia endpoint Z200/Z850 (m) | PNWI endpoint RWS200 (10^-11 s^-2) | EA Hov day 7/25 (m) | first day >= half positive day 25 mean | pressure support 200/850 |
 |---|---:|---:|---:|---:|---:|
 | 1 | 5.94/-0.56 | -1.933 | 4.11/8.91 | 8 | 100.0%/95.3% |
 | 2 | -4.26/0.18 | -7.618 | -1.05/-7.98 | — | 100.0%/95.3% |
 | 3 | 3.07/-0.37 | 0.329 | 0.52/5.97 | 15 | 100.0%/95.3% |
 
-Day-30 endpoint spatial means (not full-day mean): East Asia 26–33N,105–122E; PNWI24–33N,67–79E. Central India figure-bin diagnostics use 18–27N,74–86E, while mechanism region uses 15–25N,73–85E; these are distinct predeclared diagnostics. Hov daily means Gaussian latitude-weighted 30–40N then 105–115E mean; half-positive-day25 is a diagnostic indicator, not original paper timing.
+Day-30 endpoint spatial means (not full-day mean): East Asia 26–33N, 105–122E; PNWI 24–33N, 67–79E. Central India figure-bin diagnostics use 18–27N, 74–86E, while mechanism region uses 15–25N, 73–85E; these are distinct predeclared diagnostics. Hov daily means Gaussian latitude-weighted 30–40N then 105–115E mean; half-positive-day25 is a diagnostic indicator, not original paper timing.
 
-- Exp1 upper/Hov conditional r=.901/.886, day7 +4.11 m, half day25 value first day8; PNWI negative RWS and baroclinic sign partially recover features. Far east 130–180E day25 mean absolute height2.12m vs 8.91m at105–115E. East Asia lower height -0.56m opposite upper +5.94m, so quasi-barotropic eastern anticyclone not verified; lower-level/RWS matches weak.
-- Exp2 original June stronger response not corroborated: warning, near-zero/negative upper/lower map r, East Asia day25 -7.98m. Preserve as failure, not credible physical attribution.
-- Exp3 upper/Hov r=.798/.835; day7 +0.52m and half-value day15, weaker/slower than Exp1 but day25 +5.97m, not absent. Lower/RWS matches weak.
+- Exp1 upper/Hov conditional r=.901/.886, day 7 +4.11 m, half day 25 value first day 8; PNWI negative RWS and baroclinic sign partially recover features. Far east 130–180E day 25 mean absolute height 2.12 m vs 8.91 m at 105–115E. East Asia lower height -0.56 m opposite upper +5.94 m, so quasi-barotropic eastern anticyclone not verified; lower-level/RWS matches weak.
+- Exp2 original June stronger response not corroborated: warning, near-zero/negative upper/lower map r, East Asia day 25 -7.98 m. Preserve as failure, not credible physical attribution.
+- Exp3 upper/Hov r=.798/.835; day 7 +0.52 m and half-value day 15, weaker/slower than Exp1 but day 25 +5.97 m, not absent. Lower/RWS matches weak.
 
 ### Physical plotting recipe
 
-From archived spectral response and actual basic state, convert sigma perturbation to fixed-pressure anomaly at sigma0=p/Psbar: I(q-prime_sigma) minus (ps-prime/Psbar)*I(d qbar/d ln(sigma)). Hydrostatic phi-prime on sigma is G times T-prime; fixed-p correction adds Rd times I(Tbar) times ps-prime/Psbar; divide by g for height. Use above-ground adjacent support only. Recompute fixed-p divergence/vorticity, then conservative linear RWS = -div(eta_bar*vchi_prime + zeta_prime*vchi_bar); require complete global support, use spherical derivatives, units s^-2. Use horizontal stationary [Takaya–Nakamura WAF](https://doi.org/10.1175/1520-0469%282001%29058%3C0608%3AAFOAPI%3E2.0.CO%3B2), actual case-specific U/V basic state and radian derivatives, masking singular regimes. Hov WAF of daily mean, not mean of instantaneous quadratic WAF. Plot same height/RWS panels and wind vectors, Hov with interval-limited reference comparisons, terrain mask, warning labels and actual extrema.
+From archived spectral response and actual basic state, convert sigma perturbation to fixed-pressure anomaly at sigma0=p/Psbar: `I(q-prime_sigma)` minus `(ps-prime/Psbar)*I(d qbar/d ln(sigma))`. Hydrostatic phi-prime on sigma is G times T-prime; fixed-p correction adds Rd times I(Tbar) times ps-prime/Psbar; divide by g for height. Use above-ground adjacent support only. Recompute fixed-p divergence/vorticity, then conservative linear `RWS = -div(eta_bar*vchi_prime + zeta_prime*vchi_bar)`; require complete global support, use spherical derivatives, units s^-2. Use horizontal stationary [Takaya–Nakamura WAF](https://doi.org/10.1175/1520-0469%282001%29058%3C0608%3AAFOAPI%3E2.0.CO%3B2), actual case-specific U/V basic state and radian derivatives, masking singular regimes. Hov WAF of daily mean, not mean of instantaneous quadratic WAF. Plot same height/RWS panels and wind vectors, Hov with interval-limited reference comparisons, terrain mask, warning labels and actual extrema.
 
 **Conclusion:** actual reanalysis-derived transient tests and partial published-pattern reconstruction; no validated exact reproduction or steady solution. Do not tune away failed runs.
 

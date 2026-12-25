@@ -415,7 +415,7 @@ jobs:
         with:
           output-dir: wheelhouse
 
-      - name: Build Windows wheel with stable MSVC 14.44 and exact-runtime repair
+      - name: Build Windows wheel with MSVC v14x and exact-runtime repair
         if: runner.os == 'Windows'
         shell: cmd
         run: call .github\scripts\build_windows_wheel.cmd
@@ -992,6 +992,8 @@ jobs:
           assert hashlib.sha256(payload).hexdigest() == os.environ["MANIFEST_SHA256"]
           manifest = json.loads(payload)
           files = manifest.pop("files")
+          staged_attempt = manifest.pop("run_attempt")
+          run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
           version = os.environ["VERSION"]
           tag = os.environ["RELEASE_TAG"]
           commit = os.environ["SOURCE_COMMIT"]
@@ -1002,6 +1004,9 @@ jobs:
           assert os.environ["GITHUB_REF"] == f"refs/tags/{tag}"
           assert tag == f"v{version}"
           assert re.fullmatch(r"[0-9a-f]{40}", commit)
+          assert isinstance(staged_attempt, str) and re.fullmatch(r"[1-9][0-9]*", staged_attempt)
+          assert re.fullmatch(r"[1-9][0-9]*", run_attempt)
+          assert int(run_attempt) >= int(staged_attempt)
           assert manifest == {
               "schema": 1,
               "repository": repo,
@@ -1011,7 +1016,6 @@ jobs:
               "context_sha": os.environ["CONTEXT_SHA"],
               "source_commit": commit,
               "run_id": os.environ["GITHUB_RUN_ID"],
-              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
               "version": version,
               "tag": tag,
           }

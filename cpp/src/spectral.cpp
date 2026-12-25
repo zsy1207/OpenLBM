@@ -12,13 +12,22 @@
 #include <omp.h>
 #endif
 
+// OpenMP `simd` was standardized in OpenMP 4.0 (_OPENMP >= 201307).
+// Stable MSVC /openmp implements OpenMP 2.0 (_OPENMP == 200203) and rejects
+// `#pragma omp simd` with C7660, so fall back to plain loops when unsupported.
+#if defined(_OPENMP) && (_OPENMP >= 201307) && (!defined(_MSC_VER) || defined(__clang__))
+#define OPENLBM_OMP_SIMD _Pragma("omp simd")
+#else
+#define OPENLBM_OMP_SIMD
+#endif
+
 namespace openlbm {
 
 namespace {
 template <typename Fn>
 inline void dispatch_levels_omp(const SpectralTransform& st, int nlev, Fn&& fn) {
     if (nlev <= 0) return;
-    const int nthreads = SpectralTransform::active_team_size(nlev);
+    const int nthreads = SpectralTransform::active_team_size(nlev, st.num_threads());
     SpectralTransform::TeamScratchLease lease(st, nthreads);
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
@@ -769,38 +778,39 @@ inline SpectralTransform::ThreadScratch* get_bound_scratch(const SpectralTransfo
 
 SpectralTransform::SpectralTransform(const SpectralTransform& other)
     : grid_(other.grid_), T_(other.T_), nlat_(other.nlat_), nh_(other.nh_), nlon_(other.nlon_),
-      stage_tw_re_(other.stage_tw_re_), stage_tw_im_(other.stage_tw_im_),
-      even_offset_(other.even_offset_), odd_offset_(other.odd_offset_),
-      even_count_(other.even_count_), odd_count_(other.odd_count_), P_even_(other.P_even_),
-      P_odd_(other.P_odd_), H_even_(other.H_even_), H_odd_(other.H_odd_),
+      num_threads_(other.num_threads_), stage_tw_re_(other.stage_tw_re_),
+      stage_tw_im_(other.stage_tw_im_), even_offset_(other.even_offset_),
+      odd_offset_(other.odd_offset_), even_count_(other.even_count_), odd_count_(other.odd_count_),
+      P_even_(other.P_even_), P_odd_(other.P_odd_), H_even_(other.H_even_), H_odd_(other.H_odd_),
       w_half_nh_(other.w_half_nh_), w_vec_nh_(other.w_vec_nh_), inv_a_cos_nh_(other.inv_a_cos_nh_),
       owned_scratch_(), free_scratch_(), scratch_mutex_() {}
 
 SpectralTransform::SpectralTransform(SpectralTransform&& other) noexcept
     : grid_(other.grid_), T_(other.T_), nlat_(other.nlat_), nh_(other.nh_), nlon_(other.nlon_),
-      stage_tw_re_(std::move(other.stage_tw_re_)), stage_tw_im_(std::move(other.stage_tw_im_)),
-      even_offset_(std::move(other.even_offset_)), odd_offset_(std::move(other.odd_offset_)),
-      even_count_(std::move(other.even_count_)), odd_count_(std::move(other.odd_count_)),
-      P_even_(std::move(other.P_even_)), P_odd_(std::move(other.P_odd_)),
-      H_even_(std::move(other.H_even_)), H_odd_(std::move(other.H_odd_)),
-      w_half_nh_(std::move(other.w_half_nh_)), w_vec_nh_(std::move(other.w_vec_nh_)),
-      inv_a_cos_nh_(std::move(other.inv_a_cos_nh_)), owned_scratch_(), free_scratch_(),
-      scratch_mutex_() {}
+      num_threads_(other.num_threads_), stage_tw_re_(std::move(other.stage_tw_re_)),
+      stage_tw_im_(std::move(other.stage_tw_im_)), even_offset_(std::move(other.even_offset_)),
+      odd_offset_(std::move(other.odd_offset_)), even_count_(std::move(other.even_count_)),
+      odd_count_(std::move(other.odd_count_)), P_even_(std::move(other.P_even_)),
+      P_odd_(std::move(other.P_odd_)), H_even_(std::move(other.H_even_)),
+      H_odd_(std::move(other.H_odd_)), w_half_nh_(std::move(other.w_half_nh_)),
+      w_vec_nh_(std::move(other.w_vec_nh_)), inv_a_cos_nh_(std::move(other.inv_a_cos_nh_)),
+      owned_scratch_(), free_scratch_(), scratch_mutex_() {}
 
 SpectralTransform::~SpectralTransform() = default;
 
-int SpectralTransform::active_team_size(int work_items) noexcept {
+int SpectralTransform::active_team_size(int work_items, int requested_threads) noexcept {
 #ifdef _OPENMP
     if (omp_in_parallel()) {
         return 1;
     }
-    int max_t = detail::omp_capped_team_size();
+    int max_t = detail::omp_capped_team_size(requested_threads);
     if (work_items > 0 && work_items < max_t) {
         return work_items;
     }
     return max_t;
 #else
     (void)work_items;
+    (void)requested_threads;
     return 1;
 #endif
 }
@@ -998,8 +1008,9 @@ SpectralTransform::ScopedWorkerScratch::~ScopedWorkerScratch() noexcept {
     tl_bound_scratch = prev_scratch_;
 }
 
-SpectralTransform::SpectralTransform(const Grid& grid)
-    : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon) {
+SpectralTransform::SpectralTransform(const Grid& grid, int num_threads)
+    : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon),
+      num_threads_(num_threads > 0 ? detail::omp_capped_team_size(num_threads) : 0) {
     if (nlon_ < 4 || !std::has_single_bit(static_cast<unsigned int>(nlon_))) {
         throw std::invalid_argument("nlon must be a power of 2 >= 4");
     }
@@ -1201,40 +1212,24 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                 const std::size_t o2 = o1 + sB;
                 const std::size_t o3 = o2 + sB;
 
-                const double* OPENLBM_RESTRICT s0r = src_re + i0;
-                const double* OPENLBM_RESTRICT s0i = src_im + i0;
-                const double* OPENLBM_RESTRICT s1r = src_re + i1;
-                const double* OPENLBM_RESTRICT s1i = src_im + i1;
-                const double* OPENLBM_RESTRICT s2r = src_re + i2;
-                const double* OPENLBM_RESTRICT s2i = src_im + i2;
-                const double* OPENLBM_RESTRICT s3r = src_re + i3;
-                const double* OPENLBM_RESTRICT s3i = src_im + i3;
-
-                double* OPENLBM_RESTRICT d0r = dst_re + o0;
-                double* OPENLBM_RESTRICT d0i = dst_im + o0;
-                double* OPENLBM_RESTRICT d1r = dst_re + o1;
-                double* OPENLBM_RESTRICT d1i = dst_im + o1;
-                double* OPENLBM_RESTRICT d2r = dst_re + o2;
-                double* OPENLBM_RESTRICT d2i = dst_im + o2;
-                double* OPENLBM_RESTRICT d3r = dst_re + o3;
-                double* OPENLBM_RESTRICT d3i = dst_im + o3;
-
+                OPENLBM_OMP_SIMD
                 for (int b = 0; b < B; ++b) {
-                    const double b0r = s0r[b];
-                    const double b0i = s0i[b];
+                    const std::size_t bu = static_cast<std::size_t>(b);
+                    const double b0r = src_re[i0 + bu];
+                    const double b0i = src_im[i0 + bu];
 
-                    const double a1r = s1r[b];
-                    const double a1i = s1i[b];
+                    const double a1r = src_re[i1 + bu];
+                    const double a1i = src_im[i1 + bu];
                     const double b1r = a1r * w1r - a1i * w1i;
                     const double b1i = a1r * w1i + a1i * w1r;
 
-                    const double a2r = s2r[b];
-                    const double a2i = s2i[b];
+                    const double a2r = src_re[i2 + bu];
+                    const double a2i = src_im[i2 + bu];
                     const double b2r = a2r * w2r - a2i * w2i;
                     const double b2i = a2r * w2i + a2i * w2r;
 
-                    const double a3r = s3r[b];
-                    const double a3i = s3i[b];
+                    const double a3r = src_re[i3 + bu];
+                    const double a3i = src_im[i3 + bu];
                     const double b3r = a3r * w3r - a3i * w3i;
                     const double b3i = a3r * w3i + a3i * w3r;
 
@@ -1247,20 +1242,20 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
                     const double t3r = b1r - b3r;
                     const double t3i = b1i - b3i;
 
-                    d0r[b] = t0r + t2r;
-                    d0i[b] = t0i + t2i;
-                    d2r[b] = t0r - t2r;
-                    d2i[b] = t0i - t2i;
+                    dst_re[o0 + bu] = t0r + t2r;
+                    dst_im[o0 + bu] = t0i + t2i;
+                    dst_re[o2 + bu] = t0r - t2r;
+                    dst_im[o2 + bu] = t0i - t2i;
                     if constexpr (Inverse) {
-                        d1r[b] = t1r - t3i;
-                        d1i[b] = t1i + t3r;
-                        d3r[b] = t1r + t3i;
-                        d3i[b] = t1i - t3r;
+                        dst_re[o1 + bu] = t1r - t3i;
+                        dst_im[o1 + bu] = t1i + t3r;
+                        dst_re[o3 + bu] = t1r + t3i;
+                        dst_im[o3 + bu] = t1i - t3r;
                     } else {
-                        d1r[b] = t1r + t3i;
-                        d1i[b] = t1i - t3r;
-                        d3r[b] = t1r - t3i;
-                        d3i[b] = t1i + t3r;
+                        dst_re[o1 + bu] = t1r + t3i;
+                        dst_im[o1 + bu] = t1i - t3r;
+                        dst_re[o3 + bu] = t1r - t3i;
+                        dst_im[o3 + bu] = t1i + t3r;
                     }
                 }
             }
@@ -1276,33 +1271,100 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
     if (s < N) {
         // Final radix-2 stage (s = N / 2, q = 1)
         const std::size_t sB = static_cast<std::size_t>(s) * static_cast<std::size_t>(B);
-        for (int k = 0; k < s; ++k) {
-            const double wr = tw_r[k];
-            const double wi = Inverse ? -tw_i[k] : tw_i[k];
-
-            const std::size_t kB = static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-            const double* OPENLBM_RESTRICT s0r = src_re + kB;
-            const double* OPENLBM_RESTRICT s0i = src_im + kB;
-            const double* OPENLBM_RESTRICT s1r = src_re + kB + q_stride2;
-            const double* OPENLBM_RESTRICT s1i = src_im + kB + q_stride2;
-
-            double* OPENLBM_RESTRICT d0r = dst_re + kB;
-            double* OPENLBM_RESTRICT d0i = dst_im + kB;
-            double* OPENLBM_RESTRICT d1r = dst_re + kB + sB;
-            double* OPENLBM_RESTRICT d1i = dst_im + kB + sB;
-
-            for (int b = 0; b < B; ++b) {
-                const double a0r = s0r[b];
-                const double a0i = s0i[b];
-                const double a1r = s1r[b];
-                const double a1i = s1i[b];
-                const double vr = a1r * wr - a1i * wi;
-                const double vi = a1r * wi + a1i * wr;
-                d0r[b] = a0r + vr;
-                d0i[b] = a0i + vi;
-                d1r[b] = a0r - vr;
-                d1i[b] = a0i - vi;
+        auto run_r2_both = [&](int k_beg, int k_end) noexcept {
+            const double* OPENLBM_RESTRICT sr = src_re;
+            const double* OPENLBM_RESTRICT si = src_im;
+            double* OPENLBM_RESTRICT dr = dst_re;
+            double* OPENLBM_RESTRICT di = dst_im;
+            for (int k = k_beg; k < k_end; ++k) {
+                const double wr = tw_r[k];
+                const double wi = Inverse ? -tw_i[k] : tw_i[k];
+                const std::size_t kB = static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
+                OPENLBM_OMP_SIMD
+                for (int b = 0; b < B; ++b) {
+                    const std::size_t bu = static_cast<std::size_t>(b);
+                    const double a0r = sr[kB + bu];
+                    const double a0i = si[kB + bu];
+                    const double a1r = sr[kB + q_stride2 + bu];
+                    const double a1i = si[kB + q_stride2 + bu];
+                    const double vr = a1r * wr - a1i * wi;
+                    const double vi = a1r * wi + a1i * wr;
+                    dr[kB + bu] = a0r + vr;
+                    di[kB + bu] = a0i + vi;
+                    dr[kB + sB + bu] = a0r - vr;
+                    di[kB + sB + bu] = a0i - vi;
+                }
             }
+        };
+
+        if constexpr (!Inverse) {
+            if (2 * T_ + 1 < N) {
+                // Forward callers only read output bins 0..T_ (d0) and N - T_..N - 1 (d1).
+                auto run_r2_d0 = [&](int k_beg, int k_end) noexcept {
+                    const double* OPENLBM_RESTRICT sr = src_re;
+                    const double* OPENLBM_RESTRICT si = src_im;
+                    double* OPENLBM_RESTRICT dr = dst_re;
+                    double* OPENLBM_RESTRICT di = dst_im;
+                    for (int k = k_beg; k < k_end; ++k) {
+                        const double wr = tw_r[k];
+                        const double wi = tw_i[k];
+                        const std::size_t kB =
+                            static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
+                        OPENLBM_OMP_SIMD
+                        for (int b = 0; b < B; ++b) {
+                            const std::size_t bu = static_cast<std::size_t>(b);
+                            const double a0r = sr[kB + bu];
+                            const double a0i = si[kB + bu];
+                            const double a1r = sr[kB + q_stride2 + bu];
+                            const double a1i = si[kB + q_stride2 + bu];
+                            const double vr = a1r * wr - a1i * wi;
+                            const double vi = a1r * wi + a1i * wr;
+                            dr[kB + bu] = a0r + vr;
+                            di[kB + bu] = a0i + vi;
+                        }
+                    }
+                };
+                auto run_r2_d1 = [&](int k_beg, int k_end) noexcept {
+                    const double* OPENLBM_RESTRICT sr = src_re;
+                    const double* OPENLBM_RESTRICT si = src_im;
+                    double* OPENLBM_RESTRICT dr = dst_re;
+                    double* OPENLBM_RESTRICT di = dst_im;
+                    for (int k = k_beg; k < k_end; ++k) {
+                        const double wr = tw_r[k];
+                        const double wi = tw_i[k];
+                        const std::size_t kB =
+                            static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
+                        OPENLBM_OMP_SIMD
+                        for (int b = 0; b < B; ++b) {
+                            const std::size_t bu = static_cast<std::size_t>(b);
+                            const double a0r = sr[kB + bu];
+                            const double a0i = si[kB + bu];
+                            const double a1r = sr[kB + q_stride2 + bu];
+                            const double a1i = si[kB + q_stride2 + bu];
+                            const double vr = a1r * wr - a1i * wi;
+                            const double vi = a1r * wi + a1i * wr;
+                            dr[kB + sB + bu] = a0r - vr;
+                            di[kB + sB + bu] = a0i - vi;
+                        }
+                    }
+                };
+
+                const int k_d0_end = T_ + 1;
+                const int k_d1_beg = s - T_;
+                if (k_d0_end <= k_d1_beg) {
+                    run_r2_d0(0, k_d0_end);
+                    // Skip k in [k_d0_end, k_d1_beg) completely (unused middle bins).
+                    run_r2_d1(k_d1_beg, s);
+                } else {
+                    run_r2_d0(0, k_d1_beg);
+                    run_r2_both(k_d1_beg, k_d0_end);
+                    run_r2_d1(k_d0_end, s);
+                }
+            } else {
+                run_r2_both(0, s);
+            }
+        } else {
+            run_r2_both(0, s);
         }
         std::swap(src_re, dst_re);
         std::swap(src_im, dst_im);
@@ -1512,73 +1574,281 @@ void SpectralTransform::fft_inverse_batch(int jh0,
         }
     }
 
-    // Zero only the inactive middle band m in [T + 1, N - T - 1]
-    const std::size_t zero_start = static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(B);
-    const std::size_t zero_count =
-        static_cast<std::size_t>(N - 2 * T_ - 1) * static_cast<std::size_t>(B);
-    std::fill_n(buf0_re + zero_start, zero_count, 0.0);
-    std::fill_n(buf0_im + zero_start, zero_count, 0.0);
-
-    // Twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4, Inverse = true)
+    // Twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4, Inverse = true).
+    // Active inputs are restricted to m in [0, T_] U [N - T_, N - 1]; when 2*T_ + 1 < N,
+    // partitioning p in [0, q0) by active input subset skips the inactive zero band
+    // [T_ + 1, N - T_ - 1] completely without needing to zero-fill buf0.
     const int q0 = N >> 2;
-    const std::size_t q_stride4 = static_cast<std::size_t>(q0) * static_cast<std::size_t>(B);
-    for (int p = 0; p < q0; ++p) {
-        const std::size_t i0 = static_cast<std::size_t>(p) * static_cast<std::size_t>(B);
-        const std::size_t i1 = i0 + q_stride4;
-        const std::size_t i2 = i1 + q_stride4;
-        const std::size_t i3 = i2 + q_stride4;
+    const std::size_t b_stride = static_cast<std::size_t>(B);
+    const std::size_t q_stride4 = static_cast<std::size_t>(q0) * b_stride;
 
-        const std::size_t o0 = static_cast<std::size_t>(p * 4) * static_cast<std::size_t>(B);
-        const std::size_t o1 = o0 + static_cast<std::size_t>(B);
-        const std::size_t o2 = o1 + static_cast<std::size_t>(B);
-        const std::size_t o3 = o2 + static_cast<std::size_t>(B);
+    auto run_stage0_full = [&](int p_beg, int p_end) noexcept {
+        const double* OPENLBM_RESTRICT sr = buf0_re;
+        const double* OPENLBM_RESTRICT si = buf0_im;
+        double* OPENLBM_RESTRICT dr = buf1_re;
+        double* OPENLBM_RESTRICT di = buf1_im;
+        for (int p = p_beg; p < p_end; ++p) {
+            const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
+            const std::size_t i1 = i0 + q_stride4;
+            const std::size_t i2 = i1 + q_stride4;
+            const std::size_t i3 = i2 + q_stride4;
 
-        const double* OPENLBM_RESTRICT s0r = buf0_re + i0;
-        const double* OPENLBM_RESTRICT s0i = buf0_im + i0;
-        const double* OPENLBM_RESTRICT s1r = buf0_re + i1;
-        const double* OPENLBM_RESTRICT s1i = buf0_im + i1;
-        const double* OPENLBM_RESTRICT s2r = buf0_re + i2;
-        const double* OPENLBM_RESTRICT s2i = buf0_im + i2;
-        const double* OPENLBM_RESTRICT s3r = buf0_re + i3;
-        const double* OPENLBM_RESTRICT s3i = buf0_im + i3;
+            const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
+            const std::size_t o1 = o0 + b_stride;
+            const std::size_t o2 = o1 + b_stride;
+            const std::size_t o3 = o2 + b_stride;
 
-        double* OPENLBM_RESTRICT d0r = buf1_re + o0;
-        double* OPENLBM_RESTRICT d0i = buf1_im + o0;
-        double* OPENLBM_RESTRICT d1r = buf1_re + o1;
-        double* OPENLBM_RESTRICT d1i = buf1_im + o1;
-        double* OPENLBM_RESTRICT d2r = buf1_re + o2;
-        double* OPENLBM_RESTRICT d2i = buf1_im + o2;
-        double* OPENLBM_RESTRICT d3r = buf1_re + o3;
-        double* OPENLBM_RESTRICT d3i = buf1_im + o3;
+            OPENLBM_OMP_SIMD
+            for (int b = 0; b < B; ++b) {
+                const std::size_t bu = static_cast<std::size_t>(b);
+                const double a0r = sr[i0 + bu];
+                const double a0i = si[i0 + bu];
+                const double a1r = sr[i1 + bu];
+                const double a1i = si[i1 + bu];
+                const double a2r = sr[i2 + bu];
+                const double a2i = si[i2 + bu];
+                const double a3r = sr[i3 + bu];
+                const double a3i = si[i3 + bu];
 
-        for (int b = 0; b < B; ++b) {
-            const double a0r = s0r[b];
-            const double a0i = s0i[b];
-            const double a1r = s1r[b];
-            const double a1i = s1i[b];
-            const double a2r = s2r[b];
-            const double a2i = s2i[b];
-            const double a3r = s3r[b];
-            const double a3i = s3i[b];
+                const double t0r = a0r + a2r;
+                const double t0i = a0i + a2i;
+                const double t1r = a0r - a2r;
+                const double t1i = a0i - a2i;
+                const double t2r = a1r + a3r;
+                const double t2i = a1i + a3i;
+                const double t3r = a1r - a3r;
+                const double t3i = a1i - a3i;
 
-            const double t0r = a0r + a2r;
-            const double t0i = a0i + a2i;
-            const double t1r = a0r - a2r;
-            const double t1i = a0i - a2i;
-            const double t2r = a1r + a3r;
-            const double t2i = a1i + a3i;
-            const double t3r = a1r - a3r;
-            const double t3i = a1i - a3i;
-
-            d0r[b] = t0r + t2r;
-            d0i[b] = t0i + t2i;
-            d1r[b] = t1r - t3i;
-            d1i[b] = t1i + t3r;
-            d2r[b] = t0r - t2r;
-            d2i[b] = t0i - t2i;
-            d3r[b] = t1r + t3i;
-            d3i[b] = t1i - t3r;
+                dr[o0 + bu] = t0r + t2r;
+                di[o0 + bu] = t0i + t2i;
+                dr[o1 + bu] = t1r - t3i;
+                di[o1 + bu] = t1i + t3r;
+                dr[o2 + bu] = t0r - t2r;
+                di[o2 + bu] = t0i - t2i;
+                dr[o3 + bu] = t1r + t3i;
+                di[o3 + bu] = t1i - t3r;
+            }
         }
+    };
+
+    if (2 * T_ + 1 < N) {
+        auto run_stage0_a0 = [&](int p_beg, int p_end) noexcept {
+            const double* OPENLBM_RESTRICT sr = buf0_re;
+            const double* OPENLBM_RESTRICT si = buf0_im;
+            double* OPENLBM_RESTRICT dr = buf1_re;
+            double* OPENLBM_RESTRICT di = buf1_im;
+            for (int p = p_beg; p < p_end; ++p) {
+                const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
+                const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
+                const std::size_t o1 = o0 + b_stride;
+                const std::size_t o2 = o1 + b_stride;
+                const std::size_t o3 = o2 + b_stride;
+                OPENLBM_OMP_SIMD
+                for (int b = 0; b < B; ++b) {
+                    const std::size_t bu = static_cast<std::size_t>(b);
+                    const double a0r = sr[i0 + bu];
+                    const double a0i = si[i0 + bu];
+                    dr[o0 + bu] = a0r;
+                    di[o0 + bu] = a0i;
+                    dr[o1 + bu] = a0r;
+                    di[o1 + bu] = a0i;
+                    dr[o2 + bu] = a0r;
+                    di[o2 + bu] = a0i;
+                    dr[o3 + bu] = a0r;
+                    di[o3 + bu] = a0i;
+                }
+            }
+        };
+
+        auto run_stage0_zero = [&](int p_beg, int p_end) noexcept {
+            double* OPENLBM_RESTRICT dr = buf1_re;
+            double* OPENLBM_RESTRICT di = buf1_im;
+            for (int p = p_beg; p < p_end; ++p) {
+                const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
+                const std::size_t o1 = o0 + b_stride;
+                const std::size_t o2 = o1 + b_stride;
+                const std::size_t o3 = o2 + b_stride;
+                OPENLBM_OMP_SIMD
+                for (int b = 0; b < B; ++b) {
+                    const std::size_t bu = static_cast<std::size_t>(b);
+                    dr[o0 + bu] = 0.0;
+                    di[o0 + bu] = 0.0;
+                    dr[o1 + bu] = 0.0;
+                    di[o1 + bu] = 0.0;
+                    dr[o2 + bu] = 0.0;
+                    di[o2 + bu] = 0.0;
+                    dr[o3 + bu] = 0.0;
+                    di[o3 + bu] = 0.0;
+                }
+            }
+        };
+
+        auto run_stage0_a3 = [&](int p_beg, int p_end) noexcept {
+            const double* OPENLBM_RESTRICT sr = buf0_re;
+            const double* OPENLBM_RESTRICT si = buf0_im;
+            double* OPENLBM_RESTRICT dr = buf1_re;
+            double* OPENLBM_RESTRICT di = buf1_im;
+            for (int p = p_beg; p < p_end; ++p) {
+                const std::size_t i3 = static_cast<std::size_t>(p) * b_stride + 3U * q_stride4;
+                const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
+                const std::size_t o1 = o0 + b_stride;
+                const std::size_t o2 = o1 + b_stride;
+                const std::size_t o3 = o2 + b_stride;
+                OPENLBM_OMP_SIMD
+                for (int b = 0; b < B; ++b) {
+                    const std::size_t bu = static_cast<std::size_t>(b);
+                    const double a3r = sr[i3 + bu];
+                    const double a3i = si[i3 + bu];
+                    dr[o0 + bu] = a3r;
+                    di[o0 + bu] = a3i;
+                    dr[o1 + bu] = a3i;
+                    di[o1 + bu] = -a3r;
+                    dr[o2 + bu] = -a3r;
+                    di[o2 + bu] = -a3i;
+                    dr[o3 + bu] = -a3i;
+                    di[o3 + bu] = a3r;
+                }
+            }
+        };
+
+        auto run_stage0_a0_a3 = [&](int p_beg, int p_end) noexcept {
+            const double* OPENLBM_RESTRICT sr = buf0_re;
+            const double* OPENLBM_RESTRICT si = buf0_im;
+            double* OPENLBM_RESTRICT dr = buf1_re;
+            double* OPENLBM_RESTRICT di = buf1_im;
+            for (int p = p_beg; p < p_end; ++p) {
+                const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
+                const std::size_t i3 = i0 + 3U * q_stride4;
+                const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
+                const std::size_t o1 = o0 + b_stride;
+                const std::size_t o2 = o1 + b_stride;
+                const std::size_t o3 = o2 + b_stride;
+                OPENLBM_OMP_SIMD
+                for (int b = 0; b < B; ++b) {
+                    const std::size_t bu = static_cast<std::size_t>(b);
+                    const double a0r = sr[i0 + bu];
+                    const double a0i = si[i0 + bu];
+                    const double a3r = sr[i3 + bu];
+                    const double a3i = si[i3 + bu];
+                    dr[o0 + bu] = a0r + a3r;
+                    di[o0 + bu] = a0i + a3i;
+                    dr[o1 + bu] = a0r + a3i;
+                    di[o1 + bu] = a0i - a3r;
+                    dr[o2 + bu] = a0r - a3r;
+                    di[o2 + bu] = a0i - a3i;
+                    dr[o3 + bu] = a0r - a3i;
+                    di[o3 + bu] = a0i + a3r;
+                }
+            }
+        };
+
+        auto run_stage0_a0_a1_a3 = [&](int p_beg, int p_end) noexcept {
+            const double* OPENLBM_RESTRICT sr = buf0_re;
+            const double* OPENLBM_RESTRICT si = buf0_im;
+            double* OPENLBM_RESTRICT dr = buf1_re;
+            double* OPENLBM_RESTRICT di = buf1_im;
+            for (int p = p_beg; p < p_end; ++p) {
+                const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
+                const std::size_t i1 = i0 + q_stride4;
+                const std::size_t i3 = i0 + 3U * q_stride4;
+                const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
+                const std::size_t o1 = o0 + b_stride;
+                const std::size_t o2 = o1 + b_stride;
+                const std::size_t o3 = o2 + b_stride;
+                OPENLBM_OMP_SIMD
+                for (int b = 0; b < B; ++b) {
+                    const std::size_t bu = static_cast<std::size_t>(b);
+                    const double a0r = sr[i0 + bu];
+                    const double a0i = si[i0 + bu];
+                    const double a1r = sr[i1 + bu];
+                    const double a1i = si[i1 + bu];
+                    const double a3r = sr[i3 + bu];
+                    const double a3i = si[i3 + bu];
+
+                    const double t2r = a1r + a3r;
+                    const double t2i = a1i + a3i;
+                    const double t3r = a1r - a3r;
+                    const double t3i = a1i - a3i;
+
+                    dr[o0 + bu] = a0r + t2r;
+                    di[o0 + bu] = a0i + t2i;
+                    dr[o1 + bu] = a0r - t3i;
+                    di[o1 + bu] = a0i + t3r;
+                    dr[o2 + bu] = a0r - t2r;
+                    di[o2 + bu] = a0i - t2i;
+                    dr[o3 + bu] = a0r + t3i;
+                    di[o3 + bu] = a0i - t3r;
+                }
+            }
+        };
+
+        auto run_stage0_a0_a2_a3 = [&](int p_beg, int p_end) noexcept {
+            const double* OPENLBM_RESTRICT sr = buf0_re;
+            const double* OPENLBM_RESTRICT si = buf0_im;
+            double* OPENLBM_RESTRICT dr = buf1_re;
+            double* OPENLBM_RESTRICT di = buf1_im;
+            for (int p = p_beg; p < p_end; ++p) {
+                const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
+                const std::size_t i2 = i0 + 2U * q_stride4;
+                const std::size_t i3 = i2 + q_stride4;
+                const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
+                const std::size_t o1 = o0 + b_stride;
+                const std::size_t o2 = o1 + b_stride;
+                const std::size_t o3 = o2 + b_stride;
+                OPENLBM_OMP_SIMD
+                for (int b = 0; b < B; ++b) {
+                    const std::size_t bu = static_cast<std::size_t>(b);
+                    const double a0r = sr[i0 + bu];
+                    const double a0i = si[i0 + bu];
+                    const double a2r = sr[i2 + bu];
+                    const double a2i = si[i2 + bu];
+                    const double a3r = sr[i3 + bu];
+                    const double a3i = si[i3 + bu];
+
+                    const double t0r = a0r + a2r;
+                    const double t0i = a0i + a2i;
+                    const double t1r = a0r - a2r;
+                    const double t1i = a0i - a2i;
+
+                    dr[o0 + bu] = t0r + a3r;
+                    di[o0 + bu] = t0i + a3i;
+                    dr[o1 + bu] = t1r + a3i;
+                    di[o1 + bu] = t1i - a3r;
+                    dr[o2 + bu] = t0r - a3r;
+                    di[o2 + bu] = t0i - a3i;
+                    dr[o3 + bu] = t1r - a3i;
+                    di[o3 + bu] = t1i + a3r;
+                }
+            }
+        };
+
+        if (T_ < q0) {
+            const int p_a0_end = T_ + 1;
+            const int p_a3_beg = q0 - T_;
+            if (p_a0_end <= p_a3_beg) {
+                run_stage0_a0(0, p_a0_end);
+                run_stage0_zero(p_a0_end, p_a3_beg);
+                run_stage0_a3(p_a3_beg, q0);
+            } else {
+                run_stage0_a0(0, p_a3_beg);
+                run_stage0_a0_a3(p_a3_beg, p_a0_end);
+                run_stage0_a3(p_a0_end, q0);
+            }
+        } else {
+            const int p_a1_end = T_ - q0 + 1;
+            const int p_a2_beg = 2 * q0 - T_;
+            if (p_a1_end <= p_a2_beg) {
+                run_stage0_a0_a1_a3(0, p_a1_end);
+                run_stage0_a0_a3(p_a1_end, p_a2_beg);
+                run_stage0_a0_a2_a3(p_a2_beg, q0);
+            } else {
+                run_stage0_a0_a1_a3(0, p_a2_beg);
+                run_stage0_full(p_a2_beg, p_a1_end);
+                run_stage0_a0_a2_a3(p_a1_end, q0);
+            }
+        }
+    } else {
+        run_stage0_full(0, q0);
     }
 
     double* out_re = nullptr;

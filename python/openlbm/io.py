@@ -1325,10 +1325,62 @@ _COORD_ALIASES: dict[str, tuple[str, ...]] = {
     "lon": ("lon", "longitude"),
 }
 
+_DEFAULT_TIME_DIMS: frozenset[str] = frozenset({"time", "valid_time"})
+
 _ALL_COORD_NAMES = {alias for aliases in _COORD_ALIASES.values() for alias in aliases} | {
     "sigma_half",
-    "time",
+    *_DEFAULT_TIME_DIMS,
 }
+
+DAMPING_PROFILE_NAMES: tuple[str, ...] = ("rayleigh_vor", "rayleigh_div", "newtonian_T")
+_DAMPING_PROFILE_NAME_SET: frozenset[str] = frozenset(DAMPING_PROFILE_NAMES)
+_DAMPING_PROFILE_META: dict[str, dict[str, str]] = {
+    "rayleigh_vor": {
+        "long_name": "Rayleigh friction damping rate for vorticity",
+        "units": "s-1",
+    },
+    "rayleigh_div": {
+        "long_name": "Rayleigh friction damping rate for divergence",
+        "units": "s-1",
+    },
+    "newtonian_T": {
+        "long_name": "Newtonian cooling damping rate for temperature",
+        "units": "s-1",
+    },
+}
+
+
+def _is_time_coord_attrs(attrs: Mapping[str, Any] | None) -> bool:
+    """Return True if CF attributes identify a time coordinate variable."""
+    if not attrs:
+        return False
+    axis = (_decode_str_attr(attrs.get("axis")) or "").strip().upper()
+    std = (_decode_str_attr(attrs.get("standard_name")) or "").strip().lower()
+    return axis == "T" or std == "time"
+
+
+def _collect_time_dims(
+    variables: Mapping[str, Any],
+    get_attrs: Callable[[Any], Mapping[str, Any]],
+) -> set[str]:
+    """Collect dimension names representing a time axis from names and CF metadata."""
+    time_dims: set[str] = set(_DEFAULT_TIME_DIMS)
+    for name, var in variables.items():
+        dims = tuple(getattr(var, "dimensions", getattr(var, "dims", ())))
+        for dim in dims:
+            if dim in _DEFAULT_TIME_DIMS:
+                time_dims.add(dim)
+        if len(dims) == 1:
+            attrs = get_attrs(var)
+            if name in _DEFAULT_TIME_DIMS or _is_time_coord_attrs(attrs):
+                time_dims.add(dims[0])
+    return time_dims
+
+
+def _is_time_dim(dim: str, time_dims: Collection[str] | None = None) -> bool:
+    """Return True if ``dim`` is a recognized time dimension name."""
+    return dim in _DEFAULT_TIME_DIMS or (time_dims is not None and dim in time_dims)
+
 
 _PRESSURE_UNITS = frozenset(
     {
@@ -1348,7 +1400,7 @@ _PRESSURE_UNITS = frozenset(
 
 def _detect_cf_vertical_coord_type(coord_attrs: Mapping[str, Any] | None) -> str | None:
     """Return a non-sigma vertical coordinate type from CF attributes, or ``None``."""
-    if not coord_attrs:
+    if not coord_attrs or _is_time_coord_attrs(coord_attrs):
         return None
     raw_std = _decode_str_attr(coord_attrs.get("standard_name"))
     raw_units = _decode_str_attr(coord_attrs.get("units"))
@@ -1539,6 +1591,28 @@ def _field_dims_and_attrs(name: str, ndim: int) -> tuple[tuple[str, ...], dict[s
     return dims, vattrs
 
 
+def _resolve_field_var_attrs(
+    name: str,
+    ndim: int,
+    var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    sanitize_nc: bool = False,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Return CF-1.8 dims and merged per-variable attributes for a 2D/3D field."""
+    dims, vattrs = _field_dims_and_attrs(name, ndim)
+    if var_attrs is not None and name in var_attrs:
+        given = var_attrs[name]
+        units = _decode_str_attr(given.get("units"))
+        if _contradicts_field(name, given) or (
+            units is not None and not _is_si_unit(units, vattrs.get("units", ""))
+        ):
+            vattrs = {}
+        for k in (*_CF_FIELD_ATTR_KEYS, "cell_methods", "units_metadata"):
+            if given.get(k) not in (None, ""):
+                vattrs[k] = _sanitize_nc_attr(given[k]) if sanitize_nc else given[k]
+    return dims, vattrs
+
+
 def _unmask_float64(raw: Any) -> np.ndarray:
     """Convert an array or masked array to float64, filling masked values with NaN."""
     if np.ma.isMaskedArray(raw):
@@ -1684,6 +1758,7 @@ def _io_coordinate_info(
                     break
     if "sigma_half" in variables:
         coord_attrs["sigma_half"] = get_attrs(variables["sigma_half"])
+    time_dims = _collect_time_dims(variables, get_attrs)
     return {
         "coord_dims": axes,
         "explicit_coord_dims": explicit_dims,
@@ -1691,14 +1766,20 @@ def _io_coordinate_info(
         "coord_attrs": coord_attrs,
         "grid_mapping_types": mappings,
         "physical_coords": physical,
+        "time_dims": time_dims,
     }
 
 
-def _io_field_dims(arr: np.ndarray, dims: Sequence[str]) -> tuple[str, ...]:
+def _io_field_dims(
+    arr: np.ndarray,
+    dims: Sequence[str],
+    *,
+    time_dims: Collection[str] | None = None,
+) -> tuple[str, ...]:
     dims = tuple(dims)
     return (
         dims[1:]
-        if arr.ndim in (3, 4) and dims and dims[0] == "time" and arr.shape[0] == 1
+        if arr.ndim in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and arr.shape[0] == 1
         else dims
     )
 
@@ -1805,9 +1886,14 @@ def _validate_io_field_axes(data: Mapping[str, Any], selected: Collection[str]) 
                 )
 
 
-def _squeeze_singleton_time(arr: np.ndarray, dims: Sequence[str]) -> np.ndarray:
-    """Squeeze a leading singleton ``time`` dimension from 3D/4D arrays."""
-    if arr.ndim in (3, 4) and dims and dims[0] == "time" and arr.shape[0] == 1:
+def _squeeze_singleton_time(
+    arr: np.ndarray,
+    dims: Sequence[str],
+    *,
+    time_dims: Collection[str] | None = None,
+) -> np.ndarray:
+    """Squeeze a leading singleton time dimension from 3D/4D arrays."""
+    if arr.ndim in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and arr.shape[0] == 1:
         arr = arr[0]
     return np.ascontiguousarray(arr)
 
@@ -1815,6 +1901,90 @@ def _squeeze_singleton_time(arr: np.ndarray, dims: Sequence[str]) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # NetCDF4 I/O
 # ---------------------------------------------------------------------------
+
+
+def _validate_damping_profile_metadata(
+    data: Mapping[str, Any], profile_names: Collection[str]
+) -> None:
+    """Validate rate units and vertical axis identity for persisted 1D damping profiles."""
+    if not profile_names:
+        return
+    profile_attrs = data.get("damping_profile_attrs") or {}
+    profile_dims = data.get("damping_profile_dims") or {}
+    profile_refs = data.get("damping_profile_coordinate_refs") or {}
+    coord_dims = data.get("coord_dims") or {}
+    chosen = data.get("chosen_coords") or {}
+    physical = data.get("physical_coords") or {}
+    expected_sigma_dim = coord_dims.get("sigma")
+
+    for pname in profile_names:
+        pattrs = profile_attrs.get(pname) or {}
+        if "units" in pattrs and pattrs["units"] is not None:
+            raw_units = _decode_str_attr(pattrs["units"])
+            if raw_units is None or not _is_si_unit(raw_units, "s-1"):
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' has unsupported units "
+                    f"{pattrs['units']!r}; expected 's-1'"
+                )
+
+        pdims = profile_dims.get(pname)
+        if pdims is not None:
+            if len(pdims) != 1:
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' must be 1D along the selected "
+                    f"sigma axis, got dimensions {pdims}"
+                )
+            actual_dim = pdims[0]
+            if expected_sigma_dim is None:
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' on dimension '{actual_dim}' "
+                    f"cannot be matched without a selected sigma coordinate axis"
+                )
+            if actual_dim != expected_sigma_dim:
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' dimension mismatch: expected "
+                    f"selected sigma dimension '{expected_sigma_dim}', got '{actual_dim}'"
+                )
+
+        refs = _decode_str_attr(profile_refs.get(pname) or pattrs.get("coordinates"))
+        for ref in refs.split() if refs else ():
+            if physical.get(ref) == "sigma" and ref != chosen.get("sigma"):
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' explicitly refers to alternate "
+                    f"sigma coordinate '{ref}'"
+                )
+
+
+def _validate_damping_profiles(
+    damping_profiles: Mapping[str, np.ndarray] | None,
+    nlev: int | None,
+    sigma: np.ndarray | None,
+) -> dict[str, np.ndarray]:
+    """Validate optional 1D per-level damping profile arrays for NetCDF4/xarray export."""
+    if not damping_profiles:
+        return {}
+    validated: dict[str, np.ndarray] = {}
+    for name, raw in damping_profiles.items():
+        if name not in _DAMPING_PROFILE_NAME_SET:
+            raise ValueError(
+                f"Unknown damping profile {name!r}; expected one of: "
+                f"{', '.join(DAMPING_PROFILE_NAMES)}"
+            )
+        if raw is None:
+            continue
+        if sigma is None or nlev is None:
+            raise ValueError(
+                f"1D damping profile '{name}' requires a sigma coordinate of matching length"
+            )
+        arr = _unmask_float64(raw)
+        if arr.ndim != 1 or arr.shape != (nlev,):
+            raise ValueError(
+                f"Damping profile '{name}' must be 1D with length {nlev}, got shape {arr.shape}"
+            )
+        if not np.all(np.isfinite(arr) & (arr >= 0.0)):
+            raise ValueError(f"Damping profile '{name}' must contain only finite values >= 0")
+        validated[name] = np.ascontiguousarray(arr)
+    return validated
 
 
 def write_netcdf(
@@ -1827,6 +1997,7 @@ def write_netcdf(
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    damping_profiles: Mapping[str, np.ndarray] | None = None,
 ) -> Path:
     """Write dry-LBM fields and coordinates to a NetCDF4 file.
 
@@ -1864,6 +2035,7 @@ def write_netcdf(
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
     sh_arr = _unmask_float64(sigma_half) if sigma_half is not None else None
+    dp_arrays = _validate_damping_profiles(damping_profiles, nlev, sig_arr)
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
         with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
@@ -1890,21 +2062,17 @@ def write_netcdf(
 
             for name, arr in fields.items():
                 a = _unmask_float64(arr)
-                dims, vattrs = _field_dims_and_attrs(name, a.ndim)
-                if var_attrs is not None and name in var_attrs:
-                    given = var_attrs[name]
-                    units = _decode_str_attr(given.get("units"))
-                    if _contradicts_field(name, given) or (
-                        units is not None and not _is_si_unit(units, vattrs.get("units", ""))
-                    ):
-                        vattrs = {}
-                    for k in (*_CF_FIELD_ATTR_KEYS, "cell_methods", "units_metadata"):
-                        if given.get(k) not in (None, ""):
-                            vattrs[k] = _sanitize_nc_attr(given[k])
+                dims, vattrs = _resolve_field_var_attrs(name, a.ndim, var_attrs, sanitize_nc=True)
                 var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
                 for attr_k, attr_v in vattrs.items():
                     setattr(var, attr_k, attr_v)
                 var[:] = a
+
+            for pname, parr in dp_arrays.items():
+                pvar = ds.createVariable(pname, "f8", ("sigma",), zlib=True, complevel=4)
+                for attr_k, attr_v in _DAMPING_PROFILE_META[pname].items():
+                    setattr(pvar, attr_k, attr_v)
+                pvar[:] = parr
 
     return out_path
 
@@ -1970,6 +2138,21 @@ def read_netcdf(
         if "sigma_half" in ds.variables:
             _check_var_budget("sigma_half", ds.variables["sigma_half"])
             sigma_half = _unmask_float64(ds.variables["sigma_half"][:])
+        damping_profiles: dict[str, np.ndarray] = {}
+        damping_profile_attrs: dict[str, dict[str, Any]] = {}
+        damping_profile_dims: dict[str, tuple[str, ...]] = {}
+        damping_profile_coordinate_refs: dict[str, str] = {}
+        for pname in DAMPING_PROFILE_NAMES:
+            if pname in ds.variables:
+                pvar = ds.variables[pname]
+                _check_var_budget(pname, pvar)
+                damping_profiles[pname] = _unmask_float64(pvar[:])
+                pattrs = {attr_name: pvar.getncattr(attr_name) for attr_name in pvar.ncattrs()}
+                damping_profile_attrs[pname] = pattrs
+                damping_profile_dims[pname] = tuple(pvar.dimensions)
+                prefs = _decode_str_attr(pattrs.get("coordinates"))
+                if prefs is not None:
+                    damping_profile_coordinate_refs[pname] = prefs
 
         sigma_coord_vtype: str | None = None
         for cname in _COORD_ALIASES["sigma"]:
@@ -1979,17 +2162,24 @@ def read_netcdf(
                 sigma_coord_vtype = _detect_cf_vertical_coord_type(cattrs)
                 break
 
+        time_dims = coord_info["time_dims"]
         var_vertical_coord_types: dict[str, str] = {}
         three_d_var_names: list[str] = []
         for name, var in ds.variables.items():
-            if name in _ALL_COORD_NAMES:
+            if name in _ALL_COORD_NAMES or name in _DAMPING_PROFILE_NAME_SET:
+                continue
+            v_attrs = {attr_name: var.getncattr(attr_name) for attr_name in var.ncattrs()}
+            if len(var.dimensions) == 1 and (
+                (name == var.dimensions[0] and _is_time_dim(name, time_dims))
+                or _is_time_coord_attrs(v_attrs)
+            ):
                 continue
             _check_var_budget(name, var)
             arr = _unmask_float64(var[:])
-            squeezed = _squeeze_singleton_time(arr, var.dimensions)
+            squeezed = _squeeze_singleton_time(arr, var.dimensions, time_dims=time_dims)
             fields[name] = squeezed
-            var_attrs[name] = {attr_name: var.getncattr(attr_name) for attr_name in var.ncattrs()}
-            var_dims[name] = _io_field_dims(arr, var.dimensions)
+            var_attrs[name] = v_attrs
+            var_dims[name] = _io_field_dims(arr, var.dimensions, time_dims=time_dims)
             if squeezed.ndim == 3:
                 three_d_var_names.append(name)
 
@@ -2051,6 +2241,10 @@ def read_netcdf(
         "fields": fields,
         "sigma": sigma,
         "sigma_half": sigma_half,
+        "damping_profiles": damping_profiles,
+        "damping_profile_attrs": damping_profile_attrs,
+        "damping_profile_dims": damping_profile_dims,
+        "damping_profile_coordinate_refs": damping_profile_coordinate_refs,
         "lat": lat,
         "lon": lon,
         "attrs": attrs,
@@ -2071,32 +2265,60 @@ def to_xarray(
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
+    var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    damping_profiles: Mapping[str, np.ndarray] | None = None,
 ):
-    """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``."""
+    """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``.
+
+    Parameters
+    ----------
+    fields : Mapping[str, np.ndarray]
+        Dictionary of 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
+    sigma : np.ndarray, optional
+        1D vertical sigma coordinates of shape ``(nlev,)``. Required for 3D fields.
+    sigma_half : np.ndarray, optional
+        1D vertical half-level sigma interfaces of shape ``(nlev + 1,)``.
+    lat : np.ndarray, optional
+        1D latitude coordinates in degrees of shape ``(nlat,)``.
+    lon : np.ndarray, optional
+        1D longitude coordinates in degrees of shape ``(nlon,)``.
+    attrs : Mapping[str, Any], optional
+        Global attributes to attach to the dataset.
+    var_attrs : Mapping[str, Mapping[str, Any]], optional
+        ``long_name``, ``standard_name`` and ``units`` per variable, as returned by
+        :func:`read_netcdf` or :func:`from_xarray`. The defaults of :data:`FIELD_META`
+        fill in what is missing, except for variables whose attributes given here
+        describe another quantity or unit. Values are not converted.
+    """
     if xr is None:
         raise ImportError("xarray is required for to_xarray()")
 
-    _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
+    nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
+    sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
+    sh_arr = _unmask_float64(sigma_half) if sigma_half is not None else None
+    dp_arrays = _validate_damping_profiles(damping_profiles, nlev, sig_arr)
 
     coords: dict[str, Any] = {}
     for cname, cvals in (
-        ("sigma", sigma),
-        ("sigma_half", sigma_half),
-        ("lat", lat),
-        ("lon", lon),
+        ("sigma", sig_arr),
+        ("sigma_half", sh_arr),
+        ("lat", lat_arr),
+        ("lon", lon_arr),
     ):
         if cvals is not None:
             coords[cname] = (
                 cname,
-                np.asarray(cvals, dtype=np.float64),
+                cvals,
                 dict(_COORD_META[cname]),
             )
 
     data_vars: dict[str, Any] = {}
     for name, arr in fields.items():
         a = _unmask_float64(arr)
-        dims, vattrs = _field_dims_and_attrs(name, a.ndim)
+        dims, vattrs = _resolve_field_var_attrs(name, a.ndim, var_attrs)
         data_vars[name] = (dims, a, vattrs)
+    for pname, parr in dp_arrays.items():
+        data_vars[pname] = (("sigma",), parr, dict(_DAMPING_PROFILE_META[pname]))
 
     ds_attrs = {"Conventions": "CF-1.8", "source": "OpenLBM"}
     if attrs:
@@ -2136,8 +2358,17 @@ def from_xarray(
     elif "sigma_half" in ds.data_vars:
         sigma_half_da = ds.data_vars["sigma_half"]
 
+    damping_profile_das: dict[str, Any] = {}
+    for pname in DAMPING_PROFILE_NAMES:
+        if pname in ds.data_vars:
+            damping_profile_das[pname] = ds.data_vars[pname]
+        elif pname in ds.coords:
+            damping_profile_das[pname] = ds.coords[pname]
+
     data_var_items = [
-        (str(name), da) for name, da in ds.data_vars.items() if str(name) != "sigma_half"
+        (str(name), da)
+        for name, da in ds.data_vars.items()
+        if str(name) != "sigma_half" and str(name) not in _DAMPING_PROFILE_NAME_SET
     ]
 
     # Validate individual and cumulative uncompressed float64 byte sizes from
@@ -2165,22 +2396,29 @@ def from_xarray(
             _check_da_budget(cname, cda)
     if sigma_half_da is not None:
         _check_da_budget("sigma_half", sigma_half_da)
+    for pname, pda in damping_profile_das.items():
+        _check_da_budget(pname, pda)
     for name, da in data_var_items:
         _check_da_budget(name, da)
 
     variables = getattr(ds, "variables", {**ds.coords, **ds.data_vars})
     coord_info = _io_coordinate_info(ds.coords, variables, lambda v: getattr(v, "attrs", {}))
+    time_dims = coord_info["time_dims"]
     alt_coords: dict[str, Any] = {}
     if "sigma" in coord_specs:
         _sig_name, sig_da = coord_specs["sigma"]
         sig_dims = tuple(getattr(sig_da, "dims", ()))
-        charged = {name for name, _ in coord_specs.values()} | {name for name, _ in data_var_items}
+        charged = (
+            {name for name, _ in coord_specs.values()}
+            | {name for name, _ in data_var_items}
+            | set(damping_profile_das)
+        )
         if sigma_half_da is not None:
             charged.add("sigma_half")
         for _, da in data_var_items:
             shape = tuple(da.shape)
             dims = tuple(getattr(da, "dims", ()))
-            if len(shape) in (3, 4) and dims and dims[0] == "time" and shape[0] == 1:
+            if len(shape) in (3, 4) and dims and _is_time_dim(dims[0], time_dims) and shape[0] == 1:
                 shape, dims = shape[1:], dims[1:]
             if len(shape) != 3 or len(dims) != 3:
                 continue
@@ -2207,6 +2445,11 @@ def from_xarray(
         raise ValueError(
             "Coordinate 'sigma_half' has undecoded CF packing/missing-value attributes"
         )
+    for pname, pda in damping_profile_das.items():
+        if _has_undecoded_cf_attrs(getattr(pda, "attrs", {})):
+            raise ValueError(
+                f"Damping profile '{pname}' has undecoded CF packing/missing-value attributes"
+            )
 
     sigma = (
         _validate_1d_coord(_unmask_float64(coord_specs["sigma"][1].values), coord_specs["sigma"][0])
@@ -2216,6 +2459,22 @@ def from_xarray(
     sigma_half: np.ndarray | None = (
         _unmask_float64(sigma_half_da.values) if sigma_half_da is not None else None
     )
+    damping_profiles: dict[str, np.ndarray] = {
+        pname: _unmask_float64(pda.values) for pname, pda in damping_profile_das.items()
+    }
+    damping_profile_attrs: dict[str, dict[str, Any]] = {
+        pname: dict(getattr(pda, "attrs", {})) for pname, pda in damping_profile_das.items()
+    }
+    damping_profile_dims: dict[str, tuple[str, ...]] = {
+        pname: tuple(getattr(pda, "dims", ())) for pname, pda in damping_profile_das.items()
+    }
+    damping_profile_coordinate_refs: dict[str, str] = {}
+    for pname, pda in damping_profile_das.items():
+        prefs = _decode_str_attr(damping_profile_attrs[pname].get("coordinates")) or (
+            _decode_str_attr((getattr(pda, "encoding", {}) or {}).get("coordinates"))
+        )
+        if prefs is not None:
+            damping_profile_coordinate_refs[pname] = prefs
     lat = (
         _validate_1d_coord(_unmask_float64(coord_specs["lat"][1].values), coord_specs["lat"][0])
         if "lat" in coord_specs
@@ -2250,10 +2509,10 @@ def from_xarray(
     for name, da in data_var_items:
         arr = _unmask_float64(da.values)
         da_dims = getattr(da, "dims", ())
-        squeezed = _squeeze_singleton_time(arr, da_dims)
+        squeezed = _squeeze_singleton_time(arr, da_dims, time_dims=time_dims)
         fields[name] = squeezed
         var_attrs[name] = dict(getattr(da, "attrs", {}))
-        var_dims[name] = _io_field_dims(arr, da_dims)
+        var_dims[name] = _io_field_dims(arr, da_dims, time_dims=time_dims)
         if _has_undecoded_cf_attrs(var_attrs[name]):
             packed_fields.add(name)
         refs = _decode_str_attr(var_attrs[name].get("coordinates")) or _decode_str_attr(
@@ -2304,6 +2563,10 @@ def from_xarray(
         "fields": fields,
         "sigma": sigma,
         "sigma_half": sigma_half,
+        "damping_profiles": damping_profiles,
+        "damping_profile_attrs": damping_profile_attrs,
+        "damping_profile_dims": damping_profile_dims,
+        "damping_profile_coordinate_refs": damping_profile_coordinate_refs,
         "lat": lat,
         "lon": lon,
         "attrs": attrs,
