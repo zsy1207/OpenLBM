@@ -1,0 +1,541 @@
+"""Tests for Python transient history orchestration, grid restarts, and CF-1.8 time metadata."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import netCDF4
+import numpy as np
+import pytest
+from conftest import make_gill_heating, resolve_openlbm_cli
+from openlbm import DryLBM, TimeScheme
+from openlbm.io import read_grib, read_netcdf, to_xarray, write_netcdf
+
+
+def _make_forcing(model: DryLBM) -> np.ndarray:
+    return make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+
+# ---------------------------------------------------------------------------
+# 1. DryLBM.integrate() trajectory recording & validation
+# ---------------------------------------------------------------------------
+
+
+def test_integrate_trajectory_shapes_and_time_coords() -> None:
+    """output_interval records (ntime, nlev, nlat, nlon) fields and 1D time in seconds."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        dt = 1800.0
+        nsteps = 10
+        res = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=nsteps,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+            include_initial=True,
+        )
+        # Sampled steps: 0, 4, 8, 10 -> 4 snapshots
+        expected_time = np.array([0.0, 4 * dt, 8 * dt, 10 * dt], dtype=np.float64)
+        np.testing.assert_allclose(res["time"], expected_time, rtol=0.0, atol=0.0)
+        for key in ("u", "v", "vor", "div", "T"):
+            assert res[key].shape == (4, model.nlev, model.nlat, model.nlon)
+            assert np.all(np.isfinite(res[key]))
+        assert res["ps"].shape == (4, model.nlat, model.nlon)
+        assert np.all(np.isfinite(res["ps"]))
+        # Initial state is zero perturbation
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_array_equal(res[key][0], 0.0)
+
+        info = res["info"]
+        assert info.mode == "transient"
+        assert info.dt == dt
+        assert info.nsteps == nsteps
+        assert info.scheme == "semi_implicit"
+        assert info.total_time_sec == nsteps * dt
+        assert info.output_interval == 4
+        assert info.iterations == nsteps
+
+        # include_initial=False omits t=0
+        res_no_init = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=nsteps,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+            include_initial=False,
+        )
+        np.testing.assert_allclose(res_no_init["time"], expected_time[1:], rtol=0.0, atol=0.0)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(res_no_init[key], res[key][1:], rtol=1e-14, atol=1e-14)
+
+
+def test_integrate_zero_nsteps_with_output_interval() -> None:
+    """nsteps=0 with output_interval returns t=0 when include_initial=True, else raises."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        res = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=0,
+            output_interval=4,
+            include_initial=True,
+        )
+        np.testing.assert_array_equal(res["time"], [0.0])
+        assert res["T"].shape == (1, model.nlev, model.nlat, model.nlon)
+        assert res["ps"].shape == (1, model.nlat, model.nlon)
+        assert res["info"].total_time_sec == 0.0
+
+        with pytest.raises(ValueError, match="include_initial=False"):
+            model.integrate(
+                forcing_T=Q,
+                dt=1800.0,
+                nsteps=0,
+                output_interval=4,
+                include_initial=False,
+            )
+
+
+@pytest.mark.parametrize("bad_interval", [0, -1, -5, True, False, 1.5, "4"])
+def test_integrate_rejects_invalid_output_interval(bad_interval: object) -> None:
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        with pytest.raises((ValueError, TypeError)):
+            model.integrate(dt=1800.0, nsteps=4, output_interval=bad_interval)  # type: ignore[arg-type]
+
+
+def test_integrate_stops_immediately_on_nonfinite_chunk() -> None:
+    """Chunked integration stops with a clear RuntimeError if any chunk overflows."""
+    with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
+        with pytest.raises(RuntimeError, match="Non-finite"):
+            model.integrate(
+                forcing_T=Q,
+                dt=1.0e6,
+                nsteps=40,
+                scheme=TimeScheme.RK4,
+                output_interval=5,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 2. Split two-stage restart equivalence (semi_implicit and rk4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+def test_split_two_stage_restart_matches_continuous_run(scheme: TimeScheme) -> None:
+    """N1 + restart(N2) matches continuous N1+N2 for grid dicts (vor/div and u/v) and x_spec."""
+    n1, n2 = 6, 8
+    dt = 600.0
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        continuous = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=n1 + n2,
+            scheme=scheme,
+        )
+        stage1 = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=n1,
+            scheme=scheme,
+        )
+
+        # 1) Restart directly from stage1 result dict (contains vor, div, u, v, T, ps, info)
+        stage2_full = model.integrate(
+            forcing_T=Q,
+            initial_state=stage1,
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+        )
+        # 2) Restart from (vor, div, T, ps) grid dict
+        stage2_vordiv = model.integrate(
+            forcing_T=Q,
+            initial_state={k: stage1[k] for k in ("vor", "div", "T", "ps")},
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+        )
+        # 3) Restart from (u, v, T, ps) grid dict (uses uv_to_vordiv)
+        stage2_uv = model.integrate(
+            forcing_T=Q,
+            initial_state={k: stage1[k] for k in ("u", "v", "T", "ps")},
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+        )
+        # 4) Restart from 1D spectral vector
+        x1_spec = model.state_grid_to_spec(
+            vor=stage1["vor"],
+            div=stage1["div"],
+            T=stage1["T"],
+            ps=stage1["ps"],
+        )
+        stage2_spec = model.integrate(
+            forcing_T=Q,
+            initial_state=x1_spec,
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+        )
+        # 5) Restart with output_interval (trajectory mode)
+        stage2_traj = model.integrate(
+            forcing_T=Q,
+            initial_state=stage1,
+            dt=dt,
+            nsteps=n2,
+            scheme=scheme,
+            output_interval=4,
+            include_initial=True,
+        )
+
+        for variant in (stage2_full, stage2_vordiv, stage2_uv, stage2_spec):
+            assert "time" not in variant
+            for key in ("u", "v", "vor", "div", "T", "ps"):
+                assert variant[key].shape == continuous[key].shape
+                np.testing.assert_allclose(variant[key], continuous[key], rtol=1e-11, atol=1e-12)
+
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(stage2_traj[key][0], stage1[key], rtol=1e-12, atol=1e-13)
+            np.testing.assert_allclose(
+                stage2_traj[key][-1], continuous[key], rtol=1e-11, atol=1e-12
+            )
+
+
+def test_unforced_free_decay_from_initial_state() -> None:
+    """Integration with initial_state and no forcing runs free decay cleanly."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        seed = model.integrate(forcing_T=Q, dt=1800.0, nsteps=6, scheme=TimeScheme.SEMI_IMPLICIT)
+        decay = model.integrate(
+            initial_state=seed,
+            dt=1800.0,
+            nsteps=12,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+        )
+        assert decay["T"].shape == (4, model.nlev, model.nlat, model.nlon)
+        # Damping reduces perturbation norm over time
+        norm_start = float(np.linalg.norm(decay["T"][0]))
+        norm_end = float(np.linalg.norm(decay["T"][-1]))
+        assert norm_start > 0.0
+        assert norm_end < norm_start
+
+
+def test_initial_state_validation_errors() -> None:
+    """Invalid initial_state dicts (multi-time, bad keys, non-finite) raise ValueError."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        with pytest.raises(ValueError, match="no recognized state fields"):
+            model.integrate(initial_state={"foo": np.zeros((3, model.nlat, model.nlon))}, nsteps=1)
+
+        with pytest.raises(ValueError, match="time axis"):
+            model.integrate(
+                initial_state={"T": np.zeros((2, model.nlev, model.nlat, model.nlon))},
+                nsteps=1,
+            )
+
+        bad_T = np.zeros((model.nlev, model.nlat, model.nlon))
+        bad_T[0, 0, 0] = np.nan
+        with pytest.raises(ValueError, match="non-finite"):
+            model.integrate(initial_state={"T": bad_T}, nsteps=1)
+
+
+# ---------------------------------------------------------------------------
+# 3. CF-1.8 NetCDF4 and xarray time coordinate & transient metadata
+# ---------------------------------------------------------------------------
+
+
+def test_transient_netcdf_and_xarray_cf_time_and_metadata(tmp_path: Path) -> None:
+    """DryLBM.to_netcdf() and to_xarray() write CF-1.8 time and transient attrs without pinned_*."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        res = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=8,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+        )
+        nc_path = tmp_path / "traj.nc"
+        model.to_netcdf(nc_path, res)
+
+        with netCDF4.Dataset(str(nc_path), "r") as ds:
+            assert ds.getncattr("Conventions") == "CF-1.8"
+            assert ds.getncattr("mode") == "transient"
+            assert float(ds.getncattr("dt")) == 1800.0
+            assert int(ds.getncattr("nsteps")) == 8
+            assert ds.getncattr("scheme") == "semi_implicit"
+            assert float(ds.getncattr("total_time_sec")) == 8 * 1800.0
+            assert int(ds.getncattr("output_interval")) == 4
+
+            for forbidden in (
+                "pinned_converged",
+                "pinned_rel_residual",
+                "pinned_abs_residual",
+                "converged",
+                "iterations",
+            ):
+                assert forbidden not in ds.ncattrs()
+
+            assert "time" in ds.dimensions
+            tvar = ds.variables["time"]
+            assert tvar.dimensions == ("time",)
+            assert tvar.getncattr("standard_name") == "time"
+            assert tvar.getncattr("units") == "seconds"
+            assert tvar.getncattr("axis") == "T"
+            np.testing.assert_allclose(tvar[:], [0.0, 7200.0, 14400.0])
+
+            assert ds.variables["T"].dimensions == ("time", "sigma", "lat", "lon")
+            assert ds.variables["ps"].dimensions == ("time", "lat", "lon")
+            np.testing.assert_allclose(ds.variables["T"][:], res["T"])
+            np.testing.assert_allclose(ds.variables["ps"][:], res["ps"])
+
+        # xarray export matches
+        ds_xr = model.to_xarray(res)
+        assert ds_xr.attrs["Conventions"] == "CF-1.8"
+        assert ds_xr.attrs["mode"] == "transient"
+        assert ds_xr.attrs["dt"] == 1800.0
+        assert ds_xr.attrs["nsteps"] == 8
+        assert ds_xr.attrs["scheme"] == "semi_implicit"
+        assert ds_xr.attrs["total_time_sec"] == 8 * 1800.0
+        assert ds_xr.attrs["output_interval"] == 4
+        assert "pinned_converged" not in ds_xr.attrs
+        assert "time" in ds_xr.coords
+        assert ds_xr.coords["time"].attrs["units"] == "seconds"
+        assert ds_xr.coords["time"].attrs["axis"] == "T"
+        assert ds_xr["T"].dims == ("time", "sigma", "lat", "lon")
+        assert ds_xr["ps"].dims == ("time", "lat", "lon")
+        np.testing.assert_allclose(ds_xr["time"].values, [0.0, 7200.0, 14400.0])
+
+
+def test_single_snapshot_transient_netcdf_metadata(tmp_path: Path) -> None:
+    """Single-snapshot integrate() exports transient attrs without pinned_* or time dim."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        res = model.integrate(forcing_T=Q, dt=900.0, nsteps=4, scheme=TimeScheme.RK4)
+        nc_path = tmp_path / "snap.nc"
+        model.to_netcdf(nc_path, res)
+        with netCDF4.Dataset(str(nc_path), "r") as ds:
+            assert "time" not in ds.dimensions
+            assert ds.getncattr("mode") == "transient"
+            assert float(ds.getncattr("dt")) == 900.0
+            assert int(ds.getncattr("nsteps")) == 4
+            assert ds.getncattr("scheme") == "rk4"
+            assert float(ds.getncattr("total_time_sec")) == 3600.0
+            assert "output_interval" not in ds.ncattrs()
+            assert "pinned_converged" not in ds.ncattrs()
+
+
+@pytest.mark.parametrize(
+    "bad_time",
+    [
+        np.array([-1.0, 0.0]),
+        np.array([0.0, np.nan]),
+        np.array([0.0, np.inf]),
+        np.array([]),
+        np.zeros((2, 2)),
+    ],
+)
+def test_write_netcdf_and_to_xarray_reject_invalid_time(
+    tmp_path: Path, bad_time: np.ndarray
+) -> None:
+    """Negative, non-finite, empty, or non-1D time coordinates are rejected."""
+    nlev, nlat, nlon = 2, 4, 8
+    sigma = np.array([0.8, 0.3])
+    lat = np.linspace(60.0, -60.0, nlat)
+    lon = np.linspace(0.0, 315.0, nlon)
+    fields = {"T": np.zeros((2, nlev, nlat, nlon)), "ps": np.zeros((2, nlat, nlon))}
+    with pytest.raises(ValueError, match="time"):
+        write_netcdf(tmp_path / "bad.nc", fields, sigma=sigma, lat=lat, lon=lon, time=bad_time)
+    with pytest.raises(ValueError, match="time"):
+        to_xarray(fields, sigma=sigma, lat=lat, lon=lon, time=bad_time)
+
+
+# ---------------------------------------------------------------------------
+# 4. DryLBM.read_state() and GRIB2 warnings
+# ---------------------------------------------------------------------------
+
+
+def test_read_state_netcdf_single_and_multistep_and_max_bytes(tmp_path: Path) -> None:
+    """DryLBM.read_state() loads single and multi-step NetCDF restarts and enforces max_bytes."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        traj = model.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=12,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+            output_interval=4,
+        )
+        traj_nc = tmp_path / "traj.nc"
+        model.to_netcdf(traj_nc, traj)
+
+        # Default time_index=-1 loads final snapshot
+        state_last = model.read_state(traj_nc)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(state_last[key], traj[key][-1])
+
+        # Explicit positive time_index=1 loads second snapshot
+        state_idx1 = model.read_state(traj_nc, time_index=1)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(state_idx1[key], traj[key][1])
+
+        # Out-of-bounds time_index raises ValueError
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.read_state(traj_nc, time_index=99)
+
+        # Enforces max_bytes guard
+        with pytest.raises(ValueError, match="max_bytes"):
+            model.read_state(traj_nc, max_bytes=64)
+
+        # Single-snapshot file rejects non-(0, -1) time_index
+        snap = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4)
+        snap_nc = tmp_path / "snap.nc"
+        model.to_netcdf(snap_nc, snap)
+        state_snap = model.read_state(snap_nc)
+        np.testing.assert_allclose(state_snap["T"], snap["T"])
+        with pytest.raises(ValueError, match="without a time dimension"):
+            model.read_state(snap_nc, time_index=1)
+
+        # Restart from NetCDF matches in-memory restart
+        cont_file = model.integrate(
+            forcing_T=Q,
+            initial_state=state_last,
+            dt=1800.0,
+            nsteps=4,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        cont_mem = model.integrate(
+            forcing_T=Q,
+            initial_state={k: traj[k][-1] for k in ("vor", "div", "T", "ps")},
+            dt=1800.0,
+            nsteps=4,
+            scheme=TimeScheme.SEMI_IMPLICIT,
+        )
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(cont_file[key], cont_mem[key], rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.grib
+def test_grib2_transient_warnings_and_read_state(tmp_path: Path) -> None:
+    """GRIB2 export warns when dropping transient/multi-step metadata, and read_state loads GRIB2."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        snap = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4)
+        grib_snap = tmp_path / "snap.grib2"
+        with pytest.warns(UserWarning, match="transient run metadata"):
+            model.to_grib(grib_snap, snap)
+
+        loaded = model.read_state(grib_snap)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            assert loaded[key] is not None
+            np.testing.assert_allclose(loaded[key], snap[key], rtol=1e-5, atol=1e-7)
+
+        traj = model.integrate(forcing_T=Q, dt=1800.0, nsteps=8, output_interval=4)
+        grib_traj = tmp_path / "traj.grib2"
+        with pytest.warns(UserWarning, match="multi-step trajectories"):
+            model.to_grib(grib_traj, traj)
+        grib_data = read_grib(grib_traj)
+        np.testing.assert_allclose(grib_data["fields"]["T"], traj["T"][-1], rtol=1e-5, atol=1e-7)
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI `openlbm integrate` with --initial-state, --time-index, --output-interval
+# ---------------------------------------------------------------------------
+
+
+def test_cli_integrate_restart_without_forcing_and_trajectory_output(tmp_path: Path) -> None:
+    """`openlbm integrate --initial-state restart.nc --output-interval 4 --nsteps 16 --output traj.nc` succeeds."""
+    cli = resolve_openlbm_cli()
+    restart_nc = tmp_path / "restart.nc"
+    traj_nc = tmp_path / "traj.nc"
+    cont_nc = tmp_path / "cont.nc"
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        seed = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4, scheme=TimeScheme.SEMI_IMPLICIT)
+        model.to_netcdf(restart_nc, seed)
+
+    # Free-decay trajectory run without --forcing
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "5",
+            "-L",
+            "3",
+            "--initial-state",
+            str(restart_nc),
+            "--output-interval",
+            "4",
+            "--nsteps",
+            "16",
+            "--dt",
+            "1800",
+            "--output",
+            str(traj_nc),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"CLI integrate failed: {proc.stderr}\n{proc.stdout}"
+    assert traj_nc.exists()
+
+    data = read_netcdf(traj_nc)
+    np.testing.assert_allclose(data["time"], np.arange(0, 17, 4, dtype=np.float64) * 1800.0)
+    assert data["fields"]["T"].shape == (5, 3, 8, 16)
+    assert data["fields"]["ps"].shape == (5, 8, 16)
+    assert data["attrs"]["mode"] == "transient"
+    assert int(data["attrs"]["nsteps"]) == 16
+    assert int(data["attrs"]["output_interval"]) == 4
+    assert "pinned_converged" not in data["attrs"]
+
+    # Restart from an intermediate slice (--time-index 2) of the trajectory file
+    proc2 = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "5",
+            "-L",
+            "3",
+            "--initial-state",
+            str(traj_nc),
+            "--time-index",
+            "2",
+            "--nsteps",
+            "4",
+            "--dt",
+            "1800",
+            "--output",
+            str(cont_nc),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc2.returncode == 0, (
+        f"CLI integrate --time-index failed: {proc2.stderr}\n{proc2.stdout}"
+    )
+    cont_data = read_netcdf(cont_nc)
+    # 4 steps from index 2 (step 8) should match index 3 (step 12) of traj_nc
+    np.testing.assert_allclose(
+        cont_data["fields"]["T"], data["fields"]["T"][3], rtol=1e-11, atol=1e-12
+    )
+
+
+def test_cli_integrate_requires_forcing_or_initial_state(tmp_path: Path) -> None:
+    cli = resolve_openlbm_cli()
+    proc = subprocess.run(
+        [*cli, "integrate", "-T", "5", "-L", "3", "--output", str(tmp_path / "out.nc")],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "--forcing" in proc.stderr and "--initial-state" in proc.stderr
