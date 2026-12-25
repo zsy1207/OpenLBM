@@ -2758,20 +2758,17 @@ def test_cutoff_only_rebuild_and_inplace_bs_cache_parity_and_exception_safety(
     lib_path = _resolve_library_path()
     assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
 
-    cpp_code = r"""
-#include "openlbm/operator.hpp"
+    alloc_hook_code = r"""
 #include <atomic>
-#include <cmath>
+#include <cstddef>
 #include <cstdlib>
-#include <cstring>
-#include <iostream>
 #include <new>
-#include <vector>
 
-static std::atomic<int> g_fail_after{-1};
-static int g_failures = 0;
+std::atomic<int> g_fail_after{-1};
 
-void* operator new(std::size_t n) {
+namespace {
+
+void* alloc_bytes(std::size_t n) {
     int rem = g_fail_after.load(std::memory_order_relaxed);
     if (rem >= 0) {
         if (rem == 0) {
@@ -2783,11 +2780,29 @@ void* operator new(std::size_t n) {
     if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
     throw std::bad_alloc();
 }
-void* operator new[](std::size_t n) { return ::operator new(n); }
+
+}  // namespace
+
+void* operator new(std::size_t n) { return alloc_bytes(n); }
+void* operator new[](std::size_t n) { return alloc_bytes(n); }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+"""
+
+    cpp_code = r"""
+#include "openlbm/operator.hpp"
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <vector>
+
+extern std::atomic<int> g_fail_after;
+static int g_failures = 0;
 
 #define CHECK(cond)                                                                                \
     do {                                                                                           \
@@ -2957,6 +2972,8 @@ int main() {
     return 0;
 }
 """
+    alloc_hook_src = tmp_path / "cutoff_only_alloc_hook.cpp"
+    alloc_hook_src.write_text(alloc_hook_code, encoding="utf-8")
     cpp_src = tmp_path / "cutoff_only_and_bs_cache_test.cpp"
     cpp_src.write_text(cpp_code, encoding="utf-8")
     exe_path = tmp_path / "cutoff_only_and_bs_cache_test"
@@ -2970,6 +2987,7 @@ int main() {
         "-Werror",
         f"-I{REPO_ROOT / 'cpp' / 'include'}",
         str(cpp_src),
+        str(alloc_hook_src),
         f"-L{lib_path.parent}",
         "-lopenlbm",
         f"-Wl,-rpath,{lib_path.parent}",
