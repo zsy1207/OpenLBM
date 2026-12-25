@@ -23,6 +23,32 @@ void check(bool cond, const char* expr, int line) {
 int main() {
     using namespace openlbm;
 
+    // The historical normalized rate should not form an overflowing integer
+    // power or lose a representable final product to intermediate underflow.
+    {
+        Config historic = Config::make_default(7, 2);
+        historic.hdiff_momentum_mode = 2;
+        historic.hdiff_efold_sec = 1.e-300;
+        historic.hdiff_order = 400;
+        auto grid = Grid::create(historic.truncation, historic.nlat, historic.nlon, historic.nlev,
+                                 historic.sigma.data(), historic.radius, historic.omega,
+                                 historic.gravity, historic.r_gas, historic.cp, historic.p_ref);
+        SpectralTransform transform(grid);
+        LinearOperator hist(grid, transform, historic);
+        const auto& rate = hist.hdiff_rate_mom();
+        const auto& scalar = hist.hdiff_rate();
+        CHECK(rate[0] == 0.0 && rate[1] == 0.0);
+        // Decimal arithmetic: (2/56)^400/1e-300, (6/56)^400/1e-300,
+        // and [(6/56)^400 - (2/56)^400]/1e-300.
+        CHECK(std::abs(scalar[1] / 1.3702110423276524e-279 - 1.0) < 2.e-12);
+        CHECK(std::abs(scalar[2] / 9.6669472991746679e-89 - 1.0) < 2.e-12);
+        CHECK(std::abs(rate[2] / 9.6669472991746679e-89 - 1.0) < 2.e-12);
+        CHECK(std::abs(rate[7] / 1.e300 - 1.0) < 1.e-14);
+        for (std::size_t n = 0; n < rate.size(); ++n) {
+            CHECK(rate[n] <= scalar[n]);
+        }
+    }
+
     Config cfg = Config::make_default(3, 2);
     cfg.pi_damping = 0.0;
     Grid g = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),

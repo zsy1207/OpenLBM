@@ -675,11 +675,13 @@ def _parse_hdiff_momentum_mode(
         except ValueError as exc:
             raise ValueError(
                 f"Invalid hdiff_momentum_mode={value!r}; "
-                "expected HdiffMomentumMode.SHIFTED (0) or HdiffMomentumMode.LEGACY (1)"
+                "expected HdiffMomentumMode.SHIFTED (0), HdiffMomentumMode.LEGACY (1), "
+                "or HdiffMomentumMode.HISTORICAL_SHIFTED (2)"
             ) from exc
     raise ValueError(
         f"Invalid hdiff_momentum_mode={value!r}; "
-        "expected HdiffMomentumMode.SHIFTED (0) or HdiffMomentumMode.LEGACY (1)"
+        "expected HdiffMomentumMode.SHIFTED (0), HdiffMomentumMode.LEGACY (1), "
+        "or HdiffMomentumMode.HISTORICAL_SHIFTED (2)"
     )
 
 
@@ -747,6 +749,14 @@ class DryLBM:
           unshifted power-law form ``-nu * (n(n+1)/a^2)^p`` for vorticity and
           divergence (identical to scalar temperature for all ``n = 1..T``,
           including non-zero ``n = 1`` damping at ``T = 1``).
+
+        - ``HdiffMomentumMode.HISTORICAL_SHIFTED`` (``"historical_shifted"``):
+          uses the same shifted numerator as SHIFTED, but normalizes by the
+          unshifted scalar truncation rate. In normalized wavenumbers this is
+          ``((n(n+1)/N(N+1))**p - (2/N(N+1))**p) / hdiff_efold_sec``
+          for n >= 2, and zero for n = 0, 1. The truncation-scale momentum
+          damping is slightly weaker than SHIFTED. This selects only a dry
+          linear diffusion convention, not historical time integration.
 
         *Migration policy*: existing configurations that depend on v0.1
         unshifted divergence/vorticity damping (e.g. ``T = 1`` testbeds or
@@ -852,7 +862,8 @@ class DryLBM:
                 )
             if hdiff_mom_enum != HdiffMomentumMode.LEGACY:
                 raise RuntimeError(
-                    "hdiff_momentum_mode='shifted' requires a native openlbm library exporting "
+                    f"hdiff_momentum_mode={hdiff_mom_enum.name.lower()!r} requires a native "
+                    "openlbm library exporting "
                     "'openlbm_default_config_v2', 'openlbm_create_v2', and "
                     "'openlbm_get_hdiff_momentum_mode'; rebuild or upgrade libopenlbm, "
                     "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
@@ -864,7 +875,8 @@ class DryLBM:
                 raise RuntimeError(
                     "The loaded native OpenLBM library does not export "
                     "'openlbm_get_hdiff_momentum_mode' (required for "
-                    "hdiff_momentum_mode='shifted'); rebuild or upgrade libopenlbm, "
+                    f"hdiff_momentum_mode={hdiff_mom_enum.name.lower()!r}); "
+                    "rebuild or upgrade libopenlbm, "
                     "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
                 )
             cfg = OpenLBMConfigV2()
@@ -990,6 +1002,11 @@ class DryLBM:
             msg = f"openlbm_create failed for T{truncation}L{nlev} (nlat={nlat}, nlon={nlon})"
             if detail:
                 msg = f"{msg}: {detail}"
+            if (
+                hdiff_mom_enum == HdiffMomentumMode.HISTORICAL_SHIFTED
+                and "hdiff_momentum_mode" in detail
+            ):
+                msg += "; rebuild or upgrade libopenlbm for historical_shifted support"
             raise RuntimeError(msg)
         self._handle = handle
         if pm_val is not None:
@@ -1013,6 +1030,14 @@ class DryLBM:
         self.spectral_truncate: bool = False
         if self._core.has_hdiff_momentum_mode:
             native_mode = int(self._lib.openlbm_get_hdiff_momentum_mode(self._handle))
+            if hdiff_mom_enum == HdiffMomentumMode.HISTORICAL_SHIFTED and native_mode != int(
+                hdiff_mom_enum
+            ):
+                self.close()
+                raise RuntimeError(
+                    "native library did not select historical_shifted; "
+                    "rebuild or upgrade libopenlbm"
+                )
             self.hdiff_momentum_mode = HdiffMomentumMode(native_mode)
         else:
             self.hdiff_momentum_mode = hdiff_mom_enum

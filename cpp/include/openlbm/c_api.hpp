@@ -58,10 +58,17 @@ enum OpenLBMVerticalScheme {
  *   all n = 1..T, including non-zero n = 1 damping at T = 1). Existing
  *   configurations requiring exact v0.1 divergence/vorticity damping should
  *   explicitly select OPENLBM_HDIFF_MOMENTUM_LEGACY.
+ * - OPENLBM_HDIFF_MOMENTUM_HISTORICAL_SHIFTED (2): Subtracts the n = 1
+ *   eigenvalue, but retains the scalar normalization at n = T, i.e.
+ *   [(n(n+1)/(T(T+1)))^p - (2/(T(T+1)))^p] / hdiff_efold_sec.
+ *   Momentum rates at n = 0, 1 are zero. At n = T >= 2 the rate is
+ *   slightly smaller than 1/hdiff_efold_sec. This option matches the
+ *   historical normalization, not an entire historical integration.
  */
 enum OpenLBMHdiffMomentumMode {
     OPENLBM_HDIFF_MOMENTUM_SHIFTED = 0,
-    OPENLBM_HDIFF_MOMENTUM_LEGACY = 1
+    OPENLBM_HDIFF_MOMENTUM_LEGACY = 1,
+    OPENLBM_HDIFF_MOMENTUM_HISTORICAL_SHIFTED = 2
 };
 
 /**
@@ -140,7 +147,9 @@ typedef struct OpenLBMConfigV2 {
      *   -nu_m * ((n(n+1)/a^2)^p - (2/a^2)^p) for n >= 2 (zero for n = 0, 1;
      *   identically 0 at T = 1).
      * - OPENLBM_HDIFF_MOMENTUM_LEGACY (1): v0.1 unshifted power law
-     *   -nu * (n(n+1)/a^2)^p for n = 1..T (identical to scalar T). */
+     *   -nu * (n(n+1)/a^2)^p for n = 1..T (identical to scalar T).
+     * - OPENLBM_HDIFF_MOMENTUM_HISTORICAL_SHIFTED (2): shifted numerator,
+     *   unshifted scalar normalization; zero for n = 0, 1. */
     int hdiff_order;        /* Hyper-diffusion order p (default 2, nabla^4) */
     double hdiff_efold_sec; /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
     const double*
@@ -161,7 +170,7 @@ typedef struct OpenLBMConfigV2 {
                                 grid */
     int hdiff_momentum_mode; /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 =
                                 LEGACY (v0.1 unshifted; default when field is absent in older V2
-                                prefixes) */
+                                prefixes), 2 = HISTORICAL_SHIFTED */
 } OpenLBMConfigV2;
 
 /**
@@ -400,7 +409,7 @@ OPENLBM_C_API int openlbm_get_vertical_grid(const OpenLBMHandle* handle, double*
 
 /**
  * Return the active momentum hyper-diffusion mode for this handle
- * (OPENLBM_HDIFF_MOMENTUM_SHIFTED = 0 or OPENLBM_HDIFF_MOMENTUM_LEGACY = 1),
+ * (0 = SHIFTED, 1 = LEGACY, or 2 = HISTORICAL_SHIFTED),
  * or -1 if handle is NULL.
  * Exporting this symbol also advertises native support for
  * OpenLBMConfigV2.hdiff_momentum_mode (distinguishing 168-byte V2 libraries

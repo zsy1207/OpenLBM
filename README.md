@@ -257,6 +257,8 @@ with DryLBM.from_grib("/tmp/basic_state.grib2") as m_grib:
   - **v2 (`OpenLBMConfigV2`, `openlbm_default_config_v2`, `openlbm_create_v2`, `OPENLBM_CONFIG_V2_ABI_VERSION == 2`)** uses a single unified, prefix-sized, append-only layout coordinated across vertical discretization (`sigma_half`, `vertical_scheme`) and grid validation (`allow_aliased_grid`). Callers pass `sizeof(*cfg)` to `openlbm_default_config_v2`; omitted trailing fields take their V2 defaults, and future fields may only be appended at the end with `0` as default (unknown non-zero trailing bytes are rejected). New C/C++ callers should migrate to `openlbm_default_config_v2` / `openlbm_create_v2`.
   - **Python loader feature detection**: `OpenLBMLib` feature-detects `openlbm_default_config_v2`, `openlbm_create_v2`, and `openlbm_get_vertical_grid` at load time (`has_config_v2`, `has_vertical_grid`). Against an older v0.1 shared library, `DryLBM(..., vertical_scheme=VerticalScheme.LEGACY_MIDPOINT)` falls back cleanly to `openlbm_create`, while V2-only requests (SB, AS, or custom `sigma_half`) raise an explicit `RuntimeError`.
 
+- **Optional historical horizontal momentum diffusion**: `hdiff_momentum_mode="historical_shifted"` retains the scalar truncation normalization while subtracting the solid-body rotation eigenvalue from the momentum numerator. The modern `"shifted"` default and v0.1 `"legacy"` mode are unchanged. NetCDF4/xarray preserve the selector; GRIB2 requires explicit import settings. See [the equations](docs/equations.md).
+
 ## Command-Line Interface
 
 ```bash

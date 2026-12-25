@@ -253,13 +253,14 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
     )
     subparser.add_argument(
         "--hdiff-momentum-mode",
-        choices=["shifted", "legacy"],
+        choices=["shifted", "legacy", "historical_shifted"],
         default=None,
         help=(
             "Momentum (vor/div) horizontal hyper-diffusion mode: "
-            "'shifted' (default for fresh runs; subtracts n=1 solid-body eigenvalue) "
-            "or 'legacy' (v0.1 unshifted power law; preserved/defaulted from "
-            "--basic-state metadata when omitted)"
+            "'shifted' (default for fresh runs; subtracts n=1 solid-body eigenvalue)"
+            ", 'legacy' (v0.1 unshifted power law), or 'historical_shifted' "
+            "(shifted numerator with scalar normalization); preserved/defaulted "
+            "from --basic-state metadata when omitted"
         ),
     )
 

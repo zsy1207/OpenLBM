@@ -123,6 +123,9 @@ public:
      *   can still alter angular momentum).
      * - When cfg.hdiff_momentum_mode == 1 (LEGACY): matches the v0.1 unshifted
      *   scalar rate hdiff_rate()[n] for all n = 0..T (including n = 1 at T = 1).
+     * - When cfg.hdiff_momentum_mode == 2 (HISTORICAL_SHIFTED): shifted
+     *   numerator with unshifted scalar normalization, rate_T * (r_n^p - r_1^p)
+     *   for n >= 2, zero for n = 0, 1.
      */
     const std::vector<double>& hdiff_rate_mom() const noexcept { return hdiff_rate_mom_; }
 

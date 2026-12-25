@@ -136,13 +136,13 @@ def test_drylbm_allows_zero_damping_values() -> None:
         assert model.nlev == 2
 
 
-@pytest.mark.parametrize("bad_mode", [-1, 2, 99, "unknown", "", True, False])
+@pytest.mark.parametrize("bad_mode", [-1, 3, 99, "unknown", "", True, False])
 def test_drylbm_rejects_invalid_hdiff_momentum_mode(bad_mode: object) -> None:
     with pytest.raises(ValueError, match="hdiff_momentum_mode"):
         DryLBM(truncation=4, nlev=2, hdiff_momentum_mode=bad_mode)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("bad_mode", [-1, 2, 99])
+@pytest.mark.parametrize("bad_mode", [-1, 3, 99])
 def test_c_api_rejects_invalid_hdiff_momentum_mode(bad_mode: int) -> None:
     lib = get_lib().lib
     cfg = OpenLBMConfigV2()

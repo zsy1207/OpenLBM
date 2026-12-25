@@ -55,6 +55,7 @@ class HdiffMomentumMode(IntEnum):
 
     SHIFTED = 0
     LEGACY = 1
+    HISTORICAL_SHIFTED = 2
 
 
 class VerticalScheme(IntEnum):

@@ -310,8 +310,10 @@ LinearOperator::LinearOperator(const Grid& grid, const SpectralTransform& spec, 
     if (!std::isfinite(cfg_.hdiff_efold_sec)) {
         throw std::invalid_argument("hdiff_efold_sec must be finite");
     }
-    if (cfg_.hdiff_momentum_mode != 0 && cfg_.hdiff_momentum_mode != 1) {
-        throw std::invalid_argument("hdiff_momentum_mode must be 0 (SHIFTED) or 1 (LEGACY)");
+    if (cfg_.hdiff_momentum_mode != 0 && cfg_.hdiff_momentum_mode != 1 &&
+        cfg_.hdiff_momentum_mode != 2) {
+        throw std::invalid_argument(
+            "hdiff_momentum_mode must be 0 (SHIFTED), 1 (LEGACY), or 2 (HISTORICAL_SHIFTED)");
     }
     validate_nonneg_finite(cfg_.pi_damping, "pi_damping");
     for (double v : cfg_.rayleigh_vor)
@@ -329,13 +331,32 @@ LinearOperator::LinearOperator(const Grid& grid, const SpectralTransform& spec, 
     if (cfg_.hdiff_efold_sec > 0.0 && cfg_.hdiff_order >= 1 && T >= 1) {
         const double ref_n2 = static_cast<double>(T) * static_cast<double>(T + 1);
         const double rate_T = 1.0 / cfg_.hdiff_efold_sec;
+        if (cfg_.hdiff_momentum_mode == 2 && !std::isfinite(rate_T)) {
+            throw std::invalid_argument("hdiff_efold_sec has an unrepresentable inverse rate");
+        }
         for (int n = 1; n <= T; ++n) {
             const double ratio = (static_cast<double>(n) * static_cast<double>(n + 1)) / ref_n2;
-            hdiff_rate_[n] = rate_T * std::pow(ratio, cfg_.hdiff_order);
+            const double power = std::pow(ratio, cfg_.hdiff_order);
+            // The historical mode uses the same scalar rate as its shifted
+            // momentum normalization. Recover representable products when
+            // the intermediate normalized power is subnormal or underflows.
+            // Older modes retain their exact existing computation.
+            hdiff_rate_[n] = cfg_.hdiff_momentum_mode == 2 && rate_T > 1.0 &&
+                                     power < std::numeric_limits<double>::min()
+                                 ? std::exp(std::log(rate_T) + cfg_.hdiff_order * std::log(ratio))
+                                 : rate_T * power;
         }
         if (cfg_.hdiff_momentum_mode == 1) {
             // Legacy v0.1 unshifted power law for vorticity and divergence
             hdiff_rate_mom_ = hdiff_rate_;
+        } else if (cfg_.hdiff_momentum_mode == 2) {
+            // Historical shifted numerator, scalar (unshifted) normalization.
+            // Factor the normalized power instead of exponentiating n(n+1)
+            // or dividing two potentially overflowing integer powers.
+            for (int n = 2; n <= T; ++n) {
+                const double n2 = static_cast<double>(n) * static_cast<double>(n + 1);
+                hdiff_rate_mom_[n] = hdiff_rate_[n] * (1.0 - std::pow(2.0 / n2, cfg_.hdiff_order));
+            }
         } else if (T >= 2) {
             const double ratio_1 = 2.0 / ref_n2;
             const double pow_1 = std::pow(ratio_1, cfg_.hdiff_order);
