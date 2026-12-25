@@ -1230,9 +1230,9 @@ void LinearOperator::apply(const double* x, double* y) const {
             const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
             spec_.vordiv_to_uv_batch(x_vor + soff, x_div + soff, u_p + goff, v_p + goff, k_count,
                                      level_stride);
-            spec_.s2g_batch(x_vor + soff, vor_p + goff, k_count, level_stride);
-            spec_.s2g_batch(x_div + soff, div_p + goff, k_count, level_stride);
-            spec_.s2g_batch(x_T + soff, T_p + goff, k_count, level_stride);
+            const double* const s2g_spec[3] = {x_vor + soff, x_div + soff, x_T + soff};
+            double* const s2g_grid[3] = {vor_p + goff, div_p + goff, T_p + goff};
+            spec_.s2g_batch_multi(s2g_spec, s2g_grid, 3, k_count, level_stride);
         }
 #pragma omp single
         { spec_.grad_2d(x_pi, dpi_p_dx, dpi_p_dy); } // implicit barrier before Phase 2
@@ -1451,10 +1451,11 @@ void LinearOperator::apply(const double* x, double* y) const {
             const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
             spec_.curl_div_batch(Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count,
                                  level_stride);
-            spec_.g2s_batch(vor_p + goff, ke_spec + soff, k_count, level_stride);
             spec_.curl_div_batch(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff,
                                  k_count, level_stride);
-            spec_.g2s_batch(div_p + goff, y_T + soff, k_count, level_stride);
+            const double* const g2s_grid[2] = {vor_p + goff, div_p + goff};
+            double* const g2s_spec[2] = {ke_spec + soff, y_T + soff};
+            spec_.g2s_batch_multi(g2s_grid, g2s_spec, 2, k_count, level_stride);
             const std::size_t total_modes = static_cast<std::size_t>(k_count) * nmodes_sz;
             double* OPENLBM_RESTRICT yTk = y_T + soff;
             const double* OPENLBM_RESTRICT tdk = t_div_spec + soff;
