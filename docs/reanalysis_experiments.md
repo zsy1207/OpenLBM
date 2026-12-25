@@ -10,7 +10,19 @@ Acquire ERA5 under applicable data-provider terms. Use true surface pressure (sp
 - Summer: 132 monthly U/V/T pressure records, true Ps, matching 2 m T and 10 m U/V, June/July/August 1979–2022 (44 complete years). Monthly true Ps exclusively from the [Planette ERA5 archive on AWS](https://registry.opendata.aws/planette_era5_reanalysis/), snapshot 6YE1Z5DKSY64170PDQ6G, accessed 25 December 2026. Separate 1979 three-month CDS/AWS pilot had maximum difference about 1.01 Pa and weighted RMSE about 0.35 Pa. Formal 132-month Ps was not a splice of sources; provider processing need not be bitwise identical.
 - At each monthly snapshot interpolate using true local Ps and valid adjacent above-ground pressure samples in log-pressure to native sigma, remap geographically to the Gaussian grid, retain masks. Do not bridge unavailable or underground endpoints. For near-surface missing brackets, the explicit anchor variant uses actual 2 m T and 10 m U/V, pressure approximated as `Ps exp(-g*z/(Rd*T2m))`; not original model-level measurements. Only interpolate through valid above-ground brackets, no top extrapolation. Require fully supported basics before constructing an operator; the reported full-grid runs use the anchor-prepared inputs, not the incomplete strict pressure-only diagnostic.
 - October strict overlap 153,528 grid-level locations per field unchanged by anchors; lowest-three-level anchored area 94.88%, 26.17%, 1.41%, no others. Summer monthly average anchored areas: June 95.59/25.15/1.375%, July 95.56/28.08/1.374%, August 95.27/26.85/1.375%; upper 17 levels zero. Remap each month, then equal-year monthly averages, equal-duration July/August average. A pressure-first climatology over all-44-year common above-ground support was a **preprocessing sensitivity, not integrated**: full 163,840 points common, weighted U/V/T RMSE 0.0269–0.0310 m/s, 0.0232–0.0259 m/s, 0.0964–0.0986 K; local maximum T difference 8.24 K. Averaging and coordinate remapping need not commute.
-- Prepare explicit native T42L20 NetCDF: 64 Gaussian latitudes south-to-north, 128 longitudes east from zero, 20 full sigma and 21 half interfaces (specified in the example), absolute U/V (m/s), T (K), true Ps (Pa). The OpenLBM writer accepts already remapped arrays through its public interface. For example (the actual remapping is the caller’s responsibility):
+- Prepare explicit native T42L20 NetCDF: 64 Gaussian latitudes south-to-north, 128 longitudes east from zero, 20 full sigma and 21 half interfaces (specified in the example), absolute U/V (m/s), T (K), true Ps (Pa). Use [examples/prepare_reanalysis_basic_state.py](../examples/prepare_reanalysis_basic_state.py) to interpolate pressure-level ERA5 or NCEP NetCDF files in log-pressure onto `DryLBM` native sigma levels and Gaussian latitudes (with optional 2 m T and 10 m U/V near-surface anchors via `--use-surface-anchors`, or `--demo` to verify the pipeline on a synthetic dataset):
+
+~~~bash
+# Self-contained synthetic check (no external downloads required)
+python examples/prepare_reanalysis_basic_state.py --demo
+
+# Prepare a T42L20 native-sigma basic.nc from pressure-level and surface NetCDF files
+python examples/prepare_reanalysis_basic_state.py \
+    --input era5_pl.nc --ps-file era5_sfc.nc --surface-file era5_sfc.nc \
+    --use-surface-anchors -T 42 -L 20 --verify --output basic.nc
+~~~
+
+The OpenLBM writer also accepts already remapped arrays directly through its public interface:
 
 ~~~python
 from openlbm.io import write_netcdf
