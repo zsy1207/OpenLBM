@@ -633,6 +633,28 @@ void LinearOperator::pack_basic_state_into(const BasicState& bs,
     }
 }
 
+bool LinearOperator::unpack_basic_state_3d(double* u, double* v, double* T) const noexcept {
+    if (!bs_ || bs_->is_rest || bs_cache_.level_stride == 0) {
+        return false;
+    }
+    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+    const std::size_t n2d =
+        static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+    const std::size_t stride = bs_cache_.level_stride;
+    const std::size_t slice_bytes = n2d * sizeof(double);
+    auto unpack_3d = [K, n2d, stride, slice_bytes](const PaddedBuffer& src, double* dst) noexcept {
+        if (!dst) return;
+        const double* s = src.data();
+        for (std::size_t k = 0; k < K; ++k) {
+            std::memcpy(dst + k * n2d, s + k * stride, slice_bytes);
+        }
+    };
+    unpack_3d(bs_cache_.bs_u, u);
+    unpack_3d(bs_cache_.bs_v, v);
+    unpack_3d(bs_cache_.bs_T, T);
+    return true;
+}
+
 LinearOperator::ScratchLease
 LinearOperator::lease_apply_scratch(std::size_t req_tile_threads) const {
     if (req_tile_threads < 1) req_tile_threads = 1;
@@ -828,10 +850,10 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
         if (need_initial_scratch) {
             const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
+            const std::size_t req_tile_threads =
+                static_cast<std::size_t>(SpectralTransform::active_team_size(0, cfg_.num_threads));
             auto initial_scratch = std::make_unique<ApplyScratch>();
-            initial_scratch->allocate(
-                n2d, K, stride, k_nm,
-                static_cast<std::size_t>(SpectralTransform::active_team_size(0, cfg_.num_threads)));
+            initial_scratch->allocate(n2d, K, stride, k_nm, req_tile_threads);
             staged_scratch_pool.reserve(kMaxPooledScratches);
             staged_scratch_pool.push_back(std::move(initial_scratch));
         }
@@ -1897,7 +1919,7 @@ void LinearOperator::fill_coriolis_btd_tables(
                 std::fill(Bmat.begin(), Bmat.end(), cdouble(0.0, 0.0));
 
                 // Gravity-wave Schur complement after eliminating T_n:
-                //   D_n block: diag(precond_div_diag) + lam * G * diag(inv_T) * C_gw
+                //   D_n block: diag(div_diag) + lam * G * diag(inv_T) * C_gw
                 for (int k = 0; k < K; ++k) {
                     Bmat[k * B_sz + k] = precond_div_diag(m, n, k);
                     for (int l = 0; l < K; ++l) {

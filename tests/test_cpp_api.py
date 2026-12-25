@@ -7,10 +7,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import openlbm
 import pytest
-from _native_helpers import build_ctest_target_with_cmake, find_ctest_binary, run_native_binary
+from _native_helpers import find_ctest_binary, run_native_binary
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -19,7 +20,7 @@ def _resolve_library_path() -> Path:
     return openlbm.find_library().resolve()
 
 
-def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
+def test_cpp_compatibility_wrappers(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify downstream C++ translation units can use State, LinearOperator, Grid, SpectralTransform, and solver APIs."""
     prebuilt = find_ctest_binary("cpp_api_compat_test")
     if prebuilt is not None:
@@ -43,7 +44,7 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
         return
 
     if sys.platform == "win32":
-        exe_path = build_ctest_target_with_cmake("cpp_api_compat_test", tmp_path)
+        exe_path = session_cmake_build.build_ctest_target("cpp_api_compat_test")
         run = run_native_binary(exe_path)
         assert run.returncode == 0, (
             f"CMake-built C++ compatibility test binary failed:\n"
@@ -56,7 +57,7 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         if shutil.which("cmake") is not None:
-            exe_path = build_ctest_target_with_cmake("cpp_api_compat_test", tmp_path)
+            exe_path = session_cmake_build.build_ctest_target("cpp_api_compat_test")
             run = run_native_binary(exe_path)
             assert run.returncode == 0, f"CMake-built C++ test failed:\n{run.stdout}\n{run.stderr}"
             assert "All C++ API compatibility tests passed." in run.stdout
@@ -102,7 +103,7 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
     assert "All C++ API compatibility tests passed." in run.stdout
 
 
-def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
+def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify a C++ caller compiled against the pre-PR #36 solver.hpp links and runs against libopenlbm."""
     expected_msg = "All C++ old-header ABI compatibility tests passed."
     prebuilt = find_ctest_binary("cpp_solver_old_header_abi_test")
@@ -127,7 +128,7 @@ def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
         return
 
     if sys.platform == "win32":
-        exe_path = build_ctest_target_with_cmake("cpp_solver_old_header_abi_test", tmp_path)
+        exe_path = session_cmake_build.build_ctest_target("cpp_solver_old_header_abi_test")
         run = run_native_binary(exe_path)
         assert run.returncode == 0, (
             f"CMake-built C++ old-header ABI test failed:\n"
@@ -140,7 +141,7 @@ def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         if shutil.which("cmake") is not None:
-            exe_path = build_ctest_target_with_cmake("cpp_solver_old_header_abi_test", tmp_path)
+            exe_path = session_cmake_build.build_ctest_target("cpp_solver_old_header_abi_test")
             run = run_native_binary(exe_path)
             assert run.returncode == 0, (
                 f"CMake-built C++ old-header ABI test failed:\n{run.stdout}\n{run.stderr}"
@@ -184,7 +185,7 @@ def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
     assert expected_msg in run.stdout
 
 
-def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
+def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify v0.1 OpenLBMSolveInfo* and extended OpenLBMSolveInfoEx* C++ solver entry points."""
     prebuilt = find_ctest_binary("cpp_solver_compat_test")
     if prebuilt is not None:
@@ -208,7 +209,7 @@ def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
         return
 
     if sys.platform == "win32":
-        exe_path = build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
+        exe_path = session_cmake_build.build_ctest_target("cpp_solver_compat_test")
         run = run_native_binary(exe_path)
         assert run.returncode == 0, (
             f"CMake-built C++ solver compatibility test binary failed:\n"
@@ -221,7 +222,7 @@ def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         if shutil.which("cmake") is not None:
-            exe_path = build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
+            exe_path = session_cmake_build.build_ctest_target("cpp_solver_compat_test")
             run = run_native_binary(exe_path)
             assert run.returncode == 0, (
                 f"CMake-built C++ solver test failed:\n{run.stdout}\n{run.stderr}"
@@ -1216,13 +1217,61 @@ void verify_set_basic_state_failure_recovery(
         g_track_allocs.store(false, std::memory_order_relaxed);
         g_fail_on_alloc.store(0, std::memory_order_relaxed);
         if (caught_bad_alloc) {
+            CHECK(op.basic_state() == &bs_old);
             op.apply_preconditioner(f, z);
             CHECK(states_equal(z, z_ref));
         } else {
+            CHECK(op.basic_state() == &bs_new);
+            op.apply_preconditioner(f, z);
             completed = true;
         }
     }
     CHECK(completed);
+}
+
+// Every allocation failure during set_precond_max_bytes() on a 3D state with an active zonal
+// preconditioner must surface as bad_alloc and keep the prior basic state and preconditioner intact.
+void verify_set_precond_max_bytes_failure_recovery(
+    const openlbm::Grid& grid,
+    openlbm::LinearOperator& op,
+    const openlbm::BasicState& bs,
+    std::size_t new_budget,
+    const openlbm::Forcing& f
+) {
+    using namespace openlbm;
+    omp_set_num_threads(2);
+    State z_ref(grid);
+    State z(grid);
+    op.set_basic_state(bs);
+    op.set_precond_max_bytes(0);
+    op.apply_preconditioner(f, z_ref);
+    const std::size_t mem_ref = op.memory_bytes();
+    bool completed = false;
+    for (std::size_t fail_at = 1; fail_at <= 400 && !completed; ++fail_at) {
+        bool caught_bad_alloc = false;
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_fail_on_alloc.store(fail_at, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+        try {
+            op.set_precond_max_bytes(new_budget);
+        } catch (const std::bad_alloc&) {
+            caught_bad_alloc = true;
+        }
+        g_track_allocs.store(false, std::memory_order_relaxed);
+        g_fail_on_alloc.store(0, std::memory_order_relaxed);
+        if (caught_bad_alloc) {
+            CHECK(op.basic_state() == &bs);
+            CHECK(op.memory_bytes() == mem_ref);
+            op.apply_preconditioner(f, z);
+            CHECK(states_equal(z, z_ref));
+        } else {
+            CHECK(op.basic_state() == &bs);
+            op.apply_preconditioner(f, z);
+            completed = true;
+        }
+    }
+    CHECK(completed);
+    op.set_precond_max_bytes(0);
 }
 
 }  // namespace
@@ -1316,6 +1365,7 @@ int main() {
     verify_growth_failure_recovery(grid, op, bs_zonal, f, 11, zonal_per_thread_bytes);
 
     verify_set_basic_state_failure_recovery(grid, op, make_zonal_jet(grid, spec, 20.0), bs_zonal, f);
+    verify_set_precond_max_bytes_failure_recovery(grid, op, bs_zonal, 1024, f);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
@@ -1362,7 +1412,7 @@ int main() {
     assert "PrecondWorkspace growth alloc-failure recovery tests passed." in run.stdout
 
 
-def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
+def test_installed_cmake_external_consumer(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify an external installed-package CMake consumer can use OPENLBM_RESTRICT without PRIVATE definitions."""
     cmake = shutil.which("cmake")
     if cmake is None:
@@ -1370,34 +1420,7 @@ def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
 
     build_dir = REPO_ROOT / "build"
     if not (build_dir / "CMakeCache.txt").is_file():
-        build_dir = tmp_path / "openlbm_build"
-        cfg_lib = subprocess.run(
-            [
-                cmake,
-                "-S",
-                str(REPO_ROOT),
-                "-B",
-                str(build_dir),
-                "-DCMAKE_BUILD_TYPE=Release",
-                "-DBUILD_TESTING=OFF",
-                "-DOPENLBM_BUILD_STATIC=ON",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert cfg_lib.returncode == 0, (
-            f"OpenLBM CMake configure failed:\n{cfg_lib.stdout}\n{cfg_lib.stderr}"
-        )
-        bld_lib = subprocess.run(
-            [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert bld_lib.returncode == 0, (
-            f"OpenLBM CMake build failed:\n{bld_lib.stdout}\n{bld_lib.stderr}"
-        )
+        build_dir = session_cmake_build.ensure_installable_libraries()
 
     install_dir = tmp_path / "install"
     inst = subprocess.run(
@@ -1829,7 +1852,7 @@ int main() {
     )
 
 
-def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
+def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify SlabBasis::ensure_col releases failed slab attempts before retrying on metadata reserve OOM."""
     prebuilt = find_ctest_binary("cpp_slab_basis_test")
     if prebuilt is not None:
@@ -1843,7 +1866,7 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
         return
 
     if sys.platform == "win32":
-        exe_path = build_ctest_target_with_cmake("cpp_slab_basis_test", tmp_path)
+        exe_path = session_cmake_build.build_ctest_target("cpp_slab_basis_test")
         run = run_native_binary(exe_path)
         assert run.returncode == 0, (
             f"CMake-built SlabBasis OOM test binary failed:\n"
@@ -1856,7 +1879,7 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         if shutil.which("cmake") is not None:
-            exe_path = build_ctest_target_with_cmake("cpp_slab_basis_test", tmp_path)
+            exe_path = session_cmake_build.build_ctest_target("cpp_slab_basis_test")
             run = run_native_binary(exe_path)
             assert run.returncode == 0, (
                 f"CMake-built SlabBasis OOM test failed:\n{run.stdout}\n{run.stderr}"
@@ -1892,7 +1915,7 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
     assert "All SlabBasis OOM tests passed." in run.stdout
 
 
-def test_cpp_split_complex_dense_kernels(tmp_path: Path) -> None:
+def test_cpp_split_complex_dense_kernels(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify the split-complex GEMV/GEMM/LU kernels of the zonal-mean preconditioner."""
     exe_path = find_ctest_binary("cpp_split_dense_test")
     cxx = os.environ.get("CXX", "g++")
@@ -1919,7 +1942,7 @@ def test_cpp_split_complex_dense_kernels(tmp_path: Path) -> None:
     elif exe_path is None:
         if shutil.which("cmake") is None:
             pytest.skip("Neither a C++ compiler nor CMake is available on PATH")
-        exe_path = build_ctest_target_with_cmake("cpp_split_dense_test", tmp_path)
+        exe_path = session_cmake_build.build_ctest_target("cpp_split_dense_test")
 
     run = run_native_binary(exe_path)
     assert run.returncode == 0, f"Split-dense test failed:\n{run.stderr}\n{run.stdout}"
@@ -2282,7 +2305,9 @@ int main() {
         )
 
 
-def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> None:
+def test_c_api_basic_state_compat_rollback_and_ps0_underflow(
+    tmp_path: Path, session_cmake_build: Any
+) -> None:
     """Verify native C ABI basic-state raw/project, overflow rollback, sub-1 Pa, and ps0 underflow."""
     target_name = "c_api_basic_state_compat_test"
     prebuilt = find_ctest_binary(target_name)
@@ -2297,7 +2322,7 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> 
         return
 
     if sys.platform == "win32":
-        exe_path = build_ctest_target_with_cmake(target_name, tmp_path)
+        exe_path = session_cmake_build.build_ctest_target(target_name)
         run = run_native_binary(exe_path)
         assert run.returncode == 0, (
             f"CMake-built C API basic-state test binary failed:\n"
@@ -2310,7 +2335,7 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> 
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         if shutil.which("cmake") is not None:
-            exe_path = build_ctest_target_with_cmake(target_name, tmp_path)
+            exe_path = session_cmake_build.build_ctest_target(target_name)
             run = run_native_binary(exe_path)
             assert run.returncode == 0, f"CMake-built C test failed:\n{run.stdout}\n{run.stderr}"
             assert "All C API basic-state compatibility tests passed." in run.stdout

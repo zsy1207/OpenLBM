@@ -133,6 +133,13 @@ public:
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
 
+    /**
+     * Copy unpadded 3D basic-state fields [nlev, nlat, nlon] out of the internal
+     * padded cache. Any destination pointer may be null to skip that field.
+     * Returns false if no packed 3D basic state is currently cached.
+     */
+    OPENLBM_API bool unpack_basic_state_3d(double* u, double* v, double* T) const noexcept;
+
     /** Configured per-operator OpenMP thread count (0 = OpenMP default). */
     int num_threads() const noexcept { return cfg_.num_threads; }
 
@@ -244,7 +251,10 @@ private:
         std::size_t offset = 0;
 
         void allocate(std::size_t n_elems, std::size_t stagger_doubles) {
-            storage.assign(n_elems + stagger_doubles + 8, 0.0);
+            const std::size_t needed = n_elems + stagger_doubles + 8;
+            if (storage.size() != needed) {
+                storage.assign(needed, 0.0);
+            }
             const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(storage.data());
             const std::size_t misalign_bytes = addr & 63u;
             const std::size_t align_doubles =
