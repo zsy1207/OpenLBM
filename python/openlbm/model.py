@@ -776,8 +776,8 @@ class DryLBM:
         tail). When the tables do not fit, the dense blocks cover fewer total
         wavenumbers, and below the size of the remaining tables the solver
         uses the lightweight Thomas block-tridiagonal preconditioner. A smaller
-        budget needs more GMRES iterations; the solution stays the same within
-        the solver tolerance.
+        budget can require more GMRES iterations or prevent convergence within
+        the iteration limit: always check the reported convergence and residual.
 
         This cap does **not** bound the baseline Thomas block-tridiagonal
         tables (``btd_lu_``, ``btd_piv_``, ``btd_sub_``, ``btd_sup_``),
@@ -788,6 +788,12 @@ class DryLBM:
         operators allocated during transactional rebuilds, grid or basic-state
         buffers, or the GMRES basis vectors (which have a separate 640 MiB
         cap).
+    transient_only : bool, default False
+        Omit all steady-solver preconditioner tables for models used only for
+        time integration and operator evaluation. IMEX/RK4 and L(x) are unchanged;
+        steady-solve methods raise an explicit error. The option is not a total
+        memory cap and cannot be toggled on an existing model. Construct a regular
+        DryLBM for steady solves. The native library must support this option.
     """
 
     def __init__(
@@ -810,6 +816,7 @@ class DryLBM:
         pi_damping: float | None = None,
         num_threads: int = 0,
         precond_max_bytes: int | None = None,
+        transient_only: bool = False,
         lib_path: str | Path | None = None,
     ) -> None:
         truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
@@ -818,6 +825,9 @@ class DryLBM:
             hdiff_order = _validate_c_int(
                 hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX
             )
+        if not isinstance(transient_only, (bool, np.bool_)):
+            raise TypeError("transient_only must be a boolean")
+        self._transient_only = bool(transient_only)
         pm_val: int | None = None
         if precond_max_bytes is not None:
             pm_val = _require_int(precond_max_bytes, "precond_max_bytes")
@@ -846,6 +856,10 @@ class DryLBM:
         vscheme_enum = _parse_vertical_scheme(vertical_scheme)
 
         use_v2 = self._core.has_config_v2
+        if self._transient_only and not (use_v2 and self._core.has_create_v2_transient):
+            raise NotImplementedError(
+                "transient_only requires a native OpenLBM library with openlbm_create_v2_transient"
+            )
         has_hdiff_mode = self._core.has_hdiff_momentum_mode
         cfg: OpenLBMConfig | OpenLBMConfigV2
         if not use_v2:
@@ -990,7 +1004,12 @@ class DryLBM:
             assert isinstance(cfg, OpenLBMConfigV2)  # noqa: S101
             if has_hdiff_mode:
                 cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
-            handle = self._lib.openlbm_create_v2(ctypes.byref(cfg))
+            create_v2 = (
+                self._lib.openlbm_create_v2_transient
+                if self._transient_only
+                else self._lib.openlbm_create_v2
+            )
+            handle = create_v2(ctypes.byref(cfg))
         else:
             assert isinstance(cfg, OpenLBMConfig)  # noqa: S101
             handle = self._lib.openlbm_create(ctypes.byref(cfg))
@@ -1116,6 +1135,11 @@ class DryLBM:
 
     def __del__(self) -> None:
         self.close()
+
+    @property
+    def transient_only(self) -> bool:
+        """True when the model was constructed without steady preconditioner tables."""
+        return self._transient_only
 
     @property
     def memory_bytes(self) -> int:
@@ -1545,6 +1569,8 @@ class DryLBM:
         ``info.pinned_converged is True``.
         """
         h = self._require_handle()
+        if self._transient_only:
+            raise RuntimeError("steady solve unavailable on a transient-only model")
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         norm_enum = _parse_residual_norm(residual_norm)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
@@ -1654,6 +1680,8 @@ class DryLBM:
         :meth:`to_xarray`.
         """
         h = self._require_handle()
+        if self._transient_only:
+            raise RuntimeError("steady solve unavailable on a transient-only model")
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
         norm_enum = _parse_residual_norm(residual_norm)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)

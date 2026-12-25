@@ -541,6 +541,9 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
+    if (op.basic_state() && !op.has_steady_preconditioner()) {
+        throw std::runtime_error("steady solve unavailable on a transient-only operator");
+    }
     if (!std::isfinite(tol)) {
         throw std::invalid_argument("solve_gmres: tol must be finite");
     }
@@ -847,6 +850,9 @@ void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double*
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
+    if (op.basic_state() && !op.has_steady_preconditioner()) {
+        throw std::runtime_error("steady solve unavailable on a transient-only operator");
+    }
     if (!std::isfinite(tol)) {
         throw std::invalid_argument("solve_bicgstab: tol must be finite");
     }

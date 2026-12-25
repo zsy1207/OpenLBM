@@ -191,6 +191,7 @@ EXPECTED_C_EXPORTS = frozenset(
 openlbm_compute_residual_diagnostics
 openlbm_create
 openlbm_create_v2
+openlbm_create_v2_transient
 openlbm_default_config
 openlbm_default_config_v2
 openlbm_destroy
@@ -238,7 +239,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 47
+    assert len(EXPECTED_C_EXPORTS) == 48
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
@@ -252,9 +253,16 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     ]
     if export_problem == "missing":
         exports.pop()
+    elif export_problem == "missing-transient":
+        exports = [entry for entry in exports if entry.name != b"openlbm_create_v2_transient"]
     elif export_problem == "cpp":
         exports.append(
-            Obj(name=b"?create@Grid@openlbm@@", ordinal=48, forwarder=None, address=0x500)
+            Obj(
+                name=b"?create@Grid@openlbm@@",
+                ordinal=len(EXPECTED_C_EXPORTS) + 1,
+                forwarder=None,
+                address=0x500,
+            )
         )
     elif export_problem == "ordinal-only":
         exports[-1].name = None
@@ -288,7 +296,8 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
         DIRECTORY_ENTRY_EXPORT=Obj(
             symbols=exports,
             struct=Obj(
-                NumberOfFunctions=48 if export_problem == "extra-ordinal-hole" else len(exports),
+                NumberOfFunctions=len(exports)
+                + (1 if export_problem == "extra-ordinal-hole" else 0),
                 NumberOfNames=len(exports),
             ),
         ),
@@ -303,7 +312,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     return image
 
 
-def test_actual_export_table_requires_all_47_and_exact_omp(monkeypatch):
+def test_actual_export_table_requires_all_48_and_exact_omp(monkeypatch):
     module = _load()
     _mock_pe(monkeypatch, direct=("KERNEL32.dll", "vcomp140.dll"))
     assert set(module.actual_c_exports(b"synthetic")) == EXPECTED_C_EXPORTS
@@ -320,6 +329,7 @@ def test_actual_export_table_requires_all_47_and_exact_omp(monkeypatch):
     "problem",
     [
         "missing",
+        "missing-transient",
         "cpp",
         "ordinal-only",
         "duplicate-ordinal",

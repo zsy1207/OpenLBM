@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 #include "openlbm/solver.hpp"
@@ -209,6 +210,65 @@ int main() {
                                    no_info.data(), nullptr);
         CHECK(no_info == separate);
     }
+
+    // The new named C++ binding leaves the public class layout unchanged.
+    // It reuses the same L and IMEX matrices but does not build a steady preconditioner.
+    LinearOperator transient(g, spec, cfg);
+    transient.set_basic_state_for_transient(bs);
+    CHECK(!transient.has_steady_preconditioner());
+    CHECK(op.has_steady_preconditioner());
+    std::vector<double> normal(N), transient_result(N);
+    op.apply(initial.data(), normal.data());
+    transient.apply(initial.data(), transient_result.data());
+    CHECK(normal == transient_result);
+    for (const int scheme : {OPENLBM_SCHEME_RK4, OPENLBM_SCHEME_SEMI_IMPLICIT}) {
+        openlbm::integrate_time_ex(g, op, initial.data(), f_compat.data(), 60.0, 3, scheme,
+                                   normal.data(), nullptr);
+        openlbm::integrate_time_ex(g, transient, initial.data(), f_compat.data(), 60.0, 3, scheme,
+                                   transient_result.data(), nullptr);
+        CHECK(normal == transient_result);
+    }
+    const auto sentinel = transient_result;
+    info_ex = OpenLBMSolveInfoEx{};
+    info_ex.iterations = 12345;
+    bool threw = false;
+    try {
+        transient.apply_preconditioner(f_compat.data(), transient_result.data());
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(transient_result == sentinel);
+    threw = false;
+    try {
+        openlbm::solve_gmres_ex(g, transient, f_compat.data(), transient_result.data(), 1e-8, 200,
+                                30, &info_ex);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(transient_result == sentinel);
+    CHECK(info_ex.iterations == 12345);
+    threw = false;
+    try {
+        openlbm::solve_bicgstab_ex(g, transient, f_compat.data(), transient_result.data(), 1e-8,
+                                   200, &info_ex);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(transient_result == sentinel);
+    CHECK(info_ex.iterations == 12345);
+
+    // A second explicit transient binding stays transient. The existing named
+    // steady-capable binding continues to restore the normal C++ behavior.
+    transient.set_basic_state_for_transient(bs);
+    CHECK(!transient.has_steady_preconditioner());
+    transient.set_basic_state(bs);
+    CHECK(transient.has_steady_preconditioner());
+    openlbm::solve_gmres_ex(g, transient, f_compat.data(), transient_result.data(), 1e-8, 200, 30,
+                            &info_ex);
+    CHECK(info_ex.converged == 1);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";

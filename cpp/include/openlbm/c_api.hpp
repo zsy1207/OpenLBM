@@ -315,6 +315,15 @@ OPENLBM_C_API int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_
  */
 OPENLBM_C_API OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg);
 
+/**
+ * Create a dry-LBM handle intended only for time integration and operator evaluation.
+ * Identical configuration and physical operator to openlbm_create_v2(), but no
+ * steady-solver preconditioner tables are constructed, including after basic-state
+ * rebinding. Steady solve functions return an error without modifying outputs.
+ * This is not a hard total-memory limit. Use openlbm_create_v2() for steady solves.
+ */
+OPENLBM_C_API OpenLBMHandle* openlbm_create_v2_transient(const OpenLBMConfigV2* cfg);
+
 /** Destroy a dry-LBM handle and release all memory. */
 OPENLBM_C_API void openlbm_destroy(OpenLBMHandle* handle);
 
@@ -358,8 +367,10 @@ OPENLBM_C_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
  * TeamScratchLease), transient transactional rebuild candidates, grid or basic-state
  * buffers, or the GMRES basis vectors (separate 640 MiB cap).
  *
- * If a non-resting basic state is already active, rebuilds the preconditioner
- * under the new budget. Returns 0 on success, -1 on error.
+ * If a non-resting basic state is already active on a steady-capable handle,
+ * rebuilds the preconditioner under the new budget. A transient-only handle
+ * stores the configured budget but does not construct any steady tables.
+ * Returns 0 on success, -1 on error.
  */
 OPENLBM_C_API int openlbm_set_precond_max_bytes(OpenLBMHandle* handle, size_t max_bytes);
 

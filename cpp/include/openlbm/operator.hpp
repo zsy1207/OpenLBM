@@ -40,6 +40,16 @@ public:
      */
     OPENLBM_API void set_basic_state(const BasicState& bs);
 
+    /** Bind a basic state for time integration only, without steady-solver tables.
+     * Like set_basic_state(), this is a state-changing operation and must not be
+     * called concurrently with computation on this operator. The ordinary
+     * set_basic_state() method remains steady-capable.
+     */
+    OPENLBM_API void set_basic_state_for_transient(const BasicState& bs);
+
+    /** Whether the active state has steady-solver preconditioner tables. */
+    bool has_steady_preconditioner() const noexcept { return bs_ && !btd_idx_.empty(); }
+
     /** Apply L(x) -> y (raw spectral state pointers, length grid.state_size). */
     OPENLBM_API void apply(const double* x, double* y) const;
 
@@ -391,6 +401,7 @@ private:
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
     void build_gw_matrices();
+    void set_basic_state_impl(const BasicState& bs, bool build_steady);
     void build_coriolis_preconditioner();
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;

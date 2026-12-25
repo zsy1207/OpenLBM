@@ -100,7 +100,7 @@ Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll` on Windows) at runtim
 
 ### Solver memory
 
-For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 0.1 GiB at `T42L20`, 0.3 GiB at `T63L20` and 0.8 GiB at `T85L20`. `DryLBM(..., precond_max_bytes=...)` limits them (default 1 GiB). Up to `T85L20` they fit by default; at higher resolution a non-resting state can need about 1.5 GiB in total, and up to another 1 GiB while a new state replaces an old one. When they do not fit, only the lower total wavenumbers are treated exactly, which saves memory at the price of many more GMRES iterations and changes the solution only within the solver tolerance. Lower the limit if memory is short, or raise it above `T85L20` if you have more. For a zonal jet of 25 m/s (the default of `make_zonal_basic_state` in `benchmarks/synthetic_atmosphere.py`) with the default `residual_norm`, `tol=1e-9` and `restart=60`:
+For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 0.1 GiB at `T42L20`, 0.3 GiB at `T63L20` and 0.8 GiB at `T85L20`. `DryLBM(..., precond_max_bytes=...)` limits them (default 1 GiB). Up to `T85L20` they fit by default; at higher resolution a non-resting state can need about 1.5 GiB in total, and up to another 1 GiB while a new state replaces an old one. When they do not fit, only the lower total wavenumbers are treated exactly, which saves memory at the price of more GMRES iterations and can prevent convergence within the iteration limit. Always check the reported convergence flag and true residual. Lower the limit if memory is short, or raise it above `T85L20` if you have more. For a zonal jet of 25 m/s (the default of `make_zonal_basic_state` in `benchmarks/synthetic_atmosphere.py`) with the default `residual_norm`, `tol=1e-9` and `restart=60`:
 
 | Case | Iterations at 256 MiB | Iterations at 1 GiB |
 | :--- | ---: | ---: |
@@ -108,6 +108,24 @@ For a non-resting basic state the steady-state preconditioner stores dense singl
 | `T85L20` | not converged after 600 | 20 |
 
 `OPENLBM_SCHUR_CUTOFF=<n>`, set before `set_basic_state()`, restricts the dense tables further to total wavenumbers up to `n`. The GMRES basis takes 12 bytes per state entry and iteration, up to 640 MiB, and is released after the solve.
+
+For **time integration only**, development builds (not the released v0.2.0 wheels) also support `DryLBM(..., transient_only=True)`. This opt-in mode omits both the steady Thomas and zonal-mean preconditioner tables at construction and basic-state rebinding; the dry physical operator, spectral transforms, RK4 and semi-implicit integration are unchanged. It is not a hard total-memory cap. The mode explicitly rejects both steady solvers, including zero forcing; create a separate ordinary `DryLBM` for steady calculations. `precond_max_bytes` does not silently enable the steady tables on a transient-only handle. The option requires the corresponding newer native library. It is a runtime construction policy, not a persisted physical-state attribute: pass `transient_only=True` explicitly to `DryLBM.from_netcdf()`, `DryLBM.from_xarray()` or `DryLBM.from_grib()` when loading data for a transient-only experiment.
+
+```python
+import numpy as np
+from openlbm import DryLBM
+
+with DryLBM(truncation=42, nlev=20, transient_only=True) as model:
+    # A simple nonzero dry temperature tendency [K/s] on the resting state.
+    heating = np.broadcast_to(
+        np.sin(np.pi * model.sigma)[:, None, None] / 86400.0,
+        (model.nlev, model.nlat, model.nlon),
+    )
+    forcing = model.state_grid_to_spec(T=heating)
+    x_spec, info = model.integrate_spec(f_spec=forcing, dt=1200.0, nsteps=72)
+```
+
+This mode is useful for long transient-only experiments and leaves the existing steady-capable default unchanged. A smaller preconditioner budget is not a substitute for this mode when steady convergence is important.
 
 ### Verifying release downloads
 

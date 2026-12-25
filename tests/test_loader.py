@@ -71,14 +71,15 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 47, (
-        f"Expected 47 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 48, (
+        f"Expected 48 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 47
+    assert len(set(all_decls)) == 48
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
         "openlbm_create_v2",
+        "openlbm_create_v2_transient",
         "openlbm_set_precond_max_bytes",
         "openlbm_get_precond_max_bytes",
         "openlbm_get_vertical_grid",
@@ -797,6 +798,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
     missing_symbols = {
         "openlbm_default_config_v2",
         "openlbm_create_v2",
+        "openlbm_create_v2_transient",
         "openlbm_get_vertical_grid",
         "openlbm_get_hdiff_momentum_mode",
     }
@@ -817,6 +819,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_on_older_library(
 
     wrapper = core.OpenLBMLib(so_path)
     assert wrapper.has_config_v2 is False
+    assert wrapper.has_create_v2_transient is False
     assert wrapper.has_vertical_grid is False
     assert wrapper.has_hdiff_momentum_mode is False
 
@@ -830,6 +833,7 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
 
     real_core = core.get_lib()
     assert real_core.has_config_v2 is True
+    assert real_core.has_create_v2_transient is True
     assert real_core.has_vertical_grid is True
     assert real_core.has_hdiff_momentum_mode is True
 
@@ -843,6 +847,7 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     hidden_symbols = {
         "openlbm_default_config_v2",
         "openlbm_create_v2",
+        "openlbm_create_v2_transient",
         "openlbm_get_vertical_grid",
         "openlbm_get_hdiff_momentum_mode",
     }
@@ -864,6 +869,7 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
     fake_legacy_core.has_hdiff_momentum_mode = False
     fake_legacy_core._bind()
     assert fake_legacy_core.has_config_v2 is False
+    assert fake_legacy_core.has_create_v2_transient is False
     assert fake_legacy_core.has_vertical_grid is False
     assert fake_legacy_core.has_hdiff_momentum_mode is False
 
@@ -938,6 +944,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_and_falls_back_for_legacy
             if name in (
                 "openlbm_default_config_v2",
                 "openlbm_create_v2",
+                "openlbm_create_v2_transient",
                 "openlbm_get_hdiff_momentum_mode",
             ):
                 raise AttributeError(name)

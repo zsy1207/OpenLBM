@@ -578,6 +578,14 @@ void LinearOperator::swap_state(LinearOperator& other) {
 }
 
 void LinearOperator::set_basic_state(const BasicState& bs) {
+    set_basic_state_impl(bs, true);
+}
+
+void LinearOperator::set_basic_state_for_transient(const BasicState& bs) {
+    set_basic_state_impl(bs, false);
+}
+
+void LinearOperator::set_basic_state_impl(const BasicState& bs, bool build_steady) {
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
     if (bs.T0.size() != K) {
         throw std::invalid_argument(
@@ -604,7 +612,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
 
     if (bs_ != nullptr) {
         LinearOperator candidate(grid_, spec_, cfg_);
-        candidate.set_basic_state(bs);
+        candidate.set_basic_state_impl(bs, build_steady);
         swap_state(candidate);
         return;
     }
@@ -615,7 +623,22 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     }
     try {
         build_gw_matrices();
-        build_coriolis_preconditioner();
+        if (build_steady) {
+            build_coriolis_preconditioner();
+        } else {
+            // Neither L nor the gravity-wave IMEX solver consumes the steady
+            // BTD/zonal tables. Still reserve the usual spectral scratch team.
+            // Clear any tables retained after a failed first state binding.
+            spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(grid_.T + 1));
+            decltype(btd_idx_){}.swap(btd_idx_);
+            decltype(btd_lu_){}.swap(btd_lu_);
+            decltype(btd_piv_){}.swap(btd_piv_);
+            decltype(btd_sub_){}.swap(btd_sub_);
+            decltype(btd_sup_){}.swap(btd_sup_);
+            zonal_precond_.reset();
+            std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
+            decltype(precond_ws_pool_){}.swap(precond_ws_pool_);
+        }
         if (!bs_->is_rest) {
             pack_basic_state();
             const std::size_t K = static_cast<std::size_t>(grid_.nlev);
@@ -663,7 +686,7 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     if (resolved == cfg_.precond_max_bytes) {
         return;
     }
-    if (bs_ && !bs_->is_rest) {
+    if (bs_ && !bs_->is_rest && has_steady_preconditioner()) {
         Config candidate_cfg = cfg_;
         candidate_cfg.precond_max_bytes = resolved;
         LinearOperator candidate(grid_, spec_, candidate_cfg);
@@ -1841,6 +1864,9 @@ void LinearOperator::apply_preconditioner(const State& r, State& z) const {
 void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     if (!bs_) {
         throw std::runtime_error("LinearOperator::apply_preconditioner: basic state not set");
+    }
+    if (!has_steady_preconditioner()) {
+        throw std::runtime_error("steady preconditioner unavailable on a transient-only operator");
     }
 
     const int K = grid_.nlev;
