@@ -1649,3 +1649,126 @@ def test_valid_numeric_and_enum_dtypes_remain_supported(tmp_path: Path) -> None:
     ds_bool = xr.Dataset(data_vars={"flag": ("x", np.array([True, False, True], dtype=np.bool_))})
     bool_data = from_xarray(ds_bool, max_bytes=1024)
     np.testing.assert_allclose(bool_data["fields"]["flag"], [1.0, 0.0, 1.0])
+
+
+def test_annotated_int32_dataarray_ignores_user_datatype_metadata(tmp_path: Path) -> None:
+    """User-defined ``attrs['datatype']`` must never be mistaken for backend schema."""
+    import tracemalloc
+
+    xr = pytest.importorskip("xarray")
+    from openlbm.io import _extract_backend_datatype
+
+    # 1. Benign ordinary in-memory int32 DataArray carrying a user datatype label
+    for user_label in ("user-defined-label", str):
+        da = xr.DataArray(
+            np.array([10, 20, 30], dtype=np.int32),
+            dims=("x",),
+            attrs={"datatype": user_label},
+        )
+        assert _extract_backend_datatype(da) is None
+        out = from_xarray(xr.Dataset({"obs": da}), max_bytes=1024)
+        np.testing.assert_allclose(out["fields"]["obs"], [10.0, 20.0, 30.0])
+
+    # 2. Benign file-backed NetCDF4 int32 variable carrying a user datatype attribute
+    nc_ok = tmp_path / "annotated_int32.nc"
+    with netCDF4.Dataset(str(nc_ok), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        v = ds.createVariable("obs", "i4", ("x",))
+        v[:] = [4, 5, 6]
+        v.setncattr("datatype", "user-defined-label")
+
+    with xr.open_dataset(nc_ok) as xds:
+        assert xds["obs"].attrs["datatype"] == "user-defined-label"
+        assert _extract_backend_datatype(xds["obs"]) == np.dtype("int32")
+        out_nc = from_xarray(xds, max_bytes=1024)
+    np.testing.assert_allclose(out_nc["fields"]["obs"], [4.0, 5.0, 6.0])
+
+    # 3. Adversarial NetCDF4 VLType carrying datatype='float64' attr must still be rejected
+    nc_vl = tmp_path / "vl_spoofed_datatype_attr.nc"
+    payload_bytes = 500_000 * 4
+    with netCDF4.Dataset(str(nc_vl), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        vl_t = ds.createVLType(np.int32, "vl_i4")
+        v = ds.createVariable("payload", vl_t, ("x",), zlib=True)
+        v[0] = np.zeros(500_000, dtype=np.int32)
+        v.setncattr("datatype", "float64")
+
+    with xr.open_dataset(nc_vl) as xds:
+        assert xds["payload"].attrs["datatype"] == "float64"
+        assert isinstance(_extract_backend_datatype(xds["payload"]), netCDF4.VLType)
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="payload"):
+                from_xarray(xds, max_bytes=1024)
+            _, peak_xr = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_xr < payload_bytes // 2, (
+            f"from_xarray materialized spoofed VLType: peak={peak_xr} bytes"
+        )
+
+
+def test_file_backed_xarray_fails_closed_when_schema_cannot_be_established() -> None:
+    """File-backed lazy arrays must fail closed if backend variable inspection fails."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    reads: list[str] = []
+
+    class _FailingGetArrayBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def get_array(self):
+            raise RuntimeError("datastore closed")
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("failing")
+            raise AssertionError("Should not materialize when schema inspection fails")
+
+    class _OpaqueVarBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def get_array(self):
+            return object()
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("opaque")
+            raise AssertionError("Should not materialize when backend variable lacks schema")
+
+    class _NoGetterDatastoreBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("nogetter")
+            raise AssertionError("Should not materialize when backend cannot be inspected")
+
+    for backend in (
+        _FailingGetArrayBackend(),
+        _OpaqueVarBackend(),
+        _NoGetterDatastoreBackend(),
+    ):
+        ds = xr.Dataset(
+            data_vars={
+                "bad": xr.Variable(
+                    ("x",),
+                    indexing.LazilyIndexedArray(backend),
+                    attrs={"datatype": "int32"},
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="bad"):
+            from_xarray(ds, max_bytes=1024)
+        assert reads == []
