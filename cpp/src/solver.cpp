@@ -1118,12 +1118,17 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection).
         // Track half_dt_L0 = 0.5*dt*L0(x) directly from (I - 0.5*dt*L0) x_sol = rhs
         // as x_sol - rhs to avoid dividing by half_dt (and amplifying cancellation at small dt).
+        // After step 0 consumes the initial half_dt_L0, that buffer is reused for L(x_pred)
+        // so each step executes two fused O(N) passes instead of four.
         const double half_dt = 0.5 * dt;
+        const std::ptrdiff_t N_s = static_cast<std::ptrdiff_t>(N);
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
         std::vector<double> half_dt_L0(N, 0.0), rhs(N), x_pred(N);
         if (x0_spec) {
             op.apply_linear_gw(x.data(), half_dt_L0.data());
-            for (std::size_t i = 0; i < N; ++i) {
-                half_dt_L0[i] *= half_dt;
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+            for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                half_dt_L0[static_cast<std::size_t>(i)] *= half_dt;
             }
         }
         for (int step = 0; step < nsteps; ++step) {
@@ -1132,37 +1137,66 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
 
             // Predictor: (I - 0.5*dt*L0) x_pred = x + dt*(L_exp(x) + f) + 0.5*dt*L0(x)
             //                                   = x + dt*(L(x) + f) - 0.5*dt*L0(x)
-            for (std::size_t i = 0; i < N; ++i) {
-                const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + dt * (Lx[i] + fi) - half_dt_L0[i];
+            // For step > 0, fuse algebraic recovery h0 = x - rhs (from the previous step's
+            // corrector solve) directly into forming the predictor RHS.
+            if (step == 0) {
+                if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        rhs[iu] = x[iu] + dt * (Lx[iu] + f_spec[iu]) - half_dt_L0[iu];
+                    }
+                } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        rhs[iu] = x[iu] + dt * Lx[iu] - half_dt_L0[iu];
+                    }
+                }
+            } else {
+                if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        const double h0 = x[iu] - rhs[iu];
+                        rhs[iu] = x[iu] + dt * (Lx[iu] + f_spec[iu]) - h0;
+                    }
+                } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        const double h0 = x[iu] - rhs[iu];
+                        rhs[iu] = x[iu] + dt * Lx[iu] - h0;
+                    }
+                }
             }
             op.solve_imex_step(half_dt, rhs.data(), x_pred.data());
-
-            // Recover 0.5*dt*L0(x_pred) algebraically from (I - 0.5*dt*L0) x_pred = rhs
-            for (std::size_t i = 0; i < N; ++i) {
-                half_dt_L0[i] = x_pred[i] - rhs[i];
-            }
 
             // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f +
             // 0.5*dt*L0(x)
             //                                    = x + 0.5*dt*(L(x) + L(x_pred)) + dt*f -
             //                                    0.5*dt*L0(x_pred)
-            // The predictor RHS has been consumed; reuse it for L(x_pred).
-            op.apply(x_pred.data(), rhs.data());
+            // Keep predictor rhs intact for fused recovery h0 = x_pred - rhs; reuse half_dt_L0
+            // to hold L(x_pred).
+            op.apply(x_pred.data(), half_dt_L0.data());
             ++matvecs;
 
-            for (std::size_t i = 0; i < N; ++i) {
-                const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + half_dt * (Lx[i] + rhs[i]) + dt * fi - half_dt_L0[i];
-            }
-            op.solve_imex_step(half_dt, rhs.data(), x.data());
-
-            // Recover 0.5*dt*L0(x_{n+1}) algebraically for the next step
-            if (step + 1 < nsteps) {
-                for (std::size_t i = 0; i < N; ++i) {
-                    half_dt_L0[i] = x[i] - rhs[i];
+            if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                    const std::size_t iu = static_cast<std::size_t>(i);
+                    const double h0 = x_pred[iu] - rhs[iu];
+                    rhs[iu] = x[iu] + half_dt * (Lx[iu] + half_dt_L0[iu]) + dt * f_spec[iu] - h0;
+                }
+            } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                    const std::size_t iu = static_cast<std::size_t>(i);
+                    const double h0 = x_pred[iu] - rhs[iu];
+                    rhs[iu] = x[iu] + half_dt * (Lx[iu] + half_dt_L0[iu]) - h0;
                 }
             }
+            op.solve_imex_step(half_dt, rhs.data(), x.data());
         }
     }
 
