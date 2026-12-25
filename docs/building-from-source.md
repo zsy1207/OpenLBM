@@ -89,7 +89,7 @@ For a non-resting basic state the steady-state preconditioner stores dense singl
 | `T63L20` | 182 | 19 |
 | `T85L20` | not converged after 600 | 20 |
 
-`OPENLBM_SCHUR_CUTOFF=<n>`, set before `set_basic_state()`, restricts the dense tables further to total wavenumbers up to `n`. The GMRES basis takes 12 bytes per state entry and iteration, up to 640 MiB, and is released after the solve.
+`OPENLBM_SCHUR_CUTOFF=<n>`, set before `set_basic_state()`, restricts the dense tables further to total wavenumbers up to `n`. The GMRES basis is bounded by `restart` and a 128 MiB cap (recycling a compact harmonic Ritz subspace across cycles), and is released after the solve.
 
 ## C ABI, C++ API & Versioning Policy
 

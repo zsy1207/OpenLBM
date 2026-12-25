@@ -807,7 +807,7 @@ class DryLBM:
         build/apply/transform/preconditioner scratch (``ws_``,
         ``precond_ws_pool_``, ``TeamScratchLease``), transient candidate
         operators allocated during transactional rebuilds, grid or basic-state
-        buffers, or the GMRES basis vectors (which have a separate 640 MiB
+        buffers, or the GMRES basis vectors (which have a separate 128 MiB
         cap).
     """
 

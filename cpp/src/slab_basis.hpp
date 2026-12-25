@@ -16,7 +16,7 @@ constexpr std::size_t kAlignDoubles = kCacheLineBytes / sizeof(double); // 8 dou
 constexpr int kMaxSlabCols = 64;
 constexpr std::size_t kMaxSlabBytes = 64ULL << 20;
 constexpr std::size_t kBasisTileSize = 512;
-constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
+constexpr std::size_t kMaxKrylovBytes = 116ULL << 20;
 
 inline std::size_t saturating_mul(std::size_t a, std::size_t b) noexcept {
     if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
@@ -40,31 +40,40 @@ inline std::size_t saturating_align_up(std::size_t value, std::size_t alignment)
     return ((value + alignment - 1) / alignment) * alignment;
 }
 
-// Default LGMRES augmentation depth for a given initial cycle width m_init
-// (Baker, Jessup & Manteuffel 2005).
-inline int lgmres_aug_depth(int m_init) noexcept {
-    return (m_init >= 10) ? std::min(8, m_init / 5) : 0;
+// Default GCRO-DR harmonic Ritz recycle depth k for a given bounded cycle width m_init
+// (Parks et al. 2006 / Carvalho et al. 2011). Uses up to 35 recycled modes (up to 20 for
+// small restarts m_init >= 3, built incrementally across cycles) so strongly indefinite 3D
+// and ill-conditioned states deflate their left-half-plane spectrum within the memory cap.
+inline int gcrodr_recycle_depth(int m_init, bool flexible = true) noexcept {
+    if (!flexible || m_init < 3) return 0;
+    if (m_init < 24) return std::min(20, m_init * 4);
+    return std::min(35, (m_init * 7) / 8);
 }
 
-// Retained LGMRES augmentation storage (bytes) for k_aug (Z_aug, W_aug) double vector pairs.
-inline std::size_t gmres_aug_bytes(std::size_t n, std::size_t k_aug) noexcept {
-    if (k_aug == 0) return 0;
-    const std::size_t pair_bytes = saturating_mul(2, saturating_mul(n, sizeof(double)));
-    return saturating_mul(pair_bytes, k_aug);
+// Retained GCRO-DR recycle storage (bytes) for k_recycle preconditioned vectors U_k (double)
+// plus the extra V[m] column for W_{m+1}. (Ut_k reuses the unused tail Z[m_init-k .. m_init-1]
+// on cycles >= 2 and requires zero extra allocation.)
+inline std::size_t gmres_recycle_bytes(std::size_t n, std::size_t k_recycle,
+                                       bool flexible = true) noexcept {
+    if (!flexible || k_recycle == 0) return 0;
+    const std::size_t u_col_bytes =
+        saturating_mul(saturating_align_up(n, kAlignDoubles), sizeof(double));
+    // U_k (k double cols) + 1 extra V[m] double col for W_{m+1}
+    return saturating_mul(u_col_bytes, saturating_add(k_recycle, 1));
 }
 
-// Upper bound on total GMRES Krylov allocations (bytes) for state size n, subspace dimension m,
-// and up to k_aug retained LGMRES augmentation pairs:
-// - V basis: m cache-line-aligned double columns
+// Upper bound on total GMRES/FGCRO-DR Krylov allocations (bytes) for state size n, bounded
+// subspace dimension m, and up to k_recycle recycled harmonic Ritz vectors:
+// - V basis: m (+ 1 when k_recycle > 0) cache-line-aligned double columns holding [C_k, V_{p+1}]
 // - Z basis (when flexible): m cache-line-aligned float columns stored in FloatBasis
-// - LGMRES augmentation: k_aug retained (Z_aug, W_aug) double vector pairs
-// - Upper-Hessenberg H: sum_{j=0}^{m-1} (j + 2) = m * (m + 3) / 2 doubles
+// - GCRO-DR recycle (when flexible && k_recycle > 0): k_recycle double U_k + float Ut_k cols
+// - Upper-Hessenberg H / G and small Schur workspace: ~6 * m^2 doubles
 // - BasisOrthogonalizer::gram_: sum_{j=0}^{m-1} j = m * (m - 1) / 2 doubles
 // - BasisOrthogonalizer::partial_: 2 * max(64, 2 * m) * nblk doubles
 inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
-                                      std::size_t k_aug = 0) noexcept {
-    const std::size_t aug_bytes = gmres_aug_bytes(n, k_aug);
-    if (m == 0) return aug_bytes;
+                                      std::size_t k_recycle = 0) noexcept {
+    const std::size_t rec_bytes = gmres_recycle_bytes(n, k_recycle, flexible);
+    if (m == 0) return rec_bytes;
 
     const std::size_t v_col_bytes =
         saturating_mul(saturating_align_up(n, kAlignDoubles), sizeof(double));
@@ -87,19 +96,19 @@ inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexibl
         (m % 2 == 0) ? saturating_mul(m / 2, m - 1) : saturating_mul(m, (m - 1) / 2);
     const std::size_t gram_bytes = saturating_mul(gram_doubles, sizeof(double));
 
-    return saturating_add(saturating_add(saturating_add(vz_bytes, aug_bytes), partial_bytes),
+    return saturating_add(saturating_add(saturating_add(vz_bytes, rec_bytes), partial_bytes),
                           saturating_add(h_bytes, gram_bytes));
 }
 
 struct GmresBudget {
     int m_mem_cap = 1;
-    int k_aug = 0;
+    int k_recycle = 0;
 };
 
 // Jointly choose the largest Krylov subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)] and
-// matching LGMRES augmentation depth k_aug = lgmres_aug_depth(min(max(1, restart), m_mem_cap))
+// matching GCRO-DR recycle depth k_recycle = gcrodr_recycle_depth(min(max(1, restart), m_mem_cap))
 // whose combined retained Krylov memory stays within max_bytes. Always returns m_mem_cap >= 1
-// (with k_aug = 0 if even a single Krylov column exceeds max_bytes) so very large grids still
+// (with k_recycle = 0 if even a single Krylov column exceeds max_bytes) so very large grids still
 // make progress.
 inline GmresBudget compute_gmres_budget(std::size_t n, int restart, bool flexible,
                                         std::size_t max_bytes = kMaxKrylovBytes) noexcept {
@@ -108,8 +117,9 @@ inline GmresBudget compute_gmres_budget(std::size_t n, int restart, bool flexibl
     const int eff_restart = std::max(1, restart);
     auto total_bytes = [n, eff_restart, flexible](std::size_t m) noexcept -> std::size_t {
         const int m_init = std::min(eff_restart, static_cast<int>(m));
-        const int k_aug = lgmres_aug_depth(m_init);
-        return gmres_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k_aug));
+        const int k_rec =
+            std::min(gcrodr_recycle_depth(m_init, flexible), std::max(0, static_cast<int>(m) - 1));
+        return gmres_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k_rec));
     };
 
     if (total_bytes(1) > max_bytes) {
@@ -127,7 +137,8 @@ inline GmresBudget compute_gmres_budget(std::size_t n, int restart, bool flexibl
     }
     const int m_mem_cap = static_cast<int>(lo);
     const int m_init = std::min(eff_restart, m_mem_cap);
-    return GmresBudget{m_mem_cap, lgmres_aug_depth(m_init)};
+    const int k_rec = std::min(gcrodr_recycle_depth(m_init, flexible), std::max(0, m_mem_cap - 1));
+    return GmresBudget{m_mem_cap, k_rec};
 }
 
 // Largest Krylov subspace dimension m in [1, min(max(1, n), INT_MAX)] whose total Krylov memory

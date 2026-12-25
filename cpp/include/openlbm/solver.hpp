@@ -9,10 +9,10 @@
 namespace openlbm {
 
 /**
- * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
- * The Krylov space grows in steps of `restart` columns up to max_iter columns or 640 MiB,
- * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, or when the
- * residual estimate is below tol but has not met the stricter inner test of the unscaled norm.
+ * Right-preconditioned flexible GMRES with bounded restart and GCRO-DR harmonic Ritz
+ * subspace recycling for L(x) + f = 0 (L(x) = -f).
+ * Each cycle is bounded to `restart` columns (clamped by max_iter and a 128 MiB Krylov
+ * memory cap) and recycles a compact harmonic Ritz deflation subspace across cycles.
  * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default);
  * see solve_gmres_ex() for extended physical-vs-pinned diagnostics.
  */
@@ -21,10 +21,10 @@ OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const d
                              OpenLBMSolveInfo* info);
 
 /**
- * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
- * The Krylov space grows in steps of `restart` columns up to max_iter columns or 640 MiB,
- * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, or when the
- * residual estimate is below tol but has not met the stricter inner test of the unscaled norm.
+ * Right-preconditioned flexible GMRES with bounded restart and GCRO-DR harmonic Ritz
+ * subspace recycling for L(x) + f = 0 (L(x) = -f).
+ * Each cycle is bounded to `restart` columns (clamped by max_iter and a 128 MiB Krylov
+ * memory cap) and recycles a compact harmonic Ritz deflation subspace across cycles.
  * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec,
