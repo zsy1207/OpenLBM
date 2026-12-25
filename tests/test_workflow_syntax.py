@@ -72,3 +72,44 @@ def test_all_workflows_yaml_and_release_gate():
             assert job.get("permissions", {}).get("id-token") != "write"
         if name != "publish-release":
             assert job.get("permissions", {}).get("contents") != "write"
+
+
+def test_agents_and_makefile_ci_parity():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_doc = yaml.load(
+        (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+    makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
+
+    pytest_step = next(
+        s for s in ci_doc["jobs"]["build-and-test"]["steps"] if s.get("name") == "Run test suite"
+    )
+    ctest_step = next(
+        s
+        for s in ci_doc["jobs"]["cpp-tests"]["steps"]
+        if s.get("name") == "Run C++ unit and API tests with CTest"
+    )
+
+    pytest_warning_flag = "-W error::pytest.PytestUnknownMarkWarning"
+    assert pytest_step["env"]["OPENLBM_REQUIRE_ECCODES"] == "1"
+    assert pytest_warning_flag in pytest_step["run"]
+    assert "ctest --test-dir build -C Release --output-on-failure" in ctest_step["run"]
+
+    assert "cpp-tests" in agents_md
+    assert "ctest --test-dir build -C Release --output-on-failure" in agents_md
+    assert "OPENLBM_REQUIRE_ECCODES=1" in agents_md
+    assert pytest_warning_flag in agents_md
+
+    assert "CTEST" in makefile
+    assert "PYTHON" in makefile
+    assert "OPENLBM_REQUIRE_ECCODES ?= 1" in makefile
+    assert "ctest: all" in makefile
+    assert "$(CTEST) --test-dir $(BUILD_DIR) -C $(CMAKE_BUILD_TYPE) --output-on-failure" in makefile
+    assert "test: ctest" in makefile
+    assert (
+        "OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v "
+        f"{pytest_warning_flag} tests/"
+    ) in makefile

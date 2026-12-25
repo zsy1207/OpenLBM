@@ -1,12 +1,15 @@
 # Thin optional CMake wrapper for local Linux development
 
-BUILD_DIR           ?= build
-CMAKE               ?= cmake
-CMAKE_BUILD_TYPE    ?= Release
-OPENLBM_NATIVE_ARCH ?= OFF
-CMAKE_ARGS          ?=
+BUILD_DIR               ?= build
+CMAKE                   ?= cmake
+CTEST                   ?= ctest
+PYTHON                  ?= python
+CMAKE_BUILD_TYPE        ?= Release
+OPENLBM_NATIVE_ARCH     ?= OFF
+OPENLBM_REQUIRE_ECCODES ?= 1
+CMAKE_ARGS              ?=
 
-.PHONY: all clean rebuild test lint format format-check
+.PHONY: all clean rebuild ctest test lint format format-check
 
 all:
 	$(CMAKE) -S . -B $(BUILD_DIR) \
@@ -20,8 +23,11 @@ clean:
 
 rebuild: clean all
 
-test: all
-	pytest tests/
+ctest: all
+	$(CTEST) --test-dir $(BUILD_DIR) -C $(CMAKE_BUILD_TYPE) --output-on-failure
+
+test: ctest
+	OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
 # Lint/format commands are contributor checks run from a Git checkout.
 RUFF         ?= ruff
