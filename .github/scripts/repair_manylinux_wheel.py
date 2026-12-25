@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -24,6 +25,14 @@ from pathlib import Path
 from verify_windows_wheel_runtime import require, sha, verify_record
 
 NATIVE = "openlbm/libopenlbm.so"
+AVX2_SECTION_NAME = ".text.openlbm.avx2"
+_YMM_RE = re.compile(r"\bymm\d+\b")
+_FMA_RE = re.compile(r"^vf(?:n)?m(?:add|sub)\d*(?:pd|ps|sd|ss)$")
+_INSN_RE = re.compile(r"^\s*([0-9a-f]+):\t[^\t]+\t(.+)$")
+_SECTION_RE = re.compile(
+    r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)\s+[0-9a-f]+\s+(\S+)"
+)
+_SYMTAB_RE = re.compile(r"^\s*\[\s*\d+\]\s+\.symtab\b")
 IMAGE_X86_64 = (
     "quay.io/pypa/manylinux_2_28_x86_64@sha256:"
     "7d89e036b9493f94a0bb252c1db4ab3f71f5b83874cb274f85b3c40be712f513"
@@ -66,6 +75,175 @@ def license_files(z: zipfile.ZipFile):
     )
 
 
+def _run_quiet(*command: str) -> str:
+    proc = subprocess.run(
+        command, check=True, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}
+    )
+    return proc.stdout
+
+
+def _parse_nm_ranges(nm_out: str) -> list[tuple[int, int, str]]:
+    ranges: list[tuple[int, int, str]] = []
+    for line in nm_out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[2] in ("T", "W", "t", "w"):
+            addr = int(parts[0], 16)
+            size = int(parts[1], 16)
+            if size > 0:
+                ranges.append((addr, addr + size, parts[3]))
+    return ranges
+
+
+def audit_x86_64_isa_isolation(path: Path) -> dict[str, object]:
+    """Fail-closed full-section ELF ISA isolation audit for shipped x86-64 libopenlbm.so."""
+    readelf = shutil.which("readelf")
+    objdump = shutil.which("objdump")
+    nm = shutil.which("nm")
+    if readelf is None or objdump is None or nm is None:
+        raise RuntimeError("x86_64 ISA isolation proof unavailable: missing readelf/objdump/nm")
+
+    sh_out = _run_quiet(readelf, "-SW", str(path))
+    exec_sections: dict[str, tuple[int, int]] = {}
+    has_symtab = False
+    for line in sh_out.splitlines():
+        if _SYMTAB_RE.match(line):
+            has_symtab = True
+        m = _SECTION_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        vaddr = int(m.group(2), 16)
+        size = int(m.group(3), 16)
+        flags = m.group(4)
+        if "X" in flags:
+            exec_sections[name] = (vaddr, vaddr + size)
+
+    require(".text" in exec_sections, f"missing .text executable section in {path}")
+    require(
+        AVX2_SECTION_NAME in exec_sections,
+        f"x86_64 ISA isolation proof unavailable: missing dedicated {AVX2_SECTION_NAME} "
+        f"section in {path}",
+    )
+    avx2_start, avx2_end = exec_sections[AVX2_SECTION_NAME]
+    require(avx2_end > avx2_start, f"empty {AVX2_SECTION_NAME} section in {path}")
+
+    dynsym_ranges = _parse_nm_ranges(_run_quiet(nm, "-D", "-S", "-C", "--defined-only", str(path)))
+    require(bool(dynsym_ranges), f"no exported dynamic function symbols in {path}")
+
+    # Internal AVX2 kernels are intentionally hidden under -fvisibility=hidden.
+    # If any avx2 symbol is exported, it must stay within .text.openlbm.avx2, and
+    # no non-avx2 exported public symbol may overlap .text.openlbm.avx2.
+    avx2_dynsyms = [
+        (start, end, name)
+        for start, end, name in dynsym_ranges
+        if "openlbm::kernels::avx2::" in name
+    ]
+    misplaced_avx2 = [
+        name for start, end, name in avx2_dynsyms if not (avx2_start <= start and end <= avx2_end)
+    ]
+    require(
+        not misplaced_avx2,
+        f"exported avx2 symbols outside {AVX2_SECTION_NAME}: {misplaced_avx2[:5]}",
+    )
+    non_avx2_in_avx2_sec = [
+        name
+        for start, end, name in dynsym_ranges
+        if "openlbm::kernels::avx2::" not in name and start < avx2_end and end > avx2_start
+    ]
+    require(
+        not non_avx2_in_avx2_sec,
+        f"non-avx2 symbols placed inside {AVX2_SECTION_NAME}: {non_avx2_in_avx2_sec[:5]}",
+    )
+
+    # When pre-strip .symtab is present, also prove all local/global AVX2 kernel
+    # symbols reside strictly inside .text.openlbm.avx2 and no baseline/dispatch
+    # symbols overlap it.
+    if has_symtab:
+        symtab_ranges = _parse_nm_ranges(_run_quiet(nm, "-S", "-C", "--defined-only", str(path)))
+        avx2_symtab = [
+            (start, end, name)
+            for start, end, name in symtab_ranges
+            if "openlbm::kernels::avx2::" in name
+        ]
+        require(bool(avx2_symtab), f"no openlbm::kernels::avx2::* symbols in .symtab of {path}")
+        misplaced_local_avx2 = [
+            name
+            for start, end, name in avx2_symtab
+            if not (avx2_start <= start and end <= avx2_end)
+        ]
+        require(
+            not misplaced_local_avx2,
+            f"symtab avx2 symbols outside {AVX2_SECTION_NAME}: {misplaced_local_avx2[:5]}",
+        )
+        baseline_in_avx2_sec = [
+            name
+            for start, end, name in symtab_ranges
+            if (
+                "openlbm::kernels::baseline::" in name
+                or "cpu_supports_avx2_fma" in name
+                or "use_avx2_fma" in name
+            )
+            and start < avx2_end
+            and end > avx2_start
+        ]
+        require(
+            not baseline_in_avx2_sec,
+            f"baseline/dispatch symbols placed inside {AVX2_SECTION_NAME}: "
+            f"{baseline_in_avx2_sec[:5]}",
+        )
+
+    section_counts: dict[str, tuple[int, int, int, int]] = {}
+    for sec_name in sorted(exec_sections):
+        disasm = _run_quiet(objdump, "-d", "-j", sec_name, str(path))
+        total = ymm = fma = vex = 0
+        for line in disasm.splitlines():
+            m = _INSN_RE.match(line)
+            if not m:
+                continue
+            insn = m.group(2).strip()
+            if not insn:
+                continue
+            total += 1
+            mnemonic = insn.split()[0]
+            if _YMM_RE.search(insn):
+                ymm += 1
+            if _FMA_RE.match(mnemonic):
+                fma += 1
+            if mnemonic.startswith("v"):
+                vex += 1
+        section_counts[sec_name] = (total, ymm, fma, vex)
+
+    leaks = {
+        sec: counts
+        for sec, counts in section_counts.items()
+        if sec != AVX2_SECTION_NAME and any(counts[1:])
+    }
+    require(
+        not leaks,
+        f"VEX/YMM/FMA instructions leaked outside {AVX2_SECTION_NAME} in {path}: {leaks}",
+    )
+
+    text_total = section_counts[".text"][0]
+    require(text_total > 0, f"expected executable instructions in .text of {path}")
+
+    avx2_total, avx2_ymm, avx2_fma, _ = section_counts[AVX2_SECTION_NAME]
+    require(
+        avx2_total > 0 and avx2_ymm > 0 and avx2_fma > 0,
+        f"expected YMM+FMA instructions in {AVX2_SECTION_NAME}, "
+        f"got {section_counts[AVX2_SECTION_NAME]}",
+    )
+    summary = {
+        "avx2_section": AVX2_SECTION_NAME,
+        "exec_sections": sorted(exec_sections),
+        "avx2_instructions": avx2_total,
+        "avx2_ymm_instructions": avx2_ymm,
+        "avx2_fma_instructions": avx2_fma,
+        "non_avx2_leaks": 0,
+    }
+    print(f"Verified x86_64 ISA isolation on {path.name}: {summary}")
+    return summary
+
+
 def inspect_elf(path: Path, architecture: str):
     output = run("readelf", "-h", "-d", "-V", str(path))
     machine = "Advanced Micro Devices X86-64" if architecture == "x86_64" else "AArch64"
@@ -80,11 +258,14 @@ def inspect_elf(path: Path, architecture: str):
     require(all(v <= (2, 28) for v in versions), "GLIBC symbol exceeds manylinux_2_28")
     needed = re.findall(r"\(NEEDED\).*?Shared library: \[([^\]]+)\]", output)
     rpath = re.findall(r"\((?:RPATH|RUNPATH)\).*?\[([^\]]+)\]", output)
-    return {
+    result: dict[str, object] = {
         "needed": sorted(needed),
         "rpath": rpath,
         "glibc_max": list(max(versions, default=(0, 0))),
     }
+    if architecture == "x86_64" and path.name == Path(NATIVE).name:
+        result["isa_isolation"] = audit_x86_64_isa_isolation(path)
+    return result
 
 
 def inspected_archive(path: Path, architecture: str):

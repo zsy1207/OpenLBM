@@ -2245,6 +2245,9 @@ with DryLBM(truncation=12, nlev=5, num_threads=1) as model:
 
     def footprint():
         model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+        f_warm = np.zeros(model.state_size, dtype=np.float64)
+        f_warm[0] = 1e-5
+        model.solve_steady_spec(f_warm, max_iter=1)
         return model.memory_bytes
 
     small = footprint()  # inherited zero before Python imported the native DLL
@@ -2278,14 +2281,74 @@ with DryLBM(truncation=12, nlev=5, num_threads=1) as model:
     assert "Verified live cutoff mutations" in result.stdout
 
 
+def test_schur_cutoff_snapshotted_at_binding_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OPENLBM_SCHUR_CUTOFF must be snapshotted during set_basic_state(), not at first solve."""
+    with (
+        DryLBM(truncation=12, nlev=5, num_threads=1) as m0,
+        DryLBM(truncation=12, nlev=5, num_threads=1) as m12,
+    ):
+        shape = (m0.nlev, m0.nlat, m0.nlon)
+        lat_rad = np.radians(m0.lat)
+        u_jet = 35.0 * (1.0 - 0.5 * m0.sigma)[:, None] * (np.sin(2.0 * lat_rad) ** 2)[None, :]
+        u = np.broadcast_to(u_jet[:, :, None], shape).copy()
+        v = np.zeros_like(u)
+        temp = np.broadcast_to((250.0 + 10.0 * m0.sigma)[:, None, None], shape).copy()
+        ps = np.full(shape[1:], 100000.0)
+
+        # Bind model 0 under cutoff=0 and model 12 under cutoff=12 (before any solve)
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "0")
+        m0.set_basic_state(u=u, v=v, T=temp, ps=ps)
+
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "12")
+        m12.set_basic_state(u=u, v=v, T=temp, ps=ps)
+
+        # Now solve BOTH models while OPENLBM_SCHUR_CUTOFF=12 is active in the environment
+        forcing_T = np.zeros(shape, dtype=np.float64)
+        forcing_T[2, m0.nlat // 2, m0.nlon // 2] = 1e-4
+
+        res0 = m0.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        res12 = m12.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+
+        assert res0["info"].converged
+        assert res12["info"].converged
+        np.testing.assert_allclose(res0["T"], res12["T"], rtol=1e-6, atol=1e-8)
+
+        # Each model must retain the cutoff snapshotted at binding time
+        mem0_warm = m0.memory_bytes
+        mem12_warm = m12.memory_bytes
+        assert mem0_warm < mem12_warm, (
+            f"Expected cutoff=0 warm memory ({mem0_warm}) < cutoff=12 warm memory ({mem12_warm})"
+        )
+        assert res0["info"].iterations > res12["info"].iterations, (
+            f"Expected cutoff=0 iterations ({res0['info'].iterations}) > "
+            f"cutoff=12 iterations ({res12['info'].iterations})"
+        )
+
+        # Updating precond_max_bytes while OPENLBM_SCHUR_CUTOFF=12 is set must preserve m0's cutoff=0
+        assert m0._core.set_precond_max_bytes(m0._handle, 512 * 1024 * 1024) == 0
+        res0_after = m0.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res0_after["info"].converged
+        assert res0_after["info"].iterations == res0["info"].iterations
+        assert m0.memory_bytes == mem0_warm
+        assert m0._core.set_precond_max_bytes(m0._handle, 0) == 0
+        res0_reset = m0.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
+        assert res0_reset["info"].converged
+        assert res0_reset["info"].iterations == res0["info"].iterations
+        assert m0.memory_bytes == mem0_warm
+
+
 def test_preconditioner_compact_memory_and_schur_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify memory of the dense Schur tables at T42L20, their release, and the cutoff override."""
     mib = 1024.0 * 1024.0
     monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
     with DryLBM(truncation=42, nlev=20) as m42:
+        f42 = np.zeros(m42.state_size, dtype=np.float64)
+        f42[1] = 1e-6
         rest_mem0 = m42.memory_bytes / mib
         bs3d = make_3d_basic_state(m42.lat, m42.lon, m42.sigma)
         m42.set_basic_state(**bs3d)
+        # Warm the lazy preconditioner so mem_full includes the dense Schur tables
+        _ = m42.solve_steady_spec(f42, max_iter=1)
         mem_full = m42.memory_bytes / mib
         # The Schur blocks of all total wavenumbers fit the 1 GiB budget (86 MiB in float32)
         assert mem_full < 150.0, f"T42L20 3D memory too high: {mem_full:.2f} MiB"
@@ -2301,12 +2364,16 @@ def test_preconditioner_compact_memory_and_schur_cutoff(monkeypatch: pytest.Monk
         # A small cutoff trades iterations for memory.
         monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
         m42.set_basic_state(**bs3d)
+        _ = m42.solve_steady_spec(f42, max_iter=1)
         mem_cut = m42.memory_bytes / mib
         assert mem_cut < 95.0, f"T42L20 3D memory with cutoff 20 too high: {mem_cut:.2f} MiB"
 
     with DryLBM(truncation=63, nlev=20) as m63:
+        f63 = np.zeros(m63.state_size, dtype=np.float64)
+        f63[1] = 1e-6
         bs63 = make_3d_basic_state(m63.lat, m63.lon, m63.sigma)
         m63.set_basic_state(**bs63)
+        _ = m63.solve_steady_spec(f63, max_iter=1)
         mem_63 = m63.memory_bytes / mib
         assert mem_63 < 300.0, f"T63L20 3D memory with cutoff 20 too high: {mem_63:.2f} MiB"
 
@@ -2480,11 +2547,15 @@ def test_mixed_schur_btd_seam_and_high_m_matches_full_schur(
     with DryLBM(truncation=T, nlev=K) as m_mixed:
         bs = build_strong_nonzonal_state(m_mixed.lat, m_mixed.lon, m_mixed.sigma)
         m_mixed.set_basic_state(**bs)
+        f_warm = np.zeros(m_mixed.state_size, dtype=np.float64)
+        f_warm[0] = 1e-5
+        m_mixed.solve_steady_spec(f_warm, max_iter=1)
         mem_mixed = m_mixed.memory_bytes
 
         monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", str(T))
         with DryLBM(truncation=T, nlev=K) as m_full:
             m_full.set_basic_state(**bs)
+            m_full.solve_steady_spec(f_warm, max_iter=1)
             mem_full = m_full.memory_bytes
             assert mem_mixed < mem_full, (
                 f"Expected mixed n_schur=20 memory ({mem_mixed}) < full-Schur memory ({mem_full})"
@@ -3425,12 +3496,16 @@ def test_basic_state_update_repacks_workspace() -> None:
         mem_rest = m_reused.memory_bytes
         _ = m_reused.apply_operator(x)
         m_reused.set_basic_state(**bs1)
-        mem_non_rest = m_reused.memory_bytes
+        mem_non_rest_cold = m_reused.memory_bytes
         ngrid2d = len(m_reused.lat) * len(m_reused.lon)
         level_stride = ngrid2d + 8 if (ngrid2d * 8) % 4096 == 0 else ngrid2d
         # 6 scratch + 7 cached 3D basic-state buffers (one with K+1 half-levels)
         min_ws_3d_bytes = (13 * m_reused.nlev + 1) * level_stride * 8
-        assert mem_non_rest - mem_rest >= min_ws_3d_bytes
+        assert mem_non_rest_cold - mem_rest >= min_ws_3d_bytes
+        # Separately verify lazy non-resting preconditioner warm growth on first steady solve.
+        _ = m_reused.solve_steady_spec(x, max_iter=1)
+        mem_non_rest = m_reused.memory_bytes
+        assert mem_non_rest > mem_non_rest_cold
         out_bs1 = m_reused.apply_operator(x)
         m_reused.set_basic_state_rest()
         _ = m_reused.apply_operator(x)

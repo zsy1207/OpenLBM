@@ -180,8 +180,12 @@ def test_t42l20_memory_reduction_and_state_transitions(monkeypatch: pytest.Monke
         x = np.zeros(m.state_size, dtype=np.float64)
         x[1] = 1e-6
         _ = m.apply_operator(x)
+        mem_3d_cold = m.memory_bytes
 
+        # Warm the 3D dense Schur tables (cutoff=20) before checking against the historical 3D baseline
+        _ = m.solve_steady_spec(x, max_iter=1)
         mem_3d = m.memory_bytes
+        assert mem_3d > mem_3d_cold
         drop_3d = _BASELINE_T42L20_3D_BYTES - mem_3d
         # Releasing the 7 redundant unpadded 3D BasicState buffers saves an additional
         # ~8.82 MiB on top of the prior ~7.51 MiB savings (~16.33 MiB total at T42L20).
@@ -190,14 +194,17 @@ def test_t42l20_memory_reduction_and_state_transitions(monkeypatch: pytest.Monke
             f"(current={mem_3d}, baseline={_BASELINE_T42L20_3D_BYTES})"
         )
 
-        # Switching back to resting state must release all 3D BasicState and ApplyWorkspace buffers
+        # Switching back to resting state must release all 3D BasicState, ApplyWorkspace,
+        # and non-resting preconditioner buffers
         m.set_basic_state_rest()
         assert m.memory_bytes == rest_mem_initial
 
-        # Transitioning back to 3D and applying must match the first 3D footprint and output
+        # Transitioning back to 3D, applying, and warming must match the first 3D footprint and output
         y_first_ref = None
         m.set_basic_state(**bs)
         y_first_ref = m.apply_operator(x)
+        assert m.memory_bytes == mem_3d_cold
+        _ = m.solve_steady_spec(x, max_iter=1)
         assert m.memory_bytes == mem_3d
 
         m.set_basic_state_rest()
@@ -404,6 +411,8 @@ def test_basic_state_getters_truncate_and_precond_budget_after_3d_release() -> N
         f[1] = 1e-6
         f[2 * m.nlev * m.nmodes + 3] = 1e-6
 
+        # Warm the lazy preconditioner from bs_cache_ before testing warm budget shrink/grow
+        _ = m.solve_steady_spec(f, max_iter=1)
         mem_full = m.memory_bytes
         assert m._core.set_precond_max_bytes(m._handle, 1024) == 0
         assert m.memory_bytes < mem_full

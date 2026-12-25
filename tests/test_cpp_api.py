@@ -464,9 +464,12 @@ int main() {
     g_track_allocs.store(false, std::memory_order_relaxed);
     CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0);
 
-    // 2. Switch resting -> zonal-jet basic state: zero heap allocations + reduced memory_bytes
+    // 2. Switch resting -> zonal-jet basic state: zero heap allocations after warm-up + reduced memory_bytes
     op.set_basic_state(bs_zonal);
+    const std::size_t zonal_cold_bytes = op.memory_bytes();
+    op.apply_preconditioner(f, z);
     const std::size_t zonal_bytes = op.memory_bytes();
+    CHECK(zonal_bytes > zonal_cold_bytes);
     CHECK(zonal_bytes > rest_bytes);
 
     // Verify zonal tables use float32 (20 bytes/entry) rather than double (40 bytes/entry).
@@ -494,6 +497,7 @@ int main() {
         BasicState bs_mem_zonal = make_basic_state(grid_mem, spec_mem, false);
         LinearOperator op_mem_zonal(grid_mem, spec_mem, cfg_mem);
         op_mem_zonal.set_basic_state(bs_mem_zonal);
+        op_mem_zonal.apply_preconditioner(f_mem, z_mem);
 
         std::size_t mat_tot_m = 0;
         std::size_t piv_tot_m = 0;
@@ -565,8 +569,9 @@ int main() {
     CHECK(info_zonal.converged == 1);
     CHECK(info_zonal.rel_residual < 1e-9);
 
-    // 4. 3D basic state: zero heap allocations + GMRES convergence below 1e-9
+    // 4. 3D basic state: zero heap allocations after warm-up + GMRES convergence below 1e-9
     op.set_basic_state(bs_3d);
+    op.apply_preconditioner(f, z);
     g_alloc_count.store(0, std::memory_order_relaxed);
     g_track_allocs.store(true, std::memory_order_relaxed);
     for (int iter = 0; iter < 5; ++iter) {
@@ -738,6 +743,7 @@ openlbm::BasicState make_zonal_jet(
 
 void verify_concurrent_apply_preconditioner(
     const openlbm::Grid& grid,
+    const openlbm::LinearOperator& op_ref,
     const openlbm::LinearOperator& op
 ) {
     using namespace openlbm;
@@ -769,7 +775,7 @@ void verify_concurrent_apply_preconditioner(
             }
         }
         State z_ref(grid);
-        op.apply_preconditioner(r, z_ref);
+        op_ref.apply_preconditioner(r, z_ref);
         r_vecs.push_back(std::move(r));
         z_refs.push_back(std::move(z_ref));
     }
@@ -910,12 +916,15 @@ int main() {
 
     BasicState bs_jet = make_zonal_jet(grid, spec, 45.0);
 
+    LinearOperator op_ref(grid, spec, cfg);
     LinearOperator op(grid, spec, cfg);
+    op_ref.set_basic_state(bs_jet);
     op.set_basic_state(bs_jet);
-    verify_concurrent_apply_preconditioner(grid, op);
+    verify_concurrent_apply_preconditioner(grid, op_ref, op);
 
+    op_ref.set_basic_state(bs_rest);
     op.set_basic_state(bs_rest);
-    verify_concurrent_apply_preconditioner(grid, op);
+    verify_concurrent_apply_preconditioner(grid, op_ref, op);
 
     // 2. True residual verification near zero damping and on strong/high-m jets
     // Default Simmons-Burridge vertical scheme. By default the dense Schur block covers every n
@@ -2643,6 +2652,7 @@ int main() {
 
             LinearOperator op_3d(grid, spec, cfg);
             op_3d.set_basic_state(bs_3d);
+            op_3d.apply_preconditioner(x0, z0);
             const std::size_t nonrest_bytes = op_3d.memory_bytes();
 
             const std::size_t K = static_cast<std::size_t>(grid.nlev);

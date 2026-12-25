@@ -5,6 +5,8 @@
 
 #include "damping_floor.hpp"
 #include "flush_denormals.hpp"
+#include "operator_kernels.hpp"
+#include "vertical_recurrence_detail.hpp"
 #include "zonal_preconditioner.hpp"
 
 #include <algorithm>
@@ -102,114 +104,6 @@ int resolve_schur_cutoff(int T, int default_cutoff) noexcept {
         }
     }
     return std::clamp(cutoff, 0, T);
-}
-
-// Per-level hydrostatic coefficients and running bottom-to-top accumulation step.
-// Only full layers below the current level enter the running phi_below sum.
-struct HydrostaticLevel {
-    double diag;
-    double full;
-    double c_pi;
-
-    inline double advance_phi(double& phi_below, double temperature) const noexcept {
-        const double phi = phi_below + diag * temperature;
-        phi_below += full * temperature;
-        return phi;
-    }
-
-    inline double advance_with_base(double base, double& phi_below,
-                                    double temperature) const noexcept {
-        const double total = base + phi_below + diag * temperature;
-        phi_below += full * temperature;
-        return total;
-    }
-};
-
-inline HydrostaticLevel make_hydrostatic_level(const Grid& grid, int p, int k, double T0_k,
-                                               double scale = 1.0) noexcept {
-    const double factor = scale * grid.r_gas;
-    return {factor * grid.alpha_tb[p], factor * grid.full_log_interval(p),
-            (scale * grid.pressure_r(k)) * T0_k};
-}
-
-// Add scale * (G T + R T0 pi) to a packed [level][mode] tile.
-template <int Width>
-void add_hydrostatic_tile(const Grid& grid, int B, double scale, const double* OPENLBM_RESTRICT T0,
-                          const double* OPENLBM_RESTRICT pi,
-                          const double* OPENLBM_RESTRICT temperature,
-                          double* OPENLBM_RESTRICT out) noexcept {
-    double below[Width] = {};
-    for (int p = grid.nlev - 1; p >= 0; --p) {
-        const int k = grid.top_to_bot[p];
-        const std::size_t off = static_cast<std::size_t>(k) * B;
-        const HydrostaticLevel hydro = make_hydrostatic_level(grid, p, k, T0[k], scale);
-        for (int b = 0; b < B; ++b) {
-            out[off + b] +=
-                hydro.advance_with_base(hydro.c_pi * pi[b], below[b], temperature[off + b]);
-        }
-    }
-}
-
-// Apply the top-to-bottom O(K) C_gw prefix recurrence over a tile of B modes.
-// Uses the same running mass-flux sum for W and both normalized interface velocities,
-// hoisting the vertical-scheme check outside the inner mode loop.
-struct NoOpLevelCallback {
-    void operator()(int) const noexcept {}
-};
-
-template <int Width, typename ModeCallback, typename LevelCallback = NoOpLevelCallback>
-inline void apply_cgw_tile(const Grid& grid, int B, const double* OPENLBM_RESTRICT T0,
-                           const double* OPENLBM_RESTRICT div_tile, std::size_t div_stride,
-                           const double* OPENLBM_RESTRICT column_div, ModeCallback&& on_mode,
-                           LevelCallback&& on_level_done = {}) noexcept {
-    const int K = grid.nlev;
-    const bool as = grid.uses_as();
-    double above[Width] = {};
-    double previous_flux[Width] = {};
-    for (int p = 0; p < K; ++p) {
-        const int k = grid.top_to_bot[p];
-        const std::size_t ku = static_cast<std::size_t>(k);
-        const auto& layer = grid.mass_flux_tb[p];
-        const double kT = grid.kappa * T0[k];
-        const double* OPENLBM_RESTRICT div_k = div_tile + ku * div_stride;
-        if (as) {
-            const double as_down =
-                p + 1 < K
-                    ? grid.temperature_face(p + 1).upper_jump(T0[k], T0[grid.top_to_bot[p + 1]])
-                    : 0.0;
-            const double as_up =
-                p > 0 ? grid.temperature_face(p).lower_jump(T0[grid.top_to_bot[p - 1]], T0[k])
-                      : 0.0;
-            for (int b = 0; b < B; ++b) {
-                const double div = div_k[b];
-                const double wd = layer.omega_weight * above[b] + grid.alpha_tb[p] * div;
-                above[b] = layer.advance(above[b], div);
-                // AS upper/lower jumps differ at a shared face;
-                // retain its normalized velocity, not a T jump
-                // that would silently impose a centered average.
-                const double face_velocity = p + 1 < K ? column_div[b] - above[b] : 0.0;
-                const double adiabatic = kT * wd;
-                const double vertical_flux = layer.lower_scale * face_velocity * as_down +
-                                             layer.upper_scale * previous_flux[b] * as_up;
-                previous_flux[b] = face_velocity;
-                on_mode(k, b, adiabatic, vertical_flux);
-            }
-        } else {
-            const double dT = p + 1 < K ? T0[grid.top_to_bot[p + 1]] - T0[k] : 0.0;
-            for (int b = 0; b < B; ++b) {
-                const double div = div_k[b];
-                const double wd = layer.omega_weight * above[b] + grid.alpha_tb[p] * div;
-                above[b] = layer.advance(above[b], div);
-                const double flux = dT * (column_div[b] - above[b]);
-                const double adiabatic = kT * wd;
-                const double vertical_flux =
-                    0.5 * (layer.lower_scale * flux + layer.upper_scale * previous_flux[b]);
-                previous_flux[b] = flux;
-                on_mode(k, b, adiabatic, vertical_flux);
-            }
-        }
-        on_level_done(k);
-    }
 }
 
 // Back-substitute T and pi in O(K) for a packed [level][mode] tile using the top-to-bottom
@@ -438,26 +332,10 @@ void lu_solve_multi(int n, int B, const double* OPENLBM_RESTRICT LU,
 // Spectral tile length (real coefficients) for level-summation kernels.
 constexpr std::size_t kSpecTile = 128;
 
-// out[t] = by_n[n(i0 + t)] for t in [0, len), where n(i) is the total wavenumber of the real
-// spectral coefficient i (m = 0 holds one real value per n, m >= 1 a re/im pair).
-inline void expand_by_wavenumber(int T, std::size_t i0, std::size_t len, const double* by_n,
-                                 double* OPENLBM_RESTRICT out) noexcept {
-    std::size_t begin = 0; // first coefficient of m
-    std::size_t t = 0;
-    for (int m = 0; m <= T && t < len; ++m) {
-        const std::size_t ncomp = (m == 0) ? 1 : 2;
-        const std::size_t end = begin + ncomp * static_cast<std::size_t>(T - m + 1);
-        for (; t < len && i0 + t < end; ++t) {
-            out[t] = by_n[static_cast<std::size_t>(m) + (i0 + t - begin) / ncomp];
-        }
-        begin = end;
-    }
-}
-
 } // namespace
 
 LinearOperator::LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg)
-    : grid_(grid), spec_(spec), cfg_(cfg), blk_dim_(grid.nlev + 1) {
+    : grid_(grid), spec_(spec), cfg_(cfg), blk_dim_(grid.nlev + 1), schur_cutoff_(grid.T) {
     const auto validate_nonneg_finite = [](double val, const char* name) {
         if (!std::isfinite(val) || val < 0.0) {
             throw std::invalid_argument(std::string(name) + " must be finite and >= 0");
@@ -804,14 +682,12 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
     }
 
+    // Defer preconditioner tables (resting BTD and non-resting zonal + m=0 BTD) until the
+    // first apply_preconditioner() call, snapshotting OPENLBM_SCHUR_CUTOFF at binding time.
+    const int next_schur_cutoff = resolve_schur_cutoff(grid_.T, grid_.T);
     std::shared_ptr<detail::ZonalPreconditioner> next_zonal_precond;
     std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
-    if (!bs.is_rest) {
-        build_coriolis_preconditioner_for(bs, reuse_bs_cache ? nullptr : &next_bs_cache, next_C_gw,
-                                          cfg_.precond_max_bytes, next_zonal_precond,
-                                          next_btd_table, next_precond_ws_pool);
-    }
 
     std::shared_ptr<const ImexLuCache> old_imex_lu_cache;
     std::vector<ImexWorkspace> old_imex_ws_pool;
@@ -822,6 +698,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
                               imex_ws_mutex_, btd_mutex_);
         bs_ = &bs;
+        schur_cutoff_ = next_schur_cutoff;
         C_gw_.swap(next_C_gw);
         btd_table_.swap(next_btd_table);
         zonal_precond_.swap(next_zonal_precond);
@@ -852,11 +729,24 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         return;
     }
 
+    bool is_warm = false;
+    int old_cutoff = -1;
+    {
+        std::lock_guard<std::mutex> lock(btd_mutex_);
+        is_warm = (btd_table_ != nullptr);
+        old_cutoff = zonal_precond_ ? zonal_precond_->schur_cutoff() : -1;
+    }
+    if (!is_warm) {
+        // Preconditioner tables have not been built yet: store the resolved budget without
+        // allocating so it takes effect on the first apply_preconditioner() call.
+        cfg_.precond_max_bytes = resolved;
+        return;
+    }
+
     const int T = grid_.T;
-    const int old_cutoff = zonal_precond_ ? zonal_precond_->schur_cutoff() : -1;
-    const int new_cutoff = (T >= 1) ? detail::ZonalPreconditioner::cutoff_for_budget(
-                                          grid_, resolve_schur_cutoff(T, T), resolved)
-                                    : -1;
+    const int new_cutoff =
+        (T >= 1) ? detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, resolved)
+                 : -1;
     if (new_cutoff == old_cutoff) {
         cfg_.precond_max_bytes = resolved;
         return;
@@ -882,7 +772,7 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
             if (!precond_ws_pool_.empty() && precond_ws_pool_[0]->allocated &&
                 precond_ws_pool_[0]->with_zonal &&
                 precond_ws_pool_[0]->threads.size() >= static_cast<std::size_t>(team) &&
-                precond_ws_pool_[0]->threads[0].zonal.size() >= need_zonal_floats) {
+                precond_ws_pool_[0]->zonal_scratch_size >= need_zonal_floats) {
                 reuse_ws_pool = true;
             }
         }
@@ -921,8 +811,8 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     std::shared_ptr<detail::ZonalPreconditioner> next_zonal_precond;
     std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
-    build_coriolis_preconditioner_for(*bs_, &bs_cache_, C_gw_, resolved, next_zonal_precond,
-                                      next_btd_table, next_precond_ws_pool);
+    build_coriolis_preconditioner_for(*bs_, bs_cache_, C_gw_, resolved, schur_cutoff_,
+                                      next_zonal_precond, next_btd_table, next_precond_ws_pool);
 
     {
         std::scoped_lock lock(precond_ws_pool_mutex_, btd_mutex_);
@@ -1215,75 +1105,31 @@ void LinearOperator::apply(const double* x, double* y) const {
 
         // Each order m occupies a contiguous range of real coefficients.
         // Sweep adjacent coefficients together, excluding the mean mode.
+        const detail::ApplyRestContext rest_ctx{
+            grid_,
+            bs_->T0.data(),
+            cfg_.rayleigh_vor.data(),
+            cfg_.rayleigh_div.data(),
+            cfg_.newtonian_T.data(),
+            cfg_.pi_damping,
+            hdiff_rate_.data(),
+            hdiff_rate_mom_.data(),
+            cor_minus_.data(),
+            cor_plus_.data(),
+            cor_beta_.data(),
+            x_vor,
+            x_div,
+            x_T,
+            x_pi,
+            y_vor,
+            y_div,
+            y_T,
+            y_pi,
+        };
         [[maybe_unused]] const int nthreads = omp_num_slots(cfg_.num_threads);
 #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (nthreads > 1)
         for (int m = 0; m <= grid_.T; ++m) {
-            const int first_n = std::max(m, 1);
-            const int components = (m == 0) ? 1 : 2;
-            const int count = (grid_.T - first_n + 1) * components;
-            constexpr int width = 64;
-            for (int start = 0; start < count; start += width) {
-                const int B = std::min(width, count - start);
-                const int first = grid_.real_idx(m, first_n) + start;
-                double column_div[width] = {};
-                double phi_below[width] = {};
-                double lap[width], hd_mom[width], hd_T[width], beta[width], minus[width],
-                    plus[width];
-                for (int b = 0; b < B; ++b) {
-                    const int n = first_n + (start + b) / components;
-                    const int cidx = grid_.complex_idx(m, n);
-                    lap[b] = grid_.lap[n];
-                    hd_mom[b] = hdiff_rate_mom_[n];
-                    hd_T[b] = hdiff_rate_[n];
-                    beta[b] = (b % 2 == 0) ? -cor_beta_[cidx] : cor_beta_[cidx];
-                    minus[b] = cor_minus_[cidx];
-                    plus[b] = cor_plus_[cidx];
-                }
-
-                // Hydrostatic integration from the surface. Each lower layer
-                // contributes the same full log-pressure interval to all rows above.
-                for (int p = K - 1; p >= 0; --p) {
-                    const int k = grid_.top_to_bot[p];
-                    const std::size_t off = static_cast<std::size_t>(k) * nmodes + first;
-                    const HydrostaticLevel hydro = make_hydrostatic_level(grid_, p, k, bs_->T0[k]);
-                    for (int b = 0; b < B; ++b) {
-                        const std::size_t i = off + b;
-                        const double vor = x_vor[i];
-                        const double div = x_div[i];
-                        double cv = -(cfg_.rayleigh_vor[k] + hd_mom[b]) * vor;
-                        double cd = -(cfg_.rayleigh_div[k] + hd_mom[b]) * div;
-                        if (m != 0) {
-                            // Even tile width keeps each real/imaginary pair together.
-                            cv += beta[b] * x_vor[off + (b ^ 1)];
-                            cd += beta[b] * x_div[off + (b ^ 1)];
-                        }
-                        if (minus[b] != 0.0) {
-                            cv -= minus[b] * x_div[i - components];
-                            cd += minus[b] * x_vor[i - components];
-                        }
-                        if (plus[b] != 0.0) {
-                            cv -= plus[b] * x_div[i + components];
-                            cd += plus[b] * x_vor[i + components];
-                        }
-                        const double phi = hydro.advance_phi(phi_below[b], x_T[i]);
-                        column_div[b] += grid_.dsigma_tb[p] * div;
-                        y_vor[i] = cv;
-                        y_div[i] = cd - lap[b] * (phi + hydro.c_pi * x_pi[first + b]);
-                    }
-                }
-                for (int b = 0; b < B; ++b) {
-                    y_pi[first + b] = -cfg_.pi_damping * x_pi[first + b] - column_div[b];
-                }
-
-                // Apply C_gw in O(K) via the shared top-to-bottom prefix recurrence.
-                apply_cgw_tile<width>(
-                    grid_, B, bs_->T0.data(), x_div + first, nmodes_sz, column_div,
-                    [&](int k, int b, double adiabatic, double vertical_flux) noexcept {
-                        const std::size_t i = static_cast<std::size_t>(k) * nmodes_sz + first + b;
-                        y_T[i] =
-                            -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[i] - adiabatic - vertical_flux;
-                    });
-            }
+            detail::dispatch_apply_rest_m(rest_ctx, m);
         }
         return;
     }
@@ -1354,207 +1200,19 @@ void LinearOperator::apply(const double* x, double* y) const {
         double* OPENLBM_RESTRICT DA_p_buf = ws.tile_DA_p.data() + tid * tile_k;
         double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws.tile_sigdot_p_tb.data() + tid * tile_kp1;
         double* OPENLBM_RESTRICT omega_p_buf = ws.tile_omega_p.data() + tid * tile_k;
-        double S_p[TILE];
+        const detail::ApplyPhase2TileContext p2_ctx{
+            grid_,    level_stride, TILE,     bs_->T0.data(), bs_u, bs_v, bs_abs_vor, bs_div, bs_T,
+            bs_dpx,   bs_dpy,       bs_sd,    bs_op,          u_p,  v_p,  vor_p,      div_p,  T_p,
+            dpi_p_dx, dpi_p_dy,     T_flux_y, dpi_dt_grid,
+        };
 
         const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);
 #pragma omp for schedule(static)
         for (std::ptrdiff_t tile_idx = 0; tile_idx < ntiles_omp; ++tile_idx) {
             const std::size_t i0 = static_cast<std::size_t>(tile_idx) * TILE;
             const int len = static_cast<int>(std::min(TILE, ngrid2d - i0));
-
-            for (int t = 0; t < len; ++t)
-                S_p[t] = 0.0;
-
-            const double* OPENLBM_RESTRICT dpx_b = bs_dpx + i0;
-            const double* OPENLBM_RESTRICT dpy_b = bs_dpy + i0;
-            const double* OPENLBM_RESTRICT dpx_p = dpi_p_dx + i0;
-            const double* OPENLBM_RESTRICT dpy_p = dpi_p_dy + i0;
-
-            for (int k = 0; k < K; ++k) {
-                const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
-                const double* OPENLBM_RESTRICT ub = bs_u + base;
-                const double* OPENLBM_RESTRICT vb = bs_v + base;
-                const double* OPENLBM_RESTRICT up = u_p + base;
-                const double* OPENLBM_RESTRICT vp = v_p + base;
-                const double* OPENLBM_RESTRICT dp = div_p + base;
-                double* OPENLBM_RESTRICT ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
-                double* OPENLBM_RESTRICT dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
-                const double ds = grid_.dsigma[k];
-                for (int t = 0; t < len; ++t) {
-                    const double a =
-                        ub[t] * dpx_p[t] + vb[t] * dpy_p[t] + up[t] * dpx_b[t] + vp[t] * dpy_b[t];
-                    const double da = dp[t] + a;
-                    ak[t] = a;
-                    dak[t] = da;
-                    S_p[t] += ds * da;
-                }
-            }
-
-            double* OPENLBM_RESTRICT dpi_out = dpi_dt_grid + i0;
-            for (int t = 0; t < len; ++t)
-                dpi_out[t] = -S_p[t];
-
-            // Half-level sigdot_p in canonical top-to-bottom order
-            double* OPENLBM_RESTRICT sd0 = sigdot_p_tb_buf;
-            double* OPENLBM_RESTRICT sdK = sigdot_p_tb_buf + static_cast<std::size_t>(K) * TILE;
-            for (int t = 0; t < len; ++t) {
-                sd0[t] = 0.0;
-                sdK[t] = 0.0;
-            }
-            double above[TILE] = {};
-            // The prefix mean gives W before adding the current layer
-            // and the normalized velocity at the next face afterwards.
-            for (int p = 0; p < K; ++p) {
-                const int k = grid_.top_to_bot[p];
-                const auto& layer = grid_.mass_flux_tb[p];
-                const std::size_t off = static_cast<std::size_t>(k) * TILE;
-                const double* OPENLBM_RESTRICT dak = DA_p_buf + off;
-                const double* OPENLBM_RESTRICT ak = A_p_buf + off;
-                double* OPENLBM_RESTRICT ok = omega_p_buf + off;
-                double* OPENLBM_RESTRICT sdn =
-                    sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
-                const bool as = grid_.uses_as();
-                const double pressure_factor = grid_.pressure_factor(k);
-                for (int t = 0; t < len; ++t) {
-                    const double a = as ? pressure_factor * ak[t] : ak[t];
-                    ok[t] = a - (layer.omega_weight * above[t] + grid_.alpha_tb[p] * dak[t]);
-                    above[t] = layer.advance(above[t], dak[t]);
-                    if (p + 1 < K) sdn[t] = S_p[t] - above[t];
-                }
-            }
-
-            // Vertical advection + momentum/thermodynamic grid tendencies.
-            // Carry scaled upper-face contributions across levels so each interior face p + 1/2
-            // is loaded and differenced once instead of twice while preserving exact
-            // floating-point evaluation order (scale * sdp, scale * sdb, lower + upper).
-            double upper_vadv_u[TILE] = {};
-            double upper_vadv_v[TILE] = {};
-            double upper_vadv_T[TILE] = {};
-            const bool as = grid_.uses_as();
-            const double kappa = grid_.kappa;
-            for (int p = 0; p < K; ++p) {
-                const int k = grid_.top_to_bot[p];
-                const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
-                // Normalized interface velocities must be multiplied by
-                // h[i]/ds[p] for each face, never by h[i] in isolation.
-                const auto& layer = grid_.mass_flux_tb[p];
-                const double lower_scale = layer.lower_scale;
-                const double r_gas = grid_.pressure_r(k);
-                const double T0_k = bs_->T0[k];
-
-                const double* OPENLBM_RESTRICT ub = bs_u + base;
-                const double* OPENLBM_RESTRICT vb = bs_v + base;
-                const double* OPENLBM_RESTRICT etab = bs_abs_vor + base;
-                const double* OPENLBM_RESTRICT db = bs_div + base;
-                const double* OPENLBM_RESTRICT Tb = bs_T + base;
-                const double* OPENLBM_RESTRICT opb = bs_op + base;
-
-                double* OPENLBM_RESTRICT u_fu = u_p + base;
-                double* OPENLBM_RESTRICT v_fv = v_p + base;
-                double* OPENLBM_RESTRICT vor_ke = vor_p + base;
-                double* OPENLBM_RESTRICT div_tsr = div_p + base;
-                double* OPENLBM_RESTRICT T_fx = T_p + base;
-                const double* OPENLBM_RESTRICT ok =
-                    omega_p_buf + static_cast<std::size_t>(k) * TILE;
-
-                double vadv_u_buf[TILE], vadv_v_buf[TILE], vadv_T_buf[TILE];
-                const double* OPENLBM_RESTRICT vadv_u = upper_vadv_u;
-                const double* OPENLBM_RESTRICT vadv_v = upper_vadv_v;
-                const double* OPENLBM_RESTRICT vadv_T = upper_vadv_T;
-                if (p + 1 < K) {
-                    const int k_dn = grid_.top_to_bot[p + 1];
-                    const std::size_t bdn = static_cast<std::size_t>(k_dn) * level_stride + i0;
-                    const double* OPENLBM_RESTRICT ubd = bs_u + bdn;
-                    const double* OPENLBM_RESTRICT vbd = bs_v + bdn;
-                    const double* OPENLBM_RESTRICT Tbd = bs_T + bdn;
-                    const double* OPENLBM_RESTRICT upd = u_p + bdn;
-                    const double* OPENLBM_RESTRICT vpd = v_p + bdn;
-                    const double* OPENLBM_RESTRICT Tpd = T_p + bdn;
-                    const double* OPENLBM_RESTRICT sdb =
-                        bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
-                    const double* OPENLBM_RESTRICT sdp =
-                        sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
-                    const double next_upper_scale = grid_.mass_flux_tb[p + 1].upper_scale;
-                    if (as) {
-                        // AS upper/lower jumps differ at a shared face: apply upper_jump to
-                        // level p and carry lower_jump scaled for level p + 1.
-                        const auto temperature_face = grid_.temperature_face(p + 1);
-                        for (int t = 0; t < len; ++t) {
-                            const double sdp_t = sdp[t];
-                            const double sdb_t = sdb[t];
-                            const double dp_dn = lower_scale * sdp_t;
-                            const double db_dn = lower_scale * sdb_t;
-                            const double dp_up = next_upper_scale * sdp_t;
-                            const double db_up = next_upper_scale * sdb_t;
-
-                            const double du_b = ubd[t] - ub[t];
-                            const double du_p = upd[t] - u_fu[t];
-                            vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
-                            upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
-
-                            const double dv_b = vbd[t] - vb[t];
-                            const double dv_p = vpd[t] - v_fv[t];
-                            vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
-                            upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
-
-                            const double lo_T =
-                                dp_dn * temperature_face.upper_jump(Tb[t], Tbd[t]) +
-                                db_dn * temperature_face.upper_jump(T_fx[t], Tpd[t]);
-                            vadv_T_buf[t] = lo_T + upper_vadv_T[t];
-                            upper_vadv_T[t] = dp_up * temperature_face.lower_jump(Tb[t], Tbd[t]) +
-                                              db_up * temperature_face.lower_jump(T_fx[t], Tpd[t]);
-                        }
-                    } else {
-                        for (int t = 0; t < len; ++t) {
-                            const double sdp_t = sdp[t];
-                            const double sdb_t = sdb[t];
-                            const double dp_dn = lower_scale * sdp_t;
-                            const double db_dn = lower_scale * sdb_t;
-                            const double dp_up = next_upper_scale * sdp_t;
-                            const double db_up = next_upper_scale * sdb_t;
-
-                            const double du_b = ubd[t] - ub[t];
-                            const double du_p = upd[t] - u_fu[t];
-                            vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
-                            upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
-
-                            const double dv_b = vbd[t] - vb[t];
-                            const double dv_p = vpd[t] - v_fv[t];
-                            vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
-                            upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
-
-                            const double dT_b = Tbd[t] - Tb[t];
-                            const double dT_p = Tpd[t] - T_fx[t];
-                            vadv_T_buf[t] = (dp_dn * dT_b + db_dn * dT_p) + upper_vadv_T[t];
-                            upper_vadv_T[t] = dp_up * dT_b + db_up * dT_p;
-                        }
-                    }
-                    vadv_u = vadv_u_buf;
-                    vadv_v = vadv_v_buf;
-                    vadv_T = vadv_T_buf;
-                }
-
-                double* OPENLBM_RESTRICT Tfy_k = T_flux_y + base;
-
-                for (int t = 0; t < len; ++t) {
-                    const double up_t = u_fu[t];
-                    const double vp_t = v_fv[t];
-                    const double zp_t = vor_ke[t];
-                    const double dp_t = div_tsr[t];
-                    const double Tp_t = T_fx[t];
-                    const double tab = Tb[t] - T0_k;
-                    u_fu[t] = etab[t] * vp_t + zp_t * vb[t] - 0.5 * vadv_u[t] -
-                              r_gas * (Tp_t * dpx_b[t] + tab * dpx_p[t]);
-                    v_fv[t] = -etab[t] * up_t - zp_t * ub[t] - 0.5 * vadv_v[t] -
-                              r_gas * (Tp_t * dpy_b[t] + tab * dpy_p[t]);
-                    vor_ke[t] = ub[t] * up_t + vb[t] * vp_t;
-                    T_fx[t] = ub[t] * Tp_t + up_t * tab;
-                    Tfy_k[t] = vb[t] * Tp_t + vp_t * tab;
-                    const double vertical_T = as ? vadv_T[t] : 0.5 * vadv_T[t];
-                    div_tsr[t] = Tp_t * db[t] + tab * dp_t - vertical_T +
-                                 kappa * (Tb[t] * ok[t] + Tp_t * opb[t]);
-                }
-            }
+            detail::dispatch_apply_phase2_tile(p2_ctx, i0, len, A_p_buf, DA_p_buf, sigdot_p_tb_buf,
+                                               omega_p_buf);
         } // implicit barrier before Phase 3
 
         // Phase 3: Forward spherical harmonic transforms (grid -> spectral)
@@ -1580,49 +1238,32 @@ void LinearOperator::apply(const double* x, double* y) const {
 
         // Phase 4: Spectral geopotential, KE Laplacian, and linear damping.
         // Tiled over spectral modes so every K x K level sum runs as unit-stride axpys.
+        const detail::ApplyPhase4TileContext p4_ctx{
+            grid_,
+            bs_->T0.data(),
+            cfg_.rayleigh_vor.data(),
+            cfg_.rayleigh_div.data(),
+            cfg_.newtonian_T.data(),
+            cfg_.pi_damping,
+            hdiff_rate_.data(),
+            hdiff_rate_mom_.data(),
+            x_vor,
+            x_div,
+            x_T,
+            x_pi,
+            ke_spec,
+            y_vor,
+            y_div,
+            y_T,
+            y_pi,
+        };
         const std::ptrdiff_t nspec_tiles =
             static_cast<std::ptrdiff_t>((nmodes_sz + kSpecTile - 1) / kSpecTile);
 #pragma omp for schedule(static)
         for (std::ptrdiff_t tile = 0; tile < nspec_tiles; ++tile) {
             const std::size_t i0 = static_cast<std::size_t>(tile) * kSpecTile;
             const std::size_t len = std::min(kSpecTile, nmodes_sz - i0);
-            double lam[kSpecTile], hd[kSpecTile], hd_mom[kSpecTile];
-            expand_by_wavenumber(grid_.T, i0, len, grid_.lap.data(), lam);
-            expand_by_wavenumber(grid_.T, i0, len, hdiff_rate_.data(), hd);
-            expand_by_wavenumber(grid_.T, i0, len, hdiff_rate_mom_.data(), hd_mom);
-            const double* OPENLBM_RESTRICT xpi = x_pi + i0;
-
-            if (cfg_.pi_damping > 0.0) {
-                double* OPENLBM_RESTRICT ypi = y_pi + i0;
-                for (std::size_t t = 0; t < len; ++t)
-                    ypi[t] -= cfg_.pi_damping * xpi[t];
-            }
-
-            // Hydrostatic integration from the surface: each full layer below contributes the
-            // same log-pressure interval to every row above it.
-            double phi_below[kSpecTile] = {};
-            for (int p = K - 1; p >= 0; --p) {
-                const int k = grid_.top_to_bot[p];
-                const std::size_t off = static_cast<std::size_t>(k) * nmodes_sz + i0;
-                const HydrostaticLevel hydro = make_hydrostatic_level(grid_, p, k, bs_->T0[k]);
-                const double rv = cfg_.rayleigh_vor[k];
-                const double rd = cfg_.rayleigh_div[k];
-                const double rt = cfg_.newtonian_T[k];
-                const double* OPENLBM_RESTRICT ke = ke_spec + off;
-                const double* OPENLBM_RESTRICT xv = x_vor + off;
-                const double* OPENLBM_RESTRICT xd = x_div + off;
-                const double* OPENLBM_RESTRICT xt = x_T + off;
-                double* OPENLBM_RESTRICT yv = y_vor + off;
-                double* OPENLBM_RESTRICT yd = y_div + off;
-                double* OPENLBM_RESTRICT yt = y_T + off;
-                for (std::size_t t = 0; t < len; ++t) {
-                    const double phi = hydro.advance_phi(phi_below[t], xt[t]);
-                    yv[t] -= (rv + hd_mom[t]) * xv[t];
-                    yd[t] -=
-                        lam[t] * (ke[t] + phi + hydro.c_pi * xpi[t]) + (rd + hd_mom[t]) * xd[t];
-                    yt[t] -= (rt + hd[t]) * xt[t];
-                }
-            }
+            detail::dispatch_apply_phase4_tile(p4_ctx, i0, len);
         }
     }
 
@@ -1671,129 +1312,31 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     ImexWorkspaceLease ws_lease(*this, nthreads);
     ImexWorkspace& imex_ws = ws_lease.ws;
 
-    const std::size_t tile = static_cast<std::size_t>(kImexBatchTile);
-    const std::size_t k_tile = K_sz * tile;
-    const double* OPENLBM_RESTRICT C = C_gw_.data();
-    const double* OPENLBM_RESTRICT dsigma = grid_.dsigma.data();
-    const double* OPENLBM_RESTRICT T0 = bs_->T0.data();
-    const int* OPENLBM_RESTRICT m_real_offset = grid_.m_real_offset.data();
-    const double d_pi = -cfg_.pi_damping;
-
-#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
-    {
-        const std::size_t tid = static_cast<std::size_t>(omp_tid());
-        double* OPENLBM_RESTRICT D_buf = imex_ws.buf_d.data() + tid * k_tile;
-        double* OPENLBM_RESTRICT T_buf = imex_ws.buf_t.data() + tid * k_tile;
-        double* OPENLBM_RESTRICT out_buf = imex_ws.buf_aux.data() + tid * k_tile;
-        double* OPENLBM_RESTRICT pi_buf = imex_ws.buf_pi.data() + tid * tile;
-        int* OPENLBM_RESTRICT idx_buf = imex_ws.mode_idx.data() + tid * tile;
-
-#pragma omp for schedule(dynamic, 1)
-        for (int n = T; n >= 1; --n) {
-            const double neg_lam = -grid_.lap[n]; // +n*(n+1)/a^2 > 0
-            const double hd_mom = hdiff_rate_mom_[n];
-            const double hd_T = hdiff_rate_[n];
-            const int total_comp = 2 * n + 1;
-
-            for (int pos = 0; pos < total_comp; pos += kImexBatchTile) {
-                const int B = std::min(kImexBatchTile, total_comp - pos);
-                const std::size_t B_sz = static_cast<std::size_t>(B);
-
-                // Gather mode indices for this tile and pi
-                for (int b = 0; b < B; ++b) {
-                    const int p = pos + b;
-                    const int idx = (p == 0) ? n
-                                             : (m_real_offset[(p + 1) >> 1] +
-                                                2 * (n - ((p + 1) >> 1)) + ((p - 1) & 1));
-                    idx_buf[b] = idx;
-                    pi_buf[b] = x_pi[idx];
-                }
-
-                // Scale vorticity directly and gather D and T into [K][B] scratch
-                for (int k = 0; k < K; ++k) {
-                    const std::size_t k_off = static_cast<std::size_t>(k) * nmodes_sz;
-                    const double d_vor = -(cfg_.rayleigh_vor[k] + hd_mom);
-                    const double* xv_k = x_vor + k_off;
-                    double* yv_k = y_vor + k_off;
-                    const double* xd_k = x_div + k_off;
-                    const double* xt_k = x_T + k_off;
-                    double* OPENLBM_RESTRICT D_k = D_buf + static_cast<std::size_t>(k) * B_sz;
-                    double* OPENLBM_RESTRICT T_k = T_buf + static_cast<std::size_t>(k) * B_sz;
-                    for (int b = 0; b < B; ++b) {
-                        const int idx = idx_buf[b];
-                        yv_k[idx] = d_vor * xv_k[idx];
-                        D_k[b] = xd_k[idx];
-                        T_k[b] = xt_k[idx];
-                    }
-                }
-
-                // y_div[k, b] = d_D[k]*D[k, b] + neg_lam*(sum_l G[k, l]*T[l, b] +
-                // r_gas*T0[k]*pi[b])
-                for (int k = 0; k < K; ++k) {
-                    const std::size_t ku = static_cast<std::size_t>(k);
-                    const double d_D = -(cfg_.rayleigh_div[k] + hd_mom);
-                    const double* OPENLBM_RESTRICT D_k = D_buf + ku * B_sz;
-                    double* OPENLBM_RESTRICT out_k = out_buf + ku * B_sz;
-                    for (int b = 0; b < B; ++b) {
-                        out_k[b] = d_D * D_k[b];
-                    }
-                }
-                add_hydrostatic_tile<kImexBatchTile>(grid_, B, neg_lam, T0, pi_buf, T_buf, out_buf);
-                for (int k = 0; k < K; ++k) {
-                    const std::size_t ku = static_cast<std::size_t>(k);
-                    const double* out_k = out_buf + ku * B_sz;
-                    double* yd_k = y_div + ku * nmodes_sz;
-                    for (int b = 0; b < B; ++b) {
-                        yd_k[idx_buf[b]] = out_k[b];
-                    }
-                }
-
-                // y_T[k, b] = d_T[k]*T[k, b] + sum_l C_gw[k, l]*D[l, b]
-                for (int k = 0; k < K; ++k) {
-                    const std::size_t ku = static_cast<std::size_t>(k);
-                    const double d_T = -(cfg_.newtonian_T[k] + hd_T);
-                    const double* OPENLBM_RESTRICT T_k = T_buf + ku * B_sz;
-                    double* OPENLBM_RESTRICT out_k = out_buf + ku * B_sz;
-                    for (int b = 0; b < B; ++b) {
-                        out_k[b] = d_T * T_k[b];
-                    }
-                    const double* OPENLBM_RESTRICT C_row = C + ku * K_sz;
-                    for (int l = 0; l < K; ++l) {
-                        const double coef = C_row[l];
-                        const double* OPENLBM_RESTRICT D_l =
-                            D_buf + static_cast<std::size_t>(l) * B_sz;
-                        for (int b = 0; b < B; ++b) {
-                            out_k[b] += coef * D_l[b];
-                        }
-                    }
-                    double* yt_k = y_T + ku * nmodes_sz;
-                    for (int b = 0; b < B; ++b) {
-                        yt_k[idx_buf[b]] = out_k[b];
-                    }
-                }
-
-                // y_pi[b] = d_pi*pi[b] - sum_l dsigma[l]*D[l, b]
-                for (int b = 0; b < B; ++b) {
-                    pi_buf[b] *= d_pi;
-                }
-                for (int l = 0; l < K; ++l) {
-                    const double neg_ds = -dsigma[l];
-                    const double* OPENLBM_RESTRICT D_l = D_buf + static_cast<std::size_t>(l) * B_sz;
-                    for (int b = 0; b < B; ++b) {
-                        pi_buf[b] += neg_ds * D_l[b];
-                    }
-                }
-                for (int b = 0; b < B; ++b) {
-                    y_pi[idx_buf[b]] = pi_buf[b];
-                }
-            }
-        }
-    }
+    const detail::ApplyLinearGwKernelContext gw_ctx{
+        grid_,
+        cfg_.rayleigh_vor.data(),
+        cfg_.rayleigh_div.data(),
+        cfg_.newtonian_T.data(),
+        cfg_.pi_damping,
+        hdiff_rate_.data(),
+        hdiff_rate_mom_.data(),
+        C_gw_.data(),
+        bs_->T0.data(),
+        nthreads,
+        kImexBatchTile,
+        imex_ws.buf_d.data(),
+        imex_ws.buf_t.data(),
+        imex_ws.buf_aux.data(),
+        imex_ws.buf_pi.data(),
+        imex_ws.mode_idx.data(),
+    };
+    detail::dispatch_apply_linear_gw(gw_ctx, x, y);
 }
 
 void LinearOperator::build_coriolis_preconditioner_for(
-    const BasicState& bs, const PaddedBasicStateCache* bs_cache, const std::vector<double>& C_gw,
-    std::size_t precond_max_bytes, std::shared_ptr<detail::ZonalPreconditioner>& out_zonal_precond,
+    const BasicState& bs, const PaddedBasicStateCache& bs_cache, const std::vector<double>& C_gw,
+    std::size_t precond_max_bytes, int schur_cutoff,
+    std::shared_ptr<detail::ZonalPreconditioner>& out_zonal_precond,
     std::shared_ptr<const BtdTable>& out_btd,
     std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const {
     const int T = grid_.T;
@@ -1806,8 +1349,7 @@ void LinearOperator::build_coriolis_preconditioner_for(
     if (!bs.is_rest && T >= 1) {
         const std::size_t budget =
             (precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : precond_max_bytes;
-        cutoff = detail::ZonalPreconditioner::cutoff_for_budget(grid_, resolve_schur_cutoff(T, T),
-                                                                budget);
+        cutoff = detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff, budget);
     }
 
     // Stage long-lived PrecondWorkspace before ZonalPreconditioner so transient BuildScratch sits
@@ -1822,15 +1364,9 @@ void LinearOperator::build_coriolis_preconditioner_for(
     out_ws_pool.push_back(std::move(initial_ws));
 
     if (need_zonal) {
-        const std::size_t n2d =
-            static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-        const detail::ZonalPreconditioner::BasicStateView bs_view =
-            bs_cache ? detail::ZonalPreconditioner::BasicStateView{bs_cache->bs_u.data(),
-                                                                   bs_cache->bs_abs_vor.data(),
-                                                                   bs_cache->bs_T.data(),
-                                                                   bs_cache->level_stride, bs.T0}
-                     : detail::ZonalPreconditioner::BasicStateView{bs.u.data(), bs.abs_vor.data(),
-                                                                   bs.T.data(), n2d, bs.T0};
+        const detail::ZonalPreconditioner::BasicStateView bs_view{
+            bs_cache.bs_u.data(), bs_cache.bs_abs_vor.data(), bs_cache.bs_T.data(),
+            bs_cache.level_stride, bs.T0};
         out_zonal_precond = std::make_shared<detail::ZonalPreconditioner>(
             grid_, spec_, cfg_, bs_view,
             detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw, cor_minus_,
@@ -2030,14 +1566,39 @@ LinearOperator::build_btd_table_for(const BasicState& bs, const std::vector<doub
     return table;
 }
 
-std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table() const {
+std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table(
+    std::shared_ptr<const detail::ZonalPreconditioner>* out_zonal) const {
     std::lock_guard<std::mutex> lock(btd_mutex_);
     if (btd_table_) {
+        if (out_zonal) {
+            *out_zonal = zonal_precond_;
+        }
         return btd_table_;
     }
-    auto next = build_btd_table_for(*bs_, C_gw_, zonal_precond_.get());
-    btd_table_ = next;
-    return next;
+    std::shared_ptr<detail::ZonalPreconditioner> next_zonal;
+    if (!bs_->is_rest && grid_.T >= 1) {
+        const std::size_t budget = (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes
+                                                                 : cfg_.precond_max_bytes;
+        const int cutoff =
+            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, budget);
+        if (cutoff >= 0) {
+            next_zonal = std::make_shared<detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_,
+                detail::ZonalPreconditioner::BasicStateView{
+                    bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
+                    bs_cache_.level_stride, bs_->T0},
+                detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw_,
+                                                       cor_minus_, cor_plus_, cor_beta_},
+                cutoff);
+        }
+    }
+    auto next_btd = build_btd_table_for(*bs_, C_gw_, next_zonal.get());
+    zonal_precond_ = std::move(next_zonal);
+    btd_table_ = std::move(next_btd);
+    if (out_zonal) {
+        *out_zonal = zonal_precond_;
+    }
+    return btd_table_;
 }
 
 std::unique_ptr<LinearOperator::PrecondWorkspace>
@@ -2067,10 +1628,6 @@ void LinearOperator::release_precond_workspace(
     }
 }
 
-void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const {
-    prepare_precond_workspace_for(ws, nthreads, zonal_precond_.get());
-}
-
 void LinearOperator::prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
                                                    const detail::ZonalPreconditioner* zonal) const {
     const bool need_zonal = zonal != nullptr;
@@ -2081,10 +1638,11 @@ void LinearOperator::prepare_precond_workspace_for(PrecondWorkspace& ws, int nth
 void LinearOperator::prepare_precond_workspace_with_zonal(PrecondWorkspace& ws, int nthreads,
                                                           bool need_zonal,
                                                           std::size_t zonal_scratch_floats) const {
+    const std::size_t need_zonal_size = need_zonal ? zonal_scratch_floats : 0;
     const std::size_t req_threads = static_cast<std::size_t>(std::max(1, nthreads));
 
     if (ws.allocated && ws.threads.size() >= req_threads && ws.with_zonal == need_zonal &&
-        (!need_zonal || ws.threads[0].zonal.size() >= zonal_scratch_floats)) {
+        (!need_zonal || ws.zonal_scratch_size >= need_zonal_size)) {
         return;
     }
 
@@ -2100,11 +1658,12 @@ void LinearOperator::prepare_precond_workspace_with_zonal(PrecondWorkspace& ws, 
         tws.rhs.assign(B_sz, cdouble(0.0, 0.0));
         tws.n_list.reserve(max_len);
 
-        if (need_zonal) tws.zonal.assign(zonal_scratch_floats, 0.0f);
+        if (need_zonal) tws.zonal.assign(need_zonal_size, 0.0f);
     }
 
     next.allocated = true;
     next.with_zonal = need_zonal;
+    next.zonal_scratch_size = need_zonal_size;
     ws = std::move(next);
 }
 
@@ -2138,7 +1697,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     if (!bs_) {
         throw std::runtime_error("LinearOperator::apply_preconditioner: basic state not set");
     }
-    const std::shared_ptr<const BtdTable> btd = ensure_btd_table();
+    std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond;
+    const std::shared_ptr<const BtdTable> btd = ensure_btd_table(&zonal_precond);
 
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
@@ -2201,7 +1761,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
 
     const int team = omp_num_slots(cfg_.num_threads);
     PrecondWorkspaceLease ws_lease(this, acquire_precond_workspace());
-    prepare_precond_workspace(*ws_lease.ws, team);
+    prepare_precond_workspace_for(*ws_lease.ws, team, zonal_precond.get());
     auto& active_threads = ws_lease.ws->threads;
 
     const auto& btd_idx = btd->idx;
@@ -2337,7 +1897,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         }
     };
 
-    if (zonal_precond_) {
+    if (zonal_precond) {
 #pragma omp parallel num_threads(team) if (team > 1)
         {
             auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
@@ -2353,7 +1913,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 const detail::ScopedFlushDenormals flush_denormals;
 #pragma omp for schedule(dynamic, 1)
                 for (int m = 1; m <= T; ++m) {
-                    zonal_precond_->apply(m, r, z, scratch);
+                    zonal_precond->apply(m, r, z, scratch);
                 }
             }
         }
@@ -2616,17 +2176,21 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
     };
     std::size_t bytes = sizeof(*this) + vbytes(hdiff_rate_) + vbytes(hdiff_rate_mom_) +
                         vbytes(C_gw_) + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_) +
-                        (zonal_precond_ ? zonal_precond_->memory_bytes() : 0) +
                         bs_cache_.memory_bytes();
     try {
         std::shared_ptr<const BtdTable> btd;
+        std::shared_ptr<const detail::ZonalPreconditioner> zonal;
         {
             std::lock_guard<std::mutex> lock(btd_mutex_);
             btd = btd_table_;
+            zonal = zonal_precond_;
         }
         if (btd) {
             bytes += sizeof(BtdTable) + vbytes(btd->idx) + vbytes(btd->lu) + vbytes(btd->piv) +
                      vbytes(btd->sub) + vbytes(btd->sup);
+        }
+        if (zonal) {
+            bytes += zonal->memory_bytes();
         }
     } catch (...) {
         // noexcept guarantee: ignore lock errors if any
