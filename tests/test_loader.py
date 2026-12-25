@@ -583,6 +583,22 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         f_spec[2 * model.nlev * model.nmodes + 2] = 1e-5
         with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
             model.solve_steady_spec(f_spec, tol=1e-10, max_iter=100, solver=SolverType.GMRES)
+        # Capability check must precede eager float(tol) coercion on older libraries
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_spec_with_norm"):
+            model.solve_steady_spec(
+                f_spec,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+            )
+        with pytest.raises(ValueError):
+            model.solve_steady_spec(
+                f_spec,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+                residual_norm="unscaled",
+            )
         with pytest.raises(NotImplementedError, match="openlbm_compute_residual_diagnostics"):
             model.compute_residual_diagnostics(f_spec, np.zeros_like(f_spec))
 
@@ -622,6 +638,22 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
         with pytest.raises(NotImplementedError, match="openlbm_solve_steady_grid_with_norm"):
             model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES)
+        # Capability check must precede eager float(tol) coercion on older libraries
+        with pytest.raises(NotImplementedError, match="openlbm_solve_steady_grid_with_norm"):
+            model.solve_steady(
+                forcing_T=f_T,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+            )
+        with pytest.raises(ValueError):
+            model.solve_steady(
+                forcing_T=f_T,
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=100,
+                solver=SolverType.GMRES,
+                residual_norm="unscaled",
+            )
 
         res_grid = model.solve_steady(
             forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.GMRES, residual_norm="unscaled"
@@ -738,6 +770,33 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
             assert info_fb.per_variable_residuals is not None
             expected_pinned = "openlbm_solve_steady_spec_ex" not in hidden_steady
             assert (info_fb.pinned_converged is not None) is expected_pinned
+
+    # 8. Optional solver capability guard (PR #137 compatibility): when core exposes
+    # supports_solver_type returning False, reject before norm/int/tol/array validation.
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: fake_legacy_core)
+    monkeypatch.setattr(
+        fake_legacy_core,
+        "supports_solver_type",
+        lambda solver_type: int(solver_type) != int(SolverType.BICGSTAB),
+        raising=False,
+    )
+    with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
+        with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+            model.solve_steady_spec(
+                np.zeros(1, dtype=np.float64),
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=-1,
+                solver="bicgstab",
+                residual_norm="invalid_norm",
+            )
+        with pytest.raises(NotImplementedError, match="openlbm_supports_solver_type"):
+            model.solve_steady(
+                forcing_T=np.zeros((1, 1, 1), dtype=np.float64),
+                tol="not-a-number",  # type: ignore[arg-type]
+                max_iter=-1,
+                solver="bicgstab",
+                residual_norm="invalid_norm",
+            )
 
 
 def test_drylbm_compatibility_with_pr33_library_without_with_norm_symbols(

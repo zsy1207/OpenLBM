@@ -1567,14 +1567,24 @@ class DryLBM:
             "abs_scaled_pi": float(d.abs_scaled_pi),
         }
 
-    @staticmethod
     def _parse_steady_args(
+        self,
         solver: SolverType | str,
         residual_norm: ResidualNorm | str,
         max_iter: int,
         restart: int,
     ) -> tuple[SolverType, ResidualNorm, int, int]:
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        supports_solver = getattr(self._core, "supports_solver_type", None)
+        if supports_solver is not None and not supports_solver(solver_enum):
+            raise NotImplementedError(
+                f"Solver {solver_enum.name.lower()!r} is not supported by the loaded native "
+                f"OpenLBM library ({self._core.path}); requires C symbol "
+                f"'openlbm_supports_solver_type' reporting support for "
+                f"OPENLBM_SOLVER_{solver_enum.name}. Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass solver='gmres' or solver='bicgstab'."
+            )
         norm_enum = _parse_residual_norm(residual_norm)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
@@ -1598,11 +1608,21 @@ class DryLBM:
         has_ex: bool,
         legacy_symbol: str,
         norm_enum: ResidualNorm,
-        prefix_args: tuple[Any, ...],
+        build_prefix_args: Callable[[], tuple[Any, ...]],
         suffix_args: tuple[Any, ...] = (),
         with_norm_takes_diag: bool = False,
         post_diag: Callable[[], OpenLBMResidualDiagnostics | None] | None = None,
     ) -> SolveInfo:
+        if not has_with_norm and norm_enum != ResidualNorm.UNSCALED:
+            raise NotImplementedError(
+                f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
+                f"'{with_norm_symbol}', which is not exported by the loaded "
+                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass residual_norm='unscaled'."
+            )
+
+        prefix_args = build_prefix_args()
         c_diag: OpenLBMResidualDiagnostics | None = None
         if has_with_norm:
             c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
@@ -1618,14 +1638,6 @@ class DryLBM:
             )
             effective_norm = norm_enum
             c_info: OpenLBMSolveInfoEx | OpenLBMSolveInfo = c_info_ex
-        elif norm_enum != ResidualNorm.UNSCALED:
-            raise NotImplementedError(
-                f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
-                f"'{with_norm_symbol}', which is not exported by the loaded "
-                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
-                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
-                f"or pass residual_norm='unscaled'."
-            )
         elif has_ex:
             c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
             self._check(
@@ -1712,7 +1724,7 @@ class DryLBM:
             has_ex=self._core.has_solve_steady_spec_ex,
             legacy_symbol="openlbm_solve_steady_spec",
             norm_enum=norm_enum,
-            prefix_args=(
+            build_prefix_args=lambda: (
                 h,
                 fp,
                 x.ctypes.data_as(_DOUBLE_P),
@@ -1777,7 +1789,7 @@ class DryLBM:
             has_ex=self._core.has_solve_steady_grid_ex,
             legacy_symbol="openlbm_solve_steady_grid",
             norm_enum=norm_enum,
-            prefix_args=(
+            build_prefix_args=lambda: (
                 h,
                 fvp,
                 fdp,
