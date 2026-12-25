@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +15,7 @@ import types
 import warnings
 from pathlib import Path, PureWindowsPath
 
+import conftest
 import numpy as np
 import pytest
 import xarray as xr
@@ -26,11 +27,6 @@ BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
 EXAMPLES_DIR = REPO_ROOT / "examples"
 RESULTS_JSON = BENCHMARKS_DIR / "results.json"
 README_MD = REPO_ROOT / "README.md"
-
-
-def _openlbm_cli_cmd() -> list[str]:
-    cli = shutil.which("openlbm")
-    return [cli] if cli else [sys.executable, "-m", "openlbm.cli"]
 
 
 def test_benchmark_results_converged_and_meet_targets() -> None:
@@ -865,11 +861,12 @@ def _import_benchmark_modules():
 def test_openlbm_cli_cmd_fallback_and_windows_path_escaping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/openlbm")
-    assert _openlbm_cli_cmd() == ["/usr/local/bin/openlbm"]
+    installed_cli = Path("/usr/local/bin/openlbm")
+    monkeypatch.setattr(conftest, "find_installed_openlbm_cli", lambda: installed_cli)
+    assert resolve_openlbm_cli() == [str(installed_cli)]
 
-    monkeypatch.setattr(shutil, "which", lambda name: None)
-    assert _openlbm_cli_cmd() == [sys.executable, "-m", "openlbm.cli"]
+    monkeypatch.setattr(conftest, "find_installed_openlbm_cli", lambda: None)
+    assert resolve_openlbm_cli() == [sys.executable, "-m", "openlbm.cli"]
 
     win_dir = PureWindowsPath(r"C:\Users\Test User\temp")
     patched = "out = '/tmp/result.nc'".replace("/tmp/", f"{win_dir.as_posix()}/")
@@ -922,26 +919,75 @@ def test_get_peak_rss_mb_cross_platform(monkeypatch: pytest.MonkeyPatch) -> None
     # 5. Windows GetProcessMemoryInfo success
     monkeypatch.setattr(legacy_baseline.sys, "platform", "win32")
 
+    seen_counters_types: list[type] = []
+    windll_calls: list[tuple[str, bool]] = []
+
+    def _fake_get_current_process():
+        return 1234
+
     def _fake_get_process_memory_info(handle, counters_ptr, cb):
         counters = counters_ptr._obj
+        seen_counters_types.append(type(counters))
         assert handle == 1234
         assert cb == ctypes.sizeof(counters)
         counters.PeakWorkingSetSize = 64 * 1024 * 1024
         return 1
 
-    fake_windll = types.SimpleNamespace(
-        kernel32=types.SimpleNamespace(GetCurrentProcess=lambda: 1234),
-        psapi=types.SimpleNamespace(GetProcessMemoryInfo=_fake_get_process_memory_info),
-    )
-    monkeypatch.setattr(legacy_baseline.ctypes, "windll", fake_windll, raising=False)
+    def _fake_windll(name: str, *, use_last_error: bool = False):
+        windll_calls.append((name, use_last_error))
+        if name == "kernel32":
+            return types.SimpleNamespace(GetCurrentProcess=_fake_get_current_process)
+        if name == "psapi":
+            return types.SimpleNamespace(GetProcessMemoryInfo=_fake_get_process_memory_info)
+        raise AssertionError(f"Unexpected WinDLL request: {name}")
+
+    monkeypatch.setattr(legacy_baseline.ctypes, "WinDLL", _fake_windll, raising=False)
     assert legacy_baseline.get_peak_rss_mb() == pytest.approx(64.0)
+    assert windll_calls == [("kernel32", True), ("psapi", True)]
+    assert _fake_get_current_process.argtypes == []
+    assert _fake_get_current_process.restype is ctypes.wintypes.HANDLE
+    assert len(seen_counters_types) == 1
+    assert _fake_get_process_memory_info.argtypes == [
+        ctypes.wintypes.HANDLE,
+        ctypes.POINTER(seen_counters_types[0]),
+        ctypes.wintypes.DWORD,
+    ]
+    assert _fake_get_process_memory_info.restype is ctypes.wintypes.BOOL
 
     # 6. Windows GetProcessMemoryInfo returning 0 -> 0.0
-    fake_windll_fail = types.SimpleNamespace(
-        kernel32=types.SimpleNamespace(GetCurrentProcess=lambda: 1234),
-        psapi=types.SimpleNamespace(GetProcessMemoryInfo=lambda h, p, cb: 0),
-    )
-    monkeypatch.setattr(legacy_baseline.ctypes, "windll", fake_windll_fail, raising=False)
+    fail_windll_calls: list[tuple[str, bool]] = []
+    fail_counters_types: list[type] = []
+
+    def _fake_get_current_process_fail():
+        return 1234
+
+    def _fake_get_process_memory_info_fail(handle, counters_ptr, cb):
+        fail_counters_types.append(type(counters_ptr._obj))
+        return 0
+
+    def _fake_windll_fail(name: str, *, use_last_error: bool = False):
+        fail_windll_calls.append((name, use_last_error))
+        if name == "kernel32":
+            return types.SimpleNamespace(GetCurrentProcess=_fake_get_current_process_fail)
+        if name == "psapi":
+            return types.SimpleNamespace(GetProcessMemoryInfo=_fake_get_process_memory_info_fail)
+        raise AssertionError(f"Unexpected WinDLL request: {name}")
+
+    monkeypatch.setattr(legacy_baseline.ctypes, "WinDLL", _fake_windll_fail, raising=False)
+    assert legacy_baseline.get_peak_rss_mb() == 0.0
+    assert fail_windll_calls == [("kernel32", True), ("psapi", True)]
+    assert _fake_get_current_process_fail.argtypes == []
+    assert _fake_get_current_process_fail.restype is ctypes.wintypes.HANDLE
+    assert len(fail_counters_types) == 1
+    assert _fake_get_process_memory_info_fail.argtypes == [
+        ctypes.wintypes.HANDLE,
+        ctypes.POINTER(fail_counters_types[0]),
+        ctypes.wintypes.DWORD,
+    ]
+    assert _fake_get_process_memory_info_fail.restype is ctypes.wintypes.BOOL
+
+    # 7. Absent ctypes.WinDLL -> 0.0 without AttributeError
+    monkeypatch.delattr(legacy_baseline.ctypes, "WinDLL", raising=False)
     assert legacy_baseline.get_peak_rss_mb() == 0.0
 
 
@@ -975,33 +1021,68 @@ def test_collect_host_info_cross_platform(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(benchmark_openlbm.sys, "platform", "win32")
 
     # 3. Windows GlobalMemoryStatusEx success
+    seen_status_types: list[type] = []
+    windll_calls: list[tuple[str, bool]] = []
+
     def _fake_global_mem_status(status_ptr):
         status = status_ptr._obj
+        seen_status_types.append(type(status))
         assert status.dwLength == ctypes.sizeof(status)
         status.ullTotalPhys = 32 * (1024**3)
         return 1
 
-    fake_windll = types.SimpleNamespace(
-        kernel32=types.SimpleNamespace(GlobalMemoryStatusEx=_fake_global_mem_status),
-    )
-    monkeypatch.setattr(benchmark_openlbm.ctypes, "windll", fake_windll, raising=False)
+    def _fake_windll(name: str, *, use_last_error: bool = False):
+        windll_calls.append((name, use_last_error))
+        assert name == "kernel32"
+        return types.SimpleNamespace(GlobalMemoryStatusEx=_fake_global_mem_status)
+
+    monkeypatch.setattr(benchmark_openlbm.ctypes, "WinDLL", _fake_windll, raising=False)
     monkeypatch.delattr(benchmark_openlbm.os, "sysconf", raising=False)
     info_win = benchmark_openlbm.collect_host_info()
     assert info_win["cpu_model"] == "AMD64"
     assert info_win["mem_total_gib"] == pytest.approx(32.0)
+    assert windll_calls == [("kernel32", True)]
+    assert len(seen_status_types) == 1
+    assert _fake_global_mem_status.argtypes == [ctypes.POINTER(seen_status_types[0])]
+    assert _fake_global_mem_status.restype is ctypes.wintypes.BOOL
 
     # 4. Windows GlobalMemoryStatusEx returning 0 -> 0.0
-    fake_windll_fail = types.SimpleNamespace(
-        kernel32=types.SimpleNamespace(GlobalMemoryStatusEx=lambda p: 0),
-    )
-    monkeypatch.setattr(benchmark_openlbm.ctypes, "windll", fake_windll_fail, raising=False)
+    fail_windll_calls: list[tuple[str, bool]] = []
+    fail_status_types: list[type] = []
+
+    def _fake_global_mem_status_fail(status_ptr):
+        fail_status_types.append(type(status_ptr._obj))
+        return 0
+
+    def _fake_windll_fail(name: str, *, use_last_error: bool = False):
+        fail_windll_calls.append((name, use_last_error))
+        assert name == "kernel32"
+        return types.SimpleNamespace(GlobalMemoryStatusEx=_fake_global_mem_status_fail)
+
+    monkeypatch.setattr(benchmark_openlbm.ctypes, "WinDLL", _fake_windll_fail, raising=False)
     info_win_fail = benchmark_openlbm.collect_host_info()
     assert info_win_fail["mem_total_gib"] == 0.0
+    assert fail_windll_calls == [("kernel32", True)]
+    assert len(fail_status_types) == 1
+    assert _fake_global_mem_status_fail.argtypes == [ctypes.POINTER(fail_status_types[0])]
+    assert _fake_global_mem_status_fail.restype is ctypes.wintypes.BOOL
 
-    # 5. All queries failing on Linux -> 0.0
+    # 5. Absent ctypes.WinDLL -> 0.0 without AttributeError
+    monkeypatch.delattr(benchmark_openlbm.ctypes, "WinDLL", raising=False)
+    info_win_no_windll = benchmark_openlbm.collect_host_info()
+    assert info_win_no_windll["mem_total_gib"] == 0.0
+
+    # 6. All queries failing on Linux -> 0.0
     monkeypatch.setattr(benchmark_openlbm.sys, "platform", "linux")
     monkeypatch.setattr(
         "builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("no meminfo"))
     )
     info_fail = benchmark_openlbm.collect_host_info()
     assert info_fail["mem_total_gib"] == 0.0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only live Win32 memory helper check")
+def test_windows_memory_helpers_live() -> None:
+    legacy_baseline, benchmark_openlbm = _import_benchmark_modules()
+    assert legacy_baseline.get_peak_rss_mb() > 0.0
+    assert benchmark_openlbm._get_windows_total_memory_gib() > 0.0

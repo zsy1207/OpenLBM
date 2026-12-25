@@ -354,6 +354,7 @@ class OpenLBMLib:
         self.has_config_v2: bool = False
         self.has_vertical_grid: bool = False
         self.has_hdiff_momentum_mode: bool = False
+        self.has_get_num_threads: bool = False
         self.has_solve_steady_spec_ex: bool = False
         self.has_solve_steady_grid_ex: bool = False
         self.has_solve_steady_spec_with_norm: bool = False
@@ -517,6 +518,8 @@ class OpenLBMLib:
         self.has_hdiff_momentum_mode = self._bind_optional(
             "openlbm_get_hdiff_momentum_mode", [c_vp], c_i
         )
+
+        self.has_get_num_threads = self._bind_optional("openlbm_get_num_threads", [c_vp], c_i)
 
         lib.openlbm_get_damping_profiles.argtypes = [c_vp, c_dp, c_dp, c_dp]
         lib.openlbm_get_damping_profiles.restype = c_i

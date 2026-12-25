@@ -7,9 +7,10 @@ import math
 import operator
 import warnings
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from enum import IntEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -33,14 +34,17 @@ from .core import (
     get_lib,
 )
 from .io import (
+    _DAMPING_PROFILE_NAME_SET,
     _OTHER_DIMENSION,
     BASIC_STATE_ALIASES,
+    DAMPING_PROFILE_NAMES,
     DEFAULT_MAX_IO_BYTES,
     FORCING_ALIASES,
     METADATA_REQUIRED_FORCING_ALIASES,
     _collect_time_dims,
     _is_time_dim,
     _unmask_float64,
+    _validate_damping_profile_metadata,
     _validate_io_field_axes,
     is_grib_path,
     read_grib,
@@ -88,6 +92,58 @@ _LAT_MATCH_TOL_DEG = 1e-3
 # Maximum discrepancy allowed when matching input sigma levels to model.sigma
 # (capped by 0.25 * min_dsigma when nlev >= 2).
 _SIGMA_MATCH_TOL = 1e-4
+
+_DEFAULT_HDIFF_ORDER = 2
+_DEFAULT_HDIFF_EFOLD_SEC = 86400.0
+_DEFAULT_PI_DAMPING = 0.0
+_VALID_DAMPING_PRESETS = ("default", "experimental_weak_ft")
+
+
+def _default_damping_profiles(sigma: np.ndarray) -> dict[str, np.ndarray]:
+    """Compute default OpenLBM 1D damping profiles [s^-1] matching C++ defaults."""
+    day = 86400.0
+    s = np.asarray(sigma, dtype=np.float64)
+    pbl = np.where(s > 0.70, ((s - 0.70) / 0.30) ** 2, 0.0)
+    top = np.where(s < 0.06, ((0.06 - s) / 0.06) ** 2, 0.0)
+    rate_mom = (1.0 / (20.0 * day)) + pbl * (1.0 / day) + top * (1.0 / (2.0 * day))
+    rate_T = (1.0 / (15.0 * day)) + pbl * (1.0 / day) + top * (1.0 / (2.0 * day))
+    return {"rayleigh_vor": rate_mom, "rayleigh_div": rate_mom.copy(), "newtonian_T": rate_T}
+
+
+def _parse_damping_preset(value: Any) -> str:
+    if isinstance(value, (bytes, np.bytes_)):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"Unknown damping_preset {value!r}; expected 'default' or 'experimental_weak_ft'"
+            ) from exc
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Unknown damping_preset {value!r}; expected 'default' or 'experimental_weak_ft'"
+        )
+    preset = value.strip().lower()
+    if preset not in _VALID_DAMPING_PRESETS:
+        raise ValueError(
+            f"Unknown damping_preset {value!r}; expected 'default' or 'experimental_weak_ft'"
+        )
+    return preset
+
+
+def _parse_persisted_float(value: Any, name: str, *, allow_negative: bool) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite number, not bool")
+    if isinstance(value, (str, bytes, np.bytes_)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not allow_negative and val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return val
 
 
 def _validate_vertical_coord_type(
@@ -437,25 +493,39 @@ def _as_c_double(
     return a, a.ctypes.data_as(_DOUBLE_P)
 
 
-def _parse_residual_norm(residual_norm: ResidualNorm | str) -> ResidualNorm:
-    if isinstance(residual_norm, ResidualNorm):
-        return residual_norm
-    if isinstance(residual_norm, str):
-        key = residual_norm.strip().upper()
+_EnumT = TypeVar("_EnumT", bound=IntEnum)
+
+
+def _parse_enum(value: Any, enum_cls: type[_EnumT], name: str) -> _EnumT:
+    if isinstance(value, enum_cls):
+        return value
+    valid = ", ".join(m.name.lower() for m in enum_cls)
+    if isinstance(value, str):
+        key = value.strip().upper()
         try:
-            return ResidualNorm[key]
+            return enum_cls[key]
         except KeyError as exc:
-            valid = ", ".join(m.name.lower() for m in ResidualNorm)
-            raise ValueError(
-                f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
-            ) from exc
-    try:
-        return ResidualNorm(residual_norm)
-    except ValueError as exc:
-        valid = ", ".join(m.name.lower() for m in ResidualNorm)
-        raise ValueError(
-            f"Unknown residual_norm {residual_norm!r}; expected one of: {valid}"
-        ) from exc
+            raise ValueError(f"Unknown {name} {value!r}; expected one of: {valid}") from exc
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"Invalid {name} {value!r}; expected one of: {valid}")
+    if isinstance(value, (int, np.integer)):
+        try:
+            return enum_cls(int(value))
+        except ValueError as exc:
+            raise ValueError(f"Unknown {name} {value!r}; expected one of: {valid}") from exc
+    raise ValueError(f"Invalid {name} {value!r}; expected one of: {valid}")
+
+
+def _parse_residual_norm(residual_norm: ResidualNorm | int | str) -> ResidualNorm:
+    return _parse_enum(residual_norm, ResidualNorm, "residual_norm")
+
+
+def _parse_solver_type(solver: SolverType | int | str) -> SolverType:
+    return _parse_enum(solver, SolverType, "solver")
+
+
+def _parse_time_scheme(scheme: TimeScheme | int | str) -> TimeScheme:
+    return _parse_enum(scheme, TimeScheme, "scheme")
 
 
 @dataclass
@@ -510,6 +580,14 @@ class SolveInfo:
     residual_norm: str | None = None
     scaled_rel_residual: float | None = None
     scaled_abs_residual: float | None = None
+
+    def __repr__(self) -> str:
+        parts = [
+            f"{f.name}={val!r}"
+            for f in fields(self)
+            if f.repr and (val := getattr(self, f.name)) is not None
+        ]
+        return f"{type(self).__name__}({', '.join(parts)})"
 
     @property
     def per_variable_residuals(self) -> dict[str, float] | None:
@@ -659,22 +737,7 @@ def _compute_legacy_midpoint_vertical_grid(
 
 def _parse_vertical_scheme(value: VerticalScheme | int | str) -> VerticalScheme:
     """Parse a VerticalScheme enum, integer code, or case-insensitive name."""
-    if isinstance(value, VerticalScheme):
-        return value
-    if isinstance(value, str):
-        key = value.strip().upper()
-        try:
-            return VerticalScheme[key]
-        except KeyError as exc:
-            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
-    if isinstance(value, bool):
-        raise ValueError(f"Invalid vertical_scheme: {value!r}")
-    if isinstance(value, (int, np.integer)):
-        try:
-            return VerticalScheme(int(value))
-        except ValueError as exc:
-            raise ValueError(f"Invalid vertical_scheme: {value!r}") from exc
-    raise ValueError(f"Invalid vertical_scheme: {value!r}")
+    return _parse_enum(value, VerticalScheme, "vertical_scheme")
 
 
 def _parse_hdiff_momentum_mode(
@@ -791,7 +854,8 @@ class DryLBM:
     pi_damping : float, optional
         Extra ``ln(ps)`` damping [s^-1] for all ``n >= 0``.
     num_threads : int, default 0
-        OpenMP thread count (0 = all available cores).
+        OpenMP thread count scoped to this handle (0 = use the calling thread's
+        current OpenMP limit, clamped to ``[1, omp_thread_cap()]``).
     precond_max_bytes : int, optional
         Memory budget in bytes (integer in ``[1, SIZE_MAX]``; ``None`` uses
         the native 1 GiB default) for the persistent single-precision tables
@@ -866,6 +930,7 @@ class DryLBM:
         self._core: OpenLBMLib = get_lib(lib_path)
         self._lib = self._core.lib
         self._handle: int | None = None
+        self._native_keeps_global_mean_cache: tuple[tuple[object, object], bool] | None = None
 
         vscheme_enum = _parse_vertical_scheme(vertical_scheme)
 
@@ -950,6 +1015,7 @@ class DryLBM:
                 cfg.sigma_half = p
             cfg.vertical_scheme = int(vscheme_enum)
 
+        preset_profiles: dict[str, np.ndarray] | None = None
         if preset == "experimental_weak_ft":
             preset_fn = self._core.get_experimental_weak_ft_damping_profiles_fn()
             if preset_fn is None:
@@ -979,6 +1045,11 @@ class DryLBM:
             cfg.rayleigh_div = p_r_div.ctypes.data_as(_DOUBLE_P)
             cfg.newtonian_T = p_n_T.ctypes.data_as(_DOUBLE_P)
             cfg.hdiff_efold_sec = p_hdiff.value
+            preset_profiles = {
+                "rayleigh_vor": p_r_vor.copy(),
+                "rayleigh_div": p_r_div.copy(),
+                "newtonian_T": p_n_T.copy(),
+            }
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
@@ -1050,7 +1121,7 @@ class DryLBM:
             self.is_quadratic_grid = bool(self._lib.openlbm_is_grid_quadratic(self._handle))
         else:
             self.is_quadratic_grid = _is_quadratic_grid(self.truncation, self.nlat, self.nlon)
-        self.num_threads = int(num_threads)
+        self._requested_num_threads: int = int(num_threads)
         self.spectral_truncate: bool = False
         if self._core.has_hdiff_momentum_mode:
             native_mode = int(self._lib.openlbm_get_hdiff_momentum_mode(self._handle))
@@ -1067,7 +1138,9 @@ class DryLBM:
             self.hdiff_momentum_mode = hdiff_mom_enum
         self.vertical_scheme = vscheme_enum
         self.damping_preset = preset
+        self.hdiff_order = int(cfg.hdiff_order)
         self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
+        self.pi_damping = float(cfg.pi_damping)
 
         if not self.is_quadratic_grid:
             min_nlat, min_nlon = _min_quadratic_grid(self.truncation)
@@ -1093,6 +1166,25 @@ class DryLBM:
                 self.sigma.ctypes.data_as(_DOUBLE_P),
             )
         )
+
+        supplied_custom_profiles = any(
+            arr is not None for arr in (rayleigh_vor, rayleigh_div, newtonian_T)
+        )
+        if supplied_custom_profiles:
+            expected_profiles = (
+                preset_profiles
+                if preset_profiles is not None
+                else _default_damping_profiles(self.sigma)
+            )
+            active_profiles = self.get_damping_profiles()
+            self._has_custom_damping_profiles = any(
+                not np.allclose(
+                    active_profiles[name], expected_profiles[name], rtol=1e-12, atol=1e-15
+                )
+                for name in DAMPING_PROFILE_NAMES
+            )
+        else:
+            self._has_custom_damping_profiles = False
 
         if self._core.has_vertical_grid:
             self.sigma_half = np.empty(self.nlev + 1, dtype=np.float64)
@@ -1141,9 +1233,44 @@ class DryLBM:
     def __del__(self) -> None:
         self.close()
 
+    def __repr__(self) -> str:
+        truncation = getattr(self, "truncation", None)
+        nlev = getattr(self, "nlev", None)
+        vscheme = getattr(self, "vertical_scheme", None)
+        vscheme_val = vscheme.name.lower() if isinstance(vscheme, VerticalScheme) else vscheme
+        hdiff_mode = getattr(self, "hdiff_momentum_mode", None)
+        hdiff_val = (
+            hdiff_mode.name.lower() if isinstance(hdiff_mode, HdiffMomentumMode) else hdiff_mode
+        )
+        closed = getattr(self, "_handle", None) is None
+        return (
+            f"{type(self).__name__}("
+            f"truncation={truncation!r}, "
+            f"nlev={nlev!r}, "
+            f"vertical_scheme={vscheme_val!r}, "
+            f"hdiff_momentum_mode={hdiff_val!r}, "
+            f"closed={closed!r})"
+        )
+
     @property
     def memory_bytes(self) -> int:
         return int(self._lib.openlbm_memory_bytes(self._require_handle()))
+
+    @property
+    def num_threads(self) -> int:
+        """Effective clamped OpenMP thread count for the current calling thread.
+
+        When the native library exports ``openlbm_get_num_threads``, queries the
+        handle dynamically so handles created with ``num_threads=0`` (automatic
+        OpenMP budget) reflect the calling thread's current OpenMP thread limit
+        (clamped to ``[1, omp_thread_cap()]``). On older native libraries lacking
+        ``openlbm_get_num_threads``, falls back to the requested ``num_threads``
+        value passed to ``DryLBM(...)``.
+        """
+        h = self._require_handle()
+        if self._core.has_get_num_threads:
+            return int(self._lib.openlbm_get_num_threads(h))
+        return self._requested_num_threads
 
     @property
     def version(self) -> str:
@@ -1500,13 +1627,18 @@ class DryLBM:
 
     def _native_keeps_global_mean(self) -> bool:
         """Return whether the loaded library lets a uniform divergence into the state vector."""
+        h = self._require_handle()
+        cache_key = (self._lib, getattr(self._lib, "openlbm_state_grid_to_spec", None))
+        cached = self._native_keeps_global_mean_cache
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         _ones, ones_ptr = _as_c_double(
             np.ones((self.nlev, self.nlat, self.nlon)), (self.nlev, self.nlat, self.nlon), "div"
         )
         spec = np.empty(self.state_size, dtype=np.float64)
         self._check(
             self._lib.openlbm_state_grid_to_spec(
-                self._require_handle(),
+                h,
                 None,
                 ones_ptr,
                 None,
@@ -1515,7 +1647,9 @@ class DryLBM:
                 spec.ctypes.data_as(_DOUBLE_P),
             )
         )
-        return bool(spec[self.nlev * self.nmodes] != 0.0)
+        result = bool(spec[self.nlev * self.nmodes] != 0.0)
+        self._native_keeps_global_mean_cache = (cache_key, result)
+        return result
 
     def state_grid_to_spec(
         self,
@@ -1687,10 +1821,10 @@ class DryLBM:
         ``info.pinned_converged is True``.
         """
         h = self._require_handle()
-        solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        solver_enum = _parse_solver_type(solver)
         norm_enum = _parse_residual_norm(residual_norm)
-        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
-        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
         if self._core.has_solve_steady_spec_with_norm:
@@ -1796,10 +1930,10 @@ class DryLBM:
         :meth:`to_xarray`.
         """
         h = self._require_handle()
-        solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        solver_enum = _parse_solver_type(solver)
         norm_enum = _parse_residual_norm(residual_norm)
-        max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
-        restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
@@ -1898,7 +2032,7 @@ class DryLBM:
         ``||f||_2 > 0`` (otherwise ``rel_residual = abs_residual``).
         """
         h = self._require_handle()
-        scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        scheme_enum = _parse_time_scheme(scheme)
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         _x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
@@ -1951,7 +2085,7 @@ class DryLBM:
         :meth:`solve_steady`.
         """
         h = self._require_handle()
-        scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
+        scheme_enum = _parse_time_scheme(scheme)
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
@@ -2141,6 +2275,51 @@ class DryLBM:
                 # silently reinterpreted under shifted momentum hyper-diffusion.
                 init_kwargs["hdiff_momentum_mode"] = HdiffMomentumMode.LEGACY
 
+        caller_overrode_preset = "damping_preset" in init_kwargs
+        if not caller_overrode_preset and "damping_preset" in attrs:
+            init_kwargs["damping_preset"] = _parse_damping_preset(attrs["damping_preset"])
+
+        if "hdiff_order" not in init_kwargs and "hdiff_order" in attrs:
+            init_kwargs["hdiff_order"] = _validate_c_int(
+                attrs["hdiff_order"], "hdiff_order", min_value=0, max_value=_INT32_MAX
+            )
+
+        if "pi_damping" not in init_kwargs and "pi_damping" in attrs:
+            init_kwargs["pi_damping"] = _parse_persisted_float(
+                attrs["pi_damping"], "pi_damping", allow_negative=False
+            )
+
+        if not caller_overrode_preset:
+            if "hdiff_efold_sec" not in init_kwargs and "hdiff_efold_sec" in attrs:
+                init_kwargs["hdiff_efold_sec"] = _parse_persisted_float(
+                    attrs["hdiff_efold_sec"], "hdiff_efold_sec", allow_negative=True
+                )
+
+            persisted_profiles = data.get("damping_profiles") or {}
+            profiles_to_restore = [
+                pname
+                for pname in DAMPING_PROFILE_NAMES
+                if pname not in init_kwargs
+                and pname in persisted_profiles
+                and persisted_profiles[pname] is not None
+            ]
+            _validate_damping_profile_metadata(data, profiles_to_restore)
+            for pname in profiles_to_restore:
+                raw_profile = persisted_profiles[pname]
+                arr = _unmask_float64(raw_profile)
+                if arr.ndim != 1 or arr.shape != (nlev,):
+                    raise ValueError(
+                        f"Persisted damping profile '{pname}' must be 1D with length {nlev}, "
+                        f"got shape {arr.shape}"
+                    )
+                if not np.all(np.isfinite(arr) & (arr >= 0.0)):
+                    raise ValueError(
+                        f"Persisted damping profile '{pname}' must contain only finite values >= 0"
+                    )
+                if flip_sigma_input:
+                    arr = np.ascontiguousarray(arr[::-1])
+                init_kwargs[pname] = arr
+
         model = cls(
             truncation=truncation,
             nlev=nlev,
@@ -2204,13 +2383,16 @@ class DryLBM:
         are loaded raw by default (``spectral_truncate=False``); pass
         ``spectral_truncate=True`` to project onto truncation ``T``.
 
-        Restores persisted ``vertical_scheme``, ``sigma_half``, and
-        ``hdiff_momentum_mode`` metadata when present. Explicit keyword
-        arguments always override persisted file attributes. Files without a
-        ``vertical_scheme`` attribute default to
-        :attr:`VerticalScheme.LEGACY_MIDPOINT`, and files without an
+        Restores persisted ``vertical_scheme``, ``sigma_half``,
+        ``hdiff_momentum_mode``, ``damping_preset``, ``hdiff_order``,
+        ``hdiff_efold_sec``, ``pi_damping``, and 1D per-level damping profiles
+        (``rayleigh_vor``, ``rayleigh_div``, ``newtonian_T``) when present.
+        Explicit keyword arguments always override persisted file attributes.
+        Files without a ``vertical_scheme`` attribute default to
+        :attr:`VerticalScheme.LEGACY_MIDPOINT`, files without an
         ``hdiff_momentum_mode`` attribute (e.g. legacy v0.1 NetCDF files)
-        default to :attr:`HdiffMomentumMode.LEGACY`; pass
+        default to :attr:`HdiffMomentumMode.LEGACY`, and files without damping
+        metadata default to standard ``DryLBM`` damping settings; pass
         ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE`` and/or
         ``hdiff_momentum_mode=HdiffMomentumMode.SHIFTED`` explicitly to migrate.
         """
@@ -2243,12 +2425,11 @@ class DryLBM:
         ``spectral_truncate=True`` to project onto truncation ``T``.
 
         GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme``,
-        ``sigma_half``, or ``hdiff_momentum_mode``), so imports default to
-        :attr:`VerticalScheme.LEGACY_MIDPOINT` with arithmetic-midpoint
-        interfaces and :attr:`HdiffMomentumMode.LEGACY`. Pass
-        ``vertical_scheme=...``, ``sigma_half=...``, and/or
-        ``hdiff_momentum_mode=...`` explicitly when importing non-legacy or
-        custom-interface models.
+        ``sigma_half``, ``hdiff_momentum_mode``, or damping/hyper-diffusion
+        settings), so imports default to :attr:`VerticalScheme.LEGACY_MIDPOINT`
+        with arithmetic-midpoint interfaces, :attr:`HdiffMomentumMode.LEGACY`,
+        and default damping/hyper-diffusion settings. Pass those options
+        explicitly when importing non-legacy or custom-configured models.
         """
         return cls._from_io_dict(
             read_grib(path, max_bytes=max_bytes),
@@ -2283,13 +2464,16 @@ class DryLBM:
         cumulative uncompressed ``float64`` byte size (``max_bytes``) are
         validated from dataset metadata before materializing any lazy
         ``DataArray.values``. Restores persisted ``vertical_scheme``,
-        ``sigma_half``, and ``hdiff_momentum_mode`` metadata when present.
-        Explicit keyword arguments always override persisted dataset
-        attributes. Datasets without a ``vertical_scheme`` attribute default to
-        :attr:`VerticalScheme.LEGACY_MIDPOINT`, and datasets without an
+        ``sigma_half``, ``hdiff_momentum_mode``, ``damping_preset``,
+        ``hdiff_order``, ``hdiff_efold_sec``, ``pi_damping``, and 1D per-level
+        damping profiles (``rayleigh_vor``, ``rayleigh_div``, ``newtonian_T``)
+        when present. Explicit keyword arguments always override persisted
+        dataset attributes. Datasets without a ``vertical_scheme`` attribute
+        default to :attr:`VerticalScheme.LEGACY_MIDPOINT`, datasets without an
         ``hdiff_momentum_mode`` attribute default to
-        :attr:`HdiffMomentumMode.LEGACY`; pass ``vertical_scheme=...`` and/or
-        ``hdiff_momentum_mode=...`` explicitly to override.
+        :attr:`HdiffMomentumMode.LEGACY`, and datasets without damping metadata
+        default to standard ``DryLBM`` damping settings; pass overrides
+        explicitly when needed.
         """
         # Validate and inspect 1D coordinate shapes from metadata first (matching
         # _from_io_dict order so 2D lat/lon diagnostics fire before field resolution).
@@ -2317,7 +2501,7 @@ class DryLBM:
         meta_attrs: dict[str, dict[str, Any]] = {}
         for name, da in data_vars.items():
             var_name = str(name)
-            if var_name == "sigma_half":
+            if var_name == "sigma_half" or var_name in _DAMPING_PROFILE_NAME_SET:
                 continue
             shape = tuple(int(d) for d in getattr(da, "shape", ()))
             dims = tuple(getattr(da, "dims", ()))
@@ -2730,6 +2914,10 @@ class DryLBM:
             "nlev": self.nlev,
             "vertical_scheme": self.vertical_scheme.name.lower(),
             "hdiff_momentum_mode": self.hdiff_momentum_mode.name.lower(),
+            "damping_preset": self.damping_preset,
+            "hdiff_order": int(self.hdiff_order),
+            "hdiff_efold_sec": float(self.hdiff_efold_sec),
+            "pi_damping": float(self.pi_damping),
         }
         if result is None:
             # Projection provenance applies only to the model's actual basic-state
@@ -2794,6 +2982,7 @@ class DryLBM:
             lat=self.lat,
             lon=self.lon,
             attrs=meta,
+            damping_profiles=self.get_damping_profiles(),
         )
 
     def _warn_if_grib_nonroundtrippable(self) -> None:
@@ -2804,8 +2993,26 @@ class DryLBM:
         has_non_midpoint_interfaces = not np.allclose(sh_tb, midpoint_tb, atol=1e-12, rtol=0.0)
         is_non_legacy_scheme = self.vertical_scheme != VerticalScheme.LEGACY_MIDPOINT
         is_non_legacy_hdiff = self.hdiff_momentum_mode != HdiffMomentumMode.LEGACY
+        is_non_default_preset = self.damping_preset != "default"
+        is_non_default_hdiff_order = self.hdiff_order != _DEFAULT_HDIFF_ORDER
+        is_non_default_hdiff_efold = not math.isclose(
+            self.hdiff_efold_sec, _DEFAULT_HDIFF_EFOLD_SEC, rel_tol=1e-12, abs_tol=0.0
+        )
+        is_non_default_pi_damping = not math.isclose(
+            self.pi_damping, _DEFAULT_PI_DAMPING, rel_tol=0.0, abs_tol=0.0
+        )
+        has_custom_damping_profiles = bool(self._has_custom_damping_profiles)
 
-        if has_non_midpoint_interfaces or is_non_legacy_scheme or is_non_legacy_hdiff:
+        if (
+            has_non_midpoint_interfaces
+            or is_non_legacy_scheme
+            or is_non_legacy_hdiff
+            or is_non_default_preset
+            or is_non_default_hdiff_order
+            or is_non_default_hdiff_efold
+            or is_non_default_pi_damping
+            or has_custom_damping_profiles
+        ):
             lost: list[str] = []
             reimport_args: list[str] = []
             if is_non_legacy_scheme:
@@ -2819,10 +3026,26 @@ class DryLBM:
                 reimport_args.append(
                     f"hdiff_momentum_mode=HdiffMomentumMode.{self.hdiff_momentum_mode.name}"
                 )
+            if is_non_default_preset:
+                lost.append(f"damping_preset={self.damping_preset!r}")
+                reimport_args.append(f"damping_preset={self.damping_preset!r}")
+            if is_non_default_hdiff_order:
+                lost.append(f"hdiff_order={self.hdiff_order}")
+                reimport_args.append(f"hdiff_order={self.hdiff_order}")
+            if is_non_default_hdiff_efold:
+                lost.append(f"hdiff_efold_sec={self.hdiff_efold_sec:g}")
+                reimport_args.append(f"hdiff_efold_sec={self.hdiff_efold_sec:g}")
+            if is_non_default_pi_damping:
+                lost.append(f"pi_damping={self.pi_damping:g}")
+                reimport_args.append(f"pi_damping={self.pi_damping:g}")
+            if has_custom_damping_profiles:
+                lost.append("custom 1D damping profiles")
+                reimport_args.append("rayleigh_vor=.../rayleigh_div=.../newtonian_T=...")
             warnings.warn(
                 f"GRIB2 output does not store {', '.join(lost)}; reloading via "
                 f"DryLBM.from_grib() defaults to VerticalScheme.LEGACY_MIDPOINT with "
-                f"arithmetic-midpoint interfaces and HdiffMomentumMode.LEGACY. Pass "
+                f"arithmetic-midpoint interfaces, HdiffMomentumMode.LEGACY, and default "
+                f"damping/hyper-diffusion settings. Pass "
                 f"{', '.join(reimport_args)} explicitly on import, or use "
                 f"to_netcdf()/to_xarray() for lossless model configuration round-trips.",
                 UserWarning,
@@ -2839,10 +3062,10 @@ class DryLBM:
         """Write model output (or current basic state) to a GRIB2 file.
 
         Emits a :class:`UserWarning` when the model uses a non-legacy
-        ``vertical_scheme``, non-midpoint ``sigma_half`` interfaces, or a
-        non-legacy ``hdiff_momentum_mode``, since GRIB2 stores only full-level
-        ``sigma`` values. Pass ``vertical_scheme``, ``sigma_half``, and/or
-        ``hdiff_momentum_mode`` explicitly to :meth:`from_grib`, or use
+        ``vertical_scheme``, non-midpoint ``sigma_half`` interfaces, a
+        non-legacy ``hdiff_momentum_mode``, or non-default damping or
+        hyper-diffusion settings, since GRIB2 stores only full-level ``sigma``
+        values. Pass those options explicitly to :meth:`from_grib`, or use
         :meth:`to_netcdf` / :meth:`to_xarray` for lossless round-trips.
         """
         self._warn_if_grib_nonroundtrippable()
@@ -2874,4 +3097,5 @@ class DryLBM:
             lat=self.lat,
             lon=self.lon,
             attrs=meta,
+            damping_profiles=self.get_damping_profiles(),
         )

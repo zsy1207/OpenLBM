@@ -524,7 +524,8 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
         }
 
         if ((want_uv || want_T) && K > 0 && n2d > 0) {
-            const int nthreads = openlbm::SpectralTransform::active_team_size(K);
+            const int nthreads =
+                openlbm::SpectralTransform::active_team_size(K, spec.num_threads());
             openlbm::SpectralTransform::TeamScratchLease lease(spec, nthreads);
             const std::size_t nmodes = static_cast<std::size_t>(g.nmodes);
 
@@ -967,13 +968,10 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
             h->cfg.sigma_half.assign(sigma_half_ptr, sigma_half_ptr + cfg_in->nlev + 1);
         }
 
-#ifdef _OPENMP
-        const int thread_cap = openlbm::detail::omp_thread_cap();
         if (h->cfg.num_threads > 0) {
-            h->cfg.num_threads = std::min(h->cfg.num_threads, thread_cap);
-            omp_set_num_threads(h->cfg.num_threads);
+            const int thread_cap = openlbm::detail::omp_thread_cap();
+            h->cfg.num_threads = std::clamp(h->cfg.num_threads, 1, thread_cap);
         }
-#endif
 
         h->grid = openlbm::Grid::create(
             h->cfg.truncation, h->cfg.nlat, h->cfg.nlon, h->cfg.nlev,
@@ -993,7 +991,7 @@ OpenLBMHandle* openlbm_create_v2(const OpenLBMConfigV2* cfg_in) {
         if (cfg_in->newtonian_T) {
             h->cfg.newtonian_T.assign(cfg_in->newtonian_T, cfg_in->newtonian_T + h->grid.nlev);
         }
-        h->spec = std::make_unique<openlbm::SpectralTransform>(h->grid);
+        h->spec = std::make_unique<openlbm::SpectralTransform>(h->grid, h->cfg.num_threads);
 
         if (openlbm_set_basic_state_rest(h.get(), nullptr, h->cfg.p_ref) != 0) {
             set_create_error(openlbm_last_error(h.get()));
@@ -1174,6 +1172,11 @@ int openlbm_get_vertical_grid(const OpenLBMHandle* h, double* sigma_half, double
     if (hydro_G) std::copy(h->grid.hydro_G.begin(), h->grid.hydro_G.end(), hydro_G);
     if (omega_W) std::copy(h->grid.omega_W.begin(), h->grid.omega_W.end(), omega_W);
     return 0;
+}
+
+int openlbm_get_num_threads(const OpenLBMHandle* h) {
+    if (!h) return 0;
+    return openlbm::detail::omp_capped_team_size(h->cfg.num_threads);
 }
 
 int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* h) {
