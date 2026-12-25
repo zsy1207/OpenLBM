@@ -1258,6 +1258,9 @@ int openlbm_state_grid_to_spec(
 
         if (vor) h->spec->g2s_3d(vor, state_spec);
         if (div) h->spec->g2s_3d(div, state_spec + K * nm);
+        // The global means of vorticity and divergence vanish for every wind field. A uniform
+        // part has no wind and would act as a spurious source of mass and heat.
+        for (std::size_t k = 0; k < 2 * K; ++k) state_spec[k * nm] = 0.0;
         if (T) h->spec->g2s_3d(T, state_spec + 2 * K * nm);
         if (ps_or_pi) {
             if (ps_is_pa) {

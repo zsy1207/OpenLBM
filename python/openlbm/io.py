@@ -166,6 +166,11 @@ _GRIB2_TRIPLET_TO_NAME: dict[tuple[int, int, int], str] = {
     meta["grib2"]: name for name, meta in FIELD_META.items()
 }
 
+# Parameter numbers from 192 on are defined by each centre. OpenLBM writes its own ones with the
+# centre of the ecCodes sample (98); NCEP (7), for example, uses 0/3/192 for sea-level pressure.
+_GRIB2_LOCAL_USE = 192
+_GRIB2_CENTRE = 98
+
 _GRIB_SHORTNAME_TO_NAME: dict[str, str] = {
     "u": "u",
     "v": "v",
@@ -2196,6 +2201,7 @@ def write_grib(
         with _open_exclusive_temp_file(out_path) as fout:
             for name, a in validated:
                 discipline, category, number = FIELD_META[name]["grib2"]
+                eccodes.codes_set_long(h, "centre", _GRIB2_CENTRE)
                 eccodes.codes_set_long(h, "discipline", int(discipline))
                 eccodes.codes_set_long(h, "parameterCategory", int(category))
                 eccodes.codes_set_long(h, "parameterNumber", int(number))
@@ -2263,6 +2269,8 @@ def read_grib(
     """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
 
     Returns a dictionary with ``fields``, ``sigma``, ``lat``, ``lon``, and ``attrs``.
+    The forcing fields and ``lnps`` use parameter numbers for local use (192 and above) and
+    are recognized only in messages with the originating centre that :func:`write_grib` sets.
 
     Parameters
     ----------
@@ -2288,11 +2296,26 @@ def read_grib(
     raw_3d: dict[str, dict[tuple[str, float], np.ndarray]] = {}
     raw_2d: dict[str, dict[tuple[str, float], np.ndarray]] = {}
     var_vertical_types: dict[str, set[str]] = {}
+    conflicts: list[tuple[str, tuple[str, float]]] = []
     lat_out: np.ndarray | None = None
     lon_out: np.ndarray | None = None
     first_j_scans_pos: int | None = None
     total_bytes = 0
     message_count = 0
+
+    def _store(
+        target: dict[str, dict[tuple[str, float], np.ndarray]], key: tuple[str, float]
+    ) -> None:
+        """Keep ``vals`` of the current message, noting a different one for the same level."""
+        previous = target.setdefault(name, {}).get(key)
+        ndim = 3 if target is raw_3d else 2
+        if (
+            previous is not None
+            and FIELD_META.get(name, {}).get("ndim") == ndim
+            and not np.array_equal(previous, vals, equal_nan=True)
+        ):
+            conflicts.append((name, key))
+        target[name][key] = vals
 
     with open(in_path, "rb") as fin:
         while True:
@@ -2312,6 +2335,11 @@ def read_grib(
                     category = int(eccodes.codes_get_long(h, "parameterCategory"))
                     number = int(eccodes.codes_get_long(h, "parameterNumber"))
                     name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
+                    if (
+                        number >= _GRIB2_LOCAL_USE
+                        and int(eccodes.codes_get_long(h, "centre")) != _GRIB2_CENTRE
+                    ):
+                        name = None
                     if name is None:
                         try:
                             sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
@@ -2445,15 +2473,15 @@ def read_grib(
                                 f"scaledValueOfFirstFixedSurface={sv})"
                             )
                         var_vertical_types.setdefault(name, set()).add("sigma")
-                        raw_3d.setdefault(name, {})[("sigma", sig_val)] = vals
+                        _store(raw_3d, ("sigma", sig_val))
                     elif surf_type == 100:  # isobaric pressure level (Pa)
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         var_vertical_types.setdefault(name, set()).add("isobaric")
-                        raw_3d.setdefault(name, {})[("isobaric", lvl_val)] = vals
+                        _store(raw_3d, ("isobaric", lvl_val))
                     elif surf_type == 105:  # hybrid level
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         var_vertical_types.setdefault(name, set()).add("hybrid")
-                        raw_3d.setdefault(name, {})[("hybrid", lvl_val)] = vals
+                        _store(raw_3d, ("hybrid", lvl_val))
                     else:
                         lvl_val = 0.0
                         if not (
@@ -2465,24 +2493,24 @@ def read_grib(
                             if _GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR:
                                 lvl_val = float(sv) / (10.0 ** sf)
                         kind = "surface" if surf_type == 1 else f"GRIB2 surface type {surf_type}"
-                        raw_2d.setdefault(name, {})[(kind, lvl_val)] = vals
+                        _store(raw_2d, (kind, lvl_val))
                 else:
                     lvl_type = str(eccodes.codes_get_string(h, "typeOfLevel")).strip()
                     if lvl_type == "sigma":
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         var_vertical_types.setdefault(name, set()).add("sigma")
-                        raw_3d.setdefault(name, {})[("sigma", lvl_val)] = vals
+                        _store(raw_3d, ("sigma", lvl_val))
                     elif lvl_type in ("isobaricInhPa", "isobaricInPa"):
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         var_vertical_types.setdefault(name, set()).add("isobaric")
-                        raw_3d.setdefault(name, {})[("isobaric", lvl_val)] = vals
+                        _store(raw_3d, ("isobaric", lvl_val))
                     elif lvl_type == "hybrid":
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         var_vertical_types.setdefault(name, set()).add("hybrid")
-                        raw_3d.setdefault(name, {})[("hybrid", lvl_val)] = vals
+                        _store(raw_3d, ("hybrid", lvl_val))
                     else:
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        raw_2d.setdefault(name, {})[(lvl_type, lvl_val)] = vals
+                        _store(raw_2d, (lvl_type, lvl_val))
             finally:
                 eccodes.codes_release(h)
 
@@ -2493,6 +2521,13 @@ def read_grib(
             raw_2d[name] = ground
             if raw_3d.pop(name, None) is not None:
                 del var_vertical_types[name]
+    for name, key in conflicts:
+        if key in raw_3d.get(name, raw_2d.get(name, {})):
+            raise ValueError(
+                f"GRIB file has several different messages for field '{name}' at {key[0]} level "
+                f"{key[1]:g} (for example several dates, steps or ensemble members). "
+                f"Select one of them before loading."
+            )
     vertical_types: set[str] = set().union(*var_vertical_types.values())
     has_vertical_type = bool(raw_3d)
     other_level_names: set[str] = set()

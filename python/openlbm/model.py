@@ -34,6 +34,7 @@ from .io import (
     DEFAULT_MAX_IO_BYTES,
     FORCING_ALIASES,
     METADATA_REQUIRED_FORCING_ALIASES,
+    _OTHER_DIMENSION,
     _validate_1d_coord as _io_validate_1d_coord,
     _validate_1d_coord_shape as _io_validate_1d_coord_shape,
     from_xarray as _from_xarray,
@@ -87,6 +88,12 @@ def _validate_vertical_coord_type(
     vtype_str = str(vtype).strip()
     if vtype_str and vtype_str.lower() != "sigma":
         field_ctx = f" for field '{field_name}'" if field_name is not None else ""
+        if _OTHER_DIMENSION in vtype_str:
+            raise ValueError(
+                f"The first dimension{field_ctx} is {vtype_str}. If it is a time or member "
+                f"dimension, select one entry; otherwise interpolate the input onto sigma levels "
+                f"before loading."
+            )
         raise ValueError(
             f"Unsupported vertical coordinate type {vtype_str!r}{field_ctx}; "
             f"OpenLBM requires atmospheric sigma levels in (0, 1). "
@@ -1269,6 +1276,46 @@ class DryLBM:
         )
         return u, v
 
+    def _remove_global_mean(
+        self, name: str, field: np.ndarray | None, ptr: _DOUBLE_P, *, stacklevel: int
+    ) -> tuple[np.ndarray | None, _DOUBLE_P]:
+        """Return vorticity or divergence without its global mean, which no wind field has.
+
+        The native library does this itself. The field is changed here only for older libraries
+        that keep the mean, so that results otherwise equal those of the C API bit by bit.
+        """
+        if field is None:
+            return field, ptr
+        mean = field.mean(axis=2) @ self.gauss_weights / self.gauss_weights.sum()
+        size = np.abs(mean)
+        peak = np.abs(field).max(axis=(1, 2))
+        significant = size > 1e-12 * peak.max()
+        if not np.any(significant):
+            return field, ptr
+        if np.any(significant & (size > 1e-3 * peak)):
+            warnings.warn(
+                f"{name} has a non-zero global mean (up to {size.max():.2e}). No wind field has "
+                f"one, so it is removed and only the deviation from it is used.",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+        if not self._native_keeps_global_mean():
+            return field, ptr
+        return _as_c_double(field - mean[:, None, None], field.shape, name)
+
+    def _native_keeps_global_mean(self) -> bool:
+        """Return whether the loaded library lets a uniform divergence into the state vector."""
+        _ones, ones_ptr = _as_c_double(
+            np.ones((self.nlev, self.nlat, self.nlon)), (self.nlev, self.nlat, self.nlon), "div"
+        )
+        spec = np.empty(self.state_size, dtype=np.float64)
+        self._check(
+            self._lib.openlbm_state_grid_to_spec(
+                self._require_handle(), None, ones_ptr, None, None, 0, spec.ctypes.data_as(_DOUBLE_P)
+            )
+        )
+        return bool(spec[self.nlev * self.nmodes] != 0.0)
+
     def state_grid_to_spec(
         self,
         *,
@@ -1278,6 +1325,11 @@ class DryLBM:
         ps: np.ndarray | None = None,
         ps_is_pa: bool = True,
     ) -> np.ndarray:
+        """Pack grid fields into a spectral state vector.
+
+        The global means of ``vor`` and ``div`` are set to zero, as for every wind field
+        on the sphere; a noticeable mean triggers a ``UserWarning``.
+        """
         h = self._require_handle()
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
@@ -1285,6 +1337,8 @@ class DryLBM:
         da, dp = _as_c_double(div, shape3, "div")
         ta, tp = _as_c_double(T, shape3, "T")
         pa, pp = _as_c_double(ps, shape2, "ps")
+        va, vp = self._remove_global_mean("vor", va, vp, stacklevel=3)
+        da, dp = self._remove_global_mean("div", da, dp, stacklevel=3)
         out = np.empty(self.state_size, dtype=np.float64)
         self._check(
             self._lib.openlbm_state_grid_to_spec(
@@ -1334,6 +1388,8 @@ class DryLBM:
         fda, fdp = _as_c_double(forcing_div, shape3, "forcing_div")
         fta, ftp = _as_c_double(forcing_T, shape3, "forcing_T")
         fpa, fpp = _as_c_double(forcing_ps, shape2, "forcing_ps")
+        fva, fvp = self._remove_global_mean("forcing_vor", fva, fvp, stacklevel=4)
+        fda, fdp = self._remove_global_mean("forcing_div", fda, fdp, stacklevel=4)
         return (fva, fda, fta, fpa), (fvp, fdp, ftp, fpp)
 
     def state_spec_to_grid(self, state_spec: np.ndarray) -> dict[str, np.ndarray]:
@@ -1511,6 +1567,9 @@ class DryLBM:
     ) -> dict[str, Any]:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid.
 
+        The global means of ``forcing_vor`` and ``forcing_div`` are removed, because no
+        wind tendency has one; a noticeable mean triggers a ``UserWarning``.
+
         By default (``residual_norm="energy_scaled"``, changed from v0.1's unscaled
         Euclidean 2-norm), convergence is gated on the dimensionless physical
         energy-scaled residual ``||D_L(L(x)+f)||_2 / ||D_L f||_2``. Pass
@@ -1632,7 +1691,11 @@ class DryLBM:
         nsteps: int = 48,
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
     ) -> dict[str, Any]:
-        """Integrate ``dx/dt = L(x) + f`` from zero initial perturbation on the grid."""
+        """Integrate ``dx/dt = L(x) + f`` from zero initial perturbation on the grid.
+
+        The global means of ``forcing_vor`` and ``forcing_div`` are removed as in
+        :meth:`solve_steady`.
+        """
         h = self._require_handle()
         scheme_enum = TimeScheme[scheme.upper()] if isinstance(scheme, str) else TimeScheme(scheme)
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
