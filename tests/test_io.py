@@ -24,6 +24,28 @@ from openlbm.io import (
     write_netcdf,
 )
 
+_WINERROR_PRIVILEGE_NOT_HELD = 1314
+
+
+def _symlink_or_skip(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+    *,
+    target_is_directory: bool = False,
+) -> None:
+    """Create a symbolic link or skip if the host lacks symlink support/privileges."""
+    symlink = getattr(os, "symlink", None)
+    if symlink is None:
+        pytest.skip("os.symlink is not available on this platform")
+    try:
+        symlink(src, dst, target_is_directory=target_is_directory)
+    except NotImplementedError as exc:
+        pytest.skip(f"Symbolic links are not supported on this platform: {exc}")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == _WINERROR_PRIVILEGE_NOT_HELD:
+            pytest.skip(f"Symbolic link creation requires elevated privileges on Windows: {exc}")
+        raise
+
 
 def _sample_fields(nlev: int = 5, nlat: int = 16, nlon: int = 32):
     rng = np.random.default_rng(12345)
@@ -2208,7 +2230,7 @@ def test_write_grib_does_not_follow_predictable_tmp_symlink(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "out.grib2"
     preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
-    os.symlink(canary, preexisting_symlink)
+    _symlink_or_skip(canary, preexisting_symlink)
 
     written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
 
@@ -2236,7 +2258,7 @@ def test_write_grib_cleans_up_temp_file_on_error(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "out.grib2"
     preexisting_symlink = tmp_io_dir / f".{out_path.name}.tmp"
-    os.symlink(canary, preexisting_symlink)
+    _symlink_or_skip(canary, preexisting_symlink)
 
     with pytest.raises(RuntimeError, match="simulated GRIB2 encoding failure"):
         write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
@@ -2558,7 +2580,7 @@ def test_write_grib_retries_on_temp_name_collision_with_symlink(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "out.grib2"
     colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
-    os.symlink(canary, colliding_symlink)
+    _symlink_or_skip(canary, colliding_symlink)
 
     written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
 
@@ -2676,7 +2698,7 @@ def test_write_grib_portable_fallback_without_dir_fd(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
     out_path = tmp_io_dir / "fallback.grib2"
     colliding_symlink = tmp_io_dir / ".openlbm-grib-deadbeefcafebabe.tmp"
-    os.symlink(canary, colliding_symlink)
+    _symlink_or_skip(canary, colliding_symlink)
 
     written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
 
@@ -3573,7 +3595,7 @@ def test_write_netcdf_replaces_destination_symlink_without_modifying_target(
     canary = tmp_io_dir / "canary.txt"
     canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
     out_path = tmp_io_dir / "out.nc"
-    os.symlink(canary, out_path)
+    _symlink_or_skip(canary, out_path)
 
     fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=4, nlon=8)
     written = write_netcdf(out_path, fields, sigma=sigma, lat=lat, lon=lon)
@@ -3614,7 +3636,7 @@ def test_write_netcdf_retries_on_temp_dir_collision_with_symlink(
     canary.write_bytes(b"CANARY_ORIGINAL_CONTENT\n")
 
     colliding_symlink = tmp_io_dir / ".openlbm-nc-deadbeefcafebabe"
-    os.symlink(canary_dir, colliding_symlink)
+    _symlink_or_skip(canary_dir, colliding_symlink, target_is_directory=True)
 
     out_path = tmp_io_dir / "out.nc"
     ps = np.full((4, 8), 101325.0, dtype=np.float64)
@@ -3664,7 +3686,7 @@ def test_write_netcdf_cleans_up_temp_artifacts_on_error(
     canary = tmp_io_dir / "canary.txt"
     canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
     out_path = tmp_io_dir / "out.nc"
-    os.symlink(canary, out_path)
+    _symlink_or_skip(canary, out_path)
 
     with pytest.raises(RuntimeError, match="simulated NetCDF4 write failure"):
         write_netcdf(
@@ -3691,9 +3713,9 @@ def test_write_netcdf_portable_fallback_without_dir_fd(
     canary = tmp_io_dir / "canary.txt"
     canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
     out_path = tmp_io_dir / "fallback.nc"
-    os.symlink(canary, out_path)
+    _symlink_or_skip(canary, out_path)
     colliding_symlink = tmp_io_dir / ".openlbm-nc-deadbeefcafebabe"
-    os.symlink(canary, colliding_symlink)
+    _symlink_or_skip(canary, colliding_symlink)
 
     ps = np.full((4, 8), 42.0, dtype=np.float64)
     written = write_netcdf(out_path, {"ps": ps})
@@ -3894,7 +3916,7 @@ def test_cli_convert_replaces_netcdf_destination_symlink(tmp_io_dir: Path) -> No
     canary = tmp_io_dir / "canary.txt"
     canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
     out_nc = tmp_io_dir / "converted.nc"
-    os.symlink(canary, out_nc)
+    _symlink_or_skip(canary, out_nc)
 
     rc = cli_main(["convert", str(in_nc), str(out_nc)])
     assert rc == 0
@@ -3907,6 +3929,71 @@ def test_cli_convert_replaces_netcdf_destination_symlink(tmp_io_dir: Path) -> No
         canary.name,
         out_nc.name,
     }
+
+
+def test_symlink_or_skip_skips_on_windows_privilege_error(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_symlink_or_skip skips when Windows raises WinError 1314."""
+
+    def _raise_winerror(*_args: Any, **_kwargs: Any) -> None:
+        exc = OSError(errno.EACCES, "A required privilege is not held by the client")
+        exc.winerror = _WINERROR_PRIVILEGE_NOT_HELD
+        raise exc
+
+    monkeypatch.setattr(os, "symlink", _raise_winerror)
+
+    with pytest.raises(pytest.skip.Exception, match="elevated privileges"):
+        _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
+
+
+def test_symlink_or_skip_skips_on_not_implemented_or_missing(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_symlink_or_skip skips on NotImplementedError or when os.symlink is unavailable."""
+
+    def _raise_not_implemented(*_args: Any, **_kwargs: Any) -> None:
+        raise NotImplementedError("symlinks unsupported")
+
+    monkeypatch.setattr(os, "symlink", _raise_not_implemented)
+    with pytest.raises(pytest.skip.Exception, match="not supported"):
+        _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
+
+    monkeypatch.delattr(os, "symlink", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="not available"):
+        _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
+
+
+def test_symlink_or_skip_reraises_unrelated_oserror(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_symlink_or_skip re-raises non-privilege OSError exceptions such as FileExistsError."""
+
+    def _raise_file_exists(*_args: Any, **_kwargs: Any) -> None:
+        raise FileExistsError(errno.EEXIST, "File exists")
+
+    monkeypatch.setattr(os, "symlink", _raise_file_exists)
+
+    with pytest.raises(FileExistsError):
+        _symlink_or_skip(tmp_io_dir / "src", tmp_io_dir / "dst")
+
+
+def test_symlink_or_skip_forwards_target_is_directory(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_symlink_or_skip forwards target_is_directory to os.symlink."""
+    recorded: list[tuple[Any, Any, bool]] = []
+
+    def _record_symlink(src: Any, dst: Any, *, target_is_directory: bool = False) -> None:
+        recorded.append((src, dst, target_is_directory))
+
+    monkeypatch.setattr(os, "symlink", _record_symlink)
+
+    src = tmp_io_dir / "dir_target"
+    dst = tmp_io_dir / "dir_link"
+    _symlink_or_skip(src, dst, target_is_directory=True)
+
+    assert recorded == [(src, dst, True)]
 
 
 def _make_wave1_basic_state(
