@@ -73,9 +73,30 @@ set(_openlbm_sources
     cpp/src/c_api.cpp
 )
 
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_processor)
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles(
+    "
+    #if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__aarch64__) && !defined(_M_ARM64)
+    int main() { return 0; }
+    #else
+    #error Target architecture is not native x86-64
+    #endif
+    "
+    _openlbm_target_is_x86_64
+)
+check_cxx_source_compiles(
+    "
+    #if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+    int main() { return 0; }
+    #else
+    #error Target architecture is not ARM64
+    #endif
+    "
+    _openlbm_target_is_arm64
+)
+
 set(_openlbm_is_x86_64 FALSE)
-if(_openlbm_processor MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(_openlbm_target_is_x86_64 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(_openlbm_is_x86_64 TRUE)
 endif()
 if(APPLE AND CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
@@ -99,11 +120,11 @@ if(_openlbm_enable_avx2_dispatch)
     list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
     if(MSVC)
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
-            COMPILE_OPTIONS "/arch:AVX2"
+            COMPILE_OPTIONS "/arch:AVX2;/GL-"
         )
     else()
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
-            COMPILE_OPTIONS "-mavx2;-mfma"
+            COMPILE_OPTIONS "-mavx2;-mfma;-fno-lto"
         )
     endif()
 endif()
@@ -163,8 +184,7 @@ function(_openlbm_configure_library target_name)
             $<$<CXX_COMPILER_ID:GNU>:-fcx-limited-range>
         )
         if(OPENLBM_NATIVE_ARCH)
-            string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_processor)
-            if(_openlbm_processor MATCHES "^(aarch64|arm64)")
+            if(_openlbm_target_is_arm64)
                 target_compile_options(${target_name} PRIVATE -mcpu=native)
             else()
                 target_compile_options(${target_name} PRIVATE -march=native)
@@ -185,6 +205,24 @@ target_link_libraries(openlbm
     PRIVATE
         OpenMP::OpenMP_CXX
 )
+if(_openlbm_enable_avx2_dispatch AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Place AVX2+FMA translation unit code in a dedicated executable ELF section
+    # (.text.openlbm.avx2) so stripped Linux wheels retain exact ISA isolation
+    # boundaries across all executable bytes without relying on .symtab.
+    set(_openlbm_avx2_ldscript "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbm_avx2_section.ld")
+    set(_openlbm_avx2_ldscript_content
+        "SECTIONS {\n  .text.openlbm.avx2 : {\n    *_avx2*.o(.text .text.*)\n  }\n}\nINSERT AFTER .text;\n"
+    )
+    set(_openlbm_existing_avx2_ldscript "")
+    if(EXISTS "${_openlbm_avx2_ldscript}")
+        file(READ "${_openlbm_avx2_ldscript}" _openlbm_existing_avx2_ldscript)
+    endif()
+    if(NOT "${_openlbm_existing_avx2_ldscript}" STREQUAL "${_openlbm_avx2_ldscript_content}")
+        file(WRITE "${_openlbm_avx2_ldscript}" "${_openlbm_avx2_ldscript_content}")
+    endif()
+    target_link_options(openlbm PRIVATE "LINKER:-T,${_openlbm_avx2_ldscript}")
+    set_property(TARGET openlbm APPEND PROPERTY LINK_DEPENDS "${_openlbm_avx2_ldscript}")
+endif()
 
 # Python wheels ship the C ABI only on MSVC Windows. Static CRT ownership is
 # private to this DLL; standalone shared/static C++ targets keep their usual

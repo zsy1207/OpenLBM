@@ -167,6 +167,92 @@ int main() {
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.bicgstab_x) < 1e-8);
 
 #ifdef OPENLBM_STATIC
+    // Verify CPUID/XCR0 capability gating for both GCC/Clang (-mavx2 -mfma)
+    // and MSVC (/arch:AVX2, which also allows F16C, MOVBE, POPCNT, BMI1, BMI2, LZCNT).
+    {
+        using openlbm::detail::cpuid_features_support_avx2_dispatch;
+        using openlbm::detail::CpuIdFeatures;
+
+        constexpr std::uint32_t kSse3 = 1u << 0;
+        constexpr std::uint32_t kSsse3 = 1u << 9;
+        constexpr std::uint32_t kFma = 1u << 12;
+        constexpr std::uint32_t kSse41 = 1u << 19;
+        constexpr std::uint32_t kSse42 = 1u << 20;
+        constexpr std::uint32_t kMovbe = 1u << 22;
+        constexpr std::uint32_t kPopcnt = 1u << 23;
+        constexpr std::uint32_t kOsxsave = 1u << 27;
+        constexpr std::uint32_t kAvx = 1u << 28;
+        constexpr std::uint32_t kF16c = 1u << 29;
+        constexpr std::uint32_t kBmi1 = 1u << 3;
+        constexpr std::uint32_t kAvx2 = 1u << 5;
+        constexpr std::uint32_t kBmi2 = 1u << 8;
+        constexpr std::uint32_t kLzcnt = 1u << 5;
+
+        const CpuIdFeatures full_msvc{
+            7u,
+            kSse3 | kSsse3 | kFma | kSse41 | kSse42 | kMovbe | kPopcnt | kOsxsave | kAvx | kF16c,
+            0x6ULL,
+            kBmi1 | kAvx2 | kBmi2,
+            0x80000001u,
+            kLzcnt,
+        };
+        CHECK(cpuid_features_support_avx2_dispatch(full_msvc, false));
+        CHECK(cpuid_features_support_avx2_dispatch(full_msvc, true));
+
+        // Missing any core AVX2+FMA / OSXSAVE / XCR0 bit must fail in both modes.
+        {
+            auto f = full_msvc;
+            f.max_basic_leaf = 6u;
+            CHECK(!cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        for (const std::uint32_t bit : {kSse3, kSsse3, kFma, kSse41, kSse42, kOsxsave, kAvx}) {
+            auto f = full_msvc;
+            f.leaf1_ecx &= ~bit;
+            CHECK(!cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        for (const std::uint64_t bad_xcr0 : {0x0ULL, 0x2ULL, 0x4ULL}) {
+            auto f = full_msvc;
+            f.xcr0 = bad_xcr0;
+            CHECK(!cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        {
+            auto f = full_msvc;
+            f.leaf7_ebx &= ~kAvx2;
+            CHECK(!cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+
+        // Missing any MSVC /arch:AVX2 extra extension must fail when MSVC mode is required,
+        // while still passing when only GCC/Clang -mavx2 -mfma bits are required.
+        for (const std::uint32_t bit : {kMovbe, kPopcnt, kF16c}) {
+            auto f = full_msvc;
+            f.leaf1_ecx &= ~bit;
+            CHECK(cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        for (const std::uint32_t bit : {kBmi1, kBmi2}) {
+            auto f = full_msvc;
+            f.leaf7_ebx &= ~bit;
+            CHECK(cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        {
+            auto f = full_msvc;
+            f.max_ext_leaf = 0x80000000u;
+            CHECK(cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+        {
+            auto f = full_msvc;
+            f.ext1_ecx &= ~kLzcnt;
+            CHECK(cpuid_features_support_avx2_dispatch(f, false));
+            CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+        }
+    }
+
     // Exercise both runtime-dispatched AVX2+FMA (when supported) and forced SSE2 baseline
     // in the same process and verify numerical parity across every hot kernel.
     openlbm::detail::set_force_baseline_for_testing(true);

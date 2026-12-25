@@ -116,67 +116,36 @@ def test_simd_dispatch_auto_vs_sse2_parity():
         assert rel_l2 < rtol, f"{key} relative L2 diff {rel_l2:.3e} >= {rtol:.3e}"
 
 
-def _elf_build_id(lib_path: Path) -> str | None:
-    readelf = shutil.which("readelf")
-    if readelf is None:
-        return None
-    proc = subprocess.run(
-        [readelf, "-n", str(lib_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return None
-    m = re.search(r"Build ID:\s*([0-9a-fA-F]+)", proc.stdout)
-    return m.group(1).lower() if m else None
+_AVX2_SECTION_NAME = ".text.openlbm.avx2"
+_YMM_RE = re.compile(r"\bymm\d+\b")
+_FMA_RE = re.compile(r"^vf(?:n)?m(?:add|sub)\d*(?:pd|ps|sd|ss)$")
+_INSN_RE = re.compile(r"^\s*([0-9a-f]+):\t[^\t]+\t(.+)$")
+_SECTION_RE = re.compile(
+    r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)\s+[0-9a-f]+\s+(\S+)"
+)
 
 
-def _has_symtab(lib_path: Path) -> bool:
-    nm = shutil.which("nm")
-    if nm is not None:
-        proc = subprocess.run(
-            [nm, "--defined-only", str(lib_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return proc.returncode == 0 and bool(proc.stdout.strip())
-    readelf = shutil.which("readelf")
-    if readelf is not None:
-        proc = subprocess.run(
-            [readelf, "-S", str(lib_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return proc.returncode == 0 and ".symtab" in proc.stdout
-    return True
+def _read_exec_sections(readelf: str, lib_path: Path) -> tuple[dict[str, tuple[int, int]], bool]:
+    """Return ({section_name: (vaddr, end_vaddr)}, has_symtab) for all SHF_EXECINSTR sections."""
+    sh_out = subprocess.check_output([readelf, "-SW", str(lib_path)], text=True)
+    exec_sections: dict[str, tuple[int, int]] = {}
+    has_symtab = False
+    for line in sh_out.splitlines():
+        m = _SECTION_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        if name == ".symtab":
+            has_symtab = True
+        vaddr = int(m.group(2), 16)
+        size = int(m.group(3), 16)
+        flags = m.group(4)
+        if "X" in flags:
+            exec_sections[name] = (vaddr, vaddr + size)
+    return exec_sections, has_symtab
 
 
-def _resolve_disassembly_target(lib_path: Path) -> tuple[Path, bool]:
-    """Return (path, has_full_symtab), preferring an unstripped build with matching Build ID."""
-    if _has_symtab(lib_path):
-        return lib_path, True
-
-    build_dir = _REPO_ROOT / "build"
-    if build_dir.is_dir():
-        target_id = _elf_build_id(lib_path)
-        if target_id is not None:
-            for candidate in sorted(build_dir.rglob(lib_path.name)):
-                if (
-                    candidate.is_file()
-                    and _has_symtab(candidate)
-                    and _elf_build_id(candidate) == target_id
-                ):
-                    return candidate, True
-    return lib_path, False
-
-
-def _collect_dynsym_ranges(lib_path: Path) -> list[tuple[int, int, str]]:
-    nm = shutil.which("nm")
-    if nm is None:
-        pytest.skip("nm not available to inspect stripped shared library symbol ranges")
+def _collect_dynsym_ranges(nm: str, lib_path: Path) -> list[tuple[int, int, str]]:
     nm_out = subprocess.check_output(
         [nm, "-D", "-S", "-C", "--defined-only", str(lib_path)],
         text=True,
@@ -193,127 +162,155 @@ def _collect_dynsym_ranges(lib_path: Path) -> list[tuple[int, int, str]]:
     return ranges
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
-    reason="Linux x86-64 objdump ISA isolation check",
-)
-def test_x86_64_disassembly_isa_isolation():
-    """Verify zero VEX/YMM/FMA leakage outside openlbm::kernels::avx2 when dual-ISA is built."""
-    objdump = shutil.which("objdump")
-    if objdump is None:
-        pytest.skip("objdump not available")
+def _audit_elf_isa_isolation(
+    lib_path: Path,
+    objdump: str,
+    readelf: str,
+    nm: str,
+) -> dict[str, tuple[int, int, int, int]]:
+    """Audit 100% of executable ELF sections directly on the shipped (stripped or unstripped) DSO."""
+    exec_sections, _ = _read_exec_sections(readelf, lib_path)
+    assert ".text" in exec_sections, f"Missing .text section in {lib_path}"
 
-    import openlbm
+    dynsym_ranges = _collect_dynsym_ranges(nm, lib_path)
+    avx2_dynsyms = [
+        (start, end, name)
+        for start, end, name in dynsym_ranges
+        if "openlbm::kernels::avx2::" in name
+    ]
 
-    loaded_path = Path(openlbm.find_library())
-    target_path, has_full_symtab = _resolve_disassembly_target(loaded_path)
-    disasm = subprocess.check_output([objdump, "-d", "-C", str(target_path)], text=True)
-    if "openlbm::kernels::avx2::" not in disasm:
-        pytest.skip("Loaded library is a single-ISA build (e.g., OPENLBM_NATIVE_ARCH=ON)")
+    if _AVX2_SECTION_NAME not in exec_sections:
+        if not avx2_dynsyms:
+            pytest.skip("Loaded library is a single-ISA build (e.g., OPENLBM_NATIVE_ARCH=ON)")
+        pytest.fail(
+            f"{lib_path} exports openlbm::kernels::avx2::* symbols without dedicated "
+            f"{_AVX2_SECTION_NAME} ELF section"
+        )
 
-    ymm_re = re.compile(r"\bymm\d+\b")
-    fma_re = re.compile(r"^vf(?:n)?m(?:add|sub)\d*(?:pd|ps|sd|ss)$")
-    stats: dict[str, list[int]] = {}
+    avx2_start, avx2_end = exec_sections[_AVX2_SECTION_NAME]
+    assert avx2_end > avx2_start, f"{_AVX2_SECTION_NAME} section is empty in {lib_path}"
 
-    if has_full_symtab:
-        fn_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
-        current_fn = None
+    # Verify symbol-to-section ownership: every exported avx2 symbol lives inside
+    # .text.openlbm.avx2 and no non-avx2 exported symbol overlaps it.
+    misplaced_avx2 = [
+        name for start, end, name in avx2_dynsyms if not (avx2_start <= start and end <= avx2_end)
+    ]
+    assert not misplaced_avx2, (
+        f"Exported avx2 symbols outside {_AVX2_SECTION_NAME}: {misplaced_avx2[:5]}"
+    )
+    non_avx2_in_avx2_sec = [
+        name
+        for start, end, name in dynsym_ranges
+        if "openlbm::kernels::avx2::" not in name and start < avx2_end and end > avx2_start
+    ]
+    assert not non_avx2_in_avx2_sec, (
+        f"Non-avx2 symbols placed inside {_AVX2_SECTION_NAME}: {non_avx2_in_avx2_sec[:5]}"
+    )
+
+    # Audit every executable section instruction-by-instruction (no .symtab required).
+    section_counts: dict[str, tuple[int, int, int, int]] = {}
+    avx2_starts = [s[0] for s in avx2_dynsyms]
+    avx2_kernel_stats: dict[str, list[int]] = {name: [0, 0, 0] for _, _, name in avx2_dynsyms}
+
+    for sec_name in sorted(exec_sections):
+        disasm = subprocess.check_output(
+            [objdump, "-d", "-j", sec_name, str(lib_path)],
+            text=True,
+        )
+        total = ymm = fma = vex = 0
         for line in disasm.splitlines():
-            m = fn_re.match(line)
-            if m:
-                current_fn = m.group(1)
-                stats[current_fn] = [0, 0, 0]  # ymm, fma, vex_mnemonic
-                continue
-            if current_fn and "\t" in line:
-                parts = line.split("\t")
-                if len(parts) >= 3:
-                    insn = parts[2].strip()
-                    if not insn:
-                        continue
-                    mnemonic = insn.split()[0]
-                    if ymm_re.search(insn):
-                        stats[current_fn][0] += 1
-                    if fma_re.match(mnemonic):
-                        stats[current_fn][1] += 1
-                    if mnemonic.startswith("v"):
-                        stats[current_fn][2] += 1
-    else:
-        # Stripped shared libraries (e.g. scikit-build-core wheels/editable installs without
-        # a matching unstripped build artifact) omit STB_LOCAL symbols, so objdump attributes
-        # local AVX2 helpers in gaps between exported symbols to the preceding dynamic symbol.
-        # Restrict instruction attribution to each dynamic symbol's exact [addr, addr + size).
-        sym_ranges = _collect_dynsym_ranges(target_path)
-        assert sym_ranges, f"No defined dynamic code symbols found in {target_path}"
-        starts = [s[0] for s in sym_ranges]
-        for _, _, name in sym_ranges:
-            stats.setdefault(name, [0, 0, 0])
-        insn_re = re.compile(r"^\s*([0-9a-f]+):\t[^\t]+\t(.+)$")
-        for line in disasm.splitlines():
-            m = insn_re.match(line)
+            m = _INSN_RE.match(line)
             if not m:
-                continue
-            pc = int(m.group(1), 16)
-            idx = bisect.bisect_right(starts, pc) - 1
-            if idx < 0:
-                continue
-            _, end, name = sym_ranges[idx]
-            if pc >= end:
                 continue
             insn = m.group(2).strip()
             if not insn:
                 continue
+            total += 1
             mnemonic = insn.split()[0]
-            if ymm_re.search(insn):
-                stats[name][0] += 1
-            if fma_re.match(mnemonic):
-                stats[name][1] += 1
-            if mnemonic.startswith("v"):
-                stats[name][2] += 1
+            has_ymm = bool(_YMM_RE.search(insn))
+            has_fma = bool(_FMA_RE.match(mnemonic))
+            has_vex = mnemonic.startswith("v")
+            if has_ymm:
+                ymm += 1
+            if has_fma:
+                fma += 1
+            if has_vex:
+                vex += 1
+            if sec_name == _AVX2_SECTION_NAME and avx2_starts:
+                pc = int(m.group(1), 16)
+                idx = bisect.bisect_right(avx2_starts, pc) - 1
+                if idx >= 0:
+                    _, end, sym_name = avx2_dynsyms[idx]
+                    if pc < end:
+                        if has_ymm:
+                            avx2_kernel_stats[sym_name][0] += 1
+                        if has_fma:
+                            avx2_kernel_stats[sym_name][1] += 1
+                        if has_vex:
+                            avx2_kernel_stats[sym_name][2] += 1
+        section_counts[sec_name] = (total, ymm, fma, vex)
 
-    # Zero VEX/YMM/FMA instructions outside openlbm::kernels::avx2::*
-    leaks = [
-        (fn, counts)
-        for fn, counts in stats.items()
-        if "openlbm::kernels::avx2::" not in fn and any(counts)
-    ]
-    assert not leaks, f"Unexpected VEX/YMM/FMA instructions outside avx2 namespace: {leaks[:5]}"
-
-    # Hot AVX2+FMA kernels must emit both 256-bit YMM and FMA instructions.
-    # In a stripped binary, local/inlined helpers (split_lu_factor) and OpenMP outlined
-    # bodies (apply_linear_gw_impl._omp_fn.*) have no dynamic symbol entry.
-    required_avx2_kernels = (
-        [
-            "vordiv_to_uv_batch_impl",
-            "g2s_batch_impl",
-            "s2g_batch_impl",
-            "curl_div_batch_impl",
-            "split_lu_factor",
-            "split_lu_solve",
-            "zonal_preconditioner_apply",
-            "solve_bicgstab_ex_impl",
-            "apply_linear_gw_impl",
-        ]
-        if has_full_symtab
-        else [
-            "vordiv_to_uv_batch_impl",
-            "g2s_batch_impl",
-            "s2g_batch_impl",
-            "curl_div_batch_impl",
-            "split_lu_solve",
-            "zonal_preconditioner_apply",
-            "zonal_preconditioner_build_wavenumber",
-            "apply_phase2_tile_impl",
-            "solve_bicgstab_ex_impl",
-        ]
+    # Zero VEX/YMM/FMA instructions across 100% of executable bytes outside .text.openlbm.avx2.
+    leaks = {
+        sec: counts
+        for sec, counts in section_counts.items()
+        if sec != _AVX2_SECTION_NAME and any(counts[1:])
+    }
+    assert not leaks, (
+        f"Unexpected VEX/YMM/FMA instructions outside {_AVX2_SECTION_NAME} in {lib_path}: {leaks}"
     )
+
+    # .text.openlbm.avx2 itself must emit 256-bit YMM and FMA instructions.
+    avx2_total, avx2_ymm, avx2_fma, _ = section_counts[_AVX2_SECTION_NAME]
+    assert avx2_total > 0 and avx2_ymm > 0 and avx2_fma > 0, (
+        f"Expected YMM+FMA instructions in {_AVX2_SECTION_NAME}, got {section_counts[_AVX2_SECTION_NAME]}"
+    )
+
+    required_avx2_kernels = [
+        "vordiv_to_uv_batch_impl",
+        "g2s_batch_impl",
+        "s2g_batch_impl",
+        "curl_div_batch_impl",
+        "split_lu_solve",
+        "zonal_preconditioner_apply",
+        "zonal_preconditioner_build_wavenumber",
+        "apply_phase2_tile_impl",
+        "solve_bicgstab_ex_impl",
+    ]
     for kernel in required_avx2_kernels:
-        matches = [
-            counts
-            for fn, counts in stats.items()
-            if "openlbm::kernels::avx2::" in fn and kernel in fn
-        ]
-        assert matches, f"Missing avx2 kernel symbol for {kernel}"
-        total_ymm = sum(c[0] for c in matches)
-        total_fma = sum(c[1] for c in matches)
-        assert total_ymm > 0, f"Expected YMM instructions in avx2::{kernel}"
-        assert total_fma > 0, f"Expected FMA instructions in avx2::{kernel}"
+        matches = [counts for fn, counts in avx2_kernel_stats.items() if kernel in fn]
+        assert matches, f"Missing exported avx2 kernel symbol for {kernel} in {lib_path}"
+        assert sum(c[0] for c in matches) > 0, f"Expected YMM instructions in avx2::{kernel}"
+        assert sum(c[1] for c in matches) > 0, f"Expected FMA instructions in avx2::{kernel}"
+
+    return section_counts
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Linux x86-64 objdump ISA isolation check",
+)
+def test_x86_64_disassembly_isa_isolation(tmp_path: Path):
+    """Verify zero VEX/YMM/FMA leakage outside .text.openlbm.avx2 on both shipped and stripped DSOs."""
+    objdump = shutil.which("objdump")
+    readelf = shutil.which("readelf")
+    nm = shutil.which("nm")
+    if objdump is None or readelf is None or nm is None:
+        pytest.skip("binutils (objdump/readelf/nm) not available")
+
+    import openlbm
+
+    loaded_path = Path(openlbm.find_library())
+    loaded_counts = _audit_elf_isa_isolation(loaded_path, objdump, readelf, nm)
+
+    # Explicitly strip a copy with --strip-all and confirm the exact same section-level
+    # audit passes with identical executable instruction counts and zero leaks.
+    strip_bin = shutil.which("strip")
+    if strip_bin is not None:
+        stripped_copy = tmp_path / loaded_path.name
+        shutil.copy2(loaded_path, stripped_copy)
+        subprocess.run([strip_bin, "--strip-all", str(stripped_copy)], check=True)
+        _, has_symtab = _read_exec_sections(readelf, stripped_copy)
+        assert not has_symtab, f"Expected strip --strip-all to remove .symtab from {stripped_copy}"
+        stripped_counts = _audit_elf_isa_isolation(stripped_copy, objdump, readelf, nm)
+        assert stripped_counts == loaded_counts

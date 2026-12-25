@@ -13,12 +13,16 @@
 #include <windows.h>
 #endif
 
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH) &&                                                       \
+    (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))
+#define OPENLBM_X86_64_AVX2_DISPATCH 1
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(__GNUC__) || defined(__clang__)
 #include <cpuid.h>
 #endif
+#else
+#define OPENLBM_X86_64_AVX2_DISPATCH 0
 #endif
 
 namespace openlbm::detail {
@@ -27,62 +31,66 @@ namespace {
 
 std::atomic<bool> g_force_baseline_for_testing{false};
 
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+#if OPENLBM_X86_64_AVX2_DISPATCH
 
 bool detect_avx2_fma_hardware() noexcept {
+    CpuIdFeatures features{};
 #if defined(_MSC_VER)
     int regs[4] = {0, 0, 0, 0};
     __cpuid(regs, 0);
-    if (regs[0] < 7) {
+    features.max_basic_leaf = static_cast<std::uint32_t>(regs[0]);
+    if (features.max_basic_leaf < 7u) {
         return false;
     }
 
     __cpuid(regs, 1);
-    const std::uint32_t ecx1 = static_cast<std::uint32_t>(regs[2]);
-    constexpr std::uint32_t kBitFma = 1u << 12;
+    features.leaf1_ecx = static_cast<std::uint32_t>(regs[2]);
     constexpr std::uint32_t kBitOsxsave = 1u << 27;
-    constexpr std::uint32_t kBitAvx = 1u << 28;
-    if ((ecx1 & (kBitFma | kBitOsxsave | kBitAvx)) != (kBitFma | kBitOsxsave | kBitAvx)) {
+    if ((features.leaf1_ecx & kBitOsxsave) == 0u) {
         return false;
     }
 
-    const unsigned long long xcr0 = _xgetbv(0);
-    if ((xcr0 & 0x6ULL) != 0x6ULL) {
-        return false;
-    }
+    features.xcr0 = static_cast<std::uint64_t>(_xgetbv(0));
 
     __cpuidex(regs, 7, 0);
-    const std::uint32_t ebx7 = static_cast<std::uint32_t>(regs[1]);
-    constexpr std::uint32_t kBitAvx2 = 1u << 5;
-    return (ebx7 & kBitAvx2) != 0;
+    features.leaf7_ebx = static_cast<std::uint32_t>(regs[1]);
+
+    __cpuid(regs, static_cast<int>(0x80000000u));
+    features.max_ext_leaf = static_cast<std::uint32_t>(regs[0]);
+    if (features.max_ext_leaf >= 0x80000001u) {
+        __cpuid(regs, static_cast<int>(0x80000001u));
+        features.ext1_ecx = static_cast<std::uint32_t>(regs[2]);
+    }
+    return cpuid_features_support_avx2_dispatch(features, true);
 #elif defined(__GNUC__) || defined(__clang__)
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7u) {
+    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    features.max_basic_leaf = eax;
+    if (features.max_basic_leaf < 7u) {
         return false;
     }
 
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
         return false;
     }
-    constexpr unsigned int kBitFma = 1u << 12;
-    constexpr unsigned int kBitOsxsave = 1u << 27;
-    constexpr unsigned int kBitAvx = 1u << 28;
-    if ((ecx & (kBitFma | kBitOsxsave | kBitAvx)) != (kBitFma | kBitOsxsave | kBitAvx)) {
+    features.leaf1_ecx = ecx;
+    constexpr std::uint32_t kBitOsxsave = 1u << 27;
+    if ((features.leaf1_ecx & kBitOsxsave) == 0u) {
         return false;
     }
 
     std::uint32_t xcr0_lo = 0;
     std::uint32_t xcr0_hi = 0;
     __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
-    if ((xcr0_lo & 0x6u) != 0x6u) {
-        return false;
-    }
+    features.xcr0 = (static_cast<std::uint64_t>(xcr0_hi) << 32) | xcr0_lo;
 
     if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
         return false;
     }
-    constexpr unsigned int kBitAvx2 = 1u << 5;
-    return (ebx & kBitAvx2) != 0;
+    features.leaf7_ebx = ebx;
+    return cpuid_features_support_avx2_dispatch(features, false);
 #else
     return false;
 #endif
@@ -136,12 +144,67 @@ bool detect_env_force_baseline() noexcept {
            equals_ignore_case(env_val, "off") || equals_ignore_case(env_val, "0");
 }
 
-#endif // defined(OPENLBM_ENABLE_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+#endif // OPENLBM_X86_64_AVX2_DISPATCH
 
 } // namespace
 
+bool cpuid_features_support_avx2_dispatch(const CpuIdFeatures& features,
+                                          bool require_msvc_arch_avx2_extensions) noexcept {
+    if (features.max_basic_leaf < 7u) {
+        return false;
+    }
+
+    constexpr std::uint32_t kBitSse3 = 1u << 0;
+    constexpr std::uint32_t kBitSsse3 = 1u << 9;
+    constexpr std::uint32_t kBitFma = 1u << 12;
+    constexpr std::uint32_t kBitSse41 = 1u << 19;
+    constexpr std::uint32_t kBitSse42 = 1u << 20;
+    constexpr std::uint32_t kBitMovbe = 1u << 22;
+    constexpr std::uint32_t kBitPopcnt = 1u << 23;
+    constexpr std::uint32_t kBitOsxsave = 1u << 27;
+    constexpr std::uint32_t kBitAvx = 1u << 28;
+    constexpr std::uint32_t kBitF16c = 1u << 29;
+
+    constexpr std::uint32_t kRequiredLeaf1 =
+        kBitSse3 | kBitSsse3 | kBitFma | kBitSse41 | kBitSse42 | kBitOsxsave | kBitAvx;
+    if ((features.leaf1_ecx & kRequiredLeaf1) != kRequiredLeaf1) {
+        return false;
+    }
+
+    // XCR0 bit 1 (XMM) and bit 2 (YMM) must both be enabled by the OS.
+    if ((features.xcr0 & 0x6ULL) != 0x6ULL) {
+        return false;
+    }
+
+    constexpr std::uint32_t kBitBmi1 = 1u << 3;
+    constexpr std::uint32_t kBitAvx2 = 1u << 5;
+    constexpr std::uint32_t kBitBmi2 = 1u << 8;
+    if ((features.leaf7_ebx & kBitAvx2) == 0u) {
+        return false;
+    }
+
+    if (require_msvc_arch_avx2_extensions) {
+        // MSVC /arch:AVX2 permits emitting F16C, MOVBE, POPCNT, BMI1, BMI2, and LZCNT
+        // in addition to SSE3..SSE4.2, AVX, FMA, and AVX2.
+        constexpr std::uint32_t kMsvcLeaf1Extra = kBitMovbe | kBitPopcnt | kBitF16c;
+        if ((features.leaf1_ecx & kMsvcLeaf1Extra) != kMsvcLeaf1Extra) {
+            return false;
+        }
+        constexpr std::uint32_t kMsvcLeaf7Extra = kBitBmi1 | kBitBmi2;
+        if ((features.leaf7_ebx & kMsvcLeaf7Extra) != kMsvcLeaf7Extra) {
+            return false;
+        }
+        constexpr std::uint32_t kBitLzcnt = 1u << 5;
+        if (features.max_ext_leaf < 0x80000001u || (features.ext1_ecx & kBitLzcnt) == 0u) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool cpu_supports_avx2_fma() noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+#if OPENLBM_X86_64_AVX2_DISPATCH
     static const bool supported = detect_avx2_fma_hardware();
     return supported;
 #else
@@ -150,7 +213,7 @@ bool cpu_supports_avx2_fma() noexcept {
 }
 
 bool use_avx2_fma() noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+#if OPENLBM_X86_64_AVX2_DISPATCH
     if (!cpu_supports_avx2_fma()) {
         return false;
     }
