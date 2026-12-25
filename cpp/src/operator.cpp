@@ -2037,14 +2037,19 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     if (zonal_precond_) {
 #pragma omp parallel num_threads(team) if (team > 1)
         {
-            const detail::ScopedFlushDenormals flush_denormals;
             auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
             float* scratch = tws.zonal.data();
+#pragma omp master
+            {
+                // Run the double-precision m = 0 BTD solve on the calling thread
+                // with its original FP control state (outside FTZ/DAZ), while
+                // worker threads immediately begin m >= 1 under FTZ/DAZ.
+                solve_btd(0, tws);
+            }
+            {
+                const detail::ScopedFlushDenormals flush_denormals;
 #pragma omp for schedule(dynamic, 1)
-            for (int m = 0; m <= T; ++m) {
-                if (m == 0) {
-                    solve_btd(0, tws);
-                } else {
+                for (int m = 1; m <= T; ++m) {
                     zonal_precond_->apply(m, r, z, scratch);
                 }
             }
