@@ -97,7 +97,6 @@ function(_openlbm_configure_library target_name)
 
     target_compile_definitions(${target_name}
         PRIVATE
-            $<$<CXX_COMPILER_ID:MSVC>:__restrict__=__restrict>
             $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
     )
 
@@ -357,6 +356,14 @@ else()
         if(TARGET cpp_imex_schur_test)
             find_package(Threads REQUIRED)
             target_link_libraries(cpp_imex_schur_test PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
+        endif()
+        _openlbm_add_cpp_test(
+            cpp_precond_m0_fp_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_precond_m0_fp_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_precond_m0_fp_test)
+            target_link_libraries(cpp_precond_m0_fp_test PRIVATE OpenMP::OpenMP_CXX)
         endif()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test
