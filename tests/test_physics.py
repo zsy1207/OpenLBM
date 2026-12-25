@@ -3783,6 +3783,86 @@ def test_global_mean_of_vorticity_and_divergence_forcing_is_removed(basic_state:
             )
 
 
+@pytest.mark.parametrize(
+    "vertical_scheme",
+    [
+        VerticalScheme.SIMMONS_BURRIDGE,
+        VerticalScheme.LEGACY_MIDPOINT,
+        VerticalScheme.ARAKAWA_SUAREZ,
+    ],
+)
+@pytest.mark.parametrize("nlev", [1, 2, 5])
+def test_3d_vertical_flux_carry_level_counts_and_orientation(
+    vertical_scheme: VerticalScheme, nlev: int
+) -> None:
+    """Verify 3D vertical advection across K=1, K=2, and multi-level grids and level orderings."""
+    if nlev == 1:
+        sigma_desc = np.array([0.5])
+        half_desc = np.array([1.0, 0.0])
+    elif nlev == 2:
+        sigma_desc = np.array([0.75, 0.25])
+        half_desc = np.array([1.0, 0.5, 0.0])
+    else:
+        sigma_desc = np.array([0.92, 0.72, 0.50, 0.28, 0.08])
+        half_desc = np.array([1.0, 0.82, 0.61, 0.39, 0.18, 0.0])
+
+    rng = np.random.default_rng(701 + nlev * 13 + int(vertical_scheme))
+    with (
+        DryLBM(
+            truncation=7,
+            nlev=nlev,
+            sigma=sigma_desc,
+            sigma_half=half_desc,
+            vertical_scheme=vertical_scheme,
+            num_threads=1,
+        ) as m_desc,
+        DryLBM(
+            truncation=7,
+            nlev=nlev,
+            sigma=sigma_desc[::-1],
+            sigma_half=half_desc[::-1],
+            vertical_scheme=vertical_scheme,
+            num_threads=1,
+        ) as m_asc,
+    ):
+        bs_desc = make_3d_basic_state(m_desc.lat, m_desc.lon, m_desc.sigma)
+        bs_asc = {
+            "u": np.ascontiguousarray(bs_desc["u"][::-1]),
+            "v": np.ascontiguousarray(bs_desc["v"][::-1]),
+            "T": np.ascontiguousarray(bs_desc["T"][::-1]),
+            "ps": bs_desc["ps"].copy(),
+        }
+        m_desc.set_basic_state(**bs_desc, spectral_truncate=True)
+        m_asc.set_basic_state(**bs_asc, spectral_truncate=True)
+
+        x = rng.standard_normal(m_desc.state_size) * 1e-5
+        y = rng.standard_normal(m_desc.state_size) * 1e-5
+        Lx = m_desc.apply_operator(x)
+        Ly = m_desc.apply_operator(y)
+        Lab = m_desc.apply_operator(1.75 * x - 0.85 * y)
+        assert np.isfinite(Lx).all()
+        rel_lin = float(np.linalg.norm(Lab - (1.75 * Lx - 0.85 * Ly)) / np.linalg.norm(Lab))
+        assert rel_lin < 1e-12
+
+        # Reversing vertical level order in both basic state and perturbation must match
+        # the reversed tendency to machine precision.
+        nmodes = m_desc.nmodes
+        block = nlev * nmodes
+
+        def _flip_levels(vec: np.ndarray) -> np.ndarray:
+            out = vec.copy()
+            for offset in (0, block, 2 * block):
+                out[offset : offset + block] = (
+                    vec[offset : offset + block].reshape(nlev, nmodes)[::-1].ravel()
+                )
+            return out
+
+        Lx_asc = m_asc.apply_operator(_flip_levels(x))
+        Lx_asc_as_desc = _flip_levels(Lx_asc)
+        rel_orient = float(np.linalg.norm(Lx_asc_as_desc - Lx) / np.linalg.norm(Lx))
+        assert rel_orient < 1e-13
+
+
 def test_native_keeps_global_mean_is_memoized_across_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
