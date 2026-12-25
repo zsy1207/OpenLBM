@@ -719,17 +719,14 @@ class DryLBM:
         OpenMP thread count (0 = all available cores).
     precond_max_bytes : int, optional
         Memory budget in bytes (integer in ``[1, SIZE_MAX]``; ``None`` uses
-        the native 256 MiB default) for the persistent non-resting
-        single-precision (``cfloat``/``float``) zonal-advection tables
-        (``Lvor_lu_``, ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``,
-        ``zonal_*_offset_``), exact ``(D, pi)`` Schur-complement LU and
-        equilibration scale tables (``schur_lu_``, ``schur_piv_``,
-        ``schur_*_offset_``, ``schur_row_scale_``, ``schur_col_scale_``), and
-        paired ``2B x 2B`` block-tridiagonal tail tables (``p2_chain_off_``,
-        ``p2_meta_``, ``p2_lu_``, ``p2_piv_``, ``p2_sub_``, ``p2_sup_``,
-        ``p2_seam_up_``). When the cap is exceeded, higher wavenumbers (or the
-        entire zonal-advection preconditioner) fall back to the lightweight
-        Thomas block-tridiagonal preconditioner.
+        the native 1 GiB default) for the persistent single-precision tables
+        of the zonal-mean preconditioner that non-resting basic states use
+        (level operators, dense ``(D, pi)`` Schur blocks and block-tridiagonal
+        tail). When the tables do not fit, the dense blocks cover fewer total
+        wavenumbers, and below the size of the remaining tables the solver
+        uses the lightweight Thomas block-tridiagonal preconditioner. A smaller
+        budget needs more GMRES iterations; the solution stays the same within
+        the solver tolerance.
 
         This cap does **not** bound the baseline Thomas block-tridiagonal
         tables (``btd_lu_``, ``btd_piv_``, ``btd_sub_``, ``btd_sup_``),
@@ -738,8 +735,8 @@ class DryLBM:
         build/apply/transform/preconditioner scratch (``ws_``,
         ``precond_ws_pool_``, ``TeamScratchLease``), transient candidate
         operators allocated during transactional rebuilds, grid or basic-state
-        buffers, or GMRES Arnoldi basis vectors (which have a separate
-        640 MiB cap).
+        buffers, or the GMRES basis vectors (which have a separate 640 MiB
+        cap).
     """
 
     def __init__(

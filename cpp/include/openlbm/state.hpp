@@ -36,14 +36,12 @@ struct Config {
     std::vector<double> newtonian_T;   // [s^-1], length nlev
     double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
-    // Budget for persistent non-resting single-precision (cfloat/float) zonal-advection
-    // tables (Lvor_lu_/piv, LT_lu_/piv, CTv_im_, zonal_*_offset_), Schur-complement LU
-    // and equilibration scale tables (schur_lu_/piv, schur_*_offset_,
-    // schur_row_scale_, schur_col_scale_), and paired 2B x 2B block-tridiagonal
-    // tail tables (p2_*); does not bound baseline Thomas btd_* tables, gw_mat_/imex_*,
-    // persistent/transient workspaces or peak scratch, rebuild candidates,
-    // grid/basic-state buffers, or GMRES Arnoldi vectors.
-    static constexpr std::size_t kDefaultPrecondMaxBytes = 256ULL << 20;  // 256 MiB
+    // Budget for the persistent single-precision tables of the zonal-mean preconditioner of
+    // non-resting basic states (level operators, dense Schur blocks and block-tridiagonal
+    // tail); does not bound baseline Thomas btd_* tables, gw_mat_/imex_*, persistent/transient
+    // workspaces or peak scratch, rebuild candidates, grid/basic-state buffers, or the GMRES
+    // basis.
+    static constexpr std::size_t kDefaultPrecondMaxBytes = 1ULL << 30;  // 1 GiB, all of T85L20
     std::size_t precond_max_bytes = kDefaultPrecondMaxBytes;
 
     OPENLBM_API void populate_default_damping();

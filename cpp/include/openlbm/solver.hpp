@@ -9,7 +9,10 @@
 namespace openlbm {
 
 /**
- * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
+ * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
+ * The Krylov space grows in steps of `restart` columns up to max_iter columns or 640 MiB,
+ * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, or when the
+ * residual estimate is below tol but has not met the stricter inner test of the unscaled norm.
  * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default);
  * see solve_gmres_ex() for extended physical-vs-pinned diagnostics.
  */
@@ -25,7 +28,10 @@ OPENLBM_API void solve_gmres(
 );
 
 /**
- * Right-preconditioned restarted GMRES(restart) for L(x) + f = 0 (L(x) = -f).
+ * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
+ * The Krylov space grows in steps of `restart` columns up to max_iter columns or 640 MiB,
+ * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, or when the
+ * residual estimate is below tol but has not met the stricter inner test of the unscaled norm.
  * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres(
@@ -41,7 +47,7 @@ OPENLBM_API void solve_gmres(
 );
 
 /**
- * Extended right-preconditioned restarted GMRES(restart) populating OpenLBMSolveInfoEx
+ * Extended right-preconditioned flexible GMRES (see solve_gmres) populating OpenLBMSolveInfoEx
  * (including physical vs. gauge-pinned residual diagnostics) with OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres_ex(
@@ -56,7 +62,7 @@ OPENLBM_API void solve_gmres_ex(
 );
 
 /**
- * Extended right-preconditioned restarted GMRES(restart) populating OpenLBMSolveInfoEx
+ * Extended right-preconditioned flexible GMRES (see solve_gmres) populating OpenLBMSolveInfoEx
  * with explicit residual_norm (OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED)
  * scaling both physical and gauge-pinned residuals consistently.
  */

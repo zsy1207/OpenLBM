@@ -63,6 +63,7 @@ set(_openlbm_sources
     cpp/src/grid.cpp
     cpp/src/spectral.cpp
     cpp/src/operator.cpp
+    cpp/src/zonal_preconditioner.cpp
     cpp/src/solver.cpp
     cpp/src/c_api.cpp
 )
@@ -376,6 +377,21 @@ else()
                 target_compile_options(cpp_slab_basis_test PRIVATE -Wall -Wextra -Werror)
             endif()
             add_test(NAME cpp_slab_basis_test COMMAND cpp_slab_basis_test)
+        endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_split_dense_test.cpp")
+            add_executable(cpp_split_dense_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_split_dense_test.cpp")
+            target_include_directories(cpp_split_dense_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src"
+            )
+            target_compile_features(cpp_split_dense_test PRIVATE cxx_std_20)
+            set_target_properties(cpp_split_dense_test PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+            )
+            add_test(NAME cpp_split_dense_test COMMAND cpp_split_dense_test)
         endif()
     endif()
 endif()

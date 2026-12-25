@@ -746,6 +746,7 @@ int main() {
         str(repo_root / "cpp" / "src" / "grid.cpp"),
         str(repo_root / "cpp" / "src" / "spectral.cpp"),
         str(repo_root / "cpp" / "src" / "operator.cpp"),
+        str(repo_root / "cpp" / "src" / "zonal_preconditioner.cpp"),
         "-o",
         str(exe_path),
     ]

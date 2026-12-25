@@ -350,14 +350,10 @@ class OpenLBMLib:
         """Lazily bind and call ``openlbm_set_precond_max_bytes``.
 
         ``max_bytes`` must be an integer in ``[0, SIZE_MAX]`` (``0`` resets to
-        the native 256 MiB default). The cap bounds persistent non-resting
-        single-precision (``cfloat``/``float``) zonal-advection tables
-        (``Lvor_lu_``, ``Lvor_piv_``, ``LT_lu_``, ``LT_piv_``, ``CTv_im_``,
-        ``zonal_*_offset_``), Schur-complement LU and equilibration scale
-        tables (``schur_lu_``, ``schur_piv_``, ``schur_*_offset_``,
-        ``schur_row_scale_``, ``schur_col_scale_``), and paired ``2B x 2B``
-        block-tridiagonal tail tables (``p2_chain_off_``, ``p2_meta_``,
-        ``p2_lu_``, ``p2_piv_``, ``p2_sub_``, ``p2_sup_``, ``p2_seam_up_``);
+        the native 1 GiB default). The cap bounds the persistent
+        single-precision tables of the zonal-mean preconditioner for
+        non-resting basic states (level operators, dense Schur blocks and
+        block-tridiagonal tail);
         it does not bound baseline Thomas block-tridiagonal tables,
         gravity-wave/IMEX matrices, persistent/transient per-thread workspaces
         or peak build/apply/transform/preconditioner scratch (``ws_``,

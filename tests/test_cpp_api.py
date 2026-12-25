@@ -511,7 +511,7 @@ int main() {
     const std::size_t zonal_bytes = op.memory_bytes();
     CHECK(zonal_bytes > rest_bytes);
 
-    // Verify zonal factors (Lvor_lu_, LT_lu_, CTv_im_) use float32 (20 bytes/entry) rather than double (40 bytes/entry).
+    // Verify zonal tables use float32 (20 bytes/entry) rather than double (40 bytes/entry).
     {
         Config cfg_mem = Config::make_default(21, 12);
         Grid grid_mem = Grid::create(
@@ -568,7 +568,7 @@ int main() {
             + (2 * Km * (Tm + 1) + (Tm + 1)) * 16
             + 2 * Bm * n_schur_m * 8;
         const std::size_t max_threads_est = 16;
-        // Upper bound for paired-BTD tables at n = 21 (21 modes, at most 1 block + 1 seam block each)
+        // Slack for tail tables at n = 21; there are none at the default cutoff.
         const std::size_t p2_tables_upper =
             Tm * (4 * Bm * Bm * 8 + 2 * Bm * sizeof(int) + 64);
         const std::size_t exact_float32_delta =
@@ -956,15 +956,15 @@ int main() {
     verify_concurrent_apply_preconditioner(grid, op);
 
     // 2. True residual verification near zero damping and on strong/high-m jets
-    // Default Simmons-Burridge vertical scheme with default kDefaultSchurCutoff=20
-    // (n=21 uses paired BTD; takes ~894-923 / 30 / 23 / ~685-717 iterations at tol=1e-10, restart=40).
+    // Default Simmons-Burridge vertical scheme. By default the dense Schur block covers every n
+    // at T21 (about 67 / 19 / 15 / 96 iterations at tol=1e-10, restart=40); with
+    // OPENLBM_SCHUR_CUTOFF=20, n=21 uses the tail tables (about 163 / 19 / 15 / 191).
     verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1500, 1e-9, VerticalScheme::SimmonsBurridge);
     verify_true_residual(21, 5, 60.0, -1.0, -1.0, 11,  120, 1e-9, VerticalScheme::SimmonsBurridge);
     verify_true_residual(21, 5, 60.0, -1.0, -1.0, 15,  120, 1e-9, VerticalScheme::SimmonsBurridge);
     verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15, 1100, 1e-9, VerticalScheme::SimmonsBurridge);
 
-    // LegacyMidpoint vertical scheme with default kDefaultSchurCutoff=20
-    // (takes ~577-740 / ~238-247 iterations at tol=1e-10, restart=40 depending on FP/thread ordering).
+    // LegacyMidpoint vertical scheme (about 56 / 57 iterations, 139 / 139 with cutoff 20).
     verify_true_residual(21, 5, 30.0, 1e-9,  0.0,  3, 1000, 1e-9, VerticalScheme::LegacyMidpoint);
     verify_true_residual(21, 5, 60.0, 1e-9,  0.0, 15,  500, 1e-9, VerticalScheme::LegacyMidpoint);
 
@@ -1004,12 +1004,14 @@ int main() {
         f"stdout:\n{comp.stdout}"
     )
 
-    for omp_threads in ("1", "2"):
+    for omp_threads, cutoff in (("1", ""), ("2", ""), ("2", "20")):
         env = dict(os.environ)
         env["OMP_NUM_THREADS"] = omp_threads
+        env["OPENLBM_SCHUR_CUTOFF"] = cutoff
         run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=60)
         assert run.returncode == 0, (
-            f"Concurrent preconditioner test failed with OMP_NUM_THREADS={omp_threads}:\n"
+            f"Concurrent preconditioner test failed with OMP_NUM_THREADS={omp_threads}, "
+            f"OPENLBM_SCHUR_CUTOFF={cutoff!r}:\n"
             f"stderr:\n{run.stderr}\n"
             f"stdout:\n{run.stdout}"
         )
@@ -1017,8 +1019,11 @@ int main() {
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Global operator new interposition requires Linux ELF")
-def test_precond_workspace_growth_alloc_failure_recovery(tmp_path: Path) -> None:
+def test_precond_workspace_growth_alloc_failure_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify warm-1-thread -> grow -> injected bad_alloc -> successful same-size retry in apply_preconditioner."""
+    monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
@@ -1193,7 +1198,7 @@ void verify_growth_failure_recovery(
         // Transactional rollback: failed growth must leave the 1-thread workspace memory intact.
         CHECK(op.memory_bytes() == mem_1t);
 
-        // 3. Verify intact warm 1-thread workspace on early and late (thread-1 p2_*/srhs) failure points
+        // 3. Verify intact warm 1-thread workspace on early and late (thread-1) failure points
         if (fail_at == 2 || fail_at == expected_allocs - 2) {
             omp_set_num_threads(1);
             g_alloc_count.store(0, std::memory_order_relaxed);
@@ -1224,6 +1229,43 @@ void verify_growth_failure_recovery(
     CHECK(injected_failures == expected_allocs);
 }
 
+// Every allocation failure during set_basic_state() must surface as bad_alloc and keep the old state.
+void verify_set_basic_state_failure_recovery(
+    const openlbm::Grid& grid,
+    openlbm::LinearOperator& op,
+    const openlbm::BasicState& bs_old,
+    const openlbm::BasicState& bs_new,
+    const openlbm::Forcing& f
+) {
+    using namespace openlbm;
+    omp_set_num_threads(2);
+    State z_ref(grid);
+    State z(grid);
+    op.set_basic_state(bs_old);
+    op.apply_preconditioner(f, z_ref);
+    bool completed = false;
+    for (std::size_t fail_at = 1; fail_at <= 400 && !completed; ++fail_at) {
+        bool caught_bad_alloc = false;
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_fail_on_alloc.store(fail_at, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+        try {
+            op.set_basic_state(bs_new);
+        } catch (const std::bad_alloc&) {
+            caught_bad_alloc = true;
+        }
+        g_track_allocs.store(false, std::memory_order_relaxed);
+        g_fail_on_alloc.store(0, std::memory_order_relaxed);
+        if (caught_bad_alloc) {
+            op.apply_preconditioner(f, z);
+            CHECK(states_equal(z, z_ref));
+        } else {
+            completed = true;
+        }
+    }
+    CHECK(completed);
+}
+
 }  // namespace
 
 void* operator new(std::size_t sz) { return tracked_alloc(sz); }
@@ -1245,8 +1287,8 @@ int main() {
     }
     CHECK(team_seen == 2);
 
-    // Use T=24 > kDefaultSchurCutoff=20 so both exact Schur (n<=20) and paired BTD + seam (n>20, m>20)
-    // paths and all 13 PrecondThreadWorkspace buffers (including p2_y/p2_rhs/p2_tmp/p2_seam) are exercised.
+    // T=24 with OPENLBM_SCHUR_CUTOFF=20 exercises both the dense Schur block (n<=20) and the
+    // block-tridiagonal tail with its seam (n>20, m>20) and all PrecondThreadWorkspace buffers.
     Config cfg = Config::make_default(24, 4);
     Grid grid = Grid::create(
         cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
@@ -1270,7 +1312,7 @@ int main() {
         for (int n = 1; n <= 4; ++n) {
             f.temp(k)[grid.real_idx(0, n)] = amp / static_cast<double>(n);
         }
-        // 1<=m<=6, n<=20 (Schur + zonal: v0/t0/z_tmp/srhs/stmp) and n>20 (seam + paired BTD: p2_*)
+        // 1<=m<=6, n<=20 (dense Schur) and n>20 (seam + block-tridiagonal tail)
         for (int m = 1; m <= 6; ++m) {
             const int ridx = grid.real_idx(m, m + 1);
             f.temp(k)[ridx] = amp / static_cast<double>(m);
@@ -1281,7 +1323,7 @@ int main() {
                 f.temp(k)[ridx_hi + 1] = -0.125 * amp / static_cast<double>(m);
             }
         }
-        // m>20 modes (pure paired BTD: p2_y/p2_rhs/p2_tmp/p2_seam)
+        // m>20 modes (block-tridiagonal tail only)
         for (int m = 21; m <= 23; ++m) {
             for (int n = m; n <= grid.T; ++n) {
                 const int ridx_p2 = grid.real_idx(m, n);
@@ -1301,17 +1343,20 @@ int main() {
     const std::size_t n_schur = std::min<std::size_t>(T_sz, 20);
     const std::size_t rest_per_thread_bytes =
         (max_len * B_sz + 2 * B_sz) * 16 + max_len * sizeof(int);
+    // Lower bound of the zonal scratch: five K-level fields and two work vectors of max_nm
+    // complex<float> plus the dense right-hand side and its work vector.
     const std::size_t zonal_per_thread_bytes =
         rest_per_thread_bytes
-        + (2 * max_len * B_sz + 6 * B_sz) * 8
-        + (2 * K_sz * max_nm + max_nm + B_sz * n_schur) * 16
+        + (5 * K_sz + 2) * max_nm * 8
         + (2 * B_sz * n_schur) * 8;
 
     // Resting: 1 threads vector + 2 * 4 per-thread vectors = 9 allocations
     verify_growth_failure_recovery(grid, op, bs_rest, f, 9, rest_per_thread_bytes);
 
-    // Zonal-jet: 1 threads vector + 2 * 14 per-thread vectors (incl. p2_* and srhs_d) = 29 allocations
-    verify_growth_failure_recovery(grid, op, bs_zonal, f, 29, zonal_per_thread_bytes);
+    // Zonal-jet: 1 threads vector + 2 * 5 per-thread vectors (incl. the zonal scratch) = 11 allocations
+    verify_growth_failure_recovery(grid, op, bs_zonal, f, 11, zonal_per_thread_bytes);
+
+    verify_set_basic_state_failure_recovery(grid, op, make_zonal_jet(grid, spec, 20.0), bs_zonal, f);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
@@ -1763,6 +1808,38 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
         f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "All SlabBasis OOM tests passed." in run.stdout
+
+
+def test_cpp_split_complex_dense_kernels(tmp_path: Path) -> None:
+    """Verify the split-complex GEMV/GEMM/LU kernels of the zonal-mean preconditioner."""
+    exe_path = _find_ctest_binary("cpp_split_dense_test")
+    cxx = os.environ.get("CXX", "g++")
+    if exe_path is None and sys.platform != "win32" and shutil.which(cxx) is not None:
+        exe_path = tmp_path / "cpp_split_dense_test"
+        compile_cmd = [
+            cxx,
+            "-std=c++20",
+            "-O2",
+            "-fopenmp",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{REPO_ROOT / 'cpp' / 'include'}",
+            f"-I{REPO_ROOT / 'cpp' / 'src'}",
+            str(REPO_ROOT / "tests" / "cpp_split_dense_test.cpp"),
+            "-o",
+            str(exe_path),
+        ]
+        comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+        assert comp.returncode == 0, f"Failed to compile split-dense test:\n{comp.stderr}\n{comp.stdout}"
+    elif exe_path is None:
+        if shutil.which("cmake") is None:
+            pytest.skip("Neither a C++ compiler nor CMake is available on PATH")
+        exe_path = _build_ctest_target_with_cmake("cpp_split_dense_test", tmp_path)
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, f"Split-dense test failed:\n{run.stderr}\n{run.stdout}"
+    assert "All split-complex dense tests passed." in run.stdout
 
 
 def test_cpp_batched_transforms_memory_and_zero_alloc_apply(tmp_path: Path) -> None:

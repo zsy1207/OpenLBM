@@ -15,6 +15,10 @@
 
 namespace openlbm {
 
+namespace detail {
+class ZonalPreconditioner;
+}
+
 /**
  * Linearized dry primitive-equation tendency operator L(x) in sigma-coordinates,
  * together with an exact Coriolis-coupled block-tridiagonal spectral preconditioner
@@ -129,17 +133,14 @@ public:
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
     /**
-     * Update the memory budget (0 = default 256 MiB) for persistent non-resting
-     * single-precision (cfloat/float) zonal-advection tables (Lvor_lu_/piv,
-     * LT_lu_/piv, CTv_im_, zonal_*_offset_), Schur-complement LU and
-     * equilibration scale tables (schur_lu_/piv, schur_*_offset_,
-     * schur_row_scale_, schur_col_scale_), and paired 2B x 2B block-tridiagonal
-     * tail tables (p2_chain_off_, p2_meta_, p2_lu_, p2_piv_, p2_sub_, p2_sup_,
-     * p2_seam_up_) and rebuild if a non-resting basic state is active. Does not
-     * bound baseline Thomas btd_* tables, gw_mat_/imex_*, persistent/transient
-     * workspaces or peak build/apply/transform/preconditioner scratch (ws_,
-     * precond_ws_pool_, TeamScratchLease), or transient transactional rebuild
-     * candidates.
+     * Update the memory budget (0 = default 1 GiB) for the persistent single-precision
+     * tables of the zonal-mean preconditioner (level operators, dense Schur blocks and
+     * block-tridiagonal tail) and rebuild it if a non-resting basic state is active. When the
+     * tables do not fit, fewer total wavenumbers are covered by the dense Schur blocks and
+     * finally the block-tridiagonal btd_* tables are used alone. Does not bound the btd_*
+     * tables, gw_mat_/imex_*, persistent/transient workspaces or peak build/apply/transform/
+     * preconditioner scratch (ws_, precond_ws_pool_, TeamScratchLease), or transient
+     * transactional rebuild candidates.
      */
     OPENLBM_API void set_precond_max_bytes(std::size_t max_bytes);
 
@@ -189,10 +190,9 @@ private:
     mutable std::mutex imex_lu_mutex_;
     mutable std::shared_ptr<const ImexLuCache> imex_lu_cache_;
 
-    // Exact Coriolis-coupled block-tridiagonal spectral preconditioner:
-    // Compactly stored only for modes solved by the Thomas block-tridiagonal path
-    // (m == 0 with n >= 1, m > n_schur_, and n > n_schur_ for 1 <= m <= n_schur_).
-    // For each active BTD mode with dense index bidx = btd_idx_[cidx] >= 0:
+    // Exact Coriolis-coupled block-tridiagonal spectral preconditioner for every m of a
+    // resting state and for m == 0 (n >= 1) of any other state.
+    // For each mode with dense index bidx = btd_idx_[cidx] >= 0:
     //   Schur-complement block size blk_dim = K + 1 (D_0..D_{K-1}, pi)
     //   btd_lu_[bidx * blk_dim * blk_dim]: LU of Thomas Schur diagonal block B_tilde
     //   btd_piv_[bidx * blk_dim]:          pivot indices
@@ -204,54 +204,14 @@ private:
     std::vector<int> btd_piv_;
     std::vector<cdouble> btd_sub_;
     std::vector<cdouble> btd_sup_;
-    // Compact paired block-tridiagonal (2B x 2B, |i-j| <= 4) tables in complex<float>
-    // for non-resting m >= 1 BTD modes (n > n_schur_ and m > n_schur_).
-    using cfloat = std::complex<float>;
-    struct P2BlockMeta {
-        std::size_t lu_off = 0;
-        std::size_t piv_off = 0;
-        std::size_t sub_off = 0;
-        std::size_t sup_off = 0;
-        std::size_t up_off = 0;
-        int dim = 0;
-        int prev_dim = 0;
-        int next_dim = 0;
-    };
-    std::vector<int> p2_chain_off_;  // length 2 * T + 1, indexed by (m - 1) * 2 + parity
-    std::vector<P2BlockMeta> p2_meta_;
-    std::vector<cfloat> p2_lu_;
-    std::vector<int> p2_piv_;
-    std::vector<cfloat> p2_sub_;
-    std::vector<cfloat> p2_sup_;
-    std::vector<cfloat> p2_seam_up_;  // S_12 seam blocks (g == 0) coupling n > n_schur_ -> n <= n_schur_
 
-    // Zonal-mean advection + beta* block preconditioner for non-resting basic states (m >= 1):
-    // For each m = 1..T (Nm = T - m + 1) and k = 0..K-1, stores float32 LU of Nm x Nm complex matrices
-    // L_vor(m, k) and L_T(m, k) (factored in double with subnormals flushed before narrowing).
-    bool use_zonal_adv_precond_ = false;
-    std::vector<std::size_t> zonal_mat_offset_;  // length T + 2 (in units of cfloat/float, per m)
-    std::vector<std::size_t> zonal_piv_offset_;  // length T + 2 (in units of int, per m)
-    std::vector<cfloat> Lvor_lu_;
-    std::vector<int> Lvor_piv_;
-    std::vector<cfloat> LT_lu_;
-    std::vector<int> LT_piv_;
-    // Pure-imaginary zonal-mean meridional temperature advection C_Tv(m, k) = -i*m*M_{dTdy}*inv_lap
-    std::vector<float> CTv_im_;
-
-    // Exact (D, pi) Schur-complement LU in complex<float> for planetary/synoptic modes
-    // 1 <= m <= n <= n_schur_ (captures full non-diagonal L_vor^{-1}, L_T^{-1},
-    // and L_div zonal advection within the bounded total-wavenumber Schur block
-    // and cfg_.precond_max_bytes budget), equilibrated with per-block diagonal
-    // row/column scales D_r * S * D_c.
-    static constexpr int kDefaultSchurCutoff = 20;
-    int m_schur_ = 0;
-    int n_schur_ = 0;
-    std::vector<std::size_t> schur_mat_offset_;  // length m_schur_ + 2 (in units of cfloat, per m)
-    std::vector<std::size_t> schur_piv_offset_;  // length m_schur_ + 2 (in units of int, per m)
-    std::vector<cfloat> schur_lu_;
-    std::vector<int> schur_piv_;
-    std::vector<double> schur_row_scale_;        // length spiv_tot (D_r per m)
-    std::vector<double> schur_col_scale_;        // length spiv_tot (D_c per m)
+    // Zonal-mean preconditioner for m >= 1 of non-resting basic states. Its dense (div, pi)
+    // Schur block covers as many total wavenumbers as cfg_.precond_max_bytes allows (T42L20
+    // needs 103 MB, T63L20 340 MB and T85L20 827 MB for all of them); a truncated range
+    // converges more slowly.
+    // Null when even the tables without a dense block exceed the budget: the block-tridiagonal
+    // tables above then cover every m.
+    std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
 
     static constexpr int kApplyTile = 64;
     static constexpr std::size_t kMaxPooledScratches = 8;
@@ -391,16 +351,7 @@ private:
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> rhs;
         std::vector<int> n_list;
-        std::vector<cfloat> p2_y;
-        std::vector<cfloat> p2_rhs;
-        std::vector<cfloat> p2_tmp;
-        std::vector<cfloat> p2_seam;
-        std::vector<cdouble> v0;
-        std::vector<cdouble> t0;
-        std::vector<cdouble> z_tmp;
-        std::vector<cdouble> srhs_d;
-        std::vector<cfloat> srhs;
-        std::vector<cfloat> stmp;
+        std::vector<float> zonal;  // ZonalPreconditioner::scratch_size() floats, non-resting states
     };
     struct PrecondWorkspace {
         std::vector<PrecondThreadWorkspace> threads;

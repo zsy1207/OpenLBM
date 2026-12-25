@@ -1133,8 +1133,8 @@ def test_schur_preconditioner_omp_thread_limit_below_requested(tmp_path: Path) -
     Covers both:
       1. T7L4 non-resting zonal jet (35 m/s) with m=n=2 temperature forcing (skipped if cyclic stride
          uses requested nthreads_asm=4 instead of actual omp_get_num_threads()=1 or 2).
-      2. T23L4 non-resting zonal jet (35 m/s) at the actual default paired-Schur seam (n_schur=20),
-         forcing m=2 across n=19..22 (seam) and m=22 (pure paired BTD tail, m > n_schur).
+      2. T23L4 non-resting zonal jet (35 m/s) at the seam of the dense Schur block (cutoff 20),
+         forcing m=2 across n=19..22 (seam) and m=22 (block-tridiagonal tail only, m > cutoff).
     """
     tests_dir = str(Path(__file__).resolve().parent)
     worker_script = r"""
@@ -1193,7 +1193,7 @@ with DryLBM(truncation=7, nlev=4) as model:
     assert other_max <= 1e-13 * m2_norm, f"Unexpected cross-m leakage in T7L4 m=2: {other_max:.3e}"
     np.save(out_dir / "x_m2.npy", x_m2)
 
-# Case 2: T23L4 non-resting zonal jet (35 m/s) at actual default paired-Schur seam (n_schur=20)
+# Case 2: T23L4 non-resting zonal jet (35 m/s) with OPENLBM_SCHUR_CUTOFF=20
 with DryLBM(truncation=23, nlev=4) as model:
     bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=35.0)
     model.set_basic_state(**bs)
@@ -1203,7 +1203,7 @@ with DryLBM(truncation=23, nlev=4) as model:
     m_off = real_idx_table(T)
     f_seam = np.zeros(model.state_size, dtype=np.float64)
 
-    # Force m=2 across the actual n_schur=20 seam (n=19, 20 in exact Schur; n=21, 22 in paired BTD)
+    # Force m=2 across the seam (n=19, 20 in the dense Schur block; n=21, 22 in the tail)
     for idx_n, n in enumerate((19, 20, 21, 22)):
         ri = m_off[2] + 2 * (n - 2)
         f_seam[(2 * K + (K // 2)) * nmodes + ri] = 1e-5 * (1.0 + 0.1 * idx_n)
@@ -1232,7 +1232,7 @@ with DryLBM(truncation=23, nlev=4) as model:
         case_dir = tmp_path / tag
         case_dir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
-        env.pop("OPENLBM_SCHUR_CUTOFF", None)
+        env["OPENLBM_SCHUR_CUTOFF"] = "20"
         env["OMP_NUM_THREADS"] = str(omp_num_threads)
         env["OMP_THREAD_LIMIT"] = str(omp_thread_limit)
         proc = subprocess.run(
@@ -1984,37 +1984,84 @@ def test_incompatible_mass_source_forcing_not_reported_converged(
         assert phys_rel_res < 1e-12
 
 
-def test_preconditioner_compact_memory_and_schur_cutoff() -> None:
-    """Verify compact BTD buffers and bounded Schur cutoff reduce RAM at T42L20 and T63L20."""
+def test_preconditioner_compact_memory_and_schur_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify memory of the dense Schur tables at T42L20, their release, and the cutoff override."""
     mib = 1024.0 * 1024.0
+    monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
     with DryLBM(truncation=42, nlev=20) as m42:
         rest_mem0 = m42.memory_bytes / mib
         bs3d = make_3d_basic_state(m42.lat, m42.lon, m42.sigma)
         m42.set_basic_state(**bs3d)
-        mem_3d = m42.memory_bytes / mib
-        # Baseline unbounded Schur (m_schur=T=42) consumed ~152 MiB (with padded basic-state cache);
-        # with n_schur=20 it stays ~81 MiB.
-        assert mem_3d < 95.0, f"T42L20 3D memory too high: {mem_3d:.2f} MiB"
+        mem_full = m42.memory_bytes / mib
+        # The Schur blocks of all total wavenumbers fit the 1 GiB budget (86 MiB in float32)
+        assert mem_full < 150.0, f"T42L20 3D memory too high: {mem_full:.2f} MiB"
 
-        # Switching back to resting state must release Schur and paired-BTD buffers.
+        # Switching back to resting state must release the zonal-mean preconditioner tables.
         m42.set_basic_state_rest()
         rest_mem1 = m42.memory_bytes / mib
-        assert rest_mem1 < mem_3d - 25.0, (
-            f"Expected >25 MiB released when switching 3D -> rest, got {mem_3d:.2f} -> {rest_mem1:.2f} MiB"
+        assert rest_mem1 < mem_full - 25.0, (
+            f"Expected >25 MiB released when switching 3D -> rest, got {mem_full:.2f} -> {rest_mem1:.2f} MiB"
         )
         assert rest_mem0 < 30.0
+
+        # A small cutoff trades iterations for memory.
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
+        m42.set_basic_state(**bs3d)
+        mem_cut = m42.memory_bytes / mib
+        assert mem_cut < 95.0, f"T42L20 3D memory with cutoff 20 too high: {mem_cut:.2f} MiB"
 
     with DryLBM(truncation=63, nlev=20) as m63:
         bs63 = make_3d_basic_state(m63.lat, m63.lon, m63.sigma)
         m63.set_basic_state(**bs63)
         mem_63 = m63.memory_bytes / mib
-        # Baseline unbounded Schur at T63L20 consumed ~521 MiB (with padded basic-state cache);
-        # bounded n_schur=20 stays ~262 MiB.
-        assert mem_63 < 300.0, f"T63L20 3D memory too high: {mem_63:.2f} MiB"
+        assert mem_63 < 300.0, f"T63L20 3D memory with cutoff 20 too high: {mem_63:.2f} MiB"
 
 
-def test_openmp_thread_determinism_t42_schur_and_btd() -> None:
-    """Verify 1 vs 4 OpenMP threads match at T42L10 (exercising both n<=20 Schur and n>20 BTD)."""
+def test_steady_gmres_iteration_counts_t21l20(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard GMRES efficiency: reference counts are 20 (zonal) and about 120 (3D) iterations."""
+    monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
+    with DryLBM(truncation=21, nlev=20) as model:
+        f_spec = model.state_grid_to_spec(T=make_gill_heating(model.lat, model.lon, model.sigma))
+        for make_state, limit in ((make_zonal_basic_state, 30), (make_3d_basic_state, 160)):
+            model.set_basic_state(**make_state(model.lat, model.lon, model.sigma))
+            _, info = model.solve_steady_spec(f_spec, tol=1e-8, max_iter=400, restart=60)
+            assert info.pinned_converged, info
+            assert info.iterations <= limit, info
+
+
+def test_steady_solvers_are_independent_of_forcing_amplitude() -> None:
+    """Scaling the forcing must scale the solution: the float32 preconditioner may not under- or overflow."""
+    with DryLBM(truncation=10, nlev=6) as model:
+        model.set_basic_state(**make_zonal_basic_state(model.lat, model.lon, model.sigma))
+        f_spec = model.state_grid_to_spec(T=make_gill_heating(model.lat, model.lon, model.sigma))
+        for solver in (SolverType.GMRES, SolverType.BICGSTAB):
+            x_ref, ref = model.solve_steady_spec(f_spec, tol=1e-10, max_iter=100, restart=40, solver=solver)
+            assert ref.converged, ref
+            for alpha in (1e-40, 1e-20, 1e20, 1e40):
+                x, info = model.solve_steady_spec(
+                    alpha * f_spec, tol=1e-10, max_iter=100, restart=40, solver=solver
+                )
+                assert info.converged and abs(info.iterations - ref.iterations) <= 1, (solver, alpha, info)
+                assert np.linalg.norm(x / alpha - x_ref) < 1e-8 * np.linalg.norm(x_ref)
+
+
+def test_resting_state_solves_in_one_iteration() -> None:
+    """The preconditioner of a resting state is an exact double-precision inverse."""
+    with DryLBM(truncation=21, nlev=10) as model:
+        f_spec = model.state_grid_to_spec(T=make_gill_heating(model.lat, model.lon, model.sigma))
+        _, info = model.solve_steady_spec(f_spec, tol=1e-10, max_iter=1)
+        assert info.converged and info.iterations == 1, info
+
+
+@pytest.mark.parametrize("cutoff", [None, "20"])
+def test_openmp_thread_determinism_t42_schur_and_btd(
+    monkeypatch: pytest.MonkeyPatch, cutoff: str | None
+) -> None:
+    """Verify 1 vs 4 OpenMP threads match at T42L10 with full dense Schur blocks and with a tail n>20."""
+    if cutoff is None:
+        monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
+    else:
+        monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", cutoff)
     with DryLBM(truncation=42, nlev=10, num_threads=1) as m1, DryLBM(
         truncation=42, nlev=10, num_threads=4
     ) as m4:
@@ -2111,7 +2158,7 @@ def test_mixed_schur_btd_seam_and_high_m_matches_full_schur(monkeypatch: pytest.
     high_m_modes = [(m, n) for m in range(21, 28) for n in range(m, min(T, m + 4) + 1)]
     combined_modes = seam_modes + high_m_modes
 
-    monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
+    monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
     with DryLBM(truncation=T, nlev=K) as m_mixed:
         bs = build_strong_nonzonal_state(m_mixed.lat, m_mixed.lon, m_mixed.sigma)
         m_mixed.set_basic_state(**bs)
@@ -3263,3 +3310,22 @@ def test_t21l20_simmons_burridge_tiny_temp_forcing_and_pinned_semantics(
         assert float(np.max(np.abs(x_inc))) > 0.0
 
 
+@pytest.mark.parametrize("seed", [1, 3])
+def test_unscaled_norm_converges_at_tolerance_near_rounding_level(seed: int) -> None:
+    """GMRES restarts from the true residual when its estimate stagnates just below tol."""
+    with DryLBM(truncation=21, nlev=8, num_threads=1) as model:
+        model.set_basic_state(
+            **make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=25.0)
+        )
+        nk = 2 * model.nlev * (model.state_size // (3 * model.nlev + 1))
+        f_spec = np.random.default_rng(seed).standard_normal(model.state_size)
+        f_spec[:nk] *= 1e-10
+        f_spec[nk : nk + nk // 2] *= 1e-5
+        f_spec[nk + nk // 2 :] *= 1e-7
+        f_spec[nk + nk // 2] = 0.0  # no net mass source
+        for tol in (1e-13, 5e-14):
+            _, info = model.solve_steady_spec(
+                f_spec, tol=tol, max_iter=200, restart=30, residual_norm="unscaled"
+            )
+            assert info.pinned_converged and info.pinned_rel_residual <= tol
+            assert info.iterations < 100

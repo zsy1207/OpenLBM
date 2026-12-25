@@ -150,8 +150,12 @@ def test_3d_apply_numerical_equivalence_and_workspace_aliasing() -> None:
         assert rel_lin < 1e-12, f"3D apply() linearity violated: rel_err={rel_lin:.3e}"
 
 
-def test_t42l20_memory_reduction_and_state_transitions() -> None:
-    """Verify historical footprint savings and exact state transitions on T42L20."""
+def test_t42l20_memory_reduction_and_state_transitions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify historical footprint savings and exact state transitions on T42L20.
+
+    The 3D baseline was recorded with dense Schur tables up to n = 20, so compare at that cutoff.
+    """
+    monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
     with DryLBM(truncation=42, nlev=20, num_threads=1) as m:
         rest_mem_initial = m.memory_bytes
         rest_drop = _BASELINE_T42L20_REST_BYTES - rest_mem_initial

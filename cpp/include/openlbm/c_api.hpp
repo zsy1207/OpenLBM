@@ -318,20 +318,17 @@ OPENLBM_API const char* openlbm_version(void);
 OPENLBM_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
 
 /**
- * Set the preconditioner memory budget in bytes (0 = default 256 MiB).
+ * Set the preconditioner memory budget in bytes (0 = default 1 GiB).
  *
- * Bounds persistent non-resting single-precision (cfloat/float) zonal-advection
- * tables (Lvor_lu_, Lvor_piv_, LT_lu_, LT_piv_, CTv_im_, zonal_*_offset_),
- * Schur-complement LU and equilibration scale tables (schur_lu_, schur_piv_,
- * schur_*_offset_, schur_row_scale_, schur_col_scale_), and
- * paired 2B x 2B block-tridiagonal tail tables (p2_chain_off_, p2_meta_,
- * p2_lu_, p2_piv_, p2_sub_, p2_sup_, p2_seam_up_), falling back to the
- * lightweight Thomas block-tridiagonal preconditioner when exceeded. Does NOT
- * bound baseline Thomas block-tridiagonal tables (btd_*), gravity-wave/IMEX
- * matrices (gw_mat_, imex_*), persistent or transient per-thread workspaces and
- * peak build/apply/transform/preconditioner scratch (ws_, precond_ws_pool_,
- * TeamScratchLease), transient transactional rebuild candidates, grid or
- * basic-state buffers, or GMRES Arnoldi basis vectors (separate 640 MiB cap).
+ * Bounds the persistent single-precision tables of the zonal-mean preconditioner that
+ * non-resting basic states use (level operators, dense Schur blocks and block-tridiagonal
+ * tail). When they do not fit, the dense Schur blocks cover fewer total wavenumbers, and
+ * below the size of the remaining tables the lightweight Thomas block-tridiagonal
+ * preconditioner is used. Does NOT bound baseline Thomas block-tridiagonal tables (btd_*),
+ * gravity-wave/IMEX matrices (gw_mat_, imex_*), persistent or transient per-thread
+ * workspaces and peak build/apply/transform/preconditioner scratch (ws_, precond_ws_pool_,
+ * TeamScratchLease), transient transactional rebuild candidates, grid or basic-state
+ * buffers, or the GMRES basis vectors (separate 640 MiB cap).
  *
  * If a non-resting basic state is already active, rebuilds the preconditioner
  * under the new budget. Returns 0 on success, -1 on error.
@@ -608,6 +605,8 @@ OPENLBM_API int openlbm_apply_operator(
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
+ *   The Krylov space grows in steps of this size while it stays below 640 MiB (12 bytes per
+ *   state entry and iteration, allocated on demand, not included in openlbm_memory_bytes()).
  * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
  * - info: optional v0.1 diagnostic output struct (may be NULL).
  */

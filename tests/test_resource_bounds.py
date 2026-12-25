@@ -410,9 +410,9 @@ def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
         m.set_basic_state(u=u)
         mem_tight = m.memory_bytes
 
-        # Resetting to 0 restores the 256 MiB default and rebuilds the preconditioner
+        # Resetting to 0 restores the 1 GiB default and rebuilds the preconditioner
         assert m._core.set_precond_max_bytes(m._handle, 0) == 0
-        assert m._core.get_precond_max_bytes(m._handle) == (256 << 20)
+        assert m._core.get_precond_max_bytes(m._handle) == (1 << 30)
         mem_default = m.memory_bytes
         assert mem_default > mem_tight
 
@@ -541,10 +541,15 @@ def test_grid_dimension_upper_bounds_and_highres_basic_state(tmp_path: Path) -> 
 
     # Explicitly raising max_truncation=256 exercises the C++ preconditioner budget cap
     # without hitting std::bad_alloc (previously tried to allocate ~5.83 GiB for schur_lu_)
-    with DryLBM.from_netcdf(nc_path, num_threads=1, max_truncation=256) as model:
-        assert model.truncation == 170
-        assert model.nlev == 20
-        assert model.memory_bytes < 1024 * 1024 * 1024
+    # for the default budget (1 GiB) and for an explicit smaller one. All other buffers of the
+    # handle together stay below 768 MiB.
+    for budget, threads in ((None, 4), (256 << 20, 1)):
+        with DryLBM.from_netcdf(
+            nc_path, num_threads=threads, max_truncation=256, precond_max_bytes=budget
+        ) as model:
+            assert model.truncation == 170
+            assert model.nlev == 20
+            assert model.memory_bytes < (budget or (1 << 30)) + (768 << 20)
 
 
 def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None:
@@ -930,7 +935,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
         limit = min(limit, hard)
     resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
 
-    # Raising the budget to default 256 MiB triggers a ~105 MiB Schur rebuild and must fail cleanly.
+    # Raising the budget to the 1 GiB default triggers a ~105 MiB Schur rebuild and must fail cleanly.
     rc = model._core.set_precond_max_bytes(model._handle, 0)
     err = model._lib.openlbm_last_error(model._handle).decode("utf-8", errors="replace")
     budget_after_fail = model._core.get_precond_max_bytes(model._handle)
@@ -1035,9 +1040,9 @@ def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None
             with pytest.raises(ValueError, match="max_bytes must be an integer in"):
                 m._core.set_precond_max_bytes(m._handle, bad)
 
-        # Low-level setter accepts 0 (reset to 256 MiB default), np.int64, and SIZE_MAX
+        # Low-level setter accepts 0 (reset to 1 GiB default), np.int64, and SIZE_MAX
         assert m._core.set_precond_max_bytes(m._handle, 0) == 0
-        assert m._core.get_precond_max_bytes(m._handle) == (256 << 20)
+        assert m._core.get_precond_max_bytes(m._handle) == (1 << 30)
         assert m._core.set_precond_max_bytes(m._handle, np.int64(2_000_000)) == 0
         assert m._core.get_precond_max_bytes(m._handle) == 2_000_000
         assert m._core.set_precond_max_bytes(m._handle, _SIZE_T_MAX) == 0
@@ -1173,52 +1178,58 @@ def test_numpy_bool_rejected_before_operator_index_all_paths(
 
 
 def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
-    """Verify precond_max_bytes accounts for exact #75/#38 zonal + equilibrated Schur + paired p2 tables."""
+    """Verify precond_max_bytes accounts for exact level-operator + dense Schur + tail tables."""
 
-    class _P2BlockMeta(ctypes.Structure):
+    class _TailBlock(ctypes.Structure):
         _fields_ = [
-            ("lu_off", ctypes.c_size_t),
-            ("piv_off", ctypes.c_size_t),
-            ("sub_off", ctypes.c_size_t),
-            ("sup_off", ctypes.c_size_t),
-            ("up_off", ctypes.c_size_t),
-            ("dim", ctypes.c_int),
-            ("prev_dim", ctypes.c_int),
-            ("next_dim", ctypes.c_int),
+            ("n0", ctypes.c_int),
+            ("count", ctypes.c_int),
+            ("prev_count", ctypes.c_int),
+            ("next_count", ctypes.c_int),
+            ("inv", ctypes.c_size_t),
+            ("upper", ctypes.c_size_t),
+            ("lower", ctypes.c_size_t),
+            ("seam", ctypes.c_size_t),
         ]
 
-    sz_cfloat = 2 * ctypes.sizeof(ctypes.c_float)
     sz_float = ctypes.sizeof(ctypes.c_float)
     sz_cdouble = 2 * ctypes.sizeof(ctypes.c_double)
     sz_double = ctypes.sizeof(ctypes.c_double)
     sz_int = ctypes.sizeof(ctypes.c_int)
     sz_size_t = ctypes.sizeof(ctypes.c_size_t)
-    sz_p2_meta = ctypes.sizeof(_P2BlockMeta)
+    sz_tail_block = ctypes.sizeof(_TailBlock)
 
     T = 12
     K = 2
     B = K + 1
+    ncomplex = (T + 1) * (T + 2) // 2
 
+    def padded(n: int) -> int:
+        return (n + 7) // 8 * 8  # split-complex columns are padded to 8 entries
+
+    def split_floats(rows: int, cols: int) -> int:
+        return 2 * padded(rows) * cols
+
+    # lap, hydro_G, C_gw, cor_minus, cor_plus and three per-m offset tables
+    zonal_bytes_f32 = (
+        (T + 1) + K * K + K * K + 2 * ncomplex
+    ) * sz_float + 3 * (T + 2) * sz_size_t
+    # L_vor^{-1}, L_T^{-1} (complex) and the imaginary vorticity -> temperature coupling
+    zonal_bytes_f32 += (
+        sum(5 * K * padded(T - m + 1) * (T - m + 1) for m in range(1, T + 1)) * sz_float
+    )
     zonal_mat_tot = sum(K * (T - m + 1) ** 2 for m in range(1, T + 1))
     zonal_piv_tot = sum(K * (T - m + 1) for m in range(1, T + 1))
-    zonal_bytes_f32 = (
-        zonal_mat_tot * (2 * sz_cfloat + sz_float)
-        + zonal_piv_tot * (2 * sz_int)
-        + 2 * (T + 2) * sz_size_t
-    )
     old_zonal_bytes_f64 = (
         zonal_mat_tot * (2 * sz_cdouble + sz_double) + zonal_piv_tot * (2 * sz_int)
     )
 
     def tail_bytes(ns: int) -> int:
-        schur_b = 2 * (ns + 2) * sz_size_t
+        total = (2 * T + 1) * sz_int
         for m in range(1, ns + 1):
             mdim = B * (ns - m + 1)
-            # schur_lu_ (cfloat) + schur_piv_ (int) + schur_row_scale_/schur_col_scale_ (2 * double)
-            schur_b += mdim * mdim * sz_cfloat + mdim * sz_int + mdim * 2 * sz_double
-        p2_cf = 0
-        p2_piv = 0
-        p2_meta = 0
+            # schur_lu_ (split complex float) + schur_row_/schur_col_ (float) + schur_perm_ (int)
+            total += (split_floats(mdim, mdim) + 2 * mdim) * sz_float + mdim * sz_int
         for m in range(1, T + 1):
             n_btd_start = (ns + 1) if m <= ns else m
             for parity in (0, 1):
@@ -1229,36 +1240,32 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
                 ng = (nlen + 1) // 2
                 n_seam = min(2, (n0 - m) // 2) if (m <= ns and n0 - 2 >= m) else 0
                 for g in range(ng):
-                    cnt = min(2, nlen - 2 * g)
-                    dim = cnt * B
+                    dim = min(2, nlen - 2 * g) * B
                     prev_dim = (2 * B) if g > 0 else (n_seam * B)
                     next_dim = (
                         min(2, nlen - 2 * (g + 1)) * B if (g + 1 < ng) else 0
                     )
-                    p2_cf += dim * dim + dim * prev_dim + dim * next_dim
-                    if g == 0 and prev_dim > 0:
-                        p2_cf += prev_dim * dim
-                    p2_piv += dim
-                    p2_meta += 1
-        p2_b = (
-            p2_cf * sz_cfloat
-            + p2_piv * sz_int
-            + p2_meta * sz_p2_meta
-            + (2 * T + 1) * sz_int
-        )
-        return schur_b + p2_b
+                    floats = (
+                        split_floats(dim, dim)
+                        + split_floats(dim, next_dim)
+                        + split_floats(dim, prev_dim)
+                    )
+                    if g == 0:
+                        floats += split_floats(prev_dim, dim)
+                    total += floats * sz_float + sz_tail_block
+        return total
 
     min_nonrest = min(zonal_bytes_f32 + tail_bytes(ns) for ns in range(0, T + 1))
     exact_full = zonal_bytes_f32 + tail_bytes(T)
-    # Compact #75 float32 zonal + paired p2 minimum is strictly below the old cdouble/double zonal estimate
-    assert min_nonrest < old_zonal_bytes_f64
+    # The single-precision level operators stay below the double-precision estimate
+    assert zonal_bytes_f32 < old_zonal_bytes_f64
 
     with DryLBM(truncation=T, nlev=K, num_threads=1, precond_max_bytes=min_nonrest - 1) as m:
         u = np.full((m.nlev, m.nlat, m.nlon), 10.0, dtype=np.float64)
         m.set_basic_state(u=u)
         mem_fallback = m.memory_bytes
 
-        # Exact minimum zonal(f32) + paired p2 budget enables zonal + paired tables (below old cdouble zonal size)
+        # Exact minimum budget: level operators + tail tables without a dense block
         assert m._core.set_precond_max_bytes(m._handle, min_nonrest) == 0
         mem_min_nonrest = m.memory_bytes
         assert mem_min_nonrest > mem_fallback
@@ -1267,7 +1274,7 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         assert m._core.set_precond_max_bytes(m._handle, exact_full - 1) == 0
         mem_below_full = m.memory_bytes
 
-        # Exact full budget matches the unconstrained default (256 MiB) persistent footprint
+        # Exact full budget matches the unconstrained default (1 GiB) persistent footprint
         assert m._core.set_precond_max_bytes(m._handle, exact_full) == 0
         mem_exact_full = m.memory_bytes
         assert mem_exact_full > mem_below_full
