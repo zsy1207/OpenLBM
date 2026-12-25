@@ -2860,7 +2860,16 @@ int main() {
     CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(), z_op.data.size() * sizeof(double)) == 0);
     CHECK(op.memory_bytes() == fresh_bs2.memory_bytes());
 
-    // 2. Budget transitions: full -> partial -> full -> BTD -> partial -> BTD -> full
+    // 2. Budget transitions after releasing unpadded 3D basic-state buffers (#122 packed-state
+    //    contract) and with a live OPENLBM_SCHUR_CUTOFF change (#161 binding-time snapshot):
+    //    full -> partial -> full -> BTD -> partial -> BTD -> full
+    openlbm::BasicState bs2_released = bs2;
+    openlbm::LinearOperator op_packed(grid, spec, cfg);
+    op_packed.set_basic_state(bs2_released);
+    bs2_released.release_3d_buffers();
+    op_packed.apply_preconditioner(rhs, z_op);
+    CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(), z_op.data.size() * sizeof(double)) == 0);
+
     const std::size_t full_budget = std::size_t{64} << 20;
     const std::size_t partial_budget = std::size_t{2} << 20;
     const std::size_t btd_budget = std::size_t{1024};
@@ -2868,21 +2877,29 @@ int main() {
         full_budget, partial_budget, full_budget, btd_budget,
         partial_budget, btd_budget, full_budget,
     };
+    ::setenv("OPENLBM_SCHUR_CUTOFF", "0", 1);
     for (std::size_t b : seq) {
         op.set_precond_max_bytes(b);
+        op_packed.set_precond_max_bytes(b);
+        ::unsetenv("OPENLBM_SCHUR_CUTOFF");
         openlbm::Config c_ref = cfg;
         c_ref.precond_max_bytes = b;
         openlbm::LinearOperator ref(grid, spec, c_ref);
         ref.set_basic_state(bs2);
+        ::setenv("OPENLBM_SCHUR_CUTOFF", "0", 1);
 
         op.apply_preconditioner(rhs, z_op);
         ref.apply_preconditioner(rhs, z_ref);
         CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(), z_op.data.size() * sizeof(double)) == 0);
+        op_packed.apply_preconditioner(rhs, z_op);
+        CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(), z_op.data.size() * sizeof(double)) == 0);
         // Workspace pool may retain a larger zonal scratch on shrink; at full budget bytes match.
         if (b == full_budget) {
             CHECK(op.memory_bytes() == ref.memory_bytes());
+            CHECK(op_packed.memory_bytes() == ref.memory_bytes());
         }
     }
+    ::unsetenv("OPENLBM_SCHUR_CUTOFF");
 
     // 3. Strong exception safety on zonal-to-zonal set_precond_max_bytes
     op.set_precond_max_bytes(full_budget);

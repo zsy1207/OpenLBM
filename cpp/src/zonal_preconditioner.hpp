@@ -57,18 +57,23 @@ public:
 
     /**
      * Phase 1 (fallible staging) of a cutoff-only budget switch for the same basic state:
-     * stages BuildInput, BuildScratch, and replacement cutoff tables (with uninitialized
-     * cutoff_mat_) without mutating *this or touching physical pages of the new cutoff_mat_.
+     * stages BuildInput, BuildScratch, and a new unpublished ZonalPreconditioner sharing
+     * immutable level tables (with uninitialized cutoff_mat_) without mutating *this or
+     * touching physical pages of the new cutoff_mat_.
      */
     CutoffChangePlanPtr prepare_cutoff_change(const SpectralTransform& spec, const Config& cfg,
                                               const BasicStateView& bs, const Couplings& op,
                                               int schur_cutoff) const;
 
     /**
-     * Phase 2 (no-throw, zero-allocation): releases old cutoff_mat_, swaps in staged cutoff
-     * tables, and populates the new cutoff_mat_ in parallel while keeping level tables intact.
+     * Phase 2 (no-throw, zero-allocation): populates the staged ZonalPreconditioner's
+     * cutoff_mat_ in parallel (keeping shared immutable level tables intact) and publishes
+     * it as an immutable shared_ptr<const ZonalPreconditioner>. Callers should drop their
+     * reference to the replaced ZonalPreconditioner before calling finish_cutoff_change()
+     * so old and new cutoff_mat_ buffers do not coexist in RSS when unshared.
      */
-    void commit_cutoff_change(CutoffChangePlanPtr plan) noexcept;
+    static std::shared_ptr<const ZonalPreconditioner>
+    finish_cutoff_change(CutoffChangePlanPtr plan) noexcept;
 
     /** Heap memory of the tables for a given cutoff in 0..T. */
     static std::size_t table_bytes(const Grid& grid, int schur_cutoff) noexcept;
@@ -104,8 +109,13 @@ public:
     };
 
 private:
+    struct CutoffStageTag {};
     struct BuildInput;
     struct BuildScratch;
+    struct LevelTables;
+
+    ZonalPreconditioner(CutoffStageTag, const Grid& grid,
+                        std::shared_ptr<const LevelTables> level_tables, int schur_cutoff);
 
     // Uninitialized buffer for large tables written in parallel by build_wavenumber().
     // Avoids single-threaded zero-fill, enables OpenMP parallel first-touch, and maps large
@@ -158,9 +168,9 @@ private:
     static void init_build_scratch(std::vector<BuildScratch>& scratch, int K, int B, int T,
                                    int n_schur);
     void run_build_loop(const BuildInput& in, SpectralTransform::TeamScratchLease& lease,
-                        std::vector<BuildScratch>& scratch, bool write_level_tables) noexcept;
+                        std::vector<BuildScratch>& scratch, LevelTables* writable_levels) noexcept;
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
-                          bool write_level_tables) noexcept;
+                          LevelTables* writable_levels) noexcept;
 
     const Grid& grid_;
     int K_ = 0;
@@ -168,12 +178,9 @@ private:
     int T_ = 0;
     int n_schur_ = 0;
 
-    // Couplings in single precision, by complex mode index and level pair
-    std::vector<float> lap_, cor_minus_, cor_plus_, hydro_G_, C_gw_;
-
-    // Per (m, level): L_vor^{-1}, L_T^{-1} (split complex) and Im of the vor -> T coupling
-    std::vector<std::size_t> level_offset_; // per m, in units of ld * Nm floats
-    UninitFloatBuffer vor_inv_, temp_inv_, vor_to_temp_;
+    // Cutoff-independent couplings and per-(m, level) tables shared immutably across
+    // cutoff-only budget switches.
+    std::shared_ptr<const LevelTables> level_tables_;
 
     // Equilibrated dense (div, pi) Schur complement per m and tail groups of chain (m, parity)
     // packed contiguously into a single cutoff-dependent buffer (Schur LU at [0, schur_total),

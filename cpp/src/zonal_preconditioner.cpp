@@ -172,22 +172,24 @@ int ZonalPreconditioner::cutoff_for_budget(const Grid& grid, int max_cutoff,
     return cutoff;
 }
 
+struct ZonalPreconditioner::LevelTables {
+    // Couplings in single precision, by complex mode index and level pair
+    std::vector<float> lap, cor_minus, cor_plus, hydro_G, C_gw;
+
+    // Per (m, level): L_vor^{-1}, L_T^{-1} (split complex) and Im of the vor -> T coupling
+    std::vector<std::size_t> level_offset; // per m, in units of ld * Nm floats
+    UninitFloatBuffer vor_inv, temp_inv, vor_to_temp;
+};
+
 struct ZonalPreconditioner::CutoffChangePlan {
-    int n_schur = 0;
+    std::shared_ptr<ZonalPreconditioner> next_zonal;
     BuildInput in;
-    std::vector<std::size_t> schur_offset;
-    std::vector<std::size_t> scale_offset;
-    std::vector<float> schur_row, schur_col;
-    std::vector<int> schur_perm;
-    std::vector<int> tail_offset;
-    std::vector<TailBlock> tail;
-    UninitFloatBuffer cutoff_mat;
     std::unique_ptr<SpectralTransform::TeamScratchLease> lease;
     std::vector<BuildScratch> scratch;
 
-    CutoffChangePlan(int n_schur_in, const SpectralTransform& spec, const Config& cfg,
-                     const BasicStateView& bs, const Couplings& op)
-        : n_schur(n_schur_in), in{spec, cfg, bs, op, {}, {}, {}, {}} {}
+    CutoffChangePlan(std::shared_ptr<ZonalPreconditioner> next_in, const SpectralTransform& spec,
+                     const Config& cfg, const BasicStateView& bs, const Couplings& op)
+        : next_zonal(std::move(next_in)), in{spec, cfg, bs, op, {}, {}, {}, {}} {}
 };
 
 void ZonalPreconditioner::CutoffChangePlanDeleter::operator()(CutoffChangePlan* p) const noexcept {
@@ -237,6 +239,25 @@ void ZonalPreconditioner::init_build_scratch(std::vector<BuildScratch>& scratch,
     }
 }
 
+ZonalPreconditioner::ZonalPreconditioner(CutoffStageTag, const Grid& grid,
+                                         std::shared_ptr<const LevelTables> level_tables,
+                                         int schur_cutoff)
+    : grid_(grid), K_(grid.nlev), B_(grid.nlev + 1), T_(grid.T),
+      n_schur_(std::clamp(schur_cutoff, 0, grid.T)), level_tables_(std::move(level_tables)) {
+    schur_offset_.assign(usz(T_ + 2), 0);
+    scale_offset_.assign(usz(T_ + 2), 0);
+    for (int m = 1; m <= T_; ++m) {
+        const int dim = (m <= n_schur_) ? B_ * (n_schur_ - m + 1) : 0;
+        schur_offset_[usz(m + 1)] = schur_offset_[usz(m)] + split_size(dim, dim);
+        scale_offset_[usz(m + 1)] = scale_offset_[usz(m)] + usz(dim);
+    }
+    schur_row_.assign(scale_offset_[usz(T_ + 1)], 1.0f);
+    schur_col_.assign(scale_offset_[usz(T_ + 1)], 1.0f);
+    schur_perm_.assign(scale_offset_[usz(T_ + 1)], 0);
+    layout_cutoff_mat_into(T_, B_, n_schur_, schur_offset_[usz(T_ + 1)], tail_offset_, tail_,
+                           cutoff_mat_);
+}
+
 ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec,
                                          const Config& cfg, const BasicStateView& bs,
                                          const Couplings& op, int schur_cutoff)
@@ -251,26 +272,30 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
                        [](double v) { return static_cast<float>(v); });
         return dst;
     };
-    lap_ = to_float(grid.lap);
-    hydro_G_ = to_float(grid.hydro_G);
-    C_gw_ = to_float(op.C_gw);
-    cor_minus_ = to_float(op.cor_minus);
-    cor_plus_ = to_float(op.cor_plus);
+    auto levels = std::make_shared<LevelTables>();
+    levels->lap = to_float(grid.lap);
+    levels->hydro_G = to_float(grid.hydro_G);
+    levels->C_gw = to_float(op.C_gw);
+    levels->cor_minus = to_float(op.cor_minus);
+    levels->cor_plus = to_float(op.cor_plus);
 
-    level_offset_.assign(usz(T_ + 2), 0);
+    levels->level_offset.assign(usz(T_ + 2), 0);
     schur_offset_.assign(usz(T_ + 2), 0);
     scale_offset_.assign(usz(T_ + 2), 0);
     for (int m = 1; m <= T_; ++m) {
         const int Nm = T_ - m + 1;
         const int dim = (m <= n_schur_) ? B_ * (n_schur_ - m + 1) : 0;
-        level_offset_[usz(m + 1)] = level_offset_[usz(m)] + usz(K_) * usz(split_ld(Nm)) * usz(Nm);
+        levels->level_offset[usz(m + 1)] =
+            levels->level_offset[usz(m)] + usz(K_) * usz(split_ld(Nm)) * usz(Nm);
         schur_offset_[usz(m + 1)] = schur_offset_[usz(m)] + split_size(dim, dim);
         scale_offset_[usz(m + 1)] = scale_offset_[usz(m)] + usz(dim);
     }
-    const std::size_t level_total = level_offset_[usz(T_ + 1)];
-    vor_inv_.allocate(2 * level_total);
-    temp_inv_.allocate(2 * level_total);
-    vor_to_temp_.allocate(level_total);
+    const std::size_t level_total = levels->level_offset[usz(T_ + 1)];
+    levels->vor_inv.allocate(2 * level_total);
+    levels->temp_inv.allocate(2 * level_total);
+    levels->vor_to_temp.allocate(level_total);
+    level_tables_ = levels;
+
     schur_row_.assign(scale_offset_[usz(T_ + 1)], 1.0f);
     schur_col_.assign(scale_offset_[usz(T_ + 1)], 1.0f);
     schur_perm_.assign(scale_offset_[usz(T_ + 1)], 0);
@@ -281,7 +306,7 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
     SpectralTransform::TeamScratchLease lease(spec, nthreads);
     std::vector<BuildScratch> scratch(usz(nthreads));
     init_build_scratch(scratch, K_, B_, T_, n_schur_);
-    run_build_loop(in, lease, scratch, /*write_level_tables=*/true);
+    run_build_loop(in, lease, scratch, levels.get());
 }
 
 ZonalPreconditioner::CutoffChangePlanPtr
@@ -289,52 +314,32 @@ ZonalPreconditioner::prepare_cutoff_change(const SpectralTransform& spec, const 
                                            const BasicStateView& bs, const Couplings& op,
                                            int schur_cutoff) const {
     const int clamped = std::clamp(schur_cutoff, 0, T_);
-    CutoffChangePlanPtr plan(new CutoffChangePlan(clamped, spec, cfg, bs, op));
+    std::shared_ptr<ZonalPreconditioner> next_zonal(
+        new ZonalPreconditioner(CutoffStageTag{}, grid_, level_tables_, clamped));
+    CutoffChangePlanPtr plan(new CutoffChangePlan(std::move(next_zonal), spec, cfg, bs, op));
     // Compute zonal profiles before acquiring plan->lease so spec does not allocate a second
     // team of worker scratches.
     build_zonal_profiles(spec, plan->in);
 
-    plan->schur_offset.assign(usz(T_ + 2), 0);
-    plan->scale_offset.assign(usz(T_ + 2), 0);
-    for (int m = 1; m <= T_; ++m) {
-        const int dim = (m <= clamped) ? B_ * (clamped - m + 1) : 0;
-        plan->schur_offset[usz(m + 1)] = plan->schur_offset[usz(m)] + split_size(dim, dim);
-        plan->scale_offset[usz(m + 1)] = plan->scale_offset[usz(m)] + usz(dim);
-    }
-    plan->schur_row.assign(plan->scale_offset[usz(T_ + 1)], 1.0f);
-    plan->schur_col.assign(plan->scale_offset[usz(T_ + 1)], 1.0f);
-    plan->schur_perm.assign(plan->scale_offset[usz(T_ + 1)], 0);
-    layout_cutoff_mat_into(T_, B_, clamped, plan->schur_offset[usz(T_ + 1)], plan->tail_offset,
-                           plan->tail, plan->cutoff_mat);
-
     const int nthreads = choose_build_threads(B_, T_, clamped, cfg.num_threads);
     plan->lease = std::make_unique<SpectralTransform::TeamScratchLease>(spec, nthreads);
     plan->scratch.resize(usz(nthreads));
-    // Every buffer is sized here so commit_cutoff_change() is strictly noexcept / zero-allocation.
+    // Every buffer is sized here so finish_cutoff_change() is strictly noexcept / zero-allocation.
     init_build_scratch(plan->scratch, K_, B_, T_, clamped);
     return plan;
 }
 
-void ZonalPreconditioner::commit_cutoff_change(CutoffChangePlanPtr plan) noexcept {
-    // Release old cutoff_mat_ before run_build_loop() faults physical pages into the new
-    // UninitFloatBuffer so old and new cutoff tables never coexist in RSS.
-    cutoff_mat_.reset();
-    n_schur_ = plan->n_schur;
-    schur_offset_.swap(plan->schur_offset);
-    scale_offset_.swap(plan->scale_offset);
-    schur_row_.swap(plan->schur_row);
-    schur_col_.swap(plan->schur_col);
-    schur_perm_.swap(plan->schur_perm);
-    tail_offset_.swap(plan->tail_offset);
-    tail_.swap(plan->tail);
-    cutoff_mat_.swap(plan->cutoff_mat);
-    run_build_loop(plan->in, *plan->lease, plan->scratch, /*write_level_tables=*/false);
+std::shared_ptr<const ZonalPreconditioner>
+ZonalPreconditioner::finish_cutoff_change(CutoffChangePlanPtr plan) noexcept {
+    plan->next_zonal->run_build_loop(plan->in, *plan->lease, plan->scratch,
+                                     /*writable_levels=*/nullptr);
+    return std::shared_ptr<const ZonalPreconditioner>(std::move(plan->next_zonal));
 }
 
 void ZonalPreconditioner::run_build_loop(const BuildInput& in,
                                          SpectralTransform::TeamScratchLease& lease,
                                          std::vector<BuildScratch>& scratch,
-                                         bool write_level_tables) noexcept {
+                                         LevelTables* writable_levels) noexcept {
     const int nthreads = static_cast<int>(scratch.size());
 // Dense factorizations dominate and shrink quickly with m, so large m-blocks go first.
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
@@ -348,7 +353,7 @@ void ZonalPreconditioner::run_build_loop(const BuildInput& in,
 #endif
 #pragma omp for schedule(dynamic, 1)
         for (int m = 1; m <= T_; ++m) {
-            build_wavenumber(m, in, scratch[usz(tid)], write_level_tables);
+            build_wavenumber(m, in, scratch[usz(tid)], writable_levels);
         }
     }
 }
@@ -444,7 +449,7 @@ void ZonalPreconditioner::layout_cutoff_mat_into(int T, int B, int n_schur,
 }
 
 void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
-                                           bool write_level_tables) noexcept {
+                                           LevelTables* writable_levels) noexcept {
     const ZonalBuildKernelContext ctx{
         grid_,
         in.spec,
@@ -467,14 +472,14 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
         in.op.cor_minus.data(),
         in.op.cor_plus.data(),
         in.op.cor_beta.data(),
-        level_offset_.data(),
+        level_tables_->level_offset.data(),
         schur_offset_.data(),
         scale_offset_.data(),
         tail_offset_.data(),
         tail_.data(),
-        write_level_tables ? vor_inv_.data() : nullptr,
-        write_level_tables ? temp_inv_.data() : nullptr,
-        write_level_tables ? vor_to_temp_.data() : nullptr,
+        writable_levels ? writable_levels->vor_inv.data() : nullptr,
+        writable_levels ? writable_levels->temp_inv.data() : nullptr,
+        writable_levels ? writable_levels->vor_to_temp.data() : nullptr,
         cutoff_mat_.data(),
         schur_row_.data(),
         schur_col_.data(),
@@ -510,6 +515,7 @@ std::size_t ZonalPreconditioner::scratch_size() const noexcept {
 }
 
 void ZonalPreconditioner::apply(int m, const double* r, double* z, float* scratch) const noexcept {
+    const LevelTables& lv = *level_tables_;
     const ZonalApplyKernelContext ctx{
         K_,
         B_,
@@ -518,15 +524,15 @@ void ZonalPreconditioner::apply(int m, const double* r, double* z, float* scratc
         grid_.nmodes,
         grid_.real_idx(m, m),
         grid_.complex_idx(m, m),
-        lap_.data(),
-        cor_minus_.data(),
-        cor_plus_.data(),
-        hydro_G_.data(),
-        C_gw_.data(),
-        level_offset_.data(),
-        vor_inv_.data(),
-        temp_inv_.data(),
-        vor_to_temp_.data(),
+        lv.lap.data(),
+        lv.cor_minus.data(),
+        lv.cor_plus.data(),
+        lv.hydro_G.data(),
+        lv.C_gw.data(),
+        lv.level_offset.data(),
+        lv.vor_inv.data(),
+        lv.temp_inv.data(),
+        lv.vor_to_temp.data(),
         schur_offset_.data(),
         scale_offset_.data(),
         cutoff_mat_.data(),
@@ -544,11 +550,12 @@ std::size_t ZonalPreconditioner::memory_bytes() const noexcept {
     const auto bytes = [](const auto& v) {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
-    return sizeof(*this) + bytes(lap_) + bytes(cor_minus_) + bytes(cor_plus_) + bytes(hydro_G_) +
-           bytes(C_gw_) + bytes(level_offset_) + bytes(vor_inv_) + bytes(temp_inv_) +
-           bytes(vor_to_temp_) + bytes(schur_offset_) + bytes(scale_offset_) + bytes(schur_row_) +
-           bytes(schur_col_) + bytes(schur_perm_) + bytes(tail_offset_) + bytes(tail_) +
-           bytes(cutoff_mat_);
+    const LevelTables& lv = *level_tables_;
+    return sizeof(*this) + sizeof(LevelTables) + bytes(lv.lap) + bytes(lv.cor_minus) +
+           bytes(lv.cor_plus) + bytes(lv.hydro_G) + bytes(lv.C_gw) + bytes(lv.level_offset) +
+           bytes(lv.vor_inv) + bytes(lv.temp_inv) + bytes(lv.vor_to_temp) + bytes(schur_offset_) +
+           bytes(scale_offset_) + bytes(schur_row_) + bytes(schur_col_) + bytes(schur_perm_) +
+           bytes(tail_offset_) + bytes(tail_) + bytes(cutoff_mat_);
 }
 
 } // namespace openlbm::detail

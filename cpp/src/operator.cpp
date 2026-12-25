@@ -659,7 +659,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     if (!bs.is_rest) {
         const std::size_t expected_stride = compute_level_stride(n2d);
         if (bs_ != nullptr && !bs_->is_rest && bs_cache_.level_stride == expected_stride &&
-            bs_cache_.bs_u.data() != nullptr) {
+            bs_cache_.bs_u.data() != nullptr && bs_cache_.bs_sigdot_half_tb.data() != nullptr) {
             // Same-grid 3D-to-3D rebind: overwrite bs_cache_ in place during the noexcept commit
             // phase and reuse the existing pooled ApplyScratch without allocating duplicates.
             reuse_bs_cache = true;
@@ -685,7 +685,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
     // Defer preconditioner tables (resting BTD and non-resting zonal + m=0 BTD) until the
     // first apply_preconditioner() call, snapshotting OPENLBM_SCHUR_CUTOFF at binding time.
     const int next_schur_cutoff = resolve_schur_cutoff(grid_.T, grid_.T);
-    std::shared_ptr<detail::ZonalPreconditioner> next_zonal_precond;
+    std::shared_ptr<const detail::ZonalPreconditioner> next_zonal_precond;
     std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
 
@@ -731,10 +731,12 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
 
     bool is_warm = false;
     int old_cutoff = -1;
+    std::shared_ptr<const detail::ZonalPreconditioner> current_zonal;
     {
         std::lock_guard<std::mutex> lock(btd_mutex_);
         is_warm = (btd_table_ != nullptr);
-        old_cutoff = zonal_precond_ ? zonal_precond_->schur_cutoff() : -1;
+        current_zonal = zonal_precond_;
+        old_cutoff = current_zonal ? current_zonal->schur_cutoff() : -1;
     }
     if (!is_warm) {
         // Preconditioner tables have not been built yet: store the resolved budget without
@@ -756,13 +758,14 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
         bs_cache_.level_stride, bs_->T0};
 
-    // When both old and new cutoffs use the zonal preconditioner, share the cutoff-independent
-    // level tables (vor_inv, temp_inv, vor_to_temp) and keep the unchanged m=0 BTD table.
-    // Stage the long-lived PrecondWorkspace before prepare_cutoff_change() so transient
-    // BuildScratch sits at the top of the heap and trims cleanly on return, and release the old
-    // ZonalPreconditioner before finish_cutoff_change() faults physical pages into the new
-    // contiguous cutoff_mat_.
-    if (zonal_precond_ && zonal_precond_.use_count() == 1 && new_cutoff >= 0) {
+    // When both old and new cutoffs use the zonal preconditioner, share the immutable
+    // cutoff-independent level tables (vor_inv, temp_inv, vor_to_temp) and keep the unchanged
+    // m=0 BTD table. Stage the long-lived PrecondWorkspace before prepare_cutoff_change() so
+    // transient BuildScratch sits at the top of the heap and trims cleanly on return, and drop
+    // the old immutable ZonalPreconditioner before finish_cutoff_change() faults physical pages
+    // into the new contiguous cutoff_mat_ (if any external reference existed, the old instance
+    // remains completely immutable and valid).
+    if (current_zonal && new_cutoff >= 0) {
         const int team = omp_num_slots(cfg_.num_threads);
         const std::size_t need_zonal_floats =
             detail::ZonalPreconditioner::scratch_size_for(grid_, new_cutoff);
@@ -784,17 +787,20 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
             next_precond_ws_pool.push_back(std::move(initial_ws));
         }
 
-        auto plan = zonal_precond_->prepare_cutoff_change(
+        auto plan = current_zonal->prepare_cutoff_change(
             spec_, cfg_, bs_view,
             detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw_, cor_minus_,
                                                    cor_plus_, cor_beta_},
             new_cutoff);
+        current_zonal.reset();
 
         {
             std::scoped_lock lock(precond_ws_pool_mutex_, btd_mutex_);
-            // Commit is strictly noexcept from here: release old cutoff_mat_ before faulting new
-            // pages in commit_cutoff_change() so old and new cutoff tables do not coexist in RSS.
-            zonal_precond_->commit_cutoff_change(std::move(plan));
+            // Commit is strictly noexcept from here: release our reference to the old immutable
+            // ZonalPreconditioner before finish_cutoff_change() faults pages into the new
+            // cutoff_mat_ so old and new cutoff tables do not coexist in RSS when unshared.
+            zonal_precond_.reset();
+            zonal_precond_ = detail::ZonalPreconditioner::finish_cutoff_change(std::move(plan));
             cfg_.precond_max_bytes = resolved;
             if (!reuse_ws_pool) {
                 precond_ws_pool_.swap(next_precond_ws_pool);
@@ -804,11 +810,12 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         }
         return;
     }
+    current_zonal.reset();
 
     // Build replacement preconditioner tables and workspace from the retained bs_cache_ and
     // C_gw_ before touching *this, preserving strong exception safety on allocation or lock
     // failure.
-    std::shared_ptr<detail::ZonalPreconditioner> next_zonal_precond;
+    std::shared_ptr<const detail::ZonalPreconditioner> next_zonal_precond;
     std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
     build_coriolis_preconditioner_for(*bs_, bs_cache_, C_gw_, resolved, schur_cutoff_,
@@ -1336,7 +1343,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
 void LinearOperator::build_coriolis_preconditioner_for(
     const BasicState& bs, const PaddedBasicStateCache& bs_cache, const std::vector<double>& C_gw,
     std::size_t precond_max_bytes, int schur_cutoff,
-    std::shared_ptr<detail::ZonalPreconditioner>& out_zonal_precond,
+    std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
     std::shared_ptr<const BtdTable>& out_btd,
     std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const {
     const int T = grid_.T;
@@ -1367,7 +1374,7 @@ void LinearOperator::build_coriolis_preconditioner_for(
         const detail::ZonalPreconditioner::BasicStateView bs_view{
             bs_cache.bs_u.data(), bs_cache.bs_abs_vor.data(), bs_cache.bs_T.data(),
             bs_cache.level_stride, bs.T0};
-        out_zonal_precond = std::make_shared<detail::ZonalPreconditioner>(
+        out_zonal_precond = std::make_shared<const detail::ZonalPreconditioner>(
             grid_, spec_, cfg_, bs_view,
             detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw, cor_minus_,
                                                    cor_plus_, cor_beta_},
@@ -1575,14 +1582,14 @@ std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table
         }
         return btd_table_;
     }
-    std::shared_ptr<detail::ZonalPreconditioner> next_zonal;
+    std::shared_ptr<const detail::ZonalPreconditioner> next_zonal;
     if (!bs_->is_rest && grid_.T >= 1) {
         const std::size_t budget = (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes
                                                                  : cfg_.precond_max_bytes;
         const int cutoff =
             detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, budget);
         if (cutoff >= 0) {
-            next_zonal = std::make_shared<detail::ZonalPreconditioner>(
+            next_zonal = std::make_shared<const detail::ZonalPreconditioner>(
                 grid_, spec_, cfg_,
                 detail::ZonalPreconditioner::BasicStateView{
                     bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
