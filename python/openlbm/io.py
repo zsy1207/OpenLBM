@@ -2089,6 +2089,7 @@ def _import_eccodes() -> Any:
 _MAX_TEMP_ATTEMPTS = 1000
 _TEMP_PREFIX = ".openlbm-grib-"
 _TEMP_SUFFIX = ".tmp"
+_GRIB_TEMP_FILENAME = "output.grib2"
 _NC_TEMP_PREFIX = ".openlbm-nc-"
 _NC_TEMP_FILENAME = "output.nc"
 
@@ -2113,6 +2114,7 @@ def _preserve_existing_regular_file_mode(
     *,
     dir_fd: int | None,
     rel_file: str | None,
+    tmp_fd: int | None = None,
 ) -> None:
     """Conservatively preserve an existing regular destination's POSIX permissions.
 
@@ -2139,7 +2141,9 @@ def _preserve_existing_regular_file_mode(
         return
 
     try:
-        if dir_fd is not None and rel_file is not None and os.stat in os.supports_dir_fd:
+        if tmp_fd is not None:
+            tmp_st = os.fstat(tmp_fd)
+        elif dir_fd is not None and rel_file is not None and os.stat in os.supports_dir_fd:
             tmp_st = os.stat(rel_file, dir_fd=dir_fd, follow_symlinks=False)
         else:
             tmp_st = os.lstat(tmp_file_path)
@@ -2149,6 +2153,10 @@ def _preserve_existing_regular_file_mode(
     tmp_mode = stat.S_IMODE(tmp_st.st_mode)
     target_mode = stat.S_IMODE(existing_st.st_mode) & tmp_mode & 0o666
     if target_mode == tmp_mode:
+        return
+
+    if tmp_fd is not None and hasattr(os, "fchmod"):
+        os.fchmod(tmp_fd, target_mode)
         return
 
     if dir_fd is not None and rel_file is not None and os.chmod in os.supports_dir_fd:
@@ -2274,15 +2282,15 @@ def _atomic_temp_file_in_private_dir(
 
 @contextmanager
 def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
-    """Yield an exclusively created sibling temp file and atomically replace ``out_path``.
+    """Yield an exclusively created temp file in a private 0o700 sibling dir and replace ``out_path``.
 
     Uses an opened parent directory descriptor (``dir_fd``) when supported so
-    relative creation, atomic replace, and error cleanup avoid ``PATH_MAX``
-    failures on deep valid parent paths, with a portable path-based fallback
-    on platforms without ``dir_fd`` support.
-    """
+    relative creation, mode preservation, atomic replace, and cleanup avoid
+    ``PATH_MAX`` failures on deep valid parent paths, with a portable
+    path-based fallback on platforms without ``dir_fd`` support.
+    """  # noqa: E501
     dir_fd: int | None = None
-    if _supports_dir_fd() and out_path.name:
+    if _supports_dir_fd_mkdir() and out_path.name:
         dir_open_flags = (
             getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
             | getattr(os, "O_DIRECTORY", 0)
@@ -2293,84 +2301,108 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
         except (NotImplementedError, OSError):
             dir_fd = None
 
-    tmp_name: str | None = None
-    tmp_path: Path | None = None
+    tmp_dir_name: str | None = None
+    tmp_dir_path: Path | None = None
+    rel_file: str | None = None
+    tmp_file_path: Path | None = None
+    replaced = False
     try:
-        try:
-            if dir_fd is not None:
-                open_flags = (
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | getattr(os, "O_BINARY", 0)
-                    | getattr(os, "O_CLOEXEC", 0)
-                )
-                fout: BinaryIO | None = None
-                for _ in range(_MAX_TEMP_ATTEMPTS):
-                    candidate_name = f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
-                    try:
-                        fd = os.open(candidate_name, open_flags, 0o666, dir_fd=dir_fd)
-                    except FileExistsError:
-                        continue
-                    tmp_name = candidate_name
-                    try:
-                        fout = os.fdopen(fd, "wb")
-                    except BaseException:
-                        os.close(fd)
-                        raise
-                    break
-                if fout is None:
-                    raise FileExistsError(
-                        f"Could not create an exclusive temporary file in {out_path.parent}"
-                    )
-            else:
-                fout = None
-                for _ in range(_MAX_TEMP_ATTEMPTS):
-                    candidate_path = out_path.with_name(
-                        f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
-                    )
-                    try:
-                        fout = open(candidate_path, "xb")
-                    except FileExistsError:
-                        continue
-                    tmp_path = candidate_path
-                    break
-                if fout is None:
-                    raise FileExistsError(
-                        f"Could not create an exclusive temporary file in {out_path.parent}"
-                    )
-
-            with fout:
-                yield fout
-
-            if dir_fd is not None:
-                assert tmp_name is not None  # noqa: S101
-                os.replace(
-                    tmp_name,
-                    out_path.name,
-                    src_dir_fd=dir_fd,
-                    dst_dir_fd=dir_fd,
-                )
-                tmp_name = None
-            else:
-                assert tmp_path is not None  # noqa: S101
-                os.replace(tmp_path, out_path)
-                tmp_path = None
-        except BaseException:
-            if dir_fd is not None and tmp_name is not None:
-                try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-            elif tmp_path is not None:
-                try:
-                    tmp_path.unlink()
-                except FileNotFoundError:
-                    pass
-            raise
-    finally:
+        fout: BinaryIO | None = None
         if dir_fd is not None:
-            os.close(dir_fd)
+            open_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            for _ in range(_MAX_TEMP_ATTEMPTS):
+                candidate_name = f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
+                try:
+                    os.mkdir(candidate_name, 0o700, dir_fd=dir_fd)
+                except FileExistsError:
+                    continue
+                tmp_dir_name = candidate_name
+                candidate_rel_file = f"{candidate_name}/{_GRIB_TEMP_FILENAME}"
+                fd = os.open(candidate_rel_file, open_flags, 0o666, dir_fd=dir_fd)
+                rel_file = candidate_rel_file
+                tmp_file_path = out_path.parent / candidate_name / _GRIB_TEMP_FILENAME
+                try:
+                    fout = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                break
+            if fout is None or tmp_dir_name is None or rel_file is None or tmp_file_path is None:
+                raise FileExistsError(
+                    f"Could not create an exclusive temporary directory in {out_path.parent}"
+                )
+        else:
+            for _ in range(_MAX_TEMP_ATTEMPTS):
+                candidate_dir = (
+                    out_path.parent / f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
+                )
+                try:
+                    os.mkdir(candidate_dir, 0o700)
+                except FileExistsError:
+                    continue
+                tmp_dir_path = candidate_dir
+                candidate_file = candidate_dir / _GRIB_TEMP_FILENAME
+                fout = open(candidate_file, "xb")
+                tmp_file_path = candidate_file
+                break
+            if fout is None or tmp_dir_path is None or tmp_file_path is None:
+                raise FileExistsError(
+                    f"Could not create an exclusive temporary directory in {out_path.parent}"
+                )
+
+        with fout:
+            yield fout
+            _preserve_existing_regular_file_mode(
+                out_path,
+                tmp_file_path,
+                dir_fd=dir_fd,
+                rel_file=rel_file,
+                tmp_fd=fout.fileno(),
+            )
+
+        if dir_fd is not None:
+            assert rel_file is not None  # noqa: S101
+            os.replace(
+                rel_file,
+                out_path.name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+        else:
+            os.replace(tmp_file_path, out_path)
+        replaced = True
+    finally:
+        try:
+            if not replaced:
+                if dir_fd is not None and rel_file is not None:
+                    try:
+                        os.unlink(rel_file, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                elif tmp_file_path is not None:
+                    try:
+                        tmp_file_path.unlink()
+                    except OSError:
+                        pass
+            if dir_fd is not None and tmp_dir_name is not None:
+                try:
+                    os.rmdir(tmp_dir_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            elif tmp_dir_path is not None:
+                try:
+                    tmp_dir_path.rmdir()
+                except OSError:
+                    pass
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
 
 
 def _validate_grib_write_coords(sigma: np.ndarray | None, lat: np.ndarray, lon: np.ndarray) -> None:

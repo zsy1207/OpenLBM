@@ -2101,6 +2101,137 @@ def test_write_grib_preserves_umask_permissions(
     assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_preserves_existing_private_regular_file_mode(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Replacing an existing 0600 regular file must not widen its permissions under a 0022 umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02INIT7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"private_{use_dir_fd}.grib2"
+    write_grib(out_path, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(out_path, 0o600)
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+
+    updated_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02UPDT7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: updated_stub)
+
+    old_mask = os.umask(0o022)
+    try:
+        written = write_grib(out_path, {"ps": np.full((4, 8), 3.25, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert out_path.read_bytes() == updated_stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_mode_preservation_does_not_follow_destination_symlink_and_respects_stricter_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Mode preservation ignores destination symlinks and conservatively honors stricter umasks."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    # Destination symlink pointing to a 0600 target must not be followed for mode or content
+    canary = tmp_io_dir / "private_canary.txt"
+    canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
+    os.chmod(canary, 0o600)
+    symlink_out = tmp_io_dir / f"symlink_out_{use_dir_fd}.grib2"
+    os.symlink(canary, symlink_out)
+
+    old_mask = os.umask(0o022)
+    try:
+        write_grib(symlink_out, {"ps": np.ones((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert canary.read_text(encoding="utf-8") == "OPENLBM_CANARY_KEEP"
+    assert stat.S_IMODE(canary.stat().st_mode) == 0o600
+    assert not symlink_out.is_symlink() and symlink_out.is_file()
+    assert symlink_out.read_bytes() == stub.payload
+    assert stat.S_IMODE(symlink_out.stat().st_mode) == 0o644
+
+    # Existing 0644 regular file replaced under stricter 0077 umask is conservatively restricted to 0600
+    existing_out = tmp_io_dir / f"widened_existing_{use_dir_fd}.grib2"
+    write_grib(existing_out, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(existing_out, 0o644)
+
+    old_mask = os.umask(0o077)
+    try:
+        write_grib(existing_out, {"ps": np.full((4, 8), 2.0, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert stat.S_IMODE(existing_out.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_stages_temp_file_privately_during_write(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Temporary GRIB2 staging artifacts must not be group/world accessible during writes."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    observed_entries: list[tuple[str, bool, int]] = []
+
+    class _InspectingStubEccodes(_StubEccodes):
+        def codes_get_message(self, _h: int) -> bytes:
+            for entry in tmp_io_dir.iterdir():
+                if entry.name.startswith(".openlbm-grib-"):
+                    st = os.lstat(entry)
+                    observed_entries.append(
+                        (entry.name, stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))
+                    )
+            return super().codes_get_message(_h)
+
+    stub = _InspectingStubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"staged_{use_dir_fd}.grib2"
+    old_mask = os.umask(0o022)
+    try:
+        write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert len(observed_entries) == 1
+    _name, is_dir, mode = observed_entries[0]
+    assert is_dir and mode == 0o700
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o644
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
 def test_write_grib_retries_on_temp_name_collision_with_symlink(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
