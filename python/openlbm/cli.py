@@ -15,6 +15,7 @@ import numpy as np
 from . import __version__
 from .io import (
     FIELD_META,
+    _validate_io_field_axes,
     _contradicts_field,
     _decode_str_attr,
     _is_si_unit,
@@ -169,6 +170,7 @@ def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any
 
 
 def _write_any(path: Path, data):
+    _validate_io_field_axes(data, tuple(data["fields"]))
     if is_grib_path(path):
         attrs = data.get("attrs") or {}
         vscheme = attrs.get("vertical_scheme")

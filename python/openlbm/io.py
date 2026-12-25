@@ -1198,7 +1198,7 @@ def _validate_1d_coord_shape(shape: tuple[int, ...], name: str) -> None:
 
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray:
     """Validate that a coordinate array is 1D and return it as float64."""
-    a = np.asarray(arr, dtype=np.float64)
+    a = _unmask_float64(arr)
     _validate_1d_coord_shape(a.shape, name)
     return a
 
@@ -1218,7 +1218,7 @@ def _validate_and_infer_dims(
 
     sigma_half_len: int | None = None
     if sigma_half is not None:
-        sh_arr = np.asarray(sigma_half, dtype=np.float64)
+        sh_arr = _unmask_float64(sigma_half)
         if sh_arr.ndim != 1:
             raise ValueError(f"Coordinate 'sigma_half' must be 1D, got shape {sh_arr.shape}")
         sigma_half_len = int(sh_arr.shape[0])
@@ -1238,7 +1238,7 @@ def _validate_and_infer_dims(
         nlon = int(lon_arr.shape[0])
 
     for name, arr in fields.items():
-        a = np.asarray(arr, dtype=np.float64)
+        a = _unmask_float64(arr)
         if a.ndim == 3:
             k, j, i = a.shape
             if nlev is None:
@@ -1288,16 +1288,16 @@ def _resolve_coords(
             "3D fields need their sigma levels: pass sigma=... in the vertical order of the "
             "arrays (DryLBM arrays start at the surface, sigma=model.sigma)"
         )
-    sig_arr = np.asarray(sigma, dtype=np.float64) if sigma is not None else None
+    sig_arr = _unmask_float64(sigma) if sigma is not None else None
     if lat is not None:
-        lat_arr = np.asarray(lat, dtype=np.float64)
+        lat_arr = _unmask_float64(lat)
     elif nlat >= 2 and (nlat % 2) == 0:
         mu, _ = np.polynomial.legendre.leggauss(nlat)
         lat_arr = np.ascontiguousarray(np.rad2deg(np.arcsin(mu))[::-1])
     else:
         lat_arr = np.linspace(90.0 - 90.0 / nlat, -90.0 + 90.0 / nlat, nlat)
     lon_arr = (
-        np.asarray(lon, dtype=np.float64)
+        _unmask_float64(lon)
         if lon is not None
         else np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
     )
@@ -1314,8 +1314,9 @@ def _field_dims_and_attrs(name: str, ndim: int) -> tuple[tuple[str, ...], dict[s
 
 def _unmask_float64(raw: Any) -> np.ndarray:
     """Convert an array or masked array to float64, filling masked values with NaN."""
-    data = np.ma.filled(raw, np.nan) if np.ma.isMaskedArray(raw) else raw
-    return np.asarray(data, dtype=np.float64)
+    if np.ma.isMaskedArray(raw):
+        return np.asarray(np.ma.asarray(raw, dtype=np.float64).filled(np.nan))
+    return np.asarray(raw, dtype=np.float64)
 
 
 _OTHER_DIMENSION = "not the dimension of"
@@ -1335,7 +1336,7 @@ def _vertical_type_of_field(
     variables: Mapping[str, Any],
     coords: Mapping[str, Any],
     get_attrs: Callable[[Any], Mapping[str, Any]],
-    get_values: Callable[[Any], Any],
+    coord_values: Mapping[str, np.ndarray],
     get_dims: Callable[[Any], Sequence[str]],
 ) -> str | None:
     """Return the non-sigma vertical type of a 3D field from its first dimension ``vdim``.
@@ -1354,13 +1355,18 @@ def _vertical_type_of_field(
     sigma_dims = get_dims(sigma)
     if vdim is not None and sigma_dims and vdim not in sigma_dims:
         # The sigma levels of the file belong to another dimension than this field.
-        same_shape = own is not None and tuple(own.shape) == tuple(sigma.shape)
-        levels = np.asarray(get_values(own)) if same_shape else None
-        # The tolerance covers levels stored in single precision.
+        levels = coord_values.get(vdim)
+        common = coord_values.get(sigma_name)
+        own_units = _decode_str_attr(get_attrs(own).get("units")) if own is not None else None
+        if own_units is not None and _normalize_unit(own_units) not in {"1", "dimensionless"}:
+            return f"{vdim} (incompatible sigma units {own_units!r})"
+        tol = 1e-6  # retain single-precision coordinate compatibility
+        if common is not None and common.size > 1:
+            tol = min(tol, float(np.min(np.abs(np.diff(common)))) / 4)
         if (
-            levels is None
-            or not np.issubdtype(levels.dtype, np.number)
-            or not np.allclose(levels, np.asarray(get_values(sigma)), rtol=0.0, atol=1e-6)
+            levels is None or common is None or levels.ndim != 1
+            or levels.shape != common.shape or tuple(get_dims(own)) != (vdim,)
+            or not np.allclose(levels, common, rtol=0.0, atol=tol)
         ):
             return f"{vdim} ({_OTHER_DIMENSION} '{sigma_name}')"
     return _detect_cf_vertical_coord_type(get_attrs(sigma)) if own is None else None
@@ -1386,6 +1392,145 @@ def _extract_coord_aliases(
                 )
                 break
     return found["sigma"], found["lat"], found["lon"]
+
+
+def _io_coordinate_info(
+    coords: Mapping[str, Any], variables: Mapping[str, Any],
+    get_attrs: Callable[[Any], Mapping[str, Any]],
+) -> dict[str, Any]:
+    axes: dict[str, str] = {}
+    explicit_dims: set[str] = set()
+    chosen: dict[str, str] = {}
+    coord_attrs: dict[str, Mapping[str, Any]] = {}
+    mappings: dict[str, str] = {}
+    physical: dict[str, str] = {}
+    all_dims: set[str] = set()
+    aliases = {name: role for role, names in _COORD_ALIASES.items() for name in names}
+    directional = {
+        f"{p}{sep}{d}": role
+        for role, direction in (("lat", "north"), ("lon", "east"))
+        for p in ("degree", "degrees") for sep in ("_", "") for d in (direction, direction[0])
+    }
+    for name, var in variables.items():
+        dims = tuple(getattr(var, "dimensions", getattr(var, "dims", ())))
+        all_dims.update(dims)
+        if dims == (name,):
+            explicit_dims.add(name)
+        attrs = get_attrs(var)
+        mapping = _decode_str_attr(attrs.get("grid_mapping_name"))
+        if mapping is not None:
+            mappings[name] = mapping
+        std = (_decode_str_attr(attrs.get("standard_name")) or "").lower()
+        unit = _normalize_unit(_decode_str_attr(attrs.get("units")) or "")
+        role = aliases.get(name) or {
+            "latitude": "lat", "grid_latitude": "lat",
+            "longitude": "lon", "grid_longitude": "lon",
+            "atmosphere_sigma_coordinate": "sigma",
+        }.get(std) or directional.get(unit)
+        if role is not None:
+            physical[name] = role
+    for role, names in _COORD_ALIASES.items():
+        for name in names:
+            if name in coords:
+                c = coords[name]
+                chosen[role] = name
+                coord_attrs[role] = get_attrs(c)
+                dims = tuple(getattr(c, "dimensions", getattr(c, "dims", ())))
+                if len(dims) == 1:
+                    axes[role] = dims[0]
+                    explicit_dims.add(dims[0])
+                break
+        else:
+            for name in names:
+                if name in all_dims:
+                    axes[role] = name
+                    break
+    if "sigma_half" in variables:
+        coord_attrs["sigma_half"] = get_attrs(variables["sigma_half"])
+    return {"coord_dims": axes, "explicit_coord_dims": explicit_dims,
+            "chosen_coords": chosen, "coord_attrs": coord_attrs,
+            "grid_mapping_types": mappings, "physical_coords": physical}
+
+
+def _io_field_dims(arr: np.ndarray, dims: Sequence[str]) -> tuple[str, ...]:
+    dims = tuple(dims)
+    return dims[1:] if arr.ndim in (3, 4) and dims and dims[0] == "time" and arr.shape[0] == 1 else dims
+
+
+def _has_undecoded_cf_attrs(attrs: Mapping[str, Any]) -> bool:
+    return any(k in attrs for k in ("scale_factor", "add_offset", "_FillValue", "missing_value", "_Unsigned"))
+
+
+def _validate_physical_coord_metadata(role: str, attrs: Mapping[str, Any]) -> None:
+    std = _decode_str_attr(attrs.get("standard_name"))
+    units = _decode_str_attr(attrs.get("units"))
+    if role in ("lat", "lon"):
+        direction = "north" if role == "lat" else "east"
+        expected = "latitude" if role == "lat" else "longitude"
+        allowed = {"degree", "degrees"} | {
+            f"{p}{sep}{d}" for p in ("degree", "degrees") for sep in ("_", "")
+            for d in (direction, direction[0])
+        }
+        if (std is not None and std.lower() != expected) or (
+            units is not None and _normalize_unit(units) not in allowed
+        ):
+            raise ValueError(f"Coordinate '{role}' has incompatible geographic metadata; regrid first")
+    elif role in ("sigma", "sigma_half"):
+        if (std is not None and std.lower() != "atmosphere_sigma_coordinate") or (
+            units is not None and _normalize_unit(units) not in {"1", "dimensionless"}
+        ):
+            raise ValueError(f"Coordinate '{role}' has incompatible sigma metadata/units")
+
+
+def _validate_io_field_axes(data: Mapping[str, Any], selected: Collection[str]) -> None:
+    """Validate selected field labels and grid identity; do not guess axis order."""
+    field_dims = data.get("var_dims") or {}
+    coord_dims = data.get("coord_dims") or {}
+    explicit = data.get("explicit_coord_dims") or set()
+    packed = data.get("packed_fields") or set()
+    equivalent = data.get("equivalent_sigma_fields") or set()
+    coord_attrs = data.get("coord_attrs") or {}
+    var_attrs = data.get("var_attrs") or {}
+    chosen = data.get("chosen_coords") or {}
+    physical = data.get("physical_coords") or {}
+    mappings = data.get("grid_mapping_types") or {}
+    refs_by_name = data.get("var_coordinate_refs") or {}
+    snapshots = data.get("var_snapshots") or {}
+    conflict = set(selected) & (data.get("var_snapshot_conflicts") or set())
+    if conflict:
+        raise ValueError(f"Selected GRIB fields {sorted(conflict)} have different snapshot times across levels")
+    selected_times = [(name, snapshots[name]) for name in selected if name in snapshots]
+    if selected_times and any(t != selected_times[0][1] for _, t in selected_times[1:]):
+        raise ValueError("Selected GRIB fields have different snapshot times, forecast steps or ensemble members")
+    if selected and data.get("sigma_half") is not None:
+        _validate_physical_coord_metadata("sigma_half", coord_attrs.get("sigma_half") or {})
+    for name in selected:
+        if name in packed:
+            raise ValueError(f"Field '{name}' has undecoded CF packing/missing-value attributes; decode CF first")
+        dims = field_dims.get(name)
+        if dims is None or len(dims) not in (2, 3):
+            continue
+        roles = ("sigma", "lat", "lon") if len(dims) == 3 else ("lat", "lon")
+        attrs = var_attrs.get(name) or {}
+        mapping = _decode_str_attr(attrs.get("grid_mapping"))
+        if mapping is not None and mappings.get(mapping) != "latitude_longitude":
+            raise ValueError(f"Field '{name}' has unsupported grid mapping {mapping!r}; regrid to geographic axes")
+        refs = _decode_str_attr(refs_by_name.get(name) or attrs.get("coordinates"))
+        for ref in refs.split() if refs else ():
+            role = physical.get(ref)
+            if role in roles and ref != chosen.get(role) and not (
+                role == "sigma" and ref == dims[0] and name in equivalent
+            ):
+                raise ValueError(f"Field '{name}' explicitly refers to alternate {role} coordinate '{ref}'")
+        for actual, role in zip(dims, roles):
+            _validate_physical_coord_metadata(role, coord_attrs.get(role) or {})
+            expected = coord_dims.get(role)
+            if expected is not None and actual != expected:
+                if role == "sigma" and name in equivalent:
+                    continue
+                raise ValueError(f"Field '{name}' dimension order/coordinate axis mismatch: expected {role} dimension '{expected}', got '{actual}'")
+            if expected is None and (actual in explicit or any(actual in names and other != role for other, names in _COORD_ALIASES.items())):
+                raise ValueError(f"Field '{name}' has unrecognized {role} coordinate dimension '{actual}'")
 
 
 def _squeeze_singleton_time(arr: np.ndarray, dims: Sequence[str]) -> np.ndarray:
@@ -1444,7 +1589,7 @@ def write_netcdf(
         fields, sigma, lat, lon, sigma_half=sigma_half
     )
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
-    sh_arr = np.asarray(sigma_half, dtype=np.float64) if sigma_half is not None else None
+    sh_arr = _unmask_float64(sigma_half) if sigma_half is not None else None
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
         with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
@@ -1470,7 +1615,7 @@ def write_netcdf(
                 cvar[:] = cvals
 
             for name, arr in fields.items():
-                a = np.asarray(arr, dtype=np.float64)
+                a = _unmask_float64(arr)
                 dims, vattrs = _field_dims_and_attrs(name, a.ndim)
                 if var_attrs is not None and name in var_attrs:
                     given = var_attrs[name]
@@ -1540,9 +1685,14 @@ def read_netcdf(
         for k in ds.ncattrs():
             attrs[k] = ds.getncattr(k)
 
+        coord_info = _io_coordinate_info(
+            ds.variables, ds.variables, lambda v: {k: v.getncattr(k) for k in v.ncattrs()}
+        )
         sigma, lat, lon = _extract_coord_aliases(
             ds.variables, lambda v: v[:], before_extract=_check_var_budget
         )
+        var_dims: dict[str, tuple[str, ...]] = {}
+        equivalent_sigma_fields: set[str] = set()
         if "sigma_half" in ds.variables:
             _check_var_budget("sigma_half", ds.variables["sigma_half"])
             sigma_half = _unmask_float64(ds.variables["sigma_half"][:])
@@ -1565,22 +1715,36 @@ def read_netcdf(
             squeezed = _squeeze_singleton_time(arr, var.dimensions)
             fields[name] = squeezed
             var_attrs[name] = {attr_name: var.getncattr(attr_name) for attr_name in var.ncattrs()}
+            var_dims[name] = _io_field_dims(arr, var.dimensions)
             if squeezed.ndim == 3:
                 three_d_var_names.append(name)
-                vdims = tuple(
-                    d for i, d in enumerate(var.dimensions)
-                    if not (i == 0 and d == "time" and arr.ndim == 4 and arr.shape[0] == 1)
-                )
-                vtype = _vertical_type_of_field(
-                    vdims[0] if len(vdims) == 3 else None,
-                    ds.variables,
-                    ds.variables,
-                    lambda c: {k: c.getncattr(k) for k in c.ncattrs()},
-                    lambda c: c[:],
-                    lambda c: c.dimensions,
-                )
-                if vtype is not None:
-                    var_vertical_coord_types[name] = vtype
+
+        cached = {}
+        for role, axis in (("sigma", sigma), ("lat", lat), ("lon", lon)):
+            cname = coord_info["chosen_coords"].get(role)
+            if cname is not None and axis is not None:
+                cached[cname] = axis
+        for name in three_d_var_names:
+            dims = var_dims[name]
+            vdim = dims[0] if len(dims) == 3 else None
+            if vdim is not None and vdim not in cached and vdim in ds.variables and sigma is not None:
+                own = ds.variables[vdim]
+                own_attrs = {k: own.getncattr(k) for k in own.ncattrs()}
+                if tuple(own.shape) == tuple(sigma.shape) and _detect_cf_vertical_coord_type(own_attrs) is None:
+                    if vdim in fields:
+                        cached[vdim] = fields[vdim]
+                    else:
+                        _check_var_budget(vdim, own)
+                        cached[vdim] = _unmask_float64(own[:])
+            vtype = _vertical_type_of_field(
+                vdim, ds.variables, ds.variables,
+                lambda c: {k: c.getncattr(k) for k in c.ncattrs()},
+                cached, lambda c: c.dimensions,
+            )
+            if vtype is not None:
+                var_vertical_coord_types[name] = vtype
+            elif sigma is not None and vdim != coord_info["coord_dims"].get("sigma"):
+                equivalent_sigma_fields.add(name)
 
         explicit_dataset_vtype = (
             "vertical_coord_type" in attrs
@@ -1606,6 +1770,9 @@ def read_netcdf(
         "lon": lon,
         "attrs": attrs,
         "var_attrs": var_attrs,
+        "var_dims": var_dims,
+        "equivalent_sigma_fields": equivalent_sigma_fields,
+        **coord_info,
         "var_vertical_coord_types": var_vertical_coord_types,
         "vertical_coord_type_derived": vertical_coord_type_derived,
     }
@@ -1642,7 +1809,7 @@ def to_xarray(
 
     data_vars: dict[str, Any] = {}
     for name, arr in fields.items():
-        a = np.asarray(arr, dtype=np.float64)
+        a = _unmask_float64(arr)
         dims, vattrs = _field_dims_and_attrs(name, a.ndim)
         data_vars[name] = (dims, a, vattrs)
 
@@ -1718,6 +1885,39 @@ def from_xarray(
     for name, da in data_var_items:
         _check_da_budget(name, da)
 
+    variables = getattr(ds, "variables", {**ds.coords, **ds.data_vars})
+    coord_info = _io_coordinate_info(ds.coords, variables, lambda v: getattr(v, "attrs", {}))
+    alt_coords: dict[str, Any] = {}
+    if "sigma" in coord_specs:
+        sig_name, sig_da = coord_specs["sigma"]
+        sig_dims = tuple(getattr(sig_da, "dims", ()))
+        charged = {name for name, _ in coord_specs.values()} | {name for name, _ in data_var_items}
+        if sigma_half_da is not None:
+            charged.add("sigma_half")
+        for _, da in data_var_items:
+            shape = tuple(da.shape)
+            dims = tuple(getattr(da, "dims", ()))
+            if len(shape) in (3, 4) and dims and dims[0] == "time" and shape[0] == 1:
+                shape, dims = shape[1:], dims[1:]
+            if len(shape) != 3 or len(dims) != 3:
+                continue
+            vdim = dims[0]
+            if vdim in sig_dims or vdim in charged or vdim not in ds.coords:
+                continue
+            own = ds.coords[vdim]
+            own_attrs = getattr(own, "attrs", {})
+            if (tuple(own.shape) == tuple(sig_da.shape)
+                    and _detect_cf_vertical_coord_type(own_attrs) is None
+                    and not _has_undecoded_cf_attrs(own_attrs)):
+                _check_da_budget(vdim, own)
+                charged.add(vdim)
+                alt_coords[vdim] = own
+    for cname, cda in coord_specs.values():
+        if _has_undecoded_cf_attrs(getattr(cda, "attrs", {})):
+            raise ValueError(f"Coordinate '{cname}' has undecoded CF packing/missing-value attributes")
+    if sigma_half_da is not None and _has_undecoded_cf_attrs(getattr(sigma_half_da, "attrs", {})):
+        raise ValueError("Coordinate 'sigma_half' has undecoded CF packing/missing-value attributes")
+
     sigma = (
         _validate_1d_coord(_unmask_float64(coord_specs["sigma"][1].values), coord_specs["sigma"][0])
         if "sigma" in coord_specs
@@ -1747,6 +1947,14 @@ def from_xarray(
             )
             break
 
+    cached = {name: _unmask_float64(da.values) for name, da in alt_coords.items()}
+    for role, axis in (("sigma", sigma), ("lat", lat), ("lon", lon)):
+        if role in coord_specs and axis is not None:
+            cached[coord_specs[role][0]] = axis
+    var_dims: dict[str, tuple[str, ...]] = {}
+    packed_fields: set[str] = set()
+    equivalent_sigma_fields: set[str] = set()
+    var_coordinate_refs: dict[str, str] = {}
     fields: dict[str, np.ndarray] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
     var_vertical_coord_types: dict[str, str] = {}
@@ -1757,22 +1965,31 @@ def from_xarray(
         squeezed = _squeeze_singleton_time(arr, da_dims)
         fields[name] = squeezed
         var_attrs[name] = dict(getattr(da, "attrs", {}))
+        var_dims[name] = _io_field_dims(arr, da_dims)
+        if _has_undecoded_cf_attrs(var_attrs[name]):
+            packed_fields.add(name)
+        refs = _decode_str_attr(var_attrs[name].get("coordinates")) or _decode_str_attr(
+            (getattr(da, "encoding", {}) or {}).get("coordinates")
+        )
+        if refs is not None:
+            var_coordinate_refs[name] = refs
         if squeezed.ndim == 3:
             three_d_var_names.append(name)
-            vdims = tuple(
-                d for i, d in enumerate(da_dims)
-                if not (i == 0 and d == "time" and arr.ndim == 4 and arr.shape[0] == 1)
-            )
-            vtype = _vertical_type_of_field(
-                vdims[0] if len(vdims) == 3 else None,
-                getattr(ds, "variables", ds.coords),
-                ds.coords,
-                lambda c: getattr(c, "attrs", {}),
-                lambda c: c.values,
-                lambda c: getattr(c, "dims", ()),
-            )
-            if vtype is not None:
-                var_vertical_coord_types[name] = vtype
+    for name in three_d_var_names:
+        dims = var_dims[name]
+        vdim = dims[0] if len(dims) == 3 else None
+        # A level variable stored as an ordinary data variable was already
+        # budgeted and loaded above (preserve the author's #86 fix).
+        if vdim in fields and vdim not in packed_fields:
+            cached.setdefault(vdim, fields[vdim])
+        vtype = _vertical_type_of_field(
+            vdim, variables, ds.coords, lambda c: getattr(c, "attrs", {}),
+            cached, lambda c: getattr(c, "dims", ()),
+        )
+        if vtype is not None:
+            var_vertical_coord_types[name] = vtype
+        elif sigma is not None and vdim != coord_info["coord_dims"].get("sigma"):
+            equivalent_sigma_fields.add(name)
 
     attrs = dict(getattr(ds, "attrs", {}))
     explicit_dataset_vtype = (
@@ -1799,6 +2016,10 @@ def from_xarray(
         "lon": lon,
         "attrs": attrs,
         "var_attrs": var_attrs,
+        "var_dims": var_dims, "packed_fields": packed_fields,
+        "equivalent_sigma_fields": equivalent_sigma_fields,
+        "var_coordinate_refs": var_coordinate_refs,
+        **coord_info,
         "var_vertical_coord_types": var_vertical_coord_types,
         "vertical_coord_type_derived": vertical_coord_type_derived,
     }
@@ -2113,6 +2334,32 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
             os.close(dir_fd)
 
 
+def _validate_grib_write_coords(sigma: np.ndarray | None, lat: np.ndarray, lon: np.ndarray) -> None:
+    """Reject coordinates the supported regular GRIB encodings cannot represent."""
+    if not (np.isfinite(lat).all() and np.isfinite(lon).all()) or np.any(np.abs(lat) > 90):
+        raise ValueError("GRIB latitude/longitude coordinates must be finite and geographic")
+    if lat.size > 1:
+        dlat = np.diff(lat)
+        if not (np.all(dlat > 0) or np.all(dlat < 0)):
+            raise ValueError("GRIB latitude coordinates must be strictly monotone")
+        if not _is_gaussian_latitudes(lat) and not np.allclose(dlat, dlat[0], rtol=0, atol=1e-3):
+            raise ValueError("GRIB latitude grid is not regular or Gaussian; regrid first")
+    if lon.size > 1:
+        dlon = np.diff(lon)
+        if np.any(dlon <= 0) or lon[-1] - lon[0] >= 360 or not np.allclose(
+            dlon, dlon[0], rtol=0, atol=min(1e-3, abs(dlon[0]) / 4)
+        ):
+            raise ValueError("GRIB longitude grid must be uniformly increasing without a repeated wrap")
+    if sigma is not None:
+        if not np.isfinite(sigma).all() or np.any((sigma < 0) | (sigma > 1)):
+            raise ValueError("GRIB sigma levels must be finite and in [0,1]")
+        quantized = np.rint(sigma * 100_000_000)
+        if len(np.unique(quantized)) != len(sigma) or np.any(
+            ((sigma > 0) & (quantized == 0)) | ((sigma < 1) & (quantized == 100_000_000))
+        ):
+            raise ValueError("Distinct sigma levels collapse at GRIB encoded precision")
+
+
 def write_grib(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
@@ -2158,12 +2405,13 @@ def write_grib(
             raise ValueError(
                 f"Unknown GRIB2 field '{name}'. Supported: {sorted(FIELD_META)}"
             )
-        a = np.ascontiguousarray(arr, dtype=np.float64)
+        a = np.ascontiguousarray(_unmask_float64(arr))
         if not np.all(np.isfinite(a)):
             raise ValueError(f"GRIB2 field '{name}' contains NaN or Inf values")
         validated.append((name, a))
 
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
+    _validate_grib_write_coords(sig_arr, lat_arr, lon_arr)
 
     # Reuse a single configured GRIB2 handle template and stream encoded bytes
     # in one file open (avoids reloading GRIB2 samples and reopening per message).
@@ -2260,6 +2508,45 @@ def _eccodes_checked_array(
     return np.asarray(eccodes.codes_get_double_array(h, key), dtype=np.float64)
 
 
+def _grib_optional(eccodes: Any, h: Any, key: str, *, string: bool = False, default: Any = None) -> Any:
+    try:
+        fn = eccodes.codes_get_string if string else eccodes.codes_get_long
+        return fn(h, key)
+    except (eccodes.CodesInternalError, RuntimeError, KeyError):
+        return default
+
+
+def _grib_snapshot(eccodes: Any, h: Any) -> tuple[Any, ...]:
+    return tuple(_grib_optional(eccodes, h, key, string=True) for key in (
+        "dataDate", "dataTime", "validityDate", "validityTime", "stepType", "stepRange", "stepUnits",
+        "perturbationNumber", "typeOfEnsembleForecast",
+    ))
+
+
+def _grib_grid_axes(eccodes: Any, h: Any, ni: int, nj: int, grid_type: str) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        lat = _eccodes_checked_array(eccodes, h, "distinctLatitudes", max_bytes=nj * 8)
+        lon = _eccodes_checked_array(eccodes, h, "distinctLongitudes", max_bytes=ni * 8)
+    except (eccodes.CodesInternalError, RuntimeError):
+        if grid_type != "regular_ll":
+            raise ValueError("Cannot establish actual Gaussian GRIB grid coordinates") from None
+        lat0 = float(eccodes.codes_get_double(h, "latitudeOfFirstGridPointInDegrees"))
+        lat1 = float(eccodes.codes_get_double(h, "latitudeOfLastGridPointInDegrees"))
+        lon0 = float(eccodes.codes_get_double(h, "longitudeOfFirstGridPointInDegrees"))
+        lon1 = float(eccodes.codes_get_double(h, "longitudeOfLastGridPointInDegrees"))
+        if lon1 < lon0:
+            lon1 += 360
+        lat = np.linspace(lat0, lat1, nj, dtype=np.float64)
+        lon = np.linspace(lon0, lon1, ni, dtype=np.float64)
+    if lat.shape != (nj,) or lon.shape != (ni,) or not (np.isfinite(lat).all() and np.isfinite(lon).all()):
+        raise ValueError("GRIB message has invalid or nonrectangular grid coordinates")
+    lat0 = float(eccodes.codes_get_double(h, "latitudeOfFirstGridPointInDegrees"))
+    lon0 = float(eccodes.codes_get_double(h, "longitudeOfFirstGridPointInDegrees"))
+    if abs(lat[0] - lat0) > 1e-3 or abs((lon[0] - lon0 + 180) % 360 - 180) > 1e-3:
+        raise ValueError("GRIB message grid coordinates do not match scan origin")
+    return lat, lon
+
+
 def read_grib(
     path: str | Path,
     *,
@@ -2278,10 +2565,11 @@ def read_grib(
         Input GRIB2 file path.
     max_bytes : int or None, default 512 MiB
         Maximum cumulative uncompressed ``float64`` byte size allowed across
-        all GRIB message values and coordinate/level arrays (``lat``, ``lon``,
-        per-variable ``var_sigma`` axes, and global ``sigma`` / ``levels``
-        arrays when present) loaded from the file. Set to ``None`` to disable
-        the cap.
+        all GRIB message values and retained coordinate/level arrays (``lat``,
+        ``lon``, per-variable ``var_sigma`` axes, and global ``sigma`` /
+        ``levels`` arrays when present). Temporary per-message grid-validation
+        arrays are individually bounded to Ni and Nj elements and are not
+        retained. Set to ``None`` to disable the cumulative cap.
     max_messages : int or None, default 100000
         Maximum number of GRIB messages allowed in the file.
     """
@@ -2297,6 +2585,9 @@ def read_grib(
     raw_2d: dict[str, dict[tuple[str, float], np.ndarray]] = {}
     var_vertical_types: dict[str, set[str]] = {}
     conflicts: list[tuple[str, tuple[str, float]]] = []
+    level_snapshots: dict[tuple[int, str, tuple[str, float]], tuple[Any, ...]] = {}
+    var_snapshots: dict[str, tuple[Any, ...]] = {}
+    var_snapshot_conflicts: set[str] = set()
     lat_out: np.ndarray | None = None
     lon_out: np.ndarray | None = None
     first_j_scans_pos: int | None = None
@@ -2306,16 +2597,16 @@ def read_grib(
     def _store(
         target: dict[str, dict[tuple[str, float], np.ndarray]], key: tuple[str, float]
     ) -> None:
-        """Keep ``vals`` of the current message, noting a different one for the same level."""
+        """Keep #89's identical-copy/unused-aux semantics and record level identity."""
         previous = target.setdefault(name, {}).get(key)
         ndim = 3 if target is raw_3d else 2
-        if (
-            previous is not None
-            and FIELD_META.get(name, {}).get("ndim") == ndim
-            and not np.array_equal(previous, vals, equal_nan=True)
-        ):
-            conflicts.append((name, key))
+        if previous is not None:
+            if np.array_equal(previous, vals, equal_nan=True):
+                return  # identical copy: preserve the first record's identity
+            if FIELD_META.get(name, {}).get("ndim") == ndim:
+                conflicts.append((name, key))
         target[name][key] = vals
+        level_snapshots[(id(target), name, key)] = snapshot
 
     with open(in_path, "rb") as fin:
         while True:
@@ -2385,6 +2676,17 @@ def read_grib(
                         f"'{name}' ({nj}, {ni}){coord_note} exceeds max_bytes={limit_bytes} "
                         f"({limit_bytes / (1024 ** 2):.2f} MiB)"
                     )
+                grid_type = str(_grib_optional(eccodes, h, "gridType", string=True))
+                if grid_type not in ("regular_ll", "regular_gg"):
+                    raise ValueError(f"Unsupported GRIB grid type {grid_type!r}; regrid first")
+                if any(_grib_optional(eccodes, h, key, default=0) for key in (
+                    "iScansNegatively", "jPointsAreConsecutive", "alternativeRowScanning",
+                )):
+                    raise ValueError("Unsupported GRIB scan order; use eastward row-wise scanning")
+                if _grib_optional(eccodes, h, "bitmapPresent", default=0):
+                    missing = _grib_optional(eccodes, h, "numberOfMissing")
+                    if missing is None or missing > 0:
+                        raise ValueError(f"GRIB message '{name}' contains bitmap-marked missing values")
                 remaining_bytes = (
                     limit_bytes - total_bytes if limit_bytes is not None else None
                 )
@@ -2396,58 +2698,33 @@ def read_grib(
                         f"GRIB message '{name}' has {raw_vals.size} values, "
                         f"expected Ni*Nj={grid_elems} ({nj}x{ni})"
                     )
+                if not np.isfinite(raw_vals).all():
+                    raise ValueError(f"GRIB message '{name}' contains non-finite values")
                 vals = raw_vals.reshape((nj, ni))
                 total_bytes += msg_bytes
-
-                try:
-                    j_scans_pos = int(eccodes.codes_get_long(h, "jScansPositively"))
-                except (eccodes.CodesInternalError, RuntimeError):
-                    j_scans_pos = 0
-
+                j_scans_pos = int(_grib_optional(eccodes, h, "jScansPositively", default=0))
+                dlat, dlon = _grib_grid_axes(eccodes, h, ni, nj, grid_type)
                 if need_coords:
                     first_j_scans_pos = j_scans_pos
-                    try:
-                        lat_limit = (
-                            limit_bytes - total_bytes
-                            if limit_bytes is not None
-                            else None
-                        )
-                        dlat = _eccodes_checked_array(
-                            eccodes, h, "distinctLatitudes", max_bytes=lat_limit
-                        )
-                        if len(dlat) == nj:
-                            lon_limit = (
-                                limit_bytes - total_bytes - len(dlat) * 8
-                                if limit_bytes is not None
-                                else None
-                            )
-                            dlon = _eccodes_checked_array(
-                                eccodes, h, "distinctLongitudes", max_bytes=lon_limit
-                            )
-                            if len(dlon) == ni:
-                                lat_out = dlat
-                                lon_out = dlon
-                    except (eccodes.CodesInternalError, RuntimeError):
-                        pass
-                    if lat_out is None or lon_out is None:
-                        lat0 = float(eccodes.codes_get_double(h, "latitudeOfFirstGridPointInDegrees"))
-                        lat1 = float(eccodes.codes_get_double(h, "latitudeOfLastGridPointInDegrees"))
-                        lon0 = float(eccodes.codes_get_double(h, "longitudeOfFirstGridPointInDegrees"))
-                        lon1 = float(eccodes.codes_get_double(h, "longitudeOfLastGridPointInDegrees"))
-                        lat_out = np.linspace(lat0, lat1, nj, dtype=np.float64)
-                        lon_out = np.linspace(lon0, lon1, ni, dtype=np.float64)
+                    lat_out, lon_out = dlat, dlon
                     total_bytes += coord_bytes
                 else:
                     if vals.shape != (len(lat_out), len(lon_out)):
-                        raise ValueError(
-                            f"GRIB message '{name}' grid shape {vals.shape} does not match "
-                            f"file grid shape {(len(lat_out), len(lon_out))}"
-                        )
-                    if first_j_scans_pos is not None and j_scans_pos != first_j_scans_pos:
+                        raise ValueError(f"GRIB message '{name}' grid shape {vals.shape} does not match file grid")
+                    if j_scans_pos != first_j_scans_pos:
                         vals = np.ascontiguousarray(vals[::-1, :])
+                        dlat = dlat[::-1]
+                    if not np.allclose(dlat, lat_out, rtol=0, atol=1e-3) or not np.allclose(
+                        (dlon - lon_out + 180) % 360 - 180, 0, rtol=0, atol=1e-3
+                    ):
+                        raise ValueError(f"GRIB message '{name}' horizontal grid coordinates differ from file grid")
+                snapshot = _grib_snapshot(eccodes, h)
 
                 if edition == 2:
                     surf_type = int(eccodes.codes_get_long(h, "typeOfFirstFixedSurface"))
+                    second = _grib_optional(eccodes, h, "typeOfSecondFixedSurface", default=255)
+                    if name == "ps" and (surf_type != 1 or second not in (255, None)):
+                        name = f"pressure_at_surface_type_{surf_type}"
                     if surf_type == 104:  # sigma level
                         if (
                             eccodes.codes_is_missing(h, "scaleFactorOfFirstFixedSurface")
@@ -2472,8 +2749,9 @@ def read_grib(
                                 f"(scaleFactorOfFirstFixedSurface={sf}, "
                                 f"scaledValueOfFirstFixedSurface={sv})"
                             )
-                        var_vertical_types.setdefault(name, set()).add("sigma")
-                        _store(raw_3d, ("sigma", sig_val))
+                        kind = "sigma" if second in (255, None) else "sigma_layer"
+                        var_vertical_types.setdefault(name, set()).add(kind)
+                        _store(raw_3d, (kind, sig_val))
                     elif surf_type == 100:  # isobaric pressure level (Pa)
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         var_vertical_types.setdefault(name, set()).add("isobaric")
@@ -2496,10 +2774,13 @@ def read_grib(
                         _store(raw_2d, (kind, lvl_val))
                 else:
                     lvl_type = str(eccodes.codes_get_string(h, "typeOfLevel")).strip()
-                    if lvl_type == "sigma":
+                    if name == "ps" and lvl_type != "surface":
+                        name = f"pressure_at_{lvl_type}"
+                    if lvl_type in ("sigma", "sigmaLayer"):
+                        kind = "sigma" if lvl_type == "sigma" else "sigma_layer"
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        var_vertical_types.setdefault(name, set()).add("sigma")
-                        _store(raw_3d, ("sigma", lvl_val))
+                        var_vertical_types.setdefault(name, set()).add(kind)
+                        _store(raw_3d, (kind, lvl_val))
                     elif lvl_type in ("isobaricInhPa", "isobaricInPa"):
                         lvl_val = float(eccodes.codes_get_double(h, "level"))
                         var_vertical_types.setdefault(name, set()).add("isobaric")
@@ -2537,6 +2818,8 @@ def read_grib(
         elif name not in raw_3d:
             # Several levels of a type other than sigma, isobaric or hybrid.
             raw_3d[name] = lvl_map
+            for key in lvl_map:
+                level_snapshots[(id(raw_3d), name, key)] = level_snapshots[(id(raw_2d), name, key)]
             var_vertical_types[name] = {kind for kind, _ in lvl_map}
             if has_vertical_type:
                 other_level_names.add(name)
@@ -2648,6 +2931,16 @@ def read_grib(
             next(iter(vtypes)) if len(vtypes) == 1 else "mixed"
         )
 
+    for name, field in fields.items():
+        group = raw_3d if name in raw_3d else raw_2d
+        times = {level_snapshots[(id(group), name, key)] for key in group[name]}
+        if len(times) > 1:
+            if FIELD_META.get(name, {}).get("ndim") == field.ndim:
+                raise ValueError(f"GRIB field '{name}' has different snapshot times, forecast steps or members across levels")
+            var_snapshot_conflicts.add(name)
+        elif times:
+            var_snapshots[name] = next(iter(times))
+
     result: dict[str, Any] = {
         "fields": fields,
         "sigma": sigma_out,
@@ -2655,6 +2948,8 @@ def read_grib(
         "lon": lon_out,
         "attrs": attrs,
         "var_attrs": {},
+        "var_snapshots": var_snapshots,
+        "var_snapshot_conflicts": var_snapshot_conflicts,
         "var_vertical_coord_types": var_vertical_coord_types,
         "vertical_coord_type_derived": vertical_coord_type_derived,
         "var_sigma": var_sigma,
