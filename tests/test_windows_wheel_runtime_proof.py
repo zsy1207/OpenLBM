@@ -362,9 +362,9 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
         DIRECTORY_ENTRY_EXPORT=Obj(
             symbols=exports,
             struct=Obj(
-                NumberOfFunctions=len(exports) + 1
-                if export_problem == "extra-ordinal-hole"
-                else len(exports),
+                NumberOfFunctions=(
+                    len(exports) + 1 if export_problem == "extra-ordinal-hole" else len(exports)
+                ),
                 NumberOfNames=len(exports),
             ),
         ),

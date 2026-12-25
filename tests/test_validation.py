@@ -1049,7 +1049,7 @@ def test_solve_info_repr_omits_none_fields() -> None:
         assert "residual_norm='energy_scaled'" in steady_repr
 
 
-@pytest.mark.parametrize("bad_solver", [-1, 3])
+@pytest.mark.parametrize("bad_solver", [-1, 4])
 def test_c_api_steady_solvers_reject_invalid_solver_type(bad_solver: int) -> None:
     lib = get_lib().lib
     with DryLBM(truncation=4, nlev=2) as model:
@@ -1067,6 +1067,7 @@ def test_c_api_steady_solvers_reject_invalid_solver_type(bad_solver: int) -> Non
             assert "OPENLBM_SOLVER_GMRES" in msg
             assert "OPENLBM_SOLVER_BICGSTAB" in msg
             assert "OPENLBM_SOLVER_GMRES_LOWMEM" in msg
+            assert "OPENLBM_SOLVER_GCRODR" in msg
 
         assert (
             lib.openlbm_solve_steady_spec(

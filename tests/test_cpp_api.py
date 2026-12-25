@@ -1896,9 +1896,11 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path, session_cmake_build
     compile_cmd = [
         cxx,
         "-std=c++20",
+        "-pthread",
         "-Wall",
         "-Wextra",
         "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
         f"-I{REPO_ROOT / 'cpp' / 'src'}",
         str(cpp_src),
         "-o",
