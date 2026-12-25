@@ -4862,3 +4862,417 @@ def test_mixed_level_grib_preserves_selected_sigma_and_ignores_pressure_aux(
         _write_messages(grb_inconsistent_selected, msgs_inconsistent)
         with pytest.raises(ValueError, match="inconsistent sigma levels"):
             DryLBM.from_grib(grb_inconsistent_selected, truncation=7)
+
+
+def test_damping_preset_and_scalar_hdiff_roundtrip_netcdf_and_xarray(tmp_io_dir: Path) -> None:
+    """Non-default preset, hdiff_order, hdiff_efold_sec, and pi_damping round-trip to machine precision."""
+    import netCDF4
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm import DryLBM
+
+    rng = np.random.default_rng(2026)
+    with DryLBM(
+        truncation=7,
+        nlev=5,
+        damping_preset="experimental_weak_ft",
+        hdiff_order=2,
+        hdiff_efold_sec=43200.0,
+        pi_damping=1e-7,
+    ) as orig:
+        bs = make_zonal_basic_state(orig.lat, orig.lon, orig.sigma)
+        orig.set_basic_state(**bs, spectral_truncate=True)
+        Q = make_gill_heating(orig.lat, orig.lon, orig.sigma, amplitude_k_per_day=1.0)
+        x = _random_physical_state(orig, rng)
+        L_orig = orig.apply_operator(x)
+        sol_orig = orig.solve_steady(forcing_T=Q, tol=1e-13, max_iter=300)
+        assert sol_orig["info"].converged
+
+        nc_path = tmp_io_dir / "damping_scalar_roundtrip.nc"
+        orig.to_netcdf(nc_path)
+        ds = orig.to_xarray()
+
+        # Verify global attributes and CF-friendly 1D profile attributes in NetCDF4 and xarray
+        with netCDF4.Dataset(str(nc_path), "r") as ncds:
+            assert ncds.getncattr("damping_preset") == "experimental_weak_ft"
+            assert int(ncds.getncattr("hdiff_order")) == 2
+            assert float(ncds.getncattr("hdiff_efold_sec")) == pytest.approx(43200.0)
+            assert float(ncds.getncattr("pi_damping")) == pytest.approx(1e-7)
+            for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                assert pname in ncds.variables
+                assert ncds.variables[pname].dimensions == ("sigma",)
+                assert ncds.variables[pname].getncattr("units") == "s-1"
+                assert "long_name" in ncds.variables[pname].ncattrs()
+
+        assert ds.attrs["damping_preset"] == "experimental_weak_ft"
+        assert int(ds.attrs["hdiff_order"]) == 2
+        assert float(ds.attrs["hdiff_efold_sec"]) == pytest.approx(43200.0)
+        assert float(ds.attrs["pi_damping"]) == pytest.approx(1e-7)
+        for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+            assert pname in ds.data_vars
+            assert ds[pname].dims == ("sigma",)
+            assert ds[pname].attrs["units"] == "s-1"
+            assert "long_name" in ds[pname].attrs
+
+        # Low-level readers exclude 1D damping profiles from fields and return them separately
+        raw_nc = read_netcdf(nc_path)
+        raw_xr = from_xarray(ds)
+        for raw in (raw_nc, raw_xr):
+            for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                assert pname not in raw["fields"]
+                assert pname in raw["damping_profiles"]
+
+        # Reload via NetCDF4 and xarray and verify operator + steady-state solution match
+        with (
+            DryLBM.from_netcdf(nc_path) as m_nc,
+            DryLBM.from_xarray(ds) as m_xr,
+        ):
+            for reloaded in (m_nc, m_xr):
+                assert reloaded.damping_preset == "experimental_weak_ft"
+                assert reloaded.hdiff_order == 2
+                assert reloaded.hdiff_efold_sec == pytest.approx(43200.0)
+                assert reloaded.pi_damping == pytest.approx(1e-7)
+                np.testing.assert_allclose(
+                    reloaded.apply_operator(x), L_orig, rtol=1e-13, atol=1e-13
+                )
+                sol_re = reloaded.solve_steady(forcing_T=Q, tol=1e-13, max_iter=300)
+                assert sol_re["info"].converged
+                for key in ("u", "v", "T", "ps"):
+                    rel_l2 = float(
+                        np.linalg.norm(sol_re[key] - sol_orig[key])
+                        / max(np.linalg.norm(sol_orig[key]), 1e-30)
+                    )
+                    assert rel_l2 < 1e-13, f"Steady-state {key} rel L2 diff={rel_l2:.3e}"
+
+    # Also verify non-default hdiff_order=4 round-trips cleanly
+    with DryLBM(
+        truncation=5, nlev=4, hdiff_order=4, hdiff_efold_sec=10800.0, pi_damping=2e-6
+    ) as m4:
+        x4 = _random_physical_state(m4, rng)
+        L4 = m4.apply_operator(x4)
+        nc4 = tmp_io_dir / "hdiff_order4.nc"
+        m4.to_netcdf(nc4)
+        ds4 = m4.to_xarray()
+        with DryLBM.from_netcdf(nc4) as r_nc4, DryLBM.from_xarray(ds4) as r_xr4:
+            for r in (r_nc4, r_xr4):
+                assert r.hdiff_order == 4
+                assert r.hdiff_efold_sec == pytest.approx(10800.0)
+                assert r.pi_damping == pytest.approx(2e-6)
+                L4_re = r.apply_operator(x4)
+                assert float(np.linalg.norm(L4_re - L4) / np.linalg.norm(L4)) < 1e-13
+
+
+def test_custom_damping_profiles_roundtrip_both_sigma_orders(tmp_io_dir: Path) -> None:
+    """Custom non-uniform 1D damping profiles round-trip identically for descending and ascending sigma."""
+    from conftest import make_zonal_basic_state
+    from openlbm import DryLBM
+
+    rng = np.random.default_rng(31415)
+    # Distinct non-uniform rates per level (surface-to-top)
+    r_vor = np.array([1.2e-5, 4.5e-6, 1.1e-6, 3.0e-7, 8.0e-6], dtype=np.float64)
+    r_div = np.array([2.0e-5, 6.0e-6, 9.0e-7, 5.0e-7, 9.5e-6], dtype=np.float64)
+    n_T = np.array([1.5e-5, 3.2e-6, 2.2e-6, 7.5e-7, 6.0e-6], dtype=np.float64)
+
+    with DryLBM(
+        truncation=7,
+        nlev=5,
+        rayleigh_vor=r_vor,
+        rayleigh_div=r_div,
+        newtonian_T=n_T,
+    ) as orig:
+        bs = make_zonal_basic_state(orig.lat, orig.lon, orig.sigma)
+        orig.set_basic_state(**bs, spectral_truncate=True)
+        x = _random_physical_state(orig, rng)
+        L_orig = orig.apply_operator(x)
+        prof_orig = orig.get_damping_profiles()
+
+        # 1. Surface-to-top (descending sigma) via NetCDF4 and xarray
+        nc_desc = tmp_io_dir / "custom_profiles_desc.nc"
+        orig.to_netcdf(nc_desc)
+        ds_desc = orig.to_xarray()
+
+        # 2. Top-to-bottom (ascending sigma) via reversed xarray and NetCDF4
+        ds_asc = ds_desc.isel(sigma=slice(None, None, -1))
+        assert float(ds_asc["sigma"].values[0]) < float(ds_asc["sigma"].values[-1])
+        nc_asc = tmp_io_dir / "custom_profiles_asc.nc"
+        asc_fields = {
+            k: (v[::-1].copy() if v.ndim == 3 else v.copy())
+            for k, v in orig.get_basic_state().items()
+        }
+        asc_profiles = {k: v[::-1].copy() for k, v in prof_orig.items()}
+        write_netcdf(
+            nc_asc,
+            asc_fields,
+            sigma=orig.sigma[::-1].copy(),
+            sigma_half=orig.sigma_half[::-1].copy(),
+            lat=orig.lat,
+            lon=orig.lon,
+            attrs=orig._extract_result_attrs(None),
+            damping_profiles=asc_profiles,
+        )
+
+        for label, loader in (
+            ("nc_desc", lambda: DryLBM.from_netcdf(nc_desc)),
+            ("xr_desc", lambda: DryLBM.from_xarray(ds_desc)),
+            ("nc_asc", lambda: DryLBM.from_netcdf(nc_asc)),
+            ("xr_asc", lambda: DryLBM.from_xarray(ds_asc)),
+        ):
+            with loader() as reloaded:
+                prof_re = reloaded.get_damping_profiles()
+                for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                    np.testing.assert_allclose(
+                        prof_re[pname],
+                        prof_orig[pname],
+                        rtol=1e-15,
+                        atol=0.0,
+                        err_msg=f"Mismatch for {pname} in {label}",
+                    )
+                np.testing.assert_allclose(
+                    reloaded.apply_operator(x),
+                    L_orig,
+                    rtol=1e-13,
+                    atol=1e-13,
+                    err_msg=f"Operator mismatch in {label}",
+                )
+
+
+def test_damping_hdiff_override_precedence_and_legacy_fallback(tmp_io_dir: Path) -> None:
+    """Explicit caller kwargs override persisted settings cleanly; legacy files load with zero warnings."""
+    import warnings
+
+    from openlbm import DryLBM
+
+    custom_vor = np.array([3.0e-5, 2.0e-5, 1.0e-5, 5.0e-6], dtype=np.float64)
+    with DryLBM(
+        truncation=5,
+        nlev=4,
+        damping_preset="experimental_weak_ft",
+        hdiff_order=4,
+        hdiff_efold_sec=43200.0,
+        pi_damping=1e-6,
+    ) as exp_model:
+        nc_exp = tmp_io_dir / "exp_saved.nc"
+        exp_model.to_netcdf(nc_exp)
+        ds_exp = exp_model.to_xarray()
+
+    with DryLBM(truncation=5, nlev=4, damping_preset="default") as def_ref:
+        def_profiles = def_ref.get_damping_profiles()
+
+    # Overriding damping_preset='default' must NOT leak experimental_weak_ft's hdiff_efold_sec or profiles
+    for reloaded_cm in (
+        DryLBM.from_netcdf(nc_exp, damping_preset="default"),
+        DryLBM.from_xarray(ds_exp, damping_preset="default"),
+    ):
+        with reloaded_cm as m:
+            assert m.damping_preset == "default"
+            assert m.hdiff_efold_sec == pytest.approx(86400.0)
+            # Independent scalar attrs (hdiff_order, pi_damping) are still restored unless overridden
+            assert m.hdiff_order == 4
+            assert m.pi_damping == pytest.approx(1e-6)
+            re_prof = m.get_damping_profiles()
+            for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                np.testing.assert_allclose(re_prof[pname], def_profiles[pname], rtol=1e-14)
+
+    # Explicit scalar and profile overrides win over persisted values
+    for reloaded_cm in (
+        DryLBM.from_netcdf(
+            nc_exp,
+            hdiff_order=2,
+            hdiff_efold_sec=14400.0,
+            pi_damping=0.0,
+            rayleigh_vor=custom_vor,
+        ),
+        DryLBM.from_xarray(
+            ds_exp,
+            hdiff_order=2,
+            hdiff_efold_sec=14400.0,
+            pi_damping=0.0,
+            rayleigh_vor=custom_vor,
+        ),
+    ):
+        with reloaded_cm as m:
+            assert m.damping_preset == "experimental_weak_ft"
+            assert m.hdiff_order == 2
+            assert m.hdiff_efold_sec == pytest.approx(14400.0)
+            assert m.pi_damping == pytest.approx(0.0)
+            np.testing.assert_allclose(
+                m.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-14
+            )
+
+    # Legacy NetCDF4 and xarray files without damping metadata load with zero warnings and defaults
+    with DryLBM(truncation=5, nlev=4) as base:
+        bs = base.get_basic_state()
+        nc_legacy = tmp_io_dir / "legacy_no_damping_meta.nc"
+        write_netcdf(
+            nc_legacy,
+            bs,
+            sigma=base.sigma,
+            lat=base.lat,
+            lon=base.lon,
+            attrs={"truncation": 5, "nlev": 4},
+        )
+        ds_legacy = to_xarray(
+            bs,
+            sigma=base.sigma,
+            lat=base.lat,
+            lon=base.lon,
+            attrs={"truncation": 5, "nlev": 4},
+        )
+
+    for loader in (
+        lambda: DryLBM.from_netcdf(nc_legacy),
+        lambda: DryLBM.from_xarray(ds_legacy),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with loader() as m_leg:
+                assert m_leg.damping_preset == "default"
+                assert m_leg.hdiff_order == 2
+                assert m_leg.hdiff_efold_sec == pytest.approx(86400.0)
+                assert m_leg.pi_damping == pytest.approx(0.0)
+                for pname in ("rayleigh_vor", "rayleigh_div", "newtonian_T"):
+                    np.testing.assert_allclose(
+                        m_leg.get_damping_profiles()[pname], def_profiles[pname], rtol=1e-14
+                    )
+        assert not caught, f"Unexpected warnings loading legacy dataset: {caught}"
+
+
+def test_malformed_persisted_damping_metadata_rejected(tmp_io_dir: Path) -> None:
+    """Malformed persisted damping/hyper-diffusion attrs or 1D profiles raise ValueError."""
+    xr = pytest.importorskip("xarray")
+    import netCDF4
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=5, nlev=4) as base:
+        base_ds = base.to_xarray()
+        base_nc = tmp_io_dir / "base_valid.nc"
+        base.to_netcdf(base_nc)
+
+    bad_attr_cases = [
+        ({"damping_preset": "nonexistent_preset"}, "damping_preset"),
+        ({"damping_preset": 123}, "damping_preset"),
+        ({"hdiff_order": -1}, "hdiff_order"),
+        ({"hdiff_order": 2.5}, "hdiff_order"),
+        ({"hdiff_order": "two"}, "hdiff_order"),
+        ({"hdiff_efold_sec": float("nan")}, "hdiff_efold_sec"),
+        ({"hdiff_efold_sec": float("inf")}, "hdiff_efold_sec"),
+        ({"pi_damping": -1e-6}, "pi_damping"),
+        ({"pi_damping": float("nan")}, "pi_damping"),
+        ({"pi_damping": float("inf")}, "pi_damping"),
+    ]
+
+    for bad_attrs, match in bad_attr_cases:
+        ds_bad = base_ds.copy()
+        ds_bad.attrs = {**base_ds.attrs, **bad_attrs}
+        with pytest.raises(ValueError, match=match):
+            DryLBM.from_xarray(ds_bad)
+
+    # Also verify NetCDF4 path rejects malformed global attrs
+    nc_bad_attr = tmp_io_dir / "bad_attr.nc"
+    nc_bad_attr.write_bytes(base_nc.read_bytes())
+    with netCDF4.Dataset(str(nc_bad_attr), "a") as ncds:
+        ncds.setncattr("damping_preset", "bogus_preset")
+    with pytest.raises(ValueError, match="damping_preset"):
+        DryLBM.from_netcdf(nc_bad_attr)
+
+    # Bad 1D damping profiles: wrong length, NaN, negative
+    ds_wrong_len = base_ds.drop_vars("rayleigh_vor").assign(
+        rayleigh_vor=xr.DataArray(np.ones(3, dtype=np.float64), dims=("bad_lev",))
+    )
+    with pytest.raises(ValueError, match="rayleigh_vor"):
+        DryLBM.from_xarray(ds_wrong_len)
+
+    for bad_vals in (
+        np.array([1e-5, np.nan, 1e-5, 1e-5], dtype=np.float64),
+        np.array([1e-5, -1e-6, 1e-5, 1e-5], dtype=np.float64),
+    ):
+        ds_bad_prof = base_ds.copy(deep=True)
+        ds_bad_prof["newtonian_T"] = (("sigma",), bad_vals)
+        with pytest.raises(ValueError, match="newtonian_T"):
+            DryLBM.from_xarray(ds_bad_prof)
+
+        nc_bad_prof = tmp_io_dir / f"bad_prof_{int(np.isnan(bad_vals).any())}.nc"
+        nc_bad_prof.write_bytes(base_nc.read_bytes())
+        with netCDF4.Dataset(str(nc_bad_prof), "a") as ncds:
+            ncds.variables["newtonian_T"][:] = bad_vals
+        with pytest.raises(ValueError, match="newtonian_T"):
+            DryLBM.from_netcdf(nc_bad_prof)
+
+
+def test_from_xarray_budgets_damping_profiles_before_materialization() -> None:
+    """from_xarray budgets 1D damping profiles under max_bytes without touching lazy .values."""
+    from openlbm.io import from_xarray
+
+    class _ExplodingLazyArray:
+        def __init__(self, shape: tuple[int, ...], dims: tuple[str, ...]) -> None:
+            self.shape = shape
+            self.dims = dims
+            self.attrs: dict[str, str] = {}
+
+        @property
+        def values(self) -> np.ndarray:
+            raise AssertionError(
+                "Lazy DataArray.values must not be materialized before max_bytes check"
+            )
+
+    class _FakeDataset:
+        def __init__(self) -> None:
+            self.coords = {
+                "sigma": _ExplodingLazyArray((4,), ("sigma",)),
+                "lat": _ExplodingLazyArray((4,), ("lat",)),
+                "lon": _ExplodingLazyArray((8,), ("lon",)),
+            }
+            self.data_vars = {
+                "ps": _ExplodingLazyArray((4, 8), ("lat", "lon")),
+                "rayleigh_vor": _ExplodingLazyArray((4,), ("sigma",)),
+                "rayleigh_div": _ExplodingLazyArray((4,), ("sigma",)),
+                "newtonian_T": _ExplodingLazyArray((4,), ("sigma",)),
+            }
+            self.attrs: dict[str, object] = {}
+
+    # Total bytes: sigma(32) + lat(32) + lon(64) + 3*damping(96) + ps(256) = 480 bytes.
+    # Budget of 200 bytes allows coords (128) + 2 damping profiles (64) = 192, then fails on 3rd profile!
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        from_xarray(_FakeDataset(), max_bytes=200)
+
+
+def test_grib2_warns_on_non_default_damping_and_hdiff(tmp_io_dir: Path) -> None:
+    """to_grib warns when non-default damping or hyper-diffusion settings are present, and stays silent for default legacy models."""
+    import warnings
+
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+
+    legacy_base = {
+        "truncation": 3,
+        "nlev": 2,
+        "sigma": np.array([0.8, 0.2], dtype=np.float64),
+        "vertical_scheme": VerticalScheme.LEGACY_MIDPOINT,
+        "hdiff_momentum_mode": HdiffMomentumMode.LEGACY,
+    }
+
+    cases = [
+        ("preset", {"damping_preset": "experimental_weak_ft"}, "damping_preset"),
+        ("hdiff_order", {"hdiff_order": 4}, "hdiff_order=4"),
+        ("hdiff_efold", {"hdiff_efold_sec": 43200.0}, "hdiff_efold_sec"),
+        ("pi_damping", {"pi_damping": 1e-6}, "pi_damping"),
+        (
+            "custom_prof",
+            {"rayleigh_vor": np.array([5e-5, 1e-5], dtype=np.float64)},
+            "custom 1D damping profiles",
+        ),
+    ]
+    for label, extra, match in cases:
+        with DryLBM(**legacy_base, **extra) as model:
+            with pytest.warns(UserWarning, match=match):
+                model.to_grib(tmp_io_dir / f"warn_{label}.grib2")
+
+    # Round-tripping a standard default legacy model through NetCDF4 must NOT trigger spurious GRIB2 warnings
+    with DryLBM(**legacy_base) as std_legacy:
+        nc_std = tmp_io_dir / "std_legacy_roundtrip.nc"
+        std_legacy.to_netcdf(nc_std)
+    with DryLBM.from_netcdf(nc_std, truncation=3) as reloaded_std:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            reloaded_std.to_grib(tmp_io_dir / "std_legacy_roundtrip.grib2")
+        assert not caught, (
+            f"Unexpected warnings after NetCDF round-trip of default legacy model: {caught}"
+        )
