@@ -1583,3 +1583,81 @@ def test_multidimensional_and_unsupported_cf_time_coords_rejected(tmp_path: Path
             with xr.open_dataset(nc_unselected, decode_cf=decode_cf) as xds:
                 with DryLBM.from_xarray(xds, truncation=4) as m_xr:
                     assert m_xr.nlev == nlev
+
+
+def test_transient_export_preserves_damping_hdiff_cf_time_and_exact_budget(
+    tmp_path: Path,
+) -> None:
+    """Transient NetCDF/xarray exports preserve #130 damping/hdiff settings, CF time, and exact budgets."""
+    from openlbm.io import from_xarray
+
+    nlev = 3
+    custom_vor = np.array([1.0 / (2.0 * 86400.0), 1.0 / (8.0 * 86400.0), 1.0 / (15.0 * 86400.0)])
+    custom_T = np.array([1.0 / (3.0 * 86400.0), 1.0 / (10.0 * 86400.0), 1.0 / (20.0 * 86400.0)])
+    with DryLBM(
+        truncation=4,
+        nlev=nlev,
+        damping_preset="experimental_weak_ft",
+        hdiff_order=6,
+        hdiff_efold_sec=12.0 * 3600.0,
+        pi_damping=1.0 / (14.0 * 86400.0),
+        rayleigh_vor=custom_vor,
+        newtonian_T=custom_T,
+    ) as model:
+        Q = _make_forcing(model)
+        traj = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4, output_interval=2)
+        origin = "2000-01-01 00:00:00"
+
+        nc_path = tmp_path / "transient_damping_hdiff.nc"
+        model.to_netcdf(nc_path, traj, time_origin=origin)
+        ds_xr = model.to_xarray(traj, time_origin=origin)
+
+        # Verify persisted damping/hyper-diffusion attrs & profiles alongside CF-1.8 time
+        for ds_attrs in (ds_xr.attrs, read_netcdf(nc_path)["attrs"]):
+            assert ds_attrs["mode"] == "transient"
+            assert ds_attrs["damping_preset"] == "experimental_weak_ft"
+            assert int(ds_attrs["hdiff_order"]) == 6
+            assert np.isclose(float(ds_attrs["hdiff_efold_sec"]), 12.0 * 3600.0)
+            assert np.isclose(float(ds_attrs["pi_damping"]), 1.0 / (14.0 * 86400.0))
+            assert "pinned_converged" not in ds_attrs
+
+        assert ds_xr["time"].attrs["units"] == f"seconds since {origin}"
+        assert ds_xr["time"].attrs["standard_name"] == "time"
+        assert ds_xr["time"].attrs["axis"] == "T"
+        np.testing.assert_allclose(ds_xr["rayleigh_vor"].values, custom_vor)
+        np.testing.assert_allclose(ds_xr["newtonian_T"].values, custom_T)
+        assert "rayleigh_div" in ds_xr.data_vars
+
+        # Verify exact float64 byte budget accounting with persisted damping_profiles & ntime==nlev==3
+        ntime = len(traj["time"])
+        assert ntime == nlev == 3
+        nlat, nlon = model.nlat, model.nlon
+        exact_nc_bytes = (
+            nlev  # sigma
+            + (nlev + 1)  # sigma_half
+            + nlat  # lat
+            + nlon  # lon
+            + ntime  # time
+            + 3 * nlev  # rayleigh_vor, rayleigh_div, newtonian_T
+            + 5 * ntime * nlev * nlat * nlon  # u, v, vor, div, T
+            + ntime * nlat * nlon  # ps
+        ) * 8
+        data = read_netcdf(nc_path, max_bytes=exact_nc_bytes)
+        np.testing.assert_allclose(data["damping_profiles"]["rayleigh_vor"], custom_vor)
+        np.testing.assert_allclose(data["damping_profiles"]["newtonian_T"], custom_T)
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            read_netcdf(nc_path, max_bytes=exact_nc_bytes - 1)
+
+        # Restart via DryLBM.read_state() using shared validation helper and exact budget
+        restarted = model.read_state(nc_path, time_index=1, max_bytes=exact_nc_bytes)
+        np.testing.assert_allclose(restarted["T"], traj["T"][1])
+        np.testing.assert_allclose(restarted["ps"], traj["ps"][1])
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            model.read_state(nc_path, time_index=1, max_bytes=exact_nc_bytes - 1)
+
+        # xarray exact byte budget (from_xarray does not charge single-axis time coord)
+        exact_xr_bytes = exact_nc_bytes - ntime * 8
+        xr_data = from_xarray(ds_xr, max_bytes=exact_xr_bytes)
+        np.testing.assert_allclose(xr_data["damping_profiles"]["rayleigh_vor"], custom_vor)
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            from_xarray(ds_xr, max_bytes=exact_xr_bytes - 1)

@@ -361,30 +361,53 @@ def test_single_worker_scratch_independent_of_visible_cpus() -> None:
 
 
 def test_lazy_scratch_thread_safe_growth() -> None:
-    """Verify SpectralTransform lazily grows per-thread scratch safely when thread count increases."""
+    """Verify SpectralTransform lazily grows per-thread scratch safely under concurrent callers."""
+    import concurrent.futures
+    import threading
+
     rng = np.random.default_rng(2027)
-    with DryLBM(truncation=21, nlev=8, num_threads=1) as model:
-        u = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 5.0
-        v = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 2.0
-        temp = 270.0 + rng.standard_normal((model.nlev, model.nlat, model.nlon))
-        ps = np.full((model.nlat, model.nlon), 100000.0)
+    with (
+        DryLBM(truncation=21, nlev=8, num_threads=1) as ref,
+        DryLBM(truncation=21, nlev=8, num_threads=4) as model,
+    ):
+        u = rng.standard_normal((ref.nlev, ref.nlat, ref.nlon)) * 5.0
+        v = rng.standard_normal((ref.nlev, ref.nlat, ref.nlon)) * 2.0
+        temp = 270.0 + rng.standard_normal((ref.nlev, ref.nlat, ref.nlon))
+        ps = np.full((ref.nlat, ref.nlon), 100000.0)
+        ref.set_basic_state(u=u, v=v, T=temp, ps=ps)
         model.set_basic_state(u=u, v=v, T=temp, ps=ps)
 
-        x = rng.standard_normal(model.state_size) * 1e-5
-        s_in = rng.standard_normal((model.nlev, model.nmodes))
-        y1 = model.apply_operator(x)
-        s1 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
-        mem_1 = model.memory_bytes
+        x = rng.standard_normal(ref.state_size) * 1e-5
+        s_in = rng.standard_normal((ref.nlev, ref.nmodes))
+        y_ref = ref.apply_operator(x)
+        s_ref = ref.grid_to_spec_3d(ref.spec_to_grid_3d(s_in))
 
-        # Raise OpenMP thread count via a second handle and exercise the original handle concurrently
-        with DryLBM(truncation=21, nlev=8, num_threads=4):
-            y4 = model.apply_operator(x)
-            s4 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
-            mem_4 = model.memory_bytes
+        # Single-caller baseline on the multi-threaded handle
+        y_single = model.apply_operator(x)
+        s_single = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+        mem_before = model.memory_bytes
 
-        np.testing.assert_allclose(y4, y1, rtol=1e-12, atol=1e-14)
-        np.testing.assert_allclose(s4, s1, rtol=1e-12, atol=1e-14)
-        assert mem_4 >= mem_1
+        # Concurrent callers on the same handle force lazy scratch pool growth beyond 1 team
+        barrier = threading.Barrier(2, timeout=5.0)
+
+        def worker() -> tuple[np.ndarray, np.ndarray]:
+            barrier.wait()
+            y_out = model.apply_operator(x)
+            s_out = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+            return y_out, s_out
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(worker) for _ in range(2)]
+            results = [f.result(timeout=10.0) for f in futs]
+
+        mem_after = model.memory_bytes
+
+        np.testing.assert_allclose(y_single, y_ref, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(s_single, s_ref, rtol=1e-12, atol=1e-14)
+        for y_out, s_out in results:
+            np.testing.assert_allclose(y_out, y_ref, rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(s_out, s_ref, rtol=1e-12, atol=1e-14)
+        assert mem_after >= mem_before
 
 
 def test_spectral_bad_alloc_fault_recovery_and_cross_team_isolation(tmp_path) -> None:
