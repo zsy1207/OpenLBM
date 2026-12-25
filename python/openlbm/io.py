@@ -2108,6 +2108,31 @@ def _supports_dir_fd_mkdir() -> bool:
     return _supports_dir_fd() and os.mkdir in os.supports_dir_fd and os.rmdir in os.supports_dir_fd
 
 
+def _ensure_private_staging_dir_mode(
+    dir_path: Path,
+    *,
+    dir_fd: int | None,
+    dir_name: str | None,
+) -> None:
+    """Ensure a newly created private staging directory has 0o700 owner permissions on POSIX.
+
+    Process umasks that mask owner execute/write bits (such as ``0o177``) strip
+    traversal permission from ``os.mkdir(..., 0o700)``, which would otherwise
+    cause non-root callers to fail with ``PermissionError`` when opening or
+    replacing files inside the staging directory. Restoring ``0o700`` preserves
+    owner-only access without modifying the process-wide umask.
+    """
+    if os.name == "nt":
+        return
+    if dir_fd is not None and dir_name is not None and os.chmod in os.supports_dir_fd:
+        try:
+            os.chmod(dir_name, 0o700, dir_fd=dir_fd)
+            return
+        except NotImplementedError:
+            pass
+    os.chmod(dir_path, 0o700)
+
+
 def _preserve_existing_regular_file_mode(
     out_path: Path,
     tmp_file_path: Path,
@@ -2124,7 +2149,10 @@ def _preserve_existing_regular_file_mode(
     (masked to ``0o666`` so special/execute bits are never introduced). This
     prevents atomic replacement from widening permissions on private files
     while honoring stricter process umasks and never following destination
-    symlinks.
+    symlinks. Only ``FileNotFoundError`` on ``out_path`` is treated as a new
+    file; any other error determining or applying permissions propagates so
+    writes fail closed rather than replacing an existing regular file with an
+    unverified mode.
     """
     if os.name == "nt":
         return
@@ -2134,21 +2162,18 @@ def _preserve_existing_regular_file_mode(
             existing_st = os.stat(out_path.name, dir_fd=dir_fd, follow_symlinks=False)
         else:
             existing_st = os.lstat(out_path)
-    except OSError:
+    except FileNotFoundError:
         return
 
     if not stat.S_ISREG(existing_st.st_mode):
         return
 
-    try:
-        if tmp_fd is not None:
-            tmp_st = os.fstat(tmp_fd)
-        elif dir_fd is not None and rel_file is not None and os.stat in os.supports_dir_fd:
-            tmp_st = os.stat(rel_file, dir_fd=dir_fd, follow_symlinks=False)
-        else:
-            tmp_st = os.lstat(tmp_file_path)
-    except OSError:
-        return
+    if tmp_fd is not None:
+        tmp_st = os.fstat(tmp_fd)
+    elif dir_fd is not None and rel_file is not None and os.stat in os.supports_dir_fd:
+        tmp_st = os.stat(rel_file, dir_fd=dir_fd, follow_symlinks=False)
+    else:
+        tmp_st = os.lstat(tmp_file_path)
 
     tmp_mode = stat.S_IMODE(tmp_st.st_mode)
     target_mode = stat.S_IMODE(existing_st.st_mode) & tmp_mode & 0o666
@@ -2210,6 +2235,11 @@ def _atomic_temp_file_in_private_dir(
                 except FileExistsError:
                     continue
                 tmp_dir_name = candidate_name
+                _ensure_private_staging_dir_mode(
+                    out_path.parent / candidate_name,
+                    dir_fd=dir_fd,
+                    dir_name=candidate_name,
+                )
                 rel_file = f"{candidate_name}/{filename}"
                 tmp_file_path = out_path.parent / candidate_name / filename
                 break
@@ -2225,6 +2255,11 @@ def _atomic_temp_file_in_private_dir(
                 except FileExistsError:
                     continue
                 tmp_dir_path = candidate_dir
+                _ensure_private_staging_dir_mode(
+                    candidate_dir,
+                    dir_fd=None,
+                    dir_name=None,
+                )
                 tmp_file_path = candidate_dir / filename
                 break
             if tmp_dir_path is None or tmp_file_path is None:
@@ -2323,6 +2358,11 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
                 except FileExistsError:
                     continue
                 tmp_dir_name = candidate_name
+                _ensure_private_staging_dir_mode(
+                    out_path.parent / candidate_name,
+                    dir_fd=dir_fd,
+                    dir_name=candidate_name,
+                )
                 candidate_rel_file = f"{candidate_name}/{_GRIB_TEMP_FILENAME}"
                 fd = os.open(candidate_rel_file, open_flags, 0o666, dir_fd=dir_fd)
                 rel_file = candidate_rel_file
@@ -2347,6 +2387,11 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
                 except FileExistsError:
                     continue
                 tmp_dir_path = candidate_dir
+                _ensure_private_staging_dir_mode(
+                    candidate_dir,
+                    dir_fd=None,
+                    dir_name=None,
+                )
                 candidate_file = candidate_dir / _GRIB_TEMP_FILENAME
                 fout = open(candidate_file, "xb")
                 tmp_file_path = candidate_file

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -2232,6 +2233,132 @@ def test_write_grib_stages_temp_file_privately_during_write(
     assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+@pytest.mark.parametrize(("mask", "expected_mode"), [(0o177, 0o600), (0o137, 0o640)])
+def test_write_grib_preserves_staging_dir_traversal_under_masking_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+    mask: int,
+    expected_mode: int,
+) -> None:
+    """Private staging dir remains owner-traversable under umasks like 0177 without changing umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    observed_entries: list[tuple[str, bool, int]] = []
+
+    class _InspectingStubEccodes(_StubEccodes):
+        def codes_get_message(self, _h: int) -> bytes:
+            for entry in tmp_io_dir.iterdir():
+                if entry.name.startswith(".openlbm-grib-"):
+                    st = os.lstat(entry)
+                    observed_entries.append(
+                        (entry.name, stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))
+                    )
+            return super().codes_get_message(_h)
+
+    stub = _InspectingStubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"umask_{mask:03o}_{use_dir_fd}.grib2"
+    real_umask = os.umask
+    old_mask = real_umask(mask)
+    try:
+
+        def _forbid_umask(_mask: int) -> int:
+            raise AssertionError("write_grib must not call os.umask")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("openlbm.io.os.umask", _forbid_umask)
+            written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        real_umask(old_mask)
+
+    assert written == out_path
+    assert len(observed_entries) == 1
+    _name, is_dir, dir_mode = observed_entries[0]
+    assert is_dir and dir_mode == 0o700
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+@pytest.mark.parametrize("failure_stage", ["dest_stat", "tmp_stat"])
+def test_write_grib_fails_closed_when_existing_regular_file_mode_cannot_be_determined(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+    failure_stage: str,
+) -> None:
+    """Replacing an existing regular file must fail closed if destination or staged mode cannot be read."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    initial_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02KEEP7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: initial_stub)
+
+    out_path = tmp_io_dir / f"fail_closed_{failure_stage}_{use_dir_fd}.grib2"
+    write_grib(out_path, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(out_path, 0o600)
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+
+    updated_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02OVER7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: updated_stub)
+
+    old_mask = os.umask(0o022)
+    try:
+        with monkeypatch.context() as mp:
+            if failure_stage == "dest_stat":
+                if use_dir_fd:
+                    real_stat = os.stat
+
+                    def _failing_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                        if path == out_path.name and kwargs.get("dir_fd") is not None:
+                            raise PermissionError(errno.EACCES, "cannot stat destination")
+                        return real_stat(path, *args, **kwargs)
+
+                    mp.setattr("openlbm.io.os.stat", _failing_stat)
+                    mp.setattr(
+                        "openlbm.io.os.supports_dir_fd", os.supports_dir_fd | {_failing_stat}
+                    )
+                else:
+                    real_lstat = os.lstat
+
+                    def _failing_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                        if Path(path) == out_path:
+                            raise PermissionError(errno.EACCES, "cannot lstat destination")
+                        return real_lstat(path, *args, **kwargs)
+
+                    mp.setattr("openlbm.io.os.lstat", _failing_lstat)
+            else:
+
+                def _failing_fstat(_fd: int) -> os.stat_result:
+                    raise OSError(errno.EIO, "cannot fstat staged file")
+
+                mp.setattr("openlbm.io.os.fstat", _failing_fstat)
+
+            with pytest.raises(OSError):
+                write_grib(out_path, {"ps": np.full((4, 8), 2.0, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert out_path.read_bytes() == initial_stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
 def test_write_grib_retries_on_temp_name_collision_with_symlink(
     tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3445,6 +3572,40 @@ def test_write_netcdf_preserves_umask_permissions(
     assert written == out_path
     assert not out_path.is_symlink() and out_path.is_file()
     assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_netcdf_preserves_staging_dir_traversal_under_masking_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """NetCDF private staging dir remains owner-traversable under umask 0177 without changing umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    out_path = tmp_io_dir / f"out_0177_{use_dir_fd}.nc"
+    real_umask = os.umask
+    old_mask = real_umask(0o177)
+    try:
+
+        def _forbid_umask(_mask: int) -> int:
+            raise AssertionError("write_netcdf must not call os.umask")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("openlbm.io.os.umask", _forbid_umask)
+            written = write_netcdf(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        real_umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
 
 
 @pytest.mark.skipif(
