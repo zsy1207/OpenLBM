@@ -617,6 +617,206 @@ def test_prepare_reanalysis_basic_state_netcdf_inputs_and_errors(tmp_path: Path)
     assert "top extrapolation is disallowed" in (p_top.stdout + p_top.stderr).lower()
 
 
+def _import_prepare_reanalysis_module():
+    if str(EXAMPLES_DIR) not in sys.path:
+        sys.path.insert(0, str(EXAMPLES_DIR))
+    import prepare_reanalysis_basic_state
+
+    return prepare_reanalysis_basic_state
+
+
+def test_prepare_reanalysis_adversarial_regressions(tmp_path: Path) -> None:
+    """Adversarial regressions for regional lon, cyclic endpoints, auto MSLP, anchor gaps, and timestamps."""
+    prep = _import_prepare_reanalysis_module()
+
+    # 1a. Regional longitude must be rejected rather than extrapolated across 360 deg.
+    src_lat = np.linspace(-90.0, 90.0, 19, dtype=np.float64)
+    dst_lat = np.array([-45.0, 0.0, 45.0], dtype=np.float64)
+    dst_lon = np.array([0.0, 180.0], dtype=np.float64)
+
+    regional_lon = np.array([0.0, 10.0, 20.0], dtype=np.float64)
+    regional_field = np.broadcast_to(regional_lon[None, :], (src_lat.size, regional_lon.size))
+    with pytest.raises(ValueError, match="regional longitude extrapolation is disallowed"):
+        prep.remap_horizontal_bilinear(regional_field, src_lat, regional_lon, dst_lat, dst_lon)
+
+    # 1b. Regional longitude straddling the prime meridian ([0, 10, 350]) must also be rejected.
+    prime_meridian_regional = np.array([0.0, 10.0, 350.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="regional longitude extrapolation is disallowed"):
+        prep.remap_horizontal_bilinear(
+            regional_field, src_lat, prime_meridian_regional, dst_lat, dst_lon
+        )
+
+    # 1c. Cyclic 0..360 and -180..180 endpoints must deduplicate cleanly before wrap/sort.
+    lon_0_360 = np.linspace(0.0, 360.0, 37, dtype=np.float64)
+    field_0_360 = np.broadcast_to(
+        np.cos(np.deg2rad(lon_0_360))[None, :], (src_lat.size, lon_0_360.size)
+    ).copy()
+    arr_0, lat_0, norm_lon_0 = prep._normalize_lat_lon_grid(field_0_360, src_lat, lon_0_360)
+    assert norm_lon_0.size == 36
+    assert np.allclose(norm_lon_0, np.arange(0.0, 360.0, 10.0))
+    remapped_0 = prep.remap_horizontal_bilinear(arr_0, lat_0, norm_lon_0, dst_lat, dst_lon)
+    assert np.allclose(remapped_0[:, 0], 1.0)
+    assert np.allclose(remapped_0[:, 1], -1.0)
+
+    lon_m180_180 = np.linspace(-180.0, 180.0, 37, dtype=np.float64)
+    field_m180 = np.broadcast_to(
+        np.cos(np.deg2rad(lon_m180_180))[None, :], (src_lat.size, lon_m180_180.size)
+    ).copy()
+    arr_m, lat_m, norm_lon_m = prep._normalize_lat_lon_grid(field_m180, src_lat, lon_m180_180)
+    assert norm_lon_m.size == 36
+    assert np.allclose(norm_lon_m, np.arange(0.0, 360.0, 10.0))
+    remapped_m = prep.remap_horizontal_bilinear(arr_m, lat_m, norm_lon_m, dst_lat, dst_lon)
+    assert np.allclose(remapped_m[:, 0], 1.0)
+    assert np.allclose(remapped_m[:, 1], -1.0)
+
+    # Interior duplicate longitude must still fail even when cyclic endpoints are present.
+    dup_lon = np.array([0.0, 10.0, 10.0, 20.0, 360.0], dtype=np.float64)
+    dup_field = np.zeros((src_lat.size, dup_lon.size), dtype=np.float64)
+    with pytest.raises(ValueError, match="duplicate values"):
+        prep._normalize_lat_lon_grid(dup_field, src_lat, dup_lon)
+
+    # 2. Auto-resolved alias `pres` with MSLP standard_name must be rejected identically to --ps-var.
+    demo_ds = prep.make_synthetic_reanalysis_dataset(n_lat=19, n_lon=36)
+    ds_mslp_alias = xr.Dataset(
+        data_vars={
+            "pres": (
+                ("latitude", "longitude"),
+                demo_ds["sp"].values.copy(),
+                {"units": "Pa", "standard_name": "air_pressure_at_mean_sea_level"},
+            ),
+        },
+        coords={"latitude": demo_ds["latitude"], "longitude": demo_ds["longitude"]},
+    )
+    with pytest.raises(ValueError, match="mean sea-level pressure"):
+        prep.prepare_basic_state(
+            ds_u=demo_ds,
+            ds_v=demo_ds,
+            ds_t=demo_ds,
+            ds_ps=ds_mslp_alias,
+            ds_sfc=demo_ds,
+            truncation=7,
+            nlev=5,
+            vertical_scheme="simmons_burridge",
+            use_surface_anchors=True,
+            output_path=tmp_path / "should_not_exist.nc",
+        )
+
+    # When both MSLP `pres` and true `surface_pressure` exist, auto-resolution skips MSLP `pres`.
+    ds_both_ps = ds_mslp_alias.assign(
+        surface_pressure=(
+            ("latitude", "longitude"),
+            demo_ds["sp"].values.copy(),
+            {"units": "Pa", "standard_name": "surface_air_pressure"},
+        )
+    )
+    ok_out = tmp_path / "skip_mslp_alias.nc"
+    prep.prepare_basic_state(
+        ds_u=demo_ds,
+        ds_v=demo_ds,
+        ds_t=demo_ds,
+        ds_ps=ds_both_ps,
+        ds_sfc=demo_ds,
+        truncation=7,
+        nlev=5,
+        vertical_scheme="simmons_burridge",
+        use_surface_anchors=True,
+        output_path=ok_out,
+    )
+    assert ok_out.exists()
+
+    # 3. Anchor interpolator must NOT jump missing above-ground pressure levels (900/950 hPa).
+    plev_pa = np.array([75000.0, 90000.0, 95000.0, 105000.0], dtype=np.float64)
+    ps_pa = np.array([[100000.0]], dtype=np.float64)
+    field_missing_deepest = np.array([[[270.0]], [[np.nan]], [[np.nan]], [[305.0]]])
+    anchor_t = np.array([[295.0]], dtype=np.float64)
+    anchor_p = np.array([[99997.0]], dtype=np.float64)
+    out_missing, anchored_missing = prep.interpolate_pressure_to_sigma(
+        field_missing_deepest,
+        plev_pa,
+        ps_pa,
+        np.array([0.925, 0.98], dtype=np.float64),
+        anchor_field=anchor_t,
+        anchor_pressure_pa=anchor_p,
+    )
+    assert np.all(np.isnan(out_missing))
+    assert not np.any(anchored_missing)
+
+    # Positive control: when deepest above-ground level (950 hPa) IS valid, 980 hPa anchors
+    # cleanly while 925 hPa (bracketed by missing 900 hPa) remains NaN and unanchored.
+    field_valid_deepest = np.array([[[270.0]], [[np.nan]], [[290.0]], [[305.0]]])
+    out_partial, anchored_partial = prep.interpolate_pressure_to_sigma(
+        field_valid_deepest,
+        plev_pa,
+        ps_pa,
+        np.array([0.925, 0.98], dtype=np.float64),
+        anchor_field=anchor_t,
+        anchor_pressure_pa=anchor_p,
+    )
+    assert np.isnan(out_partial[0, 0, 0])
+    assert not anchored_partial[0, 0, 0]
+    assert np.isfinite(out_partial[1, 0, 0])
+    assert anchored_partial[1, 0, 0]
+
+    # 4. Separate files with mismatched or reversed timestamps at --time-index must be rejected.
+    times_jan_feb = np.array(["2020-01-01", "2020-02-01"], dtype="datetime64[ns]")
+    times_feb_jan = np.array(["2020-02-01", "2020-01-01"], dtype="datetime64[ns]")
+    times_jul_aug = np.array(["2020-07-01", "2020-08-01"], dtype="datetime64[ns]")
+
+    def _with_time(ds: xr.Dataset, times: np.ndarray) -> xr.Dataset:
+        return xr.concat([ds, ds], dim=xr.DataArray(times, dims="time", name="time"))
+
+    ds_pl_jf = _with_time(demo_ds[["u", "v", "t"]], times_jan_feb)
+    ds_sfc_fj = _with_time(demo_ds[["sp", "t2m", "u10", "v10"]], times_feb_jan)
+    ds_sfc_ja = _with_time(demo_ds[["sp", "t2m", "u10", "v10"]], times_jul_aug)
+    ds_sfc_jf = _with_time(demo_ds[["sp", "t2m", "u10", "v10"]], times_jan_feb)
+
+    with pytest.raises(ValueError, match="Timestamp mismatch"):
+        prep.prepare_basic_state(
+            ds_u=ds_pl_jf,
+            ds_v=ds_pl_jf,
+            ds_t=ds_pl_jf,
+            ds_ps=ds_sfc_fj,
+            ds_sfc=ds_sfc_fj,
+            truncation=7,
+            nlev=5,
+            vertical_scheme="simmons_burridge",
+            use_surface_anchors=True,
+            output_path=tmp_path / "reversed_time.nc",
+            time_index=0,
+        )
+
+    with pytest.raises(ValueError, match="Timestamp mismatch"):
+        prep.prepare_basic_state(
+            ds_u=ds_pl_jf,
+            ds_v=ds_pl_jf,
+            ds_t=ds_pl_jf,
+            ds_ps=ds_sfc_ja,
+            ds_sfc=ds_sfc_ja,
+            truncation=7,
+            nlev=5,
+            vertical_scheme="simmons_burridge",
+            use_surface_anchors=True,
+            output_path=tmp_path / "different_month.nc",
+            time_index=0,
+        )
+
+    matched_out = tmp_path / "matched_time.nc"
+    prep.prepare_basic_state(
+        ds_u=ds_pl_jf,
+        ds_v=ds_pl_jf,
+        ds_t=ds_pl_jf,
+        ds_ps=ds_sfc_jf,
+        ds_sfc=ds_sfc_jf,
+        truncation=7,
+        nlev=5,
+        vertical_scheme="simmons_burridge",
+        use_surface_anchors=True,
+        output_path=matched_out,
+        time_index=1,
+    )
+    assert matched_out.exists()
+
+
 @pytest.mark.grib
 def test_readme_grib2_snippets_and_cli_convert_run() -> None:
     """Verify full README Python snippets (including GRIB2 I/O) and `openlbm convert` to GRIB2."""

@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import tempfile
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -128,25 +129,75 @@ def _find_dim_name(da: xr.DataArray, candidates: tuple[str, ...], role: str) -> 
     )
 
 
-def _select_time_slice(da: xr.DataArray, time_index: int | None) -> xr.DataArray:
+def _select_time_slice(
+    da: xr.DataArray, time_index: int | None
+) -> tuple[xr.DataArray, object | None]:
+    timestamp: object | None = None
     for tdim in _TIME_COORD_ALIASES:
         if tdim in da.dims:
             size = int(da.sizes[tdim])
             if size == 1 and time_index is None:
-                da = da.isel({tdim: 0}, drop=True)
+                idx = 0
             elif time_index is not None:
                 if not (-size <= time_index < size):
                     raise ValueError(
                         f"--time-index {time_index} is out of bounds for '{da.name}' "
                         f"dimension '{tdim}' of length {size}"
                     )
-                da = da.isel({tdim: time_index}, drop=True)
+                idx = time_index
             else:
                 raise ValueError(
                     f"Variable '{da.name}' has '{tdim}' dimension of length {size}; "
                     "pass --time-index to select a single snapshot."
                 )
-    return da
+            if timestamp is None and tdim in da.coords:
+                timestamp = da.coords[tdim].isel({tdim: idx}).values
+            da = da.isel({tdim: idx}, drop=True)
+        elif timestamp is None and tdim in da.coords and da.coords[tdim].ndim == 0:
+            timestamp = da.coords[tdim].values
+    return da, timestamp
+
+
+def _timestamps_equal(ts_a: object, ts_b: object) -> bool:
+    a_arr = np.asarray(ts_a)
+    b_arr = np.asarray(ts_b)
+    a_is_dt = np.issubdtype(a_arr.dtype, np.datetime64)
+    b_is_dt = np.issubdtype(b_arr.dtype, np.datetime64)
+    if a_is_dt != b_is_dt:
+        return False
+    if a_is_dt and b_is_dt:
+        if np.isnat(a_arr) or np.isnat(b_arr):
+            return False
+        return bool(a_arr == b_arr)
+    a_is_num = np.issubdtype(a_arr.dtype, np.number)
+    b_is_num = np.issubdtype(b_arr.dtype, np.number)
+    if a_is_num and b_is_num:
+        a_val = float(a_arr.item())
+        b_val = float(b_arr.item())
+        if not (np.isfinite(a_val) and np.isfinite(b_val)):
+            return False
+        return bool(np.isclose(a_val, b_val, rtol=0.0, atol=1e-9))
+    try:
+        return bool(a_arr.item() == b_arr.item())
+    except TypeError:
+        return False
+
+
+def _assert_same_timestamp(timestamps: list[tuple[str, object | None]]) -> None:
+    ref_label: str | None = None
+    ref_ts: object | None = None
+    for label, ts in timestamps:
+        if ts is None:
+            continue
+        if ref_ts is None:
+            ref_label = label
+            ref_ts = ts
+            continue
+        if not _timestamps_equal(ref_ts, ts):
+            raise ValueError(
+                f"Timestamp mismatch between {ref_label} ({ref_ts}) and {label} ({ts}); "
+                "all input files must select the same valid time."
+            )
 
 
 def _find_var_name(
@@ -155,6 +206,8 @@ def _find_var_name(
     aliases: tuple[str, ...],
     standard_names: tuple[str, ...],
     role: str,
+    *,
+    exclude_predicate: Callable[[str, xr.DataArray], bool] | None = None,
 ) -> str | None:
     if explicit is not None:
         if explicit not in ds.data_vars:
@@ -165,12 +218,19 @@ def _find_var_name(
         return explicit
     for alias in aliases:
         if alias in ds.data_vars:
+            if exclude_predicate is not None and exclude_predicate(alias, ds[alias]):
+                continue
             return alias
     lower_vars = {str(k).lower(): str(k) for k in ds.data_vars}
     for alias in aliases:
         if alias.lower() in lower_vars:
-            return lower_vars[alias.lower()]
+            matched = lower_vars[alias.lower()]
+            if exclude_predicate is not None and exclude_predicate(matched, ds[matched]):
+                continue
+            return matched
     for name, da in ds.data_vars.items():
+        if exclude_predicate is not None and exclude_predicate(str(name), da):
+            continue
         std = str(da.attrs.get("standard_name", "")).strip().lower()
         if std in standard_names:
             return str(name)
@@ -202,16 +262,26 @@ def _normalize_lat_lon_grid(
     if float(lat[0]) < -90.0 - 1e-6 or float(lat[-1]) > 90.0 + 1e-6:
         raise ValueError(f"Latitude values out of [-90, 90] range: [{lat[0]}, {lat[-1]}]")
 
+    # Drop duplicate cyclic endpoint (e.g. both 0 and 360, or -180 and 180) before wrap/sort.
+    if lon.size >= 2 and np.isclose(
+        abs(float(lon[-1]) - float(lon[0])), 360.0, rtol=0.0, atol=1e-6
+    ):
+        lon = lon[:-1]
+        arr = arr[..., :-1]
+    if lon.size < 2:
+        raise ValueError(
+            "Longitude coordinate must have at least 2 unique points after removing cyclic endpoint"
+        )
+
     lon_wrapped = np.mod(lon, 360.0)
+    lon_wrapped = np.where(np.isclose(lon_wrapped, 360.0, rtol=0.0, atol=1e-9), 0.0, lon_wrapped)
     order = np.argsort(lon_wrapped, kind="mergesort")
     lon_sorted = lon_wrapped[order]
     arr = np.take(arr, order, axis=-1)
 
-    # Drop duplicate cyclic endpoint (e.g. both 0 and 360 degrees) if present.
-    if lon_sorted.size >= 2 and np.isclose(lon_sorted[0], lon_sorted[-1], atol=1e-6):
-        lon_sorted = lon_sorted[:-1]
-        arr = arr[..., :-1]
-    if np.any(np.diff(lon_sorted) <= 0.0):
+    if np.any(np.diff(lon_sorted) <= 1e-9) or (
+        float(lon_sorted[0]) + 360.0 - float(lon_sorted[-1]) <= 1e-9
+    ):
         raise ValueError(
             "Longitude coordinate contains duplicate values after wrapping to [0, 360)"
         )
@@ -225,8 +295,8 @@ def _extract_3d_field(
     *,
     time_index: int | None,
     unit_converter,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    da = _select_time_slice(ds[var_name], time_index)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, object | None]:
+    da, timestamp = _select_time_slice(ds[var_name], time_index)
     pdim = _find_dim_name(da, _PLEV_COORD_ALIASES, "pressure level")
     latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
     londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
@@ -261,7 +331,7 @@ def _extract_3d_field(
     lat_vals = np.asarray(da.coords[latdim].values, dtype=np.float64)
     lon_vals = np.asarray(da.coords[londim].values, dtype=np.float64)
     arr, lat_vals, lon_vals = _normalize_lat_lon_grid(arr, lat_vals, lon_vals)
-    return arr, plev_pa, lat_vals, lon_vals
+    return arr, plev_pa, lat_vals, lon_vals, timestamp
 
 
 def _extract_2d_field(
@@ -270,8 +340,8 @@ def _extract_2d_field(
     *,
     time_index: int | None,
     unit_converter,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    da = _select_time_slice(ds[var_name], time_index)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, object | None]:
+    da, timestamp = _select_time_slice(ds[var_name], time_index)
     latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
     londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
     if da.ndim != 2:
@@ -285,7 +355,8 @@ def _extract_2d_field(
     )
     lat_vals = np.asarray(da.coords[latdim].values, dtype=np.float64)
     lon_vals = np.asarray(da.coords[londim].values, dtype=np.float64)
-    return _normalize_lat_lon_grid(arr, lat_vals, lon_vals)
+    arr, lat_vals, lon_vals = _normalize_lat_lon_grid(arr, lat_vals, lon_vals)
+    return arr, lat_vals, lon_vals, timestamp
 
 
 def _assert_same_grid(
@@ -348,16 +419,20 @@ def interpolate_pressure_to_sigma(
     log_plev = np.log(plev_pa)
 
     # Mask underground pressure levels (p > ps) and any non-finite input values.
-    above_ground = (plev_pa[:, None, None] <= ps_pa[None, :, :]) & np.isfinite(field_p)
-    masked_field = np.where(above_ground, field_p, np.nan)
+    geom_above_ground = plev_pa[:, None, None] <= ps_pa[None, :, :]
+    above_ground_valid = geom_above_ground & np.isfinite(field_p)
+    masked_field = np.where(above_ground_valid, field_p, np.nan)
 
-    # Track lowest above-ground valid pressure level at each horizontal point.
-    has_any_valid = np.any(above_ground, axis=0)
-    rev_idx = np.argmax(above_ground[::-1, :, :], axis=0)
-    lowest_idx = (n_plev - 1) - rev_idx
+    # Track the deepest geometrically above-ground source level at each column.
+    # Anchoring requires that exact deepest above-ground level to be valid so
+    # missing intermediate above-ground endpoints are never bridged.
+    has_any_geom_above = np.any(geom_above_ground, axis=0)
+    rev_idx = np.argmax(geom_above_ground[::-1, :, :], axis=0)
+    deepest_geom_idx = (n_plev - 1) - rev_idx
     jj, ii = np.meshgrid(np.arange(n_lat), np.arange(n_lon), indexing="ij")
-    p_lowest = np.where(has_any_valid, plev_pa[lowest_idx], np.nan)
-    val_lowest = np.where(has_any_valid, masked_field[lowest_idx, jj, ii], np.nan)
+    p_deepest_geom = np.where(has_any_geom_above, plev_pa[deepest_geom_idx], np.nan)
+    val_deepest_geom = np.where(has_any_geom_above, masked_field[deepest_geom_idx, jj, ii], np.nan)
+    deepest_geom_valid = has_any_geom_above & np.isfinite(val_deepest_geom)
 
     out = np.full((n_sigma, n_lat, n_lon), np.nan, dtype=np.float64)
     anchored = np.zeros((n_sigma, n_lat, n_lon), dtype=bool)
@@ -365,13 +440,13 @@ def interpolate_pressure_to_sigma(
     use_anchor = anchor_field is not None and anchor_pressure_pa is not None
     if use_anchor:
         valid_anchor = (
-            has_any_valid
+            deepest_geom_valid
             & np.isfinite(anchor_field)
             & np.isfinite(anchor_pressure_pa)
-            & (anchor_pressure_pa > p_lowest)
+            & (anchor_pressure_pa > p_deepest_geom)
             & (anchor_pressure_pa <= ps_pa)
         )
-        log_p_lowest = np.where(valid_anchor, np.log(p_lowest), np.nan)
+        log_p_deepest = np.where(valid_anchor, np.log(p_deepest_geom), np.nan)
         log_p_anchor = np.where(valid_anchor, np.log(anchor_pressure_pa), np.nan)
 
     for k in range(n_sigma):
@@ -382,7 +457,7 @@ def interpolate_pressure_to_sigma(
         # Find upper/lower bracket indices in ascending plev_pa:
         # plev_pa[idx_hi - 1] <= p_t <= plev_pa[idx_hi]
         idx_hi = np.searchsorted(plev_pa, p_t, side="left")
-        in_p_range = valid_pt & (p_t >= plev_pa[0]) & (p_t <= p_lowest)
+        in_p_range = valid_pt & (p_t >= plev_pa[0]) & (p_t <= p_deepest_geom)
 
         # Handle exact match on top level cleanly without out-of-bounds indexing.
         idx_hi_safe = np.clip(idx_hi, 1, n_plev - 1)
@@ -392,7 +467,7 @@ def interpolate_pressure_to_sigma(
         val_hi = masked_field[idx_hi_safe, jj, ii]
         both_valid = in_p_range & np.isfinite(val_lo) & np.isfinite(val_hi)
 
-        # Also handle exact equality with a valid pressure level (e.g. p_t == p_lowest).
+        # Also handle exact equality with a valid pressure level (e.g. p_t == p_deepest_geom).
         exact_hit = (
             valid_pt
             & (idx_hi < n_plev)
@@ -413,15 +488,15 @@ def interpolate_pressure_to_sigma(
                 valid_pt
                 & ~np.isfinite(level_out)
                 & valid_anchor
-                & (p_t > p_lowest)
+                & (p_t > p_deepest_geom)
                 & (p_t <= anchor_pressure_pa)
             )
             w_anchor = np.where(
                 need_anchor,
-                (log_pt - log_p_lowest) / np.where(need_anchor, log_p_anchor - log_p_lowest, 1.0),
+                (log_pt - log_p_deepest) / np.where(need_anchor, log_p_anchor - log_p_deepest, 1.0),
                 0.0,
             )
-            anchor_interp = (1.0 - w_anchor) * val_lowest + w_anchor * anchor_field
+            anchor_interp = (1.0 - w_anchor) * val_deepest_geom + w_anchor * anchor_field
             level_out = np.where(need_anchor, anchor_interp, level_out)
             anchored[k] = need_anchor
 
@@ -439,9 +514,20 @@ def remap_horizontal_bilinear(
 ) -> np.ndarray:
     """Bilinearly remap ``(..., nlat, nlon)`` onto ``(dst_lat, dst_lon)`` in pure NumPy.
 
-    Longitude is treated as periodic on ``[0, 360)``. Any ``NaN`` corner in the
-    2x2 source stencil propagates as ``NaN`` so masks are strictly retained.
+    Requires verified global latitude coverage (no poleward extrapolation) and
+    global regular periodic longitude coverage on ``[0, 360)`` (no regional
+    longitude extrapolation). Any ``NaN`` corner in the 2x2 source stencil
+    propagates as ``NaN`` so masks are strictly retained.
     """
+    src_lat = np.asarray(src_lat, dtype=np.float64)
+    src_lon = np.asarray(src_lon, dtype=np.float64)
+    dst_lat = np.asarray(dst_lat, dtype=np.float64)
+    dst_lon = np.asarray(dst_lon, dtype=np.float64)
+
+    if src_lat.ndim != 1 or src_lat.size < 2 or not np.all(np.isfinite(src_lat)):
+        raise ValueError("Source latitude coordinate must be a finite 1D array with >= 2 points")
+    if np.any(np.diff(src_lat) <= 0.0):
+        raise ValueError("Source latitude coordinate must be strictly ascending")
     if float(np.min(dst_lat)) < float(src_lat[0]) - 1e-9 or float(np.max(dst_lat)) > (
         float(src_lat[-1]) + 1e-9
     ):
@@ -449,6 +535,25 @@ def remap_horizontal_bilinear(
             f"Target Gaussian latitudes [{dst_lat.min():.4f}, {dst_lat.max():.4f}] exceed "
             f"input latitude coverage [{src_lat[0]:.4f}, {src_lat[-1]:.4f}]; "
             "global latitude coverage is required without poleward extrapolation."
+        )
+
+    if src_lon.ndim != 1 or src_lon.size < 2 or not np.all(np.isfinite(src_lon)):
+        raise ValueError("Source longitude coordinate must be a finite 1D array with >= 2 points")
+    if np.any(np.diff(src_lon) <= 0.0):
+        raise ValueError("Source longitude coordinate must be strictly ascending")
+    wrap_gap = (float(src_lon[0]) + 360.0) - float(src_lon[-1])
+    if wrap_gap <= 0.0:
+        raise ValueError(
+            "Source longitude coordinate must span less than 360 degrees without duplicates"
+        )
+    lon_gaps = np.concatenate([np.diff(src_lon), [wrap_gap]])
+    expected_dlon = 360.0 / float(src_lon.size)
+    if not np.allclose(lon_gaps, expected_dlon, rtol=1e-3, atol=1e-4):
+        raise ValueError(
+            "Source longitude grid must have global regular periodic coverage on [0, 360) "
+            f"(expected uniform spacing {expected_dlon:.4f} deg, got gap range "
+            f"[{float(np.min(lon_gaps)):.4f}, {float(np.max(lon_gaps)):.4f}] deg); "
+            "regional longitude extrapolation is disallowed."
         )
 
     dst_lat_clipped = np.clip(dst_lat, src_lat[0], src_lat[-1])
@@ -642,16 +747,15 @@ def prepare_basic_state(
                 f"Requested surface pressure variable {ps_var!r} not found; "
                 f"available variables: {list(ds_ps.data_vars)}"
             )
-        if _is_mslp_variable(ps_var, dict(ds_ps[ps_var].attrs)):
-            raise ValueError(
-                f"Variable '{ps_var}' is mean sea-level pressure, not true surface pressure. "
-                "OpenLBM requires true surface pressure (sp / ps in Pa) so terrain and sigma "
-                "levels match the atmosphere."
-            )
         resolved_ps = ps_var
     else:
         resolved_ps = _find_var_name(
-            ds_ps, None, _PS_ALIASES, ("surface_air_pressure",), "surface pressure"
+            ds_ps,
+            None,
+            _PS_ALIASES,
+            ("surface_air_pressure",),
+            "surface pressure",
+            exclude_predicate=lambda name, da: _is_mslp_variable(name, dict(da.attrs)),
         )
         if resolved_ps is None:
             mslp_found = [
@@ -670,6 +774,13 @@ def prepare_basic_state(
                 "--ps-var to supply true surface pressure."
             )
 
+    if _is_mslp_variable(resolved_ps, dict(ds_ps[resolved_ps].attrs)):
+        raise ValueError(
+            f"Variable '{resolved_ps}' is mean sea-level pressure, not true surface pressure. "
+            "OpenLBM requires true surface pressure (sp / ps in Pa) so terrain and sigma "
+            "levels match the atmosphere."
+        )
+
     resolved_u = _find_var_name(ds_u, u_var, _U_ALIASES, ("eastward_wind",), "zonal wind u")
     resolved_v = _find_var_name(ds_v, v_var, _V_ALIASES, ("northward_wind",), "meridional wind v")
     resolved_t = _find_var_name(ds_t, t_var, _T_ALIASES, ("air_temperature",), "temperature T")
@@ -681,18 +792,25 @@ def prepare_basic_state(
         ]
         raise ValueError(f"Missing required pressure-level variables: {', '.join(missing)}")
 
-    u_p, plev_u, lat_u, lon_u = _extract_3d_field(
+    u_p, plev_u, lat_u, lon_u, ts_u = _extract_3d_field(
         ds_u, resolved_u, time_index=time_index, unit_converter=_convert_wind_to_ms
     )
-    v_p, plev_v, lat_v, lon_v = _extract_3d_field(
+    v_p, plev_v, lat_v, lon_v, ts_v = _extract_3d_field(
         ds_v, resolved_v, time_index=time_index, unit_converter=_convert_wind_to_ms
     )
-    t_p, plev_t, lat_t, lon_t = _extract_3d_field(
+    t_p, plev_t, lat_t, lon_t, ts_t = _extract_3d_field(
         ds_t, resolved_t, time_index=time_index, unit_converter=_convert_temperature_to_k
     )
-    ps_src, lat_ps, lon_ps = _extract_2d_field(
+    ps_src, lat_ps, lon_ps, ts_ps = _extract_2d_field(
         ds_ps, resolved_ps, time_index=time_index, unit_converter=_convert_pressure_to_pa
     )
+
+    timestamps: list[tuple[str, object | None]] = [
+        (f"'{resolved_u}'", ts_u),
+        (f"'{resolved_v}'", ts_v),
+        (f"'{resolved_t}'", ts_t),
+        (f"'{resolved_ps}'", ts_ps),
+    ]
 
     _assert_same_grid(lat_u, lon_u, lat_v, lon_v, f"'{resolved_v}'")
     _assert_same_grid(lat_u, lon_u, lat_t, lon_t, f"'{resolved_t}'")
@@ -733,14 +851,21 @@ def prepare_basic_state(
                 f"--use-surface-anchors requires {', '.join(missing_sfc)}; "
                 "supply --surface-file or explicit --t2m-var/--u10-var/--v10-var."
             )
-        anchor_t, lat_a, lon_a = _extract_2d_field(
+        anchor_t, lat_a, lon_a, ts_t2m = _extract_2d_field(
             sfc_ds, resolved_t2m, time_index=time_index, unit_converter=_convert_temperature_to_k
         )
-        anchor_u, lat_au, lon_au = _extract_2d_field(
+        anchor_u, lat_au, lon_au, ts_u10 = _extract_2d_field(
             sfc_ds, resolved_u10, time_index=time_index, unit_converter=_convert_wind_to_ms
         )
-        anchor_v, lat_av, lon_av = _extract_2d_field(
+        anchor_v, lat_av, lon_av, ts_v10 = _extract_2d_field(
             sfc_ds, resolved_v10, time_index=time_index, unit_converter=_convert_wind_to_ms
+        )
+        timestamps.extend(
+            [
+                (f"'{resolved_t2m}'", ts_t2m),
+                (f"'{resolved_u10}'", ts_u10),
+                (f"'{resolved_v10}'", ts_v10),
+            ]
         )
         _assert_same_grid(lat_u, lon_u, lat_a, lon_a, f"'{resolved_t2m}'")
         _assert_same_grid(lat_u, lon_u, lat_au, lon_au, f"'{resolved_u10}'")
@@ -749,6 +874,8 @@ def prepare_basic_state(
             raise ValueError("2 m anchor temperature must be finite and strictly positive (K)")
         p_anchor_t = ps_src * np.exp(-GRAVITY * 2.0 / (RD_DRY * anchor_t))
         p_anchor_uv = ps_src * np.exp(-GRAVITY * 10.0 / (RD_DRY * anchor_t))
+
+    _assert_same_timestamp(timestamps)
 
     with DryLBM(
         truncation=truncation,
