@@ -14,6 +14,7 @@ from collections.abc import Callable
 
 import numpy as np
 import pytest
+from conftest import run_rlimit_as_subprocess
 from openlbm import DryLBM, SolverType, TimeScheme
 from openlbm.core import find_library, get_lib
 
@@ -693,9 +694,6 @@ def test_set_basic_state_invalidates_imex_cache() -> None:
                 fut.result()
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
-)
 def test_apply_workspace_allocation_failure_and_retry() -> None:
     """Concurrent leased ApplyScratch std::bad_alloc recovers cleanly with exact memory accounting."""
     script = r"""
@@ -705,14 +703,6 @@ import resource
 import threading
 import numpy as np
 from openlbm import DryLBM
-
-
-def current_vmsize_bytes() -> int:
-    with open("/proc/self/status", "r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
 
 
 def make_jet(model: DryLBM, amp: float = 20.0) -> np.ndarray:
@@ -725,7 +715,6 @@ def make_jet(model: DryLBM, amp: float = 20.0) -> np.ndarray:
 
 
 rng = np.random.default_rng(314)
-soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
 with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a, \
      DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_b:
@@ -766,9 +755,7 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
         for f in f_warm:
             f.result()
 
-        vm = current_vmsize_bytes()
-        cap = vm + 12 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+        soft_orig, hard_orig = _apply_rlimit_as(12 * 1024 * 1024)
         try:
             f1 = pool.submit(caller, y1_ptr, 6)
             f2 = pool.submit(caller, y2_ptr, 6)
@@ -792,20 +779,14 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
     assert float(np.linalg.norm(y_same - y_ref)) / ref_norm < 1e-12
     assert float(np.linalg.norm(y_diff - y_ref)) / ref_norm < 1e-12
 """
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    env["MALLOC_ARENA_MAX"] = "1"
-    env["MALLOC_MMAP_THRESHOLD_"] = "131072"
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"ApplyScratch retry subprocess failed (rc={proc.returncode})\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    run_rlimit_as_subprocess(
+        script,
+        env_overrides={
+            "OMP_NUM_THREADS": "1",
+            "MALLOC_ARENA_MAX": "1",
+            "MALLOC_MMAP_THRESHOLD_": "131072",
+        },
+        failure_context="ApplyScratch retry subprocess failed",
     )
 
 
@@ -1031,9 +1012,6 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         assert peak_bytes <= mem_non_rest + 3 * single_caller_upper
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
-)
 def test_spectral_scratch_allocation_failure_and_retry() -> None:
     """Concurrent leased SpectralTransform::ThreadScratch bad_alloc recovers with exact memory accounting."""
     script = r"""
@@ -1045,16 +1023,7 @@ import numpy as np
 from openlbm import DryLBM
 
 
-def current_vmsize_bytes() -> int:
-    with open("/proc/self/status", "r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
-
 rng = np.random.default_rng(271)
-soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
 with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_a, \
      DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec_b:
@@ -1089,9 +1058,7 @@ with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec
         for f in [pool.submit(warm_barrier.wait) for _ in range(2)]:
             f.result()
 
-        vm = current_vmsize_bytes()
-        cap = vm + 2 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+        soft_orig, hard_orig = _apply_rlimit_as(2 * 1024 * 1024)
         try:
             f1 = pool.submit(caller, sp1_ptr, 6)
             f2 = pool.submit(caller, sp2_ptr, 6)
@@ -1115,25 +1082,13 @@ with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec
     assert float(np.linalg.norm(sp_same - sp_ref)) / sp_norm < 1e-12
     assert float(np.linalg.norm(sp_diff - sp_ref)) / sp_norm < 1e-12
 """
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    env["MALLOC_ARENA_MAX"] = "1"
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"ThreadScratch retry subprocess failed (rc={proc.returncode})\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    run_rlimit_as_subprocess(
+        script,
+        env_overrides={"OMP_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "1"},
+        failure_context="ThreadScratch retry subprocess failed",
     )
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
-)
 @pytest.mark.parametrize("headroom_kib", [64, 512, 1024])
 def test_multithreaded_spectral_scratch_allocation_failure_and_retry(headroom_kib: int) -> None:
     """OpenMP worker get_scratch() bad_alloc returns C error instead of SIGABRT and recovers on retry."""
@@ -1146,16 +1101,7 @@ import numpy as np
 from openlbm import DryLBM
 
 
-def current_vmsize_bytes() -> int:
-    with open("/proc/self/status", "r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
-
 rng = np.random.default_rng(6302)
-soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
 # Create T63/L2 (1024x128) with two workers (pre-seeds 2 ThreadScratch slots), plus a small T3/L2
 # two-worker handle to pre-warm both pool threads' OpenMP worker teams before tightening RLIMIT_AS.
@@ -1192,9 +1138,7 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large,
         for f in [pool.submit(warmup) for _ in range(2)]:
             f.result(timeout=10.0)
 
-        vm = current_vmsize_bytes()
-        cap = vm + {headroom_kib} * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+        soft_orig, hard_orig = _apply_rlimit_as({headroom_kib} * 1024)
         try:
             f1 = pool.submit(caller, grid1_ptr, 6)
             f2 = pool.submit(caller, grid2_ptr, 6)
@@ -1218,24 +1162,13 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large,
     ref_norm = max(float(np.linalg.norm(ref)), 1e-30)
     assert float(np.linalg.norm(grid_retry - ref)) / ref_norm < 1e-12
 """
-    env = os.environ.copy()
-    env["MALLOC_ARENA_MAX"] = "1"
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"Multithreaded ThreadScratch retry subprocess failed for +{headroom_kib} KiB "
-        f"(rc={proc.returncode})\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    run_rlimit_as_subprocess(
+        script,
+        env_overrides={"MALLOC_ARENA_MAX": "1"},
+        failure_context=f"Multithreaded ThreadScratch retry subprocess failed for +{headroom_kib} KiB",
     )
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
-)
 def test_handle_remains_valid_after_failed_set_basic_state() -> None:
     """Failed set_basic_state under RLIMIT_AS preserves prior basic state and handle validity."""
     script = r"""
@@ -1244,16 +1177,7 @@ import numpy as np
 from openlbm import DryLBM
 
 
-def current_vmsize_bytes() -> int:
-    with open("/proc/self/status", "r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
-
 rng = np.random.default_rng(708)
-soft_orig, hard_orig = resource.getrlimit(resource.RLIMIT_AS)
 
 with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     x = rng.standard_normal(model.state_size)
@@ -1267,9 +1191,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
             np.cos(np.deg2rad(model.lat))[:, None] ** 2
         )
 
-    vm = current_vmsize_bytes()
-    cap = vm + 2 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (cap, hard_orig))
+    soft_orig, hard_orig = _apply_rlimit_as(2 * 1024 * 1024)
     caught = None
     try:
         model.set_basic_state(u=u_jet, warn_subtruncation=False)
@@ -1293,18 +1215,10 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     y_jet = model.apply_operator(x)
     assert np.all(np.isfinite(y_jet))
 """
-    env = os.environ.copy()
-    env["MALLOC_ARENA_MAX"] = "1"
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"Handle-validity subprocess failed (rc={proc.returncode})\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    run_rlimit_as_subprocess(
+        script,
+        env_overrides={"MALLOC_ARENA_MAX": "1"},
+        failure_context="Handle-validity subprocess failed",
     )
 
 
