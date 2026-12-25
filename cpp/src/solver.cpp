@@ -64,6 +64,72 @@ inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM
     }
 }
 
+inline void imex_predictor_rhs(const double* OPENLBM_RESTRICT x, const double* OPENLBM_RESTRICT Lx,
+                               const double* OPENLBM_RESTRICT half_dt_L0,
+                               const double* OPENLBM_RESTRICT f, double dt,
+                               double* OPENLBM_RESTRICT rhs, std::ptrdiff_t n,
+                               [[maybe_unused]] int nthreads) noexcept {
+    if (f) {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp parallel for simd num_threads(nthreads) schedule(static) if (n >= 4096)
+#elif defined(_OPENMP)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 4096)
+#endif
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            rhs[i] = x[i] + dt * (Lx[i] + f[i]) - half_dt_L0[i];
+        }
+    } else {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp parallel for simd num_threads(nthreads) schedule(static) if (n >= 4096)
+#elif defined(_OPENMP)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 4096)
+#endif
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            rhs[i] = x[i] + dt * Lx[i] - half_dt_L0[i];
+        }
+    }
+}
+
+inline void imex_corrector_rhs(const double* OPENLBM_RESTRICT x, const double* OPENLBM_RESTRICT Lx,
+                               const double* OPENLBM_RESTRICT half_dt_L0,
+                               const double* OPENLBM_RESTRICT f, double half_dt, double dt,
+                               double* OPENLBM_RESTRICT rhs, std::ptrdiff_t n,
+                               [[maybe_unused]] int nthreads) noexcept {
+    if (f) {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp parallel for simd num_threads(nthreads) schedule(static) if (n >= 4096)
+#elif defined(_OPENMP)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 4096)
+#endif
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            rhs[i] = x[i] + half_dt * (Lx[i] + rhs[i]) + dt * f[i] - half_dt_L0[i];
+        }
+    } else {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp parallel for simd num_threads(nthreads) schedule(static) if (n >= 4096)
+#elif defined(_OPENMP)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 4096)
+#endif
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            rhs[i] = x[i] + half_dt * (Lx[i] + rhs[i]) - half_dt_L0[i];
+        }
+    }
+}
+
+inline void imex_recover_half_dt_L0(const double* OPENLBM_RESTRICT x_sol,
+                                    const double* OPENLBM_RESTRICT rhs,
+                                    double* OPENLBM_RESTRICT half_dt_L0, std::ptrdiff_t n,
+                                    [[maybe_unused]] int nthreads) noexcept {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp parallel for simd num_threads(nthreads) schedule(static) if (n >= 4096)
+#elif defined(_OPENMP)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 4096)
+#endif
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        half_dt_L0[i] = x_sol[i] - rhs[i];
+    }
+}
+
 constexpr std::size_t kBasisTileSize = 512;
 constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 
@@ -1124,6 +1190,8 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         // Track half_dt_L0 = 0.5*dt*L0(x) directly from (I - 0.5*dt*L0) x_sol = rhs
         // as x_sol - rhs to avoid dividing by half_dt (and amplifying cancellation at small dt).
         const double half_dt = 0.5 * dt;
+        const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(N);
+        const int nthreads = detail::omp_capped_team_size();
         std::vector<double> half_dt_L0(N, 0.0), rhs(N), x_pred(N);
         if (x0_spec) {
             op.apply_linear_gw(x.data(), half_dt_L0.data());
@@ -1137,16 +1205,12 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
 
             // Predictor: (I - 0.5*dt*L0) x_pred = x + dt*(L_exp(x) + f) + 0.5*dt*L0(x)
             //                                   = x + dt*(L(x) + f) - 0.5*dt*L0(x)
-            for (std::size_t i = 0; i < N; ++i) {
-                const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + dt * (Lx[i] + fi) - half_dt_L0[i];
-            }
+            imex_predictor_rhs(x.data(), Lx.data(), half_dt_L0.data(), f_spec, dt, rhs.data(), n,
+                               nthreads);
             op.solve_imex_step(half_dt, rhs.data(), x_pred.data());
 
             // Recover 0.5*dt*L0(x_pred) algebraically from (I - 0.5*dt*L0) x_pred = rhs
-            for (std::size_t i = 0; i < N; ++i) {
-                half_dt_L0[i] = x_pred[i] - rhs[i];
-            }
+            imex_recover_half_dt_L0(x_pred.data(), rhs.data(), half_dt_L0.data(), n, nthreads);
 
             // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f +
             // 0.5*dt*L0(x)
@@ -1156,17 +1220,13 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
             op.apply(x_pred.data(), rhs.data());
             ++matvecs;
 
-            for (std::size_t i = 0; i < N; ++i) {
-                const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + half_dt * (Lx[i] + rhs[i]) + dt * fi - half_dt_L0[i];
-            }
+            imex_corrector_rhs(x.data(), Lx.data(), half_dt_L0.data(), f_spec, half_dt, dt,
+                               rhs.data(), n, nthreads);
             op.solve_imex_step(half_dt, rhs.data(), x.data());
 
             // Recover 0.5*dt*L0(x_{n+1}) algebraically for the next step
             if (step + 1 < nsteps) {
-                for (std::size_t i = 0; i < N; ++i) {
-                    half_dt_L0[i] = x[i] - rhs[i];
-                }
+                imex_recover_half_dt_L0(x.data(), rhs.data(), half_dt_L0.data(), n, nthreads);
             }
         }
     }

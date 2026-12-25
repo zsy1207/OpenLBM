@@ -839,6 +839,70 @@ void verify_concurrent_host_calls() {
     }
 }
 
+void verify_multithreaded_stage_equivalence() {
+    // T21L20 has state_size = 29,524 > 4,096 so all four OpenMP IMEX stage loops run in parallel.
+    Config cfg = Config::make_default(21, 20);
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    SpectralTransform spec(grid);
+    BasicState bs = make_3d_basic_state(grid);
+
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs);
+
+    const std::size_t N = static_cast<std::size_t>(grid.state_size);
+    CHECK(N > 4096);
+
+    const std::vector<double> x0 = make_synthetic_state(grid, 0.5, 0.017);
+    const std::vector<double> f = make_synthetic_state(grid, 1e-4, 0.011);
+    const double dt = 1800.0;
+    const int nsteps = 10;
+
+#ifdef _OPENMP
+    const int orig_threads = omp_get_max_threads();
+#endif
+
+    auto run_case = [&](const double* f_ptr, const char* label) {
+        std::vector<double> x_1t(N, 0.0);
+        std::vector<double> x_mt(N, 0.0);
+        OpenLBMSolveInfoEx info_1t{};
+        OpenLBMSolveInfoEx info_mt{};
+
+#ifdef _OPENMP
+        omp_set_num_threads(1);
+#endif
+        integrate_time_ex(grid, op, x0.data(), f_ptr, dt, nsteps, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                          x_1t.data(), &info_1t);
+
+#ifdef _OPENMP
+        omp_set_num_threads(4);
+#endif
+        integrate_time_ex(grid, op, x0.data(), f_ptr, dt, nsteps, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                          x_mt.data(), &info_mt);
+
+#ifdef _OPENMP
+        omp_set_num_threads(orig_threads);
+#endif
+
+        const double err = l2_rel_err(x_mt, x_1t);
+        if (err >= 1e-13) {
+            std::cerr << "[" << label << "] 1t vs 4t L2_rel=" << err << "\n";
+        }
+        CHECK(err < 1e-13);
+        CHECK(info_1t.converged == 1);
+        CHECK(info_mt.converged == 1);
+        CHECK(info_mt.iterations == nsteps);
+        CHECK(info_mt.matvecs == 2 * nsteps + 1);
+        CHECK(std::isfinite(info_mt.abs_residual));
+        CHECK(std::isfinite(info_mt.rel_residual));
+        CHECK(std::abs(info_mt.abs_residual - info_1t.abs_residual) <=
+              std::max(info_1t.abs_residual, 1e-30) * 1e-12);
+    };
+
+    run_case(f.data(), "T21L20-3d-mt-forced");
+    run_case(nullptr, "T21L20-3d-mt-unforced");
+}
+
 } // namespace
 
 int main() {
@@ -869,6 +933,9 @@ int main() {
 
     // Concurrent two-host same-dt, cold-start, and different-dt regression
     verify_concurrent_host_calls();
+
+    // Single-thread vs multi-thread equivalence for parallelized IMEX stage loops (N > 4096)
+    verify_multithreaded_stage_equivalence();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
