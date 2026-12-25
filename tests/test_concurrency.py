@@ -1950,26 +1950,68 @@ def test_openmp_auto_budget_num_threads_reflects_calling_thread_dynamically() ->
             assert model_auto.num_threads == limit_main
             assert model_explicit.num_threads == limit_main
 
-            barrier = threading.Barrier(2, timeout=5.0)
+            # Probe whether the active OpenMP runtime scopes omp_set_num_threads()
+            # per calling thread (OpenMP >= 3.0, e.g. libgomp/libomp) or process-wide
+            # (MSVC OpenMP 2.0 vcomp140.dll).
+            def _probe_worker() -> int:
+                omp_set_num_threads(limit_w1)
+                return int(omp_get_max_threads())
 
-            def worker(thread_limit: int) -> tuple[int, int, int]:
-                omp_set_num_threads(thread_limit)
-                barrier.wait()
-                py_auto = model_auto.num_threads
-                c_auto = int(model_auto._lib.openlbm_get_num_threads(model_auto._handle))
-                py_explicit = model_explicit.num_threads
-                return (py_auto, c_auto, py_explicit)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as probe_pool:
+                probe_seen = probe_pool.submit(_probe_worker).result(timeout=10.0)
+            assert probe_seen == limit_w1
+            per_thread_icv = int(omp_get_max_threads()) == limit_main
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f1 = pool.submit(worker, limit_w1)
-                f2 = pool.submit(worker, limit_w2)
-                res_w1 = f1.result(timeout=10.0)
-                res_w2 = f2.result(timeout=10.0)
-
-            assert res_w1 == (limit_w1, limit_w1, limit_main)
-            assert res_w2 == (limit_w2, limit_w2, limit_main)
+            omp_set_num_threads(limit_main)
             assert model_auto.num_threads == limit_main
             assert model_explicit.num_threads == limit_main
+
+            if per_thread_icv:
+                barrier = threading.Barrier(2, timeout=5.0)
+
+                def worker(thread_limit: int) -> tuple[int, int, int]:
+                    omp_set_num_threads(thread_limit)
+                    barrier.wait()
+                    py_auto = model_auto.num_threads
+                    c_auto = int(model_auto._lib.openlbm_get_num_threads(model_auto._handle))
+                    py_explicit = model_explicit.num_threads
+                    return (py_auto, c_auto, py_explicit)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(worker, limit_w1)
+                    f2 = pool.submit(worker, limit_w2)
+                    res_w1 = f1.result(timeout=10.0)
+                    res_w2 = f2.result(timeout=10.0)
+
+                assert res_w1 == (limit_w1, limit_w1, limit_main)
+                assert res_w2 == (limit_w2, limit_w2, limit_main)
+                assert model_auto.num_threads == limit_main
+                assert model_explicit.num_threads == limit_main
+            else:
+                # Process-global OpenMP 2.0 runtime (e.g. MSVC vcomp140.dll):
+                # verify dynamic tracking across worker threads sequentially without
+                # racing on the shared nthreads-var ICV.
+                def seq_worker(thread_limit: int) -> tuple[int, int, int]:
+                    omp_set_num_threads(thread_limit)
+                    py_auto = model_auto.num_threads
+                    c_auto = int(model_auto._lib.openlbm_get_num_threads(model_auto._handle))
+                    py_explicit = model_explicit.num_threads
+                    return (py_auto, c_auto, py_explicit)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    assert pool.submit(seq_worker, limit_w1).result(timeout=10.0) == (
+                        limit_w1,
+                        limit_w1,
+                        limit_main,
+                    )
+                    assert pool.submit(seq_worker, limit_w2).result(timeout=10.0) == (
+                        limit_w2,
+                        limit_w2,
+                        limit_main,
+                    )
+                omp_set_num_threads(limit_main)
+                assert model_auto.num_threads == limit_main
+                assert model_explicit.num_threads == limit_main
 
             # Changing the calling thread's OpenMP limit also updates model_auto.num_threads
             omp_set_num_threads(limit_w1)
