@@ -18,26 +18,27 @@ typedef struct OpenLBMHandle OpenLBMHandle;
 
 /** Steady linear solver selection for L(x) + f = 0 (i.e. L(x) = -f). */
 enum OpenLBMSolverType {
-    OPENLBM_SOLVER_GMRES    = 0,  /* Right-preconditioned restarted GMRES */
-    OPENLBM_SOLVER_BICGSTAB = 1   /* Right-preconditioned BiCGSTAB */
+    OPENLBM_SOLVER_GMRES = 0,   /* Right-preconditioned restarted GMRES */
+    OPENLBM_SOLVER_BICGSTAB = 1 /* Right-preconditioned BiCGSTAB */
 };
 
 /** Convergence residual norm used to gate steady-state solves against tol. */
 enum OpenLBMResidualNorm {
-    OPENLBM_NORM_ENERGY_SCALED = 0,  /* Physical energy-scaled norm: ||D_L (L(x) + f)||_2 / ||D_L f||_2 */
-    OPENLBM_NORM_UNSCALED      = 1   /* Legacy raw Euclidean 2-norm: ||L(x) + f||_2 / ||f||_2 */
+    OPENLBM_NORM_ENERGY_SCALED =
+        0,                    /* Physical energy-scaled norm: ||D_L (L(x) + f)||_2 / ||D_L f||_2 */
+    OPENLBM_NORM_UNSCALED = 1 /* Legacy raw Euclidean 2-norm: ||L(x) + f||_2 / ||f||_2 */
 };
 
 /** Time-integration scheme selection for dx/dt = L(x) + f. */
 enum OpenLBMTimeScheme {
-    OPENLBM_SCHEME_SEMI_IMPLICIT = 0,  /* IMEX Crank-Nicolson (unconditionally GW-stable) */
-    OPENLBM_SCHEME_RK4           = 1   /* Explicit 4th-order Runge-Kutta */
+    OPENLBM_SCHEME_SEMI_IMPLICIT = 0, /* IMEX Crank-Nicolson (unconditionally GW-stable) */
+    OPENLBM_SCHEME_RK4 = 1            /* Explicit 4th-order Runge-Kutta */
 };
 
 /** Vertical sigma-coordinate discretization scheme selection. */
 enum OpenLBMVerticalScheme {
-    OPENLBM_VERTICAL_SIMMONS_BURRIDGE = 0,  /* Simmons & Burridge (1981) Eq. (3.11) (default) */
-    OPENLBM_VERTICAL_LEGACY_MIDPOINT  = 1   /* Legacy arithmetic midpoint + ln(sh_bot / s_full) */
+    OPENLBM_VERTICAL_SIMMONS_BURRIDGE = 0, /* Simmons & Burridge (1981) Eq. (3.11) (default) */
+    OPENLBM_VERTICAL_LEGACY_MIDPOINT = 1   /* Legacy arithmetic midpoint + ln(sh_bot / s_full) */
 };
 
 /**
@@ -59,7 +60,7 @@ enum OpenLBMVerticalScheme {
  */
 enum OpenLBMHdiffMomentumMode {
     OPENLBM_HDIFF_MOMENTUM_SHIFTED = 0,
-    OPENLBM_HDIFF_MOMENTUM_LEGACY  = 1
+    OPENLBM_HDIFF_MOMENTUM_LEGACY = 1
 };
 
 /**
@@ -73,29 +74,32 @@ enum OpenLBMHdiffMomentumMode {
  * OpenLBMConfigV2 with openlbm_create_v2().
  */
 typedef struct OpenLBMConfig {
-    int truncation;              /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
-    int nlat;                    /* Gaussian latitudes (0 = auto: 32 for T21, 64 for T42) */
-    int nlon;                    /* Longitudes, power of 2 (0 = auto: 64 for T21, 128 for T42) */
-    int nlev;                    /* Number of vertical sigma levels (e.g., 20) */
-    const double* sigma;         /* Optional length-nlev sigma levels in (0,1); NULL = default */
+    int truncation;      /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
+    int nlat;            /* Gaussian latitudes (0 = auto: 32 for T21, 64 for T42) */
+    int nlon;            /* Longitudes, power of 2 (0 = auto: 64 for T21, 128 for T42) */
+    int nlev;            /* Number of vertical sigma levels (e.g., 20) */
+    const double* sigma; /* Optional length-nlev sigma levels in (0,1); NULL = default */
 
     /* Physical constants (SI units) */
-    double radius;               /* Earth radius [m], default 6.371e6 */
-    double omega;                /* Earth rotation rate [s^-1], default 7.292115e-5 */
-    double gravity;              /* Gravity [m s^-2], default 9.80665 */
-    double r_gas;                /* Dry air gas constant [J kg^-1 K^-1], default 287.05 */
-    double cp;                   /* Specific heat at const p [J kg^-1 K^-1], default 1004.64 */
-    double p_ref;                /* Reference surface pressure [Pa], default 100000.0 */
+    double radius;  /* Earth radius [m], default 6.371e6 */
+    double omega;   /* Earth rotation rate [s^-1], default 7.292115e-5 */
+    double gravity; /* Gravity [m s^-2], default 9.80665 */
+    double r_gas;   /* Dry air gas constant [J kg^-1 K^-1], default 287.05 */
+    double cp;      /* Specific heat at const p [J kg^-1 K^-1], default 1004.64 */
+    double p_ref;   /* Reference surface pressure [Pa], default 100000.0 */
 
     /* Linear damping and hyper-diffusion */
-    int hdiff_order;             /* Hyper-diffusion order p in -nu * (n(n+1)/a^2)^p, default 2 (nabla^4) */
-    double hdiff_efold_sec;      /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
-    const double* rayleigh_vor;  /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
-    const double* rayleigh_div;  /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */
-    const double* newtonian_T;   /* Optional length-nlev Newtonian cooling [s^-1] for T; NULL = default */
-    double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for all n>=0 (default 0.0) */
+    int hdiff_order; /* Hyper-diffusion order p in -nu * (n(n+1)/a^2)^p, default 2 (nabla^4) */
+    double hdiff_efold_sec; /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
+    const double*
+        rayleigh_vor; /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
+    const double*
+        rayleigh_div; /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */
+    const double*
+        newtonian_T;   /* Optional length-nlev Newtonian cooling [s^-1] for T; NULL = default */
+    double pi_damping; /* Optional extra ln(ps) damping [s^-1] for all n>=0 (default 0.0) */
 
-    int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
+    int num_threads; /* OpenMP threads (0 = OpenMP default / all available cores) */
 } OpenLBMConfig;
 
 /** ABI version identifier for OpenLBMConfigV2. */
@@ -110,21 +114,22 @@ typedef struct OpenLBMConfig {
  * so struct_size, abi_version, and defaults are populated.
  */
 typedef struct OpenLBMConfigV2 {
-    size_t struct_size;          /* Caller's sizeof(OpenLBMConfigV2); must be >= OPENLBM_CONFIG_V2_MIN_SIZE */
-    uint32_t abi_version;        /* Must be OPENLBM_CONFIG_V2_ABI_VERSION (2) */
-    int truncation;              /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
-    int nlat;                    /* Gaussian latitudes (0 = auto: 32 for T21, 64 for T42) */
-    int nlon;                    /* Longitudes, power of 2 (0 = auto: 64 for T21, 128 for T42) */
-    int nlev;                    /* Number of vertical sigma levels (e.g., 20) */
-    const double* sigma;         /* Optional length-nlev sigma levels in (0,1); NULL = default */
+    size_t
+        struct_size; /* Caller's sizeof(OpenLBMConfigV2); must be >= OPENLBM_CONFIG_V2_MIN_SIZE */
+    uint32_t abi_version; /* Must be OPENLBM_CONFIG_V2_ABI_VERSION (2) */
+    int truncation;       /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
+    int nlat;             /* Gaussian latitudes (0 = auto: 32 for T21, 64 for T42) */
+    int nlon;             /* Longitudes, power of 2 (0 = auto: 64 for T21, 128 for T42) */
+    int nlev;             /* Number of vertical sigma levels (e.g., 20) */
+    const double* sigma;  /* Optional length-nlev sigma levels in (0,1); NULL = default */
 
     /* Physical constants (SI units) */
-    double radius;               /* Earth radius [m], default 6.371e6 */
-    double omega;                /* Earth rotation rate [s^-1], default 7.292115e-5 */
-    double gravity;              /* Gravity [m s^-2], default 9.80665 */
-    double r_gas;                /* Dry air gas constant [J kg^-1 K^-1], default 287.05 */
-    double cp;                   /* Specific heat at const p [J kg^-1 K^-1], default 1004.64 */
-    double p_ref;                /* Reference surface pressure [Pa], default 100000.0 */
+    double radius;  /* Earth radius [m], default 6.371e6 */
+    double omega;   /* Earth rotation rate [s^-1], default 7.292115e-5 */
+    double gravity; /* Gravity [m s^-2], default 9.80665 */
+    double r_gas;   /* Dry air gas constant [J kg^-1 K^-1], default 287.05 */
+    double cp;      /* Specific heat at const p [J kg^-1 K^-1], default 1004.64 */
+    double p_ref;   /* Reference surface pressure [Pa], default 100000.0 */
 
     /* Linear damping and hyper-diffusion
      * Scalar temperature always uses the unshifted form -nu_T * (n(n+1)/a^2)^p,
@@ -135,20 +140,27 @@ typedef struct OpenLBMConfigV2 {
      *   identically 0 at T = 1).
      * - OPENLBM_HDIFF_MOMENTUM_LEGACY (1): v0.1 unshifted power law
      *   -nu * (n(n+1)/a^2)^p for n = 1..T (identical to scalar T). */
-    int hdiff_order;             /* Hyper-diffusion order p (default 2, nabla^4) */
-    double hdiff_efold_sec;      /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
-    const double* rayleigh_vor;  /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
-    const double* rayleigh_div;  /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */
-    const double* newtonian_T;   /* Optional length-nlev Newtonian cooling [s^-1] for T; NULL = default */
-    double pi_damping;           /* Optional extra ln(ps) damping [s^-1] for all n>=0 (default 0.0) */
+    int hdiff_order;        /* Hyper-diffusion order p (default 2, nabla^4) */
+    double hdiff_efold_sec; /* e-folding time [s] at wavenumber T (<=0 disables), default 86400.0 */
+    const double*
+        rayleigh_vor; /* Optional length-nlev Rayleigh friction [s^-1] for vor; NULL = default */
+    const double*
+        rayleigh_div; /* Optional length-nlev Rayleigh friction [s^-1] for div; NULL = default */
+    const double*
+        newtonian_T;   /* Optional length-nlev Newtonian cooling [s^-1] for T; NULL = default */
+    double pi_damping; /* Optional extra ln(ps) damping [s^-1] for all n>=0 (default 0.0) */
 
-    int num_threads;             /* OpenMP threads (0 = OpenMP default / all available cores) */
+    int num_threads; /* OpenMP threads (0 = OpenMP default / all available cores) */
 
     /* Append-only V2 extension fields (zero = default) */
-    const double* sigma_half;    /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
-    int vertical_scheme;         /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
-    int allow_aliased_grid;      /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased grid */
-    int hdiff_momentum_mode;     /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 = LEGACY (v0.1 unshifted; default when field is absent in older V2 prefixes) */
+    const double*
+        sigma_half; /* Optional length-(nlev+1) half-level sigma interfaces [0..1]; NULL = auto */
+    int vertical_scheme;     /* OpenLBMVerticalScheme (0 = Simmons-Burridge, 1 = legacy midpoint) */
+    int allow_aliased_grid;  /* 0 = default grid policy (quadratic in #35), 1 = allow linear/aliased
+                                grid */
+    int hdiff_momentum_mode; /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 =
+                                LEGACY (v0.1 unshifted; default when field is absent in older V2
+                                prefixes) */
 } OpenLBMConfigV2;
 
 /**
@@ -188,12 +200,15 @@ typedef struct OpenLBMConfigV2 {
  *   - rel_residual = ||L(x) + f||_2 / ||f||_2 when ||f||_2 > 0, else abs_residual
  */
 typedef struct OpenLBMSolveInfo {
-    int converged;               /* 1 if physical residual in active norm <= tol (or time integration completed cleanly), 0 otherwise */
-    int iterations;              /* Krylov iterations or time steps executed */
-    int matvecs;                 /* Number of linear operator L(x) evaluations */
-    double rel_residual;         /* Physical relative residual in active convergence norm (steady) or raw Euclidean (integrate) */
-    double abs_residual;         /* Physical absolute residual in active convergence norm (steady) or raw Euclidean (integrate) */
-    double elapsed_sec;          /* Wall-clock duration [s] */
+    int converged;  /* 1 if physical residual in active norm <= tol (or time integration completed
+                       cleanly), 0 otherwise */
+    int iterations; /* Krylov iterations or time steps executed */
+    int matvecs;    /* Number of linear operator L(x) evaluations */
+    double rel_residual; /* Physical relative residual in active convergence norm (steady) or raw
+                            Euclidean (integrate) */
+    double abs_residual; /* Physical absolute residual in active convergence norm (steady) or raw
+                            Euclidean (integrate) */
+    double elapsed_sec;  /* Wall-clock duration [s] */
 } OpenLBMSolveInfo;
 
 /**
@@ -208,16 +223,18 @@ typedef struct OpenLBMSolveInfo {
  * so future library versions can append fields safely without breaking ABI compatibility.
  */
 typedef struct OpenLBMSolveInfoEx {
-    size_t struct_size;          /* Caller MUST set to sizeof(OpenLBMSolveInfoEx) before calling */
-    int converged;               /* 1 if physical residual in selected norm <= tol (or time integration completed cleanly), 0 otherwise */
-    int iterations;              /* Krylov iterations or time steps executed */
-    int matvecs;                 /* Number of linear operator L(x) evaluations */
-    double rel_residual;         /* Physical relative residual in selected norm */
-    double abs_residual;         /* Physical absolute residual in selected norm */
-    double elapsed_sec;          /* Wall-clock duration [s] */
-    int pinned_converged;        /* 1 if gauge-pinned residual in selected norm <= tol (equals converged when unpinned or time-integrated), 0 otherwise */
-    double pinned_rel_residual;  /* Gauge-pinned relative residual in selected norm */
-    double pinned_abs_residual;  /* Gauge-pinned absolute residual in selected norm */
+    size_t struct_size; /* Caller MUST set to sizeof(OpenLBMSolveInfoEx) before calling */
+    int converged;  /* 1 if physical residual in selected norm <= tol (or time integration completed
+                       cleanly), 0 otherwise */
+    int iterations; /* Krylov iterations or time steps executed */
+    int matvecs;    /* Number of linear operator L(x) evaluations */
+    double rel_residual;  /* Physical relative residual in selected norm */
+    double abs_residual;  /* Physical absolute residual in selected norm */
+    double elapsed_sec;   /* Wall-clock duration [s] */
+    int pinned_converged; /* 1 if gauge-pinned residual in selected norm <= tol (equals converged
+                             when unpinned or time-integrated), 0 otherwise */
+    double pinned_rel_residual; /* Gauge-pinned relative residual in selected norm */
+    double pinned_abs_residual; /* Gauge-pinned absolute residual in selected norm */
 } OpenLBMSolveInfoEx;
 
 /**
@@ -272,12 +289,8 @@ OPENLBM_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
  * Zeroes all struct_size bytes and populates all fields fitting within struct_size.
  * Returns 0 on success, -1 if cfg is NULL or struct_size < OPENLBM_CONFIG_V2_MIN_SIZE.
  */
-OPENLBM_API int openlbm_default_config_v2(
-    OpenLBMConfigV2* cfg,
-    size_t struct_size,
-    int truncation,
-    int nlev
-);
+OPENLBM_API int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_size, int truncation,
+                                          int nlev);
 
 /**
  * Create a dry-LBM handle from a versioned/sized OpenLBMConfigV2.
@@ -366,13 +379,8 @@ OPENLBM_API int openlbm_is_grid_quadratic(const OpenLBMHandle* handle);
  * - gauss_weights[nlat]: Gaussian quadrature weights summing to 2.0
  * - sigma[nlev]: Vertical sigma levels
  */
-OPENLBM_API int openlbm_get_grid(
-    const OpenLBMHandle* handle,
-    double* lat_deg,
-    double* lon_deg,
-    double* gauss_weights,
-    double* sigma
-);
+OPENLBM_API int openlbm_get_grid(const OpenLBMHandle* handle, double* lat_deg, double* lon_deg,
+                                 double* gauss_weights, double* sigma);
 
 /**
  * Copy vertical discretization arrays into caller-provided buffers (any pointer may be NULL):
@@ -381,13 +389,8 @@ OPENLBM_API int openlbm_get_grid(
  * - hydro_G[nlev * nlev]: Hydrostatic matrix G (row-major, user order)
  * - omega_W[nlev * nlev]: Adjoint adiabatic conversion matrix W (row-major, user order)
  */
-OPENLBM_API int openlbm_get_vertical_grid(
-    const OpenLBMHandle* handle,
-    double* sigma_half,
-    double* dsigma,
-    double* hydro_G,
-    double* omega_W
-);
+OPENLBM_API int openlbm_get_vertical_grid(const OpenLBMHandle* handle, double* sigma_half,
+                                          double* dsigma, double* hydro_G, double* omega_W);
 
 /**
  * Return the active momentum hyper-diffusion mode for this handle
@@ -400,12 +403,8 @@ OPENLBM_API int openlbm_get_vertical_grid(
 OPENLBM_API int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* handle);
 
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */
-OPENLBM_API int openlbm_get_damping_profiles(
-    const OpenLBMHandle* handle,
-    double* rayleigh_vor,
-    double* rayleigh_div,
-    double* newtonian_T
-);
+OPENLBM_API int openlbm_get_damping_profiles(const OpenLBMHandle* handle, double* rayleigh_vor,
+                                             double* rayleigh_div, double* newtonian_T);
 
 /**
  * Populate experimental weak free-tropospheric linear damping profiles [s^-1]
@@ -420,14 +419,11 @@ OPENLBM_API int openlbm_get_damping_profiles(
  * - hdiff_efold_sec: optional output pointer receiving 21600.0.
  * Returns 0 on success, -1 on invalid arguments (leaving outputs unchanged).
  */
-OPENLBM_API int openlbm_experimental_weak_ft_damping_profiles(
-    int nlev,
-    const double* sigma,
-    double* rayleigh_vor,
-    double* rayleigh_div,
-    double* newtonian_T,
-    double* hdiff_efold_sec
-);
+OPENLBM_API int openlbm_experimental_weak_ft_damping_profiles(int nlev, const double* sigma,
+                                                              double* rayleigh_vor,
+                                                              double* rayleigh_div,
+                                                              double* newtonian_T,
+                                                              double* hdiff_efold_sec);
 
 /* -------------------------------------------------------------------------
  * Basic state configuration
@@ -438,11 +434,8 @@ OPENLBM_API int openlbm_experimental_weak_ft_damping_profiles(
  * - T0_profile: optional length-nlev temperature [K]; NULL = standard atmosphere.
  * - ps0: uniform surface pressure [Pa]; <=0 uses cfg.p_ref.
  */
-OPENLBM_API int openlbm_set_basic_state_rest(
-    OpenLBMHandle* handle,
-    const double* T0_profile,
-    double ps0
-);
+OPENLBM_API int openlbm_set_basic_state_rest(OpenLBMHandle* handle, const double* T0_profile,
+                                             double ps0);
 
 /**
  * Set a general 3D (or zonal-mean) basic state on the Gaussian grid.
@@ -452,13 +445,8 @@ OPENLBM_API int openlbm_set_basic_state_rest(
  * - T[nlev, nlat, nlon]  [K]      (NULL = standard atmosphere)
  * - ps[nlat, nlon]       [Pa]     (NULL = uniform p_ref)
  */
-OPENLBM_API int openlbm_set_basic_state_grid(
-    OpenLBMHandle* handle,
-    const double* u,
-    const double* v,
-    const double* T,
-    const double* ps
-);
+OPENLBM_API int openlbm_set_basic_state_grid(OpenLBMHandle* handle, const double* u,
+                                             const double* v, const double* T, const double* ps);
 
 /**
  * Extended variant of openlbm_set_basic_state_grid with explicit spectral
@@ -467,23 +455,13 @@ OPENLBM_API int openlbm_set_basic_state_grid(
  *   ps = p_ref * exp(pi) before committing basic state and operator
  * - truncate_spectral == 0: preserve raw grid-space basic-state arrays
  */
-OPENLBM_API int openlbm_set_basic_state_grid_ex(
-    OpenLBMHandle* handle,
-    const double* u,
-    const double* v,
-    const double* T,
-    const double* ps,
-    int truncate_spectral
-);
+OPENLBM_API int openlbm_set_basic_state_grid_ex(OpenLBMHandle* handle, const double* u,
+                                                const double* v, const double* T, const double* ps,
+                                                int truncate_spectral);
 
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */
-OPENLBM_API int openlbm_get_basic_state_grid(
-    const OpenLBMHandle* handle,
-    double* u,
-    double* v,
-    double* T,
-    double* ps
-);
+OPENLBM_API int openlbm_get_basic_state_grid(const OpenLBMHandle* handle, double* u, double* v,
+                                             double* T, double* ps);
 
 /**
  * Spectrally truncate the current basic state (u, v, T, pi) to truncation T,
@@ -497,50 +475,28 @@ OPENLBM_API int openlbm_truncate_basic_state(OpenLBMHandle* handle);
  * ------------------------------------------------------------------------- */
 
 /** 2D scalar Gaussian grid [nlat, nlon] -> real spectral [nmodes]. */
-OPENLBM_API int openlbm_grid_to_spec_2d(
-    const OpenLBMHandle* handle,
-    const double* grid,
-    double* spec
-);
+OPENLBM_API int openlbm_grid_to_spec_2d(const OpenLBMHandle* handle, const double* grid,
+                                        double* spec);
 
 /** 2D real spectral [nmodes] -> scalar Gaussian grid [nlat, nlon]. */
-OPENLBM_API int openlbm_spec_to_grid_2d(
-    const OpenLBMHandle* handle,
-    const double* spec,
-    double* grid
-);
+OPENLBM_API int openlbm_spec_to_grid_2d(const OpenLBMHandle* handle, const double* spec,
+                                        double* grid);
 
 /** 3D scalar Gaussian grid [nlev, nlat, nlon] -> real spectral [nlev, nmodes]. */
-OPENLBM_API int openlbm_grid_to_spec_3d(
-    const OpenLBMHandle* handle,
-    const double* grid,
-    double* spec
-);
+OPENLBM_API int openlbm_grid_to_spec_3d(const OpenLBMHandle* handle, const double* grid,
+                                        double* spec);
 
 /** 3D real spectral [nlev, nmodes] -> scalar Gaussian grid [nlev, nlat, nlon]. */
-OPENLBM_API int openlbm_spec_to_grid_3d(
-    const OpenLBMHandle* handle,
-    const double* spec,
-    double* grid
-);
+OPENLBM_API int openlbm_spec_to_grid_3d(const OpenLBMHandle* handle, const double* spec,
+                                        double* grid);
 
 /** Vector transform: (u, v)[nlev, nlat, nlon] -> spectral (vor, div)[nlev, nmodes]. */
-OPENLBM_API int openlbm_uv_to_vordiv(
-    const OpenLBMHandle* handle,
-    const double* u,
-    const double* v,
-    double* vor_spec,
-    double* div_spec
-);
+OPENLBM_API int openlbm_uv_to_vordiv(const OpenLBMHandle* handle, const double* u, const double* v,
+                                     double* vor_spec, double* div_spec);
 
 /** Inverse vector transform: spectral (vor, div)[nlev, nmodes] -> (u, v)[nlev, nlat, nlon]. */
-OPENLBM_API int openlbm_vordiv_to_uv(
-    const OpenLBMHandle* handle,
-    const double* vor_spec,
-    const double* div_spec,
-    double* u,
-    double* v
-);
+OPENLBM_API int openlbm_vordiv_to_uv(const OpenLBMHandle* handle, const double* vor_spec,
+                                     const double* div_spec, double* u, double* v);
 
 /**
  * Pack grid fields (vor, div, T, ps_or_pi) into a spectral state vector [state_size].
@@ -550,31 +506,19 @@ OPENLBM_API int openlbm_vordiv_to_uv(
  * The global means of vor and div are set to zero, as for every wind field on the sphere. This
  * also applies to the forcing of all openlbm_*_grid*() solvers and integrators.
  */
-OPENLBM_API int openlbm_state_grid_to_spec(
-    const OpenLBMHandle* handle,
-    const double* vor,
-    const double* div,
-    const double* T,
-    const double* ps_or_pi,
-    int ps_is_pa,
-    double* state_spec
-);
+OPENLBM_API int openlbm_state_grid_to_spec(const OpenLBMHandle* handle, const double* vor,
+                                           const double* div, const double* T,
+                                           const double* ps_or_pi, int ps_is_pa,
+                                           double* state_spec);
 
 /**
  * Unpack spectral state vector [state_size] to grid diagnostics:
  * u, v, vor, div, T [nlev, nlat, nlon] and ps [nlat, nlon] (perturbation in Pa: ps_bar * pi).
  * Any output pointer may be NULL.
  */
-OPENLBM_API int openlbm_state_spec_to_grid(
-    const OpenLBMHandle* handle,
-    const double* state_spec,
-    double* u,
-    double* v,
-    double* vor,
-    double* div,
-    double* T,
-    double* ps
-);
+OPENLBM_API int openlbm_state_spec_to_grid(const OpenLBMHandle* handle, const double* state_spec,
+                                           double* u, double* v, double* vor, double* div,
+                                           double* T, double* ps);
 
 /* -------------------------------------------------------------------------
  * Linear operator, steady solver, and time integration
@@ -584,11 +528,8 @@ OPENLBM_API int openlbm_state_spec_to_grid(
  * Apply the linearized dry primitive-equation operator: y_spec = L(x_spec).
  * Strictly linear: L(a*x + b*y) = a*L(x) + b*L(y).
  */
-OPENLBM_API int openlbm_apply_operator(
-    const OpenLBMHandle* handle,
-    const double* x_spec,
-    double* y_spec
-);
+OPENLBM_API int openlbm_apply_operator(const OpenLBMHandle* handle, const double* x_spec,
+                                       double* y_spec);
 
 /**
  * Matrix-free steady-state solver for L(x) + f = 0 (i.e. L(x) = -f) in spectral space.
@@ -612,16 +553,9 @@ OPENLBM_API int openlbm_apply_operator(
  * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
  * - info: optional v0.1 diagnostic output struct (may be NULL).
  */
-OPENLBM_API int openlbm_solve_steady_spec(
-    const OpenLBMHandle* handle,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    int solver_type,
-    OpenLBMSolveInfo* info
-);
+OPENLBM_API int openlbm_solve_steady_spec(const OpenLBMHandle* handle, const double* f_spec,
+                                          double* x_spec, double tol, int max_iter, int restart,
+                                          int solver_type, OpenLBMSolveInfo* info);
 
 /**
  * Same as openlbm_solve_steady_spec_ex(), with explicit selection of the convergence
@@ -630,17 +564,11 @@ OPENLBM_API int openlbm_solve_steady_spec(
  * Both physical and gauge-pinned residuals in info_ex are scaled consistently with
  * residual_norm. See openlbm_solve_steady_spec_ex() for info_ex->struct_size rules.
  */
-OPENLBM_API int openlbm_solve_steady_spec_with_norm(
-    const OpenLBMHandle* handle,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    int solver_type,
-    int residual_norm,
-    OpenLBMSolveInfoEx* info_ex
-);
+OPENLBM_API int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* handle,
+                                                    const double* f_spec, double* x_spec,
+                                                    double tol, int max_iter, int restart,
+                                                    int solver_type, int residual_norm,
+                                                    OpenLBMSolveInfoEx* info_ex);
 
 /**
  * Compute per-equation energy-scaled residuals (vor, div, T, pi) and unscaled
@@ -649,12 +577,9 @@ OPENLBM_API int openlbm_solve_steady_spec_with_norm(
  * - x_spec[state_size]: spectral perturbation vector.
  * - diag: output diagnostic struct (must be non-NULL).
  */
-OPENLBM_API int openlbm_compute_residual_diagnostics(
-    const OpenLBMHandle* handle,
-    const double* f_spec,
-    const double* x_spec,
-    OpenLBMResidualDiagnostics* diag
-);
+OPENLBM_API int openlbm_compute_residual_diagnostics(const OpenLBMHandle* handle,
+                                                     const double* f_spec, const double* x_spec,
+                                                     OpenLBMResidualDiagnostics* diag);
 
 /**
  * Convenience grid-to-grid steady solver for L(x) + f = 0.
@@ -667,25 +592,12 @@ OPENLBM_API int openlbm_compute_residual_diagnostics(
  * - f_ps         [nlat, nlon]       [Pa s^-1 if f_ps_is_pa!=0, else s^-1 for d(ln ps)/dt]
  * - out_u, out_v, out_vor, out_div, out_T [nlev, nlat, nlon]; out_ps [nlat, nlon] [Pa]
  */
-OPENLBM_API int openlbm_solve_steady_grid(
-    const OpenLBMHandle* handle,
-    const double* f_vor,
-    const double* f_div,
-    const double* f_T,
-    const double* f_ps,
-    int f_ps_is_pa,
-    double tol,
-    int max_iter,
-    int restart,
-    int solver_type,
-    double* out_u,
-    double* out_v,
-    double* out_vor,
-    double* out_div,
-    double* out_T,
-    double* out_ps,
-    OpenLBMSolveInfo* info
-);
+OPENLBM_API int openlbm_solve_steady_grid(const OpenLBMHandle* handle, const double* f_vor,
+                                          const double* f_div, const double* f_T,
+                                          const double* f_ps, int f_ps_is_pa, double tol,
+                                          int max_iter, int restart, int solver_type, double* out_u,
+                                          double* out_v, double* out_vor, double* out_div,
+                                          double* out_T, double* out_ps, OpenLBMSolveInfo* info);
 
 /**
  * Same as openlbm_solve_steady_grid_ex(), with explicit selection of the convergence
@@ -695,26 +607,10 @@ OPENLBM_API int openlbm_solve_steady_grid(
  * See openlbm_solve_steady_spec_ex() for info_ex->struct_size rules.
  */
 OPENLBM_API int openlbm_solve_steady_grid_with_norm(
-    const OpenLBMHandle* handle,
-    const double* f_vor,
-    const double* f_div,
-    const double* f_T,
-    const double* f_ps,
-    int f_ps_is_pa,
-    double tol,
-    int max_iter,
-    int restart,
-    int solver_type,
-    int residual_norm,
-    double* out_u,
-    double* out_v,
-    double* out_vor,
-    double* out_div,
-    double* out_T,
-    double* out_ps,
-    OpenLBMSolveInfoEx* info_ex,
-    OpenLBMResidualDiagnostics* diag
-);
+    const OpenLBMHandle* handle, const double* f_vor, const double* f_div, const double* f_T,
+    const double* f_ps, int f_ps_is_pa, double tol, int max_iter, int restart, int solver_type,
+    int residual_norm, double* out_u, double* out_v, double* out_vor, double* out_div,
+    double* out_T, double* out_ps, OpenLBMSolveInfoEx* info_ex, OpenLBMResidualDiagnostics* diag);
 
 /**
  * Integrate dx/dt = L(x) + f in spectral space for nsteps steps of size dt [s].
@@ -726,39 +622,20 @@ OPENLBM_API int openlbm_solve_steady_grid_with_norm(
  * - x_out_spec[state_size]: output final spectral state (may alias x0_spec).
  * - info: optional diagnostic struct (may be NULL).
  */
-OPENLBM_API int openlbm_integrate_spec(
-    const OpenLBMHandle* handle,
-    const double* x0_spec,
-    const double* f_spec,
-    double dt,
-    int nsteps,
-    int scheme,
-    double* x_out_spec,
-    OpenLBMSolveInfo* info
-);
+OPENLBM_API int openlbm_integrate_spec(const OpenLBMHandle* handle, const double* x0_spec,
+                                       const double* f_spec, double dt, int nsteps, int scheme,
+                                       double* x_out_spec, OpenLBMSolveInfo* info);
 
 /**
  * Convenience grid-to-grid time integration starting from zero perturbation
  * with constant forcing (f_vor, f_div, f_T, f_ps).
  */
-OPENLBM_API int openlbm_integrate_grid(
-    const OpenLBMHandle* handle,
-    const double* f_vor,
-    const double* f_div,
-    const double* f_T,
-    const double* f_ps,
-    int f_ps_is_pa,
-    double dt,
-    int nsteps,
-    int scheme,
-    double* out_u,
-    double* out_v,
-    double* out_vor,
-    double* out_div,
-    double* out_T,
-    double* out_ps,
-    OpenLBMSolveInfo* info
-);
+OPENLBM_API int openlbm_integrate_grid(const OpenLBMHandle* handle, const double* f_vor,
+                                       const double* f_div, const double* f_T, const double* f_ps,
+                                       int f_ps_is_pa, double dt, int nsteps, int scheme,
+                                       double* out_u, double* out_v, double* out_vor,
+                                       double* out_div, double* out_T, double* out_ps,
+                                       OpenLBMSolveInfo* info);
 
 /**
  * Extended steady-state spectral solver returning sized OpenLBMSolveInfoEx diagnostics
@@ -770,78 +647,40 @@ OPENLBM_API int openlbm_integrate_grid(
  *   are zero-filled and info_ex->struct_size is updated to the number of bytes populated.
  *   Returns -1 if info_ex != NULL and info_ex->struct_size < sizeof(size_t).
  */
-OPENLBM_API int openlbm_solve_steady_spec_ex(
-    const OpenLBMHandle* handle,
-    const double* f_spec,
-    double* x_spec,
-    double tol,
-    int max_iter,
-    int restart,
-    int solver_type,
-    OpenLBMSolveInfoEx* info_ex
-);
+OPENLBM_API int openlbm_solve_steady_spec_ex(const OpenLBMHandle* handle, const double* f_spec,
+                                             double* x_spec, double tol, int max_iter, int restart,
+                                             int solver_type, OpenLBMSolveInfoEx* info_ex);
 
 /**
  * Extended grid-to-grid steady solver returning sized OpenLBMSolveInfoEx diagnostics
  * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
  */
-OPENLBM_API int openlbm_solve_steady_grid_ex(
-    const OpenLBMHandle* handle,
-    const double* f_vor,
-    const double* f_div,
-    const double* f_T,
-    const double* f_ps,
-    int f_ps_is_pa,
-    double tol,
-    int max_iter,
-    int restart,
-    int solver_type,
-    double* out_u,
-    double* out_v,
-    double* out_vor,
-    double* out_div,
-    double* out_T,
-    double* out_ps,
-    OpenLBMSolveInfoEx* info_ex
-);
+OPENLBM_API int openlbm_solve_steady_grid_ex(const OpenLBMHandle* handle, const double* f_vor,
+                                             const double* f_div, const double* f_T,
+                                             const double* f_ps, int f_ps_is_pa, double tol,
+                                             int max_iter, int restart, int solver_type,
+                                             double* out_u, double* out_v, double* out_vor,
+                                             double* out_div, double* out_T, double* out_ps,
+                                             OpenLBMSolveInfoEx* info_ex);
 
 /**
  * Extended spectral time integration returning sized OpenLBMSolveInfoEx diagnostics
  * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
  */
-OPENLBM_API int openlbm_integrate_spec_ex(
-    const OpenLBMHandle* handle,
-    const double* x0_spec,
-    const double* f_spec,
-    double dt,
-    int nsteps,
-    int scheme,
-    double* x_out_spec,
-    OpenLBMSolveInfoEx* info_ex
-);
+OPENLBM_API int openlbm_integrate_spec_ex(const OpenLBMHandle* handle, const double* x0_spec,
+                                          const double* f_spec, double dt, int nsteps, int scheme,
+                                          double* x_out_spec, OpenLBMSolveInfoEx* info_ex);
 
 /**
  * Extended grid-to-grid time integration returning sized OpenLBMSolveInfoEx diagnostics
  * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
  */
-OPENLBM_API int openlbm_integrate_grid_ex(
-    const OpenLBMHandle* handle,
-    const double* f_vor,
-    const double* f_div,
-    const double* f_T,
-    const double* f_ps,
-    int f_ps_is_pa,
-    double dt,
-    int nsteps,
-    int scheme,
-    double* out_u,
-    double* out_v,
-    double* out_vor,
-    double* out_div,
-    double* out_T,
-    double* out_ps,
-    OpenLBMSolveInfoEx* info_ex
-);
+OPENLBM_API int openlbm_integrate_grid_ex(const OpenLBMHandle* handle, const double* f_vor,
+                                          const double* f_div, const double* f_T,
+                                          const double* f_ps, int f_ps_is_pa, double dt, int nsteps,
+                                          int scheme, double* out_u, double* out_v, double* out_vor,
+                                          double* out_div, double* out_T, double* out_ps,
+                                          OpenLBMSolveInfoEx* info_ex);
 
 #ifdef __cplusplus
 }

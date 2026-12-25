@@ -9,6 +9,6 @@ inline double safe_neg_diag(double rate) noexcept {
     return (rate > 1e-12) ? -rate : -1e-7;
 }
 
-}  // namespace openlbm::detail
+} // namespace openlbm::detail
 
-#endif  // OPENLBM_DAMPING_FLOOR_HPP
+#endif // OPENLBM_DAMPING_FLOOR_HPP

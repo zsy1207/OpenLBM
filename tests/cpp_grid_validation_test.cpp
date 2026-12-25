@@ -19,8 +19,7 @@ void check(bool cond, const std::string& msg) {
     }
 }
 
-template <typename Fn>
-void expect_invalid_arg(Fn&& fn, const std::string& msg) {
+template <typename Fn> void expect_invalid_arg(Fn&& fn, const std::string& msg) {
     try {
         fn();
         std::cerr << "FAIL (no exception): " << msg << "\n";
@@ -39,22 +38,15 @@ void test_checked_mul() {
 
     check(openlbm::checked_mul_size(0, kMaxSz, "zero") == 0, "0 * max == 0");
     check(openlbm::checked_mul_size(100, 200, "small") == 20000, "100 * 200 == 20000");
-    expect_invalid_arg(
-        [&]() { (void)openlbm::checked_mul_size(kMaxSz / 2 + 1, 2, "sz_ovf"); },
-        "checked_mul_size overflow"
-    );
+    expect_invalid_arg([&]() { (void)openlbm::checked_mul_size(kMaxSz / 2 + 1, 2, "sz_ovf"); },
+                       "checked_mul_size overflow");
 
     check(openlbm::checked_mul_int(1000, 1000, "small_int") == 1000000, "1000 * 1000");
+    expect_invalid_arg([&]() { (void)openlbm::checked_mul_int(65536, 65536, "k_sq"); },
+                       "checked_mul_int 65536*65536 overflow");
     expect_invalid_arg(
-        [&]() { (void)openlbm::checked_mul_int(65536, 65536, "k_sq"); },
-        "checked_mul_int 65536*65536 overflow"
-    );
-    expect_invalid_arg(
-        [&]() {
-            (void)openlbm::checked_mul_int(static_cast<std::size_t>(kMaxInt), 2, "int_ovf");
-        },
-        "checked_mul_int INT_MAX*2 overflow"
-    );
+        [&]() { (void)openlbm::checked_mul_int(static_cast<std::size_t>(kMaxInt), 2, "int_ovf"); },
+        "checked_mul_int INT_MAX*2 overflow");
 }
 
 void test_valid_scientific_configs() {
@@ -84,9 +76,8 @@ void test_valid_scientific_configs() {
     }
 
     // Full Grid::create check on T21L20
-    const auto g = openlbm::Grid::create(
-        21, 0, 0, 20, nullptr, 6.371e6, 7.292115e-5, 9.80665, 287.05, 1004.64, 100000.0
-    );
+    const auto g = openlbm::Grid::create(21, 0, 0, 20, nullptr, 6.371e6, 7.292115e-5, 9.80665,
+                                         287.05, 1004.64, 100000.0);
     check(g.T == 21 && g.nlat == 32 && g.nlon == 64 && g.nlev == 20, "Grid::create T21L20");
     check(g.hydro_G.size() == 400 && g.omega_W.size() == 400, "hydro_G/omega_W size");
 }
@@ -95,100 +86,64 @@ void test_overflow_and_bounds() {
     constexpr int kMaxInt = std::numeric_limits<int>::max();
 
     // Lower bounds
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(0, 0, 0, 20); }, "T=0"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(-5, 0, 0, 20); }, "T=-5"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(21, 0, 0, 0); }, "L=0"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(21, -2, 0, 20); }, "nlat=-2"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(21, 0, -4, 20); }, "nlon=-4"
-    );
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(0, 0, 0, 20); }, "T=0");
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(-5, 0, 0, 20); }, "T=-5");
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(21, 0, 0, 0); }, "L=0");
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(21, -2, 0, 20); }, "nlat=-2");
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(21, 0, -4, 20); }, "nlon=-4");
 
     // Upper bounds & next_power_of_two signed shift overflow
     expect_invalid_arg(
         []() { (void)openlbm::validate_grid_dimensions(openlbm::kMaxTruncation + 1, 0, 0, 1); },
-        "T > kMaxTruncation"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(357913942, 0, 0, 1); },
-        "T=357913942 next_power_of_two overflow"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(kMaxInt, 0, 0, 1); },
-        "T=INT_MAX"
-    );
+        "T > kMaxTruncation");
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(357913942, 0, 0, 1); },
+                       "T=357913942 next_power_of_two overflow");
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(kMaxInt, 0, 0, 1); },
+                       "T=INT_MAX");
     expect_invalid_arg(
         []() { (void)openlbm::validate_grid_dimensions(1, 0, 0, openlbm::kMaxNlev + 1); },
-        "nlev > kMaxNlev"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(1, 0, 0, 65536); },
-        "nlev=65536 K*K wraparound"
-    );
+        "nlev > kMaxNlev");
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(1, 0, 0, 65536); },
+                       "nlev=65536 K*K wraparound");
     expect_invalid_arg(
         []() { (void)openlbm::validate_grid_dimensions(21, openlbm::kMaxNlat + 2, 0, 1); },
-        "nlat > kMaxNlat"
-    );
+        "nlat > kMaxNlat");
     expect_invalid_arg(
         []() { (void)openlbm::validate_grid_dimensions(21, 0, openlbm::kMaxNlon * 2, 1); },
-        "nlon > kMaxNlon"
-    );
+        "nlon > kMaxNlon");
 
     // Combined state_size 32-bit signed int overflow (both T and L within individual bounds)
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(1023, 0, 0, 1365); },
-        "T=1023 L=1365 state_size=2^32 overflow"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::validate_grid_dimensions(4096, 0, 0, 4096); },
-        "T=4096 L=4096 state_size overflow"
-    );
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(1023, 0, 0, 1365); },
+                       "T=1023 L=1365 state_size=2^32 overflow");
+    expect_invalid_arg([]() { (void)openlbm::validate_grid_dimensions(4096, 0, 0, 4096); },
+                       "T=4096 L=4096 state_size overflow");
 
     // Grid::create and Config::make_default reject cleanly
     expect_invalid_arg(
         []() {
-            (void)openlbm::Grid::create(
-                1, 0, 0, 65536, nullptr, 6.371e6, 7.292115e-5, 9.80665, 287.05, 1004.64, 100000.0
-            );
+            (void)openlbm::Grid::create(1, 0, 0, 65536, nullptr, 6.371e6, 7.292115e-5, 9.80665,
+                                        287.05, 1004.64, 100000.0);
         },
-        "Grid::create nlev=65536"
-    );
+        "Grid::create nlev=65536");
     expect_invalid_arg(
         []() {
-            (void)openlbm::Grid::create(
-                357913942, 0, 0, 1, nullptr, 6.371e6, 7.292115e-5, 9.80665, 287.05, 1004.64, 100000.0
-            );
+            (void)openlbm::Grid::create(357913942, 0, 0, 1, nullptr, 6.371e6, 7.292115e-5, 9.80665,
+                                        287.05, 1004.64, 100000.0);
         },
-        "Grid::create T=357913942"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::Config::make_default(1023, 1365); },
-        "Config::make_default T=1023 L=1365"
-    );
-    expect_invalid_arg(
-        []() { (void)openlbm::default_sigma_levels(65536); },
-        "default_sigma_levels(65536)"
-    );
+        "Grid::create T=357913942");
+    expect_invalid_arg([]() { (void)openlbm::Config::make_default(1023, 1365); },
+                       "Config::make_default T=1023 L=1365");
+    expect_invalid_arg([]() { (void)openlbm::default_sigma_levels(65536); },
+                       "default_sigma_levels(65536)");
 }
 
 void test_c_api() {
     // Crafted inputs through C ABI must return nullptr cleanly without crashing or hanging
     const int bad_cases[][4] = {
-        {1, 0, 0, 65536},
-        {357913942, 0, 0, 1},
-        {1023, 0, 0, 1365},
-        {21, 32768, 64, 20},
-        {21, 32, 65536, 20},
-        {21, -2, 64, 20},
-        {21, 32, -64, 20},
-        {std::numeric_limits<int>::max(), 0, 8, 1},
+        {1, 0, 0, 65536},    {357913942, 0, 0, 1},
+        {1023, 0, 0, 1365},  {21, 32768, 64, 20},
+        {21, 32, 65536, 20}, {21, -2, 64, 20},
+        {21, 32, -64, 20},   {std::numeric_limits<int>::max(), 0, 8, 1},
     };
     for (const auto& bc : bad_cases) {
         OpenLBMConfig cfg;
@@ -196,13 +151,9 @@ void test_c_api() {
         cfg.nlat = bc[1];
         cfg.nlon = bc[2];
         OpenLBMHandle* h = openlbm_create(&cfg);
-        check(
-            h == nullptr,
-            "openlbm_create rejected T=" + std::to_string(bc[0]) +
-                " nlat=" + std::to_string(bc[1]) +
-                " nlon=" + std::to_string(bc[2]) +
-                " L=" + std::to_string(bc[3])
-        );
+        check(h == nullptr, "openlbm_create rejected T=" + std::to_string(bc[0]) +
+                                " nlat=" + std::to_string(bc[1]) +
+                                " nlon=" + std::to_string(bc[2]) + " L=" + std::to_string(bc[3]));
         if (h) openlbm_destroy(h);
     }
 
@@ -231,7 +182,7 @@ void test_c_api() {
     }
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     test_checked_mul();

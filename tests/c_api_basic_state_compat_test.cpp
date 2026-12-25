@@ -61,7 +61,8 @@ void test_sigma_layer_linearity(bool descending, double ds) {
                 for (int k = 0; k < K; ++k) {
                     std::fill_n(temp_grid.begin() + k * nxy, nxy, profile[k]);
                 }
-                CHECK(openlbm_set_basic_state_grid(h, nullptr, nullptr, temp_grid.data(), nullptr) == 0);
+                CHECK(openlbm_set_basic_state_grid(h, nullptr, nullptr, temp_grid.data(),
+                                                   nullptr) == 0);
             } else {
                 CHECK(openlbm_set_basic_state_rest(h, profile.data(), cfg.p_ref) == 0);
             }
@@ -69,7 +70,8 @@ void test_sigma_layer_linearity(bool descending, double ds) {
         set_profile();
         std::vector<double> x(openlbm_get_state_size(h), 0.0), y(x.size());
         CHECK(openlbm_apply_operator(h, x.data(), y.data()) == 0);
-        for (double v : y) CHECK(v == 0.0);
+        for (double v : y)
+            CHECK(v == 0.0);
 
         // In an isothermal nonrotating column the (m=0,n=1) tendencies
         // isolate the dense hydrostatic and adiabatic products.
@@ -80,7 +82,8 @@ void test_sigma_layer_linearity(bool descending, double ds) {
             x[(2 * K + k) * modes + 1] = temp[k];
         }
         CHECK(openlbm_apply_operator(h, x.data(), y.data()) == 0);
-        for (double v : y) CHECK(std::isfinite(v));
+        for (double v : y)
+            CHECK(std::isfinite(v));
         for (int k = 0; k < K; ++k) {
             double phi = 0.0, wd = 0.0;
             for (int l = 0; l < K; ++l) {
@@ -113,7 +116,8 @@ void test_sigma_layer_linearity(bool descending, double ds) {
             for (double amplitude : {1e-200, 1e-100, 1e-20, 1e-12, 1e-6, 1.0}) {
                 x[(K + top) * modes + 1] = amplitude;
                 CHECK(openlbm_apply_operator(h, x.data(), y.data()) == 0);
-                for (double v : y) CHECK(std::isfinite(v));
+                for (double v : y)
+                    CHECK(std::isfinite(v));
                 const double actual_top = y[(2 * K + top) * modes + 1] / amplitude;
                 const double actual_mid = y[(2 * K + 1) * modes + 1] / amplitude;
                 CHECK(std::abs(actual_top - top_T) < 1e-12 * std::abs(top_T));
@@ -124,7 +128,7 @@ void test_sigma_layer_linearity(bool descending, double ds) {
     openlbm_destroy(h);
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     // At ds=1e-150 and D=1e-200 both inputs are normal but ds * D rounds
@@ -208,11 +212,8 @@ int main() {
         std::vector<double> v_init(n3d_t1, -1.5);
         std::vector<double> T_init(n3d_t1, 275.0);
         std::vector<double> ps_init(n2d_t1, 98000.0);
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_init.data(), 0
-            ) == 0
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_init.data(), v_init.data(), T_init.data(),
+                                              ps_init.data(), 0) == 0);
 
         std::vector<double> x_spec(ss_t1);
         for (std::size_t i = 0; i < ss_t1; ++i) {
@@ -228,11 +229,8 @@ int main() {
         for (std::size_t i = 0; i < 2u * 4u; ++i) {
             ps_bad[i] = 1e308;
         }
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_bad.data(), v_bad.data(), T_bad.data(), ps_bad.data(), 1
-            ) == -1
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_bad.data(), v_bad.data(), T_bad.data(),
+                                              ps_bad.data(), 1) == -1);
         const char* err = openlbm_last_error(h_t1);
         CHECK(err != nullptr && err[0] != '\0');
 
@@ -240,11 +238,8 @@ int main() {
         std::vector<double> v_after(n3d_t1, 0.0);
         std::vector<double> T_after(n3d_t1, 0.0);
         std::vector<double> ps_after(n2d_t1, 0.0);
-        CHECK(
-            openlbm_get_basic_state_grid(
-                h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
-            ) == 0
-        );
+        CHECK(openlbm_get_basic_state_grid(h_t1, u_after.data(), v_after.data(), T_after.data(),
+                                           ps_after.data()) == 0);
         CHECK(u_after == u_init);
         CHECK(v_after == v_init);
         CHECK(T_after == T_init);
@@ -256,13 +251,11 @@ int main() {
 
         // 5. Sub-1 Pa constant ps must be preserved exactly under spectral projection
         std::vector<double> ps_sub1(n2d_t1, 0.25);
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_sub1.data(), 1
-            ) == 0
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_init.data(), v_init.data(), T_init.data(),
+                                              ps_sub1.data(), 1) == 0);
         std::vector<double> ps_sub1_out(n2d_t1, 0.0);
-        CHECK(openlbm_get_basic_state_grid(h_t1, nullptr, nullptr, nullptr, ps_sub1_out.data()) == 0);
+        CHECK(openlbm_get_basic_state_grid(h_t1, nullptr, nullptr, nullptr, ps_sub1_out.data()) ==
+              0);
         double max_sub1_diff = 0.0;
         for (std::size_t i = 0; i < n2d_t1; ++i) {
             max_sub1_diff = std::max(max_sub1_diff, std::abs(ps_sub1_out[i] - 0.25));
@@ -270,28 +263,16 @@ int main() {
         CHECK(max_sub1_diff < 1e-12);
 
         // 6. Large finite u / T overflowing FFT sums during projection must fail without mutation
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_init.data(), 0
-            ) == 0
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_init.data(), v_init.data(), T_init.data(),
+                                              ps_init.data(), 0) == 0);
         std::vector<double> u_huge(n3d_t1, 1e308);
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_huge.data(), v_init.data(), T_init.data(), ps_init.data(), 1
-            ) == -1
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_huge.data(), v_init.data(), T_init.data(),
+                                              ps_init.data(), 1) == -1);
         std::vector<double> T_huge(n3d_t1, 1e308);
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_init.data(), v_init.data(), T_huge.data(), ps_init.data(), 1
-            ) == -1
-        );
-        CHECK(
-            openlbm_get_basic_state_grid(
-                h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
-            ) == 0
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_init.data(), v_init.data(), T_huge.data(),
+                                              ps_init.data(), 1) == -1);
+        CHECK(openlbm_get_basic_state_grid(h_t1, u_after.data(), v_after.data(), T_after.data(),
+                                           ps_after.data()) == 0);
         CHECK(u_after == u_init);
         CHECK(v_after == v_init);
         CHECK(T_after == T_init);
@@ -303,25 +284,16 @@ int main() {
         //    underflows to 0 must fail without mutating prior basic-state arrays or operator.
         const double tiny_subnormal = std::numeric_limits<double>::denorm_min();
         std::vector<double> ps_tiny(n2d_t1, tiny_subnormal);
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_tiny.data(), 0
-            ) == -1
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_init.data(), v_init.data(), T_init.data(),
+                                              ps_tiny.data(), 0) == -1);
         std::vector<double> ps_tiny_nonuniform(n2d_t1, tiny_subnormal);
         for (std::size_t i = 0; i < n2d_t1; i += 2) {
             ps_tiny_nonuniform[i] = 2.0 * tiny_subnormal;
         }
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_tiny_nonuniform.data(), 0
-            ) == -1
-        );
-        CHECK(
-            openlbm_get_basic_state_grid(
-                h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
-            ) == 0
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_init.data(), v_init.data(), T_init.data(),
+                                              ps_tiny_nonuniform.data(), 0) == -1);
+        CHECK(openlbm_get_basic_state_grid(h_t1, u_after.data(), v_after.data(), T_after.data(),
+                                           ps_after.data()) == 0);
         CHECK(u_after == u_init);
         CHECK(v_after == v_init);
         CHECK(T_after == T_init);
@@ -330,13 +302,11 @@ int main() {
         CHECK(y_after == y_before);
 
         // 8. Resting-state path assigns the exact finite positive uniform ps0 directly
-        //    (without weighted-grid mean underflow), and all resting getters/operators remain finite.
+        //    (without weighted-grid mean underflow), and all resting getters/operators remain
+        //    finite.
         CHECK(openlbm_set_basic_state_rest(h_t1, nullptr, tiny_subnormal) == 0);
-        CHECK(
-            openlbm_get_basic_state_grid(
-                h_t1, u_after.data(), v_after.data(), T_after.data(), ps_after.data()
-            ) == 0
-        );
+        CHECK(openlbm_get_basic_state_grid(h_t1, u_after.data(), v_after.data(), T_after.data(),
+                                           ps_after.data()) == 0);
         bool rest_fields_ok = true;
         for (std::size_t i = 0; i < n3d_t1; ++i) {
             if (u_after[i] != 0.0 || v_after[i] != 0.0 || !std::isfinite(T_after[i])) {
@@ -364,11 +334,8 @@ int main() {
         CHECK(y_rest_finite);
 
         std::vector<double> ps_pert(n2d_t1, 0.0);
-        CHECK(
-            openlbm_state_spec_to_grid(
-                h_t1, x_spec.data(), nullptr, nullptr, nullptr, nullptr, nullptr, ps_pert.data()
-            ) == 0
-        );
+        CHECK(openlbm_state_spec_to_grid(h_t1, x_spec.data(), nullptr, nullptr, nullptr, nullptr,
+                                         nullptr, ps_pert.data()) == 0);
         bool ps_pert_finite = true;
         for (double val : ps_pert) {
             if (!std::isfinite(val)) {
@@ -379,16 +346,13 @@ int main() {
         CHECK(ps_pert_finite);
 
         // 9. Pa inverse conversion (openlbm_state_grid_to_spec with ps_is_pa=1) on resting path:
-        //    representable perturbation (ps' == ps0) succeeds with finite spectral output & round-trip;
-        //    unrepresentable ratio overflow (1 Pa / denorm_min) and transform overflow are rejected
-        //    without mutating caller output buffer.
+        //    representable perturbation (ps' == ps0) succeeds with finite spectral output &
+        //    round-trip; unrepresentable ratio overflow (1 Pa / denorm_min) and transform overflow
+        //    are rejected without mutating caller output buffer.
         std::vector<double> ps_rep_rest(n2d_t1, tiny_subnormal);
         std::vector<double> spec_rep_rest(ss_t1, 0.0);
-        CHECK(
-            openlbm_state_grid_to_spec(
-                h_t1, nullptr, nullptr, nullptr, ps_rep_rest.data(), 1, spec_rep_rest.data()
-            ) == 0
-        );
+        CHECK(openlbm_state_grid_to_spec(h_t1, nullptr, nullptr, nullptr, ps_rep_rest.data(), 1,
+                                         spec_rep_rest.data()) == 0);
         bool spec_rep_rest_finite = true;
         for (double val : spec_rep_rest) {
             if (!std::isfinite(val)) {
@@ -398,21 +362,15 @@ int main() {
         }
         CHECK(spec_rep_rest_finite);
         std::vector<double> ps_rt_rest(n2d_t1, 0.0);
-        CHECK(
-            openlbm_state_spec_to_grid(
-                h_t1, spec_rep_rest.data(), nullptr, nullptr, nullptr, nullptr, nullptr, ps_rt_rest.data()
-            ) == 0
-        );
+        CHECK(openlbm_state_spec_to_grid(h_t1, spec_rep_rest.data(), nullptr, nullptr, nullptr,
+                                         nullptr, nullptr, ps_rt_rest.data()) == 0);
         CHECK(ps_rt_rest == ps_rep_rest);
 
         std::vector<double> ps_unrep_ratio(n2d_t1, 1.0);
         std::vector<double> spec_sentinel(ss_t1, 42.0);
         std::vector<double> spec_out = spec_sentinel;
-        CHECK(
-            openlbm_state_grid_to_spec(
-                h_t1, nullptr, nullptr, nullptr, ps_unrep_ratio.data(), 1, spec_out.data()
-            ) == -1
-        );
+        CHECK(openlbm_state_grid_to_spec(h_t1, nullptr, nullptr, nullptr, ps_unrep_ratio.data(), 1,
+                                         spec_out.data()) == -1);
         err = openlbm_last_error(h_t1);
         CHECK(err != nullptr && err[0] != '\0');
         CHECK(spec_out == spec_sentinel);
@@ -420,13 +378,11 @@ int main() {
         // Resting path with finite ratio (~1e308) that overflows g2s_2d summation
         const double tiny_normal_ps = 1e-310;
         CHECK(openlbm_set_basic_state_rest(h_t1, nullptr, tiny_normal_ps) == 0);
-        std::vector<double> ps_unrep_transform(n2d_t1, 1e-2);  // ratio = 1e308 (finite), FFT/Legendre sum overflows
+        std::vector<double> ps_unrep_transform(
+            n2d_t1, 1e-2); // ratio = 1e308 (finite), FFT/Legendre sum overflows
         spec_out = spec_sentinel;
-        CHECK(
-            openlbm_state_grid_to_spec(
-                h_t1, nullptr, nullptr, nullptr, ps_unrep_transform.data(), 1, spec_out.data()
-            ) == -1
-        );
+        CHECK(openlbm_state_grid_to_spec(h_t1, nullptr, nullptr, nullptr, ps_unrep_transform.data(),
+                                         1, spec_out.data()) == -1);
         err = openlbm_last_error(h_t1);
         CHECK(err != nullptr && err[0] != '\0');
         CHECK(spec_out == spec_sentinel);
@@ -436,17 +392,11 @@ int main() {
         //     unrepresentable ratio overflow (1 Pa) and transform overflow (1e-2 Pa) are rejected
         //     without mutating caller output buffer.
         std::vector<double> ps_3d_tiny(n2d_t1, tiny_normal_ps);
-        CHECK(
-            openlbm_set_basic_state_grid_ex(
-                h_t1, u_init.data(), v_init.data(), T_init.data(), ps_3d_tiny.data(), 0
-            ) == 0
-        );
+        CHECK(openlbm_set_basic_state_grid_ex(h_t1, u_init.data(), v_init.data(), T_init.data(),
+                                              ps_3d_tiny.data(), 0) == 0);
         std::vector<double> spec_rep_3d(ss_t1, 0.0);
-        CHECK(
-            openlbm_state_grid_to_spec(
-                h_t1, nullptr, nullptr, nullptr, ps_3d_tiny.data(), 1, spec_rep_3d.data()
-            ) == 0
-        );
+        CHECK(openlbm_state_grid_to_spec(h_t1, nullptr, nullptr, nullptr, ps_3d_tiny.data(), 1,
+                                         spec_rep_3d.data()) == 0);
         bool spec_rep_3d_finite = true;
         for (double val : spec_rep_3d) {
             if (!std::isfinite(val)) {
@@ -456,15 +406,13 @@ int main() {
         }
         CHECK(spec_rep_3d_finite);
         std::vector<double> ps_rt_3d(n2d_t1, 0.0);
-        CHECK(
-            openlbm_state_spec_to_grid(
-                h_t1, spec_rep_3d.data(), nullptr, nullptr, nullptr, nullptr, nullptr, ps_rt_3d.data()
-            ) == 0
-        );
+        CHECK(openlbm_state_spec_to_grid(h_t1, spec_rep_3d.data(), nullptr, nullptr, nullptr,
+                                         nullptr, nullptr, ps_rt_3d.data()) == 0);
         bool ps_rt_3d_ok = true;
         for (std::size_t i = 0; i < n2d_t1; ++i) {
             if (!std::isfinite(ps_rt_3d[i]) ||
-                std::abs(ps_rt_3d[i] - tiny_normal_ps) > 4.0 * std::abs(std::nextafter(tiny_normal_ps, 1.0) - tiny_normal_ps)) {
+                std::abs(ps_rt_3d[i] - tiny_normal_ps) >
+                    4.0 * std::abs(std::nextafter(tiny_normal_ps, 1.0) - tiny_normal_ps)) {
                 ps_rt_3d_ok = false;
                 break;
             }
@@ -472,21 +420,15 @@ int main() {
         CHECK(ps_rt_3d_ok);
 
         spec_out = spec_sentinel;
-        CHECK(
-            openlbm_state_grid_to_spec(
-                h_t1, nullptr, nullptr, nullptr, ps_unrep_ratio.data(), 1, spec_out.data()
-            ) == -1
-        );
+        CHECK(openlbm_state_grid_to_spec(h_t1, nullptr, nullptr, nullptr, ps_unrep_ratio.data(), 1,
+                                         spec_out.data()) == -1);
         err = openlbm_last_error(h_t1);
         CHECK(err != nullptr && err[0] != '\0');
         CHECK(spec_out == spec_sentinel);
 
         spec_out = spec_sentinel;
-        CHECK(
-            openlbm_state_grid_to_spec(
-                h_t1, nullptr, nullptr, nullptr, ps_unrep_transform.data(), 1, spec_out.data()
-            ) == -1
-        );
+        CHECK(openlbm_state_grid_to_spec(h_t1, nullptr, nullptr, nullptr, ps_unrep_transform.data(),
+                                         1, spec_out.data()) == -1);
         err = openlbm_last_error(h_t1);
         CHECK(err != nullptr && err[0] != '\0');
         CHECK(spec_out == spec_sentinel);

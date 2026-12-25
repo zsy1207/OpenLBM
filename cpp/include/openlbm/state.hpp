@@ -28,20 +28,21 @@ struct Config {
     double cp = 1004.64;
     double p_ref = 100000.0;
 
-    int hdiff_order = 2;             // p in unshifted scalar -nu_T*(n(n+1)/a^2)^p and momentum hdiff
+    int hdiff_order = 2; // p in unshifted scalar -nu_T*(n(n+1)/a^2)^p and momentum hdiff
     double hdiff_efold_sec = 86400.0;
-    int hdiff_momentum_mode = 0;     // 0 = shifted solid-body-preserving (default), 1 = legacy v0.1 unshifted
-    std::vector<double> rayleigh_vor;  // [s^-1], length nlev
-    std::vector<double> rayleigh_div;  // [s^-1], length nlev
-    std::vector<double> newtonian_T;   // [s^-1], length nlev
-    double pi_damping = 0.0;           // [s^-1] extra damping on pi (n >= 1)
+    int hdiff_momentum_mode =
+        0; // 0 = shifted solid-body-preserving (default), 1 = legacy v0.1 unshifted
+    std::vector<double> rayleigh_vor; // [s^-1], length nlev
+    std::vector<double> rayleigh_div; // [s^-1], length nlev
+    std::vector<double> newtonian_T;  // [s^-1], length nlev
+    double pi_damping = 0.0;          // [s^-1] extra damping on pi (n >= 1)
     int num_threads = 0;
     // Budget for the persistent single-precision tables of the zonal-mean preconditioner of
     // non-resting basic states (level operators, dense Schur blocks and block-tridiagonal
     // tail); does not bound baseline Thomas btd_* tables, gw_mat_/imex_*, persistent/transient
     // workspaces or peak scratch, rebuild candidates, grid/basic-state buffers, or the GMRES
     // basis.
-    static constexpr std::size_t kDefaultPrecondMaxBytes = 1ULL << 30;  // 1 GiB, all of T85L20
+    static constexpr std::size_t kDefaultPrecondMaxBytes = 1ULL << 30; // 1 GiB, all of T85L20
     std::size_t precond_max_bytes = kDefaultPrecondMaxBytes;
 
     OPENLBM_API void populate_default_damping();
@@ -59,13 +60,11 @@ struct Config {
  * stratospheric sponge). This is an experimental profile and does not claim
  * equivalence with Watanabe & Kimoto (2000, QJRMS Appendix B).
  */
-OPENLBM_API void fill_experimental_weak_ft_damping_profiles(
-    const std::vector<double>& sigma,
-    std::vector<double>& rayleigh_vor,
-    std::vector<double>& rayleigh_div,
-    std::vector<double>& newtonian_T,
-    double& hdiff_efold_sec
-);
+OPENLBM_API void fill_experimental_weak_ft_damping_profiles(const std::vector<double>& sigma,
+                                                            std::vector<double>& rayleigh_vor,
+                                                            std::vector<double>& rayleigh_div,
+                                                            std::vector<double>& newtonian_T,
+                                                            double& hdiff_efold_sec);
 
 /**
  * Contiguous spectral state vector for dry LBM perturbations:
@@ -82,17 +81,37 @@ struct State {
 
     void zero() noexcept { std::fill(data.begin(), data.end(), 0.0); }
 
-    double* vor(int k) noexcept { return data.data() + static_cast<std::size_t>(k) * static_cast<std::size_t>(nmodes); }
-    const double* vor(int k) const noexcept { return data.data() + static_cast<std::size_t>(k) * static_cast<std::size_t>(nmodes); }
+    double* vor(int k) noexcept {
+        return data.data() + static_cast<std::size_t>(k) * static_cast<std::size_t>(nmodes);
+    }
+    const double* vor(int k) const noexcept {
+        return data.data() + static_cast<std::size_t>(k) * static_cast<std::size_t>(nmodes);
+    }
 
-    double* div(int k) noexcept { return data.data() + (static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nmodes); }
-    const double* div(int k) const noexcept { return data.data() + (static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nmodes); }
+    double* div(int k) noexcept {
+        return data.data() + (static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) *
+                                 static_cast<std::size_t>(nmodes);
+    }
+    const double* div(int k) const noexcept {
+        return data.data() + (static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) *
+                                 static_cast<std::size_t>(nmodes);
+    }
 
-    double* temp(int k) noexcept { return data.data() + (2 * static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nmodes); }
-    const double* temp(int k) const noexcept { return data.data() + (2 * static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) * static_cast<std::size_t>(nmodes); }
+    double* temp(int k) noexcept {
+        return data.data() + (2 * static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) *
+                                 static_cast<std::size_t>(nmodes);
+    }
+    const double* temp(int k) const noexcept {
+        return data.data() + (2 * static_cast<std::size_t>(nlev) + static_cast<std::size_t>(k)) *
+                                 static_cast<std::size_t>(nmodes);
+    }
 
-    double* pi() noexcept { return data.data() + 3 * static_cast<std::size_t>(nlev) * static_cast<std::size_t>(nmodes); }
-    const double* pi() const noexcept { return data.data() + 3 * static_cast<std::size_t>(nlev) * static_cast<std::size_t>(nmodes); }
+    double* pi() noexcept {
+        return data.data() + 3 * static_cast<std::size_t>(nlev) * static_cast<std::size_t>(nmodes);
+    }
+    const double* pi() const noexcept {
+        return data.data() + 3 * static_cast<std::size_t>(nlev) * static_cast<std::size_t>(nmodes);
+    }
 
     std::size_t size() const noexcept { return data.size(); }
     std::size_t memory_bytes() const noexcept { return data.capacity() * sizeof(double); }
@@ -110,7 +129,7 @@ using Forcing = State;
  * upgrading libopenlbm (or link against the opaque C ABI in c_api.hpp).
  */
 struct BasicState {
-    bool is_rest = true;  // Fast-path flag: u=0, v=0, T=T0(sigma), ps=const
+    bool is_rest = true; // Fast-path flag: u=0, v=0, T=T0(sigma), ps=const
 
     // Reference horizontally uniform profiles (global area-weighted mean of basic state)
     std::vector<double> T0;        // [nlev] reference temperature T0(sigma) [K]
@@ -118,30 +137,30 @@ struct BasicState {
     double ps0 = 100000.0;         // Global-mean surface pressure [Pa]
 
     // Grid-space basic state fields (SoA, C-contiguous)
-    std::vector<double> u;         // [nlev * nlat * nlon] zonal wind [m s^-1]
-    std::vector<double> v;         // [nlev * nlat * nlon] meridional wind [m s^-1]
-    std::vector<double> vor;       // [nlev * nlat * nlon] relative vorticity [s^-1]
-    std::vector<double> abs_vor;   // [nlev * nlat * nlon] absolute vorticity f + vor_bar [s^-1]
-    std::vector<double> div;       // [nlev * nlat * nlon] divergence [s^-1]
-    std::vector<double> T;         // [nlev * nlat * nlon] temperature [K]
-    std::vector<double> T_anom;    // [nlev * nlat * nlon] T_bar - T0(sigma) [K]
-    std::vector<double> ps;        // [nlat * nlon] surface pressure [Pa]
-    std::vector<double> pi;        // [nlat * nlon] ln(ps / p_ref)
+    std::vector<double> u;       // [nlev * nlat * nlon] zonal wind [m s^-1]
+    std::vector<double> v;       // [nlev * nlat * nlon] meridional wind [m s^-1]
+    std::vector<double> vor;     // [nlev * nlat * nlon] relative vorticity [s^-1]
+    std::vector<double> abs_vor; // [nlev * nlat * nlon] absolute vorticity f + vor_bar [s^-1]
+    std::vector<double> div;     // [nlev * nlat * nlon] divergence [s^-1]
+    std::vector<double> T;       // [nlev * nlat * nlon] temperature [K]
+    std::vector<double> T_anom;  // [nlev * nlat * nlon] T_bar - T0(sigma) [K]
+    std::vector<double> ps;      // [nlat * nlon] surface pressure [Pa]
+    std::vector<double> pi;      // [nlat * nlon] ln(ps / p_ref)
 
     // Horizontal gradients of pi_bar = ln(ps_bar / p_ref) on the sphere:
     //   dpi_dx = (1 / (a cos phi)) d(pi_bar)/d(lambda)
     //   dpi_dy = (1 / a) d(pi_bar)/d(phi)
-    std::vector<double> dpi_dx;    // [nlat * nlon] [m^-1]
-    std::vector<double> dpi_dy;    // [nlat * nlon] [m^-1]
+    std::vector<double> dpi_dx; // [nlat * nlon] [m^-1]
+    std::vector<double> dpi_dy; // [nlat * nlon] [m^-1]
 
     // Precomputed basic-state advective diagnostics:
     //   v_dot_grad_pi[k, j, i] = u_bar * dpi_dx + v_bar * dpi_dy
-    //   sigdot_half_tb[(nlev+1), j, i]: basic-state vertical sigma velocity on canonical half-levels
-    //   omega_over_p[k, j, i]: basic-state (omega / p)_bar [s^-1]
-    //   d_u_dsig, d_v_dsig, d_T_dsig on canonical half-levels (jumps between adjacent levels)
-    std::vector<double> v_dot_grad_pi;    // [nlev * nlat * nlon]
-    std::vector<double> sigdot_half_tb;   // [(nlev + 1) * nlat * nlon]
-    std::vector<double> omega_over_p;     // [nlev * nlat * nlon]
+    //   sigdot_half_tb[(nlev+1), j, i]: basic-state vertical sigma velocity on canonical
+    //   half-levels omega_over_p[k, j, i]: basic-state (omega / p)_bar [s^-1] d_u_dsig, d_v_dsig,
+    //   d_T_dsig on canonical half-levels (jumps between adjacent levels)
+    std::vector<double> v_dot_grad_pi;  // [nlev * nlat * nlon]
+    std::vector<double> sigdot_half_tb; // [(nlev + 1) * nlat * nlon]
+    std::vector<double> omega_over_p;   // [nlev * nlat * nlon]
 
     // Internal C API states store sigdot/h at interior
     // interfaces. User-provided C++ states default to physical sigdot.
@@ -153,6 +172,6 @@ struct BasicState {
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 };
 
-}  // namespace openlbm
+} // namespace openlbm
 
-#endif  // OPENLBM_STATE_HPP
+#endif // OPENLBM_STATE_HPP

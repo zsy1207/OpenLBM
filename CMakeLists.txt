@@ -113,6 +113,7 @@ function(_openlbm_configure_library target_name)
         target_compile_options(${target_name} PRIVATE
             -Wall
             -Wextra
+            -Wshadow
             -ffp-contract=fast
             -fno-math-errno
             -fno-trapping-math

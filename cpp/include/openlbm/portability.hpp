@@ -10,13 +10,13 @@
  * downstream projects that do not inherit OpenLBM's PRIVATE CMake definitions.
  */
 #ifndef OPENLBM_RESTRICT
-#  if defined(_MSC_VER)
-#    define OPENLBM_RESTRICT __restrict
-#  elif defined(__GNUC__) || defined(__clang__)
-#    define OPENLBM_RESTRICT __restrict__
-#  else
-#    define OPENLBM_RESTRICT
-#  endif
+#if defined(_MSC_VER)
+#define OPENLBM_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define OPENLBM_RESTRICT __restrict__
+#else
+#define OPENLBM_RESTRICT
+#endif
 #endif
 
-#endif  // OPENLBM_PORTABILITY_HPP
+#endif // OPENLBM_PORTABILITY_HPP

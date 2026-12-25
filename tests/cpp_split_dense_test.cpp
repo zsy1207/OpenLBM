@@ -21,8 +21,7 @@ void check(bool ok, const char* what, int n, double value) {
     ++g_failures;
 }
 
-template <typename R>
-void test_size(int n) {
+template <typename R> void test_size(int n) {
     using C = std::complex<double>;
     const std::size_t ld = static_cast<std::size_t>(split_ld(n));
     const std::size_t N = static_cast<std::size_t>(n);
@@ -53,11 +52,13 @@ void test_size(int n) {
         b[ld + i] = static_cast<R>(normal(gen));
     }
     x = b;
-    split_lu_solve(n, lu.data(), ld, perm.data(), x.data(), x.data() + ld, work.data(), work.data() + ld);
+    split_lu_solve(n, lu.data(), ld, perm.data(), x.data(), x.data() + ld, work.data(),
+                   work.data() + ld);
     double err = 0.0, ref = 0.0;
     for (std::size_t i = 0; i < N; ++i) {
         C s(-static_cast<double>(b[i]), -static_cast<double>(b[ld + i]));
-        for (std::size_t j = 0; j < N; ++j) s += dense[j * N + i] * C(x[j], x[ld + j]);
+        for (std::size_t j = 0; j < N; ++j)
+            s += dense[j * N + i] * C(x[j], x[ld + j]);
         err += std::norm(s);
         ref += std::norm(C(b[i], b[ld + i]));
     }
@@ -65,9 +66,11 @@ void test_size(int n) {
 
     // GEMV agrees with the reference product
     std::vector<R> y(2 * ld, R(0));
-    split_gemv(static_cast<int>(ld), n, a.data(), ld, x.data(), x.data() + ld, y.data(), y.data() + ld);
+    split_gemv(static_cast<int>(ld), n, a.data(), ld, x.data(), x.data() + ld, y.data(),
+               y.data() + ld);
     double gemv_err = 0.0;
-    for (std::size_t i = 0; i < N; ++i) gemv_err += std::norm(C(y[i] - b[i], y[ld + i] - b[ld + i]));
+    for (std::size_t i = 0; i < N; ++i)
+        gemv_err += std::norm(C(y[i] - b[i], y[ld + i] - b[ld + i]));
     check(std::sqrt(gemv_err / ref) < tol, "gemv", n, std::sqrt(gemv_err / ref));
 
     // A * A^{-1} = I through GEMM, and padding rows stay zero
@@ -94,13 +97,15 @@ void test_singular() {
     const int n = 40;
     const std::size_t ld = static_cast<std::size_t>(split_ld(n));
     std::vector<float> a(split_size(n, n), 0.0f);
-    for (std::size_t j = 0; j < 40; ++j) a[2 * j * ld + j] = (j == 17) ? 0.0f : 1.0f;
+    for (std::size_t j = 0; j < 40; ++j)
+        a[2 * j * ld + j] = (j == 17) ? 0.0f : 1.0f;
     std::vector<int> perm(40);
     check(!split_lu_factor(n, a.data(), ld, perm.data()), "singular matrix is reported", n, 0.0);
-    for (float v : a) check(std::isfinite(v), "finite factors", n, v);
+    for (float v : a)
+        check(std::isfinite(v), "finite factors", n, v);
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     for (int n : {1, 2, 3, 4, 5, 7, 8, 9, 31, 32, 33, 63, 64, 65, 97, 150}) {

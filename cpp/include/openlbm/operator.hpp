@@ -154,7 +154,8 @@ private:
 
     // Scalar hyper-diffusion damping rate nu * (n(n+1)/a^2)^p for n = 0..T [s^-1]
     std::vector<double> hdiff_rate_;
-    // Momentum (vor/div) hyper-diffusion rate with n=1 solid-body rotation eigenvalue subtracted [s^-1]
+    // Momentum (vor/div) hyper-diffusion rate with n=1 solid-body rotation eigenvalue subtracted
+    // [s^-1]
     std::vector<double> hdiff_rate_mom_;
 
     // Linearized static-stability + adiabatic conversion matrix C_gw [nlev x nlev]
@@ -181,11 +182,11 @@ private:
     // concurrent host calls can safely share the same alpha or hold distinct alphas.
     struct ImexLuCache {
         double alpha = -1.0;
-        std::vector<double> lu;           // [T * K * K], indexed by (n - 1)
-        std::vector<int> piv;             // [T * K], indexed by (n - 1)
-        std::vector<int> fallback_idx;    // [T], -1 for Schur path, else index into full_*
-        std::vector<double> full_lu;      // [n_fallback * (2K+1) * (2K+1)]
-        std::vector<int> full_piv;        // [n_fallback * (2K+1)]
+        std::vector<double> lu;        // [T * K * K], indexed by (n - 1)
+        std::vector<int> piv;          // [T * K], indexed by (n - 1)
+        std::vector<int> fallback_idx; // [T], -1 for Schur path, else index into full_*
+        std::vector<double> full_lu;   // [n_fallback * (2K+1) * (2K+1)]
+        std::vector<int> full_piv;     // [n_fallback * (2K+1)]
     };
     mutable std::mutex imex_lu_mutex_;
     mutable std::shared_ptr<const ImexLuCache> imex_lu_cache_;
@@ -198,7 +199,7 @@ private:
     //   btd_piv_[bidx * blk_dim]:          pivot indices
     //   btd_sub_[bidx * K]:                diagonal sub-block A_j(k,k) coupling D_{n-2} -> D_n
     //   btd_sup_[bidx * K]:                diagonal super-block C_j(k,k) coupling D_{n+2} -> D_n
-    int blk_dim_ = 0;  // nlev + 1
+    int blk_dim_ = 0; // nlev + 1
     std::vector<int> btd_idx_;
     std::vector<cdouble> btd_lu_;
     std::vector<int> btd_piv_;
@@ -240,9 +241,7 @@ private:
 
         double* data() noexcept { return storage.data() + offset; }
         const double* data() const noexcept { return storage.data() + offset; }
-        std::size_t capacity_bytes() const noexcept {
-            return storage.capacity() * sizeof(double);
-        }
+        std::size_t capacity_bytes() const noexcept { return storage.capacity() * sizeof(double); }
     };
     // Immutable padded 3D basic-state cache populated transactionally on set_basic_state()
     // for non-resting states. Never mutated by const methods.
@@ -266,10 +265,9 @@ private:
         }
 
         std::size_t memory_bytes() const noexcept {
-            return bs_u.capacity_bytes() + bs_v.capacity_bytes()
-                 + bs_abs_vor.capacity_bytes() + bs_div.capacity_bytes()
-                 + bs_T.capacity_bytes()
-                 + bs_omega_over_p.capacity_bytes() + bs_sigdot_half_tb.capacity_bytes();
+            return bs_u.capacity_bytes() + bs_v.capacity_bytes() + bs_abs_vor.capacity_bytes() +
+                   bs_div.capacity_bytes() + bs_T.capacity_bytes() +
+                   bs_omega_over_p.capacity_bytes() + bs_sigdot_half_tb.capacity_bytes();
         }
     };
     PaddedBasicStateCache bs_cache_;
@@ -292,24 +290,16 @@ private:
         std::vector<double> tile_sigdot_p_tb;
         std::vector<double> tile_omega_p;
 
-        void allocate(
-            std::size_t n2d,
-            std::size_t K,
-            std::size_t stride,
-            std::size_t k_nm,
-            std::size_t req_tile_threads
-        );
+        void allocate(std::size_t n2d, std::size_t K, std::size_t stride, std::size_t k_nm,
+                      std::size_t req_tile_threads);
         void ensure_tile_threads(std::size_t K, std::size_t req_threads);
         std::size_t memory_bytes() const noexcept;
     };
 
     class ScratchLease {
     public:
-        ScratchLease(
-            const LinearOperator& op,
-            std::unique_ptr<ApplyScratch> scratch,
-            std::size_t bytes
-        ) noexcept
+        ScratchLease(const LinearOperator& op, std::unique_ptr<ApplyScratch> scratch,
+                     std::size_t bytes) noexcept
             : op_(op), scratch_(std::move(scratch)), bytes_(bytes) {}
 
         ScratchLease(ScratchLease&& other) noexcept
@@ -351,7 +341,7 @@ private:
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> rhs;
         std::vector<int> n_list;
-        std::vector<float> zonal;  // ZonalPreconditioner::scratch_size() floats, non-resting states
+        std::vector<float> zonal; // ZonalPreconditioner::scratch_size() floats, non-resting states
     };
     struct PrecondWorkspace {
         std::vector<PrecondThreadWorkspace> threads;
@@ -366,12 +356,12 @@ private:
     // concurrent host callers never share scratch slots or race on resizing.
     static constexpr int kImexBatchTile = 64;
     struct ImexWorkspace {
-        std::vector<double> buf_d;    // [nthreads * K * kImexBatchTile]
-        std::vector<double> buf_t;    // [nthreads * K * kImexBatchTile]
-        std::vector<double> buf_aux;  // [nthreads * K * kImexBatchTile]
-        std::vector<double> buf_pi;   // [nthreads * kImexBatchTile]
-        std::vector<double> inv_a_t;  // [nthreads * inv_a_t_stride]
-        std::vector<int> mode_idx;    // [nthreads * kImexBatchTile]
+        std::vector<double> buf_d;   // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_t;   // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_aux; // [nthreads * K * kImexBatchTile]
+        std::vector<double> buf_pi;  // [nthreads * kImexBatchTile]
+        std::vector<double> inv_a_t; // [nthreads * inv_a_t_stride]
+        std::vector<int> mode_idx;   // [nthreads * kImexBatchTile]
         std::size_t inv_a_t_stride = 0;
         int nthreads = 0;
     };
@@ -381,9 +371,7 @@ private:
 
         ImexWorkspaceLease(const LinearOperator& owner, int nthreads)
             : op(owner), ws(owner.acquire_imex_workspace(nthreads)) {}
-        ~ImexWorkspaceLease() noexcept {
-            op.release_imex_workspace(std::move(ws));
-        }
+        ~ImexWorkspaceLease() noexcept { op.release_imex_workspace(std::move(ws)); }
         ImexWorkspaceLease(const ImexWorkspaceLease&) = delete;
         ImexWorkspaceLease& operator=(const ImexWorkspaceLease&) = delete;
     };
@@ -397,7 +385,8 @@ private:
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
     void pack_basic_state();
     ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
-    void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch, std::size_t bytes) const noexcept;
+    void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
+                               std::size_t bytes) const noexcept;
     void build_gw_matrices();
     void build_coriolis_preconditioner();
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
@@ -407,6 +396,6 @@ private:
     void swap_state(LinearOperator& other);
 };
 
-}  // namespace openlbm
+} // namespace openlbm
 
-#endif  // OPENLBM_OPERATOR_HPP
+#endif // OPENLBM_OPERATOR_HPP

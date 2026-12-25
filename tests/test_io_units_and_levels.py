@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
 from openlbm.cli import main as cli_main
 from openlbm.io import _parse_unit, convert_fields_to_si
@@ -128,11 +127,35 @@ def test_parse_unit(raw: str, expected: tuple[str, float, float]) -> None:
 
 
 @pytest.mark.parametrize(
-    "raw", ["kg kg-1", "W m-2", "m2 s-2", "K m-1", "K/", "K K", "0 Pa", "degF", "1 degC", "0.1 degC", "degC^1", "K (6h)-1", "s-99"]
+    "raw",
+    [
+        "kg kg-1",
+        "W m-2",
+        "m2 s-2",
+        "K m-1",
+        "K/",
+        "K K",
+        "0 Pa",
+        "degF",
+        "1 degC",
+        "0.1 degC",
+        "degC^1",
+        "K (6h)-1",
+        "s-99",
+    ],
 )
 def test_parse_unit_does_not_guess(raw: str) -> None:
     parsed = _parse_unit(raw)
-    assert parsed is None or parsed[0] not in {"K", "Pa", "m s-1", "K s-1", "Pa s-1", "s-1", "s-2", "1"}
+    assert parsed is None or parsed[0] not in {
+        "K",
+        "Pa",
+        "m s-1",
+        "K s-1",
+        "Pa s-1",
+        "s-1",
+        "s-2",
+        "1",
+    }
 
 
 def test_convert_fields_to_si_keeps_what_it_does_not_know() -> None:
@@ -275,7 +298,9 @@ def test_convert_rejects_grib_that_is_not_on_sigma_levels(
 def test_convert_rejects_netcdf_that_is_not_on_sigma_levels(
     tmp_path: Path, model: DryLBM, state, capsys, suffix: str, vertical, message: str
 ) -> None:
-    src = _write_nc(tmp_path / "src.nc", model, {"T": (state["T"], {"units": "K"})}, vertical=vertical)
+    src = _write_nc(
+        tmp_path / "src.nc", model, {"T": (state["T"], {"units": "K"})}, vertical=vertical
+    )
     dst = tmp_path / f"dst{suffix}"
     assert cli_main(["convert", str(src), str(dst)]) == 1
     assert message in capsys.readouterr().err
@@ -320,8 +345,12 @@ def test_reading_3d_fields_without_sigma_warns(
     tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
 ) -> None:
     vertical = ("z", model.sigma, None)
-    path = _write_nc(tmp_path / "bs.nc", model, {"T": (state["T"], {"units": "K"})}, vertical=vertical)
-    with pytest.warns(UserWarning, match=r"No sigma coordinate found for 3D field\(s\) \['T'\]") as rec:
+    path = _write_nc(
+        tmp_path / "bs.nc", model, {"T": (state["T"], {"units": "K"})}, vertical=vertical
+    )
+    with pytest.warns(
+        UserWarning, match=r"No sigma coordinate found for 3D field\(s\) \['T'\]"
+    ) as rec:
         DryLBM.from_netcdf(path, truncation=5).close()
     assert rec[0].filename == __file__
     path = _write_nc(
@@ -369,13 +398,17 @@ def test_forcing_with_wrong_units_is_an_error(
 ) -> None:
     vor = (state["u"] * 1e-12, {"units": "s-2"})
     path = _write_nc(
-        tmp_path / "f.nc", model, {"forcing_vor": vor, "heating": (state["T"], {"units": "K day-1"})}
+        tmp_path / "f.nc",
+        model,
+        {"forcing_vor": vor, "heating": (state["T"], {"units": "K day-1"})},
     )
     with pytest.raises(ValueError, match="Unsupported units in forcing.*\n.*heating.*K day-1"):
         model.read_forcing(path)
     fixed = tmp_path / "fixed.nc"
     assert cli_main(["convert", str(path), str(fixed)]) == 0
-    np.testing.assert_allclose(model.read_forcing(fixed)["forcing_T"], state["T"] / 86400.0, rtol=1e-14)
+    np.testing.assert_allclose(
+        model.read_forcing(fixed)["forcing_T"], state["T"] / 86400.0, rtol=1e-14
+    )
 
     with pytest.raises(ValueError, match="q: incompatible CF metadata.*K day-1"):
         attrs = {"units": "K day-1", "standard_name": "tendency_of_air_temperature"}
@@ -459,7 +492,9 @@ def test_field_on_another_dimension_does_not_get_the_sigma_levels(
     with netCDF4.Dataset(str(path), "a") as ds:
         ds.createDimension("z", NLEV)
         if levels is not None:
-            ds.createVariable("z", "f8", ("z",))[:] = np.float32(model.sigma) if levels == "same" else levels
+            ds.createVariable("z", "f8", ("z",))[:] = (
+                np.float32(model.sigma) if levels == "same" else levels
+            )
         ds.createVariable("T", "f8", ("z", "lat", "lon"))[:] = state["T"]
     if levels == "same":
         with pytest.warns(UserWarning, match="Ignoring unrecognized"):
@@ -468,7 +503,10 @@ def test_field_on_another_dimension_does_not_get_the_sigma_levels(
     xr = pytest.importorskip("xarray")
     with pytest.raises(ValueError, match="not the dimension of 'sigma'"):
         DryLBM.from_netcdf(path, truncation=5)
-    with xr.open_dataset(path) as ds, pytest.raises(ValueError, match="not the dimension of 'sigma'"):
+    with (
+        xr.open_dataset(path) as ds,
+        pytest.raises(ValueError, match="not the dimension of 'sigma'"),
+    ):
         DryLBM.from_xarray(ds, truncation=5)
     if levels is None:
         assert cli_main(["convert", str(path), str(tmp_path / "out.nc")]) == 1
@@ -561,7 +599,9 @@ def _write_with_extra_levels(
             fout.write(ec.codes_get_message(h))
             extra = ec.codes_clone(h)
             ec.codes_release(h)
-        for key, value in zip(("discipline", "parameterCategory", "parameterNumber"), triplet):
+        for key, value in zip(
+            ("discipline", "parameterCategory", "parameterNumber"), triplet, strict=False
+        ):
             ec.codes_set_long(extra, key, value)
         for scale, level in levels:
             ec.codes_set_long(extra, "typeOfFirstFixedSurface", surface)
@@ -598,7 +638,9 @@ def test_convert_leaves_out_variables_on_other_levels(
     assert set(read_netcdf(dst)["fields"]) == set(fields)
     with DryLBM.from_netcdf(dst, truncation=5) as loaded:
         for name, expected in fields.items():
-            np.testing.assert_allclose(loaded.get_basic_state()[name], expected, rtol=1e-6, atol=1e-5)
+            np.testing.assert_allclose(
+                loaded.get_basic_state()[name], expected, rtol=1e-6, atol=1e-5
+            )
 
 
 @pytest.mark.grib
@@ -650,9 +692,7 @@ def test_multi_time_field_is_not_replaced_by_a_2d_field(
         DryLBM.from_xarray(ds, truncation=5)
 
 
-def test_xarray_time_axis_as_long_as_sigma(
-    model: DryLBM, state: dict[str, np.ndarray]
-) -> None:
+def test_xarray_time_axis_as_long_as_sigma(model: DryLBM, state: dict[str, np.ndarray]) -> None:
     xr = pytest.importorskip("xarray")
     ds = xr.Dataset(
         {"T": (("sigma", "lat", "lon"), state["T"]), "pr": (("time", "lat", "lon"), state["T"])},
@@ -686,9 +726,7 @@ def test_xarray_pressure_levels_are_refused_without_an_index(
         DryLBM.from_xarray(ds, truncation=5)
 
 
-@pytest.mark.parametrize(
-    "fmt", ["nc", "xarray", pytest.param("grib2", marks=pytest.mark.grib)]
-)
+@pytest.mark.parametrize("fmt", ["nc", "xarray", pytest.param("grib2", marks=pytest.mark.grib)])
 def test_allow_empty_ignores_unrelated_variables_on_other_levels(
     tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray], fmt: str
 ) -> None:
@@ -758,7 +796,11 @@ def test_grib_with_several_times_is_refused(
                 ec.codes_release(h)
 
     path = tmp_path / "a.grib2"
-    for fields, name in ((state, "u"), (state, "ps"), ({"forcing_T": 1e-7 * state["T"]}, "forcing_T")):
+    for fields, name in (
+        (state, "u"),
+        (state, "ps"),
+        ({"forcing_T": 1e-7 * state["T"]}, "forcing_T"),
+    ):
         write_grib(path, fields, sigma=model.sigma, lat=model.lat, lon=model.lon)
         add(path, {name: fields[name]})  # an exact copy does no harm
         assert set(read_grib(path)["fields"]) == set(fields)
@@ -774,7 +816,12 @@ def test_repeated_auxiliary_grib_field_does_not_block_loading(
     """Two different 2 m temperatures next to T on sigma levels are not used and do not matter."""
     paths = [
         _write_with_extra_levels(
-            tmp_path / f"{i}.grib2", model, {**state, "ps": state["ps"] + i}, (0, 0, 0), 103, [(0, 2)]
+            tmp_path / f"{i}.grib2",
+            model,
+            {**state, "ps": state["ps"] + i},
+            (0, 0, 0),
+            103,
+            [(0, 2)],
         )
         for i in range(2)
     ]

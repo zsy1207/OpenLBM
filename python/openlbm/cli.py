@@ -15,11 +15,11 @@ import numpy as np
 from . import __version__
 from .io import (
     FIELD_META,
-    _validate_io_field_axes,
     _contradicts_field,
     _decode_str_attr,
     _is_si_unit,
     _known_role,
+    _validate_io_field_axes,
     convert_fields_to_si,
     is_grib_path,
     read_grib,
@@ -28,8 +28,8 @@ from .io import (
     write_netcdf,
 )
 from .model import (
-    DryLBM,
     _INT32_MAX,
+    DryLBM,
     _midpoint_sigma_half_tb,
     _resolve_selected_sigma,
     _validate_vertical_coord_types,
@@ -176,9 +176,7 @@ def _write_any(path: Path, data):
         vscheme = attrs.get("vertical_scheme")
         is_non_legacy = vscheme is not None and str(vscheme).strip().lower() != "legacy_midpoint"
         hdiff_mode = attrs.get("hdiff_momentum_mode")
-        is_non_legacy_hdiff = (
-            hdiff_mode is not None and str(hdiff_mode).strip().lower() != "legacy"
-        )
+        is_non_legacy_hdiff = hdiff_mode is not None and str(hdiff_mode).strip().lower() != "legacy"
         sh = data.get("sigma_half")
         sigma = data.get("sigma")
         has_non_midpoint = False
@@ -233,14 +231,18 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         default=None,
         help="Number of vertical sigma levels (taken from --basic-state, else 20)",
     )
-    subparser.add_argument("--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state")
-    subparser.add_argument("--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file")
+    subparser.add_argument(
+        "--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state"
+    )
+    subparser.add_argument(
+        "--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file"
+    )
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     subparser.add_argument(
         "--spectral-truncate",
         action="store_true",
         default=False,
-        help="Spectrally project --basic-state onto truncation T (default: preserve raw grid values)",
+        help="Spectrally project --basic-state onto truncation T (default: preserve raw grid values)",  # noqa: E501
     )
     subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
     subparser.add_argument(
@@ -377,7 +379,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 ):
                     print(
                         f"Integration failed ({args.scheme}, dt={args.dt}s, nsteps={args.nsteps}): "
-                        "non-finite state or residual. Try a smaller time step. Output not written.",
+                        "non-finite state or residual. Try a smaller time step. Output not written.",  # noqa: E501
                         file=sys.stderr,
                     )
                     return 2
@@ -432,11 +434,13 @@ def main(argv: list[str] | None = None) -> int:
         "--residual-norm",
         choices=["energy_scaled", "unscaled"],
         default="energy_scaled",
-        help="Convergence residual norm for --tol (default: energy_scaled; use unscaled for legacy Euclidean 2-norm)",
+        help="Convergence residual norm for --tol (default: energy_scaled; use unscaled for legacy Euclidean 2-norm)",  # noqa: E501
     )
     p_solve.add_argument("--tol", type=_positive_finite_float, default=1e-8)
     p_solve.add_argument("--max-iter", type=_c_int_range(1), default=200)
-    p_solve.add_argument("--restart", type=_c_int_range(1), default=30, help="GMRES Krylov restart size")
+    p_solve.add_argument(
+        "--restart", type=_c_int_range(1), default=30, help="GMRES Krylov restart size"
+    )
     p_solve.add_argument(
         "--allow-nonconverged",
         action="store_true",

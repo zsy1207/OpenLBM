@@ -34,7 +34,8 @@ void check(bool cond, const char* expr, int line) {
 
 double l2_norm(const std::vector<double>& v) {
     double s = 0.0;
-    for (double x : v) s += x * x;
+    for (double x : v)
+        s += x * x;
     return std::sqrt(s);
 }
 
@@ -116,8 +117,10 @@ std::vector<double> make_synthetic_state(const Grid& grid, double scale, double 
     for (int k = 0; k < K; ++k) {
         for (std::size_t m = 0; m < nm; ++m) {
             const std::size_t iv = static_cast<std::size_t>(k) * nm + m;
-            const std::size_t id = (static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * nm + m;
-            const std::size_t it = (2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * nm + m;
+            const std::size_t id =
+                (static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * nm + m;
+            const std::size_t it =
+                (2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * nm + m;
             v[iv] = s_vor * std::sin(freq * static_cast<double>(iv + 1));
             v[id] = s_div * std::sin(freq * static_cast<double>(id + 1));
             v[it] = s_T * std::sin(freq * static_cast<double>(it + 1));
@@ -131,23 +134,19 @@ std::vector<double> make_synthetic_state(const Grid& grid, double scale, double 
     // Emphasize n = 0 modes across all variables to exercise safe_neg_diag parity
     for (int k = 0; k < K; ++k) {
         v[static_cast<std::size_t>(k) * nm] = s_vor * (1.0 + 0.1 * k);
-        v[(static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * nm] = -0.8 * s_div * (1.0 + 0.05 * k);
-        v[(2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * nm] = 0.5 * s_T * (1.0 + 0.07 * k);
+        v[(static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * nm] =
+            -0.8 * s_div * (1.0 + 0.05 * k);
+        v[(2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) * nm] =
+            0.5 * s_T * (1.0 + 0.07 * k);
     }
     v[3 * static_cast<std::size_t>(K) * nm] = 0.3 * s_pi;
     return v;
 }
 
 // Reference Crank-Nicolson Heun loop using direct apply_linear_gw every stage
-void reference_integrate_semi_implicit(
-    const Grid& grid,
-    const LinearOperator& op,
-    const double* x0_spec,
-    const double* f_spec,
-    double dt,
-    int nsteps,
-    std::vector<double>& x_out
-) {
+void reference_integrate_semi_implicit(const Grid& grid, const LinearOperator& op,
+                                       const double* x0_spec, const double* f_spec, double dt,
+                                       int nsteps, std::vector<double>& x_out) {
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
     const double half_dt = 0.5 * dt;
     std::vector<double> x(N, 0.0);
@@ -178,13 +177,8 @@ void reference_integrate_semi_implicit(
     x_out = std::move(x);
 }
 
-void verify_solve_imex_residual(
-    const Grid& grid,
-    const LinearOperator& op,
-    double alpha,
-    const std::vector<double>& rhs,
-    const std::string& label
-) {
+void verify_solve_imex_residual(const Grid& grid, const LinearOperator& op, double alpha,
+                                const std::vector<double>& rhs, const std::string& label) {
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
     std::vector<double> x(N, 0.0);
     std::vector<double> L0x(N, 0.0);
@@ -208,14 +202,8 @@ void verify_solve_imex_residual(
     CHECK(alias_err < 1e-14);
 }
 
-void verify_case(
-    int truncation,
-    int nlev,
-    bool is_3d,
-    bool zero_rayleigh,
-    bool also_test_null_x0,
-    const std::string& label
-) {
+void verify_case(int truncation, int nlev, bool is_3d, bool zero_rayleigh, bool also_test_null_x0,
+                 const std::string& label) {
     Config cfg = Config::make_default(truncation, nlev);
     if (zero_rayleigh) {
         std::fill(cfg.rayleigh_vor.begin(), cfg.rayleigh_vor.end(), 0.0);
@@ -224,11 +212,8 @@ void verify_case(
         cfg.pi_damping = 0.0;
     }
 
-    Grid grid = Grid::create(
-        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
-        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
-        cfg.r_gas, cfg.cp, cfg.p_ref
-    );
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     SpectralTransform spec(grid);
     BasicState bs = is_3d ? make_3d_basic_state(grid) : make_rest_basic_state(grid);
 
@@ -249,7 +234,8 @@ void verify_case(
         std::vector<double> x_opt_1(static_cast<std::size_t>(grid.state_size), 0.0);
         std::vector<double> x_ref_1;
         OpenLBMSolveInfo info1{};
-        integrate_time(grid, op, x0_ptr, f.data(), dt, 1, OPENLBM_SCHEME_SEMI_IMPLICIT, x_opt_1.data(), &info1);
+        integrate_time(grid, op, x0_ptr, f.data(), dt, 1, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                       x_opt_1.data(), &info1);
         reference_integrate_semi_implicit(grid, op, x0_ptr, f.data(), dt, 1, x_ref_1);
         const double err1 = l2_rel_err(x_opt_1, x_ref_1);
         if (err1 >= 1e-13) {
@@ -264,7 +250,8 @@ void verify_case(
         std::vector<double> x_opt_20(static_cast<std::size_t>(grid.state_size), 0.0);
         std::vector<double> x_ref_20;
         OpenLBMSolveInfo info20{};
-        integrate_time(grid, op, x0_ptr, f.data(), dt, 20, OPENLBM_SCHEME_SEMI_IMPLICIT, x_opt_20.data(), &info20);
+        integrate_time(grid, op, x0_ptr, f.data(), dt, 20, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                       x_opt_20.data(), &info20);
         reference_integrate_semi_implicit(grid, op, x0_ptr, f.data(), dt, 20, x_ref_20);
         const double err20 = l2_rel_err(x_opt_20, x_ref_20);
         if (err20 >= 1e-11) {
@@ -284,11 +271,8 @@ void verify_case(
 
 void verify_memory_and_dynamic_resizing() {
     Config cfg = Config::make_default(42, 20);
-    Grid grid = Grid::create(
-        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
-        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
-        cfg.r_gas, cfg.cp, cfg.p_ref
-    );
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     SpectralTransform spec(grid);
     BasicState bs = make_rest_basic_state(grid);
 
@@ -334,7 +318,8 @@ std::vector<double> solve_dense_pivoted(int dim, std::vector<double> A, std::vec
         int piv = k;
         double max_val = std::abs(A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(k)]);
         for (int i = k + 1; i < dim; ++i) {
-            const double v = std::abs(A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(k)]);
+            const double v =
+                std::abs(A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(k)]);
             if (v > max_val) {
                 max_val = v;
                 piv = i;
@@ -343,16 +328,15 @@ std::vector<double> solve_dense_pivoted(int dim, std::vector<double> A, std::vec
         CHECK(max_val > 1e-14);
         if (piv != k) {
             for (int j = k; j < dim; ++j) {
-                std::swap(
-                    A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(j)],
-                    A[static_cast<std::size_t>(piv) * d + static_cast<std::size_t>(j)]
-                );
+                std::swap(A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(j)],
+                          A[static_cast<std::size_t>(piv) * d + static_cast<std::size_t>(j)]);
             }
             std::swap(b[static_cast<std::size_t>(k)], b[static_cast<std::size_t>(piv)]);
         }
         const double diag = A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(k)];
         for (int i = k + 1; i < dim; ++i) {
-            const double mult = A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(k)] / diag;
+            const double mult =
+                A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(k)] / diag;
             for (int j = k + 1; j < dim; ++j) {
                 A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(j)] -=
                     mult * A[static_cast<std::size_t>(k) * d + static_cast<std::size_t>(j)];
@@ -364,7 +348,8 @@ std::vector<double> solve_dense_pivoted(int dim, std::vector<double> A, std::vec
     for (int i = dim - 1; i >= 0; --i) {
         double sum = b[static_cast<std::size_t>(i)];
         for (int j = i + 1; j < dim; ++j) {
-            sum -= A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(j)] * x[static_cast<std::size_t>(j)];
+            sum -= A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(j)] *
+                   x[static_cast<std::size_t>(j)];
         }
         x[static_cast<std::size_t>(i)] =
             sum / A[static_cast<std::size_t>(i) * d + static_cast<std::size_t>(i)];
@@ -385,11 +370,8 @@ void verify_negative_alpha_poles() {
         cfg.newtonian_T[k] = 1.0 / ((2.5 + 0.6 * k) * 86400.0);
     }
 
-    Grid grid = Grid::create(
-        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
-        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
-        cfg.r_gas, cfg.cp, cfg.p_ref
-    );
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     SpectralTransform spec(grid);
     BasicState bs = make_rest_basic_state(grid);
 
@@ -432,10 +414,12 @@ void verify_negative_alpha_poles() {
             }
             op.apply_linear_gw(e_vec.data(), col_vec.data());
             for (int i = 0; i < grid.nlev; ++i) {
-                M_dense[static_cast<std::size_t>(n)][static_cast<std::size_t>(i) * dim_sz + static_cast<std::size_t>(j)] =
-                    col_vec[(K + static_cast<std::size_t>(i)) * nmodes + idx];
-                M_dense[static_cast<std::size_t>(n)][(K + static_cast<std::size_t>(i)) * dim_sz + static_cast<std::size_t>(j)] =
-                    col_vec[(2 * K + static_cast<std::size_t>(i)) * nmodes + idx];
+                M_dense[static_cast<std::size_t>(n)]
+                       [static_cast<std::size_t>(i) * dim_sz + static_cast<std::size_t>(j)] =
+                           col_vec[(K + static_cast<std::size_t>(i)) * nmodes + idx];
+                M_dense[static_cast<std::size_t>(n)]
+                       [(K + static_cast<std::size_t>(i)) * dim_sz + static_cast<std::size_t>(j)] =
+                           col_vec[(2 * K + static_cast<std::size_t>(i)) * nmodes + idx];
             }
             M_dense[static_cast<std::size_t>(n)][(2 * K) * dim_sz + static_cast<std::size_t>(j)] =
                 col_vec[3 * K * nmodes + idx];
@@ -468,7 +452,8 @@ void verify_negative_alpha_poles() {
             for (std::size_t i = 0; i < dim_sz; ++i) {
                 for (std::size_t j = 0; j < dim_sz; ++j) {
                     A_n[i * dim_sz + j] =
-                        (i == j ? 1.0 : 0.0) - alpha * M_dense[static_cast<std::size_t>(n)][i * dim_sz + j];
+                        (i == j ? 1.0 : 0.0) -
+                        alpha * M_dense[static_cast<std::size_t>(n)][i * dim_sz + j];
                 }
             }
 
@@ -485,12 +470,18 @@ void verify_negative_alpha_poles() {
                         r_blk[K + k] = rhs[(2 * K + k) * nmodes + idx];
                         s_blk[k] = sol[(K + k) * nmodes + idx];
                         s_blk[K + k] = sol[(2 * K + k) * nmodes + idx];
-                        res_blk[k] = (sol[(K + k) * nmodes + idx] - alpha * L0_sol[(K + k) * nmodes + idx]) - r_blk[k];
-                        res_blk[K + k] = (sol[(2 * K + k) * nmodes + idx] - alpha * L0_sol[(2 * K + k) * nmodes + idx]) - r_blk[K + k];
+                        res_blk[k] =
+                            (sol[(K + k) * nmodes + idx] - alpha * L0_sol[(K + k) * nmodes + idx]) -
+                            r_blk[k];
+                        res_blk[K + k] = (sol[(2 * K + k) * nmodes + idx] -
+                                          alpha * L0_sol[(2 * K + k) * nmodes + idx]) -
+                                         r_blk[K + k];
                     }
                     r_blk[2 * K] = rhs[3 * K * nmodes + idx];
                     s_blk[2 * K] = sol[3 * K * nmodes + idx];
-                    res_blk[2 * K] = (sol[3 * K * nmodes + idx] - alpha * L0_sol[3 * K * nmodes + idx]) - r_blk[2 * K];
+                    res_blk[2 * K] =
+                        (sol[3 * K * nmodes + idx] - alpha * L0_sol[3 * K * nmodes + idx]) -
+                        r_blk[2 * K];
 
                     const std::vector<double> x_ref = solve_dense_pivoted(dim, A_n, r_blk);
                     double diff2 = 0.0, ref2 = 0.0, res2 = 0.0, rhs2 = 0.0;
@@ -513,8 +504,7 @@ void verify_negative_alpha_poles() {
         }
         if (max_rel_diff >= 1e-11 || max_rel_res >= 1e-11) {
             std::cerr << "IMEX pole fallback mismatch for alpha=" << alpha
-                      << " max_rel_diff=" << max_rel_diff
-                      << " max_rel_res=" << max_rel_res << "\n";
+                      << " max_rel_diff=" << max_rel_diff << " max_rel_res=" << max_rel_res << "\n";
         }
         CHECK(max_rel_diff < 1e-11);
         CHECK(max_rel_res < 1e-11);
@@ -539,11 +529,9 @@ void verify_negative_alpha_poles() {
             cfg_mt.rayleigh_div[k] = 1.0 / ((5.0 + 0.9 * k) * 86400.0);
             cfg_mt.newtonian_T[k] = 1.0 / ((2.5 + 0.6 * k) * 86400.0);
         }
-        Grid grid_mt = Grid::create(
-            cfg_mt.truncation, cfg_mt.nlat, cfg_mt.nlon, cfg_mt.nlev,
-            cfg_mt.sigma.data(), cfg_mt.radius, cfg_mt.omega,
-            cfg_mt.gravity, cfg_mt.r_gas, cfg_mt.cp, cfg_mt.p_ref
-        );
+        Grid grid_mt = Grid::create(cfg_mt.truncation, cfg_mt.nlat, cfg_mt.nlon, cfg_mt.nlev,
+                                    cfg_mt.sigma.data(), cfg_mt.radius, cfg_mt.omega,
+                                    cfg_mt.gravity, cfg_mt.r_gas, cfg_mt.cp, cfg_mt.p_ref);
         SpectralTransform spec_mt(grid_mt);
         BasicState bs_mt = make_rest_basic_state(grid_mt);
         LinearOperator op_mt(grid_mt, spec_mt, cfg_mt);
@@ -568,8 +556,10 @@ void verify_negative_alpha_poles() {
                 for (std::size_t k = 0; k < K; ++k) {
                     const std::size_t d_off = (K + k) * nm_mt + idx;
                     const std::size_t t_off = (2 * K + k) * nm_mt + idx;
-                    const double rd = (sol_mt[d_off] - alpha_mt_pole * L0_mt[d_off]) - rhs_mt[d_off];
-                    const double rt = (sol_mt[t_off] - alpha_mt_pole * L0_mt[t_off]) - rhs_mt[t_off];
+                    const double rd =
+                        (sol_mt[d_off] - alpha_mt_pole * L0_mt[d_off]) - rhs_mt[d_off];
+                    const double rt =
+                        (sol_mt[t_off] - alpha_mt_pole * L0_mt[t_off]) - rhs_mt[t_off];
                     res2 += rd * rd + rt * rt;
                     rhs2 += rhs_mt[d_off] * rhs_mt[d_off] + rhs_mt[t_off] * rhs_mt[t_off];
                 }
@@ -583,12 +573,8 @@ void verify_negative_alpha_poles() {
     }
 }
 
-double slice_l2_rel_err(
-    const std::vector<double>& a,
-    const std::vector<double>& b,
-    std::size_t off,
-    std::size_t len
-) {
+double slice_l2_rel_err(const std::vector<double>& a, const std::vector<double>& b, std::size_t off,
+                        std::size_t len) {
     double num = 0.0, den = 0.0;
     for (std::size_t i = off; i < off + len; ++i) {
         const double d = a[i] - b[i];
@@ -600,11 +586,8 @@ double slice_l2_rel_err(
 
 void verify_small_dt_large_background_trajectory() {
     Config cfg = Config::make_default(21, 10);
-    Grid grid = Grid::create(
-        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
-        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
-        cfg.r_gas, cfg.cp, cfg.p_ref
-    );
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     SpectralTransform spec(grid);
 
     // Large 3D background state (strong 100 m/s jet, 1.5x T0, 40 K T_anom)
@@ -612,9 +595,11 @@ void verify_small_dt_large_background_trajectory() {
     bs.allocate(grid);
     bs.is_rest = false;
     bs.T0 = default_temperature_profile(grid.sigma);
-    for (double& t : bs.T0) t *= 1.5;
+    for (double& t : bs.T0)
+        t *= 1.5;
     bs.ps0 = grid.p_ref;
-    const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
+    const std::size_t n2d =
+        static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     for (int k = 0; k < grid.nlev; ++k) {
         const double vert = std::sin(3.14159265358979323846 * grid.sigma[k]);
         for (int j = 0; j < grid.nlat; ++j) {
@@ -660,7 +645,8 @@ void verify_small_dt_large_background_trajectory() {
         std::vector<double> x_opt(N, 0.0);
         std::vector<double> x_ref;
         OpenLBMSolveInfo info{};
-        integrate_time(grid, op, x0.data(), f.data(), dt, 20, OPENLBM_SCHEME_SEMI_IMPLICIT, x_opt.data(), &info);
+        integrate_time(grid, op, x0.data(), f.data(), dt, 20, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                       x_opt.data(), &info);
         reference_integrate_semi_implicit(grid, op, x0.data(), f.data(), dt, 20, x_ref);
 
         for (double v : x_opt) {
@@ -671,10 +657,11 @@ void verify_small_dt_large_background_trajectory() {
         const double err_div = slice_l2_rel_err(x_opt, x_ref, K * nm, K * nm);
         const double err_T = slice_l2_rel_err(x_opt, x_ref, 2 * K * nm, K * nm);
         const double err_pi = slice_l2_rel_err(x_opt, x_ref, 3 * K * nm, nm);
-        if (err_all >= 1e-13 || err_vor >= 1e-13 || err_div >= 1e-13 || err_T >= 1e-13 || err_pi >= 1e-13) {
+        if (err_all >= 1e-13 || err_vor >= 1e-13 || err_div >= 1e-13 || err_T >= 1e-13 ||
+            err_pi >= 1e-13) {
             std::cerr << "[small-dt=" << dt << "] rel err too large: all=" << err_all
-                      << " vor=" << err_vor << " div=" << err_div
-                      << " T=" << err_T << " pi=" << err_pi << "\n";
+                      << " vor=" << err_vor << " div=" << err_div << " T=" << err_T
+                      << " pi=" << err_pi << "\n";
         }
         CHECK(err_all < 1e-13);
         CHECK(err_vor < 1e-13);
@@ -714,11 +701,8 @@ private:
 void verify_concurrent_host_calls() {
     // T42L20 exercises multi-tile batching (2*n + 1 = 85 > kImexBatchTile = 64)
     Config cfg = Config::make_default(42, 20);
-    Grid grid = Grid::create(
-        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
-        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
-        cfg.r_gas, cfg.cp, cfg.p_ref
-    );
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     SpectralTransform spec(grid);
     BasicState bs = make_rest_basic_state(grid);
 
@@ -749,8 +733,7 @@ void verify_concurrent_host_calls() {
         TwoThreadBarrier barrier(2);
         std::atomic<int> thread_failures{0};
 
-        auto worker = [&](const std::vector<double>& rhs,
-                          const std::vector<double>& gw_ref,
+        auto worker = [&](const std::vector<double>& rhs, const std::vector<double>& gw_ref,
                           const std::vector<double>& sol_ref) {
 #ifdef _OPENMP
             omp_set_num_threads(2);
@@ -794,8 +777,7 @@ void verify_concurrent_host_calls() {
         TwoThreadBarrier barrier(2);
         std::atomic<int> thread_failures{0};
 
-        auto cold_worker = [&](const std::vector<double>& rhs,
-                               const std::vector<double>& sol_ref,
+        auto cold_worker = [&](const std::vector<double>& rhs, const std::vector<double>& sol_ref,
                                int nthreads) {
 #ifdef _OPENMP
             omp_set_num_threads(nthreads);
@@ -827,8 +809,7 @@ void verify_concurrent_host_calls() {
         TwoThreadBarrier barrier(2);
         std::atomic<int> thread_failures{0};
 
-        auto diff_worker = [&](double alpha,
-                               const std::vector<double>& rhs,
+        auto diff_worker = [&](double alpha, const std::vector<double>& rhs,
                                const std::vector<double>& sol_ref) {
 #ifdef _OPENMP
             omp_set_num_threads(2);
@@ -854,7 +835,7 @@ void verify_concurrent_host_calls() {
     }
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     // T21L20 suite

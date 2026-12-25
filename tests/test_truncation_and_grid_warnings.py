@@ -6,9 +6,8 @@ import ctypes
 import warnings
 
 import numpy as np
-import pytest
-
 import openlbm.core as core
+import pytest
 from openlbm import DryLBM
 from openlbm.core import get_lib
 
@@ -23,7 +22,9 @@ def _make_t21_wavenumber25_wind(
     lat_rad = np.deg2rad(lat_deg)
     lon_rad = np.deg2rad(lon_deg)
     u_2d = amplitude_ms * (np.cos(lat_rad)[:, None] ** 2) * np.cos(25.0 * lon_rad)[None, :]
-    return np.ascontiguousarray(np.broadcast_to(u_2d[None, :, :], (nlev, len(lat_deg), len(lon_deg))))
+    return np.ascontiguousarray(
+        np.broadcast_to(u_2d[None, :, :], (nlev, len(lat_deg), len(lon_deg)))
+    )
 
 
 def _make_wavenumber4_temp_perturbation(
@@ -34,7 +35,9 @@ def _make_wavenumber4_temp_perturbation(
     lat_rad = np.deg2rad(model.lat)
     lon_rad = np.deg2rad(model.lon)
     t_2d = amplitude_k * (np.cos(lat_rad)[:, None] ** 4) * np.sin(4.0 * lon_rad)[None, :]
-    t_3d = np.ascontiguousarray(np.broadcast_to(t_2d[None, :, :], (model.nlev, model.nlat, model.nlon)))
+    t_3d = np.ascontiguousarray(
+        np.broadcast_to(t_2d[None, :, :], (model.nlev, model.nlat, model.nlon))
+    )
     return model.state_grid_to_spec(T=t_3d)
 
 
@@ -72,12 +75,12 @@ def test_linear_grid_t14_warns_with_quadratic_minimum() -> None:
 @pytest.mark.parametrize(
     ("truncation", "nlat", "nlon", "expected_quad"),
     [
-        (14, 22, 64, True),   # Exact minimum valid quadratic Gaussian grid for T14
+        (14, 22, 64, True),  # Exact minimum valid quadratic Gaussian grid for T14
         (14, 16, 64, False),  # Quadratic in lon, linear in lat
         (14, 22, 32, False),  # Quadratic in lat, linear in lon
-        (21, 32, 64, True),   # Standard T21 quadratic grid
+        (21, 32, 64, True),  # Standard T21 quadratic grid
         (42, 64, 128, True),  # Standard T42 quadratic grid
-        (15, 24, 64, True),   # T15: 3*15+1=46 -> min even nlat=24, min pow2 nlon=64
+        (15, 24, 64, True),  # T15: 3*15+1=46 -> min even nlat=24, min pow2 nlon=64
         (15, 22, 64, False),  # 2*22=44 < 46
     ],
 )
@@ -129,7 +132,9 @@ def test_t21_wavenumber25_subtruncation_warning_and_spurious_heating_removal() -
         y_raw_spec = model.apply_operator(x_spec)
         y_raw_T = model.state_spec_to_grid(y_raw_spec)["T"]
         spurious_raw_k_per_day = float(np.max(np.abs(y_raw_T - y_rest_T))) * 86400.0
-        assert spurious_raw_k_per_day > 0.5, f"Expected large spurious heating, got {spurious_raw_k_per_day}"
+        assert spurious_raw_k_per_day > 0.5, (
+            f"Expected large spurious heating, got {spurious_raw_k_per_day}"
+        )
 
         # 2. Calling truncate_basic_state() eliminates spurious heating to < 1e-12 K/day
         model.truncate_basic_state()
@@ -173,7 +178,9 @@ def test_subtruncation_warning_suppression_and_clean_wind() -> None:
         # Already-truncated wind (solid-body rotation u = 15 * cos(lat)) emits no warning
         lat_rad = np.deg2rad(model.lat)
         u_clean = np.ascontiguousarray(
-            np.broadcast_to((15.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+            np.broadcast_to(
+                (15.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            )
         )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -251,7 +258,9 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
             # Normal basic-state assignment (spectral_truncate=False) works cleanly
             lat_rad = np.deg2rad(model.lat)
             u_clean = np.ascontiguousarray(
-                np.broadcast_to((10.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+                np.broadcast_to(
+                    (10.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+                )
             )
             model.set_basic_state(u=u_clean)
             np.testing.assert_array_equal(model.get_basic_state()["u"], u_clean)
@@ -295,7 +304,9 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     ):
         with warnings.catch_warnings(record=True) as boundary_caught:
             warnings.simplefilter("always")
-            with DryLBM(truncation=truncation, nlev=3, nlat=nlat, nlon=nlon, lib_path=real_path) as m:
+            with DryLBM(
+                truncation=truncation, nlev=3, nlat=nlat, nlon=nlon, lib_path=real_path
+            ) as m:
                 assert m.is_quadratic_grid is expected_quad
         boundary_warnings = [w for w in boundary_caught if issubclass(w.category, UserWarning)]
         assert len(boundary_warnings) == (0 if expected_quad else 1)
@@ -313,12 +324,19 @@ def test_set_basic_state_spectral_truncate_transactional_on_failed_projection() 
 
         # Establish a non-trivial previous basic state
         u_prev = np.ascontiguousarray(
-            np.broadcast_to((12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+            np.broadcast_to(
+                (12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            )
         )
         v_prev = np.ascontiguousarray(
-            np.broadcast_to((2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :], (model.nlev, model.nlat, model.nlon))
+            np.broadcast_to(
+                (2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :],
+                (model.nlev, model.nlat, model.nlon),
+            )
         )
-        T_prev = model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        T_prev = (
+            model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        )
         ps_prev = 100000.0 * np.exp(0.005 * env * np.cos(lon_rad)[None, :])
 
         model.set_basic_state(u=u_prev, v=v_prev, T=T_prev, ps=ps_prev, spectral_truncate=True)
@@ -338,10 +356,10 @@ def test_set_basic_state_spectral_truncate_transactional_on_failed_projection() 
         ps_bad[: model.nlat // 2, :] = 1e307
 
         # 1. Single-commit set_basic_state(..., spectral_truncate=True) must fail transactionally on overflow
-        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
-            model.set_basic_state(
-                u=u_bad, v=v_bad, T=T_bad, ps=ps_bad, spectral_truncate=True
-            )
+        with pytest.raises(
+            RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"
+        ):
+            model.set_basic_state(u=u_bad, v=v_bad, T=T_bad, ps=ps_bad, spectral_truncate=True)
 
         bs_after = model.get_basic_state()
         for key in ("u", "v", "T", "ps"):
@@ -351,7 +369,9 @@ def test_set_basic_state_spectral_truncate_transactional_on_failed_projection() 
         # 2. Gibbs undershoot to underflowed ps == 0.0 must also fail transactionally
         ps_underflow = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
         ps_underflow[: model.nlat // 2, :] = 1e-305
-        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+        with pytest.raises(
+            RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"
+        ):
             model.set_basic_state(
                 u=u_bad, v=v_bad, T=T_bad, ps=ps_underflow, spectral_truncate=True
             )
@@ -373,7 +393,9 @@ def test_set_basic_state_spectral_truncate_transactional_on_failed_projection() 
         bs_raw = {k: v.copy() for k, v in model.get_basic_state().items()}
         y_raw = model.apply_operator(x_spec)
 
-        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+        with pytest.raises(
+            RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"
+        ):
             model.truncate_basic_state()
 
         bs_after_trunc_fail = model.get_basic_state()
@@ -409,12 +431,19 @@ def test_opt_in_projection_large_finite_input_fft_overflow_rolls_back(overflow_f
         env = np.cos(lat_rad)[:, None] ** 2
 
         u_prev = np.ascontiguousarray(
-            np.broadcast_to((12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+            np.broadcast_to(
+                (12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            )
         )
         v_prev = np.ascontiguousarray(
-            np.broadcast_to((2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :], (model.nlev, model.nlat, model.nlon))
+            np.broadcast_to(
+                (2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :],
+                (model.nlev, model.nlat, model.nlon),
+            )
         )
-        T_prev = model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        T_prev = (
+            model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        )
         ps_prev = 100000.0 * np.exp(0.005 * env * np.cos(lon_rad)[None, :])
 
         model.set_basic_state(u=u_prev, v=v_prev, T=T_prev, ps=ps_prev, spectral_truncate=True)
@@ -477,12 +506,19 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
         env = np.cos(lat_rad)[:, None] ** 2
 
         u_prev = np.ascontiguousarray(
-            np.broadcast_to((12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon))
+            np.broadcast_to(
+                (12.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            )
         )
         v_prev = np.ascontiguousarray(
-            np.broadcast_to((2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :], (model.nlev, model.nlat, model.nlon))
+            np.broadcast_to(
+                (2.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :],
+                (model.nlev, model.nlat, model.nlon),
+            )
         )
-        T_prev = model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        T_prev = (
+            model.get_basic_state()["T"] + 3.0 * (env * np.cos(2.0 * lon_rad)[None, :])[None, :, :]
+        )
         ps_prev = 100000.0 * np.exp(0.005 * env * np.cos(lon_rad)[None, :])
 
         model.set_basic_state(u=u_prev, v=v_prev, T=T_prev, ps=ps_prev, spectral_truncate=True)
@@ -538,7 +574,9 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
 
         # 3. Diagnostic failure (e.g. C++ bad_alloc / RuntimeError) before commit preserves previous state/operator
         def _fail_uv_to_vordiv(_u: np.ndarray, _v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            raise RuntimeError("OpenLBM C API error (code=-1): simulated diagnostic allocation failure")
+            raise RuntimeError(
+                "OpenLBM C API error (code=-1): simulated diagnostic allocation failure"
+            )
 
         monkeypatch.setattr(model, "uv_to_vordiv", _fail_uv_to_vordiv)
         with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
@@ -555,7 +593,3 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
         for key in ("u", "v", "T", "ps"):
             np.testing.assert_array_equal(bs_after_oom[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
-
-
-
-

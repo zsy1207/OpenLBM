@@ -38,12 +38,8 @@ void check(bool cond, const char* expr, int line) {
     }
 }
 
-void scale_copy_restrict(
-    const double* OPENLBM_RESTRICT src,
-    double* OPENLBM_RESTRICT dst,
-    std::size_t n,
-    double factor
-) noexcept {
+void scale_copy_restrict(const double* OPENLBM_RESTRICT src, double* OPENLBM_RESTRICT dst,
+                         std::size_t n, double factor) noexcept {
     for (std::size_t i = 0; i < n; ++i) {
         dst[i] = factor * src[i];
     }
@@ -51,7 +47,7 @@ void scale_copy_restrict(
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-}  // namespace
+} // namespace
 
 int main() {
     using namespace openlbm;
@@ -60,19 +56,8 @@ int main() {
     const std::vector<double> default_sigma = default_sigma_levels(cfg.nlev);
     CHECK(default_sigma.size() == static_cast<std::size_t>(cfg.nlev));
 
-    Grid grid = Grid::create(
-        cfg.truncation,
-        cfg.nlat,
-        cfg.nlon,
-        cfg.nlev,
-        cfg.sigma.data(),
-        cfg.radius,
-        cfg.omega,
-        cfg.gravity,
-        cfg.r_gas,
-        cfg.cp,
-        cfg.p_ref
-    );
+    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     CHECK(grid.memory_bytes() > 0);
 
     SpectralTransform spec(grid);
@@ -87,7 +72,7 @@ int main() {
     CHECK(bs.memory_bytes() > 0);
 
     BasicState bs_rest;
-    bs_rest.is_rest = false;  // Verify allocate_rest() re-establishes is_rest = true
+    bs_rest.is_rest = false; // Verify allocate_rest() re-establishes is_rest = true
     bs_rest.allocate_rest(grid);
     CHECK(bs_rest.is_rest);
     bs_rest.T0 = default_temperature_profile(grid.sigma);
@@ -98,9 +83,9 @@ int main() {
     CHECK(bs_rest.memory_bytes() < bs.memory_bytes());
 
     BasicState bs_3d;
-    CHECK(bs_3d.is_rest);  // Default-constructed BasicState starts with is_rest == true
+    CHECK(bs_3d.is_rest); // Default-constructed BasicState starts with is_rest == true
     bs_3d.allocate_3d(grid);
-    CHECK(!bs_3d.is_rest);  // Verify allocate_3d() establishes is_rest = false
+    CHECK(!bs_3d.is_rest); // Verify allocate_3d() establishes is_rest = false
     CHECK(bs_3d.u.size() == static_cast<std::size_t>(grid.nlev) * grid.nlat * grid.nlon);
     CHECK(bs_3d.vor.empty());
     CHECK(bs_3d.T_anom.empty());
@@ -138,7 +123,8 @@ int main() {
                 bs_3d.v[idx3] = 2.0 * c * std::sin(lon);
                 bs_3d.abs_vor[idx3] = grid.coriolis[static_cast<std::size_t>(j)] + 1e-6 * s;
                 bs_3d.div[idx3] = 1e-7 * c * std::cos(2.0 * lon);
-                bs_3d.T[idx3] = bs_3d.T0[static_cast<std::size_t>(k)] + 5.0 * (c - 0.5) * std::cos(lon);
+                bs_3d.T[idx3] =
+                    bs_3d.T0[static_cast<std::size_t>(k)] + 5.0 * (c - 0.5) * std::cos(lon);
                 bs_3d.omega_over_p[idx3] = -1e-7 * c * std::sin(lon);
                 if (k == 0) {
                     bs_3d.dpi_dx[idx2] = 1e-9 * std::sin(lon);
@@ -165,7 +151,8 @@ int main() {
     for (int k = 0; k < grid.nlev; ++k) {
         for (std::size_t idx2 = 0; idx2 < n2d_bs; ++idx2) {
             const std::size_t idx3 = static_cast<std::size_t>(k) * n2d_bs + idx2;
-            bs_3d_full.T_anom[idx3] = bs_3d_full.T[idx3] - bs_3d_full.T0[static_cast<std::size_t>(k)];
+            bs_3d_full.T_anom[idx3] =
+                bs_3d_full.T[idx3] - bs_3d_full.T0[static_cast<std::size_t>(k)];
         }
     }
 
@@ -226,7 +213,8 @@ int main() {
     }
 
     // Bind allocate_rest() / allocate_3d() BasicStates via LinearOperator::set_basic_state/apply,
-    // verify transitions both ways (rest -> 3D -> rest -> 3D), invariant enforcement, and concurrency
+    // verify transitions both ways (rest -> 3D -> rest -> 3D), invariant enforcement, and
+    // concurrency
     {
         LinearOperator op_full_3d(grid, spec, cfg);
         op_full_3d.set_basic_state(bs_3d_full);
@@ -377,11 +365,13 @@ int main() {
                     }
                 });
             }
-            for (auto& th : threads) th.join();
+            for (auto& th : threads)
+                th.join();
         }
         CHECK(concurrent_mismatches.load() == 0);
 
-        // 2) Concurrent per-thread LinearOperator + SpectralTransform sharing const allocate_3d() BasicState
+        // 2) Concurrent per-thread LinearOperator + SpectralTransform sharing const allocate_3d()
+        // BasicState
         {
             std::vector<std::thread> threads;
             threads.reserve(kNumThreads);
@@ -402,7 +392,8 @@ int main() {
                     }
                 });
             }
-            for (auto& th : threads) th.join();
+            for (auto& th : threads)
+                th.join();
         }
         CHECK(concurrent_mismatches.load() == 0);
     }
@@ -533,10 +524,8 @@ int main() {
 
     State x_gmres_scaled(grid);
     OpenLBMSolveInfo info_gmres_scaled{};
-    solve_gmres(
-        grid, op, f.data.data(), x_gmres_scaled.data.data(), 1e-8, 50, 20, &info_gmres_scaled,
-        OPENLBM_NORM_ENERGY_SCALED
-    );
+    solve_gmres(grid, op, f.data.data(), x_gmres_scaled.data.data(), 1e-8, 50, 20,
+                &info_gmres_scaled, OPENLBM_NORM_ENERGY_SCALED);
     CHECK(info_gmres_scaled.converged == 1);
     CHECK(info_gmres_scaled.rel_residual < 1e-8);
 
@@ -548,10 +537,8 @@ int main() {
 
     State x_bicg_scaled(grid);
     OpenLBMSolveInfo info_bicg_scaled{};
-    solve_bicgstab(
-        grid, op, f.data.data(), x_bicg_scaled.data.data(), 1e-8, 50, &info_bicg_scaled,
-        OPENLBM_NORM_ENERGY_SCALED
-    );
+    solve_bicgstab(grid, op, f.data.data(), x_bicg_scaled.data.data(), 1e-8, 50, &info_bicg_scaled,
+                   OPENLBM_NORM_ENERGY_SCALED);
     CHECK(info_bicg_scaled.converged == 1);
     CHECK(info_bicg_scaled.rel_residual < 1e-8);
 
@@ -563,17 +550,8 @@ int main() {
 
     State x_int(grid);
     OpenLBMSolveInfo info_int{};
-    integrate_time(
-        grid,
-        op,
-        nullptr,
-        f.data.data(),
-        1800.0,
-        2,
-        OPENLBM_SCHEME_SEMI_IMPLICIT,
-        x_int.data.data(),
-        &info_int
-    );
+    integrate_time(grid, op, nullptr, f.data.data(), 1800.0, 2, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                   x_int.data.data(), &info_int);
     CHECK(info_int.converged == 1);
     CHECK(info_int.iterations == 2);
 

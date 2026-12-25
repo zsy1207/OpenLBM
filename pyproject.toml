@@ -19,7 +19,7 @@ dependencies = [
 xarray = ["xarray>=2023.1"]
 # GRIB2 I/O delegates to the official cross-platform eccodes Python package.
 grib = ["eccodes>=1.5"]
-dev = ["pytest>=7.0", "scipy>=1.10"]
+dev = ["pytest>=7.0", "scipy>=1.10", "ruff==0.17.6", "clang-format==18.1.8", "pre-commit>=3.7"]
 
 [project.scripts]
 openlbm = "openlbm.cli:main"
@@ -35,6 +35,41 @@ testpaths = ["tests"]
 markers = [
     "grib: tests requiring ecCodes for GRIB2 I/O",
 ]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "BLE",
+    "S",
+    "PLW",
+    "RUF",
+    "EXE",
+    "PYI",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Test fixtures embed C/C++ and Python snippets, regexes and diagnostic strings
+# that must not be rewritten merely to fit the formatter's line length.
+"tests/*.py" = ["S101", "S108", "S603", "S607", "E501"]
+"tests/conftest.py" = ["E402", "BLE001", "S110"] # path setup and cleanup
+"tests/test_benchmarks_and_readme.py" = ["S102"] # embedded test code
+"tests/test_smoke_test_wheel.py" = ["S102", "RUF043"] # embedded code and existing regexes
+"tests/test_io.py" = ["RUF043", "PLW0108"] # existing regexes and callable stubs
+"tests/test_io_units_and_levels.py" = ["RUF043"] # existing regexes
+"tests/test_package.py" = ["BLE001"] # test cleanup fallback
+"benchmarks/benchmark_openlbm.py" = ["S603", "S607", "E501", "E402", "EXE001", "BLE001", "S110", "PLW2901"]
+"benchmarks/legacy_baseline.py" = ["BLE001", "S110"] # fallback cleanup
+".github/scripts/*.py" = ["S603"]
+".github/scripts/smoke_test_wheel.py" = ["E501"] # embedded isolated smoke code
+"python/openlbm/__init__.py" = ["RUF022"] # preserve public export order
 
 [tool.cibuildwheel]
 # openlbm loads the native shared library via ctypes (py3-none-<platform> wheel),

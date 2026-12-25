@@ -13,10 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
-
 import openlbm.core as core
-
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPORT_HEADER = REPO_ROOT / "cpp" / "include" / "openlbm" / "export.hpp"
@@ -63,7 +61,9 @@ def test_c_api_header_defines_openlbm_api_and_annotates_all_functions() -> None:
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 47, f"Expected 47 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 47, (
+        f"Expected 47 C API declarations, found {len(all_decls)}: {all_decls}"
+    )
     for expected_fn in (
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
@@ -166,7 +166,6 @@ def test_find_library_scikit_build_editable_redirect_and_platlib_fallback(
     assert core.find_library() == installed_so
 
 
-
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_find_library_env_override(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str
@@ -243,9 +242,7 @@ def test_find_library_not_found_error_is_platform_accurate(
     assert "openlbm.dll" not in linux_msg
 
 
-def test_find_library_ctypes_util_fallback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_find_library_ctypes_util_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _repo_root, pkg_dir = _make_fake_repo(tmp_path)
     empty_site = tmp_path / "empty_site"
     monkeypatch.delenv("OPENLBM_LIB", raising=False)
@@ -457,8 +454,8 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
 ) -> None:
     """DryLBM loads and runs grid, solve, and integrate paths against a v0.1 library without *_ex symbols."""
     import numpy as np
-    from openlbm import DryLBM, SolverType, TimeScheme
     import openlbm.model as model_mod
+    from openlbm import DryLBM, SolverType, TimeScheme
 
     real_core = core.get_lib()
     assert real_core.has_solve_steady_spec_ex is True
@@ -634,7 +631,9 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
         )
         assert info_legacy_spec.pinned_converged is None
         assert info_legacy_spec.scaled_rel_residual is None
-        _, info_ex_int = model.integrate_spec(f_spec=f_spec, dt=600.0, nsteps=2, scheme=TimeScheme.RK4)
+        _, info_ex_int = model.integrate_spec(
+            f_spec=f_spec, dt=600.0, nsteps=2, scheme=TimeScheme.RK4
+        )
         assert info_ex_int.pinned_converged is True
         assert info_ex_int.pinned_rel_residual is not None
         assert info_ex_int.pinned_abs_residual is not None
@@ -645,8 +644,8 @@ def test_drylbm_compatibility_with_pr33_library_without_with_norm_symbols(
 ) -> None:
     """An older PR #33-era library (has *_ex, lacks *_with_norm/diagnostics) supports unscaled and rejects energy_scaled."""
     import numpy as np
-    from openlbm import DryLBM, SolverType
     import openlbm.model as model_mod
+    from openlbm import DryLBM, SolverType
 
     real_core = core.get_lib()
     hidden_pr36 = {
@@ -706,7 +705,11 @@ def test_drylbm_compatibility_with_pr33_library_without_with_norm_symbols(
         assert info_spec.per_variable_residuals is None
 
         res_grid = model.solve_steady(
-            forcing_T=f_T, tol=1e-8, max_iter=100, solver=SolverType.BICGSTAB, residual_norm="unscaled"
+            forcing_T=f_T,
+            tol=1e-8,
+            max_iter=100,
+            solver=SolverType.BICGSTAB,
+            residual_norm="unscaled",
         )
         info_grid = res_grid["info"]
         assert info_grid.converged is True
@@ -947,7 +950,9 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
             self.default_v2_sizes.append(int(struct_size))
             self._last_create_err = b""
             # Real #34 library zeroes struct_size bytes and populates through allow_aliased_grid
-            return int(self._wrapped.openlbm_default_config_v2(cfg_ref, struct_size, truncation, nlev))
+            return int(
+                self._wrapped.openlbm_default_config_v2(cfg_ref, struct_size, truncation, nlev)
+            )
 
         def _create_v2(self, cfg_ref):
             cfg = cfg_ref._obj
@@ -957,11 +962,15 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
             if cfg.struct_size > legacy_v2_size:
                 raw = bytes(cfg)
                 if any(b != 0 for b in raw[legacy_v2_size : cfg.struct_size]):
-                    self._last_create_err = b"unsupported non-zero trailing fields in OpenLBMConfigV2"
+                    self._last_create_err = (
+                        b"unsupported non-zero trailing fields in OpenLBMConfigV2"
+                    )
                     return None
             # Old #34 library ignores unknown trailing zero bytes and always applies LEGACY hdiff
             forwarded = core.OpenLBMConfigV2()
-            ctypes.memmove(ctypes.byref(forwarded), ctypes.byref(cfg), min(cfg.struct_size, legacy_v2_size))
+            ctypes.memmove(
+                ctypes.byref(forwarded), ctypes.byref(cfg), min(cfg.struct_size, legacy_v2_size)
+            )
             forwarded.struct_size = ctypes.sizeof(core.OpenLBMConfigV2)
             forwarded.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
             return self._wrapped.openlbm_create_v2(ctypes.byref(forwarded))
@@ -981,9 +990,12 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
     # First verify the proxy itself reproduces the exact #34 168-byte incompatibility:
     # - 168-byte LEGACY=1 is rejected as non-zero trailing bytes
     cfg_168_leg = core.OpenLBMConfigV2()
-    assert proxy_lib.openlbm_default_config_v2(
-        ctypes.byref(cfg_168_leg), ctypes.sizeof(cfg_168_leg), 1, 2
-    ) == 0
+    assert (
+        proxy_lib.openlbm_default_config_v2(
+            ctypes.byref(cfg_168_leg), ctypes.sizeof(cfg_168_leg), 1, 2
+        )
+        == 0
+    )
     cfg_168_leg.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
     assert proxy_lib.openlbm_create_v2(ctypes.byref(cfg_168_leg)) is None
     assert b"trailing" in proxy_lib.openlbm_last_error(None)
@@ -1184,5 +1196,3 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
         assert abs(T_rate - expected_rate) < 1e-15
     finally:
         lib.openlbm_destroy(handle_full)
-
-

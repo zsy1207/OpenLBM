@@ -8,10 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 import openlbm
-
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -45,21 +43,44 @@ def _run_cpp_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
         ]
         existing_path = env.get("PATH", "")
         env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
-    return subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run(
+        [str(exe_path)], check=False, env=env, capture_output=True, text=True, timeout=30
+    )
 
 
 def _build_ctest_target_with_cmake(target_name: str, tmp_path: Path) -> Path:
     cmake = shutil.which("cmake")
-    assert cmake is not None, "cmake is required to build C++ tests when prebuilt CTest binaries are absent"
+    assert cmake is not None, (
+        "cmake is required to build C++ tests when prebuilt CTest binaries are absent"
+    )
     build_dir = tmp_path / "cmake_build"
     cfg = subprocess.run(
-        [cmake, "-S", str(REPO_ROOT), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"],
+        [
+            cmake,
+            "-S",
+            str(REPO_ROOT),
+            "-B",
+            str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTING=ON",
+        ],
+        check=False,
         capture_output=True,
         text=True,
     )
     assert cfg.returncode == 0, f"CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
     bld = subprocess.run(
-        [cmake, "--build", str(build_dir), "--config", "Release", "--target", target_name, "--parallel"],
+        [
+            cmake,
+            "--build",
+            str(build_dir),
+            "--config",
+            "Release",
+            "--target",
+            target_name,
+            "--parallel",
+        ],
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -114,7 +135,9 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
 
     lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; build or install openlbm first."
+    assert lib_path.exists(), (
+        f"Shared library not found at {lib_path}; build or install openlbm first."
+    )
 
     cpp_src = REPO_ROOT / "tests" / "cpp_api_compat_test.cpp"
     exe_path = tmp_path / "cpp_api_compat_test"
@@ -133,7 +156,7 @@ def test_cpp_compatibility_wrappers(tmp_path: Path) -> None:
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile downstream C++ compatibility test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -190,7 +213,9 @@ def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
         if shutil.which("cmake") is not None:
             exe_path = _build_ctest_target_with_cmake("cpp_solver_old_header_abi_test", tmp_path)
             run = _run_cpp_binary(exe_path)
-            assert run.returncode == 0, f"CMake-built C++ old-header ABI test failed:\n{run.stdout}\n{run.stderr}"
+            assert run.returncode == 0, (
+                f"CMake-built C++ old-header ABI test failed:\n{run.stdout}\n{run.stderr}"
+            )
             assert expected_msg in run.stdout
             return
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
@@ -215,7 +240,7 @@ def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile old-header C++ ABI test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -225,9 +250,7 @@ def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path) -> None:
 
     run = _run_cpp_binary(exe_path)
     assert run.returncode == 0, (
-        f"Old-header C++ ABI test binary failed:\n"
-        f"stderr:\n{run.stderr}\n"
-        f"stdout:\n{run.stdout}"
+        f"Old-header C++ ABI test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert expected_msg in run.stdout
 
@@ -271,7 +294,9 @@ def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
         if shutil.which("cmake") is not None:
             exe_path = _build_ctest_target_with_cmake("cpp_solver_compat_test", tmp_path)
             run = _run_cpp_binary(exe_path)
-            assert run.returncode == 0, f"CMake-built C++ solver test failed:\n{run.stdout}\n{run.stderr}"
+            assert run.returncode == 0, (
+                f"CMake-built C++ solver test failed:\n{run.stdout}\n{run.stderr}"
+            )
             assert "All C++ solver compatibility tests passed." in run.stdout
             return
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
@@ -296,7 +321,7 @@ def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path) -> None:
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile downstream C++ solver compatibility test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -662,7 +687,7 @@ int main() {
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile zonal preconditioner regression test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -996,7 +1021,7 @@ int main() {
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile concurrent preconditioner regression test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -1008,7 +1033,9 @@ int main() {
         env = dict(os.environ)
         env["OMP_NUM_THREADS"] = omp_threads
         env["OPENLBM_SCHUR_CUTOFF"] = cutoff
-        run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=60)
+        run = subprocess.run(
+            [str(exe_path)], check=False, env=env, capture_output=True, text=True, timeout=60
+        )
         assert run.returncode == 0, (
             f"Concurrent preconditioner test failed with OMP_NUM_THREADS={omp_threads}, "
             f"OPENLBM_SCHUR_CUTOFF={cutoff!r}:\n"
@@ -1018,7 +1045,10 @@ int main() {
         assert "Concurrent host-thread preconditioner and true residual tests passed." in run.stdout
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Global operator new interposition requires Linux ELF")
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Global operator new interposition requires Linux ELF",
+)
 def test_precond_workspace_growth_alloc_failure_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1386,7 +1416,7 @@ int main() {
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile PrecondWorkspace growth OOM regression test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -1423,20 +1453,27 @@ def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
                 "-DBUILD_TESTING=OFF",
                 "-DOPENLBM_BUILD_STATIC=OFF",
             ],
+            check=False,
             capture_output=True,
             text=True,
         )
-        assert cfg_lib.returncode == 0, f"OpenLBM CMake configure failed:\n{cfg_lib.stdout}\n{cfg_lib.stderr}"
+        assert cfg_lib.returncode == 0, (
+            f"OpenLBM CMake configure failed:\n{cfg_lib.stdout}\n{cfg_lib.stderr}"
+        )
         bld_lib = subprocess.run(
             [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
+            check=False,
             capture_output=True,
             text=True,
         )
-        assert bld_lib.returncode == 0, f"OpenLBM CMake build failed:\n{bld_lib.stdout}\n{bld_lib.stderr}"
+        assert bld_lib.returncode == 0, (
+            f"OpenLBM CMake build failed:\n{bld_lib.stdout}\n{bld_lib.stderr}"
+        )
 
     install_dir = tmp_path / "install"
     inst = subprocess.run(
         [cmake, "--install", str(build_dir), "--config", "Release", "--prefix", str(install_dir)],
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -1609,13 +1646,17 @@ int main() {
             "-DCMAKE_BUILD_TYPE=Release",
             f"-DCMAKE_PREFIX_PATH={install_dir}",
         ],
+        check=False,
         capture_output=True,
         text=True,
     )
-    assert cfg.returncode == 0, f"External consumer CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
+    assert cfg.returncode == 0, (
+        f"External consumer CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
+    )
 
     bld = subprocess.run(
         [cmake, "--build", str(consumer_build), "--config", "Release", "--parallel"],
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -1633,16 +1674,22 @@ int main() {
         lib_dirs = [str(p) for p in (install_dir / "lib", install_dir / "lib64") if p.is_dir()]
         existing_ld = env.get("LD_LIBRARY_PATH", "")
         if lib_dirs:
-            env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([existing_ld] if existing_ld else []))
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(
+                lib_dirs + ([existing_ld] if existing_ld else [])
+            )
 
-    run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=30)
+    run = subprocess.run(
+        [str(exe_path)], check=False, env=env, capture_output=True, text=True, timeout=30
+    )
     assert run.returncode == 0, (
         f"External consumer binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "External consumer portability test passed." in run.stdout
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux")
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux"
+)
 def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
     """Under a strict 128 MiB RLIMIT_AS, T3L2 resting GMRES with restart=max_iter=1,000,000 and INT_MAX converges in 1 step."""
     cxx = os.environ.get("CXX", "g++")
@@ -1733,7 +1780,7 @@ int main() {
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile C++ RLIMIT_AS regression test:\n"
         f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
@@ -1741,7 +1788,7 @@ int main() {
 
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env)
+    run = subprocess.run([str(exe_path)], check=False, capture_output=True, text=True, env=env)
     assert run.returncode == 0, (
         f"C++ 128 MiB RLIMIT_AS GMRES regression test failed:\n"
         f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
@@ -1777,7 +1824,9 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
         if shutil.which("cmake") is not None:
             exe_path = _build_ctest_target_with_cmake("cpp_slab_basis_test", tmp_path)
             run = _run_cpp_binary(exe_path)
-            assert run.returncode == 0, f"CMake-built SlabBasis OOM test failed:\n{run.stdout}\n{run.stderr}"
+            assert run.returncode == 0, (
+                f"CMake-built SlabBasis OOM test failed:\n{run.stdout}\n{run.stderr}"
+            )
             assert "All SlabBasis OOM tests passed." in run.stdout
             return
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
@@ -1795,7 +1844,7 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile SlabBasis OOM test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -1804,8 +1853,7 @@ def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path) -> None:
 
     run = _run_cpp_binary(exe_path)
     assert run.returncode == 0, (
-        f"SlabBasis OOM test binary failed:\n"
-        f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+        f"SlabBasis OOM test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "All SlabBasis OOM tests passed." in run.stdout
 
@@ -1830,8 +1878,10 @@ def test_cpp_split_complex_dense_kernels(tmp_path: Path) -> None:
             "-o",
             str(exe_path),
         ]
-        comp = subprocess.run(compile_cmd, capture_output=True, text=True)
-        assert comp.returncode == 0, f"Failed to compile split-dense test:\n{comp.stderr}\n{comp.stdout}"
+        comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
+        assert comp.returncode == 0, (
+            f"Failed to compile split-dense test:\n{comp.stderr}\n{comp.stdout}"
+        )
     elif exe_path is None:
         if shutil.which("cmake") is None:
             pytest.skip("Neither a C++ compiler nor CMake is available on PATH")
@@ -1846,7 +1896,9 @@ def test_cpp_batched_transforms_memory_and_zero_alloc_apply(tmp_path: Path) -> N
     """Verify *_batch transforms across levels 1,2,3,4,5,7,8,9,20, odd/even T, both FFT radices,
     padded grid_stride, nullptr outputs, 1 & 4 threads, memory_bytes(), and zero-alloc apply()."""
     if sys.platform == "win32":
-        pytest.skip("Custom operator new + direct g++ link check runs on POSIX; MSVC headers tested separately")
+        pytest.skip(
+            "Custom operator new + direct g++ link check runs on POSIX; MSVC headers tested separately"
+        )
 
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx) is None:
@@ -2175,7 +2227,7 @@ int main() {
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile downstream batched test:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -2186,7 +2238,9 @@ int main() {
     for nthreads in ("1", "4"):
         env = os.environ.copy()
         env["OMP_NUM_THREADS"] = nthreads
-        run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env, timeout=60)
+        run = subprocess.run(
+            [str(exe_path)], check=False, capture_output=True, text=True, env=env, timeout=60
+        )
         assert run.returncode == 0, (
             f"Downstream batched test binary failed with OMP_NUM_THREADS={nthreads}:\n"
             f"stderr:\n{run.stderr}\n"
@@ -2230,7 +2284,9 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> 
         pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
 
     lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; build or install openlbm first."
+    assert lib_path.exists(), (
+        f"Shared library not found at {lib_path}; build or install openlbm first."
+    )
 
     cpp_src = REPO_ROOT / "tests" / f"{target_name}.cpp"
     exe_path = tmp_path / target_name
@@ -2248,7 +2304,7 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> 
         "-o",
         str(exe_path),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, (
         f"Failed to compile {target_name}:\n"
         f"cmd: {' '.join(compile_cmd)}\n"
@@ -2258,10 +2314,6 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> 
 
     run = _run_cpp_binary(exe_path)
     assert run.returncode == 0, (
-        f"{target_name} failed:\n"
-        f"stderr:\n{run.stderr}\n"
-        f"stdout:\n{run.stdout}"
+        f"{target_name} failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "All C API basic-state compatibility tests passed." in run.stdout
-
-

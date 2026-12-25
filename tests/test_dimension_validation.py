@@ -11,11 +11,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from openlbm import DryLBM
 from openlbm.core import OpenLBMConfig, find_library, get_lib
 from openlbm.model import MAX_NLAT, MAX_NLEV, MAX_NLON, MAX_TRUNCATION
-
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -79,7 +77,9 @@ def test_c_abi_rejects_crafted_dimensions_directly() -> None:
         if sigma_ptr is not None:
             cfg.sigma = sigma_ptr
         handle = lib.openlbm_create(ctypes.byref(cfg))
-        assert not handle, f"Expected openlbm_create to reject T={trunc}, L={nlev}, nlat={nlat}, nlon={nlon}"
+        assert not handle, (
+            f"Expected openlbm_create to reject T={trunc}, L={nlev}, nlat={nlat}, nlon={nlon}"
+        )
 
 
 def test_cli_info_overflow_exits_fast_without_hanging() -> None:
@@ -89,6 +89,7 @@ def test_cli_info_overflow_exits_fast_without_hanging() -> None:
     cli = resolve_openlbm_cli()
     proc = subprocess.run(
         [*cli, "info", "-T", "357913942", "-L", "1"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=30,
@@ -141,7 +142,9 @@ def _run_cpp_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
         ]
         existing_path = env.get("PATH", "")
         env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
-    return subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run(
+        [str(exe_path)], check=False, env=env, capture_output=True, text=True, timeout=30
+    )
 
 
 def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
@@ -149,7 +152,9 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
     prebuilt = _find_ctest_binary("cpp_grid_validation_test")
     if prebuilt is not None:
         run = _run_cpp_binary(prebuilt)
-        assert run.returncode == 0, f"Prebuilt C++ test failed ({prebuilt}):\n{run.stdout}\n{run.stderr}"
+        assert run.returncode == 0, (
+            f"Prebuilt C++ test failed ({prebuilt}):\n{run.stdout}\n{run.stderr}"
+        )
         assert "All C++ grid dimension validation tests passed." in run.stdout
         return
 
@@ -158,7 +163,16 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
         assert cmake is not None, "cmake is required to build cpp_grid_validation_test on Windows"
         build_dir = tmp_path / "cmake_build"
         cfg = subprocess.run(
-            [cmake, "-S", str(REPO_ROOT), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"],
+            [
+                cmake,
+                "-S",
+                str(REPO_ROOT),
+                "-B",
+                str(build_dir),
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DBUILD_TESTING=ON",
+            ],
+            check=False,
             capture_output=True,
             text=True,
         )
@@ -174,6 +188,7 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
                 "cpp_grid_validation_test",
                 "--parallel",
             ],
+            check=False,
             capture_output=True,
             text=True,
         )
@@ -208,7 +223,7 @@ def test_cpp_grid_validation_unit_suite(tmp_path: Path) -> None:
         "-o",
         str(out_bin),
     ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
     assert comp.returncode == 0, f"C++ test compile failed:\n{comp.stderr}"
 
     run = _run_cpp_binary(out_bin)

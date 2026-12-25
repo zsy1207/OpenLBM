@@ -14,18 +14,17 @@ Verifies that:
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import os
 import shutil
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pytest
-
 from openlbm import DryLBM, SolverType, TimeScheme
 from openlbm.core import OpenLBMSolveInfo, OpenLBMSolveInfoEx, find_library
 
@@ -59,21 +58,44 @@ def _run_c_binary(exe_path: Path) -> subprocess.CompletedProcess[str]:
         ]
         existing_path = env.get("PATH", "")
         env["PATH"] = os.pathsep.join(dll_dirs + ([existing_path] if existing_path else []))
-    return subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run(
+        [str(exe_path)], check=False, env=env, capture_output=True, text=True, timeout=30
+    )
 
 
 def _build_ctest_target_with_cmake(target_name: str, tmp_path: Path) -> Path:
     cmake = shutil.which("cmake")
-    assert cmake is not None, "cmake is required to build C ABI tests when prebuilt CTest binaries are absent"
+    assert cmake is not None, (
+        "cmake is required to build C ABI tests when prebuilt CTest binaries are absent"
+    )
     build_dir = tmp_path / "cmake_build"
     cfg = subprocess.run(
-        [cmake, "-S", str(REPO_ROOT), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"],
+        [
+            cmake,
+            "-S",
+            str(REPO_ROOT),
+            "-B",
+            str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTING=ON",
+        ],
+        check=False,
         capture_output=True,
         text=True,
     )
     assert cfg.returncode == 0, f"CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}"
     bld = subprocess.run(
-        [cmake, "--build", str(build_dir), "--config", "Release", "--target", target_name, "--parallel"],
+        [
+            cmake,
+            "--build",
+            str(build_dir),
+            "--config",
+            "Release",
+            "--target",
+            target_name,
+            "--parallel",
+        ],
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -232,7 +254,9 @@ def test_concurrent_solve_and_integrate_diagnostics_isolation() -> None:
                         assert info.converged is False
                         assert info.pinned_converged is True
                         assert info.rel_residual == pytest.approx(1.0, abs=1e-12)
-                        assert info.abs_residual == pytest.approx(ref_info_ig.abs_residual, rel=1e-12)
+                        assert info.abs_residual == pytest.approx(
+                            ref_info_ig.abs_residual, rel=1e-12
+                        )
                         assert info.unscaled_abs_residual == pytest.approx(1e-8, abs=1e-18)
                         assert info.pinned_rel_residual < 1e-12
                         assert np.allclose(x, ref_incompat_gmres, rtol=1e-12, atol=1e-12)
@@ -243,7 +267,9 @@ def test_concurrent_solve_and_integrate_diagnostics_isolation() -> None:
                         assert info.converged is False
                         assert info.pinned_converged is True
                         assert info.rel_residual == pytest.approx(1.0, abs=1e-12)
-                        assert info.abs_residual == pytest.approx(ref_info_ib.abs_residual, rel=1e-12)
+                        assert info.abs_residual == pytest.approx(
+                            ref_info_ib.abs_residual, rel=1e-12
+                        )
                         assert info.unscaled_abs_residual == pytest.approx(1e-8, abs=1e-18)
                         assert info.pinned_rel_residual < 1e-12
                         assert np.allclose(x, ref_incompat_bi, rtol=1e-12, atol=1e-12)
@@ -278,7 +304,10 @@ def test_concurrent_solve_and_integrate_diagnostics_isolation() -> None:
                         assert np.allclose(x, ref_rk4, rtol=1e-12, atol=1e-12)
                     else:
                         x, info = model.integrate_spec(
-                            f_spec=f_compat_vor, dt=1800.0, nsteps=5, scheme=TimeScheme.SEMI_IMPLICIT
+                            f_spec=f_compat_vor,
+                            dt=1800.0,
+                            nsteps=5,
+                            scheme=TimeScheme.SEMI_IMPLICIT,
                         )
                         assert info.converged is True
                         assert info.pinned_converged is True

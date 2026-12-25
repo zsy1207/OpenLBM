@@ -13,7 +13,6 @@ import threading
 
 import numpy as np
 import pytest
-
 from openlbm import DryLBM, SolverType, TimeScheme
 from openlbm.core import find_library, get_lib
 
@@ -83,8 +82,7 @@ def test_concurrent_steady_solve_and_spectral_transforms() -> None:
 
         fs = [rng.standard_normal(model.state_size) * 1e-6 for _ in range(n_workers)]
         grids = [
-            rng.standard_normal((model.nlev, model.nlat, model.nlon))
-            for _ in range(n_workers)
+            rng.standard_normal((model.nlev, model.nlat, model.nlon)) for _ in range(n_workers)
         ]
 
         steady_refs = [
@@ -134,14 +132,10 @@ def test_concurrent_error_state_isolation() -> None:
         def error_worker() -> None:
             for _ in range(30):
                 with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-                    model.integrate_spec(
-                        dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT
-                    )
+                    model.integrate_spec(dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
                 # Direct C API null-pointer error check on this thread
                 null_dbl = ctypes.POINTER(ctypes.c_double)()
-                rc = model._lib.openlbm_apply_operator(
-                    model._handle, null_dbl, null_dbl
-                )
+                rc = model._lib.openlbm_apply_operator(model._handle, null_dbl, null_dbl)
                 assert rc != 0
                 err = model._lib.openlbm_last_error(model._handle).decode("utf-8")
                 assert "null pointer" in err
@@ -166,9 +160,10 @@ def test_per_handle_error_isolation_single_thread() -> None:
     """Two live handles on one thread keep independent openlbm_last_error state."""
     rng = np.random.default_rng(17)
 
-    with DryLBM(truncation=15, nlev=4, num_threads=1) as model_a, DryLBM(
-        truncation=15, nlev=4, num_threads=1
-    ) as model_b:
+    with (
+        DryLBM(truncation=15, nlev=4, num_threads=1) as model_a,
+        DryLBM(truncation=15, nlev=4, num_threads=1) as model_b,
+    ):
         x_a = rng.standard_normal(model_a.state_size)
         x_b = rng.standard_normal(model_b.state_size)
 
@@ -207,7 +202,9 @@ def test_per_handle_error_isolation_single_thread() -> None:
         assert last_err(model_b) == err_b
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="C++ operator new interposition test requires Linux")
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="C++ operator new interposition test requires Linux"
+)
 def test_two_handle_error_isolation_under_bookkeeping_alloc_failure(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -383,7 +380,9 @@ int main() {
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="C++ operator new interposition test requires Linux")
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="C++ operator new interposition test requires Linux"
+)
 def test_fallback_error_snapshot_lifetime_under_slot_pressure(tmp_path: pathlib.Path) -> None:
     """Returned openlbm_last_error() pointer stays stable under >16-thread fallback slot eviction."""
     cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
@@ -598,9 +597,7 @@ def test_cross_thread_handle_destruction_and_worker_reuse() -> None:
             for idx, m in enumerate(handles):
                 if idx % 2 == 0:
                     with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-                        m.integrate_spec(
-                            dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT
-                        )
+                        m.integrate_spec(dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
                 else:
                     rc = m._lib.openlbm_apply_operator(m._handle, null_dbl, null_dbl)
                     assert rc != 0
@@ -626,9 +623,7 @@ def test_cross_thread_handle_destruction_and_worker_reuse() -> None:
             def reuse_worker() -> None:
                 assert last_err(fresh) == ""
                 with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-                    fresh.integrate_spec(
-                        dt=-5.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT
-                    )
+                    fresh.integrate_spec(dt=-5.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
                 assert "dt" in last_err(fresh)
                 y = fresh.apply_operator(x)
                 assert np.all(np.isfinite(y))
@@ -643,9 +638,7 @@ def test_cross_thread_handle_destruction_and_worker_reuse() -> None:
 
         def short_lived_error() -> None:
             with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-                shared.integrate_spec(
-                    dt=-1.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT
-                )
+                shared.integrate_spec(dt=-1.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
             assert "dt" in last_err(shared)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as temp_pool:
@@ -662,9 +655,10 @@ def test_set_basic_state_invalidates_imex_cache() -> None:
     """Updating basic state clears cached IMEX LU factorizations cleanly."""
     rng = np.random.default_rng(99)
 
-    with DryLBM(truncation=15, nlev=4, num_threads=1) as model, DryLBM(
-        truncation=15, nlev=4, num_threads=1
-    ) as fresh:
+    with (
+        DryLBM(truncation=15, nlev=4, num_threads=1) as model,
+        DryLBM(truncation=15, nlev=4, num_threads=1) as fresh,
+    ):
         f = rng.standard_normal(model.state_size) * 1e-6
         dts = [600.0, 1200.0, 1800.0, 2400.0]
 
@@ -682,9 +676,7 @@ def test_set_basic_state_invalidates_imex_cache() -> None:
         fresh.set_basic_state(u=u_new, T=T_new)
 
         refs = [
-            fresh.integrate_spec(
-                f_spec=f, dt=dt, nsteps=3, scheme=TimeScheme.SEMI_IMPLICIT
-            )[0]
+            fresh.integrate_spec(f_spec=f, dt=dt, nsteps=3, scheme=TimeScheme.SEMI_IMPLICIT)[0]
             for dt in dts
         ]
 
@@ -692,9 +684,7 @@ def test_set_basic_state_invalidates_imex_cache() -> None:
             out, _ = model.integrate_spec(
                 f_spec=f, dt=dts[i], nsteps=3, scheme=TimeScheme.SEMI_IMPLICIT
             )
-            rel = float(np.linalg.norm(out - refs[i])) / max(
-                float(np.linalg.norm(refs[i])), 1e-30
-            )
+            rel = float(np.linalg.norm(out - refs[i])) / max(float(np.linalg.norm(refs[i])), 1e-30)
             assert rel < 1e-12
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
@@ -702,7 +692,9 @@ def test_set_basic_state_invalidates_imex_cache() -> None:
                 fut.result()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
+)
 def test_apply_workspace_allocation_failure_and_retry() -> None:
     """Concurrent leased ApplyScratch std::bad_alloc recovers cleanly with exact memory accounting."""
     script = r"""
@@ -818,9 +810,10 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
 def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
     """Immutable padded basic-state cache and leased scratch pool preserve #40 accounting and #8 safety."""
     rng = np.random.default_rng(408)
-    with DryLBM(truncation=21, nlev=10, num_threads=1) as reused, DryLBM(
-        truncation=21, nlev=10, num_threads=1
-    ) as fresh:
+    with (
+        DryLBM(truncation=21, nlev=10, num_threads=1) as reused,
+        DryLBM(truncation=21, nlev=10, num_threads=1) as fresh,
+    ):
         ngrid2d = len(reused.lat) * len(reused.lon)
         assert (ngrid2d * 8) % 4096 == 0
         level_stride = ngrid2d + 8
@@ -883,7 +876,10 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
             return {name: int(fn()) for name, fn in omp_queries.items()}
 
         creator_icv = omp_icv()
-        print(f"creator OpenMP ICV={creator_icv or 'unavailable'}; kernel team not exported", flush=True)
+        print(
+            f"creator OpenMP ICV={creator_icv or 'unavailable'}; kernel team not exported",
+            flush=True,
+        )
 
         block_size = reused.nlev * reused.nmodes
         field_slices = {
@@ -922,8 +918,9 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         # A known identical ICV still requires exact equality.
         cross_roundoff = 32.0 * np.finfo(np.float64).eps
 
-        def cross_host_matches(actual: np.ndarray, reference: np.ndarray,
-                               worker_icv: dict[str, int]) -> bool:
+        def cross_host_matches(
+            actual: np.ndarray, reference: np.ndarray, worker_icv: dict[str, int]
+        ) -> bool:
             if not (np.isfinite(actual).all() and np.isfinite(reference).all()):
                 return False
             if np.array_equal(actual, reference):
@@ -947,8 +944,7 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
                 delta_linf = float(np.max(np.abs(delta)))
                 if not all(np.isfinite((ref_l2, ref_linf, delta_l2, delta_linf))):
                     return False
-                if (delta_l2 > cross_roundoff * ref_l2
-                        or delta_linf > cross_roundoff * ref_linf):
+                if delta_l2 > cross_roundoff * ref_l2 or delta_linf > cross_roundoff * ref_linf:
                     return False
             return True
 
@@ -971,8 +967,11 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
             same_failures = []
             cross_failures = []
-            if not (np.isfinite(local_ref).all() and np.isfinite(serial_again).all()
-                    and np.array_equal(serial_again, local_ref)):
+            if not (
+                np.isfinite(local_ref).all()
+                and np.isfinite(serial_again).all()
+                and np.array_equal(serial_again, local_ref)
+            ):
                 same_failures.append(f"worker {i} serial same-host: {serial_metrics}")
             if not cross_host_matches(local_ref, refs[i], icv):
                 cross_failures.append(f"worker {i} serialized worker vs creator: {cross_metrics}")
@@ -1030,7 +1029,9 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         assert peak_bytes <= mem_non_rest + 3 * single_caller_upper
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
+)
 def test_spectral_scratch_allocation_failure_and_retry() -> None:
     """Concurrent leased SpectralTransform::ThreadScratch bad_alloc recovers with exact memory accounting."""
     script = r"""
@@ -1128,7 +1129,9 @@ with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
+)
 @pytest.mark.parametrize("headroom_kib", [64, 512, 1024])
 def test_multithreaded_spectral_scratch_allocation_failure_and_retry(headroom_kib: int) -> None:
     """OpenMP worker get_scratch() bad_alloc returns C error instead of SIGABRT and recovers on retry."""
@@ -1197,7 +1200,9 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=1) as large,
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux")
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="RLIMIT_AS /proc/self/status test requires Linux"
+)
 def test_handle_remains_valid_after_failed_set_basic_state() -> None:
     """Failed set_basic_state under RLIMIT_AS preserves prior basic state and handle validity."""
     script = r"""
@@ -1270,7 +1275,9 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="C++ operator new interposition test requires Linux")
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="C++ operator new interposition test requires Linux"
+)
 def test_warmed_3d_apply_zero_alloc_and_tile_scratch_oom_retry(tmp_path: pathlib.Path) -> None:
     """Warmed 3D apply() performs zero heap allocations and grows tile scratch transactionally on OOM."""
     cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
@@ -1535,7 +1542,10 @@ int main() {
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="C++ pthread_mutex_lock / operator new interposition test requires Linux")
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="C++ pthread_mutex_lock / operator new interposition test requires Linux",
+)
 def test_swap_state_lock_failure_rolls_back_without_partial_commit(tmp_path: pathlib.Path) -> None:
     """LinearOperator::swap_state propagates lock std::system_error and OOM with original state intact."""
     cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")

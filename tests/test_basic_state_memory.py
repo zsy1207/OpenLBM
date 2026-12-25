@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
-
 from conftest import make_3d_basic_state
 from openlbm import DryLBM
 from openlbm.core import get_lib
@@ -33,9 +32,10 @@ _REST_HISTORICAL_ACCOUNTING_GRANULARITY_BYTES = 64
 def test_resting_state_basic_state_grid_and_state_transforms_match_uniform_3d() -> None:
     """Resting basic-state C API accessors must match an equivalent uniform 3D basic state."""
     rng = np.random.default_rng(2026)
-    with DryLBM(truncation=10, nlev=5, num_threads=1) as rest_model, DryLBM(
-        truncation=10, nlev=5, num_threads=1
-    ) as full_model:
+    with (
+        DryLBM(truncation=10, nlev=5, num_threads=1) as rest_model,
+        DryLBM(truncation=10, nlev=5, num_threads=1) as full_model,
+    ):
         T0 = np.linspace(215.0, 285.0, rest_model.nlev, dtype=np.float64)
         ps0 = 98765.0
         rest_model.set_basic_state_rest(T0_profile=T0, ps0=ps0)
@@ -101,9 +101,10 @@ def test_3d_apply_numerical_equivalence_and_workspace_aliasing() -> None:
     rng = np.random.default_rng(77)
 
     # 1. Uniform 3D basic state through 3D apply() must match resting pure-spectral fast path
-    with DryLBM(truncation=10, nlev=5, num_threads=1) as m_rest, DryLBM(
-        truncation=10, nlev=5, num_threads=1
-    ) as m_3d:
+    with (
+        DryLBM(truncation=10, nlev=5, num_threads=1) as m_rest,
+        DryLBM(truncation=10, nlev=5, num_threads=1) as m_3d,
+    ):
         T0 = np.linspace(220.0, 280.0, m_rest.nlev, dtype=np.float64)
         ps0 = 100500.0
         m_rest.set_basic_state_rest(T0_profile=T0, ps0=ps0)
@@ -121,12 +122,15 @@ def test_3d_apply_numerical_equivalence_and_workspace_aliasing() -> None:
         y_rest = m_rest.apply_operator(x)
         y_3d = m_3d.apply_operator(x)
         rel_err = float(np.linalg.norm(y_3d - y_rest) / np.linalg.norm(y_rest))
-        assert rel_err < 1e-12, f"Uniform 3D apply() diverged from resting fast path: rel_err={rel_err:.3e}"
+        assert rel_err < 1e-12, (
+            f"Uniform 3D apply() diverged from resting fast path: rel_err={rel_err:.3e}"
+        )
 
     # 2. Full 3D basic state: repeated apply(), multi-thread consistency, and strict linearity
-    with DryLBM(truncation=15, nlev=8, num_threads=1) as m1, DryLBM(
-        truncation=15, nlev=8, num_threads=2
-    ) as m2:
+    with (
+        DryLBM(truncation=15, nlev=8, num_threads=1) as m1,
+        DryLBM(truncation=15, nlev=8, num_threads=2) as m2,
+    ):
         bs = make_3d_basic_state(m1.lat, m1.lon, m1.sigma)
         m1.set_basic_state(**bs)
         m2.set_basic_state(**bs)
@@ -271,7 +275,9 @@ def test_lean_storage_preserved_across_truncate_and_projection_rollback() -> Non
         # 2. Failed opt-in projection from resting state rolls back atomically with lean rest storage.
         ps_overflow = np.full((m.nlat, m.nlon), 1.0, dtype=np.float64)
         ps_overflow[: m.nlat // 2, :] = 1e307
-        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+        with pytest.raises(
+            RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"
+        ):
             m.set_basic_state(
                 u=bs["u"], v=bs["v"], T=bs["T"], ps=ps_overflow, spectral_truncate=True
             )
@@ -299,7 +305,9 @@ def test_lean_storage_preserved_across_truncate_and_projection_rollback() -> Non
         np.testing.assert_array_equal(y_opt_trunc, y_explicit_trunc)
 
         # 4. Failed opt-in projection from 3D state rolls back atomically with lean 3D storage.
-        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+        with pytest.raises(
+            RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"
+        ):
             m.set_basic_state(
                 u=bs["u"], v=bs["v"], T=bs["T"], ps=ps_overflow, spectral_truncate=True
             )
@@ -321,7 +329,9 @@ def test_lean_storage_preserved_across_truncate_and_projection_rollback() -> Non
         bs_raw_overflow = {k: v.copy() for k, v in m.get_basic_state().items()}
         assert m.memory_bytes == mem_raw_3d
 
-        with pytest.raises(RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"):
+        with pytest.raises(
+            RuntimeError, match=r"spectrally projected ps must be finite and strictly positive"
+        ):
             m.truncate_basic_state()
         assert m.memory_bytes == mem_raw_3d
         for key in ("u", "v", "T", "ps"):

@@ -28,22 +28,16 @@ class ZonalPreconditioner {
 public:
     /** Couplings of the linear operator, owned by LinearOperator. */
     struct Couplings {
-        const std::vector<double>& hdiff_rate;      // temperature [T + 1]
-        const std::vector<double>& hdiff_rate_mom;  // vorticity and divergence [T + 1]
-        const std::vector<double>& C_gw;        // [K * K]
-        const std::vector<double>& cor_minus;   // [ncomplex]
-        const std::vector<double>& cor_plus;    // [ncomplex]
-        const std::vector<double>& cor_beta;    // [ncomplex]
+        const std::vector<double>& hdiff_rate;     // temperature [T + 1]
+        const std::vector<double>& hdiff_rate_mom; // vorticity and divergence [T + 1]
+        const std::vector<double>& C_gw;           // [K * K]
+        const std::vector<double>& cor_minus;      // [ncomplex]
+        const std::vector<double>& cor_plus;       // [ncomplex]
+        const std::vector<double>& cor_beta;       // [ncomplex]
     };
 
-    ZonalPreconditioner(
-        const Grid& grid,
-        const SpectralTransform& spec,
-        const Config& cfg,
-        const BasicState& bs,
-        const Couplings& op,
-        int schur_cutoff
-    );
+    ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec, const Config& cfg,
+                        const BasicState& bs, const Couplings& op, int schur_cutoff);
 
     /** Heap memory of the tables for a given cutoff in 0..T. */
     static std::size_t table_bytes(const Grid& grid, int schur_cutoff) noexcept;
@@ -66,14 +60,14 @@ private:
     // ordered from the smallest n. prev is the group (or, for the first one, the dense block)
     // with smaller n, next the group with larger n.
     struct TailBlock {
-        int n0 = 0;             // smallest n of the group (step 2)
-        int count = 0;          // modes in this group (1 or 2)
-        int prev_count = 0;     // modes coupled below
-        int next_count = 0;     // modes coupled above
-        std::size_t inv = 0;    // B^{-1}                  [dim x dim]
-        std::size_t upper = 0;  // coupling to next group  [dim x next_dim]
-        std::size_t lower = 0;  // B^{-1} * coupling below [dim x prev_dim]
-        std::size_t seam = 0;   // coupling dense -> first group [prev_dim x dim], first group only
+        int n0 = 0;            // smallest n of the group (step 2)
+        int count = 0;         // modes in this group (1 or 2)
+        int prev_count = 0;    // modes coupled below
+        int next_count = 0;    // modes coupled above
+        std::size_t inv = 0;   // B^{-1}                  [dim x dim]
+        std::size_t upper = 0; // coupling to next group  [dim x next_dim]
+        std::size_t lower = 0; // B^{-1} * coupling below [dim x prev_dim]
+        std::size_t seam = 0;  // coupling dense -> first group [prev_dim x dim], first group only
     };
     struct BuildInput;
     struct BuildScratch;
@@ -87,7 +81,7 @@ private:
 
     const Grid& grid_;
     int K_ = 0;
-    int B_ = 0;  // K + 1
+    int B_ = 0; // K + 1
     int T_ = 0;
     int n_schur_ = 0;
 
@@ -95,12 +89,12 @@ private:
     std::vector<float> lap_, cor_minus_, cor_plus_, hydro_G_, C_gw_;
 
     // Per (m, level): L_vor^{-1}, L_T^{-1} (split complex) and Im of the vor -> T coupling
-    std::vector<std::size_t> level_offset_;  // per m, in units of ld * Nm floats
+    std::vector<std::size_t> level_offset_; // per m, in units of ld * Nm floats
     std::vector<float> vor_inv_, temp_inv_, vor_to_temp_;
 
     // Equilibrated dense (div, pi) Schur complement per m
-    std::vector<std::size_t> schur_offset_;  // per m, floats
-    std::vector<std::size_t> scale_offset_;  // per m, elements
+    std::vector<std::size_t> schur_offset_; // per m, floats
+    std::vector<std::size_t> scale_offset_; // per m, elements
     std::vector<float> schur_lu_;
     std::vector<float> schur_row_, schur_col_;
     std::vector<int> schur_perm_;
@@ -111,6 +105,6 @@ private:
     std::vector<float> tail_mat_;
 };
 
-}  // namespace openlbm::detail
+} // namespace openlbm::detail
 
-#endif  // OPENLBM_ZONAL_PRECONDITIONER_HPP
+#endif // OPENLBM_ZONAL_PRECONDITIONER_HPP
