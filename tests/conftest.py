@@ -4,22 +4,30 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 import sysconfig
+import textwrap
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 # Ensure openlbm python package is importable even before editable install
-REPO_ROOT = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
 PYTHON_DIR = REPO_ROOT / "python"
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 if str(BENCHMARKS_DIR) not in sys.path:
     sys.path.insert(0, str(BENCHMARKS_DIR))
 
+from _native_helpers import configure_cmake, find_ctest_binary
 from synthetic_atmosphere import (
     make_gill_heating as make_gill_heating,
 )
@@ -100,6 +108,79 @@ def resolve_openlbm_cli() -> list[str]:
     return [sys.executable, "-m", "openlbm.cli"]
 
 
+_RLIMIT_AS_PRELUDE = """\
+import resource
+
+def _apply_rlimit_as(headroom_bytes: int, *, min_limit_bytes: int = 0) -> tuple[int, int]:
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = max(min_limit_bytes, vm_now + headroom_bytes)
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    return soft, hard
+"""
+
+
+def run_rlimit_as_subprocess(
+    script: str,
+    *,
+    env_overrides: Mapping[str, str] | None = None,
+    expected_stdout: Sequence[str] = (),
+    failure_context: str = "Expected RLIMIT_AS subprocess to exit 0",
+) -> subprocess.CompletedProcess[str]:
+    """Run a Python script in a subprocess with ``_apply_rlimit_as`` preloaded.
+
+    Skips on non-Linux platforms or when ``resource.RLIMIT_AS`` / ``/proc/self/status``
+    are unavailable. Prepends ``PYTHON_DIR`` to ``PYTHONPATH`` and applies optional
+    ``env_overrides`` to the child environment.
+    """
+    if not sys.platform.startswith("linux"):
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    try:
+        import resource
+    except ImportError:
+        pytest.skip("resource module not available on this platform")
+
+    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(PYTHON_DIR)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
+    )
+    if env_overrides:
+        env.update(env_overrides)
+
+    full_script = f"{_RLIMIT_AS_PRELUDE}\n{textwrap.dedent(script)}"
+    proc = subprocess.run(
+        [sys.executable, "-c", full_script],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"{failure_context}, got exit {proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    for marker in expected_stdout:
+        assert marker in proc.stdout, (
+            f"Missing expected stdout marker {marker!r}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
+
+
 def _smoke_official_eccodes(eccodes_mod: object) -> bool:
     """Verify the official ``eccodes`` Python package can create and release a GRIB2 sample."""
     h = None
@@ -151,3 +232,80 @@ def tmp_io_dir(tmp_path: Path) -> Path:
     d = tmp_path / "io_artifacts"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+class SessionCMakeBuild:
+    """Lazily configures and reuses one temporary CMake build directory per pytest session."""
+
+    def __init__(self, build_dir: Path) -> None:
+        self.build_dir = build_dir
+        self._configured = False
+        self._built_targets: set[str] = set()
+
+    def _configure_args(self) -> list[str]:
+        args = [
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTING=ON",
+            "-DOPENLBM_BUILD_STATIC=ON",
+        ]
+        for env_var in ("CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"):
+            launcher = os.environ.get(env_var, "").strip()
+            if launcher:
+                args.append(f"-D{env_var}={launcher}")
+        if sys.platform == "win32":
+            debug_fmt = os.environ.get("CMAKE_MSVC_DEBUG_INFORMATION_FORMAT", "Embedded").strip()
+            if debug_fmt:
+                args.append(f"-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT={debug_fmt}")
+        return args
+
+    def ensure_configured(self) -> str:
+        cmake = shutil.which("cmake")
+        assert cmake is not None, (
+            "cmake is required to build C/C++ tests when prebuilt CTest binaries are absent"
+        )
+        if not self._configured:
+            configure_cmake(cmake, REPO_ROOT, self.build_dir, *self._configure_args())
+            self._configured = True
+        return cmake
+
+    def build_targets(self, *targets: str) -> Path:
+        cmake = self.ensure_configured()
+        pending = [t for t in targets if t not in self._built_targets]
+        if pending:
+            bld = subprocess.run(
+                [
+                    cmake,
+                    "--build",
+                    str(self.build_dir),
+                    "--config",
+                    "Release",
+                    "--target",
+                    *pending,
+                    "--parallel",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert bld.returncode == 0, (
+                f"CMake build failed for {', '.join(pending)}:\n{bld.stdout}\n{bld.stderr}"
+            )
+            self._built_targets.update(pending)
+        return self.build_dir
+
+    def build_ctest_target(self, target_name: str) -> Path:
+        self.build_targets(target_name)
+        exe_path = find_ctest_binary(target_name, build_dir=self.build_dir)
+        assert exe_path is not None, (
+            f"Built target '{target_name}' not found under {self.build_dir}"
+        )
+        return exe_path
+
+    def ensure_installable_libraries(self) -> Path:
+        return self.build_targets("openlbm", "openlbm_static")
+
+
+@pytest.fixture(scope="session")
+def session_cmake_build(tmp_path_factory: pytest.TempPathFactory) -> SessionCMakeBuild:
+    """Shared lazily-configured CMake build directory for C/C++ fallback tests."""
+    return SessionCMakeBuild(tmp_path_factory.mktemp("openlbm_cmake_session"))

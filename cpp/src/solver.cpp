@@ -2,6 +2,7 @@
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 #include "slab_basis.hpp"
+#include "solve_info_detail.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -436,16 +437,6 @@ inline void fill_solve_info(OpenLBMSolveInfoEx* info, int converged, int iterati
     info->pinned_abs_residual = pinned_abs_residual;
 }
 
-inline void copy_solve_info_v1(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfo* dst) noexcept {
-    if (!dst) return;
-    dst->converged = src.converged;
-    dst->iterations = src.iterations;
-    dst->matvecs = src.matvecs;
-    dst->rel_residual = src.rel_residual;
-    dst->abs_residual = src.abs_residual;
-    dst->elapsed_sec = src.elapsed_sec;
-}
-
 enum class KrylovRhsStatus {
     Ready,
     ZeroForcing,
@@ -834,7 +825,7 @@ void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spe
     OpenLBMSolveInfoEx full_info{};
     solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info ? &full_info : nullptr,
                    residual_norm);
-    copy_solve_info_v1(full_info, info);
+    detail::copy_solve_info_v1(full_info, info);
 }
 
 void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
@@ -993,7 +984,7 @@ void solve_bicgstab(const Grid& grid, const LinearOperator& op, const double* f_
     OpenLBMSolveInfoEx full_info{};
     solve_bicgstab_ex(grid, op, f_spec, x_spec, tol, max_iter, info ? &full_info : nullptr,
                       residual_norm);
-    copy_solve_info_v1(full_info, info);
+    detail::copy_solve_info_v1(full_info, info);
 }
 
 void solve_bicgstab(const Grid& grid, const LinearOperator& op, const double* f_spec,
@@ -1128,11 +1119,11 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         // so each step executes two fused O(N) passes instead of four.
         const double half_dt = 0.5 * dt;
         const std::ptrdiff_t N_s = static_cast<std::ptrdiff_t>(N);
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(op.num_threads());
         std::vector<double> half_dt_L0(N, 0.0), rhs(N), x_pred(N);
         if (x0_spec) {
             op.apply_linear_gw(x.data(), half_dt_L0.data());
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
             for (std::ptrdiff_t i = 0; i < N_s; ++i) {
                 half_dt_L0[static_cast<std::size_t>(i)] *= half_dt;
             }
@@ -1147,13 +1138,13 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
             // corrector solve) directly into forming the predictor RHS.
             if (step == 0) {
                 if (f_spec) {
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
                     for (std::ptrdiff_t i = 0; i < N_s; ++i) {
                         const std::size_t iu = static_cast<std::size_t>(i);
                         rhs[iu] = x[iu] + dt * (Lx[iu] + f_spec[iu]) - half_dt_L0[iu];
                     }
                 } else {
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
                     for (std::ptrdiff_t i = 0; i < N_s; ++i) {
                         const std::size_t iu = static_cast<std::size_t>(i);
                         rhs[iu] = x[iu] + dt * Lx[iu] - half_dt_L0[iu];
@@ -1161,14 +1152,14 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
                 }
             } else {
                 if (f_spec) {
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
                     for (std::ptrdiff_t i = 0; i < N_s; ++i) {
                         const std::size_t iu = static_cast<std::size_t>(i);
                         const double h0 = x[iu] - rhs[iu];
                         rhs[iu] = x[iu] + dt * (Lx[iu] + f_spec[iu]) - h0;
                     }
                 } else {
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
                     for (std::ptrdiff_t i = 0; i < N_s; ++i) {
                         const std::size_t iu = static_cast<std::size_t>(i);
                         const double h0 = x[iu] - rhs[iu];
@@ -1188,14 +1179,14 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
             ++matvecs;
 
             if (f_spec) {
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
                 for (std::ptrdiff_t i = 0; i < N_s; ++i) {
                     const std::size_t iu = static_cast<std::size_t>(i);
                     const double h0 = x_pred[iu] - rhs[iu];
                     rhs[iu] = x[iu] + half_dt * (Lx[iu] + half_dt_L0[iu]) + dt * f_spec[iu] - h0;
                 }
             } else {
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
                 for (std::ptrdiff_t i = 0; i < N_s; ++i) {
                     const std::size_t iu = static_cast<std::size_t>(i);
                     const double h0 = x_pred[iu] - rhs[iu];
@@ -1249,7 +1240,7 @@ void integrate_time(const Grid& grid, const LinearOperator& op, const double* x0
     OpenLBMSolveInfoEx full_info{};
     integrate_time_ex(grid, op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
                       info ? &full_info : nullptr);
-    copy_solve_info_v1(full_info, info);
+    detail::copy_solve_info_v1(full_info, info);
 }
 
 } // namespace openlbm

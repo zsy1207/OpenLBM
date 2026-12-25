@@ -27,7 +27,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
+from conftest import (
+    make_3d_basic_state,
+    make_gill_heating,
+    make_zonal_basic_state,
+    run_rlimit_as_subprocess,
+)
 from openlbm import DryLBM, HdiffMomentumMode, SolverType, TimeScheme, VerticalScheme
 from openlbm.core import OpenLBMConfig, OpenLBMConfigV2, OpenLBMSolveInfo, get_lib
 
@@ -2337,9 +2342,13 @@ def test_preconditioner_compact_memory_and_schur_cutoff(monkeypatch: pytest.Monk
     mib = 1024.0 * 1024.0
     monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
     with DryLBM(truncation=42, nlev=20) as m42:
+        f42 = np.zeros(m42.state_size, dtype=np.float64)
+        f42[1] = 1e-6
         rest_mem0 = m42.memory_bytes / mib
         bs3d = make_3d_basic_state(m42.lat, m42.lon, m42.sigma)
         m42.set_basic_state(**bs3d)
+        # Warm the lazy preconditioner so mem_full includes the dense Schur tables
+        _ = m42.solve_steady_spec(f42, max_iter=1)
         mem_full = m42.memory_bytes / mib
         # The Schur blocks of all total wavenumbers fit the 1 GiB budget (86 MiB in float32)
         assert mem_full < 150.0, f"T42L20 3D memory too high: {mem_full:.2f} MiB"
@@ -2355,12 +2364,16 @@ def test_preconditioner_compact_memory_and_schur_cutoff(monkeypatch: pytest.Monk
         # A small cutoff trades iterations for memory.
         monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
         m42.set_basic_state(**bs3d)
+        _ = m42.solve_steady_spec(f42, max_iter=1)
         mem_cut = m42.memory_bytes / mib
         assert mem_cut < 95.0, f"T42L20 3D memory with cutoff 20 too high: {mem_cut:.2f} MiB"
 
     with DryLBM(truncation=63, nlev=20) as m63:
+        f63 = np.zeros(m63.state_size, dtype=np.float64)
+        f63[1] = 1e-6
         bs63 = make_3d_basic_state(m63.lat, m63.lon, m63.sigma)
         m63.set_basic_state(**bs63)
+        _ = m63.solve_steady_spec(f63, max_iter=1)
         mem_63 = m63.memory_bytes / mib
         assert mem_63 < 300.0, f"T63L20 3D memory with cutoff 20 too high: {mem_63:.2f} MiB"
 
@@ -3276,24 +3289,11 @@ def test_unstable_time_integration_reports_not_converged() -> None:
         assert res_grid["info"].converged is False
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="RLIMIT_AS regression requires Linux"
-)
 def test_gmres_bounded_slab_low_memory_and_fallback() -> None:
     """Verify large/INT_MAX restart remains bounded under tight RLIMIT_AS."""
     script = r"""
-import resource
 import numpy as np
 from openlbm import DryLBM, SolverType
-
-
-def get_vmsize_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as fp:
-        for line in fp:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
 
 # 1. T3L2 resting solve with one mean-temperature coefficient and huge/INT_MAX restart
 with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
@@ -3303,8 +3303,7 @@ with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
     f[2 * model.nlev * nmodes] = 1e-6
 
     # Cap virtual memory well below the ~854 MiB that an unbounded restart=1,000,000 slab would request
-    limit = max(128 * 1024 * 1024, get_vmsize_bytes() + 32 * 1024 * 1024)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    _apply_rlimit_as(32 * 1024 * 1024, min_limit_bytes=128 * 1024 * 1024)
 
     for restart in (30, 1_000_000, 2_147_483_647):
         x, info = model.solve_steady_spec(
@@ -3315,29 +3314,14 @@ with DryLBM(truncation=3, nlev=2, num_threads=1) as model:
         rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
         assert rel_res < 1e-12, f"T3L2 restart={restart} rel_res too high: {rel_res:.3e}"
 """
-    proc = subprocess.run(
-        [sys.executable, "-c", script], check=False, capture_output=True, text=True
-    )
-    assert proc.returncode == 0, (
-        f"T3L2 low-memory regression failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
+    run_rlimit_as_subprocess(script, failure_context="T3L2 low-memory regression failed")
 
     # 2. T42L20 resting solve under RLIMIT_AS tighter than a 64-column (~55 MiB) slab.
     # The smaller resting-state slab fits without requiring an initial large allocation;
     # explicit SlabBasis allocation-failure fallback is tested in cpp_slab_basis_test.
     fallback_script = r"""
-import resource
 import numpy as np
 from openlbm import DryLBM, SolverType
-
-
-def get_vmsize_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as fp:
-        for line in fp:
-            if line.startswith("VmSize:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmSize not found in /proc/self/status")
-
 
 with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     model.set_basic_state_rest()
@@ -3346,8 +3330,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     f[2 * model.nlev * nmodes] = 1e-6
 
     # 32 MiB headroom is strictly less than a 64-col (~55 MiB) T42L20 slab.
-    limit = get_vmsize_bytes() + 32 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    _apply_rlimit_as(32 * 1024 * 1024)
 
     x, info = model.solve_steady_spec(
         f, tol=1e-10, max_iter=1_000_000, restart=1_000_000, solver=SolverType.GMRES
@@ -3357,11 +3340,8 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as model:
     rel_res = float(np.linalg.norm(model.apply_operator(x) + f) / np.linalg.norm(f))
     assert rel_res < 1e-12, f"T42L20 fallback rel_res too high: {rel_res:.3e}"
 """
-    proc_fb = subprocess.run(
-        [sys.executable, "-c", fallback_script], check=False, capture_output=True, text=True
-    )
-    assert proc_fb.returncode == 0, (
-        f"T42L20 OOM chunk-fallback regression failed:\nstdout:\n{proc_fb.stdout}\nstderr:\n{proc_fb.stderr}"
+    run_rlimit_as_subprocess(
+        fallback_script, failure_context="T42L20 OOM chunk-fallback regression failed"
     )
 
 
@@ -3519,8 +3499,8 @@ def test_basic_state_update_repacks_workspace() -> None:
         mem_non_rest = m_reused.memory_bytes
         ngrid2d = len(m_reused.lat) * len(m_reused.lon)
         level_stride = ngrid2d + 8 if (ngrid2d * 8) % 4096 == 0 else ngrid2d
-        # 11 scratch + 8 cached 3D basic-state buffers (one with K+1 half-levels)
-        min_ws_3d_bytes = (19 * m_reused.nlev + 1) * level_stride * 8
+        # 9 scratch + 7 cached 3D basic-state buffers (one with K+1 half-levels)
+        min_ws_3d_bytes = (16 * m_reused.nlev + 1) * level_stride * 8
         assert mem_non_rest - mem_rest >= min_ws_3d_bytes
         out_bs1 = m_reused.apply_operator(x)
         m_reused.set_basic_state_rest()
@@ -4066,3 +4046,120 @@ def test_native_keeps_global_mean_raises_when_model_closed() -> None:
     model.close()
     with pytest.raises(RuntimeError, match="closed"):
         model._native_keeps_global_mean()
+
+
+@pytest.mark.parametrize(
+    "vertical_scheme",
+    [
+        VerticalScheme.SIMMONS_BURRIDGE,
+        VerticalScheme.LEGACY_MIDPOINT,
+        VerticalScheme.ARAKAWA_SUAREZ,
+    ],
+)
+def test_nonresting_vertical_advection_schemes_nlev1_and_sigma_order(
+    vertical_scheme: VerticalScheme,
+) -> None:
+    """Verify non-resting apply per field across vertical schemes, nlev==1, partial tiles, and sigma order."""
+    # Explicit T4 grid with 10x16 = 160 points (160 % 64 = 32), genuinely exercising a partial
+    # 64-point tile tail (whereas default T7 is 16x32 = 512 points with no tail).
+    truncation = 4
+    nlat = 10
+    nlon = 16
+    rng = np.random.default_rng(2026)
+
+    def _assert_state_close_per_field(
+        got: np.ndarray, expected: np.ndarray, nlev: int, nmodes: int
+    ) -> None:
+        block_size = nlev * nmodes
+        slices = (
+            slice(0, block_size),
+            slice(block_size, 2 * block_size),
+            slice(2 * block_size, 3 * block_size),
+            slice(3 * block_size, 3 * block_size + nmodes),
+        )
+        for sl in slices:
+            exp_block = expected[sl]
+            scale = max(float(np.max(np.abs(exp_block))), 1e-30)
+            np.testing.assert_allclose(got[sl], exp_block, rtol=1e-12, atol=1e-12 * scale)
+
+    # 1. Single-level (nlev == 1): no interior vertical faces; carry buffers stay zero.
+    sigma_1 = np.array([0.5], dtype=np.float64)
+    half_1 = np.array([0.0, 1.0], dtype=np.float64)
+    with DryLBM(
+        truncation=truncation,
+        nlev=1,
+        nlat=nlat,
+        nlon=nlon,
+        sigma=sigma_1,
+        sigma_half=half_1,
+        vertical_scheme=vertical_scheme,
+        num_threads=1,
+    ) as model_1:
+        assert model_1.nlat == nlat and model_1.nlon == nlon
+        assert (model_1.nlat * model_1.nlon) % 64 == 32
+        bs_1 = make_3d_basic_state(model_1.lat, model_1.lon, model_1.sigma)
+        model_1.set_basic_state(**bs_1, spectral_truncate=True)
+        x1 = rng.standard_normal(model_1.state_size) * 1e-5
+        y1 = rng.standard_normal(model_1.state_size) * 1e-5
+        Lx1 = model_1.apply_operator(x1)
+        Ly1 = model_1.apply_operator(y1)
+        assert np.isfinite(Lx1).all() and np.isfinite(Ly1).all()
+        Lab1 = model_1.apply_operator(1.7 * x1 - 0.9 * y1)
+        _assert_state_close_per_field(Lab1, 1.7 * Lx1 - 0.9 * Ly1, model_1.nlev, model_1.nmodes)
+
+    # 2. Multi-level ascending vs descending sigma order must yield identical physical tendencies.
+    sigma_asc = np.array([0.08, 0.28, 0.58, 0.88], dtype=np.float64)
+    half_asc = np.array([0.0, 0.17, 0.43, 0.74, 1.0], dtype=np.float64)
+    sigma_desc = sigma_asc[::-1].copy()
+    half_desc = half_asc[::-1].copy()
+
+    def _reverse_state_levels(state: np.ndarray, nlev: int, nmodes: int) -> np.ndarray:
+        out = state.copy()
+        for block in range(3):
+            sl = slice(block * nlev * nmodes, (block + 1) * nlev * nmodes)
+            out[sl] = state[sl].reshape(nlev, nmodes)[::-1].ravel()
+        return out
+
+    with (
+        DryLBM(
+            truncation=truncation,
+            nlev=4,
+            nlat=nlat,
+            nlon=nlon,
+            sigma=sigma_asc,
+            sigma_half=half_asc,
+            vertical_scheme=vertical_scheme,
+            num_threads=1,
+        ) as model_asc,
+        DryLBM(
+            truncation=truncation,
+            nlev=4,
+            nlat=nlat,
+            nlon=nlon,
+            sigma=sigma_desc,
+            sigma_half=half_desc,
+            vertical_scheme=vertical_scheme,
+            num_threads=1,
+        ) as model_desc,
+    ):
+        assert model_asc.nlat == nlat and model_asc.nlon == nlon
+        assert (model_asc.nlat * model_asc.nlon) % 64 == 32
+        bs_asc = make_3d_basic_state(model_asc.lat, model_asc.lon, model_asc.sigma)
+        bs_desc = {
+            "u": np.ascontiguousarray(bs_asc["u"][::-1]),
+            "v": np.ascontiguousarray(bs_asc["v"][::-1]),
+            "T": np.ascontiguousarray(bs_asc["T"][::-1]),
+            "ps": bs_asc["ps"].copy(),
+        }
+        model_asc.set_basic_state(**bs_asc, spectral_truncate=True)
+        model_desc.set_basic_state(**bs_desc, spectral_truncate=True)
+
+        x_asc = rng.standard_normal(model_asc.state_size) * 1e-5
+        x_desc = _reverse_state_levels(x_asc, model_asc.nlev, model_asc.nmodes)
+
+        y_asc = model_asc.apply_operator(x_asc)
+        y_desc = model_desc.apply_operator(x_desc)
+        y_desc_as_asc = _reverse_state_levels(y_desc, model_asc.nlev, model_asc.nmodes)
+
+        assert np.isfinite(y_asc).all() and np.isfinite(y_desc).all()
+        _assert_state_close_per_field(y_desc_as_asc, y_asc, model_asc.nlev, model_asc.nmodes)
