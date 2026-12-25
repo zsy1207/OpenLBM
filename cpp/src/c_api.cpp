@@ -737,15 +737,32 @@ std::unique_ptr<openlbm::BasicState> build_grid_basic_state(const openlbm::Grid&
     return candidate_bs;
 }
 
+void commit_prepared_basic_state(OpenLBMHandle* h,
+                                 std::unique_ptr<openlbm::BasicState> candidate_bs) {
+    if (!h->op) {
+        auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
+        candidate_op->set_basic_state(*candidate_bs);
+        if (!candidate_bs->is_rest) {
+            candidate_bs->release_3d_buffers();
+        }
+        h->bs = std::move(candidate_bs);
+        h->op = std::move(candidate_op);
+        return;
+    }
+
+    // Rebind existing LinearOperator transactionally; strong exception safety guarantees
+    // h->op and h->bs remain intact on failure.
+    h->op->set_basic_state(*candidate_bs);
+    if (!candidate_bs->is_rest) {
+        candidate_bs->release_3d_buffers();
+    }
+    h->bs = std::move(candidate_bs);
+}
+
 void commit_basic_state(OpenLBMHandle* h, std::unique_ptr<openlbm::BasicState> candidate_bs,
                         bool truncate_spectral = false) {
     compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, truncate_spectral);
-    auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
-    candidate_op->set_basic_state(*candidate_bs);
-
-    // Strong exception safety: commit candidate state and operator atomically.
-    h->bs = std::move(candidate_bs);
-    h->op = std::move(candidate_op);
+    commit_prepared_basic_state(h, std::move(candidate_bs));
 }
 
 template <typename SpectralFn>
@@ -798,6 +815,7 @@ int run_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, double* 
                           OpenLBMSolveInfoEx* out_full_info) noexcept {
     if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
     return guard_call(h, [&]() -> int {
+        if (!h->op) return set_err(h, "solve_steady_spec: operator not initialized");
         if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB &&
             solver_type != OPENLBM_SOLVER_GCRODR) {
             throw std::invalid_argument(
@@ -828,6 +846,7 @@ int run_integrate_spec(const OpenLBMHandle* h, const double* x0_spec, const doub
                        OpenLBMSolveInfoEx* out_full_info) noexcept {
     if (!h || !x_out_spec) return set_err(h, "null pointer");
     return guard_call(h, [&]() -> int {
+        if (!h->op) return set_err(h, "integrate_spec: operator not initialized");
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
         openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
@@ -1303,12 +1322,7 @@ int openlbm_set_basic_state_grid_checked(OpenLBMHandle* h, const double* u, cons
             return 0;
         }
 
-        auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
-        candidate_op->set_basic_state(*candidate_bs);
-
-        // Strong exception safety: commit candidate state and operator atomically.
-        h->bs = std::move(candidate_bs);
-        h->op = std::move(candidate_op);
+        commit_prepared_basic_state(h, std::move(candidate_bs));
         return 0;
     });
 }
@@ -1320,35 +1334,47 @@ int openlbm_set_basic_state_grid(OpenLBMHandle* h, const double* u, const double
 
 int openlbm_get_basic_state_grid(const OpenLBMHandle* h, double* u, double* v, double* T,
                                  double* ps) {
-    if (!h || !h->bs) return -1;
+    if (!h) return -1;
+    if (!h->bs) return set_err(h, "get_basic_state_grid: basic state not initialized");
     clear_err(h);
     const auto& g = h->grid;
     const auto& bs = *h->bs;
     const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
     const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
+    const bool has_packed = !bs.is_rest && h->op != nullptr;
     if (u) {
-        if (bs.is_rest || bs.u.empty()) {
+        if (bs.is_rest) {
             std::fill(u, u + n3d, 0.0);
-        } else {
+        } else if (!bs.u.empty()) {
             std::copy(bs.u.begin(), bs.u.end(), u);
+        } else if (!has_packed || !h->op->unpack_basic_state_3d(u, nullptr, nullptr)) {
+            std::fill(u, u + n3d, 0.0);
         }
     }
     if (v) {
-        if (bs.is_rest || bs.v.empty()) {
+        if (bs.is_rest) {
             std::fill(v, v + n3d, 0.0);
-        } else {
+        } else if (!bs.v.empty()) {
             std::copy(bs.v.begin(), bs.v.end(), v);
+        } else if (!has_packed || !h->op->unpack_basic_state_3d(nullptr, v, nullptr)) {
+            std::fill(v, v + n3d, 0.0);
         }
     }
     if (T) {
-        if (bs.is_rest || bs.T.empty()) {
+        if (bs.is_rest) {
             for (int k = 0; k < g.nlev; ++k) {
                 std::fill(T + static_cast<std::size_t>(k) * n2d,
                           T + static_cast<std::size_t>(k + 1) * n2d,
                           bs.T0[static_cast<std::size_t>(k)]);
             }
-        } else {
+        } else if (!bs.T.empty()) {
             std::copy(bs.T.begin(), bs.T.end(), T);
+        } else if (!has_packed || !h->op->unpack_basic_state_3d(nullptr, nullptr, T)) {
+            for (int k = 0; k < g.nlev; ++k) {
+                std::fill(T + static_cast<std::size_t>(k) * n2d,
+                          T + static_cast<std::size_t>(k + 1) * n2d,
+                          bs.T0[static_cast<std::size_t>(k)]);
+            }
         }
     }
     if (ps) {
@@ -1374,9 +1400,15 @@ int openlbm_truncate_basic_state(OpenLBMHandle* h) {
         auto candidate_bs = std::make_unique<openlbm::BasicState>();
         candidate_bs->allocate_3d(g);
         candidate_bs->is_rest = false;
-        candidate_bs->u = h->bs->u;
-        candidate_bs->v = h->bs->v;
-        candidate_bs->T = h->bs->T;
+        if (!h->bs->u.empty() && !h->bs->v.empty() && !h->bs->T.empty()) {
+            candidate_bs->u = h->bs->u;
+            candidate_bs->v = h->bs->v;
+            candidate_bs->T = h->bs->T;
+        } else if (!h->op ||
+                   !h->op->unpack_basic_state_3d(candidate_bs->u.data(), candidate_bs->v.data(),
+                                                 candidate_bs->T.data())) {
+            throw std::runtime_error("truncate_basic_state: 3D basic state buffers unavailable");
+        }
         candidate_bs->ps = h->bs->ps;
 
         commit_basic_state(h, std::move(candidate_bs), /*truncate_spectral=*/true);
@@ -1445,6 +1477,9 @@ int openlbm_state_grid_to_spec(const OpenLBMHandle* h, const double* vor, const 
 
         std::vector<double> pi_spec;
         if (ps_or_pi && ps_is_pa) {
+            if (!h->bs) {
+                return set_err(h, "state_grid_to_spec: basic state not initialized");
+            }
             const std::size_t n2d =
                 static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
             std::vector<double> pi_grid(n2d);
@@ -1533,6 +1568,9 @@ int openlbm_state_spec_to_grid(const OpenLBMHandle* h, const double* state_spec,
         if (div) h->spec->s2g_3d(s_div, div);
         if (T) h->spec->s2g_3d(s_T, T);
         if (ps) {
+            if (!h->bs) {
+                return set_err(h, "state_spec_to_grid: basic state not initialized");
+            }
             const std::size_t n2d =
                 static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
             h->spec->s2g_2d(s_pi, ps);
@@ -1554,6 +1592,7 @@ int openlbm_state_spec_to_grid(const OpenLBMHandle* h, const double* state_spec,
 int openlbm_apply_operator(const OpenLBMHandle* h, const double* x_spec, double* y_spec) {
     if (!h || !x_spec || !y_spec) return set_err(h, "null pointer");
     return guard_call(h, [&]() -> int {
+        if (!h->op) return set_err(h, "apply_operator: operator not initialized");
         h->op->apply(x_spec, y_spec);
         return 0;
     });
@@ -1613,6 +1652,7 @@ int openlbm_compute_residual_diagnostics(const OpenLBMHandle* h, const double* f
                                          const double* x_spec, OpenLBMResidualDiagnostics* diag) {
     if (!h || !f_spec || !x_spec || !diag) return set_err(h, "null pointer");
     return guard_call(h, [&]() -> int {
+        if (!h->op) return set_err(h, "compute_residual_diagnostics: operator not initialized");
         openlbm::compute_residual_diagnostics(h->grid, *h->op, f_spec, x_spec, diag);
         return 0;
     });

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -15,14 +16,18 @@ import numpy as np
 import pytest
 
 # Ensure openlbm python package is importable even before editable install
-REPO_ROOT = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
 PYTHON_DIR = REPO_ROOT / "python"
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 if str(BENCHMARKS_DIR) not in sys.path:
     sys.path.insert(0, str(BENCHMARKS_DIR))
 
+from _native_helpers import configure_cmake, find_ctest_binary
 from synthetic_atmosphere import (
     make_gill_heating as make_gill_heating,
 )
@@ -227,3 +232,80 @@ def tmp_io_dir(tmp_path: Path) -> Path:
     d = tmp_path / "io_artifacts"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+class SessionCMakeBuild:
+    """Lazily configures and reuses one temporary CMake build directory per pytest session."""
+
+    def __init__(self, build_dir: Path) -> None:
+        self.build_dir = build_dir
+        self._configured = False
+        self._built_targets: set[str] = set()
+
+    def _configure_args(self) -> list[str]:
+        args = [
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTING=ON",
+            "-DOPENLBM_BUILD_STATIC=ON",
+        ]
+        for env_var in ("CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"):
+            launcher = os.environ.get(env_var, "").strip()
+            if launcher:
+                args.append(f"-D{env_var}={launcher}")
+        if sys.platform == "win32":
+            debug_fmt = os.environ.get("CMAKE_MSVC_DEBUG_INFORMATION_FORMAT", "Embedded").strip()
+            if debug_fmt:
+                args.append(f"-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT={debug_fmt}")
+        return args
+
+    def ensure_configured(self) -> str:
+        cmake = shutil.which("cmake")
+        assert cmake is not None, (
+            "cmake is required to build C/C++ tests when prebuilt CTest binaries are absent"
+        )
+        if not self._configured:
+            configure_cmake(cmake, REPO_ROOT, self.build_dir, *self._configure_args())
+            self._configured = True
+        return cmake
+
+    def build_targets(self, *targets: str) -> Path:
+        cmake = self.ensure_configured()
+        pending = [t for t in targets if t not in self._built_targets]
+        if pending:
+            bld = subprocess.run(
+                [
+                    cmake,
+                    "--build",
+                    str(self.build_dir),
+                    "--config",
+                    "Release",
+                    "--target",
+                    *pending,
+                    "--parallel",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert bld.returncode == 0, (
+                f"CMake build failed for {', '.join(pending)}:\n{bld.stdout}\n{bld.stderr}"
+            )
+            self._built_targets.update(pending)
+        return self.build_dir
+
+    def build_ctest_target(self, target_name: str) -> Path:
+        self.build_targets(target_name)
+        exe_path = find_ctest_binary(target_name, build_dir=self.build_dir)
+        assert exe_path is not None, (
+            f"Built target '{target_name}' not found under {self.build_dir}"
+        )
+        return exe_path
+
+    def ensure_installable_libraries(self) -> Path:
+        return self.build_targets("openlbm", "openlbm_static")
+
+
+@pytest.fixture(scope="session")
+def session_cmake_build(tmp_path_factory: pytest.TempPathFactory) -> SessionCMakeBuild:
+    """Shared lazily-configured CMake build directory for C/C++ fallback tests."""
+    return SessionCMakeBuild(tmp_path_factory.mktemp("openlbm_cmake_session"))
