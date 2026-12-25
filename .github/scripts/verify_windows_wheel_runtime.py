@@ -398,9 +398,12 @@ def verify_live_schur_cutoff(openlbm, np):
             v = np.zeros_like(u)
             temp = np.broadcast_to((250.0 + 10.0 * model.sigma)[:, None, None], shape).copy()
             ps = np.full(shape[1:], 100000.0)
+            f_warm = np.zeros(model.state_size, dtype=np.float64)
+            f_warm[0] = 1e-5
 
             def footprint():
                 model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+                model.solve_steady_spec(f_warm, max_iter=1)
                 return model.memory_bytes
 
             os.environ[key] = "0"

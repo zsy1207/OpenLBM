@@ -335,7 +335,7 @@ constexpr std::size_t kSpecTile = 128;
 } // namespace
 
 LinearOperator::LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg)
-    : grid_(grid), spec_(spec), cfg_(cfg), blk_dim_(grid.nlev + 1) {
+    : grid_(grid), spec_(spec), cfg_(cfg), blk_dim_(grid.nlev + 1), schur_cutoff_(grid.T) {
     const auto validate_nonneg_finite = [](double val, const char* name) {
         if (!std::isfinite(val) || val < 0.0) {
             throw std::invalid_argument(std::string(name) + " must be finite and >= 0");
@@ -664,13 +664,12 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
     }
 
+    // Defer preconditioner tables (resting BTD and non-resting zonal + m=0 BTD) until the
+    // first apply_preconditioner() call, snapshotting OPENLBM_SCHUR_CUTOFF at binding time.
+    const int next_schur_cutoff = resolve_schur_cutoff(grid_.T, grid_.T);
     std::shared_ptr<const detail::ZonalPreconditioner> next_zonal_precond;
     std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
-    if (!bs.is_rest) {
-        build_coriolis_preconditioner_for(bs, next_bs_cache, next_C_gw, cfg_.precond_max_bytes,
-                                          next_zonal_precond, next_btd_table, next_precond_ws_pool);
-    }
 
     std::shared_ptr<const ImexLuCache> old_imex_lu_cache;
     std::vector<ImexWorkspace> old_imex_ws_pool;
@@ -681,6 +680,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
                               imex_ws_mutex_, btd_mutex_);
         bs_ = &bs;
+        schur_cutoff_ = next_schur_cutoff;
         C_gw_.swap(next_C_gw);
         btd_table_.swap(next_btd_table);
         zonal_precond_.swap(next_zonal_precond);
@@ -707,11 +707,24 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         return;
     }
 
+    bool is_warm = false;
+    int old_cutoff = -1;
+    {
+        std::lock_guard<std::mutex> lock(btd_mutex_);
+        is_warm = (btd_table_ != nullptr);
+        old_cutoff = zonal_precond_ ? zonal_precond_->schur_cutoff() : -1;
+    }
+    if (!is_warm) {
+        // Preconditioner tables have not been built yet: store the resolved budget without
+        // allocating so it takes effect on the first apply_preconditioner() call.
+        cfg_.precond_max_bytes = resolved;
+        return;
+    }
+
     const int T = grid_.T;
-    const int old_cutoff = zonal_precond_ ? zonal_precond_->schur_cutoff() : -1;
-    const int new_cutoff = (T >= 1) ? detail::ZonalPreconditioner::cutoff_for_budget(
-                                          grid_, resolve_schur_cutoff(T, T), resolved)
-                                    : -1;
+    const int new_cutoff =
+        (T >= 1) ? detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, resolved)
+                 : -1;
     if (new_cutoff == old_cutoff) {
         cfg_.precond_max_bytes = resolved;
         return;
@@ -723,8 +736,8 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     std::shared_ptr<const detail::ZonalPreconditioner> next_zonal_precond;
     std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
-    build_coriolis_preconditioner_for(*bs_, bs_cache_, C_gw_, resolved, next_zonal_precond,
-                                      next_btd_table, next_precond_ws_pool);
+    build_coriolis_preconditioner_for(*bs_, bs_cache_, C_gw_, resolved, schur_cutoff_,
+                                      next_zonal_precond, next_btd_table, next_precond_ws_pool);
 
     {
         std::scoped_lock lock(precond_ws_pool_mutex_, btd_mutex_);
@@ -1247,7 +1260,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
 
 void LinearOperator::build_coriolis_preconditioner_for(
     const BasicState& bs, const PaddedBasicStateCache& bs_cache, const std::vector<double>& C_gw,
-    std::size_t precond_max_bytes,
+    std::size_t precond_max_bytes, int schur_cutoff,
     std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
     std::shared_ptr<const BtdTable>& out_btd,
     std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const {
@@ -1260,8 +1273,8 @@ void LinearOperator::build_coriolis_preconditioner_for(
     if (!bs.is_rest && T >= 1) {
         const std::size_t budget =
             (precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : precond_max_bytes;
-        const int cutoff = detail::ZonalPreconditioner::cutoff_for_budget(
-            grid_, resolve_schur_cutoff(T, T), budget);
+        const int cutoff =
+            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff, budget);
         if (cutoff >= 0) {
             out_zonal_precond = std::make_shared<const detail::ZonalPreconditioner>(
                 grid_, spec_, cfg_,
@@ -1474,14 +1487,39 @@ LinearOperator::build_btd_table_for(const BasicState& bs, const std::vector<doub
     return table;
 }
 
-std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table() const {
+std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table(
+    std::shared_ptr<const detail::ZonalPreconditioner>* out_zonal) const {
     std::lock_guard<std::mutex> lock(btd_mutex_);
     if (btd_table_) {
+        if (out_zonal) {
+            *out_zonal = zonal_precond_;
+        }
         return btd_table_;
     }
-    auto next = build_btd_table_for(*bs_, C_gw_, zonal_precond_.get());
-    btd_table_ = next;
-    return next;
+    std::shared_ptr<const detail::ZonalPreconditioner> next_zonal;
+    if (!bs_->is_rest && grid_.T >= 1) {
+        const std::size_t budget = (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes
+                                                                 : cfg_.precond_max_bytes;
+        const int cutoff =
+            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, budget);
+        if (cutoff >= 0) {
+            next_zonal = std::make_shared<const detail::ZonalPreconditioner>(
+                grid_, spec_, cfg_,
+                detail::ZonalPreconditioner::BasicStateView{
+                    bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
+                    bs_cache_.level_stride, bs_->T0},
+                detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw_,
+                                                       cor_minus_, cor_plus_, cor_beta_},
+                cutoff);
+        }
+    }
+    auto next_btd = build_btd_table_for(*bs_, C_gw_, next_zonal.get());
+    zonal_precond_ = std::move(next_zonal);
+    btd_table_ = std::move(next_btd);
+    if (out_zonal) {
+        *out_zonal = zonal_precond_;
+    }
+    return btd_table_;
 }
 
 std::unique_ptr<LinearOperator::PrecondWorkspace>
@@ -1511,16 +1549,14 @@ void LinearOperator::release_precond_workspace(
     }
 }
 
-void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const {
-    prepare_precond_workspace_for(ws, nthreads, zonal_precond_.get());
-}
-
 void LinearOperator::prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
                                                    const detail::ZonalPreconditioner* zonal) const {
     const bool need_zonal = zonal != nullptr;
+    const std::size_t need_zonal_size = need_zonal ? zonal->scratch_size() : 0;
     const std::size_t req_threads = static_cast<std::size_t>(std::max(1, nthreads));
 
-    if (ws.allocated && ws.threads.size() >= req_threads && ws.with_zonal == need_zonal) {
+    if (ws.allocated && ws.threads.size() >= req_threads && ws.with_zonal == need_zonal &&
+        ws.zonal_scratch_size == need_zonal_size) {
         return;
     }
 
@@ -1536,11 +1572,12 @@ void LinearOperator::prepare_precond_workspace_for(PrecondWorkspace& ws, int nth
         tws.rhs.assign(B_sz, cdouble(0.0, 0.0));
         tws.n_list.reserve(max_len);
 
-        if (need_zonal) tws.zonal.assign(zonal->scratch_size(), 0.0f);
+        if (need_zonal) tws.zonal.assign(need_zonal_size, 0.0f);
     }
 
     next.allocated = true;
     next.with_zonal = need_zonal;
+    next.zonal_scratch_size = need_zonal_size;
     ws = std::move(next);
 }
 
@@ -1574,7 +1611,8 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
     if (!bs_) {
         throw std::runtime_error("LinearOperator::apply_preconditioner: basic state not set");
     }
-    const std::shared_ptr<const BtdTable> btd = ensure_btd_table();
+    std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond;
+    const std::shared_ptr<const BtdTable> btd = ensure_btd_table(&zonal_precond);
 
     const int K = grid_.nlev;
     const int nmodes = grid_.nmodes;
@@ -1637,7 +1675,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
 
     const int team = omp_num_slots(cfg_.num_threads);
     PrecondWorkspaceLease ws_lease(this, acquire_precond_workspace());
-    prepare_precond_workspace(*ws_lease.ws, team);
+    prepare_precond_workspace_for(*ws_lease.ws, team, zonal_precond.get());
     auto& active_threads = ws_lease.ws->threads;
 
     const auto& btd_idx = btd->idx;
@@ -1773,7 +1811,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         }
     };
 
-    if (zonal_precond_) {
+    if (zonal_precond) {
 #pragma omp parallel num_threads(team) if (team > 1)
         {
             auto& tws = active_threads[static_cast<std::size_t>(omp_tid())];
@@ -1789,7 +1827,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 const detail::ScopedFlushDenormals flush_denormals;
 #pragma omp for schedule(dynamic, 1)
                 for (int m = 1; m <= T; ++m) {
-                    zonal_precond_->apply(m, r, z, scratch);
+                    zonal_precond->apply(m, r, z, scratch);
                 }
             }
         }
@@ -2052,17 +2090,21 @@ std::size_t LinearOperator::memory_bytes() const noexcept {
     };
     std::size_t bytes = sizeof(*this) + vbytes(hdiff_rate_) + vbytes(hdiff_rate_mom_) +
                         vbytes(C_gw_) + vbytes(cor_minus_) + vbytes(cor_plus_) + vbytes(cor_beta_) +
-                        (zonal_precond_ ? zonal_precond_->memory_bytes() : 0) +
                         bs_cache_.memory_bytes();
     try {
         std::shared_ptr<const BtdTable> btd;
+        std::shared_ptr<const detail::ZonalPreconditioner> zonal;
         {
             std::lock_guard<std::mutex> lock(btd_mutex_);
             btd = btd_table_;
+            zonal = zonal_precond_;
         }
         if (btd) {
             bytes += sizeof(BtdTable) + vbytes(btd->idx) + vbytes(btd->lu) + vbytes(btd->piv) +
                      vbytes(btd->sub) + vbytes(btd->sup);
+        }
+        if (zonal) {
+            bytes += zonal->memory_bytes();
         }
     } catch (...) {
         // noexcept guarantee: ignore lock errors if any

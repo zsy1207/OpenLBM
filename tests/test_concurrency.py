@@ -821,6 +821,11 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         min_ws_3d_bytes = (13 * reused.nlev + 1) * level_stride * 8
         assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
+        # Separately verify lazy non-resting preconditioner warm growth on first steady solve.
+        _ = reused.solve_steady_spec(x, max_iter=1)
+        mem_non_rest_warm = reused.memory_bytes
+        assert mem_non_rest_warm > mem_non_rest
+
         out_bs1 = reused.apply_operator(x)
         # Switching back to resting state must release all 3D basic-state, cache, and scratch buffers.
         reused.set_basic_state_rest()
@@ -1692,14 +1697,14 @@ int main() {
     op.apply(x, y_tmp);
     ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "apply preserved after candidate OOM");
 
-    // 2. Lock acquisition failure (std::system_error) on each of the 4 mutexes in commit lock
+    // 2. Lock acquisition failure (std::system_error) on each of the 5 mutexes in commit lock
     //    must propagate failure and leave op completely intact on bs1 (no partial commit).
-    //    std::scoped_lock(m0, m1, m2, m3) calls m0.lock() then m1..m3.try_lock(); returning
+    //    std::scoped_lock(m0, m1, m2, m3, m4) calls m0.lock() then m1..m4.try_lock(); returning
     //    EBUSY on try_lock for mutex k (k >= 1) forces std::lock to release m0..m_{k-1} and
     //    call m_k.lock(), where EAGAIN triggers std::system_error.
     const std::uintptr_t op_begin = reinterpret_cast<std::uintptr_t>(&op);
     const std::uintptr_t op_end = op_begin + sizeof(LinearOperator);
-    for (int fail_lock_idx = 0; fail_lock_idx < 4; ++fail_lock_idx) {
+    for (int fail_lock_idx = 0; fail_lock_idx < 5; ++fail_lock_idx) {
         bool sys_err_threw = false;
         g_target_begin.store(op_begin, std::memory_order_release);
         g_target_end.store(op_end, std::memory_order_release);
