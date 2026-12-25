@@ -4,6 +4,7 @@
 
 #include "operator_kernels.hpp"
 #include "openlbm/portability.hpp"
+#include "vertical_recurrence_detail.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -26,26 +27,6 @@ inline int omp_tid() noexcept {
 #else
     return 0;
 #endif
-}
-
-template <int Width>
-void add_hydrostatic_tile(const Grid& grid, int B, double scale, const double* OPENLBM_RESTRICT T0,
-                          const double* OPENLBM_RESTRICT pi,
-                          const double* OPENLBM_RESTRICT temperature,
-                          double* OPENLBM_RESTRICT out) noexcept {
-    double below[Width] = {};
-    const double factor = scale * grid.r_gas;
-    for (int p = grid.nlev - 1; p >= 0; --p) {
-        const int k = grid.top_to_bot[p];
-        const std::size_t off = static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-        const double diag = factor * grid.alpha_tb[p];
-        const double full = factor * grid.full_log_interval(p);
-        const double c_pi = grid.uses_as() ? (scale * grid.pressure_r(k)) * T0[k] : factor * T0[k];
-        for (int b = 0; b < B; ++b) {
-            out[off + b] += c_pi * pi[b] + below[b] + diag * temperature[off + b];
-            below[b] += full * temperature[off + b];
-        }
-    }
 }
 
 inline void expand_by_wavenumber(int T, std::size_t i0, std::size_t len, const double* by_n,
@@ -418,9 +399,7 @@ void apply_phase4_tile_impl(const detail::ApplyPhase4TileContext& ctx, std::size
     for (int p = K - 1; p >= 0; --p) {
         const int k = grid.top_to_bot[p];
         const std::size_t off = static_cast<std::size_t>(k) * nmodes_sz + i0;
-        const double rT0 = grid.pressure_r(k) * ctx.T0[k];
-        const double diag = grid.r_gas * grid.alpha_tb[p];
-        const double full = grid.r_gas * grid.full_log_interval(p);
+        const HydrostaticLevel hydro = make_hydrostatic_level(grid, p, k, ctx.T0[k]);
         const double rv = ctx.rayleigh_vor[k];
         const double rd = ctx.rayleigh_div[k];
         const double rt = ctx.newtonian_T[k];
@@ -432,10 +411,9 @@ void apply_phase4_tile_impl(const detail::ApplyPhase4TileContext& ctx, std::size
         double* OPENLBM_RESTRICT yd = ctx.y_div + off;
         double* OPENLBM_RESTRICT yt = ctx.y_T + off;
         for (std::size_t t = 0; t < len; ++t) {
-            const double phi = phi_below[t] + diag * xt[t];
-            phi_below[t] += full * xt[t];
+            const double phi = hydro.advance_phi(phi_below[t], xt[t]);
             yv[t] -= (rv + hd_mom[t]) * xv[t];
-            yd[t] -= lam[t] * (ke[t] + phi + rT0 * xpi[t]) + (rd + hd_mom[t]) * xd[t];
+            yd[t] -= lam[t] * (ke[t] + phi + hydro.c_pi * xpi[t]) + (rd + hd_mom[t]) * xd[t];
             yt[t] -= (rt + hd[t]) * xt[t];
         }
     }
@@ -445,6 +423,7 @@ void apply_rest_m_impl(const detail::ApplyRestContext& ctx, int m) noexcept {
     const Grid& grid = ctx.grid;
     const int K = grid.nlev;
     const int nmodes = grid.nmodes;
+    const std::size_t nmodes_sz = static_cast<std::size_t>(nmodes);
     const int first_n = std::max(m, 1);
     const int components = (m == 0) ? 1 : 2;
     const int count = (grid.T - first_n + 1) * components;
@@ -479,9 +458,7 @@ void apply_rest_m_impl(const detail::ApplyRestContext& ctx, int m) noexcept {
         for (int p = K - 1; p >= 0; --p) {
             const int k = grid.top_to_bot[p];
             const std::size_t off = static_cast<std::size_t>(k) * nmodes + first;
-            const double diag = grid.r_gas * grid.alpha_tb[p];
-            const double full = grid.r_gas * grid.full_log_interval(p);
-            const double rt = grid.pressure_r(k) * ctx.T0[k];
+            const HydrostaticLevel hydro = make_hydrostatic_level(grid, p, k, ctx.T0[k]);
             for (int b = 0; b < B; ++b) {
                 const std::size_t i = off + b;
                 const double vor = x_vor[i];
@@ -500,52 +477,23 @@ void apply_rest_m_impl(const detail::ApplyRestContext& ctx, int m) noexcept {
                     cv -= plus[b] * x_div[i + components];
                     cd += plus[b] * x_vor[i + components];
                 }
-                const double phi = phi_below[b] + diag * x_T[i];
-                phi_below[b] += full * x_T[i];
+                const double phi = hydro.advance_phi(phi_below[b], x_T[i]);
                 column_div[b] += grid.dsigma_tb[p] * div;
                 y_vor[i] = cv;
-                y_div[i] = cd - lap[b] * (phi + rt * x_pi[first + b]);
+                y_div[i] = cd - lap[b] * (phi + hydro.c_pi * x_pi[first + b]);
             }
         }
         for (int b = 0; b < B; ++b) {
             y_pi[first + b] = -ctx.pi_damping * x_pi[first + b] - column_div[b];
         }
 
-        double above[width] = {};
-        double previous_flux[width] = {};
-        for (int p = 0; p < K; ++p) {
-            const int k = grid.top_to_bot[p];
-            const std::size_t off = static_cast<std::size_t>(k) * nmodes + first;
-            const auto& layer = grid.mass_flux_tb[p];
-            const double dT = p + 1 < K ? ctx.T0[grid.top_to_bot[p + 1]] - ctx.T0[k] : 0.0;
-            const double kT = grid.kappa * ctx.T0[k];
-            const bool as = grid.uses_as();
-            const double as_down = as && p + 1 < K ? grid.temperature_face(p + 1).upper_jump(
-                                                         ctx.T0[k], ctx.T0[grid.top_to_bot[p + 1]])
-                                                   : 0.0;
-            const double as_up =
-                as && p > 0
-                    ? grid.temperature_face(p).lower_jump(ctx.T0[grid.top_to_bot[p - 1]], ctx.T0[k])
-                    : 0.0;
-            for (int b = 0; b < B; ++b) {
-                const double div = x_div[off + b];
-                const double wd = layer.omega_weight * above[b] + grid.alpha_tb[p] * div;
-                above[b] = layer.advance(above[b], div);
-                if (as) {
-                    const double face_velocity = p + 1 < K ? column_div[b] - above[b] : 0.0;
-                    y_T[off + b] = -(ctx.newtonian_T[k] + hd_T[b]) * x_T[off + b] - kT * wd -
-                                   (layer.lower_scale * face_velocity * as_down +
-                                    layer.upper_scale * previous_flux[b] * as_up);
-                    previous_flux[b] = face_velocity;
-                } else {
-                    const double flux = dT * (column_div[b] - above[b]);
-                    y_T[off + b] =
-                        -(ctx.newtonian_T[k] + hd_T[b]) * x_T[off + b] - kT * wd -
-                        0.5 * (layer.lower_scale * flux + layer.upper_scale * previous_flux[b]);
-                    previous_flux[b] = flux;
-                }
-            }
-        }
+        // Apply C_gw in O(K) via the shared top-to-bottom prefix recurrence.
+        apply_cgw_tile<width>(
+            grid, B, ctx.T0, x_div + first, nmodes_sz, column_div,
+            [&](int k, int b, double adiabatic, double vertical_flux) noexcept {
+                const std::size_t i = static_cast<std::size_t>(k) * nmodes_sz + first + b;
+                y_T[i] = -(ctx.newtonian_T[k] + hd_T[b]) * x_T[i] - adiabatic - vertical_flux;
+            });
     }
 }
 
