@@ -593,3 +593,162 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
         for key in ("u", "v", "T", "ps"):
             np.testing.assert_array_equal(bs_after_oom[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+
+def test_subtruncation_warning_for_temperature_and_surface_pressure() -> None:
+    """Sub-truncation m=25 power in T only, ps only, and combined (u, v, T, ps) emits a single UserWarning."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m25 = env * np.cos(25.0 * lon_rad)[None, :]
+        m2 = env * np.cos(2.0 * lon_rad)[None, :]
+
+        bs_rest = model.get_basic_state()
+        T_m25 = bs_rest["T"] + 5.0 * m25[None, :, :]
+        ps_m25 = 100000.0 * np.exp(0.02 * m25)
+        u_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=10.0)
+        v_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=5.0)
+
+        # 1. T-only sub-truncation emits a single UserWarning mentioning T=
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21.*T=") as rec_t:
+            model.set_basic_state(T=T_m25)
+        assert len(rec_t) == 1
+        assert "spectral_truncate=True" in str(rec_t[0].message)
+        assert "truncate_basic_state()" in str(rec_t[0].message)
+        np.testing.assert_array_equal(model.get_basic_state()["T"], T_m25)
+
+        # T-only with warn_subtruncation=False suppresses warning
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.set_basic_state(T=T_m25, warn_subtruncation=False)
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+        # 2. ps-only sub-truncation emits a single UserWarning mentioning ps=
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21.*ps=") as rec_ps:
+            model.set_basic_state(ps=ps_m25)
+        assert len(rec_ps) == 1
+        assert "spectral_truncate=True" in str(rec_ps[0].message)
+        assert "truncate_basic_state()" in str(rec_ps[0].message)
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], ps_m25)
+
+        # ps-only with warn_subtruncation=False suppresses warning
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.set_basic_state(ps=ps_m25, warn_subtruncation=False)
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+        # 3. Combined (u, v, T, ps) emits a single consolidated UserWarning listing all provided fields
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21") as rec_all:
+            model.set_basic_state(u=u_m25, v=v_m25, T=T_m25, ps=ps_m25)
+        assert len(rec_all) == 1
+        msg_all = str(rec_all[0].message)
+        for field_label in ("u=", "v=", "T=", "ps="):
+            assert field_label in msg_all
+
+        # Combined with warn_subtruncation=False emits no warning
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.set_basic_state(u=u_m25, v=v_m25, T=T_m25, ps=ps_m25, warn_subtruncation=False)
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+        # 4. Clean resolved (m=2) T and ps (in log-pressure space) emit no warnings
+        T_clean = bs_rest["T"] + 5.0 * m2[None, :, :]
+        ps_clean = 100000.0 * np.exp(0.02 * m2)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.set_basic_state(T=T_clean, ps=ps_clean)
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+        # 5. Already-truncated T and ps (from spectral_truncate=True) emit no warnings when re-applied
+        model.set_basic_state(T=T_m25, ps=ps_m25, spectral_truncate=True)
+        bs_trunc = model.get_basic_state()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.set_basic_state(T=bs_trunc["T"], ps=bs_trunc["ps"])
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+
+def test_subtruncation_warning_silent_on_uniform_T_and_ps_with_roundoff_noise() -> None:
+    """Isothermal T (varying only vertically) and constant ps with ~1e-14 roundoff noise must not warn."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        rng = np.random.default_rng(12345)
+        bs_rest = model.get_basic_state()
+
+        # Vertically varying isothermal T with ~1e-14 relative floating-point noise
+        T_iso = bs_rest["T"] * (1.0 + 1e-14 * rng.standard_normal(bs_rest["T"].shape))
+        # Constant ps with ~1e-14 relative floating-point noise
+        ps_const = 100000.0 * (1.0 + 1e-14 * rng.standard_normal(bs_rest["ps"].shape))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.set_basic_state(T=T_iso)
+            model.set_basic_state(ps=ps_const)
+            model.set_basic_state(T=T_iso, ps=ps_const)
+            # Zero T and unit ps=1.0 Pa (log_ps == 0) must not divide by zero or warn
+            model.set_basic_state(
+                T=np.zeros_like(bs_rest["T"]),
+                ps=np.ones_like(bs_rest["ps"]),
+            )
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+
+def test_raw_subtruncation_warning_as_error_for_T_and_ps_preserves_state() -> None:
+    """Escalating T/ps sub-truncation UserWarning to error or passing invalid T/ps preserves previous state."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m2 = env * np.cos(2.0 * lon_rad)[None, :]
+        m25 = env * np.cos(25.0 * lon_rad)[None, :]
+
+        T_prev = model.get_basic_state()["T"] + 3.0 * m2[None, :, :]
+        ps_prev = 100000.0 * np.exp(0.005 * m2)
+        model.set_basic_state(T=T_prev, ps=ps_prev, spectral_truncate=True)
+        bs_before = {k: v.copy() for k, v in model.get_basic_state().items()}
+
+        x_spec = _make_wavenumber4_temp_perturbation(model, amplitude_k=1.0)
+        y_before = model.apply_operator(x_spec)
+
+        T_m25 = T_prev + 8.0 * m25[None, :, :]
+        ps_m25 = 100000.0 * np.exp(0.02 * m25)
+
+        # 1. T-only warning escalated to error preserves state and operator
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(UserWarning, match=r"sub-truncation power beyond T21.*T="):
+                model.set_basic_state(T=T_m25)
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 2. ps-only warning escalated to error preserves state and operator
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(UserWarning, match=r"sub-truncation power beyond T21.*ps="):
+                model.set_basic_state(ps=ps_m25)
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 3. Non-finite T bypasses warning and raises ValueError without mutating state
+        T_nan = T_m25.copy()
+        T_nan[0, 0, 0] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(ValueError, match=r"non-finite"):
+                model.set_basic_state(T=T_nan, ps=ps_m25)
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 4. Non-positive ps bypasses warning and raises C API RuntimeError without mutating state
+        ps_neg = ps_m25.copy()
+        ps_neg[0, 0] = -10.0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(RuntimeError, match=r"ps must be finite and strictly positive"):
+                model.set_basic_state(T=T_m25, ps=ps_neg)
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(model.get_basic_state()[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
