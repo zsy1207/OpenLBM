@@ -721,7 +721,6 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         build_coriolis_preconditioner();
         if (!bs_->is_rest) {
             pack_basic_state();
-            const std::size_t K = static_cast<std::size_t>(grid_.nlev);
             const std::size_t n2d =
                 static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
             const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);

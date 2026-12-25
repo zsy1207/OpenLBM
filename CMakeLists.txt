@@ -57,6 +57,12 @@ option(
     ON
 )
 
+option(
+    OPENLBM_WERROR
+    "Treat C/C++ compiler warnings as errors (-Werror on GCC/Clang, /WX on MSVC). Intended for strict CI and developer builds; leave OFF for downstream/sdist builds."
+    OFF
+)
+
 find_package(OpenMP REQUIRED)
 
 set(_openlbm_sources
@@ -107,6 +113,9 @@ function(_openlbm_configure_library target_name)
             /W4
             /fp:precise
         )
+        if(OPENLBM_WERROR)
+            target_compile_options(${target_name} PRIVATE /WX)
+        endif()
         if(OPENLBM_NATIVE_ARCH)
             message(STATUS "OPENLBM_NATIVE_ARCH is ignored for MSVC; pass explicit /arch:* flags via CMAKE_CXX_FLAGS if desired.")
         endif()
@@ -120,6 +129,9 @@ function(_openlbm_configure_library target_name)
             -fno-trapping-math
             $<$<CXX_COMPILER_ID:GNU>:-fcx-limited-range>
         )
+        if(OPENLBM_WERROR)
+            target_compile_options(${target_name} PRIVATE -Werror)
+        endif()
         if(OPENLBM_NATIVE_ARCH)
             string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _openlbm_processor)
             if(_openlbm_processor MATCHES "^(aarch64|arm64)")
@@ -283,6 +295,9 @@ else()
             )
             if(MSVC)
                 target_compile_options(${test_name} PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(${test_name} PRIVATE /WX)
+                endif()
             elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                 target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
             endif()
@@ -316,6 +331,9 @@ else()
             )
             if(MSVC)
                 target_compile_options(${test_name} PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(${test_name} PRIVATE /WX)
+                endif()
             elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID MATCHES "Clang")
                 target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
             endif()
@@ -430,6 +448,9 @@ else()
             )
             if(MSVC)
                 target_compile_options(cpp_slab_basis_test PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(cpp_slab_basis_test PRIVATE /WX)
+                endif()
             elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                 target_compile_options(cpp_slab_basis_test PRIVATE -Wall -Wextra -Werror)
             endif()
@@ -448,6 +469,14 @@ else()
                 CXX_STANDARD_REQUIRED ON
                 CXX_EXTENSIONS OFF
             )
+            if(MSVC)
+                target_compile_options(cpp_split_dense_test PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(cpp_split_dense_test PRIVATE /WX)
+                endif()
+            elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(cpp_split_dense_test PRIVATE -Wall -Wextra -Werror)
+            endif()
             add_test(NAME cpp_split_dense_test COMMAND cpp_split_dense_test)
         endif()
     endif()
