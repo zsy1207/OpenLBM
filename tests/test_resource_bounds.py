@@ -594,9 +594,121 @@ def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None
         np.testing.assert_allclose(res_huge_restart["T"], res_normal["T"], rtol=1e-6, atol=1e-8)
 
 
+def test_gmres_lowmem_float32_basis_outer_fp64_refinement_converges_to_1e9_and_1e12() -> None:
+    """Opt-in low-memory GMRES (float32 V + outer FP64 refresh) reaches tol=1e-9 and 1e-12
+    cleanly and agrees with default FP64-basis GMRES."""
+    with DryLBM(truncation=10, nlev=5, num_threads=2) as model:
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, :, :] = 1e-5 * np.cos(lat_rad)[:, None] * np.cos(lon_rad)[None, :]
+
+        # Resting state (exact FP64 single-column fast path)
+        model.set_basic_state_rest()
+        for tol in (1e-9, 1e-12):
+            res = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=100,
+                restart=20,
+                solver="gmres_lowmem",
+                residual_norm="energy_scaled",
+            )
+            assert res["info"].pinned_converged, res["info"]
+            assert res["info"].pinned_rel_residual <= tol
+            assert res["info"].iterations == 1
+
+        # Zonal jet basic state (float32 V + outer FP64 refinement)
+        u_zonal = np.broadcast_to(
+            (20.0 * np.sin(2.0 * lat_rad) ** 2)[None, :, None],
+            (model.nlev, model.nlat, model.nlon),
+        ).copy()
+        model.set_basic_state(u=u_zonal)
+        for tol in (1e-9, 1e-12):
+            res_lm = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=200,
+                restart=30,
+                solver="gmres_lowmem",
+                residual_norm="energy_scaled",
+            )
+            res_fp64 = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=200,
+                restart=30,
+                solver="gmres",
+                residual_norm="energy_scaled",
+            )
+            assert res_lm["info"].pinned_converged, res_lm["info"]
+            assert res_lm["info"].pinned_rel_residual <= tol
+            assert res_fp64["info"].pinned_converged, res_fp64["info"]
+            np.testing.assert_allclose(res_lm["T"], res_fp64["T"], rtol=1e-7, atol=1e-10)
+
+        # 3D basic state (zonal jet + planetary wave)
+        u_3d = u_zonal + (
+            4.0 * np.cos(lat_rad)[None, :, None] * np.cos(2.0 * lon_rad)[None, None, :]
+        )
+        v_3d = np.broadcast_to(
+            (2.0 * np.cos(lat_rad)[:, None] * np.sin(2.0 * lon_rad)[None, :])[None, :, :],
+            (model.nlev, model.nlat, model.nlon),
+        ).copy()
+        model.set_basic_state(u=u_3d, v=v_3d)
+        for tol in (1e-9, 1e-12):
+            res_lm = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=300,
+                restart=30,
+                solver="gmres_lowmem",
+                residual_norm="energy_scaled",
+            )
+            res_fp64 = model.solve_steady(
+                forcing_T=forcing_T,
+                tol=tol,
+                max_iter=300,
+                restart=30,
+                solver="gmres",
+                residual_norm="energy_scaled",
+            )
+            assert res_lm["info"].pinned_converged, res_lm["info"]
+            assert res_lm["info"].pinned_rel_residual <= tol
+            assert res_fp64["info"].pinned_converged, res_fp64["info"]
+            np.testing.assert_allclose(res_lm["T"], res_fp64["T"], rtol=1e-7, atol=1e-10)
+
+        # Default solver="gmres" preserves single-cycle FP64 convergence under its exact
+        # double-precision iteration budget (no forced float32 refresh restart).
+        from openlbm import SolverType
+
+        res_tight_fp64 = model.solve_steady(
+            forcing_T=forcing_T,
+            tol=1e-12,
+            max_iter=res_fp64["info"].iterations,
+            restart=30,
+            solver=SolverType.GMRES,
+            residual_norm="energy_scaled",
+        )
+        assert res_tight_fp64["info"].pinned_converged, res_tight_fp64["info"]
+        assert res_tight_fp64["info"].pinned_rel_residual <= 1e-12
+
+        # Enum form SolverType.GMRES_LOWMEM also works and agrees with string form
+        res_enum_lm = model.solve_steady(
+            forcing_T=forcing_T,
+            tol=1e-9,
+            max_iter=300,
+            restart=30,
+            solver=SolverType.GMRES_LOWMEM,
+            residual_norm="energy_scaled",
+        )
+        assert res_enum_lm["info"].pinned_converged, res_enum_lm["info"]
+        assert res_enum_lm["info"].pinned_rel_residual <= 1e-9
+
+
 def test_gmres_quadratic_krylov_memory_stays_bounded_on_small_grid() -> None:
-    """Small grids must cap Krylov dimension by N and quadratic H/gram memory instead of growing
-    unboundedly via automatic subspace extension or large restart."""
+    """Small grids must cap Krylov dimension by N and quadratic H/gram/workspace memory instead
+    of growing unboundedly via automatic subspace extension or large restart (for both default
+    gmres and opt-in gmres_lowmem)."""
     import os
 
     repo_python = str(Path(__file__).resolve().parent.parent / "python")
@@ -628,17 +740,20 @@ with DryLBM(truncation=4, nlev=1, num_threads=1) as m:
     m.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
     f = rng.standard_normal(m.state_size)
 
-    hwm_before = get_hwm_mib()
-    x, info = m.solve_steady_spec(f, tol=1e-15, max_iter=3000, restart=30)
-    hwm_after = get_hwm_mib()
+    for solver_name in ("gmres", "gmres_lowmem"):
+        hwm_before = get_hwm_mib()
+        x, info = m.solve_steady_spec(f, tol=1e-15, max_iter=3000, restart=30, solver=solver_name)
+        hwm_after = get_hwm_mib()
 
-    assert info.iterations <= 3000
-    assert np.all(np.isfinite(x))
-    if hwm_before is not None and hwm_after is not None:
-        delta_mib = hwm_after - hwm_before
-        # Previously, auto-extension on N=100 grew m to 3000 (~72 MiB in H + gram_ alone);
-        # with the N and quadratic budget cap, m_mem_cap == 100 and HWM delta stays < 16 MiB.
-        assert delta_mib < 16.0, f"Unexpected GMRES HWM delta on T=4, nlev=1: {delta_mib:.2f} MiB"
+        assert info.iterations <= 3000
+        assert np.all(np.isfinite(x))
+        if hwm_before is not None and hwm_after is not None:
+            delta_mib = hwm_after - hwm_before
+            # Previously, auto-extension on N=100 grew m to 3000 (~72 MiB in H + gram_ alone);
+            # with the N and quadratic budget cap, m_mem_cap == 100 and HWM delta stays < 16 MiB.
+            assert delta_mib < 16.0, (
+                f"Unexpected {solver_name} HWM delta on T=4, nlev=1: {delta_mib:.2f} MiB"
+            )
 """
 
     proc = subprocess.run(

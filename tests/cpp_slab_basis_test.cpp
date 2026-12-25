@@ -550,6 +550,180 @@ int main() {
               b_nonpos_restart.k_aug == 0);
     }
 
+    // 8. FloatSlabBasis (4 bytes/element) preserves 64-byte alignment, half-size columns,
+    // and OOM chunk fallback from 16 -> 8 columns.
+    {
+        ScopedTracker scope;
+        openlbm::detail::FloatSlabBasis fbasis(kN, /*requested_slab_cols=*/16, /*max_cols=*/64);
+        const std::size_t fcol_bytes = fbasis.stride() * sizeof(float);
+        CHECK(fbasis.stride() % openlbm::detail::kAlignFloats == 0);
+        CHECK(fcol_bytes < openlbm::detail::checked_align_up(kN, openlbm::detail::kAlignDoubles) *
+                               sizeof(double));
+
+        g_tracker.fail_aligned_above_bytes = 8 * fcol_bytes;
+
+        float* fcol0 = fbasis.ensure_col(0);
+        g_tracker.active = false;
+
+        CHECK(fcol0 != nullptr);
+        CHECK(reinterpret_cast<std::uintptr_t>(fcol0) % kCacheLineBytes == 0);
+        CHECK(g_tracker.aligned_alloc_count == 1);
+        CHECK(g_tracker.aligned_alloc_sizes[0] == 8 * fcol_bytes);
+        CHECK(g_tracker.live_aligned_bytes == 8 * fcol_bytes);
+
+        g_tracker.active = true;
+        float* fcol7 = fbasis.ensure_col(7);
+        g_tracker.active = false;
+        CHECK(fcol7 == fcol0 + 7 * fbasis.stride());
+        CHECK(reinterpret_cast<std::uintptr_t>(fcol7) % kCacheLineBytes == 0);
+        CHECK(g_tracker.aligned_alloc_count == 1);
+    }
+    CHECK(g_tracker.live_aligned_bytes == 0);
+
+    // 9. Opt-in low-memory GMRES budget accounts for actual aligned float32 V_f and Z,
+    // blocked FP64 scratch (w_blk_buf[1..s-1], q_blk_buf[0..s-1]), quadratic H, LGMRES
+    // augmentation pairs, and FloatBasisOrthogonalizer partial_/corr_/block_C/tile_* buffers
+    // under kMaxLowMemKrylovBytes (256 MiB), bounded by Krylov dimension N.
+    {
+        using openlbm::detail::AlignedPtr;
+        using openlbm::detail::alloc_aligned_doubles;
+        using openlbm::detail::compute_gmres_lowmem_budget;
+        using openlbm::detail::FloatSlabBasis;
+        using openlbm::detail::gmres_lowmem_krylov_bytes;
+        using openlbm::detail::GmresBudget;
+        using openlbm::detail::kArnoldiBlockSize;
+        using openlbm::detail::kBasisTileSize;
+        using openlbm::detail::kMaxLowMemKrylovBytes;
+        using openlbm::detail::lgmres_aug_depth;
+
+        // Small grid: N=100 caps m_mem_cap at N
+        constexpr std::size_t kSmallN = 100;
+        const GmresBudget lm_small = compute_gmres_lowmem_budget(kSmallN, 30, true);
+        CHECK(lm_small.m_mem_cap == static_cast<int>(kSmallN));
+        CHECK(gmres_lowmem_krylov_bytes(kSmallN, static_cast<std::size_t>(lm_small.m_mem_cap), true,
+                                        static_cast<std::size_t>(lm_small.k_aug)) <=
+              kMaxLowMemKrylovBytes);
+
+        // Flexible T42L20 (N=112,789) and T127L20 (N=999,424) stay strictly under 256 MiB
+        constexpr std::size_t kT42L20N = 112789;
+        const GmresBudget lm_t42 = compute_gmres_lowmem_budget(kT42L20N, 60, true);
+        CHECK(lm_t42.m_mem_cap >= 1);
+        CHECK(lm_t42.k_aug == lgmres_aug_depth(std::min(60, lm_t42.m_mem_cap)));
+        CHECK(gmres_lowmem_krylov_bytes(kT42L20N, static_cast<std::size_t>(lm_t42.m_mem_cap), true,
+                                        static_cast<std::size_t>(lm_t42.k_aug)) <=
+              kMaxLowMemKrylovBytes);
+        CHECK(gmres_lowmem_krylov_bytes(
+                  kT42L20N, static_cast<std::size_t>(lm_t42.m_mem_cap) + 1, true,
+                  static_cast<std::size_t>(lgmres_aug_depth(std::min(60, lm_t42.m_mem_cap + 1)))) >
+              kMaxLowMemKrylovBytes);
+
+        constexpr std::size_t kT127L20N = 999424;
+        const GmresBudget lm_t127 = compute_gmres_lowmem_budget(kT127L20N, 30, true);
+        CHECK(lm_t127.m_mem_cap >= 1);
+        CHECK(gmres_lowmem_krylov_bytes(kT127L20N, static_cast<std::size_t>(lm_t127.m_mem_cap),
+                                        true, static_cast<std::size_t>(lm_t127.k_aug)) <=
+              kMaxLowMemKrylovBytes);
+        CHECK(gmres_lowmem_krylov_bytes(
+                  kT127L20N, static_cast<std::size_t>(lm_t127.m_mem_cap) + 1, true,
+                  static_cast<std::size_t>(lgmres_aug_depth(std::min(30, lm_t127.m_mem_cap + 1)))) >
+              kMaxLowMemKrylovBytes);
+
+        // Multi-cycle retained-buffer allocation-accounting regression for low-memory flexible mode
+        constexpr std::size_t kLmSmallN = 513; // non-multiple of 16 to test float/double padding
+        constexpr std::size_t kLmBudgetBytes = 256ULL << 10; // 256 KiB
+        constexpr int kLmRestart = 15;
+        const GmresBudget lm_multi =
+            compute_gmres_lowmem_budget(kLmSmallN, kLmRestart, true, kLmBudgetBytes);
+        CHECK(lm_multi.m_mem_cap >= kLmRestart);
+        CHECK(lm_multi.k_aug == 3);
+        const std::size_t lm_predicted =
+            gmres_lowmem_krylov_bytes(kLmSmallN, static_cast<std::size_t>(lm_multi.m_mem_cap), true,
+                                      static_cast<std::size_t>(lm_multi.k_aug));
+        CHECK(lm_predicted <= kLmBudgetBytes);
+
+        {
+            ScopedTracker scope;
+            const int m_cap = lm_multi.m_mem_cap;
+            const int m_init = std::min(kLmRestart, m_cap);
+            FloatSlabBasis V_f(kLmSmallN, m_init, m_cap);
+            FloatSlabBasis Z_f(kLmSmallN, m_init, m_cap);
+            AlignedPtr w_blk[kArnoldiBlockSize - 1];
+            AlignedPtr q_blk[kArnoldiBlockSize];
+            for (int p = 0; p < kArnoldiBlockSize - 1; ++p)
+                w_blk[p] = alloc_aligned_doubles(kLmSmallN);
+            for (int p = 0; p < kArnoldiBlockSize; ++p)
+                q_blk[p] = alloc_aligned_doubles(kLmSmallN);
+
+            const std::size_t nblk = (kLmSmallN + kBasisTileSize - 1) / kBasisTileSize;
+            std::vector<double> tile_sq0(static_cast<std::size_t>(kArnoldiBlockSize) * nblk, 0.0);
+            std::vector<double> tile_sq1(static_cast<std::size_t>(kArnoldiBlockSize) * nblk, 0.0);
+            std::vector<double> tile_dot(nblk, 0.0);
+            std::vector<double> partial;
+            std::vector<double> corr;
+            std::vector<double> block_C;
+            std::vector<std::vector<double>> Z_aug;
+            std::vector<std::vector<double>> W_aug;
+            std::vector<std::vector<double>> H;
+            int n_aug = 0;
+
+            for (int cycle = 0; cycle < lm_multi.k_aug + 3; ++cycle) {
+                H.clear();
+                const int m_arnoldi = std::max(1, m_cap - n_aug);
+                for (int j = 0; j < m_cap; ++j) {
+                    (void)V_f.ensure_col(j);
+                    if (j < m_arnoldi) {
+                        (void)Z_f.ensure_col(j);
+                    }
+                    H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
+                    const std::size_t entries = static_cast<std::size_t>(kArnoldiBlockSize) *
+                                                (static_cast<std::size_t>(j) + 1);
+                    if (partial.size() < entries * nblk) {
+                        partial.resize(std::max<std::size_t>(256, 2 * entries) * nblk, 0.0);
+                    }
+                    corr.assign(entries, 0.0);
+                    block_C.assign(entries, 0.0);
+                }
+                if (lm_multi.k_aug > 0) {
+                    if (n_aug == lm_multi.k_aug) {
+                        std::rotate(Z_aug.begin(), Z_aug.begin() + 1, Z_aug.end());
+                        std::rotate(W_aug.begin(), W_aug.begin() + 1, W_aug.end());
+                        --n_aug;
+                    }
+                    if (static_cast<int>(Z_aug.size()) <= n_aug) {
+                        Z_aug.emplace_back(kLmSmallN, 0.0);
+                        W_aug.emplace_back(kLmSmallN, 0.0);
+                    }
+                    ++n_aug;
+                }
+
+                std::size_t h_elems = 0;
+                for (const auto& col : H)
+                    h_elems += col.size();
+                std::size_t aug_elems = 0;
+                for (const auto& v : Z_aug)
+                    aug_elems += v.size();
+                for (const auto& v : W_aug)
+                    aug_elems += v.size();
+
+                const std::size_t retained_bytes =
+                    g_tracker.live_aligned_bytes +
+                    (h_elems + partial.size() + corr.size() + block_C.size() + tile_sq0.size() +
+                     tile_sq1.size() + tile_dot.size() + aug_elems) *
+                        sizeof(double);
+                CHECK(retained_bytes <= lm_predicted);
+                CHECK(retained_bytes <= kLmBudgetBytes);
+            }
+        }
+        CHECK(g_tracker.live_aligned_bytes == 0);
+
+        // Edge cases for compute_gmres_lowmem_budget
+        const GmresBudget lm_zero = compute_gmres_lowmem_budget(kT127L20N, 30, true, 0);
+        CHECK(lm_zero.m_mem_cap == 1 && lm_zero.k_aug == 0);
+        const GmresBudget lm_overflow =
+            compute_gmres_lowmem_budget(std::numeric_limits<std::size_t>::max(), 30, true);
+        CHECK(lm_overflow.m_mem_cap == 1 && lm_overflow.k_aug == 0);
+    }
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;
