@@ -1166,21 +1166,19 @@ SpectralTransform::SpectralTransform(const Grid& grid)
 
 namespace {
 
-template <bool Need0, bool Need1, bool Need2, bool Need3, int B>
+template <bool Need0, bool Need3, int B>
 inline void
-fwd_final_r4_range(int k_begin, int k_end, std::size_t q_stride4, std::size_t sB,
+fwd_final_r4_range(int k_begin, int k_end, std::size_t q_stride4, std::size_t sB3,
                    const double* OPENLBM_RESTRICT tw_r, const double* OPENLBM_RESTRICT tw_i,
                    const double* OPENLBM_RESTRICT src_re, const double* OPENLBM_RESTRICT src_im,
                    double* OPENLBM_RESTRICT dst_re, double* OPENLBM_RESTRICT dst_im) noexcept {
-    if constexpr (!Need0 && !Need1 && !Need2 && !Need3) {
+    if constexpr (!Need0 && !Need3) {
         return;
     }
     if (k_begin >= k_end) return;
     constexpr std::size_t kB = static_cast<std::size_t>(B);
     const std::size_t q_stride4_2 = 2U * q_stride4;
     const std::size_t q_stride4_3 = 3U * q_stride4;
-    const std::size_t sB2 = 2U * sB;
-    const std::size_t sB3 = 3U * sB;
 
     for (int k = k_begin; k < k_end; ++k) {
         const double w1r = tw_r[3 * k + 0];
@@ -1216,38 +1214,29 @@ fwd_final_r4_range(int k_begin, int k_end, std::size_t q_stride4, std::size_t sB
             const double b3r = a3r * w3r - a3i * w3i;
             const double b3i = a3r * w3i + a3i * w3r;
 
-            if constexpr (Need0 || Need2) {
+            if constexpr (Need0) {
                 const double t0r = b0r + b2r;
                 const double t0i = b0i + b2i;
                 const double t2r = b1r + b3r;
                 const double t2i = b1i + b3i;
-                if constexpr (Need0) {
-                    dst_re[i0 + bu] = t0r + t2r;
-                    dst_im[i0 + bu] = t0i + t2i;
-                }
-                if constexpr (Need2) {
-                    dst_re[i0 + sB2 + bu] = t0r - t2r;
-                    dst_im[i0 + sB2 + bu] = t0i - t2i;
-                }
+                dst_re[i0 + bu] = t0r + t2r;
+                dst_im[i0 + bu] = t0i + t2i;
             }
-            if constexpr (Need1 || Need3) {
+            if constexpr (Need3) {
                 const double t1r = b0r - b2r;
                 const double t1i = b0i - b2i;
                 const double t3r = b1r - b3r;
                 const double t3i = b1i - b3i;
-                if constexpr (Need1) {
-                    dst_re[i0 + sB + bu] = t1r + t3i;
-                    dst_im[i0 + sB + bu] = t1i - t3r;
-                }
-                if constexpr (Need3) {
-                    dst_re[i0 + sB3 + bu] = t1r - t3i;
-                    dst_im[i0 + sB3 + bu] = t1i + t3r;
-                }
+                dst_re[i0 + sB3 + bu] = t1r - t3i;
+                dst_im[i0 + sB3 + bu] = t1i + t3r;
             }
         }
     }
 }
 
+// Pruned forward final radix-4 stage for sparse inactive-band regimes (T < s, i.e., 4 * T < N).
+// All bins in [s, 3*s) are inactive (>50% of the spectrum), so only outputs 0 (bins 0..T) and
+// 3 (bins N - T..N - 1) are ever computed, and k in [T + 1, s - T) is skipped when 2*T + 1 <= s.
 template <int B>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
@@ -1260,94 +1249,43 @@ void fwd_final_r4_stage(int T, int s, std::size_t q_stride4, const double* OPENL
     constexpr std::size_t kB = static_cast<std::size_t>(B);
     const std::size_t q_stride4_2 = 2U * q_stride4;
     const std::size_t q_stride4_3 = 3U * q_stride4;
-    const std::size_t sB = static_cast<std::size_t>(s) * kB;
-    const std::size_t sB3 = 3U * sB;
+    const std::size_t sB3 = 3U * static_cast<std::size_t>(s) * kB;
 
-    // Peel twiddle-free k == 0 (bin 0 always active; bins s and 3*s active iff T >= s;
-    // bin 2*s == N/2 is always discarded since 2*T + 1 < N => T < 2*s).
-    if (T >= s) {
-        OPENLBM_OMP_SIMD
-        for (int b = 0; b < B; ++b) {
-            const std::size_t bu = static_cast<std::size_t>(b);
-            const double a0r = src_re[bu];
-            const double a0i = src_im[bu];
-            const double a1r = src_re[q_stride4 + bu];
-            const double a1i = src_im[q_stride4 + bu];
-            const double a2r = src_re[q_stride4_2 + bu];
-            const double a2i = src_im[q_stride4_2 + bu];
-            const double a3r = src_re[q_stride4_3 + bu];
-            const double a3i = src_im[q_stride4_3 + bu];
-            const double t0r = a0r + a2r;
-            const double t0i = a0i + a2i;
-            const double t2r = a1r + a3r;
-            const double t2i = a1i + a3i;
-            const double t1r = a0r - a2r;
-            const double t1i = a0i - a2i;
-            const double t3r = a1r - a3r;
-            const double t3i = a1i - a3i;
-            dst_re[bu] = t0r + t2r;
-            dst_im[bu] = t0i + t2i;
-            dst_re[sB + bu] = t1r + t3i;
-            dst_im[sB + bu] = t1i - t3r;
-            dst_re[sB3 + bu] = t1r - t3i;
-            dst_im[sB3 + bu] = t1i + t3r;
-        }
-    } else {
-        OPENLBM_OMP_SIMD
-        for (int b = 0; b < B; ++b) {
-            const std::size_t bu = static_cast<std::size_t>(b);
-            const double a0r = src_re[bu];
-            const double a0i = src_im[bu];
-            const double a1r = src_re[q_stride4 + bu];
-            const double a1i = src_im[q_stride4 + bu];
-            const double a2r = src_re[q_stride4_2 + bu];
-            const double a2i = src_im[q_stride4_2 + bu];
-            const double a3r = src_re[q_stride4_3 + bu];
-            const double a3i = src_im[q_stride4_3 + bu];
-            const double t0r = a0r + a2r;
-            const double t0i = a0i + a2i;
-            const double t2r = a1r + a3r;
-            const double t2i = a1i + a3i;
-            dst_re[bu] = t0r + t2r;
-            dst_im[bu] = t0i + t2i;
-        }
+    // Peel twiddle-free k == 0 (since T < s, only bin 0 is active; bins s, 2*s, 3*s are inactive).
+    OPENLBM_OMP_SIMD
+    for (int b = 0; b < B; ++b) {
+        const std::size_t bu = static_cast<std::size_t>(b);
+        const double a0r = src_re[bu];
+        const double a0i = src_im[bu];
+        const double a1r = src_re[q_stride4 + bu];
+        const double a1i = src_im[q_stride4 + bu];
+        const double a2r = src_re[q_stride4_2 + bu];
+        const double a2i = src_im[q_stride4_2 + bu];
+        const double a3r = src_re[q_stride4_3 + bu];
+        const double a3i = src_im[q_stride4_3 + bu];
+        const double t0r = a0r + a2r;
+        const double t0i = a0i + a2i;
+        const double t2r = a1r + a3r;
+        const double t2i = a1i + a3i;
+        dst_re[bu] = t0r + t2r;
+        dst_im[bu] = t0i + t2i;
     }
 
-    if (T >= s) {
-        const int m1_end = T - s + 1;
-        const int m2_start = 2 * s - T;
-        if (m1_end <= m2_start) {
-            fwd_final_r4_range<true, true, false, true, B>(1, m1_end, q_stride4, sB, tw_r, tw_i,
-                                                           src_re, src_im, dst_re, dst_im);
-            fwd_final_r4_range<true, false, false, true, B>(m1_end, m2_start, q_stride4, sB, tw_r,
-                                                            tw_i, src_re, src_im, dst_re, dst_im);
-            fwd_final_r4_range<true, false, true, true, B>(m2_start, s, q_stride4, sB, tw_r, tw_i,
-                                                           src_re, src_im, dst_re, dst_im);
-        } else {
-            fwd_final_r4_range<true, true, false, true, B>(1, m2_start, q_stride4, sB, tw_r, tw_i,
-                                                           src_re, src_im, dst_re, dst_im);
-            fwd_final_r4_range<true, true, true, true, B>(m2_start, m1_end, q_stride4, sB, tw_r,
-                                                          tw_i, src_re, src_im, dst_re, dst_im);
-            fwd_final_r4_range<true, false, true, true, B>(m1_end, s, q_stride4, sB, tw_r, tw_i,
-                                                           src_re, src_im, dst_re, dst_im);
-        }
+    const int m0_end = T + 1;
+    const int m3_start = s - T;
+    if (m0_end <= m3_start) {
+        fwd_final_r4_range<true, false, B>(1, m0_end, q_stride4, sB3, tw_r, tw_i, src_re, src_im,
+                                           dst_re, dst_im);
+        // [m0_end, m3_start) has all 4 outputs discarded -> skipped.
+        fwd_final_r4_range<false, true, B>(m3_start, s, q_stride4, sB3, tw_r, tw_i, src_re, src_im,
+                                           dst_re, dst_im);
     } else {
-        const int m0_end = T + 1;
-        const int m3_start = s - T;
-        if (m0_end <= m3_start) {
-            fwd_final_r4_range<true, false, false, false, B>(1, m0_end, q_stride4, sB, tw_r, tw_i,
-                                                             src_re, src_im, dst_re, dst_im);
-            // [m0_end, m3_start) has all 4 outputs discarded -> skipped.
-            fwd_final_r4_range<false, false, false, true, B>(m3_start, s, q_stride4, sB, tw_r, tw_i,
-                                                             src_re, src_im, dst_re, dst_im);
-        } else {
-            fwd_final_r4_range<true, false, false, false, B>(1, m3_start, q_stride4, sB, tw_r, tw_i,
-                                                             src_re, src_im, dst_re, dst_im);
-            fwd_final_r4_range<true, false, false, true, B>(m3_start, m0_end, q_stride4, sB, tw_r,
-                                                            tw_i, src_re, src_im, dst_re, dst_im);
-            fwd_final_r4_range<false, false, false, true, B>(m0_end, s, q_stride4, sB, tw_r, tw_i,
-                                                             src_re, src_im, dst_re, dst_im);
-        }
+        fwd_final_r4_range<true, false, B>(1, m3_start, q_stride4, sB3, tw_r, tw_i, src_re, src_im,
+                                           dst_re, dst_im);
+        fwd_final_r4_range<true, true, B>(m3_start, m0_end, q_stride4, sB3, tw_r, tw_i, src_re,
+                                          src_im, dst_re, dst_im);
+        fwd_final_r4_range<false, true, B>(m0_end, s, q_stride4, sB3, tw_r, tw_i, src_re, src_im,
+                                           dst_re, dst_im);
     }
 }
 
@@ -1370,18 +1308,14 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
     double* OPENLBM_RESTRICT dst_re = alt_re;
     double* OPENLBM_RESTRICT dst_im = alt_im;
 
+    // Restrict forward final radix-4 pruning to sparse inactive-band regimes (4 * T_ < N,
+    // i.e., T_ < s = N / 4, where >50% of output bins are inactive). Dense grids (4 * T_ >= N,
+    // e.g., T85/N256, T21/N64) execute the established full radix-4 loop directly with zero
+    // added branches or call overhead.
+    const int r4_end = (!Inverse && 4 * T_ < N) ? (N - 1) : N;
     int s = 4;
-    while (s * 4 <= N) {
+    while (s * 4 <= r4_end) {
         const int q = N / (4 * s);
-        if constexpr (!Inverse) {
-            if (q == 1 && 2 * T_ + 1 < N) {
-                fwd_final_r4_stage<B>(T_, s, q_stride4, tw_r, tw_i, src_re, src_im, dst_re, dst_im);
-                std::swap(src_re, dst_re);
-                std::swap(src_im, dst_im);
-                s *= 4;
-                break;
-            }
-        }
         const std::size_t sB = static_cast<std::size_t>(s) * static_cast<std::size_t>(B);
         const std::size_t s4B = 4U * sB;
 
@@ -1462,6 +1396,15 @@ void SpectralTransform::fft_stockham_from_s4(double* OPENLBM_RESTRICT in_re,
         std::swap(src_re, dst_re);
         std::swap(src_im, dst_im);
         s *= 4;
+    }
+
+    if constexpr (!Inverse) {
+        if (s * 4 == N) {
+            fwd_final_r4_stage<B>(T_, s, q_stride4, tw_r, tw_i, src_re, src_im, dst_re, dst_im);
+            std::swap(src_re, dst_re);
+            std::swap(src_im, dst_im);
+            s *= 4;
+        }
     }
 
     if (s < N) {
