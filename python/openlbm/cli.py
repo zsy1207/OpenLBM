@@ -287,7 +287,11 @@ def _write_model_output(model: DryLBM, path: Path, result: Mapping[str, Any]) ->
         model.to_netcdf(path, result)
 
 
-def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
+def _add_model_run_args(
+    subparser: argparse.ArgumentParser,
+    *,
+    forcing_required: bool = True,
+) -> None:
     subparser.add_argument(
         "-T",
         "--truncation",
@@ -306,7 +310,11 @@ def _add_model_run_args(subparser: argparse.ArgumentParser) -> None:
         "--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state"
     )
     subparser.add_argument(
-        "--forcing", type=Path, required=True, help="NetCDF or GRIB2 forcing file"
+        "--forcing",
+        type=Path,
+        required=forcing_required,
+        default=None,
+        help="NetCDF or GRIB2 forcing file",
     )
     subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
     subparser.add_argument(
@@ -449,6 +457,10 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd in ("solve", "integrate"):
+        if args.cmd == "integrate" and args.forcing is None and args.initial_state is None:
+            raise ValueError(
+                "openlbm integrate requires at least one of --forcing or --initial-state"
+            )
         with _open_model(
             args.basic_state,
             args.truncation,
@@ -461,7 +473,7 @@ def _run_command(args: argparse.Namespace) -> int:
             pi_damping=args.pi_damping,
             spectral_truncate=args.spectral_truncate,
         ) as model:
-            forcing = model.read_forcing(args.forcing)
+            forcing = model.read_forcing(args.forcing) if args.forcing is not None else {}
             if args.cmd == "solve":
                 res = model.solve_steady(
                     **forcing,
@@ -481,12 +493,29 @@ def _run_command(args: argparse.Namespace) -> int:
                     f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
                 )
             else:
-                res = model.integrate(
-                    **forcing,
-                    dt=args.dt,
-                    nsteps=args.nsteps,
-                    scheme=args.scheme,
+                initial_state = (
+                    model.read_state(args.initial_state, time_index=args.time_index)
+                    if args.initial_state is not None
+                    else None
                 )
+                try:
+                    res = model.integrate(
+                        **forcing,
+                        initial_state=initial_state,
+                        dt=args.dt,
+                        nsteps=args.nsteps,
+                        scheme=args.scheme,
+                        output_interval=args.output_interval,
+                    )
+                except RuntimeError as exc:
+                    if "non-finite" in str(exc).lower():
+                        print(
+                            f"Integration failed ({args.scheme}, dt={args.dt}s, "
+                            f"nsteps={args.nsteps}): {exc} Output not written.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    raise
                 info = res["info"]
                 if not info.converged or any(
                     not np.isfinite(field).all() for name, field in res.items() if name != "info"
@@ -565,7 +594,25 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     p_int = sub.add_parser("integrate", help="Integrate dx/dt = L(x) + f in time")
-    _add_model_run_args(p_int)
+    _add_model_run_args(p_int, forcing_required=False)
+    p_int.add_argument(
+        "--initial-state",
+        type=Path,
+        default=None,
+        help="NetCDF or GRIB2 initial perturbation state",
+    )
+    p_int.add_argument(
+        "--time-index",
+        type=int,
+        default=-1,
+        help="Time index to extract from multi-step --initial-state (default: -1)",
+    )
+    p_int.add_argument(
+        "--output-interval",
+        type=_c_int_range(1),
+        default=None,
+        help="Save trajectory every N steps (default: final snapshot only)",
+    )
     p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=_c_int_range(0), default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
