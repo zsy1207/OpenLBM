@@ -23,7 +23,8 @@ namespace {
 
 using detail::AlignedPtr;
 using detail::alloc_aligned_doubles;
-using detail::compute_gmres_mem_cap;
+using detail::compute_gmres_budget;
+using detail::GmresBudget;
 using detail::kBasisTileSize;
 using detail::kCacheLineBytes;
 using detail::SlabBasis;
@@ -580,17 +581,16 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     // The preconditioner of a resting state works in double precision and needs no Z.
     const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
 
-    // Memory-bounded maximum subspace: V [double], Z [float] (when flexible), quadratic H and
-    // Gram matrices, and orthogonalizer partial_ workspace together stay below kMaxKrylovBytes,
-    // and never exceed the Krylov dimension N. Slabs are allocated lazily, so the memory is only
-    // used by solves that need that many iterations.
-    const int m_mem_cap = compute_gmres_mem_cap(N, flexible);
+    // Memory-bounded maximum subspace and LGMRES(m, k_aug) augmentation depth (Baker, Jessup &
+    // Manteuffel 2005): V [double], Z [float] (when flexible), retained (Z_aug, W_aug) pairs,
+    // quadratic H and Gram matrices, and orthogonalizer partial_ workspace together stay below
+    // kMaxKrylovBytes, and never exceed the Krylov dimension N. Slabs and augmentation vectors
+    // are allocated lazily, so the memory is only used by solves that need those iterations/cycles.
+    const GmresBudget budget = compute_gmres_budget(N, restart, flexible);
+    const int m_mem_cap = budget.m_mem_cap;
     const int m_init = std::max(1, std::min(restart, m_mem_cap));
     const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
-
-    // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
-    // (Baker, Jessup & Manteuffel 2005).
-    const int k_aug = (m_init >= 10) ? std::min(8, m_init / 5) : 0;
+    const int k_aug = budget.k_aug;
     std::vector<double> z(N);
     std::vector<double> dx(N);
     std::vector<double> u_tmp(N);

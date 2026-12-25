@@ -377,6 +377,161 @@ int main() {
         CHECK(compute_gmres_mem_cap(kMedN, true, 0) == 1);
     }
 
+    // 7. LGMRES augmentation columns (Z_aug, W_aug) are budgeted alongside V, Z, H, gram_, and
+    // partial_ across cycles: arithmetic regression for flexible T127/L20 (no large allocation)
+    // and small-budget multi-cycle allocation-accounting regression.
+    {
+        using openlbm::detail::compute_gmres_budget;
+        using openlbm::detail::gmres_aug_bytes;
+        using openlbm::detail::gmres_krylov_bytes;
+        using openlbm::detail::GmresBudget;
+        using openlbm::detail::kBasisTileSize;
+        using openlbm::detail::kMaxKrylovBytes;
+        using openlbm::detail::lgmres_aug_depth;
+
+        // Flexible T127/L20 grid: nmodes = (127+1)^2 = 16384, state_size = (3*20 + 1)*16384 =
+        // 999424. Without augmentation budgeting, m = 55 leaves < 1 (Z_aug, W_aug) pair of
+        // headroom. With joint budgeting, all retained structures stay <= kMaxKrylovBytes.
+        constexpr std::size_t kT127L20N = 999424;
+        const GmresBudget b_r30 = compute_gmres_budget(kT127L20N, /*restart=*/30, true);
+        CHECK(b_r30.m_mem_cap < 55);
+        CHECK(b_r30.k_aug == lgmres_aug_depth(std::min(30, b_r30.m_mem_cap)));
+        CHECK(b_r30.k_aug == 6);
+        CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r30.m_mem_cap), true,
+                                 static_cast<std::size_t>(b_r30.k_aug)) <= kMaxKrylovBytes);
+        CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r30.m_mem_cap) + 1, true,
+                                 static_cast<std::size_t>(lgmres_aug_depth(
+                                     std::min(30, b_r30.m_mem_cap + 1)))) > kMaxKrylovBytes);
+
+        // Large restart saturates k_aug = 8 and stays within 640 MiB
+        const GmresBudget b_r100 = compute_gmres_budget(kT127L20N, /*restart=*/100, true);
+        CHECK(b_r100.k_aug == 8);
+        CHECK(b_r100.m_mem_cap < b_r30.m_mem_cap);
+        CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r100.m_mem_cap), true,
+                                 static_cast<std::size_t>(b_r100.k_aug)) <= kMaxKrylovBytes);
+        CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r100.m_mem_cap) + 1, true,
+                                 static_cast<std::size_t>(lgmres_aug_depth(
+                                     std::min(100, b_r100.m_mem_cap + 1)))) > kMaxKrylovBytes);
+
+        // Small restart (< 10) has k_aug == 0 and incurs zero augmentation reservation overhead
+        const GmresBudget b_r5 = compute_gmres_budget(kT127L20N, /*restart=*/5, true);
+        CHECK(b_r5.k_aug == 0);
+        CHECK(b_r5.m_mem_cap == 55);
+        CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r5.m_mem_cap), true, 0) <=
+              kMaxKrylovBytes);
+
+        // Boundary transition at m_init = 10 where k_aug jumps from 0 to 2:
+        // a tight budget that fits m = 9 (k_aug = 0) but not m = 10 (k_aug = 2) picks {9, 0}.
+        constexpr std::size_t kSmallBudgetN = 512;
+        const std::size_t bytes_m9_k0 = gmres_krylov_bytes(kSmallBudgetN, 9, true, 0);
+        const std::size_t bytes_m10_k2 = gmres_krylov_bytes(kSmallBudgetN, 10, true, 2);
+        CHECK(bytes_m9_k0 < bytes_m10_k2);
+        const std::size_t tight_budget = bytes_m10_k2 - 1;
+        const GmresBudget b_tight =
+            compute_gmres_budget(kSmallBudgetN, /*restart=*/30, true, tight_budget);
+        CHECK(b_tight.m_mem_cap == 9);
+        CHECK(b_tight.k_aug == 0);
+        CHECK(gmres_krylov_bytes(kSmallBudgetN, static_cast<std::size_t>(b_tight.m_mem_cap), true,
+                                 static_cast<std::size_t>(b_tight.k_aug)) <= tight_budget);
+
+        // Small-budget multi-cycle allocation-accounting regression:
+        // Exercise V, Z (FloatBasis backing SlabBasis), retained Z_aug/W_aug with rotation,
+        // H, gram_, and partial_ across k_aug + 3 full cycles and verify total retained bytes
+        // stay within max_bytes after every cycle.
+        constexpr std::size_t kMultiBudgetBytes = 256ULL << 10; // 256 KiB
+        constexpr int kMultiRestart = 15;
+        const GmresBudget b_multi =
+            compute_gmres_budget(kSmallBudgetN, kMultiRestart, true, kMultiBudgetBytes);
+        CHECK(b_multi.m_mem_cap >= kMultiRestart);
+        CHECK(b_multi.k_aug == 3);
+        const std::size_t predicted_bytes =
+            gmres_krylov_bytes(kSmallBudgetN, static_cast<std::size_t>(b_multi.m_mem_cap), true,
+                               static_cast<std::size_t>(b_multi.k_aug));
+        CHECK(predicted_bytes <= kMultiBudgetBytes);
+
+        {
+            ScopedTracker scope;
+            const int m_cap = b_multi.m_mem_cap;
+            const int m_init = std::min(kMultiRestart, m_cap);
+            SlabBasis V(kSmallBudgetN, m_init, m_cap);
+            SlabBasis Z_store((kSmallBudgetN + 1) / 2, m_init, m_cap);
+            std::vector<std::vector<double>> Z_aug;
+            std::vector<std::vector<double>> W_aug;
+            std::vector<std::vector<double>> H;
+            std::vector<std::vector<double>> gram;
+            std::vector<double> partial;
+            const std::size_t nblk = (kSmallBudgetN + kBasisTileSize - 1) / kBasisTileSize;
+            int n_aug = 0;
+
+            for (int cycle = 0; cycle < b_multi.k_aug + 3; ++cycle) {
+                H.clear();
+                const int m_arnoldi = std::max(1, m_cap - n_aug);
+                for (int j = 0; j < m_cap; ++j) {
+                    (void)V.ensure_col(j);
+                    if (j < m_arnoldi) {
+                        (void)Z_store.ensure_col(j);
+                    }
+                    H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
+                    const std::size_t ncols = static_cast<std::size_t>(j) + 1;
+                    if (gram.size() < ncols) gram.resize(ncols);
+                    gram[static_cast<std::size_t>(j)].resize(static_cast<std::size_t>(j));
+                    if (partial.size() < 2 * ncols * nblk) {
+                        partial.resize(2 * std::max<std::size_t>(64, 2 * ncols) * nblk);
+                    }
+                }
+
+                // Retain LGMRES augmentation pair at end of non-converged cycle (matching solver)
+                if (b_multi.k_aug > 0) {
+                    if (n_aug == b_multi.k_aug) {
+                        std::rotate(Z_aug.begin(), Z_aug.begin() + 1, Z_aug.end());
+                        std::rotate(W_aug.begin(), W_aug.begin() + 1, W_aug.end());
+                        --n_aug;
+                    }
+                    if (static_cast<int>(Z_aug.size()) <= n_aug) {
+                        Z_aug.emplace_back(kSmallBudgetN, 0.0);
+                        W_aug.emplace_back(kSmallBudgetN, 0.0);
+                    }
+                    ++n_aug;
+                }
+
+                std::size_t h_elems = 0;
+                for (const auto& col : H)
+                    h_elems += col.size();
+                std::size_t gram_elems = 0;
+                for (const auto& row : gram)
+                    gram_elems += row.size();
+                std::size_t aug_elems = 0;
+                for (const auto& v : Z_aug)
+                    aug_elems += v.size();
+                for (const auto& v : W_aug)
+                    aug_elems += v.size();
+
+                const std::size_t retained_bytes =
+                    g_tracker.live_aligned_bytes +
+                    (h_elems + gram_elems + partial.size() + aug_elems) * sizeof(double);
+                CHECK(retained_bytes <= predicted_bytes);
+                CHECK(retained_bytes <= kMultiBudgetBytes);
+            }
+            CHECK(static_cast<int>(Z_aug.size()) == b_multi.k_aug);
+            CHECK(static_cast<int>(W_aug.size()) == b_multi.k_aug);
+            CHECK(gmres_aug_bytes(kSmallBudgetN, static_cast<std::size_t>(b_multi.k_aug)) ==
+                  static_cast<std::size_t>(b_multi.k_aug) * 2 * kSmallBudgetN * sizeof(double));
+        }
+        CHECK(g_tracker.live_aligned_bytes == 0);
+
+        // Edge cases for compute_gmres_budget
+        const GmresBudget b_zero_budget = compute_gmres_budget(kT127L20N, 30, true, 0);
+        CHECK(b_zero_budget.m_mem_cap == 1 && b_zero_budget.k_aug == 0);
+        const GmresBudget b_huge = compute_gmres_budget(100'000'000, 30, true);
+        CHECK(b_huge.m_mem_cap == 1 && b_huge.k_aug == 0);
+        const GmresBudget b_overflow =
+            compute_gmres_budget(std::numeric_limits<std::size_t>::max(), 30, true);
+        CHECK(b_overflow.m_mem_cap == 1 && b_overflow.k_aug == 0);
+        const GmresBudget b_nonpos_restart = compute_gmres_budget(kSmallBudgetN, 0, true);
+        CHECK(b_nonpos_restart.m_mem_cap == static_cast<int>(kSmallBudgetN) &&
+              b_nonpos_restart.k_aug == 0);
+    }
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;
