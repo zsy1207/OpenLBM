@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "openlbm"
-version = "0.1.0"
+version = "0.2.0"
 description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF/GRIB2 I/O"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -13,12 +13,15 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "netCDF4>=1.6",
+    "xarray>=2023.1",
+    "eccodes>=2.43.0",
 ]
 
 [project.optional-dependencies]
+# Preserve extra names for compatibility; these dependencies are now defaults.
+# ecCodes 2.43+ supplies a native binary on supported pip platforms.
 xarray = ["xarray>=2023.1"]
-# GRIB2 I/O delegates to the official cross-platform eccodes Python package.
-grib = ["eccodes>=1.5"]
+grib = ["eccodes>=2.43.0"]
 dev = ["pytest>=7.0", "scipy>=1.10", "ruff==0.17.6", "clang-format==18.1.8", "pre-commit>=3.7"]
 
 [project.scripts]
@@ -29,6 +32,7 @@ cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["python/openlbm"]
 wheel.py-api = "py3"
+wheel.license-files = ["LICENSE", "NOTICE", "licenses/GCC-COPYING3", "licenses/GCC-COPYING.RUNTIME"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -80,12 +84,12 @@ archs = ["auto64"]
 test-command = "python -c \"import openlbm; print(openlbm.__version__)\" && openlbm --help && openlbm info -T 7 -L 5"
 
 [tool.cibuildwheel.linux]
-manylinux-x86_64-image = "manylinux_2_28"
+manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64@sha256:7d89e036b9493f94a0bb252c1db4ab3f71f5b83874cb274f85b3c40be712f513"
 manylinux-aarch64-image = "manylinux_2_28"
+repair-wheel-command = 'python .github/scripts/repair_manylinux_wheel.py --wheel "{wheel}" --dest-dir "{dest_dir}"'
 
 [tool.cibuildwheel.windows]
-# openlbm ships a ctypes-loaded openlbm/openlbm.dll (not a .pyd extension),
-# so --analyze-existing is required for delvewheel to inspect it and bundle/mangle
-# non-system runtime dependencies such as vcomp140.dll into openlbm.libs/.
-before-build = "pip install delvewheel"
-repair-wheel-command = "delvewheel repair --analyze-existing -w {dest_dir} {wheel}"
+# Use the selected stable toolset: static CRT, C ABI-only DLL, original OpenMP redistributable.
+# A raw ctypes DLL requires delvewheel --analyze-existing, but never mangle Microsoft DLL bytes.
+before-build = "pip install --only-binary=:all: delvewheel==1.13.4 pefile==2024.8.26"
+repair-wheel-command = 'python .github/scripts/repair_windows_wheel.py --wheel "{wheel}" --dest-dir "{dest_dir}"'

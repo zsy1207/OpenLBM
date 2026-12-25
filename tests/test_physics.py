@@ -2222,6 +2222,57 @@ def test_incompatible_mass_source_forcing_not_reported_converged(
         assert phys_rel_res < 1e-12
 
 
+def test_schur_cutoff_observes_live_process_environment() -> None:
+    """An inherited cutoff, changed after DLL load, must control subsequent 3D setup."""
+    script = r"""
+import os
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+key = "OPENLBM_SCHUR_CUTOFF"
+with DryLBM(truncation=12, nlev=5, num_threads=1) as model:
+    shape = (model.nlev, model.nlat, model.nlon)
+    u = np.broadcast_to(15.0 * np.cos(np.radians(model.lat))[None, :, None], shape).copy()
+    v = np.zeros_like(u)
+    temp = np.broadcast_to((250.0 + 10.0 * model.sigma)[:, None, None], shape).copy()
+    ps = np.full(shape[1:], 100000.0)
+
+    def footprint():
+        model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+        return model.memory_bytes
+
+    small = footprint()  # inherited zero before Python imported the native DLL
+    os.environ[key] = str(model.truncation)
+    full = footprint()
+    assert small < full, (small, full)
+    for invalid in ("-1", "0junk", "", "9" * 63, "\uff10", "9999"):
+        os.environ[key] = invalid
+        assert footprint() == full, invalid
+    os.environ.pop(key, None)
+    assert footprint() == full, "deleted key must restore full cutoff"
+    os.environ[key] = "  +0"
+    assert footprint() == small, "runtime ASCII whitespace/+ parsing changed"
+    os.environ[key] = "0" * 64
+    expected = full if sys.platform == "win32" else small
+    assert footprint() == expected, "existing bounded Windows input rule changed"
+    os.environ[key] = "0"
+    assert footprint() == small, "runtime zero cutoff was not restored"
+    print("Verified live cutoff mutations", small, full)
+"""
+    env = {**os.environ, "OPENLBM_SCHUR_CUTOFF": "0"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Verified live cutoff mutations" in result.stdout
+
+
 def test_preconditioner_compact_memory_and_schur_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify memory of the dense Schur tables at T42L20, their release, and the cutoff override."""
     mib = 1024.0 * 1024.0

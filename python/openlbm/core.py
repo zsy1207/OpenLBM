@@ -210,35 +210,50 @@ def find_library() -> Path:
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent.parent
 
-    # Collect package directories (including scikit-build-core editable redirect paths)
-    pkg_dirs: list[Path] = [pkg_dir]
-    pkg_mod = sys.modules.get(__package__ or "openlbm")
-    if pkg_mod is not None and hasattr(pkg_mod, "__path__"):
-        mod_paths = [Path(entry).resolve() for entry in pkg_mod.__path__]
-        if pkg_dir in mod_paths:
-            for entry_path in mod_paths:
-                if entry_path not in pkg_dirs:
-                    pkg_dirs.append(entry_path)
+    # An installed wheel is not a source checkout merely because its package
+    # directory has two parents. Only real source/editable layouts may search
+    # project build directories and choose a library by modification time.
+    is_source_checkout = (
+        pkg_dir == repo_root / "python" / "openlbm"
+        and (repo_root / "pyproject.toml").is_file()
+        and (repo_root / "CMakeLists.txt").is_file()
+        and (repo_root / "cpp" / "src" / "c_api.cpp").is_file()
+    )
+    if is_source_checkout:
+        # Include scikit-build-core editable redirect paths only in a source tree.
+        pkg_dirs = [pkg_dir]
+        pkg_mod = sys.modules.get(__package__ or "openlbm")
+        if pkg_mod is not None and hasattr(pkg_mod, "__path__"):
+            mod_paths = [Path(entry).resolve() for entry in pkg_mod.__path__]
+            if pkg_dir in mod_paths:
+                for entry_path in mod_paths:
+                    if entry_path not in pkg_dirs:
+                        pkg_dirs.append(entry_path)
 
-    local_dirs = [
-        repo_root / "build",
-        repo_root / "build" / "Release",
-        repo_root / "build" / "RelWithDebInfo",
-        repo_root / "build" / "Debug",
-        *pkg_dirs,
-        repo_root / "cpp" / "build",
-        repo_root / "cpp" / "build" / "Release",
-        repo_root / "cpp" / "build" / "RelWithDebInfo",
-        repo_root / "cpp" / "build" / "Debug",
-        repo_root / "cpp",
-        repo_root,
-    ]
-    local_candidates = [d / name for d in local_dirs for name in lib_names]
-    existing_local = [p for p in local_candidates if p.exists()]
-    if existing_local:
-        # In editable installs, prefer the most recently built shared library
-        # so a fresh CMake/make build is never shadowed by a stale copy.
-        return max(existing_local, key=lambda p: p.stat().st_mtime_ns)
+        local_dirs = [
+            repo_root / "build",
+            repo_root / "build" / "Release",
+            repo_root / "build" / "RelWithDebInfo",
+            repo_root / "build" / "Debug",
+            *pkg_dirs,
+            repo_root / "cpp" / "build",
+            repo_root / "cpp" / "build" / "Release",
+            repo_root / "cpp" / "build" / "RelWithDebInfo",
+            repo_root / "cpp" / "build" / "Debug",
+            repo_root / "cpp",
+            repo_root,
+        ]
+        local_candidates = [d / name for d in local_dirs for name in lib_names]
+        existing_local = [p for p in local_candidates if p.is_file()]
+        if existing_local:
+            return max(existing_local, key=lambda p: p.stat().st_mtime_ns)
+    else:
+        # A conventional wheel owns its bundled library. Do not let unrelated
+        # sibling builds or extra package paths silently replace it.
+        local_candidates = [pkg_dir / name for name in lib_names]
+        for path in local_candidates:
+            if path.is_file():
+                return path
 
     installed_candidates: list[Path] = []
     for scheme_key in ("platlib", "purelib"):

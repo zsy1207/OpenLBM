@@ -18,7 +18,7 @@ See also [reanalysis-driven transient experiments and reconstruction limits](doc
 
 ## Build and install from source
 
-OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP) and **Windows** (MSVC with C++20 and OpenMP) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Optional xarray/GRIB operations and the full test suite need their dependencies.
+OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP) and **Windows** (MSVC with C++20 and OpenMP) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows) and bundles it inside the `openlbm` package. The source release contains no precompiled library. NetCDF4, xarray and ecCodes/GRIB2 Python dependencies are installed by default; the full test suite needs its additional test dependencies.
 
 ### Linux (GCC or Clang)
 
@@ -77,6 +77,7 @@ cmake --install build --config Release --prefix /path/to/install
 Downstream CMake projects can consume the installed package with `find_package(openlbm CONFIG REQUIRED)` and link either `openlbm::openlbm` or `openlbm::openlbm_static`.
 
 > **Windows ABI note:** C++ consumers linking `openlbm.dll` (`openlbm::openlbm`) on Windows must use a matching MSVC toolset and `/MD` dynamic C++ runtime because public C++ functions such as `Grid::create` and `default_sigma_levels` pass or return `std::vector` objects across the DLL boundary. Link `openlbm::openlbm_static` (which defines `OPENLBM_STATIC`) or use the C ABI (`openlbm/c_api.hpp`) when ABI stability across compiler/runtime boundaries is required.
+> **Windows Python-wheel ABI:** The MSVC-built Python wheel (including a local wheel built from the sdist) exports only the opaque C ABI in `c_api.hpp` and links its C/C++ runtime privately. Do not use the bundled wheel DLL as a C++ development library. Build/install the standalone shared or static CMake library for the full C++ API. The Python and C API signatures remain unchanged. Static runtime security fixes require a rebuilt wheel, not just a system Redistributable update.
 
 ### Portable wheels and native CPU tuning
 
@@ -122,22 +123,28 @@ TAG="vX.Y.Z"
 VERSION="${TAG#v}"
 WHEEL="openlbm-${VERSION}-py3-none-manylinux_2_28_x86_64.whl"
 
-# Download all release assets (wheels, source archives, and checksum manifest)
+# Download all release assets (including the GNU runtime corresponding source)
 gh release download "${TAG}" --repo zsy1207/OpenLBM
 
 # Verify SHA-256 checksums for all downloaded release files
 sha256sum -c SHA256SUMS.txt
+sha256sum -c GNU-RUNTIME-SHA256SUMS.txt
 
 # Verify SLSA build provenance attestations with GitHub CLI
 gh attestation verify "${WHEEL}" --repo zsy1207/OpenLBM
 gh attestation verify "openlbm-${VERSION}.tar.gz" --repo zsy1207/OpenLBM
 gh attestation verify "openlbm-${VERSION}-src.tar.gz" --repo zsy1207/OpenLBM
 gh attestation verify SHA256SUMS.txt --repo zsy1207/OpenLBM
+gh attestation verify GNU-RUNTIME-SHA256SUMS.txt --repo zsy1207/OpenLBM
 
 # Install the verified binary wheel directly (no C++ compiler required)
 python3 -m pip install "${WHEEL}"
 openlbm info -T 7 -L 5
 ```
+
+The GNU runtime corresponding-source RPM is the separately verified upstream AlmaLinux source package for the Linux wheel's bundled runtime. Its checksum manifest, signature log, and source provenance accompany the GitHub Release, not the PyPI distributions. The manifest is attested by this workflow; the upstream RPM itself is not built by OpenLBM.
+
+PyPI Trusted Publishing is a separate tag-push-only job after successful GitHub Release creation, gated by the protected `pypi` environment. The stage-job summary identifies the exact three PyPI distributions and their digests. A manually dispatched release workflow only builds and stages assets. Publishing never includes the Git source archive or GNU source RPM.
 
 If you downloaded only a subset of files alongside `SHA256SUMS.txt`, pass `--ignore-missing` to `sha256sum`:
 

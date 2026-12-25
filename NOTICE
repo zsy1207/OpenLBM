@@ -1,0 +1,43 @@
+OpenLBM's own code is distributed under the project's MIT license.
+
+Windows MSVC Python wheels link the Microsoft C/C++ runtime internally and
+include the original unmodified Microsoft OpenMP redistributable vcomp140.dll.
+These Microsoft components remain subject to the applicable Microsoft Software
+License Terms; OpenLBM's MIT license does not relicense them. See the distribution
+list for the selected Visual Studio version and its license terms:
+https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+
+If a Linux wheel includes the GNU OpenMP runtime (libgomp), that runtime is
+licensed separately from OpenLBM. The GNU GPL version 3 and GCC Runtime Library
+Exception version 3.1 texts from the official GCC source are included. See
+the wheel's linux-runtime-provenance.json for the original runtime RPM and
+source RPM, original and repaired binary hashes, and the build's ELF details.
+Corresponding source and applicable redistribution obligations must be verified
+for the exact original runtime.
+https://gcc.gnu.org/
+https://github.com/gcc-mirror/gcc/tree/7c682eb0562d2a1ac21dc78f4256614826908679
+
+The locked x86-64 manylinux image's independently identified corresponding
+GNU runtime source package is:
+https://ftp.gwdg.de/pub/linux/almalinux-vault/8/BaseOS/Source/Packages/gcc-8.5.0-26.el8_10.alma.1.src.rpm
+SHA-256: 0911864c260a75ae030f3144616e7e5e1359e04ce1c9730ab83906486e3bc79f
+The release acceptance workflow verifies the exact source archive and signature
+and retains it separately. For tagged releases produced by this workflow, obtain
+`gcc-8.5.0-26.el8_10.alma.1.src.rpm` and `GNU-RUNTIME-SHA256SUMS.txt` from the
+GitHub Release matching the wheel version: https://github.com/zsy1207/OpenLBM/releases
+The original upstream source URL and checksum above identify the same source.
+Availability and applicable redistribution obligations remain a release-owner
+responsibility.
+
+Windows wheel ABI: the private DLL exports only the opaque C ABI. No C++
+objects or allocation ownership cross its static-CRT boundary. The independent
+PE/runtime validation verifies the exact public C ABI exports, no dynamic CRT
+references in either wheel DLL, and exact original vcomp140.dll actual bindings.
+Standalone CMake development libraries retain their ordinary C++ API and dynamic
+CRT ABI. Other Python dependencies may load their own runtime libraries; this
+wheel's verification does not assert that the process contains no other CRT.
+Servicing a statically linked CRT requires rebuilding and redistributing the
+wheel; installing a newer system Redistributable alone cannot update this code.
+Microsoft component redistribution rights remain a release-owner responsibility.

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.metadata
 import importlib.util
 import sys
 import zipfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -31,6 +33,12 @@ def _make_wheel(path: Path, entries: Sequence[str] | Mapping[str, str | bytes]) 
             for entry in entries:
                 zf.writestr(entry, b"")
     return path
+
+
+def _windows_runtime_entries() -> dict[str, bytes]:
+    return {
+        "openlbm.libs/vcomp140.dll": b"",
+    }
 
 
 def test_find_wheel_single_and_relative_path(
@@ -113,7 +121,7 @@ def test_check_wheel_contents_delvewheel_windows(
         {
             "openlbm/__init__.py": "# start delvewheel patch\n__version__ = '0.1.0'\n",
             "openlbm/openlbm.dll": b"",
-            "openlbm.libs/VCOMP140-a1b2c3d4.dll": b"",
+            **_windows_runtime_entries(),
         },
     )
     mod.check_wheel_contents(repaired_wheel, check_delvewheel=True)
@@ -123,18 +131,29 @@ def test_check_wheel_contents_delvewheel_windows(
         {
             "openlbm/__init__.py": "# start delvewheel patch\n",
             "openlbm/openlbm.dll": b"",
-            "openlbm.libs/vcomp140.dll": b"",
         },
     )
-    with pytest.raises(RuntimeError, match="vcomp140-\\*\\.dll"):
+    with pytest.raises(RuntimeError, match="exact unmodified Windows runtime DLL inventory"):
         mod.check_wheel_contents(missing_vcomp_wheel, check_delvewheel=True)
+
+    old_crt_wheel = _make_wheel(
+        tmp_path / "openlbm-0.1.0-py3-none-win_amd64_oldcrt.whl",
+        {
+            "openlbm/__init__.py": "# start delvewheel patch\n",
+            "openlbm/openlbm.dll": b"",
+            **_windows_runtime_entries(),
+            "openlbm.libs/msvcp140.dll": b"",
+        },
+    )
+    with pytest.raises(RuntimeError, match="exact unmodified Windows runtime DLL inventory"):
+        mod.check_wheel_contents(old_crt_wheel, check_delvewheel=True)
 
     missing_patch_wheel = _make_wheel(
         tmp_path / "openlbm-0.1.0-py3-none-win_amd64_nopatch.whl",
         {
             "openlbm/__init__.py": "__version__ = '0.1.0'\n",
             "openlbm/openlbm.dll": b"",
-            "openlbm.libs/vcomp140-deadbeef.dll": b"",
+            **_windows_runtime_entries(),
         },
     )
     with pytest.raises(RuntimeError, match="delvewheel DLL loader patch"):
@@ -225,7 +244,13 @@ def test_verify_wheel_orchestration_without_network(
 
     # 3. wheel installation
     pip_install_cmd, pip_install_kw = recorded[2]
-    assert pip_install_cmd[1:] == ["-m", "pip", "install", str(wheel.resolve())]
+    assert pip_install_cmd[1:] == [
+        "-m",
+        "pip",
+        "install",
+        "--only-binary=:all:",
+        str(wheel.resolve()),
+    ]
     assert pip_install_kw["check"] is True
 
     # 4. DryLBM smoke test receives label via sys.argv (not interpolated into code)
@@ -237,6 +262,12 @@ def test_verify_wheel_orchestration_without_network(
     assert label not in smoke_cmd[2]
     assert smoke_kw["check"] is True
     assert smoke_kw["cwd"] is not None
+
+    smoke_env = smoke_kw["env"]
+    assert isinstance(smoke_env, dict)
+    with zipfile.ZipFile(wheel) as archive:
+        expected_sha = hashlib.sha256(archive.read(bundled_lib)).hexdigest()
+    assert smoke_env["OPENLBM_SMOKE_EXPECTED_LIB_SHA256"] == expected_sha
 
     # 5 & 6. CLI checks
     help_cmd, help_kw = recorded[4]
@@ -316,7 +347,7 @@ def test_verify_wheel_windows_repaired_and_sdist_paths(
         },
     )
 
-    with pytest.raises(RuntimeError, match="vcomp140-\\*\\.dll"):
+    with pytest.raises(RuntimeError, match="exact unmodified Windows runtime DLL inventory"):
         mod.verify_wheel(sdist_wheel_dir, label="Wheel", check_delvewheel=True)
     assert recorded == []
 
@@ -333,13 +364,26 @@ def test_verify_wheel_windows_repaired_and_sdist_paths(
         {
             "openlbm/__init__.py": "# start delvewheel patch\n__version__ = '0.1.0'\n",
             "openlbm/openlbm.dll": b"",
-            "openlbm.libs/vcomp140-0123abcd.dll": b"",
+            **_windows_runtime_entries(),
         },
     )
 
-    mod.verify_wheel(repaired_wheel_dir, label="Wheel", check_delvewheel=True)
-    assert len(recorded) == 6
-    assert recorded[3][0][3] == "Wheel"
+    with pytest.raises(RuntimeError, match="mandatory Windows repair proof"):
+        mod.verify_wheel(repaired_wheel_dir, label="Wheel", check_delvewheel=True)
+    assert recorded == []
+    proof = tmp_path / "windows-repair-proof.json"
+    proof.write_text(
+        "{}", encoding="utf-8"
+    )  # This orchestration test mocks subprocess; archive validation is tested independently.
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "Windows"))
+    mod.verify_wheel(
+        repaired_wheel_dir, label="Wheel", check_delvewheel=True, windows_repair_proof=proof
+    )
+    assert len(recorded) == 13
+    assert "--archive-only" in recorded[0][0]
+    assert recorded[4][0][3] == "Wheel"
+    assert recorded[9][0][1] == "-I" and "--proof" in recorded[9][0]
+    assert "--openlbm-first" in recorded[10][0]
 
 
 def test_ci_workflow_enables_delvewheel_check_only_for_cibuildwheel() -> None:
@@ -367,6 +411,22 @@ def test_ci_workflow_enables_delvewheel_check_only_for_cibuildwheel() -> None:
     assert "--check-delvewheel" not in sdist_run
 
 
+def _configure_native_smoke_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    # This existing integration test uses a source-tree native build rather
+    # than a wheel. Supply its exact identity without relaxing production checks.
+    import openlbm
+
+    native = openlbm.find_library().resolve()
+    monkeypatch.setattr(openlbm, "__file__", str(native.parent / "__init__.py"))
+    monkeypatch.setenv("OPENLBM_SMOKE_VENV_ROOT", str(native.parent))
+    monkeypatch.setenv("OPENLBM_SMOKE_EXPECTED_LIB_NAME", native.name)
+    monkeypatch.setenv(
+        "OPENLBM_SMOKE_EXPECTED_LIB_SHA256", hashlib.sha256(native.read_bytes()).hexdigest()
+    )
+    monkeypatch.delenv("OPENLBM_SMOKE_EXPECTED_OPENMP_DLL", raising=False)
+    monkeypatch.delenv("OPENLBM_SMOKE_EXPECTED_VERSION", raising=False)
+
+
 def test_smoke_code_verifies_metadata_python_native_version_parity(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -376,6 +436,7 @@ def test_smoke_code_verifies_metadata_python_native_version_parity(
 
     mod = _load_smoke_module()
     monkeypatch.setattr(sys, "argv", ["smoke_test_wheel", "ParityCheck"])
+    _configure_native_smoke_test(monkeypatch)
 
     exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
     out = capsys.readouterr().out
@@ -450,7 +511,7 @@ def test_verify_wheel_expected_version_and_windows_runtime_omp_env(
         {
             "openlbm/__init__.py": "# start delvewheel patch\n__version__ = '0.1.0'\n",
             "openlbm/openlbm.dll": b"",
-            "openlbm.libs/vcomp140-deadbeef.dll": b"",
+            **_windows_runtime_entries(),
         },
     )
 
@@ -463,18 +524,22 @@ def test_verify_wheel_expected_version_and_windows_runtime_omp_env(
         )
     assert recorded == []
 
+    proof = tmp_path / "windows-repair-proof.json"
+    proof.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "Windows"))
     mod.verify_wheel(
         wheel_dir,
         label="Release wheel",
         check_delvewheel=True,
         expected_version="0.1.0",
+        windows_repair_proof=proof,
     )
-    assert len(recorded) == 6
-    smoke_env = recorded[3][1]["env"]
+    assert len(recorded) == 13
+    smoke_env = recorded[4][1]["env"]
     assert isinstance(smoke_env, dict)
     assert smoke_env["OPENLBM_SMOKE_EXPECTED_VERSION"] == "0.1.0"
     assert smoke_env["OPENLBM_SMOKE_EXPECTED_LIB_NAME"] == "openlbm.dll"
-    assert smoke_env["OPENLBM_SMOKE_EXPECTED_OPENMP_DLL"] == "vcomp140-deadbeef.dll"
+    assert smoke_env["OPENLBM_SMOKE_EXPECTED_OPENMP_DLL"] == "vcomp140.dll"
     assert smoke_env["OPENLBM_SMOKE_VENV_ROOT"]
 
 
@@ -483,9 +548,108 @@ def test_smoke_code_enforces_expected_version_when_configured(
 ) -> None:
     mod = _load_smoke_module()
     monkeypatch.setattr(sys, "argv", ["smoke_test_wheel", "ReleaseCheck"])
+    _configure_native_smoke_test(monkeypatch)
     monkeypatch.setenv("OPENLBM_SMOKE_EXPECTED_VERSION", "9.9.9-mismatch")
     with pytest.raises(AssertionError, match="9.9.9-mismatch"):
         exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
+
+
+@pytest.mark.parametrize(
+    "case", ["ok", "wrong_path", "wrong_sha", "model_wrong_path", "missing_sha"]
+)
+def test_smoke_code_fails_closed_on_native_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    import numpy as np
+
+    mod = _load_smoke_module()
+    root = tmp_path / "venv"
+    package = root / "site-packages" / "openlbm"
+    package.mkdir(parents=True)
+    bundle = package / "libopenlbm.so"
+    bundle.write_bytes(b"expected-native-member")
+    sibling = root / "build" / bundle.name
+    sibling.parent.mkdir()
+    sibling.write_bytes(bundle.read_bytes())  # Same bytes and name, wrong location.
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "argv", ["smoke_test_wheel", "SyntheticIdentity"])
+    monkeypatch.setenv("OPENLBM_SMOKE_VENV_ROOT", str(root))
+    monkeypatch.setenv("OPENLBM_SMOKE_EXPECTED_LIB_NAME", bundle.name)
+    monkeypatch.setenv(
+        "OPENLBM_SMOKE_EXPECTED_LIB_SHA256", hashlib.sha256(bundle.read_bytes()).hexdigest()
+    )
+    monkeypatch.delenv("OPENLBM_SMOKE_EXPECTED_VERSION", raising=False)
+    monkeypatch.delenv("OPENLBM_SMOKE_EXPECTED_OPENMP_DLL", raising=False)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.1.0")
+    model_entered = []
+
+    class Model:
+        version = "0.1.0"
+        nlev, nlat, nlon = 5, 2, 3
+        lat = np.array([-30.0, 30.0])
+        _core = SimpleNamespace(path=sibling if case == "model_wrong_path" else bundle)
+
+        def __enter__(self):
+            model_entered.append(True)
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def solve_steady(self, **kwargs):
+            assert np.linalg.norm(kwargs["forcing_T"]) > 0
+            return {"info": SimpleNamespace(converged=True)}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "openlbm",
+        SimpleNamespace(
+            __file__=str(package / "__init__.py"),
+            __version__="0.1.0",
+            find_library=lambda: sibling if case == "wrong_path" else bundle,
+            DryLBM=lambda **kwargs: Model(),
+        ),
+    )
+    if case == "wrong_sha":
+        bundle.write_bytes(b"different-native-member")
+    if case == "missing_sha":
+        monkeypatch.delenv("OPENLBM_SMOKE_EXPECTED_LIB_SHA256")
+    if case == "ok":
+        exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
+        assert model_entered == [True]
+    elif case == "missing_sha":
+        with pytest.raises(KeyError, match="OPENLBM_SMOKE_EXPECTED_LIB_SHA256"):
+            exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
+        assert not model_entered
+    else:
+        msg = "SHA-256 mismatch" if case == "wrong_sha" else "Expected bundled library"
+        with pytest.raises(RuntimeError, match=msg):
+            exec(compile(mod.SMOKE_CODE, "<smoke_code>", "exec"), {})
+        assert bool(model_entered) == (case == "model_wrong_path")
+
+
+def test_clean_env_strips_inherited_smoke_context_and_python_optimization() -> None:
+    mod = _load_smoke_module()
+    assert mod.clean_env(
+        {
+            "OPENLBM_SMOKE_EXPECTED_VERSION": "old",
+            "openlbm_smoke_expected_lib_sha256": "old",
+            "PYTHONOPTIMIZE": "1",
+            "PythonHome": "/wrong",
+            "KEEP": "yes",
+        }
+    ) == {"KEEP": "yes"}
+
+
+def test_check_wheel_contents_rejects_duplicate_native_member(tmp_path: Path) -> None:
+    mod = _load_smoke_module()
+    wheel = tmp_path / "duplicate.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("openlbm/libopenlbm.so", b"first")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("openlbm/libopenlbm.so", b"second")
+    with pytest.raises(RuntimeError, match="Expected exactly one"):
+        mod.check_wheel_contents(wheel, platform="linux")
 
 
 def test_release_workflow_uses_shared_smoke_helper() -> None:
@@ -506,3 +670,18 @@ def test_release_workflow_uses_shared_smoke_helper() -> None:
     assert ".github/scripts/smoke_test_wheel.py" in smoke_run
     assert "--check-delvewheel" in smoke_run
     assert "--expected-version" in smoke_run
+
+
+def test_clean_env_strips_external_runtime_and_io_overrides():
+    mod = _load_smoke_module()
+    assert mod.clean_env(
+        {
+            "PATH": "safe",
+            "LD_PRELOAD": "wrong",
+            "LD_LIBRARY_PATH": "wrong",
+            "ECCODES_DEFINITION_PATH": "wrong",
+            "GRIB_SAMPLES_PATH": "wrong",
+            "CONDA_PREFIX": "wrong",
+            "KMP_DUPLICATE_LIB_OK": "TRUE",
+        }
+    ) == {"PATH": "safe"}

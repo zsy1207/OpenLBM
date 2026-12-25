@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -15,25 +15,29 @@ from pathlib import Path
 WHEEL_GLOB = "openlbm-*-py3-none-*.whl"
 
 SMOKE_CODE = (
-    "import importlib.metadata, os, sys\n"
+    "import hashlib, importlib.metadata, os, sys\n"
     "from pathlib import Path\n"
     "import numpy as np, openlbm\n"
     "label = sys.argv[1]\n"
     "metadata_version = importlib.metadata.version('openlbm')\n"
     "expected_version = os.environ.get('OPENLBM_SMOKE_EXPECTED_VERSION')\n"
-    "venv_root_raw = os.environ.get('OPENLBM_SMOKE_VENV_ROOT')\n"
-    "if venv_root_raw:\n"
-    "    venv_root = Path(venv_root_raw).resolve()\n"
-    "    lib_path = openlbm.find_library().resolve()\n"
-    "    assert lib_path.is_file() and lib_path.is_relative_to(venv_root), (\n"
-    "        f'Expected bundled lib in {venv_root}, loaded {lib_path}'\n"
-    "    )\n"
-    "    expected_lib_name = os.environ.get('OPENLBM_SMOKE_EXPECTED_LIB_NAME')\n"
-    "    if expected_lib_name:\n"
-    "        assert lib_path.name == expected_lib_name, (\n"
-    "            f'Expected {expected_lib_name}, loaded {lib_path}'\n"
-    "        )\n"
+    "venv_root = Path(os.environ['OPENLBM_SMOKE_VENV_ROOT']).resolve()\n"
+    "expected_lib_name = os.environ['OPENLBM_SMOKE_EXPECTED_LIB_NAME']\n"
+    "expected_lib_sha = os.environ['OPENLBM_SMOKE_EXPECTED_LIB_SHA256']\n"
+    "package_dir = Path(openlbm.__file__).resolve().parent\n"
+    "expected_path = (package_dir / expected_lib_name).resolve()\n"
+    "if not package_dir.is_relative_to(venv_root) or expected_path.parent != package_dir:\n"
+    "    raise RuntimeError(f'Expected native library in installed package under {venv_root}, got {expected_path}')\n"
+    "def verify_native(path):\n"
+    "    path = Path(path).resolve()\n"
+    "    if path != expected_path or not path.is_file():\n"
+    "        raise RuntimeError(f'Expected bundled library {expected_path}, loaded {path}')\n"
+    "    actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()\n"
+    "    if actual_sha != expected_lib_sha:\n"
+    "        raise RuntimeError(f'Native library SHA-256 mismatch: expected {expected_lib_sha}, got {actual_sha}')\n"
+    "verify_native(openlbm.find_library())\n"
     "with openlbm.DryLBM(truncation=7, nlev=5) as m:\n"
+    "    verify_native(m._core.path)\n"
     "    assert metadata_version == openlbm.__version__ == m.version, (\n"
     "        metadata_version, openlbm.__version__, m.version\n"
     "    )\n"
@@ -46,27 +50,31 @@ SMOKE_CODE = (
     "    res = m.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)\n"
     "    assert res['info'].converged\n"
     "    expected_omp = os.environ.get('OPENLBM_SMOKE_EXPECTED_OPENMP_DLL')\n"
-    "    if sys.platform == 'win32' and expected_omp:\n"
+    "    if sys.platform == 'win32':\n"
     "        import ctypes\n"
     "        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
     "        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]\n"
     "        kernel32.GetModuleHandleW.restype = ctypes.c_void_p\n"
     "        kernel32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]\n"
     "        kernel32.GetModuleFileNameW.restype = ctypes.c_uint32\n"
-    "        handle = kernel32.GetModuleHandleW(expected_omp)\n"
-    "        assert handle, f'Expected bundled OpenMP runtime {expected_omp} to be loaded in process'\n"
-    "        buf = ctypes.create_unicode_buffer(32768)\n"
-    "        nchars = kernel32.GetModuleFileNameW(handle, buf, len(buf))\n"
-    "        assert nchars > 0, f'GetModuleFileNameW failed for {expected_omp}: {ctypes.get_last_error()}'\n"
-    "        omp_path = Path(buf.value).resolve()\n"
-    "        if venv_root_raw:\n"
-    "            assert omp_path.is_relative_to(Path(venv_root_raw).resolve()), (\n"
-    "                f'Expected bundled OpenMP runtime inside {venv_root_raw}, loaded {omp_path}'\n"
+    "        def loaded_module_path(handle):\n"
+    "            buf = ctypes.create_unicode_buffer(32768)\n"
+    "            nchars = kernel32.GetModuleFileNameW(handle, buf, len(buf))\n"
+    "            if not 0 < nchars < len(buf):\n"
+    "                raise RuntimeError(f'GetModuleFileNameW failed: {ctypes.get_last_error()}')\n"
+    "            return Path(buf.value).resolve()\n"
+    "        verify_native(loaded_module_path(m._core.lib._handle))\n"
+    "        if expected_omp:\n"
+    "            handle = kernel32.GetModuleHandleW(expected_omp)\n"
+    "            assert handle, f'Expected bundled OpenMP runtime {expected_omp} to be loaded in process'\n"
+    "            omp_path = loaded_module_path(handle)\n"
+    "            assert omp_path.is_relative_to(venv_root), (\n"
+    "                f'Expected bundled OpenMP runtime inside {venv_root}, loaded {omp_path}'\n"
     "            )\n"
-    "        assert omp_path.parent.name == 'openlbm.libs', (\n"
-    "            f'Expected OpenMP runtime in openlbm.libs/, loaded {omp_path}'\n"
-    "        )\n"
-    "        print('Verified bundled Windows OpenMP runtime loaded from wheel:', omp_path)\n"
+    "            assert omp_path.parent.name == 'openlbm.libs', (\n"
+    "                f'Expected OpenMP runtime in openlbm.libs/, loaded {omp_path}'\n"
+    "            )\n"
+    "            print('Verified bundled Windows OpenMP runtime loaded from wheel:', omp_path)\n"
     "    print(f'{label} smoke test passed:', metadata_version, openlbm.__version__, m.version)\n"
 )
 
@@ -105,14 +113,9 @@ def check_wheel_filename(
             )
 
 
-def _find_bundled_vcomp(names: Sequence[str]) -> list[str]:
-    """Return name-mangled delvewheel vcomp140-*.dll entries under openlbm.libs/."""
-    return [
-        name
-        for name in names
-        if name.startswith("openlbm.libs/")
-        and re.fullmatch(r"vcomp140-[0-9a-f]+\.dll", Path(name).name.lower())
-    ]
+WINDOWS_RUNTIME_MEMBERS = {
+    "openlbm.libs/vcomp140.dll",
+}
 
 
 def check_wheel_contents(
@@ -124,9 +127,9 @@ def check_wheel_contents(
     """Verify that the wheel archive contains the expected native shared library.
 
     When ``check_delvewheel`` is True on Windows (``win32``), also verifies that
-    delvewheel bundled a name-mangled ``vcomp140-<hex>.dll`` under
+    delvewheel bundled the exact unmodified runtime DLL inventory under
     ``openlbm.libs/`` and injected its DLL loader patch into
-    ``openlbm/__init__.py``.
+    ``openlbm/__init__.py``. The actual repair proof is checked separately.
     """
     target_platform = sys.platform if platform is None else platform
     expected_lib = expected_shared_library(target_platform)
@@ -137,13 +140,14 @@ def check_wheel_contents(
             if check_delvewheel and target_platform == "win32" and "openlbm/__init__.py" in names
             else ""
         )
-    if expected_lib not in names:
-        raise RuntimeError(f"Missing {expected_lib} in {wheel}: {names}")
+    if names.count(expected_lib) != 1:
+        raise RuntimeError(f"Expected exactly one {expected_lib} in {wheel}: {names}")
     if check_delvewheel and target_platform == "win32":
-        bundled_vcomp = _find_bundled_vcomp(names)
-        if not bundled_vcomp:
+        expected = {expected_lib, *WINDOWS_RUNTIME_MEMBERS}
+        dlls = [n for n in names if n.lower().endswith(".dll")]
+        if len(dlls) != len(expected) or set(dlls) != expected:
             raise RuntimeError(
-                f"Missing bundled name-mangled vcomp140-*.dll in openlbm.libs/ of {wheel}: {names}"
+                f"Expected exact unmodified Windows runtime DLL inventory in {wheel}: {dlls}"
             )
         if "# start delvewheel patch" not in init_source:
             raise RuntimeError(
@@ -152,9 +156,25 @@ def check_wheel_contents(
 
 
 def clean_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return a copy of the environment with PYTHONPATH and OPENLBM_LIB stripped case-insensitively."""
+    """Strip inherited module/library overrides and smoke-test context, case-insensitively."""
     source = os.environ if environ is None else environ
-    return {k: v for k, v in source.items() if k.upper() not in {"PYTHONPATH", "OPENLBM_LIB"}}
+    return {
+        k: v
+        for k, v in source.items()
+        if k.upper()
+        not in {
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONOPTIMIZE",
+            "PYTHONUSERBASE",
+            "OPENLBM_LIB",
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "VIRTUAL_ENV",
+            "KMP_DUPLICATE_LIB_OK",
+        }
+        and not k.upper().startswith(("OPENLBM_SMOKE_", "ECCODES_", "GRIB_", "CONDA_", "MAMBA_"))
+    }
 
 
 def verify_wheel(
@@ -163,20 +183,47 @@ def verify_wheel(
     *,
     check_delvewheel: bool = False,
     expected_version: str | None = None,
+    windows_repair_proof: Path | None = None,
 ) -> None:
     """Inspect a built OpenLBM wheel and smoke-test it inside an isolated venv."""
     wheel = find_wheel(wheel_dir)
     if expected_version is not None:
         check_wheel_filename(wheel, expected_version)
     check_wheel_contents(wheel, check_delvewheel=check_delvewheel)
+    expected_lib = expected_shared_library()
+    with zipfile.ZipFile(wheel) as zf:
+        expected_lib_sha = hashlib.sha256(zf.read(expected_lib)).hexdigest()
 
     is_windows = sys.platform == "win32"
     expected_openmp_dll = ""
+    windows_gate = Path(__file__).resolve().with_name("verify_windows_wheel_runtime.py")
     if check_delvewheel and is_windows:
-        with zipfile.ZipFile(wheel) as zf:
-            bundled_vcomp = _find_bundled_vcomp(zf.namelist())
-        if bundled_vcomp:
-            expected_openmp_dll = Path(bundled_vcomp[0]).name
+        if windows_repair_proof is None or not windows_repair_proof.is_file():
+            raise RuntimeError("missing mandatory Windows repair proof")
+        windows_repair_proof = windows_repair_proof.resolve()
+        subprocess.run(
+            [
+                sys.executable,
+                str(windows_gate),
+                "--wheel",
+                str(wheel),
+                "--proof",
+                str(windows_repair_proof),
+                "--archive-only",
+            ],
+            check=True,
+            env=clean_env(),
+        )
+        expected_openmp_dll = "vcomp140.dll"
+    elif windows_repair_proof is not None:
+        raise RuntimeError("Windows repair proof is only valid for a repaired Windows wheel")
+    if check_delvewheel and not is_windows:
+        linux_gate = Path(__file__).resolve().with_name("repair_manylinux_wheel.py")
+        subprocess.run(
+            [sys.executable, str(linux_gate), "--wheel", str(wheel), "--verify-only"],
+            check=True,
+            env=clean_env(),
+        )
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp_dir = Path(tmp).resolve()
@@ -188,19 +235,26 @@ def verify_wheel(
         venv_cli = bin_dir / ("openlbm.exe" if is_windows else "openlbm")
 
         env = clean_env()
+        if check_delvewheel and is_windows:
+            # Do not borrow a compiler/conda/JDK runtime from the runner PATH.
+            windows_root = Path(os.environ["SystemRoot"])
+            env["PATH"] = os.pathsep.join(
+                map(str, (bin_dir, windows_root / "System32", windows_root))
+            )
         subprocess.run(
             [str(venv_python), "-m", "pip", "install", "--upgrade", "pip"],
             check=True,
             env=env,
         )
         subprocess.run(
-            [str(venv_python), "-m", "pip", "install", str(wheel)],
+            [str(venv_python), "-m", "pip", "install", "--only-binary=:all:", str(wheel)],
             check=True,
             env=env,
         )
         smoke_env = dict(env)
         smoke_env["OPENLBM_SMOKE_VENV_ROOT"] = str(venv_dir)
-        smoke_env["OPENLBM_SMOKE_EXPECTED_LIB_NAME"] = Path(expected_shared_library()).name
+        smoke_env["OPENLBM_SMOKE_EXPECTED_LIB_NAME"] = Path(expected_lib).name
+        smoke_env["OPENLBM_SMOKE_EXPECTED_LIB_SHA256"] = expected_lib_sha
         if expected_version is not None:
             smoke_env["OPENLBM_SMOKE_EXPECTED_VERSION"] = expected_version
         if expected_openmp_dll:
@@ -211,6 +265,52 @@ def verify_wheel(
             check=True,
             env=smoke_env,
         )
+        if check_delvewheel:
+            subprocess.run(
+                [str(venv_python), "-m", "pip", "check"], cwd=tmp_dir, check=True, env=env
+            )
+            subprocess.run(
+                [str(venv_python), "-m", "eccodes", "selfcheck"], cwd=tmp_dir, check=True, env=env
+            )
+            io_gate = Path(__file__).resolve().with_name("verify_installed_wheel_io.py")
+            io_cmd = [str(venv_python), "-I", str(io_gate), "--wheel", str(wheel)]
+            if expected_version is not None:
+                io_cmd.extend(["--expected-version", expected_version])
+            io_env = {**env, "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1"}
+            subprocess.run(io_cmd, cwd=tmp_dir, check=True, env=io_env)
+        if windows_repair_proof is not None:
+            # Validation-only tooling, after the clean default-dependency and I/O checks.
+            subprocess.run(
+                [
+                    str(venv_python),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-deps",
+                    "--only-binary=:all:",
+                    "pefile==2024.8.26",
+                ],
+                cwd=tmp_dir,
+                check=True,
+                env=env,
+            )
+            gate_cmd = [
+                str(venv_python),
+                "-I",
+                str(windows_gate),
+                "--wheel",
+                str(wheel),
+                "--proof",
+                str(windows_repair_proof),
+            ]
+            errors = []
+            for extra in ([], ["--openlbm-first"]):
+                try:
+                    subprocess.run([*gate_cmd, *extra], cwd=tmp_dir, check=True, env=env)
+                except subprocess.CalledProcessError as exc:
+                    errors.append((extra, exc.returncode))
+            if errors:
+                raise RuntimeError(f"Windows IAT runtime proof failed for import orders: {errors}")
         subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
         subprocess.run(
             [str(venv_cli), "info", "-T", "7", "-L", "5"],
@@ -239,7 +339,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--check-delvewheel",
         action="store_true",
-        help="On Windows, also verify delvewheel bundled vcomp140-*.dll and patched openlbm/__init__.py.",
+        help="On Windows, verify the exact unmodified runtime inventory and mandatory repair proof.",
+    )
+    parser.add_argument(
+        "--windows-repair-proof",
+        type=Path,
+        help="Required matching proof for repaired Windows wheels.",
     )
     parser.add_argument(
         "--expected-version",
@@ -252,15 +357,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     args = parse_args(argv)
+    extra = {}
     if args.expected_version is not None:
-        verify_wheel(
-            args.wheel_dir,
-            label=args.label,
-            check_delvewheel=args.check_delvewheel,
-            expected_version=args.expected_version,
-        )
-    else:
-        verify_wheel(args.wheel_dir, label=args.label, check_delvewheel=args.check_delvewheel)
+        extra["expected_version"] = args.expected_version
+    if args.windows_repair_proof is not None:
+        extra["windows_repair_proof"] = args.windows_repair_proof
+    verify_wheel(args.wheel_dir, label=args.label, check_delvewheel=args.check_delvewheel, **extra)
     return 0
 
 

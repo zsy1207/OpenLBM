@@ -22,6 +22,16 @@
 #include <utility>
 #include <vector>
 
+#if defined(OPENLBM_WHEEL_C_ABI_ONLY)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -47,7 +57,29 @@ inline std::size_t compute_level_stride(std::size_t n2d) noexcept {
 int resolve_schur_cutoff(int T, int default_cutoff) noexcept {
     int cutoff = default_cutoff;
     const char* env_val = nullptr;
-#if defined(_MSC_VER)
+#if defined(OPENLBM_WHEEL_C_ABI_ONLY)
+    // The wheel has its own static CRT environment snapshot. Python's os.environ
+    // updates the process environment, not this private CRT's getenv_s table.
+    // Read the live Win32 process block in one bounded call. Missing/empty,
+    // truncated/failed, and non-ASCII values all retain the default cutoff.
+    // The original strtol parsing and clamping below remain unchanged.
+    constexpr DWORD env_capacity = 64;
+    wchar_t wide_buf[env_capacity] = {};
+    char env_buf[env_capacity] = {};
+    const DWORD env_len = GetEnvironmentVariableW(L"OPENLBM_SCHUR_CUTOFF", wide_buf, env_capacity);
+    if (env_len > 0 && env_len < env_capacity) {
+        bool ascii = true;
+        for (DWORD i = 0; i < env_len; ++i) {
+            const auto c = static_cast<unsigned int>(wide_buf[i]);
+            if (c > 0x7fU) {
+                ascii = false;
+                break;
+            }
+            env_buf[i] = static_cast<char>(c);
+        }
+        if (ascii) env_val = env_buf;
+    }
+#elif defined(_MSC_VER)
     char env_buf[64] = {};
     std::size_t env_len = 0;
     if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SCHUR_CUTOFF") == 0 && env_len > 1) {

@@ -143,6 +143,21 @@ target_link_libraries(openlbm
         OpenMP::OpenMP_CXX
 )
 
+# Python wheels ship the C ABI only on MSVC Windows. Static CRT ownership is
+# private to this DLL; standalone shared/static C++ targets keep their usual
+# /MD ABI. The wheel never returns allocation ownership across the C ABI.
+if(SKBUILD AND WIN32 AND MSVC)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _openlbm_build_type)
+    if(NOT CMAKE_CONFIGURATION_TYPES AND _openlbm_build_type STREQUAL "DEBUG")
+        message(FATAL_ERROR "Debug MSVC Python wheels are not redistributable")
+    endif()
+    target_compile_definitions(openlbm PRIVATE OPENLBM_WHEEL_C_ABI_ONLY)
+    set_target_properties(openlbm PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        WINDOWS_EXPORT_ALL_SYMBOLS OFF
+    )
+endif()
+
 if(NOT SKBUILD AND OPENLBM_BUILD_STATIC)
     add_library(openlbm_static STATIC ${_openlbm_sources})
     add_library(openlbm::openlbm_static ALIAS openlbm_static)
@@ -158,6 +173,14 @@ if(NOT SKBUILD AND OPENLBM_BUILD_STATIC)
 endif()
 
 if(SKBUILD)
+    if(WIN32 AND MSVC)
+        install(CODE [[
+            string(TOUPPER "${CMAKE_INSTALL_CONFIG_NAME}" _openlbm_install_type)
+            if(_openlbm_install_type STREQUAL "DEBUG")
+                message(FATAL_ERROR "Debug MSVC Python wheels are not redistributable")
+            endif()
+        ]])
+    endif()
     install(TARGETS openlbm
         LIBRARY DESTINATION openlbm
         RUNTIME DESTINATION openlbm
@@ -200,8 +223,18 @@ else()
     )
 
     set(_openlbm_config_cmake "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbmConfig.cmake")
-    set(_openlbm_config_content
-        "include(CMakeFindDependencyMacro)\nfind_dependency(OpenMP)\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/openlbmTargets.cmake\")\n"
+    # The shared library links OpenMP privately. The installed static target
+    # exports a CXX OpenMP dependency when CXX is enabled by the consumer.
+    # A C-only consumer of the shared C ABI must not require a C++ compiler.
+    # Static consumers should enable CXX in their downstream CMake project.
+    set(_openlbm_config_content "")
+    if(TARGET openlbm_static)
+        string(APPEND _openlbm_config_content
+            "if(CMAKE_CXX_COMPILER_LOADED)\n  include(CMakeFindDependencyMacro)\n  find_dependency(OpenMP COMPONENTS CXX)\nendif()\n"
+        )
+    endif()
+    string(APPEND _openlbm_config_content
+        "include(\"\${CMAKE_CURRENT_LIST_DIR}/openlbmTargets.cmake\")\n"
     )
     set(_openlbm_existing_config_content "")
     if(EXISTS "${_openlbm_config_cmake}")
@@ -212,10 +245,16 @@ else()
     endif()
 
     set(_openlbm_config_version_cmake "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbmConfigVersion.cmake")
+    # Public C++ layouts can change across 0.x minor releases. Do not advertise
+    # cross-minor compatibility before the stable major-version contract starts.
+    set(_openlbm_version_compatibility SameMajorVersion)
+    if(PROJECT_VERSION_MAJOR EQUAL 0)
+        set(_openlbm_version_compatibility SameMinorVersion)
+    endif()
     write_basic_package_version_file(
         "${_openlbm_config_version_cmake}"
         VERSION "${_openlbm_cmake_version}"
-        COMPATIBILITY SameMajorVersion
+        COMPATIBILITY ${_openlbm_version_compatibility}
     )
 
     install(FILES
