@@ -1,0 +1,502 @@
+"""Experimental, explicit historical two-level time-mechanism study.
+
+Callers provide the fast gravity split and damping in their chosen vertical
+order and the continuous tendency of the chosen model. The explicit part is
+the difference between that tendency and the fast split at the current
+state. The discrete time recurrence, not the continuous dry equations, is
+changed. This is neither a full historical LBM nor a modern integrator
+default. No native solver or ABI is changed.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from numbers import Integral, Real
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from .model import MAX_NLEV, MAX_TRUNCATION
+
+if TYPE_CHECKING:
+    from .model import DryLBM
+
+_DAY = 86400
+_BETA = 0.05 / (1.0 - 0.05)
+
+
+def _copy_f64(value, name, shape=None):
+    a = np.asarray(value)
+    if (
+        (np.ma.isMaskedArray(value) and np.ma.getmaskarray(value).any())
+        or not np.isrealobj(a)
+        or not np.issubdtype(a.dtype, np.number)
+        or not np.isfinite(a).all()
+        or (shape is not None and a.shape != shape)
+    ):
+        raise ValueError(f"{name} must be a finite real unmasked array of the expected shape")
+    if (
+        a.dtype.kind == "f"
+        and a.dtype.itemsize > 8
+        and np.any(np.abs(a) > np.finfo(np.float64).max)
+    ):
+        raise ValueError(f"{name} exceeds float64 range")
+    return np.array(a, dtype=np.float64, copy=True, order="C")
+
+
+def _readonly(a):
+    a.setflags(write=False)
+    return a
+
+
+class _ModeLU:
+    """Reusable small dense partial-pivoting factor, not an inverse."""
+
+    def __init__(self, a):
+        if a.ndim != 2 or a.shape[0] != a.shape[1] or not np.isfinite(a).all():
+            raise ValueError("historical midpoint matrix must be finite and square")
+        lu = a.copy(order="C")
+        p = np.arange(len(lu), dtype=np.int64)
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            for col in range(len(lu)):
+                row = col + int(np.argmax(np.abs(lu[col:, col])))
+                if lu[row, col] == 0.0:
+                    raise ValueError("historical midpoint block is singular")
+                if row != col:
+                    lu[[col, row]] = lu[[row, col]]
+                    p[[col, row]] = p[[row, col]]
+                if col + 1 < len(lu):
+                    lu[col + 1 :, col] /= lu[col, col]
+                    lu[col + 1 :, col + 1 :] -= np.outer(lu[col + 1 :, col], lu[col, col + 1 :])
+        if not np.isfinite(lu).all():
+            raise ValueError("historical midpoint factor is not finite")
+        self._lu = _readonly(lu)
+        self._permutation = _readonly(p)
+
+    def solve(self, rhs):
+        x = rhs[self._permutation].copy(order="C")
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            for row in range(1, len(x)):
+                x[row] -= self._lu[row, :row] @ x[:row]
+            for row in range(len(x) - 1, -1, -1):
+                x[row] = (x[row] - self._lu[row, row + 1 :] @ x[row + 1 :]) / self._lu[row, row]
+        if not np.isfinite(x).all():
+            raise FloatingPointError("nonfinite historical midpoint solution")
+        return x
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyTimeHistory:
+    """Two distinct levels and the previous physical surface-pressure anomaly.
+
+    Create histories via LegacyTwoLevelTime.start/advance. Array values are
+    readonly. During the two bootstrap stages nominal_step remains zero.
+    The previous pressure anomaly in Pa is retained on the Gaussian grid;
+    previous_spec's log-pressure coefficients are its analysed projection,
+    not the physical pressure used for filtering.
+    """
+
+    current_spec: np.ndarray
+    previous_spec: np.ndarray
+    current_pressure_anomaly_pa: np.ndarray
+    previous_pressure_anomaly_pa: np.ndarray
+    bootstrap_stages: int
+    nominal_step: int
+    _owner: object = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyDailySample:
+    """One left-endpoint history sample before a regular model advance."""
+
+    day_index: int  # zero-based
+    nominal_time_seconds: int
+    weight_seconds: int
+
+
+class LegacyTwoLevelTime:
+    """Explicit, experimental historical row-weighted two-level time control.
+
+    H maps a temperature coefficient vector to geopotential (m²/s²);
+    M maps a divergence coefficient vector to minus temperature tendency;
+    g maps log surface pressure to the pressure geopotential contribution.
+    Layer thicknesses s are positive and sum to one, in the same
+    vertical order as H, M, g and the packed state. The three damping
+    arrays are explicit (K,T+1), indexed by spherical degree, in s⁻¹.
+    Both orientations are allowed; the caller supplies coefficients in the
+    chosen orientation. No AS/SB or default damping is inferred.
+
+    The fast part has
+        zeta_t = -r_v zeta
+        D_t = -lap*(H T + g pi) - r_d D
+        T_t = -M D - r_t T
+        pi_t = -s D.
+    The continuous tendency passed on every advance is L(current)+forcing;
+    this method subtracts its fast part to get the explicit RHS. Thus it can
+    isolate the historical *time mechanism* on the same continuous model.
+    The historical row-weighted midpoint is deliberate; with nonuniform
+    thermal damping it is not the ordinary coupled physical midpoint solve.
+
+    The supplied synthesis/analysis callbacks transform one scalar
+    log-pressure field. Their input/output axes must exactly match the
+    provided basic-state pressure grid. They must implement a fixed grid
+    throughout a trajectory. The previous surface-pressure perturbation
+    is filtered in Pa before analysis, and neither projected pressure nor
+    a simple average of log-pressure coefficients substitutes for it.
+
+    The clock supports integral-second steps dividing one day, including the
+    two initial stage sizes delta/4 and delta/2 with no nominal time advance.
+    Each later step advances the clock by delta; pre-step samples exclude
+    t=0 and the terminal sample. The caller retains states and supplies the
+    continuous tendency at each current state. No configured native basic
+    state or model default is modified; native scalar transforms may reuse
+    their own scratch. Three small degree-batched LU plans are cached with an explicit
+    retained-factor byte gate. This Python reference-style implementation
+    is not a claim of an optimized native historical integrator.
+    """
+
+    def __init__(
+        self,
+        *,
+        truncation: int,
+        delta: int,
+        radius: float,
+        hydro,
+        temperature_divergence,
+        pressure_geopotential,
+        sigma_thickness,
+        rayleigh_vor,
+        rayleigh_div,
+        newtonian_T,
+        basic_pressure_pa,
+        synthesize_log_pressure: Callable[[np.ndarray], np.ndarray],
+        analyze_log_pressure: Callable[[np.ndarray], np.ndarray],
+        max_factor_bytes: int = 64 * 1024**2,
+    ):
+        if (
+            isinstance(truncation, (bool, np.bool_))
+            or not isinstance(truncation, Integral)
+            or not 1 <= truncation <= MAX_TRUNCATION
+        ):
+            raise ValueError("truncation is outside the public model's valid bounds")
+        if (
+            isinstance(delta, (bool, np.bool_))
+            or not isinstance(delta, Integral)
+            or not 0 < delta < _DAY
+            or _DAY % delta
+        ):
+            raise ValueError("delta must be a positive integer number of seconds dividing a day")
+        if isinstance(radius, (bool, np.bool_)) or not isinstance(radius, Real):
+            raise ValueError("radius must be positive and finite")
+        try:
+            r = float(radius)
+        except OverflowError as err:
+            raise ValueError("radius must be representable") from err
+        if not math.isfinite(r) or r <= 0.0:
+            raise ValueError("radius must be positive and finite")
+        self._truncation = int(truncation)
+        self._delta = int(delta)
+        self._steps_per_day = _DAY // self.delta
+        self._h = _readonly(_copy_f64(hydro, "hydro"))
+        if (
+            self._h.ndim != 2
+            or self._h.shape[0] != self._h.shape[1]
+            or not 1 <= self._h.shape[0] <= MAX_NLEV
+        ):
+            raise ValueError("hydro must be a square K-by-K matrix in valid model bounds")
+        self._nlev = k = self._h.shape[0]
+        self._nmodes = (self.truncation + 1) ** 2
+        self._state_size = (3 * k + 1) * self.nmodes
+        self._m = _readonly(_copy_f64(temperature_divergence, "temperature_divergence", (k, k)))
+        self._g = _readonly(_copy_f64(pressure_geopotential, "pressure_geopotential", (k,)))
+        self._s = _readonly(_copy_f64(sigma_thickness, "sigma_thickness", (k,)))
+        if np.any(self._s <= 0.0) or not np.isclose(self._s.sum(), 1.0, atol=1e-12, rtol=0.0):
+            raise ValueError("sigma_thickness must be positive and sum to one")
+        shape = (k, self.truncation + 1)
+        self._rv = _readonly(_copy_f64(rayleigh_vor, "rayleigh_vor", shape))
+        self._rd = _readonly(_copy_f64(rayleigh_div, "rayleigh_div", shape))
+        self._rt = _readonly(_copy_f64(newtonian_T, "newtonian_T", shape))
+        if any(np.any(a < 0.0) for a in (self._rv, self._rd, self._rt)):
+            raise ValueError("damping rates must be nonnegative")
+        self._base = _readonly(_copy_f64(basic_pressure_pa, "basic_pressure_pa"))
+        if self._base.ndim != 2 or self._base.size == 0 or np.any(self._base < 1.0):
+            raise ValueError("basic_pressure_pa must be a nonempty 2D pressure grid >= 1 Pa")
+        if not callable(synthesize_log_pressure) or not callable(analyze_log_pressure):
+            raise ValueError("explicit scalar pressure transforms are required")
+        self._synthesize = synthesize_log_pressure
+        self._analyze = analyze_log_pressure
+        self._owner = object()
+
+        degrees = np.concatenate(
+            [np.arange(self.truncation + 1)]
+            + [
+                np.repeat(np.arange(m, self.truncation + 1), 2)
+                for m in range(1, self.truncation + 1)
+            ]
+        )
+        self._groups = tuple(np.flatnonzero(degrees == n) for n in range(self.truncation + 1))
+        n = np.arange(self.truncation + 1, dtype=np.float64)
+        # Two divisions avoid unnecessary radius-squared overflow.
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            self._lap = _readonly(-(n * (n + 1.0) / r) / r)
+        if not np.isfinite(self._lap).all() or not np.all(self._lap[1:] < 0.0):
+            raise ValueError("Laplacian eigenvalues must be representable")
+        self._stages = (self.delta / 4.0, self.delta / 2.0, float(self.delta))
+        # A matrix and its permutation per degree/stage; count actual
+        # float64/int64 elements. The temporary setup product is O(K²).
+        if (
+            isinstance(max_factor_bytes, (bool, np.bool_))
+            or not isinstance(max_factor_bytes, Integral)
+            or max_factor_bytes < 0
+        ):
+            raise ValueError("max_factor_bytes must be a nonnegative integer")
+        estimate = len(self._stages) * len(self._groups) * (k * k + k) * 8
+        if estimate > max_factor_bytes:
+            raise ValueError(
+                f"historical midpoint factors require {estimate} bytes; cap is {max_factor_bytes}"
+            )
+        self._factor_bytes = estimate
+        hm = self._h @ self._m
+        self._factors = {}
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            for dt in self._stages:
+                factors = []
+                for j in range(len(self._groups)):
+                    b = 1 + 2 * dt * self._rd[:, j]
+                    c = 1 + 2 * dt * self._rt[:, j]
+                    a = np.diag(b * c) - (dt * self._lap[j]) * dt * (
+                        hm + np.outer(c * self._g, self._s)
+                    )
+                    factors.append(_ModeLU(a))
+                self._factors[dt] = tuple(factors)
+
+    @property
+    def truncation(self) -> int:
+        return self._truncation
+
+    @property
+    def delta(self) -> int:
+        return self._delta
+
+    @property
+    def nlev(self) -> int:
+        return self._nlev
+
+    @property
+    def nmodes(self) -> int:
+        return self._nmodes
+
+    @property
+    def state_size(self) -> int:
+        return self._state_size
+
+    @property
+    def factor_bytes(self) -> int:
+        """Bytes in the retained dense per-degree LU and permutations."""
+        return self._factor_bytes
+
+    @classmethod
+    def from_model(cls, model: DryLBM, *, delta: int, **split):
+        """Bind to a fixed model's public scalar transforms and basic pressure.
+
+        The caller supplies the split coefficients explicitly in the
+        model's level order, and must not change the model's basic state or
+        grid during a trajectory. The model's operator, physics and
+        forcing are not modified or inferred.
+        """
+        basic = model.get_basic_state()
+        result = cls(
+            truncation=model.truncation,
+            delta=delta,
+            basic_pressure_pa=basic["ps"],
+            synthesize_log_pressure=model.spec_to_grid_2d,
+            analyze_log_pressure=model.grid_to_spec_2d,
+            **split,
+        )
+        if (
+            result.nlev != model.nlev
+            or result.state_size != model.state_size
+            or not np.allclose(result._s, np.abs(np.diff(model.sigma_half)), rtol=1e-13, atol=0.0)
+            or result._base.shape != (model.nlat, model.nlon)
+        ):
+            raise ValueError("explicit historical split does not match the model grid")
+        return result
+
+    def _vector(self, x, name):
+        return _copy_f64(x, name, (self.state_size,))
+
+    def _pressure(self, x):
+        coeff = x[-self.nmodes :].view()
+        coeff.setflags(write=False)
+        pi = _copy_f64(self._synthesize(coeff), "synthesized log pressure", self._base.shape)
+        with np.errstate(over="raise", invalid="raise"):
+            p = self._base * np.expm1(pi)
+            total = self._base + p
+        if not np.isfinite(total).all() or np.any(total <= 0.0):
+            raise ValueError("physical pressure must remain finite and representably positive")
+        return p
+
+    def start(self, initial_spec=None):
+        """Make independent previous/current states at nominal time zero."""
+        if initial_spec is None:
+            x = np.zeros(self.state_size)
+        else:
+            x = self._vector(initial_spec, "initial_spec")
+        p = self._pressure(x)
+        return LegacyTimeHistory(
+            _readonly(x), _readonly(x.copy()), _readonly(p), _readonly(p.copy()), 0, 0, self._owner
+        )
+
+    def _check_history(self, state):
+        if not isinstance(state, LegacyTimeHistory) or state._owner is not self._owner:
+            raise ValueError("history must originate from this independent stepper")
+        if (
+            isinstance(state.bootstrap_stages, (bool, np.bool_))
+            or not isinstance(state.bootstrap_stages, Integral)
+            or state.bootstrap_stages not in (0, 1, 2)
+            or isinstance(state.nominal_step, (bool, np.bool_))
+            or not isinstance(state.nominal_step, Integral)
+            or state.nominal_step < 0
+            or (state.bootstrap_stages < 2 and state.nominal_step != 0)
+        ):
+            raise ValueError("invalid historical clock state")
+        if (
+            state.current_spec.shape != (self.state_size,)
+            or state.previous_spec.shape != (self.state_size,)
+            or state.current_pressure_anomaly_pa.shape != self._base.shape
+            or state.previous_pressure_anomaly_pa.shape != self._base.shape
+            or not all(
+                np.isfinite(a).all()
+                for a in (
+                    state.current_spec,
+                    state.previous_spec,
+                    state.current_pressure_anomaly_pa,
+                    state.previous_pressure_anomaly_pa,
+                )
+            )
+        ):
+            raise ValueError("history contains invalid fields")
+        with np.errstate(over="ignore", invalid="ignore"):
+            current_total = self._base + state.current_pressure_anomaly_pa
+            previous_total = self._base + state.previous_pressure_anomaly_pa
+        if any(
+            not np.isfinite(a).all() or np.any(a <= 0.0) for a in (current_total, previous_total)
+        ):
+            raise ValueError("history contains invalid absolute pressure")
+
+    def _advance_mode_groups(self, previous, current, tendency, dt):
+        k = self.nlev
+        old = previous.reshape(3 * k + 1, self.nmodes)
+        now = current.reshape(old.shape)
+        physical = tendency.reshape(old.shape)
+        out = np.empty_like(old)
+        for n, which in enumerate(self._groups):
+            z, D, T, pi = (
+                old[:k, which],
+                old[k : 2 * k, which],
+                old[2 * k : 3 * k, which],
+                old[-1, which],
+            )
+            az, ad, at, ap = (
+                now[:k, which],
+                now[k : 2 * k, which],
+                now[2 * k : 3 * k, which],
+                now[-1, which],
+            )
+            rv, rd, rt = self._rv[:, n, None], self._rd[:, n, None], self._rt[:, n, None]
+            lap = self._lap[n]
+            # E = total physical tendency - chosen fast tendency at A.
+            fz = physical[:k, which] + rv * az
+            fd = physical[k : 2 * k, which] + rd * ad + lap * (self._h @ at + self._g[:, None] * ap)
+            ft = physical[2 * k : 3 * k, which] + rt * at + self._m @ ad
+            fp = physical[-1, which] + self._s @ ad
+            c = 1.0 + 2 * dt * rt
+            rhs = c * ((1 + dt * rd) * D + dt * fd) - dt * lap * (
+                self._h @ ((1 + dt * rt) * T + dt * ft) + c * self._g[:, None] * (pi + dt * fp)
+            )
+            center = self._factors[dt][n].solve(rhs)
+            out[:k, which] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)
+            out[k : 2 * k, which] = 2 * center - D
+            out[2 * k : 3 * k, which] = (T + 2 * dt * (ft - self._m @ center)) / c
+            out[-1, which] = pi + 2 * dt * (fp - self._s @ center)
+        if not np.isfinite(out).all():
+            raise FloatingPointError("historical midpoint produced a nonfinite state")
+        return out.ravel()
+
+    def advance(self, state: LegacyTimeHistory, continuous_tendency: np.ndarray):
+        """Advance one historical stage; leave every input history untouched.
+
+        During bootstrap previous stays unchanged and nominal_step stays zero.
+        During regular stages retain a separately filtered previous level.
+        Filtering in Pa occurs before the next log-pressure analysis. All
+        work is transactional: a failed step produces no replacement state.
+        """
+        self._check_history(state)
+        total = self._vector(continuous_tendency, "continuous_tendency")
+        dt = self._stages[state.bootstrap_stages]
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            current = self._advance_mode_groups(state.previous_spec, state.current_spec, total, dt)
+            p_next = _readonly(self._pressure(current))
+            if state.bootstrap_stages < 2:
+                return LegacyTimeHistory(
+                    _readonly(current),
+                    state.previous_spec,
+                    p_next,
+                    state.previous_pressure_anomaly_pa,
+                    state.bootstrap_stages + 1,
+                    0,
+                    self._owner,
+                )
+            prior = _BETA * state.previous_spec + (1 - _BETA) * state.current_spec
+            p_prior = (
+                _BETA * state.previous_pressure_anomaly_pa
+                + (1 - _BETA) * state.current_pressure_anomaly_pa
+            )
+            log = np.log1p(p_prior / self._base)
+            if not np.isfinite(log).all():
+                raise ValueError("filtered retained pressure must be representably positive")
+            prior[-self.nmodes :] = _copy_f64(
+                self._analyze(log), "analyzed log pressure", (self.nmodes,)
+            )
+            if not np.isfinite(prior).all():
+                raise FloatingPointError("historical filter produced a nonfinite retained state")
+        return LegacyTimeHistory(
+            _readonly(current),
+            _readonly(prior),
+            p_next,
+            _readonly(p_prior),
+            2,
+            state.nominal_step + 1,
+            self._owner,
+        )
+
+    def sample_clock(self, state: LegacyTimeHistory, *, total_days: int):
+        """Describe the old daily pre-step sample, or None at the terminal time.
+
+        Sampling is only defined once the two startup stages are complete.
+        Nominal zero has zero weight; all later left endpoints before the
+        terminal clock have one delta of weight. This produces one fewer
+        sample on day zero than later full days. The caller must not sample
+        the same state twice. No samples are accumulated by this method.
+        """
+        self._check_history(state)
+        if state.bootstrap_stages != 2:
+            raise ValueError("daily samples require completed initialization")
+        if (
+            isinstance(total_days, (bool, np.bool_))
+            or not isinstance(total_days, Integral)
+            or total_days < 1
+        ):
+            raise ValueError("total_days must be a positive integer")
+        end = total_days * self._steps_per_day
+        if state.nominal_step > end:
+            raise ValueError("history is beyond the requested daily window")
+        if state.nominal_step == end:
+            return None
+        return LegacyDailySample(
+            state.nominal_step // self._steps_per_day,
+            state.nominal_step * self.delta,
+            self.delta if state.nominal_step > 0 else 0,
+        )
