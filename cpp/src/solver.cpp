@@ -23,8 +23,12 @@ namespace {
 
 using detail::AlignedPtr;
 using detail::alloc_aligned_doubles;
-using detail::checked_mul_size;
+using detail::compute_gmres_budget;
+using detail::compute_gmres_lowmem_budget;
 using detail::FloatSlabBasis;
+using detail::GmresBudget;
+using detail::kArnoldiBlockSize;
+using detail::kBasisTileSize;
 using detail::kCacheLineBytes;
 using detail::SlabBasis;
 
@@ -65,9 +69,6 @@ inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM
     }
 }
 
-constexpr std::size_t kBasisTileSize = 512;
-constexpr std::size_t kMaxKrylovBytes = 256ULL << 20;
-constexpr int kArnoldiBlockSize = 4;
 constexpr int kArnoldiBlockThreshold = 8;
 constexpr std::size_t kArnoldiBlockMinN = 16384;
 constexpr double kFloatBasisRefreshRatio = 1e-6;
@@ -79,7 +80,6 @@ inline float safe_unit_to_float(double val) noexcept {
     if (std::abs(val) < kMinNormal) return 0.0f;
     return static_cast<float>(val);
 }
-
 inline void update_basis_tile_4way(const SlabBasis& V, const double* OPENLBM_RESTRICT coeffs,
                                    int count, double* OPENLBM_RESTRICT wb, std::size_t b,
                                    std::size_t len) noexcept {
@@ -1024,9 +1024,9 @@ inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const Li
 
 } // namespace
 
-void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
-                    double* x_spec, double tol, int max_iter, int restart, OpenLBMSolveInfoEx* info,
-                    int residual_norm) {
+void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                      double* x_spec, double tol, int max_iter, int restart,
+                      OpenLBMSolveInfoEx* info, int residual_norm, bool low_memory) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t N = static_cast<std::size_t>(grid.state_size);
 
@@ -1070,20 +1070,20 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     // would decouple the true residual from its Arnoldi estimate. Z keeps those vectors.
     // The preconditioner of a resting state works in double precision and needs no Z.
     const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
+    const bool use_float_basis = low_memory && flexible;
 
-    // Memory-bounded maximum subspace: for flexible solves, float32 V and float32 Z together
-    // use 8 bytes/element; for resting-state solves, double V (without Z) also uses 8 bytes.
-    // Slabs are allocated lazily, so memory is only committed as iterations require it.
-    const std::size_t col_bytes = std::max<std::size_t>(1, checked_mul_size(N, 2 * sizeof(float)));
-    const std::size_t max_vecs = std::max<std::size_t>(1, kMaxKrylovBytes / col_bytes);
-    const int m_mem_cap = static_cast<int>(
-        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    // Memory-bounded maximum subspace and LGMRES(m, k_aug) augmentation depth (Baker, Jessup &
+    // Manteuffel 2005): default mode budgets FP64 V, FP32 Z (when flexible), retained
+    // (Z_aug, W_aug) pairs, quadratic H and Gram matrices, and orthogonalizer partial_ workspace
+    // under kMaxKrylovBytes (640 MiB); opt-in low-memory mode budgets FP32 V, FP32 Z, blocked
+    // FP64 scratch, retained (Z_aug, W_aug) pairs, H, and FloatBasisOrthogonalizer workspace
+    // under kMaxLowMemKrylovBytes (256 MiB). Neither ever exceeds the Krylov dimension N.
+    const GmresBudget budget = low_memory ? compute_gmres_lowmem_budget(N, restart, flexible)
+                                          : compute_gmres_budget(N, restart, flexible);
+    const int m_mem_cap = budget.m_mem_cap;
     const int m_init = std::max(1, std::min(restart, m_mem_cap));
     const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
-
-    // LGMRES(m, k_aug): augment restarted GMRES with up to k_aug recent error approximations
-    // (Baker, Jessup & Manteuffel 2005).
-    const int k_aug = (m_init >= 10) ? std::min(8, m_init / 5) : 0;
+    const int k_aug = budget.k_aug;
     std::vector<double> z(N);
     std::vector<double> dx(N);
     std::vector<double> u_tmp(N);
@@ -1094,21 +1094,22 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
 
     // Slab-allocated 64-byte aligned Arnoldi basis.
-    // Flexible solves store V in float32 (4 B/elem) and Z in float32 (4 B/elem) with blocked
-    // s=4 orthogonalization and outer FP64 residual refresh. Resting-state solves keep the
-    // single-column double-precision fast path so exact resting preconditioners finish in 1 iter.
-    SlabBasis V_d(N, 1, m_cap);
-    FloatSlabBasis V_f(N, m_init, m_cap);
+    // Default mode (and resting-state solves in low-memory mode) stores V in FP64 SlabBasis;
+    // opt-in low-memory flexible solves store V in FP32 FloatSlabBasis with blocked s=4
+    // orthogonalization and outer FP64 residual refresh.
+    const int slab_cols_d = flexible ? m_init : 1;
+    SlabBasis V_d(use_float_basis ? 0 : N, use_float_basis ? 1 : slab_cols_d, m_cap);
+    FloatSlabBasis V_f(use_float_basis ? N : 0, use_float_basis ? m_init : 1, m_cap);
     FloatBasis Z(N, m_init, m_cap);
-    BasisOrthogonalizer orthogonalizer_d(flexible ? 0 : N);
-    FloatBasisOrthogonalizer orthogonalizer_f(flexible ? N : 0);
+    BasisOrthogonalizer orthogonalizer_d(use_float_basis ? 0 : N);
+    FloatBasisOrthogonalizer orthogonalizer_f(use_float_basis ? N : 0);
 
-    // Aligned FP64 scratch for blocked s=4 Arnoldi (only allocated for flexible solves)
+    // Aligned FP64 scratch for blocked s=4 Arnoldi (only allocated for low-memory flexible solves)
     AlignedPtr w_blk_buf[kArnoldiBlockSize];
     AlignedPtr q_blk_buf[kArnoldiBlockSize];
     double* w_blk_ptr[kArnoldiBlockSize]{};
     double* q_blk_ptr[kArnoldiBlockSize]{};
-    if (flexible) {
+    if (use_float_basis) {
         w_blk_ptr[0] = w;
         for (int p = 1; p < kArnoldiBlockSize; ++p) {
             w_blk_buf[p] = alloc_aligned_doubles(N);
@@ -1143,7 +1144,7 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     double beta = b_sc_norm;
 
     while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
-        if (flexible) {
+        if (use_float_basis) {
             orthogonalizer_f.store_next(r.data(), beta, V_f.ensure_col(0));
         } else {
             double* v0 = V_d.ensure_col(0);
@@ -1162,12 +1163,23 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
 
         int j = 0;
         bool refresh_only = false;
-        if (!flexible) {
+        if (!use_float_basis) {
             while (j < m_cur && total_iter < max_iter) {
                 if (j < m_arnoldi) {
                     const double* vj = V_d.col(j);
                     eq.unscale(vj, u_tmp.data(), N);
                     op.apply_preconditioner(u_tmp.data(), z.data());
+                    if (flexible) {
+                        // Round before applying L so that column j of L Z matches the stored vector
+                        float* zj = Z.ensure_col(j);
+                        double* zd = z.data();
+                        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
+                        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
+                            zj[i] = static_cast<float>(zd[i]);
+                            zd[i] = zj[i];
+                        }
+                    }
                     op.apply_steady(z.data(), u_tmp.data());
                     eq.scale(u_tmp.data(), w, N);
                     ++matvecs;
@@ -1183,6 +1195,7 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
                 const double h_next = orthogonalizer_d.step(V_d, j, w, h_col);
                 h_col[j + 1] = h_next;
 
+                // Apply previous Givens rotations to column j of H
                 for (int i = 0; i < j; ++i) {
                     const double h1 = h_col[i];
                     const double h2 = h_col[i + 1];
@@ -1190,6 +1203,7 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
                     h_col[i + 1] = -sn[i] * h1 + cs[i] * h2;
                 }
 
+                // Compute new Givens rotation
                 const double hj = h_col[j];
                 const double hj1 = h_col[j + 1];
                 const double denom = std::hypot(hj, hj1);
@@ -1208,10 +1222,16 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
                 g.push_back(-sj * gj);
 
                 ++j;
-                if (std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= inner_trigger_tol) {
+                if (!std::isfinite(g[static_cast<std::size_t>(j)]) || !std::isfinite(h_next) ||
+                    !std::isfinite(denom) ||
+                    std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= inner_trigger_tol) {
                     break;
                 }
 
+                // Extend the Krylov space in steps of `restart` while memory allows: discarding the
+                // basis would lose the superlinear phase of convergence. An estimate that is
+                // already below tol but not below inner_trigger_tol (unscaled norm) may have
+                // stagnated at rounding level; then continue from the true residual instead.
                 if (j == m_arnoldi && total_iter < max_iter && m_cur < m_cap) {
                     const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
                     if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
@@ -1376,7 +1396,8 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
 
                     j = col_idx + 1;
                     const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
-                    if (cur_res / b_sc_norm <= inner_trigger_tol) {
+                    if (!std::isfinite(g[static_cast<std::size_t>(j)]) || !std::isfinite(h_next) ||
+                        !std::isfinite(denom) || cur_res / b_sc_norm <= inner_trigger_tol) {
                         stop_cycle = true;
                         break;
                     }
@@ -1496,9 +1517,30 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
 }
 
 void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                    double* x_spec, double tol, int max_iter, int restart, OpenLBMSolveInfoEx* info,
+                    int residual_norm) {
+    solve_gmres_impl(grid, op, f_spec, x_spec, tol, max_iter, restart, info, residual_norm,
+                     /*low_memory=*/false);
+}
+
+void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
                     double* x_spec, double tol, int max_iter, int restart,
                     OpenLBMSolveInfoEx* info) {
     solve_gmres_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info, OPENLBM_NORM_UNSCALED);
+}
+
+void solve_gmres_lowmem_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                           double* x_spec, double tol, int max_iter, int restart,
+                           OpenLBMSolveInfoEx* info, int residual_norm) {
+    solve_gmres_impl(grid, op, f_spec, x_spec, tol, max_iter, restart, info, residual_norm,
+                     /*low_memory=*/true);
+}
+
+void solve_gmres_lowmem_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
+                           double* x_spec, double tol, int max_iter, int restart,
+                           OpenLBMSolveInfoEx* info) {
+    solve_gmres_lowmem_ex(grid, op, f_spec, x_spec, tol, max_iter, restart, info,
+                          OPENLBM_NORM_UNSCALED);
 }
 
 void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec, double* x_spec,
@@ -1796,12 +1838,17 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         // Split L = L0 (stiff gravity waves + damping) + L_exp (Coriolis + advection).
         // Track half_dt_L0 = 0.5*dt*L0(x) directly from (I - 0.5*dt*L0) x_sol = rhs
         // as x_sol - rhs to avoid dividing by half_dt (and amplifying cancellation at small dt).
+        // After step 0 consumes the initial half_dt_L0, that buffer is reused for L(x_pred)
+        // so each step executes two fused O(N) passes instead of four.
         const double half_dt = 0.5 * dt;
+        const std::ptrdiff_t N_s = static_cast<std::ptrdiff_t>(N);
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
         std::vector<double> half_dt_L0(N, 0.0), rhs(N), x_pred(N);
         if (x0_spec) {
             op.apply_linear_gw(x.data(), half_dt_L0.data());
-            for (std::size_t i = 0; i < N; ++i) {
-                half_dt_L0[i] *= half_dt;
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+            for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                half_dt_L0[static_cast<std::size_t>(i)] *= half_dt;
             }
         }
         for (int step = 0; step < nsteps; ++step) {
@@ -1810,37 +1857,66 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
 
             // Predictor: (I - 0.5*dt*L0) x_pred = x + dt*(L_exp(x) + f) + 0.5*dt*L0(x)
             //                                   = x + dt*(L(x) + f) - 0.5*dt*L0(x)
-            for (std::size_t i = 0; i < N; ++i) {
-                const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + dt * (Lx[i] + fi) - half_dt_L0[i];
+            // For step > 0, fuse algebraic recovery h0 = x - rhs (from the previous step's
+            // corrector solve) directly into forming the predictor RHS.
+            if (step == 0) {
+                if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        rhs[iu] = x[iu] + dt * (Lx[iu] + f_spec[iu]) - half_dt_L0[iu];
+                    }
+                } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        rhs[iu] = x[iu] + dt * Lx[iu] - half_dt_L0[iu];
+                    }
+                }
+            } else {
+                if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        const double h0 = x[iu] - rhs[iu];
+                        rhs[iu] = x[iu] + dt * (Lx[iu] + f_spec[iu]) - h0;
+                    }
+                } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                    for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                        const std::size_t iu = static_cast<std::size_t>(i);
+                        const double h0 = x[iu] - rhs[iu];
+                        rhs[iu] = x[iu] + dt * Lx[iu] - h0;
+                    }
+                }
             }
             op.solve_imex_step(half_dt, rhs.data(), x_pred.data());
-
-            // Recover 0.5*dt*L0(x_pred) algebraically from (I - 0.5*dt*L0) x_pred = rhs
-            for (std::size_t i = 0; i < N; ++i) {
-                half_dt_L0[i] = x_pred[i] - rhs[i];
-            }
 
             // Corrector: (I - 0.5*dt*L0) x_{n+1} = x + 0.5*dt*(L_exp(x) + L_exp(x_pred)) + dt*f +
             // 0.5*dt*L0(x)
             //                                    = x + 0.5*dt*(L(x) + L(x_pred)) + dt*f -
             //                                    0.5*dt*L0(x_pred)
-            // The predictor RHS has been consumed; reuse it for L(x_pred).
-            op.apply(x_pred.data(), rhs.data());
+            // Keep predictor rhs intact for fused recovery h0 = x_pred - rhs; reuse half_dt_L0
+            // to hold L(x_pred).
+            op.apply(x_pred.data(), half_dt_L0.data());
             ++matvecs;
 
-            for (std::size_t i = 0; i < N; ++i) {
-                const double fi = f_spec ? f_spec[i] : 0.0;
-                rhs[i] = x[i] + half_dt * (Lx[i] + rhs[i]) + dt * fi - half_dt_L0[i];
-            }
-            op.solve_imex_step(half_dt, rhs.data(), x.data());
-
-            // Recover 0.5*dt*L0(x_{n+1}) algebraically for the next step
-            if (step + 1 < nsteps) {
-                for (std::size_t i = 0; i < N; ++i) {
-                    half_dt_L0[i] = x[i] - rhs[i];
+            if (f_spec) {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                    const std::size_t iu = static_cast<std::size_t>(i);
+                    const double h0 = x_pred[iu] - rhs[iu];
+                    rhs[iu] = x[iu] + half_dt * (Lx[iu] + half_dt_L0[iu]) + dt * f_spec[iu] - h0;
+                }
+            } else {
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+                for (std::ptrdiff_t i = 0; i < N_s; ++i) {
+                    const std::size_t iu = static_cast<std::size_t>(i);
+                    const double h0 = x_pred[iu] - rhs[iu];
+                    rhs[iu] = x[iu] + half_dt * (Lx[iu] + half_dt_L0[iu]) - h0;
                 }
             }
+            op.solve_imex_step(half_dt, rhs.data(), x.data());
         }
     }
 

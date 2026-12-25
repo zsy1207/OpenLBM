@@ -18,8 +18,9 @@ typedef struct OpenLBMHandle OpenLBMHandle;
 
 /** Steady linear solver selection for L(x) + f = 0 (i.e. L(x) = -f). */
 enum OpenLBMSolverType {
-    OPENLBM_SOLVER_GMRES = 0,   /* Right-preconditioned restarted GMRES */
-    OPENLBM_SOLVER_BICGSTAB = 1 /* Right-preconditioned BiCGSTAB */
+    OPENLBM_SOLVER_GMRES = 0,       /* Right-preconditioned restarted GMRES (FP64 basis, 640 MiB) */
+    OPENLBM_SOLVER_BICGSTAB = 1,    /* Right-preconditioned BiCGSTAB */
+    OPENLBM_SOLVER_GMRES_LOWMEM = 2 /* Low-memory GMRES (FP32 basis, blocked ortho, 256 MiB cap) */
 };
 
 /** Convergence residual norm used to gate steady-state solves against tol. */
@@ -359,7 +360,8 @@ OPENLBM_C_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
  * gravity-wave/IMEX matrices (gw_mat_, imex_*), persistent or transient per-thread
  * workspaces and peak build/apply/transform/preconditioner scratch (ws_, precond_ws_pool_,
  * TeamScratchLease), transient transactional rebuild candidates, grid or basic-state
- * buffers, or the GMRES basis vectors (separate 256 MiB cap).
+ * buffers, or the GMRES basis vectors (separate 640 MiB cap for OPENLBM_SOLVER_GMRES,
+ * 256 MiB cap for OPENLBM_SOLVER_GMRES_LOWMEM).
  *
  * If a non-resting basic state is already active, rebuilds the preconditioner
  * under the new budget. Returns 0 on success, -1 on error.
@@ -566,9 +568,12 @@ OPENLBM_C_API int openlbm_apply_operator(const OpenLBMHandle* handle, const doub
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).
- *   The Krylov space grows in steps of this size while it stays below 256 MiB (8 bytes per
- *   state entry and iteration, allocated on demand, not included in openlbm_memory_bytes()).
- * - solver_type: OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1).
+ *   The Krylov space grows in steps of this size while retained Krylov buffers stay below
+ *   640 MiB for OPENLBM_SOLVER_GMRES (FP64 V + FP32 Z) or 256 MiB for
+ *   OPENLBM_SOLVER_GMRES_LOWMEM (FP32 V + FP32 Z with outer FP64 refresh), allocated on
+ *   demand and not included in openlbm_memory_bytes().
+ * - solver_type: OPENLBM_SOLVER_GMRES (0), OPENLBM_SOLVER_BICGSTAB (1), or
+ *   OPENLBM_SOLVER_GMRES_LOWMEM (2).
  * - info: optional v0.1 diagnostic output struct (may be NULL).
  */
 OPENLBM_C_API int openlbm_solve_steady_spec(const OpenLBMHandle* handle, const double* f_spec,

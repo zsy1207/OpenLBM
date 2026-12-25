@@ -10,10 +10,9 @@ namespace openlbm {
 
 /**
  * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
- * The Krylov space grows in steps of `restart` columns up to max_iter columns or 256 MiB,
- * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, when the
- * float32-stored basis approaches single-precision orthogonality loss, or when the residual
- * estimate is below tol but has not met the stricter inner test of the unscaled norm.
+ * The Krylov space grows in steps of `restart` columns up to max_iter columns or 640 MiB,
+ * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, or when the
+ * residual estimate is below tol but has not met the stricter inner test of the unscaled norm.
  * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default);
  * see solve_gmres_ex() for extended physical-vs-pinned diagnostics.
  */
@@ -23,10 +22,9 @@ OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const d
 
 /**
  * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
- * The Krylov space grows in steps of `restart` columns up to max_iter columns or 256 MiB,
- * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, when the
- * float32-stored basis approaches single-precision orthogonality loss, or when the residual
- * estimate is below tol but has not met the stricter inner test of the unscaled norm.
+ * The Krylov space grows in steps of `restart` columns up to max_iter columns or 640 MiB,
+ * whichever comes first. It is restarted (with LGMRES augmentation) at that limit, or when the
+ * residual estimate is below tol but has not met the stricter inner test of the unscaled norm.
  * residual_norm selects OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED.
  */
 OPENLBM_API void solve_gmres(const Grid& grid, const LinearOperator& op, const double* f_spec,
@@ -49,6 +47,25 @@ OPENLBM_API void solve_gmres_ex(const Grid& grid, const LinearOperator& op, cons
 OPENLBM_API void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_spec,
                                 double* x_spec, double tol, int max_iter, int restart,
                                 OpenLBMSolveInfoEx* info, int residual_norm);
+
+/**
+ * Opt-in low-memory right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
+ * Stores the Krylov basis V and preconditioned basis Z in float32 with blocked FP64-accumulated
+ * orthogonalization and outer FP64 residual refresh restarts, bounding all retained Krylov
+ * buffers under 256 MiB. Uses OPENLBM_NORM_UNSCALED; see overload with residual_norm.
+ */
+OPENLBM_API void solve_gmres_lowmem_ex(const Grid& grid, const LinearOperator& op,
+                                       const double* f_spec, double* x_spec, double tol,
+                                       int max_iter, int restart, OpenLBMSolveInfoEx* info);
+
+/**
+ * Opt-in low-memory right-preconditioned flexible GMRES with explicit residual_norm
+ * (OPENLBM_NORM_ENERGY_SCALED or OPENLBM_NORM_UNSCALED).
+ */
+OPENLBM_API void solve_gmres_lowmem_ex(const Grid& grid, const LinearOperator& op,
+                                       const double* f_spec, double* x_spec, double tol,
+                                       int max_iter, int restart, OpenLBMSolveInfoEx* info,
+                                       int residual_norm);
 
 /**
  * Right-preconditioned BiCGSTAB for L(x) + f = 0 (L(x) = -f).
