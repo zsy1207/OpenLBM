@@ -31,6 +31,19 @@ sudo apt-get install -y --no-install-recommends \
 
 OpenLBM builds with CMake, MSVC (Visual Studio Build Tools with C++20 and OpenMP), and Python 3.10+. Install the `[grib]` extra (`eccodes` / `eccodeslib`) for GRIB2 I/O support.
 
+Optionally, install `sccache` (Windows CI pins the official `mozilla/sccache` `v0.23.0` release archive with SHA-256 verification) and use Ninja from an x64 MSVC Developer Prompt to mirror Windows CI compiler caching:
+
+```powershell
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CC = "cl"
+$env:CXX = "cl"
+$env:CMAKE_C_COMPILER_LAUNCHER = "sccache"
+$env:CMAKE_CXX_COMPILER_LAUNCHER = "sccache"
+$env:CMAKE_MSVC_DEBUG_INFORMATION_FORMAT = "Embedded"
+```
+
+Setting `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded` avoids `/Zi` PDB server conflicts with `sccache` whenever debug information is enabled.
+
 ## Local build and verification (CI parity)
 
 From the repository root, create and activate a virtual environment so `python` and `openlbm` resolve on `PATH` from the same environment:
@@ -69,6 +82,8 @@ python -m pytest -v tests/test_dry_reference_gate.py
 ```
 
 `OPENLBM_WERROR` defaults to `OFF` for ordinary library, downstream source, and `sdist` builds (`make` / `make all` retains that default). On Linux, `make test` runs both the standalone CMake build + CTest (`make ctest`, which configures `-DBUILD_TESTING=ON -DOPENLBM_WERROR=ON` and runs `ctest --no-tests=error`) and the strict `pytest` suite (`OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/`). Use `make ctest` for C++-only iteration without Python extras, or `make test OPENLBM_REQUIRE_ECCODES=0` only when working locally without ecCodes.
+
+When `build/` is absent, `pytest` lazily configures a single shared session-scoped temporary CMake build directory (via `session_cmake_build` in `tests/conftest.py`, forwarding `CMAKE_C_COMPILER_LAUNCHER` and `CMAKE_CXX_COMPILER_LAUNCHER` from the environment) and reuses its compiled objects across `tests/test_cpp_api.py`, `tests/test_c_abi.py`, and `tests/test_dimension_validation.py`; prebuilt binaries under `build/` are still preferred when present.
 
 To verify sdist and wheel packaging locally:
 

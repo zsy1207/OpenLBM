@@ -781,7 +781,11 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
 """
     run_rlimit_as_subprocess(
         script,
-        env_overrides={"OMP_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "1"},
+        env_overrides={
+            "OMP_NUM_THREADS": "1",
+            "MALLOC_ARENA_MAX": "1",
+            "MALLOC_MMAP_THRESHOLD_": "131072",
+        },
         failure_context="ApplyScratch retry subprocess failed",
     )
 
@@ -807,12 +811,12 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
         reused.set_basic_state(u=u1)
         mem_non_rest = reused.memory_bytes
-        # #77-preserving layout:
-        # - Lean BasicState allocates 7 3D buffers (6*K + (K+1)) + 4 2D buffers = (7K+5) * ngrid2d * 8.
+        # Owned C API handle layout after releasing duplicate unpadded 3D BasicState buffers:
+        # - BasicState retains only 4 2D buffers (ps, pi, dpi_dx, dpi_dy) = 4 * ngrid2d * 8.
         # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
         #   + 9 pooled 3D scratch buffers (KE_p/vor_p and T_src/div_p aliased) = (16K+1) * level_stride * 8.
-        # Subtract lean BasicState allocations so they cannot mask workspace accounting.
-        bs_non_rest_bytes = (7 * reused.nlev + 5) * ngrid2d * 8
+        # Subtract retained BasicState 2D allocations so they cannot mask workspace accounting.
+        bs_non_rest_bytes = 4 * ngrid2d * 8
         min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
         assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
@@ -1687,7 +1691,7 @@ int main() {
     op.apply(x, y_tmp);
     ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "apply preserved after candidate OOM");
 
-    // 2. Lock acquisition failure (std::system_error) on each of the 4 mutexes in swap_state()
+    // 2. Lock acquisition failure (std::system_error) on each of the 4 mutexes in commit lock
     //    must propagate failure and leave op completely intact on bs1 (no partial commit).
     //    std::scoped_lock(m0, m1, m2, m3) calls m0.lock() then m1..m3.try_lock(); returning
     //    EBUSY on try_lock for mutex k (k >= 1) forces std::lock to release m0..m_{k-1} and
@@ -2070,5 +2074,283 @@ int main() {
     run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=30)
     assert run.returncode == 0, (
         f"OpenMP isolation C++ harness failed (rc={run.returncode})\n"
+        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="ELF GOMP_parallel interposition harness requires Linux"
+)
+def test_openmp_actual_worker_team_sizes_respect_handle_budget(tmp_path: pathlib.Path) -> None:
+    """Verify actual OpenMP worker-team sizes across apply, preconditioner, GMRES, and IMEX (N>=4096)."""
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = get_lib().path
+    include_dir = pathlib.Path(__file__).resolve().parent.parent / "cpp" / "include"
+    cpp_src = tmp_path / "omp_team_size_test.cpp"
+    exe_path = tmp_path / "omp_team_size_test"
+
+    cpp_src.write_text(
+        r"""
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include "openlbm/c_api.hpp"
+
+namespace {
+
+std::atomic<bool> g_recording{false};
+std::atomic<int> g_max_observed_team{0};
+std::atomic<int> g_parallel_calls{0};
+
+using GompParallelFn = void (*)(void (*)(void*), void*, unsigned, unsigned int);
+
+GompParallelFn resolve_real_gomp_parallel() {
+    static GompParallelFn fn =
+        reinterpret_cast<GompParallelFn>(dlsym(RTLD_NEXT, "GOMP_parallel"));
+    return fn;
+}
+
+struct TeamTrampolineArg {
+    void (*fn)(void*);
+    void* data;
+};
+
+void team_trampoline(void* arg) {
+    auto* wrap = static_cast<TeamTrampolineArg*>(arg);
+#ifdef _OPENMP
+    const int actual = omp_get_num_threads();
+#else
+    const int actual = 1;
+#endif
+    int cur = g_max_observed_team.load(std::memory_order_relaxed);
+    while (actual > cur && !g_max_observed_team.compare_exchange_weak(
+                               cur, actual, std::memory_order_relaxed)) {
+    }
+    wrap->fn(wrap->data);
+}
+
+void reset_probe() {
+    g_max_observed_team.store(0, std::memory_order_release);
+    g_parallel_calls.store(0, std::memory_order_release);
+    g_recording.store(true, std::memory_order_release);
+}
+
+int finish_probe() {
+    g_recording.store(false, std::memory_order_release);
+    return g_max_observed_team.load(std::memory_order_acquire);
+}
+
+bool require(bool cond, const char* msg, int observed = -1, int expected = -1) {
+    if (!cond) {
+        if (observed >= 0 || expected >= 0) {
+            std::fprintf(stderr, "FAIL: %s (observed=%d, expected=%d)\n", msg, observed, expected);
+        } else {
+            std::fprintf(stderr, "FAIL: %s\n", msg);
+        }
+        return false;
+    }
+    return true;
+}
+
+OpenLBMHandle* make_handle(int T, int L, int num_threads) {
+    OpenLBMConfigV2 cfg{};
+    if (openlbm_default_config_v2(&cfg, sizeof(cfg), T, L) != 0) {
+        return nullptr;
+    }
+    cfg.num_threads = num_threads;
+    OpenLBMHandle* h = openlbm_create_v2(&cfg);
+    if (!h) {
+        return nullptr;
+    }
+    const int nlat = openlbm_get_nlat(h);
+    const int nlon = openlbm_get_nlon(h);
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * static_cast<std::size_t>(nlon);
+    const std::size_t n3d = static_cast<std::size_t>(L) * n2d;
+    std::vector<double> u(n3d, 10.0);
+    std::vector<double> v(n3d, 0.0);
+    std::vector<double> T_grid(n3d, 250.0);
+    std::vector<double> ps(n2d, 101325.0);
+    if (openlbm_set_basic_state_grid(h, u.data(), v.data(), T_grid.data(), ps.data()) != 0) {
+        openlbm_destroy(h);
+        return nullptr;
+    }
+    return h;
+}
+
+}  // namespace
+
+extern "C" void GOMP_parallel(void (*fn)(void*), void* data, unsigned num_threads,
+                              unsigned int flags) {
+    GompParallelFn real_fn = resolve_real_gomp_parallel();
+    if (!real_fn) {
+        std::abort();
+    }
+    if (g_recording.load(std::memory_order_acquire)) {
+        g_parallel_calls.fetch_add(1, std::memory_order_relaxed);
+        TeamTrampolineArg wrap{fn, data};
+        real_fn(team_trampoline, &wrap, num_threads, flags);
+    } else {
+        real_fn(fn, data, num_threads, flags);
+    }
+}
+
+int main() {
+#ifndef _OPENMP
+    return 77;
+#else
+    if (!resolve_real_gomp_parallel()) {
+        return 77;
+    }
+
+    // T=21, L=6 => nmodes=253, state_size=(3*6+1)*253 = 4807 >= 4096 (exercises IMEX vector stages).
+    constexpr int T = 21;
+    constexpr int L = 6;
+    constexpr int caller_threads = 3;
+
+    omp_set_dynamic(0);
+    omp_set_num_threads(caller_threads);
+    OpenLBMHandle* h_cap = make_handle(7, 4, 999999);
+    if (!h_cap) {
+        std::fprintf(stderr, "FAIL: could not create h_cap\n");
+        return 1;
+    }
+    const int cap = openlbm_get_num_threads(h_cap);
+    openlbm_destroy(h_cap);
+    const int thread_limit = omp_get_thread_limit();
+    const int effective_cap = (thread_limit > 0) ? std::min(cap, thread_limit) : cap;
+    if (effective_cap < 2) {
+        return 77;
+    }
+
+    const int expected_h2 = std::min(2, effective_cap);
+    const int expected_auto = std::min(caller_threads, effective_cap);
+
+    OpenLBMHandle* h1 = make_handle(T, L, 1);
+    OpenLBMHandle* h2 = make_handle(T, L, 2);
+    OpenLBMHandle* h0 = make_handle(T, L, 0);
+    if (!h1 || !h2 || !h0) {
+        std::fprintf(stderr, "FAIL: could not create test handles\n");
+        openlbm_destroy(h1);
+        openlbm_destroy(h2);
+        openlbm_destroy(h0);
+        return 1;
+    }
+
+    const std::size_t N = static_cast<std::size_t>(openlbm_get_state_size(h1));
+    bool ok = true;
+    ok &= require(N >= 4096, "state_size >= 4096 to exercise IMEX parallel vector stages",
+                  static_cast<int>(N), 4096);
+    ok &= require(omp_get_max_threads() == caller_threads, "caller omp_get_max_threads() == 3",
+                  omp_get_max_threads(), caller_threads);
+
+    std::vector<double> x0(N, 0.0);
+    std::vector<double> f(N, 0.0);
+    std::vector<double> out(N, 0.0);
+    for (std::size_t i = 0; i < N; ++i) {
+        x0[i] = 1e-6 * static_cast<double>((static_cast<int>(i % 17) - 8));
+        f[i] = 1e-9 * static_cast<double>((static_cast<int>(i % 13) - 6));
+    }
+
+    auto check_handle = [&](OpenLBMHandle* h, const char* label, int expected_max,
+                            bool require_parallel) {
+        int max_team = 0;
+
+        reset_probe();
+        ok &= require(openlbm_apply_operator(h, x0.data(), out.data()) == 0, label);
+        max_team = finish_probe();
+        ok &= require(max_team <= expected_max, "apply_operator team <= budget", max_team,
+                      expected_max);
+        if (require_parallel) {
+            ok &= require(max_team == expected_max, "apply_operator team == budget", max_team,
+                          expected_max);
+        }
+
+        // IMEX with x0 + f and nsteps=2 covers initial L0 scale, step 0 + step>0 predictor, and corrector.
+        OpenLBMSolveInfo info{};
+        reset_probe();
+        ok &= require(openlbm_integrate_spec(h, x0.data(), f.data(), 600.0, 2,
+                                             OPENLBM_SCHEME_SEMI_IMPLICIT, out.data(), &info) == 0,
+                      label);
+        max_team = finish_probe();
+        ok &= require(max_team <= expected_max, "IMEX(x0, f) team <= budget", max_team,
+                      expected_max);
+        if (require_parallel) {
+            ok &= require(max_team == expected_max, "IMEX(x0, f) team == budget", max_team,
+                          expected_max);
+        }
+
+        // IMEX with x0=nullptr, f=nullptr and nsteps=2 covers the unforced IMEX vector branches.
+        reset_probe();
+        ok &= require(openlbm_integrate_spec(h, nullptr, nullptr, 600.0, 2,
+                                             OPENLBM_SCHEME_SEMI_IMPLICIT, out.data(), &info) == 0,
+                      label);
+        max_team = finish_probe();
+        ok &= require(max_team <= expected_max, "IMEX(unforced) team <= budget", max_team,
+                      expected_max);
+        if (require_parallel) {
+            ok &= require(max_team == expected_max, "IMEX(unforced) team == budget", max_team,
+                          expected_max);
+        }
+
+        // Steady GMRES solve (short max_iter=3) exercises preconditioner, orthogonalizer, scaling, and operator.
+        reset_probe();
+        ok &= require(openlbm_solve_steady_spec(h, f.data(), out.data(), 1e-12, 3, 3,
+                                                OPENLBM_SOLVER_GMRES, &info) == 0,
+                      label);
+        max_team = finish_probe();
+        ok &= require(max_team <= expected_max, "solve_steady(GMRES) team <= budget", max_team,
+                      expected_max);
+        if (require_parallel) {
+            ok &= require(max_team == expected_max, "solve_steady(GMRES) team == budget", max_team,
+                          expected_max);
+        }
+    };
+
+    check_handle(h1, "h1(num_threads=1)", 1, false);
+    check_handle(h2, "h2(num_threads=2)", expected_h2, expected_h2 >= 2);
+    check_handle(h0, "h0(num_threads=0/auto)", expected_auto, expected_auto >= 2);
+
+    openlbm_destroy(h0);
+    openlbm_destroy(h2);
+    openlbm_destroy(h1);
+    return ok ? 0 : 1;
+#endif
+}
+""",
+        encoding="utf-8",
+    )
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        "-rdynamic",
+        f"-I{include_dir}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        "-ldl",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
+
+    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
+    if run.returncode == 77:
+        pytest.skip("GOMP_parallel interposition or >=2 OpenMP threads unavailable")
+    assert run.returncode == 0, (
+        f"OpenMP worker-team size harness failed (rc={run.returncode})\n"
         f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
     )

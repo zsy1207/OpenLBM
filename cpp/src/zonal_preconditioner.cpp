@@ -35,7 +35,7 @@ inline int tail_start(int m, int n_schur) noexcept {
 struct ZonalPreconditioner::BuildInput {
     const SpectralTransform& spec;
     const Config& cfg;
-    const BasicState& bs;
+    const BasicStateView& bs;
     const Couplings& op;
     // Zonal-mean u / (a cos phi) and meridional gradients of absolute vorticity and
     // temperature divided by a cos phi [K * nlat]; column mean of the first [nlat].
@@ -114,7 +114,7 @@ int ZonalPreconditioner::cutoff_for_budget(const Grid& grid, int max_cutoff,
 }
 
 ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec,
-                                         const Config& cfg, const BasicState& bs,
+                                         const Config& cfg, const BasicStateView& bs,
                                          const Couplings& op, int schur_cutoff)
     : grid_(grid), K_(grid.nlev), B_(grid.nlev + 1), T_(grid.T),
       n_schur_(std::clamp(schur_cutoff, 0, grid.T)) {
@@ -235,12 +235,13 @@ void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec,
         double* deta_dy = deta_all.data() + tid * n2d;
         double* dT_dy = dT_all.data() + tid * n2d;
 
+        const std::size_t stride = in.bs.level_stride;
 #pragma omp for schedule(static)
         for (int k = 0; k < K_; ++k) {
-            const double* uk = in.bs.u.data() + usz(k) * n2d;
-            spec.g2s_2d(in.bs.abs_vor.data() + usz(k) * n2d, coeff);
+            const double* uk = in.bs.u + usz(k) * stride;
+            spec.g2s_2d(in.bs.abs_vor + usz(k) * stride, coeff);
             spec.grad_2d(coeff, nullptr, deta_dy);
-            spec.g2s_2d(in.bs.T.data() + usz(k) * n2d, coeff);
+            spec.g2s_2d(in.bs.T + usz(k) * stride, coeff);
             spec.grad_2d(coeff, nullptr, dT_dy);
             for (int j = 0; j < nlat; ++j) {
                 const std::size_t row = usz(j) * usz(nlon);
