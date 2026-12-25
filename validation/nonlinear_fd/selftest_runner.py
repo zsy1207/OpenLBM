@@ -5,6 +5,7 @@
 from dataclasses import replace  # noqa: I001
 import copy
 import math
+from pathlib import Path
 import sys
 import numpy as np
 
@@ -21,12 +22,13 @@ def run(runner, refmod, ad):
     S = refmod.State
     assert "openlbm" not in sys.modules
     # Manifest schema tests use literal paths/hashes only. No real file access.
+    placeholder = Path(Path(__file__).resolve().anchor) / "placeholder"
     literal = dict(
         schema_version=1,
         ready_after_pr_review=True,
-        repo="/placeholder/not-a-repo",
-        library="/placeholder/never-load.so",
-        build_record="/placeholder/never-read.json",
+        repo=str(placeholder / "not-a-repo"),
+        library=str(placeholder / "never-load.so"),
+        build_record=str(placeholder / "never-read.json"),
         git_commit="a" * 40,
         git_tree="b" * 40,
         native_sha256="c" * 64,
