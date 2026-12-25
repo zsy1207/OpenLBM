@@ -7,7 +7,7 @@ import math
 import operator
 import time as _time
 import warnings
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from enum import IntEnum
 from pathlib import Path
@@ -1847,6 +1847,126 @@ class DryLBM:
             "abs_scaled_pi": float(d.abs_scaled_pi),
         }
 
+    def _parse_steady_args(
+        self,
+        solver: SolverType | int | str,
+        residual_norm: ResidualNorm | int | str,
+        max_iter: int,
+        restart: int,
+    ) -> tuple[SolverType, ResidualNorm, int, int]:
+        solver_enum = _parse_solver_type(solver)
+        supports_solver = getattr(self._core, "supports_solver_type", None)
+        if supports_solver is not None and not supports_solver(solver_enum):
+            raise NotImplementedError(
+                f"Solver {solver_enum.name.lower()!r} is not supported by the loaded native "
+                f"OpenLBM library ({self._core.path}); requires C symbol "
+                f"'openlbm_supports_solver_type' reporting support for "
+                f"OPENLBM_SOLVER_{solver_enum.name}. Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass solver='gmres' or solver='bicgstab'."
+            )
+        norm_enum = _parse_residual_norm(residual_norm)
+        max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
+        restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
+        return solver_enum, norm_enum, max_iter, restart
+
+    @staticmethod
+    def _parse_integrate_args(
+        scheme: TimeScheme | int | str,
+        nsteps: int,
+    ) -> tuple[TimeScheme, int]:
+        scheme_enum = _parse_time_scheme(scheme)
+        nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
+        return scheme_enum, nsteps
+
+    def _dispatch_steady_solve(
+        self,
+        *,
+        with_norm_symbol: str,
+        has_with_norm: bool,
+        ex_symbol: str,
+        has_ex: bool,
+        legacy_symbol: str,
+        norm_enum: ResidualNorm,
+        build_prefix_args: Callable[[], tuple[Any, ...]],
+        suffix_args: tuple[Any, ...] = (),
+        with_norm_takes_diag: bool = False,
+        post_diag: Callable[[], OpenLBMResidualDiagnostics | None] | None = None,
+    ) -> SolveInfo:
+        if not has_with_norm and norm_enum != ResidualNorm.UNSCALED:
+            raise NotImplementedError(
+                f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
+                f"'{with_norm_symbol}', which is not exported by the loaded "
+                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass residual_norm='unscaled'."
+            )
+
+        prefix_args = build_prefix_args()
+        c_diag: OpenLBMResidualDiagnostics | None = None
+        if has_with_norm:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            if with_norm_takes_diag:
+                c_diag = OpenLBMResidualDiagnostics()
+                extra_args: tuple[Any, ...] = (ctypes.byref(c_info_ex), ctypes.byref(c_diag))
+            else:
+                extra_args = (ctypes.byref(c_info_ex),)
+            self._check(
+                getattr(self._lib, with_norm_symbol)(
+                    *prefix_args, int(norm_enum), *suffix_args, *extra_args
+                )
+            )
+            effective_norm = norm_enum
+            c_info: OpenLBMSolveInfoEx | OpenLBMSolveInfo = c_info_ex
+        elif has_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(
+                getattr(self._lib, ex_symbol)(*prefix_args, *suffix_args, ctypes.byref(c_info_ex))
+            )
+            effective_norm = ResidualNorm.UNSCALED
+            c_info = c_info_ex
+        else:
+            c_info_v1 = OpenLBMSolveInfo()
+            self._check(
+                getattr(self._lib, legacy_symbol)(
+                    *prefix_args, *suffix_args, ctypes.byref(c_info_v1)
+                )
+            )
+            effective_norm = ResidualNorm.UNSCALED
+            c_info = c_info_v1
+
+        if post_diag is not None:
+            c_diag = post_diag()
+        if isinstance(c_info, OpenLBMSolveInfoEx):
+            return SolveInfo.from_c_ex(c_info, c_diag, residual_norm=effective_norm)
+        return SolveInfo.from_c(c_info, c_diag, residual_norm=effective_norm)
+
+    def _dispatch_integrate(
+        self,
+        *,
+        ex_symbol: str,
+        has_ex: bool,
+        legacy_symbol: str,
+        call_args: tuple[Any, ...],
+        dt_val: float,
+        nsteps: int,
+        scheme_enum: TimeScheme,
+    ) -> SolveInfo:
+        transient_meta = {
+            "mode": "transient",
+            "dt": dt_val,
+            "nsteps": nsteps,
+            "scheme": scheme_enum.name.lower(),
+            "total_time_sec": float(nsteps * dt_val),
+        }
+        if has_ex:
+            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
+            self._check(getattr(self._lib, ex_symbol)(*call_args, ctypes.byref(c_info_ex)))
+            return replace(SolveInfo.from_c_ex(c_info_ex), **transient_meta)
+        c_info = OpenLBMSolveInfo()
+        self._check(getattr(self._lib, legacy_symbol)(*call_args, ctypes.byref(c_info)))
+        return replace(SolveInfo.from_c(c_info), **transient_meta)
+
     def solve_steady_spec(
         self,
         f_spec: np.ndarray,
@@ -1882,64 +2002,19 @@ class DryLBM:
         ``info.pinned_converged is True``.
         """
         h = self._require_handle()
-        solver_enum = _parse_solver_type(solver)
-        norm_enum = _parse_residual_norm(residual_norm)
-        max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
-        restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
+        solver_enum, norm_enum, max_iter, restart = self._parse_steady_args(
+            solver, residual_norm, max_iter, restart
+        )
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
-        if self._core.has_solve_steady_spec_with_norm:
-            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-            self._check(
-                self._lib.openlbm_solve_steady_spec_with_norm(
-                    h,
-                    fp,
-                    x.ctypes.data_as(_DOUBLE_P),
-                    float(tol),
-                    max_iter,
-                    restart,
-                    int(solver_enum),
-                    int(norm_enum),
-                    ctypes.byref(c_info_ex),
-                )
-            )
-            c_diag = (
-                self._compute_residual_diagnostics_c(fa, x)
-                if self._core.has_compute_residual_diagnostics
-                else None
-            )
-            return x, SolveInfo.from_c_ex(c_info_ex, c_diag, residual_norm=norm_enum)
-        if norm_enum != ResidualNorm.UNSCALED:
-            raise NotImplementedError(
-                f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
-                f"'openlbm_solve_steady_spec_with_norm', which is not exported by the loaded "
-                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
-                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
-                f"or pass residual_norm='unscaled'."
-            )
-        if self._core.has_solve_steady_spec_ex:
-            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-            self._check(
-                self._lib.openlbm_solve_steady_spec_ex(
-                    h,
-                    fp,
-                    x.ctypes.data_as(_DOUBLE_P),
-                    float(tol),
-                    max_iter,
-                    restart,
-                    int(solver_enum),
-                    ctypes.byref(c_info_ex),
-                )
-            )
-            c_diag = (
-                self._compute_residual_diagnostics_c(fa, x)
-                if self._core.has_compute_residual_diagnostics
-                else None
-            )
-            return x, SolveInfo.from_c_ex(c_info_ex, c_diag, residual_norm=ResidualNorm.UNSCALED)
-        c_info = OpenLBMSolveInfo()
-        self._check(
-            self._lib.openlbm_solve_steady_spec(
+        info = self._dispatch_steady_solve(
+            with_norm_symbol="openlbm_solve_steady_spec_with_norm",
+            has_with_norm=self._core.has_solve_steady_spec_with_norm,
+            ex_symbol="openlbm_solve_steady_spec_ex",
+            has_ex=self._core.has_solve_steady_spec_ex,
+            legacy_symbol="openlbm_solve_steady_spec",
+            norm_enum=norm_enum,
+            build_prefix_args=lambda: (
                 h,
                 fp,
                 x.ctypes.data_as(_DOUBLE_P),
@@ -1947,15 +2022,14 @@ class DryLBM:
                 max_iter,
                 restart,
                 int(solver_enum),
-                ctypes.byref(c_info),
-            )
+            ),
+            post_diag=(
+                (lambda: self._compute_residual_diagnostics_c(fa, x))
+                if self._core.has_compute_residual_diagnostics
+                else None
+            ),
         )
-        c_diag = (
-            self._compute_residual_diagnostics_c(fa, x)
-            if self._core.has_compute_residual_diagnostics
-            else None
-        )
-        return x, SolveInfo.from_c(c_info, c_diag, residual_norm=ResidualNorm.UNSCALED)
+        return x, info
 
     def solve_steady(
         self,
@@ -1991,72 +2065,21 @@ class DryLBM:
         :meth:`to_xarray`.
         """
         h = self._require_handle()
-        solver_enum = _parse_solver_type(solver)
-        norm_enum = _parse_residual_norm(residual_norm)
-        max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
-        restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
+        solver_enum, norm_enum, max_iter, restart = self._parse_steady_args(
+            solver, residual_norm, max_iter, restart
+        )
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
-        if self._core.has_solve_steady_grid_with_norm:
-            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-            c_diag = OpenLBMResidualDiagnostics()
-            self._check(
-                self._lib.openlbm_solve_steady_grid_with_norm(
-                    h,
-                    fvp,
-                    fdp,
-                    ftp,
-                    fpp,
-                    int(bool(forcing_ps_is_pa)),
-                    float(tol),
-                    max_iter,
-                    restart,
-                    int(solver_enum),
-                    int(norm_enum),
-                    *out_ptrs,
-                    ctypes.byref(c_info_ex),
-                    ctypes.byref(c_diag),
-                )
-            )
-            return {
-                **outputs,
-                "info": SolveInfo.from_c_ex(c_info_ex, c_diag, residual_norm=norm_enum),
-            }
-        if norm_enum != ResidualNorm.UNSCALED:
-            raise NotImplementedError(
-                f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
-                f"'openlbm_solve_steady_grid_with_norm', which is not exported by the loaded "
-                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
-                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
-                f"or pass residual_norm='unscaled'."
-            )
-        if self._core.has_solve_steady_grid_ex:
-            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-            self._check(
-                self._lib.openlbm_solve_steady_grid_ex(
-                    h,
-                    fvp,
-                    fdp,
-                    ftp,
-                    fpp,
-                    int(bool(forcing_ps_is_pa)),
-                    float(tol),
-                    max_iter,
-                    restart,
-                    int(solver_enum),
-                    *out_ptrs,
-                    ctypes.byref(c_info_ex),
-                )
-            )
-            return {
-                **outputs,
-                "info": SolveInfo.from_c_ex(c_info_ex, None, residual_norm=ResidualNorm.UNSCALED),
-            }
-        c_info = OpenLBMSolveInfo()
-        self._check(
-            self._lib.openlbm_solve_steady_grid(
+        info = self._dispatch_steady_solve(
+            with_norm_symbol="openlbm_solve_steady_grid_with_norm",
+            has_with_norm=self._core.has_solve_steady_grid_with_norm,
+            ex_symbol="openlbm_solve_steady_grid_ex",
+            has_ex=self._core.has_solve_steady_grid_ex,
+            legacy_symbol="openlbm_solve_steady_grid",
+            norm_enum=norm_enum,
+            build_prefix_args=lambda: (
                 h,
                 fvp,
                 fdp,
@@ -2067,14 +2090,11 @@ class DryLBM:
                 max_iter,
                 restart,
                 int(solver_enum),
-                *out_ptrs,
-                ctypes.byref(c_info),
-            )
+            ),
+            suffix_args=out_ptrs,
+            with_norm_takes_diag=True,
         )
-        return {
-            **outputs,
-            "info": SolveInfo.from_c(c_info, None, residual_norm=ResidualNorm.UNSCALED),
-        }
+        return {**outputs, "info": info}
 
     def _initial_state_to_spec(
         self,
@@ -2166,37 +2186,16 @@ class DryLBM:
         ``||f||_2 > 0`` (otherwise ``rel_residual = abs_residual``).
         """
         h = self._require_handle()
-        scheme_enum = _parse_time_scheme(scheme)
-        nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
+        scheme_enum, nsteps = self._parse_integrate_args(scheme, nsteps)
         dt_val = float(dt)
         _x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
-        transient_meta = {
-            "mode": "transient",
-            "dt": dt_val,
-            "nsteps": nsteps,
-            "scheme": scheme_enum.name.lower(),
-            "total_time_sec": float(nsteps * dt_val),
-        }
-        if self._core.has_integrate_spec_ex:
-            c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-            self._check(
-                self._lib.openlbm_integrate_spec_ex(
-                    h,
-                    x0p,
-                    fp,
-                    dt_val,
-                    nsteps,
-                    int(scheme_enum),
-                    x_out.ctypes.data_as(_DOUBLE_P),
-                    ctypes.byref(c_info_ex),
-                )
-            )
-            return x_out, replace(SolveInfo.from_c_ex(c_info_ex), **transient_meta)
-        c_info = OpenLBMSolveInfo()
-        self._check(
-            self._lib.openlbm_integrate_spec(
+        info = self._dispatch_integrate(
+            ex_symbol="openlbm_integrate_spec_ex",
+            has_ex=self._core.has_integrate_spec_ex,
+            legacy_symbol="openlbm_integrate_spec",
+            call_args=(
                 h,
                 x0p,
                 fp,
@@ -2204,10 +2203,12 @@ class DryLBM:
                 nsteps,
                 int(scheme_enum),
                 x_out.ctypes.data_as(_DOUBLE_P),
-                ctypes.byref(c_info),
-            )
+            ),
+            dt_val=dt_val,
+            nsteps=nsteps,
+            scheme_enum=scheme_enum,
         )
-        return x_out, replace(SolveInfo.from_c(c_info), **transient_meta)
+        return x_out, info
 
     def integrate(
         self,
@@ -2234,8 +2235,7 @@ class DryLBM:
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
         """
         h = self._require_handle()
-        scheme_enum = _parse_time_scheme(scheme)
-        nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
+        scheme_enum, nsteps = self._parse_integrate_args(scheme, nsteps)
         dt_val = float(dt)
         if not math.isfinite(dt_val) or dt_val <= 0.0:
             raise RuntimeError(f"dt must be finite and positive, got {dt!r}")
@@ -2255,37 +2255,11 @@ class DryLBM:
                 forcing_vor, forcing_div, forcing_T, forcing_ps
             )
             outputs, out_ptrs = self._alloc_grid_outputs()
-            transient_meta = {
-                "mode": "transient",
-                "dt": dt_val,
-                "nsteps": nsteps,
-                "scheme": scheme_enum.name.lower(),
-                "total_time_sec": float(nsteps * dt_val),
-            }
-            if self._core.has_integrate_grid_ex:
-                c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
-                self._check(
-                    self._lib.openlbm_integrate_grid_ex(
-                        h,
-                        fvp,
-                        fdp,
-                        ftp,
-                        fpp,
-                        int(bool(forcing_ps_is_pa)),
-                        dt_val,
-                        nsteps,
-                        int(scheme_enum),
-                        *out_ptrs,
-                        ctypes.byref(c_info_ex),
-                    )
-                )
-                return {
-                    **outputs,
-                    "info": replace(SolveInfo.from_c_ex(c_info_ex), **transient_meta),
-                }
-            c_info = OpenLBMSolveInfo()
-            self._check(
-                self._lib.openlbm_integrate_grid(
+            info = self._dispatch_integrate(
+                ex_symbol="openlbm_integrate_grid_ex",
+                has_ex=self._core.has_integrate_grid_ex,
+                legacy_symbol="openlbm_integrate_grid",
+                call_args=(
                     h,
                     fvp,
                     fdp,
@@ -2296,10 +2270,12 @@ class DryLBM:
                     nsteps,
                     int(scheme_enum),
                     *out_ptrs,
-                    ctypes.byref(c_info),
-                )
+                ),
+                dt_val=dt_val,
+                nsteps=nsteps,
+                scheme_enum=scheme_enum,
             )
-            return {**outputs, "info": replace(SolveInfo.from_c(c_info), **transient_meta)}
+            return {**outputs, "info": info}
 
         x0_spec = self._initial_state_to_spec(initial_state, ps_is_pa=initial_ps_is_pa)
         has_forcing = any(f is not None for f in (forcing_vor, forcing_div, forcing_T, forcing_ps))
