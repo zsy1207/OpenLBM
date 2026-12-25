@@ -70,6 +70,9 @@ with DryLBM(truncation=21, nlev=20) as model:
 # Show model grid, spectral modes, DOF count, and native memory footprint
 openlbm info -T 42 -L 20
 
+# Generate a synthetic tropical Gill heating file (forcing.nc) and verify steady/transient solves
+python examples/matsuno_gill_quickstart.py --write-forcing forcing.nc
+
 # Solve steady linear response from NetCDF4 or GRIB2 forcing (and optional --basic-state)
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --restart 60
 
@@ -150,6 +153,8 @@ with DryLBM.from_grib("/tmp/basic_state.grib2") as m_grib:
 - [Independent nonlinear finite-difference validation](validation/nonlinear_fd/README.md) — Standalone nonlinear reference and exact-commit tangent-linear verification results.
 - [Independent Gaussian harmonic diagnostics for dry-model comparison](validation/legacy_alignment/README.md) — NumPy-only diagnostic suite for strictly dry daily anomaly archives on native Gaussian grids.
 - [Historical LBM comparison: dry-only protocol](examples/legacy_comparison/README.md) — Dry heating-only comparison templates, provenance rules, and reference acceptance status.
+- [Matsuno-Gill quickstart example](examples/matsuno_gill_quickstart.py) — Self-contained steady-state and transient experiment using core dependencies only (`numpy`, `openlbm`), with `--write-forcing`, `--write-basic-state`, and `--write-response` outputs for the CLI walkthrough.
+- [Reanalysis basic-state preparation example](examples/prepare_reanalysis_basic_state.py) — Converts pressure-level ERA5/NCEP NetCDF inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` anchors) onto native OpenLBM sigma and Gaussian grids using only `numpy`, `xarray`, and `openlbm` (supports `--demo`).
 - [T42L20 reanalysis transient example](examples/reanalysis_transient.py) — Runnable transient integration script for user-supplied native-sigma reanalysis data.
 - [Fu et al. (2024) heating reconstruction example](examples/reconstruct_fu_forcing.py) — Constrained heating candidate digitization script from user-supplied Fig. S8 EPS.
 
@@ -183,4 +188,4 @@ For earlier recorded tables and projected dense-baseline comparisons, see [Histo
 
 ## License
 
-This distribution is available under the [MIT License](LICENSE). The separate legacy Fortran implementation and its datasets are not included; this license does not grant rights to those materials.
+This distribution is available under the [MIT License](LICENSE).
