@@ -90,9 +90,10 @@ inline double norm2_sq_tile(const double* OPENLBM_RESTRICT a, std::size_t n) noe
 // of threads.
 class BasisOrthogonalizer {
 public:
-    explicit BasisOrthogonalizer(std::size_t n)
+    explicit BasisOrthogonalizer(std::size_t n, int num_threads = 0)
         : n_(n), nblk_(static_cast<std::ptrdiff_t>((n + kBasisTileSize - 1) / kBasisTileSize)),
-          tile_sq0_(static_cast<std::size_t>(nblk_)), tile_sq_(static_cast<std::size_t>(nblk_)) {}
+          num_threads_(num_threads), tile_sq0_(static_cast<std::size_t>(nblk_)),
+          tile_sq_(static_cast<std::size_t>(nblk_)) {}
 
     // Orthogonalize w against V[0..j]; h receives j + 1 coefficients. Returns ||w|| after
     // orthogonalization. The caller stores a next direction only if it will be used.
@@ -124,8 +125,8 @@ public:
 
     void store_next(const double* w, double norm, double* vnext) const noexcept {
         const double inv = (norm > 1e-300) ? 1.0 / norm : 0.0;
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
             const std::size_t b = static_cast<std::size_t>(blk) * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, n_ - b);
@@ -142,8 +143,8 @@ private:
         double* partial = partial_.data();
         double* row = gram_[static_cast<std::size_t>(j)].data();
         double* c = coef_.data();
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel num_threads(nthreads) if (n_ >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1 && n_ >= 4096)
         {
 #pragma omp for schedule(static)
             for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
@@ -179,8 +180,8 @@ private:
     // w -= V * coef_, h += coef_
     void update(const SlabBasis& V, int j, double* w, double* h, double& norm) {
         const double* c = coef_.data();
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n_ >= 4096)
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
@@ -202,6 +203,7 @@ private:
 
     std::size_t n_;
     std::ptrdiff_t nblk_;
+    int num_threads_ = 0;
     std::vector<double> tile_sq0_, tile_sq_;
     std::vector<double> partial_, coef_;
     std::vector<std::vector<double>> gram_; // row p: V[p]^T V[q] for q < p
@@ -217,10 +219,11 @@ private:
 struct EquationScale {
     std::vector<double> w;
     std::vector<double> inv_w;
+    int num_threads = 0;
 
     explicit EquationScale(const Grid& g, const LinearOperator& op)
         : w(static_cast<std::size_t>(g.state_size), 1.0),
-          inv_w(static_cast<std::size_t>(g.state_size), 1.0) {
+          inv_w(static_cast<std::size_t>(g.state_size), 1.0), num_threads(op.num_threads()) {
         const int K = g.nlev;
         const int T = g.T;
         const int nm = g.nmodes;
@@ -279,12 +282,12 @@ struct EquationScale {
 
     void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
                std::size_t N) const noexcept {
-        detail::dispatch_scale_vec(in, w.data(), out, N);
+        detail::dispatch_scale_vec(in, w.data(), out, N, num_threads);
     }
 
     void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
                  std::size_t N) const noexcept {
-        detail::dispatch_scale_vec(in, inv_w.data(), out, N);
+        detail::dispatch_scale_vec(in, inv_w.data(), out, N, num_threads);
     }
 };
 
@@ -469,7 +472,7 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     AlignedPtr w_buf = alloc_aligned_doubles(N);
     double* w = w_buf.get();
 
-    BasisOrthogonalizer orthogonalizer(N);
+    BasisOrthogonalizer orthogonalizer(N, op.num_threads());
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
 
@@ -526,8 +529,9 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
                     // Round before applying L so that column j of L Z matches the stored vector
                     float* zj = Z.ensure_col(j);
                     double* zd = z.data();
-                    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 16384)
+                    [[maybe_unused]] const int nthreads =
+                        detail::omp_capped_team_size(op.num_threads());
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 16384)
                     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
                         zj[i] = static_cast<float>(zd[i]);
                         zd[i] = zj[i];
@@ -616,8 +620,8 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
         // Accumulate dx = M^{-1} V[:, 0..j_arn-1] * y + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
         if (flexible) {
-            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (N >= 4096)
+            [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(op.num_threads());
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
             for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b0);

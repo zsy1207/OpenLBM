@@ -160,8 +160,8 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
     const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
     const std::size_t max_workers = std::max<std::size_t>(
         1, kMaxBuildScratchBytes / std::max<std::size_t>(1, dense_max * sizeof(double)));
-    const int nthreads = static_cast<int>(
-        std::min<std::size_t>(max_workers, usz(SpectralTransform::active_team_size(T_))));
+    const int nthreads = static_cast<int>(std::min<std::size_t>(
+        max_workers, usz(SpectralTransform::active_team_size(T_, cfg.num_threads))));
     SpectralTransform::TeamScratchLease lease(spec, nthreads);
     std::vector<BuildScratch> scratch(usz(nthreads));
     const std::size_t ld = usz(split_ld(T_));
@@ -217,7 +217,7 @@ void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec,
     in.dTdy_eff.assign(usz(K_) * usz(nlat), 0.0);
     in.omega_z_mean.assign(usz(nlat), 0.0);
 
-    const int nthreads = SpectralTransform::active_team_size(K_);
+    const int nthreads = SpectralTransform::active_team_size(K_, in.cfg.num_threads);
     SpectralTransform::TeamScratchLease lease(spec, nthreads);
     std::vector<double> coeff_all(usz(nthreads) * nm);
     std::vector<double> deta_all(usz(nthreads) * n2d);

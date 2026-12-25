@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 
@@ -19,7 +20,7 @@ namespace {
 template <typename Fn>
 inline void dispatch_levels_omp(const SpectralTransform& st, int nlev, Fn&& fn) {
     if (nlev <= 0) return;
-    const int nthreads = SpectralTransform::active_team_size(nlev);
+    const int nthreads = SpectralTransform::active_team_size(nlev, st.num_threads());
     SpectralTransform::TeamScratchLease lease(st, nthreads);
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
@@ -58,38 +59,39 @@ inline SpectralTransform::ThreadScratch* get_bound_scratch(const SpectralTransfo
 
 SpectralTransform::SpectralTransform(const SpectralTransform& other)
     : grid_(other.grid_), T_(other.T_), nlat_(other.nlat_), nh_(other.nh_), nlon_(other.nlon_),
-      stage_tw_re_(other.stage_tw_re_), stage_tw_im_(other.stage_tw_im_),
-      even_offset_(other.even_offset_), odd_offset_(other.odd_offset_),
-      even_count_(other.even_count_), odd_count_(other.odd_count_), P_even_(other.P_even_),
-      P_odd_(other.P_odd_), H_even_(other.H_even_), H_odd_(other.H_odd_),
+      num_threads_(other.num_threads_), stage_tw_re_(other.stage_tw_re_),
+      stage_tw_im_(other.stage_tw_im_), even_offset_(other.even_offset_),
+      odd_offset_(other.odd_offset_), even_count_(other.even_count_), odd_count_(other.odd_count_),
+      P_even_(other.P_even_), P_odd_(other.P_odd_), H_even_(other.H_even_), H_odd_(other.H_odd_),
       w_half_nh_(other.w_half_nh_), w_vec_nh_(other.w_vec_nh_), inv_a_cos_nh_(other.inv_a_cos_nh_),
       owned_scratch_(), free_scratch_(), scratch_mutex_() {}
 
 SpectralTransform::SpectralTransform(SpectralTransform&& other) noexcept
     : grid_(other.grid_), T_(other.T_), nlat_(other.nlat_), nh_(other.nh_), nlon_(other.nlon_),
-      stage_tw_re_(std::move(other.stage_tw_re_)), stage_tw_im_(std::move(other.stage_tw_im_)),
-      even_offset_(std::move(other.even_offset_)), odd_offset_(std::move(other.odd_offset_)),
-      even_count_(std::move(other.even_count_)), odd_count_(std::move(other.odd_count_)),
-      P_even_(std::move(other.P_even_)), P_odd_(std::move(other.P_odd_)),
-      H_even_(std::move(other.H_even_)), H_odd_(std::move(other.H_odd_)),
-      w_half_nh_(std::move(other.w_half_nh_)), w_vec_nh_(std::move(other.w_vec_nh_)),
-      inv_a_cos_nh_(std::move(other.inv_a_cos_nh_)), owned_scratch_(), free_scratch_(),
-      scratch_mutex_() {}
+      num_threads_(other.num_threads_), stage_tw_re_(std::move(other.stage_tw_re_)),
+      stage_tw_im_(std::move(other.stage_tw_im_)), even_offset_(std::move(other.even_offset_)),
+      odd_offset_(std::move(other.odd_offset_)), even_count_(std::move(other.even_count_)),
+      odd_count_(std::move(other.odd_count_)), P_even_(std::move(other.P_even_)),
+      P_odd_(std::move(other.P_odd_)), H_even_(std::move(other.H_even_)),
+      H_odd_(std::move(other.H_odd_)), w_half_nh_(std::move(other.w_half_nh_)),
+      w_vec_nh_(std::move(other.w_vec_nh_)), inv_a_cos_nh_(std::move(other.inv_a_cos_nh_)),
+      owned_scratch_(), free_scratch_(), scratch_mutex_() {}
 
 SpectralTransform::~SpectralTransform() = default;
 
-int SpectralTransform::active_team_size(int work_items) noexcept {
+int SpectralTransform::active_team_size(int work_items, int requested_threads) noexcept {
 #ifdef _OPENMP
     if (omp_in_parallel()) {
         return 1;
     }
-    int max_t = detail::omp_capped_team_size();
+    int max_t = detail::omp_capped_team_size(requested_threads);
     if (work_items > 0 && work_items < max_t) {
         return work_items;
     }
     return max_t;
 #else
     (void)work_items;
+    (void)requested_threads;
     return 1;
 #endif
 }
@@ -287,8 +289,9 @@ SpectralTransform::ScopedWorkerScratch::~ScopedWorkerScratch() noexcept {
     tl_bound_scratch = prev_scratch_;
 }
 
-SpectralTransform::SpectralTransform(const Grid& grid)
-    : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon) {
+SpectralTransform::SpectralTransform(const Grid& grid, int num_threads)
+    : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon),
+      num_threads_(num_threads > 0 ? detail::omp_capped_team_size(num_threads) : 0) {
     if (nlon_ < 4 || !std::has_single_bit(static_cast<unsigned int>(nlon_))) {
         throw std::invalid_argument("nlon must be a power of 2 >= 4");
     }
@@ -527,6 +530,20 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
     kernels::baseline::g2s_batch_impl(ctx, grid_in, spec_out, nlev, grid_stride, sv);
 }
 
+void SpectralTransform::g2s_batch_multi_impl(const double* const* grid_in, double* const* spec_out,
+                                             int nfields, int nlev, std::size_t grid_stride,
+                                             ThreadScratch& sc) const noexcept {
+    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto sv = detail::make_scratch_view(sc);
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::g2s_batch_multi_impl(ctx, grid_in, spec_out, nfields, nlev, grid_stride, sv);
+        return;
+    }
+#endif
+    kernels::baseline::g2s_batch_multi_impl(ctx, grid_in, spec_out, nfields, nlev, grid_stride, sv);
+}
+
 void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, int nlev,
                                        std::size_t grid_stride, ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
@@ -538,6 +555,20 @@ void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, 
     }
 #endif
     kernels::baseline::s2g_batch_impl(ctx, spec_in, grid_out, nlev, grid_stride, sv);
+}
+
+void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, double* const* grid_out,
+                                             int nfields, int nlev, std::size_t grid_stride,
+                                             ThreadScratch& sc) const noexcept {
+    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto sv = detail::make_scratch_view(sc);
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (detail::use_avx2_fma()) {
+        kernels::avx2::s2g_batch_multi_impl(ctx, spec_in, grid_out, nfields, nlev, grid_stride, sv);
+        return;
+    }
+#endif
+    kernels::baseline::s2g_batch_multi_impl(ctx, spec_in, grid_out, nfields, nlev, grid_stride, sv);
 }
 
 void SpectralTransform::grad_2d_impl(const double* OPENLBM_RESTRICT f_spec,
@@ -670,6 +701,24 @@ void SpectralTransform::g2s_batch(const double* grid_in, double* spec_out, int n
     g2s_batch_impl(grid_in, spec_out, nlev, grid_stride, lease.for_current_thread());
 }
 
+void SpectralTransform::g2s_batch_multi(const double* const* grid_in, double* const* spec_out,
+                                        int nfields, int nlev, std::size_t grid_stride) const {
+    if (nfields <= 0 || nlev <= 0 || !grid_in || !spec_out) return;
+    const std::size_t total =
+        checked_mul_size(static_cast<std::size_t>(nfields), static_cast<std::size_t>(nlev),
+                         "g2s_batch_multi nfields * nlev");
+    if (total == 1) {
+        g2s_2d(grid_in[0], spec_out[0]);
+        return;
+    }
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
+        g2s_batch_multi_impl(grid_in, spec_out, nfields, nlev, grid_stride, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1);
+    g2s_batch_multi_impl(grid_in, spec_out, nfields, nlev, grid_stride, lease.for_current_thread());
+}
+
 void SpectralTransform::s2g_batch(const double* spec_in, double* grid_out, int nlev,
                                   std::size_t grid_stride) const {
     if (nlev <= 0) return;
@@ -683,6 +732,24 @@ void SpectralTransform::s2g_batch(const double* spec_in, double* grid_out, int n
     }
     TeamScratchLease lease(*this, 1);
     s2g_batch_impl(spec_in, grid_out, nlev, grid_stride, lease.for_current_thread());
+}
+
+void SpectralTransform::s2g_batch_multi(const double* const* spec_in, double* const* grid_out,
+                                        int nfields, int nlev, std::size_t grid_stride) const {
+    if (nfields <= 0 || nlev <= 0 || !spec_in || !grid_out) return;
+    const std::size_t total =
+        checked_mul_size(static_cast<std::size_t>(nfields), static_cast<std::size_t>(nlev),
+                         "s2g_batch_multi nfields * nlev");
+    if (total == 1) {
+        s2g_2d(spec_in[0], grid_out[0]);
+        return;
+    }
+    if (ThreadScratch* bound = get_bound_scratch(this)) {
+        s2g_batch_multi_impl(spec_in, grid_out, nfields, nlev, grid_stride, *bound);
+        return;
+    }
+    TeamScratchLease lease(*this, 1);
+    s2g_batch_multi_impl(spec_in, grid_out, nfields, nlev, grid_stride, lease.for_current_thread());
 }
 
 void SpectralTransform::g2s_3d(const double* grid_in, double* spec_out) const {

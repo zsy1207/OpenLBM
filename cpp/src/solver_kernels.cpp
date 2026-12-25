@@ -54,10 +54,10 @@ void axpy_impl(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_R
 }
 
 void scale_vec_impl(const double* OPENLBM_RESTRICT in, const double* OPENLBM_RESTRICT weights,
-                    double* OPENLBM_RESTRICT out, std::size_t n_sz) noexcept {
+                    double* OPENLBM_RESTRICT out, std::size_t n_sz, int num_threads) noexcept {
     const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(n_sz);
-    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size();
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (n >= 16384)
+    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n >= 16384)
     for (std::ptrdiff_t i = 0; i < n; ++i) {
         out[i] = in[i] * weights[i];
     }
@@ -195,11 +195,12 @@ detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernel
     res.pinned_abs_res = args.use_unscaled ? args.b_norm : args.b_sc_norm;
     res.pinned_rel_res = 1.0;
 
+    const int num_threads = args.op.num_threads();
     auto apply_scaled_precond = [&](const double* in, double* precond_out, double* out) {
-        scale_vec_impl(in, args.eq_inv_w, u_tmp, N);
+        scale_vec_impl(in, args.eq_inv_w, u_tmp, N, num_threads);
         args.op.apply_preconditioner(u_tmp, precond_out);
         args.op.apply_steady(precond_out, u_tmp);
-        scale_vec_impl(u_tmp, args.eq_w, out, N);
+        scale_vec_impl(u_tmp, args.eq_w, out, N, num_threads);
         ++res.matvecs;
     };
 

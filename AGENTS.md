@@ -50,8 +50,16 @@ python -m pip install -e '.[dev,xarray,grib]'
 openlbm --help
 openlbm info -T 7 -L 5
 
-# 3. Run the full test suite
+# 3. Run the full test suite (includes the four validation self-tests under
+#    validation/nonlinear_fd/ and examples/legacy_comparison/test_legacy_method.py)
 python -m pytest tests/
+```
+
+For fast local iteration on the standalone validation self-tests and legacy comparison regressions:
+
+```bash
+python -m pytest -v tests/test_validation_selftests.py
+python -m pytest -v tests/test_dry_reference_gate.py
 ```
 
 Standalone CMake (`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --parallel`) or `make` (Linux) builds remain optional for C++-only iteration.

@@ -89,9 +89,17 @@ void g2s_batch_impl(const detail::SpectralKernelContext& ctx, const double* grid
                     double* spec_out, int nlev, std::size_t grid_stride,
                     const detail::SpectralScratchView& sc) noexcept;
 
+void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* grid_in,
+                          double* const* spec_out, int nfields, int nlev, std::size_t grid_stride,
+                          const detail::SpectralScratchView& sc) noexcept;
+
 void s2g_batch_impl(const detail::SpectralKernelContext& ctx, const double* spec_in,
                     double* grid_out, int nlev, std::size_t grid_stride,
                     const detail::SpectralScratchView& sc) noexcept;
+
+void s2g_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* spec_in,
+                          double* const* grid_out, int nfields, int nlev, std::size_t grid_stride,
+                          const detail::SpectralScratchView& sc) noexcept;
 
 void grad_2d_impl(const detail::SpectralKernelContext& ctx, const double* f_spec, double* df_dx,
                   double* df_dy, const detail::SpectralScratchView& sc) noexcept;
@@ -132,9 +140,17 @@ void g2s_batch_impl(const detail::SpectralKernelContext& ctx, const double* grid
                     double* spec_out, int nlev, std::size_t grid_stride,
                     const detail::SpectralScratchView& sc) noexcept;
 
+void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* grid_in,
+                          double* const* spec_out, int nfields, int nlev, std::size_t grid_stride,
+                          const detail::SpectralScratchView& sc) noexcept;
+
 void s2g_batch_impl(const detail::SpectralKernelContext& ctx, const double* spec_in,
                     double* grid_out, int nlev, std::size_t grid_stride,
                     const detail::SpectralScratchView& sc) noexcept;
+
+void s2g_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* spec_in,
+                          double* const* grid_out, int nfields, int nlev, std::size_t grid_stride,
+                          const detail::SpectralScratchView& sc) noexcept;
 
 void grad_2d_impl(const detail::SpectralKernelContext& ctx, const double* f_spec, double* df_dx,
                   double* df_dy, const detail::SpectralScratchView& sc) noexcept;

@@ -91,7 +91,7 @@ void apply_linear_gw_impl(const detail::ApplyLinearGwKernelContext& ctx, const d
     const int* OPENLBM_RESTRICT m_real_offset = grid.m_real_offset.data();
     const double d_pi = -ctx.pi_damping;
 
-#pragma omp parallel num_threads(ctx.nthreads)
+#pragma omp parallel num_threads(ctx.nthreads) if (ctx.nthreads > 1)
     {
         const std::size_t tid = static_cast<std::size_t>(omp_tid());
         double* OPENLBM_RESTRICT D_buf = ctx.buf_d + tid * k_tile;

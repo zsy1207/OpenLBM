@@ -52,7 +52,8 @@ namespace openlbm::kernels::baseline {
 double dot_impl(const double* a, const double* b, std::size_t n) noexcept;
 double norm2_impl(const double* a, std::size_t n) noexcept;
 void axpy_impl(double alpha, const double* x, double* y, std::size_t n) noexcept;
-void scale_vec_impl(const double* in, const double* weights, double* out, std::size_t n) noexcept;
+void scale_vec_impl(const double* in, const double* weights, double* out, std::size_t n,
+                    int num_threads = 0) noexcept;
 double norm2_sq_tile_impl(const double* a, std::size_t n) noexcept;
 void dot_basis_tile_impl(const detail::SlabBasis& V, int count, const double* w, const double* v,
                          std::size_t b, std::size_t len, double* out, double* out_v) noexcept;
@@ -70,7 +71,8 @@ namespace openlbm::kernels::avx2 {
 double dot_impl(const double* a, const double* b, std::size_t n) noexcept;
 double norm2_impl(const double* a, std::size_t n) noexcept;
 void axpy_impl(double alpha, const double* x, double* y, std::size_t n) noexcept;
-void scale_vec_impl(const double* in, const double* weights, double* out, std::size_t n) noexcept;
+void scale_vec_impl(const double* in, const double* weights, double* out, std::size_t n,
+                    int num_threads = 0) noexcept;
 double norm2_sq_tile_impl(const double* a, std::size_t n) noexcept;
 void dot_basis_tile_impl(const detail::SlabBasis& V, int count, const double* w, const double* v,
                          std::size_t b, std::size_t len, double* out, double* out_v) noexcept;
@@ -109,15 +111,15 @@ inline void dispatch_axpy(double alpha, const double* x, double* y, std::size_t 
     kernels::baseline::axpy_impl(alpha, x, y, n);
 }
 
-inline void dispatch_scale_vec(const double* in, const double* weights, double* out,
-                               std::size_t n) noexcept {
+inline void dispatch_scale_vec(const double* in, const double* weights, double* out, std::size_t n,
+                               int num_threads = 0) noexcept {
 #if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
     if (use_avx2_fma()) {
-        kernels::avx2::scale_vec_impl(in, weights, out, n);
+        kernels::avx2::scale_vec_impl(in, weights, out, n, num_threads);
         return;
     }
 #endif
-    kernels::baseline::scale_vec_impl(in, weights, out, n);
+    kernels::baseline::scale_vec_impl(in, weights, out, n, num_threads);
 }
 
 inline double dispatch_norm2_sq_tile(const double* a, std::size_t n) noexcept {

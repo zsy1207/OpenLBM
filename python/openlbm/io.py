@@ -1332,6 +1332,23 @@ _ALL_COORD_NAMES = {alias for aliases in _COORD_ALIASES.values() for alias in al
     *_DEFAULT_TIME_DIMS,
 }
 
+DAMPING_PROFILE_NAMES: tuple[str, ...] = ("rayleigh_vor", "rayleigh_div", "newtonian_T")
+_DAMPING_PROFILE_NAME_SET: frozenset[str] = frozenset(DAMPING_PROFILE_NAMES)
+_DAMPING_PROFILE_META: dict[str, dict[str, str]] = {
+    "rayleigh_vor": {
+        "long_name": "Rayleigh friction damping rate for vorticity",
+        "units": "s-1",
+    },
+    "rayleigh_div": {
+        "long_name": "Rayleigh friction damping rate for divergence",
+        "units": "s-1",
+    },
+    "newtonian_T": {
+        "long_name": "Newtonian cooling damping rate for temperature",
+        "units": "s-1",
+    },
+}
+
 
 def _is_time_coord_attrs(attrs: Mapping[str, Any] | None) -> bool:
     """Return True if CF attributes identify a time coordinate variable."""
@@ -1886,6 +1903,90 @@ def _squeeze_singleton_time(
 # ---------------------------------------------------------------------------
 
 
+def _validate_damping_profile_metadata(
+    data: Mapping[str, Any], profile_names: Collection[str]
+) -> None:
+    """Validate rate units and vertical axis identity for persisted 1D damping profiles."""
+    if not profile_names:
+        return
+    profile_attrs = data.get("damping_profile_attrs") or {}
+    profile_dims = data.get("damping_profile_dims") or {}
+    profile_refs = data.get("damping_profile_coordinate_refs") or {}
+    coord_dims = data.get("coord_dims") or {}
+    chosen = data.get("chosen_coords") or {}
+    physical = data.get("physical_coords") or {}
+    expected_sigma_dim = coord_dims.get("sigma")
+
+    for pname in profile_names:
+        pattrs = profile_attrs.get(pname) or {}
+        if "units" in pattrs and pattrs["units"] is not None:
+            raw_units = _decode_str_attr(pattrs["units"])
+            if raw_units is None or not _is_si_unit(raw_units, "s-1"):
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' has unsupported units "
+                    f"{pattrs['units']!r}; expected 's-1'"
+                )
+
+        pdims = profile_dims.get(pname)
+        if pdims is not None:
+            if len(pdims) != 1:
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' must be 1D along the selected "
+                    f"sigma axis, got dimensions {pdims}"
+                )
+            actual_dim = pdims[0]
+            if expected_sigma_dim is None:
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' on dimension '{actual_dim}' "
+                    f"cannot be matched without a selected sigma coordinate axis"
+                )
+            if actual_dim != expected_sigma_dim:
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' dimension mismatch: expected "
+                    f"selected sigma dimension '{expected_sigma_dim}', got '{actual_dim}'"
+                )
+
+        refs = _decode_str_attr(profile_refs.get(pname) or pattrs.get("coordinates"))
+        for ref in refs.split() if refs else ():
+            if physical.get(ref) == "sigma" and ref != chosen.get("sigma"):
+                raise ValueError(
+                    f"Persisted damping profile '{pname}' explicitly refers to alternate "
+                    f"sigma coordinate '{ref}'"
+                )
+
+
+def _validate_damping_profiles(
+    damping_profiles: Mapping[str, np.ndarray] | None,
+    nlev: int | None,
+    sigma: np.ndarray | None,
+) -> dict[str, np.ndarray]:
+    """Validate optional 1D per-level damping profile arrays for NetCDF4/xarray export."""
+    if not damping_profiles:
+        return {}
+    validated: dict[str, np.ndarray] = {}
+    for name, raw in damping_profiles.items():
+        if name not in _DAMPING_PROFILE_NAME_SET:
+            raise ValueError(
+                f"Unknown damping profile {name!r}; expected one of: "
+                f"{', '.join(DAMPING_PROFILE_NAMES)}"
+            )
+        if raw is None:
+            continue
+        if sigma is None or nlev is None:
+            raise ValueError(
+                f"1D damping profile '{name}' requires a sigma coordinate of matching length"
+            )
+        arr = _unmask_float64(raw)
+        if arr.ndim != 1 or arr.shape != (nlev,):
+            raise ValueError(
+                f"Damping profile '{name}' must be 1D with length {nlev}, got shape {arr.shape}"
+            )
+        if not np.all(np.isfinite(arr) & (arr >= 0.0)):
+            raise ValueError(f"Damping profile '{name}' must contain only finite values >= 0")
+        validated[name] = np.ascontiguousarray(arr)
+    return validated
+
+
 def write_netcdf(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
@@ -1896,6 +1997,7 @@ def write_netcdf(
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    damping_profiles: Mapping[str, np.ndarray] | None = None,
 ) -> Path:
     """Write dry-LBM fields and coordinates to a NetCDF4 file.
 
@@ -1933,6 +2035,7 @@ def write_netcdf(
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
     sh_arr = _unmask_float64(sigma_half) if sigma_half is not None else None
+    dp_arrays = _validate_damping_profiles(damping_profiles, nlev, sig_arr)
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
         with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
@@ -1964,6 +2067,12 @@ def write_netcdf(
                 for attr_k, attr_v in vattrs.items():
                     setattr(var, attr_k, attr_v)
                 var[:] = a
+
+            for pname, parr in dp_arrays.items():
+                pvar = ds.createVariable(pname, "f8", ("sigma",), zlib=True, complevel=4)
+                for attr_k, attr_v in _DAMPING_PROFILE_META[pname].items():
+                    setattr(pvar, attr_k, attr_v)
+                pvar[:] = parr
 
     return out_path
 
@@ -2029,6 +2138,21 @@ def read_netcdf(
         if "sigma_half" in ds.variables:
             _check_var_budget("sigma_half", ds.variables["sigma_half"])
             sigma_half = _unmask_float64(ds.variables["sigma_half"][:])
+        damping_profiles: dict[str, np.ndarray] = {}
+        damping_profile_attrs: dict[str, dict[str, Any]] = {}
+        damping_profile_dims: dict[str, tuple[str, ...]] = {}
+        damping_profile_coordinate_refs: dict[str, str] = {}
+        for pname in DAMPING_PROFILE_NAMES:
+            if pname in ds.variables:
+                pvar = ds.variables[pname]
+                _check_var_budget(pname, pvar)
+                damping_profiles[pname] = _unmask_float64(pvar[:])
+                pattrs = {attr_name: pvar.getncattr(attr_name) for attr_name in pvar.ncattrs()}
+                damping_profile_attrs[pname] = pattrs
+                damping_profile_dims[pname] = tuple(pvar.dimensions)
+                prefs = _decode_str_attr(pattrs.get("coordinates"))
+                if prefs is not None:
+                    damping_profile_coordinate_refs[pname] = prefs
 
         sigma_coord_vtype: str | None = None
         for cname in _COORD_ALIASES["sigma"]:
@@ -2042,7 +2166,7 @@ def read_netcdf(
         var_vertical_coord_types: dict[str, str] = {}
         three_d_var_names: list[str] = []
         for name, var in ds.variables.items():
-            if name in _ALL_COORD_NAMES:
+            if name in _ALL_COORD_NAMES or name in _DAMPING_PROFILE_NAME_SET:
                 continue
             v_attrs = {attr_name: var.getncattr(attr_name) for attr_name in var.ncattrs()}
             if len(var.dimensions) == 1 and (
@@ -2117,6 +2241,10 @@ def read_netcdf(
         "fields": fields,
         "sigma": sigma,
         "sigma_half": sigma_half,
+        "damping_profiles": damping_profiles,
+        "damping_profile_attrs": damping_profile_attrs,
+        "damping_profile_dims": damping_profile_dims,
+        "damping_profile_coordinate_refs": damping_profile_coordinate_refs,
         "lat": lat,
         "lon": lon,
         "attrs": attrs,
@@ -2138,6 +2266,7 @@ def to_xarray(
     lon: np.ndarray | None = None,
     attrs: Mapping[str, Any] | None = None,
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    damping_profiles: Mapping[str, np.ndarray] | None = None,
 ):
     """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``.
 
@@ -2167,6 +2296,7 @@ def to_xarray(
     nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon, sigma_half=sigma_half)
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
     sh_arr = _unmask_float64(sigma_half) if sigma_half is not None else None
+    dp_arrays = _validate_damping_profiles(damping_profiles, nlev, sig_arr)
 
     coords: dict[str, Any] = {}
     for cname, cvals in (
@@ -2187,6 +2317,8 @@ def to_xarray(
         a = _unmask_float64(arr)
         dims, vattrs = _resolve_field_var_attrs(name, a.ndim, var_attrs)
         data_vars[name] = (dims, a, vattrs)
+    for pname, parr in dp_arrays.items():
+        data_vars[pname] = (("sigma",), parr, dict(_DAMPING_PROFILE_META[pname]))
 
     ds_attrs = {"Conventions": "CF-1.8", "source": "OpenLBM"}
     if attrs:
@@ -2226,8 +2358,17 @@ def from_xarray(
     elif "sigma_half" in ds.data_vars:
         sigma_half_da = ds.data_vars["sigma_half"]
 
+    damping_profile_das: dict[str, Any] = {}
+    for pname in DAMPING_PROFILE_NAMES:
+        if pname in ds.data_vars:
+            damping_profile_das[pname] = ds.data_vars[pname]
+        elif pname in ds.coords:
+            damping_profile_das[pname] = ds.coords[pname]
+
     data_var_items = [
-        (str(name), da) for name, da in ds.data_vars.items() if str(name) != "sigma_half"
+        (str(name), da)
+        for name, da in ds.data_vars.items()
+        if str(name) != "sigma_half" and str(name) not in _DAMPING_PROFILE_NAME_SET
     ]
 
     # Validate individual and cumulative uncompressed float64 byte sizes from
@@ -2255,6 +2396,8 @@ def from_xarray(
             _check_da_budget(cname, cda)
     if sigma_half_da is not None:
         _check_da_budget("sigma_half", sigma_half_da)
+    for pname, pda in damping_profile_das.items():
+        _check_da_budget(pname, pda)
     for name, da in data_var_items:
         _check_da_budget(name, da)
 
@@ -2265,7 +2408,11 @@ def from_xarray(
     if "sigma" in coord_specs:
         _sig_name, sig_da = coord_specs["sigma"]
         sig_dims = tuple(getattr(sig_da, "dims", ()))
-        charged = {name for name, _ in coord_specs.values()} | {name for name, _ in data_var_items}
+        charged = (
+            {name for name, _ in coord_specs.values()}
+            | {name for name, _ in data_var_items}
+            | set(damping_profile_das)
+        )
         if sigma_half_da is not None:
             charged.add("sigma_half")
         for _, da in data_var_items:
@@ -2298,6 +2445,11 @@ def from_xarray(
         raise ValueError(
             "Coordinate 'sigma_half' has undecoded CF packing/missing-value attributes"
         )
+    for pname, pda in damping_profile_das.items():
+        if _has_undecoded_cf_attrs(getattr(pda, "attrs", {})):
+            raise ValueError(
+                f"Damping profile '{pname}' has undecoded CF packing/missing-value attributes"
+            )
 
     sigma = (
         _validate_1d_coord(_unmask_float64(coord_specs["sigma"][1].values), coord_specs["sigma"][0])
@@ -2307,6 +2459,22 @@ def from_xarray(
     sigma_half: np.ndarray | None = (
         _unmask_float64(sigma_half_da.values) if sigma_half_da is not None else None
     )
+    damping_profiles: dict[str, np.ndarray] = {
+        pname: _unmask_float64(pda.values) for pname, pda in damping_profile_das.items()
+    }
+    damping_profile_attrs: dict[str, dict[str, Any]] = {
+        pname: dict(getattr(pda, "attrs", {})) for pname, pda in damping_profile_das.items()
+    }
+    damping_profile_dims: dict[str, tuple[str, ...]] = {
+        pname: tuple(getattr(pda, "dims", ())) for pname, pda in damping_profile_das.items()
+    }
+    damping_profile_coordinate_refs: dict[str, str] = {}
+    for pname, pda in damping_profile_das.items():
+        prefs = _decode_str_attr(damping_profile_attrs[pname].get("coordinates")) or (
+            _decode_str_attr((getattr(pda, "encoding", {}) or {}).get("coordinates"))
+        )
+        if prefs is not None:
+            damping_profile_coordinate_refs[pname] = prefs
     lat = (
         _validate_1d_coord(_unmask_float64(coord_specs["lat"][1].values), coord_specs["lat"][0])
         if "lat" in coord_specs
@@ -2395,6 +2563,10 @@ def from_xarray(
         "fields": fields,
         "sigma": sigma,
         "sigma_half": sigma_half,
+        "damping_profiles": damping_profiles,
+        "damping_profile_attrs": damping_profile_attrs,
+        "damping_profile_dims": damping_profile_dims,
+        "damping_profile_coordinate_refs": damping_profile_coordinate_refs,
         "lat": lat,
         "lon": lon,
         "attrs": attrs,
@@ -2534,21 +2706,21 @@ def _preserve_existing_regular_file_mode(
 
 
 @contextmanager
-def _atomic_temp_file_in_private_dir(
+def _private_staging_file(
     out_path: Path,
     *,
-    dir_prefix: str = _NC_TEMP_PREFIX,
-    filename: str = _NC_TEMP_FILENAME,
-) -> Iterator[Path]:
-    """Yield a file path inside a private 0o700 sibling temp dir and atomically replace ``out_path``.
+    dir_prefix: str,
+    dir_suffix: str = "",
+    filename: str,
+    preserve_mode: bool = True,
+) -> Iterator[tuple[int | None, str | None, Path]]:
+    """Create a private 0o700 sibling staging dir, yield staging metadata, and atomically replace.
 
-    Creates an exclusively owned ``0o700`` sibling temporary directory in
-    ``out_path.parent`` (using ``dir_fd`` when supported, with a portable
-    path-based fallback), yields a path inside it for disk-backed writers such
-    as ``netCDF4.Dataset``, and atomically moves the completed file onto
-    ``out_path`` with ``os.replace``. Cleans up temporary artifacts on both
-    success and failure.
-    """  # noqa: E501
+    Opens a parent directory descriptor (``dir_fd``) when supported so relative
+    directory creation, mode preservation, atomic replacement, and cleanup
+    avoid ``PATH_MAX`` failures on deep valid parent paths, with a portable
+    path-based fallback on platforms without ``dir_fd`` support.
+    """
     dir_fd: int | None = None
     if _supports_dir_fd_mkdir() and out_path.name:
         dir_open_flags = (
@@ -2569,7 +2741,7 @@ def _atomic_temp_file_in_private_dir(
     try:
         if dir_fd is not None:
             for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_name = f"{dir_prefix}{secrets.token_hex(8)}"
+                candidate_name = f"{dir_prefix}{secrets.token_hex(8)}{dir_suffix}"
                 try:
                     os.mkdir(candidate_name, 0o700, dir_fd=dir_fd)
                 except FileExistsError:
@@ -2589,7 +2761,7 @@ def _atomic_temp_file_in_private_dir(
                 )
         else:
             for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_dir = out_path.parent / f"{dir_prefix}{secrets.token_hex(8)}"
+                candidate_dir = out_path.parent / f"{dir_prefix}{secrets.token_hex(8)}{dir_suffix}"
                 try:
                     os.mkdir(candidate_dir, 0o700)
                 except FileExistsError:
@@ -2607,14 +2779,15 @@ def _atomic_temp_file_in_private_dir(
                     f"Could not create an exclusive temporary directory in {out_path.parent}"
                 )
 
-        yield tmp_file_path
+        yield dir_fd, rel_file, tmp_file_path
 
-        _preserve_existing_regular_file_mode(
-            out_path,
-            tmp_file_path,
-            dir_fd=dir_fd,
-            rel_file=rel_file,
-        )
+        if preserve_mode:
+            _preserve_existing_regular_file_mode(
+                out_path,
+                tmp_file_path,
+                dir_fd=dir_fd,
+                rel_file=rel_file,
+            )
 
         if dir_fd is not None:
             assert rel_file is not None  # noqa: S101
@@ -2656,6 +2829,31 @@ def _atomic_temp_file_in_private_dir(
 
 
 @contextmanager
+def _atomic_temp_file_in_private_dir(
+    out_path: Path,
+    *,
+    dir_prefix: str = _NC_TEMP_PREFIX,
+    filename: str = _NC_TEMP_FILENAME,
+) -> Iterator[Path]:
+    """Yield a file path inside a private 0o700 sibling temp dir and atomically replace ``out_path``.
+
+    Creates an exclusively owned ``0o700`` sibling temporary directory in
+    ``out_path.parent`` (using ``dir_fd`` when supported, with a portable
+    path-based fallback), yields a path inside it for disk-backed writers such
+    as ``netCDF4.Dataset``, and atomically moves the completed file onto
+    ``out_path`` with ``os.replace``. Cleans up temporary artifacts on both
+    success and failure.
+    """  # noqa: E501
+    with _private_staging_file(
+        out_path,
+        dir_prefix=dir_prefix,
+        filename=filename,
+        preserve_mode=True,
+    ) as (_dir_fd, _rel_file, tmp_file_path):
+        yield tmp_file_path
+
+
+@contextmanager
 def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
     """Yield an exclusively created temp file in a private 0o700 sibling dir and replace ``out_path``.
 
@@ -2664,26 +2862,15 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
     ``PATH_MAX`` failures on deep valid parent paths, with a portable
     path-based fallback on platforms without ``dir_fd`` support.
     """  # noqa: E501
-    dir_fd: int | None = None
-    if _supports_dir_fd_mkdir() and out_path.name:
-        dir_open_flags = (
-            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        try:
-            dir_fd = os.open(out_path.parent, dir_open_flags)
-        except (NotImplementedError, OSError):
-            dir_fd = None
-
-    tmp_dir_name: str | None = None
-    tmp_dir_path: Path | None = None
-    rel_file: str | None = None
-    tmp_file_path: Path | None = None
-    replaced = False
-    try:
-        fout: BinaryIO | None = None
+    with _private_staging_file(
+        out_path,
+        dir_prefix=_TEMP_PREFIX,
+        dir_suffix=_TEMP_SUFFIX,
+        filename=_GRIB_TEMP_FILENAME,
+        preserve_mode=False,
+    ) as (dir_fd, rel_file, tmp_file_path):
         if dir_fd is not None:
+            assert rel_file is not None  # noqa: S101
             open_flags = (
                 os.O_WRONLY
                 | os.O_CREAT
@@ -2691,55 +2878,14 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
                 | getattr(os, "O_BINARY", 0)
                 | getattr(os, "O_CLOEXEC", 0)
             )
-            for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_name = f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
-                try:
-                    os.mkdir(candidate_name, 0o700, dir_fd=dir_fd)
-                except FileExistsError:
-                    continue
-                tmp_dir_name = candidate_name
-                _ensure_private_staging_dir_mode(
-                    out_path.parent / candidate_name,
-                    dir_fd=dir_fd,
-                    dir_name=candidate_name,
-                )
-                candidate_rel_file = f"{candidate_name}/{_GRIB_TEMP_FILENAME}"
-                fd = os.open(candidate_rel_file, open_flags, 0o666, dir_fd=dir_fd)
-                rel_file = candidate_rel_file
-                tmp_file_path = out_path.parent / candidate_name / _GRIB_TEMP_FILENAME
-                try:
-                    fout = os.fdopen(fd, "wb")
-                except BaseException:
-                    os.close(fd)
-                    raise
-                break
-            if fout is None or tmp_dir_name is None or rel_file is None or tmp_file_path is None:
-                raise FileExistsError(
-                    f"Could not create an exclusive temporary directory in {out_path.parent}"
-                )
+            fd = os.open(rel_file, open_flags, 0o666, dir_fd=dir_fd)
+            try:
+                fout: BinaryIO = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
         else:
-            for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_dir = (
-                    out_path.parent / f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
-                )
-                try:
-                    os.mkdir(candidate_dir, 0o700)
-                except FileExistsError:
-                    continue
-                tmp_dir_path = candidate_dir
-                _ensure_private_staging_dir_mode(
-                    candidate_dir,
-                    dir_fd=None,
-                    dir_name=None,
-                )
-                candidate_file = candidate_dir / _GRIB_TEMP_FILENAME
-                fout = open(candidate_file, "xb")
-                tmp_file_path = candidate_file
-                break
-            if fout is None or tmp_dir_path is None or tmp_file_path is None:
-                raise FileExistsError(
-                    f"Could not create an exclusive temporary directory in {out_path.parent}"
-                )
+            fout = open(tmp_file_path, "xb")
 
         with fout:
             yield fout
@@ -2750,44 +2896,6 @@ def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
                 rel_file=rel_file,
                 tmp_fd=fout.fileno(),
             )
-
-        if dir_fd is not None:
-            assert rel_file is not None  # noqa: S101
-            os.replace(
-                rel_file,
-                out_path.name,
-                src_dir_fd=dir_fd,
-                dst_dir_fd=dir_fd,
-            )
-        else:
-            os.replace(tmp_file_path, out_path)
-        replaced = True
-    finally:
-        try:
-            if not replaced:
-                if dir_fd is not None and rel_file is not None:
-                    try:
-                        os.unlink(rel_file, dir_fd=dir_fd)
-                    except OSError:
-                        pass
-                elif tmp_file_path is not None:
-                    try:
-                        tmp_file_path.unlink()
-                    except OSError:
-                        pass
-            if dir_fd is not None and tmp_dir_name is not None:
-                try:
-                    os.rmdir(tmp_dir_name, dir_fd=dir_fd)
-                except OSError:
-                    pass
-            elif tmp_dir_path is not None:
-                try:
-                    tmp_dir_path.rmdir()
-                except OSError:
-                    pass
-        finally:
-            if dir_fd is not None:
-                os.close(dir_fd)
 
 
 def _validate_grib_write_coords(sigma: np.ndarray | None, lat: np.ndarray, lon: np.ndarray) -> None:
