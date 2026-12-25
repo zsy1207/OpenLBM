@@ -132,6 +132,13 @@ public:
     /** Active basic state pointer (for scaling in Krylov solvers). */
     const BasicState* basic_state() const noexcept { return bs_; }
 
+    /**
+     * Copy unpadded 3D basic-state fields [nlev, nlat, nlon] out of the internal
+     * padded cache. Any destination pointer may be null to skip that field.
+     * Returns false if no packed 3D basic state is currently cached.
+     */
+    OPENLBM_API bool unpack_basic_state_3d(double* u, double* v, double* T) const noexcept;
+
     /** Approximate heap memory footprint in bytes. */
     OPENLBM_API std::size_t memory_bytes() const noexcept;
 
@@ -229,7 +236,10 @@ private:
         std::size_t offset = 0;
 
         void allocate(std::size_t n_elems, std::size_t stagger_doubles) {
-            storage.assign(n_elems + stagger_doubles + 8, 0.0);
+            const std::size_t needed = n_elems + stagger_doubles + 8;
+            if (storage.size() != needed) {
+                storage.assign(needed, 0.0);
+            }
             const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(storage.data());
             const std::size_t misalign_bytes = addr & 63u;
             const std::size_t align_doubles =
@@ -391,12 +401,12 @@ private:
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
     void build_gw_matrices();
-    void build_coriolis_preconditioner();
+    void build_coriolis_preconditioner(bool* btd_mutated = nullptr);
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;
     std::shared_ptr<const ImexLuCache> ensure_imex_lu(double alpha) const;
-    void swap_state(LinearOperator& other);
+    void reset_unbound_state() noexcept;
 };
 
 } // namespace openlbm

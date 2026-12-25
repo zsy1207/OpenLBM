@@ -470,12 +470,30 @@ void fill_temperature_from_profile(const openlbm::Grid& g, openlbm::BasicState& 
 void commit_basic_state(OpenLBMHandle* h, std::unique_ptr<openlbm::BasicState> candidate_bs,
                         bool truncate_spectral = false) {
     compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, truncate_spectral);
-    auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
-    candidate_op->set_basic_state(*candidate_bs);
+    if (!h->op) {
+        auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
+        candidate_op->set_basic_state(*candidate_bs);
+        if (!candidate_bs->is_rest) {
+            candidate_bs->release_3d_buffers();
+        }
+        h->bs = std::move(candidate_bs);
+        h->op = std::move(candidate_op);
+        return;
+    }
 
-    // Strong exception safety: commit candidate state and operator atomically.
+    // Rebind existing LinearOperator in place to avoid holding two full operators.
+    try {
+        h->op->set_basic_state(*candidate_bs);
+    } catch (...) {
+        if (h->op->basic_state() == nullptr) {
+            h->bs.reset();
+        }
+        throw;
+    }
+    if (!candidate_bs->is_rest) {
+        candidate_bs->release_3d_buffers();
+    }
     h->bs = std::move(candidate_bs);
-    h->op = std::move(candidate_op);
 }
 
 template <typename SpectralFn>
@@ -819,9 +837,15 @@ int openlbm_set_precond_max_bytes(OpenLBMHandle* h, size_t max_bytes) {
             return 0;
         }
         if (h->op) {
-            h->op->set_precond_max_bytes(resolved);
+            try {
+                h->op->set_precond_max_bytes(resolved);
+            } catch (...) {
+                if (h->op->basic_state() == nullptr) {
+                    h->bs.reset();
+                }
+                throw;
+            }
         }
-        // Strong exception safety: commit cfg budget only after operator rebuild succeeds.
         h->cfg.precond_max_bytes = resolved;
         return 0;
     });
@@ -998,29 +1022,40 @@ int openlbm_get_basic_state_grid(const OpenLBMHandle* h, double* u, double* v, d
     const auto& bs = *h->bs;
     const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
     const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
+    const bool has_packed = !bs.is_rest && h->op != nullptr;
     if (u) {
-        if (bs.is_rest || bs.u.empty()) {
+        if (bs.is_rest) {
             std::fill(u, u + n3d, 0.0);
-        } else {
+        } else if (!bs.u.empty()) {
             std::copy(bs.u.begin(), bs.u.end(), u);
+        } else if (!has_packed || !h->op->unpack_basic_state_3d(u, nullptr, nullptr)) {
+            std::fill(u, u + n3d, 0.0);
         }
     }
     if (v) {
-        if (bs.is_rest || bs.v.empty()) {
+        if (bs.is_rest) {
             std::fill(v, v + n3d, 0.0);
-        } else {
+        } else if (!bs.v.empty()) {
             std::copy(bs.v.begin(), bs.v.end(), v);
+        } else if (!has_packed || !h->op->unpack_basic_state_3d(nullptr, v, nullptr)) {
+            std::fill(v, v + n3d, 0.0);
         }
     }
     if (T) {
-        if (bs.is_rest || bs.T.empty()) {
+        if (bs.is_rest) {
             for (int k = 0; k < g.nlev; ++k) {
                 std::fill(T + static_cast<std::size_t>(k) * n2d,
                           T + static_cast<std::size_t>(k + 1) * n2d,
                           bs.T0[static_cast<std::size_t>(k)]);
             }
-        } else {
+        } else if (!bs.T.empty()) {
             std::copy(bs.T.begin(), bs.T.end(), T);
+        } else if (!has_packed || !h->op->unpack_basic_state_3d(nullptr, nullptr, T)) {
+            for (int k = 0; k < g.nlev; ++k) {
+                std::fill(T + static_cast<std::size_t>(k) * n2d,
+                          T + static_cast<std::size_t>(k + 1) * n2d,
+                          bs.T0[static_cast<std::size_t>(k)]);
+            }
         }
     }
     if (ps) {
@@ -1046,9 +1081,15 @@ int openlbm_truncate_basic_state(OpenLBMHandle* h) {
         auto candidate_bs = std::make_unique<openlbm::BasicState>();
         candidate_bs->allocate_3d(g);
         candidate_bs->is_rest = false;
-        candidate_bs->u = h->bs->u;
-        candidate_bs->v = h->bs->v;
-        candidate_bs->T = h->bs->T;
+        if (!h->bs->u.empty() && !h->bs->v.empty() && !h->bs->T.empty()) {
+            candidate_bs->u = h->bs->u;
+            candidate_bs->v = h->bs->v;
+            candidate_bs->T = h->bs->T;
+        } else if (!h->op ||
+                   !h->op->unpack_basic_state_3d(candidate_bs->u.data(), candidate_bs->v.data(),
+                                                 candidate_bs->T.data())) {
+            throw std::runtime_error("truncate_basic_state: 3D basic state buffers unavailable");
+        }
         candidate_bs->ps = h->bs->ps;
 
         commit_basic_state(h, std::move(candidate_bs), /*truncate_spectral=*/true);

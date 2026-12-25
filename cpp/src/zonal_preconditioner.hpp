@@ -36,8 +36,17 @@ public:
         const std::vector<double>& cor_beta;       // [ncomplex]
     };
 
+    /** Strided 3D basic-state fields read during preconditioner construction. */
+    struct BasicStateView {
+        const double* u = nullptr;       // [K * level_stride]
+        const double* abs_vor = nullptr; // [K * level_stride]
+        const double* T = nullptr;       // [K * level_stride]
+        std::size_t level_stride = 0;
+        const std::vector<double>& T0; // [K]
+    };
+
     ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec, const Config& cfg,
-                        const BasicState& bs, const Couplings& op, int schur_cutoff);
+                        const BasicStateView& bs, const Couplings& op, int schur_cutoff);
 
     /** Heap memory of the tables for a given cutoff in 0..T. */
     static std::size_t table_bytes(const Grid& grid, int schur_cutoff) noexcept;

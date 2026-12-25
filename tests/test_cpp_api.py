@@ -1259,7 +1259,8 @@ void verify_growth_failure_recovery(
     CHECK(injected_failures == expected_allocs);
 }
 
-// Every allocation failure during set_basic_state() must surface as bad_alloc and keep the old state.
+// Every allocation failure during in-place 3D-to-3D set_basic_state() must surface as bad_alloc,
+// leave the operator cleanly unbound, and allow clean recovery on a subsequent set_basic_state().
 void verify_set_basic_state_failure_recovery(
     const openlbm::Grid& grid,
     openlbm::LinearOperator& op,
@@ -1287,9 +1288,20 @@ void verify_set_basic_state_failure_recovery(
         g_track_allocs.store(false, std::memory_order_relaxed);
         g_fail_on_alloc.store(0, std::memory_order_relaxed);
         if (caught_bad_alloc) {
+            CHECK(op.basic_state() == nullptr);
+            bool unbound_threw = false;
+            try {
+                op.apply_preconditioner(f, z);
+            } catch (const std::runtime_error&) {
+                unbound_threw = true;
+            }
+            CHECK(unbound_threw);
+            op.set_basic_state(bs_old);
             op.apply_preconditioner(f, z);
             CHECK(states_equal(z, z_ref));
         } else {
+            CHECK(op.basic_state() == &bs_new);
+            op.apply_preconditioner(f, z);
             completed = true;
         }
     }

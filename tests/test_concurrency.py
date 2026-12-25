@@ -794,6 +794,7 @@ with DryLBM(truncation=5, nlev=32, nlat=128, nlon=256, num_threads=1) as large_a
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
     env["MALLOC_ARENA_MAX"] = "1"
+    env["MALLOC_MMAP_THRESHOLD_"] = "131072"
     proc = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
@@ -828,12 +829,12 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
 
         reused.set_basic_state(u=u1)
         mem_non_rest = reused.memory_bytes
-        # #77-preserving layout:
-        # - Lean BasicState allocates 7 3D buffers (6*K + (K+1)) + 4 2D buffers = (7K+5) * ngrid2d * 8.
+        # Owned C API handle layout after releasing duplicate unpadded 3D BasicState buffers:
+        # - BasicState retains only 4 2D buffers (ps, pi, dpi_dx, dpi_dy) = 4 * ngrid2d * 8.
         # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
         #   + 9 pooled 3D scratch buffers (KE_p/vor_p and T_src/div_p aliased) = (16K+1) * level_stride * 8.
-        # Subtract lean BasicState allocations so they cannot mask workspace accounting.
-        bs_non_rest_bytes = (7 * reused.nlev + 5) * ngrid2d * 8
+        # Subtract retained BasicState 2D allocations so they cannot mask workspace accounting.
+        bs_non_rest_bytes = 4 * ngrid2d * 8
         min_ws_3d_bytes = (16 * reused.nlev + 1) * level_stride * 8
         assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
@@ -1730,7 +1731,8 @@ int main() {
     op.solve_imex_step(1e-4, x.data.data(), y_imex_1.data.data());
     const std::size_t mem_1 = op.memory_bytes();
 
-    // 1. Candidate-build std::bad_alloc during set_basic_state(bs2) leaves op intact on bs1.
+    // 1. In-place 3D-to-3D std::bad_alloc during set_basic_state(bs2) leaves op cleanly unbound
+    //    (basic exception safety: bs_ == nullptr, caches released, no leaks or UB).
     bool oom_threw = false;
     g_alloc_fail_countdown.store(3, std::memory_order_seq_cst);
     try {
@@ -1739,29 +1741,37 @@ int main() {
         oom_threw = true;
     }
     g_alloc_fail_countdown.store(-1, std::memory_order_seq_cst);
-    ok &= require(oom_threw, "set_basic_state threw bad_alloc on candidate allocation failure");
-    ok &= require(op.memory_bytes() == mem_1, "memory_bytes preserved after candidate OOM");
-    op.apply(x, y_tmp);
-    ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "apply preserved after candidate OOM");
+    ok &= require(oom_threw, "set_basic_state threw bad_alloc on in-place rebuild allocation failure");
+    ok &= require(op.basic_state() == nullptr, "op is cleanly unbound after in-place 3D OOM");
+    ok &= require(op.memory_bytes() < mem_1, "caches released after in-place 3D OOM");
+    bool unbound_threw = false;
+    try {
+        op.apply(x, y_tmp);
+    } catch (const std::runtime_error&) {
+        unbound_threw = true;
+    }
+    ok &= require(unbound_threw, "apply throws runtime_error when unbound after OOM");
 
-    // 2. Lock acquisition failure (std::system_error) on each of the 4 mutexes in swap_state()
-    //    must propagate failure and leave op completely intact on bs1 (no partial commit).
-    //    std::scoped_lock(m0, m1, m2, m3) calls m0.lock() then m1..m3.try_lock(); returning
-    //    EBUSY on try_lock for mutex k (k >= 1) forces std::lock to release m0..m_{k-1} and
-    //    call m_k.lock(), where EAGAIN triggers std::system_error.
+    // Recover onto bs1 before testing mutex lock failure.
+    op.set_basic_state(bs1);
+    op.apply(x, y_tmp);
+    ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "recovery to bs1 after OOM matches");
+
+    // 2. Lock acquisition failure (std::system_error) on mutexes during in-place set_basic_state()
+    //    must propagate std::system_error and leave op cleanly unbound for subsequent recovery.
     const std::uintptr_t op_begin = reinterpret_cast<std::uintptr_t>(&op);
     const std::uintptr_t op_end = op_begin + sizeof(LinearOperator);
-    for (int fail_lock_idx = 0; fail_lock_idx < 4; ++fail_lock_idx) {
+    for (int fail_lock_idx = 0; fail_lock_idx < 3; ++fail_lock_idx) {
+        op.set_basic_state(bs1);
+        op.apply(x, y_tmp);
+        op.apply_preconditioner(x, y_tmp);
+        op.solve_imex_step(1e-4, x.data.data(), y_tmp.data.data());
+
         bool sys_err_threw = false;
         g_target_begin.store(op_begin, std::memory_order_release);
         g_target_end.store(op_end, std::memory_order_release);
-        if (fail_lock_idx == 0) {
-            g_trylock_busy_countdown.store(-1, std::memory_order_seq_cst);
-            g_lock_fail_countdown.store(0, std::memory_order_seq_cst);
-        } else {
-            g_trylock_busy_countdown.store(fail_lock_idx - 1, std::memory_order_seq_cst);
-            g_lock_fail_countdown.store(1, std::memory_order_seq_cst);
-        }
+        g_trylock_busy_countdown.store(-1, std::memory_order_seq_cst);
+        g_lock_fail_countdown.store(fail_lock_idx, std::memory_order_seq_cst);
         try {
             op.set_basic_state(bs2);
         } catch (const std::system_error&) {
@@ -1772,15 +1782,8 @@ int main() {
         g_target_begin.store(0, std::memory_order_release);
         g_target_end.store(0, std::memory_order_release);
 
-        ok &= require(sys_err_threw, "swap_state propagated std::system_error on mutex lock failure");
-        ok &= require(op.memory_bytes() == mem_1, "memory_bytes exact after swap_state lock failure");
-
-        op.apply(x, y_tmp);
-        ok &= require(rel_l2(y_tmp.data, y_apply_1.data) < 1e-12, "apply intact on bs1 after lock failure");
-        op.apply_preconditioner(x, y_tmp);
-        ok &= require(rel_l2(y_tmp.data, y_precond_1.data) < 1e-12, "preconditioner intact on bs1 after lock failure");
-        op.solve_imex_step(1e-4, x.data.data(), y_tmp.data.data());
-        ok &= require(rel_l2(y_tmp.data, y_imex_1.data) < 1e-12, "IMEX cache/step intact on bs1 after lock failure");
+        ok &= require(sys_err_threw, "set_basic_state propagated std::system_error on mutex lock failure");
+        ok &= require(op.basic_state() == nullptr, "op cleanly unbound after mutex lock failure");
     }
 
     // 3. Subsequent clean set_basic_state(bs2) succeeds and matches a fresh operator on bs2.

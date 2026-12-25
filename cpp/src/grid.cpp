@@ -805,6 +805,20 @@ void BasicState::allocate_3d(const Grid& g) {
     omega_over_p.assign(n3d, 0.0);
 }
 
+void BasicState::release_3d_buffers() noexcept {
+    auto release = [](std::vector<double>& v) noexcept { std::vector<double>{}.swap(v); };
+    release(u);
+    release(v);
+    release(vor);
+    release(abs_vor);
+    release(div);
+    release(T);
+    release(T_anom);
+    release(v_dot_grad_pi);
+    release(sigdot_half_tb);
+    release(omega_over_p);
+}
+
 std::size_t BasicState::memory_bytes() const noexcept {
     auto vbytes = [](const auto& v) {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
