@@ -486,6 +486,10 @@ int main() {
         bs_mem_rest.ps0 = grid_mem.p_ref;
         LinearOperator op_mem_rest(grid_mem, spec_mem, cfg_mem);
         op_mem_rest.set_basic_state(bs_mem_rest);
+        // Resting BTD tables and precond workspace are built lazily on first apply_preconditioner;
+        // warm them so op_mem_zonal - op_mem_rest isolates zonal tables + 3D cache/scratch.
+        State f_mem(grid_mem), z_mem(grid_mem);
+        op_mem_rest.apply_preconditioner(f_mem, z_mem);
 
         BasicState bs_mem_zonal = make_basic_state(grid_mem, spec_mem, false);
         LinearOperator op_mem_zonal(grid_mem, spec_mem, cfg_mem);
@@ -2628,6 +2632,11 @@ int main() {
 
             LinearOperator op_rest(grid, spec, cfg);
             op_rest.set_basic_state(bs_rest);
+            // Resting BTD tables and precond workspace are built lazily on first apply_preconditioner;
+            // warm them so op_3d - op_rest cancels the shared BTD preconditioner and isolates
+            // PaddedBasicStateCache + ApplyScratch.
+            State x0(grid), z0(grid);
+            op_rest.apply_preconditioner(x0, z0);
             const std::size_t rest_bytes = op_rest.memory_bytes();
 
             LinearOperator op_3d(grid, spec, cfg);
