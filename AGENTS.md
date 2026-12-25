@@ -53,13 +53,23 @@ openlbm info -T 7 -L 5
 # 3. Run the full Python test suite with strict CI flags
 OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
-# 4. Build standalone C++ libraries/tests and run all CTest targets
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+# 4. Build standalone C++ libraries/tests with warnings as errors and run all CTest targets
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DOPENLBM_WERROR=ON
 cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
+ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-On Linux, `make test` runs both the standalone CMake build + CTest (`make ctest`) and the strict `pytest` suite (`OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/`). Use `make ctest` for C++-only iteration without Python extras, or `make test OPENLBM_REQUIRE_ECCODES=0` only when working locally without ecCodes.
+For fast local iteration on the standalone validation self-tests and legacy comparison regressions (see `validation/nonlinear_fd/README.md` and `examples/legacy_comparison/`):
+
+```bash
+python -m pytest -v tests/test_dry_reference_gate.py
+python validation/nonlinear_fd/selftest_reference.py
+python validation/nonlinear_fd/selftest_adapter.py
+python validation/nonlinear_fd/fd_runner.py --self-test
+python validation/nonlinear_fd/selftest_checkpoint.py
+```
+
+`OPENLBM_WERROR` defaults to `OFF` for ordinary library, downstream source, and `sdist` builds (`make` / `make all` retains that default). On Linux, `make test` runs both the standalone CMake build + CTest (`make ctest`, which configures `-DBUILD_TESTING=ON -DOPENLBM_WERROR=ON` and runs `ctest --no-tests=error`) and the strict `pytest` suite (`OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/`). Use `make ctest` for C++-only iteration without Python extras, or `make test OPENLBM_REQUIRE_ECCODES=0` only when working locally without ecCodes.
 
 To verify sdist and wheel packaging locally:
 
@@ -70,7 +80,7 @@ python -m pip wheel --no-deps --wheel-dir wheelhouse dist/openlbm-*.tar.gz
 
 ## Important notes for edits
 
-- **Rebuilding after C++ changes**: After modifying any file under `cpp/`, rebuild and verify both the editable Python install (`python -m pip install -e '.[dev,xarray,grib]' --no-build-isolation --no-deps` followed by `OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/`) and the standalone CMake C++ tests (`cmake --build build --config Release --parallel && ctest --test-dir build -C Release --output-on-failure`, or `make test` / `make ctest` on Linux).
+- **Rebuilding after C++ changes**: After modifying any file under `cpp/`, rebuild and verify both the editable Python install (`python -m pip install -e '.[dev,xarray,grib]' --no-build-isolation --no-deps` followed by `OPENLBM_REQUIRE_ECCODES=1 python -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/`) and the standalone CMake C++ tests (`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DOPENLBM_WERROR=ON && cmake --build build --config Release --parallel && ctest --test-dir build -C Release --output-on-failure --no-tests=error`, or `make test` / `make ctest` on Linux).
 - **`PATH` consistency**: `tests/test_package.py` invokes `openlbm` and `sys.executable` as subprocesses (with `PYTHONPATH` unset). Ensure the active Python environment's `bin/` (or `Scripts/` on Windows) directory is on `PATH`.
 - **GRIB2 tests**: `tests/test_io.py`, `tests/test_package.py`, and `tests/test_benchmarks_and_readme.py` exercise GRIB2 read/write via the official `eccodes` Python package (`pip install -e '.[dev,xarray,grib]'`).
 - **Explicit library override**: Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll`) only when intentionally loading a library outside `build/` or the installed package.

@@ -6,6 +6,7 @@ CTEST                   ?= ctest
 PYTHON                  ?= python
 CMAKE_BUILD_TYPE        ?= Release
 OPENLBM_NATIVE_ARCH     ?= OFF
+OPENLBM_TEST_WERROR     ?= ON
 OPENLBM_REQUIRE_ECCODES ?= 1
 CMAKE_ARGS              ?=
 
@@ -23,8 +24,15 @@ clean:
 
 rebuild: clean all
 
-ctest: all
-	$(CTEST) --test-dir $(BUILD_DIR) -C $(CMAKE_BUILD_TYPE) --output-on-failure
+ctest:
+	$(CMAKE) -S . -B $(BUILD_DIR) \
+		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
+		-DOPENLBM_NATIVE_ARCH=$(OPENLBM_NATIVE_ARCH) \
+		-DBUILD_TESTING=ON \
+		-DOPENLBM_WERROR=$(OPENLBM_TEST_WERROR) \
+		$(CMAKE_ARGS)
+	$(CMAKE) --build $(BUILD_DIR) --parallel
+	$(CTEST) --test-dir $(BUILD_DIR) -C $(CMAKE_BUILD_TYPE) --output-on-failure --no-tests=error
 
 test: ctest
 	OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/

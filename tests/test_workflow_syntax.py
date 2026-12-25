@@ -1,5 +1,10 @@
 """Regression for valid workflow scalar quoting and tag-only production writes."""
 
+import os
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -74,6 +79,12 @@ def test_all_workflows_yaml_and_release_gate():
             assert job.get("permissions", {}).get("contents") != "write"
 
 
+def _makefile_recipe(makefile: str, target: str) -> str:
+    match = re.search(rf"^{re.escape(target)}:[^\n]*\n((?:\t[^\n]*\n?)+)", makefile, re.MULTILINE)
+    assert match is not None, f"Target {target!r} not found in Makefile"
+    return match.group(1)
+
+
 def test_agents_and_makefile_ci_parity():
     yaml = pytest.importorskip("yaml")
     repo_root = Path(__file__).resolve().parents[1]
@@ -99,17 +110,135 @@ def test_agents_and_makefile_ci_parity():
     assert "ctest --test-dir build -C Release --output-on-failure" in ctest_step["run"]
 
     assert "cpp-tests" in agents_md
-    assert "ctest --test-dir build -C Release --output-on-failure" in agents_md
+    assert "-DBUILD_TESTING=ON" in agents_md
+    assert "-DOPENLBM_WERROR=ON" in agents_md
+    assert "ctest --test-dir build -C Release --output-on-failure --no-tests=error" in agents_md
     assert "OPENLBM_REQUIRE_ECCODES=1" in agents_md
     assert pytest_warning_flag in agents_md
+    assert "validation/nonlinear_fd/selftest_reference.py" in agents_md
 
     assert "CTEST" in makefile
     assert "PYTHON" in makefile
+    assert "OPENLBM_TEST_WERROR     ?= ON" in makefile
     assert "OPENLBM_REQUIRE_ECCODES ?= 1" in makefile
-    assert "ctest: all" in makefile
-    assert "$(CTEST) --test-dir $(BUILD_DIR) -C $(CMAKE_BUILD_TYPE) --output-on-failure" in makefile
+
+    all_recipe = _makefile_recipe(makefile, "all")
+    assert "OPENLBM_WERROR" not in all_recipe
+    assert "BUILD_TESTING=ON" not in all_recipe
+
+    ctest_recipe = _makefile_recipe(makefile, "ctest")
+    assert "-DBUILD_TESTING=ON" in ctest_recipe
+    assert "-DOPENLBM_WERROR=$(OPENLBM_TEST_WERROR)" in ctest_recipe
+    assert (
+        "$(CTEST) --test-dir $(BUILD_DIR) -C $(CMAKE_BUILD_TYPE) "
+        "--output-on-failure --no-tests=error"
+    ) in ctest_recipe
+
     assert "test: ctest" in makefile
     assert (
         "OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v "
         f"{pytest_warning_flag} tests/"
     ) in makefile
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not all(shutil.which(cmd) for cmd in ("make", "cmake", "ctest")),
+    reason="Makefile ctest integration requires POSIX make, cmake, and ctest",
+)
+def test_makefile_ctest_preexisting_build_testing_off_cache(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    build_dir = tmp_path / "build"
+    build_dir_off = tmp_path / "build_off"
+
+    # 1. Pre-configure BUILD_DIR as a library-only build (BUILD_TESTING=OFF).
+    preconfigure = subprocess.run(
+        [
+            "cmake",
+            "-S",
+            str(repo_root),
+            "-B",
+            str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTING=OFF",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert preconfigure.returncode == 0, preconfigure.stdout + preconfigure.stderr
+    cache_path = build_dir / "CMakeCache.txt"
+    assert "BUILD_TESTING:BOOL=OFF" in cache_path.read_text(encoding="utf-8")
+
+    # Lightweight wrappers forward real `cmake` configure and real `ctest` while
+    # building/running only the standalone `cpp_slab_basis_test` target so this
+    # regression finishes in a couple of seconds in CI.
+    cmake_wrapper = tmp_path / "cmake_wrapper.sh"
+    cmake_wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--build" ]; then\n'
+        '  if [ "${SKIP_BUILD:-0}" = "1" ]; then exit 0; fi\n'
+        '  exec cmake "$@" --target cpp_slab_basis_test\n'
+        "fi\n"
+        'exec cmake "$@"\n',
+        encoding="utf-8",
+    )
+    cmake_wrapper.chmod(0o755)
+
+    ctest_wrapper = tmp_path / "ctest_wrapper.sh"
+    ctest_wrapper.write_text(
+        '#!/bin/sh\nexec ctest "$@" -R ^cpp_slab_basis_test$\n',
+        encoding="utf-8",
+    )
+    ctest_wrapper.chmod(0o755)
+
+    # 2. `make ctest` must flip BUILD_TESTING back to ON, register CTest targets,
+    #    and run real CTest with `--no-tests=error`.
+    reconfigure_and_test = subprocess.run(
+        [
+            "make",
+            "ctest",
+            f"BUILD_DIR={build_dir}",
+            f"CMAKE={cmake_wrapper}",
+            f"CTEST={ctest_wrapper}",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert reconfigure_and_test.returncode == 0, (
+        reconfigure_and_test.stdout + reconfigure_and_test.stderr
+    )
+    assert "BUILD_TESTING:BOOL=ON" in cache_path.read_text(encoding="utf-8")
+    assert "100% tests passed" in reconfigure_and_test.stdout
+
+    listed = subprocess.run(
+        ["ctest", "--test-dir", str(build_dir), "-N"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert listed.returncode == 0, listed.stdout + listed.stderr
+    assert "Total Tests: 15" in listed.stdout
+
+    # 3. Explicitly disabling BUILD_TESTING must fail via `ctest --no-tests=error`
+    #    rather than exiting 0 with "No tests were found!!!".
+    disabled_test = subprocess.run(
+        [
+            "make",
+            "ctest",
+            f"BUILD_DIR={build_dir_off}",
+            f"CMAKE={cmake_wrapper}",
+            "CMAKE_ARGS=-DBUILD_TESTING=OFF",
+        ],
+        cwd=repo_root,
+        env={**os.environ, "SKIP_BUILD": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = disabled_test.stdout + disabled_test.stderr
+    assert disabled_test.returncode != 0, combined
+    assert "No tests were found" in combined
