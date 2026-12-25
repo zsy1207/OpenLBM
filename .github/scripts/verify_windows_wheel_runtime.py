@@ -376,6 +376,44 @@ def verify_boundary_ownership(openlbm, np):
     )
 
 
+def verify_live_schur_cutoff(openlbm, np):
+    """Host process environment updates must reach the already-loaded private CRT DLL."""
+    import os
+
+    key = "OPENLBM_SCHUR_CUTOFF"
+    original = os.environ.get(key)
+    try:
+        with openlbm.DryLBM(truncation=12, nlev=5, num_threads=1) as model:
+            shape = (model.nlev, model.nlat, model.nlon)
+            u = np.broadcast_to(15.0 * np.cos(np.radians(model.lat))[None, :, None], shape).copy()
+            v = np.zeros_like(u)
+            temp = np.broadcast_to((250.0 + 10.0 * model.sigma)[:, None, None], shape).copy()
+            ps = np.full(shape[1:], 100000.0)
+
+            def footprint():
+                model.set_basic_state(u=u, v=v, T=temp, ps=ps)
+                return model.memory_bytes
+
+            os.environ[key] = "0"
+            small = footprint()
+            os.environ[key] = str(model.truncation)
+            full = footprint()
+            require(small < full, f"live cutoff ignored after native DLL load: {small} >= {full}")
+            for value in ("-1", "0junk", "", "9" * 63, "0" * 64, "\uff10"):
+                os.environ[key] = value
+                require(footprint() == full, f"invalid/bounded cutoff changed policy: {value!r}")
+            os.environ.pop(key, None)
+            require(footprint() == full, "deleting cutoff did not restore default")
+            os.environ[key] = "  +0"
+            require(footprint() == small, "restoring live cutoff did not reduce memory")
+            print("Verified live Windows process cutoff after DLL load:", small, full)
+    finally:
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original
+
+
 def verify_installed(proof, *, openlbm_first=False):
     require(
         sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8,
@@ -542,6 +580,7 @@ def verify_installed(proof, *, openlbm_first=False):
             flush=True,
         )
     verify_boundary_ownership(openlbm, np)
+    verify_live_schur_cutoff(openlbm, np)
     print("Windows C ABI-only static CRT and exact original OpenMP IAT verified on", sys.version)
 
 

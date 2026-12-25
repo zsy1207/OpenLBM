@@ -27,15 +27,48 @@ def test_all_workflows_yaml_and_release_gate():
     release = docs["release.yml"]
     assert "workflow_dispatch" in release["on"] and release["on"]["push"]["tags"] == ["v*.*.*"]
     jobs = release["jobs"]
-    assert (
-        jobs["publish-release"]["if"]
-        == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+    expected_gate = (
+        "github.repository == 'zsy1207/OpenLBM' && "
+        "github.event_name == 'push' && "
+        "github.ref_type == 'tag' && "
+        "github.ref == format('refs/tags/{0}', needs.verify-and-build.outputs.tag)"
     )
+    for publisher in ("publish-release", "publish-pypi"):
+        assert jobs[publisher]["if"] == expected_gate
+    pypi = jobs["publish-pypi"]
+    assert pypi["needs"] == ["verify-and-build", "stage-release", "publish-release"]
+    assert pypi["environment"]["name"] == "pypi"
+    assert pypi["permissions"] == {"contents": "read", "id-token": "write"}
+    assert len(pypi["steps"]) == 3
+    download, verify, publish = pypi["steps"]
+    assert download["uses"].startswith("actions/download-artifact@")
+    subset_upload = next(
+        s
+        for s in jobs["stage-release"]["steps"]
+        if s.get("name") == "Upload exact PyPI subset (no publication)"
+    )
+    assert download["with"]["name"] == subset_upload["with"]["name"]
+    assert download["with"]["path"] == "pypi-staged"
+    assert (
+        verify["env"]["MANIFEST_SHA256"]
+        == "${{ needs.stage-release.outputs.pypi_manifest_sha256 }}"
+    )
+    assert publish["uses"] == "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
+    assert publish["with"] == {
+        "packages-dir": "pypi-staged/dist/",
+        "verify-metadata": "true",
+        "skip-existing": "false",
+        "attestations": "true",
+        "print-hash": "true",
+    }
+    assert not any("checkout@" in s.get("uses", "") or "secrets." in str(s) for s in pypi["steps"])
+    assert "env" not in publish
     assert "verify-wheel-runtimes" in jobs["stage-release"]["needs"]
     matrix = jobs["verify-wheel-runtimes"]["strategy"]["matrix"]
     assert matrix["os"] == ["ubuntu-latest", "windows-latest"]
     assert matrix["python-version"] == ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
     for name, job in jobs.items():
-        if name != "publish-release":
+        if name not in {"publish-release", "publish-pypi"}:
             assert job.get("permissions", {}).get("id-token") != "write"
+        if name != "publish-release":
             assert job.get("permissions", {}).get("contents") != "write"

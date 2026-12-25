@@ -24,8 +24,12 @@ GNU runtime source package is:
 https://ftp.gwdg.de/pub/linux/almalinux-vault/8/BaseOS/Source/Packages/gcc-8.5.0-26.el8_10.alma.1.src.rpm
 SHA-256: 0911864c260a75ae030f3144616e7e5e1359e04ce1c9730ab83906486e3bc79f
 The release acceptance workflow verifies the exact source archive and signature
-and retains it separately; availability/redistribution obligations remain a
-release-owner responsibility.
+and retains it separately. For tagged releases produced by this workflow, obtain
+`gcc-8.5.0-26.el8_10.alma.1.src.rpm` and `GNU-RUNTIME-SHA256SUMS.txt` from the
+GitHub Release matching the wheel version: https://github.com/zsy1207/OpenLBM/releases
+The original upstream source URL and checksum above identify the same source.
+Availability and applicable redistribution obligations remain a release-owner
+responsibility.
 
 Windows wheel ABI: the private DLL exports only the opaque C ABI. No C++
 objects or allocation ownership cross its static-CRT boundary. The independent

@@ -543,6 +543,9 @@ jobs:
       - build-wheels
       - verify-wheel-runtimes
     runs-on: ubuntu-latest
+    outputs:
+      pypi_manifest_sha256: ${{ steps.stage-pypi.outputs.manifest_sha256 }}
+      source_commit: ${{ steps.stage-pypi.outputs.source_commit }}
     steps:
       - name: Checkout exact repository revision for proof verification
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -566,6 +569,12 @@ jobs:
         with:
           name: release-wheel-windows-latest-${{ needs.verify-and-build.outputs.tag }}
           path: release-assets
+
+      - name: Download verified GNU runtime corresponding source
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-gnu-runtime-corresponding-source-${{ needs.verify-and-build.outputs.tag }}
+          path: gnu-runtime-source
 
       - name: Download matching Windows repair proof
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -677,6 +686,168 @@ jobs:
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
+      - name: Verify and stage corresponding GNU source separately
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import re
+          import shutil
+          from pathlib import Path
+
+          def file_sha256(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for block in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(block)
+              return digest.hexdigest()
+
+          source = Path("gnu-runtime-source")
+          assets = Path("release-assets")
+          rpm = "gcc-8.5.0-26.el8_10.alma.1.src.rpm"
+          digest = "0911864c260a75ae030f3144616e7e5e1359e04ce1c9730ab83906486e3bc79f"
+          mapping = {
+              rpm: rpm,
+              "rpm-signature.log": "GNU-RUNTIME-rpm-signature.log",
+              "source-rpm-metadata.txt": "GNU-RUNTIME-source-metadata.txt",
+              "source-provenance.txt": "GNU-RUNTIME-source-provenance.txt",
+          }
+          assert {p.name for p in source.iterdir()} == set(mapping) | {"SHA256SUMS.txt"}
+          assert all(p.is_file() and not p.is_symlink() for p in source.iterdir())
+          assert (source / "SHA256SUMS.txt").read_text() == f"{digest}  {rpm}\n"
+          assert (source / rpm).stat().st_size == 65714006
+          assert file_sha256(source / rpm) == digest
+          assert re.search(r"key ID ced7258b: OK", (source / "rpm-signature.log").read_text(), re.I)
+          assert (source / "source-rpm-metadata.txt").read_text().splitlines() == [
+              "gcc|8.5.0|26.el8_10.alma.1|1", "ARCH=x86_64",
+          ]
+          assert (source / "source-provenance.txt").read_text().splitlines() == [
+              "https://ftp.gwdg.de/pub/linux/almalinux-vault/8/BaseOS/Source/Packages/" + rpm,
+              "BC5EDDCADF502C077F1582882AE81E8ACED7258B",
+          ]
+          # The original pinned-image RPM signature check ran in build-wheels.
+          # Verify its exact bytes and retained proof; do not execute the RPM.
+          lines = []
+          for original, staged in mapping.items():
+              target = assets / staged
+              assert not target.exists()
+              shutil.copyfile(source / original, target)
+              lines.append(f"{file_sha256(target)}  {staged}\n")
+          (assets / "GNU-RUNTIME-SHA256SUMS.txt").write_text("".join(lines))
+          PY
+          (cd release-assets && sha256sum -c GNU-RUNTIME-SHA256SUMS.txt)
+
+      - name: Stage the exact PyPI subset and record its identity
+        id: stage-pypi
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+          CONTEXT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tarfile
+          import zipfile
+          from email.parser import BytesParser
+          from pathlib import Path
+
+          def file_sha256(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for block in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(block)
+              return digest.hexdigest()
+
+          version = os.environ["VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          sha = os.environ["CONTEXT_SHA"]
+          assert tag == f"v{version}"
+          assert re.fullmatch(r"[0-9a-f]{40}", sha)
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          resolved = subprocess.check_output(["git", "rev-parse", sha + "^{commit}"], text=True).strip()
+          assert commit == resolved
+          assets = Path("release-assets")
+          root = Path("pypi-staged")
+          dist = root / "dist"
+          dist.mkdir(parents=True)
+          expected = {
+              f"openlbm-{version}.tar.gz",
+              f"openlbm-{version}-py3-none-manylinux_2_28_x86_64.whl",
+              f"openlbm-{version}-py3-none-win_amd64.whl",
+          }
+          expected_all = expected | {f"openlbm-{version}-src.tar.gz"}
+
+          hashes = {}
+          for line in (assets / "SHA256SUMS.txt").read_text().splitlines():
+              digest, name = line.split("  ", 1)
+              assert re.fullmatch(r"[0-9a-f]{64}", digest)
+              assert name not in hashes
+              hashes[name] = digest
+          assert set(hashes) == expected_all
+          assert {
+              p.name for p in assets.iterdir()
+              if p.name.endswith((".whl", ".tar.gz"))
+          } == expected_all
+          files = {}
+          for name in sorted(expected):
+              source = assets / name
+              assert source.is_file() and not source.is_symlink()
+              assert file_sha256(source) == hashes[name]
+              if name.endswith(".tar.gz"):
+                  with tarfile.open(source, "r:gz") as archive:
+                      members = [m for m in archive.getmembers() if m.name == f"openlbm-{version}/PKG-INFO"]
+                      assert len(members) == 1 and members[0].isfile()
+                      metadata = archive.extractfile(members[0]).read()
+              else:
+                  with zipfile.ZipFile(source) as archive:
+                      entries = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
+                      assert entries == [f"openlbm-{version}.dist-info/METADATA"]
+                      metadata = archive.read(entries[0])
+              info = BytesParser().parsebytes(metadata)
+              assert info.get_all("Name") == ["openlbm"]
+              assert info.get_all("Version") == [version]
+              shutil.copyfile(source, dist / name)
+              files[name] = {"sha256": hashes[name], "size": source.stat().st_size}
+          manifest = {
+              "schema": 1,
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "ref": os.environ["GITHUB_REF"],
+              "ref_type": os.environ["GITHUB_REF_TYPE"],
+              "context_sha": sha,
+              "source_commit": commit,
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "version": version,
+              "tag": tag,
+              "files": files,
+          }
+          payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+          (root / "manifest.json").write_bytes(payload)
+          digest = hashlib.sha256(payload).hexdigest()
+          print(payload.decode())
+          print(f"PyPI manifest SHA-256: {digest}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"manifest_sha256={digest}\nsource_commit={commit}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(f"### Exact PyPI subset (manifest SHA-256: {digest})\n")
+              fh.write("~~~~json\n" + payload.decode() + "~~~~\n")
+          PY
+
+      - name: Upload exact PyPI subset (no publication)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pypi-distributions-${{ needs.verify-and-build.outputs.tag }}-${{ github.sha }}
+          path: pypi-staged/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload unified staged release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -692,7 +863,11 @@ jobs:
       - verify-source-windows
       - build-wheels
       - stage-release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.repository == 'zsy1207/OpenLBM' &&
+      github.event_name == 'push' &&
+      github.ref_type == 'tag' &&
+      github.ref == format('refs/tags/{0}', needs.verify-and-build.outputs.tag)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -710,6 +885,7 @@ jobs:
           set -euo pipefail
           cd release-assets
           sha256sum -c SHA256SUMS.txt
+          sha256sum -c GNU-RUNTIME-SHA256SUMS.txt
 
       - name: Generate SLSA build provenance attestations
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
@@ -718,19 +894,170 @@ jobs:
             release-assets/openlbm-*.tar.gz
             release-assets/openlbm-*.whl
             release-assets/SHA256SUMS.txt
+            release-assets/GNU-RUNTIME-SHA256SUMS.txt
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.stage-release.outputs.source_commit }}
         run: |
           set -euo pipefail
+          # Fail closed if the remote tag no longer resolves to the tested commit.
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          expected = os.environ["SOURCE_COMMIT"]
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path]))
+
+          obj = api(f"repos/{repo}/git/ref/tags/{tag}")["object"]
+          for _ in range(8):
+              if obj["type"] != "tag":
+                  break
+              obj = api(f"repos/{repo}/git/tags/{obj['sha']}")["object"]
+          assert obj["type"] == "commit" and obj["sha"] == expected, "Release tag moved"
+          PY
           gh release create "$RELEASE_TAG" \
             release-assets/openlbm-*.tar.gz \
             release-assets/openlbm-*.whl \
             release-assets/SHA256SUMS.txt \
+            release-assets/gcc-8.5.0-26.el8_10.alma.1.src.rpm \
+            release-assets/GNU-RUNTIME-*.txt \
+            release-assets/GNU-RUNTIME-rpm-signature.log \
             --repo "$REPOSITORY" \
             --title "OpenLBM $RELEASE_TAG" \
             --verify-tag \
             --generate-notes
+
+  publish-pypi:
+    name: Publish verified distributions to PyPI (protected approval)
+    needs: [verify-and-build, stage-release, publish-release]
+    if: >-
+      github.repository == 'zsy1207/OpenLBM' &&
+      github.event_name == 'push' &&
+      github.ref_type == 'tag' &&
+      github.ref == format('refs/tags/{0}', needs.verify-and-build.outputs.tag)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/openlbm/${{ needs.verify-and-build.outputs.version }}/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download exact same-run PyPI staging artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pypi-distributions-${{ needs.verify-and-build.outputs.tag }}-${{ github.sha }}
+          path: pypi-staged
+
+      - name: Verify approved run identity, distributions, and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+          CONTEXT_SHA: ${{ github.sha }}
+          SOURCE_COMMIT: ${{ needs.stage-release.outputs.source_commit }}
+          MANIFEST_SHA256: ${{ needs.stage-release.outputs.pypi_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def file_sha256(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for block in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(block)
+              return digest.hexdigest()
+
+          root = Path("pypi-staged")
+          assert {p.name for p in root.iterdir()} == {"manifest.json", "dist"}
+          assert not root.is_symlink()
+          path = root / "manifest.json"
+          assert path.is_file() and not path.is_symlink()
+          payload = path.read_bytes()
+          assert hashlib.sha256(payload).hexdigest() == os.environ["MANIFEST_SHA256"]
+          manifest = json.loads(payload)
+          files = manifest.pop("files")
+          version = os.environ["VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          commit = os.environ["SOURCE_COMMIT"]
+          repo = "zsy1207/OpenLBM"
+          assert os.environ["GITHUB_REPOSITORY"] == repo
+          assert os.environ["GITHUB_EVENT_NAME"] == "push"
+          assert os.environ["GITHUB_REF_TYPE"] == "tag"
+          assert os.environ["GITHUB_REF"] == f"refs/tags/{tag}"
+          assert tag == f"v{version}"
+          assert re.fullmatch(r"[0-9a-f]{40}", commit)
+          assert manifest == {
+              "schema": 1,
+              "repository": repo,
+              "event": "push",
+              "ref": f"refs/tags/{tag}",
+              "ref_type": "tag",
+              "context_sha": os.environ["CONTEXT_SHA"],
+              "source_commit": commit,
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "version": version,
+              "tag": tag,
+          }
+          expected = {
+              f"openlbm-{version}.tar.gz",
+              f"openlbm-{version}-py3-none-manylinux_2_28_x86_64.whl",
+              f"openlbm-{version}-py3-none-win_amd64.whl",
+          }
+          dist = root / "dist"
+          assert not dist.is_symlink()
+          assert set(files) == expected == {p.name for p in dist.iterdir()}
+          for name in sorted(expected):
+              path = dist / name
+              assert path.is_file() and not path.is_symlink()
+              digest = file_sha256(path)
+              assert files[name] == {"sha256": digest, "size": path.stat().st_size}
+              print(f"Verified for PyPI: {digest}  {name}")
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path]))
+
+          obj = api(f"repos/{repo}/git/ref/tags/{tag}")["object"]
+          for _ in range(8):
+              if obj["type"] != "tag":
+                  break
+              obj = api(f"repos/{repo}/git/tags/{obj['sha']}")["object"]
+          assert obj["type"] == "commit" and obj["sha"] == commit, "Release tag moved"
+          release = api(f"repos/{repo}/releases/tags/{tag}")
+          assert release["tag_name"] == tag and not release["draft"]
+          assert release["published_at"]
+          assets = {a["name"]: a for a in release["assets"]}
+          for name, meta in files.items():
+              assert assets[name]["state"] == "uploaded"
+              assert assets[name]["digest"] == "sha256:" + meta["sha256"]
+              assert assets[name]["size"] == meta["size"]
+          rpm = assets["gcc-8.5.0-26.el8_10.alma.1.src.rpm"]
+          assert rpm["state"] == "uploaded"
+          assert rpm["digest"] == "sha256:0911864c260a75ae030f3144616e7e5e1359e04ce1c9730ab83906486e3bc79f"
+          assert assets["GNU-RUNTIME-SHA256SUMS.txt"]["state"] == "uploaded"
+          PY
+
+      - name: Publish with PyPI Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-staged/dist/
+          verify-metadata: true
+          skip-existing: false
+          attestations: true
+          print-hash: true
