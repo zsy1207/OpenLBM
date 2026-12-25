@@ -2604,7 +2604,7 @@ int main() {
         f"stdout:\n{comp.stdout}"
     )
 
-    run = _run_cpp_binary(exe_path)
+    run = run_native_binary(exe_path)
     assert run.returncode == 0, (
         f"ApplyScratch aliasing test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
