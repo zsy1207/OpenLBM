@@ -112,7 +112,8 @@ def test_agents_and_makefile_ci_parity():
     assert "cpp-tests" in agents_md
     assert "-DBUILD_TESTING=ON" in agents_md
     assert "-DOPENLBM_WERROR=ON" in agents_md
-    assert "ctest --test-dir build -C Release --output-on-failure --no-tests=error" in agents_md
+    assert "cmake -E chdir build ctest -C Release --output-on-failure --no-tests=error" in agents_md
+    assert "--test-dir" not in agents_md
     assert "OPENLBM_REQUIRE_ECCODES=1" in agents_md
     assert pytest_warning_flag in agents_md
     assert "validation/nonlinear_fd/selftest_reference.py" in agents_md
@@ -130,9 +131,10 @@ def test_agents_and_makefile_ci_parity():
     assert "-DBUILD_TESTING=ON" in ctest_recipe
     assert "-DOPENLBM_WERROR=$(OPENLBM_TEST_WERROR)" in ctest_recipe
     assert (
-        "$(CTEST) --test-dir $(BUILD_DIR) -C $(CMAKE_BUILD_TYPE) "
+        "$(CMAKE) -E chdir $(BUILD_DIR) $(CTEST) -C $(CMAKE_BUILD_TYPE) "
         "--output-on-failure --no-tests=error"
     ) in ctest_recipe
+    assert "--test-dir" not in ctest_recipe
 
     assert "test: ctest" in makefile
     assert (
@@ -214,8 +216,8 @@ def test_makefile_ctest_preexisting_build_testing_off_cache(tmp_path):
     assert "100% tests passed" in reconfigure_and_test.stdout
 
     listed = subprocess.run(
-        ["ctest", "--test-dir", str(build_dir), "-N"],
-        cwd=repo_root,
+        ["ctest", "-N"],
+        cwd=build_dir,
         capture_output=True,
         text=True,
         check=False,

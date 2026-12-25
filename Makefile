@@ -32,7 +32,7 @@ ctest:
 		-DOPENLBM_WERROR=$(OPENLBM_TEST_WERROR) \
 		$(CMAKE_ARGS)
 	$(CMAKE) --build $(BUILD_DIR) --parallel
-	$(CTEST) --test-dir $(BUILD_DIR) -C $(CMAKE_BUILD_TYPE) --output-on-failure --no-tests=error
+	$(CMAKE) -E chdir $(BUILD_DIR) $(CTEST) -C $(CMAKE_BUILD_TYPE) --output-on-failure --no-tests=error
 
 test: ctest
 	OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
