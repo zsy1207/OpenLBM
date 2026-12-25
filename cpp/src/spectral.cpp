@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 
@@ -16,6 +17,10 @@
 #include <immintrin.h>
 #elif defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__SSE2__) || (defined(_MSC_VER) && !defined(_M_ARM64EC) &&                           \
+                            (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
+#include <emmintrin.h>
+#define OPENLBM_HAS_SSE2_PAIR_KERNEL 1
 #endif
 
 namespace openlbm {
@@ -270,6 +275,8 @@ inline void gemm_synth_panel(const double* OPENLBM_RESTRICT T_table, int count, 
     }
 }
 
+#if (defined(__AVX2__) && defined(__FMA__)) || defined(__aarch64__) ||                             \
+    defined(OPENLBM_HAS_SSE2_PAIR_KERNEL)
 template <bool Accumulate, int NB>
 inline void gemm_synth_pair_panel_impl(
     const double* OPENLBM_RESTRICT T_table, int count, int nh, const double* OPENLBM_RESTRICT CR,
@@ -431,97 +438,69 @@ inline void gemm_synth_pair_panel_impl(
             vst1q_f64(i3 + jh + 2, ai3b);
         }
     }
-#else
+#elif defined(OPENLBM_HAS_SSE2_PAIR_KERNEL)
+    // 2 components (Re, Im) x NB levels = 2*NB SSE2 xmm accumulators (max 8 for NB=4).
+    // Stays within the 16-register x86-64 SSE2 budget without stack spilling while halving
+    // T_table sweeps in portable builds.
     for (; jh + 2 <= nh; jh += 2) {
-        double ar00 = 0.0, ar01 = 0.0, ai00 = 0.0, ai01 = 0.0;
-        [[maybe_unused]] double ar10 = 0.0, ar11 = 0.0, ai10 = 0.0, ai11 = 0.0;
-        [[maybe_unused]] double ar20 = 0.0, ar21 = 0.0, ai20 = 0.0, ai21 = 0.0;
-        [[maybe_unused]] double ar30 = 0.0, ar31 = 0.0, ai30 = 0.0, ai31 = 0.0;
+        __m128d ar0 = Accumulate ? _mm_loadu_pd(r0 + jh) : _mm_setzero_pd();
+        __m128d ai0 = Accumulate ? _mm_loadu_pd(i0 + jh) : _mm_setzero_pd();
+        [[maybe_unused]] __m128d ar1 = _mm_setzero_pd();
+        [[maybe_unused]] __m128d ai1 = _mm_setzero_pd();
+        [[maybe_unused]] __m128d ar2 = _mm_setzero_pd();
+        [[maybe_unused]] __m128d ai2 = _mm_setzero_pd();
+        [[maybe_unused]] __m128d ar3 = _mm_setzero_pd();
+        [[maybe_unused]] __m128d ai3 = _mm_setzero_pd();
         if constexpr (Accumulate) {
-            ar00 = r0[jh];
-            ar01 = r0[jh + 1];
-            ai00 = i0[jh];
-            ai01 = i0[jh + 1];
             if constexpr (NB > 1) {
-                ar10 = r1[jh];
-                ar11 = r1[jh + 1];
-                ai10 = i1[jh];
-                ai11 = i1[jh + 1];
+                ar1 = _mm_loadu_pd(r1 + jh);
+                ai1 = _mm_loadu_pd(i1 + jh);
             }
             if constexpr (NB > 2) {
-                ar20 = r2[jh];
-                ar21 = r2[jh + 1];
-                ai20 = i2[jh];
-                ai21 = i2[jh + 1];
+                ar2 = _mm_loadu_pd(r2 + jh);
+                ai2 = _mm_loadu_pd(i2 + jh);
             }
             if constexpr (NB > 3) {
-                ar30 = r3[jh];
-                ar31 = r3[jh + 1];
-                ai30 = i3[jh];
-                ai31 = i3[jh + 1];
+                ar3 = _mm_loadu_pd(r3 + jh);
+                ai3 = _mm_loadu_pd(i3 + jh);
             }
         }
         const double* OPENLBM_RESTRICT Tp = T_table + jh;
         const double* OPENLBM_RESTRICT CRp = CR;
         const double* OPENLBM_RESTRICT CIp = CI;
         for (int k = 0; k < count; ++k) {
-            const double p0 = Tp[0];
-            const double p1 = Tp[1];
-            const double cr0 = CRp[0];
-            const double ci0 = CIp[0];
-            ar00 += cr0 * p0;
-            ar01 += cr0 * p1;
-            ai00 += ci0 * p0;
-            ai01 += ci0 * p1;
+            const __m128d p = _mm_loadu_pd(Tp);
+            ar0 = _mm_add_pd(ar0, _mm_mul_pd(_mm_load1_pd(CRp), p));
+            ai0 = _mm_add_pd(ai0, _mm_mul_pd(_mm_load1_pd(CIp), p));
             if constexpr (NB > 1) {
-                const double cr1 = CRp[1];
-                const double ci1 = CIp[1];
-                ar10 += cr1 * p0;
-                ar11 += cr1 * p1;
-                ai10 += ci1 * p0;
-                ai11 += ci1 * p1;
+                ar1 = _mm_add_pd(ar1, _mm_mul_pd(_mm_load1_pd(CRp + 1), p));
+                ai1 = _mm_add_pd(ai1, _mm_mul_pd(_mm_load1_pd(CIp + 1), p));
             }
             if constexpr (NB > 2) {
-                const double cr2 = CRp[2];
-                const double ci2 = CIp[2];
-                ar20 += cr2 * p0;
-                ar21 += cr2 * p1;
-                ai20 += ci2 * p0;
-                ai21 += ci2 * p1;
+                ar2 = _mm_add_pd(ar2, _mm_mul_pd(_mm_load1_pd(CRp + 2), p));
+                ai2 = _mm_add_pd(ai2, _mm_mul_pd(_mm_load1_pd(CIp + 2), p));
             }
             if constexpr (NB > 3) {
-                const double cr3 = CRp[3];
-                const double ci3 = CIp[3];
-                ar30 += cr3 * p0;
-                ar31 += cr3 * p1;
-                ai30 += ci3 * p0;
-                ai31 += ci3 * p1;
+                ar3 = _mm_add_pd(ar3, _mm_mul_pd(_mm_load1_pd(CRp + 3), p));
+                ai3 = _mm_add_pd(ai3, _mm_mul_pd(_mm_load1_pd(CIp + 3), p));
             }
             Tp += nh;
             CRp += NB;
             CIp += NB;
         }
-        r0[jh] = ar00;
-        r0[jh + 1] = ar01;
-        i0[jh] = ai00;
-        i0[jh + 1] = ai01;
+        _mm_storeu_pd(r0 + jh, ar0);
+        _mm_storeu_pd(i0 + jh, ai0);
         if constexpr (NB > 1) {
-            r1[jh] = ar10;
-            r1[jh + 1] = ar11;
-            i1[jh] = ai10;
-            i1[jh + 1] = ai11;
+            _mm_storeu_pd(r1 + jh, ar1);
+            _mm_storeu_pd(i1 + jh, ai1);
         }
         if constexpr (NB > 2) {
-            r2[jh] = ar20;
-            r2[jh + 1] = ar21;
-            i2[jh] = ai20;
-            i2[jh + 1] = ai21;
+            _mm_storeu_pd(r2 + jh, ar2);
+            _mm_storeu_pd(i2 + jh, ai2);
         }
         if constexpr (NB > 3) {
-            r3[jh] = ar30;
-            r3[jh + 1] = ar31;
-            i3[jh] = ai30;
-            i3[jh + 1] = ai31;
+            _mm_storeu_pd(r3 + jh, ar3);
+            _mm_storeu_pd(i3 + jh, ai3);
         }
     }
 #endif
@@ -585,12 +564,15 @@ inline void gemm_synth_pair_panel_impl(
         }
     }
 }
+#endif
 
 template <bool Accumulate, int NB>
 inline void gemm_synth_pair_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                                   const double* OPENLBM_RESTRICT CR,
                                   const double* OPENLBM_RESTRICT CI, double* outR_base,
                                   double* outI_base, std::size_t level_stride) noexcept {
+#if (defined(__AVX2__) && defined(__FMA__)) || defined(__aarch64__) ||                             \
+    defined(OPENLBM_HAS_SSE2_PAIR_KERNEL)
     gemm_synth_pair_panel_impl<Accumulate, NB>(
         T_table, count, nh, CR, CI, outR_base, (NB > 1) ? (outR_base + level_stride) : nullptr,
         (NB > 2) ? (outR_base + 2 * level_stride) : nullptr,
@@ -598,6 +580,10 @@ inline void gemm_synth_pair_panel(const double* OPENLBM_RESTRICT T_table, int co
         (NB > 1) ? (outI_base + level_stride) : nullptr,
         (NB > 2) ? (outI_base + 2 * level_stride) : nullptr,
         (NB > 3) ? (outI_base + 3 * level_stride) : nullptr);
+#else
+    gemm_synth_panel<Accumulate, NB>(T_table, count, nh, CR, outR_base, level_stride);
+    gemm_synth_panel<Accumulate, NB>(T_table, count, nh, CI, outI_base, level_stride);
+#endif
 }
 
 template <bool Accumulate, int NB>
@@ -1042,9 +1028,10 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
     }
 }
 
-inline int choose_scalar_chunk(int rem) noexcept {
-    if (rem <= SpectralTransform::kScalarBatch) return rem;
-    if (rem == SpectralTransform::kScalarBatch + 1) return SpectralTransform::kScalarBatch - 1;
+inline int choose_scalar_chunk(std::size_t rem) noexcept {
+    constexpr std::size_t kScalar = static_cast<std::size_t>(SpectralTransform::kScalarBatch);
+    if (rem <= kScalar) return static_cast<int>(rem);
+    if (rem == kScalar + 1) return SpectralTransform::kScalarBatch - 1;
     return SpectralTransform::kScalarBatch;
 }
 
@@ -2350,7 +2337,10 @@ void SpectralTransform::g2s_batch(const double* grid_in, double* spec_out, int n
 void SpectralTransform::g2s_batch_multi(const double* const* grid_in, double* const* spec_out,
                                         int nfields, int nlev, std::size_t grid_stride) const {
     if (nfields <= 0 || nlev <= 0 || !grid_in || !spec_out) return;
-    if (nfields == 1 && nlev == 1) {
+    const std::size_t total =
+        checked_mul_size(static_cast<std::size_t>(nfields), static_cast<std::size_t>(nlev),
+                         "g2s_batch_multi nfields * nlev");
+    if (total == 1) {
         g2s_2d(grid_in[0], spec_out[0]);
         return;
     }
@@ -2371,7 +2361,10 @@ void SpectralTransform::g2s_batch_multi_impl(const double* const* grid_in, doubl
                                              int nfields, int nlev, std::size_t grid_stride,
                                              ThreadScratch& sc) const noexcept {
     if (nfields <= 0 || nlev <= 0 || !grid_in || !spec_out) return;
-    const int total = nfields * nlev;
+    const std::size_t nf = static_cast<std::size_t>(nfields);
+    const std::size_t nl = static_cast<std::size_t>(nlev);
+    if (nf > std::numeric_limits<std::size_t>::max() / nl) return;
+    const std::size_t total = nf * nl;
     if (total == 1) {
         g2s_2d_impl(grid_in[0], spec_out[0], sc);
         return;
@@ -2396,7 +2389,7 @@ void SpectralTransform::g2s_batch_multi_impl(const double* const* grid_in, doubl
     double* aB_im = sc.aB_im.data();
     double* c_pack = sc.c_pack.data();
 
-    for (int idx0 = 0; idx0 < total;) {
+    for (std::size_t idx0 = 0; idx0 < total;) {
         const int nb = choose_scalar_chunk(total - idx0);
         const int nb0 = split_scalar_chunk(nb);
         const int nb1 = nb - nb0;
@@ -2406,21 +2399,21 @@ void SpectralTransform::g2s_batch_multi_impl(const double* const* grid_in, doubl
 
         // Batched Stockham forward FFTs into cache-compact level-major padded panel buffers
         for (int b = 0; b < nb0; ++b) {
-            const int idx = idx0 + b;
-            const int f = idx / nlev;
-            const int k = idx - f * nlev;
-            spec0[b] = spec_out[f] + static_cast<std::size_t>(k) * nm;
-            const double* gk = grid_in[f] + static_cast<std::size_t>(k) * gstride;
+            const std::size_t idx = idx0 + static_cast<std::size_t>(b);
+            const std::size_t f = idx / nl;
+            const std::size_t k = idx - f * nl;
+            spec0[b] = spec_out[f] + k * nm;
+            const double* gk = grid_in[f] + k * gstride;
             const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
             fft_forward_grid(gk, w_half_nh_.data(), inv_n, sc, sA_re + boff, sA_im + boff,
                              aA_re + boff, aA_im + boff);
         }
         for (int b = 0; b < nb1; ++b) {
-            const int idx = idx0 + nb0 + b;
-            const int f = idx / nlev;
-            const int k = idx - f * nlev;
-            spec1[b] = spec_out[f] + static_cast<std::size_t>(k) * nm;
-            const double* gk = grid_in[f] + static_cast<std::size_t>(k) * gstride;
+            const std::size_t idx = idx0 + static_cast<std::size_t>(nb0 + b);
+            const std::size_t f = idx / nl;
+            const std::size_t k = idx - f * nl;
+            spec1[b] = spec_out[f] + k * nm;
+            const double* gk = grid_in[f] + k * gstride;
             const std::size_t boff = static_cast<std::size_t>(b) * level_stride;
             fft_forward_grid(gk, w_half_nh_.data(), inv_n, sc, sB_re + boff, sB_im + boff,
                              aB_re + boff, aB_im + boff);
@@ -2493,7 +2486,7 @@ void SpectralTransform::g2s_batch_multi_impl(const double* const* grid_in, doubl
                 run_tile(nb1, spec1, sB_re + moff, sB_im + moff, aB_re + moff, aB_im + moff);
             }
         }
-        idx0 += nb;
+        idx0 += static_cast<std::size_t>(nb);
     }
 }
 
@@ -2515,7 +2508,10 @@ void SpectralTransform::s2g_batch(const double* spec_in, double* grid_out, int n
 void SpectralTransform::s2g_batch_multi(const double* const* spec_in, double* const* grid_out,
                                         int nfields, int nlev, std::size_t grid_stride) const {
     if (nfields <= 0 || nlev <= 0 || !spec_in || !grid_out) return;
-    if (nfields == 1 && nlev == 1) {
+    const std::size_t total =
+        checked_mul_size(static_cast<std::size_t>(nfields), static_cast<std::size_t>(nlev),
+                         "s2g_batch_multi nfields * nlev");
+    if (total == 1) {
         s2g_2d(spec_in[0], grid_out[0]);
         return;
     }
@@ -2536,7 +2532,10 @@ void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, doubl
                                              int nfields, int nlev, std::size_t grid_stride,
                                              ThreadScratch& sc) const noexcept {
     if (nfields <= 0 || nlev <= 0 || !spec_in || !grid_out) return;
-    const int total = nfields * nlev;
+    const std::size_t nf = static_cast<std::size_t>(nfields);
+    const std::size_t nl = static_cast<std::size_t>(nlev);
+    if (nf > std::numeric_limits<std::size_t>::max() / nl) return;
+    const std::size_t total = nf * nl;
     if (total == 1) {
         s2g_2d_impl(spec_in[0], grid_out[0], sc);
         return;
@@ -2559,7 +2558,7 @@ void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, doubl
     double* aB_im = sc.aB_im.data();
     double* c_pack = sc.c_pack.data();
 
-    for (int idx0 = 0; idx0 < total;) {
+    for (std::size_t idx0 = 0; idx0 < total;) {
         const int nb = choose_scalar_chunk(total - idx0);
         const int nb0 = split_scalar_chunk(nb);
         const int nb1 = nb - nb0;
@@ -2570,18 +2569,18 @@ void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, doubl
         double* grid1[kVectorBatch] = {};
 
         for (int b = 0; b < nb0; ++b) {
-            const int idx = idx0 + b;
-            const int f = idx / nlev;
-            const int k = idx - f * nlev;
-            spec0[b] = spec_in[f] + static_cast<std::size_t>(k) * nm;
-            grid0[b] = grid_out[f] + static_cast<std::size_t>(k) * gstride;
+            const std::size_t idx = idx0 + static_cast<std::size_t>(b);
+            const std::size_t f = idx / nl;
+            const std::size_t k = idx - f * nl;
+            spec0[b] = spec_in[f] + k * nm;
+            grid0[b] = grid_out[f] + k * gstride;
         }
         for (int b = 0; b < nb1; ++b) {
-            const int idx = idx0 + nb0 + b;
-            const int f = idx / nlev;
-            const int k = idx - f * nlev;
-            spec1[b] = spec_in[f] + static_cast<std::size_t>(k) * nm;
-            grid1[b] = grid_out[f] + static_cast<std::size_t>(k) * gstride;
+            const std::size_t idx = idx0 + static_cast<std::size_t>(nb0 + b);
+            const std::size_t f = idx / nl;
+            const std::size_t k = idx - f * nl;
+            spec1[b] = spec_in[f] + k * nm;
+            grid1[b] = grid_out[f] + k * gstride;
         }
 
         // Batched Legendre synthesis: paired Re/Im register-blocked GEMM microkernel per m
@@ -2674,7 +2673,7 @@ void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, doubl
             fft_inverse_grid<false>(nullptr, sB_re + boff, sB_im + boff, aB_re + boff, aB_im + boff,
                                     sc, grid1[b]);
         }
-        idx0 += nb;
+        idx0 += static_cast<std::size_t>(nb);
     }
 }
 

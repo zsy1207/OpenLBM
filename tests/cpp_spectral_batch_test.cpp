@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 #ifdef _OPENMP
@@ -251,7 +252,7 @@ void test_operator_omp_determinism_and_zero_worker_alloc(int T, int nlev) {
 } // namespace
 
 int main() {
-    // Edge-case null/empty no-ops
+    // Edge-case null/empty/negative no-ops and checked size_t multiplication guard
     {
         openlbm::Config cfg = openlbm::Config::make_default(21, 5);
         openlbm::Grid grid =
@@ -260,8 +261,19 @@ int main() {
         openlbm::SpectralTransform spec(grid);
         spec.s2g_batch_multi(nullptr, nullptr, 0, 5);
         spec.g2s_batch_multi(nullptr, nullptr, 3, 0);
+        spec.s2g_batch_multi(nullptr, nullptr, -1, 5);
+        spec.g2s_batch_multi(nullptr, nullptr, 3, -2);
         spec.s2g_batch_multi(nullptr, nullptr, 2, 3);
         spec.g2s_batch_multi(nullptr, nullptr, 2, 3);
+
+        bool caught_overflow = false;
+        try {
+            (void)openlbm::checked_mul_size(static_cast<std::size_t>(-1) / 2U + 1U, 2U,
+                                            "batch_multi_overflow_test");
+        } catch (const std::invalid_argument&) {
+            caught_overflow = true;
+        }
+        CHECK(caught_overflow);
     }
 
     // Scalar multi-field across truncations, level counts (including 1, 5, 9, 10, 15, 20),
