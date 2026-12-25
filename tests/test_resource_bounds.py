@@ -593,6 +593,66 @@ def test_gmres_large_restart_stays_bounded_and_matches_normal_solution() -> None
         np.testing.assert_allclose(res_huge_restart["T"], res_normal["T"], rtol=1e-6, atol=1e-8)
 
 
+def test_gmres_quadratic_krylov_memory_stays_bounded_on_small_grid() -> None:
+    """Small grids must cap Krylov dimension by N and quadratic H/gram memory instead of growing
+    unboundedly via automatic subspace extension or large restart."""
+    import os
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
+    )
+
+    script = """
+import sys
+import numpy as np
+from openlbm import DryLBM
+
+def get_hwm_mib():
+    if sys.platform != "linux":
+        return None
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024.0
+    return None
+
+with DryLBM(truncation=4, nlev=1, num_threads=1) as m:
+    rng = np.random.default_rng(42)
+    u = 20.0 + 15.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    v = 10.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    T = 280.0 + 10.0 * rng.standard_normal((1, m.nlat, m.nlon))
+    ps = 100000.0 + 1000.0 * rng.standard_normal((m.nlat, m.nlon))
+    m.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+    f = rng.standard_normal(m.state_size)
+
+    hwm_before = get_hwm_mib()
+    x, info = m.solve_steady_spec(f, tol=1e-15, max_iter=3000, restart=30)
+    hwm_after = get_hwm_mib()
+
+    assert info.iterations <= 3000
+    assert np.all(np.isfinite(x))
+    if hwm_before is not None and hwm_after is not None:
+        delta_mib = hwm_after - hwm_before
+        # Previously, auto-extension on N=100 grew m to 3000 (~72 MiB in H + gram_ alone);
+        # with the N and quadratic budget cap, m_mem_cap == 100 and HWM delta stays < 16 MiB.
+        assert delta_mib < 16.0, f"Unexpected GMRES HWM delta on T=4, nlev=1: {delta_mib:.2f} MiB"
+"""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Small-grid GMRES quadratic memory bound test failed:\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
 def test_xarray_bounds_reject_without_materializing_lazy_fields() -> None:
     """from_xarray and DryLBM.from_xarray must enforce limits before touching lazy .values."""
     from openlbm.io import from_xarray
@@ -1413,3 +1473,407 @@ def test_omp_regions_bounded_for_auto_num_threads_and_cross_thread_caller() -> N
     assert proc.returncode == 0, (
         f"Controlled OpenMP cap check failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     )
+
+
+def test_rejects_nc_string_payload_before_materializing(tmp_path: Path) -> None:
+    """NC_STRING variables must be rejected before materializing variable-length payloads."""
+    import tracemalloc
+
+    xr = pytest.importorskip("xarray")
+    nc_path = tmp_path / "nc_string_bomb.nc"
+    payload_bytes = 2 * 1024 * 1024
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        v = ds.createVariable("payload", str, ("x",), zlib=True)
+        v[0] = "A" * payload_bytes
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="payload"):
+            read_netcdf(nc_path, max_bytes=1024)
+        _, peak_nc = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_nc < payload_bytes // 2, f"read_netcdf materialized NC_STRING: peak={peak_nc} bytes"
+
+    # Also rejected when max_bytes is disabled
+    with pytest.raises(ValueError, match="payload"):
+        read_netcdf(nc_path, max_bytes=None)
+
+    with xr.open_dataset(nc_path) as xds:
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="payload"):
+                from_xarray(xds, max_bytes=1024)
+            _, peak_xr = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_xr < payload_bytes // 2, (
+            f"from_xarray materialized NC_STRING: peak={peak_xr} bytes"
+        )
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=None)
+
+
+def test_rejects_vltype_compound_and_fixed_width_string_dtypes(tmp_path: Path) -> None:
+    """NetCDF4 VLType, CompoundType, and fixed-width char/string variables must be rejected."""
+    import tracemalloc
+
+    xr = pytest.importorskip("xarray")
+
+    # 1. Variable-length integer array (VLType) with 2 MiB compressed payload
+    vl_path = tmp_path / "vltype.nc"
+    vl_payload_bytes = 500_000 * 4  # 2,000,000 bytes
+    with netCDF4.Dataset(str(vl_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        vl_t = ds.createVLType(np.int32, "vl_i4")
+        v = ds.createVariable("payload", vl_t, ("x",), zlib=True)
+        v[0] = np.zeros(500_000, dtype=np.int32)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="payload"):
+            read_netcdf(vl_path, max_bytes=1024)
+        _, peak_nc = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_nc < vl_payload_bytes // 2, f"read_netcdf materialized VLType: peak={peak_nc} bytes"
+
+    with xr.open_dataset(vl_path) as xds:
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="payload"):
+                from_xarray(xds, max_bytes=1024)
+            _, peak_xr = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_xr < vl_payload_bytes // 2, (
+            f"from_xarray materialized VLType: peak={peak_xr} bytes"
+        )
+
+    # 2. Wide CompoundType variable
+    cmp_path = tmp_path / "compound.nc"
+    with netCDF4.Dataset(str(cmp_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        cmp_dt = np.dtype([("a", "f8"), ("buf", "S1024")])
+        cmp_t = ds.createCompoundType(cmp_dt, "wide_cmp")
+        ds.createVariable("payload", cmp_t, ("x",))
+
+    with pytest.raises(ValueError, match="payload"):
+        read_netcdf(cmp_path, max_bytes=1024)
+    with xr.open_dataset(cmp_path) as xds:
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=1024)
+
+    # 3. Fixed-width character array (S1 with char dim -> S1024 in xarray)
+    char_path = tmp_path / "fixed_char.nc"
+    with netCDF4.Dataset(str(char_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        ds.createDimension("strlen", 1024)
+        v_char = ds.createVariable("payload", "S1", ("x", "strlen"), zlib=True)
+        v_char[0, :] = np.frombuffer(b"A" * 1024, dtype="S1")
+
+    with pytest.raises(ValueError, match="payload"):
+        read_netcdf(char_path, max_bytes=1024)
+    with xr.open_dataset(char_path) as xds:
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=1024)
+
+
+def test_xarray_rejects_non_numeric_dtypes_without_materializing() -> None:
+    """Lazy xarray DataArrays with non-numeric dtypes must fail before indexing."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    reads: list[str] = []
+
+    class _TrackingLazyTypedArray(BackendArray):
+        def __init__(self, name: str, shape: tuple[int, ...], dtype: np.dtype) -> None:
+            self._name = name
+            self.shape = shape
+            self.dtype = np.dtype(dtype)
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append(self._name)
+            raise AssertionError(f"Lazy array {self._name!r} should not be materialized")
+
+    bad_dtypes = [
+        np.dtype("complex64"),
+        np.dtype("complex128"),
+        np.dtype("datetime64[ns]"),
+        np.dtype("timedelta64[ns]"),
+        np.dtype("S1024"),
+        np.dtype("U1024"),
+        np.dtype("O"),
+        np.dtype([("x", "f8"), ("y", "i4")]),
+    ]
+    for dt in bad_dtypes:
+        ds = xr.Dataset(
+            data_vars={
+                "bad": xr.Variable(
+                    ("x",),
+                    indexing.LazilyIndexedArray(_TrackingLazyTypedArray("bad", (2,), dt)),
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="bad"):
+            from_xarray(ds, max_bytes=1024)
+        assert reads == [], f"Unexpected materialization for dtype={dt!r}: {reads}"
+
+
+def test_xarray_budgets_wide_numeric_dtype_by_itemsize() -> None:
+    """Numeric dtypes wider than float64 must be budgeted using max(8, dtype.itemsize)."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    wide_dt = np.dtype(np.longdouble)
+    if wide_dt.itemsize <= 8:
+        pytest.skip("Platform longdouble is not wider than 8 bytes")
+
+    reads: list[str] = []
+
+    class _TrackingWideArray(BackendArray):
+        def __init__(self, data: np.ndarray) -> None:
+            self._data = data
+            self.shape = data.shape
+            self.dtype = data.dtype
+
+        def _raw_indexing_method(self, key):
+            reads.append("wide")
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    arr = np.array([1.0, 2.0, 3.0, 4.0], dtype=wide_dt)
+    ds = xr.Dataset(
+        data_vars={
+            "wide": xr.Variable(
+                ("x",),
+                indexing.LazilyIndexedArray(_TrackingWideArray(arr)),
+            )
+        }
+    )
+
+    # 4 * 8 = 32 bytes would pass under a float64-only check, but 4 * itemsize exceeds 32
+    with pytest.raises(ValueError, match="exceeding max_bytes"):
+        from_xarray(ds, max_bytes=arr.size * 8)
+    assert reads == []
+
+    # Exact itemsize budget succeeds
+    out = from_xarray(ds, max_bytes=arr.size * wide_dt.itemsize)
+    assert reads == ["wide"]
+    np.testing.assert_allclose(out["fields"]["wide"], [1.0, 2.0, 3.0, 4.0])
+
+
+def test_valid_numeric_and_enum_dtypes_remain_supported(tmp_path: Path) -> None:
+    """Numeric dtypes, masked arrays, bool, and integer-backed EnumType remain supported."""
+    xr = pytest.importorskip("xarray")
+    nc_path = tmp_path / "valid_numeric.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        v_f32 = ds.createVariable("f32", "f4", ("x",), fill_value=-999.0)
+        v_f32[:] = np.ma.masked_array([1.5, -999.0, 3.5], mask=[False, True, False])
+
+        v_f64 = ds.createVariable("f64", "f8", ("x",))
+        v_f64[:] = [10.0, 20.0, 30.0]
+
+        v_i16 = ds.createVariable("i16", "i2", ("x",))
+        v_i16[:] = [-1, 0, 2]
+
+        v_u8 = ds.createVariable("u8", "u1", ("x",))
+        v_u8[:] = [0, 1, 2]
+
+        enum_t = ds.createEnumType(np.int16, "flag_enum", {"OFF": 0, "ON": 1})
+        v_enum = ds.createVariable("enum_var", enum_t, ("x",))
+        v_enum[:] = [0, 1, 0]
+
+    nc_data = read_netcdf(nc_path, max_bytes=4096)
+    assert np.isnan(nc_data["fields"]["f32"][1])
+    np.testing.assert_allclose(nc_data["fields"]["f64"], [10.0, 20.0, 30.0])
+    np.testing.assert_allclose(nc_data["fields"]["i16"], [-1.0, 0.0, 2.0])
+    np.testing.assert_allclose(nc_data["fields"]["u8"], [0.0, 1.0, 2.0])
+    np.testing.assert_allclose(nc_data["fields"]["enum_var"], [0.0, 1.0, 0.0])
+
+    with xr.open_dataset(nc_path) as xds:
+        xr_data = from_xarray(xds, max_bytes=4096)
+    assert np.isnan(xr_data["fields"]["f32"][1])
+    np.testing.assert_allclose(xr_data["fields"]["enum_var"], [0.0, 1.0, 0.0])
+
+    # Explicit boolean DataArray in xarray
+    ds_bool = xr.Dataset(data_vars={"flag": ("x", np.array([True, False, True], dtype=np.bool_))})
+    bool_data = from_xarray(ds_bool, max_bytes=1024)
+    np.testing.assert_allclose(bool_data["fields"]["flag"], [1.0, 0.0, 1.0])
+
+
+def test_annotated_int32_dataarray_ignores_user_datatype_metadata(tmp_path: Path) -> None:
+    """User-defined ``attrs['datatype']`` must never be mistaken for backend schema."""
+    import tracemalloc
+
+    xr = pytest.importorskip("xarray")
+    from openlbm.io import _extract_backend_datatype
+
+    # 1. Benign ordinary in-memory int32 DataArray carrying a user datatype label
+    for user_label in ("user-defined-label", str):
+        da = xr.DataArray(
+            np.array([10, 20, 30], dtype=np.int32),
+            dims=("x",),
+            attrs={"datatype": user_label},
+        )
+        assert _extract_backend_datatype(da) is None
+        out = from_xarray(xr.Dataset({"obs": da}), max_bytes=1024)
+        np.testing.assert_allclose(out["fields"]["obs"], [10.0, 20.0, 30.0])
+
+    # 2. Benign file-backed NetCDF4 int32 variable carrying a user datatype attribute
+    nc_ok = tmp_path / "annotated_int32.nc"
+    with netCDF4.Dataset(str(nc_ok), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        v = ds.createVariable("obs", "i4", ("x",))
+        v[:] = [4, 5, 6]
+        v.setncattr("datatype", "user-defined-label")
+
+    with xr.open_dataset(nc_ok) as xds:
+        assert xds["obs"].attrs["datatype"] == "user-defined-label"
+        assert _extract_backend_datatype(xds["obs"]) == np.dtype("int32")
+        out_nc = from_xarray(xds, max_bytes=1024)
+    np.testing.assert_allclose(out_nc["fields"]["obs"], [4.0, 5.0, 6.0])
+
+    # 3. Adversarial NetCDF4 VLType carrying datatype='float64' attr must still be rejected
+    nc_vl = tmp_path / "vl_spoofed_datatype_attr.nc"
+    payload_bytes = 500_000 * 4
+    with netCDF4.Dataset(str(nc_vl), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 1)
+        vl_t = ds.createVLType(np.int32, "vl_i4")
+        v = ds.createVariable("payload", vl_t, ("x",), zlib=True)
+        v[0] = np.zeros(500_000, dtype=np.int32)
+        v.setncattr("datatype", "float64")
+
+    with xr.open_dataset(nc_vl) as xds:
+        assert xds["payload"].attrs["datatype"] == "float64"
+        assert isinstance(_extract_backend_datatype(xds["payload"]), netCDF4.VLType)
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="payload"):
+                from_xarray(xds, max_bytes=1024)
+            _, peak_xr = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_xr < payload_bytes // 2, (
+            f"from_xarray materialized spoofed VLType: peak={peak_xr} bytes"
+        )
+
+
+def test_annotated_int32_scipy_netcdf3_roundtrip(tmp_path: Path) -> None:
+    """scipy/NetCDF3 netcdf_variable exposes file attrs on __dict__; use real numeric layout."""
+    xr = pytest.importorskip("xarray")
+    scipy_io = pytest.importorskip("scipy.io")
+    from openlbm.io import _extract_backend_datatype
+
+    # 1. Benign annotated int32 NetCDF3 roundtrip (three values) via xarray's scipy engine
+    nc3_ok = tmp_path / "annotated_int32_nc3.nc"
+    with scipy_io.netcdf_file(str(nc3_ok), "w") as ds:
+        ds.createDimension("x", 3)
+        v = ds.createVariable("obs", "i", ("x",))
+        v[:] = np.array([7, 8, 9], dtype=np.int32)
+        v.datatype = "user-defined-label"
+        v.dtype = "user-defined-dtype"
+
+    with xr.open_dataset(nc3_ok, engine="scipy") as xds:
+        assert xds["obs"].attrs["datatype"] == "user-defined-label"
+        assert xds["obs"].attrs["dtype"] == "user-defined-dtype"
+        backend_dt = _extract_backend_datatype(xds["obs"])
+        assert isinstance(backend_dt, np.dtype)
+        assert backend_dt.kind == "i"
+        assert backend_dt.itemsize == 4
+        out_scipy = from_xarray(xds, max_bytes=1024)
+    np.testing.assert_allclose(out_scipy["fields"]["obs"], [7.0, 8.0, 9.0])
+
+    # 2. Adversarial non-numeric char variable carrying datatype='float64' attr is still rejected
+    nc3_char = tmp_path / "char_spoofed_datatype_nc3.nc"
+    with scipy_io.netcdf_file(str(nc3_char), "w") as ds:
+        ds.createDimension("x", 3)
+        v_char = ds.createVariable("payload", "c", ("x",))
+        v_char[:] = np.array([b"a", b"b", b"c"], dtype="S1")
+        v_char.datatype = "float64"
+        v_char.dtype = "float64"
+
+    with xr.open_dataset(nc3_char, engine="scipy") as xds:
+        assert xds["payload"].attrs["datatype"] == "float64"
+        backend_dt = _extract_backend_datatype(xds["payload"])
+        assert isinstance(backend_dt, np.dtype)
+        assert backend_dt.kind == "S"
+        with pytest.raises(ValueError, match="payload"):
+            from_xarray(xds, max_bytes=1024)
+
+
+def test_file_backed_xarray_fails_closed_when_schema_cannot_be_established() -> None:
+    """File-backed lazy arrays must fail closed if backend variable inspection fails."""
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    reads: list[str] = []
+
+    class _FailingGetArrayBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def get_array(self):
+            raise RuntimeError("datastore closed")
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("failing")
+            raise AssertionError("Should not materialize when schema inspection fails")
+
+    class _OpaqueVarBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def get_array(self):
+            return object()
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("opaque")
+            raise AssertionError("Should not materialize when backend variable lacks schema")
+
+    class _NoGetterDatastoreBackend(BackendArray):
+        def __init__(self) -> None:
+            self.datastore = object()
+            self.variable_name = "bad"
+            self.shape = (2,)
+            self.dtype = np.dtype("int32")
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append("nogetter")
+            raise AssertionError("Should not materialize when backend cannot be inspected")
+
+    for backend in (
+        _FailingGetArrayBackend(),
+        _OpaqueVarBackend(),
+        _NoGetterDatastoreBackend(),
+    ):
+        ds = xr.Dataset(
+            data_vars={
+                "bad": xr.Variable(
+                    ("x",),
+                    indexing.LazilyIndexedArray(backend),
+                    attrs={"datatype": "int32"},
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="bad"):
+            from_xarray(ds, max_bytes=1024)
+        assert reads == []

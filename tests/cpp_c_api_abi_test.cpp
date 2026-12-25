@@ -515,6 +515,111 @@ void test_v2_invalid_size_and_abi_version() {
     REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 7, 5) == 0);
     cfg.abi_version = 999u;
     REQUIRE(openlbm_create_v2(&cfg) == nullptr);
+
+    // Reserved allow_aliased_grid slot still enforces 0/1 range for ABI compatibility
+    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 7, 5) == 0);
+    cfg.allow_aliased_grid = 2;
+    REQUIRE(openlbm_create_v2(&cfg) == nullptr);
+    REQUIRE(std::string(openlbm_last_error(nullptr)).find("allow_aliased_grid") !=
+            std::string::npos);
+}
+
+void test_invalid_solver_type_and_scheme_enums() {
+    OpenLBMConfigV2 cfg;
+    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 4, 2) == 0);
+    OpenLBMHandle* h = openlbm_create_v2(&cfg);
+    REQUIRE(h != nullptr);
+
+    const std::size_t state_size = static_cast<std::size_t>(openlbm_get_state_size(h));
+    std::vector<double> f_spec(state_size, 0.0);
+    std::vector<double> x_spec(state_size, 0.0);
+    OpenLBMSolveInfo info{};
+    OpenLBMSolveInfoEx info_ex{};
+    OpenLBMResidualDiagnostics diag{};
+
+    const int bad_enums[2] = {-1, 2};
+
+    for (int bad_solver : bad_enums) {
+        auto check_solver_err = [h]() {
+            const std::string err = openlbm_last_error(h);
+            REQUIRE(!err.empty());
+            REQUIRE(err.find("OPENLBM_SOLVER_GMRES") != std::string::npos);
+            REQUIRE(err.find("OPENLBM_SOLVER_BICGSTAB") != std::string::npos);
+        };
+
+        REQUIRE(openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5, bad_solver,
+                                          &info) == -1);
+        check_solver_err();
+
+        info_ex = OpenLBMSolveInfoEx{};
+        info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+        REQUIRE(openlbm_solve_steady_spec_ex(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
+                                             bad_solver, &info_ex) == -1);
+        check_solver_err();
+
+        info_ex = OpenLBMSolveInfoEx{};
+        info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+        REQUIRE(openlbm_solve_steady_spec_with_norm(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
+                                                    bad_solver, OPENLBM_NORM_ENERGY_SCALED,
+                                                    &info_ex) == -1);
+        check_solver_err();
+
+        REQUIRE(openlbm_solve_steady_grid(h, nullptr, nullptr, nullptr, nullptr, 1, 1e-6, 10, 5,
+                                          bad_solver, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                          nullptr, &info) == -1);
+        check_solver_err();
+
+        info_ex = OpenLBMSolveInfoEx{};
+        info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+        REQUIRE(openlbm_solve_steady_grid_ex(h, nullptr, nullptr, nullptr, nullptr, 1, 1e-6, 10, 5,
+                                             bad_solver, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, nullptr, &info_ex) == -1);
+        check_solver_err();
+
+        info_ex = OpenLBMSolveInfoEx{};
+        info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+        REQUIRE(openlbm_solve_steady_grid_with_norm(h, nullptr, nullptr, nullptr, nullptr, 1, 1e-6,
+                                                    10, 5, bad_solver, OPENLBM_NORM_ENERGY_SCALED,
+                                                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                    nullptr, &info_ex, &diag) == -1);
+        check_solver_err();
+    }
+
+    const int step_counts[2] = {0, 1};
+    for (int nsteps : step_counts) {
+        for (int bad_scheme : bad_enums) {
+            auto check_scheme_err = [h]() {
+                const std::string err = openlbm_last_error(h);
+                REQUIRE(!err.empty());
+                REQUIRE(err.find("OPENLBM_SCHEME_SEMI_IMPLICIT") != std::string::npos);
+                REQUIRE(err.find("OPENLBM_SCHEME_RK4") != std::string::npos);
+            };
+
+            REQUIRE(openlbm_integrate_spec(h, nullptr, f_spec.data(), 1800.0, nsteps, bad_scheme,
+                                           x_spec.data(), &info) == -1);
+            check_scheme_err();
+
+            info_ex = OpenLBMSolveInfoEx{};
+            info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+            REQUIRE(openlbm_integrate_spec_ex(h, nullptr, f_spec.data(), 1800.0, nsteps, bad_scheme,
+                                              x_spec.data(), &info_ex) == -1);
+            check_scheme_err();
+
+            REQUIRE(openlbm_integrate_grid(h, nullptr, nullptr, nullptr, nullptr, 1, 1800.0, nsteps,
+                                           bad_scheme, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                           nullptr, &info) == -1);
+            check_scheme_err();
+
+            info_ex = OpenLBMSolveInfoEx{};
+            info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+            REQUIRE(openlbm_integrate_grid_ex(h, nullptr, nullptr, nullptr, nullptr, 1, 1800.0,
+                                              nsteps, bad_scheme, nullptr, nullptr, nullptr,
+                                              nullptr, nullptr, nullptr, &info_ex) == -1);
+            check_scheme_err();
+        }
+    }
+
+    openlbm_destroy(h);
 }
 
 } // namespace
@@ -526,5 +631,6 @@ int main() {
     test_v2_current_unified_header_caller();
     test_v2_future_extended_header_caller();
     test_v2_invalid_size_and_abi_version();
+    test_invalid_solver_type_and_scheme_enums();
     return 0;
 }

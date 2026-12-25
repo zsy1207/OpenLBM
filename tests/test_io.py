@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -1642,43 +1643,42 @@ def test_rotated_grid_x_wind_y_wind_rejected_with_rotate_regrid_diagnostic(
 
 
 def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
-    """Verify write_netcdf applies N->S Gaussian fallback for even nlat>=2 and preserves hemispheres."""
+    """Verify write_netcdf applies S->N Gaussian fallback for even nlat>=2 and preserves hemispheres."""
     import netCDF4
     from openlbm import DryLBM
 
     for nlev, nlat, nlon, trunc in ((4, 8, 16, 4), (2, 2, 4, 1)):
         expected_sigma = np.linspace(0.05, 0.95, nlev)
         mu, _ = np.polynomial.legendre.leggauss(nlat)
-        expected_lat_ns = np.rad2deg(np.arcsin(mu))[::-1]  # North-to-South
-        expected_lat_sn = expected_lat_ns[::-1]
+        expected_lat_sn = np.rad2deg(np.arcsin(mu))  # South-to-North
         expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
-        # Asymmetric hemisphere field in N->S order (row 0 = North > 0, row -1 = South < 0)
-        lat_profile = np.linspace(20.0, -10.0, nlat, dtype=np.float64)
-        T_ns = np.broadcast_to(
+        # Asymmetric hemisphere field in S->N order (row 0 = South < 0, row -1 = North > 0)
+        lat_profile = np.linspace(-10.0, 20.0, nlat, dtype=np.float64)
+        T_sn = np.broadcast_to(
             260.0 + lat_profile[None, :, None] + np.arange(nlev)[:, None, None],
             (nlev, nlat, nlon),
         ).copy()
-        u_ns = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
-        ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
+        u_sn = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
+        ps_sn = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
         nc_path = tmp_io_dir / f"fallback_nlat_{nlat}.nc"
-        write_netcdf(nc_path, {"u": u_ns, "T": T_ns, "ps": ps_ns}, sigma=expected_sigma)
+        write_netcdf(nc_path, {"u": u_sn, "T": T_sn, "ps": ps_sn}, sigma=expected_sigma)
         nc_data = read_netcdf(nc_path)
         np.testing.assert_allclose(nc_data["sigma"], expected_sigma, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(nc_data["lat"], expected_lat_ns, rtol=1e-12, atol=1e-12)
-        assert float(nc_data["lat"][0]) > 0.0 > float(nc_data["lat"][-1])
+        np.testing.assert_allclose(nc_data["lat"], expected_lat_sn, rtol=1e-12, atol=1e-12)
+        assert float(nc_data["lat"][0]) < 0.0 < float(nc_data["lat"][-1])
         np.testing.assert_allclose(nc_data["lon"], expected_lon, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(nc_data["fields"]["T"], T_ns, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nc_data["fields"]["T"], T_sn, rtol=1e-12, atol=1e-12)
 
-        # Writer-to-model round-trip preserves NH/SH placement (model.lat is S->N, model.sigma is descending)
+        # Writer-to-model round-trip preserves NH/SH placement without flipping latitude
         with DryLBM.from_netcdf(nc_path, truncation=trunc) as loaded:
             np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
             bs = loaded.get_basic_state()
-            # Sigma was ascending [0.05..0.95] -> flipped to descending; lat was N->S -> flipped to S->N
-            np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
-            np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-12, atol=1e-12)
-            np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-12, atol=1e-12)
+            # Sigma was ascending [0.05..0.95] -> flipped to descending; lat is already S->N
+            np.testing.assert_allclose(bs["T"], T_sn[::-1, :, :], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs["u"], u_sn[::-1, :, :], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bs["ps"], ps_sn, rtol=1e-12, atol=1e-12)
             # Northernmost row in model (loaded.lat > 0) has the NH (+20) value, southernmost has SH (-10)
             assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0)
             assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0)
@@ -1692,70 +1692,213 @@ def test_fallback_coordinates_netcdf(tmp_io_dir: Path) -> None:
                 assert ds.variables["u"].standard_name == FIELD_META["u"]["standard_name"]
                 assert ds.variables["ps"].units == FIELD_META["ps"]["units"]
 
-    # Odd nlat retains uniform cell-centered North-to-South fallback
+    # Odd nlat uses uniform cell-centered South-to-North fallback
     for fallback_nlat in (1, 3, 5):
         fb_fields = {"ps": np.zeros((fallback_nlat, 4), dtype=np.float64)}
         fb_path = tmp_io_dir / f"fallback_odd_nlat_{fallback_nlat}.nc"
         write_netcdf(fb_path, fb_fields)
         fb_data = read_netcdf(fb_path)
         expected_uniform = np.linspace(
-            90.0 - 90.0 / fallback_nlat, -90.0 + 90.0 / fallback_nlat, fallback_nlat
+            -90.0 + 90.0 / fallback_nlat, 90.0 - 90.0 / fallback_nlat, fallback_nlat
         )
         np.testing.assert_allclose(fb_data["lat"], expected_uniform, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.grib
 def test_fallback_coordinates_grib(tmp_io_dir: Path) -> None:
-    """Verify write_grib applies N->S Gaussian fallback for even nlat>=2 (including N=1) and preserves hemispheres."""
+    """Verify write_grib applies S->N Gaussian fallback for even nlat>=2 (including N=1) and preserves hemispheres."""
     import eccodes as ec
     from openlbm import DryLBM
 
     for nlev, nlat, nlon, trunc in ((4, 8, 16, 4), (2, 2, 4, 1)):
         expected_sigma = np.linspace(0.05, 0.95, nlev)
         mu, _ = np.polynomial.legendre.leggauss(nlat)
-        expected_lat_ns = np.rad2deg(np.arcsin(mu))[::-1]  # North-to-South
-        expected_lat_sn = expected_lat_ns[::-1]
+        expected_lat_sn = np.rad2deg(np.arcsin(mu))  # South-to-North
         expected_lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
 
-        # Asymmetric hemisphere field in N->S order (row 0 = North > 0, row -1 = South < 0)
-        lat_profile = np.linspace(20.0, -10.0, nlat, dtype=np.float64)
-        T_ns = np.broadcast_to(
+        # Asymmetric hemisphere field in S->N order (row 0 = South < 0, row -1 = North > 0)
+        lat_profile = np.linspace(-10.0, 20.0, nlat, dtype=np.float64)
+        T_sn = np.broadcast_to(
             260.0 + lat_profile[None, :, None] + np.arange(nlev)[:, None, None],
             (nlev, nlat, nlon),
         ).copy()
-        u_ns = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
-        ps_ns = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
+        u_sn = np.broadcast_to(lat_profile[None, :, None], (nlev, nlat, nlon)).copy()
+        ps_sn = np.broadcast_to(101325.0 + 100.0 * lat_profile[:, None], (nlat, nlon)).copy()
 
         grib_path = tmp_io_dir / f"fallback_nlat_{nlat}.grib2"
-        write_grib(grib_path, {"u": u_ns, "T": T_ns, "ps": ps_ns}, sigma=expected_sigma)
+        write_grib(grib_path, {"u": u_sn, "T": T_sn, "ps": ps_sn}, sigma=expected_sigma)
 
-        # Verify GRIB2 encodes regular_gg with N = nlat // 2 (including N=1 for nlat=2)
+        # Verify GRIB2 encodes regular_gg with N = nlat // 2 and jScansPositively == 1
         with open(grib_path, "rb") as fin:
             h = ec.codes_grib_new_from_file(fin)
             assert h is not None
             try:
                 assert ec.codes_get_string(h, "gridType") == "regular_gg"
                 assert ec.codes_get_long(h, "N") == nlat // 2
-                assert ec.codes_get_long(h, "jScansPositively") == 0
+                assert ec.codes_get_long(h, "jScansPositively") == 1
             finally:
                 ec.codes_release(h)
 
         grib_data = read_grib(grib_path)
         np.testing.assert_allclose(grib_data["sigma"], expected_sigma, rtol=1e-5, atol=1e-6)
-        np.testing.assert_allclose(grib_data["lat"], expected_lat_ns, rtol=1e-4, atol=1e-3)
-        assert float(grib_data["lat"][0]) > 0.0 > float(grib_data["lat"][-1])
+        np.testing.assert_allclose(grib_data["lat"], expected_lat_sn, rtol=1e-4, atol=1e-3)
+        assert float(grib_data["lat"][0]) < 0.0 < float(grib_data["lat"][-1])
         np.testing.assert_allclose(grib_data["lon"], expected_lon, rtol=1e-4, atol=1e-3)
-        np.testing.assert_allclose(grib_data["fields"]["T"], T_ns, rtol=1e-4, atol=1e-3)
+        np.testing.assert_allclose(grib_data["fields"]["T"], T_sn, rtol=1e-4, atol=1e-3)
 
-        # Writer-to-model round-trip preserves NH/SH placement
+        # Writer-to-model round-trip preserves NH/SH placement without flipping latitude
         with DryLBM.from_grib(grib_path, truncation=trunc) as loaded:
             np.testing.assert_allclose(loaded.lat, expected_lat_sn, rtol=1e-12, atol=1e-12)
             bs = loaded.get_basic_state()
-            np.testing.assert_allclose(bs["T"], T_ns[::-1, ::-1, :], rtol=1e-4, atol=1e-3)
-            np.testing.assert_allclose(bs["u"], u_ns[::-1, ::-1, :], rtol=1e-4, atol=1e-3)
-            np.testing.assert_allclose(bs["ps"], ps_ns[::-1, :], rtol=1e-4, atol=1e-2)
+            np.testing.assert_allclose(bs["T"], T_sn[::-1, :, :], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(bs["u"], u_sn[::-1, :, :], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(bs["ps"], ps_sn, rtol=1e-4, atol=1e-2)
             assert float(bs["u"][0, -1, 0]) == pytest.approx(20.0, abs=1e-3)
             assert float(bs["u"][0, 0, 0]) == pytest.approx(-10.0, abs=1e-3)
+
+    # Odd nlat uses uniform cell-centered South-to-North fallback (nlat==1 stays [0.0], jScansPositively==0)
+    for fallback_nlat in (1, 3, 5):
+        fb_fields = {"ps": np.full((fallback_nlat, 4), 101325.0, dtype=np.float64)}
+        fb_path = tmp_io_dir / f"fallback_odd_nlat_{fallback_nlat}.grib2"
+        write_grib(fb_path, fb_fields)
+        with open(fb_path, "rb") as fin:
+            h = ec.codes_grib_new_from_file(fin)
+            assert h is not None
+            try:
+                assert ec.codes_get_string(h, "gridType") == "regular_ll"
+                expected_j_scan = 1 if fallback_nlat > 1 else 0
+                assert ec.codes_get_long(h, "jScansPositively") == expected_j_scan
+            finally:
+                ec.codes_release(h)
+        fb_data = read_grib(fb_path)
+        expected_uniform = np.linspace(
+            -90.0 + 90.0 / fallback_nlat, 90.0 - 90.0 / fallback_nlat, fallback_nlat
+        )
+        np.testing.assert_allclose(fb_data["lat"], expected_uniform, rtol=1e-4, atol=1e-3)
+
+
+def test_drylbm_roundtrip_netcdf_omitted_lat_preserves_hemispheres(tmp_io_dir: Path) -> None:
+    """Exporting DryLBM basic state and forcing via write_netcdf with lat=None preserves hemispheres."""
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        # Build an asymmetric NH/SH basic state on the model's S->N grid
+        lat_rad = np.deg2rad(ref.lat)
+        lon_rad = np.deg2rad(ref.lon)
+        u_ref = np.broadcast_to(
+            15.0 * np.sin(lat_rad)[None, :, None]
+            + 5.0 * np.cos(lon_rad)[None, None, :]
+            + ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        v_ref = np.broadcast_to(
+            3.0 * np.sin(lat_rad)[None, :, None] * np.sin(lon_rad)[None, None, :],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        T_ref = np.broadcast_to(
+            260.0 + 25.0 * np.sin(lat_rad)[None, :, None] + 20.0 * ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        ps_ref = np.broadcast_to(
+            101325.0 + 500.0 * np.sin(lat_rad)[:, None],
+            (ref.nlat, ref.nlon),
+        ).copy()
+        ref.set_basic_state(u=u_ref, v=v_ref, T=T_ref, ps=ps_ref)
+        bs_ref = ref.get_basic_state()
+
+        # Off-equatorial Northern Hemisphere forcing peak
+        q_ref = make_gill_heating(ref.lat, ref.lon, ref.sigma, lon0_deg=180.0, lat0_deg=25.0)
+        ref_peak_lat = float(ref.lat[np.unravel_index(np.argmax(q_ref), q_ref.shape)[-2]])
+        assert ref_peak_lat > 15.0
+
+        bs_path = tmp_io_dir / "drylbm_bs_no_lat.nc"
+        forcing_path = tmp_io_dir / "drylbm_forcing_no_lat.nc"
+        write_netcdf(bs_path, bs_ref, sigma=ref.sigma)
+        write_netcdf(forcing_path, {"forcing_T": q_ref}, sigma=ref.sigma)
+
+        raw_bs = read_netcdf(bs_path)
+        np.testing.assert_allclose(raw_bs["lat"], ref.lat, rtol=1e-12, atol=1e-12)
+
+        with DryLBM.from_netcdf(bs_path, truncation=10) as loaded:
+            bs_loaded = loaded.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(bs_loaded[key], bs_ref[key], rtol=1e-12, atol=1e-12)
+
+            f_loaded = loaded.read_forcing(forcing_path)["forcing_T"]
+            assert f_loaded is not None
+            np.testing.assert_allclose(f_loaded, q_ref, rtol=1e-12, atol=1e-15)
+            loaded_peak_lat = float(
+                loaded.lat[np.unravel_index(np.argmax(f_loaded), f_loaded.shape)[-2]]
+            )
+            assert loaded_peak_lat == pytest.approx(ref_peak_lat)
+
+
+@pytest.mark.grib
+def test_drylbm_roundtrip_grib_omitted_lat_preserves_hemispheres(tmp_io_dir: Path) -> None:
+    """Exporting DryLBM basic state and forcing via write_grib with lat=None preserves hemispheres."""
+    import eccodes as ec
+    from conftest import make_gill_heating
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=10, nlev=5) as ref:
+        lat_rad = np.deg2rad(ref.lat)
+        lon_rad = np.deg2rad(ref.lon)
+        u_ref = np.broadcast_to(
+            15.0 * np.sin(lat_rad)[None, :, None]
+            + 5.0 * np.cos(lon_rad)[None, None, :]
+            + ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        v_ref = np.broadcast_to(
+            3.0 * np.sin(lat_rad)[None, :, None] * np.sin(lon_rad)[None, None, :],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        T_ref = np.broadcast_to(
+            260.0 + 25.0 * np.sin(lat_rad)[None, :, None] + 20.0 * ref.sigma[:, None, None],
+            (ref.nlev, ref.nlat, ref.nlon),
+        ).copy()
+        ps_ref = np.broadcast_to(
+            101325.0 + 500.0 * np.sin(lat_rad)[:, None],
+            (ref.nlat, ref.nlon),
+        ).copy()
+        ref.set_basic_state(u=u_ref, v=v_ref, T=T_ref, ps=ps_ref)
+        bs_ref = ref.get_basic_state()
+
+        q_ref = make_gill_heating(ref.lat, ref.lon, ref.sigma, lon0_deg=180.0, lat0_deg=25.0)
+        ref_peak_lat = float(ref.lat[np.unravel_index(np.argmax(q_ref), q_ref.shape)[-2]])
+        assert ref_peak_lat > 15.0
+
+        bs_path = tmp_io_dir / "drylbm_bs_no_lat.grib2"
+        forcing_path = tmp_io_dir / "drylbm_forcing_no_lat.grib2"
+        write_grib(bs_path, bs_ref, sigma=ref.sigma, bits_per_value=24)
+        write_grib(forcing_path, {"forcing_T": q_ref}, sigma=ref.sigma, bits_per_value=24)
+
+        with open(bs_path, "rb") as fin:
+            h = ec.codes_grib_new_from_file(fin)
+            assert h is not None
+            try:
+                assert ec.codes_get_long(h, "jScansPositively") == 1
+            finally:
+                ec.codes_release(h)
+
+        raw_bs = read_grib(bs_path)
+        np.testing.assert_allclose(raw_bs["lat"], ref.lat, rtol=1e-4, atol=1e-3)
+
+        with DryLBM.from_grib(bs_path, truncation=10) as loaded:
+            bs_loaded = loaded.get_basic_state()
+            for key in ("u", "v", "T", "ps"):
+                span = max(float(np.ptp(bs_ref[key])), 1.0)
+                assert float(np.max(np.abs(bs_loaded[key] - bs_ref[key]))) / span < 1e-4
+
+            f_loaded = loaded.read_forcing(forcing_path)["forcing_T"]
+            assert f_loaded is not None
+            span = max(float(np.ptp(q_ref)), 1e-15)
+            assert float(np.max(np.abs(f_loaded - q_ref))) / span < 1e-5
+            loaded_peak_lat = float(
+                loaded.lat[np.unravel_index(np.argmax(f_loaded), f_loaded.shape)[-2]]
+            )
+            assert loaded_peak_lat == pytest.approx(ref_peak_lat)
 
 
 def test_to_xarray_omits_none_coords_and_preserves_cf_attrs() -> None:
@@ -2099,6 +2242,263 @@ def test_write_grib_preserves_umask_permissions(
     assert not out_path.is_symlink() and out_path.is_file()
     assert out_path.read_bytes() == stub.payload
     assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_preserves_existing_private_regular_file_mode(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Replacing an existing 0600 regular file must not widen its permissions under a 0022 umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02INIT7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"private_{use_dir_fd}.grib2"
+    write_grib(out_path, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(out_path, 0o600)
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+
+    updated_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02UPDT7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: updated_stub)
+
+    old_mask = os.umask(0o022)
+    try:
+        written = write_grib(out_path, {"ps": np.full((4, 8), 3.25, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert out_path.read_bytes() == updated_stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_mode_preservation_does_not_follow_destination_symlink_and_respects_stricter_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Mode preservation ignores destination symlinks and conservatively honors stricter umasks."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    stub = _StubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    # Destination symlink pointing to a 0600 target must not be followed for mode or content
+    canary = tmp_io_dir / "private_canary.txt"
+    canary.write_text("OPENLBM_CANARY_KEEP", encoding="utf-8")
+    os.chmod(canary, 0o600)
+    symlink_out = tmp_io_dir / f"symlink_out_{use_dir_fd}.grib2"
+    os.symlink(canary, symlink_out)
+
+    old_mask = os.umask(0o022)
+    try:
+        write_grib(symlink_out, {"ps": np.ones((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert canary.read_text(encoding="utf-8") == "OPENLBM_CANARY_KEEP"
+    assert stat.S_IMODE(canary.stat().st_mode) == 0o600
+    assert not symlink_out.is_symlink() and symlink_out.is_file()
+    assert symlink_out.read_bytes() == stub.payload
+    assert stat.S_IMODE(symlink_out.stat().st_mode) == 0o644
+
+    # Existing 0644 regular file replaced under stricter 0077 umask is conservatively restricted to 0600
+    existing_out = tmp_io_dir / f"widened_existing_{use_dir_fd}.grib2"
+    write_grib(existing_out, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(existing_out, 0o644)
+
+    old_mask = os.umask(0o077)
+    try:
+        write_grib(existing_out, {"ps": np.full((4, 8), 2.0, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert stat.S_IMODE(existing_out.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_grib_stages_temp_file_privately_during_write(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """Temporary GRIB2 staging artifacts must not be group/world accessible during writes."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    observed_entries: list[tuple[str, bool, int]] = []
+
+    class _InspectingStubEccodes(_StubEccodes):
+        def codes_get_message(self, _h: int) -> bytes:
+            for entry in tmp_io_dir.iterdir():
+                if entry.name.startswith(".openlbm-grib-"):
+                    st = os.lstat(entry)
+                    observed_entries.append(
+                        (entry.name, stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))
+                    )
+            return super().codes_get_message(_h)
+
+    stub = _InspectingStubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"staged_{use_dir_fd}.grib2"
+    old_mask = os.umask(0o022)
+    try:
+        write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert len(observed_entries) == 1
+    _name, is_dir, mode = observed_entries[0]
+    assert is_dir and mode == 0o700
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o644
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+@pytest.mark.parametrize(("mask", "expected_mode"), [(0o177, 0o600), (0o137, 0o640)])
+def test_write_grib_preserves_staging_dir_traversal_under_masking_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+    mask: int,
+    expected_mode: int,
+) -> None:
+    """Private staging dir remains owner-traversable under umasks like 0177 without changing umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    observed_entries: list[tuple[str, bool, int]] = []
+
+    class _InspectingStubEccodes(_StubEccodes):
+        def codes_get_message(self, _h: int) -> bytes:
+            for entry in tmp_io_dir.iterdir():
+                if entry.name.startswith(".openlbm-grib-"):
+                    st = os.lstat(entry)
+                    observed_entries.append(
+                        (entry.name, stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))
+                    )
+            return super().codes_get_message(_h)
+
+    stub = _InspectingStubEccodes()
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: stub)
+
+    out_path = tmp_io_dir / f"umask_{mask:03o}_{use_dir_fd}.grib2"
+    real_umask = os.umask
+    old_mask = real_umask(mask)
+    try:
+
+        def _forbid_umask(_mask: int) -> int:
+            raise AssertionError("write_grib must not call os.umask")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("openlbm.io.os.umask", _forbid_umask)
+            written = write_grib(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        real_umask(old_mask)
+
+    assert written == out_path
+    assert len(observed_entries) == 1
+    _name, is_dir, dir_mode = observed_entries[0]
+    assert is_dir and dir_mode == 0o700
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert out_path.read_bytes() == stub.payload
+    assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX file mode permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+@pytest.mark.parametrize("failure_stage", ["dest_stat", "tmp_stat"])
+def test_write_grib_fails_closed_when_existing_regular_file_mode_cannot_be_determined(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+    failure_stage: str,
+) -> None:
+    """Replacing an existing regular file must fail closed if destination or staged mode cannot be read."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    initial_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02KEEP7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: initial_stub)
+
+    out_path = tmp_io_dir / f"fail_closed_{failure_stage}_{use_dir_fd}.grib2"
+    write_grib(out_path, {"ps": np.ones((4, 8), dtype=np.float64)})
+    os.chmod(out_path, 0o600)
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+
+    updated_stub = _StubEccodes(payload=b"GRIB\x00\x00\x00\x02OVER7777")
+    monkeypatch.setattr("openlbm.io._import_eccodes", lambda: updated_stub)
+
+    old_mask = os.umask(0o022)
+    try:
+        with monkeypatch.context() as mp:
+            if failure_stage == "dest_stat":
+                if use_dir_fd:
+                    real_stat = os.stat
+
+                    def _failing_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                        if path == out_path.name and kwargs.get("dir_fd") is not None:
+                            raise PermissionError(errno.EACCES, "cannot stat destination")
+                        return real_stat(path, *args, **kwargs)
+
+                    mp.setattr("openlbm.io.os.stat", _failing_stat)
+                    mp.setattr(
+                        "openlbm.io.os.supports_dir_fd", os.supports_dir_fd | {_failing_stat}
+                    )
+                else:
+                    real_lstat = os.lstat
+
+                    def _failing_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                        if Path(path) == out_path:
+                            raise PermissionError(errno.EACCES, "cannot lstat destination")
+                        return real_lstat(path, *args, **kwargs)
+
+                    mp.setattr("openlbm.io.os.lstat", _failing_lstat)
+            else:
+
+                def _failing_fstat(_fd: int) -> os.stat_result:
+                    raise OSError(errno.EIO, "cannot fstat staged file")
+
+                mp.setattr("openlbm.io.os.fstat", _failing_fstat)
+
+            with pytest.raises(OSError):
+                write_grib(out_path, {"ps": np.full((4, 8), 2.0, dtype=np.float64)})
+    finally:
+        os.umask(old_mask)
+
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert out_path.read_bytes() == initial_stub.payload
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
 
 
 def test_write_grib_retries_on_temp_name_collision_with_symlink(
@@ -3479,6 +3879,40 @@ def test_write_netcdf_preserves_umask_permissions(
     assert written == out_path
     assert not out_path.is_symlink() and out_path.is_file()
     assert stat.S_IMODE(out_path.stat().st_mode) == expected_mode
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX umask permissions are not applicable on Windows",
+)
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_write_netcdf_preserves_staging_dir_traversal_under_masking_umask(
+    tmp_io_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dir_fd: bool,
+) -> None:
+    """NetCDF private staging dir remains owner-traversable under umask 0177 without changing umask."""
+    if not use_dir_fd:
+        monkeypatch.setattr("openlbm.io._supports_dir_fd", lambda: False)
+
+    out_path = tmp_io_dir / f"out_0177_{use_dir_fd}.nc"
+    real_umask = os.umask
+    old_mask = real_umask(0o177)
+    try:
+
+        def _forbid_umask(_mask: int) -> int:
+            raise AssertionError("write_netcdf must not call os.umask")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("openlbm.io.os.umask", _forbid_umask)
+            written = write_netcdf(out_path, {"ps": np.zeros((4, 8), dtype=np.float64)})
+    finally:
+        real_umask(old_mask)
+
+    assert written == out_path
+    assert not out_path.is_symlink() and out_path.is_file()
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    assert {p.name for p in tmp_io_dir.iterdir()} == {out_path.name}
 
 
 @pytest.mark.skipif(
