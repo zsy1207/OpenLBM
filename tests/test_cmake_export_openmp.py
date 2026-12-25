@@ -4,22 +4,12 @@ from __future__ import annotations
 
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from _native_helpers import configure_cmake
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _configure(cmake: str, src: Path, build: Path, *args: str) -> None:
-    proc = subprocess.run(
-        [cmake, "-S", str(src), "-B", str(build), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, f"CMake configure failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 @pytest.mark.parametrize("with_static", [False, True])
@@ -33,7 +23,7 @@ def test_cmake_config_exports_only_required_openmp_dependency(
 
     build = tmp_path / "configure-openlbm"
     # Generate the real package config and target export without building it.
-    _configure(
+    configure_cmake(
         cmake,
         REPO_ROOT,
         build,
@@ -119,7 +109,7 @@ endif()
 """,
         encoding="utf-8",
     )
-    _configure(
+    configure_cmake(
         cmake,
         consumer,
         tmp_path / "configure-consumer",

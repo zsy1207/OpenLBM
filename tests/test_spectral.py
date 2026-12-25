@@ -361,30 +361,53 @@ def test_single_worker_scratch_independent_of_visible_cpus() -> None:
 
 
 def test_lazy_scratch_thread_safe_growth() -> None:
-    """Verify SpectralTransform lazily grows per-thread scratch safely when thread count increases."""
+    """Verify SpectralTransform lazily grows per-thread scratch safely under concurrent callers."""
+    import concurrent.futures
+    import threading
+
     rng = np.random.default_rng(2027)
-    with DryLBM(truncation=21, nlev=8, num_threads=1) as model:
-        u = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 5.0
-        v = rng.standard_normal((model.nlev, model.nlat, model.nlon)) * 2.0
-        temp = 270.0 + rng.standard_normal((model.nlev, model.nlat, model.nlon))
-        ps = np.full((model.nlat, model.nlon), 100000.0)
+    with (
+        DryLBM(truncation=21, nlev=8, num_threads=1) as ref,
+        DryLBM(truncation=21, nlev=8, num_threads=4) as model,
+    ):
+        u = rng.standard_normal((ref.nlev, ref.nlat, ref.nlon)) * 5.0
+        v = rng.standard_normal((ref.nlev, ref.nlat, ref.nlon)) * 2.0
+        temp = 270.0 + rng.standard_normal((ref.nlev, ref.nlat, ref.nlon))
+        ps = np.full((ref.nlat, ref.nlon), 100000.0)
+        ref.set_basic_state(u=u, v=v, T=temp, ps=ps)
         model.set_basic_state(u=u, v=v, T=temp, ps=ps)
 
-        x = rng.standard_normal(model.state_size) * 1e-5
-        s_in = rng.standard_normal((model.nlev, model.nmodes))
-        y1 = model.apply_operator(x)
-        s1 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
-        mem_1 = model.memory_bytes
+        x = rng.standard_normal(ref.state_size) * 1e-5
+        s_in = rng.standard_normal((ref.nlev, ref.nmodes))
+        y_ref = ref.apply_operator(x)
+        s_ref = ref.grid_to_spec_3d(ref.spec_to_grid_3d(s_in))
 
-        # Raise OpenMP thread count via a second handle and exercise the original handle concurrently
-        with DryLBM(truncation=21, nlev=8, num_threads=4):
-            y4 = model.apply_operator(x)
-            s4 = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
-            mem_4 = model.memory_bytes
+        # Single-caller baseline on the multi-threaded handle
+        y_single = model.apply_operator(x)
+        s_single = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+        mem_before = model.memory_bytes
 
-        np.testing.assert_allclose(y4, y1, rtol=1e-12, atol=1e-14)
-        np.testing.assert_allclose(s4, s1, rtol=1e-12, atol=1e-14)
-        assert mem_4 >= mem_1
+        # Concurrent callers on the same handle force lazy scratch pool growth beyond 1 team
+        barrier = threading.Barrier(2, timeout=5.0)
+
+        def worker() -> tuple[np.ndarray, np.ndarray]:
+            barrier.wait()
+            y_out = model.apply_operator(x)
+            s_out = model.grid_to_spec_3d(model.spec_to_grid_3d(s_in))
+            return y_out, s_out
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(worker) for _ in range(2)]
+            results = [f.result(timeout=10.0) for f in futs]
+
+        mem_after = model.memory_bytes
+
+        np.testing.assert_allclose(y_single, y_ref, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(s_single, s_ref, rtol=1e-12, atol=1e-14)
+        for y_out, s_out in results:
+            np.testing.assert_allclose(y_out, y_ref, rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(s_out, s_ref, rtol=1e-12, atol=1e-14)
+        assert mem_after >= mem_before
 
 
 def test_spectral_bad_alloc_fault_recovery_and_cross_team_isolation(tmp_path) -> None:
@@ -837,7 +860,7 @@ def test_spectral_header_downstream_compile(tmp_path: Path) -> None:
 
     Guards against non-portable compiler extensions (such as bare ``__restrict__``)
     leaking into the installed public header, including on Windows/MSVC where
-    ``__restrict__=__restrict`` is only a PRIVATE compile definition on ``openlbm``.
+    ``__restrict__`` is not a built-in keyword.
     """
     spectral_hpp = REPO_ROOT / "cpp" / "include" / "openlbm" / "spectral.hpp"
     assert "__restrict__" not in spectral_hpp.read_text(encoding="utf-8"), (
@@ -1177,6 +1200,269 @@ np.savez(out_path, **results)
         b = d4[key]
         rel = float(np.linalg.norm(a - b) / max(1e-30, float(np.linalg.norm(a))))
         assert rel < 1e-13, f"1t vs 4t mismatch on {key}: rel err {rel:.3e}"
+
+
+def _build_reference_legendre(
+    truncation: int, lat_deg: np.ndarray
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Build orthonormal P_n^m(mu) and H_n^m(mu) = (1-mu^2) dP_n^m/dmu on all Gaussian latitudes."""
+    mu = np.sin(np.deg2rad(lat_deg))
+    cos_phi = np.cos(np.deg2rad(lat_deg))
+    nlat = mu.shape[0]
+
+    def eps(m: int, n: int) -> float:
+        return float(np.sqrt((n * n - m * m) / (4 * n * n - 1)))
+
+    P_list: list[np.ndarray] = []
+    H_list: list[np.ndarray] = []
+    pmm = np.ones(nlat, dtype=np.float64)
+    for m in range(truncation + 1):
+        if m > 0:
+            pmm = pmm * np.sqrt((2.0 * m + 1.0) / (2.0 * m)) * cos_phi
+        p_col = np.zeros((truncation + 2, nlat), dtype=np.float64)
+        p_col[m] = pmm
+        if m + 1 <= truncation + 1:
+            p_col[m + 1] = (mu * pmm) / eps(m, m + 1)
+        for n in range(m + 2, truncation + 2):
+            p_col[n] = (mu * p_col[n - 1] - eps(m, n - 1) * p_col[n - 2]) / eps(m, n)
+
+        count = truncation - m + 1
+        h_mat = np.zeros((count, nlat), dtype=np.float64)
+        for n in range(m, truncation + 1):
+            p_prev = p_col[n - 1] if n > m else 0.0
+            p_next = p_col[n + 1]
+            h_mat[n - m] = (n + 1) * eps(m, n) * p_prev - n * eps(m, n + 1) * p_next
+        P_list.append(p_col[m : truncation + 1].copy())
+        H_list.append(h_mat)
+    return P_list, H_list
+
+
+def _unpack_complex_modes(spec: np.ndarray, truncation: int) -> list[np.ndarray]:
+    """Unpack OpenLBM real spectral storage [..., nmodes] into per-m complex arrays [..., T-m+1]."""
+    out: list[np.ndarray] = [spec[..., : truncation + 1].astype(np.complex128)]
+    offset = truncation + 1
+    for m in range(1, truncation + 1):
+        cnt = truncation - m + 1
+        chunk = spec[..., offset : offset + 2 * cnt]
+        out.append(chunk[..., 0::2] + 1j * chunk[..., 1::2])
+        offset += 2 * cnt
+    assert offset == spec.shape[-1]
+    return out
+
+
+def _pack_complex_modes(modes: list[np.ndarray], truncation: int) -> np.ndarray:
+    """Pack per-m complex arrays [..., T-m+1] back into OpenLBM real spectral storage."""
+    prefix = modes[0].shape[:-1]
+    nmodes = (truncation + 1) ** 2
+    out = np.empty((*prefix, nmodes), dtype=np.float64)
+    out[..., : truncation + 1] = modes[0].real
+    offset = truncation + 1
+    for m in range(1, truncation + 1):
+        cnt = truncation - m + 1
+        out[..., offset : offset + 2 * cnt : 2] = modes[m].real
+        out[..., offset + 1 : offset + 2 * cnt : 2] = modes[m].imag
+        offset += 2 * cnt
+    return out
+
+
+def _ref_s2g(
+    spec: np.ndarray,
+    truncation: int,
+    nlat: int,
+    nlon: int,
+    P_list: list[np.ndarray],
+) -> np.ndarray:
+    """Reference spherical-harmonic synthesis using NumPy irfft."""
+    modes = _unpack_complex_modes(spec, truncation)
+    prefix = spec.shape[:-1]
+    fourier = np.zeros((*prefix, nlat, nlon // 2 + 1), dtype=np.complex128)
+    for m in range(truncation + 1):
+        fourier[..., :, m] = np.einsum("...k,kj->...j", modes[m], P_list[m])
+    return np.fft.irfft(fourier, n=nlon, axis=-1) * nlon
+
+
+def _ref_g2s(
+    grid: np.ndarray,
+    truncation: int,
+    gauss_weights: np.ndarray,
+    P_list: list[np.ndarray],
+) -> np.ndarray:
+    """Reference spherical-harmonic analysis using NumPy rfft."""
+    nlon = grid.shape[-1]
+    fourier = np.fft.rfft(grid, axis=-1) / nlon
+    w_half = 0.5 * gauss_weights
+    modes: list[np.ndarray] = []
+    for m in range(truncation + 1):
+        weighted = fourier[..., :, m] * w_half
+        modes.append(np.einsum("...j,kj->...k", weighted, P_list[m]))
+    return _pack_complex_modes(modes, truncation)
+
+
+def _ref_vordiv_to_uv(
+    vor_spec: np.ndarray,
+    div_spec: np.ndarray,
+    truncation: int,
+    lat_deg: np.ndarray,
+    nlon: int,
+    P_list: list[np.ndarray],
+    H_list: list[np.ndarray],
+    radius: float = 6.371e6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reference vector synthesis (vor, div) -> (u, v) using NumPy irfft."""
+    vor_m = _unpack_complex_modes(vor_spec, truncation)
+    div_m = _unpack_complex_modes(div_spec, truncation)
+    nlat = lat_deg.shape[0]
+    inv_a_cos = 1.0 / (radius * np.cos(np.deg2rad(lat_deg)))
+    prefix = vor_spec.shape[:-1]
+    u_f = np.zeros((*prefix, nlat, nlon // 2 + 1), dtype=np.complex128)
+    v_f = np.zeros((*prefix, nlat, nlon // 2 + 1), dtype=np.complex128)
+    for m in range(truncation + 1):
+        n_vals = np.arange(m, truncation + 1, dtype=np.float64)
+        inv_lap = np.zeros_like(n_vals)
+        nz = n_vals > 0
+        inv_lap[nz] = -(radius * radius) / (n_vals[nz] * (n_vals[nz] + 1.0))
+        psi = vor_m[m] * inv_lap
+        chi = div_m[m] * inv_lap
+        u_f[..., :, m] = (
+            1j * m * np.einsum("...k,kj->...j", chi, P_list[m])
+            - np.einsum("...k,kj->...j", psi, H_list[m])
+        ) * inv_a_cos
+        v_f[..., :, m] = (
+            1j * m * np.einsum("...k,kj->...j", psi, P_list[m])
+            + np.einsum("...k,kj->...j", chi, H_list[m])
+        ) * inv_a_cos
+    return (
+        np.fft.irfft(u_f, n=nlon, axis=-1) * nlon,
+        np.fft.irfft(v_f, n=nlon, axis=-1) * nlon,
+    )
+
+
+def _ref_uv_to_vordiv(
+    u_grid: np.ndarray,
+    v_grid: np.ndarray,
+    truncation: int,
+    lat_deg: np.ndarray,
+    gauss_weights: np.ndarray,
+    P_list: list[np.ndarray],
+    H_list: list[np.ndarray],
+    radius: float = 6.371e6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reference vector analysis (u, v) -> (vor, div) using NumPy rfft."""
+    nlon = u_grid.shape[-1]
+    u_f = np.fft.rfft(u_grid, axis=-1) / nlon
+    v_f = np.fft.rfft(v_grid, axis=-1) / nlon
+    w_vec = 0.5 * gauss_weights / (radius * np.cos(np.deg2rad(lat_deg)))
+    vor_modes: list[np.ndarray] = []
+    div_modes: list[np.ndarray] = []
+    for m in range(truncation + 1):
+        uw = u_f[..., :, m] * w_vec
+        vw = v_f[..., :, m] * w_vec
+        vor_modes.append(
+            1j * m * np.einsum("...j,kj->...k", vw, P_list[m])
+            + np.einsum("...j,kj->...k", uw, H_list[m])
+        )
+        div_modes.append(
+            1j * m * np.einsum("...j,kj->...k", uw, P_list[m])
+            - np.einsum("...j,kj->...k", vw, H_list[m])
+        )
+    return _pack_complex_modes(vor_modes, truncation), _pack_complex_modes(div_modes, truncation)
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlat", "nlon"),
+    [
+        # N = 4: q0 == 1, nh == 1 (B == 1), zero stages in fft_stockham_from_s4
+        (1, 2, 4),
+        # N = 8 (odd log2, q0 == 2 scalar tail): minimal (nlon = 2*T+2) & oversampled (T < nlon/4)
+        (3, 4, 8),
+        (3, 6, 8),
+        (1, 6, 8),
+        # N = 16 (even log2, q0 == 4): minimal + tight (2*T >= 3*q0) & oversampled (T < nlon/4)
+        (7, 10, 16),
+        (3, 6, 16),
+        # N = 64 (even log2, q0 == 16): minimal/tight, oversampled (2*T+1 < q0 & >= q0), nh tails
+        (31, 34, 64),
+        (5, 10, 64),
+        (10, 14, 64),
+        # N = 128 (odd log2, q0 == 32): standard T42, nh tail, minimal/tight, oversampled
+        (42, 62, 128),
+        (42, 64, 128),
+        (63, 66, 128),
+        (12, 18, 128),
+        # N = 256 (even log2, q0 == 64): T85 with nh tail & oversampled (2*T+1 < q0)
+        (85, 126, 256),
+        (21, 30, 256),
+    ],
+)
+def test_stockham_fft_matches_reference_dft(truncation: int, nlat: int, nlon: int) -> None:
+    """Verify g2s/s2g (2D & 3D) and vordiv_to_uv/uv_to_vordiv (3D) match NumPy rfft/irfft <= 1e-14."""
+    rng = np.random.default_rng(9000 + truncation * 37 + nlat * 11 + nlon)
+    nlev = 5
+    with DryLBM(truncation=truncation, nlev=nlev, nlat=nlat, nlon=nlon) as model:
+        P_list, H_list = _build_reference_legendre(truncation, model.lat)
+
+        # 1. s2g_2d & g2s_2d
+        spec_2d = rng.standard_normal(model.nmodes)
+        grid_2d = model.spec_to_grid_2d(spec_2d)
+        grid_2d_ref = _ref_s2g(spec_2d, truncation, nlat, nlon, P_list)
+        rel_s2g_2d = float(np.linalg.norm(grid_2d - grid_2d_ref) / np.linalg.norm(grid_2d_ref))
+        assert rel_s2g_2d <= 1e-14, (
+            f"T={truncation} ({nlat}x{nlon}) s2g_2d rel err {rel_s2g_2d:.3e}"
+        )
+
+        raw_grid_2d = rng.standard_normal((nlat, nlon))
+        spec_2d_out = model.grid_to_spec_2d(raw_grid_2d)
+        spec_2d_ref = _ref_g2s(raw_grid_2d, truncation, model.gauss_weights, P_list)
+        rel_g2s_2d = float(np.linalg.norm(spec_2d_out - spec_2d_ref) / np.linalg.norm(spec_2d_ref))
+        assert rel_g2s_2d <= 1e-14, (
+            f"T={truncation} ({nlat}x{nlon}) g2s_2d rel err {rel_g2s_2d:.3e}"
+        )
+
+        # 2. s2g_3d & g2s_3d
+        spec_3d = rng.standard_normal((nlev, model.nmodes))
+        grid_3d = model.spec_to_grid_3d(spec_3d)
+        grid_3d_ref = _ref_s2g(spec_3d, truncation, nlat, nlon, P_list)
+        rel_s2g_3d = float(np.linalg.norm(grid_3d - grid_3d_ref) / np.linalg.norm(grid_3d_ref))
+        assert rel_s2g_3d <= 1e-14, (
+            f"T={truncation} ({nlat}x{nlon}) s2g_3d rel err {rel_s2g_3d:.3e}"
+        )
+
+        raw_grid_3d = rng.standard_normal((nlev, nlat, nlon))
+        spec_3d_out = model.grid_to_spec_3d(raw_grid_3d)
+        spec_3d_ref = _ref_g2s(raw_grid_3d, truncation, model.gauss_weights, P_list)
+        rel_g2s_3d = float(np.linalg.norm(spec_3d_out - spec_3d_ref) / np.linalg.norm(spec_3d_ref))
+        assert rel_g2s_3d <= 1e-14, (
+            f"T={truncation} ({nlat}x{nlon}) g2s_3d rel err {rel_g2s_3d:.3e}"
+        )
+
+        # 3. vordiv_to_uv_3d & uv_to_vordiv_3d
+        vor_in = rng.standard_normal((nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+        u_out, v_out = model.vordiv_to_uv(vor_in, div_in)
+        u_ref, v_ref = _ref_vordiv_to_uv(
+            vor_in, div_in, truncation, model.lat, nlon, P_list, H_list
+        )
+        rel_u = float(np.linalg.norm(u_out - u_ref) / np.linalg.norm(u_ref))
+        rel_v = float(np.linalg.norm(v_out - v_ref) / np.linalg.norm(v_ref))
+        assert rel_u <= 1e-14, f"T={truncation} ({nlat}x{nlon}) vordiv_to_uv u rel err {rel_u:.3e}"
+        assert rel_v <= 1e-14, f"T={truncation} ({nlat}x{nlon}) vordiv_to_uv v rel err {rel_v:.3e}"
+
+        u_raw = rng.standard_normal((nlev, nlat, nlon)) * 10.0
+        v_raw = rng.standard_normal((nlev, nlat, nlon)) * 5.0
+        vor_out, div_out = model.uv_to_vordiv(u_raw, v_raw)
+        vor_ref, div_ref = _ref_uv_to_vordiv(
+            u_raw, v_raw, truncation, model.lat, model.gauss_weights, P_list, H_list
+        )
+        rel_vor = float(np.linalg.norm(vor_out - vor_ref) / np.linalg.norm(vor_ref))
+        rel_div = float(np.linalg.norm(div_out - div_ref) / np.linalg.norm(div_ref))
+        assert rel_vor <= 1e-14, (
+            f"T={truncation} ({nlat}x{nlon}) uv_to_vordiv vor rel err {rel_vor:.3e}"
+        )
+        assert rel_div <= 1e-14, (
+            f"T={truncation} ({nlat}x{nlon}) uv_to_vordiv div rel err {rel_div:.3e}"
+        )
 
 
 @pytest.mark.parametrize(

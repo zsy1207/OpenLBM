@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.wintypes
 import json
 import os
 import platform
@@ -421,13 +422,17 @@ def _get_windows_total_memory_gib() -> float:
             ("ullAvailExtendedVirtual", ctypes.c_uint64),
         ]
 
-    windll = getattr(ctypes, "windll", None)
-    if windll is None:
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
         return 0.0
     try:
         status = _MemoryStatusEx()
         status.dwLength = ctypes.sizeof(status)
-        if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        global_memory_status_ex = kernel32.GlobalMemoryStatusEx
+        global_memory_status_ex.argtypes = [ctypes.POINTER(_MemoryStatusEx)]
+        global_memory_status_ex.restype = ctypes.wintypes.BOOL
+        if global_memory_status_ex(ctypes.byref(status)):
             return float(status.ullTotalPhys) / (1024.0**3)
     except Exception:
         pass

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 import sysconfig
+import textwrap
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -100,6 +103,79 @@ def resolve_openlbm_cli() -> list[str]:
     return [sys.executable, "-m", "openlbm.cli"]
 
 
+_RLIMIT_AS_PRELUDE = """\
+import resource
+
+def _apply_rlimit_as(headroom_bytes: int, *, min_limit_bytes: int = 0) -> tuple[int, int]:
+    vm_now = 0
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmSize:"):
+                vm_now = int(line.split()[1]) * 1024
+                break
+    assert vm_now > 0
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = max(min_limit_bytes, vm_now + headroom_bytes)
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    return soft, hard
+"""
+
+
+def run_rlimit_as_subprocess(
+    script: str,
+    *,
+    env_overrides: Mapping[str, str] | None = None,
+    expected_stdout: Sequence[str] = (),
+    failure_context: str = "Expected RLIMIT_AS subprocess to exit 0",
+) -> subprocess.CompletedProcess[str]:
+    """Run a Python script in a subprocess with ``_apply_rlimit_as`` preloaded.
+
+    Skips on non-Linux platforms or when ``resource.RLIMIT_AS`` / ``/proc/self/status``
+    are unavailable. Prepends ``PYTHON_DIR`` to ``PYTHONPATH`` and applies optional
+    ``env_overrides`` to the child environment.
+    """
+    if not sys.platform.startswith("linux"):
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    try:
+        import resource
+    except ImportError:
+        pytest.skip("resource module not available on this platform")
+
+    if not hasattr(resource, "RLIMIT_AS") or not Path("/proc/self/status").exists():
+        pytest.skip("RLIMIT_AS /proc/self/status test is Linux-specific")
+
+    repo_python = str(PYTHON_DIR)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
+    )
+    if env_overrides:
+        env.update(env_overrides)
+
+    full_script = f"{_RLIMIT_AS_PRELUDE}\n{textwrap.dedent(script)}"
+    proc = subprocess.run(
+        [sys.executable, "-c", full_script],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"{failure_context}, got exit {proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    for marker in expected_stdout:
+        assert marker in proc.stdout, (
+            f"Missing expected stdout marker {marker!r}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
+
+
 def _smoke_official_eccodes(eccodes_mod: object) -> bool:
     """Verify the official ``eccodes`` Python package can create and release a GRIB2 sample."""
     h = None
@@ -114,38 +190,9 @@ def _smoke_official_eccodes(eccodes_mod: object) -> bool:
 def has_eccodes() -> bool:
     """Return True if OpenLBM's ecCodes GRIB2 backend can create a GRIB2 sample handle."""
     try:
-        import openlbm.io as io_mod
-    except Exception:
-        return False
+        from openlbm.io import _import_eccodes
 
-    import_eccodes = getattr(io_mod, "_import_eccodes", None)
-    if callable(import_eccodes):
-        try:
-            return _smoke_official_eccodes(import_eccodes())
-        except Exception:
-            return False
-
-    get_eccodes = getattr(io_mod, "_get_eccodes", None)
-    if callable(get_eccodes):
-        h = None
-        ec = None
-        try:
-            ec = get_eccodes()
-            h = ec.lib.codes_grib_handle_new_from_samples(None, b"GRIB2")
-            return bool(h)
-        except (ImportError, OSError, RuntimeError):
-            return False
-        finally:
-            if h and ec is not None:
-                try:
-                    ec.lib.codes_handle_delete(h)
-                except Exception:
-                    pass
-
-    try:
-        import eccodes
-
-        return _smoke_official_eccodes(eccodes)
+        return _smoke_official_eccodes(_import_eccodes())
     except Exception:
         return False
 
