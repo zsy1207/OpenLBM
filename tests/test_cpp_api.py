@@ -2422,3 +2422,337 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(tmp_path: Path) -> 
         f"{target_name} failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "All C API basic-state compatibility tests passed." in run.stdout
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Global operator new interposition requires Linux ELF",
+)
+def test_two_phase_rebind_zero_commit_alloc_and_fault_injection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify two-phase same-cutoff rebind performs zero allocations after mutation and rolls back bit-identically on every bad_alloc."""
+    monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_code = r"""
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <iostream>
+#include <new>
+#include <omp.h>
+#include <vector>
+
+#include "openlbm/operator.hpp"
+
+namespace {
+
+std::atomic<bool> g_track_allocs{false};
+std::atomic<std::size_t> g_alloc_count{0};
+std::atomic<std::size_t> g_alloc_bytes{0};
+std::atomic<std::size_t> g_fail_on_alloc{0};
+
+void* tracked_alloc(std::size_t sz) {
+    if (g_track_allocs.load(std::memory_order_relaxed)) {
+        const std::size_t idx = g_alloc_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_alloc_bytes.fetch_add(sz, std::memory_order_relaxed);
+        const std::size_t fail_target = g_fail_on_alloc.load(std::memory_order_relaxed);
+        if (fail_target != 0 && idx == fail_target) {
+            throw std::bad_alloc();
+        }
+    }
+    void* p = std::malloc(sz == 0 ? 1 : sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "FAIL at line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+bool states_bit_equal(const openlbm::State& a, const openlbm::State& b) {
+    return a.data == b.data;
+}
+
+openlbm::BasicState make_zonal_jet(
+    const openlbm::Grid& grid,
+    const openlbm::SpectralTransform& spec,
+    double u_max
+) {
+    using namespace openlbm;
+    BasicState bs;
+    bs.allocate(grid);
+    bs.is_rest = false;
+    bs.T0 = default_temperature_profile(grid.sigma);
+    bs.ps0 = grid.p_ref;
+
+    const int K = grid.nlev;
+    const int nlat = grid.nlat;
+    const int nlon = grid.nlon;
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
+    std::vector<double> spec_vor(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> spec_div(static_cast<std::size_t>(grid.nmodes), 0.0);
+
+    for (int k = 0; k < K; ++k) {
+        const double sig = grid.sigma[static_cast<std::size_t>(k)];
+        const double jet_vert = std::exp(-std::pow((sig - 0.25) / 0.22, 2.0));
+        double* uk = bs.u.data() + static_cast<std::size_t>(k) * n2d;
+        double* vk = bs.v.data() + static_cast<std::size_t>(k) * n2d;
+        double* Tk = bs.T.data() + static_cast<std::size_t>(k) * n2d;
+        double* Tanomk = bs.T_anom.data() + static_cast<std::size_t>(k) * n2d;
+        double* vork = bs.vor.data() + static_cast<std::size_t>(k) * n2d;
+        double* divk = bs.div.data() + static_cast<std::size_t>(k) * n2d;
+        double* absv = bs.abs_vor.data() + static_cast<std::size_t>(k) * n2d;
+
+        for (int j = 0; j < nlat; ++j) {
+            const double lat = grid.lat_rad[static_cast<std::size_t>(j)];
+            const double u_lat = u_max * jet_vert * std::pow(std::sin(2.0 * lat), 2.0);
+            const double dT_lat = -12.0 * jet_vert * std::sin(lat) * std::sin(lat);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                uk[idx] = u_lat;
+                vk[idx] = 0.0;
+                Tk[idx] = bs.T0[static_cast<std::size_t>(k)] + dT_lat;
+                Tanomk[idx] = dT_lat;
+            }
+        }
+        spec.uv_to_vordiv_2d(uk, vk, spec_vor.data(), spec_div.data());
+        spec.s2g_2d(spec_vor.data(), vork);
+        spec.s2g_2d(spec_div.data(), divk);
+        for (int j = 0; j < nlat; ++j) {
+            const double f_cor = 2.0 * grid.omega * grid.mu[static_cast<std::size_t>(j)];
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                absv[idx] = vork[idx] + f_cor;
+            }
+        }
+    }
+    std::fill(bs.ps.begin(), bs.ps.end(), grid.p_ref);
+    std::fill(bs.dpi_dx.begin(), bs.dpi_dx.end(), 0.0);
+    std::fill(bs.dpi_dy.begin(), bs.dpi_dy.end(), 0.0);
+    std::fill(bs.omega_over_p.begin(), bs.omega_over_p.end(), 0.0);
+    std::fill(bs.sigdot_half_tb.begin(), bs.sigdot_half_tb.end(), 0.0);
+    return bs;
+}
+
+}  // namespace
+
+void* operator new(std::size_t sz) { return tracked_alloc(sz); }
+void* operator new[](std::size_t sz) { return tracked_alloc(sz); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+int main() {
+    using namespace openlbm;
+
+    omp_set_num_threads(2);
+    int team_seen = 0;
+    #pragma omp parallel reduction(+:team_seen)
+    {
+        team_seen += 1;
+    }
+    CHECK(team_seen == 2);
+
+    Config cfg = Config::make_default(24, 4);
+    Grid grid = Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+        cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
+        cfg.r_gas, cfg.cp, cfg.p_ref
+    );
+    SpectralTransform spec(grid);
+
+    BasicState bs_old = make_zonal_jet(grid, spec, 20.0);
+    BasicState bs_new = make_zonal_jet(grid, spec, 35.0);
+
+    Forcing f(grid);
+    for (int k = 0; k < grid.nlev; ++k) {
+        const double amp = 1e-5 * std::sin(3.14159265358979323846 * (k + 0.5) / grid.nlev);
+        for (int n = 1; n <= 4; ++n) {
+            f.temp(k)[grid.real_idx(0, n)] = amp / static_cast<double>(n);
+        }
+        for (int m = 1; m <= 6; ++m) {
+            const int ridx = grid.real_idx(m, m + 1);
+            f.temp(k)[ridx] = amp / static_cast<double>(m);
+            f.temp(k)[ridx + 1] = -0.5 * amp / static_cast<double>(m);
+            for (int n = 21; n <= grid.T; ++n) {
+                const int ridx_hi = grid.real_idx(m, n);
+                f.temp(k)[ridx_hi] = 0.25 * amp / static_cast<double>(m);
+                f.temp(k)[ridx_hi + 1] = -0.125 * amp / static_cast<double>(m);
+            }
+        }
+    }
+
+    // Reference fresh operator bound directly to bs_new
+    LinearOperator op_fresh(grid, spec, cfg);
+    op_fresh.set_basic_state(bs_new);
+    State y_fresh(grid), z_fresh(grid);
+    op_fresh.apply(f, y_fresh);
+    op_fresh.apply_preconditioner(f, z_fresh);
+
+    // Operator bound to bs_old
+    LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs_old);
+    State y_old(grid), z_old(grid), gw_old(grid);
+    op.apply(f, y_old);
+    op.apply_preconditioner(f, z_old);
+    op.apply_linear_gw(f.data.data(), gw_old.data.data());
+    const std::size_t mem_old = op.memory_bytes();
+
+    // 1. Exhaustive fault injection on same-cutoff non-resting rebind:
+    // Every allocation occurs in Phase 1 (staging); Phase 2 (commit) has zero allocations,
+    // so every injected bad_alloc leaves op bit-identical to bs_old.
+    State y_cur(grid), z_cur(grid), gw_cur(grid);
+    std::size_t injected = 0;
+    bool completed = false;
+    for (std::size_t fail_at = 1; fail_at <= 500 && !completed; ++fail_at) {
+        bool caught = false;
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_alloc_bytes.store(0, std::memory_order_relaxed);
+        g_fail_on_alloc.store(fail_at, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+        try {
+            op.set_basic_state(bs_new);
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+        g_track_allocs.store(false, std::memory_order_relaxed);
+        g_fail_on_alloc.store(0, std::memory_order_relaxed);
+
+        if (caught) {
+            ++injected;
+            CHECK(op.memory_bytes() == mem_old);
+            op.apply(f, y_cur);
+            op.apply_preconditioner(f, z_cur);
+            op.apply_linear_gw(f.data.data(), gw_cur.data.data());
+            CHECK(states_bit_equal(y_cur, y_old));
+            CHECK(states_bit_equal(z_cur, z_old));
+            CHECK(states_bit_equal(gw_cur, gw_old));
+        } else {
+            completed = true;
+        }
+    }
+    CHECK(completed);
+    CHECK(injected > 0);
+    CHECK(op.memory_bytes() == mem_old);
+
+    // Post-rebind output must be bit-identical to a fresh operator bound to bs_new
+    op.apply(f, y_cur);
+    op.apply_preconditioner(f, z_cur);
+    CHECK(!states_bit_equal(y_cur, y_old));
+    CHECK(!states_bit_equal(z_cur, z_old));
+    CHECK(states_bit_equal(y_cur, y_fresh));
+    CHECK(states_bit_equal(z_cur, z_fresh));
+
+    // 2. Verify same-cutoff rebind allocates strictly fewer bytes than a fresh bind
+    g_alloc_count.store(0, std::memory_order_relaxed);
+    g_alloc_bytes.store(0, std::memory_order_relaxed);
+    g_track_allocs.store(true, std::memory_order_relaxed);
+    op.set_basic_state(bs_old);
+    g_track_allocs.store(false, std::memory_order_relaxed);
+    const std::size_t rebind_bytes = g_alloc_bytes.load(std::memory_order_relaxed);
+
+    LinearOperator op_fresh2(grid, spec, cfg);
+    g_alloc_count.store(0, std::memory_order_relaxed);
+    g_alloc_bytes.store(0, std::memory_order_relaxed);
+    g_track_allocs.store(true, std::memory_order_relaxed);
+    op_fresh2.set_basic_state(bs_old);
+    g_track_allocs.store(false, std::memory_order_relaxed);
+    const std::size_t fresh_bytes = g_alloc_bytes.load(std::memory_order_relaxed);
+    CHECK(rebind_bytes < fresh_bytes);
+
+    // 3. Exhaustive fault injection on set_precond_max_bytes shrink
+    const std::size_t mem_before_shrink = op.memory_bytes();
+    op.apply(f, y_old);
+    op.apply_preconditioner(f, z_old);
+    const std::size_t small_budget = 64 * 1024;  // forces smaller cutoff or BTD fallback
+    bool shrink_completed = false;
+    std::size_t shrink_injected = 0;
+    for (std::size_t fail_at = 1; fail_at <= 500 && !shrink_completed; ++fail_at) {
+        bool caught = false;
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_fail_on_alloc.store(fail_at, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+        try {
+            op.set_precond_max_bytes(small_budget);
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+        g_track_allocs.store(false, std::memory_order_relaxed);
+        g_fail_on_alloc.store(0, std::memory_order_relaxed);
+
+        if (caught) {
+            ++shrink_injected;
+            CHECK(op.memory_bytes() == mem_before_shrink);
+            op.apply(f, y_cur);
+            op.apply_preconditioner(f, z_cur);
+            CHECK(states_bit_equal(y_cur, y_old));
+            CHECK(states_bit_equal(z_cur, z_old));
+        } else {
+            shrink_completed = true;
+        }
+    }
+    CHECK(shrink_completed);
+    CHECK(shrink_injected > 0);
+    CHECK(op.memory_bytes() < mem_before_shrink);
+    op.apply(f, y_cur);
+    CHECK(states_bit_equal(y_cur, y_old));
+
+    if (g_failures > 0) {
+        std::cerr << g_failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "Two-phase rebind fault-injection tests passed.\n";
+    return 0;
+}
+"""
+    cpp_src = tmp_path / "two_phase_rebind_oom_test.cpp"
+    cpp_src.write_text(cpp_code, encoding="utf-8")
+    exe_path = tmp_path / "two_phase_rebind_oom_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile two-phase rebind OOM regression test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = _run_cpp_binary(exe_path)
+    assert run.returncode == 0, (
+        f"Two-phase rebind OOM regression test failed:\n"
+        f"stderr:\n{run.stderr}\n"
+        f"stdout:\n{run.stdout}"
+    )
+    assert "Two-phase rebind fault-injection tests passed." in run.stdout

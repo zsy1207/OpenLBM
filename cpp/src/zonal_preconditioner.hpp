@@ -2,6 +2,7 @@
 #define OPENLBM_ZONAL_PRECONDITIONER_HPP
 
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 #include "openlbm/grid.hpp"
@@ -36,14 +37,41 @@ public:
         const std::vector<double>& cor_beta;       // [ncomplex]
     };
 
+    struct RebuildPlan;
+    struct RebuildPlanDeleter {
+        void operator()(RebuildPlan* p) const noexcept;
+    };
+    using RebuildPlanPtr = std::unique_ptr<RebuildPlan, RebuildPlanDeleter>;
+
     ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec, const Config& cfg,
                         const BasicState& bs, const Couplings& op, int schur_cutoff);
+
+    /**
+     * Phase 1 (fallible staging) of a two-phase rebuild: allocates BuildInput, BuildScratch,
+     * and any resized cutoff-dependent tables without mutating *this.
+     *
+     * When reuse_level_ops is true (same basic state, cutoff change only), skips computing
+     * zonal vorticity/temperature gradients and reuses existing vor_inv_, temp_inv_, and
+     * vor_to_temp_ buffers during commit_rebuild().
+     */
+    RebuildPlanPtr prepare_rebuild(const SpectralTransform& spec, const Config& cfg,
+                                   const BasicState& bs, const Couplings& op, int schur_cutoff,
+                                   bool reuse_level_ops) const;
+
+    /**
+     * Phase 2 (no-throw, zero-allocation commit): swaps any resized tables from plan and
+     * overwrites persistent tables in place.
+     */
+    void commit_rebuild(RebuildPlanPtr plan) noexcept;
 
     /** Heap memory of the tables for a given cutoff in 0..T. */
     static std::size_t table_bytes(const Grid& grid, int schur_cutoff) noexcept;
 
     /** Largest cutoff in 0..max_cutoff whose tables fit into max_bytes, -1 if none does. */
     static int cutoff_for_budget(const Grid& grid, int max_cutoff, std::size_t max_bytes) noexcept;
+
+    /** Number of floats of the scratch buffer passed to apply() for a given cutoff. */
+    static std::size_t scratch_size_for(const Grid& grid, int schur_cutoff) noexcept;
 
     int schur_cutoff() const noexcept { return n_schur_; }
 
@@ -72,11 +100,14 @@ private:
     struct BuildInput;
     struct BuildScratch;
 
-    void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
+    void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in,
+                              bool need_gradients) const;
     template <typename Visit>
     static void for_each_tail_block(int T, int B, int n_schur, Visit&& visit);
-    void layout_tail();
-    void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc);
+    static void layout_tail_into(int T, int B, int n_schur, std::vector<int>& tail_offset,
+                                 std::vector<TailBlock>& tail, std::vector<float>& tail_mat);
+    void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
+                          bool reuse_level_ops) noexcept;
     void solve_vor_temp(int m, float* vor, float* temp, float* tmp) const noexcept;
 
     const Grid& grid_;

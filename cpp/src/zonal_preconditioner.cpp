@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <type_traits>
 
 #include "damping_floor.hpp"
@@ -60,7 +61,7 @@ struct ZonalPreconditioner::BuildInput {
     const SpectralTransform& spec;
     const Config& cfg;
     const BasicState& bs;
-    const Couplings& op;
+    Couplings op;
     // Zonal-mean u / (a cos phi) and meridional gradients of absolute vorticity and
     // temperature divided by a cos phi [K * nlat]; column mean of the first [nlat].
     std::vector<double> omega_z, beta_eff, dTdy_eff, omega_z_mean;
@@ -77,6 +78,82 @@ struct ZonalPreconditioner::BuildScratch {
     std::vector<double> blk_diag, blk_upper, blk_lower, blk_prev_lower, blk_seam, blk_tmp;
     std::vector<int> perm;
 };
+
+struct ZonalPreconditioner::RebuildPlan {
+    int new_cutoff = 0;
+    bool reuse_level_ops = false;
+    bool resize_cutoff_tables = false;
+    int nthreads = 1;
+    BuildInput in;
+    std::optional<SpectralTransform::TeamScratchLease> lease;
+    std::vector<BuildScratch> scratch;
+
+    // Staged replacement buffers when new_cutoff != n_schur_
+    std::vector<std::size_t> schur_offset;
+    std::vector<std::size_t> scale_offset;
+    std::vector<float> schur_lu;
+    std::vector<float> schur_row;
+    std::vector<float> schur_col;
+    std::vector<int> schur_perm;
+    std::vector<int> tail_offset;
+    std::vector<TailBlock> tail;
+    std::vector<float> tail_mat;
+
+    RebuildPlan(const SpectralTransform& spec, const Config& cfg, const BasicState& bs,
+                const Couplings& op, int cutoff_in, bool reuse_levels, bool resize_tables)
+        : new_cutoff(cutoff_in), reuse_level_ops(reuse_levels), resize_cutoff_tables(resize_tables),
+          in{spec, cfg, bs, op, {}, {}, {}, {}} {}
+};
+
+void ZonalPreconditioner::RebuildPlanDeleter::operator()(RebuildPlan* p) const noexcept {
+    delete p;
+}
+
+namespace {
+
+int choose_build_threads(int T, int B, int n_schur) noexcept {
+    const std::size_t dim_max = usz(B) * usz(n_schur);
+    const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
+    const std::size_t max_workers = std::max<std::size_t>(
+        1, kMaxBuildScratchBytes / std::max<std::size_t>(1, dense_max * sizeof(double)));
+    return static_cast<int>(
+        std::min<std::size_t>(max_workers, usz(SpectralTransform::active_team_size(T))));
+}
+
+template <typename ScratchVec>
+void size_build_scratch(int T, int K, int B, int n_schur, bool reuse_level_ops,
+                        ScratchVec& scratch) {
+    const std::size_t dim_max = usz(B) * usz(n_schur);
+    const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
+    const std::size_t ld = usz(split_ld(T));
+    const std::size_t level_mat = 2 * ld * usz(T);
+    const std::size_t blk = split_size(2 * B, 2 * B);
+    for (auto& sc : scratch) {
+        sc.proj_omega.resize(usz(T) * usz(T));
+        if (!reuse_level_ops) {
+            sc.proj_beta.resize(usz(T) * usz(T));
+            sc.proj_dTdy.resize(usz(T) * usz(T));
+        }
+        sc.lu.resize(level_mat);
+        sc.inv_v.resize(level_mat);
+        sc.coupled.resize(level_mat);
+        sc.inv_T.resize(usz(K) * level_mat);
+        sc.baroc.resize(usz(K) * level_mat);
+        sc.div_entry.resize(usz(K) * level_mat);
+        sc.work.resize(std::max(4 * ld, 4 * usz(split_ld(2 * B))));
+        sc.coef.resize(usz(K) * usz(K));
+        sc.perm.resize(usz(std::max(T, 2 * B)));
+        sc.dense.reserve(dense_max);
+        sc.row_scale.reserve(dim_max);
+        sc.col_scale.reserve(dim_max);
+        for (auto* v : {&sc.blk_diag, &sc.blk_upper, &sc.blk_lower, &sc.blk_prev_lower,
+                        &sc.blk_seam, &sc.blk_tmp}) {
+            v->resize(blk);
+        }
+    }
+}
+
+} // namespace
 
 // Calls visit(m, parity, block, floats) for every tail group in storage order; the offsets of
 // block are relative to its own first float.
@@ -143,7 +220,7 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
     : grid_(grid), K_(grid.nlev), B_(grid.nlev + 1), T_(grid.T),
       n_schur_(std::clamp(schur_cutoff, 0, grid.T)) {
     BuildInput in{spec, cfg, bs, op, {}, {}, {}, {}};
-    build_zonal_profiles(spec, in);
+    build_zonal_profiles(spec, in, /*need_gradients=*/true);
 
     const auto to_float = [](const std::vector<double>& src) {
         std::vector<float> dst(src.size());
@@ -175,43 +252,15 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
     schur_row_.assign(scale_offset_[usz(T_ + 1)], 1.0f);
     schur_col_.assign(scale_offset_[usz(T_ + 1)], 1.0f);
     schur_perm_.assign(scale_offset_[usz(T_ + 1)], 0);
-    layout_tail();
+    layout_tail_into(T_, B_, n_schur_, tail_offset_, tail_, tail_mat_);
 
     // Every buffer is sized here: an exception must not leave the parallel region below. Each
     // worker needs one dense double-precision block of the largest m, so large grids use fewer
     // workers.
-    const std::size_t dim_max = usz(B_) * usz(n_schur_);
-    const std::size_t dense_max = split_size(static_cast<int>(dim_max), static_cast<int>(dim_max));
-    const std::size_t max_workers = std::max<std::size_t>(
-        1, kMaxBuildScratchBytes / std::max<std::size_t>(1, dense_max * sizeof(double)));
-    const int nthreads = static_cast<int>(
-        std::min<std::size_t>(max_workers, usz(SpectralTransform::active_team_size(T_))));
+    const int nthreads = choose_build_threads(T_, B_, n_schur_);
     SpectralTransform::TeamScratchLease lease(spec, nthreads);
     std::vector<BuildScratch> scratch(usz(nthreads));
-    const std::size_t ld = usz(split_ld(T_));
-    const std::size_t level_mat = 2 * ld * usz(T_);
-    const std::size_t blk = split_size(2 * B_, 2 * B_);
-    for (auto& sc : scratch) {
-        sc.proj_omega.resize(usz(T_) * usz(T_));
-        sc.proj_beta.resize(usz(T_) * usz(T_));
-        sc.proj_dTdy.resize(usz(T_) * usz(T_));
-        sc.lu.resize(level_mat);
-        sc.inv_v.resize(level_mat);
-        sc.coupled.resize(level_mat);
-        sc.inv_T.resize(usz(K_) * level_mat);
-        sc.baroc.resize(usz(K_) * level_mat);
-        sc.div_entry.resize(usz(K_) * level_mat);
-        sc.work.resize(std::max(4 * ld, 4 * usz(split_ld(2 * B_))));
-        sc.coef.resize(usz(K_) * usz(K_));
-        sc.perm.resize(usz(std::max(T_, 2 * B_)));
-        sc.dense.reserve(dense_max);
-        sc.row_scale.reserve(dim_max);
-        sc.col_scale.reserve(dim_max);
-        for (auto* v : {&sc.blk_diag, &sc.blk_upper, &sc.blk_lower, &sc.blk_prev_lower,
-                        &sc.blk_seam, &sc.blk_tmp}) {
-            v->resize(blk);
-        }
-    }
+    size_build_scratch(T_, K_, B_, n_schur_, /*reuse_level_ops=*/false, scratch);
 
 // Dense factorizations dominate and shrink quickly with m, so large m-blocks go first.
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
@@ -225,21 +274,128 @@ ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransfo
 #endif
 #pragma omp for schedule(dynamic, 1)
         for (int m = 1; m <= T_; ++m) {
-            build_wavenumber(m, in, scratch[usz(tid)]);
+            build_wavenumber(m, in, scratch[usz(tid)], /*reuse_level_ops=*/false);
         }
     }
 }
 
-void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec,
-                                               BuildInput& in) const {
+ZonalPreconditioner::RebuildPlanPtr
+ZonalPreconditioner::prepare_rebuild(const SpectralTransform& spec, const Config& cfg,
+                                     const BasicState& bs, const Couplings& op, int schur_cutoff,
+                                     bool reuse_level_ops) const {
+    const int new_cutoff = std::clamp(schur_cutoff, 0, T_);
+    const bool resize_tables = (new_cutoff != n_schur_);
+    RebuildPlanPtr plan(
+        new RebuildPlan(spec, cfg, bs, op, new_cutoff, reuse_level_ops, resize_tables));
+
+    // Populate zonal profiles first so any temporary SpectralTransform::TeamScratchLease inside
+    // build_zonal_profiles is released before leasing the build_wavenumber team scratch.
+    build_zonal_profiles(spec, plan->in, /*need_gradients=*/!reuse_level_ops);
+
+    if (resize_tables) {
+        plan->schur_offset.assign(usz(T_ + 2), 0);
+        plan->scale_offset.assign(usz(T_ + 2), 0);
+        for (int m = 1; m <= T_; ++m) {
+            const int dim = (m <= new_cutoff) ? B_ * (new_cutoff - m + 1) : 0;
+            plan->schur_offset[usz(m + 1)] = plan->schur_offset[usz(m)] + split_size(dim, dim);
+            plan->scale_offset[usz(m + 1)] = plan->scale_offset[usz(m)] + usz(dim);
+        }
+        plan->schur_lu.assign(plan->schur_offset[usz(T_ + 1)], 0.0f);
+        plan->schur_row.assign(plan->scale_offset[usz(T_ + 1)], 1.0f);
+        plan->schur_col.assign(plan->scale_offset[usz(T_ + 1)], 1.0f);
+        plan->schur_perm.assign(plan->scale_offset[usz(T_ + 1)], 0);
+        layout_tail_into(T_, B_, new_cutoff, plan->tail_offset, plan->tail, plan->tail_mat);
+    }
+
+    plan->nthreads = choose_build_threads(T_, B_, new_cutoff);
+    plan->lease.emplace(spec, plan->nthreads);
+    plan->scratch.resize(usz(plan->nthreads));
+    size_build_scratch(T_, K_, B_, new_cutoff, reuse_level_ops, plan->scratch);
+    return plan;
+}
+
+void ZonalPreconditioner::commit_rebuild(RebuildPlanPtr plan) noexcept {
+    if (!plan) return;
+    if (plan->resize_cutoff_tables) {
+        n_schur_ = plan->new_cutoff;
+        schur_offset_.swap(plan->schur_offset);
+        scale_offset_.swap(plan->scale_offset);
+        schur_lu_.swap(plan->schur_lu);
+        schur_row_.swap(plan->schur_row);
+        schur_col_.swap(plan->schur_col);
+        schur_perm_.swap(plan->schur_perm);
+        tail_offset_.swap(plan->tail_offset);
+        tail_.swap(plan->tail);
+        tail_mat_.swap(plan->tail_mat);
+
+        // Release replaced buffers before entering the compute loop.
+        std::vector<float>().swap(plan->schur_lu);
+        std::vector<float>().swap(plan->schur_row);
+        std::vector<float>().swap(plan->schur_col);
+        std::vector<int>().swap(plan->schur_perm);
+        std::vector<TailBlock>().swap(plan->tail);
+        std::vector<float>().swap(plan->tail_mat);
+    }
+    if (!plan->reuse_level_ops) {
+        const std::size_t n = C_gw_.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            C_gw_[i] = static_cast<float>(plan->in.op.C_gw[i]);
+        }
+    }
+
+    const int nthreads = plan->nthreads;
+    const bool reuse_level_ops = plan->reuse_level_ops;
+    const SpectralTransform::TeamScratchLease& lease = *plan->lease;
+
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
+    {
+        SpectralTransform::ScopedWorkerScratch worker_scratch(lease);
+        const ScopedFlushDenormals flush_denormals;
+#ifdef _OPENMP
+        const int tid = (nthreads > 1) ? omp_get_thread_num() : 0;
+#else
+        const int tid = 0;
+#endif
+#pragma omp for schedule(dynamic, 1)
+        for (int m = 1; m <= T_; ++m) {
+            build_wavenumber(m, plan->in, plan->scratch[usz(tid)], reuse_level_ops);
+        }
+    }
+}
+
+void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec, BuildInput& in,
+                                               bool need_gradients) const {
     const int nlat = grid_.nlat;
     const int nlon = grid_.nlon;
     const std::size_t n2d = usz(nlat) * usz(nlon);
-    const std::size_t nm = usz(grid_.nmodes);
     in.omega_z.assign(usz(K_) * usz(nlat), 0.0);
+    in.omega_z_mean.assign(usz(nlat), 0.0);
+
+    if (!need_gradients) {
+        for (int k = 0; k < K_; ++k) {
+            const double* uk = in.bs.u.data() + usz(k) * n2d;
+            for (int j = 0; j < nlat; ++j) {
+                const std::size_t row = usz(j) * usz(nlon);
+                double usum = 0.0;
+                for (int i = 0; i < nlon; ++i) {
+                    usum += uk[row + usz(i)];
+                }
+                const double scale = 1.0 / (grid_.radius * grid_.coslat[usz(j)] * nlon);
+                in.omega_z[usz(k) * usz(nlat) + usz(j)] = usum * scale;
+            }
+        }
+        for (int k = 0; k < K_; ++k) {
+            for (int j = 0; j < nlat; ++j) {
+                in.omega_z_mean[usz(j)] +=
+                    grid_.dsigma[usz(k)] * in.omega_z[usz(k) * usz(nlat) + usz(j)];
+            }
+        }
+        return;
+    }
+
+    const std::size_t nm = usz(grid_.nmodes);
     in.beta_eff.assign(usz(K_) * usz(nlat), 0.0);
     in.dTdy_eff.assign(usz(K_) * usz(nlat), 0.0);
-    in.omega_z_mean.assign(usz(nlat), 0.0);
 
     const int nthreads = SpectralTransform::active_team_size(K_);
     SpectralTransform::TeamScratchLease lease(spec, nthreads);
@@ -290,31 +446,35 @@ void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec,
     }
 }
 
-void ZonalPreconditioner::layout_tail() {
-    std::vector<int> count(usz(2 * T_), 0);
+void ZonalPreconditioner::layout_tail_into(int T, int B, int n_schur, std::vector<int>& tail_offset,
+                                           std::vector<TailBlock>& tail,
+                                           std::vector<float>& tail_mat) {
+    std::vector<int> count(usz(2 * T), 0);
     std::size_t blocks = 0;
-    for_each_tail_block(T_, B_, n_schur_, [&](int m, int parity, const TailBlock&, std::size_t) {
+    for_each_tail_block(T, B, n_schur, [&](int m, int parity, const TailBlock&, std::size_t) {
         ++count[usz(2 * (m - 1) + parity)];
         ++blocks;
     });
-    tail_offset_.assign(usz(2 * T_ + 1), 0);
+    tail_offset.assign(usz(2 * T + 1), 0);
     for (std::size_t c = 0; c < count.size(); ++c)
-        tail_offset_[c + 1] = tail_offset_[c] + count[c];
+        tail_offset[c + 1] = tail_offset[c] + count[c];
 
-    tail_.reserve(blocks);
+    tail.clear();
+    tail.reserve(blocks);
     std::size_t total = 0;
-    for_each_tail_block(T_, B_, n_schur_, [&](int, int, TailBlock b, std::size_t size) {
+    for_each_tail_block(T, B, n_schur, [&](int, int, TailBlock b, std::size_t size) {
         b.inv += total;
         b.upper += total;
         b.lower += total;
         b.seam += total;
         total += size;
-        tail_.push_back(b);
+        tail.push_back(b);
     });
-    tail_mat_.assign(total, 0.0f);
+    tail_mat.assign(total, 0.0f);
 }
 
-void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScratch& sc) {
+void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
+                                           bool reuse_level_ops) noexcept {
     const int K = K_;
     const int B = B_;
     const int Nm = T_ - m + 1;
@@ -338,38 +498,51 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
     for (int k = 0; k < K; ++k) {
         const std::size_t lat_off = usz(k) * usz(grid_.nlat);
         in.spec.zonal_projection_matrix(m, in.omega_z.data() + lat_off, sc.proj_omega.data());
-        in.spec.zonal_projection_matrix(m, in.beta_eff.data() + lat_off, sc.proj_beta.data());
-        in.spec.zonal_projection_matrix(m, in.dTdy_eff.data() + lat_off, sc.proj_dTdy.data());
 
         const std::size_t level = level_offset_[usz(m)] + usz(k) * ld * N;
         double* inv_v = sc.inv_v.data();
         double* inv_T = sc.inv_T.data() + usz(k) * mat;
-
-        const auto invert = [&](double rate, bool vorticity, double* inv, float* store) {
-            std::fill_n(sc.lu.data(), mat, 0.0);
-            for (std::size_t j = 0; j < N; ++j) {
-                double* re = sc.lu.data() + 2 * j * ld;
-                double* im = re + ld;
-                for (std::size_t i = 0; i < N; ++i) {
-                    double adv = sc.proj_omega[i * N + j];
-                    if (vorticity) adv += sc.proj_beta[i * N + j] * inv_lap[j];
-                    im[i] = -md * adv;
-                }
-                re[j] = safe_neg_diag(rate + (vorticity ? hdiff_mom : hdiff_T)[j]);
-            }
-            split_lu_factor(Nm, sc.lu.data(), ld, sc.perm.data());
-            split_lu_inverse(Nm, sc.lu.data(), ld, sc.perm.data(), inv, sc.work.data());
-            for (std::size_t i = 0; i < mat; ++i)
-                store[i] = static_cast<float>(inv[i]);
-        };
-        invert(in.cfg.rayleigh_vor[usz(k)], true, inv_v, vor_inv_.data() + 2 * level);
-        invert(in.cfg.newtonian_T[usz(k)], false, inv_T, temp_inv_.data() + 2 * level);
-
         float* vor_to_temp = vor_to_temp_.data() + level;
-        for (std::size_t j = 0; j < N; ++j) {
-            for (std::size_t i = 0; i < N; ++i) {
-                vor_to_temp[j * ld + i] =
-                    static_cast<float>(-md * sc.proj_dTdy[i * N + j] * inv_lap[j]);
+
+        if (reuse_level_ops) {
+            const float* src_v = vor_inv_.data() + 2 * level;
+            const float* src_T = temp_inv_.data() + 2 * level;
+            for (std::size_t i = 0; i < mat; ++i) {
+                inv_v[i] = static_cast<double>(src_v[i]);
+                inv_T[i] = static_cast<double>(src_T[i]);
+            }
+        } else {
+            in.spec.zonal_projection_matrix(m, in.beta_eff.data() + lat_off, sc.proj_beta.data());
+            in.spec.zonal_projection_matrix(m, in.dTdy_eff.data() + lat_off, sc.proj_dTdy.data());
+
+            const auto invert = [&](double rate, bool vorticity, double* inv, float* store) {
+                std::fill_n(sc.lu.data(), mat, 0.0);
+                for (std::size_t j = 0; j < N; ++j) {
+                    double* re = sc.lu.data() + 2 * j * ld;
+                    double* im = re + ld;
+                    for (std::size_t i = 0; i < N; ++i) {
+                        double adv = sc.proj_omega[i * N + j];
+                        if (vorticity) adv += sc.proj_beta[i * N + j] * inv_lap[j];
+                        im[i] = -md * adv;
+                    }
+                    re[j] = safe_neg_diag(rate + (vorticity ? hdiff_mom : hdiff_T)[j]);
+                }
+                split_lu_factor(Nm, sc.lu.data(), ld, sc.perm.data());
+                split_lu_inverse(Nm, sc.lu.data(), ld, sc.perm.data(), inv, sc.work.data());
+                for (std::size_t i = 0; i < mat; ++i)
+                    store[i] = static_cast<float>(inv[i]);
+            };
+            invert(in.cfg.rayleigh_vor[usz(k)], true, inv_v, vor_inv_.data() + 2 * level);
+            invert(in.cfg.newtonian_T[usz(k)], false, inv_T, temp_inv_.data() + 2 * level);
+
+            for (std::size_t j = 0; j < N; ++j) {
+                for (std::size_t i = 0; i < N; ++i) {
+                    vor_to_temp[j * ld + i] =
+                        static_cast<float>(-md * sc.proj_dTdy[i * N + j] * inv_lap[j]);
+                }
+                for (std::size_t i = N; i < ld; ++i) {
+                    vor_to_temp[j * ld + i] = 0.0f;
+                }
             }
         }
 
@@ -393,18 +566,36 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
         }
         double* advect = sc.lu.data(); // (i c) * coupled
         std::fill_n(advect, mat, 0.0);
-        for (std::size_t j = 0; j < N; ++j) {
-            const double* src = coupled + 2 * j * ld;
-            double* re = advect + 2 * j * ld;
-            double* im = re + ld;
-            for (std::size_t q = 0; q < N; ++q) {
-                const double vr = src[q];
-                const double vi = src[ld + q];
-                const double* c_row = sc.proj_dTdy.data() + q * N; // symmetric projection
-                const double scale = -md * inv_lap[q];
-                for (std::size_t i = 0; i < N; ++i) {
-                    re[i] -= scale * c_row[i] * vi;
-                    im[i] += scale * c_row[i] * vr;
+        if (reuse_level_ops) {
+            for (std::size_t j = 0; j < N; ++j) {
+                const double* src = coupled + 2 * j * ld;
+                double* re = advect + 2 * j * ld;
+                double* im = re + ld;
+                for (std::size_t q = 0; q < N; ++q) {
+                    const double vr = src[q];
+                    const double vi = src[ld + q];
+                    const float* c_col = vor_to_temp + q * ld;
+                    for (std::size_t i = 0; i < N; ++i) {
+                        const double c_iq = static_cast<double>(c_col[i]);
+                        re[i] -= c_iq * vi;
+                        im[i] += c_iq * vr;
+                    }
+                }
+            }
+        } else {
+            for (std::size_t j = 0; j < N; ++j) {
+                const double* src = coupled + 2 * j * ld;
+                double* re = advect + 2 * j * ld;
+                double* im = re + ld;
+                for (std::size_t q = 0; q < N; ++q) {
+                    const double vr = src[q];
+                    const double vi = src[ld + q];
+                    const double* c_row = sc.proj_dTdy.data() + q * N; // symmetric projection
+                    const double scale = -md * inv_lap[q];
+                    for (std::size_t i = 0; i < N; ++i) {
+                        re[i] -= scale * c_row[i] * vi;
+                        im[i] += scale * c_row[i] * vr;
+                    }
                 }
             }
         }
@@ -629,6 +820,10 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
             dst[i] = static_cast<float>(re[i] * sc.row_scale[i] * scale);
             dst[lds + i] = static_cast<float>(im[i] * sc.row_scale[i] * scale);
         }
+        for (std::size_t i = usz(dim); i < lds; ++i) {
+            dst[i] = 0.0f;
+            dst[lds + i] = 0.0f;
+        }
     }
     const std::size_t scale_off = scale_offset_[usz(m)];
     for (std::size_t i = 0; i < usz(dim); ++i) {
@@ -638,13 +833,21 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
     split_lu_factor(dim, lu, lds, schur_perm_.data() + scale_off);
 }
 
-std::size_t ZonalPreconditioner::scratch_size() const noexcept {
-    const std::size_t ld = usz(split_ld(T_));
-    const std::size_t dense = usz(split_ld(B_ * std::max(1, n_schur_)));
-    const std::size_t group = 2 * usz(split_ld(2 * B_));
+std::size_t ZonalPreconditioner::scratch_size_for(const Grid& grid, int schur_cutoff) noexcept {
+    const int K = grid.nlev;
+    const int B = K + 1;
+    const int T = grid.T;
+    const int n_schur = std::clamp(schur_cutoff, 0, T);
+    const std::size_t ld = usz(split_ld(T));
+    const std::size_t dense = usz(split_ld(B * std::max(1, n_schur)));
+    const std::size_t group = 2 * usz(split_ld(2 * B));
     // vor, T, their right-hand sides, div (K levels each), pi, level work, dense rhs and
     // work, one vector per tail group of both parities plus two group work vectors
-    return usz(5 * K_ + 2) * 2 * ld + 4 * dense + usz(2 * (T_ / 4 + 2) + 2) * group;
+    return usz(5 * K + 2) * 2 * ld + 4 * dense + usz(2 * (T / 4 + 2) + 2) * group;
+}
+
+std::size_t ZonalPreconditioner::scratch_size() const noexcept {
+    return scratch_size_for(grid_, n_schur_);
 }
 
 void ZonalPreconditioner::solve_vor_temp(int m, float* vor, float* temp,

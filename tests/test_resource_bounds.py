@@ -1875,3 +1875,80 @@ def test_file_backed_xarray_fails_closed_when_schema_cannot_be_established() -> 
         with pytest.raises(ValueError, match="bad"):
             from_xarray(ds, max_bytes=1024)
         assert reads == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="VmHWM /proc/self/status test requires Linux")
+def test_repeated_nonrest_rebind_vmhwm_bounded_t42l20() -> None:
+    """Repeated non-resting set_basic_state calls at T42L20 must not spike VmHWM by ~1x model.memory_bytes."""
+    import os
+    import subprocess
+
+    if not Path("/proc/self/status").exists():
+        pytest.skip("/proc/self/status is not available")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
+    )
+
+    script = """
+import numpy as np
+from openlbm import DryLBM
+
+
+def vm_hwm_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmHWM not found in /proc/self/status")
+
+
+with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
+    lat_r = np.deg2rad(model.lat)[:, None]
+    u1 = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    u2 = np.zeros_like(u1)
+    u3 = np.zeros_like(u1)
+    for k in range(model.nlev):
+        s = np.sin(np.pi * model.sigma[k])
+        u1[k] = 25.0 * s * (np.cos(lat_r) ** 2)
+        u2[k] = 35.0 * s * (np.cos(lat_r) ** 2)
+        u3[k] = 15.0 * s * (np.cos(lat_r) ** 2)
+    v = np.zeros_like(u1)
+    T_field = np.full_like(u1, 250.0)
+    ps = np.full((model.nlat, model.nlon), 1e5, dtype=np.float64)
+
+    model.set_basic_state(u=u1, v=v, T=T_field, ps=ps, warn_subtruncation=False)
+    mem_before = model.memory_bytes
+    hwm_before = vm_hwm_bytes()
+
+    for u_next in (u2, u3, u1):
+        model.set_basic_state(u=u_next, v=v, T=T_field, ps=ps, warn_subtruncation=False)
+    model.truncate_basic_state()
+
+    mem_after = model.memory_bytes
+    hwm_after = vm_hwm_bytes()
+    delta = hwm_after - hwm_before
+    ratio = delta / mem_before
+    print(
+        f"mem_mib={mem_before / 1048576:.2f} hwm_delta_mib={delta / 1048576:.2f} ratio={ratio:.3f}",
+        flush=True,
+    )
+    assert mem_after == mem_before, f"memory_bytes drifted: {mem_after} != {mem_before}"
+    assert ratio < 0.40, (
+        f"Peak RSS spiked by {delta / 1048576:.2f} MiB ({ratio:.2%} of {mem_before / 1048576:.2f} MiB); "
+        "expected buffer reuse to avoid duplicating the full operator"
+    )
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"T42L20 VmHWM rebind regression test failed (rc={proc.returncode}):\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )

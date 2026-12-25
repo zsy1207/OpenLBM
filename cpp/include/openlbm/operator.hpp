@@ -32,6 +32,7 @@ class ZonalPreconditioner;
 class LinearOperator {
 public:
     OPENLBM_API LinearOperator(const Grid& grid, const SpectralTransform& spec, const Config& cfg);
+    OPENLBM_API ~LinearOperator() noexcept;
 
     /**
      * Bind a basic state and precompute linear gravity-wave matrices and
@@ -215,7 +216,7 @@ private:
     // converges more slowly.
     // Null when even the tables without a dense block exceed the budget: the block-tridiagonal
     // tables above then cover every m.
-    std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
+    std::unique_ptr<detail::ZonalPreconditioner> zonal_precond_;
 
     static constexpr int kApplyTile = 64;
     static constexpr std::size_t kMaxPooledScratches = 8;
@@ -381,22 +382,31 @@ private:
     mutable std::mutex imex_ws_mutex_;
     mutable std::vector<ImexWorkspace> imex_ws_pool_;
 
+    struct BtdBuildScratch {
+        std::vector<cdouble> Bmat;
+        std::vector<cdouble> tmp_col;
+        std::vector<cdouble> tmp_x;
+        std::vector<cdouble> Wmat;
+    };
+
     std::unique_ptr<PrecondWorkspace> acquire_precond_workspace() const;
     void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
     void prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const;
+    void prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads, bool need_zonal,
+                                       std::size_t zonal_scratch_floats) const;
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
-    void pack_basic_state();
+    void pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& dst) const noexcept;
     ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
-    void build_gw_matrices();
-    void build_coriolis_preconditioner();
+    void compute_gw_matrix(const BasicState& bs, std::vector<double>& out) const;
+    void fill_coriolis_btd_tables(int m_btd_max,
+                                  std::vector<BtdBuildScratch>& build_scratch) noexcept;
     cdouble precond_vor_diag(int m, int n, int k) const noexcept;
     cdouble precond_div_diag(int m, int n, int k) const noexcept;
     cdouble precond_temp_diag(int m, int n, int k) const noexcept;
     std::shared_ptr<const ImexLuCache> ensure_imex_lu(double alpha) const;
-    void swap_state(LinearOperator& other);
 };
 
 } // namespace openlbm

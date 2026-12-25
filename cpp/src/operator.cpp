@@ -497,6 +497,8 @@ LinearOperator::LinearOperator(const Grid& grid, const SpectralTransform& spec, 
     }
 }
 
+LinearOperator::~LinearOperator() noexcept = default;
+
 void LinearOperator::ApplyScratch::allocate(std::size_t n2d, std::size_t K, std::size_t stride,
                                             std::size_t k_nm, std::size_t req_tile_threads) {
     const std::size_t n3d = K * stride;
@@ -546,50 +548,37 @@ std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
            vbytes(tile_A_p) + vbytes(tile_DA_p) + vbytes(tile_sigdot_p_tb) + vbytes(tile_omega_p);
 }
 
-void LinearOperator::pack_basic_state() {
+void LinearOperator::pack_basic_state_into(const BasicState& bs,
+                                           PaddedBasicStateCache& dst) const noexcept {
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
     const std::size_t n2d =
         static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-    const std::size_t stride = compute_level_stride(n2d);
-    const std::size_t n3d = K * stride;
-    const std::size_t n3d_half = (K + 1) * stride;
+    const std::size_t stride = dst.level_stride;
     const std::size_t slice_bytes = n2d * sizeof(double);
 
-    PaddedBasicStateCache next;
-    next.level_stride = stride;
-    next.bs_u.allocate(n3d, buffer_stagger_doubles(9));
-    next.bs_v.allocate(n3d, buffer_stagger_doubles(10));
-    next.bs_abs_vor.allocate(n3d, buffer_stagger_doubles(11));
-    next.bs_div.allocate(n3d, buffer_stagger_doubles(12));
-    next.bs_T.allocate(n3d, buffer_stagger_doubles(13));
-    next.bs_omega_over_p.allocate(n3d, buffer_stagger_doubles(14));
-    next.bs_sigdot_half_tb.allocate(n3d_half, buffer_stagger_doubles(15));
-
-    auto pack_3d = [n2d, stride, slice_bytes](const std::vector<double>& src, PaddedBuffer& dst,
-                                              std::size_t nlevels) {
+    auto pack_3d = [n2d, stride, slice_bytes](const std::vector<double>& src, PaddedBuffer& out,
+                                              std::size_t nlevels) noexcept {
         const double* s = src.data();
-        double* d = dst.data();
+        double* d = out.data();
         for (std::size_t k = 0; k < nlevels; ++k) {
             std::memcpy(d + k * stride, s + k * n2d, slice_bytes);
         }
     };
 
-    pack_3d(bs_->u, next.bs_u, K);
-    pack_3d(bs_->v, next.bs_v, K);
-    pack_3d(bs_->abs_vor, next.bs_abs_vor, K);
-    pack_3d(bs_->div, next.bs_div, K);
-    pack_3d(bs_->T, next.bs_T, K);
-    pack_3d(bs_->omega_over_p, next.bs_omega_over_p, K);
-    pack_3d(bs_->sigdot_half_tb, next.bs_sigdot_half_tb, K + 1);
-    if (!bs_->sigdot_over_sigma) {
+    pack_3d(bs.u, dst.bs_u, K);
+    pack_3d(bs.v, dst.bs_v, K);
+    pack_3d(bs.abs_vor, dst.bs_abs_vor, K);
+    pack_3d(bs.div, dst.bs_div, K);
+    pack_3d(bs.T, dst.bs_T, K);
+    pack_3d(bs.omega_over_p, dst.bs_omega_over_p, K);
+    pack_3d(bs.sigdot_half_tb, dst.bs_sigdot_half_tb, K + 1);
+    if (!bs.sigdot_over_sigma) {
         for (std::size_t p = 1; p < K; ++p) {
-            double* face = next.bs_sigdot_half_tb.data() + p * stride;
+            double* face = dst.bs_sigdot_half_tb.data() + p * stride;
             for (std::size_t i = 0; i < n2d; ++i)
                 face[i] /= grid_.sigma_half_tb[p];
         }
     }
-
-    bs_cache_ = std::move(next);
 }
 
 LinearOperator::ScratchLease
@@ -658,28 +647,6 @@ void LinearOperator::release_apply_scratch(std::unique_ptr<ApplyScratch> scratch
     }
 }
 
-void LinearOperator::swap_state(LinearOperator& other) {
-    // Acquire all pool/cache mutexes before mutating any member so a lock failure
-    // (std::system_error) leaves *this completely intact with no partial commit.
-    std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
-                          imex_ws_mutex_);
-    std::swap(cfg_.precond_max_bytes, other.cfg_.precond_max_bytes);
-    std::swap(bs_, other.bs_);
-    C_gw_.swap(other.C_gw_);
-    btd_idx_.swap(other.btd_idx_);
-    btd_lu_.swap(other.btd_lu_);
-    btd_piv_.swap(other.btd_piv_);
-    btd_sub_.swap(other.btd_sub_);
-    btd_sup_.swap(other.btd_sup_);
-    zonal_precond_.swap(other.zonal_precond_);
-    std::swap(bs_cache_, other.bs_cache_);
-    scratch_pool_.swap(other.scratch_pool_);
-    std::swap(leased_scratch_bytes_, other.leased_scratch_bytes_);
-    precond_ws_pool_.swap(other.precond_ws_pool_);
-    imex_lu_cache_.swap(other.imex_lu_cache_);
-    imex_ws_pool_.swap(other.imex_ws_pool_);
-}
-
 void LinearOperator::set_basic_state(const BasicState& bs) {
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
     if (bs.T0.size() != K) {
@@ -705,59 +672,167 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         }
     }
 
-    if (bs_ != nullptr) {
-        LinearOperator candidate(grid_, spec_, cfg_);
-        candidate.set_basic_state(bs);
-        swap_state(candidate);
-        return;
+    // -------------------------------------------------------------------------
+    // Phase 1 (fallible staging): perform every allocation without mutating *this
+    // -------------------------------------------------------------------------
+    std::vector<double> staged_C_gw;
+    compute_gw_matrix(bs, staged_C_gw);
+
+    const int T = grid_.T;
+    int target_cutoff = -1;
+    if (!bs.is_rest && T >= 1) {
+        const std::size_t budget = (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes
+                                                                 : cfg_.precond_max_bytes;
+        target_cutoff = detail::ZonalPreconditioner::cutoff_for_budget(
+            grid_, resolve_schur_cutoff(T, T), budget);
     }
-    bs_ = &bs;
+    const bool want_zonal = (target_cutoff >= 0);
+
+    detail::ZonalPreconditioner::RebuildPlanPtr zonal_plan;
+    std::unique_ptr<detail::ZonalPreconditioner> staged_zonal;
+    if (want_zonal) {
+        const detail::ZonalPreconditioner::Couplings couplings{
+            hdiff_rate_, hdiff_rate_mom_, staged_C_gw, cor_minus_, cor_plus_, cor_beta_};
+        if (zonal_precond_) {
+            zonal_plan = zonal_precond_->prepare_rebuild(spec_, cfg_, bs, couplings, target_cutoff,
+                                                         /*reuse_level_ops=*/false);
+        } else {
+            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(grid_, spec_, cfg_, bs,
+                                                                         couplings, target_cutoff);
+        }
+    }
+
+    // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
+    // constant after set-up.
+    spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1));
+
+    const int m_btd_max = want_zonal ? 0 : T;
+    const std::size_t nc_sz = static_cast<std::size_t>(grid_.ncomplex);
+    const std::size_t n_btd_modes =
+        static_cast<std::size_t>((m_btd_max == 0) ? T : (grid_.ncomplex - 1));
+    const std::size_t B_sz = static_cast<std::size_t>(blk_dim_);
+    const bool reuse_btd =
+        (btd_idx_.size() == nc_sz) && (btd_lu_.size() == n_btd_modes * B_sz * B_sz) &&
+        (btd_piv_.size() == n_btd_modes * B_sz) && (btd_sub_.size() == n_btd_modes * K) &&
+        (btd_sup_.size() == n_btd_modes * K);
+    std::vector<int> staged_btd_idx;
+    std::vector<cdouble> staged_btd_lu;
+    std::vector<int> staged_btd_piv;
+    std::vector<cdouble> staged_btd_sub;
+    std::vector<cdouble> staged_btd_sup;
+    if (!reuse_btd) {
+        staged_btd_idx.assign(nc_sz, -1);
+        staged_btd_lu.assign(n_btd_modes * B_sz * B_sz, cdouble(0.0, 0.0));
+        staged_btd_piv.assign(n_btd_modes * B_sz, 0);
+        staged_btd_sub.assign(n_btd_modes * K, cdouble(0.0, 0.0));
+        staged_btd_sup.assign(n_btd_modes * K, cdouble(0.0, 0.0));
+    }
+
+    const int nthreads_btd = SpectralTransform::active_team_size(m_btd_max + 1);
+    std::vector<BtdBuildScratch> btd_build_scratch(static_cast<std::size_t>(nthreads_btd));
+    for (auto& sc : btd_build_scratch) {
+        sc.Bmat.resize(B_sz * B_sz);
+        sc.tmp_col.resize(B_sz);
+        sc.tmp_x.resize(B_sz);
+        sc.Wmat.resize(B_sz * K);
+    }
+
+    // Stage one pre-warmed preconditioner workspace for the active thread team and mode.
+    const std::size_t zonal_scratch_floats =
+        want_zonal ? detail::ZonalPreconditioner::scratch_size_for(grid_, target_cutoff) : 0;
+    std::vector<std::unique_ptr<PrecondWorkspace>> staged_precond_pool;
+    staged_precond_pool.reserve(1);
     {
-        std::lock_guard<std::mutex> lock(imex_lu_mutex_);
-        imex_lu_cache_.reset();
+        auto initial_ws = std::make_unique<PrecondWorkspace>();
+        prepare_precond_workspace_for(*initial_ws, omp_num_slots(), want_zonal,
+                                      zonal_scratch_floats);
+        staged_precond_pool.push_back(std::move(initial_ws));
     }
-    try {
-        build_gw_matrices();
-        build_coriolis_preconditioner();
-        if (!bs_->is_rest) {
-            pack_basic_state();
-            const std::size_t K = static_cast<std::size_t>(grid_.nlev);
-            const std::size_t n2d =
-                static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+
+    bool has_staged_bs_cache = false;
+    PaddedBasicStateCache staged_bs_cache;
+    bool need_initial_scratch = false;
+    std::vector<std::unique_ptr<ApplyScratch>> staged_scratch_pool;
+    if (!bs.is_rest) {
+        const std::size_t n2d =
+            static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+        const std::size_t stride = compute_level_stride(n2d);
+        if (bs_cache_.level_stride != stride) {
+            const std::size_t n3d = K * stride;
+            const std::size_t n3d_half = (K + 1) * stride;
+            staged_bs_cache.level_stride = stride;
+            staged_bs_cache.bs_u.allocate(n3d, buffer_stagger_doubles(9));
+            staged_bs_cache.bs_v.allocate(n3d, buffer_stagger_doubles(10));
+            staged_bs_cache.bs_abs_vor.allocate(n3d, buffer_stagger_doubles(11));
+            staged_bs_cache.bs_div.allocate(n3d, buffer_stagger_doubles(12));
+            staged_bs_cache.bs_T.allocate(n3d, buffer_stagger_doubles(13));
+            staged_bs_cache.bs_omega_over_p.allocate(n3d, buffer_stagger_doubles(14));
+            staged_bs_cache.bs_sigdot_half_tb.allocate(n3d_half, buffer_stagger_doubles(15));
+            pack_basic_state_into(bs, staged_bs_cache);
+            has_staged_bs_cache = true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
+            need_initial_scratch = scratch_pool_.empty();
+        }
+        if (need_initial_scratch) {
             const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
             auto initial_scratch = std::make_unique<ApplyScratch>();
             initial_scratch->allocate(
-                n2d, K, bs_cache_.level_stride, k_nm,
+                n2d, K, stride, k_nm,
                 static_cast<std::size_t>(SpectralTransform::active_team_size(0)));
-            std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
-            scratch_pool_.clear();
-            scratch_pool_.reserve(kMaxPooledScratches);
-            scratch_pool_.push_back(std::move(initial_scratch));
+            staged_scratch_pool.reserve(kMaxPooledScratches);
+            staged_scratch_pool.push_back(std::move(initial_scratch));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 (no-throw, zero-allocation commit): acquire all mutexes first
+    // -------------------------------------------------------------------------
+    std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
+                          imex_ws_mutex_);
+
+    bs_ = &bs;
+    imex_lu_cache_.reset();
+    if (C_gw_.size() == staged_C_gw.size()) {
+        std::copy(staged_C_gw.begin(), staged_C_gw.end(), C_gw_.begin());
+    } else {
+        C_gw_.swap(staged_C_gw);
+    }
+
+    if (want_zonal) {
+        if (zonal_plan) {
+            zonal_precond_->commit_rebuild(std::move(zonal_plan));
         } else {
-            bs_cache_.clear();
-            std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
-            std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
+            zonal_precond_ = std::move(staged_zonal);
         }
-    } catch (...) {
-        bs_ = nullptr;
+    } else {
         zonal_precond_.reset();
+    }
+
+    if (!reuse_btd) {
+        btd_idx_.swap(staged_btd_idx);
+        btd_lu_.swap(staged_btd_lu);
+        btd_piv_.swap(staged_btd_piv);
+        btd_sub_.swap(staged_btd_sub);
+        btd_sup_.swap(staged_btd_sup);
+    }
+    fill_coriolis_btd_tables(m_btd_max, btd_build_scratch);
+
+    precond_ws_pool_.swap(staged_precond_pool);
+
+    if (!bs.is_rest) {
+        if (has_staged_bs_cache) {
+            bs_cache_ = std::move(staged_bs_cache);
+        } else {
+            pack_basic_state_into(bs, bs_cache_);
+        }
+        if (need_initial_scratch) {
+            scratch_pool_.swap(staged_scratch_pool);
+        }
+    } else {
         bs_cache_.clear();
-        try {
-            std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
-            std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
-        } catch (...) {
-        }
-        try {
-            std::lock_guard<std::mutex> lock(imex_lu_mutex_);
-            imex_lu_cache_.reset();
-        } catch (...) {
-        }
-        try {
-            std::lock_guard<std::mutex> lock(imex_ws_mutex_);
-            imex_ws_pool_.clear();
-        } catch (...) {
-        }
-        throw;
+        std::vector<std::unique_ptr<ApplyScratch>>().swap(scratch_pool_);
     }
 }
 
@@ -766,15 +841,111 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     if (resolved == cfg_.precond_max_bytes) {
         return;
     }
-    if (bs_ && !bs_->is_rest) {
-        Config candidate_cfg = cfg_;
-        candidate_cfg.precond_max_bytes = resolved;
-        LinearOperator candidate(grid_, spec_, candidate_cfg);
-        candidate.set_basic_state(*bs_);
-        swap_state(candidate);
+    const int T = grid_.T;
+    if (!bs_ || bs_->is_rest || T < 1) {
+        cfg_.precond_max_bytes = resolved;
         return;
     }
+
+    const int target_cutoff =
+        detail::ZonalPreconditioner::cutoff_for_budget(grid_, resolve_schur_cutoff(T, T), resolved);
+    const int current_cutoff = zonal_precond_ ? zonal_precond_->schur_cutoff() : -1;
+    if (target_cutoff == current_cutoff) {
+        cfg_.precond_max_bytes = resolved;
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 1 (fallible staging): rebuild only preconditioner tables & pool
+    // -------------------------------------------------------------------------
+    const bool want_zonal = (target_cutoff >= 0);
+    const bool old_had_zonal = (zonal_precond_ != nullptr);
+    const bool rebuild_btd = (want_zonal != old_had_zonal);
+
+    detail::ZonalPreconditioner::RebuildPlanPtr zonal_plan;
+    std::unique_ptr<detail::ZonalPreconditioner> staged_zonal;
+    if (want_zonal) {
+        const detail::ZonalPreconditioner::Couplings couplings{
+            hdiff_rate_, hdiff_rate_mom_, C_gw_, cor_minus_, cor_plus_, cor_beta_};
+        if (zonal_precond_) {
+            zonal_plan =
+                zonal_precond_->prepare_rebuild(spec_, cfg_, *bs_, couplings, target_cutoff,
+                                                /*reuse_level_ops=*/true);
+        } else {
+            staged_zonal = std::make_unique<detail::ZonalPreconditioner>(grid_, spec_, cfg_, *bs_,
+                                                                         couplings, target_cutoff);
+        }
+    }
+
+    spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1));
+
+    const int m_btd_max = want_zonal ? 0 : T;
+    std::vector<int> staged_btd_idx;
+    std::vector<cdouble> staged_btd_lu;
+    std::vector<int> staged_btd_piv;
+    std::vector<cdouble> staged_btd_sub;
+    std::vector<cdouble> staged_btd_sup;
+    std::vector<BtdBuildScratch> btd_build_scratch;
+    if (rebuild_btd) {
+        const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+        const std::size_t B_sz = static_cast<std::size_t>(blk_dim_);
+        const std::size_t nc_sz = static_cast<std::size_t>(grid_.ncomplex);
+        const std::size_t n_btd_modes =
+            static_cast<std::size_t>((m_btd_max == 0) ? T : (grid_.ncomplex - 1));
+        staged_btd_idx.assign(nc_sz, -1);
+        staged_btd_lu.assign(n_btd_modes * B_sz * B_sz, cdouble(0.0, 0.0));
+        staged_btd_piv.assign(n_btd_modes * B_sz, 0);
+        staged_btd_sub.assign(n_btd_modes * K, cdouble(0.0, 0.0));
+        staged_btd_sup.assign(n_btd_modes * K, cdouble(0.0, 0.0));
+
+        const int nthreads_btd = SpectralTransform::active_team_size(m_btd_max + 1);
+        btd_build_scratch.resize(static_cast<std::size_t>(nthreads_btd));
+        for (auto& sc : btd_build_scratch) {
+            sc.Bmat.resize(B_sz * B_sz);
+            sc.tmp_col.resize(B_sz);
+            sc.tmp_x.resize(B_sz);
+            sc.Wmat.resize(B_sz * K);
+        }
+    }
+
+    const std::size_t zonal_scratch_floats =
+        want_zonal ? detail::ZonalPreconditioner::scratch_size_for(grid_, target_cutoff) : 0;
+    std::vector<std::unique_ptr<PrecondWorkspace>> staged_precond_pool;
+    staged_precond_pool.reserve(1);
+    {
+        auto initial_ws = std::make_unique<PrecondWorkspace>();
+        prepare_precond_workspace_for(*initial_ws, omp_num_slots(), want_zonal,
+                                      zonal_scratch_floats);
+        staged_precond_pool.push_back(std::move(initial_ws));
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 (no-throw, zero-allocation commit): acquire all mutexes first
+    // -------------------------------------------------------------------------
+    std::scoped_lock lock(scratch_pool_mutex_, precond_ws_pool_mutex_, imex_lu_mutex_,
+                          imex_ws_mutex_);
+
     cfg_.precond_max_bytes = resolved;
+    if (want_zonal) {
+        if (zonal_plan) {
+            zonal_precond_->commit_rebuild(std::move(zonal_plan));
+        } else {
+            zonal_precond_ = std::move(staged_zonal);
+        }
+    } else {
+        zonal_precond_.reset();
+    }
+
+    if (rebuild_btd) {
+        btd_idx_.swap(staged_btd_idx);
+        btd_lu_.swap(staged_btd_lu);
+        btd_piv_.swap(staged_btd_piv);
+        btd_sub_.swap(staged_btd_sub);
+        btd_sup_.swap(staged_btd_sup);
+        fill_coriolis_btd_tables(m_btd_max, btd_build_scratch);
+    }
+
+    precond_ws_pool_.swap(staged_precond_pool);
 }
 
 LinearOperator::ImexWorkspace LinearOperator::acquire_imex_workspace(int nthreads) const {
@@ -820,26 +991,22 @@ void LinearOperator::release_imex_workspace(ImexWorkspace&& ws) const noexcept {
     }
 }
 
-void LinearOperator::build_gw_matrices() {
-    if (!bs_) {
-        throw std::runtime_error("LinearOperator::build_gw_matrices: basic state not set");
-    }
-
+void LinearOperator::compute_gw_matrix(const BasicState& bs, std::vector<double>& out) const {
     const int K = grid_.nlev;
     const std::size_t K_sz = static_cast<std::size_t>(K);
 
     // Build linearized static-stability + adiabatic conversion matrix C_gw [K x K]
     // in user level order: (dT/dt)_gw[k] = sum_l C_gw[k, l] * D[l]
-    C_gw_.assign(K_sz * K_sz, 0.0);
+    out.assign(K_sz * K_sz, 0.0);
 
     // Adiabatic conversion: +kappa * T0[k] * (omega/p)_div[k]
     // where (omega/p)_div[k] = -sum_l omega_W[k, l] * D[l]
     for (int k = 0; k < K; ++k) {
-        const double coef = -grid_.kappa * bs_->T0[k];
+        const double coef = -grid_.kappa * bs.T0[k];
         const std::size_t k_row = static_cast<std::size_t>(k) * K_sz;
         for (int l = 0; l < K; ++l) {
             const std::size_t kl = k_row + static_cast<std::size_t>(l);
-            C_gw_[kl] = coef * grid_.omega_W[kl];
+            out[kl] = coef * grid_.omega_W[kl];
         }
     }
 
@@ -849,15 +1016,15 @@ void LinearOperator::build_gw_matrices() {
     // with sigdot_{p+1/2} = sum_q dsigma_tb[q] * (sigma_half_tb[p+1] - (q <= p ? 1 : 0)) * D_q
     for (int p = 0; p < K; ++p) {
         const int k = grid_.top_to_bot[p];
-        const double dT_down = (p + 1 < K) ? (bs_->T0[grid_.top_to_bot[p + 1]] - bs_->T0[k]) : 0.0;
-        const double dT_up = (p > 0) ? (bs_->T0[k] - bs_->T0[grid_.top_to_bot[p - 1]]) : 0.0;
-        const double as_down = p + 1 < K && grid_.uses_as()
-                                   ? grid_.temperature_face(p + 1).upper_jump(
-                                         bs_->T0[k], bs_->T0[grid_.top_to_bot[p + 1]])
-                                   : 0.0;
+        const double dT_down = (p + 1 < K) ? (bs.T0[grid_.top_to_bot[p + 1]] - bs.T0[k]) : 0.0;
+        const double dT_up = (p > 0) ? (bs.T0[k] - bs.T0[grid_.top_to_bot[p - 1]]) : 0.0;
+        const double as_down =
+            p + 1 < K && grid_.uses_as()
+                ? grid_.temperature_face(p + 1).upper_jump(bs.T0[k], bs.T0[grid_.top_to_bot[p + 1]])
+                : 0.0;
         const double as_up =
             p > 0 && grid_.uses_as()
-                ? grid_.temperature_face(p).lower_jump(bs_->T0[grid_.top_to_bot[p - 1]], bs_->T0[k])
+                ? grid_.temperature_face(p).lower_jump(bs.T0[grid_.top_to_bot[p - 1]], bs.T0[k])
                 : 0.0;
 
         for (int q = 0; q < K; ++q) {
@@ -873,7 +1040,7 @@ void LinearOperator::build_gw_matrices() {
             const double contrib = grid_.uses_as()
                                        ? face(p + 1) * as_down + face(p) * as_up
                                        : 0.5 * (face(p + 1) * dT_down + face(p) * dT_up);
-            C_gw_[static_cast<std::size_t>(k) * K_sz + static_cast<std::size_t>(l)] -= contrib;
+            out[static_cast<std::size_t>(k) * K_sz + static_cast<std::size_t>(l)] -= contrib;
         }
     }
 }
@@ -1679,44 +1846,16 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     }
 }
 
-void LinearOperator::build_coriolis_preconditioner() {
-    if (!bs_) {
-        throw std::runtime_error(
-            "LinearOperator::build_coriolis_preconditioner: basic state not set");
-    }
-
+void LinearOperator::fill_coriolis_btd_tables(
+    int m_btd_max, std::vector<BtdBuildScratch>& build_scratch) noexcept {
     const int K = grid_.nlev;
     const std::size_t K_sz = static_cast<std::size_t>(K);
     const int T = grid_.T;
-    const int nc = grid_.ncomplex;
     const int B = blk_dim_; // K + 1
     const std::size_t B_sz = static_cast<std::size_t>(B);
 
-    // m >= 1 of a non-resting state is handled by the zonal-mean preconditioner; the
-    // block-tridiagonal tables below cover the resting state, m == 0, and every m when the
-    // zonal-mean tables exceed the memory budget.
-    zonal_precond_.reset();
-    if (!bs_->is_rest && T >= 1) {
-        const std::size_t budget = (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes
-                                                                 : cfg_.precond_max_bytes;
-        const int cutoff = detail::ZonalPreconditioner::cutoff_for_budget(
-            grid_, resolve_schur_cutoff(T, T), budget);
-        if (cutoff >= 0) {
-            zonal_precond_ = std::make_shared<const detail::ZonalPreconditioner>(
-                grid_, spec_, cfg_, *bs_,
-                detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw_,
-                                                       cor_minus_, cor_plus_, cor_beta_},
-                cutoff);
-        }
-    }
-
-    // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
-    // constant after set-up
-    spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(T + 1));
-
-    btd_idx_.assign(static_cast<std::size_t>(nc), -1);
+    std::fill(btd_idx_.begin(), btd_idx_.end(), -1);
     int n_btd_modes = 0;
-    const int m_btd_max = zonal_precond_ ? 0 : T;
     for (int m = 0; m <= m_btd_max; ++m) {
         const int n_start = std::max(1, m);
         for (int n = n_start; n <= T; ++n) {
@@ -1724,29 +1863,10 @@ void LinearOperator::build_coriolis_preconditioner() {
         }
     }
 
-    btd_lu_.assign(static_cast<std::size_t>(n_btd_modes) * B * B, cdouble(0.0, 0.0));
-    btd_lu_.shrink_to_fit();
-    btd_piv_.assign(static_cast<std::size_t>(n_btd_modes) * B, 0);
-    btd_piv_.shrink_to_fit();
-    btd_sub_.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
-    btd_sub_.shrink_to_fit();
-    btd_sup_.assign(static_cast<std::size_t>(n_btd_modes) * K, cdouble(0.0, 0.0));
-    btd_sup_.shrink_to_fit();
+    std::fill(btd_sub_.begin(), btd_sub_.end(), cdouble(0.0, 0.0));
+    std::fill(btd_sup_.begin(), btd_sup_.end(), cdouble(0.0, 0.0));
 
-    struct PrecondBuildScratch {
-        std::vector<cdouble> Bmat;
-        std::vector<cdouble> tmp_col;
-        std::vector<cdouble> tmp_x;
-        std::vector<cdouble> Wmat;
-    };
-    const int nthreads_build = SpectralTransform::active_team_size(m_btd_max + 1);
-    std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
-    for (auto& sc : build_scratch) {
-        sc.Bmat.resize(B_sz * B_sz);
-        sc.tmp_col.resize(B_sz);
-        sc.tmp_x.resize(B_sz);
-        sc.Wmat.resize(B_sz * K_sz);
-    }
+    const int nthreads_build = static_cast<int>(build_scratch.size());
 
 #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads_build) if (nthreads_build > 1)
     for (int m = 0; m <= m_btd_max; ++m) {
@@ -1867,16 +1987,6 @@ void LinearOperator::build_coriolis_preconditioner() {
             }
         }
     }
-
-    // Reset workspace pool and pre-warm one workspace for the current preconditioner mode
-    auto initial_ws = std::make_unique<PrecondWorkspace>();
-    prepare_precond_workspace(*initial_ws, omp_num_slots());
-    {
-        std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
-        precond_ws_pool_.clear();
-        precond_ws_pool_.shrink_to_fit();
-        precond_ws_pool_.push_back(std::move(initial_ws));
-    }
 }
 
 std::unique_ptr<LinearOperator::PrecondWorkspace>
@@ -1908,9 +2018,17 @@ void LinearOperator::release_precond_workspace(
 
 void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthreads) const {
     const bool need_zonal = zonal_precond_ != nullptr;
+    const std::size_t zonal_scratch_floats = need_zonal ? zonal_precond_->scratch_size() : 0;
+    prepare_precond_workspace_for(ws, nthreads, need_zonal, zonal_scratch_floats);
+}
+
+void LinearOperator::prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
+                                                   bool need_zonal,
+                                                   std::size_t zonal_scratch_floats) const {
     const std::size_t req_threads = static_cast<std::size_t>(std::max(1, nthreads));
 
-    if (ws.allocated && ws.threads.size() >= req_threads && ws.with_zonal == need_zonal) {
+    if (ws.allocated && ws.threads.size() >= req_threads && ws.with_zonal == need_zonal &&
+        (!need_zonal || ws.threads[0].zonal.size() >= zonal_scratch_floats)) {
         return;
     }
 
@@ -1926,7 +2044,7 @@ void LinearOperator::prepare_precond_workspace(PrecondWorkspace& ws, int nthread
         tws.rhs.assign(B_sz, cdouble(0.0, 0.0));
         tws.n_list.reserve(max_len);
 
-        if (need_zonal) tws.zonal.assign(zonal_precond_->scratch_size(), 0.0f);
+        if (need_zonal) tws.zonal.assign(zonal_scratch_floats, 0.0f);
     }
 
     next.allocated = true;
