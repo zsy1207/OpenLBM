@@ -5,6 +5,7 @@
 #include "openlbm/solver.hpp"
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
+#include "solve_info_detail.hpp"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,19 @@ struct ErrorTable {
     std::uint64_t fallback_seq = 0;
     std::unordered_map<std::uint64_t, std::string> by_thread;
     std::array<FallbackSlot, kFallbackSlots> fallback_slots{};
+
+    // Caller must hold `mutex`.
+    void clear_fallback_slot_locked(std::uint64_t thread_id) noexcept {
+        for (auto& slot : fallback_slots) {
+            if (slot.thread_id == thread_id) {
+                slot.thread_id = 0;
+                slot.seq = 0;
+                slot.msg[0] = '\0';
+                fallback_count.fetch_sub(1, std::memory_order_release);
+                break;
+            }
+        }
+    }
 };
 
 } // namespace openlbm::detail
@@ -81,15 +95,7 @@ struct ThreadErrorRegistry {
                 if (tbl->by_thread.erase(thread_id) > 0) {
                     tbl->active_count.fetch_sub(1, std::memory_order_release);
                 }
-                for (auto& slot : tbl->fallback_slots) {
-                    if (slot.thread_id == thread_id) {
-                        slot.thread_id = 0;
-                        slot.seq = 0;
-                        slot.msg[0] = '\0';
-                        tbl->fallback_count.fetch_sub(1, std::memory_order_release);
-                        break;
-                    }
-                }
+                tbl->clear_fallback_slot_locked(thread_id);
             }
         }
     }
@@ -158,15 +164,7 @@ int set_err(const OpenLBMHandle* h, const char* msg) noexcept {
                 tbl.active_count.fetch_add(1, std::memory_order_release);
             }
             if (tbl.fallback_count.load(std::memory_order_relaxed) > 0) {
-                for (auto& slot : tbl.fallback_slots) {
-                    if (slot.thread_id == reg.thread_id) {
-                        slot.thread_id = 0;
-                        slot.seq = 0;
-                        slot.msg[0] = '\0';
-                        tbl.fallback_count.fetch_sub(1, std::memory_order_release);
-                        break;
-                    }
-                }
+                tbl.clear_fallback_slot_locked(reg.thread_id);
             }
         }
     } catch (...) {
@@ -232,15 +230,7 @@ void clear_err(const OpenLBMHandle* h) noexcept {
             erased = true;
         }
         if (check_fb) {
-            for (auto& slot : tbl.fallback_slots) {
-                if (slot.thread_id == reg.thread_id) {
-                    slot.thread_id = 0;
-                    slot.seq = 0;
-                    slot.msg[0] = '\0';
-                    tbl.fallback_count.fetch_sub(1, std::memory_order_release);
-                    break;
-                }
-            }
+            tbl.clear_fallback_slot_locked(reg.thread_id);
         }
     } catch (...) {
     }
@@ -259,16 +249,6 @@ template <typename Fn> int guard_call(const OpenLBMHandle* h, Fn&& fn) noexcept 
     } catch (...) {
         return set_err(h, "unknown C++ exception");
     }
-}
-
-void copy_solve_info_v1(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfo* dst) noexcept {
-    if (!dst) return;
-    dst->converged = src.converged;
-    dst->iterations = src.iterations;
-    dst->matvecs = src.matvecs;
-    dst->rel_residual = src.rel_residual;
-    dst->abs_residual = src.abs_residual;
-    dst->elapsed_sec = src.elapsed_sec;
 }
 
 void write_solve_info_ex(const OpenLBMSolveInfoEx& src, OpenLBMSolveInfoEx* dst) noexcept {
@@ -396,21 +376,189 @@ struct SubtruncationCheckOptions {
     bool check_T = false;
     bool check_ps = false;
     double warn_threshold = 1e-6;
+    bool abort_on_exceed = false;
     OpenLBMSubtruncationCallback callback = nullptr;
     void* user_data = nullptr;
     double* out_residuals = nullptr;
     int* out_exceeded = nullptr;
 };
 
+struct SubtruncationCheckResult {
+    double rel_u = 0.0;
+    double rel_v = 0.0;
+    double rel_T = 0.0;
+    double rel_ps = 0.0;
+    bool exceeded = false;
+};
+
 constexpr double kSubtruncationWarnThreshold = 1e-6;
 constexpr double kSubtruncationAnomalyGuard = 1e-12;
+
+SubtruncationCheckResult compute_subtruncation_residuals(const openlbm::Grid& g,
+                                                         const openlbm::SpectralTransform& spec,
+                                                         const openlbm::BasicState& bs,
+                                                         const std::vector<double>& vor_s,
+                                                         const std::vector<double>& div_s,
+                                                         const SubtruncationCheckOptions& opts) {
+    SubtruncationCheckResult res{};
+    const int K = g.nlev;
+    const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+    const std::size_t nmodes = static_cast<std::size_t>(g.nmodes);
+
+    const bool want_uv = opts.check_u || opts.check_v;
+    bool want_T = false;
+    std::vector<double> t_mean;
+    double t_anom_norm = 0.0;
+    if (opts.check_T && K > 0 && n2d > 0) {
+        t_mean.resize(static_cast<std::size_t>(K), 0.0);
+        ScaledNorm t_norm_acc;
+        ScaledNorm t_anom_acc;
+        for (int k = 0; k < K; ++k) {
+            const double* t_slice = bs.T.data() + static_cast<std::size_t>(k) * n2d;
+            const double t0 = t_slice[0];
+            double diff_sum = 0.0;
+            for (std::size_t i = 0; i < n2d; ++i) {
+                diff_sum += (t_slice[i] - t0);
+            }
+            const double mean_k = t0 + diff_sum / static_cast<double>(n2d);
+            t_mean[static_cast<std::size_t>(k)] = mean_k;
+            t_norm_acc.merge(slice_norm(t_slice, n2d));
+            t_anom_acc.merge(slice_shifted_norm(t_slice, mean_k, n2d));
+        }
+        const double t_norm = t_norm_acc.value();
+        t_anom_norm = t_anom_acc.value();
+        want_T = t_anom_norm > kSubtruncationAnomalyGuard * std::max(t_norm, 1.0);
+    }
+
+    if ((want_uv || want_T) && K > 0 && n2d > 0) {
+        const int nthreads = openlbm::SpectralTransform::active_team_size(K, spec.num_threads());
+        openlbm::SpectralTransform::TeamScratchLease lease(spec, nthreads);
+
+        std::vector<double> scratch_a(static_cast<std::size_t>(nthreads) * n2d);
+        std::vector<double> scratch_b(static_cast<std::size_t>(nthreads) * n2d);
+        std::vector<double> scratch_spec(want_T ? static_cast<std::size_t>(nthreads) * nmodes : 0u);
+
+        std::vector<ScaledNorm> u_norms(opts.check_u ? static_cast<std::size_t>(K) : 0u);
+        std::vector<ScaledNorm> u_diffs(opts.check_u ? static_cast<std::size_t>(K) : 0u);
+        std::vector<ScaledNorm> v_norms(opts.check_v ? static_cast<std::size_t>(K) : 0u);
+        std::vector<ScaledNorm> v_diffs(opts.check_v ? static_cast<std::size_t>(K) : 0u);
+        std::vector<ScaledNorm> t_diffs(want_T ? static_cast<std::size_t>(K) : 0u);
+
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
+        {
+            openlbm::SpectralTransform::ScopedWorkerScratch worker_scratch(lease);
+            int tid = 0;
+#ifdef _OPENMP
+            if (nthreads > 1) {
+                tid = omp_get_thread_num();
+            }
+#endif
+            double* buf_a = scratch_a.data() + static_cast<std::size_t>(tid) * n2d;
+            double* buf_b = scratch_b.data() + static_cast<std::size_t>(tid) * n2d;
+            double* buf_s =
+                want_T ? (scratch_spec.data() + static_cast<std::size_t>(tid) * nmodes) : nullptr;
+
+#pragma omp for schedule(static)
+            for (int k = 0; k < K; ++k) {
+                const std::size_t ku = static_cast<std::size_t>(k);
+                if (want_uv) {
+                    spec.vordiv_to_uv_2d(vor_s.data() + ku * nmodes, div_s.data() + ku * nmodes,
+                                         buf_a, buf_b);
+                    if (opts.check_u) {
+                        const double* u_raw = bs.u.data() + ku * n2d;
+                        u_norms[ku] = slice_norm(u_raw, n2d);
+                        u_diffs[ku] = slice_diff_norm(buf_a, u_raw, n2d);
+                    }
+                    if (opts.check_v) {
+                        const double* v_raw = bs.v.data() + ku * n2d;
+                        v_norms[ku] = slice_norm(v_raw, n2d);
+                        v_diffs[ku] = slice_diff_norm(buf_b, v_raw, n2d);
+                    }
+                }
+                if (want_T) {
+                    const double* t_raw = bs.T.data() + ku * n2d;
+                    const double mean_k = t_mean[ku];
+                    for (std::size_t i = 0; i < n2d; ++i) {
+                        buf_a[i] = t_raw[i] - mean_k;
+                    }
+                    spec.g2s_2d(buf_a, buf_s);
+                    spec.s2g_2d(buf_s, buf_b);
+                    t_diffs[ku] = slice_diff_norm(buf_b, buf_a, n2d);
+                }
+            }
+        }
+
+        if (opts.check_u) {
+            ScaledNorm u_norm_acc;
+            ScaledNorm u_diff_acc;
+            for (int k = 0; k < K; ++k) {
+                u_norm_acc.merge(u_norms[static_cast<std::size_t>(k)]);
+                u_diff_acc.merge(u_diffs[static_cast<std::size_t>(k)]);
+            }
+            const double u_norm = u_norm_acc.value();
+            res.rel_u = (u_norm > 0.0) ? (u_diff_acc.value() / u_norm) : 0.0;
+        }
+        if (opts.check_v) {
+            ScaledNorm v_norm_acc;
+            ScaledNorm v_diff_acc;
+            for (int k = 0; k < K; ++k) {
+                v_norm_acc.merge(v_norms[static_cast<std::size_t>(k)]);
+                v_diff_acc.merge(v_diffs[static_cast<std::size_t>(k)]);
+            }
+            const double v_norm = v_norm_acc.value();
+            res.rel_v = (v_norm > 0.0) ? (v_diff_acc.value() / v_norm) : 0.0;
+        }
+        if (want_T) {
+            ScaledNorm t_diff_acc;
+            for (int k = 0; k < K; ++k) {
+                t_diff_acc.merge(t_diffs[static_cast<std::size_t>(k)]);
+            }
+            res.rel_T = t_diff_acc.value() / t_anom_norm;
+        }
+    }
+
+    if (opts.check_ps && n2d > 0) {
+        // Compute the centered log-pressure anomaly projection residual
+        // directly from log(ps) - mean(log(ps)) so O(1) background offsets
+        // (e.g. ps != p_ref) do not inject roundoff into weak resolved anomalies
+        // and sub-1 Pa pressures are handled identically without clamping.
+        std::vector<double> log_ps(n2d);
+        for (std::size_t i = 0; i < n2d; ++i) {
+            log_ps[i] = std::log(bs.ps[i]);
+        }
+        const double lp0 = log_ps[0];
+        double lp_diff_sum = 0.0;
+        for (std::size_t i = 0; i < n2d; ++i) {
+            lp_diff_sum += (log_ps[i] - lp0);
+        }
+        const double log_ps_mean = lp0 + lp_diff_sum / static_cast<double>(n2d);
+        const double log_ps_norm = slice_norm(log_ps.data(), n2d).value();
+        for (std::size_t i = 0; i < n2d; ++i) {
+            log_ps[i] -= log_ps_mean;
+        }
+        const double pi_anom_norm = slice_norm(log_ps.data(), n2d).value();
+        if (pi_anom_norm > kSubtruncationAnomalyGuard * std::max(log_ps_norm, 1.0)) {
+            std::vector<double> pi_anom_s(nmodes);
+            std::vector<double> pi_trunc(n2d);
+            spec.g2s_2d(log_ps.data(), pi_anom_s.data());
+            spec.s2g_2d(pi_anom_s.data(), pi_trunc.data());
+            res.rel_ps =
+                slice_diff_norm(pi_trunc.data(), log_ps.data(), n2d).value() / pi_anom_norm;
+        }
+    }
+
+    const double max_rel =
+        std::max(std::max(res.rel_u, res.rel_v), std::max(res.rel_T, res.rel_ps));
+    res.exceeded = (max_rel > opts.warn_threshold);
+    return res;
+}
 
 void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::SpectralTransform& spec,
                                      openlbm::BasicState& bs, bool truncate_spectral = false,
                                      const SubtruncationCheckOptions* check_opts = nullptr,
-                                     std::array<double, 4>* out_residuals = nullptr) {
-    if (out_residuals) {
-        *out_residuals = {0.0, 0.0, 0.0, 0.0};
+                                     SubtruncationCheckResult* subtrunc_out = nullptr) {
+    if (subtrunc_out != nullptr) {
+        *subtrunc_out = SubtruncationCheckResult{};
     }
     if (bs.is_rest) {
         if (!std::isfinite(bs.ps0) || bs.ps0 <= 0.0) {
@@ -460,6 +608,20 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
     std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
     spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
 
+    if (check_opts != nullptr && check_opts->enabled && !truncate_spectral &&
+        (check_opts->abort_on_exceed || check_opts->callback != nullptr ||
+         check_opts->out_residuals != nullptr || check_opts->out_exceeded != nullptr ||
+         subtrunc_out != nullptr)) {
+        const SubtruncationCheckResult res =
+            compute_subtruncation_residuals(g, spec, bs, vor_s, div_s, *check_opts);
+        if (subtrunc_out != nullptr) {
+            *subtrunc_out = res;
+        }
+        if (res.exceeded && check_opts->abort_on_exceed) {
+            return;
+        }
+    }
+
     std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
     spec.g2s_2d(bs.pi.data(), pi_s.data());
 
@@ -490,161 +652,6 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
             }
             bs.ps[idx] = ps_reconstructed;
         }
-    } else if (check_opts && check_opts->enabled && out_residuals &&
-               (check_opts->callback != nullptr || check_opts->out_residuals != nullptr ||
-                check_opts->out_exceeded != nullptr)) {
-        double rel_u = 0.0;
-        double rel_v = 0.0;
-        double rel_T = 0.0;
-        double rel_ps = 0.0;
-
-        const bool want_uv = check_opts->check_u || check_opts->check_v;
-        bool want_T = false;
-        std::vector<double> t_mean;
-        double t_anom_norm = 0.0;
-        if (check_opts->check_T && K > 0 && n2d > 0) {
-            t_mean.resize(static_cast<std::size_t>(K), 0.0);
-            ScaledNorm t_norm_acc;
-            ScaledNorm t_anom_acc;
-            for (int k = 0; k < K; ++k) {
-                const double* t_slice = bs.T.data() + static_cast<std::size_t>(k) * n2d;
-                const double t0 = t_slice[0];
-                double diff_sum = 0.0;
-                for (std::size_t i = 0; i < n2d; ++i) {
-                    diff_sum += (t_slice[i] - t0);
-                }
-                const double mean_k = t0 + diff_sum / static_cast<double>(n2d);
-                t_mean[static_cast<std::size_t>(k)] = mean_k;
-                t_norm_acc.merge(slice_norm(t_slice, n2d));
-                t_anom_acc.merge(slice_shifted_norm(t_slice, mean_k, n2d));
-            }
-            const double t_norm = t_norm_acc.value();
-            t_anom_norm = t_anom_acc.value();
-            want_T = t_anom_norm > kSubtruncationAnomalyGuard * std::max(t_norm, 1.0);
-        }
-
-        if ((want_uv || want_T) && K > 0 && n2d > 0) {
-            const int nthreads =
-                openlbm::SpectralTransform::active_team_size(K, spec.num_threads());
-            openlbm::SpectralTransform::TeamScratchLease lease(spec, nthreads);
-            const std::size_t nmodes = static_cast<std::size_t>(g.nmodes);
-
-            std::vector<double> scratch_a(static_cast<std::size_t>(nthreads) * n2d);
-            std::vector<double> scratch_b(static_cast<std::size_t>(nthreads) * n2d);
-            std::vector<double> scratch_spec(want_T ? static_cast<std::size_t>(nthreads) * nmodes
-                                                    : 0u);
-
-            std::vector<ScaledNorm> u_norms(check_opts->check_u ? static_cast<std::size_t>(K) : 0u);
-            std::vector<ScaledNorm> u_diffs(check_opts->check_u ? static_cast<std::size_t>(K) : 0u);
-            std::vector<ScaledNorm> v_norms(check_opts->check_v ? static_cast<std::size_t>(K) : 0u);
-            std::vector<ScaledNorm> v_diffs(check_opts->check_v ? static_cast<std::size_t>(K) : 0u);
-            std::vector<ScaledNorm> t_diffs(want_T ? static_cast<std::size_t>(K) : 0u);
-
-#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
-            {
-                openlbm::SpectralTransform::ScopedWorkerScratch worker_scratch(lease);
-                int tid = 0;
-#ifdef _OPENMP
-                if (nthreads > 1) {
-                    tid = omp_get_thread_num();
-                }
-#endif
-                double* buf_a = scratch_a.data() + static_cast<std::size_t>(tid) * n2d;
-                double* buf_b = scratch_b.data() + static_cast<std::size_t>(tid) * n2d;
-                double* buf_s = want_T
-                                    ? (scratch_spec.data() + static_cast<std::size_t>(tid) * nmodes)
-                                    : nullptr;
-
-#pragma omp for schedule(static)
-                for (int k = 0; k < K; ++k) {
-                    const std::size_t ku = static_cast<std::size_t>(k);
-                    if (want_uv) {
-                        spec.vordiv_to_uv_2d(vor_s.data() + ku * nmodes, div_s.data() + ku * nmodes,
-                                             buf_a, buf_b);
-                        if (check_opts->check_u) {
-                            const double* u_raw = bs.u.data() + ku * n2d;
-                            u_norms[ku] = slice_norm(u_raw, n2d);
-                            u_diffs[ku] = slice_diff_norm(buf_a, u_raw, n2d);
-                        }
-                        if (check_opts->check_v) {
-                            const double* v_raw = bs.v.data() + ku * n2d;
-                            v_norms[ku] = slice_norm(v_raw, n2d);
-                            v_diffs[ku] = slice_diff_norm(buf_b, v_raw, n2d);
-                        }
-                    }
-                    if (want_T) {
-                        const double* t_raw = bs.T.data() + ku * n2d;
-                        const double mean_k = t_mean[ku];
-                        for (std::size_t i = 0; i < n2d; ++i) {
-                            buf_a[i] = t_raw[i] - mean_k;
-                        }
-                        spec.g2s_2d(buf_a, buf_s);
-                        spec.s2g_2d(buf_s, buf_b);
-                        t_diffs[ku] = slice_diff_norm(buf_b, buf_a, n2d);
-                    }
-                }
-            }
-
-            if (check_opts->check_u) {
-                ScaledNorm u_norm_acc;
-                ScaledNorm u_diff_acc;
-                for (int k = 0; k < K; ++k) {
-                    u_norm_acc.merge(u_norms[static_cast<std::size_t>(k)]);
-                    u_diff_acc.merge(u_diffs[static_cast<std::size_t>(k)]);
-                }
-                const double u_norm = u_norm_acc.value();
-                rel_u = (u_norm > 0.0) ? (u_diff_acc.value() / u_norm) : 0.0;
-            }
-            if (check_opts->check_v) {
-                ScaledNorm v_norm_acc;
-                ScaledNorm v_diff_acc;
-                for (int k = 0; k < K; ++k) {
-                    v_norm_acc.merge(v_norms[static_cast<std::size_t>(k)]);
-                    v_diff_acc.merge(v_diffs[static_cast<std::size_t>(k)]);
-                }
-                const double v_norm = v_norm_acc.value();
-                rel_v = (v_norm > 0.0) ? (v_diff_acc.value() / v_norm) : 0.0;
-            }
-            if (want_T) {
-                ScaledNorm t_diff_acc;
-                for (int k = 0; k < K; ++k) {
-                    t_diff_acc.merge(t_diffs[static_cast<std::size_t>(k)]);
-                }
-                rel_T = t_diff_acc.value() / t_anom_norm;
-            }
-        }
-
-        if (check_opts->check_ps && n2d > 0) {
-            // Compute the centered log-pressure anomaly projection residual
-            // directly from log(ps) - mean(log(ps)) so O(1) background offsets
-            // (e.g. ps != p_ref) do not inject roundoff into weak resolved anomalies
-            // and sub-1 Pa pressures are handled identically without clamping.
-            std::vector<double> log_ps(n2d);
-            for (std::size_t i = 0; i < n2d; ++i) {
-                log_ps[i] = std::log(bs.ps[i]);
-            }
-            const double lp0 = log_ps[0];
-            double lp_diff_sum = 0.0;
-            for (std::size_t i = 0; i < n2d; ++i) {
-                lp_diff_sum += (log_ps[i] - lp0);
-            }
-            const double log_ps_mean = lp0 + lp_diff_sum / static_cast<double>(n2d);
-            const double log_ps_norm = slice_norm(log_ps.data(), n2d).value();
-            for (std::size_t i = 0; i < n2d; ++i) {
-                log_ps[i] -= log_ps_mean;
-            }
-            const double pi_anom_norm = slice_norm(log_ps.data(), n2d).value();
-            if (pi_anom_norm > kSubtruncationAnomalyGuard * std::max(log_ps_norm, 1.0)) {
-                std::vector<double> pi_anom_s(static_cast<std::size_t>(g.nmodes));
-                std::vector<double> pi_trunc(n2d);
-                spec.g2s_2d(log_ps.data(), pi_anom_s.data());
-                spec.s2g_2d(pi_anom_s.data(), pi_trunc.data());
-                rel_ps =
-                    slice_diff_norm(pi_trunc.data(), log_ps.data(), n2d).value() / pi_anom_norm;
-            }
-        }
-
-        *out_residuals = {rel_u, rel_v, rel_T, rel_ps};
     }
 
     // Global area-weighted mean T0(k), ps0, and solid-body omega_bar(k)
@@ -739,32 +746,73 @@ void fill_temperature_from_profile(const openlbm::Grid& g, openlbm::BasicState& 
     }
 }
 
+std::unique_ptr<openlbm::BasicState> build_grid_basic_state(const openlbm::Grid& g, const double* u,
+                                                            const double* v, const double* T,
+                                                            const double* ps) {
+    const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+    const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
+
+    validate_finite_array(u, n3d, "set_basic_state_grid: u contains non-finite value");
+    validate_finite_array(v, n3d, "set_basic_state_grid: v contains non-finite value");
+    validate_finite_array(T, n3d, "set_basic_state_grid: T contains non-finite value");
+    validate_finite_array(ps, n2d, "set_basic_state_grid: ps must be finite and strictly positive",
+                          true);
+
+    auto candidate_bs = std::make_unique<openlbm::BasicState>();
+    candidate_bs->allocate_3d(g);
+    candidate_bs->is_rest = false;
+    if (u)
+        std::copy(u, u + n3d, candidate_bs->u.begin());
+    else
+        std::fill(candidate_bs->u.begin(), candidate_bs->u.end(), 0.0);
+
+    if (v)
+        std::copy(v, v + n3d, candidate_bs->v.begin());
+    else
+        std::fill(candidate_bs->v.begin(), candidate_bs->v.end(), 0.0);
+
+    if (T) {
+        std::copy(T, T + n3d, candidate_bs->T.begin());
+    } else {
+        fill_temperature_from_profile(g, *candidate_bs,
+                                      openlbm::default_temperature_profile(g.sigma));
+    }
+
+    if (ps)
+        std::copy(ps, ps + n2d, candidate_bs->ps.begin());
+    else
+        std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), g.p_ref);
+
+    return candidate_bs;
+}
+
 bool commit_basic_state(OpenLBMHandle* h, std::unique_ptr<openlbm::BasicState> candidate_bs,
                         bool truncate_spectral = false,
                         const SubtruncationCheckOptions* check_opts = nullptr) {
-    std::array<double, 4> residuals{0.0, 0.0, 0.0, 0.0};
+    SubtruncationCheckResult check_res{};
     compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, truncate_spectral, check_opts,
-                                    &residuals);
+                                    &check_res);
 
     if (check_opts) {
         if (check_opts->out_residuals) {
-            std::copy(residuals.begin(), residuals.end(), check_opts->out_residuals);
+            check_opts->out_residuals[0] = check_res.rel_u;
+            check_opts->out_residuals[1] = check_res.rel_v;
+            check_opts->out_residuals[2] = check_res.rel_T;
+            check_opts->out_residuals[3] = check_res.rel_ps;
         }
-        const bool exceeded = check_opts->enabled && !truncate_spectral &&
-                              (std::max({residuals[0], residuals[1], residuals[2], residuals[3]}) >
-                               check_opts->warn_threshold);
+        const bool exceeded = check_opts->enabled && !truncate_spectral && check_res.exceeded;
         if (check_opts->out_exceeded) {
             *check_opts->out_exceeded = exceeded ? 1 : 0;
         }
         if (exceeded && check_opts->callback != nullptr) {
-            const int cb_rc = check_opts->callback(residuals[0], residuals[1], residuals[2],
-                                                   residuals[3], check_opts->user_data);
+            const int cb_rc =
+                check_opts->callback(check_res.rel_u, check_res.rel_v, check_res.rel_T,
+                                     check_res.rel_ps, check_opts->user_data);
             if (cb_rc != 0) {
                 return false;
             }
         }
     }
-
     auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
     candidate_op->set_basic_state(*candidate_bs);
 
@@ -797,25 +845,8 @@ constexpr bool has_v2_field(std::size_t struct_size, std::size_t field_offset) n
     return struct_size >= field_offset + sizeof(T);
 }
 
-} // namespace
-
-extern "C" {
-
-static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
-                  sizeof(OpenLBMConfig) == 128,
-              "OpenLBMConfig v0.1 ABI size must remain 128 bytes on LP64");
-
-static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
-                  (sizeof(OpenLBMConfigV2) == 168 && offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
-                   offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
-                   offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156 &&
-                   offsetof(OpenLBMConfigV2, hdiff_momentum_mode) == 160),
-              "OpenLBMConfigV2 unified layout must remain 168 bytes with coordinated extension "
-              "offsets on 64-bit platforms");
-
-void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
-    if (!cfg) return;
-    *cfg = OpenLBMConfig{};
+template <typename ConfigT>
+void assign_default_core_config(ConfigT* cfg, int truncation, int nlev) noexcept {
     cfg->truncation = truncation;
     cfg->nlat = 0;
     cfg->nlon = 0;
@@ -836,6 +867,69 @@ void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
     cfg->num_threads = 0;
 }
 
+int run_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, double* x_spec, double tol,
+                          int max_iter, int restart, int solver_type, int residual_norm,
+                          OpenLBMSolveInfoEx* out_full_info) noexcept {
+    if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
+    return guard_call(h, [&]() -> int {
+        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
+            throw std::invalid_argument(
+                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
+        }
+        OpenLBMSolveInfoEx full_info{
+            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
+        if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
+            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
+                                       residual_norm);
+        } else {
+            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
+                                    &full_info, residual_norm);
+        }
+        if (out_full_info) {
+            *out_full_info = full_info;
+        }
+        return 0;
+    });
+}
+
+int run_integrate_spec(const OpenLBMHandle* h, const double* x0_spec, const double* f_spec,
+                       double dt, int nsteps, int scheme, double* x_out_spec,
+                       OpenLBMSolveInfoEx* out_full_info) noexcept {
+    if (!h || !x_out_spec) return set_err(h, "null pointer");
+    return guard_call(h, [&]() -> int {
+        OpenLBMSolveInfoEx full_info{
+            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
+        openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
+                                   &full_info);
+        if (out_full_info) {
+            *out_full_info = full_info;
+        }
+        return 0;
+    });
+}
+
+} // namespace
+
+extern "C" {
+
+static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
+                  sizeof(OpenLBMConfig) == 128,
+              "OpenLBMConfig v0.1 ABI size must remain 128 bytes on LP64");
+
+static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
+                  (sizeof(OpenLBMConfigV2) == 168 && offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
+                   offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
+                   offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156 &&
+                   offsetof(OpenLBMConfigV2, hdiff_momentum_mode) == 160),
+              "OpenLBMConfigV2 unified layout must remain 168 bytes with coordinated extension "
+              "offsets on 64-bit platforms");
+
+void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
+    if (!cfg) return;
+    *cfg = OpenLBMConfig{};
+    assign_default_core_config(cfg, truncation, nlev);
+}
+
 int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_size, int truncation, int nlev) {
     clear_create_error();
     if (!cfg) {
@@ -849,24 +943,7 @@ int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_size, int trun
     std::memset(cfg, 0, struct_size);
     cfg->struct_size = struct_size;
     cfg->abi_version = OPENLBM_CONFIG_V2_ABI_VERSION;
-    cfg->truncation = truncation;
-    cfg->nlat = 0;
-    cfg->nlon = 0;
-    cfg->nlev = nlev;
-    cfg->sigma = nullptr;
-    cfg->radius = 6.371e6;
-    cfg->omega = 7.292115e-5;
-    cfg->gravity = 9.80665;
-    cfg->r_gas = 287.05;
-    cfg->cp = 1004.64;
-    cfg->p_ref = 100000.0;
-    cfg->hdiff_order = 2;
-    cfg->hdiff_efold_sec = 86400.0;
-    cfg->rayleigh_vor = nullptr;
-    cfg->rayleigh_div = nullptr;
-    cfg->newtonian_T = nullptr;
-    cfg->pi_damping = 0.0;
-    cfg->num_threads = 0;
+    assign_default_core_config(cfg, truncation, nlev);
     if (has_v2_field<const double*>(struct_size, offsetof(OpenLBMConfigV2, sigma_half))) {
         cfg->sigma_half = nullptr;
     }
@@ -1280,40 +1357,7 @@ int openlbm_set_basic_state_grid_v2(OpenLBMHandle* h, const double* u, const dou
             check_opts.out_exceeded = options->out_exceeded;
         }
 
-        const auto& g = h->grid;
-        const std::size_t n2d = static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
-        const std::size_t n3d = static_cast<std::size_t>(g.nlev) * n2d;
-
-        validate_finite_array(u, n3d, "set_basic_state_grid: u contains non-finite value");
-        validate_finite_array(v, n3d, "set_basic_state_grid: v contains non-finite value");
-        validate_finite_array(T, n3d, "set_basic_state_grid: T contains non-finite value");
-        validate_finite_array(
-            ps, n2d, "set_basic_state_grid: ps must be finite and strictly positive", true);
-
-        auto candidate_bs = std::make_unique<openlbm::BasicState>();
-        candidate_bs->allocate_3d(g);
-        candidate_bs->is_rest = false;
-        if (u)
-            std::copy(u, u + n3d, candidate_bs->u.begin());
-        else
-            std::fill(candidate_bs->u.begin(), candidate_bs->u.end(), 0.0);
-
-        if (v)
-            std::copy(v, v + n3d, candidate_bs->v.begin());
-        else
-            std::fill(candidate_bs->v.begin(), candidate_bs->v.end(), 0.0);
-
-        if (T) {
-            std::copy(T, T + n3d, candidate_bs->T.begin());
-        } else {
-            fill_temperature_from_profile(g, *candidate_bs,
-                                          openlbm::default_temperature_profile(g.sigma));
-        }
-
-        if (ps)
-            std::copy(ps, ps + n2d, candidate_bs->ps.begin());
-        else
-            std::fill(candidate_bs->ps.begin(), candidate_bs->ps.end(), g.p_ref);
+        auto candidate_bs = build_grid_basic_state(h->grid, u, v, T, ps);
 
         check_opts.check_u = (u != nullptr);
         check_opts.check_v = (v != nullptr);
@@ -1323,6 +1367,63 @@ int openlbm_set_basic_state_grid_v2(OpenLBMHandle* h, const double* u, const dou
         if (!commit_basic_state(h, std::move(candidate_bs), truncate_spectral, &check_opts)) {
             return set_err(h, "set_basic_state_grid_v2: aborted by sub-truncation callback");
         }
+        return 0;
+    });
+}
+
+int openlbm_set_basic_state_grid_checked(OpenLBMHandle* h, const double* u, const double* v,
+                                         const double* T, const double* ps, double warn_threshold,
+                                         int abort_on_exceed, double* out_residuals,
+                                         int* out_exceeded) {
+    return guard_call(h, [&]() -> int {
+        if (!std::isfinite(warn_threshold) || warn_threshold < 0.0) {
+            throw std::invalid_argument(
+                "set_basic_state_grid_checked: warn_threshold must be finite and non-negative");
+        }
+        if (out_residuals) {
+            out_residuals[0] = 0.0;
+            out_residuals[1] = 0.0;
+            out_residuals[2] = 0.0;
+            out_residuals[3] = 0.0;
+        }
+        if (out_exceeded) {
+            *out_exceeded = 0;
+        }
+
+        auto candidate_bs = build_grid_basic_state(h->grid, u, v, T, ps);
+
+        SubtruncationCheckOptions check_cfg{};
+        check_cfg.enabled = true;
+        check_cfg.check_u = (u != nullptr);
+        check_cfg.check_v = (v != nullptr);
+        check_cfg.check_T = (T != nullptr);
+        check_cfg.check_ps = (ps != nullptr);
+        check_cfg.warn_threshold = warn_threshold;
+        check_cfg.abort_on_exceed = (abort_on_exceed != 0);
+
+        SubtruncationCheckResult check_res{};
+        compute_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, false, &check_cfg,
+                                        &check_res);
+
+        if (out_residuals) {
+            out_residuals[0] = check_res.rel_u;
+            out_residuals[1] = check_res.rel_v;
+            out_residuals[2] = check_res.rel_T;
+            out_residuals[3] = check_res.rel_ps;
+        }
+        if (out_exceeded) {
+            *out_exceeded = check_res.exceeded ? 1 : 0;
+        }
+        if (check_res.exceeded && check_cfg.abort_on_exceed) {
+            return 0;
+        }
+
+        auto candidate_op = std::make_unique<openlbm::LinearOperator>(h->grid, *h->spec, h->cfg);
+        candidate_op->set_basic_state(*candidate_bs);
+
+        // Strong exception safety: commit candidate state and operator atomically.
+        h->bs = std::move(candidate_bs);
+        h->op = std::move(candidate_op);
         return 0;
     });
 }
@@ -1592,23 +1693,13 @@ int openlbm_solve_steady_spec_with_norm(const OpenLBMHandle* h, const double* f_
             h,
             "openlbm_solve_steady_spec_with_norm: info_ex->struct_size must be >= sizeof(size_t)");
     }
-    return guard_call(h, [&]() -> int {
-        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
-            throw std::invalid_argument(
-                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
-        }
-        OpenLBMSolveInfoEx full_info{
-            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
-        if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
-                                       residual_norm);
-        } else {
-            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
-                                    &full_info, residual_norm);
-        }
+    OpenLBMSolveInfoEx full_info{};
+    const int rc = run_solve_steady_spec(h, f_spec, x_spec, tol, max_iter, restart, solver_type,
+                                         residual_norm, info_ex ? &full_info : nullptr);
+    if (rc == 0 && info_ex) {
         write_solve_info_ex(full_info, info_ex);
-        return 0;
-    });
+    }
+    return rc;
 }
 
 int openlbm_solve_steady_spec_ex(const OpenLBMHandle* h, const double* f_spec, double* x_spec,
@@ -1626,24 +1717,13 @@ int openlbm_solve_steady_spec_ex(const OpenLBMHandle* h, const double* f_spec, d
 int openlbm_solve_steady_spec(const OpenLBMHandle* h, const double* f_spec, double* x_spec,
                               double tol, int max_iter, int restart, int solver_type,
                               OpenLBMSolveInfo* info) {
-    if (!h || !f_spec || !x_spec) return set_err(h, "null pointer");
-    return guard_call(h, [&]() -> int {
-        if (solver_type != OPENLBM_SOLVER_GMRES && solver_type != OPENLBM_SOLVER_BICGSTAB) {
-            throw std::invalid_argument(
-                "solver_type must be OPENLBM_SOLVER_GMRES (0) or OPENLBM_SOLVER_BICGSTAB (1)");
-        }
-        OpenLBMSolveInfoEx full_info{
-            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
-        if (solver_type == OPENLBM_SOLVER_BICGSTAB) {
-            openlbm::solve_bicgstab_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, &full_info,
-                                       OPENLBM_NORM_UNSCALED);
-        } else {
-            openlbm::solve_gmres_ex(h->grid, *h->op, f_spec, x_spec, tol, max_iter, restart,
-                                    &full_info, OPENLBM_NORM_UNSCALED);
-        }
-        copy_solve_info_v1(full_info, info);
-        return 0;
-    });
+    OpenLBMSolveInfoEx full_info{};
+    const int rc = run_solve_steady_spec(h, f_spec, x_spec, tol, max_iter, restart, solver_type,
+                                         OPENLBM_NORM_UNSCALED, info ? &full_info : nullptr);
+    if (rc == 0 && info) {
+        openlbm::detail::copy_solve_info_v1(full_info, info);
+    }
+    return rc;
 }
 
 int openlbm_compute_residual_diagnostics(const OpenLBMHandle* h, const double* f_spec,
@@ -1712,15 +1792,13 @@ int openlbm_solve_steady_grid_ex(const OpenLBMHandle* h, const double* f_vor, co
 int openlbm_integrate_spec(const OpenLBMHandle* h, const double* x0_spec, const double* f_spec,
                            double dt, int nsteps, int scheme, double* x_out_spec,
                            OpenLBMSolveInfo* info) {
-    if (!h || !x_out_spec) return set_err(h, "null pointer");
-    return guard_call(h, [&]() -> int {
-        OpenLBMSolveInfoEx full_info{
-            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
-        openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
-                                   &full_info);
-        copy_solve_info_v1(full_info, info);
-        return 0;
-    });
+    OpenLBMSolveInfoEx full_info{};
+    const int rc = run_integrate_spec(h, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
+                                      info ? &full_info : nullptr);
+    if (rc == 0 && info) {
+        openlbm::detail::copy_solve_info_v1(full_info, info);
+    }
+    return rc;
 }
 
 int openlbm_integrate_spec_ex(const OpenLBMHandle* h, const double* x0_spec, const double* f_spec,
@@ -1731,14 +1809,13 @@ int openlbm_integrate_spec_ex(const OpenLBMHandle* h, const double* x0_spec, con
         return set_err(h,
                        "openlbm_integrate_spec_ex: info_ex->struct_size must be >= sizeof(size_t)");
     }
-    return guard_call(h, [&]() -> int {
-        OpenLBMSolveInfoEx full_info{
-            sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
-        openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
-                                   &full_info);
+    OpenLBMSolveInfoEx full_info{};
+    const int rc = run_integrate_spec(h, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
+                                      info_ex ? &full_info : nullptr);
+    if (rc == 0 && info_ex) {
         write_solve_info_ex(full_info, info_ex);
-        return 0;
-    });
+    }
+    return rc;
 }
 
 int openlbm_integrate_grid(const OpenLBMHandle* h, const double* f_vor, const double* f_div,

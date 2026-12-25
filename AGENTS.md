@@ -53,7 +53,14 @@ openlbm info -T 7 -L 5
 # 3. Run the full test suite (includes the four validation self-tests under
 #    validation/nonlinear_fd/ and examples/legacy_comparison/test_legacy_method.py)
 python -m pytest tests/
+
+# 4. Run the standalone C++ library and CTest suite with warnings as errors (matches cpp-tests CI)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
+
+`OPENLBM_WERROR` defaults to `OFF` for downstream source and `sdist` builds; `make` (Linux) also remains optional for C++-only iteration.
 
 For fast local iteration on the standalone validation self-tests and legacy comparison regressions:
 
@@ -61,8 +68,6 @@ For fast local iteration on the standalone validation self-tests and legacy comp
 python -m pytest -v tests/test_validation_selftests.py
 python -m pytest -v tests/test_dry_reference_gate.py
 ```
-
-Standalone CMake (`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --parallel`) or `make` (Linux) builds remain optional for C++-only iteration.
 
 To verify sdist and wheel packaging locally:
 

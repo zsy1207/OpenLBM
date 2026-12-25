@@ -229,6 +229,7 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     missing_symbols = {
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
+        "openlbm_set_basic_state_grid_checked",
         "openlbm_set_basic_state_grid_v2",
         "openlbm_truncate_basic_state",
     }
@@ -248,6 +249,7 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     wrapper = core.OpenLBMLib(real_path)
     assert wrapper.has_is_grid_quadratic is False
     assert wrapper.has_set_basic_state_grid_ex is False
+    assert wrapper.has_set_basic_state_grid_checked is False
     assert wrapper.has_set_basic_state_grid_v2 is False
     assert wrapper.has_truncate_basic_state is False
 
@@ -607,6 +609,7 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
 
         with monkeypatch.context() as mp_fallback:
             mp_fallback.setattr(model._core, "has_set_basic_state_grid_v2", False)
+            mp_fallback.setattr(model._core, "has_set_basic_state_grid_checked", False)
             with warnings.catch_warnings():
                 warnings.simplefilter("error", UserWarning)
                 with pytest.raises(UserWarning, match=r"sub-truncation.*T21"):
@@ -633,9 +636,9 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
                     warn_subtruncation=True,
                 )
 
-        bs_after_oom = model.get_basic_state()
+        bs_after_fallback_oom = model.get_basic_state()
         for key in ("u", "v", "T", "ps"):
-            np.testing.assert_array_equal(bs_after_oom[key], bs_before[key])
+            np.testing.assert_array_equal(bs_after_fallback_oom[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
 
@@ -917,7 +920,279 @@ def test_t6_l3_resolved_weak_pressure_m2_70000pa_is_silent(
         # Fallback path must also be silent for the exact same input
         with monkeypatch.context() as mp:
             mp.setattr(model._core, "has_set_basic_state_grid_v2", False)
+            mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
             with warnings.catch_warnings(record=True) as caught_fb:
                 warnings.simplefilter("always")
                 model.set_basic_state(ps=ps)
         assert [w for w in caught_fb if issubclass(w.category, UserWarning)] == []
+
+
+def test_default_set_basic_state_performs_zero_python_spectral_transforms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default DryLBM.set_basic_state uses C++ v2 setter with zero Python spectral transforms."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        assert model._core.has_set_basic_state_grid_v2 is True
+        assert model._core.has_set_basic_state_grid_checked is True
+
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m2 = env * np.cos(2.0 * lon_rad)[None, :]
+        m25 = env * np.cos(25.0 * lon_rad)[None, :]
+
+        bs_rest = model.get_basic_state()
+        u_raw = np.ascontiguousarray(
+            np.broadcast_to(
+                (15.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            )
+        )
+        v_raw = np.ascontiguousarray(
+            np.broadcast_to(
+                (3.0 * env * np.sin(2.0 * lon_rad)[None, :])[None, :, :],
+                (model.nlev, model.nlat, model.nlon),
+            )
+        )
+        T_clean = bs_rest["T"] + 5.0 * m2[None, :, :]
+        ps_clean = 100000.0 * np.exp(0.02 * m2)
+        ps_sub1_clean = 0.5 * np.exp(0.02 * m2)
+        model.set_basic_state(u=u_raw, v=v_raw, T=T_clean, ps=ps_clean, spectral_truncate=True)
+        bs_clean = model.get_basic_state()
+        u_clean = bs_clean["u"].copy()
+        v_clean = bs_clean["v"].copy()
+
+        u_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=10.0)
+        T_m25 = bs_rest["T"] + 5.0 * m25[None, :, :]
+        ps_m25 = 100000.0 * np.exp(0.02 * m25)
+        ps_sub1_m25 = 0.5 * np.exp(0.02 * m25)
+
+        called: list[str] = []
+        for fn_name in (
+            "uv_to_vordiv",
+            "vordiv_to_uv",
+            "grid_to_spec_3d",
+            "spec_to_grid_3d",
+            "grid_to_spec_2d",
+            "spec_to_grid_2d",
+        ):
+
+            def _make_trap(name: str):
+                def _trap(*_args: object, **_kwargs: object) -> None:
+                    called.append(name)
+                    raise AssertionError(f"Unexpected Python spectral transform call: {name}")
+
+                return _trap
+
+            monkeypatch.setattr(model, fn_name, _make_trap(fn_name))
+
+        # 1. Resolved full state, partial subsets, uniform/zero, and sub-1 Pa resolved fields
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.set_basic_state(u=u_clean, v=v_clean, T=T_clean, ps=ps_clean)
+            model.set_basic_state(u=u_raw)
+            model.set_basic_state(T=T_clean)
+            model.set_basic_state(ps=ps_clean)
+            model.set_basic_state(ps=ps_sub1_clean)
+            model.set_basic_state(T=np.zeros_like(T_clean), ps=np.ones_like(ps_clean))
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+        assert called == []
+
+        # 2. Unresolved fields still warn and commit without any Python spectral transforms
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21"):
+            model.set_basic_state(u=u_m25, T=T_m25, ps=ps_m25)
+        np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
+        np.testing.assert_array_equal(model.get_basic_state()["T"], T_m25)
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], ps_m25)
+        assert called == []
+
+        # 3. Unresolved sub-1 Pa ps warns properly via C++ path
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21.*ps="):
+            model.set_basic_state(ps=ps_sub1_m25)
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], ps_sub1_m25)
+        assert called == []
+
+
+def test_cpp_subtruncation_residuals_match_python_and_c_api_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C++ openlbm_set_basic_state_grid_checked residuals match Python and handle C ABI edge cases."""
+    with DryLBM(truncation=21, nlev=5) as model:
+        lib = model._lib
+        h = model._require_handle()
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m25 = env * np.cos(25.0 * lon_rad)[None, :]
+
+        bs_rest = model.get_basic_state()
+        u_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=10.0)
+        v_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=5.0)
+        T_m25 = bs_rest["T"] + 5.0 * m25[None, :, :]
+        ps_m25 = 100000.0 * np.exp(0.02 * m25)
+        ps_sub1_m25 = 0.5 * np.exp(0.02 * m25)
+
+        # Compare warning text formatted by C++ path vs Python fallback path
+        with pytest.warns(UserWarning) as rec_cpp:
+            model.set_basic_state(u=u_m25, v=v_m25, T=T_m25, ps=ps_m25)
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_set_basic_state_grid_v2", False)
+            mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            with pytest.warns(UserWarning) as rec_py:
+                model.set_basic_state(u=u_m25, v=v_m25, T=T_m25, ps=ps_m25)
+        assert str(rec_cpp[0].message) == str(rec_py[0].message)
+
+        # Sub-1 Pa ps warning matches Python fallback too
+        with pytest.warns(UserWarning) as rec_cpp_sub1:
+            model.set_basic_state(ps=ps_sub1_m25)
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_set_basic_state_grid_v2", False)
+            mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            with pytest.warns(UserWarning) as rec_py_sub1:
+                model.set_basic_state(ps=ps_sub1_m25)
+        assert str(rec_cpp_sub1[0].message) == str(rec_py_sub1[0].message)
+
+        # Direct C API edge cases: null handle and invalid warn_threshold
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                None, None, None, None, None, 1e-6, 1, None, None
+            )
+            == -1
+        )
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(h, None, None, None, None, -1.0, 1, None, None)
+            == -1
+        )
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                h, None, None, None, None, float("nan"), 1, None, None
+            )
+            == -1
+        )
+
+        # abort_on_exceed=0 commits even when exceeded; NULL out pointers are allowed
+        bs_prev = {k: v.copy() for k, v in model.get_basic_state().items()}
+        u_ptr = u_m25.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        exceeded = ctypes.c_int(0)
+        res = (ctypes.c_double * 4)()
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                h, u_ptr, None, None, None, 1e-6, 1, res, ctypes.byref(exceeded)
+            )
+            == 0
+        )
+        assert exceeded.value == 1
+        assert res[0] > 1e-6
+        assert res[1] == 0.0 and res[2] == 0.0 and res[3] == 0.0
+        np.testing.assert_array_equal(model.get_basic_state()["u"], bs_prev["u"])
+
+        assert (
+            lib.openlbm_set_basic_state_grid_checked(
+                h, u_ptr, None, None, None, 1e-6, 0, None, None
+            )
+            == 0
+        )
+        np.testing.assert_array_equal(model.get_basic_state()["u"], u_m25)
+
+
+def test_weak_pressure_modes_centered_residual_and_roundoff_threshold_across_backgrounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Centered log(ps) projection preserves #127 classification for weak resolved/unresolved modes."""
+    with DryLBM(truncation=6, nlev=3) as model:
+        lib = model._lib
+        h = model._require_handle()
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        resolved_m2 = env * np.cos(2.0 * lon_rad)[None, :]
+        unresolved_m8 = env * np.cos(8.0 * lon_rad)[None, :]
+
+        # Exact regression case from PR review: T6/L3 resolved m=2 with 70,000 Pa background
+        # and 1e-8 modulation must remain silent even under warnings-as-errors.
+        ps_weak_resolved = np.ascontiguousarray(
+            70000.0 * np.exp(1e-8 * resolved_m2), dtype=np.float64
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            model.set_basic_state(
+                ps=ps_weak_resolved, spectral_truncate=False, warn_subtruncation=True
+            )
+        np.testing.assert_array_equal(model.get_basic_state()["ps"], ps_weak_resolved)
+
+        # Weak unresolved m=8 with 70,000 Pa background and 1e-8 modulation must still warn.
+        ps_weak_unresolved = np.ascontiguousarray(
+            70000.0 * np.exp(1e-8 * unresolved_m8), dtype=np.float64
+        )
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T6.*ps="):
+            model.set_basic_state(
+                ps=ps_weak_unresolved, spectral_truncate=False, warn_subtruncation=True
+            )
+
+        # Matrix across backgrounds, amplitudes (below and above roundoff-aware threshold),
+        # and resolved vs unresolved modes: exact classification parity with Python #127 reference.
+        backgrounds = (0.5, 1.0, 100.0, 50000.0, 70000.0, 100000.0, 101325.0)
+        amplitudes = (0.0, 1e-13, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-5, 1e-2)
+        modes = (
+            ("resolved", resolved_m2),
+            ("unresolved", unresolved_m8),
+        )
+        res = (ctypes.c_double * 4)()
+        exceeded = ctypes.c_int(0)
+
+        for mode_name, pattern in modes:
+            for bg in backgrounds:
+                for amp in amplitudes:
+                    ps = np.ascontiguousarray(bg * np.exp(amp * pattern), dtype=np.float64)
+
+                    # Centered Python reference (#127)
+                    log_ps = np.log(ps)
+                    pi_anom = log_ps - np.mean(log_ps)
+                    log_ps_norm = float(np.linalg.norm(log_ps))
+                    pi_anom_norm = float(np.linalg.norm(pi_anom))
+                    if pi_anom_norm > 1e-12 * max(log_ps_norm, 1.0):
+                        pi_trunc = model.spec_to_grid_2d(model.grid_to_spec_2d(pi_anom))
+                        rel_ref = float(np.linalg.norm(pi_trunc - pi_anom)) / pi_anom_norm
+                    else:
+                        rel_ref = 0.0
+                    ref_exceeded = rel_ref > 1e-6
+
+                    rc = lib.openlbm_set_basic_state_grid_checked(
+                        h,
+                        None,
+                        None,
+                        None,
+                        ps.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        1e-6,
+                        1,
+                        res,
+                        ctypes.byref(exceeded),
+                    )
+                    assert rc == 0
+                    assert bool(exceeded.value != 0) is ref_exceeded, (
+                        f"Classification mismatch for {mode_name} bg={bg} amp={amp}: "
+                        f"cpp={res[3]:.6e} ({exceeded.value}) vs ref={rel_ref:.6e} ({ref_exceeded})"
+                    )
+                    if mode_name == "resolved" and (amp == 0.0 or amp >= 1e-8):
+                        assert exceeded.value == 0, (
+                            f"False warning on resolved mode bg={bg} amp={amp}: rel_ps={res[3]:.6e}"
+                        )
+                    if mode_name == "unresolved" and amp >= 1e-8:
+                        assert exceeded.value == 1, (
+                            f"Missed warning on unresolved mode bg={bg} amp={amp}: rel_ps={res[3]:.6e}"
+                        )
+                    if pi_anom_norm <= 1e-12 * max(log_ps_norm, 1.0):
+                        assert res[3] == 0.0
+                        assert exceeded.value == 0
+                    else:
+                        assert res[3] == pytest.approx(rel_ref, rel=1e-6, abs=1e-8)
+
+        # End-to-end DryLBM.set_basic_state parity between C++ path and Python fallback
+        # on weak unresolved pressure (warning text matches).
+        with pytest.warns(UserWarning) as rec_cpp:
+            model.set_basic_state(ps=ps_weak_unresolved)
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_set_basic_state_grid_v2", False)
+            mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            with pytest.warns(UserWarning) as rec_py:
+                model.set_basic_state(ps=ps_weak_unresolved)
+        assert str(rec_cpp[0].message) == str(rec_py[0].message)
