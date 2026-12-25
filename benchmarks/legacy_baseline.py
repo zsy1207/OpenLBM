@@ -16,6 +16,7 @@ Dry-LBM problem dimensions (matching ln_solver2.2):
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import dataclasses
 import sys
 import time
@@ -114,16 +115,26 @@ def _get_windows_peak_rss_mb() -> float:
             ("PeakPagefileUsage", ctypes.c_size_t),
         ]
 
-    windll = getattr(ctypes, "windll", None)
-    if windll is None:
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
         return 0.0
     try:
         counters = _ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(counters)
-        kernel32 = windll.kernel32
-        psapi = windll.psapi
-        handle = kernel32.GetCurrentProcess()
-        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        psapi = win_dll("psapi", use_last_error=True)
+        get_current_process = kernel32.GetCurrentProcess
+        get_current_process.argtypes = []
+        get_current_process.restype = ctypes.wintypes.HANDLE
+        get_process_memory_info = psapi.GetProcessMemoryInfo
+        get_process_memory_info.argtypes = [
+            ctypes.wintypes.HANDLE,
+            ctypes.POINTER(_ProcessMemoryCounters),
+            ctypes.wintypes.DWORD,
+        ]
+        get_process_memory_info.restype = ctypes.wintypes.BOOL
+        handle = get_current_process()
+        if get_process_memory_info(handle, ctypes.byref(counters), counters.cb):
             return float(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)
     except Exception:
         pass
