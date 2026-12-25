@@ -65,6 +65,16 @@ int main(void) {
     f_T[0] = 1e-5;
     int rc = 0;
 
+    /* 0. Pure-C capability probe openlbm_supports_solver_type() */
+    if (openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES) != 1 ||
+        openlbm_supports_solver_type(OPENLBM_SOLVER_BICGSTAB) != 1 ||
+        openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES_LOWMEM) != 1 ||
+        openlbm_supports_solver_type(-1) != 0 || openlbm_supports_solver_type(3) != 0) {
+        fprintf(stderr, "FAIL: openlbm_supports_solver_type returned unexpected values\n");
+        rc = 1;
+        goto cleanup;
+    }
+
     /* 1. Exact struct_size on openlbm_solve_steady_spec_ex (GMRES & BiCGSTAB) */
     for (int solver_type = OPENLBM_SOLVER_GMRES; solver_type <= OPENLBM_SOLVER_BICGSTAB;
          ++solver_type) {

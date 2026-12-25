@@ -552,6 +552,18 @@ OPENLBM_C_API int openlbm_apply_operator(const OpenLBMHandle* handle, const doub
                                          double* y_spec);
 
 /**
+ * Return 1 if the native library supports the given OpenLBMSolverType value
+ * (OPENLBM_SOLVER_GMRES, OPENLBM_SOLVER_BICGSTAB, or OPENLBM_SOLVER_GMRES_LOWMEM),
+ * and 0 otherwise.
+ *
+ * Exporting this symbol advertises native support for opt-in solver modes added
+ * after v0.1 (such as OPENLBM_SOLVER_GMRES_LOWMEM), allowing callers to fail
+ * explicitly rather than silently falling back to default GMRES on older v0.1
+ * libraries that ignore unknown solver_type values.
+ */
+OPENLBM_C_API int openlbm_supports_solver_type(int solver_type);
+
+/**
  * Matrix-free steady-state solver for L(x) + f = 0 (i.e. L(x) = -f) in spectral space.
  * Preserves the v0.1 unscaled Euclidean 2-norm tol contract (OPENLBM_NORM_UNSCALED);
  * use openlbm_solve_steady_spec_with_norm() with OPENLBM_NORM_ENERGY_SCALED for

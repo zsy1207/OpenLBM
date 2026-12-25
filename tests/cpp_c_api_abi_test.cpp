@@ -587,6 +587,14 @@ void test_invalid_solver_type_and_scheme_enums() {
         check_solver_err();
     }
 
+    // Capability probe openlbm_supports_solver_type() advertises valid solver enums
+    REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES) == 1);
+    REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_BICGSTAB) == 1);
+    REQUIRE(openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES_LOWMEM) == 1);
+    REQUIRE(openlbm_supports_solver_type(-1) == 0);
+    REQUIRE(openlbm_supports_solver_type(3) == 0);
+    REQUIRE(openlbm_supports_solver_type(999) == 0);
+
     // Opt-in OPENLBM_SOLVER_GMRES_LOWMEM (2) is accepted by steady solver C APIs
     REQUIRE(openlbm_solve_steady_spec(h, f_spec.data(), x_spec.data(), 1e-6, 10, 5,
                                       OPENLBM_SOLVER_GMRES_LOWMEM, &info) == 0);

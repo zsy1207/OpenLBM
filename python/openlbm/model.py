@@ -1567,6 +1567,15 @@ class DryLBM:
         """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        if not self._core.supports_solver_type(solver_enum):
+            raise NotImplementedError(
+                f"Solver {solver_enum.name.lower()!r} is not supported by the loaded native "
+                f"OpenLBM library ({self._core.path}); requires C symbol "
+                f"'openlbm_supports_solver_type' reporting support for "
+                f"OPENLBM_SOLVER_{solver_enum.name}. Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass solver='gmres' or solver='bicgstab'."
+            )
         norm_enum = _parse_residual_norm(residual_norm)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
@@ -1676,6 +1685,15 @@ class DryLBM:
         """
         h = self._require_handle()
         solver_enum = SolverType[solver.upper()] if isinstance(solver, str) else SolverType(solver)
+        if not self._core.supports_solver_type(solver_enum):
+            raise NotImplementedError(
+                f"Solver {solver_enum.name.lower()!r} is not supported by the loaded native "
+                f"OpenLBM library ({self._core.path}); requires C symbol "
+                f"'openlbm_supports_solver_type' reporting support for "
+                f"OPENLBM_SOLVER_{solver_enum.name}. Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass solver='gmres' or solver='bicgstab'."
+            )
         norm_enum = _parse_residual_norm(residual_norm)
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=0, max_value=_INT32_MAX)
         restart = _validate_c_int(restart, "restart", min_value=0, max_value=_INT32_MAX)
