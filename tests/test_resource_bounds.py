@@ -1886,8 +1886,8 @@ with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
     mem_before = model.memory_bytes
     hwm_before = vm_hwm_bytes()
 
-    for u_next, warn_sub in ((u2, False), (u3, True), (u1, True)):
-        model.set_basic_state(u=u_next, v=v, T=T_field, ps=ps, warn_subtruncation=warn_sub)
+    for u_next in (u2, u3, u1):
+        model.set_basic_state(u=u_next, v=v, T=T_field, ps=ps, warn_subtruncation=False)
     model.truncate_basic_state()
 
     mem_after = model.memory_bytes
@@ -1913,5 +1913,96 @@ with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
     )
     assert proc.returncode == 0, (
         f"T42L20 VmHWM rebind regression test failed (rc={proc.returncode}):\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="VmHWM /proc/self/status test requires Linux")
+def test_repeated_default_checked_rebind_vmhwm_bounded_t42l20() -> None:
+    """Default checked set_basic_state calls on resolved T42L20 inputs must reuse the operator in place."""
+    import os
+    import subprocess
+
+    if not Path("/proc/self/status").exists():
+        pytest.skip("/proc/self/status is not available")
+
+    repo_python = str(Path(__file__).resolve().parent.parent / "python")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_python}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_python
+    )
+
+    script = """
+import warnings
+import numpy as np
+from openlbm import DryLBM
+
+
+def vm_hwm_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmHWM not found in /proc/self/status")
+
+
+with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
+    assert model._core.has_set_basic_state_grid_checked, (
+        "Expected native library to export openlbm_set_basic_state_grid_checked"
+    )
+    lat_r = np.deg2rad(model.lat)[:, None]
+    u_base = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    T_field = np.zeros_like(u_base)
+    for k in range(model.nlev):
+        s = np.sin(np.pi * model.sigma[k])
+        # cos(lat)^3 is an exact low-degree vector spherical harmonic (n <= 3),
+        # and cos(lat)^2 is an exact degree-2 scalar spherical harmonic, so all
+        # sub-truncation diagnostics stay silent and exercise the direct commit path.
+        u_base[k] = s * (np.cos(lat_r) ** 3)
+        T_field[k] = 250.0 + 5.0 * s * (np.cos(lat_r) ** 2)
+    u1 = 25.0 * u_base
+    u2 = 35.0 * u_base
+    u3 = 15.0 * u_base
+    u4 = 20.0 * u_base
+    v = np.zeros_like(u1)
+    ps = np.broadcast_to(
+        1e5 * np.exp(0.01 * (np.cos(lat_r) ** 2)), (model.nlat, model.nlon)
+    ).copy()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model.set_basic_state(u=u1, v=v, T=T_field, ps=ps)
+        mem_before = model.memory_bytes
+        hwm_before = vm_hwm_bytes()
+
+        for u_next in (u2, u3, u4, u1):
+            model.set_basic_state(u=u_next, v=v, T=T_field, ps=ps)
+
+        mem_after = model.memory_bytes
+        hwm_after = vm_hwm_bytes()
+
+    assert caught == [], f"Expected silent diagnostics on resolved inputs, got: {caught}"
+    delta = hwm_after - hwm_before
+    ratio = delta / mem_before
+    print(
+        f"mem_mib={mem_before / 1048576:.2f} hwm_delta_mib={delta / 1048576:.2f} ratio={ratio:.3f}",
+        flush=True,
+    )
+    assert mem_after == mem_before, f"memory_bytes drifted: {mem_after} != {mem_before}"
+    assert ratio < 0.40, (
+        f"Default checked path peak RSS spiked by {delta / 1048576:.2f} MiB "
+        f"({ratio:.2%} of {mem_before / 1048576:.2f} MiB); "
+        "expected post-diagnostic commit to reuse the operator in place"
+    )
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"T42L20 default checked-path VmHWM rebind regression test failed (rc={proc.returncode}):\n"
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
