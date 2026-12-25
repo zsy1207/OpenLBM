@@ -1966,6 +1966,18 @@ _CF_CALENDAR_ALIASES: dict[str, str] = {
 }
 
 _DURATION_UNIT_SECONDS: dict[str, float] = {
+    "ns": 1e-9,
+    "nsec": 1e-9,
+    "nanosecond": 1e-9,
+    "nanoseconds": 1e-9,
+    "us": 1e-6,
+    "usec": 1e-6,
+    "microsecond": 1e-6,
+    "microseconds": 1e-6,
+    "ms": 1e-3,
+    "msec": 1e-3,
+    "millisecond": 1e-3,
+    "milliseconds": 1e-3,
     "s": 1.0,
     "sec": 1.0,
     "secs": 1.0,
@@ -1992,11 +2004,107 @@ def _normalize_cf_calendar(calendar: str | None) -> str:
     return _CF_CALENDAR_ALIASES.get(key, key)
 
 
+def _is_time_coord_var(
+    name: str,
+    var: Any,
+    attrs: Mapping[str, Any],
+    *,
+    time_dims: Collection[str] | None = None,
+    physical_coords: Mapping[str, str] | None = None,
+    encoding: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if ``var`` is a 0D or 1D CF time coordinate variable."""
+    dims = tuple(getattr(var, "dimensions", getattr(var, "dims", ())))
+    if len(dims) > 1:
+        return False
+    if physical_coords and name in physical_coords:
+        return False
+    if _is_time_coord_attrs(attrs) or name in _DEFAULT_TIME_DIMS:
+        return True
+    if len(dims) == 1 and _is_time_dim(dims[0], time_dims):
+        return True
+    raw_dtype = getattr(var, "dtype", None)
+    if raw_dtype is not None:
+        dt = np.dtype(raw_dtype)
+        if np.issubdtype(dt, np.datetime64) or np.issubdtype(dt, np.timedelta64):
+            return True
+    for mapping in (attrs, encoding or {}):
+        units = (_decode_str_attr(mapping.get("units")) or "").strip()
+        if not units:
+            continue
+        if " since " in units.lower() or _normalize_unit(units) in _DURATION_UNIT_SECONDS:
+            return True
+    return False
+
+
+def _var_time_coord_info(
+    shape: Sequence[int],
+    dims: Sequence[str],
+    refs: str | None,
+    *,
+    lookup: Callable[[str], Any],
+    get_attrs: Callable[[Any], Mapping[str, Any]],
+    get_encoding: Callable[[Any], Mapping[str, Any]],
+    time_dims: Collection[str] | None = None,
+    physical_coords: Mapping[str, str] | None = None,
+) -> tuple[str, int, tuple[str, ...], dict[str, tuple[str, ...]]] | None:
+    """Return ``(tdim, tlen, coord_keys, expected_dims)`` for a field's time identity."""
+    raw_dims = tuple(dims)
+    ref_names = refs.split() if refs else ()
+    has_leading_time = (
+        len(shape) in (3, 4) and bool(raw_dims) and _is_time_dim(raw_dims[0], time_dims)
+    )
+    tdim = raw_dims[0] if has_leading_time else None
+
+    aux_dim_refs: list[str] = []
+    aux_scalar_refs: list[str] = []
+    expected_dims: dict[str, tuple[str, ...]] = {}
+    for ref in ref_names:
+        rvar = lookup(ref)
+        if rvar is None:
+            continue
+        rdims = tuple(getattr(rvar, "dimensions", getattr(rvar, "dims", ())))
+        rattrs = get_attrs(rvar)
+        renc = get_encoding(rvar)
+        if not _is_time_coord_var(
+            ref,
+            rvar,
+            rattrs,
+            time_dims=time_dims,
+            physical_coords=physical_coords,
+            encoding=renc,
+        ):
+            continue
+        if tdim is not None and rdims == (tdim,):
+            aux_dim_refs.append(ref)
+            expected_dims[ref] = (tdim,)
+        elif len(rdims) == 0:
+            aux_scalar_refs.append(ref)
+            expected_dims[ref] = ()
+
+    if has_leading_time and tdim is not None:
+        tlen = int(shape[0])
+        if aux_dim_refs:
+            keys = tuple(sorted(set(aux_dim_refs)))
+        else:
+            keys = (tdim,)
+            expected_dims[tdim] = (tdim,)
+        if aux_scalar_refs:
+            keys = keys + tuple(sorted(set(aux_scalar_refs)))
+        return tdim, tlen, keys, expected_dims
+
+    if aux_scalar_refs:
+        keys = tuple(sorted(set(aux_scalar_refs)))
+        return keys[0], 1, keys, expected_dims
+
+    return None
+
+
 def _time_coords_equivalent(
     coord_a: Mapping[str, Any] | None,
     coord_b: Mapping[str, Any] | None,
 ) -> bool:
-    """Return True iff two differently named 1D time coordinates are provably equivalent."""
+    """Return True iff two differently named 0D/1D time coordinates are provably equivalent."""
     if coord_a is None or coord_b is None:
         return False
     kind_a = coord_a.get("kind")
@@ -2005,8 +2113,10 @@ def _time_coords_equivalent(
     vals_b = coord_b.get("values")
     if kind_a != kind_b or vals_a is None or vals_b is None:
         return False
-    if getattr(vals_a, "ndim", None) != 1 or getattr(vals_b, "ndim", None) != 1:
+    if getattr(vals_a, "ndim", None) not in (0, 1) or getattr(vals_b, "ndim", None) not in (0, 1):
         return False
+    vals_a = np.atleast_1d(vals_a)
+    vals_b = np.atleast_1d(vals_b)
     if vals_a.shape != vals_b.shape or vals_a.size == 0:
         return False
 
@@ -2016,12 +2126,14 @@ def _time_coords_equivalent(
         return bool(np.all(vals_a == vals_b))
 
     if kind_a == "cftime":
-        cals_a = {getattr(v, "calendar", None) for v in vals_a}
-        cals_b = {getattr(v, "calendar", None) for v in vals_b}
+        cals_a = {_normalize_cf_calendar(getattr(v, "calendar", None)) for v in vals_a}
+        cals_b = {_normalize_cf_calendar(getattr(v, "calendar", None)) for v in vals_b}
         if len(cals_a) != 1 or cals_a != cals_b:
             return False
         try:
-            return all(a == b for a, b in zip(vals_a, vals_b, strict=True))
+            return all(
+                abs((a - b).total_seconds()) <= 1e-6 for a, b in zip(vals_a, vals_b, strict=True)
+            )
         except TypeError:
             return False
 
@@ -2049,13 +2161,11 @@ def _time_coords_equivalent(
         return False
 
     if is_ref_a:
-        if units_a.lower() == units_b.lower():
-            return bool(np.allclose(vals_a, vals_b, rtol=0.0, atol=1e-9))
         if netCDF4 is None:
             return False
         try:
-            dates_a = netCDF4.num2date(vals_a, units_a, calendar=cal_a)
-            dates_b = netCDF4.num2date(vals_b, units_b, calendar=cal_b)
+            dates_a = np.atleast_1d(netCDF4.num2date(vals_a, units_a, calendar=cal_a))
+            dates_b = np.atleast_1d(netCDF4.num2date(vals_b, units_b, calendar=cal_b))
             return all(
                 abs((da - db).total_seconds()) <= 1e-6
                 for da, db in zip(dates_a, dates_b, strict=True)
@@ -2063,15 +2173,13 @@ def _time_coords_equivalent(
         except (ValueError, TypeError, OverflowError, RuntimeError):
             return False
 
-    # Elapsed duration units (no reference epoch)
+    # Elapsed duration units (no reference epoch): require recognized time units.
     norm_a = _normalize_unit(units_a)
     norm_b = _normalize_unit(units_b)
     scale_a = _DURATION_UNIT_SECONDS.get(norm_a)
     scale_b = _DURATION_UNIT_SECONDS.get(norm_b)
     if scale_a is not None and scale_b is not None:
         return bool(np.allclose(vals_a * scale_a, vals_b * scale_b, rtol=0.0, atol=1e-6))
-    if norm_a == norm_b:
-        return bool(np.allclose(vals_a, vals_b, rtol=0.0, atol=1e-9))
     return False
 
 
@@ -2079,38 +2187,46 @@ def _validate_selected_time_axes(
     data: Mapping[str, Any],
     selected: Collection[str],
 ) -> None:
-    """Require selected fields on different time dimensions to have coherent time coordinates."""
+    """Require selected fields on different time axes or auxiliary time refs to be coherent."""
     var_time_dims = data.get("var_time_dims") or {}
     if not var_time_dims or not selected:
         return
-    selected_time_axes: list[tuple[str, str, int]] = []
+    var_time_coord_keys = data.get("var_time_coord_keys") or {}
+    selected_time_axes: list[tuple[str, str, int, tuple[str, ...]]] = []
     for name in selected:
         info = var_time_dims.get(name)
         if info is not None:
             tdim, tlen = info
-            selected_time_axes.append((name, tdim, int(tlen)))
+            keys = tuple(var_time_coord_keys.get(name) or (tdim,))
+            selected_time_axes.append((name, tdim, int(tlen), keys))
     if len(selected_time_axes) <= 1:
         return
 
-    ref_name, ref_dim, ref_len = selected_time_axes[0]
+    ref_name, ref_dim, ref_len, ref_keys = selected_time_axes[0]
     time_coords = data.get("time_coords") or {}
-    checked_dims: set[str] = {ref_dim}
-    for name, tdim, tlen in selected_time_axes[1:]:
-        if tdim in checked_dims:
-            continue
+    checked_keys: set[tuple[str, ...]] = {ref_keys}
+    for name, tdim, tlen, keys in selected_time_axes[1:]:
         if tlen != ref_len:
             raise ValueError(
                 f"Selected fields use incoherent time dimensions: '{ref_name}' uses "
                 f"'{ref_dim}' (length {ref_len}) while '{name}' uses '{tdim}' "
                 f"(length {tlen})"
             )
-        if not _time_coords_equivalent(time_coords.get(ref_dim), time_coords.get(tdim)):
+        if keys in checked_keys:
+            continue
+        if len(keys) != len(ref_keys) or not all(
+            rk == k or _time_coords_equivalent(time_coords.get(rk), time_coords.get(k))
+            for rk, k in zip(ref_keys, keys, strict=True)
+        ):
+            ref_label = ref_keys[0] if len(ref_keys) == 1 else ", ".join(ref_keys)
+            cur_label = keys[0] if len(keys) == 1 else ", ".join(keys)
+            kind_label = "time dimensions" if tdim != ref_dim else "time coordinates"
             raise ValueError(
-                f"Selected fields use different time dimensions '{ref_dim}' ('{ref_name}') "
-                f"and '{tdim}' ('{name}') with incompatible or unproven equivalent time "
+                f"Selected fields use different {kind_label} '{ref_label}' ('{ref_name}') "
+                f"and '{cur_label}' ('{name}') with incompatible or unproven equivalent time "
                 f"coordinates; align fields onto a single coherent time axis first"
             )
-        checked_dims.add(tdim)
+        checked_keys.add(keys)
 
 
 def _validate_io_field_axes(data: Mapping[str, Any], selected: Collection[str]) -> None:
@@ -2385,6 +2501,8 @@ def read_netcdf(
         time_dims = coord_info["time_dims"]
         var_vertical_coord_types: dict[str, str] = {}
         var_time_dims: dict[str, tuple[str, int]] = {}
+        var_time_coord_keys: dict[str, tuple[str, ...]] = {}
+        time_coord_expected_dims: dict[str, tuple[str, ...]] = {}
         three_d_var_names: list[str] = []
         time_3d_var_names: list[str] = []
         for name, var in ds.variables.items():
@@ -2398,8 +2516,21 @@ def read_netcdf(
                 continue
             _check_var_budget(name, var)
             arr = _unmask_float64(var[:])
-            if arr.ndim in (3, 4) and var.dimensions and _is_time_dim(var.dimensions[0], time_dims):
-                var_time_dims[name] = (var.dimensions[0], int(arr.shape[0]))
+            tinfo = _var_time_coord_info(
+                arr.shape,
+                var.dimensions,
+                _decode_str_attr(v_attrs.get("coordinates")),
+                lookup=ds.variables.get,
+                get_attrs=lambda v: {k: v.getncattr(k) for k in v.ncattrs()},
+                get_encoding=lambda _v: {},
+                time_dims=time_dims,
+                physical_coords=coord_info["physical_coords"],
+            )
+            if tinfo is not None:
+                tdim, tlen, tkeys, exp_dims = tinfo
+                var_time_dims[name] = (tdim, tlen)
+                var_time_coord_keys[name] = tkeys
+                time_coord_expected_dims.update(exp_dims)
             squeezed = _squeeze_singleton_time(arr, var.dimensions, time_dims=time_dims)
             fields[name] = squeezed
             var_attrs[name] = v_attrs
@@ -2419,25 +2550,30 @@ def read_netcdf(
                 time_3d_var_names.append(name)
 
         time_coords: dict[str, dict[str, Any]] = {}
-        distinct_time_dims = {tdim for tdim, _ in var_time_dims.values()}
-        if len(distinct_time_dims) > 1:
-            for tdim in sorted(distinct_time_dims):
-                tvar = ds.variables.get(tdim)
-                if tvar is None or tuple(getattr(tvar, "dimensions", ())) != (tdim,):
-                    time_coords[tdim] = {"values": None, "attrs": {}, "kind": "missing"}
+        distinct_time_keys = {key for keys in var_time_coord_keys.values() for key in keys}
+        if len(distinct_time_keys) > 1:
+            for tkey in sorted(distinct_time_keys):
+                tvar = ds.variables.get(tkey)
+                exp = time_coord_expected_dims.get(tkey)
+                if tvar is None or (
+                    exp is not None and tuple(getattr(tvar, "dimensions", ())) != exp
+                ):
+                    time_coords[tkey] = {"values": None, "attrs": {}, "kind": "missing"}
                     continue
                 tattrs = {k: tvar.getncattr(k) for k in tvar.ncattrs()}
-                if tdim == "time" and time is not None:
-                    time_coords[tdim] = {"values": time, "attrs": tattrs, "kind": "numeric"}
+                if tkey == "time" and time is not None:
+                    time_coords[tkey] = {"values": time, "attrs": tattrs, "kind": "numeric"}
+                elif tkey in fields:
+                    time_coords[tkey] = {"values": fields[tkey], "attrs": tattrs, "kind": "numeric"}
                 elif _has_numeric_dtype(tvar):
-                    _check_var_budget(tdim, tvar)
-                    time_coords[tdim] = {
+                    _check_var_budget(tkey, tvar)
+                    time_coords[tkey] = {
                         "values": _unmask_float64(tvar[:]),
                         "attrs": tattrs,
                         "kind": "numeric",
                     }
                 else:
-                    time_coords[tdim] = {"values": None, "attrs": tattrs, "kind": "non_numeric"}
+                    time_coords[tkey] = {"values": None, "attrs": tattrs, "kind": "non_numeric"}
 
         cached = {}
         for role, axis in (("sigma", sigma), ("lat", lat), ("lon", lon)):
@@ -2512,6 +2648,7 @@ def read_netcdf(
         "var_attrs": var_attrs,
         "var_dims": var_dims,
         "var_time_dims": var_time_dims,
+        "var_time_coord_keys": var_time_coord_keys,
         "time_coords": time_coords,
         "equivalent_sigma_fields": equivalent_sigma_fields,
         **coord_info,
@@ -2680,17 +2817,51 @@ def from_xarray(
     variables = getattr(ds, "variables", {**ds.coords, **ds.data_vars})
     coord_info = _io_coordinate_info(ds.coords, variables, lambda v: getattr(v, "attrs", {}))
     time_dims = coord_info["time_dims"]
+
+    def _xr_var(key: str) -> Any:
+        if key in ds.coords:
+            return ds.coords[key]
+        if key in ds.data_vars:
+            return ds.data_vars[key]
+        return variables.get(key)
+
     time_coord_das: dict[str, Any] = {}
-    distinct_xr_time_dims: set[str] = set()
-    for _, da in data_var_items:
+    xr_var_time_info: dict[str, tuple[str, int, tuple[str, ...]]] = {}
+    xr_time_expected_dims: dict[str, tuple[str, ...]] = {}
+    distinct_xr_time_keys: set[str] = set()
+    for name, da in data_var_items:
         shape = tuple(da.shape)
         dims = tuple(getattr(da, "dims", ()))
-        if len(shape) in (3, 4) and dims and _is_time_dim(dims[0], time_dims):
-            distinct_xr_time_dims.add(dims[0])
-    if len(distinct_xr_time_dims) > 1:
-        for tdim in sorted(distinct_xr_time_dims):
-            tvar = ds.coords.get(tdim) if tdim in ds.coords else variables.get(tdim)
-            if tvar is None or tuple(getattr(tvar, "dims", ())) != (tdim,):
+        da_attrs = getattr(da, "attrs", {})
+        da_enc = getattr(da, "encoding", {}) or {}
+        refs = _decode_str_attr(da_attrs.get("coordinates")) or _decode_str_attr(
+            da_enc.get("coordinates")
+        )
+        tinfo = _var_time_coord_info(
+            shape,
+            dims,
+            refs,
+            lookup=_xr_var,
+            get_attrs=lambda v: getattr(v, "attrs", {}),
+            get_encoding=lambda v: getattr(v, "encoding", {}) or {},
+            time_dims=time_dims,
+            physical_coords=coord_info["physical_coords"],
+        )
+        if tinfo is not None:
+            tdim, tlen, tkeys, exp_dims = tinfo
+            xr_var_time_info[name] = (tdim, tlen, tkeys)
+            xr_time_expected_dims.update(exp_dims)
+            distinct_xr_time_keys.update(tkeys)
+    already_budgeted = {name for name, _ in coord_specs.values()} | {
+        name for name, _ in data_var_items
+    }
+    if sigma_half_da is not None:
+        already_budgeted.add("sigma_half")
+    if len(distinct_xr_time_keys) > 1:
+        for tkey in sorted(distinct_xr_time_keys):
+            tvar = _xr_var(tkey)
+            exp = xr_time_expected_dims.get(tkey)
+            if tvar is None or (exp is not None and tuple(getattr(tvar, "dims", ())) != exp):
                 continue
             tattrs = dict(getattr(tvar, "attrs", {}))
             if _has_undecoded_cf_attrs(tattrs):
@@ -2701,20 +2872,24 @@ def from_xarray(
                 or np.issubdtype(raw_dtype, np.timedelta64)
                 or np.dtype(raw_dtype).kind == "O"
             ):
-                tshape = tuple(int(d) for d in getattr(tvar, "shape", ()))
-                tnbytes = _checked_var_bytes(None, tshape, name=tdim, max_bytes=limit_bytes)
-                if limit_bytes is not None and total_bytes + tnbytes > limit_bytes:
-                    raise ValueError(
-                        f"Cumulative xarray dataset size ({total_bytes + tnbytes} bytes, "
-                        f"{(total_bytes + tnbytes) / (1024**2):.2f} MiB) including variable "
-                        f"'{tdim}' with shape {tshape} exceeds max_bytes={limit_bytes} "
-                        f"({limit_bytes / (1024**2):.2f} MiB)"
-                    )
-                total_bytes += tnbytes
-                time_coord_das[tdim] = tvar
+                if tkey not in already_budgeted:
+                    tshape = tuple(int(d) for d in getattr(tvar, "shape", ()))
+                    tnbytes = _checked_var_bytes(None, tshape, name=tkey, max_bytes=limit_bytes)
+                    if limit_bytes is not None and total_bytes + tnbytes > limit_bytes:
+                        raise ValueError(
+                            f"Cumulative xarray dataset size ({total_bytes + tnbytes} bytes, "
+                            f"{(total_bytes + tnbytes) / (1024**2):.2f} MiB) including variable "
+                            f"'{tkey}' with shape {tshape} exceeds max_bytes={limit_bytes} "
+                            f"({limit_bytes / (1024**2):.2f} MiB)"
+                        )
+                    total_bytes += tnbytes
+                    already_budgeted.add(tkey)
+                time_coord_das[tkey] = tvar
             elif _has_numeric_dtype(tvar):
-                _check_da_budget(tdim, tvar)
-                time_coord_das[tdim] = tvar
+                if tkey not in already_budgeted:
+                    _check_da_budget(tkey, tvar)
+                    already_budgeted.add(tkey)
+                time_coord_das[tkey] = tvar
     alt_coords: dict[str, Any] = {}
     if "sigma" in coord_specs:
         _sig_name, sig_da = coord_specs["sigma"]
@@ -2791,6 +2966,7 @@ def from_xarray(
             cached[coord_specs[role][0]] = axis
     var_dims: dict[str, tuple[str, ...]] = {}
     var_time_dims: dict[str, tuple[str, int]] = {}
+    var_time_coord_keys: dict[str, tuple[str, ...]] = {}
     packed_fields: set[str] = set()
     equivalent_sigma_fields: set[str] = set()
     var_coordinate_refs: dict[str, str] = {}
@@ -2801,8 +2977,10 @@ def from_xarray(
     for name, da in data_var_items:
         arr = _unmask_float64(da.values)
         da_dims = getattr(da, "dims", ())
-        if arr.ndim in (3, 4) and da_dims and _is_time_dim(da_dims[0], time_dims):
-            var_time_dims[name] = (da_dims[0], int(arr.shape[0]))
+        if name in xr_var_time_info:
+            tdim, tlen, tkeys = xr_var_time_info[name]
+            var_time_dims[name] = (tdim, tlen)
+            var_time_coord_keys[name] = tkeys
         squeezed = _squeeze_singleton_time(arr, da_dims, time_dims=time_dims)
         fields[name] = squeezed
         var_attrs[name] = dict(getattr(da, "attrs", {}))
@@ -2825,21 +3003,24 @@ def from_xarray(
                 three_d_var_names.append(name)
 
     time_coords: dict[str, dict[str, Any]] = {}
-    if len(distinct_xr_time_dims) > 1:
-        for tdim in sorted(distinct_xr_time_dims):
-            tvar = time_coord_das.get(tdim)
+    if len(distinct_xr_time_keys) > 1:
+        for tkey in sorted(distinct_xr_time_keys):
+            tvar = time_coord_das.get(tkey)
             if tvar is None:
-                raw_var = ds.coords.get(tdim) if tdim in ds.coords else variables.get(tdim)
-                if raw_var is None or tuple(getattr(raw_var, "dims", ())) != (tdim,):
-                    time_coords[tdim] = {"values": None, "attrs": {}, "kind": "missing"}
+                raw_var = _xr_var(tkey)
+                exp = xr_time_expected_dims.get(tkey)
+                if raw_var is None or (
+                    exp is not None and tuple(getattr(raw_var, "dims", ())) != exp
+                ):
+                    time_coords[tkey] = {"values": None, "attrs": {}, "kind": "missing"}
                 elif _has_undecoded_cf_attrs(dict(getattr(raw_var, "attrs", {}))):
-                    time_coords[tdim] = {
+                    time_coords[tkey] = {
                         "values": None,
                         "attrs": dict(getattr(raw_var, "attrs", {})),
                         "kind": "packed",
                     }
                 else:
-                    time_coords[tdim] = {
+                    time_coords[tkey] = {
                         "values": None,
                         "attrs": dict(getattr(raw_var, "attrs", {})),
                         "kind": "non_numeric",
@@ -2848,23 +3029,23 @@ def from_xarray(
             tattrs = dict(getattr(tvar, "attrs", {}))
             raw_tvals = np.asarray(tvar.values)
             if np.issubdtype(raw_tvals.dtype, np.datetime64):
-                time_coords[tdim] = {"values": raw_tvals, "attrs": tattrs, "kind": "datetime64"}
+                time_coords[tkey] = {"values": raw_tvals, "attrs": tattrs, "kind": "datetime64"}
             elif np.issubdtype(raw_tvals.dtype, np.timedelta64):
-                time_coords[tdim] = {"values": raw_tvals, "attrs": tattrs, "kind": "timedelta64"}
+                time_coords[tkey] = {"values": raw_tvals, "attrs": tattrs, "kind": "timedelta64"}
             elif (
                 raw_tvals.dtype.kind == "O"
                 and raw_tvals.size > 0
-                and all(hasattr(v, "calendar") for v in raw_tvals)
+                and all(hasattr(v, "calendar") for v in np.atleast_1d(raw_tvals))
             ):
-                time_coords[tdim] = {"values": raw_tvals, "attrs": tattrs, "kind": "cftime"}
+                time_coords[tkey] = {"values": raw_tvals, "attrs": tattrs, "kind": "cftime"}
             elif _has_numeric_dtype(tvar):
-                time_coords[tdim] = {
+                time_coords[tkey] = {
                     "values": _unmask_float64(raw_tvals),
                     "attrs": tattrs,
                     "kind": "numeric",
                 }
             else:
-                time_coords[tdim] = {"values": None, "attrs": tattrs, "kind": "non_numeric"}
+                time_coords[tkey] = {"values": None, "attrs": tattrs, "kind": "non_numeric"}
     for name in three_d_var_names:
         dims = var_dims[name]
         vdim = dims[0] if len(dims) == 3 else None
@@ -2912,6 +3093,7 @@ def from_xarray(
         "var_attrs": var_attrs,
         "var_dims": var_dims,
         "var_time_dims": var_time_dims,
+        "var_time_coord_keys": var_time_coord_keys,
         "time_coords": time_coords,
         "packed_fields": packed_fields,
         "equivalent_sigma_fields": equivalent_sigma_fields,

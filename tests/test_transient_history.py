@@ -1134,3 +1134,285 @@ def test_exact_byte_budget_when_ntime_equals_nlev(tmp_path: Path, ntime: int) ->
             np.testing.assert_allclose(vt_state["ps"], ps_hist[-1])
             with pytest.raises(ValueError, match="exceeds max_bytes"):
                 model.read_state(vt_path, time_index=-1, max_bytes=exact_vt_bytes - 1)
+
+
+def test_same_dimension_per_variable_aux_cf_time_refs_netcdf_and_xarray(tmp_path: Path) -> None:
+    """Same-dimension per-variable auxiliary CF time refs must be coherent in NetCDF and xarray."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=4, nlev=3) as model:
+        nlev, nlat, nlon = model.nlev, model.nlat, model.nlon
+        u_base = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+        v_base = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+        T_base = np.full((nlev, nlat, nlon), 270.0, dtype=np.float64)
+        ps_base = np.full((nlat, nlon), 1.0e5, dtype=np.float64)
+
+        def _write_aux_nc(
+            path: Path,
+            *,
+            ntime: int,
+            t_a_vals: list[float],
+            t_a_units: str,
+            t_b_vals: list[float],
+            t_b_units: str,
+            T_coord_ref: str | None = "t_a",
+            ps_coord_ref: str | None = "t_b",
+            include_dim_time: bool = False,
+            scalar_aux: bool = False,
+        ) -> None:
+            with nc4.Dataset(path, "w") as ds:
+                if not scalar_aux:
+                    ds.createDimension("time", ntime)
+                ds.createDimension("sigma", nlev)
+                ds.createDimension("lat", nlat)
+                ds.createDimension("lon", nlon)
+                if include_dim_time and not scalar_aux:
+                    tv = ds.createVariable("time", "f8", ("time",))
+                    tv.units = t_a_units
+                    tv.calendar = "standard"
+                    tv[:] = t_a_vals
+                aux_dims = () if scalar_aux else ("time",)
+                referenced = {r for r in (T_coord_ref, ps_coord_ref) if r is not None}
+                if "t_a" in referenced:
+                    ta = ds.createVariable("t_a", "f8", aux_dims)
+                    ta.units = t_a_units
+                    ta.calendar = "standard"
+                    ta[...] = t_a_vals[0] if scalar_aux else t_a_vals
+                if "t_b" in referenced:
+                    tb = ds.createVariable("t_b", "f8", aux_dims)
+                    tb.units = t_b_units
+                    tb.calendar = "standard"
+                    tb[...] = t_b_vals[0] if scalar_aux else t_b_vals
+
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+
+                if scalar_aux:
+                    t_var = ds.createVariable("T", "f8", ("sigma", "lat", "lon"))
+                    t_var[:] = T_base
+                    u_var = ds.createVariable("u", "f8", ("sigma", "lat", "lon"))
+                    u_var[:] = u_base
+                    v_var = ds.createVariable("v", "f8", ("sigma", "lat", "lon"))
+                    v_var[:] = v_base
+                    ps_var = ds.createVariable("ps", "f8", ("lat", "lon"))
+                    ps_var[:] = ps_base
+                    ft_var = ds.createVariable("forcing_T", "f8", ("sigma", "lat", "lon"))
+                    ft_var[:] = 1.0e-5
+                    fps_var = ds.createVariable("forcing_ps", "f8", ("lat", "lon"))
+                    fps_var[:] = 1.0e-2
+                else:
+                    t_var = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+                    t_var[:] = np.broadcast_to(T_base, (ntime, nlev, nlat, nlon))
+                    u_var = ds.createVariable("u", "f8", ("time", "sigma", "lat", "lon"))
+                    u_var[:] = np.broadcast_to(u_base, (ntime, nlev, nlat, nlon))
+                    v_var = ds.createVariable("v", "f8", ("time", "sigma", "lat", "lon"))
+                    v_var[:] = np.broadcast_to(v_base, (ntime, nlev, nlat, nlon))
+                    ps_var = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+                    ps_var[:] = np.broadcast_to(ps_base, (ntime, nlat, nlon))
+                    ft_var = ds.createVariable("forcing_T", "f8", ("time", "sigma", "lat", "lon"))
+                    ft_var[:] = 1.0e-5
+                    fps_var = ds.createVariable("forcing_ps", "f8", ("time", "lat", "lon"))
+                    fps_var[:] = 1.0e-2
+                if T_coord_ref is not None:
+                    t_var.coordinates = T_coord_ref
+                    u_var.coordinates = T_coord_ref
+                    v_var.coordinates = T_coord_ref
+                    ft_var.coordinates = T_coord_ref
+                if ps_coord_ref is not None:
+                    ps_var.coordinates = ps_coord_ref
+                    fps_var.coordinates = ps_coord_ref
+
+        # 1. Multi-time (ntime=2) same dimension, auxiliary CF time refs one day apart -> REJECT
+        nc_multi_bad = tmp_path / "aux_multi_bad.nc"
+        _write_aux_nc(
+            nc_multi_bad,
+            ntime=2,
+            t_a_vals=[0.0, 1800.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0, 88200.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+        )
+        with pytest.raises(ValueError, match="different time coordinates"):
+            model.read_state(nc_multi_bad, time_index=-1)
+
+        # 2. Singleton (ntime=1) same dimension, auxiliary CF time refs one day apart -> REJECT
+        #    in NetCDF, raw xarray (decode_cf=False), and decoded xarray (decode_cf=True)
+        nc_single_bad = tmp_path / "aux_single_bad.nc"
+        _write_aux_nc(
+            nc_single_bad,
+            ntime=1,
+            t_a_vals=[0.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+        )
+        with pytest.raises(ValueError, match="different time coordinates"):
+            model.read_state(nc_single_bad)
+        with pytest.raises(ValueError, match="different time coordinates"):
+            DryLBM.from_netcdf(nc_single_bad, truncation=4)
+        with pytest.raises(ValueError, match="different time coordinates"):
+            model.read_forcing(nc_single_bad)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_single_bad, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="different time coordinates"):
+                    DryLBM.from_xarray(xds, truncation=4)
+                with pytest.raises(ValueError, match="different time coordinates"):
+                    model.read_forcing_xarray(xds)
+
+        # 3. Same dimension where T uses dim coord `time` and ps uses aux `t_b` one day apart -> REJECT
+        nc_dim_vs_aux = tmp_path / "aux_dim_vs_aux.nc"
+        _write_aux_nc(
+            nc_dim_vs_aux,
+            ntime=1,
+            t_a_vals=[0.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+            T_coord_ref=None,
+            ps_coord_ref="t_b",
+            include_dim_time=True,
+        )
+        with pytest.raises(ValueError, match="different time coordinates"):
+            DryLBM.from_netcdf(nc_dim_vs_aux, truncation=4)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_dim_vs_aux, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="different time coordinates"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # 4. 0D scalar auxiliary CF time coordinates one day apart -> REJECT
+        nc_scalar_bad = tmp_path / "aux_scalar_bad.nc"
+        _write_aux_nc(
+            nc_scalar_bad,
+            ntime=1,
+            t_a_vals=[0.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+            scalar_aux=True,
+        )
+        with pytest.raises(ValueError, match="incompatible or unproven"):
+            DryLBM.from_netcdf(nc_scalar_bad, truncation=4)
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_scalar_bad, decode_cf=decode_cf) as xds:
+                with pytest.raises(ValueError, match="incompatible or unproven"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # 5. Same dimension with provably equivalent auxiliary CF time refs -> ACCEPT
+        nc_equiv = tmp_path / "aux_equiv.nc"
+        _write_aux_nc(
+            nc_equiv,
+            ntime=1,
+            t_a_vals=[1800.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[0.5],
+            t_b_units="hours since 2000-01-01 00:00:00",
+        )
+        with DryLBM.from_netcdf(nc_equiv, truncation=4) as m_nc:
+            assert m_nc.nlev == nlev
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_equiv, decode_cf=decode_cf) as xds:
+                with DryLBM.from_xarray(xds, truncation=4) as m_xr:
+                    assert m_xr.nlev == nlev
+
+        # 6. Same dimension with identical auxiliary CF time ref on all vars -> ACCEPT
+        nc_same = tmp_path / "aux_same.nc"
+        _write_aux_nc(
+            nc_same,
+            ntime=1,
+            t_a_vals=[1800.0],
+            t_a_units="seconds since 2000-01-01 00:00:00",
+            t_b_vals=[86400.0],
+            t_b_units="seconds since 2000-01-01 00:00:00",
+            T_coord_ref="t_a",
+            ps_coord_ref="t_a",
+        )
+        with DryLBM.from_netcdf(nc_same, truncation=4) as m_nc:
+            assert m_nc.nlev == nlev
+        for decode_cf in (False, True):
+            with xr.open_dataset(nc_same, decode_cf=decode_cf) as xds:
+                with DryLBM.from_xarray(xds, truncation=4) as m_xr:
+                    assert m_xr.nlev == nlev
+
+
+def test_distinct_time_axes_reject_malformed_and_non_time_units(tmp_path: Path) -> None:
+    """Distinct time axes with equal malformed or non-time units must be rejected."""
+    nc4 = pytest.importorskip("netCDF4")
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=4, nlev=3) as model:
+        nlev, nlat, nlon = model.nlev, model.nlat, model.nlon
+        u_base = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+        v_base = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+        T_base = np.full((nlev, nlat, nlon), 270.0, dtype=np.float64)
+        ps_base = np.full((nlat, nlon), 1.0e5, dtype=np.float64)
+
+        def _write_distinct_axes_nc(path: Path, *, ntime: int, units: str) -> None:
+            vals = [float(i * 1800) for i in range(ntime)]
+            with nc4.Dataset(path, "w") as ds:
+                ds.createDimension("time", ntime)
+                ds.createDimension("valid_time", ntime)
+                ds.createDimension("sigma", nlev)
+                ds.createDimension("lat", nlat)
+                ds.createDimension("lon", nlon)
+
+                t1 = ds.createVariable("time", "f8", ("time",))
+                t1.units = units
+                t1.standard_name = "time"
+                t1.axis = "T"
+                t1[:] = vals
+
+                t2 = ds.createVariable("valid_time", "f8", ("valid_time",))
+                t2.units = units
+                t2.standard_name = "time"
+                t2.axis = "T"
+                t2[:] = vals
+
+                ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+                ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+                ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+                ds.createVariable("u", "f8", ("time", "sigma", "lat", "lon"))[:] = np.broadcast_to(
+                    u_base, (ntime, nlev, nlat, nlon)
+                )
+                ds.createVariable("v", "f8", ("time", "sigma", "lat", "lon"))[:] = np.broadcast_to(
+                    v_base, (ntime, nlev, nlat, nlon)
+                )
+                ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))[:] = np.broadcast_to(
+                    T_base, (ntime, nlev, nlat, nlon)
+                )
+                ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))[:] = np.broadcast_to(
+                    ps_base, (ntime, nlat, nlon)
+                )
+
+        for label, bad_units in (
+            ("malformed_ref", "kilograms since bad origin"),
+            ("bad_origin", "seconds since bad origin"),
+            ("non_time_duration", "kilograms"),
+        ):
+            # Multi-time (ntime=2)
+            p_multi = tmp_path / f"distinct_multi_{label}.nc"
+            _write_distinct_axes_nc(p_multi, ntime=2, units=bad_units)
+            with pytest.raises(ValueError, match="different time dimensions"):
+                model.read_state(p_multi, time_index=-1)
+
+            # Singleton (ntime=1): NetCDF and raw xarray
+            p_single = tmp_path / f"distinct_single_{label}.nc"
+            _write_distinct_axes_nc(p_single, ntime=1, units=bad_units)
+            with pytest.raises(ValueError, match="different time dimensions"):
+                DryLBM.from_netcdf(p_single, truncation=4)
+            with pytest.raises(ValueError, match="different time dimensions"):
+                model.read_state(p_single)
+            with xr.open_dataset(p_single, decode_cf=False) as xds:
+                with pytest.raises(ValueError, match="different time dimensions"):
+                    DryLBM.from_xarray(xds, truncation=4)
+
+        # Control: equal valid CF reference units on distinct axes remain accepted
+        p_good = tmp_path / "distinct_single_valid.nc"
+        _write_distinct_axes_nc(p_good, ntime=1, units="seconds since 2000-01-01 00:00:00")
+        with DryLBM.from_netcdf(p_good, truncation=4) as m_nc:
+            assert m_nc.nlev == nlev
+        for decode_cf in (False, True):
+            with xr.open_dataset(p_good, decode_cf=decode_cf) as xds:
+                with DryLBM.from_xarray(xds, truncation=4) as m_xr:
+                    assert m_xr.nlev == nlev
