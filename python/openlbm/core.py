@@ -68,6 +68,15 @@ class VerticalScheme(IntEnum):
 
 OPENLBM_CONFIG_V2_ABI_VERSION = 2
 
+SUBTRUNCATION_CALLBACK_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_double,
+    ctypes.c_double,
+    ctypes.c_double,
+    ctypes.c_double,
+    ctypes.c_void_p,
+)
+
 
 class OpenLBMConfig(ctypes.Structure):
     """C ABI mirror of frozen v0.1 ``struct OpenLBMConfig`` in ``c_api.hpp``."""
@@ -338,6 +347,7 @@ class OpenLBMLib:
         self.has_solve_info_ex: bool = False
         self.has_is_grid_quadratic: bool = False
         self.has_set_basic_state_grid_ex: bool = False
+        self.has_set_basic_state_grid_checked: bool = False
         self.has_truncate_basic_state: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
         self._experimental_weak_ft_checked = False
@@ -503,6 +513,23 @@ class OpenLBMLib:
 
         self.has_set_basic_state_grid_ex = self._bind_optional(
             "openlbm_set_basic_state_grid_ex", [c_vp, c_dp, c_dp, c_dp, c_dp, c_i], c_i
+        )
+
+        self.has_set_basic_state_grid_checked = self._bind_optional(
+            "openlbm_set_basic_state_grid_checked",
+            [
+                c_vp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_dp,
+                c_i,
+                c_i,
+                SUBTRUNCATION_CALLBACK_TYPE,
+                c_vp,
+                c_dp,
+            ],
+            c_i,
         )
 
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]

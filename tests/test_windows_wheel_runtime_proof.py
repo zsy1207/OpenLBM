@@ -217,6 +217,7 @@ openlbm_is_grid_quadratic
 openlbm_last_error
 openlbm_memory_bytes
 openlbm_set_basic_state_grid
+openlbm_set_basic_state_grid_checked
 openlbm_set_basic_state_grid_ex
 openlbm_set_basic_state_rest
 openlbm_set_precond_max_bytes
@@ -238,7 +239,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 47
+    assert len(EXPECTED_C_EXPORTS) == 48
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
@@ -254,7 +255,12 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
         exports.pop()
     elif export_problem == "cpp":
         exports.append(
-            Obj(name=b"?create@Grid@openlbm@@", ordinal=48, forwarder=None, address=0x500)
+            Obj(
+                name=b"?create@Grid@openlbm@@",
+                ordinal=len(exports) + 1,
+                forwarder=None,
+                address=0x500,
+            )
         )
     elif export_problem == "ordinal-only":
         exports[-1].name = None
@@ -288,7 +294,9 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
         DIRECTORY_ENTRY_EXPORT=Obj(
             symbols=exports,
             struct=Obj(
-                NumberOfFunctions=48 if export_problem == "extra-ordinal-hole" else len(exports),
+                NumberOfFunctions=len(exports) + 1
+                if export_problem == "extra-ordinal-hole"
+                else len(exports),
                 NumberOfNames=len(exports),
             ),
         ),

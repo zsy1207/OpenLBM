@@ -436,6 +436,164 @@ int main() {
         openlbm_destroy(h_t1);
     }
 
+    // 11. openlbm_set_basic_state_grid_checked: residual accuracy, sub-1 Pa ps,
+    //     1e-14 roundoff silence, callback abort rollback, and _ex ABI compatibility.
+    {
+        OpenLBMConfigV2 cfg_chk{};
+        CHECK(openlbm_default_config_v2(&cfg_chk, sizeof(cfg_chk), 7, 3) == 0);
+        OpenLBMHandle* hc = openlbm_create_v2(&cfg_chk);
+        CHECK(hc != nullptr);
+        if (hc) {
+            const int K = openlbm_get_nlev(hc);
+            const int nlat = openlbm_get_nlat(hc);
+            const int nlon = openlbm_get_nlon(hc);
+            const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
+            const std::size_t n3d = static_cast<std::size_t>(K) * n2d;
+            const std::size_t ss = static_cast<std::size_t>(openlbm_get_state_size(hc));
+
+            std::vector<double> lat_deg(static_cast<std::size_t>(nlat));
+            std::vector<double> lon_deg(static_cast<std::size_t>(nlon));
+            CHECK(openlbm_get_grid(hc, lat_deg.data(), lon_deg.data(), nullptr, nullptr) == 0);
+
+            std::vector<double> u_clean(n3d, 0.0), v_clean(n3d, 0.0), T_clean(n3d, 260.0);
+            std::vector<double> ps_clean(n2d, 100000.0);
+            std::vector<double> u_sub(n3d, 0.0), v_sub(n3d, 0.0), T_sub(n3d, 260.0);
+            std::vector<double> ps_sub(n2d, 100000.0);
+            std::vector<double> ps_sub1(n2d, 0.5);
+
+            for (int k = 0; k < K; ++k) {
+                for (int j = 0; j < nlat; ++j) {
+                    const double s = std::sin(lat_deg[j] * kDegToRad);
+                    const double c = std::cos(lat_deg[j] * kDegToRad);
+                    const double env = c * c;
+                    for (int i = 0; i < nlon; ++i) {
+                        const double lon = lon_deg[i] * kDegToRad;
+                        const double m2 = env * std::cos(2.0 * lon);
+                        const double m9 = env * std::cos(9.0 * lon); // m=9 > T=7
+                        const std::size_t idx2 = static_cast<std::size_t>(j) * nlon + i;
+                        const std::size_t idx3 = static_cast<std::size_t>(k) * n2d + idx2;
+                        u_clean[idx3] = 10.0 * c + 2.0 * c * s * std::cos(2.0 * lon);
+                        v_clean[idx3] = -2.0 * c * std::sin(2.0 * lon);
+                        T_clean[idx3] = 260.0 + 3.0 * m2;
+                        u_sub[idx3] = 10.0 * m9;
+                        v_sub[idx3] = 5.0 * m9;
+                        T_sub[idx3] = 260.0 + 5.0 * m9;
+                        if (k == 0) {
+                            ps_clean[idx2] = 100000.0 * std::exp(0.01 * m2);
+                            ps_sub[idx2] = 100000.0 * std::exp(0.02 * m9);
+                            ps_sub1[idx2] = 0.5 * std::exp(0.05 * m9);
+                        }
+                    }
+                }
+            }
+
+            struct CallbackState {
+                int calls = 0;
+                int return_code = 0;
+                double rel[4] = {0.0, 0.0, 0.0, 0.0};
+            };
+            auto cb = [](double ru, double rv, double rT, double rps, void* ud) -> int {
+                auto* st = static_cast<CallbackState*>(ud);
+                ++st->calls;
+                st->rel[0] = ru;
+                st->rel[1] = rv;
+                st->rel[2] = rT;
+                st->rel[3] = rps;
+                return st->return_code;
+            };
+
+            // (a) Clean resolved fields: residuals <= 1e-6, callback not invoked
+            CallbackState cb_clean;
+            double res_clean[4] = {1.0, 1.0, 1.0, 1.0};
+            CHECK(openlbm_set_basic_state_grid_checked(hc, u_clean.data(), v_clean.data(),
+                                                       T_clean.data(), ps_clean.data(), 0, 1, cb,
+                                                       &cb_clean, res_clean) == 0);
+            CHECK(cb_clean.calls == 0);
+            for (int r = 0; r < 4; ++r) {
+                CHECK(res_clean[r] < 1e-6);
+            }
+
+            // Snapshot clean state & operator output for rollback verification
+            std::vector<double> u_before(n3d), v_before(n3d), T_before(n3d), ps_before(n2d);
+            CHECK(openlbm_get_basic_state_grid(hc, u_before.data(), v_before.data(),
+                                               T_before.data(), ps_before.data()) == 0);
+            std::vector<double> x_spec(ss, 0.0);
+            for (std::size_t i = 0; i < ss; ++i) {
+                x_spec[i] = 1e-5 * static_cast<double>((i % 7) + 1);
+            }
+            std::vector<double> y_before(ss, 0.0);
+            CHECK(openlbm_apply_operator(hc, x_spec.data(), y_before.data()) == 0);
+
+            // (b) Sub-truncation m=9 fields with aborting callback: rolls back cleanly
+            CallbackState cb_abort;
+            cb_abort.return_code = 1;
+            double res_sub[4] = {0.0, 0.0, 0.0, 0.0};
+            CHECK(openlbm_set_basic_state_grid_checked(hc, u_sub.data(), v_sub.data(), T_sub.data(),
+                                                       ps_sub.data(), 0, 1, cb, &cb_abort,
+                                                       res_sub) == -1);
+            CHECK(cb_abort.calls == 1);
+            for (int r = 0; r < 4; ++r) {
+                CHECK(res_sub[r] > 0.5);
+                CHECK(std::abs(cb_abort.rel[r] - res_sub[r]) < 1e-15);
+            }
+            const char* err_abort = openlbm_last_error(hc);
+            CHECK(err_abort != nullptr && err_abort[0] != '\0');
+
+            std::vector<double> u_after(n3d), v_after(n3d), T_after(n3d), ps_after(n2d);
+            CHECK(openlbm_get_basic_state_grid(hc, u_after.data(), v_after.data(), T_after.data(),
+                                               ps_after.data()) == 0);
+            CHECK(u_after == u_before);
+            CHECK(v_after == v_before);
+            CHECK(T_after == T_before);
+            CHECK(ps_after == ps_before);
+            std::vector<double> y_after(ss, 0.0);
+            CHECK(openlbm_apply_operator(hc, x_spec.data(), y_after.data()) == 0);
+            CHECK(y_after == y_before);
+
+            // (c) Sub-1 Pa ps with m=9 power triggers accurate rel_ps > 0.5 and NULL fields stay 0
+            CallbackState cb_sub1;
+            double res_sub1[4] = {1.0, 1.0, 1.0, 0.0};
+            CHECK(openlbm_set_basic_state_grid_checked(hc, nullptr, nullptr, nullptr,
+                                                       ps_sub1.data(), 0, 1, cb, &cb_sub1,
+                                                       res_sub1) == 0);
+            CHECK(cb_sub1.calls == 1);
+            CHECK(res_sub1[0] == 0.0);
+            CHECK(res_sub1[1] == 0.0);
+            CHECK(res_sub1[2] == 0.0);
+            CHECK(res_sub1[3] > 0.5);
+
+            // (d) Uniform T and constant ps with ~1e-14 noise stays silent via anomaly guard
+            std::vector<double> T_noise(n3d, 260.0);
+            std::vector<double> ps_noise(n2d, 100000.0);
+            for (std::size_t i = 0; i < n3d; ++i) {
+                T_noise[i] *= (1.0 + ((i % 2 == 0) ? 1e-14 : -1e-14));
+            }
+            for (std::size_t i = 0; i < n2d; ++i) {
+                ps_noise[i] *= (1.0 + ((i % 2 == 0) ? 1e-14 : -1e-14));
+            }
+            CallbackState cb_noise;
+            double res_noise[4] = {1.0, 1.0, 1.0, 1.0};
+            CHECK(openlbm_set_basic_state_grid_checked(hc, nullptr, nullptr, T_noise.data(),
+                                                       ps_noise.data(), 0, 1, cb, &cb_noise,
+                                                       res_noise) == 0);
+            CHECK(cb_noise.calls == 0);
+            CHECK(res_noise[2] == 0.0);
+            CHECK(res_noise[3] == 0.0);
+
+            // (e) openlbm_set_basic_state_grid_ex ABI compatibility unchanged
+            CHECK(openlbm_set_basic_state_grid_ex(hc, u_clean.data(), v_clean.data(),
+                                                  T_clean.data(), ps_clean.data(), 0) == 0);
+            CHECK(openlbm_get_basic_state_grid(hc, u_after.data(), v_after.data(), T_after.data(),
+                                               ps_after.data()) == 0);
+            CHECK(u_after == u_clean);
+            CHECK(v_after == v_clean);
+            CHECK(T_after == T_clean);
+            CHECK(ps_after == ps_clean);
+
+            openlbm_destroy(hc);
+        }
+    }
+
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";
         return 1;

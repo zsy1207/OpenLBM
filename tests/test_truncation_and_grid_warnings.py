@@ -229,6 +229,7 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     missing_symbols = {
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
+        "openlbm_set_basic_state_grid_checked",
         "openlbm_truncate_basic_state",
     }
 
@@ -243,10 +244,11 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
 
     monkeypatch.setattr(ctypes, "CDLL", lambda _path: _V01CDLLProxy(real_cdll))
 
-    # 1. OpenLBMLib loads cleanly and feature-detects all three new symbols as absent
+    # 1. OpenLBMLib loads cleanly and feature-detects all new symbols as absent
     wrapper = core.OpenLBMLib(real_path)
     assert wrapper.has_is_grid_quadratic is False
     assert wrapper.has_set_basic_state_grid_ex is False
+    assert wrapper.has_set_basic_state_grid_checked is False
     assert wrapper.has_truncate_basic_state is False
 
     # 2. Quadratic grid (T21 default 32x64) -> True via Python fallback, no warning
@@ -572,22 +574,66 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
             np.testing.assert_array_equal(bs_after_bad_ps[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
-        # 3. Diagnostic failure (e.g. C++ bad_alloc / RuntimeError) before commit preserves previous state/operator
+        # 3. Native path: C API failure before commit preserves previous state/operator
+        def _fail_checked_setter(*_args: object) -> int:
+            raise RuntimeError(
+                "OpenLBM C API error (code=-1): simulated native diagnostic allocation failure"
+            )
+
+        with monkeypatch.context() as mp_native:
+            mp_native.setattr(
+                model._lib, "openlbm_set_basic_state_grid_checked", _fail_checked_setter
+            )
+            with pytest.raises(
+                RuntimeError, match="simulated native diagnostic allocation failure"
+            ):
+                model.set_basic_state(
+                    u=u_m25,
+                    v=v_new,
+                    T=T_new,
+                    ps=ps_new,
+                    spectral_truncate=False,
+                    warn_subtruncation=True,
+                )
+
+        bs_after_native_err = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after_native_err[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+        # 4. v0.1 fallback path: warning-as-error and diagnostic failure both preserve state/operator
         def _fail_uv_to_vordiv(_u: np.ndarray, _v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             raise RuntimeError(
                 "OpenLBM C API error (code=-1): simulated diagnostic allocation failure"
             )
 
-        monkeypatch.setattr(model, "uv_to_vordiv", _fail_uv_to_vordiv)
-        with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
-            model.set_basic_state(
-                u=u_m25,
-                v=v_new,
-                T=T_new,
-                ps=ps_new,
-                spectral_truncate=False,
-                warn_subtruncation=True,
-            )
+        with monkeypatch.context() as mp_fallback:
+            mp_fallback.setattr(model._core, "has_set_basic_state_grid_checked", False)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                with pytest.raises(UserWarning, match=r"sub-truncation.*T21"):
+                    model.set_basic_state(
+                        u=u_m25,
+                        v=v_new,
+                        T=T_new,
+                        ps=ps_new,
+                        spectral_truncate=False,
+                        warn_subtruncation=True,
+                    )
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_array_equal(model.get_basic_state()[key], bs_before[key])
+            np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+            mp_fallback.setattr(model, "uv_to_vordiv", _fail_uv_to_vordiv)
+            with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
+                model.set_basic_state(
+                    u=u_m25,
+                    v=v_new,
+                    T=T_new,
+                    ps=ps_new,
+                    spectral_truncate=False,
+                    warn_subtruncation=True,
+                )
 
         bs_after_oom = model.get_basic_state()
         for key in ("u", "v", "T", "ps"):
@@ -752,3 +798,70 @@ def test_raw_subtruncation_warning_as_error_for_T_and_ps_preserves_state() -> No
         for key in ("u", "v", "T", "ps"):
             np.testing.assert_array_equal(model.get_basic_state()[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+
+def test_native_subtruncation_warning_stacklevel_and_sub1_ps() -> None:
+    """Native callback warning points to caller of set_basic_state() and handles min(ps) < 1 Pa."""
+    import inspect
+
+    with DryLBM(truncation=21, nlev=5) as model:
+        assert model._core.has_set_basic_state_grid_checked is True
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m25 = env * np.cos(25.0 * lon_rad)[None, :]
+        u_m25 = _make_t21_wavenumber25_wind(model.lat, model.lon, model.nlev, amplitude_ms=10.0)
+
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21") as rec:
+            call_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]
+            model.set_basic_state(u=u_m25)
+        assert len(rec) == 1
+        assert rec[0].filename == __file__
+        assert rec[0].lineno == call_line
+
+        # Sub-1 Pa ps with m=25 power must still trigger the ps= sub-truncation warning
+        ps_sub1_m25 = 0.5 * np.exp(0.05 * m25)
+        with pytest.warns(UserWarning, match=r"sub-truncation power beyond T21.*ps=") as rec_sub1:
+            model.set_basic_state(ps=ps_sub1_m25)
+        assert len(rec_sub1) == 1
+
+
+def test_default_set_basic_state_low_python_heap_tracemalloc() -> None:
+    """Default set_basic_state() computes sub-truncation residuals in C++ without 3D Python heap copies."""
+    import tracemalloc
+
+    with DryLBM(truncation=42, nlev=20) as model:
+        assert model._core.has_set_basic_state_grid_checked is True
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m2 = env * np.cos(2.0 * lon_rad)[None, :]
+
+        u = np.ascontiguousarray(
+            np.broadcast_to(
+                (15.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            ),
+            dtype=np.float64,
+        )
+        v = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        T = np.ascontiguousarray(
+            model.get_basic_state()["T"] + 5.0 * m2[None, :, :], dtype=np.float64
+        )
+        ps = np.ascontiguousarray(100000.0 * np.exp(0.01 * m2), dtype=np.float64)
+
+        # Warm up once before measuring steady-state Python heap allocation
+        model.set_basic_state(u=u, v=v, T=T, ps=ps)
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            model.set_basic_state(u=u, v=v, T=T, ps=ps)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        # Previously peak Python heap was ~4.5x a single 3D field (~5.85 MiB at T42L20).
+        # With native C++ residual calculation it must stay far below a single 3D field.
+        assert peak_bytes < u.nbytes // 4, (
+            f"Expected peak Python heap < {u.nbytes // 4} bytes, got {peak_bytes} bytes"
+        )

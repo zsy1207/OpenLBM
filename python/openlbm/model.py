@@ -16,6 +16,7 @@ import numpy as np
 from .core import (
     _SIZE_T_MAX,
     OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE,
+    SUBTRUNCATION_CALLBACK_TYPE,
     HdiffMomentumMode,
     OpenLBMConfig,
     OpenLBMConfigV2,
@@ -1176,6 +1177,34 @@ class DryLBM:
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
         self.spectral_truncate = False
 
+    def _format_subtruncation_warning(
+        self,
+        *,
+        has_u: bool,
+        has_v: bool,
+        has_T: bool,
+        has_ps: bool,
+        rel_u: float,
+        rel_v: float,
+        rel_T: float,
+        rel_ps: float,
+    ) -> str:
+        residuals: list[str] = []
+        if has_u:
+            residuals.append(f"u={rel_u:.3e}")
+        if has_v:
+            residuals.append(f"v={rel_v:.3e}")
+        if has_T:
+            residuals.append(f"T={rel_T:.3e}")
+        if has_ps:
+            residuals.append(f"ps={rel_ps:.3e}")
+        return (
+            f"Basic state contains significant sub-truncation power beyond T{self.truncation} "
+            f"(relative L2 difference: {', '.join(residuals)}). "
+            f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "
+            f"to project the basic state onto truncation T{self.truncation}."
+        )
+
     def set_basic_state(
         self,
         u: np.ndarray | None = None,
@@ -1201,6 +1230,50 @@ class DryLBM:
         if warn_subtruncation and (
             u_a is not None or v_a is not None or t_a is not None or ps_a is not None
         ):
+            if self._core.has_set_basic_state_grid_checked:
+                callback_exc: list[BaseException] = []
+                has_u = u_a is not None
+                has_v = v_a is not None
+                has_T = t_a is not None
+                has_ps = ps_a is not None
+
+                def _on_subtruncation(
+                    rel_u: float,
+                    rel_v: float,
+                    rel_T: float,
+                    rel_ps: float,
+                    _user_data: int | None,
+                ) -> int:
+                    try:
+                        warnings.warn(
+                            self._format_subtruncation_warning(
+                                has_u=has_u,
+                                has_v=has_v,
+                                has_T=has_T,
+                                has_ps=has_ps,
+                                rel_u=rel_u,
+                                rel_v=rel_v,
+                                rel_T=rel_T,
+                                rel_ps=rel_ps,
+                            ),
+                            UserWarning,
+                            stacklevel=3,
+                        )
+                        return 0
+                    except BaseException as exc:  # noqa: BLE001
+                        callback_exc.append(exc)
+                        return 1
+
+                cb = SUBTRUNCATION_CALLBACK_TYPE(_on_subtruncation)
+                rc = self._lib.openlbm_set_basic_state_grid_checked(
+                    h, u_p, v_p, t_p, ps_p, 0, 1, cb, None, None
+                )
+                if callback_exc:
+                    raise callback_exc[0]
+                self._check(rc)
+                self.spectral_truncate = False
+                return
+
             inputs_valid = (
                 (u_a is None or bool(np.all(np.isfinite(u_a))))
                 and (v_a is None or bool(np.all(np.isfinite(v_a))))
@@ -1218,12 +1291,14 @@ class DryLBM:
                         v_raw = v_a if v_a is not None else np.zeros(shape3, dtype=np.float64)
                         vor_s, div_s = self.uv_to_vordiv(u_raw, v_raw)
                         u_trunc, v_trunc = self.vordiv_to_uv(vor_s, div_s)
+                        del vor_s, div_s
                         u_norm = float(np.linalg.norm(u_raw))
                         v_norm = float(np.linalg.norm(v_raw))
                         u_trunc -= u_raw
                         v_trunc -= v_raw
                         rel_u = float(np.linalg.norm(u_trunc)) / u_norm if u_norm > 0.0 else 0.0
                         rel_v = float(np.linalg.norm(v_trunc)) / v_norm if v_norm > 0.0 else 0.0
+                        del u_trunc, v_trunc, u_raw, v_raw
                     if t_a is not None:
                         t_mean = np.mean(t_a, axis=(1, 2), keepdims=True)
                         t_anom = t_a - t_mean
@@ -1250,20 +1325,17 @@ class DryLBM:
                     rel_T = 0.0
                     rel_ps = 0.0
                 if max(rel_u, rel_v, rel_T, rel_ps) > 1e-6:
-                    residuals: list[str] = []
-                    if u_a is not None:
-                        residuals.append(f"u={rel_u:.3e}")
-                    if v_a is not None:
-                        residuals.append(f"v={rel_v:.3e}")
-                    if t_a is not None:
-                        residuals.append(f"T={rel_T:.3e}")
-                    if ps_a is not None:
-                        residuals.append(f"ps={rel_ps:.3e}")
                     warnings.warn(
-                        f"Basic state contains significant sub-truncation power beyond T{self.truncation} "  # noqa: E501
-                        f"(relative L2 difference: {', '.join(residuals)}). "
-                        f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "  # noqa: E501
-                        f"to project the basic state onto truncation T{self.truncation}.",
+                        self._format_subtruncation_warning(
+                            has_u=u_a is not None,
+                            has_v=v_a is not None,
+                            has_T=t_a is not None,
+                            has_ps=ps_a is not None,
+                            rel_u=rel_u,
+                            rel_v=rel_v,
+                            rel_T=rel_T,
+                            rel_ps=rel_ps,
+                        ),
                         UserWarning,
                         stacklevel=2,
                     )

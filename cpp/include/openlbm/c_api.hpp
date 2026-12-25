@@ -477,6 +477,39 @@ OPENLBM_C_API int openlbm_set_basic_state_grid_ex(OpenLBMHandle* handle, const d
                                                   const double* v, const double* T,
                                                   const double* ps, int truncate_spectral);
 
+/**
+ * Pre-commit callback invoked by openlbm_set_basic_state_grid_checked() when
+ * check_subtruncation != 0, truncate_spectral == 0, and
+ * max(rel_u, rel_v, rel_T, rel_ps) > 1e-6.
+ * - rel_u, rel_v, rel_T, rel_ps: relative L2 sub-truncation residuals (0.0 for
+ *   NULL input fields or anomalies below the 1e-12 roundoff guard).
+ * - user_data: opaque caller pointer passed through unchanged.
+ * Return 0 to proceed with commit, or any non-zero value to abort before
+ * LinearOperator construction and state swap (preserving existing state).
+ */
+typedef int (*OpenLBMSubtruncationCallback)(double rel_u, double rel_v, double rel_T, double rel_ps,
+                                            void* user_data);
+
+/**
+ * Extended variant of openlbm_set_basic_state_grid_ex that optionally computes
+ * sub-truncation L2 residuals in C++ (reusing spectral diagnostics) and invokes
+ * an optional pre-commit callback before LinearOperator construction and swap:
+ * - truncate_spectral != 0: project (u, v, T, pi) onto truncation T (skips
+ *   sub-truncation residual check).
+ * - check_subtruncation != 0 (with truncate_spectral == 0): compute relative
+ *   sub-truncation residuals [rel_u, rel_v, rel_T, rel_ps] for non-NULL inputs,
+ *   write them to out_residuals[4] if non-NULL, and invoke callback (if non-NULL)
+ *   when max(rel_u, rel_v, rel_T, rel_ps) > 1e-6.
+ * Returns 0 on commit, -1 on validation/runtime error or callback abort
+ * (leaving existing basic state and operator unchanged).
+ */
+OPENLBM_C_API int openlbm_set_basic_state_grid_checked(OpenLBMHandle* handle, const double* u,
+                                                       const double* v, const double* T,
+                                                       const double* ps, int truncate_spectral,
+                                                       int check_subtruncation,
+                                                       OpenLBMSubtruncationCallback callback,
+                                                       void* user_data, double* out_residuals);
+
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */
 OPENLBM_C_API int openlbm_get_basic_state_grid(const OpenLBMHandle* handle, double* u, double* v,
                                                double* T, double* ps);
