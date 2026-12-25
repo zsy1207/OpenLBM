@@ -29,7 +29,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install Ruff and clang-format
-        run: python -m pip install --no-cache-dir --only-binary=:all: ruff==0.17.6 clang-format==18.1.8
+        run: >-
+          python -m pip install --no-cache-dir --only-binary=:all: ruff==0.17.6 clang-format==18.1.8
 
       - name: Check Python lint and formatting
         run: make lint
