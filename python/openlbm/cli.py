@@ -20,6 +20,7 @@ from .io import (
     _decode_str_attr,
     _is_si_unit,
     _known_role,
+    _validate_damping_profile_metadata,
     _validate_io_field_axes,
     convert_fields_to_si,
     is_grib_path,
@@ -231,6 +232,11 @@ def _has_non_default_damping_metadata(data: Mapping[str, Any]) -> bool:
 
 def _write_any(path: Path, data):
     _validate_io_field_axes(data, tuple(data["fields"]))
+    damping_profiles = data.get("damping_profiles") or {}
+    _validate_damping_profile_metadata(
+        data,
+        tuple(pname for pname, val in damping_profiles.items() if val is not None),
+    )
     if is_grib_path(path):
         attrs = data.get("attrs") or {}
         vscheme = attrs.get("vertical_scheme")

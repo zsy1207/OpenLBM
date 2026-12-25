@@ -5276,3 +5276,207 @@ def test_grib2_warns_on_non_default_damping_and_hdiff(tmp_io_dir: Path) -> None:
         assert not caught, (
             f"Unexpected warnings after NetCDF round-trip of default legacy model: {caught}"
         )
+
+
+def test_persisted_damping_profile_rate_units_validated_netcdf_and_xarray(
+    tmp_io_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both NetCDF4 and xarray paths reject non-s-1 damping rate units (e.g. day-1) and accept s-1 equivalents."""
+    xr = pytest.importorskip("xarray")
+    import netCDF4
+    from openlbm import DryLBM
+    from openlbm.cli import main as cli_main
+
+    custom_vor = np.array([1.2e-5, 4.5e-6, 1.1e-6, 3.0e-7], dtype=np.float64)
+    with DryLBM(truncation=5, nlev=4, rayleigh_vor=custom_vor) as base:
+        base_ds = base.to_xarray()
+        base_nc = tmp_io_dir / "damping_units_base.nc"
+        base.to_netcdf(base_nc)
+
+    # Non-s-1 units (including explicit day-1) must be rejected on both xarray and NetCDF4 paths
+    for bad_unit in ("day-1", "d-1", "1/day", "hr-1", "days", "K", "m s-1", "1", "", 123):
+        ds_bad = base_ds.copy(deep=True)
+        ds_bad["rayleigh_vor"].attrs = {"units": bad_unit}
+        with pytest.raises(ValueError, match="unsupported units"):
+            DryLBM.from_xarray(ds_bad)
+
+        nc_bad = tmp_io_dir / f"damping_bad_unit_{abs(hash(str(bad_unit))) % 100000}.nc"
+        nc_bad.write_bytes(base_nc.read_bytes())
+        with netCDF4.Dataset(str(nc_bad), "a") as ncds:
+            ncds.variables["rayleigh_vor"].setncattr("units", bad_unit)
+        with pytest.raises(ValueError, match="unsupported units"):
+            DryLBM.from_netcdf(nc_bad)
+
+    # CLI convert must also reject day-1 damping profiles instead of silently relabeling them as s-1
+    nc_day = tmp_io_dir / "damping_day_inv.nc"
+    nc_day.write_bytes(base_nc.read_bytes())
+    with netCDF4.Dataset(str(nc_day), "a") as ncds:
+        ncds.variables["rayleigh_vor"].setncattr("units", "day-1")
+    rc = cli_main(["convert", str(nc_day), str(tmp_io_dir / "converted_bad_unit.nc")])
+    assert rc != 0
+    assert "unsupported units" in capsys.readouterr().err
+
+    # Equivalent SI s-1 spellings and absent units attribute are accepted on both paths
+    for ok_unit in ("s-1", "1/s", "s^-1", "s**-1", "Hz", None):
+        ds_ok = base_ds.copy(deep=True)
+        if ok_unit is None:
+            ds_ok["rayleigh_vor"].attrs.pop("units", None)
+        else:
+            ds_ok["rayleigh_vor"].attrs["units"] = ok_unit
+        with DryLBM.from_xarray(ds_ok) as m_xr:
+            np.testing.assert_allclose(
+                m_xr.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
+            )
+
+        nc_ok = tmp_io_dir / f"damping_ok_unit_{ok_unit or 'none'}".replace("/", "_").replace(
+            "*", "x"
+        ).replace("^", "p")
+        nc_ok = nc_ok.with_suffix(".nc")
+        nc_ok.write_bytes(base_nc.read_bytes())
+        with netCDF4.Dataset(str(nc_ok), "a") as ncds:
+            if ok_unit is None:
+                ncds.variables["rayleigh_vor"].delncattr("units")
+            else:
+                ncds.variables["rayleigh_vor"].setncattr("units", ok_unit)
+        with DryLBM.from_netcdf(nc_ok) as m_nc:
+            np.testing.assert_allclose(
+                m_nc.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
+            )
+
+    # Explicitly overriding the profile or damping_preset bypasses the persisted profile
+    ds_day_override = base_ds.copy(deep=True)
+    ds_day_override["rayleigh_vor"] = xr.DataArray(
+        custom_vor * 86400.0, dims=("sigma",), attrs={"units": "day-1"}
+    )
+    with DryLBM.from_xarray(ds_day_override, damping_preset="default") as m_ov:
+        assert m_ov.damping_preset == "default"
+
+
+def test_persisted_damping_profile_axis_identity_validated_netcdf_and_xarray(
+    tmp_io_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both NetCDF4 and xarray paths reject damping profiles on reversed/alternate vertical axes."""
+    xr = pytest.importorskip("xarray")
+    import netCDF4
+    from openlbm import DryLBM
+    from openlbm.cli import main as cli_main
+
+    custom_vor = np.array([1.2e-5, 4.5e-6, 1.1e-6, 3.0e-7], dtype=np.float64)
+    with DryLBM(truncation=5, nlev=4, rayleigh_vor=custom_vor) as base:
+        base_ds = base.to_xarray()
+        base_nc = tmp_io_dir / "damping_axis_base.nc"
+        base.to_netcdf(base_nc)
+        sigma_desc = base.sigma.copy()
+
+    # 1. Same-length independently reversed sigma dimension (sigma_rev = sigma[::-1])
+    ds_rev_dim = base_ds.drop_vars("rayleigh_vor").assign_coords(
+        sigma_rev=("sigma_rev", sigma_desc[::-1].copy(), {"units": "1"})
+    )
+    ds_rev_dim["rayleigh_vor"] = xr.DataArray(
+        custom_vor[::-1].copy(), dims=("sigma_rev",), attrs={"units": "s-1"}
+    )
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        DryLBM.from_xarray(ds_rev_dim)
+
+    nc_rev_dim = tmp_io_dir / "damping_reversed_dim.nc"
+    with (
+        netCDF4.Dataset(str(base_nc), "r") as src,
+        netCDF4.Dataset(str(nc_rev_dim), "w", format="NETCDF4") as dst,
+    ):
+        for k in src.ncattrs():
+            dst.setncattr(k, src.getncattr(k))
+        for dname, dim in src.dimensions.items():
+            dst.createDimension(dname, len(dim))
+        dst.createDimension("sigma_rev", len(sigma_desc))
+        srev = dst.createVariable("sigma_rev", "f8", ("sigma_rev",))
+        srev.units = "1"
+        srev[:] = sigma_desc[::-1]
+        for vname, var in src.variables.items():
+            if vname == "rayleigh_vor":
+                pvar = dst.createVariable("rayleigh_vor", "f8", ("sigma_rev",))
+                pvar.units = "s-1"
+                pvar[:] = custom_vor[::-1]
+            else:
+                outv = dst.createVariable(vname, var.datatype, var.dimensions)
+                for ak in var.ncattrs():
+                    outv.setncattr(ak, var.getncattr(ak))
+                outv[:] = var[:]
+
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        DryLBM.from_netcdf(nc_rev_dim)
+
+    # CLI convert must also reject a reversed-sigma damping profile dimension
+    rc = cli_main(["convert", str(nc_rev_dim), str(tmp_io_dir / "converted_rev_dim.nc")])
+    assert rc != 0
+    assert "dimension mismatch" in capsys.readouterr().err
+
+    # 2. Same-length unrelated dimension (no coordinate variable) and 2D profile
+    ds_unlabeled = base_ds.drop_vars("rayleigh_vor")
+    ds_unlabeled["rayleigh_vor"] = xr.DataArray(
+        custom_vor.copy(), dims=("alt_z",), attrs={"units": "s-1"}
+    )
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        DryLBM.from_xarray(ds_unlabeled)
+
+    ds_2d_prof = base_ds.drop_vars("rayleigh_vor")
+    ds_2d_prof["rayleigh_vor"] = xr.DataArray(
+        np.broadcast_to(custom_vor[:, None], (len(sigma_desc), base_ds.sizes["lat"])).copy(),
+        dims=("sigma", "lat"),
+        attrs={"units": "s-1"},
+    )
+    with pytest.raises(ValueError, match="must be 1D"):
+        DryLBM.from_xarray(ds_2d_prof)
+
+    # 3. Explicit CF coordinates attribute pointing to an alternate sigma coordinate
+    ds_alt_ref = base_ds.assign_coords(
+        sigma_alt=(
+            "sigma",
+            sigma_desc[::-1].copy(),
+            {"standard_name": "atmosphere_sigma_coordinate", "units": "1"},
+        )
+    )
+    ds_alt_ref["rayleigh_vor"].attrs["coordinates"] = "sigma_alt"
+    with pytest.raises(ValueError, match="alternate sigma coordinate"):
+        DryLBM.from_xarray(ds_alt_ref)
+
+    nc_alt_ref = tmp_io_dir / "damping_alt_coord_ref.nc"
+    nc_alt_ref.write_bytes(base_nc.read_bytes())
+    with netCDF4.Dataset(str(nc_alt_ref), "a") as ncds:
+        salt = ncds.createVariable("sigma_alt", "f8", ("sigma",))
+        salt.standard_name = "atmosphere_sigma_coordinate"
+        salt.units = "1"
+        salt[:] = sigma_desc[::-1]
+        ncds.variables["rayleigh_vor"].setncattr("coordinates", "sigma_alt")
+    with pytest.raises(ValueError, match="alternate sigma coordinate"):
+        DryLBM.from_netcdf(nc_alt_ref)
+
+    # 4. Positive control: selected sigma alias ('lev', ascending) works on both NetCDF4 and xarray
+    ds_lev_asc = base_ds.rename({"sigma": "lev"}).isel(lev=slice(None, None, -1))
+    with DryLBM.from_xarray(ds_lev_asc) as m_lev_xr:
+        np.testing.assert_allclose(
+            m_lev_xr.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
+        )
+
+    nc_lev_asc = tmp_io_dir / "damping_lev_alias_asc.nc"
+    with (
+        netCDF4.Dataset(str(base_nc), "r") as src,
+        netCDF4.Dataset(str(nc_lev_asc), "w", format="NETCDF4") as dst,
+    ):
+        for k in src.ncattrs():
+            dst.setncattr(k, src.getncattr(k))
+        for dname, dim in src.dimensions.items():
+            dst.createDimension("lev" if dname == "sigma" else dname, len(dim))
+        for vname, var in src.variables.items():
+            out_name = "lev" if vname == "sigma" else vname
+            out_dims = tuple("lev" if d == "sigma" else d for d in var.dimensions)
+            outv = dst.createVariable(out_name, var.datatype, out_dims)
+            for ak in var.ncattrs():
+                outv.setncattr(ak, var.getncattr(ak))
+            arr = np.asarray(var[:])
+            if "lev" in out_dims:
+                arr = arr[::-1]
+            outv[:] = arr
+    with DryLBM.from_netcdf(nc_lev_asc) as m_lev_nc:
+        np.testing.assert_allclose(
+            m_lev_nc.get_damping_profiles()["rayleigh_vor"], custom_vor, rtol=1e-15
+        )

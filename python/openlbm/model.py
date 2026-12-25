@@ -38,6 +38,7 @@ from .io import (
     FORCING_ALIASES,
     METADATA_REQUIRED_FORCING_ALIASES,
     _unmask_float64,
+    _validate_damping_profile_metadata,
     _validate_io_field_axes,
     is_grib_path,
     read_grib,
@@ -2094,25 +2095,29 @@ class DryLBM:
                 )
 
             persisted_profiles = data.get("damping_profiles") or {}
-            for pname in DAMPING_PROFILE_NAMES:
-                if pname not in init_kwargs and pname in persisted_profiles:
-                    raw_profile = persisted_profiles[pname]
-                    if raw_profile is None:
-                        continue
-                    arr = _unmask_float64(raw_profile)
-                    if arr.ndim != 1 or arr.shape != (nlev,):
-                        raise ValueError(
-                            f"Persisted damping profile '{pname}' must be 1D with length {nlev}, "
-                            f"got shape {arr.shape}"
-                        )
-                    if not np.all(np.isfinite(arr) & (arr >= 0.0)):
-                        raise ValueError(
-                            f"Persisted damping profile '{pname}' must contain only finite "
-                            f"values >= 0"
-                        )
-                    if flip_sigma_input:
-                        arr = np.ascontiguousarray(arr[::-1])
-                    init_kwargs[pname] = arr
+            profiles_to_restore = [
+                pname
+                for pname in DAMPING_PROFILE_NAMES
+                if pname not in init_kwargs
+                and pname in persisted_profiles
+                and persisted_profiles[pname] is not None
+            ]
+            _validate_damping_profile_metadata(data, profiles_to_restore)
+            for pname in profiles_to_restore:
+                raw_profile = persisted_profiles[pname]
+                arr = _unmask_float64(raw_profile)
+                if arr.ndim != 1 or arr.shape != (nlev,):
+                    raise ValueError(
+                        f"Persisted damping profile '{pname}' must be 1D with length {nlev}, "
+                        f"got shape {arr.shape}"
+                    )
+                if not np.all(np.isfinite(arr) & (arr >= 0.0)):
+                    raise ValueError(
+                        f"Persisted damping profile '{pname}' must contain only finite values >= 0"
+                    )
+                if flip_sigma_input:
+                    arr = np.ascontiguousarray(arr[::-1])
+                init_kwargs[pname] = arr
 
         model = cls(
             truncation=truncation,
