@@ -140,6 +140,14 @@ base, and explicit damping; a mismatch fails closed. It rechecks source and
 hashes after calculation. The script cannot check that all PRs were reviewed
 or establish approval itself.
 
+The original manifest-based suites below and their recorded reports concern
+Simmons–Burridge and legacy midpoint. The separate optional AS nonlinear
+reference `as_reference.py` is exercised by
+`pytest tests/test_arakawa_suarez.py`; it uses the independent harmonic basis,
+Exner column formulas, two fixed adjacent central-difference steps, and a
+resolved cubic-term drift check. It does not overwrite or extend the original
+historical acceptance claim.
+
 Run smoke first and inspect its status and term-level results. Then use
 separate locked manifests for core and quadrature:
 

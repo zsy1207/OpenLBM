@@ -192,7 +192,7 @@ $$
 \ell_k=\ln(h_{k+1}/h_k).
 $$
 
-Two vertical schemes are implemented. The **Simmons–Burridge** scheme uses
+The **Simmons–Burridge** scheme uses
 
 $$
 \alpha_0=\ln 2,\qquad
@@ -256,7 +256,71 @@ This is the discrete hydrostatic/adiabatic adjoint relation; it is not a
 claim that the complete forced, damped, truncated time integrator conserves
 nonlinear energy exactly.
 
-### 2.4 Equivalent normalized scan and grid validity
+### 2.4 Optional Arakawa–Suarez vertical physics
+
+`VerticalScheme.ARAKAWA_SUAREZ` (C ABI V2 code `2`) provides an opt-in
+Exner-coordinate sigma discretization for comparisons to historical LBM
+configurations. It does not replace the Simmons–Burridge default or the
+v0.1 midpoint option. Use the recorded full and half sigma arrays and
+physical constants when reproducing an experiment.
+
+For the same canonical geometry, set
+
+$$
+a_k=\left(\frac{h_{k+1}}{s_k}\right)^\kappa-1,
+\qquad b_k=1-\left(\frac{h_k}{s_k}\right)^\kappa,
+\qquad \alpha_k=\frac{a_k}{\kappa},\quad \beta_k=\frac{b_k}{\kappa}.
+$$
+
+The hydrostatic matrix above is defined with the normalized full interval
+$\ell_k=\alpha_k+\beta_k$ rather than a logarithmic interval. At the top
+there is no hydrostatic row above the layer, and $h_0 b_0=0$. This makes
+storage of the top-layer $\beta_0$ unnecessary. The mass adjoint W remains
+valid. Define the pressure-gradient/adiabatic coefficient
+
+$$
+\widehat\kappa_k=\frac{h_{k+1}a_k+h_k b_k}{d_k},
+\qquad \lambda_k=\widehat\kappa_k/\kappa .
+$$
+
+The momentum pressure-gradient factor becomes $R_d\lambda_k T_k$ and
+compression in the thermodynamic equation becomes
+$\kappa T_k[\lambda_k A_k-(WM)_k]$. In particular, W must **not** be
+multiplied by another $\lambda_k$. On a grid whose full-level Exner values
+are the layer means of $\sigma^\kappa$, $\widehat\kappa_k=\kappa$; on an
+arbitrary valid grid it need not be equal.
+
+At an internal face $i$ between upper level $u=i-1$ and lower level $l=i$,
+let
+
+$$
+w_u=\frac{a_u}{1-(s_u/s_l)^\kappa},\qquad
+w_l=\frac{b_l}{(s_l/s_u)^\kappa-1},\qquad
+T_i^*=w_u T_u+w_l T_l .
+$$
+
+These are the AS temperature weights, **not** normalized averaging weights.
+The compatibility option uses $w_u=w_l=1/2$ at the top internal face
+($i=1$), a historical boundary convention. The temperature transport is
+
+$$
+\frac{\dot\sigma_{k+1}(T_{k+1}^*-T_k)
+ +\dot\sigma_k(T_k-T_k^*)}{d_k},
+$$
+
+omitting both closed-boundary terms. It enters the temperature tendency
+with a minus sign. Momentum uses the existing centered face transport.
+For a single layer there are no internal faces. The hydrostatic/adiabatic
+adjoint and all pressure and temperature coefficients are applied consistently
+in the resting and general physical operators and the gravity-wave split.
+This is a strictly **linear dry** model about the supplied base: a historical
+model may additionally use different time integration, vertical diffusion,
+humidity/virtual-temperature feedback, and finite-amplitude terms.
+Selecting AS alone does not assert equivalence to that model. See
+[Arakawa and Suarez (1983)](https://doi.org/10.1175/1520-0493%281983%29111%3C0034%3AVDOTPE%3E2.0.CO%3B2)
+and the [public DCPAM sigma-coordinate equations (3.57–3.77)](https://www.gfd-dennou.org/library/dcpam/dcpam5/dcpam5-20090405/doc/basic_equations/htm/node3.htm).
+
+### 2.5 Equivalent normalized scan and grid validity
 
 The production operator uses an algebraically equivalent O(K) vertical scan
 instead of applying a dense W at every grid point. Define \(a_k\), the
@@ -731,11 +795,17 @@ units before using the same Gaussian area weights. Do not interpolate
 unnecessarily, replace a basic state or use a different pressure
 diagnostic without reporting that difference.
 
-In the historical dry ln_solver2.2 cases currently proposed for
+In the historical heating-only ln_solver2.2 cases used for
 comparison (specific legacy metadata must be independently checked):
 
-- The old AS vertical discretization, a weak implicit vertical diffusion,
-  leapfrog/Asselin stepping and startup differ from modern SB/IMEX.
+- AS vertical physics is now available separately through the opt-in AS
+  scheme. Historical implicit vertical diffusion and two-level time-filtered
+  stepping/startup differ from modern SB/IMEX. A long diffusion coefficient
+  timescale need not imply a small discrete rate on thin sigma layers.
+- A heating-only classic run is not necessarily an exactly dry linear model:
+  humidity advection and virtual-temperature feedback or finite-amplitude
+  kinetic-energy terms may be active. Confirm the actual historical equations;
+  these are not introduced into the strict dry AS linear option.
 - Historical shifted momentum diffusion may use a different denominator
   normalization. With a common scalar e-folding, new shifted momentum
   diffusion removes the degree-one contribution and **renormalizes** to

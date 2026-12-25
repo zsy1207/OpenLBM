@@ -117,7 +117,7 @@ void add_hydrostatic_tile(const Grid& grid, int B, double scale, const double* O
         const std::size_t off = static_cast<std::size_t>(k) * B;
         const double diag = factor * grid.alpha_tb[p];
         const double full = factor * grid.full_log_interval(p);
-        const double c_pi = factor * T0[k];
+        const double c_pi = grid.uses_as() ? (scale * grid.pressure_r(k)) * T0[k] : factor * T0[k];
         for (int b = 0; b < B; ++b) {
             out[off + b] += c_pi * pi[b] + below[b] + diag * temperature[off + b];
             below[b] += full * temperature[off + b];
@@ -727,6 +727,14 @@ void LinearOperator::build_gw_matrices() {
         const int k = grid_.top_to_bot[p];
         const double dT_down = (p + 1 < K) ? (bs_->T0[grid_.top_to_bot[p + 1]] - bs_->T0[k]) : 0.0;
         const double dT_up = (p > 0) ? (bs_->T0[k] - bs_->T0[grid_.top_to_bot[p - 1]]) : 0.0;
+        const double as_down = p + 1 < K && grid_.uses_as()
+                                   ? grid_.temperature_face(p + 1).upper_jump(
+                                         bs_->T0[k], bs_->T0[grid_.top_to_bot[p + 1]])
+                                   : 0.0;
+        const double as_up =
+            p > 0 && grid_.uses_as()
+                ? grid_.temperature_face(p).lower_jump(bs_->T0[grid_.top_to_bot[p - 1]], bs_->T0[k])
+                : 0.0;
 
         for (int q = 0; q < K; ++q) {
             const int l = grid_.top_to_bot[q];
@@ -738,7 +746,9 @@ void LinearOperator::build_gw_matrices() {
                 const double ds = grid_.dsigma_tb[p];
                 return q < i ? (dsq / ds) * (h - 1.0) : (h / ds) * dsq;
             };
-            const double contrib = 0.5 * (face(p + 1) * dT_down + face(p) * dT_up);
+            const double contrib = grid_.uses_as()
+                                       ? face(p + 1) * as_down + face(p) * as_up
+                                       : 0.5 * (face(p + 1) * dT_down + face(p) * dT_up);
             C_gw_[static_cast<std::size_t>(k) * K_sz + static_cast<std::size_t>(l)] -= contrib;
         }
     }
@@ -811,7 +821,7 @@ LinearOperator::ensure_imex_lu(double alpha) const {
                     const std::size_t lu = static_cast<std::size_t>(l);
                     d_row[K_sz + lu] = alpha_lam * G[ku * K_sz + lu];
                 }
-                d_row[2 * K_sz] = alpha_lam * grid_.r_gas * T0[k];
+                d_row[2 * K_sz] = alpha_lam * grid_.pressure_r(k) * T0[k];
 
                 double* t_row = LU + (K_sz + ku) * dim_sz;
                 for (int l = 0; l < K; ++l) {
@@ -839,7 +849,7 @@ LinearOperator::ensure_imex_lu(double alpha) const {
             const std::size_t ku = static_cast<std::size_t>(k);
             double* __restrict__ S_row = S + ku * K_sz;
             const double* __restrict__ G_row = G + ku * K_sz;
-            const double pi_coeff = grid_.r_gas * T0[k] * inv_a_pi;
+            const double pi_coeff = grid_.pressure_r(k) * T0[k] * inv_a_pi;
 
             for (int l = 0; l < K; ++l) {
                 S_row[l] = -pi_coeff * dsigma[l];
@@ -960,7 +970,7 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const std::size_t off = static_cast<std::size_t>(k) * nmodes + first;
                     const double diag = grid_.r_gas * grid_.alpha_tb[p];
                     const double full = grid_.r_gas * grid_.full_log_interval(p);
-                    const double rt = grid_.r_gas * bs_->T0[k];
+                    const double rt = grid_.pressure_r(k) * bs_->T0[k];
                     for (int b = 0; b < B; ++b) {
                         const std::size_t i = off + b;
                         const double vor = x_vor[i];
@@ -1002,15 +1012,37 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double dT =
                         p + 1 < K ? bs_->T0[grid_.top_to_bot[p + 1]] - bs_->T0[k] : 0.0;
                     const double kT = grid_.kappa * bs_->T0[k];
+                    const bool as = grid_.uses_as();
+                    const double as_down = as && p + 1 < K
+                                               ? grid_.temperature_face(p + 1).upper_jump(
+                                                     bs_->T0[k], bs_->T0[grid_.top_to_bot[p + 1]])
+                                               : 0.0;
+                    const double as_up = as && p > 0
+                                             ? grid_.temperature_face(p).lower_jump(
+                                                   bs_->T0[grid_.top_to_bot[p - 1]], bs_->T0[k])
+                                             : 0.0;
                     for (int b = 0; b < B; ++b) {
                         const double div = x_div[off + b];
                         const double wd = layer.omega_weight * above[b] + grid_.alpha_tb[p] * div;
                         above[b] = layer.advance(above[b], div);
-                        const double flux = dT * (column_div[b] - above[b]);
-                        y_T[off + b] =
-                            -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[off + b] - kT * wd -
-                            0.5 * (layer.lower_scale * flux + layer.upper_scale * previous_flux[b]);
-                        previous_flux[b] = flux;
+                        if (as) {
+                            // AS upper/lower jumps differ at a shared face;
+                            // retain its normalized velocity, not a T jump
+                            // that would silently impose a centered average.
+                            const double face_velocity = p + 1 < K ? column_div[b] - above[b] : 0.0;
+                            y_T[off + b] = -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[off + b] -
+                                           kT * wd -
+                                           (layer.lower_scale * face_velocity * as_down +
+                                            layer.upper_scale * previous_flux[b] * as_up);
+                            previous_flux[b] = face_velocity;
+                        } else {
+                            const double flux = dT * (column_div[b] - above[b]);
+                            y_T[off + b] = -(cfg_.newtonian_T[k] + hd_T[b]) * x_T[off + b] -
+                                           kT * wd -
+                                           0.5 * (layer.lower_scale * flux +
+                                                  layer.upper_scale * previous_flux[b]);
+                            previous_flux[b] = flux;
+                        }
                     }
                 }
             }
@@ -1146,8 +1178,11 @@ void LinearOperator::apply(const double* x, double* y) const {
                 double* OPENLBM_RESTRICT ok = omega_p_buf + off;
                 double* OPENLBM_RESTRICT sdn =
                     sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
+                const bool as = grid_.uses_as();
+                const double pressure_factor = grid_.pressure_factor(k);
                 for (int t = 0; t < len; ++t) {
-                    ok[t] = ak[t] - (layer.omega_weight * above[t] + grid_.alpha_tb[p] * dak[t]);
+                    const double a = as ? pressure_factor * ak[t] : ak[t];
+                    ok[t] = a - (layer.omega_weight * above[t] + grid_.alpha_tb[p] * dak[t]);
                     above[t] = layer.advance(above[t], dak[t]);
                     if (p + 1 < K) sdn[t] = S_p[t] - above[t];
                 }
@@ -1160,8 +1195,9 @@ void LinearOperator::apply(const double* x, double* y) const {
                 // Normalized interface velocities must be multiplied by
                 // h[i]/ds[p] for each face, never by h[i] in isolation.
                 const auto& layer = grid_.mass_flux_tb[p];
-                const double r_gas = grid_.r_gas;
+                const double r_gas = grid_.pressure_r(k);
                 const double kappa = grid_.kappa;
+                const bool as = grid_.uses_as();
                 const double T0_k = bs_->T0[k];
 
                 const double* OPENLBM_RESTRICT ub = bs_u + base;
@@ -1200,12 +1236,18 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double* OPENLBM_RESTRICT sdp =
                         sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
                     const double scale = layer.lower_scale;
+                    const auto temperature_face = grid_.temperature_face(p + 1);
                     for (int t = 0; t < len; ++t) {
                         const double dp = scale * sdp[t];
                         const double dbasic = scale * sdb[t];
                         vadv_u[t] += dp * (ubd[t] - ub[t]) + dbasic * (upd[t] - up[t]);
                         vadv_v[t] += dp * (vbd[t] - vb[t]) + dbasic * (vpd[t] - vp[t]);
-                        vadv_T[t] += dp * (Tbd[t] - Tb[t]) + dbasic * (Tpd[t] - Tp[t]);
+                        if (as) {
+                            vadv_T[t] += dp * temperature_face.upper_jump(Tb[t], Tbd[t]) +
+                                         dbasic * temperature_face.upper_jump(Tp[t], Tpd[t]);
+                        } else {
+                            vadv_T[t] += dp * (Tbd[t] - Tb[t]) + dbasic * (Tpd[t] - Tp[t]);
+                        }
                     }
                 }
                 if (p > 0) {
@@ -1222,12 +1264,18 @@ void LinearOperator::apply(const double* x, double* y) const {
                     const double* OPENLBM_RESTRICT sdp =
                         sigdot_p_tb_buf + static_cast<std::size_t>(p) * TILE;
                     const double scale = layer.upper_scale;
+                    const auto temperature_face = grid_.temperature_face(p);
                     for (int t = 0; t < len; ++t) {
                         const double dp = scale * sdp[t];
                         const double dbasic = scale * sdb[t];
                         vadv_u[t] += dp * (ub[t] - ubu[t]) + dbasic * (up[t] - upu[t]);
                         vadv_v[t] += dp * (vb[t] - vbu[t]) + dbasic * (vp[t] - vpu[t]);
-                        vadv_T[t] += dp * (Tb[t] - Tbu[t]) + dbasic * (Tp[t] - Tpu[t]);
+                        if (as) {
+                            vadv_T[t] += dp * temperature_face.lower_jump(Tbu[t], Tb[t]) +
+                                         dbasic * temperature_face.lower_jump(Tpu[t], Tp[t]);
+                        } else {
+                            vadv_T[t] += dp * (Tb[t] - Tbu[t]) + dbasic * (Tp[t] - Tpu[t]);
+                        }
                     }
                 }
 
@@ -1247,7 +1295,8 @@ void LinearOperator::apply(const double* x, double* y) const {
                     vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
                     Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
                     Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
-                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - 0.5 * vadv_T[t] +
+                    const double vertical_T = as ? vadv_T[t] : 0.5 * vadv_T[t];
+                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - vertical_T +
                                  kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
                 }
             }
@@ -1299,7 +1348,7 @@ void LinearOperator::apply(const double* x, double* y) const {
             for (int p = K - 1; p >= 0; --p) {
                 const int k = grid_.top_to_bot[p];
                 const std::size_t off = static_cast<std::size_t>(k) * nmodes_sz + i0;
-                const double rT0 = grid_.r_gas * bs_->T0[k];
+                const double rT0 = grid_.pressure_r(k) * bs_->T0[k];
                 const double diag = grid_.r_gas * grid_.alpha_tb[p];
                 const double full = grid_.r_gas * grid_.full_log_interval(p);
                 const double rv = cfg_.rayleigh_vor[k];
@@ -1597,7 +1646,7 @@ void LinearOperator::build_coriolis_preconditioner() {
                         }
                         Bmat[k * B_sz + l] += lam * s;
                     }
-                    Bmat[k * B_sz + K] = cdouble(-lam * grid_.r_gas * bs_->T0[k], 0.0);
+                    Bmat[k * B_sz + K] = cdouble(-lam * grid_.pressure_r(k) * bs_->T0[k], 0.0);
                 }
 
                 // pi_n row

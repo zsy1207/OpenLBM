@@ -706,7 +706,11 @@ class DryLBM:
         to ``VerticalScheme.SIMMONS_BURRIDGE`` (Simmons & Burridge 1981 Eq. 3.11,
         with exact CCSR/NIES L20 interfaces when ``nlev == 20``); pass
         ``VerticalScheme.LEGACY_MIDPOINT`` to reproduce v0.1 arithmetic-midpoint
-        discretization.
+        discretization, or ``VerticalScheme.ARAKAWA_SUAREZ`` for Exner-coordinate
+        hydrostatic and thermodynamic differencing with the historical centered
+        top internal temperature face. Pass exact full and half sigma grids
+        for comparisons to historical models. This option changes the vertical
+        physical discretization, not the time integrator or other model physics.
     damping_preset : {"default", "experimental_weak_ft"}, default "default"
         Named linear damping and biharmonic diffusion preset. ``"default"``
         preserves OpenLBM's standard 20-day momentum / 15-day thermal / 24-hour
@@ -843,7 +847,7 @@ class DryLBM:
             if vscheme_enum != VerticalScheme.LEGACY_MIDPOINT:
                 raise RuntimeError(
                     "The loaded native OpenLBM library does not export openlbm_create_v2 "
-                    "(required for VerticalScheme.SIMMONS_BURRIDGE); rebuild or upgrade "
+                    f"(required for VerticalScheme.{vscheme_enum.name}); rebuild or upgrade "
                     "libopenlbm, or pass vertical_scheme=VerticalScheme.LEGACY_MIDPOINT."
                 )
             if hdiff_mom_enum != HdiffMomentumMode.LEGACY:

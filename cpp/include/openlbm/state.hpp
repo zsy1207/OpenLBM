@@ -156,11 +156,13 @@ struct BasicState {
     // Precomputed basic-state advective diagnostics:
     //   v_dot_grad_pi[k, j, i] = u_bar * dpi_dx + v_bar * dpi_dy
     //   sigdot_half_tb[(nlev+1), j, i]: basic-state vertical sigma velocity on canonical
-    //   half-levels omega_over_p[k, j, i]: basic-state (omega / p)_bar [s^-1] d_u_dsig, d_v_dsig,
-    //   d_T_dsig on canonical half-levels (jumps between adjacent levels)
+    //   half-levels (or normalized sigma velocity on the C API path).
+    //   omega_over_p[k, j, i]: discrete compression diagnostic [s^-1].
     std::vector<double> v_dot_grad_pi;  // [nlev * nlat * nlon]
     std::vector<double> sigdot_half_tb; // [(nlev + 1) * nlat * nlon]
-    std::vector<double> omega_over_p;   // [nlev * nlat * nlon]
+    // Discrete adiabatic compression divided by kappa*T. For AS the
+    // pressure-advection part uses kappa_hat/kappa (not a raw omega/p diagnostic).
+    std::vector<double> omega_over_p; // [nlev * nlat * nlon]
 
     // Internal C API states store sigdot/h at interior
     // interfaces. User-provided C++ states default to physical sigdot.
