@@ -367,12 +367,172 @@ void verify_m0_caller_fp_semantics_with_ftz_daz_workers() {
     CHECK(matched == kApplications);
 }
 
+void verify_checked_setter_commit_and_rollback_with_lazy_resting_btd() {
+    constexpr int T = 15;
+    constexpr int L = 5;
+
+    OpenLBMConfigV2 cfg_v2{};
+    CHECK(openlbm_default_config_v2(&cfg_v2, sizeof(cfg_v2), T, L) == 0);
+    cfg_v2.pi_damping = 1e-6;
+    cfg_v2.num_threads = 1;
+    OpenLBMHandle* h = openlbm_create_v2(&cfg_v2);
+    CHECK(h != nullptr);
+    if (!h) return;
+
+    const int nlat = openlbm_get_nlat(h);
+    const int nlon = openlbm_get_nlon(h);
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * static_cast<std::size_t>(nlon);
+    const std::size_t n3d = static_cast<std::size_t>(L) * n2d;
+    const std::size_t N = static_cast<std::size_t>(openlbm_get_state_size(h));
+
+    std::vector<double> lat_deg(static_cast<std::size_t>(nlat));
+    std::vector<double> lon_deg(static_cast<std::size_t>(nlon));
+    std::vector<double> weights(static_cast<std::size_t>(nlat));
+    std::vector<double> sigma(static_cast<std::size_t>(L));
+    CHECK(openlbm_get_grid(h, lat_deg.data(), lon_deg.data(), weights.data(), sigma.data()) == 0);
+
+    const std::size_t mem_rest_cold = openlbm_memory_bytes(h);
+    std::vector<double> probe(N, 0.0), y_rest(N, 0.0), y_cur(N, 0.0);
+    for (std::size_t i = 0; i < N; ++i) {
+        probe[i] = std::sin(0.029 * static_cast<double>(i + 1)) * 1e-6;
+    }
+    CHECK(openlbm_apply_operator(h, probe.data(), y_rest.data()) == 0);
+    CHECK(openlbm_memory_bytes(h) == mem_rest_cold);
+
+    // Prepare resolved (m = 0/2 <= T) and unresolved (m = 20 > T) basic-state fields.
+    std::vector<double> u_rest(n3d, 0.0), v_rest(n3d, 0.0), T_rest(n3d, 0.0), ps_rest(n2d, 0.0);
+    CHECK(openlbm_get_basic_state_grid(h, u_rest.data(), v_rest.data(), T_rest.data(),
+                                       ps_rest.data()) == 0);
+
+    constexpr double kDegToRad = 3.141592653589793 / 180.0;
+    std::vector<double> u_res(n3d, 0.0), T_res = T_rest, ps_res(n2d, 0.0);
+    std::vector<double> u_unres(n3d, 0.0);
+    for (int j = 0; j < nlat; ++j) {
+        const double lat = lat_deg[static_cast<std::size_t>(j)] * kDegToRad;
+        const double coslat = std::cos(lat);
+        const double env = coslat * coslat;
+        for (int i = 0; i < nlon; ++i) {
+            const double lon = lon_deg[static_cast<std::size_t>(i)] * kDegToRad;
+            const std::size_t ij = static_cast<std::size_t>(j) * static_cast<std::size_t>(nlon) +
+                                   static_cast<std::size_t>(i);
+            const double m2 = env * std::cos(2.0 * lon);
+            const double m20 = env * std::cos(20.0 * lon);
+            ps_res[ij] = 100000.0 * std::exp(0.005 * m2);
+            for (int k = 0; k < L; ++k) {
+                const std::size_t idx = static_cast<std::size_t>(k) * n2d + ij;
+                u_res[idx] = 10.0 * coslat;
+                T_res[idx] = T_rest[idx] + 3.0 * m2;
+                u_unres[idx] = 10.0 * m20;
+            }
+        }
+    }
+
+    // 1. Ordinary rejections on a cold resting handle must preserve lazy memory and state.
+    double residuals[4] = {};
+    int exceeded = 0;
+    CHECK(openlbm_set_basic_state_grid_checked(h, u_res.data(), nullptr, T_res.data(),
+                                               ps_res.data(), -1.0, 1, residuals, &exceeded) == -1);
+    CHECK(openlbm_memory_bytes(h) == mem_rest_cold);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_cur.data()) == 0);
+    CHECK(std::memcmp(y_cur.data(), y_rest.data(), N * sizeof(double)) == 0);
+
+    std::vector<double> T_nan = T_res;
+    T_nan[0] = std::nan("");
+    CHECK(openlbm_set_basic_state_grid_checked(h, u_res.data(), nullptr, T_nan.data(),
+                                               ps_res.data(), 1e-6, 1, residuals, &exceeded) == -1);
+    CHECK(openlbm_memory_bytes(h) == mem_rest_cold);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_cur.data()) == 0);
+    CHECK(std::memcmp(y_cur.data(), y_rest.data(), N * sizeof(double)) == 0);
+
+    std::vector<double> ps_bad = ps_res;
+    ps_bad[0] = -10.0;
+    CHECK(openlbm_set_basic_state_grid_checked(h, u_res.data(), nullptr, T_res.data(),
+                                               ps_bad.data(), 1e-6, 1, residuals, &exceeded) == -1);
+    CHECK(openlbm_memory_bytes(h) == mem_rest_cold);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_cur.data()) == 0);
+    CHECK(std::memcmp(y_cur.data(), y_rest.data(), N * sizeof(double)) == 0);
+
+    // Sub-truncation abort_on_exceed=1 must roll back without materializing resting BTD.
+    CHECK(openlbm_set_basic_state_grid_checked(h, u_unres.data(), nullptr, nullptr, nullptr, 1e-6,
+                                               1, residuals, &exceeded) == 0);
+    CHECK(exceeded == 1);
+    CHECK(residuals[0] > 1e-6);
+    CHECK(openlbm_memory_bytes(h) == mem_rest_cold);
+    std::vector<double> u_check(n3d, -1.0);
+    CHECK(openlbm_get_basic_state_grid(h, u_check.data(), nullptr, nullptr, nullptr) == 0);
+    CHECK(std::memcmp(u_check.data(), u_rest.data(), n3d * sizeof(double)) == 0);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_cur.data()) == 0);
+    CHECK(std::memcmp(y_cur.data(), y_rest.data(), N * sizeof(double)) == 0);
+
+    // 2. Normal successful checked-path commit through the shared commit path.
+    CHECK(openlbm_set_basic_state_grid_checked(h, u_res.data(), nullptr, T_res.data(),
+                                               ps_res.data(), 1e-6, 1, residuals, &exceeded) == 0);
+    CHECK(exceeded == 0);
+    CHECK(residuals[0] <= 1e-6 && residuals[2] <= 1e-6 && residuals[3] <= 1e-6);
+    const std::size_t mem_3d = openlbm_memory_bytes(h);
+    CHECK(mem_3d > mem_rest_cold);
+
+    std::vector<double> y_3d(N, 0.0), x_sol(N, 0.0);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_3d.data()) == 0);
+    CHECK(std::memcmp(y_3d.data(), y_rest.data(), N * sizeof(double)) != 0);
+    OpenLBMSolveInfoEx info{};
+    info.struct_size = sizeof(OpenLBMSolveInfoEx);
+    CHECK(openlbm_solve_steady_spec_with_norm(h, probe.data(), x_sol.data(), 1e-12, 50, 20,
+                                              OPENLBM_SOLVER_GMRES, OPENLBM_NORM_ENERGY_SCALED,
+                                              &info) == 0);
+    CHECK(info.converged == 1);
+    CHECK(info.rel_residual < 1e-12);
+    const std::size_t mem_3d_after_solve = openlbm_memory_bytes(h);
+
+    // 3. Ordinary rejection on the committed 3D handle preserves state, operator, and memory.
+    CHECK(openlbm_set_basic_state_grid_checked(h, u_unres.data(), nullptr, nullptr, nullptr, 1e-6,
+                                               1, residuals, &exceeded) == 0);
+    CHECK(exceeded == 1);
+    CHECK(openlbm_memory_bytes(h) == mem_3d_after_solve);
+    CHECK(openlbm_get_basic_state_grid(h, u_check.data(), nullptr, nullptr, nullptr) == 0);
+    CHECK(std::memcmp(u_check.data(), u_res.data(), n3d * sizeof(double)) == 0);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_cur.data()) == 0);
+    CHECK(std::memcmp(y_cur.data(), y_3d.data(), N * sizeof(double)) == 0);
+
+    CHECK(openlbm_set_basic_state_grid_checked(h, u_res.data(), nullptr, T_res.data(),
+                                               ps_bad.data(), 1e-6, 1, residuals, &exceeded) == -1);
+    CHECK(openlbm_memory_bytes(h) == mem_3d_after_solve);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_cur.data()) == 0);
+    CHECK(std::memcmp(y_cur.data(), y_3d.data(), N * sizeof(double)) == 0);
+
+    // 4. Resetting to resting state restores exact cold lazy footprint and defers BTD until solve.
+    CHECK(openlbm_set_basic_state_rest(h, nullptr, 0.0) == 0);
+    CHECK(openlbm_memory_bytes(h) == mem_rest_cold);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_cur.data()) == 0);
+    CHECK(std::memcmp(y_cur.data(), y_rest.data(), N * sizeof(double)) == 0);
+    CHECK(openlbm_memory_bytes(h) == mem_rest_cold);
+
+    // First resting solve lazily materializes BTD; subsequent checked rejection preserves it.
+    CHECK(openlbm_solve_steady_spec_with_norm(h, probe.data(), x_sol.data(), 1e-12, 50, 20,
+                                              OPENLBM_SOLVER_GMRES, OPENLBM_NORM_ENERGY_SCALED,
+                                              &info) == 0);
+    CHECK(info.converged == 1);
+    CHECK(info.rel_residual < 1e-12);
+    const std::size_t mem_rest_warm = openlbm_memory_bytes(h);
+    CHECK(mem_rest_warm > mem_rest_cold);
+
+    CHECK(openlbm_set_basic_state_grid_checked(h, u_unres.data(), nullptr, nullptr, nullptr, 1e-6,
+                                               1, residuals, &exceeded) == 0);
+    CHECK(exceeded == 1);
+    CHECK(openlbm_memory_bytes(h) == mem_rest_warm);
+    CHECK(openlbm_apply_operator(h, probe.data(), y_cur.data()) == 0);
+    CHECK(std::memcmp(y_cur.data(), y_rest.data(), N * sizeof(double)) == 0);
+
+    openlbm_destroy(h);
+}
+
 } // namespace
 
 int main() {
     verify_lazy_resting_c_api_lifecycle_and_concurrency();
     verify_lazy_resting_cpp_concurrent_preconditioner();
     verify_m0_caller_fp_semantics_with_ftz_daz_workers();
+    verify_checked_setter_commit_and_rollback_with_lazy_resting_btd();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
