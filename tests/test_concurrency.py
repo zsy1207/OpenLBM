@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -1893,6 +1894,89 @@ def test_openmp_thread_count_scoped_per_handle_and_reported_accurately() -> None
 
     # NULL handle returns 0
     assert int(m_default._lib.openlbm_get_num_threads(None)) == 0
+    # Accessing num_threads after close raises RuntimeError (matching memory_bytes)
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = m_default.num_threads
+
+
+def _load_omp_runtime() -> tuple[Callable[[], int], Callable[[int], None]] | None:
+    """Return (omp_get_max_threads, omp_set_num_threads) from the active OpenMP runtime, if any."""
+    candidates: list[str] = [str(get_lib().path)]
+    if sys.platform == "win32":
+        candidates.extend(["vcomp140.dll", "vcomp140d.dll"])
+    elif sys.platform == "darwin":
+        candidates.extend(["libomp.dylib", "libgomp.1.dylib"])
+    else:
+        candidates.extend(["libgomp.so.1", "libomp.so", "libomp.so.5"])
+
+    for candidate in candidates:
+        try:
+            rt = ctypes.CDLL(candidate)
+            get_max = rt.omp_get_max_threads
+            set_num = rt.omp_set_num_threads
+        except (OSError, AttributeError):
+            continue
+        get_max.argtypes = []
+        get_max.restype = ctypes.c_int
+        set_num.argtypes = [ctypes.c_int]
+        set_num.restype = None
+        return get_max, set_num
+    return None
+
+
+def test_openmp_auto_budget_num_threads_reflects_calling_thread_dynamically() -> None:
+    """DryLBM(num_threads=0).num_threads dynamically tracks each calling thread's OpenMP limit."""
+    omp = _load_omp_runtime()
+    if omp is None:
+        pytest.skip("OpenMP runtime symbols not available via ctypes")
+    omp_get_max_threads, omp_set_num_threads = omp
+
+    with DryLBM(truncation=7, nlev=4, num_threads=999999) as m_cap:
+        cap = m_cap.num_threads
+    if cap < 2:
+        pytest.skip(f"OpenMP thread cap ({cap}) < 2; cannot distinguish per-thread limits")
+
+    limit_main = min(2, cap)
+    limit_w1 = 1
+    limit_w2 = min(3, cap)
+
+    orig_max = int(omp_get_max_threads())
+    try:
+        omp_set_num_threads(limit_main)
+        with (
+            DryLBM(truncation=7, nlev=4, num_threads=0) as model_auto,
+            DryLBM(truncation=7, nlev=4, num_threads=limit_main) as model_explicit,
+        ):
+            assert model_auto.num_threads == limit_main
+            assert model_explicit.num_threads == limit_main
+
+            barrier = threading.Barrier(2, timeout=5.0)
+
+            def worker(thread_limit: int) -> tuple[int, int, int]:
+                omp_set_num_threads(thread_limit)
+                barrier.wait()
+                py_auto = model_auto.num_threads
+                c_auto = int(model_auto._lib.openlbm_get_num_threads(model_auto._handle))
+                py_explicit = model_explicit.num_threads
+                return (py_auto, c_auto, py_explicit)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(worker, limit_w1)
+                f2 = pool.submit(worker, limit_w2)
+                res_w1 = f1.result(timeout=10.0)
+                res_w2 = f2.result(timeout=10.0)
+
+            assert res_w1 == (limit_w1, limit_w1, limit_main)
+            assert res_w2 == (limit_w2, limit_w2, limit_main)
+            assert model_auto.num_threads == limit_main
+            assert model_explicit.num_threads == limit_main
+
+            # Changing the calling thread's OpenMP limit also updates model_auto.num_threads
+            omp_set_num_threads(limit_w1)
+            assert model_auto.num_threads == limit_w1
+            assert model_explicit.num_threads == limit_main
+    finally:
+        omp_set_num_threads(orig_max)
 
 
 def test_openmp_create_does_not_mutate_global_omp_max_threads(tmp_path: pathlib.Path) -> None:

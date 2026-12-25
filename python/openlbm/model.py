@@ -767,7 +767,8 @@ class DryLBM:
     pi_damping : float, optional
         Extra ``ln(ps)`` damping [s^-1] for all ``n >= 0``.
     num_threads : int, default 0
-        OpenMP thread count (0 = all available cores).
+        OpenMP thread count scoped to this handle (0 = use the calling thread's
+        current OpenMP limit, clamped to ``[1, omp_thread_cap()]``).
     precond_max_bytes : int, optional
         Memory budget in bytes (integer in ``[1, SIZE_MAX]``; ``None`` uses
         the native 1 GiB default) for the persistent single-precision tables
@@ -1026,10 +1027,7 @@ class DryLBM:
             self.is_quadratic_grid = bool(self._lib.openlbm_is_grid_quadratic(self._handle))
         else:
             self.is_quadratic_grid = _is_quadratic_grid(self.truncation, self.nlat, self.nlon)
-        if self._core.has_get_num_threads:
-            self.num_threads = int(self._lib.openlbm_get_num_threads(self._handle))
-        else:
-            self.num_threads = int(num_threads)
+        self._requested_num_threads: int = int(num_threads)
         self.spectral_truncate: bool = False
         if self._core.has_hdiff_momentum_mode:
             native_mode = int(self._lib.openlbm_get_hdiff_momentum_mode(self._handle))
@@ -1123,6 +1121,22 @@ class DryLBM:
     @property
     def memory_bytes(self) -> int:
         return int(self._lib.openlbm_memory_bytes(self._require_handle()))
+
+    @property
+    def num_threads(self) -> int:
+        """Effective clamped OpenMP thread count for the current calling thread.
+
+        When the native library exports ``openlbm_get_num_threads``, queries the
+        handle dynamically so handles created with ``num_threads=0`` (automatic
+        OpenMP budget) reflect the calling thread's current OpenMP thread limit
+        (clamped to ``[1, omp_thread_cap()]``). On older native libraries lacking
+        ``openlbm_get_num_threads``, falls back to the requested ``num_threads``
+        value passed to ``DryLBM(...)``.
+        """
+        h = self._require_handle()
+        if self._core.has_get_num_threads:
+            return int(self._lib.openlbm_get_num_threads(h))
+        return self._requested_num_threads
 
     @property
     def version(self) -> str:
