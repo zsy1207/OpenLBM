@@ -450,9 +450,12 @@ int main() {
     State z(grid);
     LinearOperator op(grid, spec, cfg);
 
-    // 1. Resting basic state: zero heap allocations across repeated apply_preconditioner calls
+    // 1. Resting basic state: first apply_preconditioner lazily builds the BTD table and
+    //    warms the workspace; subsequent repeated calls must perform zero heap allocations.
     op.set_basic_state(bs_rest);
     const std::size_t rest_bytes = op.memory_bytes();
+    op.apply_preconditioner(f, z);
+    CHECK(op.memory_bytes() > rest_bytes);
     g_alloc_count.store(0, std::memory_order_relaxed);
     g_track_allocs.store(true, std::memory_order_relaxed);
     for (int iter = 0; iter < 5; ++iter) {

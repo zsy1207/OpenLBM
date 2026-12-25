@@ -298,6 +298,7 @@ openlbm_spec_to_grid_2d
 openlbm_spec_to_grid_3d
 openlbm_state_grid_to_spec
 openlbm_state_spec_to_grid
+openlbm_supports_solver_type
 openlbm_truncate_basic_state
 openlbm_uv_to_vordiv
 openlbm_version
@@ -306,7 +307,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 49
+    assert len(EXPECTED_C_EXPORTS) == 50
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
@@ -378,7 +379,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     return image
 
 
-def test_actual_export_table_requires_all_49_and_exact_omp(monkeypatch):
+def test_actual_export_table_requires_all_50_and_exact_omp(monkeypatch):
     module = _load()
     _mock_pe(monkeypatch, direct=("KERNEL32.dll", "vcomp140.dll"))
     assert set(module.actual_c_exports(b"synthetic")) == EXPECTED_C_EXPORTS
