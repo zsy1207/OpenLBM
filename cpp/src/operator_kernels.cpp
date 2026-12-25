@@ -271,11 +271,11 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
         const double* OPENLBM_RESTRICT Tb = ctx.bs_T + base;
         const double* OPENLBM_RESTRICT opb = ctx.bs_op + base;
 
-        const double* OPENLBM_RESTRICT up = ctx.u_p + base;
-        const double* OPENLBM_RESTRICT vp = ctx.v_p + base;
+        double* OPENLBM_RESTRICT u_fu = ctx.u_p + base;
+        double* OPENLBM_RESTRICT v_fv = ctx.v_p + base;
         double* OPENLBM_RESTRICT vor_ke = ctx.vor_p + base;
         double* OPENLBM_RESTRICT div_tsr = ctx.div_p + base;
-        const double* OPENLBM_RESTRICT Tp = ctx.T_p + base;
+        double* OPENLBM_RESTRICT T_fx = ctx.T_p + base;
         const double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
         double vadv_u_buf[TILE], vadv_v_buf[TILE], vadv_T_buf[TILE];
@@ -309,20 +309,20 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
                     const double db_up = next_upper_scale * sdb_t;
 
                     const double du_b = ubd[t] - ub[t];
-                    const double du_p = upd[t] - up[t];
+                    const double du_p = upd[t] - u_fu[t];
                     vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
                     upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
 
                     const double dv_b = vbd[t] - vb[t];
-                    const double dv_p = vpd[t] - vp[t];
+                    const double dv_p = vpd[t] - v_fv[t];
                     vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
                     upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
 
                     const double lo_T = dp_dn * temperature_face.upper_jump(Tb[t], Tbd[t]) +
-                                        db_dn * temperature_face.upper_jump(Tp[t], Tpd[t]);
+                                        db_dn * temperature_face.upper_jump(T_fx[t], Tpd[t]);
                     vadv_T_buf[t] = lo_T + upper_vadv_T[t];
                     upper_vadv_T[t] = dp_up * temperature_face.lower_jump(Tb[t], Tbd[t]) +
-                                      db_up * temperature_face.lower_jump(Tp[t], Tpd[t]);
+                                      db_up * temperature_face.lower_jump(T_fx[t], Tpd[t]);
                 }
             } else {
                 for (int t = 0; t < len; ++t) {
@@ -334,17 +334,17 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
                     const double db_up = next_upper_scale * sdb_t;
 
                     const double du_b = ubd[t] - ub[t];
-                    const double du_p = upd[t] - up[t];
+                    const double du_p = upd[t] - u_fu[t];
                     vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
                     upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
 
                     const double dv_b = vbd[t] - vb[t];
-                    const double dv_p = vpd[t] - vp[t];
+                    const double dv_p = vpd[t] - v_fv[t];
                     vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
                     upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
 
                     const double dT_b = Tbd[t] - Tb[t];
-                    const double dT_p = Tpd[t] - Tp[t];
+                    const double dT_p = Tpd[t] - T_fx[t];
                     vadv_T_buf[t] = (dp_dn * dT_b + db_dn * dT_p) + upper_vadv_T[t];
                     upper_vadv_T[t] = dp_up * dT_b + db_up * dT_p;
                 }
@@ -354,25 +354,25 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
             vadv_T = vadv_T_buf;
         }
 
-        double* OPENLBM_RESTRICT Fu_k = ctx.Fu + base;
-        double* OPENLBM_RESTRICT Fv_k = ctx.Fv + base;
-        double* OPENLBM_RESTRICT Tfx_k = ctx.T_flux_x + base;
         double* OPENLBM_RESTRICT Tfy_k = ctx.T_flux_y + base;
 
         for (int t = 0; t < len; ++t) {
+            const double up_t = u_fu[t];
+            const double vp_t = v_fv[t];
             const double zp_t = vor_ke[t];
             const double dp_t = div_tsr[t];
+            const double Tp_t = T_fx[t];
             const double tab = Tb[t] - T0_k;
-            Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - 0.5 * vadv_u[t] -
-                      r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
-            Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - 0.5 * vadv_v[t] -
-                      r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
-            vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
-            Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
-            Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
+            u_fu[t] = etab[t] * vp_t + zp_t * vb[t] - 0.5 * vadv_u[t] -
+                      r_gas * (Tp_t * dpx_b[t] + tab * dpx_p[t]);
+            v_fv[t] = -etab[t] * up_t - zp_t * ub[t] - 0.5 * vadv_v[t] -
+                      r_gas * (Tp_t * dpy_b[t] + tab * dpy_p[t]);
+            vor_ke[t] = ub[t] * up_t + vb[t] * vp_t;
+            T_fx[t] = ub[t] * Tp_t + up_t * tab;
+            Tfy_k[t] = vb[t] * Tp_t + vp_t * tab;
             const double vertical_T = as ? vadv_T[t] : 0.5 * vadv_T[t];
             div_tsr[t] =
-                Tp[t] * db[t] + tab * dp_t - vertical_T + kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
+                Tp_t * db[t] + tab * dp_t - vertical_T + kappa * (Tb[t] * ok[t] + Tp_t * opb[t]);
         }
     }
 }

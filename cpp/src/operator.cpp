@@ -439,10 +439,7 @@ void LinearOperator::ApplyScratch::allocate(std::size_t n2d, std::size_t K, std:
     T_p.allocate(n3d, buffer_stagger_doubles(4));
     dpi_p_dx.assign(n2d, 0.0);
     dpi_p_dy.assign(n2d, 0.0);
-    Fu.allocate(n3d, buffer_stagger_doubles(5));
-    Fv.allocate(n3d, buffer_stagger_doubles(6));
-    T_flux_x.allocate(n3d, buffer_stagger_doubles(7));
-    T_flux_y.allocate(n3d, buffer_stagger_doubles(8));
+    T_flux_y.allocate(n3d, buffer_stagger_doubles(5));
     dpi_dt_grid.assign(n2d, 0.0);
     ke_spec.assign(k_nm, 0.0);
     t_div_spec.assign(k_nm, 0.0);
@@ -472,7 +469,6 @@ std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
     };
     return sizeof(*this) + u_p.capacity_bytes() + v_p.capacity_bytes() + vor_p.capacity_bytes() +
            div_p.capacity_bytes() + T_p.capacity_bytes() + vbytes(dpi_p_dx) + vbytes(dpi_p_dy) +
-           Fu.capacity_bytes() + Fv.capacity_bytes() + T_flux_x.capacity_bytes() +
            T_flux_y.capacity_bytes() + vbytes(dpi_dt_grid) + vbytes(ke_spec) + vbytes(t_div_spec) +
            vbytes(tile_A_p) + vbytes(tile_DA_p) + vbytes(tile_sigdot_p_tb) + vbytes(tile_omega_p);
 }
@@ -1065,9 +1061,6 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* OPENLBM_RESTRICT T_p = ws.T_p.data();
     double* OPENLBM_RESTRICT dpi_p_dx = ws.dpi_p_dx.data();
     double* OPENLBM_RESTRICT dpi_p_dy = ws.dpi_p_dy.data();
-    double* OPENLBM_RESTRICT Fu = ws.Fu.data();
-    double* OPENLBM_RESTRICT Fv = ws.Fv.data();
-    double* OPENLBM_RESTRICT T_flux_x = ws.T_flux_x.data();
     double* OPENLBM_RESTRICT T_flux_y = ws.T_flux_y.data();
     double* OPENLBM_RESTRICT dpi_dt_grid = ws.dpi_dt_grid.data();
     double* OPENLBM_RESTRICT ke_spec = ws.ke_spec.data();
@@ -1120,10 +1113,9 @@ void LinearOperator::apply(const double* x, double* y) const {
         double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws.tile_sigdot_p_tb.data() + tid * tile_kp1;
         double* OPENLBM_RESTRICT omega_p_buf = ws.tile_omega_p.data() + tid * tile_k;
         const detail::ApplyPhase2TileContext p2_ctx{
-            grid_,       level_stride, TILE,     bs_->T0.data(), bs_u,  bs_v, bs_abs_vor, bs_div,
-            bs_T,        bs_dpx,       bs_dpy,   bs_sd,          bs_op, u_p,  v_p,        vor_p,
-            div_p,       T_p,          dpi_p_dx, dpi_p_dy,       Fu,    Fv,   T_flux_x,   T_flux_y,
-            dpi_dt_grid,
+            grid_,    level_stride, TILE,     bs_->T0.data(), bs_u, bs_v, bs_abs_vor, bs_div, bs_T,
+            bs_dpx,   bs_dpy,       bs_sd,    bs_op,          u_p,  v_p,  vor_p,      div_p,  T_p,
+            dpi_p_dx, dpi_p_dy,     T_flux_y, dpi_dt_grid,
         };
 
         const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);
@@ -1139,10 +1131,10 @@ void LinearOperator::apply(const double* x, double* y) const {
         if (k_count > 0) {
             const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
             const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
-            spec_.curl_div_batch(Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count,
+            spec_.curl_div_batch(u_p + goff, v_p + goff, y_vor + soff, y_div + soff, k_count,
                                  level_stride);
-            spec_.curl_div_batch(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff,
-                                 k_count, level_stride);
+            spec_.curl_div_batch(T_p + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count,
+                                 level_stride);
             const double* const g2s_grid[2] = {vor_p + goff, div_p + goff};
             double* const g2s_spec[2] = {ke_spec + soff, y_T + soff};
             spec_.g2s_batch_multi(g2s_grid, g2s_spec, 2, k_count, level_stride);

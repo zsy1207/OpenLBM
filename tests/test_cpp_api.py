@@ -486,6 +486,10 @@ int main() {
         bs_mem_rest.ps0 = grid_mem.p_ref;
         LinearOperator op_mem_rest(grid_mem, spec_mem, cfg_mem);
         op_mem_rest.set_basic_state(bs_mem_rest);
+        // Resting BTD tables and precond workspace are built lazily on first apply_preconditioner;
+        // warm them so op_mem_zonal - op_mem_rest isolates zonal tables + 3D cache/scratch.
+        State f_mem(grid_mem), z_mem(grid_mem);
+        op_mem_rest.apply_preconditioner(f_mem, z_mem);
 
         BasicState bs_mem_zonal = make_basic_state(grid_mem, spec_mem, false);
         LinearOperator op_mem_zonal(grid_mem, spec_mem, cfg_mem);
@@ -514,11 +518,11 @@ int main() {
         const std::size_t stride_m =
             ((n2d_m * sizeof(double)) % 4096 == 0) ? (n2d_m + 8) : n2d_m;
         std::size_t stagger_doubles = 0;
-        for (std::size_t idx = 0; idx < 19; ++idx) {
+        for (std::size_t idx : {0u, 1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 13u, 14u, 15u}) {
             stagger_doubles += ((idx * 3u) % 64u) * 8u;
         }
         const std::size_t apply_ws_base =
-            ((19 * Km + 1) * stride_m + stagger_doubles + 3 * n2d_m
+            ((13 * Km + 1) * stride_m + stagger_doubles + 3 * n2d_m
              + 2 * Km * static_cast<std::size_t>(grid_mem.nmodes)) * sizeof(double);
         const std::size_t per_thread_extra =
             (3 * Km * 64 + (Km + 1) * 64) * sizeof(double)
@@ -2454,3 +2458,275 @@ def test_linux_shared_library_symbol_visibility() -> None:
         if not any(substr in sym for sym in exported_symbols)
     ]
     assert not missing_cpp, f"Missing expected public C++ API symbols in {lib_path}: {missing_cpp}"
+
+
+def test_cpp_apply_scratch_in_place_aliasing_and_zero_alloc(tmp_path: Path) -> None:
+    """Verify 6-buffer ApplyScratch memory bounds, bit-exact repeatability, and zero steady-state
+    heap allocations in LinearOperator::apply() across both vertical schemes and sigma orderings.
+    """
+    if sys.platform == "win32":
+        pytest.skip("ELF global operator new interposition test runs on POSIX targets")
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    cpp_code = r"""
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <vector>
+
+#include "openlbm/operator.hpp"
+
+namespace {
+
+std::atomic<bool> g_track_allocs{false};
+std::atomic<std::size_t> g_alloc_count{0};
+
+void* tracked_alloc(std::size_t sz) {
+    if (g_track_allocs.load(std::memory_order_relaxed)) {
+        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (sz == 0) sz = 1;
+    void* p = std::malloc(sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "FAIL at line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+openlbm::BasicState make_3d_basic_state(
+    const openlbm::Grid& grid,
+    const openlbm::SpectralTransform& spec
+) {
+    openlbm::BasicState bs;
+    bs.allocate(grid);
+    bs.is_rest = false;
+    bs.T0 = openlbm::default_temperature_profile(grid.sigma);
+    bs.ps0 = grid.p_ref;
+
+    const int K = grid.nlev;
+    const int nlat = grid.nlat;
+    const int nlon = grid.nlon;
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * static_cast<std::size_t>(nlon);
+    std::vector<double> spec_vor(static_cast<std::size_t>(grid.nmodes), 0.0);
+    std::vector<double> spec_div(static_cast<std::size_t>(grid.nmodes), 0.0);
+
+    for (int k = 0; k < K; ++k) {
+        const double sig = grid.sigma[static_cast<std::size_t>(k)];
+        const double jet_amp = 20.0 * std::sin(3.14159265358979323846 * sig);
+        double* uk = bs.u.data() + static_cast<std::size_t>(k) * n2d;
+        double* vk = bs.v.data() + static_cast<std::size_t>(k) * n2d;
+        double* Tk = bs.T.data() + static_cast<std::size_t>(k) * n2d;
+        double* Tanomk = bs.T_anom.data() + static_cast<std::size_t>(k) * n2d;
+        double* vork = bs.vor.data() + static_cast<std::size_t>(k) * n2d;
+        double* divk = bs.div.data() + static_cast<std::size_t>(k) * n2d;
+        double* absv = bs.abs_vor.data() + static_cast<std::size_t>(k) * n2d;
+
+        for (int j = 0; j < nlat; ++j) {
+            const double lat = grid.lat_rad[static_cast<std::size_t>(j)];
+            const double c = grid.coslat[static_cast<std::size_t>(j)];
+            const double s = std::sin(lat);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                const double lon = grid.lon_rad[static_cast<std::size_t>(i)];
+                uk[idx] = jet_amp * c * c + 3.0 * std::cos(2.0 * lon) * c;
+                vk[idx] = 2.0 * std::sin(2.0 * 3.14159265358979323846 * sig) * s * std::sin(2.0 * lon);
+                Tk[idx] = bs.T0[static_cast<std::size_t>(k)] + 5.0 * c * std::cos(lon);
+                Tanomk[idx] = Tk[idx] - bs.T0[static_cast<std::size_t>(k)];
+            }
+        }
+        spec.uv_to_vordiv_2d(uk, vk, spec_vor.data(), spec_div.data());
+        spec.s2g_2d(spec_vor.data(), vork);
+        spec.s2g_2d(spec_div.data(), divk);
+        for (int j = 0; j < nlat; ++j) {
+            const double fcor = 2.0 * grid.omega * std::sin(grid.lat_rad[static_cast<std::size_t>(j)]);
+            for (int i = 0; i < nlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+                absv[idx] = vork[idx] + fcor;
+            }
+        }
+    }
+
+    for (int j = 0; j < nlat; ++j) {
+        const double c = grid.coslat[static_cast<std::size_t>(j)];
+        for (int i = 0; i < nlon; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(j) * nlon + i;
+            const double lon = grid.lon_rad[static_cast<std::size_t>(i)];
+            const double pi_val = 0.01 * c * c * std::cos(lon);
+            bs.pi[idx] = pi_val;
+            bs.ps[idx] = bs.ps0 * std::exp(pi_val);
+        }
+    }
+    std::vector<double> pi_spec(static_cast<std::size_t>(grid.nmodes), 0.0);
+    spec.g2s_2d(bs.pi.data(), pi_spec.data());
+    spec.grad_2d(pi_spec.data(), bs.dpi_dx.data(), bs.dpi_dy.data());
+    for (int k = 0; k < K; ++k) {
+        const double* uk = bs.u.data() + static_cast<std::size_t>(k) * n2d;
+        const double* vk = bs.v.data() + static_cast<std::size_t>(k) * n2d;
+        double* vgp = bs.v_dot_grad_pi.data() + static_cast<std::size_t>(k) * n2d;
+        for (std::size_t idx = 0; idx < n2d; ++idx) {
+            vgp[idx] = uk[idx] * bs.dpi_dx[idx] + vk[idx] * bs.dpi_dy[idx];
+        }
+    }
+    return bs;
+}
+
+} // namespace
+
+void* operator new(std::size_t sz) { return tracked_alloc(sz); }
+void* operator new[](std::size_t sz) { return tracked_alloc(sz); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+int main() {
+    using namespace openlbm;
+
+    const VerticalScheme schemes[2] = {
+        VerticalScheme::SimmonsBurridge,
+        VerticalScheme::ArakawaSuarez,
+    };
+
+    for (VerticalScheme scheme : schemes) {
+        for (int reverse_sigma = 0; reverse_sigma < 2; ++reverse_sigma) {
+            Config cfg = Config::make_default(21, 10);
+            cfg.vertical_scheme = scheme;
+            // Disable zonal preconditioner so memory delta isolates PaddedBasicStateCache + ApplyScratch.
+            cfg.precond_max_bytes = 1;
+            if (reverse_sigma) {
+                std::reverse(cfg.sigma.begin(), cfg.sigma.end());
+            }
+
+            Grid grid = Grid::create(
+                cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev,
+                cfg.sigma.data(), cfg.radius, cfg.omega, cfg.gravity,
+                cfg.r_gas, cfg.cp, cfg.p_ref, nullptr, cfg.vertical_scheme
+            );
+            SpectralTransform spec(grid);
+
+            BasicState bs_rest;
+            bs_rest.allocate(grid);
+            bs_rest.is_rest = true;
+            bs_rest.T0 = default_temperature_profile(grid.sigma);
+            bs_rest.ps0 = grid.p_ref;
+
+            BasicState bs_3d = make_3d_basic_state(grid, spec);
+
+            LinearOperator op_rest(grid, spec, cfg);
+            op_rest.set_basic_state(bs_rest);
+            // Resting BTD tables and precond workspace are built lazily on first apply_preconditioner;
+            // warm them so op_3d - op_rest cancels the shared BTD preconditioner and isolates
+            // PaddedBasicStateCache + ApplyScratch.
+            State x0(grid), z0(grid);
+            op_rest.apply_preconditioner(x0, z0);
+            const std::size_t rest_bytes = op_rest.memory_bytes();
+
+            LinearOperator op_3d(grid, spec, cfg);
+            op_3d.set_basic_state(bs_3d);
+            const std::size_t nonrest_bytes = op_3d.memory_bytes();
+
+            const std::size_t K = static_cast<std::size_t>(grid.nlev);
+            const std::size_t n2d =
+                static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
+            const std::size_t stride = ((n2d * sizeof(double)) % 4096 == 0) ? (n2d + 8) : n2d;
+            const std::size_t delta = nonrest_bytes - rest_bytes;
+
+            const std::size_t tile_threads = static_cast<std::size_t>(
+                SpectralTransform::active_team_size(0, cfg.num_threads));
+            const std::size_t non_3d_scratch =
+                3 * n2d * sizeof(double) +
+                2 * K * static_cast<std::size_t>(grid.nmodes) * sizeof(double) +
+                tile_threads * (4 * K + 1) * 64 * sizeof(double);
+
+            // 7 PaddedBasicStateCache 3D buffers (6*K + (K+1)) + 6 ApplyScratch 3D buffers (6*K)
+            // = (13*K + 1) * stride * 8 plus non-3D scratch (2D, spectral, per-thread tile buffers),
+            // strictly below 14*K 3D buffers (would be >= 16*K with 9 scratch buffers).
+            const std::size_t min_expected =
+                (13 * K + 1) * stride * sizeof(double) + non_3d_scratch;
+            const std::size_t max_expected =
+                (14 * K + 1) * stride * sizeof(double) + non_3d_scratch + 64 * 1024;
+            CHECK(delta >= min_expected);
+            CHECK(delta < max_expected);
+
+            State x(grid), y_ref(grid), y_chk(grid);
+            for (std::size_t i = 0; i < x.data.size(); ++i) {
+                x.data[i] = 1e-5 * std::sin(0.13 * static_cast<double>(i + 1));
+            }
+
+            // Warm up SpectralTransform scratch before tracking steady-state allocations.
+            op_3d.apply(x, y_ref);
+            const std::size_t bytes_after_warmup = op_3d.memory_bytes();
+
+            g_alloc_count.store(0, std::memory_order_relaxed);
+            g_track_allocs.store(true, std::memory_order_relaxed);
+            for (int iter = 0; iter < 4; ++iter) {
+                op_3d.apply(x, y_chk);
+                CHECK(std::memcmp(y_ref.data.data(), y_chk.data.data(),
+                                  y_ref.data.size() * sizeof(double)) == 0);
+            }
+            g_track_allocs.store(false, std::memory_order_relaxed);
+            CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0);
+            CHECK(op_3d.memory_bytes() == bytes_after_warmup);
+        }
+    }
+
+    if (g_failures > 0) {
+        std::cerr << g_failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "ApplyScratch in-place aliasing and zero-alloc tests passed.\n";
+    return 0;
+}
+"""
+    cpp_src = tmp_path / "apply_scratch_aliasing_test.cpp"
+    cpp_src.write_text(cpp_code, encoding="utf-8")
+    exe_path = tmp_path / "apply_scratch_aliasing_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile ApplyScratch aliasing test:\n"
+        f"cmd: {' '.join(compile_cmd)}\n"
+        f"stderr:\n{comp.stderr}\n"
+        f"stdout:\n{comp.stdout}"
+    )
+
+    run = run_native_binary(exe_path)
+    assert run.returncode == 0, (
+        f"ApplyScratch aliasing test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+    )
+    assert "ApplyScratch in-place aliasing and zero-alloc tests passed." in run.stdout
