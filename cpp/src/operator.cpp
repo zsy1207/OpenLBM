@@ -240,8 +240,8 @@ inline double safe_imex_denom(double val) noexcept {
 // eliminated pivots are >= 1.0, so this threshold only triggers for negative alpha
 // near or at a damping pole, switching that wavenumber to pivoted (2K+1)x(2K+1) LU.
 constexpr double kImexSchurPivotTol = 0.1;
-inline int omp_num_slots() noexcept {
-    return detail::omp_capped_team_size();
+inline int omp_num_slots(int requested_threads = 0) noexcept {
+    return detail::omp_capped_team_size(requested_threads);
 }
 
 inline int omp_tid() noexcept {
@@ -721,7 +721,8 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
         build_gw_matrices();
         // Reserve the scratch slots that later transforms use, so that memory_bytes() stays
         // constant after set-up.
-        spec_.ensure_scratch_capacity(SpectralTransform::active_team_size(grid_.T + 1));
+        spec_.ensure_scratch_capacity(
+            SpectralTransform::active_team_size(grid_.T + 1, cfg_.num_threads));
         if (!bs_->is_rest) {
             pack_basic_state();
             const std::size_t K = static_cast<std::size_t>(grid_.nlev);
@@ -731,7 +732,7 @@ void LinearOperator::set_basic_state(const BasicState& bs) {
             auto initial_scratch = std::make_unique<ApplyScratch>();
             initial_scratch->allocate(
                 n2d, K, bs_cache_.level_stride, k_nm,
-                static_cast<std::size_t>(SpectralTransform::active_team_size(0)));
+                static_cast<std::size_t>(SpectralTransform::active_team_size(0, cfg_.num_threads)));
             std::lock_guard<std::mutex> lock(scratch_pool_mutex_);
             scratch_pool_.clear();
             scratch_pool_.reserve(kMaxPooledScratches);
@@ -1077,7 +1078,7 @@ void LinearOperator::apply(const double* x, double* y) const {
 
         // Each order m occupies a contiguous range of real coefficients.
         // Sweep adjacent coefficients together, excluding the mean mode.
-        [[maybe_unused]] const int nthreads = omp_num_slots();
+        [[maybe_unused]] const int nthreads = omp_num_slots(cfg_.num_threads);
 #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (nthreads > 1)
         for (int m = 0; m <= grid_.T; ++m) {
             const int first_n = std::max(m, 1);
@@ -1193,7 +1194,7 @@ void LinearOperator::apply(const double* x, double* y) const {
     // General 3D (or zonal-mean) basic state path (zero-alloc in steady state,
     // caller-exclusive leased padded scratch, immutable padded basic-state cache)
     // -------------------------------------------------------------------------
-    const int nthreads = SpectralTransform::active_team_size(0);
+    const int nthreads = SpectralTransform::active_team_size(0, cfg_.num_threads);
     ScratchLease lease = lease_apply_scratch(static_cast<std::size_t>(nthreads));
     SpectralTransform::TeamScratchLease scratch_lease(spec_, nthreads);
     ApplyScratch& ws = lease.get();
@@ -1571,7 +1572,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
         return;
     }
 
-    const int nthreads = omp_num_slots();
+    const int nthreads = omp_num_slots(cfg_.num_threads);
     ImexWorkspaceLease ws_lease(*this, nthreads);
     ImexWorkspace& imex_ws = ws_lease.ws;
 
@@ -1583,7 +1584,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
     const int* __restrict__ m_real_offset = grid_.m_real_offset.data();
     const double d_pi = -cfg_.pi_damping;
 
-#pragma omp parallel num_threads(nthreads)
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
         const std::size_t tid = static_cast<std::size_t>(omp_tid());
         double* __restrict__ D_buf = imex_ws.buf_d.data() + tid * k_tile;
@@ -1754,7 +1755,7 @@ std::shared_ptr<const LinearOperator::PrecondCache> LinearOperator::ensure_preco
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> Wmat;
     };
-    const int nthreads_build = SpectralTransform::active_team_size(m_btd_max + 1);
+    const int nthreads_build = SpectralTransform::active_team_size(m_btd_max + 1, cfg_.num_threads);
     std::vector<PrecondBuildScratch> build_scratch(static_cast<std::size_t>(nthreads_build));
     for (auto& sc : build_scratch) {
         sc.Bmat.resize(B_sz * B_sz);
@@ -2045,7 +2046,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
         PrecondWorkspaceLease& operator=(const PrecondWorkspaceLease&) = delete;
     };
 
-    const int team = omp_num_slots();
+    const int team = omp_num_slots(cfg_.num_threads);
     PrecondWorkspaceLease ws_lease(this, acquire_precond_workspace());
     prepare_precond_workspace(*ws_lease.ws, team, *precond);
     auto& active_threads = ws_lease.ws->threads;
@@ -2244,7 +2245,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
         return;
     }
 
-    const int nthreads = omp_num_slots();
+    const int nthreads = omp_num_slots(cfg_.num_threads);
     ImexWorkspaceLease ws_lease(*this, nthreads);
     ImexWorkspace& imex_ws = ws_lease.ws;
 
@@ -2260,7 +2261,7 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
     const std::size_t dim_sz = static_cast<std::size_t>(dim);
     const ImexLuCache& lu_data = *lu_cache;
 
-#pragma omp parallel num_threads(nthreads)
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
     {
         // Contiguous diagonal vorticity update by level k and zonal wavenumber m
         // (independent of div/T/pi, so nowait allows immediate transition to gravity-wave solve).
