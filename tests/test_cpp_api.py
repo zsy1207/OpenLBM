@@ -1451,7 +1451,7 @@ def test_installed_cmake_external_consumer(tmp_path: Path) -> None:
                 str(build_dir),
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_TESTING=OFF",
-                "-DOPENLBM_BUILD_STATIC=OFF",
+                "-DOPENLBM_BUILD_STATIC=ON",
             ],
             check=False,
             capture_output=True,
@@ -1685,6 +1685,70 @@ int main() {
         f"External consumer binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "External consumer portability test passed." in run.stdout
+
+    # Exercise the installed C ABI with a genuinely C-only downstream project.
+    # The same combined package must also link its static C++ target when built.
+    for language, target, suffix in (
+        ("C", "openlbm::openlbm", "c"),
+        ("CXX", "openlbm::openlbm_static", "cpp"),
+    ):
+        if language == "CXX" and not any(install_dir.rglob("*openlbm_static*")):
+            continue  # A pre-existing shared-only build legitimately has no static target.
+        src = tmp_path / f"consumer_{language}"
+        build = tmp_path / f"consumer_{language}_build"
+        src.mkdir()
+        (src / "CMakeLists.txt").write_text(
+            f"""cmake_minimum_required(VERSION 3.18)
+project(installed_abi_probe LANGUAGES {language})
+if(CMAKE_C_COMPILER_LOADED AND NOT CMAKE_CXX_COMPILER_LOADED)
+    set(CMAKE_DISABLE_FIND_PACKAGE_OpenMP TRUE)
+endif()
+find_package(openlbm CONFIG REQUIRED)
+add_executable(installed_abi_probe main.{suffix})
+target_link_libraries(installed_abi_probe PRIVATE {target})
+""",
+            encoding="utf-8",
+        )
+        (src / f"main.{suffix}").write_text(
+            """#include <openlbm/c_api.hpp>
+
+int main(void) {
+    OpenLBMConfigV2 cfg = {0};
+    if (openlbm_default_config_v2(&cfg, sizeof(cfg), 3, 2) != 0) return 1;
+    cfg.num_threads = 1;
+    OpenLBMHandle* model = openlbm_create_v2(&cfg);
+    if (!model) return 2;
+    int size = openlbm_get_state_size(model);
+    openlbm_destroy(model);
+    return size == 112 ? 0 : 3;
+}
+""",
+            encoding="utf-8",
+        )
+        for command in (
+            [
+                cmake,
+                "-S",
+                str(src),
+                "-B",
+                str(build),
+                "-DCMAKE_BUILD_TYPE=Release",
+                f"-DCMAKE_PREFIX_PATH={install_dir}",
+            ],
+            [cmake, "--build", str(build), "--config", "Release", "--parallel"],
+        ):
+            proc = subprocess.run(command, check=False, capture_output=True, text=True)
+            assert proc.returncode == 0, (
+                f"Installed {language} ABI consumer failed: {proc.stdout}\n{proc.stderr}"
+            )
+        exe = _find_ctest_binary("installed_abi_probe", build_dir=build)
+        assert exe is not None
+        proc = subprocess.run(
+            [str(exe)], check=False, env=env, capture_output=True, text=True, timeout=30
+        )
+        assert proc.returncode == 0, (
+            f"Installed {language} ABI consumer failed: {proc.stdout}\n{proc.stderr}"
+        )
 
 
 @pytest.mark.skipif(

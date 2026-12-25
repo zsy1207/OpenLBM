@@ -200,8 +200,18 @@ else()
     )
 
     set(_openlbm_config_cmake "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbmConfig.cmake")
-    set(_openlbm_config_content
-        "include(CMakeFindDependencyMacro)\nfind_dependency(OpenMP)\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/openlbmTargets.cmake\")\n"
+    # The shared library links OpenMP privately. The installed static target
+    # exports a CXX OpenMP dependency when CXX is enabled by the consumer.
+    # A C-only consumer of the shared C ABI must not require a C++ compiler.
+    # Static consumers should enable CXX in their downstream CMake project.
+    set(_openlbm_config_content "")
+    if(TARGET openlbm_static)
+        string(APPEND _openlbm_config_content
+            "if(CMAKE_CXX_COMPILER_LOADED)\n  include(CMakeFindDependencyMacro)\n  find_dependency(OpenMP COMPONENTS CXX)\nendif()\n"
+        )
+    endif()
+    string(APPEND _openlbm_config_content
+        "include(\"\${CMAKE_CURRENT_LIST_DIR}/openlbmTargets.cmake\")\n"
     )
     set(_openlbm_existing_config_content "")
     if(EXISTS "${_openlbm_config_cmake}")
@@ -212,10 +222,16 @@ else()
     endif()
 
     set(_openlbm_config_version_cmake "${CMAKE_CURRENT_BINARY_DIR}/generated/openlbmConfigVersion.cmake")
+    # Public C++ layouts can change across 0.x minor releases. Do not advertise
+    # cross-minor compatibility before the stable major-version contract starts.
+    set(_openlbm_version_compatibility SameMajorVersion)
+    if(PROJECT_VERSION_MAJOR EQUAL 0)
+        set(_openlbm_version_compatibility SameMinorVersion)
+    endif()
     write_basic_package_version_file(
         "${_openlbm_config_version_cmake}"
         VERSION "${_openlbm_cmake_version}"
-        COMPATIBILITY SameMajorVersion
+        COMPATIBILITY ${_openlbm_version_compatibility}
     )
 
     install(FILES

@@ -409,10 +409,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build wheels with cibuildwheel
+      - name: Build Linux wheels with cibuildwheel
+        if: runner.os == 'Linux'
         uses: pypa/cibuildwheel@faf86a6ed7efa889faf6996aa23820831055001a # v2.23.3
         with:
           output-dir: wheelhouse
+
+      - name: Build Windows wheel with stable MSVC 14.44 and exact-runtime repair
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: call .github\scripts\build_windows_wheel.cmd
+
+      - name: Install Windows PE proof validator
+        if: runner.os == 'Windows'
+        run: >-
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26
 
       - name: Smoke-test built wheel in clean virtual environment outside repository
         shell: bash
@@ -421,11 +432,15 @@ jobs:
           RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
         run: |
           test "${RELEASE_TAG}" = "v${VERSION}"
+          extra=()
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            extra+=(--windows-repair-proof windows-repair-proof.json)
+          fi
           python .github/scripts/smoke_test_wheel.py \
             --wheel-dir wheelhouse \
             --label "Release wheel" \
             --check-delvewheel \
-            --expected-version "${VERSION}"
+            --expected-version "${VERSION}" "${extra[@]}"
 
       - name: Upload built wheel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -435,14 +450,83 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload Windows repair proof for exact artifact verification
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-windows-repair-proof-${{ needs.verify-and-build.outputs.tag }}
+          path: windows-repair-proof.json
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-wheel-runtimes:
+    name: Verify exact ${{ matrix.os }} wheel runtime (Python ${{ matrix.python-version }})
+    needs: [verify-and-build, build-wheels]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: x64
+
+      - name: Download exact built wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-wheel-${{ matrix.os }}-${{ needs.verify-and-build.outputs.tag }}
+          path: wheelhouse
+
+      - name: Download matching Windows repair proof
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-windows-repair-proof-${{ needs.verify-and-build.outputs.tag }}
+          path: windows-proof
+
+      - name: Install Windows PE proof validator
+        if: runner.os == 'Windows'
+        run: >-
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26
+
+      - name: Verify exact wheel clean install, default I/O and loaded runtime
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+        run: |
+          extra=()
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            extra+=(--windows-repair-proof windows-proof/windows-repair-proof.json)
+          fi
+          python .github/scripts/smoke_test_wheel.py \
+            --wheel-dir wheelhouse \
+            --label "Release wheel runtime" \
+            --check-delvewheel \
+            --expected-version "${VERSION}" "${extra[@]}"
+
   stage-release:
     name: Stage release assets and generate SHA-256 checksums
     needs:
       - verify-and-build
       - verify-source-windows
       - build-wheels
+      - verify-wheel-runtimes
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout exact repository revision for proof verification
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
       - name: Download staged source archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -460,6 +544,37 @@ jobs:
         with:
           name: release-wheel-windows-latest-${{ needs.verify-and-build.outputs.tag }}
           path: release-assets
+
+      - name: Download matching Windows repair proof
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-windows-repair-proof-${{ needs.verify-and-build.outputs.tag }}
+          path: windows-proof
+
+      - name: Set up Python for staged proof validation
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Windows PE proof validator
+        run: >-
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26
+
+      - name: Verify exact Windows wheel archive and unmodified runtime proof
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+        run: |
+          python .github/scripts/verify_windows_wheel_runtime.py \
+            --wheel "release-assets/openlbm-${VERSION}-py3-none-win_amd64.whl" \
+            --proof windows-proof/windows-repair-proof.json --archive-only
+
+      - name: Verify exact Linux manylinux wheel ELF/source/license provenance
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+        run: |
+          python3 .github/scripts/repair_manylinux_wheel.py \
+            --wheel "release-assets/openlbm-${VERSION}-py3-none-manylinux_2_28_x86_64.whl" \
+            --verify-only
 
       - name: Verify release asset inventory and generate unified SHA256SUMS.txt
         env:
@@ -497,7 +612,6 @@ jobs:
 
           python3 - <<'PY'
           import os
-          import re
           import zipfile
           from pathlib import Path
 
@@ -513,19 +627,18 @@ jobs:
           assert "openlbm/openlbm.dll" in win_names, (
               f"Missing openlbm/openlbm.dll in staged {win_wheel}: {win_names}"
           )
-          bundled_vcomp = [
-              name
-              for name in win_names
-              if name.startswith("openlbm.libs/")
-              and re.fullmatch(r"vcomp140-[0-9a-f]+\.dll", Path(name).name.lower())
-          ]
-          assert bundled_vcomp, (
-              f"Missing bundled name-mangled vcomp140-*.dll in staged {win_wheel}: {win_names}"
+          expected_windows_dlls = {
+              "openlbm/openlbm.dll", "openlbm.libs/msvcp140.dll",
+              "openlbm.libs/vcruntime140.dll", "openlbm.libs/vcruntime140_1.dll",
+              "openlbm.libs/vcomp140.dll",
+          }
+          assert {n for n in win_names if n.lower().endswith(".dll")} == expected_windows_dlls, (
+              f"Unexpected exact unmodified runtime inventory in staged {win_wheel}: {win_names}"
           )
           assert "# start delvewheel patch" in win_init, (
               f"Missing delvewheel DLL loader patch in staged {win_wheel}"
           )
-          print(f"Verified staged Windows wheel {win_wheel} carries OpenMP runtime: {bundled_vcomp}")
+          print(f"Verified staged Windows wheel {win_wheel} carries exact unmodified runtime inventory: {expected_windows_dlls}")
 
           linux_wheels = sorted(Path(".").glob(f"openlbm-{version}-py3-none-manylinux_2_28_*.whl"))
           assert len(linux_wheels) == 1, f"Expected 1 staged Linux wheel, found {linux_wheels}"

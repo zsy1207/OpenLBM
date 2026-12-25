@@ -1,0 +1,119 @@
+"""Synthetic archive-provenance controls; actual repair runs on official image in CI."""
+
+from __future__ import annotations
+
+import base64
+import csv
+import hashlib
+import importlib.util
+import io
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / ".github/scripts/repair_manylinux_wheel.py"
+NATIVE = "openlbm/libopenlbm.so"
+RUNTIME = "openlbm.libs/libgomp-deadbeef.so.1.0.0"
+
+
+def _load(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    spec = importlib.util.spec_from_file_location("repair_manylinux_wheel", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _archive(path, *, notice=True, extra=False):
+    files = {NATIVE: b"core", RUNTIME: b"runtime"}
+    prefix = "openlbm-0.1.0.dist-info/"
+    for name in ("GCC-COPYING3", "GCC-COPYING.RUNTIME"):
+        files[prefix + "licenses/licenses/" + name] = (ROOT / "licenses" / name).read_bytes()
+    if notice:
+        files[prefix + "licenses/NOTICE"] = (ROOT / "NOTICE").read_bytes()
+    if extra:
+        files["openlbm/surprise.so"] = b"unexpected"
+    rows = io.StringIO()
+    writer = csv.writer(rows, lineterminator="\n")
+    for name, data in files.items():
+        writer.writerow(
+            [
+                name,
+                "sha256="
+                + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("="),
+                len(data),
+            ]
+        )
+    record = prefix + "RECORD"
+    writer.writerow([record, "", ""])
+    files[record] = rows.getvalue().encode()
+    with zipfile.ZipFile(path, "x") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+
+
+def _mock_elf(module, monkeypatch):
+    def inspect(path, arch):
+        assert arch == "x86_64"
+        if path.name == "libopenlbm.so":
+            return {
+                "needed": [Path(RUNTIME).name],
+                "rpath": ["$ORIGIN/../openlbm.libs"],
+                "glibc_max": [2, 14],
+            }
+        return {"needed": ["libc.so.6"], "rpath": [], "glibc_max": [2, 17]}
+
+    monkeypatch.setattr(module, "inspect_elf", inspect)
+
+
+def test_linux_provenance_repack_record_and_verify(tmp_path, monkeypatch):
+    module = _load(monkeypatch)
+    _mock_elf(module, monkeypatch)
+    raw = tmp_path / "auditwheel.whl"
+    _archive(raw)
+    member, elf = module.inspected_archive(raw, "x86_64")
+    proof = {
+        "schema_version": 1,
+        "architecture": "x86_64",
+        "image_ref": module.IMAGE_X86_64,
+        "original_libgomp": {
+            "sha256": _sha(b"runtime"),
+            "rpm": {"source_rpm": "fixture-only.src.rpm"},
+        },
+        "runtime_member": member,
+        "elf": elf,
+    }
+    repaired = tmp_path / "openlbm-0.1.0-py3-none-manylinux_2_28_x86_64.whl"
+    module.rewrite_with_proof(raw, repaired, proof)
+    module.verify_final(repaired)
+    proof["elf"][NATIVE]["sha256"] = "0" * 64
+    bad = tmp_path / "bad" / repaired.name
+    bad.parent.mkdir()
+    module.rewrite_with_proof(raw, bad, proof)
+    with pytest.raises(RuntimeError, match="ELF provenance mismatch"):
+        module.verify_final(bad)
+
+
+@pytest.mark.parametrize(
+    "notice,extra,message",
+    [
+        (False, False, "missing runtime NOTICE"),
+        (True, True, "unexpected repaired Linux library inventory"),
+    ],
+)
+def test_linux_provenance_rejects_missing_license_or_extra_elf(
+    tmp_path, monkeypatch, notice, extra, message
+):
+    module = _load(monkeypatch)
+    _mock_elf(module, monkeypatch)
+    archive = tmp_path / "bad.whl"
+    _archive(archive, notice=notice, extra=extra)
+    with pytest.raises(RuntimeError, match=message):
+        module.inspected_archive(archive, "x86_64")

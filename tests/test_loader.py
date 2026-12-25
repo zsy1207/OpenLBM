@@ -27,6 +27,10 @@ def _make_fake_repo(tmp_path: Path) -> tuple[Path, Path]:
     pkg_dir.mkdir(parents=True, exist_ok=True)
     fake_core = pkg_dir / "core.py"
     fake_core.write_text("# fake core.py for testing\n", encoding="utf-8")
+    for marker in ("pyproject.toml", "CMakeLists.txt", "cpp/src/c_api.cpp"):
+        path = tmp_path / marker
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
     return tmp_path, pkg_dir
 
 
@@ -164,6 +168,63 @@ def test_find_library_scikit_build_editable_redirect_and_platlib_fallback(
     redirect_so.unlink()
     installed_so = _touch_with_mtime(platlib_dir / "openlbm" / "libopenlbm.so", 1_000_000_000)
     assert core.find_library() == installed_so
+
+
+@pytest.mark.parametrize(
+    ("platform", "libname"), [("linux", "libopenlbm.so"), ("win32", "openlbm.dll")]
+)
+def test_installed_wheel_ignores_newer_sibling_build_and_extra_package_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, libname: str
+) -> None:
+    root = tmp_path / "venv"
+    pkg_dir = root / "site-packages" / "openlbm"
+    sibling_dir = root / "build"
+    redirect_dir = tmp_path / "unrelated" / "openlbm"
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(core, "__file__", str(pkg_dir / "core.py"))
+    monkeypatch.delenv("OPENLBM_LIB", raising=False)
+    monkeypatch.setattr(ctypes.util, "find_library", lambda _name: None)
+    monkeypatch.setattr(sysconfig, "get_path", lambda _key: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "openlbm",
+        SimpleNamespace(
+            __path__=[str(pkg_dir), str(redirect_dir)],
+        ),
+    )
+    original_exists = Path.exists
+
+    def no_host_library(path: Path) -> bool:
+        if path.parent in (Path("/usr/local/lib"), Path("/usr/lib")):
+            return False
+        return original_exists(path)
+
+    monkeypatch.setattr(Path, "exists", no_host_library)
+    bundle = _touch_with_mtime(pkg_dir / libname, 1_000_000_000)
+    sibling = _touch_with_mtime(sibling_dir / libname, 2_000_000_000)
+    _touch_with_mtime(redirect_dir / libname, 3_000_000_000)
+    assert core.find_library() == bundle
+
+    monkeypatch.setenv("OPENLBM_LIB", str(sibling))
+    assert core.find_library() == sibling
+    monkeypatch.delenv("OPENLBM_LIB")
+    bundle.unlink()
+    with pytest.raises(FileNotFoundError) as exc:
+        core.find_library()
+    assert sibling not in _extract_searched_paths(str(exc.value))
+
+
+def test_python_layout_alone_does_not_enable_source_build_search(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, pkg_dir = _make_fake_repo(tmp_path)
+    (root / "CMakeLists.txt").unlink()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(core, "__file__", str(pkg_dir / "core.py"))
+    monkeypatch.delenv("OPENLBM_LIB", raising=False)
+    bundle = _touch_with_mtime(pkg_dir / "libopenlbm.so", 1_000_000_000)
+    _touch_with_mtime(root / "build" / "libopenlbm.so", 2_000_000_000)
+    assert core.find_library() == bundle
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
@@ -846,10 +907,12 @@ def test_pyproject_configures_windows_delvewheel_repair() -> None:
 
     cibw = config["tool"]["cibuildwheel"]
     win = cibw["windows"]
-    assert "delvewheel" in win["before-build"]
+    assert "delvewheel==1.13.4" in win["before-build"]
+    assert "pefile==2024.8.26" in win["before-build"]
     repair_cmd = win["repair-wheel-command"]
-    assert "delvewheel repair" in repair_cmd
-    assert "--analyze-existing" in repair_cmd
+    assert ".github/scripts/repair_windows_wheel.py" in repair_cmd
+    repair = (REPO_ROOT / ".github/scripts/repair_windows_wheel.py").read_text(encoding="utf-8")
+    assert "--analyze-existing" in repair and "--no-mangle-all" in repair
     assert "{dest_dir}" in repair_cmd
     assert "{wheel}" in repair_cmd
 

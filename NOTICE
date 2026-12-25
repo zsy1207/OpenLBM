@@ -1,0 +1,20 @@
+OpenLBM's own code is distributed under the project's MIT license.
+
+If a Windows wheel includes the unmodified Microsoft Visual C++ runtime
+redistributables msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll, and
+vcomp140.dll, those Microsoft components remain subject to the applicable
+Microsoft Software License Terms. The project's MIT license does not relicense
+them. See the distribution list for the selected Visual Studio version:
+https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+
+If a Linux wheel includes the GNU OpenMP runtime (libgomp), that runtime is
+licensed separately from OpenLBM. The GNU GPL version 3 and GCC Runtime Library
+Exception version 3.1 texts from the official GCC source are included. See
+the wheel's linux-runtime-provenance.json for the original runtime RPM and
+source RPM, original and repaired binary hashes, and the build's ELF details.
+Corresponding source and applicable redistribution obligations must be verified
+for the exact original runtime.
+https://gcc.gnu.org/
+https://github.com/gcc-mirror/gcc/tree/7c682eb0562d2a1ac21dc78f4256614826908679
