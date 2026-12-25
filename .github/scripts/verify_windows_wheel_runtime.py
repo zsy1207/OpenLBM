@@ -76,7 +76,7 @@ def expected_c_exports():
     names = re.findall(
         r"\bOPENLBM_C_API\s+[^;()]+?\b(openlbm_[a-z0-9_]+)\s*\(", header.read_text(encoding="utf-8")
     )
-    require(len(names) == 47 and len(set(names)) == 47, "review public C ABI inventory changes")
+    require(len(names) == 48 and len(set(names)) == 48, "review public C ABI inventory changes")
     return sorted(names)
 
 
@@ -217,19 +217,28 @@ def parse_import_targets(data: bytes):
 def validate_archive(wheel: Path, proof_path: Path):
     proof = json.loads(proof_path.read_text(encoding="utf-8"))
     require(
-        proof.get("schema_version") == 2
-        and proof.get("runtime_mode") == RUNTIME_MODE
-        and proof.get("raw_linker") == [14, 44],
+        proof.get("schema_version") == 2 and proof.get("runtime_mode") == RUNTIME_MODE,
         "invalid stable MSVC repair proof",
     )
-    require(re.fullmatch(r"14\.44\.\d+", str(proof.get("toolset"))), "unknown stable MSVC toolset")
-    toolset_floor = (*map(int, proof["toolset"].split(".")), 0)
+    toolset = proof.get("toolset")
+    require(
+        isinstance(toolset, str) and re.fullmatch(r"14\.\d+\.\d+", toolset) is not None,
+        "unknown stable MSVC toolset",
+    )
+    major, minor, patch = (int(part) for part in toolset.split("."))
+    expected_linker = [major, minor]
+    require(
+        proof.get("raw_linker") == expected_linker,
+        "invalid stable MSVC repair proof",
+    )
+    toolset_floor = (major, minor, patch, 0)
     compilers = proof.get("compilers", {})
     require(set(compilers) == {"cl.exe", "link.exe"}, "missing actual compiler/linker provenance")
-    for name, family in (("cl.exe", [19, 44]), ("link.exe", [14, 44])):
+    for name, family in (("cl.exe", [19, minor]), ("link.exe", [14, minor])):
         file_version = compilers[name].get("file_version", [])
         require(
-            len(file_version) == 4
+            isinstance(file_version, list)
+            and len(file_version) == 4
             and file_version[:2] == family
             and all(type(x) is int and x >= 0 for x in file_version),
             f"unexpected actual {name} version proof",
@@ -254,7 +263,7 @@ def validate_archive(wheel: Path, proof_path: Path):
             isinstance(version, list)
             and len(version) == 4
             and all(type(x) is int and x >= 0 for x in version)
-            and version[:2] == [14, 44],
+            and version[:2] == expected_linker,
             f"invalid {name} FileVersion",
         )
         require(re.fullmatch(r"[0-9a-f]{64}", str(spec.get("sha256"))), f"invalid {name} SHA-256")

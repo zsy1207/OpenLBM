@@ -61,6 +61,31 @@ def test_package_exports() -> None:
     assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
 
 
+def test_precommit_ruff_check_hook() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    precommit_text = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        assert re.search(r"(?m)^\s*-\s+id:\s+ruff-check\s*$", precommit_text)
+        assert not re.search(r"(?m)^\s*-\s+id:\s+ruff\s*$", precommit_text)
+    else:
+        precommit = yaml.safe_load(precommit_text)
+        ruff_repos = [
+            repo
+            for repo in precommit.get("repos", [])
+            if "astral-sh/ruff-pre-commit" in str(repo.get("repo", ""))
+        ]
+        assert len(ruff_repos) == 1
+        hooks = ruff_repos[0].get("hooks", [])
+        hook_ids = [hook.get("id") for hook in hooks]
+        assert "ruff-check" in hook_ids
+        assert "ruff-format" in hook_ids
+        assert "ruff" not in hook_ids
+        ruff_check_hook = next(hook for hook in hooks if hook.get("id") == "ruff-check")
+        assert ruff_check_hook.get("args") == ["--fix"]
+
+
 @pytest.mark.parametrize(
     ("truncation", "nlev", "expected_nlat", "expected_nlon"),
     [
@@ -2098,3 +2123,120 @@ def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
     ) as ref_combo:
         ref_res = ref_combo.solve_steady(**ref_combo.read_forcing(forcing_nc), max_iter=50)
         np.testing.assert_allclose(combo_out["fields"]["T"], ref_res["T"], rtol=1e-12, atol=1e-12)
+
+
+def test_cli_solve_preserves_and_overrides_basic_state_damping_preset(tmp_io_dir) -> None:
+    """openlbm solve --basic-state preserves persisted damping_preset when omitted and overrides when supplied."""
+    import shutil
+    import subprocess
+    import warnings
+
+    from conftest import make_gill_heating, make_zonal_basic_state
+    from openlbm.cli import _write_any
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = shutil.which("openlbm")
+    assert cli is not None
+
+    with DryLBM(
+        truncation=7,
+        nlev=5,
+        damping_preset="experimental_weak_ft",
+        hdiff_efold_sec=43200.0,
+        pi_damping=1e-7,
+    ) as m_exp:
+        bs = make_zonal_basic_state(m_exp.lat, m_exp.lon, m_exp.sigma)
+        m_exp.set_basic_state(**bs, spectral_truncate=True)
+        bs_nc = tmp_io_dir / "bs_exp.nc"
+        m_exp.to_netcdf(bs_nc)
+
+        Q = make_gill_heating(m_exp.lat, m_exp.lon, m_exp.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_t7l5.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=m_exp.sigma, lat=m_exp.lat, lon=m_exp.lon)
+
+        ref_preserved = m_exp.solve_steady(forcing_T=Q, tol=1e-10, max_iter=300)
+        assert ref_preserved["info"].converged
+
+    # 1. Omitting --damping-preset preserves the persisted preset, hdiff_efold_sec, and pi_damping
+    out_preserved = tmp_io_dir / "solve_preserved.nc"
+    proc_preserved = subprocess.run(
+        [
+            cli,
+            "solve",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_preserved),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "300",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_preserved.returncode == 0, f"CLI solve failed:\n{proc_preserved.stderr}"
+    res_preserved = read_netcdf(out_preserved)
+    assert res_preserved["attrs"]["damping_preset"] == "experimental_weak_ft"
+    assert float(res_preserved["attrs"]["hdiff_efold_sec"]) == pytest.approx(43200.0)
+    assert float(res_preserved["attrs"]["pi_damping"]) == pytest.approx(1e-7)
+    for key in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(
+            res_preserved["fields"][key], ref_preserved[key], rtol=1e-9, atol=1e-9
+        )
+
+    # 2. Explicitly passing --damping-preset default overrides the persisted preset
+    out_override = tmp_io_dir / "solve_override_default.nc"
+    proc_override = subprocess.run(
+        [
+            cli,
+            "solve",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_override),
+            "--damping-preset",
+            "default",
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "300",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_override.returncode == 0, f"CLI solve override failed:\n{proc_override.stderr}"
+    res_override = read_netcdf(out_override)
+    assert res_override["attrs"]["damping_preset"] == "default"
+    assert float(res_override["attrs"]["hdiff_efold_sec"]) == pytest.approx(86400.0)
+    assert not np.allclose(res_override["fields"]["T"], res_preserved["fields"]["T"], rtol=1e-2)
+
+    # 3. CLI _write_any warns when exporting NetCDF data with non-default damping metadata to GRIB2
+    nc_data = read_netcdf(bs_nc)
+    nc_data["attrs"]["vertical_scheme"] = "legacy_midpoint"
+    nc_data["attrs"]["hdiff_momentum_mode"] = "legacy"
+    nc_data["sigma_half"] = None
+    with pytest.warns(UserWarning, match="damping/hyper-diffusion"):
+        _write_any(tmp_io_dir / "converted_exp.grib2", nc_data)
+
+    # And _write_any stays silent for default legacy NetCDF data
+    with DryLBM(
+        truncation=3,
+        nlev=2,
+        sigma=np.array([0.8, 0.2], dtype=np.float64),
+        vertical_scheme="legacy_midpoint",
+        hdiff_momentum_mode="legacy",
+    ) as std_leg:
+        nc_leg = tmp_io_dir / "std_leg_cli.nc"
+        std_leg.to_netcdf(nc_leg)
+    leg_data = read_netcdf(nc_leg)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _write_any(tmp_io_dir / "std_leg_cli.grib2", leg_data)
+    assert not caught, f"Unexpected warnings for default legacy _write_any GRIB2 export: {caught}"
