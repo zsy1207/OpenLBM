@@ -563,10 +563,7 @@ void LinearOperator::ApplyScratch::allocate(std::size_t n2d, std::size_t K, std:
     T_p.allocate(n3d, buffer_stagger_doubles(4));
     dpi_p_dx.assign(n2d, 0.0);
     dpi_p_dy.assign(n2d, 0.0);
-    Fu.allocate(n3d, buffer_stagger_doubles(5));
-    Fv.allocate(n3d, buffer_stagger_doubles(6));
-    T_flux_x.allocate(n3d, buffer_stagger_doubles(7));
-    T_flux_y.allocate(n3d, buffer_stagger_doubles(8));
+    T_flux_y.allocate(n3d, buffer_stagger_doubles(5));
     dpi_dt_grid.assign(n2d, 0.0);
     ke_spec.assign(k_nm, 0.0);
     t_div_spec.assign(k_nm, 0.0);
@@ -596,7 +593,6 @@ std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
     };
     return sizeof(*this) + u_p.capacity_bytes() + v_p.capacity_bytes() + vor_p.capacity_bytes() +
            div_p.capacity_bytes() + T_p.capacity_bytes() + vbytes(dpi_p_dx) + vbytes(dpi_p_dy) +
-           Fu.capacity_bytes() + Fv.capacity_bytes() + T_flux_x.capacity_bytes() +
            T_flux_y.capacity_bytes() + vbytes(dpi_dt_grid) + vbytes(ke_spec) + vbytes(t_div_spec) +
            vbytes(tile_A_p) + vbytes(tile_DA_p) + vbytes(tile_sigdot_p_tb) + vbytes(tile_omega_p);
 }
@@ -1410,9 +1406,6 @@ void LinearOperator::apply(const double* x, double* y) const {
     double* OPENLBM_RESTRICT T_p = ws.T_p.data();
     double* OPENLBM_RESTRICT dpi_p_dx = ws.dpi_p_dx.data();
     double* OPENLBM_RESTRICT dpi_p_dy = ws.dpi_p_dy.data();
-    double* OPENLBM_RESTRICT Fu = ws.Fu.data();
-    double* OPENLBM_RESTRICT Fv = ws.Fv.data();
-    double* OPENLBM_RESTRICT T_flux_x = ws.T_flux_x.data();
     double* OPENLBM_RESTRICT T_flux_y = ws.T_flux_y.data();
     double* OPENLBM_RESTRICT dpi_dt_grid = ws.dpi_dt_grid.data();
     double* OPENLBM_RESTRICT ke_spec = ws.ke_spec.data();
@@ -1559,11 +1552,11 @@ void LinearOperator::apply(const double* x, double* y) const {
                 const double* OPENLBM_RESTRICT Tb = bs_T + base;
                 const double* OPENLBM_RESTRICT opb = bs_op + base;
 
-                const double* OPENLBM_RESTRICT up = u_p + base;
-                const double* OPENLBM_RESTRICT vp = v_p + base;
+                double* OPENLBM_RESTRICT u_fu = u_p + base;
+                double* OPENLBM_RESTRICT v_fv = v_p + base;
                 double* OPENLBM_RESTRICT vor_ke = vor_p + base;
                 double* OPENLBM_RESTRICT div_tsr = div_p + base;
-                const double* OPENLBM_RESTRICT Tp = T_p + base;
+                double* OPENLBM_RESTRICT T_fx = T_p + base;
                 const double* OPENLBM_RESTRICT ok =
                     omega_p_buf + static_cast<std::size_t>(k) * TILE;
 
@@ -1598,20 +1591,21 @@ void LinearOperator::apply(const double* x, double* y) const {
                             const double db_up = next_upper_scale * sdb_t;
 
                             const double du_b = ubd[t] - ub[t];
-                            const double du_p = upd[t] - up[t];
+                            const double du_p = upd[t] - u_fu[t];
                             vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
                             upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
 
                             const double dv_b = vbd[t] - vb[t];
-                            const double dv_p = vpd[t] - vp[t];
+                            const double dv_p = vpd[t] - v_fv[t];
                             vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
                             upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
 
-                            const double lo_T = dp_dn * temperature_face.upper_jump(Tb[t], Tbd[t]) +
-                                                db_dn * temperature_face.upper_jump(Tp[t], Tpd[t]);
+                            const double lo_T =
+                                dp_dn * temperature_face.upper_jump(Tb[t], Tbd[t]) +
+                                db_dn * temperature_face.upper_jump(T_fx[t], Tpd[t]);
                             vadv_T_buf[t] = lo_T + upper_vadv_T[t];
                             upper_vadv_T[t] = dp_up * temperature_face.lower_jump(Tb[t], Tbd[t]) +
-                                              db_up * temperature_face.lower_jump(Tp[t], Tpd[t]);
+                                              db_up * temperature_face.lower_jump(T_fx[t], Tpd[t]);
                         }
                     } else {
                         for (int t = 0; t < len; ++t) {
@@ -1623,17 +1617,17 @@ void LinearOperator::apply(const double* x, double* y) const {
                             const double db_up = next_upper_scale * sdb_t;
 
                             const double du_b = ubd[t] - ub[t];
-                            const double du_p = upd[t] - up[t];
+                            const double du_p = upd[t] - u_fu[t];
                             vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
                             upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
 
                             const double dv_b = vbd[t] - vb[t];
-                            const double dv_p = vpd[t] - vp[t];
+                            const double dv_p = vpd[t] - v_fv[t];
                             vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
                             upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
 
                             const double dT_b = Tbd[t] - Tb[t];
-                            const double dT_p = Tpd[t] - Tp[t];
+                            const double dT_p = Tpd[t] - T_fx[t];
                             vadv_T_buf[t] = (dp_dn * dT_b + db_dn * dT_p) + upper_vadv_T[t];
                             upper_vadv_T[t] = dp_up * dT_b + db_up * dT_p;
                         }
@@ -1643,25 +1637,25 @@ void LinearOperator::apply(const double* x, double* y) const {
                     vadv_T = vadv_T_buf;
                 }
 
-                double* OPENLBM_RESTRICT Fu_k = Fu + base;
-                double* OPENLBM_RESTRICT Fv_k = Fv + base;
-                double* OPENLBM_RESTRICT Tfx_k = T_flux_x + base;
                 double* OPENLBM_RESTRICT Tfy_k = T_flux_y + base;
 
                 for (int t = 0; t < len; ++t) {
+                    const double up_t = u_fu[t];
+                    const double vp_t = v_fv[t];
                     const double zp_t = vor_ke[t];
                     const double dp_t = div_tsr[t];
+                    const double Tp_t = T_fx[t];
                     const double tab = Tb[t] - T0_k;
-                    Fu_k[t] = etab[t] * vp[t] + zp_t * vb[t] - 0.5 * vadv_u[t] -
-                              r_gas * (Tp[t] * dpx_b[t] + tab * dpx_p[t]);
-                    Fv_k[t] = -etab[t] * up[t] - zp_t * ub[t] - 0.5 * vadv_v[t] -
-                              r_gas * (Tp[t] * dpy_b[t] + tab * dpy_p[t]);
-                    vor_ke[t] = ub[t] * up[t] + vb[t] * vp[t];
-                    Tfx_k[t] = ub[t] * Tp[t] + up[t] * tab;
-                    Tfy_k[t] = vb[t] * Tp[t] + vp[t] * tab;
+                    u_fu[t] = etab[t] * vp_t + zp_t * vb[t] - 0.5 * vadv_u[t] -
+                              r_gas * (Tp_t * dpx_b[t] + tab * dpx_p[t]);
+                    v_fv[t] = -etab[t] * up_t - zp_t * ub[t] - 0.5 * vadv_v[t] -
+                              r_gas * (Tp_t * dpy_b[t] + tab * dpy_p[t]);
+                    vor_ke[t] = ub[t] * up_t + vb[t] * vp_t;
+                    T_fx[t] = ub[t] * Tp_t + up_t * tab;
+                    Tfy_k[t] = vb[t] * Tp_t + vp_t * tab;
                     const double vertical_T = as ? vadv_T[t] : 0.5 * vadv_T[t];
-                    div_tsr[t] = Tp[t] * db[t] + tab * dp_t - vertical_T +
-                                 kappa * (Tb[t] * ok[t] + Tp[t] * opb[t]);
+                    div_tsr[t] = Tp_t * db[t] + tab * dp_t - vertical_T +
+                                 kappa * (Tb[t] * ok[t] + Tp_t * opb[t]);
                 }
             }
         } // implicit barrier before Phase 3
@@ -1670,10 +1664,10 @@ void LinearOperator::apply(const double* x, double* y) const {
         if (k_count > 0) {
             const std::size_t goff = static_cast<std::size_t>(k_begin) * level_stride;
             const std::size_t soff = static_cast<std::size_t>(k_begin) * nmodes_sz;
-            spec_.curl_div_batch(Fu + goff, Fv + goff, y_vor + soff, y_div + soff, k_count,
+            spec_.curl_div_batch(u_p + goff, v_p + goff, y_vor + soff, y_div + soff, k_count,
                                  level_stride);
-            spec_.curl_div_batch(T_flux_x + goff, T_flux_y + goff, nullptr, t_div_spec + soff,
-                                 k_count, level_stride);
+            spec_.curl_div_batch(T_p + goff, T_flux_y + goff, nullptr, t_div_spec + soff, k_count,
+                                 level_stride);
             const double* const g2s_grid[2] = {vor_p + goff, div_p + goff};
             double* const g2s_spec[2] = {ke_spec + soff, y_T + soff};
             spec_.g2s_batch_multi(g2s_grid, g2s_spec, 2, k_count, level_stride);
