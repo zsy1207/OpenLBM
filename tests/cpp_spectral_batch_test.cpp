@@ -416,11 +416,12 @@ void test_scalar_multi_field_analytical_harmonics(int T, int nlev, int nfields,
     }
 }
 
-void test_vector_batches_match_2d(int T, int nlev, std::size_t extra_stride) {
+void test_vector_batches_match_2d_grid(int T, int nlat, int nlon, int nlev,
+                                       std::size_t extra_stride) {
     using namespace openlbm;
     Config cfg = Config::make_default(T, nlev);
-    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
-                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    Grid grid = Grid::create(cfg.truncation, nlat, nlon, cfg.nlev, cfg.sigma.data(), cfg.radius,
+                             cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     SpectralTransform spec(grid);
 
     const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
@@ -496,6 +497,11 @@ void test_vector_batches_match_2d(int T, int nlev, std::size_t extra_stride) {
                     "curl_both_roundtrip", T, nlev, 1, 0, nm, nm, __LINE__);
     check_rel_close(compute_relative_diff_scaled(div_both, div_in, nlev, nm, nm), 1e-11,
                     "div_both_roundtrip", T, nlev, 1, 1, nm, nm, __LINE__);
+}
+
+void test_vector_batches_match_2d(int T, int nlev, std::size_t extra_stride) {
+    openlbm::Config cfg = openlbm::Config::make_default(T, nlev);
+    test_vector_batches_match_2d_grid(T, cfg.nlat, cfg.nlon, nlev, extra_stride);
 }
 
 void test_operator_omp_determinism_and_zero_worker_alloc(int T, int nlev) {
@@ -601,12 +607,19 @@ int main() {
     test_scalar_multi_field_analytical_harmonics(42, 5, 3, 16);
     test_scalar_multi_field_analytical_harmonics(63, 5, 3, 16);
 
-    // Vector synthesis & analysis (paired synthesis + shared curl/div analysis)
+    // Vector synthesis & analysis (quad/paired synthesis + shared curl/div analysis)
     for (int nlev : {1, 2, 3, 4, 5, 6, 9}) {
         test_vector_batches_match_2d(21, nlev, 0);
     }
-    test_vector_batches_match_2d(42, 5, 16);
-    test_vector_batches_match_2d(63, 5, 16);
+    // Exercise odd nh (nh = 5, 7) scalar tails in gemm_synth_quad_panel across NB = 1..4 and 5->3+2
+    for (int nlev : {1, 2, 3, 4, 5}) {
+        test_vector_batches_match_2d_grid(5, 10, 16, nlev, 0);
+        test_vector_batches_match_2d_grid(5, 14, 16, nlev, 8);
+    }
+    for (int nlev : {2, 3, 5}) {
+        test_vector_batches_match_2d(42, nlev, 16);
+        test_vector_batches_match_2d(63, nlev, 16);
+    }
 
     // LinearOperator::apply() determinism across 1-thread and 4-thread OpenMP runs
     test_operator_omp_determinism_and_zero_worker_alloc(21, 5);

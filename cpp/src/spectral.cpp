@@ -507,6 +507,515 @@ inline void gemm_synth_pair_panel(const double* OPENLBM_RESTRICT T_table, int co
 }
 
 template <bool Accumulate, int NB>
+inline void
+gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                      const double* OPENLBM_RESTRICT C0, const double* OPENLBM_RESTRICT C1,
+                      const double* OPENLBM_RESTRICT C2, const double* OPENLBM_RESTRICT C3,
+                      double* out0_base, double* out1_base, double* out2_base, double* out3_base,
+                      std::size_t level_stride) noexcept {
+    // 4 outputs (e.g. u_re, u_im, v_re, v_im) x NB levels reusing each Legendre table load once:
+    // - AVX2+FMA: NB <= 3 -> <= 12 ymm accumulators (+ 2 temps <= 14 of 16 ymms, zero spilling)
+    // - AArch64 NEON: NB <= 3 -> <= 24 v accumulators (+ 2 temps <= 26 of 32 v-regs)
+    // - SSE2: NB <= 2 -> <= 8 xmm accumulators (+ 2 temps <= 10 of 16 xmms, zero spilling)
+    // Larger NB or other targets delegate cleanly to two gemm_synth_pair_panel calls.
+#if defined(__AVX2__) && defined(__FMA__)
+    if constexpr (NB <= 3) {
+        double* OPENLBM_RESTRICT o0_0 = out0_base;
+        double* OPENLBM_RESTRICT o1_0 = out1_base;
+        double* OPENLBM_RESTRICT o2_0 = out2_base;
+        double* OPENLBM_RESTRICT o3_0 = out3_base;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o0_1 =
+            (NB > 1) ? (out0_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o1_1 =
+            (NB > 1) ? (out1_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o2_1 =
+            (NB > 1) ? (out2_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o3_1 =
+            (NB > 1) ? (out3_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o0_2 =
+            (NB > 2) ? (out0_base + 2 * level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o1_2 =
+            (NB > 2) ? (out1_base + 2 * level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o2_2 =
+            (NB > 2) ? (out2_base + 2 * level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o3_2 =
+            (NB > 2) ? (out3_base + 2 * level_stride) : nullptr;
+
+        int jh = 0;
+        for (; jh + 4 <= nh; jh += 4) {
+            __m256d a00 = _mm256_setzero_pd();
+            __m256d a10 = _mm256_setzero_pd();
+            __m256d a20 = _mm256_setzero_pd();
+            __m256d a30 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d a01 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d a11 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d a21 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d a31 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d a02 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d a12 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d a22 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d a32 = _mm256_setzero_pd();
+            if constexpr (Accumulate) {
+                a00 = _mm256_loadu_pd(o0_0 + jh);
+                a10 = _mm256_loadu_pd(o1_0 + jh);
+                a20 = _mm256_loadu_pd(o2_0 + jh);
+                a30 = _mm256_loadu_pd(o3_0 + jh);
+                if constexpr (NB > 1) {
+                    a01 = _mm256_loadu_pd(o0_1 + jh);
+                    a11 = _mm256_loadu_pd(o1_1 + jh);
+                    a21 = _mm256_loadu_pd(o2_1 + jh);
+                    a31 = _mm256_loadu_pd(o3_1 + jh);
+                }
+                if constexpr (NB > 2) {
+                    a02 = _mm256_loadu_pd(o0_2 + jh);
+                    a12 = _mm256_loadu_pd(o1_2 + jh);
+                    a22 = _mm256_loadu_pd(o2_2 + jh);
+                    a32 = _mm256_loadu_pd(o3_2 + jh);
+                }
+            }
+            const double* OPENLBM_RESTRICT Tp = T_table + jh;
+            const double* OPENLBM_RESTRICT c0p = C0;
+            const double* OPENLBM_RESTRICT c1p = C1;
+            const double* OPENLBM_RESTRICT c2p = C2;
+            const double* OPENLBM_RESTRICT c3p = C3;
+            for (int k = 0; k < count; ++k) {
+                const __m256d p = _mm256_loadu_pd(Tp);
+                a00 = _mm256_fmadd_pd(_mm256_broadcast_sd(c0p), p, a00);
+                a10 = _mm256_fmadd_pd(_mm256_broadcast_sd(c1p), p, a10);
+                a20 = _mm256_fmadd_pd(_mm256_broadcast_sd(c2p), p, a20);
+                a30 = _mm256_fmadd_pd(_mm256_broadcast_sd(c3p), p, a30);
+                if constexpr (NB > 1) {
+                    a01 = _mm256_fmadd_pd(_mm256_broadcast_sd(c0p + 1), p, a01);
+                    a11 = _mm256_fmadd_pd(_mm256_broadcast_sd(c1p + 1), p, a11);
+                    a21 = _mm256_fmadd_pd(_mm256_broadcast_sd(c2p + 1), p, a21);
+                    a31 = _mm256_fmadd_pd(_mm256_broadcast_sd(c3p + 1), p, a31);
+                }
+                if constexpr (NB > 2) {
+                    a02 = _mm256_fmadd_pd(_mm256_broadcast_sd(c0p + 2), p, a02);
+                    a12 = _mm256_fmadd_pd(_mm256_broadcast_sd(c1p + 2), p, a12);
+                    a22 = _mm256_fmadd_pd(_mm256_broadcast_sd(c2p + 2), p, a22);
+                    a32 = _mm256_fmadd_pd(_mm256_broadcast_sd(c3p + 2), p, a32);
+                }
+                Tp += nh;
+                c0p += NB;
+                c1p += NB;
+                c2p += NB;
+                c3p += NB;
+            }
+            _mm256_storeu_pd(o0_0 + jh, a00);
+            _mm256_storeu_pd(o1_0 + jh, a10);
+            _mm256_storeu_pd(o2_0 + jh, a20);
+            _mm256_storeu_pd(o3_0 + jh, a30);
+            if constexpr (NB > 1) {
+                _mm256_storeu_pd(o0_1 + jh, a01);
+                _mm256_storeu_pd(o1_1 + jh, a11);
+                _mm256_storeu_pd(o2_1 + jh, a21);
+                _mm256_storeu_pd(o3_1 + jh, a31);
+            }
+            if constexpr (NB > 2) {
+                _mm256_storeu_pd(o0_2 + jh, a02);
+                _mm256_storeu_pd(o1_2 + jh, a12);
+                _mm256_storeu_pd(o2_2 + jh, a22);
+                _mm256_storeu_pd(o3_2 + jh, a32);
+            }
+        }
+        for (; jh < nh; ++jh) {
+            double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
+            [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
+            [[maybe_unused]] double a02 = 0.0, a12 = 0.0, a22 = 0.0, a32 = 0.0;
+            if constexpr (Accumulate) {
+                a00 = o0_0[jh];
+                a10 = o1_0[jh];
+                a20 = o2_0[jh];
+                a30 = o3_0[jh];
+                if constexpr (NB > 1) {
+                    a01 = o0_1[jh];
+                    a11 = o1_1[jh];
+                    a21 = o2_1[jh];
+                    a31 = o3_1[jh];
+                }
+                if constexpr (NB > 2) {
+                    a02 = o0_2[jh];
+                    a12 = o1_2[jh];
+                    a22 = o2_2[jh];
+                    a32 = o3_2[jh];
+                }
+            }
+            const double* OPENLBM_RESTRICT Tp = T_table + jh;
+            for (int k = 0; k < count; ++k) {
+                const double p = Tp[0];
+                a00 += C0[k * NB + 0] * p;
+                a10 += C1[k * NB + 0] * p;
+                a20 += C2[k * NB + 0] * p;
+                a30 += C3[k * NB + 0] * p;
+                if constexpr (NB > 1) {
+                    a01 += C0[k * NB + 1] * p;
+                    a11 += C1[k * NB + 1] * p;
+                    a21 += C2[k * NB + 1] * p;
+                    a31 += C3[k * NB + 1] * p;
+                }
+                if constexpr (NB > 2) {
+                    a02 += C0[k * NB + 2] * p;
+                    a12 += C1[k * NB + 2] * p;
+                    a22 += C2[k * NB + 2] * p;
+                    a32 += C3[k * NB + 2] * p;
+                }
+                Tp += nh;
+            }
+            o0_0[jh] = a00;
+            o1_0[jh] = a10;
+            o2_0[jh] = a20;
+            o3_0[jh] = a30;
+            if constexpr (NB > 1) {
+                o0_1[jh] = a01;
+                o1_1[jh] = a11;
+                o2_1[jh] = a21;
+                o3_1[jh] = a31;
+            }
+            if constexpr (NB > 2) {
+                o0_2[jh] = a02;
+                o1_2[jh] = a12;
+                o2_2[jh] = a22;
+                o3_2[jh] = a32;
+            }
+        }
+    } else {
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
+                                              level_stride);
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
+                                              level_stride);
+    }
+#elif defined(__aarch64__)
+    if constexpr (NB <= 3) {
+        double* OPENLBM_RESTRICT o0_0 = out0_base;
+        double* OPENLBM_RESTRICT o1_0 = out1_base;
+        double* OPENLBM_RESTRICT o2_0 = out2_base;
+        double* OPENLBM_RESTRICT o3_0 = out3_base;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o0_1 =
+            (NB > 1) ? (out0_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o1_1 =
+            (NB > 1) ? (out1_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o2_1 =
+            (NB > 1) ? (out2_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o3_1 =
+            (NB > 1) ? (out3_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o0_2 =
+            (NB > 2) ? (out0_base + 2 * level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o1_2 =
+            (NB > 2) ? (out1_base + 2 * level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o2_2 =
+            (NB > 2) ? (out2_base + 2 * level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o3_2 =
+            (NB > 2) ? (out3_base + 2 * level_stride) : nullptr;
+
+        int jh = 0;
+        for (; jh + 4 <= nh; jh += 4) {
+            float64x2_t a00a = vdupq_n_f64(0.0), a00b = vdupq_n_f64(0.0);
+            float64x2_t a10a = vdupq_n_f64(0.0), a10b = vdupq_n_f64(0.0);
+            float64x2_t a20a = vdupq_n_f64(0.0), a20b = vdupq_n_f64(0.0);
+            float64x2_t a30a = vdupq_n_f64(0.0), a30b = vdupq_n_f64(0.0);
+            [[maybe_unused]] float64x2_t a01a = vdupq_n_f64(0.0), a01b = vdupq_n_f64(0.0);
+            [[maybe_unused]] float64x2_t a11a = vdupq_n_f64(0.0), a11b = vdupq_n_f64(0.0);
+            [[maybe_unused]] float64x2_t a21a = vdupq_n_f64(0.0), a21b = vdupq_n_f64(0.0);
+            [[maybe_unused]] float64x2_t a31a = vdupq_n_f64(0.0), a31b = vdupq_n_f64(0.0);
+            [[maybe_unused]] float64x2_t a02a = vdupq_n_f64(0.0), a02b = vdupq_n_f64(0.0);
+            [[maybe_unused]] float64x2_t a12a = vdupq_n_f64(0.0), a12b = vdupq_n_f64(0.0);
+            [[maybe_unused]] float64x2_t a22a = vdupq_n_f64(0.0), a22b = vdupq_n_f64(0.0);
+            [[maybe_unused]] float64x2_t a32a = vdupq_n_f64(0.0), a32b = vdupq_n_f64(0.0);
+            if constexpr (Accumulate) {
+                a00a = vld1q_f64(o0_0 + jh);
+                a00b = vld1q_f64(o0_0 + jh + 2);
+                a10a = vld1q_f64(o1_0 + jh);
+                a10b = vld1q_f64(o1_0 + jh + 2);
+                a20a = vld1q_f64(o2_0 + jh);
+                a20b = vld1q_f64(o2_0 + jh + 2);
+                a30a = vld1q_f64(o3_0 + jh);
+                a30b = vld1q_f64(o3_0 + jh + 2);
+                if constexpr (NB > 1) {
+                    a01a = vld1q_f64(o0_1 + jh);
+                    a01b = vld1q_f64(o0_1 + jh + 2);
+                    a11a = vld1q_f64(o1_1 + jh);
+                    a11b = vld1q_f64(o1_1 + jh + 2);
+                    a21a = vld1q_f64(o2_1 + jh);
+                    a21b = vld1q_f64(o2_1 + jh + 2);
+                    a31a = vld1q_f64(o3_1 + jh);
+                    a31b = vld1q_f64(o3_1 + jh + 2);
+                }
+                if constexpr (NB > 2) {
+                    a02a = vld1q_f64(o0_2 + jh);
+                    a02b = vld1q_f64(o0_2 + jh + 2);
+                    a12a = vld1q_f64(o1_2 + jh);
+                    a12b = vld1q_f64(o1_2 + jh + 2);
+                    a22a = vld1q_f64(o2_2 + jh);
+                    a22b = vld1q_f64(o2_2 + jh + 2);
+                    a32a = vld1q_f64(o3_2 + jh);
+                    a32b = vld1q_f64(o3_2 + jh + 2);
+                }
+            }
+            const double* OPENLBM_RESTRICT Tp = T_table + jh;
+            const double* OPENLBM_RESTRICT c0p = C0;
+            const double* OPENLBM_RESTRICT c1p = C1;
+            const double* OPENLBM_RESTRICT c2p = C2;
+            const double* OPENLBM_RESTRICT c3p = C3;
+            for (int k = 0; k < count; ++k) {
+                const float64x2_t pa = vld1q_f64(Tp);
+                const float64x2_t pb = vld1q_f64(Tp + 2);
+                a00a = vfmaq_n_f64(a00a, pa, c0p[0]);
+                a00b = vfmaq_n_f64(a00b, pb, c0p[0]);
+                a10a = vfmaq_n_f64(a10a, pa, c1p[0]);
+                a10b = vfmaq_n_f64(a10b, pb, c1p[0]);
+                a20a = vfmaq_n_f64(a20a, pa, c2p[0]);
+                a20b = vfmaq_n_f64(a20b, pb, c2p[0]);
+                a30a = vfmaq_n_f64(a30a, pa, c3p[0]);
+                a30b = vfmaq_n_f64(a30b, pb, c3p[0]);
+                if constexpr (NB > 1) {
+                    a01a = vfmaq_n_f64(a01a, pa, c0p[1]);
+                    a01b = vfmaq_n_f64(a01b, pb, c0p[1]);
+                    a11a = vfmaq_n_f64(a11a, pa, c1p[1]);
+                    a11b = vfmaq_n_f64(a11b, pb, c1p[1]);
+                    a21a = vfmaq_n_f64(a21a, pa, c2p[1]);
+                    a21b = vfmaq_n_f64(a21b, pb, c2p[1]);
+                    a31a = vfmaq_n_f64(a31a, pa, c3p[1]);
+                    a31b = vfmaq_n_f64(a31b, pb, c3p[1]);
+                }
+                if constexpr (NB > 2) {
+                    a02a = vfmaq_n_f64(a02a, pa, c0p[2]);
+                    a02b = vfmaq_n_f64(a02b, pb, c0p[2]);
+                    a12a = vfmaq_n_f64(a12a, pa, c1p[2]);
+                    a12b = vfmaq_n_f64(a12b, pb, c1p[2]);
+                    a22a = vfmaq_n_f64(a22a, pa, c2p[2]);
+                    a22b = vfmaq_n_f64(a22b, pb, c2p[2]);
+                    a32a = vfmaq_n_f64(a32a, pa, c3p[2]);
+                    a32b = vfmaq_n_f64(a32b, pb, c3p[2]);
+                }
+                Tp += nh;
+                c0p += NB;
+                c1p += NB;
+                c2p += NB;
+                c3p += NB;
+            }
+            vst1q_f64(o0_0 + jh, a00a);
+            vst1q_f64(o0_0 + jh + 2, a00b);
+            vst1q_f64(o1_0 + jh, a10a);
+            vst1q_f64(o1_0 + jh + 2, a10b);
+            vst1q_f64(o2_0 + jh, a20a);
+            vst1q_f64(o2_0 + jh + 2, a20b);
+            vst1q_f64(o3_0 + jh, a30a);
+            vst1q_f64(o3_0 + jh + 2, a30b);
+            if constexpr (NB > 1) {
+                vst1q_f64(o0_1 + jh, a01a);
+                vst1q_f64(o0_1 + jh + 2, a01b);
+                vst1q_f64(o1_1 + jh, a11a);
+                vst1q_f64(o1_1 + jh + 2, a11b);
+                vst1q_f64(o2_1 + jh, a21a);
+                vst1q_f64(o2_1 + jh + 2, a21b);
+                vst1q_f64(o3_1 + jh, a31a);
+                vst1q_f64(o3_1 + jh + 2, a31b);
+            }
+            if constexpr (NB > 2) {
+                vst1q_f64(o0_2 + jh, a02a);
+                vst1q_f64(o0_2 + jh + 2, a02b);
+                vst1q_f64(o1_2 + jh, a12a);
+                vst1q_f64(o1_2 + jh + 2, a12b);
+                vst1q_f64(o2_2 + jh, a22a);
+                vst1q_f64(o2_2 + jh + 2, a22b);
+                vst1q_f64(o3_2 + jh, a32a);
+                vst1q_f64(o3_2 + jh + 2, a32b);
+            }
+        }
+        for (; jh < nh; ++jh) {
+            double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
+            [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
+            [[maybe_unused]] double a02 = 0.0, a12 = 0.0, a22 = 0.0, a32 = 0.0;
+            if constexpr (Accumulate) {
+                a00 = o0_0[jh];
+                a10 = o1_0[jh];
+                a20 = o2_0[jh];
+                a30 = o3_0[jh];
+                if constexpr (NB > 1) {
+                    a01 = o0_1[jh];
+                    a11 = o1_1[jh];
+                    a21 = o2_1[jh];
+                    a31 = o3_1[jh];
+                }
+                if constexpr (NB > 2) {
+                    a02 = o0_2[jh];
+                    a12 = o1_2[jh];
+                    a22 = o2_2[jh];
+                    a32 = o3_2[jh];
+                }
+            }
+            const double* OPENLBM_RESTRICT Tp = T_table + jh;
+            for (int k = 0; k < count; ++k) {
+                const double p = Tp[0];
+                a00 += C0[k * NB + 0] * p;
+                a10 += C1[k * NB + 0] * p;
+                a20 += C2[k * NB + 0] * p;
+                a30 += C3[k * NB + 0] * p;
+                if constexpr (NB > 1) {
+                    a01 += C0[k * NB + 1] * p;
+                    a11 += C1[k * NB + 1] * p;
+                    a21 += C2[k * NB + 1] * p;
+                    a31 += C3[k * NB + 1] * p;
+                }
+                if constexpr (NB > 2) {
+                    a02 += C0[k * NB + 2] * p;
+                    a12 += C1[k * NB + 2] * p;
+                    a22 += C2[k * NB + 2] * p;
+                    a32 += C3[k * NB + 2] * p;
+                }
+                Tp += nh;
+            }
+            o0_0[jh] = a00;
+            o1_0[jh] = a10;
+            o2_0[jh] = a20;
+            o3_0[jh] = a30;
+            if constexpr (NB > 1) {
+                o0_1[jh] = a01;
+                o1_1[jh] = a11;
+                o2_1[jh] = a21;
+                o3_1[jh] = a31;
+            }
+            if constexpr (NB > 2) {
+                o0_2[jh] = a02;
+                o1_2[jh] = a12;
+                o2_2[jh] = a22;
+                o3_2[jh] = a32;
+            }
+        }
+    } else {
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
+                                              level_stride);
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
+                                              level_stride);
+    }
+#elif defined(OPENLBM_HAS_SSE2_PAIR_KERNEL)
+    if constexpr (NB <= 2) {
+        double* OPENLBM_RESTRICT o0_0 = out0_base;
+        double* OPENLBM_RESTRICT o1_0 = out1_base;
+        double* OPENLBM_RESTRICT o2_0 = out2_base;
+        double* OPENLBM_RESTRICT o3_0 = out3_base;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o0_1 =
+            (NB > 1) ? (out0_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o1_1 =
+            (NB > 1) ? (out1_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o2_1 =
+            (NB > 1) ? (out2_base + level_stride) : nullptr;
+        [[maybe_unused]] double* OPENLBM_RESTRICT o3_1 =
+            (NB > 1) ? (out3_base + level_stride) : nullptr;
+
+        int jh = 0;
+        for (; jh + 2 <= nh; jh += 2) {
+            __m128d a00 = _mm_setzero_pd();
+            __m128d a10 = _mm_setzero_pd();
+            __m128d a20 = _mm_setzero_pd();
+            __m128d a30 = _mm_setzero_pd();
+            [[maybe_unused]] __m128d a01 = _mm_setzero_pd();
+            [[maybe_unused]] __m128d a11 = _mm_setzero_pd();
+            [[maybe_unused]] __m128d a21 = _mm_setzero_pd();
+            [[maybe_unused]] __m128d a31 = _mm_setzero_pd();
+            if constexpr (Accumulate) {
+                a00 = _mm_loadu_pd(o0_0 + jh);
+                a10 = _mm_loadu_pd(o1_0 + jh);
+                a20 = _mm_loadu_pd(o2_0 + jh);
+                a30 = _mm_loadu_pd(o3_0 + jh);
+                if constexpr (NB > 1) {
+                    a01 = _mm_loadu_pd(o0_1 + jh);
+                    a11 = _mm_loadu_pd(o1_1 + jh);
+                    a21 = _mm_loadu_pd(o2_1 + jh);
+                    a31 = _mm_loadu_pd(o3_1 + jh);
+                }
+            }
+            const double* OPENLBM_RESTRICT Tp = T_table + jh;
+            const double* OPENLBM_RESTRICT c0p = C0;
+            const double* OPENLBM_RESTRICT c1p = C1;
+            const double* OPENLBM_RESTRICT c2p = C2;
+            const double* OPENLBM_RESTRICT c3p = C3;
+            for (int k = 0; k < count; ++k) {
+                const __m128d p = _mm_loadu_pd(Tp);
+                a00 = _mm_add_pd(a00, _mm_mul_pd(_mm_load1_pd(c0p), p));
+                a10 = _mm_add_pd(a10, _mm_mul_pd(_mm_load1_pd(c1p), p));
+                a20 = _mm_add_pd(a20, _mm_mul_pd(_mm_load1_pd(c2p), p));
+                a30 = _mm_add_pd(a30, _mm_mul_pd(_mm_load1_pd(c3p), p));
+                if constexpr (NB > 1) {
+                    a01 = _mm_add_pd(a01, _mm_mul_pd(_mm_load1_pd(c0p + 1), p));
+                    a11 = _mm_add_pd(a11, _mm_mul_pd(_mm_load1_pd(c1p + 1), p));
+                    a21 = _mm_add_pd(a21, _mm_mul_pd(_mm_load1_pd(c2p + 1), p));
+                    a31 = _mm_add_pd(a31, _mm_mul_pd(_mm_load1_pd(c3p + 1), p));
+                }
+                Tp += nh;
+                c0p += NB;
+                c1p += NB;
+                c2p += NB;
+                c3p += NB;
+            }
+            _mm_storeu_pd(o0_0 + jh, a00);
+            _mm_storeu_pd(o1_0 + jh, a10);
+            _mm_storeu_pd(o2_0 + jh, a20);
+            _mm_storeu_pd(o3_0 + jh, a30);
+            if constexpr (NB > 1) {
+                _mm_storeu_pd(o0_1 + jh, a01);
+                _mm_storeu_pd(o1_1 + jh, a11);
+                _mm_storeu_pd(o2_1 + jh, a21);
+                _mm_storeu_pd(o3_1 + jh, a31);
+            }
+        }
+        for (; jh < nh; ++jh) {
+            double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
+            [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
+            if constexpr (Accumulate) {
+                a00 = o0_0[jh];
+                a10 = o1_0[jh];
+                a20 = o2_0[jh];
+                a30 = o3_0[jh];
+                if constexpr (NB > 1) {
+                    a01 = o0_1[jh];
+                    a11 = o1_1[jh];
+                    a21 = o2_1[jh];
+                    a31 = o3_1[jh];
+                }
+            }
+            const double* OPENLBM_RESTRICT Tp = T_table + jh;
+            for (int k = 0; k < count; ++k) {
+                const double p = Tp[0];
+                a00 += C0[k * NB + 0] * p;
+                a10 += C1[k * NB + 0] * p;
+                a20 += C2[k * NB + 0] * p;
+                a30 += C3[k * NB + 0] * p;
+                if constexpr (NB > 1) {
+                    a01 += C0[k * NB + 1] * p;
+                    a11 += C1[k * NB + 1] * p;
+                    a21 += C2[k * NB + 1] * p;
+                    a31 += C3[k * NB + 1] * p;
+                }
+                Tp += nh;
+            }
+            o0_0[jh] = a00;
+            o1_0[jh] = a10;
+            o2_0[jh] = a20;
+            o3_0[jh] = a30;
+            if constexpr (NB > 1) {
+                o0_1[jh] = a01;
+                o1_1[jh] = a11;
+                o2_1[jh] = a21;
+                o3_1[jh] = a31;
+            }
+        }
+    } else {
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
+                                              level_stride);
+        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
+                                              level_stride);
+    }
+#else
+    gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
+                                          level_stride);
+    gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
+                                          level_stride);
+#endif
+}
+
+template <bool Accumulate, int NB>
 inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                                  double alpha, const double* OPENLBM_RESTRICT in0,
                                  [[maybe_unused]] const double* OPENLBM_RESTRICT in1,
@@ -1050,10 +1559,10 @@ inline void accumulate_vordiv_to_uv_batch_nonzonal_parity(
             c_chii[off] = ci;
         }
     }
-    gemm_synth_pair_panel<Accumulate, NB>(P, count, nh, c_mchii, c_mchir, p_ur, p_ui, level_stride);
-    gemm_synth_pair_panel<Accumulate, NB>(P, count, nh, c_mpsii, c_mpsir, p_vr, p_vi, level_stride);
-    gemm_synth_pair_panel<Accumulate, NB>(H, count, nh, c_npsir, c_npsii, h_ur, h_ui, level_stride);
-    gemm_synth_pair_panel<Accumulate, NB>(H, count, nh, c_chir, c_chii, h_vr, h_vi, level_stride);
+    gemm_synth_quad_panel<Accumulate, NB>(P, count, nh, c_mchii, c_mchir, c_mpsii, c_mpsir, p_ur,
+                                          p_ui, p_vr, p_vi, level_stride);
+    gemm_synth_quad_panel<Accumulate, NB>(H, count, nh, c_npsir, c_npsii, c_chir, c_chii, h_ur,
+                                          h_ui, h_vr, h_vi, level_stride);
 }
 
 inline void accumulate_grad_zonal_parity(const double* OPENLBM_RESTRICT H_table, int offset,
