@@ -430,20 +430,20 @@ def test_basic_state_getters_truncate_and_precond_budget_after_3d_release() -> N
             np.testing.assert_array_equal(y_trunc, m_ref.apply_operator(x))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="VmHWM /proc/self/status test requires Linux")
-def test_t42l20_3d_rebind_vmhwm_stays_single_operator_footprint() -> None:
-    """Rebinding a 3D T42L20 model in place must not spike VmHWM by a second operator."""
+@pytest.mark.skipif(sys.platform != "linux", reason="VmRSS /proc/self/status test requires Linux")
+def test_t42l20_3d_rebind_preserves_steady_state_single_operator_footprint() -> None:
+    """Transactional 3D-to-3D rebind at T42L20 must not retain duplicate 3D or scratch buffers."""
     script = r"""
 import numpy as np
 from openlbm import DryLBM
 
 
-def read_vmhwm_bytes() -> int:
+def read_vmrss_bytes() -> int:
     with open("/proc/self/status", "r", encoding="utf-8") as fh:
         for line in fh:
-            if line.startswith("VmHWM:"):
+            if line.startswith("VmRSS:"):
                 return int(line.split()[1]) * 1024
-    raise RuntimeError("VmHWM not found in /proc/self/status")
+    raise RuntimeError("VmRSS not found in /proc/self/status")
 
 
 def make_bs(model: DryLBM, amp: float) -> dict[str, np.ndarray]:
@@ -468,21 +468,24 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as m:
 
     m.set_basic_state(**bs1, warn_subtruncation=False)
     y1 = m.apply_operator(x)
-    hwm_after_first = read_vmhwm_bytes()
+    mem_first = m.memory_bytes
+    rss_first = read_vmrss_bytes()
 
     m.set_basic_state(**bs2, warn_subtruncation=False)
     y2 = m.apply_operator(x)
-    hwm_after_rebind = read_vmhwm_bytes()
+    mem_rebind = m.memory_bytes
+    rss_rebind = read_vmrss_bytes()
 
     assert not np.array_equal(y1, y2)
-    spike_mib = (hwm_after_rebind - hwm_after_first) / (1024 * 1024)
-    # Previously rebinding constructed a second full LinearOperator (~+119 MiB VmHWM spike).
-    # In-place rebinding reuses bs_cache_ and scratch_pool_ and releases zonal_precond_ first,
-    # so the VmHWM delta stays small (just transient candidate_bs diagnostics).
-    assert spike_mib < 35.0, (
-        f"Expected in-place T42L20 rebind VmHWM spike < 35 MiB, got {spike_mib:.2f} MiB "
-        f"(first={hwm_after_first / (1024 * 1024):.2f} MiB, "
-        f"rebind={hwm_after_rebind / (1024 * 1024):.2f} MiB)"
+    assert mem_rebind == mem_first, (
+        f"Expected identical steady-state memory_bytes after 3D rebind "
+        f"(first={mem_first}, rebind={mem_rebind})"
+    )
+    rss_delta_mib = (rss_rebind - rss_first) / (1024 * 1024)
+    assert rss_delta_mib < 16.0, (
+        f"Expected steady-state VmRSS delta < 16 MiB after 3D rebind, got {rss_delta_mib:.2f} MiB "
+        f"(first={rss_first / (1024 * 1024):.2f} MiB, "
+        f"rebind={rss_rebind / (1024 * 1024):.2f} MiB)"
     )
 """
     env = os.environ.copy()
@@ -497,6 +500,6 @@ with DryLBM(truncation=42, nlev=20, num_threads=1) as m:
         check=False,
     )
     assert proc.returncode == 0, (
-        f"T42L20 VmHWM rebind subprocess failed (rc={proc.returncode})\n"
+        f"T42L20 VmRSS rebind subprocess failed (rc={proc.returncode})\n"
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )

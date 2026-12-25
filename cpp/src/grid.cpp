@@ -806,7 +806,7 @@ void BasicState::allocate_3d(const Grid& g) {
 }
 
 void BasicState::release_3d_buffers() noexcept {
-    auto release = [](std::vector<double>& v) noexcept { std::vector<double>{}.swap(v); };
+    auto release = [](std::vector<double>& vec) noexcept { std::vector<double>{}.swap(vec); };
     release(u);
     release(v);
     release(vor);
