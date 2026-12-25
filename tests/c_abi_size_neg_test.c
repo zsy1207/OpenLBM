@@ -75,8 +75,8 @@ int main(void) {
         goto cleanup;
     }
 
-    /* 1. Exact struct_size on openlbm_solve_steady_spec_ex (GMRES & BiCGSTAB) */
-    for (int solver_type = OPENLBM_SOLVER_GMRES; solver_type <= OPENLBM_SOLVER_BICGSTAB;
+    /* 1. Exact struct_size on openlbm_solve_steady_spec_ex (GMRES, BiCGSTAB, GMRES_LOWMEM) */
+    for (int solver_type = OPENLBM_SOLVER_GMRES; solver_type <= OPENLBM_SOLVER_GMRES_LOWMEM;
          ++solver_type) {
         OpenLBMSolveInfoEx ex;
         memset(&ex, 0xCC, sizeof(ex));

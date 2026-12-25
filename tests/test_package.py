@@ -1217,7 +1217,14 @@ def test_cli_solve_convergence_exit_codes(tmp_io_dir) -> None:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
         bs_nc = tmp_io_dir / "basic_state_t10l5.nc"
         forcing_nc = tmp_io_dir / "forcing_conv_t10l5.nc"
-        write_netcdf(bs_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        write_netcdf(
+            bs_nc,
+            bs,
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={"vertical_scheme": "simmons_burridge", "hdiff_momentum_mode": "shifted"},
+        )
         write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
 
     # 1. Non-converged run without --allow-nonconverged -> exit code 2, stderr warning, output kept
@@ -1997,6 +2004,383 @@ def test_cli_hdiff_momentum_mode_solve_integrate_and_basic_state_override(tmp_io
     )
     assert proc_bad.returncode != 0
     assert "hdiff-momentum-mode" in proc_bad.stderr
+
+
+def test_cli_vertical_scheme_precond_pi_damping_and_summary(tmp_io_dir: Path) -> None:
+    """Verify --vertical-scheme, --precond-max-bytes, --pi-damping, and run-summary physics across CLI commands."""
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm import VerticalScheme
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    # Use L=5 with heating forcing so simmons_burridge, legacy_midpoint, and arakawa_suarez differ cleanly
+    with (
+        DryLBM(truncation=3, nlev=5, vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE) as m_sb,
+        DryLBM(truncation=3, nlev=5, vertical_scheme=VerticalScheme.LEGACY_MIDPOINT) as m_leg,
+        DryLBM(truncation=3, nlev=5, vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ) as m_as,
+        DryLBM(truncation=3, nlev=5, pi_damping=1e-4) as m_pidamp,
+    ):
+        Q = make_gill_heating(m_sb.lat, m_sb.lon, m_sb.sigma, amplitude_k_per_day=2.0)
+        forcing_nc = tmp_io_dir / "forcing_vscheme_t3l5.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_T": Q},
+            sigma=m_sb.sigma,
+            sigma_half=m_sb.sigma_half,
+            lat=m_sb.lat,
+            lon=m_sb.lon,
+        )
+
+        ref_solve = {
+            "simmons_burridge": m_sb.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200),
+            "legacy_midpoint": m_leg.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200),
+            "arakawa_suarez": m_as.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200),
+        }
+        ref_int = {
+            "simmons_burridge": m_sb.integrate(
+                forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+            ),
+            "legacy_midpoint": m_leg.integrate(
+                forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+            ),
+            "arakawa_suarez": m_as.integrate(
+                forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+            ),
+        }
+        ref_solve_pidamp = m_pidamp.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200)
+        ref_int_pidamp = m_pidamp.integrate(
+            forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+        )
+
+        bs_leg_nc = tmp_io_dir / "bs_vscheme_legacy.nc"
+        m_leg.to_netcdf(bs_leg_nc)
+        bs_pidamp_nc = tmp_io_dir / "bs_pidamp.nc"
+        m_pidamp.to_netcdf(bs_pidamp_nc)
+
+    # 1. `openlbm solve` with --vertical-scheme for all 3 schemes + summary physics check
+    for scheme in ("simmons_burridge", "legacy_midpoint", "arakawa_suarez"):
+        out_path = tmp_io_dir / f"solve_{scheme}.nc"
+        proc = subprocess.run(
+            [
+                *cli,
+                "solve",
+                "-T",
+                "3",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--tol",
+                "1e-10",
+                "--max-iter",
+                "200",
+                "--vertical-scheme",
+                scheme,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            f"solve --vertical-scheme {scheme} failed: {proc.stderr}\n{proc.stdout}"
+        )
+        assert f"vertical_scheme={scheme}" in proc.stdout
+        assert "hdiff_momentum_mode=shifted" in proc.stdout
+        data = read_netcdf(out_path)
+        assert data["attrs"].get("vertical_scheme") == scheme
+        assert data["attrs"].get("hdiff_momentum_mode") == "shifted"
+        np.testing.assert_allclose(
+            data["fields"]["T"], ref_solve[scheme]["T"], rtol=1e-8, atol=1e-12
+        )
+
+    # 2. `openlbm integrate` with --vertical-scheme + summary physics check
+    for scheme in ("simmons_burridge", "legacy_midpoint", "arakawa_suarez"):
+        out_path = tmp_io_dir / f"int_{scheme}.nc"
+        proc = subprocess.run(
+            [
+                *cli,
+                "integrate",
+                "-T",
+                "3",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(out_path),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                "--scheme",
+                "semi_implicit",
+                "--vertical-scheme",
+                scheme,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            f"integrate --vertical-scheme {scheme} failed: {proc.stderr}\n{proc.stdout}"
+        )
+        assert f"vertical_scheme={scheme}" in proc.stdout
+        assert "hdiff_momentum_mode=shifted" in proc.stdout
+        data = read_netcdf(out_path)
+        assert data["attrs"].get("vertical_scheme") == scheme
+        np.testing.assert_allclose(
+            data["fields"]["T"], ref_int[scheme]["T"], rtol=1e-10, atol=1e-12
+        )
+
+    # 3. `--basic-state` preserves persisted scheme when omitted and overrides when --vertical-scheme is given
+    out_bs_keep = tmp_io_dir / "solve_bs_vscheme_keep.nc"
+    proc_keep = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_leg_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_keep),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_keep.returncode == 0, (
+        f"solve --basic-state failed: {proc_keep.stderr}\n{proc_keep.stdout}"
+    )
+    assert "vertical_scheme=legacy_midpoint" in proc_keep.stdout
+    assert read_netcdf(out_bs_keep)["attrs"].get("vertical_scheme") == "legacy_midpoint"
+
+    out_bs_ov = tmp_io_dir / "solve_bs_vscheme_override.nc"
+    proc_ov = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_leg_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_ov),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--vertical-scheme",
+            "arakawa_suarez",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ov.returncode == 0, (
+        f"solve --basic-state --vertical-scheme failed: {proc_ov.stderr}\n{proc_ov.stdout}"
+    )
+    assert "vertical_scheme=arakawa_suarez" in proc_ov.stdout
+    assert read_netcdf(out_bs_ov)["attrs"].get("vertical_scheme") == "arakawa_suarez"
+
+    # 3b. `--basic-state` preserves persisted pi_damping when omitted and overrides when --pi-damping is given
+    out_bs_pi_keep = tmp_io_dir / "solve_bs_pidamp_keep.nc"
+    proc_pi_keep = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_pidamp_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_pi_keep),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_pi_keep.returncode == 0, (
+        f"solve --basic-state (pi_damping keep) failed: {proc_pi_keep.stderr}\n{proc_pi_keep.stdout}"
+    )
+    data_pi_keep = read_netcdf(out_bs_pi_keep)
+    assert float(data_pi_keep["attrs"]["pi_damping"]) == pytest.approx(1e-4)
+    np.testing.assert_allclose(
+        data_pi_keep["fields"]["ps"], ref_solve_pidamp["ps"], rtol=1e-8, atol=1e-12
+    )
+
+    out_bs_pi_ov = tmp_io_dir / "solve_bs_pidamp_override.nc"
+    proc_pi_ov = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "--basic-state",
+            str(bs_pidamp_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_bs_pi_ov),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--pi-damping",
+            "0.0",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_pi_ov.returncode == 0, (
+        f"solve --basic-state --pi-damping failed: {proc_pi_ov.stderr}\n{proc_pi_ov.stdout}"
+    )
+    data_pi_ov = read_netcdf(out_bs_pi_ov)
+    assert float(data_pi_ov["attrs"]["pi_damping"]) == pytest.approx(0.0)
+    np.testing.assert_allclose(
+        data_pi_ov["fields"]["ps"], ref_solve["simmons_burridge"]["ps"], rtol=1e-8, atol=1e-12
+    )
+
+    # 4. `--precond-max-bytes` and `--pi-damping` on both `solve` and `integrate`
+    out_solve_ctrl = tmp_io_dir / "solve_controls.nc"
+    proc_sc = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_solve_ctrl),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--precond-max-bytes",
+            "1048576",
+            "--pi-damping",
+            "1e-4",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_sc.returncode == 0, f"solve controls failed: {proc_sc.stderr}\n{proc_sc.stdout}"
+    data_sc = read_netcdf(out_solve_ctrl)
+    np.testing.assert_allclose(
+        data_sc["fields"]["ps"], ref_solve_pidamp["ps"], rtol=1e-8, atol=1e-12
+    )
+    assert (
+        float(np.max(np.abs(data_sc["fields"]["ps"] - ref_solve["simmons_burridge"]["ps"]))) > 1e-6
+    )
+
+    out_int_ctrl = tmp_io_dir / "int_controls.nc"
+    proc_ic = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_int_ctrl),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--scheme",
+            "semi_implicit",
+            "--precond-max-bytes",
+            "1048576",
+            "--pi-damping",
+            "1e-4",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ic.returncode == 0, f"integrate controls failed: {proc_ic.stderr}\n{proc_ic.stdout}"
+    data_ic = read_netcdf(out_int_ctrl)
+    np.testing.assert_allclose(
+        data_ic["fields"]["ps"], ref_int_pidamp["ps"], rtol=1e-10, atol=1e-12
+    )
+
+    # 5. Invalid --precond-max-bytes and --pi-damping exit cleanly via CLI error handler (exit code 1)
+    for bad_flag, bad_val in (
+        ("--precond-max-bytes", "0"),
+        ("--precond-max-bytes", "-1"),
+        ("--pi-damping", "-1e-6"),
+        ("--pi-damping", "nan"),
+    ):
+        proc_bad_ctrl = subprocess.run(
+            [
+                *cli,
+                "solve",
+                "-T",
+                "3",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(tmp_io_dir / "bad_ctrl.nc"),
+                f"{bad_flag}={bad_val}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_bad_ctrl.returncode == 1, (
+            f"Expected exit code 1 for {bad_flag} {bad_val}, got {proc_bad_ctrl.returncode}: "
+            f"{proc_bad_ctrl.stderr}"
+        )
+        assert "openlbm: error:" in proc_bad_ctrl.stderr
+
+
+@pytest.mark.grib
+def test_cli_convert_grib_warning_mentions_cli_flags(tmp_io_dir: Path) -> None:
+    """Converting modern-physics NetCDF to GRIB2 warns with both Python kwargs and CLI flags."""
+    from conftest import resolve_openlbm_cli
+
+    cli = resolve_openlbm_cli()
+    nc_in = tmp_io_dir / "modern_bs.nc"
+    grib_out = tmp_io_dir / "modern_bs.grib2"
+    with DryLBM(truncation=3, nlev=5) as model:
+        model.to_netcdf(nc_in)
+
+    proc = subprocess.run(
+        [*cli, "convert", str(nc_in), str(grib_out)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"convert failed: {proc.stderr}\n{proc.stdout}"
+    assert "--vertical-scheme" in proc.stderr
+    assert "--hdiff-momentum-mode" in proc.stderr
 
 
 def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
