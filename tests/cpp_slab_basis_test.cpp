@@ -329,6 +329,54 @@ int main() {
     }
     CHECK(g_tracker.live_aligned_bytes == 0);
 
+    // 6. GMRES Krylov memory cap accounts for V, Z, quadratic H + gram_, and partial_ workspace,
+    // and bounds m_mem_cap by Krylov dimension N.
+    {
+        using openlbm::detail::compute_gmres_mem_cap;
+        using openlbm::detail::gmres_krylov_bytes;
+        using openlbm::detail::kMaxKrylovBytes;
+
+        // Small grid: T=4, nlev=1 -> nmodes = (4+1)^2 = 25, state_size = (3*1 + 1)*25 = 100
+        constexpr std::size_t kSmallN = 100;
+        const int cap_small_flex = compute_gmres_mem_cap(kSmallN, true);
+        const int cap_small_rest = compute_gmres_mem_cap(kSmallN, false);
+        CHECK(cap_small_flex == static_cast<int>(kSmallN));
+        CHECK(cap_small_rest == static_cast<int>(kSmallN));
+        CHECK(gmres_krylov_bytes(kSmallN, static_cast<std::size_t>(cap_small_flex), true) <=
+              kMaxKrylovBytes);
+        CHECK(gmres_krylov_bytes(kSmallN, static_cast<std::size_t>(cap_small_rest), false) <=
+              kMaxKrylovBytes);
+
+        // Medium grid: T=21, nlev=10 -> nmodes = (21+1)^2 = 484, state_size = (3*10 + 1)*484 =
+        // 15004
+        constexpr std::size_t kMedN = 15004;
+        const int cap_med_flex = compute_gmres_mem_cap(kMedN, true);
+        const int cap_med_rest = compute_gmres_mem_cap(kMedN, false);
+        CHECK(cap_med_flex >= 1);
+        CHECK(cap_med_flex < 3727); // strictly below old linear-only cap (3727)
+        CHECK(cap_med_rest > cap_med_flex);
+        CHECK(gmres_krylov_bytes(kMedN, static_cast<std::size_t>(cap_med_flex), true) <=
+              kMaxKrylovBytes);
+        CHECK(gmres_krylov_bytes(kMedN, static_cast<std::size_t>(cap_med_flex) + 1, true) >
+              kMaxKrylovBytes);
+        CHECK(gmres_krylov_bytes(kMedN, static_cast<std::size_t>(cap_med_rest), false) <=
+              kMaxKrylovBytes);
+        CHECK(gmres_krylov_bytes(kMedN, static_cast<std::size_t>(cap_med_rest) + 1, false) >
+              kMaxKrylovBytes);
+
+        // Very large grid where one column already exceeds kMaxKrylovBytes still returns >= 1
+        constexpr std::size_t kHugeN = 100'000'000;
+        CHECK(gmres_krylov_bytes(kHugeN, 1, true) > kMaxKrylovBytes);
+        CHECK(compute_gmres_mem_cap(kHugeN, true) == 1);
+        CHECK(compute_gmres_mem_cap(kHugeN, false) == 1);
+
+        // Degenerate and overflow-prone inputs never overflow or return < 1
+        CHECK(compute_gmres_mem_cap(0, true) == 1);
+        CHECK(compute_gmres_mem_cap(1, true) == 1);
+        CHECK(compute_gmres_mem_cap(std::numeric_limits<std::size_t>::max(), true) == 1);
+        CHECK(compute_gmres_mem_cap(kMedN, true, 0) == 1);
+    }
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

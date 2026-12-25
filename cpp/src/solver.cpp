@@ -23,7 +23,8 @@ namespace {
 
 using detail::AlignedPtr;
 using detail::alloc_aligned_doubles;
-using detail::checked_mul_size;
+using detail::compute_gmres_mem_cap;
+using detail::kBasisTileSize;
 using detail::kCacheLineBytes;
 using detail::SlabBasis;
 
@@ -63,9 +64,6 @@ inline void axpy(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM
         y[i] += alpha * x[i];
     }
 }
-
-constexpr std::size_t kBasisTileSize = 512;
-constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 
 inline void update_basis_tile_4way(const SlabBasis& V, const double* OPENLBM_RESTRICT coeffs,
                                    int count, double* OPENLBM_RESTRICT wb, std::size_t b,
@@ -576,14 +574,17 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
 
     const double inner_trigger_tol = use_unscaled ? (tol * 0.05) : tol;
 
-    // Memory-bounded maximum subspace: the basis V [double] and the preconditioned basis
-    // Z = M^{-1} D_L^{-1} V [float] together stay below kMaxKrylovBytes. Slabs are allocated
-    // lazily, so the memory is only used by solves that need that many iterations.
-    const std::size_t col_bytes =
-        std::max<std::size_t>(1, checked_mul_size(N, sizeof(double) + sizeof(float)));
-    const std::size_t max_vecs = std::max<std::size_t>(1, kMaxKrylovBytes / col_bytes);
-    const int m_mem_cap = static_cast<int>(
-        std::min<std::size_t>(max_vecs, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    // Flexible GMRES: the preconditioner works in single precision, so M^{-1}(V y) differs
+    // from the combination of the stored vectors M^{-1} v_j by O(1e-7) relative errors that
+    // would decouple the true residual from its Arnoldi estimate. Z keeps those vectors.
+    // The preconditioner of a resting state works in double precision and needs no Z.
+    const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
+
+    // Memory-bounded maximum subspace: V [double], Z [float] (when flexible), quadratic H and
+    // Gram matrices, and orthogonalizer partial_ workspace together stay below kMaxKrylovBytes,
+    // and never exceed the Krylov dimension N. Slabs are allocated lazily, so the memory is only
+    // used by solves that need that many iterations.
+    const int m_mem_cap = compute_gmres_mem_cap(N, flexible);
     const int m_init = std::max(1, std::min(restart, m_mem_cap));
     const int m_cap = std::max(1, std::min(max_iter, m_mem_cap));
 
@@ -599,12 +600,6 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
     BasisOrthogonalizer orthogonalizer(N);
     const std::ptrdiff_t nblk =
         static_cast<std::ptrdiff_t>((N + kBasisTileSize - 1) / kBasisTileSize);
-
-    // Flexible GMRES: the preconditioner works in single precision, so M^{-1}(V y) differs
-    // from the combination of the stored vectors M^{-1} v_j by O(1e-7) relative errors that
-    // would decouple the true residual from its Arnoldi estimate. Z keeps those vectors.
-    // The preconditioner of a resting state works in double precision and needs no Z.
-    const bool flexible = !(op.basic_state() && op.basic_state()->is_rest);
 
     // Slab-allocated 64-byte aligned Arnoldi basis. Resting-state solves normally
     // converge in one iteration: avoid reserving a whole restart-width slab for
@@ -708,7 +703,9 @@ void solve_gmres_ex(const Grid& grid, const LinearOperator& op, const double* f_
             g.push_back(-sj * gj);
 
             ++j;
-            if (std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= inner_trigger_tol) {
+            if (!std::isfinite(g[static_cast<std::size_t>(j)]) || !std::isfinite(h_next) ||
+                !std::isfinite(denom) ||
+                std::abs(g[static_cast<std::size_t>(j)]) / b_sc_norm <= inner_trigger_tol) {
                 break;
             }
 
