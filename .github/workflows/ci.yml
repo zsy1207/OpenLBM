@@ -318,7 +318,7 @@ jobs:
         shell: bash
         run: |
           ccache -z
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --config Release --parallel
           ccache -s -v
 
@@ -329,7 +329,7 @@ jobs:
           test "$(sccache --version | tr -d '\r')" = "sccache 0.23.0"
           sccache --start-server || true
           sccache --zero-stats
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
           cmake --build build --config Release --parallel
           stats=$(sccache --show-stats | tr -d '\r')
           printf '%s\n' "${stats}"

@@ -2327,3 +2327,76 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(
         f"{target_name} failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "All C API basic-state compatibility tests passed." in run.stdout
+
+
+def test_linux_shared_library_symbol_visibility() -> None:
+    """Verify libopenlbm.so exports public C/C++ ABI symbols without leaking internal helpers."""
+    if sys.platform != "linux":
+        pytest.skip("Linux ELF dynamic symbol visibility check is only supported on Linux")
+
+    nm = shutil.which("nm")
+    if nm is None:
+        pytest.skip("nm is not available on PATH; skipping Linux shared library symbol check")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), (
+        f"Shared library not found at {lib_path}; build or install openlbm first."
+    )
+
+    proc = subprocess.run(
+        [nm, "-D", "--defined-only", "-C", str(lib_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (
+        f"nm failed on {lib_path}:\nstderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    )
+
+    exported_symbols: list[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            exported_symbols.append(parts[2])
+
+    assert exported_symbols, f"No defined dynamic symbols found in {lib_path}"
+
+    forbidden_patterns = (
+        "openlbm::detail::",
+        "::ApplyScratch::",
+        "::ImexWorkspace::",
+        "::PaddedBasicStateCache::",
+        "_impl(",
+    )
+    leaked = [
+        sym for sym in exported_symbols if any(pattern in sym for pattern in forbidden_patterns)
+    ]
+    assert not leaked, f"Unexpected internal symbols exported from {lib_path}:\n" + "\n".join(
+        sorted(leaked)
+    )
+
+    required_c_symbols = (
+        "openlbm_version",
+        "openlbm_create",
+        "openlbm_destroy",
+        "openlbm_solve_steady_spec",
+        "openlbm_integrate_spec",
+    )
+    exported_set = set(exported_symbols)
+    missing_c = [sym for sym in required_c_symbols if sym not in exported_set]
+    assert not missing_c, f"Missing expected public C ABI symbols in {lib_path}: {missing_c}"
+
+    required_cpp_substrings = (
+        "openlbm::Grid::",
+        "openlbm::SpectralTransform::",
+        "openlbm::LinearOperator::",
+        "openlbm::solve_gmres(",
+        "openlbm::integrate_time(",
+    )
+    missing_cpp = [
+        substr
+        for substr in required_cpp_substrings
+        if not any(substr in sym for sym in exported_symbols)
+    ]
+    assert not missing_cpp, f"Missing expected public C++ API symbols in {lib_path}: {missing_cpp}"

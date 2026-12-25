@@ -887,9 +887,10 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model.nlat == 32
             assert model.nlon == 64
             assert model.truncation == 21
-    assert len(rec) == 2
+    assert len(rec) == 3
     assert sum("unrelated_bnds" in str(w.message) for w in rec) == 1
     assert sum("No sigma coordinate found" in str(w.message) for w in rec) == 1
+    assert sum("Input metadata is missing" in str(w.message) for w in rec) == 1
     assert set(reads) == {"unrelated_bnds", "T"}
     assert len(reads) == 2
 
@@ -924,9 +925,10 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
             assert model_cf.nlat == 8
             assert model_cf.nlon == 16
             assert model_cf.truncation == 5
-    assert len(rec_cf) == 2
+    assert len(rec_cf) == 3
     assert sum("unrelated_bnds" in str(w.message) for w in rec_cf) == 1
     assert sum("No sigma coordinate found" in str(w.message) for w in rec_cf) == 1
+    assert sum("Input metadata is missing" in str(w.message) for w in rec_cf) == 1
     assert set(reads) == {"unrelated_bnds", "T_bad", "temp_cf"}
     assert len(reads) == 3
 
@@ -1040,7 +1042,6 @@ with DryLBM(truncation=42, nlev=20, num_threads=2, precond_max_bytes=initial_bud
     assert np.all(np.isfinite(x_spec2)), "solve_steady_spec failed after successful budget raise"
     print("SETTER_REUSE_OK", flush=True)
 """
-
     run_rlimit_as_subprocess(
         script,
         expected_stdout=("CAUGHT_SETTER_OOM:", "SETTER_REUSE_OK"),
