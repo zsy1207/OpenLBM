@@ -1265,8 +1265,34 @@ void fwd_final_r4_stage(int T, int s, std::size_t q_stride4, const double* OPENL
 
     // Peel twiddle-free k == 0 (bin 0 always active; bins s and 3*s active iff T >= s;
     // bin 2*s == N/2 is always discarded since 2*T + 1 < N => T < 2*s).
-    {
-        const bool need_s = (T >= s);
+    if (T >= s) {
+        OPENLBM_OMP_SIMD
+        for (int b = 0; b < B; ++b) {
+            const std::size_t bu = static_cast<std::size_t>(b);
+            const double a0r = src_re[bu];
+            const double a0i = src_im[bu];
+            const double a1r = src_re[q_stride4 + bu];
+            const double a1i = src_im[q_stride4 + bu];
+            const double a2r = src_re[q_stride4_2 + bu];
+            const double a2i = src_im[q_stride4_2 + bu];
+            const double a3r = src_re[q_stride4_3 + bu];
+            const double a3i = src_im[q_stride4_3 + bu];
+            const double t0r = a0r + a2r;
+            const double t0i = a0i + a2i;
+            const double t2r = a1r + a3r;
+            const double t2i = a1i + a3i;
+            const double t1r = a0r - a2r;
+            const double t1i = a0i - a2i;
+            const double t3r = a1r - a3r;
+            const double t3i = a1i - a3i;
+            dst_re[bu] = t0r + t2r;
+            dst_im[bu] = t0i + t2i;
+            dst_re[sB + bu] = t1r + t3i;
+            dst_im[sB + bu] = t1i - t3r;
+            dst_re[sB3 + bu] = t1r - t3i;
+            dst_im[sB3 + bu] = t1i + t3r;
+        }
+    } else {
         OPENLBM_OMP_SIMD
         for (int b = 0; b < B; ++b) {
             const std::size_t bu = static_cast<std::size_t>(b);
@@ -1284,16 +1310,6 @@ void fwd_final_r4_stage(int T, int s, std::size_t q_stride4, const double* OPENL
             const double t2i = a1i + a3i;
             dst_re[bu] = t0r + t2r;
             dst_im[bu] = t0i + t2i;
-            if (need_s) {
-                const double t1r = a0r - a2r;
-                const double t1i = a0i - a2i;
-                const double t3r = a1r - a3r;
-                const double t3i = a1i - a3i;
-                dst_re[sB + bu] = t1r + t3i;
-                dst_im[sB + bu] = t1i - t3r;
-                dst_re[sB3 + bu] = t1r - t3i;
-                dst_im[sB3 + bu] = t1i + t3r;
-            }
         }
     }
 
@@ -1566,42 +1582,29 @@ void SpectralTransform::fft_forward_batch(int jh0, const double* OPENLBM_RESTRIC
     const int q0 = N >> 2;
     const int q2 = q0 * 2;
     const int q3 = q0 * 3;
-    constexpr std::size_t kB = static_cast<std::size_t>(B);
 
     double* OPENLBM_RESTRICT buf0_re = sc.fft_buf0_re.data();
     double* OPENLBM_RESTRICT buf0_im = sc.fft_buf0_im.data();
     double* OPENLBM_RESTRICT buf1_re = sc.fft_buf1_re.data();
     double* OPENLBM_RESTRICT buf1_im = sc.fft_buf1_im.data();
 
-    // Precompute NH and SH row pointers for the B batch lanes
-    const double* in_n[B];
-    const double* in_s[B];
+    // Fused load + twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4)
     for (int b = 0; b < B; ++b) {
         const int jh = jh0 + b;
         const int jn = nlat_ - 1 - jh;
-        in_n[b] = grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
-        in_s[b] = grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
-    }
-
-    // Fused load + twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4).
-    // Keep p outer and b inner with OPENLBM_OMP_SIMD so all butterfly arithmetic is packed SIMD
-    // and writes to buf0_re/buf0_im are contiguous B-wide stores without stack spill buffers.
-    for (int p = 0; p < q0; ++p) {
-        double* OPENLBM_RESTRICT dst_r = buf0_re + static_cast<std::size_t>(p * 4) * kB;
-        double* OPENLBM_RESTRICT dst_i = buf0_im + static_cast<std::size_t>(p * 4) * kB;
-        OPENLBM_OMP_SIMD
-        for (int b = 0; b < B; ++b) {
-            const std::size_t bu = static_cast<std::size_t>(b);
-            const double* OPENLBM_RESTRICT rn = in_n[b];
-            const double* OPENLBM_RESTRICT rs = in_s[b];
-            const double a0r = rn[p];
-            const double a0i = rs[p];
-            const double a1r = rn[p + q0];
-            const double a1i = rs[p + q0];
-            const double a2r = rn[p + q2];
-            const double a2i = rs[p + q2];
-            const double a3r = rn[p + q3];
-            const double a3i = rs[p + q3];
+        const double* OPENLBM_RESTRICT in_n =
+            grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
+        const double* OPENLBM_RESTRICT in_s =
+            grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
+        for (int p = 0; p < q0; ++p) {
+            const double a0r = in_n[p];
+            const double a0i = in_s[p];
+            const double a1r = in_n[p + q0];
+            const double a1i = in_s[p + q0];
+            const double a2r = in_n[p + q2];
+            const double a2i = in_s[p + q2];
+            const double a3r = in_n[p + q3];
+            const double a3i = in_s[p + q3];
 
             const double t0r = a0r + a2r;
             const double t0i = a0i + a2i;
@@ -1612,14 +1615,16 @@ void SpectralTransform::fft_forward_batch(int jh0, const double* OPENLBM_RESTRIC
             const double t3r = a1r - a3r;
             const double t3i = a1i - a3i;
 
-            dst_r[bu] = t0r + t2r;
-            dst_i[bu] = t0i + t2i;
-            dst_r[bu + kB] = t1r + t3i;
-            dst_i[bu + kB] = t1i - t3r;
-            dst_r[bu + 2U * kB] = t0r - t2r;
-            dst_i[bu + 2U * kB] = t0i - t2i;
-            dst_r[bu + 3U * kB] = t1r - t3i;
-            dst_i[bu + 3U * kB] = t1i + t3r;
+            const std::size_t base = static_cast<std::size_t>(p * 4) * static_cast<std::size_t>(B) +
+                                     static_cast<std::size_t>(b);
+            buf0_re[base] = t0r + t2r;
+            buf0_im[base] = t0i + t2i;
+            buf0_re[base + B] = t1r + t3i;
+            buf0_im[base + B] = t1i - t3r;
+            buf0_re[base + 2 * B] = t0r - t2r;
+            buf0_im[base + 2 * B] = t0i - t2i;
+            buf0_re[base + 3 * B] = t1r - t3i;
+            buf0_im[base + 3 * B] = t1i + t3r;
         }
     }
 
@@ -2046,50 +2051,19 @@ void SpectralTransform::fft_inverse_batch(int jh0,
     double* out_im = nullptr;
     fft_stockham_from_s4<true, B>(buf1_re, buf1_im, buf0_re, buf0_im, out_re, out_im);
 
-    // Precompute NH and SH output row pointers and tile 4 x B transpose for contiguous loads/stores
-    double* row_n[B];
-    double* row_s[B];
+    // Scatter transposed batch lanes to NH and SH grid rows
     for (int b = 0; b < B; ++b) {
         const int jh = jh0 + b;
         const int jn = nlat_ - 1 - jh;
-        row_n[b] = grid_out + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
-        row_s[b] = grid_out + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
-    }
-
-    // N is a power of 2 >= 4, so N is always a multiple of 4.
-    // Transpose NH and SH in separate 4 x B tiles (128 bytes each for B=4) so each tile
-    // stays resident in registers without stack spills while writing contiguous 4-double stores.
-    for (int k = 0; k < N; k += 4) {
-        double tn[B][4];
-        const double* OPENLBM_RESTRICT rp = out_re + static_cast<std::size_t>(k) * b_stride;
-        for (int dk = 0; dk < 4; ++dk) {
-            const double* OPENLBM_RESTRICT r_dk = rp + static_cast<std::size_t>(dk) * b_stride;
-            for (int b = 0; b < B; ++b) {
-                tn[b][dk] = r_dk[b];
-            }
-        }
-        for (int b = 0; b < B; ++b) {
-            double* OPENLBM_RESTRICT rn = row_n[b] + k;
-            rn[0] = tn[b][0];
-            rn[1] = tn[b][1];
-            rn[2] = tn[b][2];
-            rn[3] = tn[b][3];
-        }
-
-        double ts[B][4];
-        const double* OPENLBM_RESTRICT ip = out_im + static_cast<std::size_t>(k) * b_stride;
-        for (int dk = 0; dk < 4; ++dk) {
-            const double* OPENLBM_RESTRICT i_dk = ip + static_cast<std::size_t>(dk) * b_stride;
-            for (int b = 0; b < B; ++b) {
-                ts[b][dk] = i_dk[b];
-            }
-        }
-        for (int b = 0; b < B; ++b) {
-            double* OPENLBM_RESTRICT rs = row_s[b] + k;
-            rs[0] = ts[b][0];
-            rs[1] = ts[b][1];
-            rs[2] = ts[b][2];
-            rs[3] = ts[b][3];
+        double* OPENLBM_RESTRICT row_n =
+            grid_out + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
+        double* OPENLBM_RESTRICT row_s =
+            grid_out + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
+        for (int k = 0; k < N; ++k) {
+            const std::size_t idx = static_cast<std::size_t>(k) * static_cast<std::size_t>(B) +
+                                    static_cast<std::size_t>(b);
+            row_n[k] = out_re[idx];
+            row_s[k] = out_im[idx];
         }
     }
 }
