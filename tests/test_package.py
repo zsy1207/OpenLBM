@@ -637,10 +637,9 @@ def test_experimental_weak_ft_damping_preset_overrides_custom_sigma_and_validati
 
 def test_experimental_weak_ft_damping_preset_from_netcdf_xarray_and_cli(tmp_io_dir) -> None:
     """Verify damping_preset forwards through from_netcdf, from_xarray, and CLI solve/integrate."""
-    import shutil
     import subprocess
 
-    from conftest import make_gill_heating, make_zonal_basic_state
+    from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
 
     with DryLBM(truncation=10, nlev=5) as model:
@@ -674,8 +673,7 @@ def test_experimental_weak_ft_damping_preset_from_netcdf_xarray_and_cli(tmp_io_d
             rtol=1e-12,
         )
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     out_solve_def = tmp_io_dir / "solve_def.nc"
     out_solve_exp = tmp_io_dir / "solve_exp.nc"
@@ -684,7 +682,7 @@ def test_experimental_weak_ft_damping_preset_from_netcdf_xarray_and_cli(tmp_io_d
     for preset, out_path in (("default", out_solve_def), ("experimental_weak_ft", out_solve_exp)):
         proc = subprocess.run(
             [
-                cli,
+                *cli,
                 "solve",
                 "-T",
                 "10",
@@ -717,7 +715,7 @@ def test_experimental_weak_ft_damping_preset_from_netcdf_xarray_and_cli(tmp_io_d
 
     proc_int = subprocess.run(
         [
-            cli,
+            *cli,
             "integrate",
             "-T",
             "10",
@@ -2531,16 +2529,14 @@ def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
 
 def test_cli_solve_preserves_and_overrides_basic_state_damping_preset(tmp_io_dir) -> None:
     """openlbm solve --basic-state preserves persisted damping_preset when omitted and overrides when supplied."""
-    import shutil
     import subprocess
     import warnings
 
-    from conftest import make_gill_heating, make_zonal_basic_state
+    from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
     from openlbm.cli import _write_any
     from openlbm.io import read_netcdf, write_netcdf
 
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     with DryLBM(
         truncation=7,
@@ -2565,7 +2561,7 @@ def test_cli_solve_preserves_and_overrides_basic_state_damping_preset(tmp_io_dir
     out_preserved = tmp_io_dir / "solve_preserved.nc"
     proc_preserved = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "--basic-state",
             str(bs_nc),
@@ -2596,7 +2592,7 @@ def test_cli_solve_preserves_and_overrides_basic_state_damping_preset(tmp_io_dir
     out_override = tmp_io_dir / "solve_override_default.nc"
     proc_override = subprocess.run(
         [
-            cli,
+            *cli,
             "solve",
             "--basic-state",
             str(bs_nc),
@@ -2644,3 +2640,46 @@ def test_cli_solve_preserves_and_overrides_basic_state_damping_preset(tmp_io_dir
         warnings.simplefilter("always")
         _write_any(tmp_io_dir / "std_leg_cli.grib2", leg_data)
     assert not caught, f"Unexpected warnings for default legacy _write_any GRIB2 export: {caught}"
+
+
+def test_no_shutil_which_openlbm_in_tests() -> None:
+    """Guard against CLI tests calling shutil.which('openlbm') instead of resolve_openlbm_cli()."""
+    import ast
+
+    tests_dir = Path(__file__).resolve().parent
+    offenders: list[str] = []
+
+    for path in sorted(tests_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_shutil_which = (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "shutil"
+                and func.attr == "which"
+            ) or (isinstance(func, ast.Name) and func.id == "which")
+            if not is_shutil_which:
+                continue
+
+            target_arg = node.args[0] if node.args else None
+            if target_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "cmd":
+                        target_arg = kw.value
+                        break
+
+            if (
+                isinstance(target_arg, ast.Constant)
+                and isinstance(target_arg.value, str)
+                and target_arg.value in {"openlbm", "openlbm.exe"}
+            ):
+                rel = path.relative_to(tests_dir.parent)
+                offenders.append(f"{rel}:{node.lineno}")
+
+    assert not offenders, (
+        "Use resolve_openlbm_cli() from conftest instead of shutil.which('openlbm'): "
+        + ", ".join(offenders)
+    )

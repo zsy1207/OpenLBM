@@ -1212,9 +1212,9 @@ void LinearOperator::apply(const double* x, double* y) const {
         double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws.tile_sigdot_p_tb.data() + tid * tile_kp1;
         double* OPENLBM_RESTRICT omega_p_buf = ws.tile_omega_p.data() + tid * tile_k;
         const detail::ApplyPhase2TileContext p2_ctx{
-            grid_,    level_stride, TILE,     bs_->T0.data(), bs_u, bs_v, bs_abs_vor, bs_div, bs_T,
-            bs_dpx,   bs_dpy,       bs_sd,    bs_op,          u_p,  v_p,  vor_p,      div_p,  T_p,
-            dpi_p_dx, dpi_p_dy,     T_flux_y, dpi_dt_grid,
+            grid_,  level_stride, bs_->T0.data(), bs_u,     bs_v,        bs_abs_vor, bs_div, bs_T,
+            bs_dpx, bs_dpy,       bs_sd,          bs_op,    u_p,         v_p,        vor_p,  div_p,
+            T_p,    dpi_p_dx,     dpi_p_dy,       T_flux_y, dpi_dt_grid,
         };
 
         const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);

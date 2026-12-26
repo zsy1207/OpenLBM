@@ -9,7 +9,6 @@
 
 #ifdef OPENLBM_STATIC
 #include "cpu_dispatch.hpp"
-#include "krylov_workspace.hpp"
 #include "slab_basis.hpp"
 #include "solver_kernels.hpp"
 #endif
@@ -172,7 +171,7 @@ DispatchRunResult run_workload() {
 void test_gcrodr_restart_tile_kernel_parity() {
     using openlbm::detail::dispatch_gcrodr_cross_dot_tile;
     using openlbm::detail::dispatch_gcrodr_update_recycled_tile;
-    using openlbm::detail::FloatBasis;
+    using openlbm::detail::FloatSlabBasis;
     using openlbm::detail::kBasisTileSize;
     using openlbm::detail::set_force_baseline_for_testing;
     using openlbm::detail::SlabBasis;
@@ -196,7 +195,7 @@ void test_gcrodr_restart_tile_kernel_parity() {
         const int m = c.k_old + c.j_cur;
         const std::size_t nblk = (c.n + kBasisTileSize - 1) / kBasisTileSize;
 
-        auto make_bases = [&](SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde) {
+        auto make_bases = [&](SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde) {
             for (int col = 0; col <= m; ++col) {
                 double* vp = V.ensure_col(col);
                 for (std::size_t t = 0; t < c.n; ++t) {
@@ -245,8 +244,8 @@ void test_gcrodr_restart_tile_kernel_parity() {
                             std::vector<double>& vt_out) {
             set_force_baseline_for_testing(force_baseline);
             SlabBasis V(c.n, m + 1, m + 1);
-            FloatBasis Z(c.n, std::max(m, c.k_new), std::max(m, c.k_new));
-            FloatBasis V_tilde(c.n, std::max(c.k_old, c.k_new), std::max(c.k_old, c.k_new));
+            FloatSlabBasis Z(c.n, std::max(m, c.k_new), std::max(m, c.k_new));
+            FloatSlabBasis V_tilde(c.n, std::max(c.k_old, c.k_new), std::max(c.k_old, c.k_new));
             make_bases(V, Z, V_tilde);
 
             cross_out.assign(static_cast<std::size_t>(m + 1) * static_cast<std::size_t>(c.k_old),
@@ -328,6 +327,7 @@ int main() {
     CHECK(default_res.bicgstab_info.pinned_rel_residual <= 1e-10);
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.gcrodr_x) < 1e-8);
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.bicgstab_x) < 1e-8);
+    CHECK(rel_l2_diff(default_res.gcrodr_x, default_res.gmres_x) < 1e-8);
 
 #ifdef OPENLBM_STATIC
     // Verify CPUID/XCR0 capability gating for both GCC/Clang (-mavx2 -mfma)
@@ -445,6 +445,71 @@ int main() {
     CHECK(rel_l2_diff(default_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
 
     test_gcrodr_restart_tile_kernel_parity();
+
+    // Direct coverage of dispatch_float_basis_combine_tile across odd vector lengths and
+    // column counts not divisible by 4, verifying both default (AVX2 when available) and
+    // forced baseline against an exact double-precision reference.
+    {
+        using openlbm::detail::dispatch_float_basis_combine_tile;
+        using openlbm::detail::FloatSlabBasis;
+        using openlbm::detail::kBasisTileSize;
+
+        const std::size_t odd_lengths[] = {1, 7, 17, 513, 1029};
+        const int col_counts[] = {0, 1, 2, 3, 5, 7, 11};
+        constexpr int kMaxCols = 11;
+
+        for (const std::size_t n : odd_lengths) {
+            FloatSlabBasis basis(n, /*requested_slab_cols=*/4, kMaxCols);
+            for (int c = 0; c < kMaxCols; ++c) {
+                float* col = basis.ensure_col(c);
+                for (std::size_t t = 0; t < n; ++t) {
+                    const double v =
+                        std::sin(0.13 * static_cast<double>(t + 1) + 0.7 * static_cast<double>(c));
+                    col[t] = static_cast<float>(v);
+                }
+            }
+
+            std::vector<double> coeffs(kMaxCols, 0.0);
+            for (int c = 0; c < kMaxCols; ++c) {
+                coeffs[static_cast<std::size_t>(c)] =
+                    ((c % 2 == 0) ? 1.0 : -1.0) * (0.25 + 0.17 * static_cast<double>(c));
+            }
+
+            const std::size_t nblk = (n + kBasisTileSize - 1) / kBasisTileSize;
+            for (const int count : col_counts) {
+                std::vector<double> ref(n, 0.0);
+                for (int c = 0; c < count; ++c) {
+                    const float* col = basis.col(c);
+                    const double ci = coeffs[static_cast<std::size_t>(c)];
+                    for (std::size_t t = 0; t < n; ++t) {
+                        ref[t] += ci * static_cast<double>(col[t]);
+                    }
+                }
+
+                std::vector<double> out_default(n, -999.0);
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_float_basis_combine_tile(basis, coeffs.data(), count, b0, len,
+                                                      out_default.data() + b0);
+                }
+
+                openlbm::detail::set_force_baseline_for_testing(true);
+                std::vector<double> out_baseline(n, -999.0);
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_float_basis_combine_tile(basis, coeffs.data(), count, b0, len,
+                                                      out_baseline.data() + b0);
+                }
+                openlbm::detail::set_force_baseline_for_testing(false);
+
+                CHECK(rel_l2_diff(out_default, ref) < 1e-13);
+                CHECK(rel_l2_diff(out_baseline, ref) < 1e-13);
+                CHECK(rel_l2_diff(out_default, out_baseline) < 1e-13);
+            }
+        }
+    }
 #endif
 
     if (g_failures > 0) {

@@ -13,13 +13,12 @@
 
 namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE {
 
-using detail::FloatBasis;
 using detail::FloatSlabBasis;
 using detail::kCacheLineBytes;
 using detail::SlabBasis;
 
-double dot_impl(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
-                std::size_t n) noexcept {
+static double dot_impl(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
+                       std::size_t n) noexcept {
     double s = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         s += a[i] * b[i];
@@ -183,7 +182,7 @@ void float_basis_combine_tile_impl(const FloatSlabBasis& store, const double* c,
     }
 }
 
-void gcrodr_cross_dot_tile_impl(const double* OPENLBM_RESTRICT vi, const FloatBasis& V_tilde,
+void gcrodr_cross_dot_tile_impl(const double* OPENLBM_RESTRICT vi, const FloatSlabBasis& V_tilde,
                                 int k_old, std::size_t b, std::size_t len,
                                 double* OPENLBM_RESTRICT dst_row) noexcept {
     vi = std::assume_aligned<kCacheLineBytes>(vi);
@@ -230,13 +229,12 @@ void gcrodr_cross_dot_tile_impl(const double* OPENLBM_RESTRICT vi, const FloatBa
 namespace {
 
 template <std::size_t FixedSubLen>
-inline void
-gcrodr_update_recycled_subtile(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde, int k_old, int m,
-                               int k_new, const double* OPENLBM_RESTRICT Q_C, std::size_t qc_stride,
-                               const double* OPENLBM_RESTRICT P_k, std::size_t pk_stride,
-                               std::size_t sub_b, std::size_t runtime_sub_len,
-                               double* OPENLBM_RESTRICT c_tile, double* OPENLBM_RESTRICT u_tile,
-                               double* OPENLBM_RESTRICT vt_tile) noexcept {
+inline void gcrodr_update_recycled_subtile(
+    SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
+    const double* OPENLBM_RESTRICT Q_C, std::size_t qc_stride, const double* OPENLBM_RESTRICT P_k,
+    std::size_t pk_stride, std::size_t sub_b, std::size_t runtime_sub_len,
+    double* OPENLBM_RESTRICT c_tile, double* OPENLBM_RESTRICT u_tile,
+    double* OPENLBM_RESTRICT vt_tile) noexcept {
     const std::size_t sub_len = (FixedSubLen != 0) ? FixedSubLen : runtime_sub_len;
     const std::size_t ku = static_cast<std::size_t>(k_new);
     const std::size_t tile_elems = sub_len * ku;
@@ -407,13 +405,11 @@ gcrodr_update_recycled_subtile(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde,
 
 } // namespace
 
-void gcrodr_update_recycled_tile_impl(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde, int k_old,
-                                      int m, int k_new, const double* OPENLBM_RESTRICT Q_C,
-                                      int qc_cols, const double* OPENLBM_RESTRICT P_k, int pk_cols,
-                                      std::size_t b, std::size_t len,
-                                      double* OPENLBM_RESTRICT c_tile,
-                                      double* OPENLBM_RESTRICT u_tile,
-                                      double* OPENLBM_RESTRICT vt_tile) noexcept {
+void gcrodr_update_recycled_tile_impl(
+    SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
+    const double* OPENLBM_RESTRICT Q_C, int qc_cols, const double* OPENLBM_RESTRICT P_k,
+    int pk_cols, std::size_t b, std::size_t len, double* OPENLBM_RESTRICT c_tile,
+    double* OPENLBM_RESTRICT u_tile, double* OPENLBM_RESTRICT vt_tile) noexcept {
     if (k_new <= 0 || len == 0) return;
 
     // Sub-tile each kBasisTileSize (512) row block into cache-resident 64-element chunks so

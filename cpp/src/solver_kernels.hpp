@@ -4,7 +4,6 @@
 #include <cstddef>
 
 #include "cpu_dispatch.hpp"
-#include "krylov_workspace.hpp"
 #include "openlbm/operator.hpp"
 #include "slab_basis.hpp"
 
@@ -50,7 +49,6 @@ struct BicgstabKernelResult {
 
 namespace openlbm::kernels::baseline {
 
-double dot_impl(const double* a, const double* b, std::size_t n) noexcept;
 double norm2_impl(const double* a, std::size_t n) noexcept;
 void axpy_impl(double alpha, const double* x, double* y, std::size_t n) noexcept;
 void scale_vec_impl(const double* in, const double* weights, double* out, std::size_t n,
@@ -62,10 +60,10 @@ void update_basis_tile_4way_impl(const detail::SlabBasis& V, const double* coeff
                                  double* wb, std::size_t b, std::size_t len) noexcept;
 void float_basis_combine_tile_impl(const detail::FloatSlabBasis& store, const double* c, int count,
                                    std::size_t b, std::size_t len, double* out) noexcept;
-void gcrodr_cross_dot_tile_impl(const double* vi, const detail::FloatBasis& V_tilde, int k_old,
+void gcrodr_cross_dot_tile_impl(const double* vi, const detail::FloatSlabBasis& V_tilde, int k_old,
                                 std::size_t b, std::size_t len, double* dst_row) noexcept;
-void gcrodr_update_recycled_tile_impl(detail::SlabBasis& V, detail::FloatBasis& Z,
-                                      detail::FloatBasis& V_tilde, int k_old, int m, int k_new,
+void gcrodr_update_recycled_tile_impl(detail::SlabBasis& V, detail::FloatSlabBasis& Z,
+                                      detail::FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
                                       const double* Q_C, int qc_cols, const double* P_k,
                                       int pk_cols, std::size_t b, std::size_t len, double* c_tile,
                                       double* u_tile, double* vt_tile) noexcept;
@@ -76,7 +74,6 @@ detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernel
 #if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
 namespace openlbm::kernels::avx2 {
 
-double dot_impl(const double* a, const double* b, std::size_t n) noexcept;
 double norm2_impl(const double* a, std::size_t n) noexcept;
 void axpy_impl(double alpha, const double* x, double* y, std::size_t n) noexcept;
 void scale_vec_impl(const double* in, const double* weights, double* out, std::size_t n,
@@ -88,10 +85,10 @@ void update_basis_tile_4way_impl(const detail::SlabBasis& V, const double* coeff
                                  double* wb, std::size_t b, std::size_t len) noexcept;
 void float_basis_combine_tile_impl(const detail::FloatSlabBasis& store, const double* c, int count,
                                    std::size_t b, std::size_t len, double* out) noexcept;
-void gcrodr_cross_dot_tile_impl(const double* vi, const detail::FloatBasis& V_tilde, int k_old,
+void gcrodr_cross_dot_tile_impl(const double* vi, const detail::FloatSlabBasis& V_tilde, int k_old,
                                 std::size_t b, std::size_t len, double* dst_row) noexcept;
-void gcrodr_update_recycled_tile_impl(detail::SlabBasis& V, detail::FloatBasis& Z,
-                                      detail::FloatBasis& V_tilde, int k_old, int m, int k_new,
+void gcrodr_update_recycled_tile_impl(detail::SlabBasis& V, detail::FloatSlabBasis& Z,
+                                      detail::FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
                                       const double* Q_C, int qc_cols, const double* P_k,
                                       int pk_cols, std::size_t b, std::size_t len, double* c_tile,
                                       double* u_tile, double* vt_tile) noexcept;
@@ -101,13 +98,6 @@ detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernel
 #endif
 
 namespace openlbm::detail {
-
-inline double dispatch_dot(const double* a, const double* b, std::size_t n) noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (use_avx2_fma()) return kernels::avx2::dot_impl(a, b, n);
-#endif
-    return kernels::baseline::dot_impl(a, b, n);
-}
 
 inline double dispatch_norm2(const double* a, std::size_t n) noexcept {
 #if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
@@ -179,8 +169,8 @@ inline void dispatch_float_basis_combine_tile(const FloatSlabBasis& store, const
     kernels::baseline::float_basis_combine_tile_impl(store, c, count, b, len, out);
 }
 
-inline void dispatch_gcrodr_cross_dot_tile(const double* vi, const FloatBasis& V_tilde, int k_old,
-                                           std::size_t b, std::size_t len,
+inline void dispatch_gcrodr_cross_dot_tile(const double* vi, const FloatSlabBasis& V_tilde,
+                                           int k_old, std::size_t b, std::size_t len,
                                            double* dst_row) noexcept {
 #if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
     if (use_avx2_fma()) {
@@ -191,11 +181,12 @@ inline void dispatch_gcrodr_cross_dot_tile(const double* vi, const FloatBasis& V
     kernels::baseline::gcrodr_cross_dot_tile_impl(vi, V_tilde, k_old, b, len, dst_row);
 }
 
-inline void dispatch_gcrodr_update_recycled_tile(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde,
-                                                 int k_old, int m, int k_new, const double* Q_C,
-                                                 int qc_cols, const double* P_k, int pk_cols,
-                                                 std::size_t b, std::size_t len, double* c_tile,
-                                                 double* u_tile, double* vt_tile) noexcept {
+inline void dispatch_gcrodr_update_recycled_tile(SlabBasis& V, FloatSlabBasis& Z,
+                                                 FloatSlabBasis& V_tilde, int k_old, int m,
+                                                 int k_new, const double* Q_C, int qc_cols,
+                                                 const double* P_k, int pk_cols, std::size_t b,
+                                                 std::size_t len, double* c_tile, double* u_tile,
+                                                 double* vt_tile) noexcept {
 #if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
     if (use_avx2_fma()) {
         kernels::avx2::gcrodr_update_recycled_tile_impl(V, Z, V_tilde, k_old, m, k_new, Q_C,
