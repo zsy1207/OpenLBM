@@ -420,3 +420,44 @@ def test_packed_modal_chunks_concurrent_local_scratch():
             "previous_pressure_anomaly_pa",
         ):
             np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
+
+
+@pytest.mark.parametrize("t,k", [(1, 1), (3, 4), (7, 3), (23, 3)])
+def test_packed_midpoint_does_not_contract_empty_triangular_tail(t, k, monkeypatch):
+    # A triangular system's final backward row is a direct diagonal solve.
+    # In particular K=1 has no contraction at all. Avoid relying on an
+    # einsum implementation to initialize an empty reduction to zero.
+    original = np.einsum
+    calls = []
+
+    def nonempty_only(subscripts, a, b, *args, **kwargs):
+        assert a.size and b.size, "midpoint attempted an empty triangular contraction"
+        calls.append((a.shape, b.shape))
+        return original(subscripts, a, b, *args, **kwargs)
+
+    monkeypatch.setattr(np, "einsum", nonempty_only)
+    split = _make_split(t, k)
+    delta = 1200
+    stepper = _toy(t, k, delta, split)
+    nm = stepper.nmodes
+    scales = np.r_[np.full(2 * k, 1e-6), np.ones(k), 1e-3]
+    rng = np.random.default_rng(651)
+    state = stepper.start((rng.normal(size=(3 * k + 1, nm)) * scales[:, None]).ravel())
+    for dt in (delta / 4, delta / 2, delta, delta):
+        force = rng.normal(size=(3 * k + 1, nm)) * scales[:, None] * 1e-5
+        prior = state.previous_spec.reshape(3 * k + 1, nm)
+        current = state.current_spec.reshape(prior.shape)
+        expected = np.column_stack(
+            [
+                _dense(prior[:, i], current[:, i], force[:, i], dt, n, split)
+                for i, n in enumerate(_mode_degree(t))
+            ]
+        )
+        state = stepper.advance(state, force.ravel())
+        np.testing.assert_allclose(
+            state.current_spec.reshape(prior.shape) / scales[:, None],
+            expected / scales[:, None],
+            rtol=2e-12,
+            atol=2e-13,
+        )
+    assert bool(calls) == (k > 1)
