@@ -1,5 +1,6 @@
 """Synthetic mechanics only: never manufacture a successful old-LBM reference."""
 
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -51,7 +52,9 @@ def test_missing_old_reference_is_not_admissible(driver):
 
 def test_native_build_attestation_negative_controls(driver):
     with pytest.raises(ValueError, match="independent actual OpenLBM native build review required"):
-        driver.verify_native_build_review({}, native_sha="", sources={}, build_log_sha="")
+        driver.verify_native_build_review(
+            {}, native_sha="", sources={}, build_log_sha="", expected_version="0.3.0"
+        )
     # This inconsistent synthetic review intentionally cannot be accepted.
     review = {
         "schema": driver.BUILD_REVIEW_SCHEMA,
@@ -62,12 +65,16 @@ def test_native_build_attestation_negative_controls(driver):
     }
     with pytest.raises(ValueError, match="native artifact pin differs"):
         driver.verify_native_build_review(
-            review, native_sha="different", sources={}, build_log_sha=""
+            review, native_sha="different", sources={}, build_log_sha="", expected_version="0.3.0"
         )
     review["native_sha256"] = "test-artifact"
     with pytest.raises(ValueError, match="actual build log pin differs"):
         driver.verify_native_build_review(
-            review, native_sha="test-artifact", sources={}, build_log_sha="different"
+            review,
+            native_sha="test-artifact",
+            sources={},
+            build_log_sha="different",
+            expected_version="0.3.0",
         )
     review["build_log_sha256"] = "test-log"
     review["native_source_git_objects"] = {"cpp": "other-native-tree"}
@@ -77,14 +84,129 @@ def test_native_build_attestation_negative_controls(driver):
             native_sha="test-artifact",
             sources={"cpp": "actual-tree"},
             build_log_sha="test-log",
+            expected_version="0.3.0",
         )
     review["native_source_git_objects"] = {"cpp": "actual-tree"}
+    with pytest.raises(ValueError, match="built native version differs"):
+        driver.verify_native_build_review(
+            review,
+            native_sha="test-artifact",
+            sources={"cpp": "actual-tree"},
+            build_log_sha="test-log",
+            expected_version="0.3.0",
+        )
+    review["actual_native_version"] = "0.3.0"
     with pytest.raises(ValueError, match="review checks incomplete"):
         driver.verify_native_build_review(
             review,
             native_sha="test-artifact",
             sources={"cpp": "actual-tree"},
             build_log_sha="test-log",
+            expected_version="0.3.0",
+        )
+
+
+def test_v1_native_review_explicitly_excluded(driver):
+    # Schema-v1 cannot authorize this path even if other synthetic fields
+    # resemble an otherwise matching review; the source pyproject was absent.
+    with pytest.raises(ValueError, match="independent actual OpenLBM native build review required"):
+        driver.verify_native_build_review(
+            {
+                "schema": "independent-openlbm-native-build-review-1",
+                "status": "passed_actual_openlbm_native_build_review",
+                "reviewer": "synthetic sentinel",
+            },
+            native_sha="",
+            sources={},
+            build_log_sha="",
+            expected_version="0.3.0",
+        )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '[project]\nversion = "0.2.0"\nversion = "0.3.0"\n',
+        '[project]\nversion = "0.2.0"\n[project]\nversion = "0.3.0"\n',
+        '[project] # not a CMake literal section\nversion = "0.3.0"\n',
+        "[project]\nversion = '0.3.0'\n",
+        '[project]\nversion = "0.3.bad"\n',
+        '[project]\n"version" = "0.3.0"\n',
+        "[project]\nversion =\n",
+        '[tool.example]\nversion = "0.3.0"\n',
+    ],
+)
+def test_ambiguous_or_missing_source_project_version_rejected(driver, tmp_path, text):
+    (tmp_path / "pyproject.toml").write_text(text)
+    with pytest.raises(ValueError):
+        driver.project_version(tmp_path)
+
+
+def test_literal_source_project_version(driver, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '# version = "unrelated"\n[project]\nname = "synthetic"\nversion = "0.3.0rc1" # exact suffix\n'
+        '[tool.test]\nversion = "unrelated"\n'
+    )
+    assert driver.project_version(tmp_path) == "0.3.0rc1"
+
+
+def test_version_bump_changes_native_source_review_identity(driver, tmp_path):
+    # A small synthetic Git repository (not old-model data) demonstrates
+    # version-only metadata changes invalidate the previous native review.
+    (tmp_path / "cpp").mkdir()
+    for name in ("cpp/sentinel.cpp", "CMakeLists.txt", "Makefile"):
+        (tmp_path / name).write_text("synthetic build source sentinel\n")
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nversion = "0.2.0"\n')
+
+    def git(*args):
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(tmp_path),
+                "-c",
+                "user.name=synthetic test",
+                "-c",
+                "user.email=synthetic@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=" + str(tmp_path / "no-hooks"),
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "synthetic old native source version")
+    before = driver.native_build_identity(tmp_path)
+    assert driver.project_version(tmp_path) == "0.2.0"
+    pyproject.write_text('[project]\nversion = "0.3.0"\n')
+    git("add", "pyproject.toml")
+    git("commit", "-qm", "synthetic version-only change")
+    after = driver.native_build_identity(tmp_path)
+    assert set(after) == {"cpp", "CMakeLists.txt", "Makefile", "pyproject.toml"}
+    assert {k for k in after if after[k] != before[k]} == {"pyproject.toml"}
+    assert driver.project_version(tmp_path) == "0.3.0"
+    inconsistent = {
+        "schema": driver.BUILD_REVIEW_SCHEMA,
+        "status": "passed_actual_openlbm_native_build_review",
+        "reviewer": "synthetic sentinel",
+        "native_sha256": "test-artifact",
+        "build_log_sha256": "test-log",
+        "actual_native_version": "0.3.0",
+        "native_source_git_objects": before,
+    }
+    with pytest.raises(ValueError, match="native source objects differ"):
+        driver.verify_native_build_review(
+            inconsistent,
+            native_sha="test-artifact",
+            sources=after,
+            build_log_sha="test-log",
+            expected_version="0.3.0",
         )
 
 
@@ -264,3 +386,13 @@ def test_native_input_rejects_synthetic_defects(driver, defect):
             d["rayleigh_vor_total_per_s"] = d["rayleigh_vor_total_per_s"] * 1.1
         with pytest.raises(ValueError):
             driver.install_historical_input(model, c, d)
+
+
+def test_actual_loaded_native_version_gate(driver):
+    # Real current native artifact on a tiny synthetic mode, no old run.
+    expected = driver.project_version(Path(__file__).resolve().parents[1])
+    model, _c, _d = synthetic_setup(driver)
+    with model:
+        assert driver.require_native_version(model, expected) == expected
+        with pytest.raises(ValueError, match="actual loaded native version differs"):
+            driver.require_native_version(model, expected + "+different")
