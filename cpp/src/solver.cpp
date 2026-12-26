@@ -901,16 +901,6 @@ inline KrylovRhsStatus init_krylov_rhs(const double* OPENLBM_RESTRICT f_spec,
     return KrylovRhsStatus::Ready;
 }
 
-inline void apply_scaled_precond(const EquationScale& eq, const LinearOperator& op,
-                                 const double* in, double* precond_out, double* out,
-                                 double* scratch, std::size_t N, int& matvecs) {
-    eq.unscale(in, scratch, N);
-    op.apply_preconditioner(scratch, precond_out);
-    op.apply_steady(precond_out, scratch);
-    eq.scale(scratch, out, N);
-    ++matvecs;
-}
-
 // Note: work and res_out may alias (e.g., in-place u_tmp in solve_bicgstab).
 inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const LinearOperator& op,
                                                const double* x, const double* b, double b_norm,
