@@ -460,6 +460,17 @@ class OpenLBMLib:
             return bool(self.lib.openlbm_integrate_skips_null_info())
         return False
 
+    def avx2_analysis_panels_enabled(self) -> bool:
+        """Return whether opt-in AVX2+FMA horizontal-reduction analysis panels are active.
+
+        Older native libraries lacking ``openlbm_avx2_analysis_panels_enabled`` do
+        not implement the opt-in AVX2+FMA analysis panel path, so this returns
+        ``False`` to preserve default checkpoint fingerprints.
+        """
+        if self.has_avx2_analysis_panels_enabled:
+            return bool(self.lib.openlbm_avx2_analysis_panels_enabled())
+        return False
+
     def _bind(self) -> None:
         lib = self.lib
         c_vp = ctypes.c_void_p

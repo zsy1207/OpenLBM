@@ -35,6 +35,10 @@ _AVX2_ANALYSIS_PANELS_TAG = "numerical_path:avx2-fma-analysis-panels-1"
 
 def _avx2_analysis_panels_enabled(model):
     core_lib = getattr(model, "_core", None)
+    if core_lib is not None:
+        query = getattr(core_lib, "avx2_analysis_panels_enabled", None)
+        if callable(query):
+            return bool(query())
     lib = getattr(model, "_lib", None)
     if (
         core_lib is not None

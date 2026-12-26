@@ -495,7 +495,10 @@ with DryLBM(
 
     def run_mode(simd_value, peer=None):
         env = os.environ.copy()
-        env["OPENLBM_SIMD"] = simd_value
+        if simd_value is None:
+            env.pop("OPENLBM_SIMD", None)
+        else:
+            env["OPENLBM_SIMD"] = simd_value
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{python_dir}{os.pathsep}{existing}" if existing else python_dir
         if peer is not None:
@@ -511,28 +514,50 @@ with DryLBM(
         )
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
+    res_default = run_mode(None)
     res_auto = run_mode("auto")
     res_sse2 = run_mode("sse2")
-    res_panels = run_mode("avx2-fma-panels", peer=res_auto)
+    res_panels = run_mode("avx2-fma-panels", peer=res_default)
 
+    assert not res_default["enabled"]
     assert not res_auto["enabled"]
     assert not res_sse2["enabled"]
+    assert res_default["same_mode_exact"]
     assert res_auto["same_mode_exact"]
     assert res_sse2["same_mode_exact"]
     assert res_panels["same_mode_exact"]
+    assert res_default["curl_div_exact"]
     assert res_auto["curl_div_exact"]
     assert res_sse2["curl_div_exact"]
     assert res_panels["curl_div_exact"]
-    assert res_auto["sha256"] == res_sse2["sha256"]
+    assert res_default["sha256"] == res_auto["sha256"] == res_sse2["sha256"]
+    for key in ("current_spec", "previous_spec", "cur_p", "prev_p"):
+        assert np.array_equal(
+            np.asarray(res_default[key], dtype=np.float64),
+            np.asarray(res_auto[key], dtype=np.float64),
+        )
 
     if res_panels["enabled"]:
-        assert res_panels["sha256"] != res_auto["sha256"]
+        assert res_panels["sha256"] != res_default["sha256"]
         assert res_panels["peer_rejected"] is True
-        res_auto_vs_panels = run_mode("auto", peer=res_panels)
-        assert res_auto_vs_panels["peer_rejected"] is True
+        res_default_vs_panels = run_mode(None, peer=res_panels)
+        assert res_default_vs_panels["peer_rejected"] is True
         a = np.asarray(res_panels["current_spec"], dtype=np.float64)
-        b = np.asarray(res_auto["current_spec"], dtype=np.float64)
+        b = np.asarray(res_default["current_spec"], dtype=np.float64)
         rel_l2 = float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
         assert rel_l2 < 1e-13
     else:
-        assert res_panels["sha256"] == res_auto["sha256"]
+        assert res_panels["sha256"] == res_default["sha256"]
+
+    # Older native libraries lacking openlbm_avx2_analysis_panels_enabled must
+    # report disabled and retain the exact default configuration_sha256.
+    from openlbm.legacy_tintgr import _avx2_analysis_panels_enabled
+
+    class _OldCore:
+        has_avx2_analysis_panels_enabled = False
+
+    class _OldModel:
+        _core = _OldCore()
+        _lib = object()
+
+    assert _avx2_analysis_panels_enabled(_OldModel()) is False

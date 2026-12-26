@@ -195,8 +195,11 @@ DispatchRunResult run_workload() {
 
 int main() {
     const bool env_requests_panels = env_requests_avx2_fma_analysis_panels();
+    const int initial_panels_c_api = openlbm_avx2_analysis_panels_enabled();
     if (!env_requests_panels) {
-        CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
+        CHECK(initial_panels_c_api == 0);
+    } else {
+        CHECK(initial_panels_c_api == 0 || initial_panels_c_api == 1);
     }
 
     DispatchRunResult default_res = run_workload();
@@ -305,8 +308,10 @@ int main() {
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
     DispatchRunResult baseline_res = run_workload();
     openlbm::detail::set_force_baseline_for_testing(false);
@@ -334,6 +339,7 @@ int main() {
     // parity against both the default path and forced SSE2 baseline.
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
     CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == openlbm::detail::use_avx2_fma());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (openlbm::detail::use_avx2_fma() ? 1 : 0));
     DispatchRunResult panels_res = run_workload();
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
     CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);

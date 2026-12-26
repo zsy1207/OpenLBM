@@ -1397,6 +1397,8 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
     assert int(SolverType.GMRES_LOWMEM) == 2
     assert int(SolverType.GCRODR) == 3
     assert real_core.has_supports_solver_type is True
+    assert real_core.has_avx2_analysis_panels_enabled is True
+    assert real_core.has_integrate_skips_null_info is True
     assert real_core.supports_solver_type(SolverType.GMRES) is True
     assert real_core.supports_solver_type(SolverType.BICGSTAB) is True
     assert real_core.supports_solver_type(SolverType.GMRES_LOWMEM) is True
@@ -1406,6 +1408,7 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
 
     # 1. Faithful v0.1 library proxy: lacks openlbm_supports_solver_type, V2, *_ex, and *_with_norm
     v01_hidden = {
+        "openlbm_avx2_analysis_panels_enabled",
         "openlbm_supports_solver_type",
         "openlbm_default_config_v2",
         "openlbm_create_v2",
@@ -1446,6 +1449,8 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
     v01_core.lib = _V01LibProxy(real_core.lib)
     v01_core._bind()
     assert v01_core.has_supports_solver_type is False
+    assert v01_core.has_avx2_analysis_panels_enabled is False
+    assert v01_core.avx2_analysis_panels_enabled() is False
     assert v01_core.has_integrate_skips_null_info is False
     assert v01_core.integrate_skips_null_info() is False
     assert v01_core.supports_solver_type(SolverType.GMRES) is True
