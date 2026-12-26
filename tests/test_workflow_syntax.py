@@ -281,3 +281,134 @@ def test_makefile_ctest_preexisting_build_testing_off_cache(tmp_path):
     combined = disabled_test.stdout + disabled_test.stderr
     assert disabled_test.returncode != 0, combined
     assert "No tests were found" in combined
+
+
+def test_composite_actions_yaml_and_ci_compiler_cache():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+    action_paths = sorted((repo_root / ".github/actions").glob("*/action.yml"))
+    assert action_paths, "Expected at least one composite action under .github/actions/*/action.yml"
+
+    actions = {}
+    for path in action_paths:
+        source = path.read_text(encoding="utf-8")
+        yaml.safe_load(source)
+        doc = yaml.load(source, Loader=yaml.BaseLoader)
+        assert doc.get("runs", {}).get("using") == "composite"
+        steps = doc["runs"].get("steps", [])
+        assert steps, f"Composite action {path} must define at least one step"
+        for step in steps:
+            if "run" in step:
+                assert step.get("shell"), f"Composite action {path} run step missing explicit shell"
+        actions[path.parent.name] = (doc, source)
+
+    assert "setup-compiler-cache" in actions
+    _, action_source = actions["setup-compiler-cache"]
+    assert '$sccacheVersion = "0.23.0"' in action_source
+    assert "SCCACHE_VERSION=$sccacheVersion" in action_source
+
+    ci_path = repo_root / ".github/workflows/ci.yml"
+    ci_source = ci_path.read_text(encoding="utf-8")
+    ci_doc = yaml.load(ci_source, Loader=yaml.BaseLoader)
+    assert "sccache 0.23.0" not in ci_source
+
+    wrapper_path = repo_root / ".github/scripts/run_with_sccache.sh"
+    assert wrapper_path.is_file()
+
+    for job_name in ("build-and-test", "cpp-tests"):
+        steps = ci_doc["jobs"][job_name]["steps"]
+        assert any(s.get("uses") == "./.github/actions/setup-compiler-cache" for s in steps), (
+            f"{job_name} must use ./.github/actions/setup-compiler-cache"
+        )
+        assert any(".github/scripts/run_with_sccache.sh" in s.get("run", "") for s in steps), (
+            f"{job_name} must invoke .github/scripts/run_with_sccache.sh"
+        )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("bash"),
+    reason="run_with_sccache.sh mock test requires POSIX bash",
+)
+def test_run_with_sccache_wrapper_behavior(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / ".github/scripts/run_with_sccache.sh"
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    mock_sccache = mock_bin / "sccache"
+    mock_sccache.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$1" in\n'
+        '  --version) printf "sccache %s\\r\\n" "${MOCK_SCCACHE_VERSION:-0.23.0}" ;;\n'
+        "  --start-server) exit 0 ;;\n"
+        "  --zero-stats) exit 0 ;;\n"
+        "  --show-stats)\n"
+        '    printf "Compile requests                 %s\\r\\n" "${MOCK_TOTAL:-2}"\n'
+        '    printf "Cache hits                       %s\\r\\n" "${MOCK_HITS:-1}"\n'
+        '    printf "Cache misses                     %s\\r\\n" "${MOCK_MISSES:-1}"\n'
+        "    ;;\n"
+        '  *) echo "unexpected sccache arg: $1" >&2; exit 2 ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    mock_sccache.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{mock_bin}:{os.environ.get('PATH', '')}",
+        "SCCACHE_VERSION": "0.23.0",
+    }
+
+    ok = subprocess.run(
+        ["bash", str(script), "echo", "build-ran"],
+        cwd=repo_root,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert "build-ran" in ok.stdout
+    assert "sccache cacheable calls: 2" in ok.stdout
+
+    bad_ver = subprocess.run(
+        ["bash", str(script), "echo", "should-not-run"],
+        cwd=repo_root,
+        env={**base_env, "MOCK_SCCACHE_VERSION": "0.22.0"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_ver.returncode != 0
+    assert "should-not-run" not in bad_ver.stdout
+
+    zero_calls = subprocess.run(
+        ["bash", str(script), "echo", "build-ran"],
+        cwd=repo_root,
+        env={**base_env, "MOCK_HITS": "0", "MOCK_MISSES": "0"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert zero_calls.returncode != 0
+    assert "sccache cacheable calls: 0" in zero_calls.stdout
+
+    cmd_fail = subprocess.run(
+        ["bash", str(script), "false"],
+        cwd=repo_root,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cmd_fail.returncode != 0
+
+    missing_ver_env = {k: v for k, v in base_env.items() if k != "SCCACHE_VERSION"}
+    missing_ver = subprocess.run(
+        ["bash", str(script), "echo", "should-not-run"],
+        cwd=repo_root,
+        env=missing_ver_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_ver.returncode != 0
