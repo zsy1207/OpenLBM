@@ -346,3 +346,22 @@ def test_allocation_failure_keeps_cache_consistent_and_reusable(monkeypatch):
         cached = [weakref.ref(v) for lu, piv, _ in solver._factors for v in (lu, piv)]
         solver.clear_factors()
         assert solver._factors is None and all(r() is None for r in cached)
+
+
+def test_project_then_solve_does_not_erase_nonzero_retained_source():
+    # Regression against a false analytic-zero result before the solver even
+    # receives input. A wider float's tiny n=0 source may still be explicitly
+    # projected away, as the caller chooses to discard that degree.
+    if not np.finfo(np.longdouble).tiny < np.finfo(np.float64).tiny:
+        pytest.skip("longdouble has no wider floating range on this platform")
+    with _pair() as (F, Z):
+        tiny = np.longdouble(np.finfo(np.float64).smallest_subnormal) / np.longdouble(4)
+        f = np.zeros(F._dims[-1], dtype=np.longdouble)
+        f[1] = tiny
+        with pytest.raises(ValueError, match="nonzero retained coefficient"):
+            F.project(f)
+        f[1] = 0.0
+        f[0] = tiny
+        projected = F.project(f)
+        r = LegacyAIMSteadyDry(F, Z).solve(projected)
+        assert r.verification == "analytic_zero" and not np.any(r.state_spec)

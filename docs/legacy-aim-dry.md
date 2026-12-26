@@ -35,7 +35,9 @@ Simply taking a longitude mean or projecting winds as a vector is not a
 verified substitute for that operation. This diagnostic neither generates
 nor certifies the exact old zonal basic state.
 
-- project(x) explicitly removes n=0 from every spectral row.
+- project(x) explicitly removes n=0 from every spectral row and rejects
+  nonzero retained input coefficients that would become zero on conversion
+  to float64.
 - apply_operator(x) samples the one-stage tendency at equal current/prior,
   projects output, and never returns the continuous physical operator.
 - sample_zonal_full_tendency(x, nstp=1) retains the full projected zonal

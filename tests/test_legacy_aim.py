@@ -545,3 +545,33 @@ def test_complete_zonal_matrix_action_rejects_invalid_stage_inputs_and_stale_mod
         model.set_basic_state(**basic, warn_subtruncation=False)
         with pytest.raises(ValueError, match="changed"):
             aim.apply_zonal_matrix_tendency(sample)
+
+
+def test_project_preserves_nonzero_representable_coefficients_and_rejects_cast_to_zero():
+    with _model(zonal=True) as model:
+        aim = _aim(model)
+        values = np.zeros(model.state_size)
+        subnormal = np.finfo(np.float64).smallest_subnormal
+        values[1] = subnormal
+        values[2] = -subnormal
+        values[0] = 1.0
+        expected = values.copy()
+        expected[0] = 0.0
+        np.testing.assert_array_equal(aim.project(values), expected)
+        np.testing.assert_array_equal(aim.project(np.zeros_like(values)), np.zeros_like(values))
+        # Only test wider-than-float64 floating range when the platform
+        # actually offers it. Windows longdouble often equals double.
+        if np.finfo(np.longdouble).tiny < np.finfo(np.float64).tiny:
+            tiny = np.longdouble(subnormal) / np.longdouble(4)
+            assert tiny > 0 and float(tiny) == 0
+            raw = np.zeros(values.shape, dtype=np.longdouble)
+            raw[1] = tiny
+            for sign in (1, -1):
+                raw[1] = sign * tiny
+                with pytest.raises(ValueError, match="nonzero retained coefficient"):
+                    aim.project(raw)
+            raw[1] = 1.0
+            raw[0] = tiny
+            expected = np.zeros_like(values)
+            expected[1] = 1.0
+            np.testing.assert_array_equal(aim.project(raw), expected)
