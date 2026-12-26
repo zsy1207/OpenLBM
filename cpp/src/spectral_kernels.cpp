@@ -987,6 +987,16 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
 #endif
 }
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+inline double hsum256_pd(__m256d v) noexcept {
+    const __m128d lo = _mm256_castpd256_pd128(v);
+    const __m128d hi = _mm256_extractf128_pd(v, 1);
+    const __m128d sum2 = _mm_add_pd(lo, hi);
+    const __m128d hi64 = _mm_unpackhi_pd(sum2, sum2);
+    return _mm_cvtsd_f64(_mm_add_sd(sum2, hi64));
+}
+#endif
+
 template <bool Accumulate, int NB>
 inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                                  double alpha, const double* OPENLBM_RESTRICT in0,
@@ -1002,7 +1012,50 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
         [[maybe_unused]] double a01 = 0.0, a11 = 0.0;
         [[maybe_unused]] double a02 = 0.0, a12 = 0.0;
         [[maybe_unused]] double a03 = 0.0, a13 = 0.0;
-        for (int jh = 0; jh < nh; ++jh) {
+        int jh = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        __m256d v00 = _mm256_setzero_pd(), v10 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v01 = _mm256_setzero_pd(), v11 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v02 = _mm256_setzero_pd(), v12 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v03 = _mm256_setzero_pd(), v13 = _mm256_setzero_pd();
+        for (; jh + 4 <= nh; jh += 4) {
+            const __m256d t0 = _mm256_loadu_pd(T0 + jh);
+            const __m256d t1 = _mm256_loadu_pd(T1 + jh);
+            const __m256d x0 = _mm256_loadu_pd(in0 + jh);
+            v00 = _mm256_fmadd_pd(t0, x0, v00);
+            v10 = _mm256_fmadd_pd(t1, x0, v10);
+            if constexpr (NB > 1) {
+                const __m256d x1 = _mm256_loadu_pd(in1 + jh);
+                v01 = _mm256_fmadd_pd(t0, x1, v01);
+                v11 = _mm256_fmadd_pd(t1, x1, v11);
+            }
+            if constexpr (NB > 2) {
+                const __m256d x2 = _mm256_loadu_pd(in2 + jh);
+                v02 = _mm256_fmadd_pd(t0, x2, v02);
+                v12 = _mm256_fmadd_pd(t1, x2, v12);
+            }
+            if constexpr (NB > 3) {
+                const __m256d x3 = _mm256_loadu_pd(in3 + jh);
+                v03 = _mm256_fmadd_pd(t0, x3, v03);
+                v13 = _mm256_fmadd_pd(t1, x3, v13);
+            }
+        }
+        a00 = hsum256_pd(v00);
+        a10 = hsum256_pd(v10);
+        if constexpr (NB > 1) {
+            a01 = hsum256_pd(v01);
+            a11 = hsum256_pd(v11);
+        }
+        if constexpr (NB > 2) {
+            a02 = hsum256_pd(v02);
+            a12 = hsum256_pd(v12);
+        }
+        if constexpr (NB > 3) {
+            a03 = hsum256_pd(v03);
+            a13 = hsum256_pd(v13);
+        }
+#endif
+        for (; jh < nh; ++jh) {
             const double t0 = T0[jh];
             const double t1 = T1[jh];
             const double x0 = in0[jh];
@@ -1064,7 +1117,25 @@ inline void gemm_anal_panel_impl(const double* OPENLBM_RESTRICT T_table, int cou
         [[maybe_unused]] double a01 = 0.0;
         [[maybe_unused]] double a02 = 0.0;
         [[maybe_unused]] double a03 = 0.0;
-        for (int jh = 0; jh < nh; ++jh) {
+        int jh = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        __m256d v00 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v01 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v02 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v03 = _mm256_setzero_pd();
+        for (; jh + 4 <= nh; jh += 4) {
+            const __m256d t0 = _mm256_loadu_pd(T0 + jh);
+            v00 = _mm256_fmadd_pd(t0, _mm256_loadu_pd(in0 + jh), v00);
+            if constexpr (NB > 1) v01 = _mm256_fmadd_pd(t0, _mm256_loadu_pd(in1 + jh), v01);
+            if constexpr (NB > 2) v02 = _mm256_fmadd_pd(t0, _mm256_loadu_pd(in2 + jh), v02);
+            if constexpr (NB > 3) v03 = _mm256_fmadd_pd(t0, _mm256_loadu_pd(in3 + jh), v03);
+        }
+        a00 = hsum256_pd(v00);
+        if constexpr (NB > 1) a01 = hsum256_pd(v01);
+        if constexpr (NB > 2) a02 = hsum256_pd(v02);
+        if constexpr (NB > 3) a03 = hsum256_pd(v03);
+#endif
+        for (; jh < nh; ++jh) {
             const double t0 = T0[jh];
             a00 += t0 * in0[jh];
             if constexpr (NB > 1) a01 += t0 * in1[jh];
@@ -1115,7 +1186,45 @@ inline void gemm_anal_pair_panel(const double* OPENLBM_RESTRICT T_table, int cou
         [[maybe_unused]] double ar1 = 0.0, ai1 = 0.0;
         [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0;
         [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0;
-        for (int jh = 0; jh < nh; ++jh) {
+        int jh = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        __m256d vr0 = _mm256_setzero_pd(), vi0 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d vr1 = _mm256_setzero_pd(), vi1 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d vr2 = _mm256_setzero_pd(), vi2 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d vr3 = _mm256_setzero_pd(), vi3 = _mm256_setzero_pd();
+        for (; jh + 4 <= nh; jh += 4) {
+            const __m256d t = _mm256_loadu_pd(T0 + jh);
+            vr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r0 + jh), vr0);
+            vi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i0 + jh), vi0);
+            if constexpr (NB > 1) {
+                vr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r1 + jh), vr1);
+                vi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i1 + jh), vi1);
+            }
+            if constexpr (NB > 2) {
+                vr2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r2 + jh), vr2);
+                vi2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i2 + jh), vi2);
+            }
+            if constexpr (NB > 3) {
+                vr3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r3 + jh), vr3);
+                vi3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i3 + jh), vi3);
+            }
+        }
+        ar0 = hsum256_pd(vr0);
+        ai0 = hsum256_pd(vi0);
+        if constexpr (NB > 1) {
+            ar1 = hsum256_pd(vr1);
+            ai1 = hsum256_pd(vi1);
+        }
+        if constexpr (NB > 2) {
+            ar2 = hsum256_pd(vr2);
+            ai2 = hsum256_pd(vi2);
+        }
+        if constexpr (NB > 3) {
+            ar3 = hsum256_pd(vr3);
+            ai3 = hsum256_pd(vi3);
+        }
+#endif
+        for (; jh < nh; ++jh) {
             const double t = T0[jh];
             ar0 += t * r0[jh];
             ai0 += t * i0[jh];
@@ -1398,7 +1507,37 @@ inline void gemm_anal_quad_panel(const double* OPENLBM_RESTRICT T_table, int cou
         [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0, br2 = 0.0, bi2 = 0.0;
         [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0, br3 = 0.0, bi3 = 0.0;
         if constexpr (NB <= 2) {
-            for (int jh = 0; jh < nh; ++jh) {
+            int jh = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+            __m256d var0 = _mm256_setzero_pd(), vai0 = _mm256_setzero_pd();
+            __m256d vbr0 = _mm256_setzero_pd(), vbi0 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d var1 = _mm256_setzero_pd(), vai1 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d vbr1 = _mm256_setzero_pd(), vbi1 = _mm256_setzero_pd();
+            for (; jh + 4 <= nh; jh += 4) {
+                const __m256d t = _mm256_loadu_pd(T0 + jh);
+                var0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar0p + jh), var0);
+                vai0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai0p + jh), vai0);
+                vbr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br0p + jh), vbr0);
+                vbi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi0p + jh), vbi0);
+                if constexpr (NB > 1) {
+                    var1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar1p + jh), var1);
+                    vai1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai1p + jh), vai1);
+                    vbr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br1p + jh), vbr1);
+                    vbi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi1p + jh), vbi1);
+                }
+            }
+            ar0 = hsum256_pd(var0);
+            ai0 = hsum256_pd(vai0);
+            br0 = hsum256_pd(vbr0);
+            bi0 = hsum256_pd(vbi0);
+            if constexpr (NB > 1) {
+                ar1 = hsum256_pd(var1);
+                ai1 = hsum256_pd(vai1);
+                br1 = hsum256_pd(vbr1);
+                bi1 = hsum256_pd(vbi1);
+            }
+#endif
+            for (; jh < nh; ++jh) {
                 const double t = T0[jh];
                 ar0 += t * ar0p[jh];
                 ai0 += t * ai0p[jh];
@@ -1412,30 +1551,94 @@ inline void gemm_anal_quad_panel(const double* OPENLBM_RESTRICT T_table, int cou
                 }
             }
         } else {
-            for (int jh = 0; jh < nh; ++jh) {
-                const double t = T0[jh];
-                ar0 += t * ar0p[jh];
-                ai0 += t * ai0p[jh];
-                ar1 += t * ar1p[jh];
-                ai1 += t * ai1p[jh];
-                ar2 += t * ar2p[jh];
-                ai2 += t * ai2p[jh];
+            {
+                int jh = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+                __m256d var0 = _mm256_setzero_pd(), vai0 = _mm256_setzero_pd();
+                __m256d var1 = _mm256_setzero_pd(), vai1 = _mm256_setzero_pd();
+                __m256d var2 = _mm256_setzero_pd(), vai2 = _mm256_setzero_pd();
+                [[maybe_unused]] __m256d var3 = _mm256_setzero_pd(), vai3 = _mm256_setzero_pd();
+                for (; jh + 4 <= nh; jh += 4) {
+                    const __m256d t = _mm256_loadu_pd(T0 + jh);
+                    var0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar0p + jh), var0);
+                    vai0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai0p + jh), vai0);
+                    var1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar1p + jh), var1);
+                    vai1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai1p + jh), vai1);
+                    var2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar2p + jh), var2);
+                    vai2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai2p + jh), vai2);
+                    if constexpr (NB > 3) {
+                        var3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar3p + jh), var3);
+                        vai3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai3p + jh), vai3);
+                    }
+                }
+                ar0 = hsum256_pd(var0);
+                ai0 = hsum256_pd(vai0);
+                ar1 = hsum256_pd(var1);
+                ai1 = hsum256_pd(vai1);
+                ar2 = hsum256_pd(var2);
+                ai2 = hsum256_pd(vai2);
                 if constexpr (NB > 3) {
-                    ar3 += t * ar3p[jh];
-                    ai3 += t * ai3p[jh];
+                    ar3 = hsum256_pd(var3);
+                    ai3 = hsum256_pd(vai3);
+                }
+#endif
+                for (; jh < nh; ++jh) {
+                    const double t = T0[jh];
+                    ar0 += t * ar0p[jh];
+                    ai0 += t * ai0p[jh];
+                    ar1 += t * ar1p[jh];
+                    ai1 += t * ai1p[jh];
+                    ar2 += t * ar2p[jh];
+                    ai2 += t * ai2p[jh];
+                    if constexpr (NB > 3) {
+                        ar3 += t * ar3p[jh];
+                        ai3 += t * ai3p[jh];
+                    }
                 }
             }
-            for (int jh = 0; jh < nh; ++jh) {
-                const double t = T0[jh];
-                br0 += t * br0p[jh];
-                bi0 += t * bi0p[jh];
-                br1 += t * br1p[jh];
-                bi1 += t * bi1p[jh];
-                br2 += t * br2p[jh];
-                bi2 += t * bi2p[jh];
+            {
+                int jh = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+                __m256d vbr0 = _mm256_setzero_pd(), vbi0 = _mm256_setzero_pd();
+                __m256d vbr1 = _mm256_setzero_pd(), vbi1 = _mm256_setzero_pd();
+                __m256d vbr2 = _mm256_setzero_pd(), vbi2 = _mm256_setzero_pd();
+                [[maybe_unused]] __m256d vbr3 = _mm256_setzero_pd(), vbi3 = _mm256_setzero_pd();
+                for (; jh + 4 <= nh; jh += 4) {
+                    const __m256d t = _mm256_loadu_pd(T0 + jh);
+                    vbr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br0p + jh), vbr0);
+                    vbi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi0p + jh), vbi0);
+                    vbr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br1p + jh), vbr1);
+                    vbi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi1p + jh), vbi1);
+                    vbr2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br2p + jh), vbr2);
+                    vbi2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi2p + jh), vbi2);
+                    if constexpr (NB > 3) {
+                        vbr3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br3p + jh), vbr3);
+                        vbi3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi3p + jh), vbi3);
+                    }
+                }
+                br0 = hsum256_pd(vbr0);
+                bi0 = hsum256_pd(vbi0);
+                br1 = hsum256_pd(vbr1);
+                bi1 = hsum256_pd(vbi1);
+                br2 = hsum256_pd(vbr2);
+                bi2 = hsum256_pd(vbi2);
                 if constexpr (NB > 3) {
-                    br3 += t * br3p[jh];
-                    bi3 += t * bi3p[jh];
+                    br3 = hsum256_pd(vbr3);
+                    bi3 = hsum256_pd(vbi3);
+                }
+#endif
+                for (; jh < nh; ++jh) {
+                    const double t = T0[jh];
+                    br0 += t * br0p[jh];
+                    bi0 += t * bi0p[jh];
+                    br1 += t * br1p[jh];
+                    bi1 += t * bi1p[jh];
+                    br2 += t * br2p[jh];
+                    bi2 += t * bi2p[jh];
+                    if constexpr (NB > 3) {
+                        br3 += t * br3p[jh];
+                        bi3 += t * bi3p[jh];
+                    }
                 }
             }
         }

@@ -187,12 +187,12 @@ void test_diff_comparators_reject_nonfinite() {
     }
 }
 
-void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
-                                                  std::size_t extra_stride) {
+void test_scalar_multi_field_matches_single_field_grid(int T, int nlat, int nlon, int nlev,
+                                                       int nfields, std::size_t extra_stride) {
     using namespace openlbm;
     Config cfg = Config::make_default(T, nlev);
-    Grid grid = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
-                             cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    Grid grid = Grid::create(T, nlat, nlon, nlev, cfg.sigma.data(), cfg.radius, cfg.omega,
+                             cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
     SpectralTransform spec(grid);
 
     const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
@@ -318,6 +318,13 @@ void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
         check_rel_close(compute_strided_diff(spec_single, spec_in[fu], nlev, nm, nm), 1e-12,
                         "g2s_batch_roundtrip", T, nlev, nfields, f, nm, nm, __LINE__);
     }
+}
+
+void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
+                                                  std::size_t extra_stride) {
+    openlbm::Config cfg = openlbm::Config::make_default(T, nlev);
+    test_scalar_multi_field_matches_single_field_grid(T, cfg.nlat, cfg.nlon, nlev, nfields,
+                                                      extra_stride);
 }
 
 void test_scalar_multi_field_analytical_harmonics(int T, int nlev, int nfields,
@@ -601,6 +608,14 @@ int main() {
     test_scalar_multi_field_matches_single_field(42, 20, 3, 0);
     test_scalar_multi_field_matches_single_field(63, 5, 3, 16);
     test_scalar_multi_field_matches_single_field(63, 5, 2, 16);
+    // Exercise odd nh (nh = 5, 7) scalar tails in gemm_anal_panel_impl / gemm_anal_pair_panel
+    // across NB = 1..4 and 5->3+2
+    for (int nlev : {1, 2, 3, 4, 5}) {
+        for (int nfields : {1, 2}) {
+            test_scalar_multi_field_matches_single_field_grid(5, 10, 16, nlev, nfields, 0);
+            test_scalar_multi_field_matches_single_field_grid(5, 14, 16, nlev, nfields, 8);
+        }
+    }
 
     // Independent analytical spherical-harmonic synthesis/analysis gate (no 2D reference)
     test_scalar_multi_field_analytical_harmonics(21, 5, 3, 16);
