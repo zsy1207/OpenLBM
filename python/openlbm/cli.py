@@ -476,7 +476,10 @@ def _run_command(args: argparse.Namespace) -> int:
             forcing = model.read_forcing(args.forcing) if args.forcing is not None else {}
             if args.cmd == "solve":
                 res = model.solve_steady(
-                    **forcing,
+                    forcing_vor=forcing.get("forcing_vor"),
+                    forcing_div=forcing.get("forcing_div"),
+                    forcing_T=forcing.get("forcing_T"),
+                    forcing_ps=forcing.get("forcing_ps"),
                     tol=args.tol,
                     max_iter=args.max_iter,
                     restart=args.restart,
@@ -500,7 +503,10 @@ def _run_command(args: argparse.Namespace) -> int:
                 )
                 try:
                     res = model.integrate(
-                        **forcing,
+                        forcing_vor=forcing.get("forcing_vor"),
+                        forcing_div=forcing.get("forcing_div"),
+                        forcing_T=forcing.get("forcing_T"),
+                        forcing_ps=forcing.get("forcing_ps"),
                         initial_state=initial_state,
                         dt=args.dt,
                         nsteps=args.nsteps,

@@ -190,14 +190,15 @@ class LegacyVerticalDiffusion:
         if not math.isfinite(stage_delta) or stage_delta <= 0.0:
             raise ValueError("delta must be a positive finite number of seconds")
         s, h, descending, thickness, spacing = _grid_geometry(sigma, sigma_half)
-        self._truncation = int(truncation)
-        self._delta = stage_delta
-        self._sigma, self._sigma_half = s, h
+        self._truncation: int = int(truncation)
+        self._delta: float = stage_delta
+        self._sigma: np.ndarray = s
+        self._sigma_half: np.ndarray = h
         s.setflags(write=False)
         h.setflags(write=False)
-        self._nlev = s.size
-        self._nmodes = (self._truncation + 1) ** 2
-        self._state_size = (3 * self._nlev + 1) * self._nmodes
+        self._nlev: int = int(s.size)
+        self._nmodes: int = (self._truncation + 1) ** 2
+        self._state_size: int = (3 * self._nlev + 1) * self._nmodes
         taus = [
             _timescale(a, s.size, field)
             for a, field in zip(
