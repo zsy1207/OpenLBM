@@ -459,7 +459,7 @@ int main() {
                                  static_cast<std::size_t>(b_tight.k_aug)) <= tight_budget);
 
         // Small-budget multi-cycle allocation-accounting regression:
-        // Exercise V, Z (FloatBasis backing SlabBasis), retained Z_aug/W_aug with rotation,
+        // Exercise V, Z (FloatSlabBasis), retained Z_aug/W_aug with rotation,
         // H, gram_, and partial_ across k_aug + 3 full cycles and verify total retained bytes
         // stay within max_bytes after every cycle.
         constexpr std::size_t kMultiBudgetBytes = 256ULL << 10; // 256 KiB
@@ -832,11 +832,11 @@ int main() {
     }
 
     // 11. Aligned residual buffer (r_buf) alignment & memory accounting, allocation-free pool
-    // eviction under OOM, KrylovWorkspace::prepare rollback, and FloatBasis::ensure_col strong
+    // eviction under OOM, KrylovWorkspace::prepare rollback, and FloatSlabBasis::ensure_col strong
     // exception guarantee.
     {
         using openlbm::detail::checked_align_up;
-        using openlbm::detail::FloatBasis;
+        using openlbm::detail::FloatSlabBasis;
         using openlbm::detail::gcrodr_krylov_bytes;
         using openlbm::detail::kAlignDoubles;
         using openlbm::detail::KrylovWorkspace;
@@ -971,13 +971,13 @@ int main() {
             CHECK(g_tracker.live_aligned_bytes == 0);
         }
 
-        // 11d. FloatBasis::ensure_col preserves strong exception guarantee when cols_.reserve
-        // throws std::bad_alloc (no slab allocated).
+        // 11d. FloatSlabBasis::ensure_col preserves strong exception guarantee when metadata
+        // reserve throws std::bad_alloc across chunk fallback (no leaked slabs or columns).
         {
             ScopedTracker scope;
-            FloatBasis fb(kOddN, /*requested_slab_cols=*/4, /*max_cols=*/8);
+            FloatSlabBasis fb(kOddN, /*requested_slab_cols=*/4, /*max_cols=*/8);
             g_tracker.fail_unaligned_start = 1;
-            g_tracker.fail_unaligned_count = 1;
+            g_tracker.fail_unaligned_count = 10;
 
             bool threw = false;
             try {
@@ -989,7 +989,6 @@ int main() {
 
             CHECK(threw);
             CHECK(fb.allocated_cols() == 0);
-            CHECK(g_tracker.aligned_alloc_count == 0);
             CHECK(g_tracker.live_aligned_bytes == 0);
         }
     }
