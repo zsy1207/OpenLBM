@@ -218,14 +218,17 @@ def test_laplacian_and_gradient_identities() -> None:
         assert float(np.max(np.abs(model.spec_to_grid_3d(div_r)))) < 1e-20
 
 
-def test_curl_div_optional_output_pointers() -> None:
-    """Verify curl_div_2d produces identical results for all optional output pointer combinations."""
+@pytest.mark.parametrize(("truncation", "nlev"), [(21, 4), (21, 8), (42, 9)])
+def test_curl_div_optional_output_pointers(truncation: int, nlev: int) -> None:
+    """Verify exact batched curl/div results for every optional output pointer combination."""
     import ctypes
 
     double_p = ctypes.POINTER(ctypes.c_double)
     rng = np.random.default_rng(2026)
 
-    with DryLBM(truncation=21, nlev=4) as model:
+    # Force complete four-level panels regardless of the host's default thread team.
+    # Cover an isolated panel, successive full panels, and a full panel plus partial tail.
+    with DryLBM(truncation=truncation, nlev=nlev, num_threads=1) as model:
         vor_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-5
         div_in = rng.standard_normal((model.nlev, model.nmodes)) * 1e-6
         vor_in[:, 0] = 0.0
