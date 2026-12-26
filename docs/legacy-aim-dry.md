@@ -92,9 +92,14 @@ physical_residual_spec = model.apply_operator(x) + f
 For the old fixed-point iteration, let D_f and D_z be full projected
 one-stage tendencies evaluated with full and zonal basic fields respectively.
 Let Z_blk be the direct sum of the recorded same-order blocks of D_z.
-The finite-step correction matrix is -Z_blk+R, with R an artificial
-convergence term. At a fixed point its R contribution cancels, giving
-(D_f-D_z+Z_blk)x + P MODFRC(f) = 0. Only when D_z equals its block
+In the matched same-zonal, same-R case the finite-step correction matrix
+is -Z_blk+R, with R an artificial convergence term. At a fixed point the
+two matching R contributions cancel, giving
+(D_f-D_z+Z_blk)x + P MODFRC(f) = 0. If the actual matrix and corrector
+zonal references or R diagonals differ, the equation must instead retain
+their distinct actions and the difference R_corrector - R_matrix.
+An existing inverse with unknown provenance does not establish this
+matched case. Only when D_z equals its block
 restriction does this reduce to D_f x + P MODFRC(f) = 0. The code example
 above is a full-stage residual, not a general old fixed-point residual.
 A two-stage matrix generator replaces Z_blk with the blocks of the
@@ -105,3 +110,9 @@ report both equation residuals separately. This interface does not build a
 dense full-state operator or implement inversion; small synthetic test
 matrices are solely mathematical checks. Actual verified dry old model
 outputs and source/build/configuration evidence are still required.
+
+For the optional explicitly experimental NEW same-zonal NSTP1 steady
+equation, see [experimental AIM steady diagnostic](experimental-aim-steady-dry.md).
+It is a separate SciPy-dependent solver, not a change to this diagnostic or
+to the default modern steady solver, and it does not verify old executable
+parity.
