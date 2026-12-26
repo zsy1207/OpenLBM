@@ -1089,12 +1089,17 @@ def test_exact_byte_budget_when_ntime_equals_nlev(tmp_path: Path, ntime: int) ->
         with pytest.raises(ValueError, match="exceeds max_bytes"):
             read_netcdf(path, max_bytes=exact_nc_bytes - 1)
 
-        state = model.read_state(path, time_index=-1, max_bytes=exact_nc_bytes)
+        # read_state pushes single-timestep slicing into _read_netcdf_dataset, so its
+        # exact float64 byte budget charges only one snapshot of T and ps.
+        exact_state_bytes = (
+            model.nlev + model.nlat + model.nlon + ntime + T_hist[0].size + ps_hist[0].size
+        ) * 8
+        state = model.read_state(path, time_index=-1, max_bytes=exact_state_bytes)
         np.testing.assert_allclose(state["T"], T_hist[-1])
         np.testing.assert_allclose(state["ps"], ps_hist[-1])
 
         with pytest.raises(ValueError, match="exceeds max_bytes"):
-            model.read_state(path, time_index=-1, max_bytes=exact_nc_bytes - 1)
+            model.read_state(path, time_index=-1, max_bytes=exact_state_bytes - 1)
 
         # from_xarray() does not read single-axis `time` coord, so budget excludes `time`
         exact_xr_bytes = exact_nc_bytes - ntime * 8
@@ -1127,8 +1132,9 @@ def test_exact_byte_budget_when_ntime_equals_nlev(tmp_path: Path, ntime: int) ->
                 ds.createVariable("T", "f8", ("valid_time", "sigma", "lat", "lon"))[:] = T_hist
                 ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))[:] = ps_hist
 
-            # valid_time is skipped from fields and not loaded for a single time axis
-            exact_vt_bytes = exact_nc_bytes - ntime * 8
+            # valid_time is skipped from fields and not loaded for a single time axis;
+            # read_state budgets only a single sliced snapshot.
+            exact_vt_bytes = exact_state_bytes - ntime * 8
             vt_state = model.read_state(vt_path, time_index=-1, max_bytes=exact_vt_bytes)
             np.testing.assert_allclose(vt_state["T"], T_hist[-1])
             np.testing.assert_allclose(vt_state["ps"], ps_hist[-1])
@@ -1648,12 +1654,22 @@ def test_transient_export_preserves_damping_hdiff_cf_time_and_exact_budget(
         with pytest.raises(ValueError, match="exceeds max_bytes"):
             read_netcdf(nc_path, max_bytes=exact_nc_bytes - 1)
 
-        # Restart via DryLBM.read_state() using shared validation helper and exact budget
-        restarted = model.read_state(nc_path, time_index=1, max_bytes=exact_nc_bytes)
+        # Restart via DryLBM.read_state() budgets only a single sliced timestep
+        exact_state_bytes = (
+            nlev  # sigma
+            + (nlev + 1)  # sigma_half
+            + nlat  # lat
+            + nlon  # lon
+            + ntime  # time
+            + 3 * nlev  # rayleigh_vor, rayleigh_div, newtonian_T
+            + 5 * nlev * nlat * nlon  # single-timestep u, v, vor, div, T
+            + nlat * nlon  # single-timestep ps
+        ) * 8
+        restarted = model.read_state(nc_path, time_index=1, max_bytes=exact_state_bytes)
         np.testing.assert_allclose(restarted["T"], traj["T"][1])
         np.testing.assert_allclose(restarted["ps"], traj["ps"][1])
         with pytest.raises(ValueError, match="exceeds max_bytes"):
-            model.read_state(nc_path, time_index=1, max_bytes=exact_nc_bytes - 1)
+            model.read_state(nc_path, time_index=1, max_bytes=exact_state_bytes - 1)
 
         # xarray exact byte budget (from_xarray does not charge single-axis time coord)
         exact_xr_bytes = exact_nc_bytes - ntime * 8
@@ -1661,3 +1677,256 @@ def test_transient_export_preserves_damping_hdiff_cf_time_and_exact_budget(
         np.testing.assert_allclose(xr_data["damping_profiles"]["rayleigh_vor"], custom_vor)
         with pytest.raises(ValueError, match="exceeds max_bytes"):
             from_xarray(ds_xr, max_bytes=exact_xr_bytes - 1)
+
+
+def test_read_state_pushes_time_slicing_and_skips_unselected_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """read_state opens NetCDF once, slices only the target timestep, and skips unselected vars."""
+    from contextlib import contextmanager
+
+    nc4 = pytest.importorskip("netCDF4")
+    import openlbm.model as model_mod
+    from openlbm.io import _read_netcdf_dataset
+
+    with DryLBM(truncation=4, nlev=3, num_threads=1) as model:
+        ntime = 5
+        traj_nc = tmp_path / "traj_with_extra.nc"
+        expected_T = np.zeros((ntime, model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        expected_ps = np.zeros((ntime, model.nlat, model.nlon), dtype=np.float64)
+        for t in range(ntime):
+            expected_T[t] = (t + 1) * 0.25
+            expected_ps[t] = (t + 1) * 10.0
+
+        with nc4.Dataset(str(traj_nc), "w", format="NETCDF4") as ds:
+            ds.createDimension("time", ntime)
+            ds.createDimension("sigma", model.nlev)
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            tv = ds.createVariable("time", "f8", ("time",))
+            tv.units = "seconds since 2000-01-01 00:00:00"
+            tv.calendar = "proleptic_gregorian"
+            tv.standard_name = "time"
+            tv.axis = "T"
+            tv[:] = np.arange(ntime, dtype=np.float64) * 1800.0
+            ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+            ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+            ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))[:] = expected_T
+            ds.createVariable("ps", "f8", ("time", "lat", "lon"))[:] = expected_ps
+            # Large unselected diagnostic variable that must never be budgeted or read
+            diag = ds.createVariable("unselected_diag", "f8", ("time", "sigma", "lat", "lon"))
+            diag[:] = 999.0
+
+        open_count = 0
+        reads: list[tuple[str, object]] = []
+
+        class _SpyVar:
+            def __init__(self, name: str, raw: object) -> None:
+                self._name = name
+                self._raw = raw
+                self.shape = raw.shape
+                self.dimensions = raw.dimensions
+                self.dtype = raw.dtype
+
+            def ncattrs(self):
+                return self._raw.ncattrs()
+
+            def getncattr(self, attr: str):
+                return self._raw.getncattr(attr)
+
+            def __getitem__(self, key):
+                reads.append((self._name, key))
+                return self._raw[key]
+
+        class _SpyDataset:
+            def __init__(self, raw) -> None:
+                self._raw = raw
+                self.variables = {k: _SpyVar(k, v) for k, v in raw.variables.items()}
+
+            def ncattrs(self):
+                return self._raw.ncattrs()
+
+            def getncattr(self, attr: str):
+                return self._raw.getncattr(attr)
+
+        @contextmanager
+        def _spy_open(path):
+            nonlocal open_count
+            open_count += 1
+            with nc4.Dataset(str(Path(path)), "r") as raw_ds:
+                yield _SpyDataset(raw_ds)
+
+        monkeypatch.setattr(model_mod, "_open_netcdf_dataset", _spy_open)
+
+        with pytest.warns(UserWarning, match="Ignoring unrecognized state variable"):
+            state = model.read_state(traj_nc, time_index=-1)
+
+        assert open_count == 1
+        np.testing.assert_allclose(state["T"], expected_T[-1])
+        np.testing.assert_allclose(state["ps"], expected_ps[-1])
+        assert state["T"].flags["C_CONTIGUOUS"]
+        assert state["T"].dtype == np.float64
+        assert state["ps"].flags["C_CONTIGUOUS"]
+        assert state["ps"].dtype == np.float64
+
+        # Unselected diagnostic variable must never be indexed
+        read_names = [name for name, _ in reads]
+        assert "unselected_diag" not in read_names
+        # Selected multi-step variables must only be indexed with the single integer timestep
+        assert ("T", ntime - 1) in reads
+        assert ("ps", ntime - 1) in reads
+        assert ("T", slice(None)) not in reads
+        assert ("ps", slice(None)) not in reads
+
+        # Out-of-bounds time_index must fail from metadata BEFORE reading any array data
+        reads.clear()
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.read_state(traj_nc, time_index=ntime)
+        assert reads == []
+
+        # Direct _read_netcdf_dataset validation of malformed time_slices
+        with nc4.Dataset(str(traj_nc), "r") as raw_ds:
+            with pytest.raises(TypeError, match="time_slices"):
+                _read_netcdf_dataset(raw_ds, variables=("T",), time_slices={"T": True})  # type: ignore[dict-item]
+            with pytest.raises(ValueError, match="not selected"):
+                _read_netcdf_dataset(raw_ds, variables=("T",), time_slices={"ps": 0})
+            with pytest.raises(ValueError, match="out of bounds"):
+                _read_netcdf_dataset(raw_ds, variables=("T",), time_slices={"T": 99})
+
+
+@pytest.mark.parametrize("ntime", [50, 120])
+def test_read_state_t63l20_multistep_under_default_512mib_cap(tmp_path: Path, ntime: int) -> None:
+    """DryLBM.read_state(time_index=-1) succeeds on 50/120-step T63L20 trajectories at default max_bytes."""
+    nc4 = pytest.importorskip("netCDF4")
+
+    with DryLBM(truncation=63, nlev=20, num_threads=1) as model:
+        traj_nc = tmp_path / f"t63l20_nt{ntime}.nc"
+        expected_vals = {"u": 1.0e-3, "v": -2.0e-3, "vor": 3.0e-6, "div": -4.0e-6, "T": 0.5}
+        expected_ps = 25.0
+
+        with nc4.Dataset(str(traj_nc), "w", format="NETCDF4") as ds:
+            ds.createDimension("time", ntime)
+            ds.createDimension("sigma", model.nlev)
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            ds.truncation = 63
+            ds.nlev = 20
+            ds.vertical_scheme = "simmons_burridge"
+            ds.hdiff_momentum_mode = "shifted"
+            tv = ds.createVariable("time", "f8", ("time",))
+            tv.units = "seconds since 2000-01-01 00:00:00"
+            tv.calendar = "proleptic_gregorian"
+            tv.standard_name = "time"
+            tv.axis = "T"
+            tv[:] = np.arange(ntime, dtype=np.float64) * 1800.0
+            ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+            ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+            for name, val in expected_vals.items():
+                v = ds.createVariable(
+                    name,
+                    "f8",
+                    ("time", "sigma", "lat", "lon"),
+                    chunksizes=(1, model.nlev, model.nlat, model.nlon),
+                    fill_value=False,
+                )
+                v[-1] = np.full((model.nlev, model.nlat, model.nlon), val, dtype=np.float64)
+            vps = ds.createVariable(
+                "ps",
+                "f8",
+                ("time", "lat", "lon"),
+                chunksizes=(1, model.nlat, model.nlon),
+                fill_value=False,
+            )
+            vps[-1] = np.full((model.nlat, model.nlon), expected_ps, dtype=np.float64)
+
+        # Must succeed under default 512 MiB cap even though full trajectory is 750-1800+ MiB
+        state = model.read_state(traj_nc, time_index=-1)
+        for name, val in expected_vals.items():
+            assert state[name] is not None
+            assert state[name].shape == (model.nlev, model.nlat, model.nlon)
+            assert state[name].dtype == np.float64
+            assert state[name].flags["C_CONTIGUOUS"]
+            np.testing.assert_allclose(state[name], val)
+        assert state["ps"] is not None
+        assert state["ps"].shape == (model.nlat, model.nlon)
+        assert state["ps"].dtype == np.float64
+        assert state["ps"].flags["C_CONTIGUOUS"]
+        np.testing.assert_allclose(state["ps"], expected_ps)
+
+
+def test_cli_integrate_restart_t63l20_multistep_default_flags(tmp_path: Path) -> None:
+    """openlbm integrate --initial-state restarts cleanly from a 50-step T63L20 trajectory."""
+    nc4 = pytest.importorskip("netCDF4")
+    from openlbm.cli import main as cli_main
+
+    ntime = 50
+    basic_nc = tmp_path / "t63l20_basic.nc"
+    traj_nc = tmp_path / "t63l20_traj50.nc"
+    out_nc = tmp_path / "t63l20_restart_out.nc"
+
+    with DryLBM(truncation=63, nlev=20, num_threads=1) as model:
+        model.to_netcdf(basic_nc)
+        with nc4.Dataset(str(traj_nc), "w", format="NETCDF4") as ds:
+            ds.createDimension("time", ntime)
+            ds.createDimension("sigma", model.nlev)
+            ds.createDimension("lat", model.nlat)
+            ds.createDimension("lon", model.nlon)
+            ds.truncation = 63
+            ds.nlev = 20
+            ds.vertical_scheme = "simmons_burridge"
+            ds.hdiff_momentum_mode = "shifted"
+            tv = ds.createVariable("time", "f8", ("time",))
+            tv.units = "seconds since 2000-01-01 00:00:00"
+            tv.calendar = "proleptic_gregorian"
+            tv.standard_name = "time"
+            tv.axis = "T"
+            tv[:] = np.arange(ntime, dtype=np.float64) * 1800.0
+            ds.createVariable("sigma", "f8", ("sigma",))[:] = model.sigma
+            ds.createVariable("lat", "f8", ("lat",))[:] = model.lat
+            ds.createVariable("lon", "f8", ("lon",))[:] = model.lon
+            for name in ("u", "v", "vor", "div", "T"):
+                v = ds.createVariable(
+                    name,
+                    "f8",
+                    ("time", "sigma", "lat", "lon"),
+                    chunksizes=(1, model.nlev, model.nlat, model.nlon),
+                    fill_value=False,
+                )
+                v[-1] = np.full(
+                    (model.nlev, model.nlat, model.nlon),
+                    1.0e-5 if name == "T" else 0.0,
+                    dtype=np.float64,
+                )
+            vps = ds.createVariable(
+                "ps",
+                "f8",
+                ("time", "lat", "lon"),
+                chunksizes=(1, model.nlat, model.nlon),
+                fill_value=False,
+            )
+            vps[-1] = np.zeros((model.nlat, model.nlon), dtype=np.float64)
+
+    rc = cli_main(
+        [
+            "integrate",
+            "--basic-state",
+            str(basic_nc),
+            "--initial-state",
+            str(traj_nc),
+            "--nsteps",
+            "1",
+            "--dt",
+            "1800",
+            "--threads",
+            "1",
+            "--output",
+            str(out_nc),
+        ]
+    )
+    assert rc == 0
+    assert out_nc.exists()
+    out_data = read_netcdf(out_nc)
+    assert np.isfinite(out_data["fields"]["T"]).all()
+    assert np.isfinite(out_data["fields"]["ps"]).all()
