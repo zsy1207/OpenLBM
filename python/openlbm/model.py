@@ -10,7 +10,9 @@ import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from enum import IntEnum
+from numbers import Real
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypeVar
 
 import numpy as np
@@ -954,6 +956,36 @@ def _parse_hdiff_momentum_mode(
     )
 
 
+_PHYSICAL_CONSTANT_FIELDS = ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")
+
+
+def _normalize_physical_constants(
+    value: Mapping[str, Real] | None,
+) -> dict[str, float] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise TypeError("physical_constants requires a complete mapping of six SI values")
+    if set(value) != set(_PHYSICAL_CONSTANT_FIELDS):
+        raise ValueError(
+            "physical_constants must contain exactly radius, omega, gravity, r_gas, cp, and p_ref"
+        )
+    result = {}
+    for key in _PHYSICAL_CONSTANT_FIELDS:
+        raw = value[key]
+        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, Real):
+            raise TypeError(f"physical_constants[{key!r}] must be a real scalar")
+        try:
+            val = float(raw)
+        except OverflowError as exc:
+            raise ValueError(f"physical_constants[{key!r}] is not representable") from exc
+        if not math.isfinite(val) or (key != "omega" and val <= 0.0):
+            condition = "finite" if key == "omega" else "positive and finite"
+            raise ValueError(f"physical_constants[{key!r}] must be {condition}")
+        result[key] = val
+    return result
+
+
 class DryLBM:
     """Dry Linear Baroclinic Model backed by the C++20 ``libopenlbm.so`` core.
 
@@ -1065,6 +1097,14 @@ class DryLBM:
         and RK4/IMEX trajectories. This is a runtime policy, not a total memory cap
         or persisted state option. Pass it explicitly when reopening saved state.
         Older native libraries without the additive constructor are not supported.
+    physical_constants : mapping of str to real, optional
+        Complete explicit SI constants: radius (m), omega (rad/s),
+        gravity (m/s²), r_gas and cp (J/kg/K), p_ref (Pa).
+        All values must be finite, and all except omega strictly
+        positive. Omit to use native constructor defaults. The resolved
+        values can be retrieved via get_physical_config(). Basic-state
+        files do not persist all physical constants; supply the same
+        constants when reloading.
     """
 
     def __init__(
@@ -1088,10 +1128,12 @@ class DryLBM:
         num_threads: int = 0,
         precond_max_bytes: int | None = None,
         transient_only: bool = False,
+        physical_constants: Mapping[str, Real] | None = None,
         lib_path: str | Path | None = None,
     ) -> None:
         truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
+        physical = _normalize_physical_constants(physical_constants)
         if hdiff_order is not None:
             hdiff_order = _validate_c_int(
                 hdiff_order, "hdiff_order", min_value=0, max_value=_INT32_MAX
@@ -1172,6 +1214,9 @@ class DryLBM:
                 raw = self._lib.openlbm_last_error(None)
                 detail = raw.decode("utf-8", errors="replace") if raw else ""
                 raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
+        if physical is not None:
+            for key, value in physical.items():
+                setattr(cfg, key, value)
         if nlat > 0:
             cfg.nlat = int(nlat)
         if nlon > 0:
@@ -1339,6 +1384,22 @@ class DryLBM:
         self.hdiff_order = int(cfg.hdiff_order)
         self.hdiff_efold_sec = float(cfg.hdiff_efold_sec)
         self.pi_damping = float(cfg.pi_damping)
+        # Resolved scalar values passed to the successful native constructor.
+        # Active damping arrays and geometry have their own native getters.
+        resolved = {key: float(getattr(cfg, key)) for key in _PHYSICAL_CONSTANT_FIELDS}
+        self._resolved_physical_config = MappingProxyType(
+            {
+                "schema_version": 1,
+                **resolved,
+                "hdiff_order": int(cfg.hdiff_order),
+                "hdiff_efold_sec": float(cfg.hdiff_efold_sec),
+                "hdiff_momentum_mode": int(self.hdiff_momentum_mode),
+                "pi_damping": float(cfg.pi_damping),
+                "vertical_scheme": int(self.vertical_scheme),
+                "transient_only": self._transient_only,
+            }
+        )
+        self._basic_state_revision = 0
 
         if not self.is_quadratic_grid:
             min_nlat, min_nlon = _min_quadratic_grid(self.truncation)
@@ -1479,6 +1540,79 @@ class DryLBM:
     def version(self) -> str:
         return self._lib.openlbm_version().decode("utf-8")
 
+    def get_physical_config(self) -> dict[str, int | float | bool]:
+        """Return a detached copy of resolved successful construction values.
+
+        Physical constants and scalar damping settings come from the exact
+        native constructor configuration after explicit overrides; the
+        selected horizontal mode is queried directly where supported.
+        This is not the complete active basic-state, damping or geometry
+        manifest. Use the separate array getters for those values.
+        """
+        self._require_handle()
+        return dict(self._resolved_physical_config)
+
+    @property
+    def basic_state_revision(self) -> int:
+        """Generation of successful basic-state changes through this Python API.
+
+        Construction starts at zero. Each successful rest/grid/projection
+        update advances once, including setting the same values again; a
+        failed update or read-only operation does not advance. Direct
+        mutation of a private native handle is outside this contract.
+        """
+        self._require_handle()
+        return self._basic_state_revision
+
+    def _read_native_geometry(self) -> dict[str, np.ndarray]:
+        """Independent exact geometry readback for fixed-history integration."""
+        h = self._require_handle()
+        if not self._core.has_vertical_grid or not self._core.has_hdiff_momentum_mode:
+            raise NotImplementedError(
+                "historical dry geometry requires current native grid getters"
+            )
+        names = ("truncation", "nlev", "nlat", "nlon", "nmodes", "state_size")
+        native = tuple(int(getattr(self._lib, f"openlbm_get_{key}")(h)) for key in names)
+        # Never size native output buffers from mutable public Python caches.
+        if any(
+            not isinstance(getattr(self, key), int)
+            or isinstance(getattr(self, key), bool)
+            or getattr(self, key) != value
+            for key, value in zip(names, native, strict=True)
+        ):
+            raise ValueError("cached model dimensions differ from actual native geometry")
+        _, k, y, x, _, _ = native
+        actual = {
+            "lat": np.empty(y, dtype=np.float64),
+            "lon": np.empty(x, dtype=np.float64),
+            "gauss_weights": np.empty(y, dtype=np.float64),
+            "sigma": np.empty(k, dtype=np.float64),
+            "sigma_half": np.empty(k + 1, dtype=np.float64),
+            "dsigma": np.empty(k, dtype=np.float64),
+            "hydro_G": np.empty((k, k), dtype=np.float64),
+            "omega_W": np.empty((k, k), dtype=np.float64),
+        }
+
+        def ptr(key):
+            return actual[key].ctypes.data_as(_DOUBLE_P)
+
+        self._check(
+            self._lib.openlbm_get_grid(
+                h, *(ptr(key) for key in ("lat", "lon", "gauss_weights", "sigma"))
+            )
+        )
+        self._check(
+            self._lib.openlbm_get_vertical_grid(
+                h, *(ptr(key) for key in ("sigma_half", "dsigma", "hydro_G", "omega_W"))
+            )
+        )
+        if (
+            int(self._lib.openlbm_get_hdiff_momentum_mode(h))
+            != self._resolved_physical_config["hdiff_momentum_mode"]
+        ):
+            raise ValueError("resolved momentum mode differs from actual native mode")
+        return actual
+
     def get_damping_profiles(self) -> dict[str, np.ndarray]:
         """Return active 1D damping profiles [s^-1] of length ``nlev``."""
         h = self._require_handle()
@@ -1508,6 +1642,7 @@ class DryLBM:
         _t_arr, t_ptr = _as_c_double(T0_profile, (self.nlev,), "T0_profile")
         self._check(self._lib.openlbm_set_basic_state_rest(h, t_ptr, float(ps0)))
         self.spectral_truncate = False
+        self._basic_state_revision += 1
 
     def set_basic_state(
         self,
@@ -1530,6 +1665,7 @@ class DryLBM:
             self._require_set_basic_state_grid_ex()
             self._check(self._lib.openlbm_set_basic_state_grid_ex(h, u_p, v_p, t_p, ps_p, 1))
             self.spectral_truncate = True
+            self._basic_state_revision += 1
             return
         if warn_subtruncation and (
             u_a is not None or v_a is not None or t_a is not None or ps_a is not None
@@ -1575,6 +1711,7 @@ class DryLBM:
                     else:
                         self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
                 self.spectral_truncate = False
+                self._basic_state_revision += 1
                 return
 
             inputs_valid = (
@@ -1648,6 +1785,7 @@ class DryLBM:
         else:
             self._check(self._lib.openlbm_set_basic_state_grid(h, u_p, v_p, t_p, ps_p))
         self.spectral_truncate = False
+        self._basic_state_revision += 1
 
     def _require_set_basic_state_grid_ex(self) -> None:
         if not self._core.has_set_basic_state_grid_ex:
@@ -1674,6 +1812,7 @@ class DryLBM:
         self._require_truncate_basic_state()
         self._check(self._lib.openlbm_truncate_basic_state(h))
         self.spectral_truncate = True
+        self._basic_state_revision += 1
 
     def get_basic_state(self) -> dict[str, np.ndarray]:
         h = self._require_handle()
