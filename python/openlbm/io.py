@@ -2560,6 +2560,20 @@ def _normalize_variable_allowlist(variables: Collection[str] | None) -> frozense
     return frozenset(str(name) for name in variables)
 
 
+def _normalize_time_slices(time_slices: Mapping[str, int] | None) -> dict[str, int]:
+    """Validate and normalize an optional per-variable leading time-index mapping."""
+    if time_slices is None:
+        return {}
+    if not isinstance(time_slices, Mapping):
+        raise TypeError("time_slices must be a mapping of variable name to integer time index")
+    normalized: dict[str, int] = {}
+    for name, idx in time_slices.items():
+        if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
+            raise TypeError(f"time_slices[{name!r}] must be an integer, got {type(idx).__name__}")
+        normalized[str(name)] = int(idx)
+    return normalized
+
+
 class _DatasetByteBudget:
     """Track cumulative uncompressed byte usage across variables in a dataset reader."""
 
@@ -2839,10 +2853,12 @@ def _read_netcdf_dataset(
     *,
     max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     variables: Collection[str] | None = None,
+    time_slices: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from an already-open ``netCDF4.Dataset``."""
     limit_bytes = _validate_max_bytes(max_bytes)
     selected_vars = _normalize_variable_allowlist(variables)
+    raw_time_slices = _normalize_time_slices(time_slices)
 
     fields: dict[str, np.ndarray] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
@@ -2880,6 +2896,37 @@ def _read_netcdf_dataset(
             (name, var, v_attrs) for name, var, v_attrs in data_var_entries if name in selected_vars
         ]
 
+    resolved_time_slices: dict[str, int] = {}
+    if raw_time_slices:
+        entry_by_name = {name: var for name, var, _ in data_var_entries}
+        missing_slice_vars = sorted(set(raw_time_slices) - set(entry_by_name))
+        if missing_slice_vars:
+            raise ValueError(
+                f"time_slices references variable(s) not selected from NetCDF dataset: "
+                f"{missing_slice_vars}"
+            )
+        for name, tidx in raw_time_slices.items():
+            var = entry_by_name[name]
+            shape = tuple(int(d) for d in getattr(var, "shape", ()))
+            dims = tuple(getattr(var, "dimensions", ()))
+            if (
+                not shape
+                or not dims
+                or len(dims) != len(shape)
+                or not _is_time_dim(dims[0], time_dims)
+            ):
+                raise ValueError(
+                    f"Cannot time-slice NetCDF variable '{name}' with dims {dims} and "
+                    f"shape {shape}: missing leading time dimension"
+                )
+            ntime = shape[0]
+            if tidx < -ntime or tidx >= ntime:
+                raise ValueError(
+                    f"time_index={tidx} is out of bounds for variable '{name}' "
+                    f"with time dimension '{dims[0]}' of length {ntime}"
+                )
+            resolved_time_slices[name] = tidx + ntime if tidx < 0 else tidx
+
     # Validate 1D coordinate shapes, numeric dtypes, and cumulative byte budgets
     # from metadata BEFORE reading any NetCDF variable slices.
     coord_specs: dict[str, tuple[str, Any]] = {}
@@ -2911,7 +2958,11 @@ def _read_netcdf_dataset(
             budget.charge(pname, pvar)
             damping_profile_vars[pname] = pvar
     for name, var, _ in data_var_entries:
-        budget.charge(name, var)
+        if name in resolved_time_slices:
+            raw_shape = tuple(int(d) for d in getattr(var, "shape", ()))
+            budget.charge(name, var, shape=raw_shape[1:])
+        else:
+            budget.charge(name, var)
 
     var_time_dims: dict[str, tuple[str, int]] = {}
     var_time_coord_keys: dict[str, tuple[str, ...]] = {}
@@ -3019,21 +3070,27 @@ def _read_netcdf_dataset(
     three_d_var_names: list[str] = []
     time_3d_var_names: list[str] = []
     for name, var, v_attrs in data_var_entries:
-        arr = _unmask_float64(var[:])
-        squeezed = _squeeze_singleton_time(arr, var.dimensions, time_dims=time_dims)
+        if name in resolved_time_slices:
+            arr = _unmask_float64(var[resolved_time_slices[name]])
+            squeezed = np.ascontiguousarray(arr)
+            dims = tuple(var.dimensions)[1:]
+        else:
+            arr = _unmask_float64(var[:])
+            squeezed = _squeeze_singleton_time(arr, var.dimensions, time_dims=time_dims)
+            dims = _io_field_dims(arr, var.dimensions, time_dims=time_dims)
         fields[name] = squeezed
         var_attrs[name] = v_attrs
-        var_dims[name] = _io_field_dims(arr, var.dimensions, time_dims=time_dims)
+        var_dims[name] = dims
         if squeezed.ndim == 3:
-            if var_dims[name] and _is_time_dim(var_dims[name][0], time_dims):
+            if dims and _is_time_dim(dims[0], time_dims):
                 sigma_name = coord_info["chosen_coords"].get("sigma")
                 if sigma_name is not None:
                     var_vertical_coord_types[name] = (
-                        f"{var_dims[name][0]} ({_OTHER_DIMENSION} '{sigma_name}')"
+                        f"{dims[0]} ({_OTHER_DIMENSION} '{sigma_name}')"
                     )
             else:
                 three_d_var_names.append(name)
-        elif squeezed.ndim == 4 and var_dims[name] and _is_time_dim(var_dims[name][0], time_dims):
+        elif squeezed.ndim == 4 and dims and _is_time_dim(dims[0], time_dims):
             time_3d_var_names.append(name)
 
     time_coords: dict[str, dict[str, Any]] = {}
