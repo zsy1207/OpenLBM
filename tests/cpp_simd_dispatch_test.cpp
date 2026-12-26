@@ -9,6 +9,7 @@
 
 #ifdef OPENLBM_STATIC
 #include "cpu_dispatch.hpp"
+#include "slab_basis.hpp"
 #include "solver_kernels.hpp"
 #endif
 
@@ -163,6 +164,256 @@ DispatchRunResult run_workload() {
     return res;
 }
 
+struct GcroDrRecycleResult {
+    std::vector<double> gcrodr_x;
+    std::vector<double> gmres_x;
+    OpenLBMSolveInfoEx probe_info{};
+    OpenLBMSolveInfoEx full_info{};
+    OpenLBMSolveInfoEx gmres_info{};
+};
+
+// Controlled legal multi-restart GCRO-DR case on T10L5 (N = 1936 = 3 * 512 + 6 * 64 + 16,
+// exercising full tiles, full 64-element sub-tiles, and a 16-element partial sub-tile tail).
+// Flexible GCRO-DR selects m_max = min(b.m_mem_cap, max_iter, 200) = 200 independently of
+// the restart argument. Using restart = 201 (> m_max) disables unscaled_refresh at j <= 200.
+// With max_iter = 370 (< 2 * 200), two unrecycled cycles cannot finish within 370 iterations;
+// observing cycles = matvecs - iterations >= 3 with pinned_converged == 0 and residual >> tol
+// therefore proves cycle 2 ran with m_arn = 200 - k_cur < 200 (k_cur > 0) and restart 2
+// executed both build_cross_matrix and update_recycled_bases_inplace with k_old > 0.
+GcroDrRecycleResult run_gcrodr_recycling_workload() {
+    using namespace openlbm;
+
+    constexpr double kDampScale = 0.30;
+    Config cfg = Config::make_default(10, 5);
+    cfg.pi_damping = 0.0;
+    for (double& v : cfg.rayleigh_vor)
+        v *= kDampScale;
+    for (double& v : cfg.rayleigh_div)
+        v *= kDampScale;
+    for (double& v : cfg.newtonian_T)
+        v *= kDampScale;
+    cfg.hdiff_efold_sec /= kDampScale;
+
+    Grid g = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                          cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    SpectralTransform spec(g);
+
+    BasicState bs;
+    bs.allocate(g);
+    bs.is_rest = false;
+    bs.T0 = default_temperature_profile(g.sigma);
+    bs.ps0 = g.p_ref;
+
+    const int K = g.nlev;
+    const int nlat = g.nlat;
+    const int nlon = g.nlon;
+    for (int k = 0; k < K; ++k) {
+        const double s = g.sigma[static_cast<std::size_t>(k)];
+        const double vert = std::sin(3.14159265358979323846 * s);
+        for (int j = 0; j < nlat; ++j) {
+            const double phi = g.lat_rad[static_cast<std::size_t>(j)];
+            const double c = std::cos(phi);
+            const double s2 = std::sin(2.0 * phi);
+            for (int i = 0; i < nlon; ++i) {
+                const double lon = g.lon_rad[static_cast<std::size_t>(i)];
+                const std::size_t idx = static_cast<std::size_t>((k * nlat + j) * nlon + i);
+                bs.u[idx] = 25.0 * vert * s2 * s2 *
+                            (1.0 + 0.9 * std::cos(2.0 * lon) + 0.4 * std::sin(3.0 * lon));
+                bs.v[idx] = 8.0 * vert * c * std::sin(2.0 * lon);
+                bs.T[idx] = bs.T0[static_cast<std::size_t>(k)] + 15.0 * (c * c - 0.5) +
+                            8.0 * c * std::cos(lon);
+                bs.T_anom[idx] = bs.T[idx] - bs.T0[static_cast<std::size_t>(k)];
+                bs.vor[idx] = 3e-5 * vert * std::sin(phi) * (1.0 + 0.8 * std::cos(lon));
+                bs.abs_vor[idx] = g.coriolis[static_cast<std::size_t>(j)] + bs.vor[idx];
+                bs.div[idx] = 3e-6 * vert * c * std::sin(2.0 * lon);
+            }
+        }
+    }
+    for (int j = 0; j < nlat; ++j) {
+        for (int i = 0; i < nlon; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(j * nlon + i);
+            bs.ps[idx] =
+                bs.ps0 * (1.0 + 0.02 * std::cos(2.0 * g.lat_rad[static_cast<std::size_t>(j)]));
+            bs.pi[idx] = std::log(bs.ps[idx] / g.p_ref);
+        }
+    }
+
+    LinearOperator op(g, spec, cfg);
+    op.set_basic_state(bs);
+
+    const std::size_t nmodes = static_cast<std::size_t>(g.nmodes);
+    const std::size_t N = static_cast<std::size_t>(g.state_size);
+    std::vector<double> rhs(N, 0.0);
+    for (int k = 0; k < K; ++k) {
+        const std::size_t t_off = static_cast<std::size_t>(g.temp_offset(k));
+        for (std::size_t m = 1; m < std::min<std::size_t>(nmodes, 25); ++m) {
+            rhs[t_off + m] = 1e-5 * std::sin(static_cast<double>((k + 1) * (m + 1))) /
+                             static_cast<double>(m + 1);
+        }
+    }
+
+    GcroDrRecycleResult out;
+    std::vector<double> probe_x(N, 0.0);
+    openlbm::solve_gcrodr_ex(g, op, rhs.data(), probe_x.data(), 1e-10, 370, 201, &out.probe_info,
+                             OPENLBM_NORM_UNSCALED);
+
+    out.gcrodr_x.assign(N, 0.0);
+    openlbm::solve_gcrodr_ex(g, op, rhs.data(), out.gcrodr_x.data(), 1e-10, 800, 201,
+                             &out.full_info, OPENLBM_NORM_UNSCALED);
+
+    out.gmres_x.assign(N, 0.0);
+    openlbm::solve_gmres_ex(g, op, rhs.data(), out.gmres_x.data(), 1e-10, 800, 201, &out.gmres_info,
+                            OPENLBM_NORM_UNSCALED);
+    return out;
+}
+
+#ifdef OPENLBM_STATIC
+void test_gcrodr_restart_tile_kernel_parity() {
+    using openlbm::detail::dispatch_gcrodr_cross_dot_tile;
+    using openlbm::detail::dispatch_gcrodr_update_recycled_tile;
+    using openlbm::detail::FloatSlabBasis;
+    using openlbm::detail::kBasisTileSize;
+    using openlbm::detail::set_force_baseline_for_testing;
+    using openlbm::detail::SlabBasis;
+
+    struct Case {
+        std::size_t n;
+        int k_old;
+        int j_cur;
+        int k_new;
+    };
+    // Cover k_old == 0, k_old/k_new not divisible by 4, full tile (512), multi-subtile
+    // with partial tail (649 = 512 + 137), and single partial sub-tile (19 < 64).
+    const Case cases[] = {
+        {19, 0, 9, 5},
+        {137, 7, 6, 5},
+        {512, 5, 7, 7},
+        {649, 9, 8, 11},
+    };
+
+    for (const Case& c : cases) {
+        const int m = c.k_old + c.j_cur;
+        const std::size_t nblk = (c.n + kBasisTileSize - 1) / kBasisTileSize;
+
+        auto make_bases = [&](SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde) {
+            for (int col = 0; col <= m; ++col) {
+                double* vp = V.ensure_col(col);
+                for (std::size_t t = 0; t < c.n; ++t) {
+                    vp[t] = std::sin(0.013 * static_cast<double>(t + 1) +
+                                     0.37 * static_cast<double>(col + 1));
+                }
+            }
+            for (int col = 0; col < m; ++col) {
+                float* zp = Z.ensure_col(col);
+                for (std::size_t t = 0; t < c.n; ++t) {
+                    zp[t] = static_cast<float>(std::cos(0.017 * static_cast<double>(t + 1) -
+                                                        0.29 * static_cast<double>(col + 1)));
+                }
+            }
+            const int vt_cols = std::max(c.k_old, c.k_new);
+            for (int col = 0; col < vt_cols; ++col) {
+                float* vtp = V_tilde.ensure_col(col);
+                for (std::size_t t = 0; t < c.n; ++t) {
+                    vtp[t] =
+                        static_cast<float>(0.5 * std::sin(0.023 * static_cast<double>(t + 1) +
+                                                          0.41 * static_cast<double>(col + 1)));
+                }
+            }
+        };
+
+        std::vector<double> Q_C(static_cast<std::size_t>(m + 1) *
+                                static_cast<std::size_t>(c.k_new));
+        for (int i = 0; i <= m; ++i) {
+            for (int r = 0; r < c.k_new; ++r) {
+                Q_C[static_cast<std::size_t>(i) * static_cast<std::size_t>(c.k_new) +
+                    static_cast<std::size_t>(r)] = 0.2 * std::sin(0.5 * static_cast<double>(i + 1) +
+                                                                  0.7 * static_cast<double>(r + 1));
+            }
+        }
+        std::vector<double> P_k(static_cast<std::size_t>(m) * static_cast<std::size_t>(c.k_new));
+        for (int i = 0; i < m; ++i) {
+            for (int r = 0; r < c.k_new; ++r) {
+                P_k[static_cast<std::size_t>(i) * static_cast<std::size_t>(c.k_new) +
+                    static_cast<std::size_t>(r)] = 0.2 * std::cos(0.3 * static_cast<double>(i + 1) -
+                                                                  0.9 * static_cast<double>(r + 1));
+            }
+        }
+
+        auto run_once = [&](bool force_baseline, std::vector<double>& cross_out,
+                            std::vector<double>& v_out, std::vector<double>& z_out,
+                            std::vector<double>& vt_out) {
+            set_force_baseline_for_testing(force_baseline);
+            SlabBasis V(c.n, m + 1, m + 1);
+            FloatSlabBasis Z(c.n, std::max(m, c.k_new), std::max(m, c.k_new));
+            FloatSlabBasis V_tilde(c.n, std::max(c.k_old, c.k_new), std::max(c.k_old, c.k_new));
+            make_bases(V, Z, V_tilde);
+
+            cross_out.assign(static_cast<std::size_t>(m + 1) * static_cast<std::size_t>(c.k_old),
+                             0.0);
+            if (c.k_old > 0) {
+                std::vector<double> partial(nblk * static_cast<std::size_t>(c.k_old), 0.0);
+                for (int i = 0; i <= m; ++i) {
+                    for (std::size_t blk = 0; blk < nblk; ++blk) {
+                        const std::size_t b = blk * kBasisTileSize;
+                        const std::size_t len = std::min(kBasisTileSize, c.n - b);
+                        dispatch_gcrodr_cross_dot_tile(V.col(i) + b, V_tilde, c.k_old, b, len,
+                                                       partial.data() +
+                                                           blk * static_cast<std::size_t>(c.k_old));
+                    }
+                    for (int r = 0; r < c.k_old; ++r) {
+                        double s = 0.0;
+                        for (std::size_t blk = 0; blk < nblk; ++blk) {
+                            s += partial[blk * static_cast<std::size_t>(c.k_old) +
+                                         static_cast<std::size_t>(r)];
+                        }
+                        cross_out[static_cast<std::size_t>(i) * static_cast<std::size_t>(c.k_old) +
+                                  static_cast<std::size_t>(r)] = s;
+                    }
+                }
+            }
+
+            const std::size_t slot = kBasisTileSize * static_cast<std::size_t>(c.k_new);
+            std::vector<double> scratch(3 * slot, 0.0);
+            for (std::size_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b = blk * kBasisTileSize;
+                const std::size_t len = std::min(kBasisTileSize, c.n - b);
+                dispatch_gcrodr_update_recycled_tile(
+                    V, Z, V_tilde, c.k_old, m, c.k_new, Q_C.data(), c.k_new, P_k.data(), c.k_new, b,
+                    len, scratch.data(), scratch.data() + slot, scratch.data() + 2 * slot);
+            }
+
+            v_out.resize(c.n * static_cast<std::size_t>(c.k_new));
+            z_out.resize(c.n * static_cast<std::size_t>(c.k_new));
+            vt_out.resize(c.n * static_cast<std::size_t>(c.k_new));
+            for (int r = 0; r < c.k_new; ++r) {
+                const double* vr = V.col(r);
+                const float* zr = Z.col(r);
+                const float* vtr = V_tilde.col(r);
+                for (std::size_t t = 0; t < c.n; ++t) {
+                    const std::size_t idx = static_cast<std::size_t>(r) * c.n + t;
+                    v_out[idx] = vr[t];
+                    z_out[idx] = static_cast<double>(zr[t]);
+                    vt_out[idx] = static_cast<double>(vtr[t]);
+                }
+            }
+            set_force_baseline_for_testing(false);
+        };
+
+        std::vector<double> cross_def, v_def, z_def, vt_def;
+        std::vector<double> cross_base, v_base, z_base, vt_base;
+        run_once(false, cross_def, v_def, z_def, vt_def);
+        run_once(true, cross_base, v_base, z_base, vt_base);
+
+        if (c.k_old > 0) {
+            CHECK(rel_l2_diff(cross_def, cross_base) < 1e-12);
+        }
+        CHECK(rel_l2_diff(v_def, v_base) < 1e-12);
+        CHECK(rel_l2_diff(z_def, z_base) < 1e-6);
+        CHECK(rel_l2_diff(vt_def, vt_base) < 1e-6);
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -173,8 +424,19 @@ int main() {
     CHECK(default_res.gcrodr_info.pinned_rel_residual <= 1e-10);
     CHECK(default_res.bicgstab_info.pinned_converged == 1);
     CHECK(default_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+    CHECK(rel_l2_diff(default_res.gmres_x, default_res.gcrodr_x) < 1e-8);
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.bicgstab_x) < 1e-8);
-    CHECK(rel_l2_diff(default_res.gcrodr_x, default_res.gmres_x) < 1e-8);
+
+    const GcroDrRecycleResult default_recycle = run_gcrodr_recycling_workload();
+    CHECK(default_recycle.probe_info.pinned_converged == 0);
+    CHECK(default_recycle.probe_info.pinned_rel_residual > 1e-8);
+    CHECK(default_recycle.probe_info.iterations == 370);
+    CHECK((default_recycle.probe_info.matvecs - default_recycle.probe_info.iterations) >= 3);
+    CHECK(default_recycle.full_info.pinned_converged == 1);
+    CHECK(default_recycle.full_info.pinned_rel_residual <= 1e-10);
+    CHECK((default_recycle.full_info.matvecs - default_recycle.full_info.iterations) >= 3);
+    CHECK(default_recycle.gmres_info.pinned_converged == 1);
+    CHECK(rel_l2_diff(default_recycle.gcrodr_x, default_recycle.gmres_x) < 1e-8);
 
 #ifdef OPENLBM_STATIC
     // Verify CPUID/XCR0 capability gating for both GCC/Clang (-mavx2 -mfma)
@@ -269,6 +531,7 @@ int main() {
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
     DispatchRunResult baseline_res = run_workload();
+    const GcroDrRecycleResult baseline_recycle = run_gcrodr_recycling_workload();
     openlbm::detail::set_force_baseline_for_testing(false);
 
     CHECK(baseline_res.gmres_info.pinned_converged == 1);
@@ -277,6 +540,16 @@ int main() {
     CHECK(baseline_res.gcrodr_info.pinned_rel_residual <= 1e-10);
     CHECK(baseline_res.bicgstab_info.pinned_converged == 1);
     CHECK(baseline_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(baseline_recycle.probe_info.pinned_converged == 0);
+    CHECK(baseline_recycle.probe_info.pinned_rel_residual > 1e-8);
+    CHECK(baseline_recycle.probe_info.iterations == 370);
+    CHECK((baseline_recycle.probe_info.matvecs - baseline_recycle.probe_info.iterations) >= 3);
+    CHECK(baseline_recycle.full_info.pinned_converged == 1);
+    CHECK(baseline_recycle.full_info.pinned_rel_residual <= 1e-10);
+    CHECK((baseline_recycle.full_info.matvecs - baseline_recycle.full_info.iterations) >= 3);
+    CHECK(baseline_recycle.gmres_info.pinned_converged == 1);
+    CHECK(rel_l2_diff(baseline_recycle.gcrodr_x, baseline_recycle.gmres_x) < 1e-8);
 
     CHECK(rel_l2_diff(default_res.s2g_out, baseline_res.s2g_out) < 1e-12);
     CHECK(rel_l2_diff(default_res.g2s_out, baseline_res.g2s_out) < 1e-12);
@@ -289,6 +562,9 @@ int main() {
     CHECK(rel_l2_diff(default_res.gmres_x, baseline_res.gmres_x) < 1e-9);
     CHECK(rel_l2_diff(default_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(default_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+    CHECK(rel_l2_diff(default_recycle.gcrodr_x, baseline_recycle.gcrodr_x) < 1e-9);
+
+    test_gcrodr_restart_tile_kernel_parity();
 
     // Direct coverage of dispatch_float_basis_combine_tile across odd vector lengths and
     // column counts not divisible by 4, verifying both default (AVX2 when available) and
