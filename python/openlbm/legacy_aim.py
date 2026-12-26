@@ -304,7 +304,7 @@ class LegacyAIMDry:
         out[-1] = -self._s @ x[K : 2 * K]
         return out
 
-    def _continuous(self, x):
+    def _continuous(self, x, *, same_order_only=False):
         K = self._K
         model = self._model
         y = model.apply_operator(x.ravel()).reshape(self._shape)
@@ -315,17 +315,29 @@ class LegacyAIMDry:
         if self._subtract_mean:
             # The archived AIM arithmetic grid included a repeated seam.
             # Its thermal mean subtraction alters only the gradient term.
-            temp = model.spec_to_grid_3d(x[2 * K : 3 * K])
+            temperature = x[2 * K : 3 * K]
+            if same_order_only:
+                # With strictly zonal basic fields, only the seam-inclusive
+                # arithmetic mean can mix zonal orders (m > 0 into m = 0).
+                # Keep the m = 0 input to this term, not a longitude-grid
+                # average of the total temperature perturbation.
+                temperature = temperature.copy()
+                temperature[:, self._order != 0] = 0.0
+            temp = model.spec_to_grid_3d(temperature)
             mean = (temp.sum(axis=(1, 2)) + temp[..., 0].sum(axis=1)) / (
                 model.nlat * (model.nlon + 1)
             )
-            y[K : 2 * K] += (self._pressure_r * mean)[:, None] * self._lap_logps
+            if same_order_only:
+                m0 = self._dims[0] + 1
+                y[K : 2 * K, :m0] += (self._pressure_r * mean)[:, None] * self._lap_logps[:m0]
+            else:
+                y[K : 2 * K] += (self._pressure_r * mean)[:, None] * self._lap_logps
         return y
 
-    def _stage(self, current, previous):
+    def _stage(self, current, previous, *, same_order_only=False):
         K = self._K
         dt = self.delta
-        E = self._continuous(current) - self._fast(current)
+        E = self._continuous(current, same_order_only=same_order_only) - self._fast(current)
         pre = np.empty_like(previous)
         for n, ix in enumerate(self._groups):
             z, D, T, pi = (
@@ -409,6 +421,33 @@ class LegacyAIMDry:
         result = self.sample_zonal_full_tendency(x.ravel(), nstp=nstp).reshape(self._shape)
         result[:, outside] = 0.0
         return result.ravel()
+
+    def apply_zonal_matrix_tendency(self, state_spec, *, nstp: int = 1):
+        """Apply the complete same-order zonal matrix without building it.
+
+        For strictly zonal basic fields and NSTP=1, the projected action
+        equals the sum of separately sampled order blocks (to FP64 transform
+        roundoff) but requires just one stage and O(state) workspace. Ordinary
+        linear zonal terms, the fast solve and vertical diffusion preserve
+        order; the seam-inclusive temperature mean can mix m > 0 into m = 0.
+        Restrict that correction to m = 0 input/output before the fast solve.
+
+        This is a matrix action, not the raw full zonal action, a steady solve,
+        a native default change, or verified old executable output. Caller
+        must provide the actual zonal basic fields and any shared fast reference
+        profile required by the intended full/zonal pair. NSTP=2 is not supported
+        by this shortcut; use explicit per-order sampling for that choice.
+        """
+        self._require_fixed()
+        if not self._zonal:
+            raise ValueError("zonal matrix action requires strictly zonal basic-state fields")
+        if isinstance(nstp, (bool, np.bool_)) or not isinstance(nstp, Integral) or nstp != 1:
+            raise ValueError("complete zonal matrix action supports only nstp=1")
+        x = self._vector(state_spec, "state_spec")
+        tendency, _ = self._stage(x, x, same_order_only=True)
+        self._require_fixed()
+        tendency[:, 0] = 0.0
+        return tendency.ravel()
 
     def modify_forcing(self, forcing_spec):
         """Historical MODFRC separate map. It is not a transient advance."""

@@ -48,6 +48,16 @@ nor certifies the exact old zonal basic state.
   projection. A seam-inclusive arithmetic temperature mean can create
   cross-order effects over a zonal base with varying surface pressure,
   so a recorded order block must not be mistaken for the full zonal action.
+- apply_zonal_matrix_tendency(x, nstp=1) applies the sum of all recorded
+  order blocks to a full-spectrum projected vector without storing or
+  independently evaluating each block. For strictly zonal basic fields,
+  ordinary NSTP=1 terms preserve order; the seam-inclusive arithmetic
+  temperature perturbation mean is restricted to its m=0 input and output
+  before the implicit solve. This gives the same action as summing
+  independent one-order samples up to FP64 transform roundoff, in one stage
+  with O(state) workspace. It does not approximate NSTP=2 (which must
+  use explicit order samples), certify historical basic-state mapping or
+  old executable agreement, or solve a steady equation.
 - modify_forcing(f) implements the separate finite-step forcing modification,
   not an ordinary tendency or embedded transient stage. Real old pressure
   forcing is currently unverified; the default rejects it.
