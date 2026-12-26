@@ -1,0 +1,372 @@
+"""Explicit experimental dry CLASSIC AIM discrete diagnostic.
+
+This action is a historical finite-step compatibility hypothesis. It is not
+the continuous DryLBM operator, the TINTGR recurrence or a steady solver.
+Only dry projected states are accepted; no native ABI/default is changed.
+"""
+
+from __future__ import annotations
+
+import math
+from numbers import Integral, Real
+
+import numpy as np
+
+from ._legacy_pressure import pressure_physical_from_log
+from .legacy_history import _copy_f64, _ModeLU, _readonly
+from .legacy_time import LegacyVerticalDiffusion
+from .legacy_tintgr import (
+    _config,
+    _degrees,
+    _revision,
+    historical_dry_gravity_split,
+    historical_dry_rates,
+)
+
+
+class LegacyAIMDry:
+    """Pinned dry discrete action for a single AS model, including MODFRC.
+
+    The two boolean switches name source-derived CLASSIC assumptions, not
+    changes to modern physics. The projected state removes the global
+    coefficient from *every* row. Pressure source is an experimental
+    mathematical option until the actual legacy forcing reader is checked.
+    No old-model numerical parity or convergence is claimed.
+    """
+
+    def __init__(
+        self,
+        model,
+        *,
+        delta: float,
+        classic_omit_cross_ke: bool,
+        subtract_arithmetic_temperature_mean: bool,
+        vor_tau_days=None,
+        div_tau_days=None,
+        temperature_tau_days=None,
+        experimental_pressure_forcing: bool = False,
+        max_factor_bytes: int = 64 * 1024**2,
+    ):
+        if isinstance(delta, (bool, np.bool_)) or not isinstance(delta, Real):
+            raise ValueError("delta must be a finite positive stage interval [s]")
+        try:
+            delta = float(delta)
+        except OverflowError as exc:
+            raise ValueError("delta must be representable") from exc
+        if not math.isfinite(delta) or delta <= 0.0:
+            raise ValueError("delta must be a finite positive stage interval [s]")
+        for value in (
+            classic_omit_cross_ke,
+            subtract_arithmetic_temperature_mean,
+            experimental_pressure_forcing,
+        ):
+            if not isinstance(value, bool):
+                raise TypeError("historical choices must be explicit booleans")
+        if (
+            not isinstance(max_factor_bytes, Integral)
+            or isinstance(max_factor_bytes, (bool, np.bool_))
+            or max_factor_bytes < 0
+        ):
+            raise ValueError("max_factor_bytes must be a nonnegative integer")
+        self._model = model
+        self._cfg = _config(model)
+        self._revision = _revision(model)
+        self._version = model.version
+        self._projection = model.spectral_truncate
+        if not isinstance(self._projection, bool):
+            raise ValueError("model must report effective basic-state projection")
+        self._geometry = {
+            key: _readonly(_copy_f64(value, key))
+            for key, value in model._read_native_geometry().items()
+        }
+        if any(
+            not np.array_equal(getattr(model, key), value) for key, value in self._geometry.items()
+        ):
+            raise ValueError("cached model geometry differs from actual native geometry")
+        self._dims = (
+            model.truncation,
+            model.nlev,
+            model.nlat,
+            model.nlon,
+            model.nmodes,
+            model.state_size,
+        )
+        self._K, self._nm = model.nlev, model.nmodes
+        if self._dims[-1] != (3 * self._K + 1) * self._nm:
+            raise ValueError("unexpected dry state layout")
+        self._shape = (3 * self._K + 1, self._nm)
+        self._delta = delta
+        self._omit_ke = classic_omit_cross_ke
+        self._subtract_mean = subtract_arithmetic_temperature_mean
+        self._allow_pressure_forcing = experimental_pressure_forcing
+        self._degree = _readonly(_degrees(model.truncation))
+        self._groups = tuple(np.flatnonzero(self._degree == n) for n in range(model.truncation + 1))
+        if self._degree.size != self._nm or self._degree[0] != 0:
+            raise ValueError("unknown dry spectral mode packing")
+        basic = model.get_basic_state()
+        self._ps = _readonly(_copy_f64(basic["ps"], "basic pressure"))
+        if np.any(self._ps < 1.0):
+            raise ValueError("historical AIM requires basic pressure >= 1 Pa")
+        self._u = _readonly(_copy_f64(basic["u"], "basic u"))
+        self._v = _readonly(_copy_f64(basic["v"], "basic v"))
+        self._zonal = all(
+            np.array_equal(v, np.broadcast_to(v[..., :1], v.shape)) for v in basic.values()
+        )
+        # Stable independent dry gravity split shared with TINTGR; only its
+        # numerical stage and pressure history differ here.
+        H, M, g, ds, tb = historical_dry_gravity_split(
+            model.sigma,
+            model.sigma_half,
+            basic["T"],
+            r_gas=self._cfg["r_gas"],
+            cp=self._cfg["cp"],
+        )
+        if not np.allclose(H, self._geometry["hydro_G"], rtol=3e-13, atol=1e-13):
+            raise ValueError("historical hydrostatic and actual native matrices disagree")
+        if not np.allclose(ds, self._geometry["dsigma"], rtol=2e-14, atol=0.0):
+            raise ValueError("historical and native layer thickness disagree")
+        expected_W = H.T * ds[None, :] / (self._cfg["r_gas"] * ds[:, None])
+        if not np.allclose(expected_W, self._geometry["omega_W"], rtol=3e-13, atol=1e-13):
+            raise ValueError("historical and native AS adjoint coefficients disagree")
+        self._H, self._M, self._g, self._s = map(_readonly, (H, M, g, ds))
+        surface = int(np.argmax(model.sigma))
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            self._pressure_r = _readonly(g / tb)
+            self._alpha_surface = _readonly(self._cfg["r_gas"] * basic["T"][surface] / self._ps)
+        if (
+            not np.isfinite(self._pressure_r).all()
+            or not np.isfinite(self._alpha_surface).all()
+            or np.any(self._pressure_r <= 0.0)
+            or np.any(self._alpha_surface <= 0.0)
+        ):
+            raise ValueError("invalid historical pressure coefficients")
+        scalar, wind = historical_dry_rates(
+            model.truncation, self._cfg["hdiff_order"], self._cfg["hdiff_efold_sec"]
+        )
+        drag = model.get_damping_profiles()
+        rv, rd, rt = (
+            _copy_f64(drag[name], name, (self._K,))
+            for name in ("rayleigh_vor", "rayleigh_div", "newtonian_T")
+        )
+        self._rv, self._rd, self._rt = map(
+            _readonly, (rv[:, None] + wind, rd[:, None] + wind, rt[:, None] + scalar)
+        )
+        n = np.arange(model.truncation + 1, dtype=np.float64)
+        radius = self._cfg["radius"]
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            self._lap = _readonly(-(n * (n + 1) / radius) / radius)
+            self._spectral_lap = _readonly(self._lap[self._degree])
+            self._lap_logps = _readonly(
+                self._spectral_lap * model.grid_to_spec_2d(np.log(self._ps))
+            )
+        if not np.all(self._lap[1:] < 0.0) or not np.isfinite(self._lap).all():
+            raise ValueError("invalid spherical Laplacian")
+        self._factor_bytes = len(self._groups) * (self._K**2 + self._K) * 8
+        if self._factor_bytes > max_factor_bytes:
+            raise ValueError("historical AIM factors exceed requested memory budget")
+        HM = H @ M
+        factors = []
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            for j, lap in enumerate(self._lap):
+                B = 1 + 2 * self._delta * self._rd[:, j]
+                C = 1 + 2 * self._delta * self._rt[:, j]
+                Q = np.diag(B * C) - self._delta**2 * lap * (HM + np.outer(C * g, ds))
+                factors.append(_ModeLU(Q))
+        self._factors = tuple(factors)
+        self._diffusion = LegacyVerticalDiffusion.from_model(
+            model,
+            delta=self._delta,
+            vor_tau_days=vor_tau_days,
+            div_tau_days=div_tau_days,
+            temperature_tau_days=temperature_tau_days,
+        )
+        self._require_fixed()
+
+    @property
+    def factor_bytes(self):
+        """Bytes of retained degree-specific dense LU factors and permutations."""
+        return self._factor_bytes
+
+    @property
+    def delta(self):
+        return self._delta
+
+    def _require_fixed(self):
+        model = self._model
+        if (
+            _revision(model) != self._revision
+            or _config(model) != self._cfg
+            or model.version != self._version
+            or model.spectral_truncate is not self._projection
+            or self._dims
+            != (
+                model.truncation,
+                model.nlev,
+                model.nlat,
+                model.nlon,
+                model.nmodes,
+                model.state_size,
+            )
+            or any(
+                not np.array_equal(getattr(model, key), value)
+                for key, value in self._geometry.items()
+            )
+        ):
+            raise ValueError("historical AIM model configuration or basic state changed")
+
+    def _vector(self, value, name, *, require_projected=True):
+        x = _copy_f64(value, name, (self._dims[-1],)).reshape(self._shape)
+        if require_projected and np.any(x[:, 0] != 0.0):
+            raise ValueError("historical AIM excludes every degree-zero coefficient")
+        return x
+
+    def project(self, value):
+        """Explicit P on full real dry packing; returns a detached vector."""
+        self._require_fixed()
+        x = self._vector(value, "state or forcing", require_projected=False)
+        x[:, 0] = 0.0
+        return x.ravel()
+
+    def _fast(self, x):
+        K = self._K
+        out = np.empty_like(x)
+        out[:K] = -self._rv[:, self._degree] * x[:K]
+        out[K : 2 * K] = (
+            -self._spectral_lap * (self._H @ x[2 * K : 3 * K] + self._g[:, None] * x[-1])
+            - self._rd[:, self._degree] * x[K : 2 * K]
+        )
+        out[2 * K : 3 * K] = -self._M @ x[K : 2 * K] - self._rt[:, self._degree] * x[2 * K : 3 * K]
+        out[-1] = -self._s @ x[K : 2 * K]
+        return out
+
+    def _continuous(self, x):
+        K = self._K
+        model = self._model
+        y = model.apply_operator(x.ravel()).reshape(self._shape)
+        if self._omit_ke:
+            u, v = model.vordiv_to_uv(x[:K], x[K : 2 * K])
+            # Undo native divergence's negative Laplacian of cross KE.
+            y[K : 2 * K] += self._spectral_lap * model.grid_to_spec_3d(self._u * u + self._v * v)
+        if self._subtract_mean:
+            # The archived AIM arithmetic grid included a repeated seam.
+            # Its thermal mean subtraction alters only the gradient term.
+            temp = model.spec_to_grid_3d(x[2 * K : 3 * K])
+            mean = (temp.sum(axis=(1, 2)) + temp[..., 0].sum(axis=1)) / (
+                model.nlat * (model.nlon + 1)
+            )
+            y[K : 2 * K] += (self._pressure_r * mean)[:, None] * self._lap_logps
+        return y
+
+    def _stage(self, current, previous):
+        K = self._K
+        dt = self.delta
+        E = self._continuous(current) - self._fast(current)
+        pre = np.empty_like(previous)
+        for n, ix in enumerate(self._groups):
+            z, D, T, pi = (
+                previous[:K, ix],
+                previous[K : 2 * K, ix],
+                previous[2 * K : 3 * K, ix],
+                previous[-1, ix],
+            )
+            fz, fd, ft, fp = E[:K, ix], E[K : 2 * K, ix], E[2 * K : 3 * K, ix], E[-1, ix]
+            rv, rd, rt = self._rv[:, n, None], self._rd[:, n, None], self._rt[:, n, None]
+            C = 1 + 2 * dt * rt
+            rhs = C * ((1 + dt * rd) * D + dt * fd) - dt * self._lap[n] * (
+                self._H @ ((1 + dt * rt) * T + dt * ft) + C * self._g[:, None] * (pi + 2 * dt * fp)
+            )
+            center = self._factors[n].solve(rhs)
+            pre[:K, ix] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)
+            pre[K : 2 * K, ix] = 2 * center - D
+            pre[2 * K : 3 * K, ix] = (T + 2 * dt * (ft - self._M @ center)) / C
+            pre[-1, ix] = pi + 2 * dt * (fp - self._s @ center)
+        post = self._diffusion.apply(pre.ravel()).reshape(self._shape)
+        tendency = (pre - previous) / (2 * dt) + (post - pre) / dt
+        if not np.isfinite(tendency).all():
+            raise FloatingPointError("nonfinite historical AIM action")
+        return tendency, post
+
+    def apply_operator(self, state_spec):
+        """Return P D_delta P x at identical prior/current, never continuous L."""
+        self._require_fixed()
+        x = self._vector(state_spec, "state_spec")
+        tendency, _ = self._stage(x, x)
+        self._require_fixed()
+        tendency[:, 0] = 0.0
+        return tendency.ravel()
+
+    def sample_zonal_matrix_tendency(self, state_spec, *, nstp: int = 1):
+        """Diagnostic raw zonal column, before sign/unit scaling and added R.
+
+        NSTP=1 is the selected classic AIM iteration contract. NSTP=2 is
+        a separate matrix-generator sensitivity, not the same equation.
+        """
+        self._require_fixed()
+        if not self._zonal:
+            raise ValueError("zonal matrix sampling requires zonal basic-state fields")
+        if (
+            isinstance(nstp, (bool, np.bool_))
+            or not isinstance(nstp, Integral)
+            or nstp not in (1, 2)
+        ):
+            raise ValueError("explicit matrix sampling supports nstp=1 or nstp=2")
+        x = self._vector(state_spec, "state_spec")
+        tendency, next_state = self._stage(x, x)
+        if nstp == 2:
+            # Both initial levels are x, so the first prior spectral filter
+            # leaves x unchanged. Do NOT project the intermediate state.
+            tendency, _ = self._stage(next_state, x)
+        self._require_fixed()
+        tendency[:, 0] = 0.0
+        return tendency.ravel()
+
+    def modify_forcing(self, forcing_spec):
+        """Historical MODFRC separate map. It is not a transient advance."""
+        self._require_fixed()
+        f = self._vector(forcing_spec, "forcing_spec")
+        if not self._allow_pressure_forcing and np.any(f[-1]):
+            raise ValueError("historical pressure forcing is not verified; require zero")
+        K = self._K
+        dt = self.delta
+        out = f.copy()
+        for n, ix in enumerate(self._groups):
+            fd, ft, fp = f[K : 2 * K, ix], f[2 * K : 3 * K, ix], f[-1, ix]
+            C = 1 + 2 * dt * self._rt[:, n, None]
+            rhs = dt * (
+                C * fd - self._lap[n] * (self._H @ (dt * ft) + C * self._g[:, None] * (dt * fp))
+            )
+            center = self._factors[n].solve(rhs)
+            out[K : 2 * K, ix] = center / dt
+            out[2 * K : 3 * K, ix] = ft - self._M @ center
+            out[-1, ix] = fp - self._s @ center
+        if not np.isfinite(out).all():
+            raise FloatingPointError("nonfinite historical AIM modified forcing")
+        out[:, 0] = 0.0
+        self._require_fixed()
+        return out.ravel()
+
+    def grid_response(self, state_spec):
+        """Diagnostic old-style dry fields with physical Pa, not linear Pa."""
+        self._require_fixed()
+        x = self._vector(state_spec, "state_spec")
+        K = self._K
+        model = self._model
+        u, v = model.vordiv_to_uv(x[:K], x[K : 2 * K])
+        T = model.spec_to_grid_3d(x[2 * K : 3 * K])
+        pi = model.spec_to_grid_2d(x[-1])
+        ps = pressure_physical_from_log(self._ps, pi)
+        self._require_fixed()
+        return {"u": u, "v": v, "T": T, "ps_Pa": ps}
+
+    def update_norm(self, previous_spec, current_spec):
+        """Historical unweighted DNORM, not an equation residual or solver norm."""
+        a = self.grid_response(previous_spec)
+        b = self.grid_response(current_spec)
+        du, dv, dT, dp = (b[key] - a[key] for key in ("u", "v", "T", "ps_Pa"))
+        mixed = 0.5 * (du**2 + dv**2) + self._cfg["cp"] * np.abs(dT)
+        p = self._alpha_surface * np.abs(dp)
+        # Sum over unique longitudes plus the historical duplicate endpoint.
+        val = mixed.sum() + mixed[..., 0].sum() + p.sum() + p[..., 0].sum()
+        if not np.isfinite(val):
+            raise FloatingPointError("nonfinite historical update diagnostic")
+        return float(val)
