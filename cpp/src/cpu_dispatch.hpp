@@ -46,4 +46,59 @@ void set_avx2_fma_analysis_panels_for_testing(bool enable) noexcept;
 
 } // namespace openlbm::detail
 
+// Shared dual-ISA kernel declaration and runtime dispatch helpers.
+//
+// Each dual-ISA kernel is compiled into openlbm::kernels::baseline and, when
+// OPENLBM_ENABLE_AVX2_DISPATCH is defined, into openlbm::kernels::avx2.
+// OPENLBM_DUAL_ISA_KERNEL / OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT declare the kernel
+// once across active ISA namespaces and generate an inline openlbm::detail
+// dispatch wrapper that evaluates openlbm::detail::use_avx2_fma() on each call.
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+#define OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(ret_type, kernel_name, params, qualifiers)              \
+    namespace openlbm::kernels::avx2 {                                                             \
+    ret_type kernel_name params qualifiers;                                                        \
+    }
+#define OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, args)                                            \
+    return ::openlbm::detail::use_avx2_fma() ? ::openlbm::kernels::avx2::kernel_name args          \
+                                             : ::openlbm::kernels::baseline::kernel_name args
+#else
+#define OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(ret_type, kernel_name, params, qualifiers)
+#define OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, args)                                            \
+    return ::openlbm::kernels::baseline::kernel_name args
+#endif
+
+// Dispatches a call to openlbm::kernels::avx2::kernel_name(...) when dual-ISA
+// dispatch is enabled and active, or openlbm::kernels::baseline::kernel_name(...)
+// otherwise. Valid for both void and value-returning kernels.
+#define OPENLBM_DISPATCH_KERNEL(kernel_name, ...)                                                  \
+    OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, (__VA_ARGS__))
+
+// Declares a dual-ISA kernel in openlbm::kernels::baseline and (under
+// OPENLBM_ENABLE_AVX2_DISPATCH) openlbm::kernels::avx2. Must be invoked at
+// global namespace scope.
+#define OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(ret_type, kernel_name, params, qualifiers)          \
+    namespace openlbm::kernels::baseline {                                                         \
+    ret_type kernel_name params qualifiers;                                                        \
+    }                                                                                              \
+    OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(ret_type, kernel_name, params, qualifiers)
+
+// Declares a dual-ISA kernel and defines its inline runtime-dispatch wrapper in
+// openlbm::detail. Must be invoked at global namespace scope and terminated
+// with a semicolon.
+#define OPENLBM_DETAIL_DUAL_ISA_KERNEL(ret_type, dispatch_name, kernel_name, params, args,         \
+                                       qualifiers)                                                 \
+    OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(ret_type, kernel_name, params, qualifiers)              \
+    namespace openlbm::detail {                                                                    \
+    inline ret_type dispatch_name params qualifiers {                                              \
+        OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, args);                                           \
+    }                                                                                              \
+    }                                                                                              \
+    static_assert(true)
+
+#define OPENLBM_DUAL_ISA_KERNEL(ret_type, dispatch_name, kernel_name, params, args)                \
+    OPENLBM_DETAIL_DUAL_ISA_KERNEL(ret_type, dispatch_name, kernel_name, params, args, )
+
+#define OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(ret_type, dispatch_name, kernel_name, params, args)       \
+    OPENLBM_DETAIL_DUAL_ISA_KERNEL(ret_type, dispatch_name, kernel_name, params, args, noexcept)
+
 #endif // OPENLBM_CPU_DISPATCH_HPP
