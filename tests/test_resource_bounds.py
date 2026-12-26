@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import shutil
 import subprocess
 import sys
 from decimal import Decimal
@@ -14,7 +13,7 @@ from unittest import mock
 import netCDF4
 import numpy as np
 import pytest
-from conftest import run_rlimit_as_subprocess
+from conftest import resolve_openlbm_cli, run_rlimit_as_subprocess
 from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
 from openlbm.core import _SIZE_T_MAX, OpenLBMConfig, OpenLBMLib, get_lib
 from openlbm.io import _eccodes_checked_array, from_xarray
@@ -116,11 +115,10 @@ def test_read_netcdf_rejects_cumulative_size_and_supports_override(tmp_path: Pat
 def test_cli_convert_rejects_netcdf_bomb(tmp_path: Path) -> None:
     bomb = _create_compressed_bomb_nc(tmp_path / "bomb.nc", shape=(64, 1024, 2048))
     out = tmp_path / "bomb_out.nc"
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
 
     proc = subprocess.run(
-        [cli, "convert", str(bomb), str(out)],
+        [*cli, "convert", str(bomb), str(out)],
         capture_output=True,
         text=True,
         check=False,
@@ -548,10 +546,9 @@ def test_thread_count_clamped_for_excessive_num_threads() -> None:
 
 
 def test_cli_info_clamps_extreme_threads() -> None:
-    cli = shutil.which("openlbm")
-    assert cli is not None
+    cli = resolve_openlbm_cli()
     proc = subprocess.run(
-        [cli, "info", "-T", "21", "-L", "20", "-j", "20000"],
+        [*cli, "info", "-T", "21", "-L", "20", "-j", "20000"],
         capture_output=True,
         text=True,
         check=False,
