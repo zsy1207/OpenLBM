@@ -126,6 +126,7 @@ endif()
 if(_openlbm_enable_avx2_dispatch)
     set(_openlbm_avx2_sources
         cpp/src/spectral_kernels_avx2.cpp
+        cpp/src/spectral_panels_avx2.cpp
         cpp/src/zonal_preconditioner_kernels_avx2.cpp
         cpp/src/operator_kernels_avx2.cpp
         cpp/src/solver_kernels_avx2.cpp
@@ -759,6 +760,13 @@ else()
         )
         if(TARGET cpp_spectral_batch_test)
             target_link_libraries(cpp_spectral_batch_test PRIVATE OpenMP::OpenMP_CXX)
+            if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+                set_tests_properties(cpp_spectral_batch_test PROPERTIES ENVIRONMENT_MODIFICATION "OPENLBM_SIMD=unset:")
+            else()
+                set_tests_properties(cpp_spectral_batch_test PROPERTIES ENVIRONMENT "OPENLBM_SIMD=")
+            endif()
+            add_test(NAME cpp_spectral_batch_test_avx2_fma_panels COMMAND cpp_spectral_batch_test)
+            set_tests_properties(cpp_spectral_batch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
         endif()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test
@@ -776,8 +784,15 @@ else()
             openlbm
         )
         if(TARGET cpp_simd_dispatch_test)
+            if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+                set_tests_properties(cpp_simd_dispatch_test PROPERTIES ENVIRONMENT_MODIFICATION "OPENLBM_SIMD=unset:")
+            else()
+                set_tests_properties(cpp_simd_dispatch_test PROPERTIES ENVIRONMENT "OPENLBM_SIMD=")
+            endif()
             add_test(NAME cpp_simd_dispatch_test_sse2 COMMAND cpp_simd_dispatch_test)
             set_tests_properties(cpp_simd_dispatch_test_sse2 PROPERTIES ENVIRONMENT "OPENLBM_SIMD=sse2")
+            add_test(NAME cpp_simd_dispatch_test_avx2_fma_panels COMMAND cpp_simd_dispatch_test)
+            set_tests_properties(cpp_simd_dispatch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
         endif()
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
@@ -807,6 +822,11 @@ else()
             )
             if(TARGET cpp_simd_dispatch_test_static)
                 target_include_directories(cpp_simd_dispatch_test_static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+                if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+                    set_tests_properties(cpp_simd_dispatch_test_static PROPERTIES ENVIRONMENT_MODIFICATION "OPENLBM_SIMD=unset:")
+                else()
+                    set_tests_properties(cpp_simd_dispatch_test_static PROPERTIES ENVIRONMENT "OPENLBM_SIMD=")
+                endif()
             endif()
         endif()
         _openlbm_add_c_test(

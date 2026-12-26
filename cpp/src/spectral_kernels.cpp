@@ -1504,6 +1504,526 @@ inline void gemm_anal_panel(const double* OPENLBM_RESTRICT T_table, int count, i
                                          (NB > 3) ? (in_base + 3 * level_stride) : nullptr, out);
 }
 
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+inline double hsum256_pd(__m256d v) noexcept {
+    const __m128d lo = _mm256_castpd256_pd128(v);
+    const __m128d hi = _mm256_extractf128_pd(v, 1);
+    const __m128d sum2 = _mm_add_pd(lo, hi);
+    const __m128d hi64 = _mm_unpackhi_pd(sum2, sum2);
+    return _mm_cvtsd_f64(_mm_add_sd(sum2, hi64));
+}
+
+template <bool Accumulate, int NB>
+inline void gemm_anal_panel_impl_avx2_fma(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                                          double alpha, const double* OPENLBM_RESTRICT in0,
+                                          [[maybe_unused]] const double* OPENLBM_RESTRICT in1,
+                                          [[maybe_unused]] const double* OPENLBM_RESTRICT in2,
+                                          [[maybe_unused]] const double* OPENLBM_RESTRICT in3,
+                                          double* OPENLBM_RESTRICT out) noexcept {
+    int i = 0;
+    for (; i + 2 <= count; i += 2) {
+        const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
+        const double* OPENLBM_RESTRICT T1 = T_table + static_cast<std::size_t>(i + 1) * nh;
+        double a00 = 0.0, a10 = 0.0;
+        [[maybe_unused]] double a01 = 0.0, a11 = 0.0;
+        [[maybe_unused]] double a02 = 0.0, a12 = 0.0;
+        [[maybe_unused]] double a03 = 0.0, a13 = 0.0;
+        int jh = 0;
+        __m256d v00 = _mm256_setzero_pd(), v10 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v01 = _mm256_setzero_pd(), v11 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v02 = _mm256_setzero_pd(), v12 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v03 = _mm256_setzero_pd(), v13 = _mm256_setzero_pd();
+        for (; jh + 4 <= nh; jh += 4) {
+            const __m256d t0 = _mm256_loadu_pd(T0 + jh);
+            const __m256d t1 = _mm256_loadu_pd(T1 + jh);
+            const __m256d x0 = _mm256_loadu_pd(in0 + jh);
+            v00 = _mm256_fmadd_pd(t0, x0, v00);
+            v10 = _mm256_fmadd_pd(t1, x0, v10);
+            if constexpr (NB > 1) {
+                const __m256d x1 = _mm256_loadu_pd(in1 + jh);
+                v01 = _mm256_fmadd_pd(t0, x1, v01);
+                v11 = _mm256_fmadd_pd(t1, x1, v11);
+            }
+            if constexpr (NB > 2) {
+                const __m256d x2 = _mm256_loadu_pd(in2 + jh);
+                v02 = _mm256_fmadd_pd(t0, x2, v02);
+                v12 = _mm256_fmadd_pd(t1, x2, v12);
+            }
+            if constexpr (NB > 3) {
+                const __m256d x3 = _mm256_loadu_pd(in3 + jh);
+                v03 = _mm256_fmadd_pd(t0, x3, v03);
+                v13 = _mm256_fmadd_pd(t1, x3, v13);
+            }
+        }
+        a00 = hsum256_pd(v00);
+        a10 = hsum256_pd(v10);
+        if constexpr (NB > 1) {
+            a01 = hsum256_pd(v01);
+            a11 = hsum256_pd(v11);
+        }
+        if constexpr (NB > 2) {
+            a02 = hsum256_pd(v02);
+            a12 = hsum256_pd(v12);
+        }
+        if constexpr (NB > 3) {
+            a03 = hsum256_pd(v03);
+            a13 = hsum256_pd(v13);
+        }
+        for (; jh < nh; ++jh) {
+            const double t0 = T0[jh];
+            const double t1 = T1[jh];
+            const double x0 = in0[jh];
+            a00 += t0 * x0;
+            a10 += t1 * x0;
+            if constexpr (NB > 1) {
+                const double x1 = in1[jh];
+                a01 += t0 * x1;
+                a11 += t1 * x1;
+            }
+            if constexpr (NB > 2) {
+                const double x2 = in2[jh];
+                a02 += t0 * x2;
+                a12 += t1 * x2;
+            }
+            if constexpr (NB > 3) {
+                const double x3 = in3[jh];
+                a03 += t0 * x3;
+                a13 += t1 * x3;
+            }
+        }
+        double* dst0 = out + static_cast<std::size_t>(i) * NB;
+        double* dst1 = dst0 + NB;
+        if constexpr (Accumulate) {
+            dst0[0] += alpha * a00;
+            dst1[0] += alpha * a10;
+            if constexpr (NB > 1) {
+                dst0[1] += alpha * a01;
+                dst1[1] += alpha * a11;
+            }
+            if constexpr (NB > 2) {
+                dst0[2] += alpha * a02;
+                dst1[2] += alpha * a12;
+            }
+            if constexpr (NB > 3) {
+                dst0[3] += alpha * a03;
+                dst1[3] += alpha * a13;
+            }
+        } else {
+            dst0[0] = alpha * a00;
+            dst1[0] = alpha * a10;
+            if constexpr (NB > 1) {
+                dst0[1] = alpha * a01;
+                dst1[1] = alpha * a11;
+            }
+            if constexpr (NB > 2) {
+                dst0[2] = alpha * a02;
+                dst1[2] = alpha * a12;
+            }
+            if constexpr (NB > 3) {
+                dst0[3] = alpha * a03;
+                dst1[3] = alpha * a13;
+            }
+        }
+    }
+    if (i < count) {
+        const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
+        double a00 = 0.0;
+        [[maybe_unused]] double a01 = 0.0;
+        [[maybe_unused]] double a02 = 0.0;
+        [[maybe_unused]] double a03 = 0.0;
+        int jh = 0;
+        __m256d v00 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v01 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v02 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d v03 = _mm256_setzero_pd();
+        for (; jh + 4 <= nh; jh += 4) {
+            const __m256d t0 = _mm256_loadu_pd(T0 + jh);
+            v00 = _mm256_fmadd_pd(t0, _mm256_loadu_pd(in0 + jh), v00);
+            if constexpr (NB > 1) v01 = _mm256_fmadd_pd(t0, _mm256_loadu_pd(in1 + jh), v01);
+            if constexpr (NB > 2) v02 = _mm256_fmadd_pd(t0, _mm256_loadu_pd(in2 + jh), v02);
+            if constexpr (NB > 3) v03 = _mm256_fmadd_pd(t0, _mm256_loadu_pd(in3 + jh), v03);
+        }
+        a00 = hsum256_pd(v00);
+        if constexpr (NB > 1) a01 = hsum256_pd(v01);
+        if constexpr (NB > 2) a02 = hsum256_pd(v02);
+        if constexpr (NB > 3) a03 = hsum256_pd(v03);
+        for (; jh < nh; ++jh) {
+            const double t0 = T0[jh];
+            a00 += t0 * in0[jh];
+            if constexpr (NB > 1) a01 += t0 * in1[jh];
+            if constexpr (NB > 2) a02 += t0 * in2[jh];
+            if constexpr (NB > 3) a03 += t0 * in3[jh];
+        }
+        double* dst0 = out + static_cast<std::size_t>(i) * NB;
+        if constexpr (Accumulate) {
+            dst0[0] += alpha * a00;
+            if constexpr (NB > 1) dst0[1] += alpha * a01;
+            if constexpr (NB > 2) dst0[2] += alpha * a02;
+            if constexpr (NB > 3) dst0[3] += alpha * a03;
+        } else {
+            dst0[0] = alpha * a00;
+            if constexpr (NB > 1) dst0[1] = alpha * a01;
+            if constexpr (NB > 2) dst0[2] = alpha * a02;
+            if constexpr (NB > 3) dst0[3] = alpha * a03;
+        }
+    }
+}
+
+template <bool Accumulate, int NB>
+inline void gemm_anal_panel_avx2_fma(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                                     double alpha, const double* in_base, std::size_t level_stride,
+                                     double* OPENLBM_RESTRICT out) noexcept {
+    gemm_anal_panel_impl_avx2_fma<Accumulate, NB>(
+        T_table, count, nh, alpha, in_base, (NB > 1) ? (in_base + level_stride) : nullptr,
+        (NB > 2) ? (in_base + 2 * level_stride) : nullptr,
+        (NB > 3) ? (in_base + 3 * level_stride) : nullptr, out);
+}
+
+template <bool Accumulate, int NB>
+inline void gemm_anal_pair_panel_avx2_fma(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                                          double alphaR, double alphaI, const double* inR_base,
+                                          const double* inI_base, std::size_t level_stride,
+                                          double* OPENLBM_RESTRICT outR,
+                                          double* OPENLBM_RESTRICT outI) noexcept {
+    const double* OPENLBM_RESTRICT r0 = inR_base;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT r1 =
+        (NB > 1) ? (inR_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT r2 =
+        (NB > 2) ? (inR_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT r3 =
+        (NB > 3) ? (inR_base + 3 * level_stride) : nullptr;
+    const double* OPENLBM_RESTRICT i0 = inI_base;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT i1 =
+        (NB > 1) ? (inI_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT i2 =
+        (NB > 2) ? (inI_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT i3 =
+        (NB > 3) ? (inI_base + 3 * level_stride) : nullptr;
+
+    for (int i = 0; i < count; ++i) {
+        const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
+        double ar0 = 0.0, ai0 = 0.0;
+        [[maybe_unused]] double ar1 = 0.0, ai1 = 0.0;
+        [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0;
+        [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0;
+        int jh = 0;
+        __m256d vr0 = _mm256_setzero_pd(), vi0 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d vr1 = _mm256_setzero_pd(), vi1 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d vr2 = _mm256_setzero_pd(), vi2 = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d vr3 = _mm256_setzero_pd(), vi3 = _mm256_setzero_pd();
+        for (; jh + 4 <= nh; jh += 4) {
+            const __m256d t = _mm256_loadu_pd(T0 + jh);
+            vr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r0 + jh), vr0);
+            vi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i0 + jh), vi0);
+            if constexpr (NB > 1) {
+                vr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r1 + jh), vr1);
+                vi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i1 + jh), vi1);
+            }
+            if constexpr (NB > 2) {
+                vr2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r2 + jh), vr2);
+                vi2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i2 + jh), vi2);
+            }
+            if constexpr (NB > 3) {
+                vr3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r3 + jh), vr3);
+                vi3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i3 + jh), vi3);
+            }
+        }
+        ar0 = hsum256_pd(vr0);
+        ai0 = hsum256_pd(vi0);
+        if constexpr (NB > 1) {
+            ar1 = hsum256_pd(vr1);
+            ai1 = hsum256_pd(vi1);
+        }
+        if constexpr (NB > 2) {
+            ar2 = hsum256_pd(vr2);
+            ai2 = hsum256_pd(vi2);
+        }
+        if constexpr (NB > 3) {
+            ar3 = hsum256_pd(vr3);
+            ai3 = hsum256_pd(vi3);
+        }
+        for (; jh < nh; ++jh) {
+            const double t = T0[jh];
+            ar0 += t * r0[jh];
+            ai0 += t * i0[jh];
+            if constexpr (NB > 1) {
+                ar1 += t * r1[jh];
+                ai1 += t * i1[jh];
+            }
+            if constexpr (NB > 2) {
+                ar2 += t * r2[jh];
+                ai2 += t * i2[jh];
+            }
+            if constexpr (NB > 3) {
+                ar3 += t * r3[jh];
+                ai3 += t * i3[jh];
+            }
+        }
+        double* dstR = outR + static_cast<std::size_t>(i) * NB;
+        double* dstI = outI + static_cast<std::size_t>(i) * NB;
+        if constexpr (Accumulate) {
+            dstR[0] += alphaR * ar0;
+            dstI[0] += alphaI * ai0;
+            if constexpr (NB > 1) {
+                dstR[1] += alphaR * ar1;
+                dstI[1] += alphaI * ai1;
+            }
+            if constexpr (NB > 2) {
+                dstR[2] += alphaR * ar2;
+                dstI[2] += alphaI * ai2;
+            }
+            if constexpr (NB > 3) {
+                dstR[3] += alphaR * ar3;
+                dstI[3] += alphaI * ai3;
+            }
+        } else {
+            dstR[0] = alphaR * ar0;
+            dstI[0] = alphaI * ai0;
+            if constexpr (NB > 1) {
+                dstR[1] = alphaR * ar1;
+                dstI[1] = alphaI * ai1;
+            }
+            if constexpr (NB > 2) {
+                dstR[2] = alphaR * ar2;
+                dstI[2] = alphaI * ai2;
+            }
+            if constexpr (NB > 3) {
+                dstR[3] = alphaR * ar3;
+                dstI[3] = alphaI * ai3;
+            }
+        }
+    }
+}
+
+template <bool Accumulate, int NB>
+inline void gemm_anal_quad_panel_avx2_fma(
+    const double* OPENLBM_RESTRICT T_table, int count, int nh, double alphaAR, double alphaAI,
+    double alphaBR, double alphaBI, const double* inAR_base, const double* inAI_base,
+    const double* inBR_base, const double* inBI_base, std::size_t level_stride,
+    double* OPENLBM_RESTRICT outAR, double* OPENLBM_RESTRICT outAI, double* OPENLBM_RESTRICT outBR,
+    double* OPENLBM_RESTRICT outBI) noexcept {
+    const double* OPENLBM_RESTRICT ar0p = inAR_base;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT ar1p =
+        (NB > 1) ? (inAR_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT ar2p =
+        (NB > 2) ? (inAR_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT ar3p =
+        (NB > 3) ? (inAR_base + 3 * level_stride) : nullptr;
+    const double* OPENLBM_RESTRICT ai0p = inAI_base;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT ai1p =
+        (NB > 1) ? (inAI_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT ai2p =
+        (NB > 2) ? (inAI_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT ai3p =
+        (NB > 3) ? (inAI_base + 3 * level_stride) : nullptr;
+    const double* OPENLBM_RESTRICT br0p = inBR_base;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT br1p =
+        (NB > 1) ? (inBR_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT br2p =
+        (NB > 2) ? (inBR_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT br3p =
+        (NB > 3) ? (inBR_base + 3 * level_stride) : nullptr;
+    const double* OPENLBM_RESTRICT bi0p = inBI_base;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT bi1p =
+        (NB > 1) ? (inBI_base + level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT bi2p =
+        (NB > 2) ? (inBI_base + 2 * level_stride) : nullptr;
+    [[maybe_unused]] const double* OPENLBM_RESTRICT bi3p =
+        (NB > 3) ? (inBI_base + 3 * level_stride) : nullptr;
+
+    for (int i = 0; i < count; ++i) {
+        const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
+        double ar0 = 0.0, ai0 = 0.0, br0 = 0.0, bi0 = 0.0;
+        [[maybe_unused]] double ar1 = 0.0, ai1 = 0.0, br1 = 0.0, bi1 = 0.0;
+        [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0, br2 = 0.0, bi2 = 0.0;
+        [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0, br3 = 0.0, bi3 = 0.0;
+        if constexpr (NB <= 2) {
+            int jh = 0;
+            __m256d var0 = _mm256_setzero_pd(), vai0 = _mm256_setzero_pd();
+            __m256d vbr0 = _mm256_setzero_pd(), vbi0 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d var1 = _mm256_setzero_pd(), vai1 = _mm256_setzero_pd();
+            [[maybe_unused]] __m256d vbr1 = _mm256_setzero_pd(), vbi1 = _mm256_setzero_pd();
+            for (; jh + 4 <= nh; jh += 4) {
+                const __m256d t = _mm256_loadu_pd(T0 + jh);
+                var0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar0p + jh), var0);
+                vai0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai0p + jh), vai0);
+                vbr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br0p + jh), vbr0);
+                vbi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi0p + jh), vbi0);
+                if constexpr (NB > 1) {
+                    var1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar1p + jh), var1);
+                    vai1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai1p + jh), vai1);
+                    vbr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br1p + jh), vbr1);
+                    vbi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi1p + jh), vbi1);
+                }
+            }
+            ar0 = hsum256_pd(var0);
+            ai0 = hsum256_pd(vai0);
+            br0 = hsum256_pd(vbr0);
+            bi0 = hsum256_pd(vbi0);
+            if constexpr (NB > 1) {
+                ar1 = hsum256_pd(var1);
+                ai1 = hsum256_pd(vai1);
+                br1 = hsum256_pd(vbr1);
+                bi1 = hsum256_pd(vbi1);
+            }
+            for (; jh < nh; ++jh) {
+                const double t = T0[jh];
+                ar0 += t * ar0p[jh];
+                ai0 += t * ai0p[jh];
+                br0 += t * br0p[jh];
+                bi0 += t * bi0p[jh];
+                if constexpr (NB > 1) {
+                    ar1 += t * ar1p[jh];
+                    ai1 += t * ai1p[jh];
+                    br1 += t * br1p[jh];
+                    bi1 += t * bi1p[jh];
+                }
+            }
+        } else {
+            {
+                int jh = 0;
+                __m256d var0 = _mm256_setzero_pd(), vai0 = _mm256_setzero_pd();
+                __m256d var1 = _mm256_setzero_pd(), vai1 = _mm256_setzero_pd();
+                __m256d var2 = _mm256_setzero_pd(), vai2 = _mm256_setzero_pd();
+                [[maybe_unused]] __m256d var3 = _mm256_setzero_pd(), vai3 = _mm256_setzero_pd();
+                for (; jh + 4 <= nh; jh += 4) {
+                    const __m256d t = _mm256_loadu_pd(T0 + jh);
+                    var0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar0p + jh), var0);
+                    vai0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai0p + jh), vai0);
+                    var1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar1p + jh), var1);
+                    vai1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai1p + jh), vai1);
+                    var2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar2p + jh), var2);
+                    vai2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai2p + jh), vai2);
+                    if constexpr (NB > 3) {
+                        var3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar3p + jh), var3);
+                        vai3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai3p + jh), vai3);
+                    }
+                }
+                ar0 = hsum256_pd(var0);
+                ai0 = hsum256_pd(vai0);
+                ar1 = hsum256_pd(var1);
+                ai1 = hsum256_pd(vai1);
+                ar2 = hsum256_pd(var2);
+                ai2 = hsum256_pd(vai2);
+                if constexpr (NB > 3) {
+                    ar3 = hsum256_pd(var3);
+                    ai3 = hsum256_pd(vai3);
+                }
+                for (; jh < nh; ++jh) {
+                    const double t = T0[jh];
+                    ar0 += t * ar0p[jh];
+                    ai0 += t * ai0p[jh];
+                    ar1 += t * ar1p[jh];
+                    ai1 += t * ai1p[jh];
+                    ar2 += t * ar2p[jh];
+                    ai2 += t * ai2p[jh];
+                    if constexpr (NB > 3) {
+                        ar3 += t * ar3p[jh];
+                        ai3 += t * ai3p[jh];
+                    }
+                }
+            }
+            {
+                int jh = 0;
+                __m256d vbr0 = _mm256_setzero_pd(), vbi0 = _mm256_setzero_pd();
+                __m256d vbr1 = _mm256_setzero_pd(), vbi1 = _mm256_setzero_pd();
+                __m256d vbr2 = _mm256_setzero_pd(), vbi2 = _mm256_setzero_pd();
+                [[maybe_unused]] __m256d vbr3 = _mm256_setzero_pd(), vbi3 = _mm256_setzero_pd();
+                for (; jh + 4 <= nh; jh += 4) {
+                    const __m256d t = _mm256_loadu_pd(T0 + jh);
+                    vbr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br0p + jh), vbr0);
+                    vbi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi0p + jh), vbi0);
+                    vbr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br1p + jh), vbr1);
+                    vbi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi1p + jh), vbi1);
+                    vbr2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br2p + jh), vbr2);
+                    vbi2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi2p + jh), vbi2);
+                    if constexpr (NB > 3) {
+                        vbr3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br3p + jh), vbr3);
+                        vbi3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi3p + jh), vbi3);
+                    }
+                }
+                br0 = hsum256_pd(vbr0);
+                bi0 = hsum256_pd(vbi0);
+                br1 = hsum256_pd(vbr1);
+                bi1 = hsum256_pd(vbi1);
+                br2 = hsum256_pd(vbr2);
+                bi2 = hsum256_pd(vbi2);
+                if constexpr (NB > 3) {
+                    br3 = hsum256_pd(vbr3);
+                    bi3 = hsum256_pd(vbi3);
+                }
+                for (; jh < nh; ++jh) {
+                    const double t = T0[jh];
+                    br0 += t * br0p[jh];
+                    bi0 += t * bi0p[jh];
+                    br1 += t * br1p[jh];
+                    bi1 += t * bi1p[jh];
+                    br2 += t * br2p[jh];
+                    bi2 += t * bi2p[jh];
+                    if constexpr (NB > 3) {
+                        br3 += t * br3p[jh];
+                        bi3 += t * bi3p[jh];
+                    }
+                }
+            }
+        }
+        const std::size_t off = static_cast<std::size_t>(i) * NB;
+        double* dstAR = outAR + off;
+        double* dstAI = outAI + off;
+        double* dstBR = outBR + off;
+        double* dstBI = outBI + off;
+        if constexpr (Accumulate) {
+            dstAR[0] += alphaAR * ar0;
+            dstAI[0] += alphaAI * ai0;
+            dstBR[0] += alphaBR * br0;
+            dstBI[0] += alphaBI * bi0;
+            if constexpr (NB > 1) {
+                dstAR[1] += alphaAR * ar1;
+                dstAI[1] += alphaAI * ai1;
+                dstBR[1] += alphaBR * br1;
+                dstBI[1] += alphaBI * bi1;
+            }
+            if constexpr (NB > 2) {
+                dstAR[2] += alphaAR * ar2;
+                dstAI[2] += alphaAI * ai2;
+                dstBR[2] += alphaBR * br2;
+                dstBI[2] += alphaBI * bi2;
+            }
+            if constexpr (NB > 3) {
+                dstAR[3] += alphaAR * ar3;
+                dstAI[3] += alphaAI * ai3;
+                dstBR[3] += alphaBR * br3;
+                dstBI[3] += alphaBI * bi3;
+            }
+        } else {
+            dstAR[0] = alphaAR * ar0;
+            dstAI[0] = alphaAI * ai0;
+            dstBR[0] = alphaBR * br0;
+            dstBI[0] = alphaBI * bi0;
+            if constexpr (NB > 1) {
+                dstAR[1] = alphaAR * ar1;
+                dstAI[1] = alphaAI * ai1;
+                dstBR[1] = alphaBR * br1;
+                dstBI[1] = alphaBI * bi1;
+            }
+            if constexpr (NB > 2) {
+                dstAR[2] = alphaAR * ar2;
+                dstAI[2] = alphaAI * ai2;
+                dstBR[2] = alphaBR * br2;
+                dstBI[2] = alphaBI * bi2;
+            }
+            if constexpr (NB > 3) {
+                dstAR[3] = alphaAR * ar3;
+                dstAI[3] = alphaAI * ai3;
+                dstBR[3] = alphaBR * br3;
+                dstBI[3] = alphaBI * bi3;
+            }
+        }
+    }
+}
+#endif
+
 template <bool DoCurl, bool DoDiv, int NB>
 inline void accumulate_curl_div_batch_zonal_parity(
     const double* OPENLBM_RESTRICT H_table, int offset, int count, int nh, std::size_t level_stride,
@@ -1516,8 +2036,14 @@ inline void accumulate_curl_div_batch_zonal_parity(
         const std::size_t csz = static_cast<std::size_t>(count) * NB;
         double* c_buf = c_pack;
         double* d_buf = c_pack + csz;
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_pair_panel_avx2_fma<false, NB>(H, count, nh, 1.0, -1.0, Ar_base, Br_base,
+                                                 level_stride, c_buf, d_buf);
+#else
         gemm_anal_pair_panel<false, NB>(H, count, nh, 1.0, -1.0, Ar_base, Br_base, level_stride,
                                         c_buf, d_buf);
+#endif
         for (int i = 0; i < count; ++i) {
             const int n = 2 * i + parity;
             for (int b = 0; b < NB; ++b) {
@@ -1527,7 +2053,12 @@ inline void accumulate_curl_div_batch_zonal_parity(
             }
         }
     } else if constexpr (DoCurl) {
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_panel_avx2_fma<false, NB>(H, count, nh, 1.0, Ar_base, level_stride, c_pack);
+#else
         gemm_anal_panel<false, NB>(H, count, nh, 1.0, Ar_base, level_stride, c_pack);
+#endif
         for (int i = 0; i < count; ++i) {
             const int n = 2 * i + parity;
             for (int b = 0; b < NB; ++b) {
@@ -1535,7 +2066,12 @@ inline void accumulate_curl_div_batch_zonal_parity(
             }
         }
     } else if constexpr (DoDiv) {
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_panel_avx2_fma<false, NB>(H, count, nh, -1.0, Br_base, level_stride, c_pack);
+#else
         gemm_anal_panel<false, NB>(H, count, nh, -1.0, Br_base, level_stride, c_pack);
+#endif
         for (int i = 0; i < count; ++i) {
             const int n = 2 * i + parity;
             for (int b = 0; b < NB; ++b) {
@@ -1568,10 +2104,18 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
 
     if constexpr (DoCurl && DoDiv) {
         // Share each P and H table sweep across both curl and div outputs (re+im fused)
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_quad_panel_avx2_fma<false, NB>(P, count, nh, -md, md, -md, md, pBi, pBr, pAi, pAr,
+                                                 level_stride, cr_buf, ci_buf, dr_buf, di_buf);
+        gemm_anal_quad_panel_avx2_fma<true, NB>(H, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi, hBr,
+                                                hBi, level_stride, cr_buf, ci_buf, dr_buf, di_buf);
+#else
         gemm_anal_quad_panel<false, NB>(P, count, nh, -md, md, -md, md, pBi, pBr, pAi, pAr,
                                         level_stride, cr_buf, ci_buf, dr_buf, di_buf);
         gemm_anal_quad_panel<true, NB>(H, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi, hBr, hBi,
                                        level_stride, cr_buf, ci_buf, dr_buf, di_buf);
+#endif
         for (int i = 0; i < count; ++i) {
             const int ridx = rbase + 2 * (2 * i + parity);
             for (int b = 0; b < NB; ++b) {
@@ -1583,10 +2127,18 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
             }
         }
     } else if constexpr (DoCurl) {
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_pair_panel_avx2_fma<false, NB>(P, count, nh, -md, md, pBi, pBr, level_stride,
+                                                 cr_buf, ci_buf);
+        gemm_anal_pair_panel_avx2_fma<true, NB>(H, count, nh, 1.0, 1.0, hAr, hAi, level_stride,
+                                                cr_buf, ci_buf);
+#else
         gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pBi, pBr, level_stride, cr_buf,
                                         ci_buf);
         gemm_anal_pair_panel<true, NB>(H, count, nh, 1.0, 1.0, hAr, hAi, level_stride, cr_buf,
                                        ci_buf);
+#endif
         for (int i = 0; i < count; ++i) {
             const int ridx = rbase + 2 * (2 * i + parity);
             for (int b = 0; b < NB; ++b) {
@@ -1596,10 +2148,18 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
             }
         }
     } else if constexpr (DoDiv) {
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_pair_panel_avx2_fma<false, NB>(P, count, nh, -md, md, pAi, pAr, level_stride,
+                                                 dr_buf, di_buf);
+        gemm_anal_pair_panel_avx2_fma<true, NB>(H, count, nh, -1.0, -1.0, hBr, hBi, level_stride,
+                                                dr_buf, di_buf);
+#else
         gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pAi, pAr, level_stride, dr_buf,
                                         di_buf);
         gemm_anal_pair_panel<true, NB>(H, count, nh, -1.0, -1.0, hBr, hBi, level_stride, dr_buf,
                                        di_buf);
+#endif
         for (int i = 0; i < count; ++i) {
             const int ridx = rbase + 2 * (2 * i + parity);
             for (int b = 0; b < NB; ++b) {
@@ -2434,6 +2994,7 @@ void fft_forward_grid(const detail::SpectralKernelContext& ctx,
         });
 }
 
+#if !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 template <bool Scaled, int B>
 void fft_inverse_batch(const detail::SpectralKernelContext& ctx, int jh0,
                        [[maybe_unused]] const double* OPENLBM_RESTRICT scale,
@@ -2807,9 +3368,11 @@ void fft_inverse_grid(const detail::SpectralKernelContext& ctx,
             fft_inverse_batch<Scaled, B>(ctx, jh, scale, s_re, s_im, a_re, a_im, sc, grid_out);
         });
 }
+#endif // !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 
 } // namespace
 
+#if !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 void g2s_2d_impl(const detail::SpectralKernelContext& ctx, const double* OPENLBM_RESTRICT grid_in,
                  double* OPENLBM_RESTRICT spec_out,
                  const detail::SpectralScratchView& sc) noexcept {
@@ -2967,7 +3530,20 @@ void s2g_2d_impl(const detail::SpectralKernelContext& ctx, const double* OPENLBM
 
     fft_inverse_grid<false>(ctx, nullptr, s_re, s_im, a_re, a_im, sc, grid_out);
 }
+#endif // !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
+void g2s_batch_panels_impl(const detail::SpectralKernelContext& ctx, const double* grid_in,
+                           double* spec_out, int nlev, std::size_t grid_stride,
+                           const detail::SpectralScratchView& sc) noexcept {
+    g2s_batch_multi_panels_impl(ctx, &grid_in, &spec_out, 1, nlev, grid_stride, sc);
+}
+
+void g2s_batch_multi_panels_impl(const detail::SpectralKernelContext& ctx,
+                                 const double* const* grid_in, double* const* spec_out, int nfields,
+                                 int nlev, std::size_t grid_stride,
+                                 const detail::SpectralScratchView& sc) noexcept {
+#else
 void g2s_batch_impl(const detail::SpectralKernelContext& ctx, const double* grid_in,
                     double* spec_out, int nlev, std::size_t grid_stride,
                     const detail::SpectralScratchView& sc) noexcept {
@@ -2977,6 +3553,7 @@ void g2s_batch_impl(const detail::SpectralKernelContext& ctx, const double* grid
 void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* grid_in,
                           double* const* spec_out, int nfields, int nlev, std::size_t grid_stride,
                           const detail::SpectralScratchView& sc) noexcept {
+#endif
     if (nfields <= 0 || nlev <= 0 || !grid_in || !spec_out) return;
     const std::size_t nf = static_cast<std::size_t>(nfields);
     const std::size_t nl = static_cast<std::size_t>(nlev);
@@ -3051,15 +3628,27 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                                 const double* ai_base) {
                 dispatch_nb4(tile_nb, [&]<int NB>() {
                     if (m == 0) {
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+                        gemm_anal_panel_avx2_fma<false, NB>(Pe, ne, nh, 1.0, sr_base, level_stride,
+                                                            c_pack);
+#else
                         gemm_anal_panel<false, NB>(Pe, ne, nh, 1.0, sr_base, level_stride, c_pack);
+#endif
                         for (int ie = 0; ie < ne; ++ie) {
                             for (int b = 0; b < NB; ++b) {
                                 spec_ptrs[b][2 * ie] = c_pack[ie * NB + b];
                             }
                         }
                         if (no > 0) {
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+                            gemm_anal_panel_avx2_fma<false, NB>(Po, no, nh, 1.0, ar_base,
+                                                                level_stride, c_pack);
+#else
                             gemm_anal_panel<false, NB>(Po, no, nh, 1.0, ar_base, level_stride,
                                                        c_pack);
+#endif
                             for (int io = 0; io < no; ++io) {
                                 for (int b = 0; b < NB; ++b) {
                                     spec_ptrs[b][2 * io + 1] = c_pack[io * NB + b];
@@ -3070,6 +3659,11 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                         const int rbase = ctx.m_real_offset[static_cast<std::size_t>(m)];
                         double* vr_buf = c_pack;
                         double* vi_buf = c_pack + static_cast<std::size_t>(ne) * NB;
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+                        gemm_anal_pair_panel_avx2_fma<false, NB>(
+                            Pe, ne, nh, 1.0, 1.0, sr_base, si_base, level_stride, vr_buf, vi_buf);
+#else
 #if defined(OPENLBM_GCC_PACKED_SCALAR_ANALYSIS)
                         if (NB == 4 && ne >= 4 && nh % 4 == 0 && nh <= N) {
                             scalar_analysis_four(Pe, ne, nh, sr_base, si_base, level_stride, vr_buf,
@@ -3078,6 +3672,7 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
 #endif
                             gemm_anal_pair_panel<false, NB>(Pe, ne, nh, 1.0, 1.0, sr_base, si_base,
                                                             level_stride, vr_buf, vi_buf);
+#endif
                         for (int ie = 0; ie < ne; ++ie) {
                             const int ridx = rbase + 2 * (2 * ie);
                             for (int b = 0; b < NB; ++b) {
@@ -3089,6 +3684,12 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                         if (no > 0) {
                             double* or_buf = c_pack;
                             double* oi_buf = c_pack + static_cast<std::size_t>(no) * NB;
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+                            gemm_anal_pair_panel_avx2_fma<false, NB>(Po, no, nh, 1.0, 1.0, ar_base,
+                                                                     ai_base, level_stride, or_buf,
+                                                                     oi_buf);
+#else
 #if defined(OPENLBM_GCC_PACKED_SCALAR_ANALYSIS)
                             if (NB == 4 && no >= 4 && nh % 4 == 0 && nh <= N) {
                                 scalar_analysis_four(Po, no, nh, ar_base, ai_base, level_stride,
@@ -3098,6 +3699,7 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                                 gemm_anal_pair_panel<false, NB>(Po, no, nh, 1.0, 1.0, ar_base,
                                                                 ai_base, level_stride, or_buf,
                                                                 oi_buf);
+#endif
                             for (int io = 0; io < no; ++io) {
                                 const int ridx = rbase + 2 * (2 * io + 1);
                                 for (int b = 0; b < NB; ++b) {
@@ -3120,6 +3722,7 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
     }
 }
 
+#if !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 void s2g_batch_impl(const detail::SpectralKernelContext& ctx, const double* spec_in,
                     double* grid_out, int nlev, std::size_t grid_stride,
                     const detail::SpectralScratchView& sc) noexcept {
@@ -3590,10 +4193,18 @@ void curl_div_2d_impl(const detail::SpectralKernelContext& ctx,
         run_quadrature.template operator()<true, false>();
     }
 }
+#endif // !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
+void curl_div_batch_panels_impl(const detail::SpectralKernelContext& ctx, const double* A_grid,
+                                const double* B_grid, double* curl_spec, double* div_spec, int nlev,
+                                std::size_t grid_stride,
+                                const detail::SpectralScratchView& sc) noexcept {
+#else
 void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double* A_grid,
                          const double* B_grid, double* curl_spec, double* div_spec, int nlev,
                          std::size_t grid_stride, const detail::SpectralScratchView& sc) noexcept {
+#endif
     if (nlev <= 0 || (!curl_spec && !div_spec)) return;
     const int N = ctx.nlon;
     const int nh = ctx.nh;
@@ -3703,6 +4314,7 @@ void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double*
     }
 }
 
+#if !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 void zonal_projection_matrix_impl(const detail::SpectralKernelContext& ctx, int m,
                                   const double* g_lat, double* M_out,
                                   const detail::SpectralScratchView& sc) noexcept {
@@ -3748,5 +4360,6 @@ void zonal_projection_matrix_impl(const detail::SpectralKernelContext& ctx, int 
         }
     }
 }
+#endif // !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 
 } // namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE

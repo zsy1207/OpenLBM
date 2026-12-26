@@ -88,18 +88,60 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_s2g_2d, s2g_2d_impl,
                                   double* grid_out, const detail::SpectralScratchView& sc),
                                  (ctx, spec_in, grid_out, sc));
 
-OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_g2s_batch, g2s_batch_impl,
-                                 (const detail::SpectralKernelContext& ctx, const double* grid_in,
-                                  double* spec_out, int nlev, std::size_t grid_stride,
-                                  const detail::SpectralScratchView& sc),
-                                 (ctx, grid_in, spec_out, nlev, grid_stride, sc));
+OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(void, g2s_batch_impl,
+                                       (const detail::SpectralKernelContext& ctx,
+                                        const double* grid_in, double* spec_out, int nlev,
+                                        std::size_t grid_stride,
+                                        const detail::SpectralScratchView& sc),
+                                       noexcept);
+OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(void, g2s_batch_panels_impl,
+                                   (const detail::SpectralKernelContext& ctx, const double* grid_in,
+                                    double* spec_out, int nlev, std::size_t grid_stride,
+                                    const detail::SpectralScratchView& sc),
+                                   noexcept);
+namespace openlbm::detail {
+inline void dispatch_g2s_batch(const detail::SpectralKernelContext& ctx, const double* grid_in,
+                               double* spec_out, int nlev, std::size_t grid_stride,
+                               const detail::SpectralScratchView& sc) noexcept {
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (::openlbm::detail::use_avx2_fma_analysis_panels()) {
+        ::openlbm::kernels::avx2::g2s_batch_panels_impl(ctx, grid_in, spec_out, nlev, grid_stride,
+                                                        sc);
+        return;
+    }
+#endif
+    OPENLBM_DISPATCH_KERNEL(g2s_batch_impl, ctx, grid_in, spec_out, nlev, grid_stride, sc);
+}
+} // namespace openlbm::detail
 
-OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_g2s_batch_multi, g2s_batch_multi_impl,
-                                 (const detail::SpectralKernelContext& ctx,
-                                  const double* const* grid_in, double* const* spec_out,
-                                  int nfields, int nlev, std::size_t grid_stride,
-                                  const detail::SpectralScratchView& sc),
-                                 (ctx, grid_in, spec_out, nfields, nlev, grid_stride, sc));
+OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(void, g2s_batch_multi_impl,
+                                       (const detail::SpectralKernelContext& ctx,
+                                        const double* const* grid_in, double* const* spec_out,
+                                        int nfields, int nlev, std::size_t grid_stride,
+                                        const detail::SpectralScratchView& sc),
+                                       noexcept);
+OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(void, g2s_batch_multi_panels_impl,
+                                   (const detail::SpectralKernelContext& ctx,
+                                    const double* const* grid_in, double* const* spec_out,
+                                    int nfields, int nlev, std::size_t grid_stride,
+                                    const detail::SpectralScratchView& sc),
+                                   noexcept);
+namespace openlbm::detail {
+inline void dispatch_g2s_batch_multi(const detail::SpectralKernelContext& ctx,
+                                     const double* const* grid_in, double* const* spec_out,
+                                     int nfields, int nlev, std::size_t grid_stride,
+                                     const detail::SpectralScratchView& sc) noexcept {
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (::openlbm::detail::use_avx2_fma_analysis_panels()) {
+        ::openlbm::kernels::avx2::g2s_batch_multi_panels_impl(ctx, grid_in, spec_out, nfields, nlev,
+                                                              grid_stride, sc);
+        return;
+    }
+#endif
+    OPENLBM_DISPATCH_KERNEL(g2s_batch_multi_impl, ctx, grid_in, spec_out, nfields, nlev,
+                            grid_stride, sc);
+}
+} // namespace openlbm::detail
 
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_s2g_batch, s2g_batch_impl,
                                  (const detail::SpectralKernelContext& ctx, const double* spec_in,
@@ -138,12 +180,35 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_curl_div_2d, curl_div_2d_impl,
                                   const detail::SpectralScratchView& sc),
                                  (ctx, A_grid, B_grid, curl_spec, div_spec, sc));
 
-OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_curl_div_batch, curl_div_batch_impl,
-                                 (const detail::SpectralKernelContext& ctx, const double* A_grid,
-                                  const double* B_grid, double* curl_spec, double* div_spec,
-                                  int nlev, std::size_t grid_stride,
-                                  const detail::SpectralScratchView& sc),
-                                 (ctx, A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride, sc));
+OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(void, curl_div_batch_impl,
+                                       (const detail::SpectralKernelContext& ctx,
+                                        const double* A_grid, const double* B_grid,
+                                        double* curl_spec, double* div_spec, int nlev,
+                                        std::size_t grid_stride,
+                                        const detail::SpectralScratchView& sc),
+                                       noexcept);
+OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(void, curl_div_batch_panels_impl,
+                                   (const detail::SpectralKernelContext& ctx, const double* A_grid,
+                                    const double* B_grid, double* curl_spec, double* div_spec,
+                                    int nlev, std::size_t grid_stride,
+                                    const detail::SpectralScratchView& sc),
+                                   noexcept);
+namespace openlbm::detail {
+inline void dispatch_curl_div_batch(const detail::SpectralKernelContext& ctx, const double* A_grid,
+                                    const double* B_grid, double* curl_spec, double* div_spec,
+                                    int nlev, std::size_t grid_stride,
+                                    const detail::SpectralScratchView& sc) noexcept {
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (::openlbm::detail::use_avx2_fma_analysis_panels()) {
+        ::openlbm::kernels::avx2::curl_div_batch_panels_impl(ctx, A_grid, B_grid, curl_spec,
+                                                             div_spec, nlev, grid_stride, sc);
+        return;
+    }
+#endif
+    OPENLBM_DISPATCH_KERNEL(curl_div_batch_impl, ctx, A_grid, B_grid, curl_spec, div_spec, nlev,
+                            grid_stride, sc);
+}
+} // namespace openlbm::detail
 
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_zonal_projection_matrix,
                                  zonal_projection_matrix_impl,

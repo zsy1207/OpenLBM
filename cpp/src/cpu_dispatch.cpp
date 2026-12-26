@@ -30,6 +30,7 @@ namespace openlbm::detail {
 namespace {
 
 std::atomic<bool> g_force_baseline_for_testing{false};
+std::atomic<bool> g_enable_avx2_analysis_panels_for_testing{false};
 
 #if OPENLBM_X86_64_AVX2_DISPATCH
 
@@ -107,7 +108,13 @@ bool equals_ignore_case(const char* a, const char* b) noexcept {
     return *a == '\0' && *b == '\0';
 }
 
-bool detect_env_force_baseline() noexcept {
+struct EnvSimdConfig {
+    bool force_baseline = false;
+    bool avx2_analysis_panels = false;
+};
+
+EnvSimdConfig detect_env_simd_config() noexcept {
+    EnvSimdConfig cfg{};
     const char* env_val = nullptr;
 #if defined(OPENLBM_WHEEL_C_ABI_ONLY)
     constexpr DWORD env_capacity = 64;
@@ -138,10 +145,20 @@ bool detect_env_force_baseline() noexcept {
     env_val = std::getenv("OPENLBM_SIMD");
 #endif
     if (env_val == nullptr || env_val[0] == '\0') {
-        return false;
+        return cfg;
     }
-    return equals_ignore_case(env_val, "sse2") || equals_ignore_case(env_val, "baseline") ||
-           equals_ignore_case(env_val, "off") || equals_ignore_case(env_val, "0");
+    if (equals_ignore_case(env_val, "sse2") || equals_ignore_case(env_val, "baseline") ||
+        equals_ignore_case(env_val, "off") || equals_ignore_case(env_val, "0")) {
+        cfg.force_baseline = true;
+    } else if (equals_ignore_case(env_val, "avx2-fma-panels")) {
+        cfg.avx2_analysis_panels = true;
+    }
+    return cfg;
+}
+
+const EnvSimdConfig& cached_env_simd_config() noexcept {
+    static const EnvSimdConfig cfg = detect_env_simd_config();
+    return cfg;
 }
 
 #endif // OPENLBM_X86_64_AVX2_DISPATCH
@@ -217,8 +234,7 @@ bool use_avx2_fma() noexcept {
     if (!cpu_supports_avx2_fma()) {
         return false;
     }
-    static const bool env_force_baseline = detect_env_force_baseline();
-    if (env_force_baseline) {
+    if (cached_env_simd_config().force_baseline) {
         return false;
     }
     return !g_force_baseline_for_testing.load(std::memory_order_relaxed);
@@ -227,8 +243,24 @@ bool use_avx2_fma() noexcept {
 #endif
 }
 
+bool use_avx2_fma_analysis_panels() noexcept {
+#if OPENLBM_X86_64_AVX2_DISPATCH
+    if (!use_avx2_fma()) {
+        return false;
+    }
+    return cached_env_simd_config().avx2_analysis_panels ||
+           g_enable_avx2_analysis_panels_for_testing.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
+
 void set_force_baseline_for_testing(bool force_baseline) noexcept {
     g_force_baseline_for_testing.store(force_baseline, std::memory_order_relaxed);
+}
+
+void set_avx2_fma_analysis_panels_for_testing(bool enable) noexcept {
+    g_enable_avx2_analysis_panels_for_testing.store(enable, std::memory_order_relaxed);
 }
 
 } // namespace openlbm::detail

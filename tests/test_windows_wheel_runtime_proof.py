@@ -254,6 +254,7 @@ def test_fake_pe_rejected_by_real_parser_when_available(tmp_path: Path):
 # Deliberate reviewed inventory; future C ABI additions require explicit review.
 EXPECTED_C_EXPORTS = frozenset(
     """openlbm_apply_operator
+openlbm_avx2_analysis_panels_enabled
 openlbm_compute_residual_diagnostics
 openlbm_create
 openlbm_create_v2
@@ -309,7 +310,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 52
+    assert len(EXPECTED_C_EXPORTS) == 53
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
@@ -381,7 +382,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     return image
 
 
-def test_actual_export_table_requires_all_52_and_exact_omp(monkeypatch):
+def test_actual_export_table_requires_all_53_and_exact_omp(monkeypatch):
     module = _load()
     _mock_pe(monkeypatch, direct=("KERNEL32.dll", "vcomp140.dll"))
     assert set(module.actual_c_exports(b"synthetic")) == EXPECTED_C_EXPORTS

@@ -1,8 +1,11 @@
+#include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <iostream>
 #include <vector>
 
+#include "openlbm/c_api.hpp"
 #include "openlbm/operator.hpp"
 #include "openlbm/solver.hpp"
 #include "openlbm/spectral.hpp"
@@ -25,6 +28,31 @@ void check(bool cond, const char* expr, int line) {
 }
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
+
+bool equals_ignore_case(const char* a, const char* b) noexcept {
+    while (*a != '\0' && *b != '\0') {
+        const unsigned char ca = static_cast<unsigned char>(*a++);
+        const unsigned char cb = static_cast<unsigned char>(*b++);
+        if (std::tolower(ca) != std::tolower(cb)) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool env_requests_avx2_fma_analysis_panels() noexcept {
+    const char* env_val = nullptr;
+#if defined(_MSC_VER)
+    char env_buf[64] = {};
+    std::size_t env_len = 0;
+    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SIMD") == 0 && env_len > 1) {
+        env_val = env_buf;
+    }
+#else
+    env_val = std::getenv("OPENLBM_SIMD");
+#endif
+    return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-panels");
+}
 
 double rel_l2_diff(const std::vector<double>& a, const std::vector<double>& b) {
     double diff_sq = 0.0;
@@ -417,6 +445,14 @@ void test_gcrodr_restart_tile_kernel_parity() {
 } // namespace
 
 int main() {
+    const bool env_requests_panels = env_requests_avx2_fma_analysis_panels();
+    const int initial_panels_c_api = openlbm_avx2_analysis_panels_enabled();
+    if (!env_requests_panels) {
+        CHECK(initial_panels_c_api == 0);
+    } else {
+        CHECK(initial_panels_c_api == 0 || initial_panels_c_api == 1);
+    }
+
     DispatchRunResult default_res = run_workload();
     CHECK(default_res.gmres_info.pinned_converged == 1);
     CHECK(default_res.gmres_info.pinned_rel_residual <= 1e-10);
@@ -528,8 +564,17 @@ int main() {
 
     // Exercise both runtime-dispatched AVX2+FMA (when supported) and forced SSE2 baseline
     // in the same process and verify numerical parity across every hot kernel.
+    const bool expected_initial_panels = env_requests_panels && openlbm::detail::use_avx2_fma();
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
     DispatchRunResult baseline_res = run_workload();
     const GcroDrRecycleResult baseline_recycle = run_gcrodr_recycling_workload();
     openlbm::detail::set_force_baseline_for_testing(false);
@@ -565,6 +610,47 @@ int main() {
     CHECK(rel_l2_diff(default_recycle.gcrodr_x, baseline_recycle.gcrodr_x) < 1e-9);
 
     test_gcrodr_restart_tile_kernel_parity();
+
+    // Exercise the opted-in AVX2+FMA horizontal-reduction analysis panels and verify
+    // parity against both the default path and forced SSE2 baseline.
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == openlbm::detail::use_avx2_fma());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (openlbm::detail::use_avx2_fma() ? 1 : 0));
+    DispatchRunResult panels_res = run_workload();
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
+
+    CHECK(panels_res.gmres_info.pinned_converged == 1);
+    CHECK(panels_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(panels_res.gcrodr_info.pinned_converged == 1);
+    CHECK(panels_res.gcrodr_info.pinned_rel_residual <= 1e-10);
+    CHECK(panels_res.bicgstab_info.pinned_converged == 1);
+    CHECK(panels_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(rel_l2_diff(panels_res.s2g_out, baseline_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.g2s_out, baseline_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.uv_u, baseline_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.uv_v, baseline_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.curl_out, baseline_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.div_out, baseline_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.op_apply, baseline_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.op_gw, baseline_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+
+    CHECK(rel_l2_diff(panels_res.s2g_out, default_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.g2s_out, default_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.uv_u, default_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.uv_v, default_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.curl_out, default_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.div_out, default_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.op_apply, default_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.op_gw, default_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.gmres_x, default_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
 
     // Direct coverage of dispatch_float_basis_combine_tile across odd vector lengths and
     // column counts not divisible by 4, verifying both default (AVX2 when available) and
