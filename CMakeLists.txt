@@ -399,6 +399,20 @@ else()
         enable_language(C)
         find_package(Threads REQUIRED)
 
+        function(_openlbm_apply_test_warnings target_name lang)
+            if(MSVC)
+                target_compile_options(${target_name} PRIVATE /W4)
+                if(OPENLBM_WERROR)
+                    target_compile_options(${target_name} PRIVATE /WX)
+                endif()
+            elseif(CMAKE_${lang}_COMPILER_ID STREQUAL "GNU" OR CMAKE_${lang}_COMPILER_ID MATCHES "Clang")
+                target_compile_options(${target_name} PRIVATE -Wall -Wextra)
+                if(OPENLBM_WERROR)
+                    target_compile_options(${target_name} PRIVATE -Werror)
+                endif()
+            endif()
+        endfunction()
+
         function(_openlbm_add_cpp_test test_name source_file)
             if(NOT EXISTS "${source_file}")
                 return()
@@ -421,14 +435,7 @@ else()
                 CXX_STANDARD_REQUIRED ON
                 CXX_EXTENSIONS OFF
             )
-            if(MSVC)
-                target_compile_options(${test_name} PRIVATE /W4)
-                if(OPENLBM_WERROR)
-                    target_compile_options(${test_name} PRIVATE /WX)
-                endif()
-            elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-                target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
-            endif()
+            _openlbm_apply_test_warnings(${test_name} CXX)
             if(WIN32 AND "${_link_target}" STREQUAL "openlbm")
                 add_custom_command(TARGET ${test_name} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -457,14 +464,7 @@ else()
                 C_STANDARD_REQUIRED ON
                 C_EXTENSIONS OFF
             )
-            if(MSVC)
-                target_compile_options(${test_name} PRIVATE /W4)
-                if(OPENLBM_WERROR)
-                    target_compile_options(${test_name} PRIVATE /WX)
-                endif()
-            elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID MATCHES "Clang")
-                target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
-            endif()
+            _openlbm_apply_test_warnings(${test_name} C)
             if(WIN32 AND "${link_target}" STREQUAL "openlbm")
                 add_custom_command(TARGET ${test_name} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
