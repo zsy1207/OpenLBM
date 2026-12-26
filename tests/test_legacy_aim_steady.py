@@ -12,7 +12,9 @@ from openlbm.legacy_aim_steady import LegacyAIMSteadyDry, scalar_zonal_basic_sta
 
 
 @contextmanager
-def _pair(*, reverse=False, classic=True, T=3, K=2, wrong_zone=False):
+def _pair(
+    *, reverse=False, classic=True, T=3, K=2, wrong_zone=False, grid=None, full_type=LegacyAIMDry
+):
     half = np.linspace(1, 0, K + 1)
     sigma = (half[:-1] + half[1:]) / 2
     if reverse:
@@ -33,6 +35,8 @@ def _pair(*, reverse=False, classic=True, T=3, K=2, wrong_zone=False):
         rayleigh_div=np.full(K, 2e-6),
         newtonian_T=np.full(K, 5e-6),
     )
+    if grid is not None:
+        cfg.update(nlat=grid[0], nlon=grid[1])
     with DryLBM(**cfg) as full, DryLBM(**cfg) as zone:
         lat, lon = np.meshgrid(np.deg2rad(full.lat), np.deg2rad(full.lon), indexing="ij")
         bs = dict(
@@ -54,7 +58,7 @@ def _pair(*, reverse=False, classic=True, T=3, K=2, wrong_zone=False):
             div_tau_days=1000,
             temperature_tau_days=1000,
         )
-        F = LegacyAIMDry(full, **flags)
+        F = full_type(full, **flags)
         Z = LegacyAIMDry(zone, fast_reference_temperature=F.reference_temperature, **flags)
         yield F, Z
 
@@ -475,3 +479,92 @@ def test_small_restart_retains_original_dense_workspace_cap(restart, expected_bu
         rejected = LegacyAIMSteadyDry(F, Z, max_workspace_bytes=expected_budget - 1)
         with pytest.raises(ValueError, match="workspace"):
             rejected.solve(f, restart=restart, max_iter=restart)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("classic", [False, True])
+def test_seam_target_matches_literal_and_each_streamed_field(monkeypatch, reverse, classic):
+    with _pair(reverse=reverse, classic=classic, grid=(6, 16)) as (F, Z):
+        solver = LegacyAIMSteadyDry(F, Z)
+        K, nm = solver._K, solver._nm
+        x = np.zeros((solver._fields, nm))
+        # One m=1 cosine coefficient excites the duplicate seam; taking
+        # D_full alone would lose its zonal divergence/temperature/pressure.
+        x[2 * K : 3 * K, solver._T + 1] = np.linspace(0.25, 1.0, K)
+        state = x.ravel()
+        literal = (
+            F.apply_operator(state) - Z.apply_operator(state) + Z.apply_zonal_matrix_tendency(state)
+        )
+        stream = F.apply_operator(state) - Z.apply_operator(state) + _stream(Z, state)
+        if classic:
+            d = (literal - F.apply_operator(state)).reshape(x.shape)[:, : solver._T + 1]
+            assert np.max(np.abs(d[K : 2 * K])) > 1e-20
+            assert np.max(np.abs(d[2 * K : 3 * K])) > 1e-16
+            assert np.max(np.abs(d[-1])) > 1e-20
+
+        def no_zonal_stage(*args, **kwargs):
+            raise AssertionError("the fast target should not evaluate a complete reference stage")
+
+        monkeypatch.setattr(Z, "apply_operator", no_zonal_stage)
+        monkeypatch.setattr(Z, "apply_zonal_matrix_tendency", no_zonal_stage)
+        got = solver._target(solver._compact(state)).reshape(solver._fields, nm - 1)
+        for reference in (literal, stream):
+            expected = -solver._compact(reference).reshape(got.shape)
+            for part in (slice(0, K), slice(K, 2 * K), slice(2 * K, 3 * K), slice(3 * K, None)):
+                scale = np.linalg.norm(expected[part])
+                assert np.linalg.norm(got[part] - expected[part]) <= 5e-13 * scale + 1e-28
+
+
+@pytest.mark.parametrize("reason", ["derived_full", "nonzonal_pressure", "large_grid"])
+def test_seam_target_falls_back_to_literal_without_mutating_source(monkeypatch, reason):
+    class ReadOnlyFull(LegacyAIMDry):
+        def apply_operator(self, state):
+            out = super().apply_operator(state)
+            out.flags.writeable = False
+            return out
+
+    with _pair(
+        grid=(12, 32) if reason == "large_grid" else (6, 16),
+        full_type=ReadOnlyFull if reason == "derived_full" else LegacyAIMDry,
+    ) as (F, Z):
+        solver = LegacyAIMSteadyDry(F, Z)
+        x = _sample(F)
+        # Even a numerical nonzero must not be truncated by the eligibility check.
+        if reason == "nonzonal_pressure":
+            lap = Z._lap_logps.copy()
+            lap[solver._T + 1] = np.finfo(np.float64).tiny
+            monkeypatch.setattr(Z, "_lap_logps", lap)
+        v = solver._compact(x)
+        x = solver._pack(v)
+        expected = -solver._compact(
+            F.apply_operator(x) - Z.apply_operator(x) + Z.apply_zonal_matrix_tendency(x)
+        )
+        matrix = Z.apply_zonal_matrix_tendency
+        calls = []
+
+        def tracked(state):
+            calls.append(1)
+            return matrix(state)
+
+        monkeypatch.setattr(Z, "apply_zonal_matrix_tendency", tracked)
+        np.testing.assert_array_equal(solver._target(v), expected)
+        assert calls == [1]
+
+
+def test_close_to_roundoff_uses_literal_target_without_lowering_accuracy(monkeypatch):
+    pytest.importorskip("scipy")
+    with _pair(grid=(6, 16)) as (F, Z):
+        solver = LegacyAIMSteadyDry(F, Z)
+        matrix = Z.apply_zonal_matrix_tendency
+        calls = []
+
+        def tracked(state):
+            calls.append(1)
+            return matrix(state)
+
+        monkeypatch.setattr(Z, "apply_zonal_matrix_tendency", tracked)
+        solver.solve(_sample(F), tol=1e-14, restart=8, max_iter=3)
+        assert calls
+        calls.clear()
+        solver.solve(_sample(F), tol=1e-10, restart=8, max_iter=3)
+        assert not calls

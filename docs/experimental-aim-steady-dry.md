@@ -113,6 +113,21 @@ diagnostic. If different old matrix/corrector mapping or phase
 coefficients were actually used, the old fixed-point equation could
 differ; this solver does not validate or represent that other workflow.
 
+For eligible NSTP1 inputs the iterative target takes one full diagnostic
+stage rather than three. With an exactly zonal reference, the difference
+between its full and block-diagonal stages comes from higher-order
+temperature modes entering the repeated-seam mean and acting on the
+zonal basic-state pressure gradient. The solver propagates only this
+difference through the same implicit degree solves and vertical diffusion,
+then subtracts it from the full stage. With mean subtraction disabled the
+difference is zero. This factorization preserves the equation in exact
+arithmetic, not each FP64 summation. It falls back to the original three
+actions for derived models/diagnostics, any nonzero higher-order basic
+log-pressure Laplacian, or an oversized seam-grid temporary. Requests
+within 128 FP64 machine epsilons of zero also use the literal sequence;
+the requested tolerance is never raised. For both paths, final convergence
+is gated by the independent explicit sum of every zonal order.
+
 Only the numerical preconditioner is approximate: degree-banded
 single-precision real (m=0) / complex (m>0) LAPACK factors constructed
 from the strictly zonal same-order action, with the requested maximum
