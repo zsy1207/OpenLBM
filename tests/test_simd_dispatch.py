@@ -81,9 +81,12 @@ print(json.dumps(out))
 """
 
 
-def _run_worker(simd_env: str) -> dict:
+def _run_worker(simd_env: str | None) -> dict:
     env = os.environ.copy()
-    env["OPENLBM_SIMD"] = simd_env
+    if simd_env is None:
+        env.pop("OPENLBM_SIMD", None)
+    else:
+        env["OPENLBM_SIMD"] = simd_env
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing}" if existing else _PYTHON_DIR
     proc = subprocess.run(
@@ -98,18 +101,26 @@ def _run_worker(simd_env: str) -> dict:
 
 def test_simd_dispatch_auto_vs_sse2_parity():
     """Default AVX2+FMA path, opt-in avx2-fma-panels, and forced sse2 must agree tightly."""
+    res_default = _run_worker(None)
     res_auto = _run_worker("auto")
     res_sse2 = _run_worker("sse2")
     res_panels = _run_worker("avx2-fma-panels")
 
+    assert not res_default["avx2_analysis_panels_enabled"]
     assert not res_auto["avx2_analysis_panels_enabled"]
     assert not res_sse2["avx2_analysis_panels_enabled"]
 
-    for res in (res_auto, res_sse2, res_panels):
+    for res in (res_default, res_auto, res_sse2, res_panels):
         assert res["gmres_converged"]
         assert res["gmres_rel_residual"] <= 1e-10
         assert res["bicg_converged"]
         assert res["bicg_rel_residual"] <= 1e-10
+
+    for key in ("gmres_T", "gmres_u", "bicg_T", "int_T"):
+        assert np.array_equal(
+            np.asarray(res_default[key], dtype=np.float64),
+            np.asarray(res_auto[key], dtype=np.float64),
+        ), f"unset default differed from OPENLBM_SIMD=auto on {key}"
 
     for label, candidate in (("auto", res_auto), ("avx2-fma-panels", res_panels)):
         for key, rtol in [

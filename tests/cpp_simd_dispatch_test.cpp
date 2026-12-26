@@ -640,6 +640,18 @@ int main() {
     CHECK(rel_l2_diff(panels_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(panels_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
 
+    CHECK(rel_l2_diff(panels_res.s2g_out, default_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.g2s_out, default_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.uv_u, default_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.uv_v, default_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.curl_out, default_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.div_out, default_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.op_apply, default_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.op_gw, default_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.gmres_x, default_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
+
     // Direct coverage of dispatch_float_basis_combine_tile across odd vector lengths and
     // column counts not divisible by 4, verifying both default (AVX2 when available) and
     // forced baseline against an exact double-precision reference.
