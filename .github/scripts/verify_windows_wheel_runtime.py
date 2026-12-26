@@ -133,7 +133,7 @@ def parse_pe_evidence(data: bytes, *, native: bool, expected_name: str | None = 
     header = image.OPTIONAL_HEADER
     size = int(header.SizeOfImage)
     require(header.Magic == 0x20B, "expected PE32+ binary")
-    slots = set()
+    slots: set[int] = set()
     groups = {}
     for descriptor in getattr(image, "DIRECTORY_ENTRY_IMPORT", []):
         name = descriptor.dll.decode("ascii").lower()
@@ -279,7 +279,7 @@ def validate_archive(wheel: Path, proof_path: Path):
         require(type(size) is int and 0 < size <= 2**32, f"invalid PE image size: {member}")
         groups = metadata.get("imports", {})
         require(set(groups) <= RUNTIMES, f"invalid IAT import group: {member}")
-        slots = set()
+        slots: set[int] = set()
         for name, rvas in groups.items():
             require(
                 isinstance(rvas, list)

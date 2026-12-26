@@ -23,7 +23,7 @@ dependencies = [
 xarray = ["xarray>=2023.1"]
 grib = ["eccodes>=2.43.0"]
 aim = ["scipy>=1.10"]
-dev = ["pytest>=7.0", "scipy>=1.10", "ruff==0.17.6", "clang-format==18.1.8", "pre-commit>=3.7"]
+dev = ["pytest>=7.0", "scipy>=1.10", "ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1", "pre-commit>=3.7"]
 
 [project.scripts]
 openlbm = "openlbm.cli:main"
@@ -75,6 +75,28 @@ select = [
 ".github/scripts/*.py" = ["S603"]
 ".github/scripts/smoke_test_wheel.py" = ["E501"] # embedded isolated smoke code
 "python/openlbm/__init__.py" = ["RUF022"] # preserve public export order
+
+[tool.mypy]
+python_version = "3.10"
+files = ["python/openlbm", ".github/scripts"]
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = [
+    "eccodes",
+    "eccodes.*",
+    "netCDF4",
+    "netCDF4.*",
+    "numpy",
+    "numpy.*",
+    "pefile",
+    "pefile.*",
+    "scipy",
+    "scipy.*",
+    "xarray",
+    "xarray.*",
+]
+ignore_missing_imports = true
 
 [tool.cibuildwheel]
 # openlbm loads the native shared library via ctypes (py3-none-<platform> wheel),

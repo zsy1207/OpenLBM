@@ -79,6 +79,18 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_float_basis_combine_tile,
                                   std::size_t b, std::size_t len, double* out),
                                  (store, c, count, b, len, out));
 
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_gcrodr_cross_dot_tile, gcrodr_cross_dot_tile_impl,
+                                 (const double* vi, const detail::FloatSlabBasis& V_tilde,
+                                  int k_old, std::size_t b, std::size_t len, double* dst_row),
+                                 (vi, V_tilde, k_old, b, len, dst_row));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(
+    void, dispatch_gcrodr_update_recycled_tile, gcrodr_update_recycled_tile_impl,
+    (detail::SlabBasis & V, detail::FloatSlabBasis& Z, detail::FloatSlabBasis& V_tilde, int k_old,
+     int m, int k_new, const double* Q_C, int qc_cols, const double* P_k, int pk_cols,
+     std::size_t b, std::size_t len, double* c_tile, double* u_tile, double* vt_tile),
+    (V, Z, V_tilde, k_old, m, k_new, Q_C, qc_cols, P_k, pk_cols, b, len, c_tile, u_tile, vt_tile));
+
 OPENLBM_DUAL_ISA_KERNEL(detail::BicgstabKernelResult, dispatch_solve_bicgstab_ex,
                         solve_bicgstab_ex_impl, (const detail::BicgstabKernelArgs& args), (args));
 

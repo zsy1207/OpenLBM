@@ -16,22 +16,28 @@ import secrets
 import stat
 import sys
 import warnings
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
 import numpy as np
 
+netCDF4: Any
 try:
-    import netCDF4
+    import netCDF4 as _netCDF4
 except ImportError:  # pragma: no cover
-    netCDF4 = None  # type: ignore[assignment]
+    netCDF4 = None
+else:
+    netCDF4 = _netCDF4
 
+xr: Any
 try:
-    import xarray as xr
+    import xarray as _xr
 except ImportError:  # pragma: no cover
-    xr = None  # type: ignore[assignment]
+    xr = None
+else:
+    xr = _xr
 
 
 # Default resource limits to prevent OOM DoS from untrusted NetCDF4/GRIB2 files
@@ -962,8 +968,10 @@ def convert_fields_to_si(
     out_attrs = {name: dict(attrs) for name, attrs in (var_attrs or {}).items()}
     for name, attrs in out_attrs.items():
         raw_units = _decode_str_attr(attrs.get("units"))
-        role = _known_role(name, attrs) if raw_units is not None else None
-        if role is None or name not in out_fields:
+        if raw_units is None or name not in out_fields:
+            continue
+        role = _known_role(name, attrs)
+        if role is None:
             continue
         parsed = _parse_unit(raw_units)
         si_unit = FIELD_META[role]["units"]
@@ -1119,16 +1127,16 @@ def resolve_fields(
     canonical_exact: dict[str, str] = {role: role for role in alias_table}
     canonical_lower: dict[str, str] = {role.lower(): role for role in alias_table}
     alias_lower: dict[str, str] = {}
-    for role, aliases in alias_table.items():
+    for alias_role, aliases in alias_table.items():
         for alias in aliases:
-            alias_lower.setdefault(alias.lower(), role)
+            alias_lower.setdefault(alias.lower(), alias_role)
 
     meta_req_lower: dict[str, str] = {}
     if metadata_required_aliases:
-        for role, aliases in metadata_required_aliases.items():
-            if role in alias_table:
+        for alias_role, aliases in metadata_required_aliases.items():
+            if alias_role in alias_table:
                 for alias in aliases:
-                    meta_req_lower.setdefault(alias.lower(), role)
+                    meta_req_lower.setdefault(alias.lower(), alias_role)
 
     matches_by_role: dict[str, list[str]] = {role: [] for role in alias_table}
     unrecognized: list[str] = []
@@ -1173,7 +1181,8 @@ def resolve_fields(
             if incompat is not None:
                 rejected_metadata[var_name] = incompat
                 if (
-                    (not requires_positive_metadata or raw_std is not None)
+                    attrs is not None
+                    and (not requires_positive_metadata or raw_std is not None)
                     and ndim_of(var_name) in (FIELD_META[role]["ndim"], 4)
                     and _has_only_wrong_units(role, attrs)
                 ):
@@ -1253,7 +1262,7 @@ def resolve_fields(
         )
 
     hint = ""
-    if any(
+    if var_attrs is not None and any(
         (_parse_unit(str(var_attrs[v]["units"])) or ("",))[0] == _ROLE_CF_SPECS[r]["expected_units"]
         for v, r in wrong_units.items()
     ):
@@ -1797,7 +1806,7 @@ def _vertical_type_of_field(
         vtype = _detect_cf_vertical_coord_type(get_attrs(own))
         if vtype is not None:
             return vtype
-    if sigma is None:
+    if sigma_name is None or sigma is None:
         return None
     sigma_dims = get_dims(sigma)
     if vdim is not None and sigma_dims and vdim not in sigma_dims:
@@ -2560,6 +2569,20 @@ def _normalize_variable_allowlist(variables: Collection[str] | None) -> frozense
     return frozenset(str(name) for name in variables)
 
 
+def _normalize_time_slices(time_slices: Mapping[str, int] | None) -> dict[str, int]:
+    """Validate and normalize an optional per-variable leading time-index mapping."""
+    if time_slices is None:
+        return {}
+    if not isinstance(time_slices, Mapping):
+        raise TypeError("time_slices must be a mapping of variable name to integer time index")
+    normalized: dict[str, int] = {}
+    for name, idx in time_slices.items():
+        if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
+            raise TypeError(f"time_slices[{name!r}] must be an integer, got {type(idx).__name__}")
+        normalized[str(name)] = int(idx)
+    return normalized
+
+
 class _DatasetByteBudget:
     """Track cumulative uncompressed byte usage across variables in a dataset reader."""
 
@@ -2592,7 +2615,7 @@ class _DatasetByteBudget:
 
 
 def _validate_selected_variables(
-    available_names: Collection[str],
+    available_names: Iterable[str],
     selected_vars: frozenset[str] | None,
     *,
     backend: str,
@@ -2839,10 +2862,12 @@ def _read_netcdf_dataset(
     *,
     max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     variables: Collection[str] | None = None,
+    time_slices: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from an already-open ``netCDF4.Dataset``."""
     limit_bytes = _validate_max_bytes(max_bytes)
     selected_vars = _normalize_variable_allowlist(variables)
+    raw_time_slices = _normalize_time_slices(time_slices)
 
     fields: dict[str, np.ndarray] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
@@ -2880,6 +2905,37 @@ def _read_netcdf_dataset(
             (name, var, v_attrs) for name, var, v_attrs in data_var_entries if name in selected_vars
         ]
 
+    resolved_time_slices: dict[str, int] = {}
+    if raw_time_slices:
+        entry_by_name = {name: var for name, var, _ in data_var_entries}
+        missing_slice_vars = sorted(set(raw_time_slices) - set(entry_by_name))
+        if missing_slice_vars:
+            raise ValueError(
+                f"time_slices references variable(s) not selected from NetCDF dataset: "
+                f"{missing_slice_vars}"
+            )
+        for name, tidx in raw_time_slices.items():
+            var = entry_by_name[name]
+            shape = tuple(int(d) for d in getattr(var, "shape", ()))
+            dims = tuple(getattr(var, "dimensions", ()))
+            if (
+                not shape
+                or not dims
+                or len(dims) != len(shape)
+                or not _is_time_dim(dims[0], time_dims)
+            ):
+                raise ValueError(
+                    f"Cannot time-slice NetCDF variable '{name}' with dims {dims} and "
+                    f"shape {shape}: missing leading time dimension"
+                )
+            ntime = shape[0]
+            if tidx < -ntime or tidx >= ntime:
+                raise ValueError(
+                    f"time_index={tidx} is out of bounds for variable '{name}' "
+                    f"with time dimension '{dims[0]}' of length {ntime}"
+                )
+            resolved_time_slices[name] = tidx + ntime if tidx < 0 else tidx
+
     # Validate 1D coordinate shapes, numeric dtypes, and cumulative byte budgets
     # from metadata BEFORE reading any NetCDF variable slices.
     coord_specs: dict[str, tuple[str, Any]] = {}
@@ -2911,7 +2967,11 @@ def _read_netcdf_dataset(
             budget.charge(pname, pvar)
             damping_profile_vars[pname] = pvar
     for name, var, _ in data_var_entries:
-        budget.charge(name, var)
+        if name in resolved_time_slices:
+            raw_shape = tuple(int(d) for d in getattr(var, "shape", ()))
+            budget.charge(name, var, shape=raw_shape[1:])
+        else:
+            budget.charge(name, var)
 
     var_time_dims: dict[str, tuple[str, int]] = {}
     var_time_coord_keys: dict[str, tuple[str, ...]] = {}
@@ -3019,21 +3079,27 @@ def _read_netcdf_dataset(
     three_d_var_names: list[str] = []
     time_3d_var_names: list[str] = []
     for name, var, v_attrs in data_var_entries:
-        arr = _unmask_float64(var[:])
-        squeezed = _squeeze_singleton_time(arr, var.dimensions, time_dims=time_dims)
+        if name in resolved_time_slices:
+            arr = _unmask_float64(var[resolved_time_slices[name]])
+            squeezed = np.ascontiguousarray(arr)
+            dims = tuple(var.dimensions)[1:]
+        else:
+            arr = _unmask_float64(var[:])
+            squeezed = _squeeze_singleton_time(arr, var.dimensions, time_dims=time_dims)
+            dims = _io_field_dims(arr, var.dimensions, time_dims=time_dims)
         fields[name] = squeezed
         var_attrs[name] = v_attrs
-        var_dims[name] = _io_field_dims(arr, var.dimensions, time_dims=time_dims)
+        var_dims[name] = dims
         if squeezed.ndim == 3:
-            if var_dims[name] and _is_time_dim(var_dims[name][0], time_dims):
+            if dims and _is_time_dim(dims[0], time_dims):
                 sigma_name = coord_info["chosen_coords"].get("sigma")
                 if sigma_name is not None:
                     var_vertical_coord_types[name] = (
-                        f"{var_dims[name][0]} ({_OTHER_DIMENSION} '{sigma_name}')"
+                        f"{dims[0]} ({_OTHER_DIMENSION} '{sigma_name}')"
                     )
             else:
                 three_d_var_names.append(name)
-        elif squeezed.ndim == 4 and var_dims[name] and _is_time_dim(var_dims[name][0], time_dims):
+        elif squeezed.ndim == 4 and dims and _is_time_dim(dims[0], time_dims):
             time_3d_var_names.append(name)
 
     time_coords: dict[str, dict[str, Any]] = {}
@@ -4270,13 +4336,13 @@ def read_grib(
                     discipline = int(eccodes.codes_get_long(h, "discipline"))
                     category = int(eccodes.codes_get_long(h, "parameterCategory"))
                     number = int(eccodes.codes_get_long(h, "parameterNumber"))
-                    name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
+                    candidate_name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
                     if (
                         number >= _GRIB2_LOCAL_USE
                         and int(eccodes.codes_get_long(h, "centre")) != _GRIB2_CENTRE
                     ):
-                        name = None
-                    if name is None:
+                        candidate_name = None
+                    if candidate_name is None:
                         try:
                             sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
                             name = _GRIB_SHORTNAME_TO_NAME.get(
@@ -4284,6 +4350,8 @@ def read_grib(
                             )
                         except (eccodes.CodesInternalError, RuntimeError):
                             name = f"var_{discipline}_{category}_{number}"
+                    else:
+                        name = candidate_name
                 else:
                     sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
                     name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
@@ -4352,7 +4420,7 @@ def read_grib(
                 total_bytes += msg_bytes
                 j_scans_pos = int(_grib_optional(eccodes, h, "jScansPositively", default=0))
                 dlat, dlon = _grib_grid_axes(eccodes, h, ni, nj, grid_type)
-                if need_coords:
+                if lat_out is None or lon_out is None:
                     first_j_scans_pos = j_scans_pos
                     lat_out, lon_out = dlat, dlon
                     total_bytes += coord_bytes
