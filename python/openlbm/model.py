@@ -1214,6 +1214,12 @@ class DryLBM:
                 raw = self._lib.openlbm_last_error(None)
                 detail = raw.decode("utf-8", errors="replace") if raw else ""
                 raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
+        # Basic-state exports do not encode these constants. Compare explicit
+        # values with the actual native defaults before overwriting them;
+        # passing those same defaults explicitly does not need an export warning.
+        self._has_custom_physical_constants = physical is not None and any(
+            value != float(getattr(cfg, key)) for key, value in physical.items()
+        )
         if physical is not None:
             for key, value in physical.items():
                 setattr(cfg, key, value)
@@ -2886,6 +2892,8 @@ class DryLBM:
         ``hdiff_efold_sec``, ``pi_damping``, and 1D per-level damping profiles
         (``rayleigh_vor``, ``rayleigh_div``, ``newtonian_T``) when present.
         Explicit keyword arguments always override persisted file attributes.
+        Physical constants are not persisted; pass ``physical_constants=...``
+        to restore non-default constants used by the producing model.
         Files without a ``vertical_scheme`` attribute default to
         :attr:`VerticalScheme.LEGACY_MIDPOINT`, files without an
         ``hdiff_momentum_mode`` attribute (e.g. legacy v0.1 NetCDF files)
@@ -2961,7 +2969,8 @@ class DryLBM:
         (emitting a :class:`UserWarning`), and default damping/hyper-diffusion
         settings. Pass ``vertical_scheme=...``, ``sigma_half=...``,
         ``hdiff_momentum_mode=...``, and damping options explicitly when
-        importing non-legacy or custom-configured models.
+        importing non-legacy or custom-configured models. Non-default
+        ``physical_constants`` must also be provided explicitly.
         """
         _preflight_transient_only_io(kwargs)
         return cls._from_io_dict(
@@ -3001,7 +3010,9 @@ class DryLBM:
         ``hdiff_order``, ``hdiff_efold_sec``, ``pi_damping``, and 1D per-level
         damping profiles (``rayleigh_vor``, ``rayleigh_div``, ``newtonian_T``)
         when present. Explicit keyword arguments always override persisted
-        dataset attributes. Datasets without a ``vertical_scheme`` attribute
+        dataset attributes. Physical constants are not persisted; pass
+        ``physical_constants=...`` to restore non-default constants from the
+        producing model. Datasets without a ``vertical_scheme`` attribute
         default to :attr:`VerticalScheme.LEGACY_MIDPOINT`, datasets without an
         ``hdiff_momentum_mode`` attribute default to
         :attr:`HdiffMomentumMode.LEGACY` (with a :class:`UserWarning` when
@@ -3641,6 +3652,16 @@ class DryLBM:
                         meta[key] = float(val)
         return meta
 
+    def _warn_unpersisted_physical_constants(self) -> None:
+        if self._has_custom_physical_constants:
+            warnings.warn(
+                "Model output does not persist custom physical_constants. "
+                "Keep the six SI constants from get_physical_config() and pass "
+                "physical_constants=... explicitly when importing the saved basic state.",
+                UserWarning,
+                stacklevel=3,
+            )
+
     def to_netcdf(
         self,
         path: str | Path,
@@ -3650,7 +3671,12 @@ class DryLBM:
         calendar: str = "proleptic_gregorian",
         attrs: Mapping[str, Any] | None = None,
     ) -> Path:
-        """Write model output (or current basic state) to a NetCDF4 file."""
+        """Write model output (or current basic state) to a NetCDF4 file.
+
+        Non-default ``physical_constants`` are not persisted; save the
+        complete six-constant mapping separately and pass it to :meth:`from_netcdf`.
+        """
+        self._warn_unpersisted_physical_constants()
         fields = self._extract_array_fields(result)
         time = self._extract_time_coord(result)
         meta = self._extract_result_attrs(result)
@@ -3687,6 +3713,7 @@ class DryLBM:
             self.pi_damping, _DEFAULT_PI_DAMPING, rel_tol=0.0, abs_tol=0.0
         )
         has_custom_damping_profiles = bool(self._has_custom_damping_profiles)
+        has_custom_physical_constants = self._has_custom_physical_constants
 
         if (
             has_non_midpoint_interfaces
@@ -3697,6 +3724,7 @@ class DryLBM:
             or is_non_default_hdiff_efold
             or is_non_default_pi_damping
             or has_custom_damping_profiles
+            or has_custom_physical_constants
         ):
             lost: list[str] = []
             reimport_args: list[str] = []
@@ -3726,13 +3754,23 @@ class DryLBM:
             if has_custom_damping_profiles:
                 lost.append("custom 1D damping profiles")
                 reimport_args.append("rayleigh_vor=.../rayleigh_div=.../newtonian_T=...")
+            if has_custom_physical_constants:
+                lost.append("custom physical_constants")
+                reimport_args.append("physical_constants=...")
+            constants_notice = (
+                " NetCDF4/xarray also do not persist custom physical_constants; keep the six "
+                "SI constants from get_physical_config() and supply them explicitly on import."
+                if has_custom_physical_constants
+                else ""
+            )
             warnings.warn(
                 f"GRIB2 output does not store {', '.join(lost)}; reloading via "
                 f"DryLBM.from_grib() defaults to VerticalScheme.LEGACY_MIDPOINT with "
                 f"arithmetic-midpoint interfaces, HdiffMomentumMode.LEGACY, and default "
                 f"damping/hyper-diffusion settings. Pass "
                 f"{', '.join(reimport_args)} explicitly on import, or use "
-                f"to_netcdf()/to_xarray() for lossless model configuration round-trips.",
+                f"to_netcdf()/to_xarray() to retain supported vertical-grid and damping metadata."
+                f"{constants_notice}",
                 UserWarning,
                 stacklevel=3,
             )
@@ -3753,7 +3791,9 @@ class DryLBM:
         values. Also warns when exporting transient results (which drop custom
         transient metadata and, for multi-step trajectories, write only the
         final snapshot). Pass those options explicitly to :meth:`from_grib`, or
-        use :meth:`to_netcdf` / :meth:`to_xarray` for lossless round-trips.
+        use :meth:`to_netcdf` / :meth:`to_xarray` to retain supported vertical-grid,
+        damping and transient metadata. All three formats omit non-default
+        ``physical_constants``; save the mapping separately and pass it on import.
         """
         self._warn_if_grib_nonroundtrippable()
         fields = self._extract_array_fields(result)
@@ -3796,7 +3836,12 @@ class DryLBM:
         calendar: str = "proleptic_gregorian",
         attrs: Mapping[str, Any] | None = None,
     ):
-        """Convert model output (or current basic state) to an ``xarray.Dataset``."""
+        """Convert model output (or current basic state) to an ``xarray.Dataset``.
+
+        Non-default ``physical_constants`` are not persisted; save the
+        complete six-constant mapping separately and pass it to :meth:`from_xarray`.
+        """
+        self._warn_unpersisted_physical_constants()
         fields = self._extract_array_fields(result)
         time = self._extract_time_coord(result)
         meta = self._extract_result_attrs(result)
