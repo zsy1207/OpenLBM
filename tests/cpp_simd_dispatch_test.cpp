@@ -153,11 +153,8 @@ DispatchRunResult run_workload() {
     res.gmres_x.assign(N, 0.0);
     openlbm::solve_gmres_ex(g, op, rhs.data(), res.gmres_x.data(), 1e-10, 200, 40, &res.gmres_info);
 
-    // Use a small restart (12 -> k_recycle = 6) so solve_gcrodr_ex executes multiple
-    // restart cycles (both k_old == 0 and k_old > 0, k_new not divisible by 4, and
-    // trailing partial tiles since N = 1056 is not a multiple of kBasisTileSize = 512).
     res.gcrodr_x.assign(N, 0.0);
-    openlbm::solve_gcrodr_ex(g, op, rhs.data(), res.gcrodr_x.data(), 1e-10, 200, 12,
+    openlbm::solve_gcrodr_ex(g, op, rhs.data(), res.gcrodr_x.data(), 1e-10, 200, 40,
                              &res.gcrodr_info);
 
     res.bicgstab_x.assign(N, 0.0);
@@ -165,6 +162,109 @@ DispatchRunResult run_workload() {
                                &res.bicgstab_info);
 
     return res;
+}
+
+struct GcroDrRecycleResult {
+    std::vector<double> gcrodr_x;
+    std::vector<double> gmres_x;
+    OpenLBMSolveInfoEx probe_info{};
+    OpenLBMSolveInfoEx full_info{};
+    OpenLBMSolveInfoEx gmres_info{};
+};
+
+// Controlled legal multi-restart GCRO-DR case on T10L5 (N = 1936 = 3 * 512 + 6 * 64 + 16,
+// exercising full tiles, full 64-element sub-tiles, and a 16-element partial sub-tile tail).
+// Flexible GCRO-DR selects m_max = min(b.m_mem_cap, max_iter, 200) = 200 independently of
+// the restart argument. Using restart = 201 (> m_max) disables unscaled_refresh at j <= 200.
+// With max_iter = 370 (< 2 * 200), two unrecycled cycles cannot finish within 370 iterations;
+// observing cycles = matvecs - iterations >= 3 with pinned_converged == 0 and residual >> tol
+// therefore proves cycle 2 ran with m_arn = 200 - k_cur < 200 (k_cur > 0) and restart 2
+// executed both build_cross_matrix and update_recycled_bases_inplace with k_old > 0.
+GcroDrRecycleResult run_gcrodr_recycling_workload() {
+    using namespace openlbm;
+
+    constexpr double kDampScale = 0.30;
+    Config cfg = Config::make_default(10, 5);
+    cfg.pi_damping = 0.0;
+    for (double& v : cfg.rayleigh_vor)
+        v *= kDampScale;
+    for (double& v : cfg.rayleigh_div)
+        v *= kDampScale;
+    for (double& v : cfg.newtonian_T)
+        v *= kDampScale;
+    cfg.hdiff_efold_sec /= kDampScale;
+
+    Grid g = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                          cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    SpectralTransform spec(g);
+
+    BasicState bs;
+    bs.allocate(g);
+    bs.is_rest = false;
+    bs.T0 = default_temperature_profile(g.sigma);
+    bs.ps0 = g.p_ref;
+
+    const int K = g.nlev;
+    const int nlat = g.nlat;
+    const int nlon = g.nlon;
+    for (int k = 0; k < K; ++k) {
+        const double s = g.sigma[static_cast<std::size_t>(k)];
+        const double vert = std::sin(3.14159265358979323846 * s);
+        for (int j = 0; j < nlat; ++j) {
+            const double phi = g.lat_rad[static_cast<std::size_t>(j)];
+            const double c = std::cos(phi);
+            const double s2 = std::sin(2.0 * phi);
+            for (int i = 0; i < nlon; ++i) {
+                const double lon = g.lon_rad[static_cast<std::size_t>(i)];
+                const std::size_t idx = static_cast<std::size_t>((k * nlat + j) * nlon + i);
+                bs.u[idx] = 25.0 * vert * s2 * s2 *
+                            (1.0 + 0.9 * std::cos(2.0 * lon) + 0.4 * std::sin(3.0 * lon));
+                bs.v[idx] = 8.0 * vert * c * std::sin(2.0 * lon);
+                bs.T[idx] = bs.T0[static_cast<std::size_t>(k)] + 15.0 * (c * c - 0.5) +
+                            8.0 * c * std::cos(lon);
+                bs.T_anom[idx] = bs.T[idx] - bs.T0[static_cast<std::size_t>(k)];
+                bs.vor[idx] = 3e-5 * vert * std::sin(phi) * (1.0 + 0.8 * std::cos(lon));
+                bs.abs_vor[idx] = g.coriolis[static_cast<std::size_t>(j)] + bs.vor[idx];
+                bs.div[idx] = 3e-6 * vert * c * std::sin(2.0 * lon);
+            }
+        }
+    }
+    for (int j = 0; j < nlat; ++j) {
+        for (int i = 0; i < nlon; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(j * nlon + i);
+            bs.ps[idx] =
+                bs.ps0 * (1.0 + 0.02 * std::cos(2.0 * g.lat_rad[static_cast<std::size_t>(j)]));
+            bs.pi[idx] = std::log(bs.ps[idx] / g.p_ref);
+        }
+    }
+
+    LinearOperator op(g, spec, cfg);
+    op.set_basic_state(bs);
+
+    const std::size_t nmodes = static_cast<std::size_t>(g.nmodes);
+    const std::size_t N = static_cast<std::size_t>(g.state_size);
+    std::vector<double> rhs(N, 0.0);
+    for (int k = 0; k < K; ++k) {
+        const std::size_t t_off = static_cast<std::size_t>(g.temp_offset(k));
+        for (std::size_t m = 1; m < std::min<std::size_t>(nmodes, 25); ++m) {
+            rhs[t_off + m] = 1e-5 * std::sin(static_cast<double>((k + 1) * (m + 1))) /
+                             static_cast<double>(m + 1);
+        }
+    }
+
+    GcroDrRecycleResult out;
+    std::vector<double> probe_x(N, 0.0);
+    openlbm::solve_gcrodr_ex(g, op, rhs.data(), probe_x.data(), 1e-10, 370, 201, &out.probe_info,
+                             OPENLBM_NORM_UNSCALED);
+
+    out.gcrodr_x.assign(N, 0.0);
+    openlbm::solve_gcrodr_ex(g, op, rhs.data(), out.gcrodr_x.data(), 1e-10, 800, 201,
+                             &out.full_info, OPENLBM_NORM_UNSCALED);
+
+    out.gmres_x.assign(N, 0.0);
+    openlbm::solve_gmres_ex(g, op, rhs.data(), out.gmres_x.data(), 1e-10, 800, 201, &out.gmres_info,
+                            OPENLBM_NORM_UNSCALED);
+    return out;
 }
 
 #ifdef OPENLBM_STATIC
@@ -322,12 +422,21 @@ int main() {
     CHECK(default_res.gmres_info.pinned_rel_residual <= 1e-10);
     CHECK(default_res.gcrodr_info.pinned_converged == 1);
     CHECK(default_res.gcrodr_info.pinned_rel_residual <= 1e-10);
-    CHECK(default_res.gcrodr_info.iterations > 12);
     CHECK(default_res.bicgstab_info.pinned_converged == 1);
     CHECK(default_res.bicgstab_info.pinned_rel_residual <= 1e-10);
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.gcrodr_x) < 1e-8);
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.bicgstab_x) < 1e-8);
-    CHECK(rel_l2_diff(default_res.gcrodr_x, default_res.gmres_x) < 1e-8);
+
+    const GcroDrRecycleResult default_recycle = run_gcrodr_recycling_workload();
+    CHECK(default_recycle.probe_info.pinned_converged == 0);
+    CHECK(default_recycle.probe_info.pinned_rel_residual > 1e-8);
+    CHECK(default_recycle.probe_info.iterations == 370);
+    CHECK((default_recycle.probe_info.matvecs - default_recycle.probe_info.iterations) >= 3);
+    CHECK(default_recycle.full_info.pinned_converged == 1);
+    CHECK(default_recycle.full_info.pinned_rel_residual <= 1e-10);
+    CHECK((default_recycle.full_info.matvecs - default_recycle.full_info.iterations) >= 3);
+    CHECK(default_recycle.gmres_info.pinned_converged == 1);
+    CHECK(rel_l2_diff(default_recycle.gcrodr_x, default_recycle.gmres_x) < 1e-8);
 
 #ifdef OPENLBM_STATIC
     // Verify CPUID/XCR0 capability gating for both GCC/Clang (-mavx2 -mfma)
@@ -422,15 +531,25 @@ int main() {
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
     DispatchRunResult baseline_res = run_workload();
+    const GcroDrRecycleResult baseline_recycle = run_gcrodr_recycling_workload();
     openlbm::detail::set_force_baseline_for_testing(false);
 
     CHECK(baseline_res.gmres_info.pinned_converged == 1);
     CHECK(baseline_res.gmres_info.pinned_rel_residual <= 1e-10);
     CHECK(baseline_res.gcrodr_info.pinned_converged == 1);
     CHECK(baseline_res.gcrodr_info.pinned_rel_residual <= 1e-10);
-    CHECK(baseline_res.gcrodr_info.iterations > 12);
     CHECK(baseline_res.bicgstab_info.pinned_converged == 1);
     CHECK(baseline_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(baseline_recycle.probe_info.pinned_converged == 0);
+    CHECK(baseline_recycle.probe_info.pinned_rel_residual > 1e-8);
+    CHECK(baseline_recycle.probe_info.iterations == 370);
+    CHECK((baseline_recycle.probe_info.matvecs - baseline_recycle.probe_info.iterations) >= 3);
+    CHECK(baseline_recycle.full_info.pinned_converged == 1);
+    CHECK(baseline_recycle.full_info.pinned_rel_residual <= 1e-10);
+    CHECK((baseline_recycle.full_info.matvecs - baseline_recycle.full_info.iterations) >= 3);
+    CHECK(baseline_recycle.gmres_info.pinned_converged == 1);
+    CHECK(rel_l2_diff(baseline_recycle.gcrodr_x, baseline_recycle.gmres_x) < 1e-8);
 
     CHECK(rel_l2_diff(default_res.s2g_out, baseline_res.s2g_out) < 1e-12);
     CHECK(rel_l2_diff(default_res.g2s_out, baseline_res.g2s_out) < 1e-12);
@@ -443,6 +562,7 @@ int main() {
     CHECK(rel_l2_diff(default_res.gmres_x, baseline_res.gmres_x) < 1e-9);
     CHECK(rel_l2_diff(default_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(default_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+    CHECK(rel_l2_diff(default_recycle.gcrodr_x, baseline_recycle.gcrodr_x) < 1e-9);
 
     test_gcrodr_restart_tile_kernel_parity();
 
