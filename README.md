@@ -166,6 +166,7 @@ with DryLBM.from_grib("/tmp/basic_state.grib2", vertical_scheme=VerticalScheme.S
 - [Dry primitive equations and linearization](docs/equations.md) — Model equations, vertical discretization, and physical sign and unit conventions.
 - [Reanalysis-driven transient experiments and reconstruction limits](docs/reanalysis_experiments.md) — October 2010 stability diagnostics, Fu et al. (2024) figure-derived heating candidates, and user-supplied-data workflows.
 - [Experimental historical dry integration](docs/legacy-tintgr-dry.md) — Explicit compatible dry trajectory and two-level checkpoint API, separate from modern strict linear defaults.
+- [Experimental historical dry AIM diagnostic](docs/legacy-aim-dry.md) — Explicit projected finite-step and forcing diagnostics, not a modern steady solver or established legacy numerical parity.
 - [Experimental historical two-level time mechanism](docs/legacy-two-level-time.md) — Opt-in `LegacyTwoLevelTime` primitive for controlled historical time-control comparisons.
 - [Experimental historical sigma vertical post-step](docs/legacy-vertical-poststep.md) — Opt-in historical vertical diffusion post-step for compatibility studies.
 
