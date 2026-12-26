@@ -96,88 +96,23 @@ struct ApplyRestContext {
 
 } // namespace openlbm::detail
 
-namespace openlbm::kernels::baseline {
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_apply_linear_gw, apply_linear_gw_impl,
+                                 (const detail::ApplyLinearGwKernelContext& ctx, const double* x,
+                                  double* y),
+                                 (ctx, x, y));
 
-void apply_linear_gw_impl(const detail::ApplyLinearGwKernelContext& ctx, const double* x,
-                          double* y) noexcept;
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_apply_phase2_tile, apply_phase2_tile_impl,
+                                 (const detail::ApplyPhase2TileContext& ctx, std::size_t i0,
+                                  int len, double* A_p_buf, double* DA_p_buf,
+                                  double* sigdot_p_tb_buf, double* omega_p_buf),
+                                 (ctx, i0, len, A_p_buf, DA_p_buf, sigdot_p_tb_buf, omega_p_buf));
 
-void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size_t i0, int len,
-                            double* A_p_buf, double* DA_p_buf, double* sigdot_p_tb_buf,
-                            double* omega_p_buf) noexcept;
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_apply_phase4_tile, apply_phase4_tile_impl,
+                                 (const detail::ApplyPhase4TileContext& ctx, std::size_t i0,
+                                  std::size_t len),
+                                 (ctx, i0, len));
 
-void apply_phase4_tile_impl(const detail::ApplyPhase4TileContext& ctx, std::size_t i0,
-                            std::size_t len) noexcept;
-
-void apply_rest_m_impl(const detail::ApplyRestContext& ctx, int m) noexcept;
-
-} // namespace openlbm::kernels::baseline
-
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-namespace openlbm::kernels::avx2 {
-
-void apply_linear_gw_impl(const detail::ApplyLinearGwKernelContext& ctx, const double* x,
-                          double* y) noexcept;
-
-void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size_t i0, int len,
-                            double* A_p_buf, double* DA_p_buf, double* sigdot_p_tb_buf,
-                            double* omega_p_buf) noexcept;
-
-void apply_phase4_tile_impl(const detail::ApplyPhase4TileContext& ctx, std::size_t i0,
-                            std::size_t len) noexcept;
-
-void apply_rest_m_impl(const detail::ApplyRestContext& ctx, int m) noexcept;
-
-} // namespace openlbm::kernels::avx2
-#endif
-
-namespace openlbm::detail {
-
-inline void dispatch_apply_linear_gw(const ApplyLinearGwKernelContext& ctx, const double* x,
-                                     double* y) noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (use_avx2_fma()) {
-        kernels::avx2::apply_linear_gw_impl(ctx, x, y);
-        return;
-    }
-#endif
-    kernels::baseline::apply_linear_gw_impl(ctx, x, y);
-}
-
-inline void dispatch_apply_phase2_tile(const ApplyPhase2TileContext& ctx, std::size_t i0, int len,
-                                       double* A_p_buf, double* DA_p_buf, double* sigdot_p_tb_buf,
-                                       double* omega_p_buf) noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (use_avx2_fma()) {
-        kernels::avx2::apply_phase2_tile_impl(ctx, i0, len, A_p_buf, DA_p_buf, sigdot_p_tb_buf,
-                                              omega_p_buf);
-        return;
-    }
-#endif
-    kernels::baseline::apply_phase2_tile_impl(ctx, i0, len, A_p_buf, DA_p_buf, sigdot_p_tb_buf,
-                                              omega_p_buf);
-}
-
-inline void dispatch_apply_phase4_tile(const ApplyPhase4TileContext& ctx, std::size_t i0,
-                                       std::size_t len) noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (use_avx2_fma()) {
-        kernels::avx2::apply_phase4_tile_impl(ctx, i0, len);
-        return;
-    }
-#endif
-    kernels::baseline::apply_phase4_tile_impl(ctx, i0, len);
-}
-
-inline void dispatch_apply_rest_m(const ApplyRestContext& ctx, int m) noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (use_avx2_fma()) {
-        kernels::avx2::apply_rest_m_impl(ctx, m);
-        return;
-    }
-#endif
-    kernels::baseline::apply_rest_m_impl(ctx, m);
-}
-
-} // namespace openlbm::detail
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_apply_rest_m, apply_rest_m_impl,
+                                 (const detail::ApplyRestContext& ctx, int m), (ctx, m));
 
 #endif // OPENLBM_OPERATOR_KERNELS_HPP
