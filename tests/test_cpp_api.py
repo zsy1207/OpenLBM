@@ -11,7 +11,7 @@ from typing import Any
 
 import openlbm
 import pytest
-from _native_helpers import find_ctest_binary, run_native_binary
+from _native_helpers import find_ctest_binary, run_cpp_ctest_target, run_native_binary
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -22,250 +22,38 @@ def _resolve_library_path() -> Path:
 
 def test_cpp_compatibility_wrappers(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify downstream C++ translation units can use State, LinearOperator, Grid, SpectralTransform, and solver APIs."""
-    prebuilt = find_ctest_binary("cpp_api_compat_test")
-    if prebuilt is not None:
-        run = run_native_binary(prebuilt)
-        assert run.returncode == 0, (
-            f"Prebuilt C++ compatibility test binary failed ({prebuilt}):\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "All C++ API compatibility tests passed." in run.stdout
-
-        prebuilt_static = find_ctest_binary("cpp_api_compat_test_static")
-        if prebuilt_static is not None:
-            run_static = run_native_binary(prebuilt_static)
-            assert run_static.returncode == 0, (
-                f"Prebuilt static C++ compatibility test binary failed ({prebuilt_static}):\n"
-                f"stderr:\n{run_static.stderr}\n"
-                f"stdout:\n{run_static.stdout}"
-            )
-            assert "All C++ API compatibility tests passed." in run_static.stdout
-        return
-
-    if sys.platform == "win32":
-        exe_path = session_cmake_build.build_ctest_target("cpp_api_compat_test")
-        run = run_native_binary(exe_path)
-        assert run.returncode == 0, (
-            f"CMake-built C++ compatibility test binary failed:\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "All C++ API compatibility tests passed." in run.stdout
-        return
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        if shutil.which("cmake") is not None:
-            exe_path = session_cmake_build.build_ctest_target("cpp_api_compat_test")
-            run = run_native_binary(exe_path)
-            assert run.returncode == 0, f"CMake-built C++ test failed:\n{run.stdout}\n{run.stderr}"
-            assert "All C++ API compatibility tests passed." in run.stdout
-            return
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), (
-        f"Shared library not found at {lib_path}; build or install openlbm first."
+    run_cpp_ctest_target(
+        "cpp_api_compat_test",
+        REPO_ROOT / "tests" / "cpp_api_compat_test.cpp",
+        "All C++ API compatibility tests passed.",
+        tmp_path,
+        session_cmake_build,
+        static_target_name="cpp_api_compat_test_static",
     )
-
-    cpp_src = REPO_ROOT / "tests" / "cpp_api_compat_test.cpp"
-    exe_path = tmp_path / "cpp_api_compat_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile downstream C++ compatibility test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
-    )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"Downstream C++ compatibility test binary failed:\n"
-        f"stderr:\n{run.stderr}\n"
-        f"stdout:\n{run.stdout}"
-    )
-    assert "All C++ API compatibility tests passed." in run.stdout
 
 
 def test_cpp_solver_old_header_abi_compatibility(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify a C++ caller compiled against the pre-PR #36 solver.hpp links and runs against libopenlbm."""
-    expected_msg = "All C++ old-header ABI compatibility tests passed."
-    prebuilt = find_ctest_binary("cpp_solver_old_header_abi_test")
-    if prebuilt is not None:
-        run = run_native_binary(prebuilt)
-        assert run.returncode == 0, (
-            f"Prebuilt C++ old-header ABI test failed ({prebuilt}):\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert expected_msg in run.stdout
-
-        prebuilt_static = find_ctest_binary("cpp_solver_old_header_abi_test_static")
-        if prebuilt_static is not None:
-            run_static = run_native_binary(prebuilt_static)
-            assert run_static.returncode == 0, (
-                f"Prebuilt static C++ old-header ABI test failed ({prebuilt_static}):\n"
-                f"stderr:\n{run_static.stderr}\n"
-                f"stdout:\n{run_static.stdout}"
-            )
-            assert expected_msg in run_static.stdout
-        return
-
-    if sys.platform == "win32":
-        exe_path = session_cmake_build.build_ctest_target("cpp_solver_old_header_abi_test")
-        run = run_native_binary(exe_path)
-        assert run.returncode == 0, (
-            f"CMake-built C++ old-header ABI test failed:\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert expected_msg in run.stdout
-        return
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        if shutil.which("cmake") is not None:
-            exe_path = session_cmake_build.build_ctest_target("cpp_solver_old_header_abi_test")
-            run = run_native_binary(exe_path)
-            assert run.returncode == 0, (
-                f"CMake-built C++ old-header ABI test failed:\n{run.stdout}\n{run.stderr}"
-            )
-            assert expected_msg in run.stdout
-            return
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
-
-    cpp_src = REPO_ROOT / "tests" / "cpp_solver_old_header_abi_test.cpp"
-    exe_path = tmp_path / "cpp_solver_old_header_abi_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile old-header C++ ABI test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
+    run_cpp_ctest_target(
+        "cpp_solver_old_header_abi_test",
+        REPO_ROOT / "tests" / "cpp_solver_old_header_abi_test.cpp",
+        "All C++ old-header ABI compatibility tests passed.",
+        tmp_path,
+        session_cmake_build,
+        static_target_name="cpp_solver_old_header_abi_test_static",
     )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"Old-header C++ ABI test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
-    )
-    assert expected_msg in run.stdout
 
 
 def test_cpp_solver_v01_and_ex_wrappers(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify v0.1 OpenLBMSolveInfo* and extended OpenLBMSolveInfoEx* C++ solver entry points."""
-    prebuilt = find_ctest_binary("cpp_solver_compat_test")
-    if prebuilt is not None:
-        run = run_native_binary(prebuilt)
-        assert run.returncode == 0, (
-            f"Prebuilt C++ solver compatibility test binary failed ({prebuilt}):\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "All C++ solver compatibility tests passed." in run.stdout
-
-        prebuilt_static = find_ctest_binary("cpp_solver_compat_test_static")
-        if prebuilt_static is not None:
-            run_static = run_native_binary(prebuilt_static)
-            assert run_static.returncode == 0, (
-                f"Prebuilt static C++ solver compatibility test binary failed ({prebuilt_static}):\n"
-                f"stderr:\n{run_static.stderr}\n"
-                f"stdout:\n{run_static.stdout}"
-            )
-            assert "All C++ solver compatibility tests passed." in run_static.stdout
-        return
-
-    if sys.platform == "win32":
-        exe_path = session_cmake_build.build_ctest_target("cpp_solver_compat_test")
-        run = run_native_binary(exe_path)
-        assert run.returncode == 0, (
-            f"CMake-built C++ solver compatibility test binary failed:\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "All C++ solver compatibility tests passed." in run.stdout
-        return
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        if shutil.which("cmake") is not None:
-            exe_path = session_cmake_build.build_ctest_target("cpp_solver_compat_test")
-            run = run_native_binary(exe_path)
-            assert run.returncode == 0, (
-                f"CMake-built C++ solver test failed:\n{run.stdout}\n{run.stderr}"
-            )
-            assert "All C++ solver compatibility tests passed." in run.stdout
-            return
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
-
-    cpp_src = REPO_ROOT / "tests" / "cpp_solver_compat_test.cpp"
-    exe_path = tmp_path / "cpp_solver_compat_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile downstream C++ solver compatibility test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
+    run_cpp_ctest_target(
+        "cpp_solver_compat_test",
+        REPO_ROOT / "tests" / "cpp_solver_compat_test.cpp",
+        "All C++ solver compatibility tests passed.",
+        tmp_path,
+        session_cmake_build,
+        static_target_name="cpp_solver_compat_test_static",
     )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"Downstream C++ solver compatibility test binary failed:\n"
-        f"stderr:\n{run.stderr}\n"
-        f"stdout:\n{run.stdout}"
-    )
-    assert "All C++ solver compatibility tests passed." in run.stdout
 
 
 def test_zonal_precond_float32_and_zero_alloc(tmp_path: Path) -> None:
@@ -1870,101 +1658,30 @@ int main() {
 
 def test_cpp_slab_basis_oom_metadata_reserve(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify SlabBasis::ensure_col releases failed slab attempts before retrying on metadata reserve OOM."""
-    prebuilt = find_ctest_binary("cpp_slab_basis_test")
-    if prebuilt is not None:
-        run = run_native_binary(prebuilt)
-        assert run.returncode == 0, (
-            f"Prebuilt SlabBasis OOM test binary failed ({prebuilt}):\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "All SlabBasis OOM tests passed." in run.stdout
-        return
-
-    if sys.platform == "win32":
-        exe_path = session_cmake_build.build_ctest_target("cpp_slab_basis_test")
-        run = run_native_binary(exe_path)
-        assert run.returncode == 0, (
-            f"CMake-built SlabBasis OOM test binary failed:\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "All SlabBasis OOM tests passed." in run.stdout
-        return
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        if shutil.which("cmake") is not None:
-            exe_path = session_cmake_build.build_ctest_target("cpp_slab_basis_test")
-            run = run_native_binary(exe_path)
-            assert run.returncode == 0, (
-                f"CMake-built SlabBasis OOM test failed:\n{run.stdout}\n{run.stderr}"
-            )
-            assert "All SlabBasis OOM tests passed." in run.stdout
-            return
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    cpp_src = REPO_ROOT / "tests" / "cpp_slab_basis_test.cpp"
-    exe_path = tmp_path / "cpp_slab_basis_test"
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-pthread",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        f"-I{REPO_ROOT / 'cpp' / 'src'}",
-        str(cpp_src),
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile SlabBasis OOM test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
+    run_cpp_ctest_target(
+        "cpp_slab_basis_test",
+        REPO_ROOT / "tests" / "cpp_slab_basis_test.cpp",
+        "All SlabBasis OOM tests passed.",
+        tmp_path,
+        session_cmake_build,
+        include_dirs=(REPO_ROOT / "cpp" / "include", REPO_ROOT / "cpp" / "src"),
+        extra_compile_flags=("-pthread",),
+        link_openlbm=False,
     )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"SlabBasis OOM test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
-    )
-    assert "All SlabBasis OOM tests passed." in run.stdout
 
 
 def test_cpp_split_complex_dense_kernels(tmp_path: Path, session_cmake_build: Any) -> None:
     """Verify the split-complex GEMV/GEMM/LU kernels of the zonal-mean preconditioner."""
-    exe_path = find_ctest_binary("cpp_split_dense_test")
-    cxx = os.environ.get("CXX", "g++")
-    if exe_path is None and sys.platform != "win32" and shutil.which(cxx) is not None:
-        exe_path = tmp_path / "cpp_split_dense_test"
-        compile_cmd = [
-            cxx,
-            "-std=c++20",
-            "-O2",
-            "-fopenmp",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            f"-I{REPO_ROOT / 'cpp' / 'include'}",
-            f"-I{REPO_ROOT / 'cpp' / 'src'}",
-            str(REPO_ROOT / "tests" / "cpp_split_dense_test.cpp"),
-            "-o",
-            str(exe_path),
-        ]
-        comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-        assert comp.returncode == 0, (
-            f"Failed to compile split-dense test:\n{comp.stderr}\n{comp.stdout}"
-        )
-    elif exe_path is None:
-        if shutil.which("cmake") is None:
-            pytest.skip("Neither a C++ compiler nor CMake is available on PATH")
-        exe_path = session_cmake_build.build_ctest_target("cpp_split_dense_test")
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, f"Split-dense test failed:\n{run.stderr}\n{run.stdout}"
-    assert "All split-complex dense tests passed." in run.stdout
+    run_cpp_ctest_target(
+        "cpp_split_dense_test",
+        REPO_ROOT / "tests" / "cpp_split_dense_test.cpp",
+        "All split-complex dense tests passed.",
+        tmp_path,
+        session_cmake_build,
+        include_dirs=(REPO_ROOT / "cpp" / "include", REPO_ROOT / "cpp" / "src"),
+        extra_compile_flags=("-O2", "-fopenmp"),
+        link_openlbm=False,
+    )
 
 
 def test_cpp_batched_transforms_memory_and_zero_alloc_apply(tmp_path: Path) -> None:
@@ -2327,73 +2044,13 @@ def test_c_api_basic_state_compat_rollback_and_ps0_underflow(
     tmp_path: Path, session_cmake_build: Any
 ) -> None:
     """Verify native C ABI basic-state raw/project, overflow rollback, sub-1 Pa, and ps0 underflow."""
-    target_name = "c_api_basic_state_compat_test"
-    prebuilt = find_ctest_binary(target_name)
-    if prebuilt is not None:
-        run = run_native_binary(prebuilt)
-        assert run.returncode == 0, (
-            f"Prebuilt C API basic-state test binary failed ({prebuilt}):\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "All C API basic-state compatibility tests passed." in run.stdout
-        return
-
-    if sys.platform == "win32":
-        exe_path = session_cmake_build.build_ctest_target(target_name)
-        run = run_native_binary(exe_path)
-        assert run.returncode == 0, (
-            f"CMake-built C API basic-state test binary failed:\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "All C API basic-state compatibility tests passed." in run.stdout
-        return
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        if shutil.which("cmake") is not None:
-            exe_path = session_cmake_build.build_ctest_target(target_name)
-            run = run_native_binary(exe_path)
-            assert run.returncode == 0, f"CMake-built C test failed:\n{run.stdout}\n{run.stderr}"
-            assert "All C API basic-state compatibility tests passed." in run.stdout
-            return
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), (
-        f"Shared library not found at {lib_path}; build or install openlbm first."
+    run_cpp_ctest_target(
+        "c_api_basic_state_compat_test",
+        REPO_ROOT / "tests" / "c_api_basic_state_compat_test.cpp",
+        "All C API basic-state compatibility tests passed.",
+        tmp_path,
+        session_cmake_build,
     )
-
-    cpp_src = REPO_ROOT / "tests" / f"{target_name}.cpp"
-    exe_path = tmp_path / target_name
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile {target_name}:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
-    )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"{target_name} failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
-    )
-    assert "All C API basic-state compatibility tests passed." in run.stdout
 
 
 def test_linux_shared_library_symbol_visibility() -> None:
