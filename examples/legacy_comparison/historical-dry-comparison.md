@@ -222,17 +222,33 @@ whether the limits are scientifically appropriate. Use exactly these keys:
 - `limits`: use `null` for **diagnostics only**. For a gated numerical
   review supply four objects, keyed by `u`, `v`, `T`, `ps_Pa`. Each
   requires `units` (`m s-1`, `m s-1`, `K`, `Pa`, respectively),
-  `weak_reference_rms_at_most`, `rmse_at_most`, `absolute_linf_at_most`,
+  `weak_reference_rms_at_most`, `weak_reference_anomaly_rms_at_most`,
+  `rmse_at_most`, `absolute_linf_at_most`,
   `relative_l2_at_most`, `normalized_linf_at_most`, and
   `correlation_at_least`. There are **no default acceptance numbers**.
 
-For each stratum, apply both absolute limits (in the field's physical units).
-When the reference RMS is above the declared weak floor, also require defined,
-in-limit relative L2 (RMSE/reference RMS), normalized L∞ (absolute L∞/reference
-peak), and centered correlation. An undefined strong-field correlation does
-not pass. For a weak or exactly zero reference, apply absolute limits only;
-never substitute 0 or 1 for an undefined relative metric. Report its physical
-reference RMS/peak and available relative metrics alongside the errors.
+Apply both absolute limits in the field's physical units to **every** stratum.
+The two reference floors serve different purposes:
+
+- Above the **uncentered** reference RMS floor also require in-limit relative
+  L2 (RMSE/reference RMS) and normalized L∞ (absolute L∞/reference peak).
+- Above the independently specified **centered** reference RMS floor also
+  require in-limit centered correlation. The CSV appends
+  `reference_anomaly_rms` and `estimate_anomaly_rms` in physical units from
+  the existing positively weighted centered arrays. They use a first-sample
+  shift before centering, never `RMS² − mean²`. Classification uses the
+  reference variability, **not** the minimum of old and new variability.
+  If the reference varies and the estimate becomes constant, the stratum
+  fails even below the centered floor. If both fields are pointwise identical,
+  they satisfy the numerical comparison even when their correlation is undefined.
+  The raw correlation remains undefined for constant fields.
+- A nonidentical, low-variability reference can be exempt from correlation
+  only under the explicit preregistered centered floor. For older CSVs without
+  these scales (or an unrepresentable scale), such a decision is **unavailable**;
+  the report cannot pass numerical review. A summary CSV cannot establish
+  its own authenticity or recover centered variance reliably from raw moments.
+  Report absolute errors, both physical scales and the original available
+  normalized errors. Do not convert an undefined correlation into a 0 or 1.
 
 With the hashes from the independent design record and verified completed
 comparison (the CSV hash is in its run receipt), write a **new private** file:
@@ -249,11 +265,13 @@ Checks include run case/method, ledger and CSV digest, completed screen status
 and row count. Every expected global and East Asia day/level/weighting
 combination (including all-days, sigma-thickness and equal-layer aggregates)
 must appear exactly once, with matching units. The JSON separates the original
-global screen from `diagnostic_only`, `limits_met` or `limits_not_met`, identifies
+global screen from `diagnostic_only`, `limits_met`, `limits_not_met` or
+`needs_centered_scale_review`; it identifies
 the coordinates of worst errors/lowest correlation per field and region,
 counts undefined metrics, and lists **all** failed strata with their scales.
-A numerical limit failure writes the report and exits 2; successful analysis
-or diagnostics exits 0. On malformed/incomplete input no report is created.
+A numerical limit failure writes the report and exits 2. Unavailable centered
+scales without other failures return 3, never a pass, and are reported even
+when a known failure takes precedence. Successful analysis or diagnostics exits 0. On malformed/incomplete input no report is created.
 Never infer scientific agreement or provenance from this postprocessor: even
 a correctly bound real receipt still requires the original independent checks.
 A `synthetic` design is available for tests only and cannot assert a ledger

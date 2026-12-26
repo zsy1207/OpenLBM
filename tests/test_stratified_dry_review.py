@@ -38,6 +38,7 @@ def design(*, limits=True):
             k: dict(
                 units=v,
                 weak_reference_rms_at_most=0.01,
+                weak_reference_anomaly_rms_at_most=0.01,
                 rmse_at_most=0.001,
                 absolute_linf_at_most=0.02,
                 relative_l2_at_most=0.01,
@@ -111,6 +112,7 @@ def test_sign_reversal_and_full_strata(rows):
     assert REVIEW.audit(data, design(limits=False))["status"] == "diagnostic_only"
     for field in d["limits"].values():
         field["weak_reference_rms_at_most"] = 0.0
+        field["weak_reference_anomaly_rms_at_most"] = 0.0
     fail = REVIEW.audit(data, d)
     assert any(
         "anomaly_correlation" in r["failed"] and not r["weak"] for r in fail["failed_strata"]
@@ -163,25 +165,85 @@ def test_fail_closed(rows, error):
         REVIEW.audit(data, design())
 
 
-def test_zero_weak_and_constant_strong(rows):
+def test_zero_weak_and_identical_nonzero_constant(rows):
     for r in rows:
-        if r["field"] == "ps_Pa":
-            for k in REVIEW.ABS:
-                r[k] = 0.0
-            r.update(
-                relative_l2=None,
-                normalized_linf=None,
-                anomaly_correlation=None,
-                correlation_defined=False,
-            )
-        else:
-            r.update(anomaly_correlation=None, correlation_defined=False)
+        vals = np.zeros(4) if r["field"] == "ps_Pa" else np.ones(4)
+        metric = METRICS.primary_metrics(vals, vals.copy(), np.ones(4))
+        metric.pop("shape")
+        r.update(metric)
     report = REVIEW.audit(table(rows), design())
     ps = next(r for r in report["by_field_and_region"] if r["field"] == "ps_Pa")
     assert not report["global_screen_passed"] and ps["undefined"]["normalized_linf"] == ps["count"]
     assert ps["worst"]["normalized_linf"] is None
-    assert not any(r["field"] == "ps_Pa" for r in report["failed_strata"])
-    assert any("anomaly_correlation" in r["failed"] for r in report["failed_strata"])
+    assert report["status"] == "limits_met" and not report["failed_strata"]
+    assert report["correlation_rule_counts"] == {"exactly_identical": 78}
+
+
+def test_centered_variation_floor_does_not_hide_collapse(rows):
+    ref = 1.0 + np.array([-1, 1, -1, 1]) * 1e-9
+    inverse = 2.0 - ref
+
+    def update(estimate):
+        m = METRICS.primary_metrics(ref, estimate, np.ones(4))
+        m.pop("shape")
+        for r in rows:
+            r.update(m)
+
+    update(inverse)
+    a = REVIEW.audit(table(rows), design())
+    assert a["status"] == "limits_met" and a["correlation_rule_counts"] == {
+        "weak_reference_variation": 78
+    }
+    assert rows[0]["reference_anomaly_rms"] == pytest.approx(1e-9, abs=2e-16)
+    assert rows[0]["anomaly_correlation"] == pytest.approx(-1.0)
+    d = design()
+    for p in d["limits"].values():
+        p["weak_reference_anomaly_rms_at_most"] = 0.0
+    assert all(
+        r["failed"] == ["anomaly_correlation"]
+        for r in REVIEW.audit(table(rows), d)["failed_strata"]
+    )
+    update(np.ones(4))
+    a = REVIEW.audit(table(rows), design())
+    assert len(a["failed_strata"]) == 78 and all(
+        r["failed"] == ["estimate_anomaly_collapsed"] for r in a["failed_strata"]
+    )
+    # Collapse also fails for a clearly strong centered reference.
+    ref = np.array([-2.0, 2.0, -2.0, 2.0])
+    update(np.zeros(4))
+    assert all(
+        "estimate_anomaly_collapsed" in r["failed"]
+        for r in REVIEW.audit(table(rows), design())["failed_strata"]
+    )
+
+
+def test_legacy_csv_never_promoted_from_raw_rms(rows):
+    # Strip optional columns and keep cross-case labels unchanged.
+    fields = tuple(k for k in METRICS.CSV_FIELDS if k not in REVIEW.SPREAD)
+
+    def older():
+        s = io.StringIO()
+        w = csv.DictWriter(s, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+        return s.getvalue().encode()
+
+    d = design()
+    for p in d["limits"].values():
+        p.update(
+            rmse_at_most=1.0,
+            absolute_linf_at_most=1.0,
+            relative_l2_at_most=100.0,
+            normalized_linf_at_most=100.0,
+            correlation_at_least=-1.0,
+        )
+    assert REVIEW.audit(older(), design(limits=False))["status"] == "diagnostic_only"
+    a = REVIEW.audit(older(), d)
+    assert a["status"] == "needs_centered_scale_review" and a["needs_centered_scale_review"]
+    assert all(
+        r["absolute_linf"] > 0 and r["reference_anomaly_rms"] is None
+        for r in a["needs_centered_scale_review"]
+    )
 
 
 def test_private_cli_and_pins(tmp_path, rows):
@@ -362,3 +424,51 @@ def test_metric_bounds_not_merely_finite(rows, issue):
         )
     with pytest.raises(ValueError):
         REVIEW.audit(table([r, *rows[1:]]), design())
+
+
+def test_preexisting_csv_cli_needs_review(tmp_path, rows):
+    # Each old/new field differs very slightly; receipt-free synthetic CLI only.
+    vals = np.array([1.0, 2.0, 3.0, 4.0])
+    replacement = METRICS.primary_metrics(vals, vals + 1e-8, np.ones(4))
+    for row in rows:
+        row.update({k: v for k, v in replacement.items() if k != "shape"})
+    streams = io.StringIO()
+    names = [k for k in METRICS.CSV_FIELDS if k not in REVIEW.SPREAD]
+    w = csv.DictWriter(streams, fieldnames=names, extrasaction="ignore")
+    w.writeheader()
+    w.writerows(rows)
+    data = streams.getvalue().encode()
+    d = json.dumps(design()).encode()
+    p, q, o = (tmp_path / k for k in ("policy.json", "rows.csv", "out.json"))
+    p.write_bytes(d)
+    q.write_bytes(data)
+    rc = REVIEW.main(
+        [
+            "--design",
+            str(p),
+            "--design-sha256",
+            hashlib.sha256(d).hexdigest(),
+            "--metrics",
+            str(q),
+            "--metrics-sha256",
+            hashlib.sha256(data).hexdigest(),
+            "--output",
+            str(o),
+        ]
+    )
+    assert rc == 3 and len(json.loads(o.read_text())["needs_centered_scale_review"]) == 78
+
+
+def test_exact_error_cannot_have_legacy_negative_correlation(rows):
+    vals = np.ones(4)
+    m = METRICS.primary_metrics(vals, vals, np.ones(4))
+    m.pop("shape")
+    rows[0].update(m)
+    rows[0].update(
+        anomaly_correlation=-1.0,
+        correlation_defined=True,
+        reference_anomaly_rms=None,
+        estimate_anomaly_rms=None,
+    )
+    with pytest.raises(ValueError, match="identical fields"):
+        REVIEW.audit(table(rows), design())

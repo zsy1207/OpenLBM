@@ -17,10 +17,12 @@ REGIONS = ("global", "east_asia_20_45N_105_145E")
 AXES = ("field", "region", "time", "level", "vertical_weighting")
 ABS = ("reference_rms", "reference_linf", "estimate_rms", "rmse", "absolute_linf")
 REL = ("relative_l2", "normalized_linf", "anomaly_correlation")
+SPREAD = ("reference_anomaly_rms", "estimate_anomaly_rms")
 REQUIRED = {*AXES, *ABS, *REL, "units", "correlation_defined"}
 LIMITS = {
     "units",
     "weak_reference_rms_at_most",
+    "weak_reference_anomaly_rms_at_most",
     "rmse_at_most",
     "absolute_linf_at_most",
     "relative_l2_at_most",
@@ -177,6 +179,38 @@ def parse_row(raw):
     )
     if not m["reference_rms"] or not m["estimate_rms"]:
         need(m["anomaly_correlation"] is None, "zero field cannot have a defined correlation")
+    sr, se = (None if raw.get(k) in ("", None) else float(raw[k]) for k in SPREAD)
+    for name, spread, rms in zip(
+        SPREAD, (sr, se), (m["reference_rms"], m["estimate_rms"]), strict=True
+    ):
+        need(
+            spread is None
+            or (
+                math.isfinite(spread)
+                and spread >= 0
+                and (spread <= rms or math.isclose(spread, rms, rel_tol=roundoff))
+            ),
+            f"invalid {name}",
+        )
+        m[name] = spread
+    corr = m["anomaly_correlation"]
+    if m["absolute_linf"] == 0:
+        need(
+            m["reference_rms"] == m["estimate_rms"]
+            and (corr is None or math.isclose(corr, 1, rel_tol=1e-12)),
+            "identical fields have inconsistent scales or correlation",
+        )
+    if sr == 0 or se == 0:
+        need(corr is None, "constant field cannot have a defined correlation")
+    if sr is not None and se is not None:
+        need((corr is not None) == (sr > 0 and se > 0), "correlation and centered scales disagree")
+        if m["absolute_linf"] == 0:
+            need(
+                sr == se,
+                "identical fields have inconsistent centered metrics",
+            )
+    elif any(k in raw for k in SPREAD):
+        need(corr is None, "unavailable centered scale with a defined correlation")
     return (field, region, time, level, weight), m
 
 
@@ -190,9 +224,21 @@ def verdict(m, p):
         for k in ("relative_l2", "normalized_linf"):
             if m[k] is None or m[k] > p[k + "_at_most"]:
                 failed.append(k)
+    sr, se = (m[k] for k in SPREAD)
+    if m["absolute_linf"] == 0:
+        classification = "exactly_identical"
+    elif sr is not None and sr > 0 and se == 0:
+        classification = "estimate_collapsed"
+        failed.append("estimate_anomaly_collapsed")
+    elif sr is None or se is None:
+        classification = "scale_unavailable"
+    elif sr <= p["weak_reference_anomaly_rms_at_most"]:
+        classification = "weak_reference_variation"
+    else:
+        classification = "correlation_required"
         if m["anomaly_correlation"] is None or m["anomaly_correlation"] < p["correlation_at_least"]:
             failed.append("anomaly_correlation")
-    return weak, failed
+    return weak, classification, failed
 
 
 def audit(csv_bytes, d):
@@ -203,10 +249,16 @@ def audit(csv_bytes, d):
         len(names) == len(set(names)) and REQUIRED.issubset(names),
         "missing or duplicate CSV columns",
     )
+    need(
+        all(k in names for k in SPREAD) or not any(k in names for k in SPREAD),
+        "partial centered-scale columns",
+    )
     pending = set(expected(d))
     size = len(pending)
     by = {}
     failures = []
+    unavailable = []
+    reasons = {}
     counts = dict(weak=0, strong=0)
     screened = {}
     for raw in reader:
@@ -237,8 +289,13 @@ def audit(csv_bytes, d):
             if old is None or rank < old[0]:
                 g["worst"][name] = (rank, dict(**coord, **m))
         if d["limits"] is not None:
-            weak, why = verdict(m, d["limits"][field])
+            weak, reason, why = verdict(m, d["limits"][field])
             counts["weak" if weak else "strong"] += 1
+            reasons[reason] = reasons.get(reason, 0) + 1
+            if reason == "scale_unavailable":
+                unavailable.append(
+                    dict(field=field, region=region, **coord, units=FIELDS[field], **m)
+                )
             if why:
                 failures.append(
                     dict(
@@ -247,6 +304,7 @@ def audit(csv_bytes, d):
                         **coord,
                         units=FIELDS[field],
                         weak=weak,
+                        correlation_rule=reason,
                         failed=why,
                         **m,
                     )
@@ -267,10 +325,15 @@ def audit(csv_bytes, d):
         for (f, r), g in sorted(by.items())
     ]
     failures.sort(key=lambda row: tuple(str(row[k]) for k in AXES))
+    unavailable.sort(key=lambda row: tuple(str(row[k]) for k in AXES))
     status = (
         "diagnostic_only"
         if d["limits"] is None
-        else ("limits_not_met" if failures else "limits_met")
+        else (
+            "limits_not_met"
+            if failures
+            else ("needs_centered_scale_review" if unavailable else "limits_met")
+        )
     )
     return dict(
         schema="dry-strata-report-1",
@@ -290,6 +353,8 @@ def audit(csv_bytes, d):
         by_field_and_region=groups,
         classified_counts=counts if d["limits"] is not None else None,
         failed_strata=failures,
+        correlation_rule_counts=reasons if d["limits"] is not None else None,
+        needs_centered_scale_review=unavailable,
     )
 
 
@@ -354,7 +419,7 @@ def main(argv=None):
         a.output, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)
     ) as out:
         out.write(body)
-    return 2 if result["status"] == "limits_not_met" else 0
+    return {"limits_not_met": 2, "needs_centered_scale_review": 3}.get(result["status"], 0)
 
 
 if __name__ == "__main__":
