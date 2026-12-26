@@ -60,8 +60,8 @@ with DryLBM(truncation=21, nlev=20) as model:
     )
 
     # Save outputs to NetCDF4 and GRIB2
-    model.to_netcdf("/tmp/openlbm_response.nc", result)
-    model.to_grib("/tmp/openlbm_response.grib2", result)
+    model.to_netcdf("openlbm_response.nc", result)
+    model.to_grib("openlbm_response.grib2", result)
 ```
 
 For a model that will only evaluate the dry operator or integrate in time, pass
@@ -120,19 +120,19 @@ from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme, read_grib, read_n
 
 with DryLBM(truncation=21, nlev=20) as model:
     bs = model.get_basic_state()
-    model.to_netcdf("/tmp/basic_state.nc")
-    write_grib("/tmp/basic_state.grib2", bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+    model.to_netcdf("basic_state.nc")
+    write_grib("basic_state.grib2", bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
 
     # Load back as dict or construct DryLBM directly from NetCDF4 / GRIB2 / xarray
-    data_nc = read_netcdf("/tmp/basic_state.nc")
-    data_grib = read_grib("/tmp/basic_state.grib2")
+    data_nc = read_netcdf("basic_state.nc")
+    data_grib = read_grib("basic_state.grib2")
 
-with DryLBM.from_netcdf("/tmp/basic_state.nc") as m_nc:
+with DryLBM.from_netcdf("basic_state.nc") as m_nc:
     assert m_nc.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
     assert m_nc.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
     ds = m_nc.to_xarray(m_nc.get_basic_state())
 
-with DryLBM.from_grib("/tmp/basic_state.grib2", vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE, hdiff_momentum_mode=HdiffMomentumMode.SHIFTED) as m_grib:
+with DryLBM.from_grib("basic_state.grib2", vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE, hdiff_momentum_mode=HdiffMomentumMode.SHIFTED) as m_grib:
     assert m_grib.truncation == 21
     assert m_grib.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
     assert m_grib.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
@@ -192,7 +192,7 @@ with DryLBM.from_grib("/tmp/basic_state.grib2", vertical_scheme=VerticalScheme.S
 python -m pytest tests/
 
 # Run the full benchmark suite and keep the historical measurements intact
-python3 benchmarks/benchmark_openlbm.py --json-out build/benchmark.json
+python benchmarks/benchmark_openlbm.py --json-out build/benchmark.json
 ```
 
 The full benchmark requires physical steady convergence and finite transient integration results for every production and OpenMP scaling case before reporting speed comparisons. A failed integration is not a valid throughput measurement; a run that fails these validation checks does not replace an existing benchmark JSON report.
@@ -202,7 +202,7 @@ The benchmark explicitly selects `residual_norm="unscaled"` for comparability wi
 The synthetic 3D flow can leave a nonzero global-mean pressure tendency even after the constrained solve converges. The full driver now uses explicit `pi_damping=1e-6` s⁻¹ for **all pressure modes in the 3D cases only**, including time integration. This changes those benchmark equations. The model default remains zero. Each run records the damping and both steady residuals. To inspect the undamped case separately, run
 
 ```bash
-python3 benchmarks/benchmark_openlbm.py --worker --case-name T21L20_3d_undamped \
+python benchmarks/benchmark_openlbm.py --worker --case-name T21L20_3d_undamped \
   --basic-state 3d --truncation 21 --nlev 20 --pi-damping 0 --integrate-steps 0
 ```
 
