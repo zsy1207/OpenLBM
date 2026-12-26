@@ -198,3 +198,63 @@ local or per-day discrepancies are negligible, or a release approval. Review
 all diagnostic rows, independent operator checks and the genuine old runs for
 **both cases** before changing that status. No old data, source, executable,
 private review, or fabricated old-run results belong in this repository.
+
+## Optional stratified numerical review
+
+The four global screen values are not a check of every regional, daily or layer
+response. After **each** genuine completed T21/T42 comparison, you can inspect
+the full existing CSV without re-running the model. The separate standard
+library tool below accepts either a screen pass or a screen failure. It does
+not change the driver, make an old reference or approve a release.
+
+Prepare a private **design JSON before inspecting the results**. Record its
+SHA-256 independently (e.g. in a dated reviewed experiment plan). The tool
+checks that exact pin; it cannot authenticate when a design was approved or
+whether the limits are scientifically appropriate. Use exactly these keys:
+
+- `schema`: `dry-strata-design-1`; `case`: `T21` or `T42`; `days`: 30 or
+  12 respectively; `sigma`: the exact 20 distinct surface-to-top full sigma
+  levels from the **approved input**, not levels inferred from the CSV.
+- `reference_ledger_sha256`: the approved exact-reference ledger hash;
+  `rationale`: how observed reference precision, repeatability and the
+  scientific question justify the chosen thresholds. Do not use the
+  model discrepancy itself to set a tolerance.
+- `limits`: use `null` for **diagnostics only**. For a gated numerical
+  review supply four objects, keyed by `u`, `v`, `T`, `ps_Pa`. Each
+  requires `units` (`m s-1`, `m s-1`, `K`, `Pa`, respectively),
+  `weak_reference_rms_at_most`, `rmse_at_most`, `absolute_linf_at_most`,
+  `relative_l2_at_most`, `normalized_linf_at_most`, and
+  `correlation_at_least`. There are **no default acceptance numbers**.
+
+For each stratum, apply both absolute limits (in the field's physical units).
+When the reference RMS is above the declared weak floor, also require defined,
+in-limit relative L2 (RMSE/reference RMS), normalized L∞ (absolute L∞/reference
+peak), and centered correlation. An undefined strong-field correlation does
+not pass. For a weak or exactly zero reference, apply absolute limits only;
+never substitute 0 or 1 for an undefined relative metric. Report its physical
+reference RMS/peak and available relative metrics alongside the errors.
+
+With the hashes from the independent design record and verified completed
+comparison (the CSV hash is in its run receipt), write a **new private** file:
+
+```sh
+python examples/legacy_comparison/stratified_dry_review.py \
+    --design "$DESIGN" --design-sha256 "$APPROVED_DESIGN_SHA" \
+    --run "$RUN/run.json" --run-sha256 "$VERIFIED_RUN_SHA" \
+    --metrics "$RUN/primary_metrics.csv" --metrics-sha256 "$VERIFIED_CSV_SHA" \
+    --output "$PRIVATE_OUTPUT/strata-review.json"
+```
+
+Checks include run case/method, ledger and CSV digest, completed screen status
+and row count. Every expected global and East Asia day/level/weighting
+combination (including all-days, sigma-thickness and equal-layer aggregates)
+must appear exactly once, with matching units. The JSON separates the original
+global screen from `diagnostic_only`, `limits_met` or `limits_not_met`, identifies
+the coordinates of worst errors/lowest correlation per field and region,
+counts undefined metrics, and lists **all** failed strata with their scales.
+A numerical limit failure writes the report and exits 2; successful analysis
+or diagnostics exits 0. On malformed/incomplete input no report is created.
+Never infer scientific agreement or provenance from this postprocessor: even
+a correctly bound real receipt still requires the original independent checks.
+A `synthetic` design is available for tests only and cannot assert a ledger
+or official run. No historical reference data is shipped.
