@@ -451,3 +451,97 @@ def test_explicit_fast_reference_does_not_bypass_positive_actual_temperature():
         for profile in (None, np.full(model.nlev, 250.0)):
             with pytest.raises(ValueError, match="positive basic temperature"):
                 _aim(model, fast_reference_temperature=profile)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("variable_ps", [False, True])
+@pytest.mark.parametrize("classic", [False, True])
+def test_complete_zonal_matrix_action_against_independently_streamed_orders(
+    reverse, variable_ps, classic
+):
+    with _model(zonal=True, zonal_ps=variable_ps, reverse=reverse) as model:
+        aim = LegacyAIMDry(
+            model,
+            delta=2400.0,
+            classic_omit_cross_ke=classic,
+            subtract_arithmetic_temperature_mean=classic,
+            vor_tau_days=1000.0,
+            div_tau_days=1000.0,
+            temperature_tau_days=1000.0,
+        )
+        order = _orders(model)
+        sample, scale = _state(model, np.random.default_rng(429))
+        shape = (3 * model.nlev + 1, model.nmodes)
+        old_default = model.apply_operator(sample)
+        raw_before = aim.apply_operator(sample)
+        raw_two = aim.sample_zonal_full_tendency(sample, nstp=2)
+        for pattern in ("mixed", "m0", "high-thermal", "tiny"):
+            x = sample.reshape(shape).copy()
+            magnitude = 1.0
+            if pattern == "m0":
+                x[:, order != 0] = 0.0
+            elif pattern == "high-thermal":
+                x[:, order == 0] = 0.0
+                x[: 2 * model.nlev] = 0.0
+                x[-1] = 0.0
+            elif pattern == "tiny":
+                magnitude = 1e-200
+                x *= magnitude
+            expected = np.zeros(shape)
+            for m in range(model.truncation + 1):
+                part = np.zeros(shape)
+                part[:, order == m] = x[:, order == m]
+                expected += aim.sample_zonal_matrix_tendency(part.ravel(), zonal_order=m).reshape(
+                    shape
+                )
+            before = x.copy()
+            actual = aim.apply_zonal_matrix_tendency(x.ravel())
+            np.testing.assert_array_equal(x, before)
+            assert not np.any(actual[:: model.nmodes])
+            # Normalize before a norm, including tiny nonzero test vectors.
+            ref = expected.ravel() / magnitude / scale
+            got = actual / magnitude / scale
+            for k in (slice(0, 3), slice(3, 6), slice(6, 9), slice(9, 10)):
+                a = got.reshape(shape)[k]
+                b = ref.reshape(shape)[k]
+                assert np.linalg.norm(a - b) <= 1e-12 * max(
+                    np.linalg.norm(b), np.linalg.norm(ref) * 1e-10
+                )
+            assert np.any(actual)
+            if pattern == "high-thermal" and variable_ps and classic:
+                raw = aim.sample_zonal_full_tendency(x.ravel()).reshape(shape)
+                assert np.linalg.norm(raw[:, order == 0]) > 1e-12
+                assert np.linalg.norm(actual.reshape(shape)[:, order == 0]) < (
+                    np.linalg.norm(raw[:, order == 0]) * 1e-10
+                )
+        np.testing.assert_array_equal(model.apply_operator(sample), old_default)
+        np.testing.assert_array_equal(aim.apply_operator(sample), raw_before)
+        np.testing.assert_array_equal(aim.sample_zonal_full_tendency(sample, nstp=2), raw_two)
+        np.testing.assert_array_equal(
+            aim.apply_zonal_matrix_tendency(np.zeros_like(sample)), np.zeros_like(sample)
+        )
+
+
+def test_complete_zonal_matrix_action_rejects_invalid_stage_inputs_and_stale_models():
+    with _model(zonal=True) as model, _model(zonal=False) as full:
+        aim = _aim(model)
+        sample, _ = _state(model, np.random.default_rng(3821))
+        for stage in (False, True, 0, 2, 3, 1.0, "1"):
+            with pytest.raises(ValueError, match="only nstp=1"):
+                aim.apply_zonal_matrix_tendency(sample, nstp=stage)
+        with pytest.raises(ValueError, match="strictly zonal"):
+            _aim(full).apply_zonal_matrix_tendency(sample)
+        bad = sample.copy()
+        bad[0] = 1.0
+        with pytest.raises(ValueError, match="degree-zero"):
+            aim.apply_zonal_matrix_tendency(bad)
+        bad = sample.copy()
+        bad[1] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            aim.apply_zonal_matrix_tendency(bad)
+        with pytest.raises(ValueError, match="shape"):
+            aim.apply_zonal_matrix_tendency(sample[:-1])
+        basic = model.get_basic_state()
+        model.set_basic_state(**basic, warn_subtruncation=False)
+        with pytest.raises(ValueError, match="changed"):
+            aim.apply_zonal_matrix_tendency(sample)
