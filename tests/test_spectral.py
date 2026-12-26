@@ -994,6 +994,7 @@ def _assert_batched_3d_matches_2d(
     nlat: int = 0,
     nlon: int = 0,
     seed: int = 4200,
+    num_threads: int = 0,
 ) -> None:
     import ctypes
 
@@ -1001,8 +1002,12 @@ def _assert_batched_3d_matches_2d(
     rng = np.random.default_rng(seed + truncation * 31 + nlev * 7 + nlon)
 
     with (
-        DryLBM(truncation=truncation, nlev=nlev, nlat=nlat, nlon=nlon) as model,
-        DryLBM(truncation=truncation, nlev=1, nlat=nlat, nlon=nlon) as model_1l,
+        DryLBM(
+            truncation=truncation, nlev=nlev, nlat=nlat, nlon=nlon, num_threads=num_threads
+        ) as model,
+        DryLBM(
+            truncation=truncation, nlev=1, nlat=nlat, nlon=nlon, num_threads=num_threads
+        ) as model_1l,
     ):
         # Scalar s2g_3d vs s2g_2d
         spec_in = rng.standard_normal((nlev, model.nmodes))
@@ -1045,6 +1050,10 @@ def _assert_batched_3d_matches_2d(
 
         # Vector uv_to_vordiv_3d vs single-level (nlev=1) reference
         vor_3d, div_3d = model.uv_to_vordiv(u_ref, v_ref)
+        # Same-backend repeated output is deterministic, including signed zeros.
+        vor_repeat, div_repeat = model.uv_to_vordiv(u_ref, v_ref)
+        np.testing.assert_array_equal(vor_3d.view(np.uint64), vor_repeat.view(np.uint64))
+        np.testing.assert_array_equal(div_3d.view(np.uint64), div_repeat.view(np.uint64))
         vor_ref = np.empty_like(vor_3d)
         div_ref = np.empty_like(div_3d)
         for k in range(nlev):
@@ -1119,6 +1128,23 @@ def test_batched_3d_odd_even_truncation_and_fft_radices(
 ) -> None:
     """Verify batched 3D transforms across odd/even T and both Stockham FFT radix paths."""
     _assert_batched_3d_matches_2d(truncation=truncation, nlev=9, nlat=nlat, nlon=nlon)
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlev", "nlat", "nlon"),
+    [
+        (10, 4, 14, 32),  # complete four-level panel, odd nh, 3-latitude tail
+        (15, 8, 18, 64),  # two full panels, 1-latitude tail, odd mode-row counts
+        (42, 9, 64, 128),  # full panel then 3 + 2 remainder
+        (10, 4, 66, 32),  # nh > nlon: FFT workspace cannot hold packed panel
+    ],
+)
+def test_batched_dual_vector_panel_and_capacity_fallback(
+    truncation: int, nlev: int, nlat: int, nlon: int
+) -> None:
+    """Compare dual-output batches, single-level/optional outputs and repeated transforms."""
+    # A four-level panel must not be split into four single-level worker chunks.
+    _assert_batched_3d_matches_2d(truncation, nlev, nlat=nlat, nlon=nlon, num_threads=1)
 
 
 def test_batched_3d_one_and_four_threads(tmp_path: Path) -> None:
