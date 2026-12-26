@@ -19,4 +19,26 @@
 #endif
 #endif
 
+/*
+ * Portable loop-independence hint macro for innermost SIMD loops whose
+ * pointer disjointness is proven by caller invariants but not statically
+ * deducible through context structs.
+ *
+ * Expands to Clang's assume_safety pragma on Clang (checked first since Clang
+ * also defines __GNUC__ or _MSC_VER), GCC's ivdep pragma on GCC, MSVC's
+ * loop(ivdep) pragma on MSVC, and empty on other compilers. Works regardless
+ * of whether OpenMP is enabled.
+ */
+#ifndef OPENLBM_SIMD_IVDEP
+#if defined(__clang__)
+#define OPENLBM_SIMD_IVDEP _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(__GNUC__)
+#define OPENLBM_SIMD_IVDEP _Pragma("GCC ivdep")
+#elif defined(_MSC_VER)
+#define OPENLBM_SIMD_IVDEP __pragma(loop(ivdep))
+#else
+#define OPENLBM_SIMD_IVDEP
+#endif
+#endif
+
 #endif // OPENLBM_PORTABILITY_HPP
