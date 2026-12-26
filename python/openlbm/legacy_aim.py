@@ -41,6 +41,7 @@ class LegacyAIMDry:
         delta: float,
         classic_omit_cross_ke: bool,
         subtract_arithmetic_temperature_mean: bool,
+        fast_reference_temperature=None,
         vor_tau_days=None,
         div_tau_days=None,
         temperature_tau_days=None,
@@ -101,9 +102,21 @@ class LegacyAIMDry:
         self._allow_pressure_forcing = experimental_pressure_forcing
         self._degree = _readonly(_degrees(model.truncation))
         self._groups = tuple(np.flatnonzero(self._degree == n) for n in range(model.truncation + 1))
+        self._order = _readonly(
+            np.concatenate(
+                [np.full(model.truncation + 1, 0, dtype=np.int64)]
+                + [
+                    np.full(2 * (model.truncation - m + 1), m, dtype=np.int64)
+                    for m in range(1, model.truncation + 1)
+                ]
+            )
+        )
         if self._degree.size != self._nm or self._degree[0] != 0:
             raise ValueError("unknown dry spectral mode packing")
         basic = model.get_basic_state()
+        temperature = _copy_f64(basic["T"], "basic temperature", (self._K, model.nlat, model.nlon))
+        if np.any(temperature <= 0.0):
+            raise ValueError("historical AIM requires positive basic temperature [K]")
         self._ps = _readonly(_copy_f64(basic["ps"], "basic pressure"))
         if np.any(self._ps < 1.0):
             raise ValueError("historical AIM requires basic pressure >= 1 Pa")
@@ -112,15 +125,29 @@ class LegacyAIMDry:
         self._zonal = all(
             np.array_equal(v, np.broadcast_to(v[..., :1], v.shape)) for v in basic.values()
         )
-        # Stable independent dry gravity split shared with TINTGR; only its
-        # numerical stage and pressure history differ here.
+        # A historical full/zonal pair may share an original full-grid
+        # seam-mean reference, rather than each model recomputing its own.
+        # This changes only the explicit/implicit decomposition, not the
+        # model's physical basic state.
+        reference_field = temperature
+        supplied_profile = None
+        if fast_reference_temperature is not None:
+            supplied_profile = _copy_f64(
+                fast_reference_temperature, "fast_reference_temperature", (self._K,)
+            )
+            if np.any(supplied_profile <= 0.0):
+                raise ValueError("fast_reference_temperature must be positive kelvin")
+            reference_field = supplied_profile[:, None, None]
         H, M, g, ds, tb = historical_dry_gravity_split(
             model.sigma,
             model.sigma_half,
-            basic["T"],
+            reference_field,
             r_gas=self._cfg["r_gas"],
             cp=self._cfg["cp"],
         )
+        if supplied_profile is not None and not np.array_equal(tb, supplied_profile):
+            raise ValueError("explicit fast reference temperature did not round-trip exactly")
+        self._reference_temperature = _readonly(tb.copy())
         if not np.allclose(H, self._geometry["hydro_G"], rtol=3e-13, atol=1e-13):
             raise ValueError("historical hydrostatic and actual native matrices disagree")
         if not np.allclose(ds, self._geometry["dsigma"], rtol=2e-14, atol=0.0):
@@ -132,7 +159,7 @@ class LegacyAIMDry:
         surface = int(np.argmax(model.sigma))
         with np.errstate(over="raise", divide="raise", invalid="raise"):
             self._pressure_r = _readonly(g / tb)
-            self._alpha_surface = _readonly(self._cfg["r_gas"] * basic["T"][surface] / self._ps)
+            self._alpha_surface = _readonly(self._cfg["r_gas"] * temperature[surface] / self._ps)
         if (
             not np.isfinite(self._pressure_r).all()
             or not np.isfinite(self._alpha_surface).all()
@@ -190,6 +217,44 @@ class LegacyAIMDry:
     @property
     def delta(self):
         return self._delta
+
+    @property
+    def reference_temperature(self):
+        """Detached actual temperature profile used for the fast split."""
+        self._require_fixed()
+        return self._reference_temperature.copy()
+
+    def shares_fast_split(self, other):
+        """Check exact degree/stage coefficients and geometry for an AIM pair.
+
+        This does not certify old zonal basic-state mapping, matching
+        rotation, or matching optional vertical diffusion.
+        """
+        if not isinstance(other, LegacyAIMDry):
+            raise TypeError("require a LegacyAIMDry diagnostic")
+        self._require_fixed()
+        other._require_fixed()
+        return (
+            self.delta == other.delta
+            and self._dims == other._dims
+            and all(
+                np.array_equal(self._geometry[key], other._geometry[key]) for key in self._geometry
+            )
+            and all(
+                np.array_equal(getattr(self, key), getattr(other, key))
+                for key in (
+                    "_reference_temperature",
+                    "_H",
+                    "_M",
+                    "_g",
+                    "_s",
+                    "_rv",
+                    "_rd",
+                    "_rt",
+                    "_lap",
+                )
+            )
+        )
 
     def _require_fixed(self):
         model = self._model
@@ -295,11 +360,12 @@ class LegacyAIMDry:
         tendency[:, 0] = 0.0
         return tendency.ravel()
 
-    def sample_zonal_matrix_tendency(self, state_spec, *, nstp: int = 1):
-        """Diagnostic raw zonal column, before sign/unit scaling and added R.
+    def sample_zonal_full_tendency(self, state_spec, *, nstp: int = 1):
+        """Raw projected tendency on a zonal reference, including cross-order effects.
 
-        NSTP=1 is the selected classic AIM iteration contract. NSTP=2 is
-        a separate matrix-generator sensitivity, not the same equation.
+        NSTP=1 is the one-stage zonal action used in the iteration
+        difference. NSTP=2 is a separate matrix-generator sensitivity.
+        This method does not isolate the recorded order block.
         """
         self._require_fixed()
         if not self._zonal:
@@ -319,6 +385,30 @@ class LegacyAIMDry:
         self._require_fixed()
         tendency[:, 0] = 0.0
         return tendency.ravel()
+
+    def sample_zonal_matrix_tendency(self, state_spec, *, zonal_order: int, nstp: int = 1):
+        """Action of a single recorded zonal-order block, in full dry packing.
+
+        Require input in exactly one specified order. The returned tendency
+        is zero outside that order, before old sign/unit scaling or added R.
+        The full zonal tendency can couple orders when the seam-inclusive
+        thermal reference correction acts on a varying basic pressure.
+        Never erase these effects from the full action or intermediate stage.
+        """
+        self._require_fixed()
+        if (
+            isinstance(zonal_order, (bool, np.bool_))
+            or not isinstance(zonal_order, Integral)
+            or not 0 <= zonal_order <= self._dims[0]
+        ):
+            raise ValueError("zonal_order must be an integer from zero through truncation")
+        x = self._vector(state_spec, "state_spec")
+        outside = self._order != int(zonal_order)
+        if np.any(x[:, outside] != 0.0):
+            raise ValueError("matrix sample input must be within the selected zonal order")
+        result = self.sample_zonal_full_tendency(x.ravel(), nstp=nstp).reshape(self._shape)
+        result[:, outside] = 0.0
+        return result.ravel()
 
     def modify_forcing(self, forcing_spec):
         """Historical MODFRC separate map. It is not a transient advance."""

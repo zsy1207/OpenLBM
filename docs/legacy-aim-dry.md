@@ -8,19 +8,46 @@ no old-model runtime parity is claimed.
 
 Construct a dry AS, historical_shifted model with zero pi damping and
 known quadratic grid. Use the model's actual physical configuration and
-basic-state revision. Basic-state pressure must be at least 1 Pa. Mutating the
+basic-state revision. Basic-state pressure must be at least 1 Pa and the actual
+basic-state temperature must be finite and positive. Mutating the
 basic state invalidates the diagnostic; concurrent mutation is unsupported.
 Explicitly choose classic_omit_cross_ke and subtract_arithmetic_temperature_mean
 when constructing the diagnostic. These are distinct historical compatibility
 hypotheses. Preserve strict modern physics in the ordinary model.
 
+A historical full/zonal pair uses a common fast gravity split derived
+from the original full basic-state thermal reference, including the old
+duplicated longitude in that arithmetic average. If two separately created
+models compute their own means, the resulting split need not be identical.
+For a controlled pair, pass the detached full diagnostic's
+reference_temperature to the zonal diagnostic as the explicit
+fast_reference_temperature argument, and check shares_fast_split(other).
+The latter checks the exact geometry, stage and gravity/damping
+coefficients; it does not verify matching rotation or optional vertical
+mixing. Keep those matched for the full-minus-zonal difference. When the
+fast coefficients are common, the common rotation contribution cancels
+from the difference, but not from the matrix's sampled zonal action.
+
+A supplied zonal base must also be independently validated. The old
+zonal mapping analyzed each basic field as a scalar, retained m=0 and
+synthesized it (including *absolute* surface pressure before its logarithm).
+Simply taking a longitude mean or projecting winds as a vector is not a
+verified substitute for that operation. This diagnostic neither generates
+nor certifies the exact old zonal basic state.
+
 - project(x) explicitly removes n=0 from every spectral row.
 - apply_operator(x) samples the one-stage tendency at equal current/prior,
   projects output, and never returns the continuous physical operator.
-- sample_zonal_matrix_tendency(x, nstp=1) is the raw signed tendency before
-  old matrix normalization, sign changes or artificial convergence damping;
-  nstp=2 is a distinct matrix-generating experiment, not the same fixed point.
-  A strictly zonal basic state is required.
+- sample_zonal_full_tendency(x, nstp=1) retains the full projected zonal
+  action, including any cross-order coupling.
+- sample_zonal_matrix_tendency(x, zonal_order=m, nstp=1) samples only the
+  recorded order block. It requires single-order input and returns zeros
+  in all other order coefficients, before normalization, sign changes or
+  artificial convergence damping. A strictly zonal basic state is required.
+  nstp=2 is a distinct matrix-generating experiment, with no intermediate
+  projection. A seam-inclusive arithmetic temperature mean can create
+  cross-order effects over a zonal base with varying surface pressure,
+  so a recorded order block must not be mistaken for the full zonal action.
 - modify_forcing(f) implements the separate finite-step forcing modification,
   not an ordinary tendency or embedded transient stage. Real old pressure
   forcing is currently unverified; the default rejects it.
@@ -48,14 +75,21 @@ aim = LegacyAIMDry(
 )
 x = aim.project(x_spec)
 f = aim.project(f_spec)
-projected_discrete_residual_spec = aim.apply_operator(x) + aim.modify_forcing(f)
+projected_full_stage_residual_spec = aim.apply_operator(x) + aim.modify_forcing(f)
 physical_residual_spec = model.apply_operator(x) + f
 ```
 
-The retained historical target for matched one-stage zonal reference and
-iteration is P D_delta P x + P MODFRC(f) = 0. An old matrix generator's two
-stages must not be substituted for the one-stage zonal reference when deriving
-that equation. The classical update diagnostic is not proof of either the
+For the old fixed-point iteration, let D_f and D_z be full projected
+one-stage tendencies evaluated with full and zonal basic fields respectively.
+Let Z_blk be the direct sum of the recorded same-order blocks of D_z.
+The finite-step correction matrix is -Z_blk+R, with R an artificial
+convergence term. At a fixed point its R contribution cancels, giving
+(D_f-D_z+Z_blk)x + P MODFRC(f) = 0. Only when D_z equals its block
+restriction does this reduce to D_f x + P MODFRC(f) = 0. The code example
+above is a full-stage residual, not a general old fixed-point residual.
+A two-stage matrix generator replaces Z_blk with the blocks of the
+two-stage sampled action while the iteration difference is still one-stage;
+this is not an interchangeable equation. The classical update diagnostic is not proof of either the
 projected finite-step or modern continuous physical residual. For comparison,
 report both equation residuals separately. This interface does not build a
 dense full-state operator or implement inversion; small synthetic test

@@ -7,7 +7,9 @@ from openlbm.legacy_aim import LegacyAIMDry
 from openlbm.legacy_tintgr import historical_dry_gravity_split
 
 
-def _model(*, zonal=False, reverse=False):
+def _model(
+    *, zonal=False, reverse=False, zonal_ps=False, nonzonal_T=False, physical_constants=None
+):
     sigma = np.array([0.86, 0.51, 0.14])
     half = np.array([1.0, 0.70, 0.30, 0.0])
     if reverse:
@@ -27,6 +29,7 @@ def _model(*, zonal=False, reverse=False):
         newtonian_T=np.array([4e-6, 5e-6, 6e-6])[::-1] if reverse else np.array([4e-6, 5e-6, 6e-6]),
         pi_damping=0.0,
         transient_only=True,
+        physical_constants=physical_constants,
     )
     lat, lon = np.meshgrid(np.deg2rad(model.lat), np.deg2rad(model.lon), indexing="ij")
     temp = (
@@ -37,7 +40,11 @@ def _model(*, zonal=False, reverse=False):
     u = np.broadcast_to((4 + model.sigma[:, None, None]) * np.cos(lat), temp.shape).copy()
     v = np.zeros_like(u)
     ps = np.full(lat.shape, 100000.0)
+    if zonal_ps:
+        ps += 500 * (3 * np.sin(lat) ** 2 - 1) / 2
     if not zonal:
+        if nonzonal_T:
+            temp += 8.0 * np.cos(lat) * np.cos(lon)
         u += 0.4 * np.cos(lat) * np.cos(lon)
         v += 0.3 * np.cos(lat) * np.sin(lon)
         ps += 500 * np.cos(lat) * np.cos(lon)
@@ -88,19 +95,19 @@ def test_projected_discrete_linearity_and_no_default_change(reverse):
             a.apply_operator(x2)
         np.testing.assert_array_equal(a.project(x2), x)
         with pytest.raises(ValueError, match="zonal"):
-            a.sample_zonal_matrix_tendency(x, nstp=2)
+            a.sample_zonal_full_tendency(x, nstp=2)
 
 
 def test_zonal_stage_choice_forcing_and_direct_full_block_oracle():
     with _model(zonal=True) as model:
         a = _aim(model, experimental_pressure_forcing=True)
         x, scale = _state(model, np.random.default_rng(71))
-        y1 = a.sample_zonal_matrix_tendency(x, nstp=1)
+        y1 = a.sample_zonal_full_tendency(x, nstp=1)
         np.testing.assert_array_equal(y1, a.apply_operator(x))
-        y2 = a.sample_zonal_matrix_tendency(x, nstp=2)
+        y2 = a.sample_zonal_full_tendency(x, nstp=2)
         assert np.linalg.norm((y1 - y2) / scale) > 1e-7
         with pytest.raises(ValueError, match="nstp"):
-            a.sample_zonal_matrix_tendency(x, nstp=3)
+            a.sample_zonal_full_tendency(x, nstp=3)
         # Independent MODFRC full coupled block, not candidate's degree Schur.
         cfg = model.get_physical_config()
         K = model.nlev
@@ -242,7 +249,7 @@ def test_small_fixed_point_r_cancellation_and_distinct_nstp2_target():
 
         Df = columns(A.apply_operator)
         Dz = columns(Z.apply_operator)
-        Dz2 = columns(lambda x: Z.sample_zonal_matrix_tendency(x, nstp=2))
+        Dz2 = columns(lambda x: Z.sample_zonal_full_tendency(x, nstp=2))
         degrees = np.array(
             [
                 n
@@ -293,3 +300,154 @@ def test_raw_native_pressure_below_one_pa_fails_closed():
         assert np.all(model.get_basic_state()["ps"] < 1.0)
         with pytest.raises(ValueError, match=">= 1 Pa"):
             _aim(model)
+
+
+def _orders(model):
+    return np.concatenate(
+        [np.full(model.truncation + 1, 0, dtype=int)]
+        + [
+            np.full(2 * (model.truncation - m + 1), m, dtype=int)
+            for m in range(1, model.truncation + 1)
+        ]
+    )
+
+
+def test_zonal_varying_pressure_seam_creates_cross_order_not_recorded_in_matrix():
+    with _model(zonal=True, zonal_ps=True) as model:
+        a = _aim(model)
+        nm = model.nmodes
+        order = _orders(model)
+        x = np.zeros(model.state_size).reshape(10, nm)
+        x[6:9, np.flatnonzero(order == 1)[0]] = 1e-3
+        scale = np.array([1e-6] * 6 + [1.0] * 3 + [1e-3])[:, None]
+        raw = a.sample_zonal_full_tendency(x.ravel()).reshape(x.shape)
+        block = a.sample_zonal_matrix_tendency(x.ravel(), zonal_order=1).reshape(x.shape)
+        np.testing.assert_array_equal(block[:, order == 1], raw[:, order == 1])
+        assert not np.any(block[:, order != 1])
+        assert np.linalg.norm(raw[:, order != 1] / scale) > 1e-11
+        np.testing.assert_array_equal(a.apply_operator(x.ravel()), raw.ravel())
+        no_mean = LegacyAIMDry(
+            model,
+            delta=2400.0,
+            classic_omit_cross_ke=True,
+            subtract_arithmetic_temperature_mean=False,
+            vor_tau_days=1000.0,
+            div_tau_days=1000.0,
+            temperature_tau_days=1000.0,
+        )
+        y = no_mean.sample_zonal_full_tendency(x.ravel()).reshape(x.shape)
+        assert np.linalg.norm(y[:, order != 1] / scale) < 1e-11 * np.linalg.norm(y / scale)
+        for nstp in (1, 2):
+            raw_n = a.sample_zonal_full_tendency(x.ravel(), nstp=nstp).reshape(x.shape)
+            block_n = a.sample_zonal_matrix_tendency(x.ravel(), zonal_order=1, nstp=nstp).reshape(
+                x.shape
+            )
+            np.testing.assert_array_equal(block_n[:, order == 1], raw_n[:, order == 1])
+            assert not np.any(block_n[:, order != 1])
+        x[6, np.flatnonzero(order == 0)[1]] = 1e-3
+        with pytest.raises(ValueError, match="within the selected zonal order"):
+            a.sample_zonal_matrix_tendency(x.ravel(), zonal_order=1)
+
+
+def test_general_aim_fixed_point_retains_block_defect():
+    # Nonconstant zonal surface pressure intentionally creates one off-order
+    # coupling; the old stored order matrices cannot silently include it.
+    with _model(zonal=True, zonal_ps=True) as zonal, _model() as full:
+        Z = _aim(zonal)
+        A = _aim(full)
+        sample, scale = _state(full, np.random.default_rng(91))
+        nm = full.nmodes
+        order = _orders(full)
+        keep = np.arange(full.state_size) % nm != 0
+        ix = np.flatnonzero(keep)
+
+        def columns(op):
+            mat = np.empty((len(ix), len(ix)))
+            basis = np.zeros(full.state_size)
+            for j, i in enumerate(ix):
+                basis[i] = scale[i]
+                mat[:, j] = op(basis, int(order[i % nm]))[ix] / scale[ix]
+                basis[i] = 0.0
+            return mat
+
+        F = columns(lambda x, _: A.apply_operator(x))
+        Zfull = columns(lambda x, _: Z.apply_operator(x))
+        Zblk = columns(lambda x, m: Z.sample_zonal_matrix_tendency(x, zonal_order=m))
+        Z2blk = columns(lambda x, m: Z.sample_zonal_matrix_tendency(x, zonal_order=m, nstp=2))
+        diag_order = np.tile(order, 10)[keep]
+        np.testing.assert_array_equal(
+            Zblk, np.where(diag_order[:, None] == diag_order[None, :], Zfull, 0)
+        )
+        assert np.linalg.norm(Zfull - Zblk) > 1e-8 * np.linalg.norm(Zfull)
+        R = np.eye(len(ix)) * 0.06
+        correction = F - Zfull + R
+        preconditioner = -Zblk + R
+        f = np.zeros_like(sample)
+        f[6 * nm : 9 * nm] = sample[6 * nm : 9 * nm] * 1e-6
+        rhs = A.modify_forcing(f)[keep] / scale[keep]
+        exact = F - Zfull + Zblk
+        sol = np.linalg.solve(-exact, rhs)
+        assert np.linalg.norm(exact @ sol + rhs) / np.linalg.norm(rhs) < 1e-11
+        assert (
+            np.linalg.norm(preconditioner @ sol - correction @ sol - rhs) / np.linalg.norm(rhs)
+            < 1e-10
+        )
+        assert np.linalg.norm(F @ sol + rhs) / np.linalg.norm(rhs) > 1e-8
+        two_stage = np.linalg.solve(-(F - Zfull + Z2blk), rhs)
+        assert np.linalg.norm(two_stage - sol) / np.linalg.norm(sol) > 1e-3
+
+
+def test_shared_original_seam_fast_reference_and_coriolis_cancellation():
+    with _model(nonzonal_T=True) as full, _model(zonal=True) as zonal:
+        f = _aim(full)
+        z_own = _aim(zonal)
+        ref = f.reference_temperature
+        assert np.max(np.abs(ref - z_own.reference_temperature)) > 1e-2
+        assert not f.shares_fast_split(z_own)
+        # Explicit old full-grid arithmetic reference used by both actions.
+        b = full.get_basic_state()["T"]
+        expected = (b.sum(axis=(1, 2)) + b[..., 0].sum(axis=1)) / (full.nlat * (full.nlon + 1))
+        np.testing.assert_array_equal(ref, expected)
+        z = _aim(zonal, fast_reference_temperature=ref)
+        np.testing.assert_array_equal(z.reference_temperature, ref)
+        assert f.shares_fast_split(z)
+        ref[:] = 0.0
+        assert np.all(z.reference_temperature > 0.0)
+        assert f.shares_fast_split(z)
+        with pytest.raises(ValueError, match="positive kelvin"):
+            _aim(zonal, fast_reference_temperature=np.zeros(3))
+        x, scale = _state(full, np.random.default_rng(1325))
+        forcing = x * 1e-6
+        forcing[-full.nmodes :] = 0.0
+        np.testing.assert_array_equal(f.modify_forcing(forcing), z.modify_forcing(forcing))
+        cfg = full.get_physical_config()
+        constants = {k: cfg[k] for k in ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")}
+        constants["omega"] = 0.0
+        with (
+            _model(nonzonal_T=True, physical_constants=constants) as full0,
+            _model(zonal=True, physical_constants=constants) as zonal0,
+        ):
+            f0 = _aim(full0, fast_reference_temperature=f.reference_temperature)
+            z0 = _aim(zonal0, fast_reference_temperature=f.reference_temperature)
+            assert f0.shares_fast_split(z0) and f.shares_fast_split(f0)
+            delta_omega = f.apply_operator(x) - z.apply_operator(x)
+            delta_zero = f0.apply_operator(x) - z0.apply_operator(x)
+            assert np.linalg.norm(delta_omega / scale) > 1e-8
+            # Fixed common split is linear; rotation common to full/zonal
+            # cancels from their difference, not from the stored W matrix.
+            np.testing.assert_allclose(
+                delta_omega / scale, delta_zero / scale, rtol=2e-10, atol=1e-13
+            )
+            assert np.linalg.norm((z.apply_operator(x) - z0.apply_operator(x)) / scale) > 1e-6
+
+
+def test_explicit_fast_reference_does_not_bypass_positive_actual_temperature():
+    with _model() as model:
+        b = model.get_basic_state()
+        top = int(np.argmin(model.sigma))
+        b["T"][top, 0, 0] = -1.0
+        model.set_basic_state(**b, warn_subtruncation=False)
+        assert model.get_basic_state()["T"][top, 0, 0] == -1.0
+        for profile in (None, np.full(model.nlev, 250.0)):
+            with pytest.raises(ValueError, match="positive basic temperature"):
+                _aim(model, fast_reference_temperature=profile)
