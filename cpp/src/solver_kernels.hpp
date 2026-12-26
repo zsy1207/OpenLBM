@@ -47,9 +47,6 @@ struct BicgstabKernelResult {
 
 } // namespace openlbm::detail
 
-OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(double, dispatch_dot, dot_impl,
-                                 (const double* a, const double* b, std::size_t n), (a, b, n));
-
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(double, dispatch_norm2, norm2_impl,
                                  (const double* a, std::size_t n), (a, n));
 

@@ -30,7 +30,6 @@ struct ApplyLinearGwKernelContext {
 struct ApplyPhase2TileContext {
     const Grid& grid;
     std::size_t level_stride;
-    std::size_t tile_width;
     const double* T0;
     const double* bs_u;
     const double* bs_v;

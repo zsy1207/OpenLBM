@@ -17,8 +17,8 @@ using detail::FloatSlabBasis;
 using detail::kCacheLineBytes;
 using detail::SlabBasis;
 
-double dot_impl(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
-                std::size_t n) noexcept {
+static double dot_impl(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
+                       std::size_t n) noexcept {
     double s = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         s += a[i] * b[i];
