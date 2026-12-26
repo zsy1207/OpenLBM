@@ -79,6 +79,52 @@ def test_all_workflows_yaml_and_release_gate():
             assert job.get("permissions", {}).get("contents") != "write"
 
 
+def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
+    yaml = pytest.importorskip("yaml")
+    release_path = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+    release = yaml.safe_load(release_path.read_text(encoding="utf-8"))
+
+    upload_steps = []
+    expanded_names = []
+    for job_name, job in release["jobs"].items():
+        matrix = job.get("strategy", {}).get("matrix", {})
+        matrix_os_values = matrix.get("os")
+        legs = (
+            [{"os": os_name} for os_name in matrix_os_values]
+            if isinstance(matrix_os_values, list) and matrix_os_values
+            else [{}]
+        )
+        for step in job.get("steps", []):
+            uses = step.get("uses", "")
+            if not uses.startswith("actions/upload-artifact@"):
+                continue
+            upload_steps.append((job_name, step))
+            step_with = step.get("with", {})
+            assert step_with.get("overwrite") is True, (
+                f"{job_name} / {step.get('name')} must set overwrite: true"
+            )
+            assert step_with.get("if-no-files-found") == "error", (
+                f"{job_name} / {step.get('name')} must set if-no-files-found: error"
+            )
+            artifact_name = step_with.get("name")
+            assert isinstance(artifact_name, str) and artifact_name.strip()
+
+            step_if = step.get("if", "")
+            for leg in legs:
+                os_name = leg.get("os", "")
+                if "runner.os == 'Linux'" in step_if and not os_name.startswith("ubuntu"):
+                    continue
+                if "runner.os == 'Windows'" in step_if and not os_name.startswith("windows"):
+                    continue
+                resolved_name = artifact_name.replace("${{ matrix.os }}", os_name)
+                expanded_names.append(resolved_name)
+
+    assert len(upload_steps) == 6
+    assert len(expanded_names) == len(set(expanded_names)), (
+        f"Duplicate release artifact names across jobs/matrix legs: {expanded_names}"
+    )
+
+
 def _makefile_recipe(makefile: str, target: str) -> str:
     match = re.search(rf"^{re.escape(target)}:[^\n]*\n((?:\t[^\n]*\n?)+)", makefile, re.MULTILINE)
     assert match is not None, f"Target {target!r} not found in Makefile"
