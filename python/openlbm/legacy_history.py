@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ._legacy_pressure import pressure_log_from_physical, pressure_physical_from_log
 from .model import MAX_NLEV, MAX_TRUNCATION
 
 if TYPE_CHECKING:
@@ -331,12 +332,7 @@ class LegacyTwoLevelTime:
         coeff = x[-self.nmodes :].view()
         coeff.setflags(write=False)
         pi = _copy_f64(self._synthesize(coeff), "synthesized log pressure", self._base.shape)
-        with np.errstate(over="raise", invalid="raise"):
-            p = self._base * np.expm1(pi)
-            total = self._base + p
-        if not np.isfinite(total).all() or np.any(total <= 0.0):
-            raise ValueError("physical pressure must remain finite and representably positive")
-        return p
+        return pressure_physical_from_log(self._base, pi)
 
     def start(self, initial_spec=None):
         """Make independent previous/current states at nominal time zero."""
@@ -454,9 +450,7 @@ class LegacyTwoLevelTime:
                 _BETA * state.previous_pressure_anomaly_pa
                 + (1 - _BETA) * state.current_pressure_anomaly_pa
             )
-            log = np.log1p(p_prior / self._base)
-            if not np.isfinite(log).all():
-                raise ValueError("filtered retained pressure must be representably positive")
+            log = pressure_log_from_physical(self._base, p_prior)
             prior[-self.nmodes :] = _copy_f64(
                 self._analyze(log), "analyzed log pressure", (self.nmodes,)
             )
