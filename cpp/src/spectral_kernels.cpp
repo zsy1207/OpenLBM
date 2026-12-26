@@ -1168,6 +1168,134 @@ inline void gemm_anal_pair_panel(const double* OPENLBM_RESTRICT T_table, int cou
     }
 }
 
+// The packed FMA analysis is validated for GCC/Clang AVX2. Keep MSVC/clang-cl on
+// the existing analysis implementation: /fp:precise has different contraction
+// rules, and its original summation rounding is important near solver tolerances.
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
+    (defined(__GNUC__) || defined(__clang__))
+// Pure layout transpose: each contiguous vector contains one latitude and four independent
+// levels. Keep each level's increasing-latitude sum order, without a horizontal reduction.
+inline void pack_anal_level4(double* OPENLBM_RESTRICT dst, const double* OPENLBM_RESTRICT src,
+                             std::size_t stride, int nh) noexcept {
+    int j = 0;
+    for (; j + 4 <= nh; j += 4) {
+        const __m256d x0 = _mm256_loadu_pd(src + j);
+        const __m256d x1 = _mm256_loadu_pd(src + stride + j);
+        const __m256d x2 = _mm256_loadu_pd(src + 2 * stride + j);
+        const __m256d x3 = _mm256_loadu_pd(src + 3 * stride + j);
+        const __m256d p0 = _mm256_unpacklo_pd(x0, x1);
+        const __m256d p1 = _mm256_unpackhi_pd(x0, x1);
+        const __m256d p2 = _mm256_unpacklo_pd(x2, x3);
+        const __m256d p3 = _mm256_unpackhi_pd(x2, x3);
+        _mm256_storeu_pd(dst + 4 * j, _mm256_permute2f128_pd(p0, p2, 0x20));
+        _mm256_storeu_pd(dst + 4 * j + 4, _mm256_permute2f128_pd(p1, p3, 0x20));
+        _mm256_storeu_pd(dst + 4 * j + 8, _mm256_permute2f128_pd(p0, p2, 0x31));
+        _mm256_storeu_pd(dst + 4 * j + 12, _mm256_permute2f128_pd(p1, p3, 0x31));
+    }
+    for (; j < nh; ++j) {
+        _mm256_storeu_pd(dst + 4 * j, _mm256_setr_pd(src[j], src[stride + j], src[2 * stride + j],
+                                                     src[3 * stride + j]));
+    }
+}
+
+template <bool Accumulate, bool Quad>
+inline void gemm_anal_level4(const double* OPENLBM_RESTRICT table, int count, int nh, double a0,
+                             double a1, [[maybe_unused]] double a2, [[maybe_unused]] double a3,
+                             const double* in0, const double* in1,
+                             [[maybe_unused]] const double* in2, [[maybe_unused]] const double* in3,
+                             std::size_t stride, double* OPENLBM_RESTRICT out0,
+                             double* OPENLBM_RESTRICT out1,
+                             [[maybe_unused]] double* OPENLBM_RESTRICT out2,
+                             [[maybe_unused]] double* OPENLBM_RESTRICT out3,
+                             const detail::SpectralScratchView& sc) noexcept {
+    // FFTs for this batch have finished; borrow the thread-exclusive work arrays.
+    // Each has 4*nlon doubles, and the caller has checked nh <= nlon.
+    static_assert(detail::SpectralKernelContext::kFftBatch >= 4);
+    // Both optional-output and dual-output panels use the same FMA accumulation
+    // and alpha/store sequence per component, so requesting a second output
+    // never changes the requested output's rounding. The single-output form
+    // instantiates only two vectors and never touches the other two buffers.
+    double* OPENLBM_RESTRICT p0 = sc.fft_buf0_re;
+    double* OPENLBM_RESTRICT p1 = sc.fft_buf0_im;
+    [[maybe_unused]] double* OPENLBM_RESTRICT p2 = sc.fft_buf1_re;
+    [[maybe_unused]] double* OPENLBM_RESTRICT p3 = sc.fft_buf1_im;
+    pack_anal_level4(p0, in0, stride, nh);
+    pack_anal_level4(p1, in1, stride, nh);
+    if constexpr (Quad) {
+        pack_anal_level4(p2, in2, stride, nh);
+        pack_anal_level4(p3, in3, stride, nh);
+    }
+    const __m256d va0 = _mm256_set1_pd(a0), va1 = _mm256_set1_pd(a1);
+    [[maybe_unused]] const __m256d va2 = _mm256_set1_pd(a2), va3 = _mm256_set1_pd(a3);
+    for (int i = 0; i < count;) {
+        const double* row = table + static_cast<std::size_t>(i) * nh;
+        __m256d v0 = _mm256_setzero_pd(), v1 = _mm256_setzero_pd();
+        __m256d v2 = _mm256_setzero_pd(), v3 = _mm256_setzero_pd();
+        __m256d w0 = _mm256_setzero_pd(), w1 = _mm256_setzero_pd();
+        __m256d w2 = _mm256_setzero_pd(), w3 = _mm256_setzero_pd();
+        // Two mode rows share the same packed inputs and provide independent accumulation chains.
+        const bool two = i + 1 < count;
+        if (two) {
+            for (int j = 0; j < nh; ++j) {
+                const __m256d t = _mm256_set1_pd(row[j]), u = _mm256_set1_pd(row[nh + j]);
+                const __m256d x0 = _mm256_loadu_pd(p0 + 4 * j);
+                const __m256d x1 = _mm256_loadu_pd(p1 + 4 * j);
+                v0 = _mm256_fmadd_pd(t, x0, v0);
+                w0 = _mm256_fmadd_pd(u, x0, w0);
+                v1 = _mm256_fmadd_pd(t, x1, v1);
+                w1 = _mm256_fmadd_pd(u, x1, w1);
+                if constexpr (Quad) {
+                    const __m256d x2 = _mm256_loadu_pd(p2 + 4 * j);
+                    const __m256d x3 = _mm256_loadu_pd(p3 + 4 * j);
+                    v2 = _mm256_fmadd_pd(t, x2, v2);
+                    w2 = _mm256_fmadd_pd(u, x2, w2);
+                    v3 = _mm256_fmadd_pd(t, x3, v3);
+                    w3 = _mm256_fmadd_pd(u, x3, w3);
+                }
+            }
+        } else {
+            for (int j = 0; j < nh; ++j) {
+                const __m256d t = _mm256_set1_pd(row[j]);
+                v0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(p0 + 4 * j), v0);
+                v1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(p1 + 4 * j), v1);
+                if constexpr (Quad) {
+                    v2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(p2 + 4 * j), v2);
+                    v3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(p3 + 4 * j), v3);
+                }
+            }
+        }
+        auto store = [&](int r, __m256d y0, __m256d y1, [[maybe_unused]] __m256d y2,
+                         [[maybe_unused]] __m256d y3) {
+            const auto off = static_cast<std::size_t>(r) * 4;
+            if constexpr (Accumulate) {
+                y0 = _mm256_fmadd_pd(va0, y0, _mm256_loadu_pd(out0 + off));
+                y1 = _mm256_fmadd_pd(va1, y1, _mm256_loadu_pd(out1 + off));
+                if constexpr (Quad) {
+                    y2 = _mm256_fmadd_pd(va2, y2, _mm256_loadu_pd(out2 + off));
+                    y3 = _mm256_fmadd_pd(va3, y3, _mm256_loadu_pd(out3 + off));
+                }
+            } else {
+                y0 = _mm256_mul_pd(va0, y0);
+                y1 = _mm256_mul_pd(va1, y1);
+                if constexpr (Quad) {
+                    y2 = _mm256_mul_pd(va2, y2);
+                    y3 = _mm256_mul_pd(va3, y3);
+                }
+            }
+            _mm256_storeu_pd(out0 + off, y0);
+            _mm256_storeu_pd(out1 + off, y1);
+            if constexpr (Quad) {
+                _mm256_storeu_pd(out2 + off, y2);
+                _mm256_storeu_pd(out3 + off, y3);
+            }
+        };
+        store(i, v0, v1, v2, v3);
+        if (two) store(i + 1, w0, w1, w2, w3);
+        i += two ? 2 : 1;
+    }
+}
+#endif
+
 template <bool Accumulate, int NB>
 inline void gemm_anal_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                                  double alphaAR, double alphaAI, double alphaBR, double alphaBI,
@@ -1428,6 +1556,71 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
         }
     }
 }
+
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
+    (defined(__GNUC__) || defined(__clang__))
+// Only complete four-level, nonzonal AVX2 panels use the packed microkernel.
+// Both requested output components and each optional output follow identical rounding;
+// the single-output form avoids packing/accumulating the unrequested pair.
+template <bool DoCurl, bool DoDiv>
+inline void accumulate_curl_div_batch_level4(
+    const double* OPENLBM_RESTRICT P_table, const double* OPENLBM_RESTRICT H_table, int offset,
+    int count, int nh, std::size_t level_stride, std::size_t nm, int rbase, int parity, double md,
+    const double* pAr, const double* pAi, const double* hAr, const double* hAi, const double* pBr,
+    const double* pBi, const double* hBr, const double* hBi, double* curl_spec, double* div_spec,
+    double* OPENLBM_RESTRICT c_pack, const detail::SpectralScratchView& sc, int nlon) noexcept {
+    static_assert(DoCurl || DoDiv);
+    // Very short panels cannot amortize the transpose. The capacity guard also protects
+    // custom grids whose half-latitude count exceeds their longitude count.
+    if (count < 5 || nh > nlon) {
+        accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, 4>(
+            P_table, H_table, offset, count, nh, level_stride, nm, rbase, parity, md, pAr, pAi, hAr,
+            hAi, pBr, pBi, hBr, hBi, curl_spec, div_spec, c_pack);
+        return;
+    }
+    constexpr int NB = 4;
+    const std::size_t row0 = static_cast<std::size_t>(offset) * nh;
+    const std::size_t csz = static_cast<std::size_t>(count) * NB;
+    [[maybe_unused]] double* cr_buf = c_pack;
+    [[maybe_unused]] double* ci_buf = cr_buf + csz;
+    [[maybe_unused]] double* dr_buf = ci_buf + csz;
+    [[maybe_unused]] double* di_buf = dr_buf + csz;
+    if constexpr (DoCurl && DoDiv) {
+        gemm_anal_level4<false, true>(P_table + row0, count, nh, -md, md, -md, md, pBi, pBr, pAi,
+                                      pAr, level_stride, cr_buf, ci_buf, dr_buf, di_buf, sc);
+        gemm_anal_level4<true, true>(H_table + row0, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi, hBr,
+                                     hBi, level_stride, cr_buf, ci_buf, dr_buf, di_buf, sc);
+    } else if constexpr (DoCurl) {
+        gemm_anal_level4<false, false>(P_table + row0, count, nh, -md, md, 0.0, 0.0, pBi, pBr,
+                                       nullptr, nullptr, level_stride, cr_buf, ci_buf, nullptr,
+                                       nullptr, sc);
+        gemm_anal_level4<true, false>(H_table + row0, count, nh, 1.0, 1.0, 0.0, 0.0, hAr, hAi,
+                                      nullptr, nullptr, level_stride, cr_buf, ci_buf, nullptr,
+                                      nullptr, sc);
+    } else {
+        gemm_anal_level4<false, false>(P_table + row0, count, nh, -md, md, 0.0, 0.0, pAi, pAr,
+                                       nullptr, nullptr, level_stride, dr_buf, di_buf, nullptr,
+                                       nullptr, sc);
+        gemm_anal_level4<true, false>(H_table + row0, count, nh, -1.0, -1.0, 0.0, 0.0, hBr, hBi,
+                                      nullptr, nullptr, level_stride, dr_buf, di_buf, nullptr,
+                                      nullptr, sc);
+    }
+    for (int i = 0; i < count; ++i) {
+        const int ridx = rbase + 2 * (2 * i + parity);
+        for (int b = 0; b < NB; ++b) {
+            const std::size_t off = static_cast<std::size_t>(b) * nm + ridx;
+            if constexpr (DoCurl) {
+                curl_spec[off] = cr_buf[i * NB + b];
+                curl_spec[off + 1] = ci_buf[i * NB + b];
+            }
+            if constexpr (DoDiv) {
+                div_spec[off] = dr_buf[i * NB + b];
+                div_spec[off + 1] = di_buf[i * NB + b];
+            }
+        }
+    }
+}
+#endif
 
 inline int choose_scalar_chunk(std::size_t rem) noexcept {
     constexpr std::size_t kScalar = static_cast<std::size_t>(SpectralTransform::kScalarBatch);
@@ -3402,12 +3595,31 @@ void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double*
                         const int rbase = ctx.m_real_offset[static_cast<std::size_t>(m)];
                         const double md = static_cast<double>(m);
 
-                        accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
-                            ctx.P_even, ctx.H_even, eo, ne, nh, level_stride, nm, rbase, 0, md, sAr,
-                            sAi, aAr, aAi, sBr, sBi, aBr, aBi, curl_base, div_base, c_pack);
-                        accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
-                            ctx.P_odd, ctx.H_odd, oo, no, nh, level_stride, nm, rbase, 1, md, aAr,
-                            aAi, sAr, sAi, aBr, aBi, sBr, sBi, curl_base, div_base, c_pack);
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
+    (defined(__GNUC__) || defined(__clang__))
+                        if constexpr (NB == 4) {
+                            accumulate_curl_div_batch_level4<DoCurl, DoDiv>(
+                                ctx.P_even, ctx.H_even, eo, ne, nh, level_stride, nm, rbase, 0, md,
+                                sAr, sAi, aAr, aAi, sBr, sBi, aBr, aBi, curl_base, div_base, c_pack,
+                                sc, N);
+                            accumulate_curl_div_batch_level4<DoCurl, DoDiv>(
+                                ctx.P_odd, ctx.H_odd, oo, no, nh, level_stride, nm, rbase, 1, md,
+                                aAr, aAi, sAr, sAi, aBr, aBi, sBr, sBi, curl_base, div_base, c_pack,
+                                sc, N);
+                        } else {
+#endif
+                            accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
+                                ctx.P_even, ctx.H_even, eo, ne, nh, level_stride, nm, rbase, 0, md,
+                                sAr, sAi, aAr, aAi, sBr, sBi, aBr, aBi, curl_base, div_base,
+                                c_pack);
+                            accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
+                                ctx.P_odd, ctx.H_odd, oo, no, nh, level_stride, nm, rbase, 1, md,
+                                aAr, aAi, sAr, sAi, aBr, aBi, sBr, sBi, curl_base, div_base,
+                                c_pack);
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
+    (defined(__GNUC__) || defined(__clang__))
+                        }
+#endif
                     }
                 }
             });
