@@ -212,7 +212,7 @@ SHA-256 independently (e.g. in a dated reviewed experiment plan). The tool
 checks that exact pin; it cannot authenticate when a design was approved or
 whether the limits are scientifically appropriate. Use exactly these keys:
 
-- `schema`: `dry-strata-design-1`; `case`: `T21` or `T42`; `days`: 30 or
+- `schema`: `dry-strata-design-2` for a new design; `case`: `T21` or `T42`; `days`: 30 or
   12 respectively; `sigma`: the exact 20 distinct surface-to-top full sigma
   levels from the **approved input**, not levels inferred from the CSV.
 - `reference_ledger_sha256`: the approved exact-reference ledger hash;
@@ -222,16 +222,26 @@ whether the limits are scientifically appropriate. Use exactly these keys:
 - `limits`: use `null` for **diagnostics only**. For a gated numerical
   review supply four objects, keyed by `u`, `v`, `T`, `ps_Pa`. Each
   requires `units` (`m s-1`, `m s-1`, `K`, `Pa`, respectively),
-  `weak_reference_rms_at_most`, `weak_reference_anomaly_rms_at_most`,
+  `weak_reference_rms_at_most`, `weak_reference_linf_at_most`,
+  `weak_reference_anomaly_rms_at_most`,
   `rmse_at_most`, `absolute_linf_at_most`,
   `relative_l2_at_most`, `normalized_linf_at_most`, and
   `correlation_at_least`. There are **no default acceptance numbers**.
 
 Apply both absolute limits in the field's physical units to **every** stratum.
-The two reference floors serve different purposes:
+The three independent reference floors serve different purposes. An exact
+floor equality is on the weak side. Choose each physical floor and constraint
+before inspecting the model differences; no default acceptance floor is
+specified:
 
 - Above the **uncentered** reference RMS floor also require in-limit relative
-  L2 (RMSE/reference RMS) and normalized L∞ (absolute L∞/reference peak).
+  L2 (RMSE/reference RMS).
+- Above the separately preregistered **reference absolute peak** floor
+  also require defined, in-limit normalized L∞ (absolute L∞/reference peak).
+  A spatially localized response may have low weighted RMS but still a
+  scientifically meaningful peak, so RMS weakness does not waive its peak
+  error ratio. Conversely, choose the peak floor explicitly rather than
+  deriving it from an RMS uncertainty.
 - Above the independently specified **centered** reference RMS floor also
   require in-limit centered correlation. The CSV appends
   `reference_anomaly_rms` and `estimate_anomaly_rms` in physical units from
@@ -247,8 +257,25 @@ The two reference floors serve different purposes:
   these scales (or an unrepresentable scale), such a decision is **unavailable**;
   the report cannot pass numerical review. A summary CSV cannot establish
   its own authenticity or recover centered variance reliably from raw moments.
-  Report absolute errors, both physical scales and the original available
+  Report absolute errors, the physical reference scales and the original available
   normalized errors. Do not convert an undefined correlation into a 0 or 1.
+
+The original `dry-strata-design-1` is still interpreted exactly as recorded:
+it has no independent peak floor, so its RMS floor controls both normalized
+metrics. It retains the `dry-strata-report-1` result format and decisions.
+Do **not** migrate a previously frozen design after seeing comparison errors.
+A version-2 design requires all three floors per field (or `limits: null`
+for diagnosis only), never fills a missing one automatically, and returns
+`dry-strata-report-2` with separate RMS and peak classification counts.
+
+A tolerance divided by a relative limit is just an algebraic intersection of
+two error criteria, not evidence of the smallest physically meaningful signal.
+Similarly, using the same weights and weighted centered RMS norm, an error
+bound E and reference centered RMS S can guarantee correlation ≥
+sqrt(1−(E/S)²) when E<S, but that sufficient bound is not itself
+a default variability floor. Select meaningful reference levels independently
+and retain all raw metrics, independent physics and raw storage precision
+checks; an error within an output rounding bin is no scientific waiver.
 
 With the hashes from the independent design record and verified completed
 comparison (the CSV hash is in its run receipt), write a **new private** file:
