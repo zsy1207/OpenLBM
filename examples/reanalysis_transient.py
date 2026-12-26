@@ -2,6 +2,8 @@
 
 No climate data are included or fetched. See docs/reanalysis_experiments.md.
 Projection changes the background; finite integration is not a steady solution.
+Both damping profiles use the modern strict dry linear SB/SHIFTED operator;
+this is not the optional historical LegacyTintgrDry integrator.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 from openlbm import DryLBM, __version__
+from openlbm.core import HdiffMomentumMode, VerticalScheme
 
 DAY = 86400.0
 SIGMA = np.array(
@@ -68,6 +71,7 @@ HALF = np.array(
 CAP = {"u": 100.0, "v": 100.0, "T": 50.0, "relative_ps": 0.10}
 WARN = {"u": 50.0, "v": 50.0, "T": 15.0, "relative_ps": 0.05}
 FIG_S8_SHA = "50a7404c462fa4722251fdec8434ff65632f67c5c4174814831ebb0c3176d0fb"
+CONSTANT_FIELDS = ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")
 
 
 def sha256(path: Path) -> str:
@@ -143,6 +147,34 @@ def damping_options(profile: str, threads: int) -> dict:
         "hdiff_efold_sec": horizontal,
         "pi_damping": 0.0,
         "precond_max_bytes": 256 * 2**20,
+    }
+
+
+def resolved_physical_metadata(model: DryLBM) -> dict:
+    """Record actual successful construction, not inferred reference defaults."""
+    getter = getattr(model, "get_physical_config", None)
+    if getter is None:
+        raise RuntimeError(
+            "Use the current OpenLBM API with get_physical_config() for this example"
+        )
+    actual = getter()
+    if not all(key in actual and np.isfinite(actual[key]) for key in CONSTANT_FIELDS):
+        raise RuntimeError("Invalid actual six physical constants")
+    if (
+        actual.get("vertical_scheme") != int(VerticalScheme.SIMMONS_BURRIDGE)
+        or actual.get("hdiff_momentum_mode") != int(HdiffMomentumMode.SHIFTED)
+        or actual.get("pi_damping") != 0.0
+    ):
+        raise RuntimeError("The modern strict dry reanalysis configuration differs from its policy")
+    return {
+        "actual_physical_config": actual,
+        "physics_scope": "modern_strict_dry_linear",
+        "pressure_diagnostics": {
+            "packed_state_coordinate": "pi_prime_dimensionless_log_surface_pressure",
+            "grid_anomaly_Pa": "ps_basic_Pa * pi_prime",
+            "relative_anomaly": "abs(grid_anomaly_Pa / ps_basic_Pa)",
+            "historical_expm1_pressure_history": False,
+        },
     }
 
 
@@ -242,10 +274,23 @@ def main() -> None:
         choices=("visible_nodes_plus_bounded_tail", "smooth_gaussian"),
     )
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--profile", choices=("october", "classic"), default="october")
+    parser.add_argument(
+        "--profile",
+        choices=("october", "classic"),
+        default="october",
+        help=(
+            "Damping profile only; classic uses historical-alternative rates with the same "
+            "modern dry SB/SHIFTED operator, not LegacyTintgrDry."
+        ),
+    )
     parser.add_argument("--projection", choices=("projected", "raw"), default="projected")
     parser.add_argument("--dt", type=int, default=900)
-    parser.add_argument("--scheme", choices=("semi_implicit", "rk4"), default="semi_implicit")
+    parser.add_argument(
+        "--scheme",
+        choices=("semi_implicit", "rk4"),
+        default="semi_implicit",
+        help="Modern strict dry linear integrator, not the historical two-level integrator.",
+    )
     parser.add_argument("--days", type=int, default=30)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--expected-basic-sha256")
@@ -321,6 +366,7 @@ def main() -> None:
         meta["actual_native_version"] = model.version
         meta["actual_package_version"] = __version__
         meta["actual_damping_profiles"] = model.get_damping_profiles()
+        meta.update(resolved_physical_metadata(model))
         basic = model.get_basic_state()
         if not all(np.isfinite(x).all() for x in basic.values()) or basic["ps"].min() < 1.0:
             raise ValueError("Invalid basic fields")

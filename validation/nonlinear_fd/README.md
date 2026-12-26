@@ -145,8 +145,16 @@ Simmons–Burridge and legacy midpoint. The separate optional AS nonlinear
 reference `as_reference.py` is exercised by
 `pytest tests/test_arakawa_suarez.py`; it uses the independent harmonic basis,
 Exner column formulas, two fixed adjacent central-difference steps, and a
-resolved cubic-term drift check. It does not overwrite or extend the original
-historical acceptance claim.
+resolved cubic-term drift check. The additional
+[`tests/test_historical_hdiff.py`](../../tests/test_historical_hdiff.py)
+combined AS + `historical_shifted` test uses an independent nonlinear FD
+reference with integer-power momentum rates, both sigma storage orders and
+adjacent Richardson comparisons (per-block relative L2 tolerance 1e-7).
+These separate synthetic tests use the native default SI constants. They do
+not overwrite or extend the original exact ee528ad acceptance report's 602
+actions, establish FD coverage for every custom historical constant set, or
+validate a complete finite-amplitude `LegacyTintgrDry(historic_ke=True)`
+trajectory against the old model.
 
 Run smoke first and inspect its status and term-level results. Then use
 separate locked manifests for core and quadrature:
