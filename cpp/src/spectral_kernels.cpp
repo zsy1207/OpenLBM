@@ -1198,6 +1198,60 @@ inline void pack_anal_level4(double* OPENLBM_RESTRICT dst, const double* OPENLBM
     }
 }
 
+// GCC 14's canonical portable Release (-O3) rounds each product before
+// summing these complete latitude groups. Other flags can contract the old
+// scalar loop instead; their original path must retain checkpoint identity.
+#if defined(OPENLBM_GCC14_CANONICAL_SCALAR) && defined(__GNUC__) && __GNUC__ == 14 &&              \
+    defined(__OPTIMIZE__) && defined(NDEBUG) && !defined(__FAST_MATH__) && !defined(__clang__)
+#define OPENLBM_GCC_PACKED_SCALAR_ANALYSIS 1
+template <int Rows>
+__attribute__((optimize("fp-contract=off"))) inline void
+scalar_analysis_rows4(const double* table, int nh, const double* packed_re, const double* packed_im,
+                      double* out_re, double* out_im) noexcept {
+    __m256d re[Rows], im[Rows];
+    for (int q = 0; q < Rows; ++q) {
+        re[q] = _mm256_setzero_pd();
+        im[q] = _mm256_setzero_pd();
+    }
+    for (int j = 0; j < nh; ++j) {
+        const __m256d r = _mm256_loadu_pd(packed_re + 4 * j);
+        const __m256d v = _mm256_loadu_pd(packed_im + 4 * j);
+        for (int q = 0; q < Rows; ++q) {
+            const __m256d w = _mm256_set1_pd(table[static_cast<std::size_t>(q) * nh + j]);
+            re[q] = _mm256_add_pd(re[q], _mm256_mul_pd(w, r));
+            im[q] = _mm256_add_pd(im[q], _mm256_mul_pd(w, v));
+        }
+    }
+    for (int q = 0; q < Rows; ++q) {
+        _mm256_storeu_pd(out_re + 4 * q, re[q]);
+        _mm256_storeu_pd(out_im + 4 * q, im[q]);
+    }
+}
+
+// Called only for a four-level panel after its FFT has finished. The per-thread
+// FFT arrays are free, so this packs without allocating or growing scratch.
+inline void scalar_analysis_four(const double* table, int count, int nh, const double* re,
+                                 const double* im, std::size_t stride, double* out_re,
+                                 double* out_im, const detail::SpectralScratchView& sc) noexcept {
+    double* pr = sc.fft_buf0_re;
+    double* pi = sc.fft_buf0_im;
+    pack_anal_level4(pr, re, stride, nh);
+    pack_anal_level4(pi, im, stride, nh);
+    auto rows = [&]<int N>(int i) {
+        scalar_analysis_rows4<N>(table + static_cast<std::size_t>(i) * nh, nh, pr, pi,
+                                 out_re + 4 * i, out_im + 4 * i);
+    };
+    int i = 0;
+    for (; i + 4 <= count; i += 4)
+        rows.template operator()<4>(i);
+    if (i + 2 <= count) {
+        rows.template operator()<2>(i);
+        i += 2;
+    }
+    if (i < count) rows.template operator()<1>(i);
+}
+#endif
+
 template <bool Accumulate, bool Quad>
 inline void gemm_anal_level4(const double* OPENLBM_RESTRICT table, int count, int nh, double a0,
                              double a1, [[maybe_unused]] double a2, [[maybe_unused]] double a3,
@@ -3016,8 +3070,14 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                         const int rbase = ctx.m_real_offset[static_cast<std::size_t>(m)];
                         double* vr_buf = c_pack;
                         double* vi_buf = c_pack + static_cast<std::size_t>(ne) * NB;
-                        gemm_anal_pair_panel<false, NB>(Pe, ne, nh, 1.0, 1.0, sr_base, si_base,
-                                                        level_stride, vr_buf, vi_buf);
+#if defined(OPENLBM_GCC_PACKED_SCALAR_ANALYSIS)
+                        if (NB == 4 && ne >= 4 && nh % 4 == 0 && nh <= N) {
+                            scalar_analysis_four(Pe, ne, nh, sr_base, si_base, level_stride, vr_buf,
+                                                 vi_buf, sc);
+                        } else
+#endif
+                            gemm_anal_pair_panel<false, NB>(Pe, ne, nh, 1.0, 1.0, sr_base, si_base,
+                                                            level_stride, vr_buf, vi_buf);
                         for (int ie = 0; ie < ne; ++ie) {
                             const int ridx = rbase + 2 * (2 * ie);
                             for (int b = 0; b < NB; ++b) {
@@ -3029,8 +3089,15 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                         if (no > 0) {
                             double* or_buf = c_pack;
                             double* oi_buf = c_pack + static_cast<std::size_t>(no) * NB;
-                            gemm_anal_pair_panel<false, NB>(Po, no, nh, 1.0, 1.0, ar_base, ai_base,
-                                                            level_stride, or_buf, oi_buf);
+#if defined(OPENLBM_GCC_PACKED_SCALAR_ANALYSIS)
+                            if (NB == 4 && no >= 4 && nh % 4 == 0 && nh <= N) {
+                                scalar_analysis_four(Po, no, nh, ar_base, ai_base, level_stride,
+                                                     or_buf, oi_buf, sc);
+                            } else
+#endif
+                                gemm_anal_pair_panel<false, NB>(Po, no, nh, 1.0, 1.0, ar_base,
+                                                                ai_base, level_stride, or_buf,
+                                                                oi_buf);
                             for (int io = 0; io < no; ++io) {
                                 const int ridx = rbase + 2 * (2 * io + 1);
                                 for (int b = 0; b < NB; ++b) {
