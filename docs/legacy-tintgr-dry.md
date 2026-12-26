@@ -37,8 +37,21 @@ Basic-state snapshots are not full experiment configurations. Save
 interfaces/native axes, projection choice, source and binary hashes, and
 forcing/initial-data hashes separately; explicitly supply the same
 settings when reconstructing a model from NetCDF, xarray, or other file
-formats. Current basic-state exports persist damping metadata, but not every physical
-constant or time parameter. Retain the full run configuration separately.
+formats. NetCDF4/xarray basic-state exports persist supported grid and damping
+metadata, but no custom physical constants or TINTGR history. Exporting
+non-default constants warns for all three formats; no format is changed.
+Retain the six constants separately from other configuration keys, and
+pass them explicitly when reopening a saved basic state:
+
+```python
+config = model.get_physical_config()
+constants = {name: config[name] for name in ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")}
+# Use model.to_netcdf(...) to save the basic state; retain constants separately.
+# Supply physical_constants=constants, plus the desired transient policy,
+# when loading with DryLBM.from_netcdf(...).
+```
+
+Retain the full run configuration and two-level checkpoint separately.
 
 A small synthetic example (no old data):
 

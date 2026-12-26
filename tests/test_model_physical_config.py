@@ -210,3 +210,98 @@ def test_checked_revision_warnings_rollback_and_commit():
             m.set_basic_state(ps=bad)
         assert m.basic_state_revision == 2
         np.testing.assert_array_equal(m.get_basic_state()["ps"], before["ps"])
+
+
+@pytest.mark.parametrize("fmt", ["netcdf", "xarray"])
+def test_custom_constants_export_warning_and_explicit_reimport(fmt, tmp_path):
+    # Non-resting native basic state ensures the comparison checks the same
+    # numerical operator path, not a rest-state optimization versus raw input.
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as m:
+        lat = np.deg2rad(m.lat)[None, :, None]
+        lon = np.deg2rad(m.lon)[None, None, :]
+        sigma = m.sigma[:, None, None]
+        shape = (m.nlev, m.nlat, m.nlon)
+        T = np.broadcast_to(222 + 62 * sigma + 3 * np.cos(lat) * np.cos(lon), shape).copy()
+        u = np.broadcast_to(8 * np.cos(lat) + 2 * np.cos(lat) * np.cos(lon), shape).copy()
+        ps = 98000 + 600 * np.cos(lat[0]) * np.sin(lon[0])
+        m.set_basic_state(u=u, T=T, ps=ps, warn_subtruncation=False)
+        probe = np.zeros(m.state_size)
+        probe[1] = 1e-5
+        expected = m.apply_operator(probe)
+        with pytest.warns(UserWarning, match="does not persist custom physical_constants"):
+            if fmt == "netcdf":
+                source = m.to_netcdf(tmp_path / "model.nc")
+                load = DryLBM.from_netcdf
+            else:
+                source = m.to_xarray()
+                load = DryLBM.from_xarray
+        if fmt == "netcdf":
+            from netCDF4 import Dataset
+
+            with Dataset(source) as f:
+                assert not _FIELDS.intersection(f.ncattrs())
+        else:
+            assert not _FIELDS.intersection(source.attrs)
+        with (
+            load(source, num_threads=1, warn_subtruncation=False) as defaults,
+            load(
+                source, num_threads=1, warn_subtruncation=False, physical_constants=_EXPLICIT
+            ) as same,
+        ):
+            assert any(defaults.get_physical_config()[k] != _EXPLICIT[k] for k in _FIELDS)
+            assert not np.array_equal(defaults.apply_operator(probe), expected)
+            assert same.get_physical_config() == m.get_physical_config()
+            for key, value in m.get_basic_state().items():
+                np.testing.assert_array_equal(same.get_basic_state()[key], value)
+            np.testing.assert_array_equal(same.apply_operator(probe), expected)
+
+
+def test_default_and_explicit_native_defaults_export_without_constant_warning(tmp_path):
+    with DryLBM(truncation=3, nlev=2, num_threads=1) as default:
+        constants = {k: default.get_physical_config()[k] for k in _FIELDS}
+    for explicit in (None, constants):
+        with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=explicit) as model:
+            with warnings.catch_warnings(record=True) as records:
+                warnings.simplefilter("always", UserWarning)
+                model.to_xarray()
+                model.to_netcdf(tmp_path / "default.nc")
+            assert not any("physical_constants" in str(w.message) for w in records)
+
+
+def test_grib_constant_warning_even_for_legacy_compatible_grid(tmp_path):
+    pytest.importorskip("eccodes")
+    with DryLBM(
+        truncation=3,
+        nlev=2,
+        num_threads=1,
+        vertical_scheme="legacy_midpoint",
+        hdiff_momentum_mode="legacy",
+        physical_constants=_EXPLICIT,
+    ) as model:
+        with pytest.warns(
+            UserWarning, match="GRIB2 output does not store custom physical_constants"
+        ) as rec:
+            model.to_grib(tmp_path / "custom.grib2")
+        assert "NetCDF4/xarray also do not persist custom physical_constants" in str(rec[0].message)
+        assert "lossless model configuration" not in str(rec[0].message)
+
+
+def test_custom_constants_warning_as_error_prevents_export_mutation(tmp_path):
+    path = tmp_path / "existing.nc"
+    sentinel = b"protected previous output"
+    path.write_bytes(sentinel)
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as model:
+        before = model.get_basic_state()
+        rev = model.basic_state_revision
+        cfg = model.get_physical_config()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(UserWarning, match="does not persist custom physical_constants"):
+                model.to_netcdf(path)
+            with pytest.raises(UserWarning, match="does not persist custom physical_constants"):
+                model.to_xarray()
+        assert path.read_bytes() == sentinel
+        assert model.basic_state_revision == rev
+        assert model.get_physical_config() == cfg
+        for key, value in before.items():
+            np.testing.assert_array_equal(model.get_basic_state()[key], value)
