@@ -78,23 +78,38 @@ alone do not establish that a binary was built from that source. Provide the
 actual successful configure/build log, its SHA-256, and a private independent
 native-build review with the following exact fields:
 
-- `schema`: `independent-openlbm-native-build-review-1`
+- `schema`: `independent-openlbm-native-build-review-2`
 - `status`: `passed_actual_openlbm_native_build_review` only after actual review
 - `reviewer`: independent reviewer identity
 - `native_sha256`: SHA-256 of the actual build output, matching registered library
 - `build_log_sha256`: SHA-256 of the actual successful configure/build log
-- `native_source_git_objects`: map of `cpp`, `CMakeLists.txt`, `Makefile` to the
-  exact respective Git tree/blob IDs from the source used to build the artifact
-  (`git rev-parse HEAD:cpp HEAD:CMakeLists.txt HEAD:Makefile`).
+- `native_source_git_objects`: map of `cpp`, `CMakeLists.txt`, `Makefile`, and
+  `pyproject.toml` to the exact respective Git tree/blob IDs from the source used
+  to build the artifact (`git rev-parse HEAD:cpp HEAD:CMakeLists.txt HEAD:Makefile HEAD:pyproject.toml`).
+  CMake derives its native library version from the project metadata (or a
+  supplied build override), so the complete `pyproject.toml` object is a build
+  input, not an optional Python-only change.
+- `actual_native_version`: exact version string independently observed from
+  the actually built library's version API, matching the one literal
+  double-quoted `[project].version` in the source, not merely the intended
+  release or a configure option.
 - `checks`: an object of Boolean true for each confirmed observation exactly
   named `actual_clean_source_and_build_config_reviewed`,
-  `actual_successful_build_log_reviewed`, `actual_built_artifact_hash_reviewed`.
+  `actual_successful_build_log_reviewed`, `actual_built_artifact_hash_reviewed`,
+  `actual_native_version_matches_project_reviewed`.
 
 This independently reviewed build provenance allows reuse after Python-only
 or documentation-only commits provided these native build inputs remain
-identical. The reviewer must also confirm actual compiler/configure/build
-options, dependencies and the relationship between successful output and
-artifact bytes; the driver checks the exact evidence pins and source objects,
+identical, including the complete version-bearing `pyproject.toml`. The v1
+attestation is deliberately no longer accepted: independently review the
+actual build and version under v2 rather than relabeling an old review. A
+new version or other native build-input change requires matching actual
+build evidence. The actual imported Python package version and loaded
+library's native version must equal the registered source project version;
+version overrides cannot evade this check. The reviewer must also confirm
+actual compiler/configure/build options, dependencies and the relationship
+between successful output and artifact bytes; the driver checks the exact
+evidence pins and source objects,
 not the reviewer's identity or an untrusted build log's authenticity. Both
 native-build evidence files reside in the authorized private archive.
 

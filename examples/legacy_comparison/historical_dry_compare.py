@@ -45,11 +45,12 @@ from register_manifest import exact_reference, verify_source_lock
 
 METHOD = "historical_dry_ke"
 REVIEW_SCHEMA = "independent-actual-old-dry-review-1"
-BUILD_REVIEW_SCHEMA = "independent-openlbm-native-build-review-1"
+BUILD_REVIEW_SCHEMA = "independent-openlbm-native-build-review-2"
 BUILD_CHECKS = (
     "actual_clean_source_and_build_config_reviewed",
     "actual_successful_build_log_reviewed",
     "actual_built_artifact_hash_reviewed",
+    "actual_native_version_matches_project_reviewed",
 )
 REVIEW_CHECKS = (
     "independent_old_source_build_reviewed",
@@ -164,8 +165,8 @@ def verify_review(review, *, case, receipt, proof, accounting_sha, accounting_te
 
 
 def native_build_identity(checkout):
-    """Native build inputs, independent of Python-only or docs-only commits."""
-    sources = ("cpp", "CMakeLists.txt", "Makefile")
+    """Native build inputs, including the CMake-configured package version."""
+    sources = ("cpp", "CMakeLists.txt", "Makefile", "pyproject.toml")
     extra = subprocess.check_output(  # noqa: S603
         ["git", "-C", str(checkout), "ls-files", "--others", "--", *sources],
         text=True,
@@ -184,7 +185,47 @@ def native_build_identity(checkout):
     }
 
 
-def verify_native_build_review(review, *, native_sha, sources, build_log_sha):
+def project_version(checkout):
+    """Read the exact double-quoted project version accepted by CMake.
+
+    Intentionally reject ambiguous/malformed source metadata rather than
+    relying on a best-effort parser or a build-dependent SKBUILD override.
+    This small strict lexer also works with Python 3.10 (no tomllib).
+    """
+    sections, versions = 0, []
+    in_project = False
+    for line in (checkout / "pyproject.toml").read_text(encoding="utf-8").splitlines():
+        if re.fullmatch(r"[ \t]*\[project\][ \t]*(?:#.*)?", line):
+            require(
+                re.fullmatch(r"[ \t]*\[project\][ \t]*", line),
+                "ambiguous project section for CMake version",
+            )
+            sections += 1
+            in_project = True
+        elif re.match(r"^[ \t]*\[", line):
+            in_project = False
+        elif in_project and re.match(r"^[ \t]*(?:version|\"version\"|'version')\s*=", line):
+            match = re.fullmatch(r'[ \t]*version[ \t]*=[ \t]*"([^"\\]+)"[ \t]*(?:#.*)?', line)
+            require(match is not None, "literal double-quoted CMake project version required")
+            versions.append(match.group(1))
+    require(sections == 1 and len(versions) == 1, "one exact project version required")
+    version = versions[0]
+    require(
+        re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*", version),
+        "CMake project version must start with a numeric version",
+    )
+    return version
+
+
+def require_native_version(model, expected):
+    actual = model.version
+    require(
+        actual == expected, "actual loaded native version differs from registered project version"
+    )
+    return actual
+
+
+def verify_native_build_review(review, *, native_sha, sources, build_log_sha, expected_version):
     """Require independent review of actual successful build and output identity."""
     require(
         isinstance(review, dict)
@@ -198,6 +239,10 @@ def verify_native_build_review(review, *, native_sha, sources, build_log_sha):
     require(review.get("build_log_sha256") == build_log_sha, "review actual build log pin differs")
     require(
         review.get("native_source_git_objects") == sources, "review native source objects differ"
+    )
+    require(
+        review.get("actual_native_version") == expected_version,
+        "review actually built native version differs from registered project version",
     )
     require(
         isinstance(review.get("checks"), dict)
@@ -538,11 +583,13 @@ def main():
     exact_reference(m, load_json(ledger))
     checkout = verify_source_lock(m["native"])
     native_sources = native_build_identity(checkout)
+    expected_version = project_version(checkout)
     verify_native_build_review(
         load_json(build_review),
         native_sha=m["native"]["sha256"],
         sources=native_sources,
         build_log_sha=args.native_build_log_sha,
+        expected_version=expected_version,
     )
     require(
         Path(__file__).resolve()
@@ -589,6 +636,8 @@ def main():
         "python_package_sha256": python_hashes,
         "comparison_source_sha256": comparison_hashes,
         "native_source_git_objects": native_sources,
+        "expected_project_native_version": expected_version,
+        "native_build_review_schema": BUILD_REVIEW_SCHEMA,
         "independent_native_build_review_sha256": args.native_build_review_sha,
         "native_build_log_sha256": args.native_build_log_sha,
         "driver_sha256": digest(Path(__file__)),
@@ -615,6 +664,10 @@ def main():
         "actual imported package differs",
     )
     loaded_package_lock(checkout, python_hashes)
+    require(
+        getattr(openlbm, "__version__", None) == expected_version,
+        "actual imported Python package version differs from registered project version",
+    )
     os.umask(0o077)
     output.mkdir(mode=0o700, exist_ok=False)
     start = time.perf_counter()
@@ -644,10 +697,13 @@ def main():
             model._core.has_get_num_threads and model.num_threads == m["native"]["num_threads"],
             "actual native thread count differs from registered allocation",
         )
+        actual_native_version = require_native_version(model, expected_version)
         runtime = verify_wsl_runtime(m["native"]) if args.execution_mode == "wsl" else {}
         new, forcing, stats = integrate_history(model, c, d)
+        require_native_version(model, expected_version)
         report.update(
-            native_version=model.version,
+            native_version=actual_native_version,
+            actual_python_package_version=openlbm.__version__,
             actual_native_num_threads=model.num_threads,
             stats=stats,
             imported_openlbm_sources=loaded_package_lock(checkout, python_hashes),
@@ -658,7 +714,8 @@ def main():
         verify_source_lock(m["native"]) == checkout
         and package_lock(checkout) == python_hashes
         and comparison_lock(checkout) == comparison_hashes
-        and native_build_identity(checkout) == native_sources,
+        and native_build_identity(checkout) == native_sources
+        and project_version(checkout) == expected_version,
         "registered package/native identity changed",
     )
     require(
