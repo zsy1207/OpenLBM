@@ -210,6 +210,15 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      - name: Cache cibuildwheel assets (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/AppData/Local/pypa/cibuildwheel/Cache
+          key: ${{ runner.os }}-cibuildwheel-${{ hashFiles('pyproject.toml', '.github/scripts/build_windows_wheel.cmd') }}
+          restore-keys: |
+            ${{ runner.os }}-cibuildwheel-
+
       - name: Build Linux wheels with cibuildwheel
         if: runner.os == 'Linux'
         uses: pypa/cibuildwheel@faf86a6ed7efa889faf6996aa23820831055001a # v2.23.3
@@ -235,27 +244,62 @@ jobs:
           fi
           python .github/scripts/smoke_test_wheel.py --wheel-dir wheelhouse --label "Wheel" --check-delvewheel "${extra[@]}"
 
+      - name: Set up compiler cache for sdist build
+        uses: ./.github/actions/setup-compiler-cache
+
+      - name: Install ccache (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache
+
+      - name: Cache sdist ccache compiler objects (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-sdist-ccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**') }}
+          restore-keys: |
+            ${{ runner.os }}-sdist-ccache-
+
+      - name: Cache sdist sccache compiler objects (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ runner.os }}-sdist-sccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**') }}
+          restore-keys: |
+            ${{ runner.os }}-sdist-sccache-
+
       - name: Build sdist and verify sdist-to-wheel installation outside repository
         shell: bash
         run: |
           python -m pip install --upgrade build
-          python - <<'PY'
+          sdist_script="${RUNNER_TEMP:-/tmp}/openlbm-verify-sdist.py"
+          trap 'rm -f "${sdist_script}"' EXIT
+          cat <<'PY' > "${sdist_script}"
+          import os
+          import shutil
           import subprocess
           import sys
           import tarfile
           import tempfile
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
 
           repo_root = Path.cwd()
           smoke_script = repo_root / ".github" / "scripts" / "smoke_test_wheel.py"
-          with tempfile.TemporaryDirectory() as tmp:
-              tmp_dir = Path(tmp)
-              dist_dir = tmp_dir / "dist"
-              wheel_dir = tmp_dir / "sdist-wheelhouse"
+          base_temp = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+          work_dir = base_temp / "openlbm-sdist-verify"
+          if work_dir.exists():
+              shutil.rmtree(work_dir)
+          work_dir.mkdir(parents=True, exist_ok=True)
+          try:
+              dist_dir = work_dir / "dist"
+              wheel_dir = work_dir / "sdist-wheelhouse"
 
               subprocess.run(
                   [sys.executable, "-m", "build", "--sdist", "--outdir", str(dist_dir), str(repo_root)],
-                  cwd=tmp_dir,
+                  cwd=work_dir,
                   check=True,
               )
               sdists = sorted(dist_dir.glob("openlbm-*.tar.gz"))
@@ -264,13 +308,85 @@ jobs:
 
               with tarfile.open(sdist, "r:gz") as tf:
                   names = tf.getnames()
-              assert any(n.endswith("/CMakeLists.txt") for n in names), "CMakeLists.txt missing from sdist"
-              assert any("/cpp/src/" in n and n.endswith(".cpp") for n in names), "cpp/src/*.cpp missing from sdist"
-              assert any("/cpp/include/" in n and n.endswith(".hpp") for n in names), "cpp/include/*.hpp missing from sdist"
+                  assert names, "sdist archive is empty"
+                  top_levels = set()
+                  for name in names:
+                      p = PurePosixPath(name)
+                      assert not p.is_absolute(), f"Absolute path in sdist: {name}"
+                      assert ".." not in p.parts, f"Path traversal in sdist: {name}"
+                      assert p.parts, f"Empty path in sdist: {name}"
+                      top_levels.add(p.parts[0])
+                  assert len(top_levels) == 1, (
+                      f"Expected 1 common top-level directory in sdist, found {sorted(top_levels)}"
+                  )
+                  top_dir = next(iter(top_levels))
+                  assert f"{top_dir}/CMakeLists.txt" in names, "CMakeLists.txt missing from sdist"
+                  assert any(
+                      n.startswith(f"{top_dir}/cpp/src/") and n.endswith(".cpp") for n in names
+                  ), "cpp/src/*.cpp missing from sdist"
+                  assert any(
+                      n.startswith(f"{top_dir}/cpp/include/") and n.endswith(".hpp") for n in names
+                  ), "cpp/include/*.hpp missing from sdist"
+
+              wheel_env = os.environ.copy()
+              if sys.platform == "win32":
+                  assert shutil.which("cl"), "cl.exe not found on PATH; MSVC environment missing"
+                  assert shutil.which("ninja"), "ninja not found on PATH"
+                  assert wheel_env.get("INCLUDE") and wheel_env.get("LIB"), (
+                      "MSVC INCLUDE/LIB environment variables missing"
+                  )
+                  # Verify pip's actual .tar.gz archive unpacking and PEP 517 metadata handling
+                  # directly on the sdist archive before building from a deterministic directory
+                  # for sccache cache hits.
+                  subprocess.run(
+                      [
+                          sys.executable,
+                          "-m",
+                          "pip",
+                          "install",
+                          "--no-deps",
+                          "--dry-run",
+                          "--ignore-installed",
+                          str(sdist),
+                      ],
+                      cwd=work_dir,
+                      check=True,
+                  )
+                  extract_dir = work_dir / "src"
+                  with tarfile.open(sdist, "r:gz") as tf:
+                      tf.extractall(extract_dir, filter="data")
+                  extracted_entries = sorted(extract_dir.iterdir())
+                  assert (
+                      len(extracted_entries) == 1
+                      and extracted_entries[0].is_dir()
+                      and extracted_entries[0].name == top_dir
+                  ), f"Expected single extracted sdist directory {top_dir!r}, found {extracted_entries}"
+                  wheel_target = extracted_entries[0]
+                  wheel_env["CMAKE_GENERATOR"] = "Ninja"
+                  wheel_env["CC"] = "cl"
+                  wheel_env["CXX"] = "cl"
+                  wheel_env["CMAKE_ARGS"] = (
+                      "-DCMAKE_C_COMPILER_LAUNCHER=sccache "
+                      "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache "
+                      "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF "
+                      "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded"
+                  )
+              else:
+                  pip_tmp = work_dir / "tmp"
+                  pip_tmp.mkdir(parents=True, exist_ok=True)
+                  wheel_env["CCACHE_BASEDIR"] = str(work_dir)
+                  wheel_env["TMPDIR"] = str(pip_tmp)
+                  wheel_env["CMAKE_ARGS"] = (
+                      "-DCMAKE_C_COMPILER_LAUNCHER=ccache "
+                      "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache "
+                      "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF"
+                  )
+                  wheel_target = sdist
 
               subprocess.run(
-                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), str(sdist)],
-                  cwd=tmp_dir,
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), str(wheel_target)],
+                  cwd=work_dir,
+                  env=wheel_env,
                   check=True,
               )
               subprocess.run(
@@ -282,10 +398,25 @@ jobs:
                       "--label",
                       "Sdist-to-wheel",
                   ],
-                  cwd=tmp_dir,
+                  cwd=work_dir,
                   check=True,
               )
+          finally:
+              shutil.rmtree(work_dir, ignore_errors=True)
           PY
+
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            ccache -z
+            python "${sdist_script}"
+            ccache -s -v
+            cacheable=$(ccache --print-stats | awk '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit|cache_miss)$/ { sum += $2 } END { print sum + 0 }')
+            echo "ccache cacheable calls: ${cacheable}"
+            test "${cacheable}" -gt 0
+          elif [[ "$RUNNER_OS" == "Windows" ]]; then
+            bash .github/scripts/run_with_sccache.sh python "${sdist_script}"
+          else
+            python "${sdist_script}"
+          fi
 
       - name: Upload built wheels
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -293,3 +424,12 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
           if-no-files-found: error
+
+      - name: Report and stop sccache server (Windows)
+        if: runner.os == 'Windows' && always()
+        shell: bash
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
