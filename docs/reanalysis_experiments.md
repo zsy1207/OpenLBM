@@ -43,6 +43,22 @@ Record source hashes, coordinates, data time statistics, masks and anchor rates,
 
 [examples/reanalysis_transient.py](../examples/reanalysis_transient.py) accepts user-input native NetCDF, generates the idealized October thermal Gaussian (or accepts thermal forcing), records options/hashes, actual-time-step left-endpoint daily means, separate endpoints and true trailing tendency. Record both requested and effective spectral projection: an explicitly raw run rejects inputs whose loaded model retains a projected basic-state provenance flag. Use a genuinely unprojected native input for the raw comparison. It checks amplitude every six hours; hard-stop maxima 100 m/s wind, 50 K temperature or 10% relative Ps anomaly; smaller 50 m/s, 15 K, 5% warnings are not a proof of linear validity below them. An independent GMRES check is optional and can fail. The original scientific runner actually executed the reported experiments. The portable entry point has passed CLI help, pure NumPy forcing/damping checks and exact pinned Ruff, not an additional formal model run. Actual installed package/native version and native library SHA are recorded, and optional expected input/native SHA arguments reject mismatches; the reference source label alone is not a runtime provenance guarantee.
 
+The current portable runner uses the **modern strict dry linear** SB/SHIFTED
+operator with either modern IMEX or RK4. `--profile classic` selects only the
+historical-alternative damping rates; it never selects AS, `historical_shifted`,
+or the optional [historical dry time integrator](legacy-tintgr-dry.md). Inputs
+are U/V/T/true Ps and explicitly thermal heating, not interactive humidity,
+convection or moist forcing. The actual successful model configuration,
+including all six SI constants (radius, omega, gravity, r_gas, cp, p_ref),
+spatial scheme/damping metadata and dry pressure convention, is saved in the
+new run's final `manifest.json` via `get_physical_config()`. Use a matching
+current API/native build; the earlier immutable run reports remain unchanged.
+The modern packed surface-pressure perturbation is dimensionless `pi_prime`
+(delta ln Ps), and its grid pressure anomaly is the *linear* `Ps_basic * pi_prime`
+in Pa. Reported relative pressure anomalies divide by true basic Ps; they are
+not the nonlinear physical pressure history of `LegacyTintgrDry`. No historical
+dry AS/KE reanalysis reproduction is claimed by this runner.
+
 ~~~bash
 python examples/reanalysis_transient.py --self-test
 python examples/reanalysis_transient.py --basic basic.nc --output october-check --days 1

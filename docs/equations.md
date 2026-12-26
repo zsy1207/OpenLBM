@@ -23,7 +23,10 @@ equations in a terrain-following pressure coordinate. It computes linear
 perturbations about a fixed atmospheric basic state. It is not a nonlinear
 general circulation model: moist thermodynamics, interactive convection,
 radiation, nonlinear perturbation–perturbation interactions and evolving
-background fields are outside this model.
+background fields are outside the strict production linear model. The separate,
+explicitly opt-in [historical dry time integrator](legacy-tintgr-dry.md) can
+include the historically retained quadratic dry kinetic-energy tendency; it
+does not alter the linear operator or introduce moist physics.
 
 The nonlinear equations below define the physical system being linearized.
 They also provide the starting point for a separately implemented verification
@@ -818,14 +821,18 @@ comparison (specific legacy metadata must be independently checked):
   stepping/startup differ from modern SB/IMEX. A long diffusion coefficient
   timescale need not imply a small discrete rate on thin sigma layers.
 - A heating-only classic run is not necessarily an exactly dry linear model:
-  humidity advection and virtual-temperature feedback or finite-amplitude
-  kinetic-energy terms may be active. Confirm the actual historical equations;
-  these are not introduced into the strict dry AS linear option.
+  the old program can contain water-related terms or finite-amplitude
+  kinetic-energy terms. Require genuine zero-Q evidence for the dry comparison.
+  The strict dry AS linear option has no humidity state or quadratic KE;
+  `LegacyTintgrDry(historic_ke=True)` opts into the historical dry KE term
+  separately without changing the strict linear operator.
 - Historical shifted momentum diffusion may use a different denominator
   normalization. With a common scalar e-folding, new shifted momentum
   diffusion removes the degree-one contribution and **renormalizes** to
   the specified rate at N; an old shifted numerator with unshifted
-  denominator is not mathematically identical.
+  denominator is not mathematically identical. The explicit opt-in
+  `historical_shifted` momentum mode implements the latter convention;
+  the modern `shifted` default is unchanged.
 - Forcing must use actual dln(ps)/dt, not a Pa/s field with an assumed
   globally uniform base pressure. Confirm old spectral treatment of the
   mean vorticity/divergence forcing.
@@ -838,10 +845,12 @@ comparison (specific legacy metadata must be independently checked):
   convention (the historical zero-weight first sample can shorten the
   first day's accumulation). Record a clock-matched and, when useful,
   zero-start or refined-time-step sensitivity independently.
-- Compare humidity, streamfunction, potential, pressure velocity or
-  geopotential diagnostics only when their definitions and sampling are
-  known equivalent. Dry equations do not silently substitute a different
-  old diagnostic.
+- Old humidity/liquid-water fields are retained only as exact-zero Q/QL
+  audit evidence under the [dry reference contract](../examples/legacy_comparison/dry-reference-contract.md),
+  never as an OpenLBM response field. Compare dry streamfunction, velocity
+  potential, pressure velocity or geopotential diagnostics only when their
+  definitions and sampling are equivalent. Dry equations do not silently
+  substitute a different old diagnostic.
 
 Thus the first old-vs-new experiments are **same-input closest-physics
 transient comparisons**, with exactly recorded remaining differences,
@@ -853,8 +862,16 @@ reconstruction from exact reproducibility.
 
 ## 9. Independent validation status and acceptance plan
 
-The following are **planned** checks against the frozen, reviewed native
-build; no production FD results are asserted by this equation document.
+The following is the original acceptance protocol for the frozen 9ee
+formulation. The independently executed ee528ad report linked above passed
+97 cases / 602 directions for the explicitly covered Simmons–Burridge and
+legacy-midpoint schemes with default SI constants. It is not an acceptance
+report for all current options or different physical constants. Later
+independent synthetic tests cover [opt-in AS](../tests/test_arakawa_suarez.py)
+and the [combined AS + `historical_shifted` mode](../tests/test_historical_hdiff.py),
+as described in the [FD verification scope](../validation/nonlinear_fd/README.md). Those
+test the dry linear operator at default constants, not the full finite-
+amplitude historical dry time method or genuine old-model agreement.
 
 1. Pin Git commit/tree, build record and shared-library SHA; confirm public
    physical constants and mode/axis conventions, including analytic scalar
