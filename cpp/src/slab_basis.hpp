@@ -61,7 +61,7 @@ inline std::size_t gmres_aug_bytes(std::size_t n, std::size_t k_aug) noexcept {
 // Upper bound on total GMRES Krylov allocations (bytes) for state size n, subspace dimension m,
 // and up to k_aug retained LGMRES augmentation pairs:
 // - V basis: m cache-line-aligned double columns
-// - Z basis (when flexible): m cache-line-aligned float columns stored in FloatBasis
+// - Z basis (when flexible): m cache-line-aligned float columns stored in FloatSlabBasis
 // - LGMRES augmentation: k_aug retained (Z_aug, W_aug) double vector pairs
 // - Upper-Hessenberg H: sum_{j=0}^{m-1} (j + 2) = m * (m + 3) / 2 doubles
 // - BasisOrthogonalizer::gram_: sum_{j=0}^{m-1} j = m * (m - 1) / 2 doubles
@@ -100,7 +100,7 @@ inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexibl
 //   (single-column FP64 V_d fast path without Z or blocked FP64 scratch).
 // - Flexible:
 //   - V_f basis: m cache-line-aligned float columns (FloatSlabBasis)
-//   - Z basis: m cache-line-aligned float columns (FloatBasis / FloatSlabBasis)
+//   - Z basis: m cache-line-aligned float columns (FloatSlabBasis)
 //   - LGMRES augmentation: k_aug retained (Z_aug, W_aug) double vector pairs
 //   - Blocked FP64 scratch: (2 * kArnoldiBlockSize - 1) cache-line-aligned double vectors
 //     (w_blk_buf[1..s-1] + q_blk_buf[0..s-1])
@@ -248,7 +248,7 @@ inline int gcrodr_max_recycle_depth(int m_max, bool flexible) noexcept {
 //   2 aligned buffers (r_buf, w_buf) + 2 EquationScale double vectors (w, inv_w) +
 //   workspace metadata overhead
 // - V basis: (m + 1) cache-line-aligned double columns (holds [C_k, V_{0..m-k}])
-// - Z basis (when flexible): m cache-line-aligned float columns stored in FloatBasis
+// - Z basis (when flexible): m cache-line-aligned float columns stored in FloatSlabBasis
 // - V_tilde basis (when flexible and k_max > 0): k_max cache-line-aligned float columns
 // - BasisOrthogonalizer: gram_ ((m + 1) * m / 2 doubles + row headers),
 //   partial_ (2 * max(64, 2 * (m + 1)) * nblk doubles), tile_sq0_/tile_sq_ (2 * nblk), coef_ (m+1)
@@ -512,7 +512,7 @@ public:
                 const std::size_t back_bytes = slabs_.back().bytes;
                 const std::size_t remaining =
                     (col_ptrs_.size() >= back_cols) ? (col_ptrs_.size() - back_cols) : 0;
-                if (remaining == 0 && col_ptrs_.size() > new_max_sz) {
+                if (remaining == 0) {
                     // Single remaining slab exceeds new_max: release it so slabs don't stay
                     // oversized.
                     clear_slabs();
