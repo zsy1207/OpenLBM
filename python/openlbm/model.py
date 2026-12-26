@@ -8,12 +8,13 @@ import operator
 import time as _time
 import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, fields, replace
 from enum import IntEnum
 from numbers import Real
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import numpy as np
 
@@ -624,6 +625,57 @@ def _inspect_xarray_data_vars(
         meta_dims[var_name] = dims
         meta_attrs[var_name] = dict(getattr(da, "attrs", {}))
     return meta_shapes, meta_dims, meta_attrs, time_dims
+
+
+def _load_metadata_first(
+    source: Any,
+    *,
+    backend: Literal["netcdf", "xarray"],
+    alias_table: Mapping[str, tuple[str, ...]],
+    kind: str,
+    allow_empty: bool,
+    max_bytes: int | None,
+    metadata_required_aliases: Mapping[str, tuple[str, ...]] | None = None,
+    pre_read_validate: Callable[..., None] | None = None,
+    stacklevel: int = 4,
+) -> tuple[dict[str, Any], dict[str, str | None], tuple[tuple[int, ...], ...]]:
+    """Run two-pass metadata-first resolution, selective reading, and warning emission."""
+    limit_bytes = _validate_max_bytes(max_bytes)
+    if backend == "netcdf":
+        ctx: AbstractContextManager[Any] = _open_netcdf_dataset(source)
+        coord_attr, inspect_vars, read_selected = (
+            "variables",
+            _inspect_netcdf_data_vars,
+            _read_netcdf_dataset,
+        )
+    elif backend == "xarray":
+        ctx = nullcontext(source)
+        coord_attr, inspect_vars, read_selected = "coords", _inspect_xarray_data_vars, _from_xarray
+    else:
+        raise ValueError(f"Unsupported metadata-first loader backend: {backend!r}")
+
+    with ctx as ds:
+        coord_lens = _validate_1d_coord_shapes_from_mapping(getattr(ds, coord_attr))
+        meta_shapes, meta_dims, meta_attrs, time_dims = inspect_vars(ds)
+        resolve_kwargs: dict[str, Any] = {
+            "var_attrs": meta_attrs,
+            "metadata_required_aliases": metadata_required_aliases,
+            "kind": kind,
+            "allow_empty": allow_empty,
+            "field_ndims": {name: len(shape) for name, shape in meta_shapes.items()},
+        }
+        resolved_meta = resolve_fields(
+            meta_shapes, alias_table, warn_unrecognized=False, **resolve_kwargs
+        )
+        if pre_read_validate is not None:
+            pre_read_validate(coord_lens, resolved_meta, meta_shapes, meta_dims, time_dims)
+        selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
+        data = read_selected(ds, max_bytes=limit_bytes, variables=selected_vars)
+
+    resolve_fields(
+        meta_shapes, alias_table, warn_unrecognized=True, stacklevel=stacklevel, **resolve_kwargs
+    )
+    return data, resolved_meta, tuple(meta_shapes.values())
 
 
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
@@ -2905,32 +2957,13 @@ class DryLBM:
         ``hdiff_momentum_mode=HdiffMomentumMode.SHIFTED`` explicitly to migrate.
         """
         _preflight_transient_only_io(kwargs)
-        limit_bytes = _validate_max_bytes(max_bytes)
-        with _open_netcdf_dataset(path) as ds:
-            _validate_1d_coord_shapes_from_mapping(ds.variables)
-            meta_shapes, _meta_dims, meta_attrs, _time_dims = _inspect_netcdf_data_vars(ds)
-            meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
-            resolved_meta = resolve_fields(
-                meta_shapes,
-                BASIC_STATE_ALIASES,
-                var_attrs=meta_attrs,
-                kind="basic-state",
-                allow_empty=allow_empty,
-                warn_unrecognized=False,
-                field_ndims=meta_ndims,
-            )
-            selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
-            data = _read_netcdf_dataset(ds, max_bytes=limit_bytes, variables=selected_vars)
-
-        resolve_fields(
-            meta_shapes,
-            BASIC_STATE_ALIASES,
-            var_attrs=meta_attrs,
+        data, resolved_meta, fallback_shapes = _load_metadata_first(
+            path,
+            backend="netcdf",
+            alias_table=BASIC_STATE_ALIASES,
             kind="basic-state",
             allow_empty=allow_empty,
-            warn_unrecognized=True,
-            field_ndims=meta_ndims,
-            stacklevel=3,
+            max_bytes=max_bytes,
         )
         return cls._from_io_dict(
             data,
@@ -2939,7 +2972,7 @@ class DryLBM:
             max_nlev=max_nlev,
             allow_empty=allow_empty,
             resolved=resolved_meta,
-            fallback_shapes=tuple(meta_shapes.values()),
+            fallback_shapes=fallback_shapes,
             **kwargs,
         )
 
@@ -3021,67 +3054,49 @@ class DryLBM:
         damping settings; pass overrides explicitly when needed.
         """
         _preflight_transient_only_io(kwargs)
-        # Validate and inspect 1D coordinate shapes from metadata first (matching
-        # _from_io_dict order so 2D lat/lon diagnostics fire before field resolution).
-        limit_bytes = _validate_max_bytes(max_bytes)
-        nlev_meta, nlat_meta, nlon_meta = _validate_1d_coord_shapes_from_mapping(dataset.coords)
 
-        # Resolve basic-state roles from metadata (names + attrs) only, without
-        # touching .values, so dimension inference matches _from_io_dict.
-        meta_shapes, meta_dims, meta_attrs, time_dims = _inspect_xarray_data_vars(dataset)
-        meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
+        def _validate_xarray_grid_before_read(
+            coord_lens: tuple[int | None, int | None, int | None],
+            resolved_meta: Mapping[str, str | None],
+            meta_shapes: Mapping[str, tuple[int, ...]],
+            meta_dims: Mapping[str, tuple[str, ...]],
+            time_dims: Collection[str],
+        ) -> None:
+            selected_shapes: list[tuple[int, ...]] = []
+            for key in resolved_meta.values():
+                if key is not None:
+                    shape = meta_shapes[key]
+                    _validate_selected_field_shape(
+                        key, shape, dims=meta_dims.get(key), time_dims=time_dims
+                    )
+                    selected_shapes.append(shape)
 
-        resolved_meta = resolve_fields(
-            meta_shapes,
-            BASIC_STATE_ALIASES,
-            var_attrs=meta_attrs,
+            infer_shapes = (
+                tuple(selected_shapes)
+                if selected_shapes
+                else (tuple(meta_shapes.values()) if allow_empty else ())
+            )
+            nlev_meta, nlat_meta, nlon_meta = coord_lens
+            nlev_meta, nlat_meta, nlon_meta, eff_trunc, _ = _infer_and_validate_io_grid(
+                nlev=nlev_meta,
+                nlat=nlat_meta,
+                nlon=nlon_meta,
+                fallback_shapes=infer_shapes,
+                attrs=dict(getattr(dataset, "attrs", {}) or {}),
+                truncation=truncation,
+                max_nlev=max_nlev,
+                max_truncation=max_truncation,
+            )
+            _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)
+
+        data, resolved_meta, fallback_shapes = _load_metadata_first(
+            dataset,
+            backend="xarray",
+            alias_table=BASIC_STATE_ALIASES,
             kind="basic-state",
             allow_empty=allow_empty,
-            warn_unrecognized=False,
-            field_ndims=meta_ndims,
-        )
-
-        selected_shapes: list[tuple[int, ...]] = []
-        for key in resolved_meta.values():
-            if key is not None:
-                shape = meta_shapes[key]
-                _validate_selected_field_shape(
-                    key,
-                    shape,
-                    dims=meta_dims.get(key),
-                    time_dims=time_dims,
-                )
-                selected_shapes.append(shape)
-
-        infer_shapes = (
-            tuple(selected_shapes)
-            if selected_shapes
-            else (tuple(meta_shapes.values()) if allow_empty else ())
-        )
-        attrs_meta = dict(getattr(dataset, "attrs", {}) or {})
-        nlev_meta, nlat_meta, nlon_meta, eff_trunc, _ = _infer_and_validate_io_grid(
-            nlev=nlev_meta,
-            nlat=nlat_meta,
-            nlon=nlon_meta,
-            fallback_shapes=infer_shapes,
-            attrs=attrs_meta,
-            truncation=truncation,
-            max_nlev=max_nlev,
-            max_truncation=max_truncation,
-        )
-        _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)
-
-        selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
-        data = _from_xarray(dataset, max_bytes=limit_bytes, variables=selected_vars)
-        resolve_fields(
-            meta_shapes,
-            BASIC_STATE_ALIASES,
-            var_attrs=meta_attrs,
-            kind="basic-state",
-            allow_empty=allow_empty,
-            warn_unrecognized=True,
-            field_ndims=meta_ndims,
-            stacklevel=3,
+            max_bytes=max_bytes,
+            pre_read_validate=_validate_xarray_grid_before_read,
         )
         return cls._from_io_dict(
             data,
@@ -3090,7 +3105,7 @@ class DryLBM:
             max_nlev=max_nlev,
             allow_empty=allow_empty,
             resolved=resolved_meta,
-            fallback_shapes=tuple(meta_shapes.values()),
+            fallback_shapes=fallback_shapes,
             **kwargs,
         )
 
@@ -3371,34 +3386,14 @@ class DryLBM:
             data = read_grib(p, max_bytes=max_bytes)
             return self._read_forcing_from_io_dict(data, allow_empty=allow_empty)
 
-        limit_bytes = _validate_max_bytes(max_bytes)
-        with _open_netcdf_dataset(p) as ds:
-            _validate_1d_coord_shapes_from_mapping(ds.variables)
-            meta_shapes, _meta_dims, meta_attrs, _time_dims = _inspect_netcdf_data_vars(ds)
-            meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
-            resolved_meta = resolve_fields(
-                meta_shapes,
-                FORCING_ALIASES,
-                var_attrs=meta_attrs,
-                metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
-                kind="forcing",
-                allow_empty=allow_empty,
-                warn_unrecognized=False,
-                field_ndims=meta_ndims,
-            )
-            selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
-            data = _read_netcdf_dataset(ds, max_bytes=limit_bytes, variables=selected_vars)
-
-        resolve_fields(
-            meta_shapes,
-            FORCING_ALIASES,
-            var_attrs=meta_attrs,
+        data, resolved_meta, _fallback_shapes = _load_metadata_first(
+            p,
+            backend="netcdf",
+            alias_table=FORCING_ALIASES,
             metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
             kind="forcing",
             allow_empty=allow_empty,
-            warn_unrecognized=True,
-            field_ndims=meta_ndims,
-            stacklevel=3,
+            max_bytes=max_bytes,
         )
         return self._read_forcing_from_io_dict(
             data, allow_empty=allow_empty, resolved=resolved_meta
@@ -3418,32 +3413,14 @@ class DryLBM:
         tendency ``standard_name`` / SI ``units`` metadata, applying the same
         axis, unit, and orientation checks as :meth:`read_forcing`.
         """
-        limit_bytes = _validate_max_bytes(max_bytes)
-        _validate_1d_coord_shapes_from_mapping(dataset.coords)
-        meta_shapes, _meta_dims, meta_attrs, _time_dims = _inspect_xarray_data_vars(dataset)
-        meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
-        resolved_meta = resolve_fields(
-            meta_shapes,
-            FORCING_ALIASES,
-            var_attrs=meta_attrs,
+        data, resolved_meta, _fallback_shapes = _load_metadata_first(
+            dataset,
+            backend="xarray",
+            alias_table=FORCING_ALIASES,
             metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
             kind="forcing",
             allow_empty=allow_empty,
-            warn_unrecognized=False,
-            field_ndims=meta_ndims,
-        )
-        selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
-        data = _from_xarray(dataset, max_bytes=limit_bytes, variables=selected_vars)
-        resolve_fields(
-            meta_shapes,
-            FORCING_ALIASES,
-            var_attrs=meta_attrs,
-            metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
-            kind="forcing",
-            allow_empty=allow_empty,
-            warn_unrecognized=True,
-            field_ndims=meta_ndims,
-            stacklevel=3,
+            max_bytes=max_bytes,
         )
         return self._read_forcing_from_io_dict(
             data, allow_empty=allow_empty, resolved=resolved_meta
@@ -3697,61 +3674,46 @@ class DryLBM:
         )
 
     def _warn_if_grib_nonroundtrippable(self) -> None:
-        sh_tb = (
-            self.sigma_half[::-1] if self.sigma_half[0] > self.sigma_half[-1] else self.sigma_half
+        flags = _check_grib_nonroundtrippable_config(
+            vertical_scheme=self.vertical_scheme,
+            hdiff_momentum_mode=self.hdiff_momentum_mode,
+            sigma=self.sigma,
+            sigma_half=self.sigma_half,
+            damping_preset=self.damping_preset,
+            hdiff_order=self.hdiff_order,
+            hdiff_efold_sec=self.hdiff_efold_sec,
+            pi_damping=self.pi_damping,
+            has_custom_damping_profiles=bool(self._has_custom_damping_profiles),
         )
-        midpoint_tb = _midpoint_sigma_half_tb(self.sigma)
-        has_non_midpoint_interfaces = not np.allclose(sh_tb, midpoint_tb, atol=1e-12, rtol=0.0)
-        is_non_legacy_scheme = self.vertical_scheme != VerticalScheme.LEGACY_MIDPOINT
-        is_non_legacy_hdiff = self.hdiff_momentum_mode != HdiffMomentumMode.LEGACY
-        is_non_default_preset = self.damping_preset != "default"
-        is_non_default_hdiff_order = self.hdiff_order != _DEFAULT_HDIFF_ORDER
-        is_non_default_hdiff_efold = not math.isclose(
-            self.hdiff_efold_sec, _DEFAULT_HDIFF_EFOLD_SEC, rel_tol=1e-12, abs_tol=0.0
-        )
-        is_non_default_pi_damping = not math.isclose(
-            self.pi_damping, _DEFAULT_PI_DAMPING, rel_tol=0.0, abs_tol=0.0
-        )
-        has_custom_damping_profiles = bool(self._has_custom_damping_profiles)
         has_custom_physical_constants = self._has_custom_physical_constants
 
-        if (
-            has_non_midpoint_interfaces
-            or is_non_legacy_scheme
-            or is_non_legacy_hdiff
-            or is_non_default_preset
-            or is_non_default_hdiff_order
-            or is_non_default_hdiff_efold
-            or is_non_default_pi_damping
-            or has_custom_damping_profiles
-            or has_custom_physical_constants
-        ):
+        if any(flags.values()) or has_custom_physical_constants:
             lost: list[str] = []
             reimport_args: list[str] = []
-            if is_non_legacy_scheme:
+            if flags["is_non_legacy_scheme"]:
                 lost.append(f"vertical_scheme={self.vertical_scheme.name.lower()!r}")
                 reimport_args.append(f"vertical_scheme=VerticalScheme.{self.vertical_scheme.name}")
-            if has_non_midpoint_interfaces:
+            if flags["has_non_midpoint_interfaces"]:
                 lost.append("non-midpoint sigma_half interfaces")
                 reimport_args.append("sigma_half=...")
-            if is_non_legacy_hdiff:
+            if flags["is_non_legacy_hdiff"]:
                 lost.append(f"hdiff_momentum_mode={self.hdiff_momentum_mode.name.lower()!r}")
                 reimport_args.append(
                     f"hdiff_momentum_mode=HdiffMomentumMode.{self.hdiff_momentum_mode.name}"
                 )
-            if is_non_default_preset:
+            if flags["is_non_default_preset"]:
                 lost.append(f"damping_preset={self.damping_preset!r}")
                 reimport_args.append(f"damping_preset={self.damping_preset!r}")
-            if is_non_default_hdiff_order:
+            if flags["is_non_default_hdiff_order"]:
                 lost.append(f"hdiff_order={self.hdiff_order}")
                 reimport_args.append(f"hdiff_order={self.hdiff_order}")
-            if is_non_default_hdiff_efold:
+            if flags["is_non_default_hdiff_efold"]:
                 lost.append(f"hdiff_efold_sec={self.hdiff_efold_sec:g}")
                 reimport_args.append(f"hdiff_efold_sec={self.hdiff_efold_sec:g}")
-            if is_non_default_pi_damping:
+            if flags["is_non_default_pi_damping"]:
                 lost.append(f"pi_damping={self.pi_damping:g}")
                 reimport_args.append(f"pi_damping={self.pi_damping:g}")
-            if has_custom_damping_profiles:
+            if flags["has_custom_damping_profiles"]:
                 lost.append("custom 1D damping profiles")
                 reimport_args.append("rayleigh_vor=.../rayleigh_div=.../newtonian_T=...")
             if has_custom_physical_constants:
@@ -3859,3 +3821,123 @@ class DryLBM:
             attrs=meta,
             damping_profiles=self.get_damping_profiles(),
         )
+
+
+def _check_grib_nonroundtrippable_config(
+    *,
+    vertical_scheme: Any = None,
+    hdiff_momentum_mode: Any = None,
+    sigma: np.ndarray | Sequence[float] | None = None,
+    sigma_half: np.ndarray | Sequence[float] | None = None,
+    damping_preset: Any = None,
+    hdiff_order: Any = None,
+    hdiff_efold_sec: Any = None,
+    pi_damping: Any = None,
+    damping_profiles: Mapping[str, Any] | None = None,
+    has_custom_damping_profiles: bool | None = None,
+) -> dict[str, bool]:
+    """Evaluate which GRIB2-non-roundtrippable settings deviate from defaults.
+
+    Accepts either typed :class:`DryLBM` attributes or raw metadata values read
+    from NetCDF4/xarray files. Malformed or non-finite numeric values and
+    mismatched array shapes are conservatively flagged as non-default.
+    """
+    if vertical_scheme is None:
+        is_non_legacy_scheme = False
+    elif isinstance(vertical_scheme, VerticalScheme):
+        is_non_legacy_scheme = vertical_scheme != VerticalScheme.LEGACY_MIDPOINT
+    else:
+        is_non_legacy_scheme = str(vertical_scheme).strip().lower() != "legacy_midpoint"
+
+    has_non_midpoint_interfaces = False
+    if sigma_half is not None and sigma is not None:
+        try:
+            sh_arr = np.asarray(sigma_half, dtype=np.float64)
+            sh_tb = sh_arr[::-1] if (sh_arr.size >= 2 and sh_arr[0] > sh_arr[-1]) else sh_arr
+            midpoint_tb = _midpoint_sigma_half_tb(np.asarray(sigma, dtype=np.float64))
+            has_non_midpoint_interfaces = sh_tb.shape != midpoint_tb.shape or not np.allclose(
+                sh_tb, midpoint_tb, atol=1e-12, rtol=0.0
+            )
+        except (TypeError, ValueError):
+            has_non_midpoint_interfaces = True
+
+    if hdiff_momentum_mode is None:
+        is_non_legacy_hdiff = False
+    elif isinstance(hdiff_momentum_mode, HdiffMomentumMode):
+        is_non_legacy_hdiff = hdiff_momentum_mode != HdiffMomentumMode.LEGACY
+    else:
+        is_non_legacy_hdiff = str(hdiff_momentum_mode).strip().lower() != "legacy"
+
+    is_non_default_preset = (
+        damping_preset is not None and str(damping_preset).strip().lower() != "default"
+    )
+
+    is_non_default_hdiff_order = False
+    if hdiff_order is not None:
+        if isinstance(hdiff_order, bool):
+            is_non_default_hdiff_order = True
+        elif isinstance(hdiff_order, (float, np.floating)):
+            order_f = float(hdiff_order)
+            is_non_default_hdiff_order = not math.isfinite(order_f) or order_f != float(
+                _DEFAULT_HDIFF_ORDER
+            )
+        else:
+            try:
+                is_non_default_hdiff_order = int(hdiff_order) != _DEFAULT_HDIFF_ORDER
+            except (TypeError, ValueError):
+                is_non_default_hdiff_order = True
+
+    is_non_default_hdiff_efold = False
+    if hdiff_efold_sec is not None:
+        try:
+            efold = float(hdiff_efold_sec)
+            is_non_default_hdiff_efold = not math.isfinite(efold) or not math.isclose(
+                efold, _DEFAULT_HDIFF_EFOLD_SEC, rel_tol=1e-12, abs_tol=0.0
+            )
+        except (TypeError, ValueError):
+            is_non_default_hdiff_efold = True
+
+    is_non_default_pi_damping = False
+    if pi_damping is not None:
+        try:
+            pi_val = float(pi_damping)
+            is_non_default_pi_damping = not math.isfinite(pi_val) or not math.isclose(
+                pi_val, _DEFAULT_PI_DAMPING, rel_tol=0.0, abs_tol=0.0
+            )
+        except (TypeError, ValueError):
+            is_non_default_pi_damping = True
+
+    if has_custom_damping_profiles is not None:
+        custom_profiles = bool(has_custom_damping_profiles)
+    else:
+        custom_profiles = False
+        if damping_profiles and sigma is not None:
+            try:
+                sig_arr = np.asarray(sigma, dtype=np.float64)
+                default_profiles = _default_damping_profiles(sig_arr)
+            except (TypeError, ValueError):
+                custom_profiles = True
+            else:
+                for pname in DAMPING_PROFILE_NAMES:
+                    if pname in damping_profiles and damping_profiles[pname] is not None:
+                        try:
+                            arr = np.asarray(damping_profiles[pname], dtype=np.float64)
+                        except (TypeError, ValueError):
+                            custom_profiles = True
+                            break
+                        if arr.shape != default_profiles[pname].shape or not np.allclose(
+                            arr, default_profiles[pname], rtol=1e-12, atol=1e-15
+                        ):
+                            custom_profiles = True
+                            break
+
+    return {
+        "is_non_legacy_scheme": is_non_legacy_scheme,
+        "has_non_midpoint_interfaces": has_non_midpoint_interfaces,
+        "is_non_legacy_hdiff": is_non_legacy_hdiff,
+        "is_non_default_preset": is_non_default_preset,
+        "is_non_default_hdiff_order": is_non_default_hdiff_order,
+        "is_non_default_hdiff_efold": is_non_default_hdiff_efold,
+        "is_non_default_pi_damping": is_non_default_pi_damping,
+        "has_custom_damping_profiles": custom_profiles,
+    }

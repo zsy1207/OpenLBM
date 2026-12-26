@@ -43,7 +43,6 @@ using detail::compute_gcrodr_budget;
 using detail::compute_gmres_budget;
 using detail::compute_gmres_lowmem_budget;
 using detail::DenseMatrix;
-using detail::FloatBasis;
 using detail::FloatSlabBasis;
 using detail::gcrodr_recycle_depth;
 using detail::GcroDrBudget;
@@ -130,26 +129,6 @@ inline void dot_basis_tile_single(const SlabBasis& V, int count, const double* O
         out[q] = s;
     }
 }
-
-// Single-precision 64-byte aligned column store on top of FloatSlabBasis for GMRES / low-memory
-// GMRES.
-class GmresFloatBasis {
-public:
-    GmresFloatBasis(std::size_t n, int requested_slab_cols, int max_cols)
-        : store_(n, requested_slab_cols, max_cols) {}
-
-    float* ensure_col(int j) { return store_.ensure_col(j); }
-    const float* col(int j) const noexcept { return store_.col(j); }
-
-    // out[0..len) = sum_{i < count} c[i] * column_i[b .. b + len), accumulated in double
-    void combine_tile(const double* c, int count, std::size_t b, std::size_t len,
-                      double* OPENLBM_RESTRICT out) const noexcept {
-        detail::dispatch_float_basis_combine_tile(store_, c, count, b, len, out);
-    }
-
-private:
-    FloatSlabBasis store_;
-};
 
 // Tile dot products: out[p * count + q] = V[q][b..b+len)^T W[p][b..b+len) in FP64,
 // reading each float32 tile of V once across all s vectors.
@@ -922,16 +901,6 @@ inline KrylovRhsStatus init_krylov_rhs(const double* OPENLBM_RESTRICT f_spec,
     return KrylovRhsStatus::Ready;
 }
 
-inline void apply_scaled_precond(const EquationScale& eq, const LinearOperator& op,
-                                 const double* in, double* precond_out, double* out,
-                                 double* scratch, std::size_t N, int& matvecs) {
-    eq.unscale(in, scratch, N);
-    op.apply_preconditioner(scratch, precond_out);
-    op.apply_steady(precond_out, scratch);
-    eq.scale(scratch, out, N);
-    ++matvecs;
-}
-
 // Note: work and res_out may alias (e.g., in-place u_tmp in solve_bicgstab).
 inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const LinearOperator& op,
                                                const double* x, const double* b, double b_norm,
@@ -1049,8 +1018,8 @@ inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::si
 }
 
 // Compute M_cross = W_{m+1}^T * [V_tilde_k, V_{0..j-1}] ((m+1) x m) in fixed tile-summation order.
-inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, int k_old, int j_cur,
-                               std::size_t N, std::ptrdiff_t nblk, int num_threads,
+inline void build_cross_matrix(const SlabBasis& V, const FloatSlabBasis& V_tilde, int k_old,
+                               int j_cur, std::size_t N, std::ptrdiff_t nblk, int num_threads,
                                DenseMatrix& M_cross, std::vector<double>& partial) {
     const int m = k_old + j_cur;
     M_cross = DenseMatrix(m + 1, m, 0.0);
@@ -1127,7 +1096,7 @@ inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, in
 //   Vtilde_new = [V_tilde, V_arn] * P_k   -> V_tilde.col(0..k_new-1)[FP32]
 // Reads each source column once per tile and accumulates 4-way into caller-preallocated
 // per-thread output tiles (zero heap allocations inside the OpenMP parallel region).
-inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde,
+inline void update_recycled_bases_inplace(SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde,
                                           int k_old, int j_cur, const HarmonicRitzResult& hr,
                                           std::size_t N, std::ptrdiff_t nblk, int budgeted_nthreads,
                                           std::vector<double>& recycle_scratch) {
@@ -1385,7 +1354,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
     const int slab_cols_d = flexible ? m_init : 1;
     SlabBasis V_d(use_float_basis ? 0 : N, use_float_basis ? 1 : slab_cols_d, m_cap);
     FloatSlabBasis V_f(use_float_basis ? N : 0, use_float_basis ? m_init : 1, m_cap);
-    GmresFloatBasis Z(N, m_init, m_cap);
+    FloatSlabBasis Z(N, m_init, m_cap);
     BasisOrthogonalizer orthogonalizer_d(use_float_basis ? 0 : N, op.num_threads());
     FloatBasisOrthogonalizer orthogonalizer_f(use_float_basis ? N : 0, op.num_threads());
 
@@ -1733,7 +1702,8 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
             for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, N - b0);
-                Z.combine_tile(y_sol.data(), j_arn, b0, len, dx.data() + b0);
+                detail::dispatch_float_basis_combine_tile(Z, y_sol.data(), j_arn, b0, len,
+                                                          dx.data() + b0);
             }
         } else if (j_arn == 1) {
             // z is still the first preconditioned basis vector. An exact
@@ -1939,8 +1909,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     double* u_tmp = nullptr;
     double* w = nullptr;
     SlabBasis* V_ptr = nullptr;
-    FloatBasis* Z = nullptr;
-    FloatBasis* V_tilde = nullptr;
+    FloatSlabBasis* Z = nullptr;
+    FloatSlabBasis* V_tilde = nullptr;
 
     if (flexible) {
         KrylovWorkspace& ws = ws_lease.get();
@@ -2195,7 +2165,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
                 for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
                     const std::size_t b0 = static_cast<std::size_t>(blk) * kBasisTileSize;
                     const std::size_t len = std::min(kBasisTileSize, N - b0);
-                    Z->combine_tile(y_full.data(), m_total, b0, len, dx + b0);
+                    detail::dispatch_float_basis_combine_tile(*Z, y_full.data(), m_total, b0, len,
+                                                              dx + b0);
                 }
                 axpy(1.0, dx, x_spec, N);
             }

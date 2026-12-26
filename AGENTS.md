@@ -27,6 +27,14 @@ sudo apt-get install -y --no-install-recommends \
   libeccodes-tools
 ```
 
+Optionally, install `ccache` (`sudo apt-get install -y --no-install-recommends ccache`) and export its compiler launchers and wrapper directory to mirror Linux CI compiler caching across editable installs, standalone CMake builds, and `pytest`:
+
+```bash
+export PATH="/usr/lib/ccache:${PATH}"
+export CMAKE_C_COMPILER_LAUNCHER=ccache
+export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+```
+
 ### Windows
 
 OpenLBM builds with CMake, MSVC (Visual Studio Build Tools with C++20 and OpenMP), and Python 3.10+. Install the `[grib]` extra (`eccodes` / `eccodeslib`) for GRIB2 I/O support.
