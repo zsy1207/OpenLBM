@@ -425,10 +425,37 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-sdist-ccache-
 
-      - name: Install sccache for sdist build (Windows)
+      - name: Configure MSVC and sccache for sdist build (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found" }
+          $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsRoot) { throw "Visual Studio with VC.Tools.x86.x64 not found" }
+          $vcvars = Join-Path $vsRoot "VC\Auxiliary\Build\vcvars64.bat"
+          $existingPath = @($env:PATH -split ';' | Where-Object { $_ })
+          $envLines = cmd /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed" }
+          $vcVarsKeep = @('INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'VCToolsVersion', 'VSCMD_ARG_TGT_ARCH', 'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion')
+          foreach ($line in $envLines) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $name = $matches[1]
+              $value = $matches[2]
+              if ($name -ieq 'PATH') {
+                foreach ($p in ($value -split ';')) {
+                  if ($p -and ($existingPath -notcontains $p)) {
+                    Add-Content -Path $env:GITHUB_PATH -Value $p
+                    $env:PATH = "$p;$env:PATH"
+                  }
+                }
+              } elseif ($vcVarsKeep -contains $name) {
+                Add-Content -Path $env:GITHUB_ENV -Value "$name=$value"
+              }
+            }
+          }
+          where.exe cl
+          ninja --version
           $sccacheVersion = "0.23.0"
           $sccacheSha256 = "7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e"
           $sccacheTag = "v$sccacheVersion"
@@ -488,7 +515,7 @@ jobs:
           import sys
           import tarfile
           import tempfile
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
 
           repo_root = Path.cwd()
           smoke_script = repo_root / ".github" / "scripts" / "smoke_test_wheel.py"
@@ -499,7 +526,6 @@ jobs:
           work_dir.mkdir(parents=True, exist_ok=True)
           try:
               dist_dir = work_dir / "dist"
-              extract_dir = work_dir / "src"
               wheel_dir = work_dir / "sdist-wheelhouse"
 
               subprocess.run(
@@ -513,17 +539,60 @@ jobs:
 
               with tarfile.open(sdist, "r:gz") as tf:
                   names = tf.getnames()
-                  assert any(n.endswith("/CMakeLists.txt") for n in names), "CMakeLists.txt missing from sdist"
-                  assert any("/cpp/src/" in n and n.endswith(".cpp") for n in names), "cpp/src/*.cpp missing from sdist"
-                  assert any("/cpp/include/" in n and n.endswith(".hpp") for n in names), "cpp/include/*.hpp missing from sdist"
-                  tf.extractall(extract_dir, filter="data")
-
-              extracted_dirs = sorted(p for p in extract_dir.iterdir() if p.is_dir())
-              assert len(extracted_dirs) == 1, f"Expected 1 extracted sdist directory, found {extracted_dirs}"
-              sdist_src = extracted_dirs[0]
+                  assert names, "sdist archive is empty"
+                  top_levels = set()
+                  for name in names:
+                      p = PurePosixPath(name)
+                      assert not p.is_absolute(), f"Absolute path in sdist: {name}"
+                      assert ".." not in p.parts, f"Path traversal in sdist: {name}"
+                      assert p.parts, f"Empty path in sdist: {name}"
+                      top_levels.add(p.parts[0])
+                  assert len(top_levels) == 1, (
+                      f"Expected 1 common top-level directory in sdist, found {sorted(top_levels)}"
+                  )
+                  top_dir = next(iter(top_levels))
+                  assert f"{top_dir}/CMakeLists.txt" in names, "CMakeLists.txt missing from sdist"
+                  assert any(
+                      n.startswith(f"{top_dir}/cpp/src/") and n.endswith(".cpp") for n in names
+                  ), "cpp/src/*.cpp missing from sdist"
+                  assert any(
+                      n.startswith(f"{top_dir}/cpp/include/") and n.endswith(".hpp") for n in names
+                  ), "cpp/include/*.hpp missing from sdist"
 
               wheel_env = os.environ.copy()
               if sys.platform == "win32":
+                  assert shutil.which("cl"), "cl.exe not found on PATH; MSVC environment missing"
+                  assert shutil.which("ninja"), "ninja not found on PATH"
+                  assert wheel_env.get("INCLUDE") and wheel_env.get("LIB"), (
+                      "MSVC INCLUDE/LIB environment variables missing"
+                  )
+                  # Verify pip's actual .tar.gz archive unpacking and PEP 517 metadata handling
+                  # directly on the sdist archive before building from a deterministic directory
+                  # for sccache cache hits.
+                  subprocess.run(
+                      [
+                          sys.executable,
+                          "-m",
+                          "pip",
+                          "install",
+                          "--no-deps",
+                          "--dry-run",
+                          "--ignore-installed",
+                          str(sdist),
+                      ],
+                      cwd=work_dir,
+                      check=True,
+                  )
+                  extract_dir = work_dir / "src"
+                  with tarfile.open(sdist, "r:gz") as tf:
+                      tf.extractall(extract_dir, filter="data")
+                  extracted_entries = sorted(extract_dir.iterdir())
+                  assert (
+                      len(extracted_entries) == 1
+                      and extracted_entries[0].is_dir()
+                      and extracted_entries[0].name == top_dir
+                  ), f"Expected single extracted sdist directory {top_dir!r}, found {extracted_entries}"
+                  wheel_target = extracted_entries[0]
                   wheel_env["CMAKE_GENERATOR"] = "Ninja"
                   wheel_env["CC"] = "cl"
                   wheel_env["CXX"] = "cl"
@@ -534,13 +603,17 @@ jobs:
                       "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded"
                   )
               else:
+                  pip_tmp = work_dir / "tmp"
+                  pip_tmp.mkdir(parents=True, exist_ok=True)
+                  wheel_env["TMPDIR"] = str(pip_tmp)
                   wheel_env["CMAKE_ARGS"] = (
                       "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache "
                       "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF"
                   )
+                  wheel_target = sdist
 
               subprocess.run(
-                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), str(sdist_src)],
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), str(wheel_target)],
                   cwd=work_dir,
                   env=wheel_env,
                   check=True,
