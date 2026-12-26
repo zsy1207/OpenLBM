@@ -4,6 +4,7 @@
 #include <cstddef>
 
 #include "cpu_dispatch.hpp"
+#include "krylov_workspace.hpp"
 #include "openlbm/operator.hpp"
 #include "slab_basis.hpp"
 
@@ -61,6 +62,13 @@ void update_basis_tile_4way_impl(const detail::SlabBasis& V, const double* coeff
                                  double* wb, std::size_t b, std::size_t len) noexcept;
 void float_basis_combine_tile_impl(const detail::FloatSlabBasis& store, const double* c, int count,
                                    std::size_t b, std::size_t len, double* out) noexcept;
+void gcrodr_cross_dot_tile_impl(const double* vi, const detail::FloatBasis& V_tilde, int k_old,
+                                std::size_t b, std::size_t len, double* dst_row) noexcept;
+void gcrodr_update_recycled_tile_impl(detail::SlabBasis& V, detail::FloatBasis& Z,
+                                      detail::FloatBasis& V_tilde, int k_old, int m, int k_new,
+                                      const double* Q_C, int qc_cols, const double* P_k,
+                                      int pk_cols, std::size_t b, std::size_t len, double* c_tile,
+                                      double* u_tile, double* vt_tile) noexcept;
 detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernelArgs& args);
 
 } // namespace openlbm::kernels::baseline
@@ -80,6 +88,13 @@ void update_basis_tile_4way_impl(const detail::SlabBasis& V, const double* coeff
                                  double* wb, std::size_t b, std::size_t len) noexcept;
 void float_basis_combine_tile_impl(const detail::FloatSlabBasis& store, const double* c, int count,
                                    std::size_t b, std::size_t len, double* out) noexcept;
+void gcrodr_cross_dot_tile_impl(const double* vi, const detail::FloatBasis& V_tilde, int k_old,
+                                std::size_t b, std::size_t len, double* dst_row) noexcept;
+void gcrodr_update_recycled_tile_impl(detail::SlabBasis& V, detail::FloatBasis& Z,
+                                      detail::FloatBasis& V_tilde, int k_old, int m, int k_new,
+                                      const double* Q_C, int qc_cols, const double* P_k,
+                                      int pk_cols, std::size_t b, std::size_t len, double* c_tile,
+                                      double* u_tile, double* vt_tile) noexcept;
 detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernelArgs& args);
 
 } // namespace openlbm::kernels::avx2
@@ -162,6 +177,36 @@ inline void dispatch_float_basis_combine_tile(const FloatSlabBasis& store, const
     }
 #endif
     kernels::baseline::float_basis_combine_tile_impl(store, c, count, b, len, out);
+}
+
+inline void dispatch_gcrodr_cross_dot_tile(const double* vi, const FloatBasis& V_tilde, int k_old,
+                                           std::size_t b, std::size_t len,
+                                           double* dst_row) noexcept {
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (use_avx2_fma()) {
+        kernels::avx2::gcrodr_cross_dot_tile_impl(vi, V_tilde, k_old, b, len, dst_row);
+        return;
+    }
+#endif
+    kernels::baseline::gcrodr_cross_dot_tile_impl(vi, V_tilde, k_old, b, len, dst_row);
+}
+
+inline void dispatch_gcrodr_update_recycled_tile(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde,
+                                                 int k_old, int m, int k_new, const double* Q_C,
+                                                 int qc_cols, const double* P_k, int pk_cols,
+                                                 std::size_t b, std::size_t len, double* c_tile,
+                                                 double* u_tile, double* vt_tile) noexcept {
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (use_avx2_fma()) {
+        kernels::avx2::gcrodr_update_recycled_tile_impl(V, Z, V_tilde, k_old, m, k_new, Q_C,
+                                                        qc_cols, P_k, pk_cols, b, len, c_tile,
+                                                        u_tile, vt_tile);
+        return;
+    }
+#endif
+    kernels::baseline::gcrodr_update_recycled_tile_impl(V, Z, V_tilde, k_old, m, k_new, Q_C,
+                                                        qc_cols, P_k, pk_cols, b, len, c_tile,
+                                                        u_tile, vt_tile);
 }
 
 inline BicgstabKernelResult dispatch_solve_bicgstab_ex(const BicgstabKernelArgs& args) {

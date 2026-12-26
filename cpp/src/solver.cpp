@@ -1074,41 +1074,8 @@ inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, in
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, N - b);
-            const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
-            double* dst_row = partial.data() + blk_u * ku;
-            int r = 0;
-            for (; r + 4 <= k_old; r += 4) {
-                const float* OPENLBM_RESTRICT vt0 = V_tilde.col(r) + b;
-                const float* OPENLBM_RESTRICT vt1 = V_tilde.col(r + 1) + b;
-                const float* OPENLBM_RESTRICT vt2 = V_tilde.col(r + 2) + b;
-                const float* OPENLBM_RESTRICT vt3 = V_tilde.col(r + 3) + b;
-                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd reduction(+ : s0, s1, s2, s3)
-#endif
-                for (std::size_t t = 0; t < len; ++t) {
-                    const double vit = vi[t];
-                    s0 += vit * static_cast<double>(vt0[t]);
-                    s1 += vit * static_cast<double>(vt1[t]);
-                    s2 += vit * static_cast<double>(vt2[t]);
-                    s3 += vit * static_cast<double>(vt3[t]);
-                }
-                dst_row[static_cast<std::size_t>(r)] = s0;
-                dst_row[static_cast<std::size_t>(r + 1)] = s1;
-                dst_row[static_cast<std::size_t>(r + 2)] = s2;
-                dst_row[static_cast<std::size_t>(r + 3)] = s3;
-            }
-            for (; r < k_old; ++r) {
-                const float* OPENLBM_RESTRICT vtr = V_tilde.col(r) + b;
-                double s = 0.0;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd reduction(+ : s)
-#endif
-                for (std::size_t t = 0; t < len; ++t) {
-                    s += vi[t] * static_cast<double>(vtr[t]);
-                }
-                dst_row[static_cast<std::size_t>(r)] = s;
-            }
+            detail::dispatch_gcrodr_cross_dot_tile(V.col(i) + b, V_tilde, k_old, b, len,
+                                                   partial.data() + blk_u * ku);
         }
         for (int r = 0; r < k_old; ++r) {
             double s = 0.0;
@@ -1125,7 +1092,7 @@ inline void build_cross_matrix(const SlabBasis& V, const FloatBasis& V_tilde, in
 //   C_new      = W_{m+1} * Q_C            -> V.col(0..k_new-1)      [FP64]
 //   U_new      = Z_hat * P_k              -> Z.col(0..k_new-1)      [FP32]
 //   Vtilde_new = [V_tilde, V_arn] * P_k   -> V_tilde.col(0..k_new-1)[FP32]
-// Reads each source column once per tile and accumulates 4-way into caller-preallocated
+// Dispatches to cache-resident sub-tiled AVX2/baseline tile kernels using caller-preallocated
 // per-thread output tiles (zero heap allocations inside the OpenMP parallel region).
 inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde,
                                           int k_old, int j_cur, const HarmonicRitzResult& hr,
@@ -1165,141 +1132,9 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatBasis& Z, FloatBasi
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, N - b);
-            const std::size_t tile_elems = len * static_cast<std::size_t>(k_new);
-            std::fill_n(c_tile, tile_elems, 0.0);
-            std::fill_n(u_tile, tile_elems, 0.0);
-            std::fill_n(vt_tile, tile_elems, 0.0);
-
-            // C_new = V(0..m) * Q_C, and Vtilde_new += V(k_old..m-1) * P_k(k_old..m-1, :)
-            for (int i = 0; i <= m; ++i) {
-                const double* OPENLBM_RESTRICT vi =
-                    std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
-                const bool in_varn = (i >= k_old && i < m);
-                int r = 0;
-                for (; r + 4 <= k_new; r += 4) {
-                    const double q0 = hr.Q_C(i, r), q1 = hr.Q_C(i, r + 1), q2 = hr.Q_C(i, r + 2),
-                                 q3 = hr.Q_C(i, r + 3);
-                    double* OPENLBM_RESTRICT c0 = c_tile + static_cast<std::size_t>(r) * len;
-                    double* OPENLBM_RESTRICT c1 = c0 + len;
-                    double* OPENLBM_RESTRICT c2 = c1 + len;
-                    double* OPENLBM_RESTRICT c3 = c2 + len;
-                    if (in_varn) {
-                        const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1),
-                                     p2 = hr.P_k(i, r + 2), p3 = hr.P_k(i, r + 3);
-                        double* OPENLBM_RESTRICT vt0 = vt_tile + static_cast<std::size_t>(r) * len;
-                        double* OPENLBM_RESTRICT vt1 = vt0 + len;
-                        double* OPENLBM_RESTRICT vt2 = vt1 + len;
-                        double* OPENLBM_RESTRICT vt3 = vt2 + len;
-                        for (std::size_t t = 0; t < len; ++t) {
-                            const double vit = vi[t];
-                            c0[t] += q0 * vit;
-                            c1[t] += q1 * vit;
-                            c2[t] += q2 * vit;
-                            c3[t] += q3 * vit;
-                            vt0[t] += p0 * vit;
-                            vt1[t] += p1 * vit;
-                            vt2[t] += p2 * vit;
-                            vt3[t] += p3 * vit;
-                        }
-                    } else {
-                        for (std::size_t t = 0; t < len; ++t) {
-                            const double vit = vi[t];
-                            c0[t] += q0 * vit;
-                            c1[t] += q1 * vit;
-                            c2[t] += q2 * vit;
-                            c3[t] += q3 * vit;
-                        }
-                    }
-                }
-                for (; r < k_new; ++r) {
-                    const double qr = hr.Q_C(i, r);
-                    double* OPENLBM_RESTRICT cr = c_tile + static_cast<std::size_t>(r) * len;
-                    if (in_varn) {
-                        const double pr = hr.P_k(i, r);
-                        double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * len;
-                        for (std::size_t t = 0; t < len; ++t) {
-                            const double vit = vi[t];
-                            cr[t] += qr * vit;
-                            vtr[t] += pr * vit;
-                        }
-                    } else {
-                        for (std::size_t t = 0; t < len; ++t) {
-                            cr[t] += qr * vi[t];
-                        }
-                    }
-                }
-            }
-
-            // U_new = Z(0..m-1) * P_k
-            for (int i = 0; i < m; ++i) {
-                const float* OPENLBM_RESTRICT zi = Z.col(i) + b;
-                int r = 0;
-                for (; r + 4 <= k_new; r += 4) {
-                    const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1), p2 = hr.P_k(i, r + 2),
-                                 p3 = hr.P_k(i, r + 3);
-                    double* OPENLBM_RESTRICT u0 = u_tile + static_cast<std::size_t>(r) * len;
-                    double* OPENLBM_RESTRICT u1 = u0 + len;
-                    double* OPENLBM_RESTRICT u2 = u1 + len;
-                    double* OPENLBM_RESTRICT u3 = u2 + len;
-                    for (std::size_t t = 0; t < len; ++t) {
-                        const double zit = static_cast<double>(zi[t]);
-                        u0[t] += p0 * zit;
-                        u1[t] += p1 * zit;
-                        u2[t] += p2 * zit;
-                        u3[t] += p3 * zit;
-                    }
-                }
-                for (; r < k_new; ++r) {
-                    const double pr = hr.P_k(i, r);
-                    double* OPENLBM_RESTRICT ur = u_tile + static_cast<std::size_t>(r) * len;
-                    for (std::size_t t = 0; t < len; ++t) {
-                        ur[t] += pr * static_cast<double>(zi[t]);
-                    }
-                }
-            }
-
-            // Vtilde_new += V_tilde(0..k_old-1) * P_k(0..k_old-1, :)
-            for (int i = 0; i < k_old; ++i) {
-                const float* OPENLBM_RESTRICT vti = V_tilde.col(i) + b;
-                int r = 0;
-                for (; r + 4 <= k_new; r += 4) {
-                    const double p0 = hr.P_k(i, r), p1 = hr.P_k(i, r + 1), p2 = hr.P_k(i, r + 2),
-                                 p3 = hr.P_k(i, r + 3);
-                    double* OPENLBM_RESTRICT vt0 = vt_tile + static_cast<std::size_t>(r) * len;
-                    double* OPENLBM_RESTRICT vt1 = vt0 + len;
-                    double* OPENLBM_RESTRICT vt2 = vt1 + len;
-                    double* OPENLBM_RESTRICT vt3 = vt2 + len;
-                    for (std::size_t t = 0; t < len; ++t) {
-                        const double vtit = static_cast<double>(vti[t]);
-                        vt0[t] += p0 * vtit;
-                        vt1[t] += p1 * vtit;
-                        vt2[t] += p2 * vtit;
-                        vt3[t] += p3 * vtit;
-                    }
-                }
-                for (; r < k_new; ++r) {
-                    const double pr = hr.P_k(i, r);
-                    double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * len;
-                    for (std::size_t t = 0; t < len; ++t) {
-                        vtr[t] += pr * static_cast<double>(vti[t]);
-                    }
-                }
-            }
-
-            // Write back into the first k_new columns of V, Z, and V_tilde
-            for (int r = 0; r < k_new; ++r) {
-                const double* cr = c_tile + static_cast<std::size_t>(r) * len;
-                const double* ur = u_tile + static_cast<std::size_t>(r) * len;
-                const double* vtr = vt_tile + static_cast<std::size_t>(r) * len;
-                double* OPENLBM_RESTRICT vr_dst = V.col(r) + b;
-                float* OPENLBM_RESTRICT zr_dst = Z.col(r) + b;
-                float* OPENLBM_RESTRICT vtr_dst = V_tilde.col(r) + b;
-                for (std::size_t t = 0; t < len; ++t) {
-                    vr_dst[t] = cr[t];
-                    zr_dst[t] = static_cast<float>(ur[t]);
-                    vtr_dst[t] = static_cast<float>(vtr[t]);
-                }
-            }
+            detail::dispatch_gcrodr_update_recycled_tile(
+                V, Z, V_tilde, k_old, m, k_new, hr.Q_C.data.data(), hr.Q_C.cols, hr.P_k.data.data(),
+                hr.P_k.cols, b, len, c_tile, u_tile, vt_tile);
         }
     }
 }

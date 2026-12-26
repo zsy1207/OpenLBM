@@ -9,6 +9,9 @@
 
 #ifdef OPENLBM_STATIC
 #include "cpu_dispatch.hpp"
+#include "krylov_workspace.hpp"
+#include "slab_basis.hpp"
+#include "solver_kernels.hpp"
 #endif
 
 namespace {
@@ -45,8 +48,10 @@ struct DispatchRunResult {
     std::vector<double> op_apply;
     std::vector<double> op_gw;
     std::vector<double> gmres_x;
+    std::vector<double> gcrodr_x;
     std::vector<double> bicgstab_x;
     OpenLBMSolveInfoEx gmres_info{};
+    OpenLBMSolveInfoEx gcrodr_info{};
     OpenLBMSolveInfoEx bicgstab_info{};
 };
 
@@ -149,6 +154,13 @@ DispatchRunResult run_workload() {
     res.gmres_x.assign(N, 0.0);
     openlbm::solve_gmres_ex(g, op, rhs.data(), res.gmres_x.data(), 1e-10, 200, 40, &res.gmres_info);
 
+    // Use a small restart (12 -> k_recycle = 6) so solve_gcrodr_ex executes multiple
+    // restart cycles (both k_old == 0 and k_old > 0, k_new not divisible by 4, and
+    // trailing partial tiles since N = 1056 is not a multiple of kBasisTileSize = 512).
+    res.gcrodr_x.assign(N, 0.0);
+    openlbm::solve_gcrodr_ex(g, op, rhs.data(), res.gcrodr_x.data(), 1e-10, 200, 12,
+                             &res.gcrodr_info);
+
     res.bicgstab_x.assign(N, 0.0);
     openlbm::solve_bicgstab_ex(g, op, rhs.data(), res.bicgstab_x.data(), 1e-10, 200,
                                &res.bicgstab_info);
@@ -156,14 +168,165 @@ DispatchRunResult run_workload() {
     return res;
 }
 
+#ifdef OPENLBM_STATIC
+void test_gcrodr_restart_tile_kernel_parity() {
+    using openlbm::detail::dispatch_gcrodr_cross_dot_tile;
+    using openlbm::detail::dispatch_gcrodr_update_recycled_tile;
+    using openlbm::detail::FloatBasis;
+    using openlbm::detail::kBasisTileSize;
+    using openlbm::detail::set_force_baseline_for_testing;
+    using openlbm::detail::SlabBasis;
+
+    struct Case {
+        std::size_t n;
+        int k_old;
+        int j_cur;
+        int k_new;
+    };
+    // Cover k_old == 0, k_old/k_new not divisible by 4, full tile (512), multi-subtile
+    // with partial tail (649 = 512 + 137), and single partial sub-tile (19 < 64).
+    const Case cases[] = {
+        {19, 0, 9, 5},
+        {137, 7, 6, 5},
+        {512, 5, 7, 7},
+        {649, 9, 8, 11},
+    };
+
+    for (const Case& c : cases) {
+        const int m = c.k_old + c.j_cur;
+        const std::size_t nblk = (c.n + kBasisTileSize - 1) / kBasisTileSize;
+
+        auto make_bases = [&](SlabBasis& V, FloatBasis& Z, FloatBasis& V_tilde) {
+            for (int col = 0; col <= m; ++col) {
+                double* vp = V.ensure_col(col);
+                for (std::size_t t = 0; t < c.n; ++t) {
+                    vp[t] = std::sin(0.013 * static_cast<double>(t + 1) +
+                                     0.37 * static_cast<double>(col + 1));
+                }
+            }
+            for (int col = 0; col < m; ++col) {
+                float* zp = Z.ensure_col(col);
+                for (std::size_t t = 0; t < c.n; ++t) {
+                    zp[t] = static_cast<float>(std::cos(0.017 * static_cast<double>(t + 1) -
+                                                        0.29 * static_cast<double>(col + 1)));
+                }
+            }
+            const int vt_cols = std::max(c.k_old, c.k_new);
+            for (int col = 0; col < vt_cols; ++col) {
+                float* vtp = V_tilde.ensure_col(col);
+                for (std::size_t t = 0; t < c.n; ++t) {
+                    vtp[t] =
+                        static_cast<float>(0.5 * std::sin(0.023 * static_cast<double>(t + 1) +
+                                                          0.41 * static_cast<double>(col + 1)));
+                }
+            }
+        };
+
+        std::vector<double> Q_C(static_cast<std::size_t>(m + 1) *
+                                static_cast<std::size_t>(c.k_new));
+        for (int i = 0; i <= m; ++i) {
+            for (int r = 0; r < c.k_new; ++r) {
+                Q_C[static_cast<std::size_t>(i) * static_cast<std::size_t>(c.k_new) +
+                    static_cast<std::size_t>(r)] = 0.2 * std::sin(0.5 * static_cast<double>(i + 1) +
+                                                                  0.7 * static_cast<double>(r + 1));
+            }
+        }
+        std::vector<double> P_k(static_cast<std::size_t>(m) * static_cast<std::size_t>(c.k_new));
+        for (int i = 0; i < m; ++i) {
+            for (int r = 0; r < c.k_new; ++r) {
+                P_k[static_cast<std::size_t>(i) * static_cast<std::size_t>(c.k_new) +
+                    static_cast<std::size_t>(r)] = 0.2 * std::cos(0.3 * static_cast<double>(i + 1) -
+                                                                  0.9 * static_cast<double>(r + 1));
+            }
+        }
+
+        auto run_once = [&](bool force_baseline, std::vector<double>& cross_out,
+                            std::vector<double>& v_out, std::vector<double>& z_out,
+                            std::vector<double>& vt_out) {
+            set_force_baseline_for_testing(force_baseline);
+            SlabBasis V(c.n, m + 1, m + 1);
+            FloatBasis Z(c.n, std::max(m, c.k_new), std::max(m, c.k_new));
+            FloatBasis V_tilde(c.n, std::max(c.k_old, c.k_new), std::max(c.k_old, c.k_new));
+            make_bases(V, Z, V_tilde);
+
+            cross_out.assign(static_cast<std::size_t>(m + 1) * static_cast<std::size_t>(c.k_old),
+                             0.0);
+            if (c.k_old > 0) {
+                std::vector<double> partial(nblk * static_cast<std::size_t>(c.k_old), 0.0);
+                for (int i = 0; i <= m; ++i) {
+                    for (std::size_t blk = 0; blk < nblk; ++blk) {
+                        const std::size_t b = blk * kBasisTileSize;
+                        const std::size_t len = std::min(kBasisTileSize, c.n - b);
+                        dispatch_gcrodr_cross_dot_tile(V.col(i) + b, V_tilde, c.k_old, b, len,
+                                                       partial.data() +
+                                                           blk * static_cast<std::size_t>(c.k_old));
+                    }
+                    for (int r = 0; r < c.k_old; ++r) {
+                        double s = 0.0;
+                        for (std::size_t blk = 0; blk < nblk; ++blk) {
+                            s += partial[blk * static_cast<std::size_t>(c.k_old) +
+                                         static_cast<std::size_t>(r)];
+                        }
+                        cross_out[static_cast<std::size_t>(i) * static_cast<std::size_t>(c.k_old) +
+                                  static_cast<std::size_t>(r)] = s;
+                    }
+                }
+            }
+
+            const std::size_t slot = kBasisTileSize * static_cast<std::size_t>(c.k_new);
+            std::vector<double> scratch(3 * slot, 0.0);
+            for (std::size_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t b = blk * kBasisTileSize;
+                const std::size_t len = std::min(kBasisTileSize, c.n - b);
+                dispatch_gcrodr_update_recycled_tile(
+                    V, Z, V_tilde, c.k_old, m, c.k_new, Q_C.data(), c.k_new, P_k.data(), c.k_new, b,
+                    len, scratch.data(), scratch.data() + slot, scratch.data() + 2 * slot);
+            }
+
+            v_out.resize(c.n * static_cast<std::size_t>(c.k_new));
+            z_out.resize(c.n * static_cast<std::size_t>(c.k_new));
+            vt_out.resize(c.n * static_cast<std::size_t>(c.k_new));
+            for (int r = 0; r < c.k_new; ++r) {
+                const double* vr = V.col(r);
+                const float* zr = Z.col(r);
+                const float* vtr = V_tilde.col(r);
+                for (std::size_t t = 0; t < c.n; ++t) {
+                    const std::size_t idx = static_cast<std::size_t>(r) * c.n + t;
+                    v_out[idx] = vr[t];
+                    z_out[idx] = static_cast<double>(zr[t]);
+                    vt_out[idx] = static_cast<double>(vtr[t]);
+                }
+            }
+            set_force_baseline_for_testing(false);
+        };
+
+        std::vector<double> cross_def, v_def, z_def, vt_def;
+        std::vector<double> cross_base, v_base, z_base, vt_base;
+        run_once(false, cross_def, v_def, z_def, vt_def);
+        run_once(true, cross_base, v_base, z_base, vt_base);
+
+        if (c.k_old > 0) {
+            CHECK(rel_l2_diff(cross_def, cross_base) < 1e-12);
+        }
+        CHECK(rel_l2_diff(v_def, v_base) < 1e-12);
+        CHECK(rel_l2_diff(z_def, z_base) < 1e-6);
+        CHECK(rel_l2_diff(vt_def, vt_base) < 1e-6);
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
     DispatchRunResult default_res = run_workload();
     CHECK(default_res.gmres_info.pinned_converged == 1);
     CHECK(default_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(default_res.gcrodr_info.pinned_converged == 1);
+    CHECK(default_res.gcrodr_info.pinned_rel_residual <= 1e-10);
+    CHECK(default_res.gcrodr_info.iterations > 12);
     CHECK(default_res.bicgstab_info.pinned_converged == 1);
     CHECK(default_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+    CHECK(rel_l2_diff(default_res.gmres_x, default_res.gcrodr_x) < 1e-8);
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.bicgstab_x) < 1e-8);
 
 #ifdef OPENLBM_STATIC
@@ -263,6 +426,9 @@ int main() {
 
     CHECK(baseline_res.gmres_info.pinned_converged == 1);
     CHECK(baseline_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(baseline_res.gcrodr_info.pinned_converged == 1);
+    CHECK(baseline_res.gcrodr_info.pinned_rel_residual <= 1e-10);
+    CHECK(baseline_res.gcrodr_info.iterations > 12);
     CHECK(baseline_res.bicgstab_info.pinned_converged == 1);
     CHECK(baseline_res.bicgstab_info.pinned_rel_residual <= 1e-10);
 
@@ -275,7 +441,10 @@ int main() {
     CHECK(rel_l2_diff(default_res.op_apply, baseline_res.op_apply) < 1e-12);
     CHECK(rel_l2_diff(default_res.op_gw, baseline_res.op_gw) < 1e-12);
     CHECK(rel_l2_diff(default_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(default_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(default_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+
+    test_gcrodr_restart_tile_kernel_parity();
 #endif
 
     if (g_failures > 0) {
