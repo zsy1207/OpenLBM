@@ -2637,6 +2637,7 @@ class DryLBM:
             )
             total_matvecs += last_info.matvecs
         else:
+            skip_intermediate_info = self._core.integrate_skips_null_info()
             integrate_spec_fn = (
                 self._lib.openlbm_integrate_spec_ex
                 if self._core.has_integrate_spec_ex
@@ -2645,7 +2646,7 @@ class DryLBM:
             matvecs_per_step = 4 if scheme_enum == TimeScheme.RK4 else 2
             last_chunk_idx = len(chunks) - 1
             for idx, chunk in enumerate(chunks):
-                if idx < last_chunk_idx:
+                if skip_intermediate_info and idx < last_chunk_idx:
                     self._check(
                         integrate_spec_fn(
                             h,

@@ -649,6 +649,7 @@ void test_invalid_solver_type_and_scheme_enums() {
 }
 
 void test_integrate_spec_null_info_and_aliasing() {
+    REQUIRE(openlbm_integrate_skips_null_info() == 1);
     OpenLBMConfigV2 cfg{};
     REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 5, 3) == 0);
     cfg.num_threads = 1;

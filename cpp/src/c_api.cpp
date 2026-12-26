@@ -1739,6 +1739,10 @@ int openlbm_solve_steady_grid_ex(const OpenLBMHandle* h, const double* f_vor, co
         OPENLBM_NORM_UNSCALED, out_u, out_v, out_vor, out_div, out_T, out_ps, info_ex, nullptr);
 }
 
+int openlbm_integrate_skips_null_info(void) {
+    return 1;
+}
+
 int openlbm_integrate_spec(const OpenLBMHandle* h, const double* x0_spec, const double* f_spec,
                            double dt, int nsteps, int scheme, double* x_out_spec,
                            OpenLBMSolveInfo* info) {
