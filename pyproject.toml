@@ -22,6 +22,7 @@ dependencies = [
 # ecCodes 2.43+ supplies a native binary on supported pip platforms.
 xarray = ["xarray>=2023.1"]
 grib = ["eccodes>=2.43.0"]
+aim = ["scipy>=1.10"]
 dev = ["pytest>=7.0", "scipy>=1.10", "ruff==0.17.6", "clang-format==18.1.8", "pre-commit>=3.7"]
 
 [project.scripts]
