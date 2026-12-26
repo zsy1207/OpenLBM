@@ -64,6 +64,10 @@ res_bicg = model.solve_steady(
 res_int = model.integrate(forcing_T=forcing, dt=1800.0, nsteps=4)
 
 out = {
+    "avx2_analysis_panels_enabled": bool(
+        model._core.has_avx2_analysis_panels_enabled
+        and model._lib.openlbm_avx2_analysis_panels_enabled()
+    ),
     "gmres_converged": bool(res_gmres["info"].converged),
     "gmres_rel_residual": float(res_gmres["info"].rel_residual),
     "gmres_T": res_gmres["T"].ravel().tolist(),
@@ -93,30 +97,31 @@ def _run_worker(simd_env: str) -> dict:
 
 
 def test_simd_dispatch_auto_vs_sse2_parity():
-    """Default AVX2+FMA path and forced OPENLBM_SIMD=sse2 must agree tightly."""
+    """Default AVX2+FMA path, opt-in avx2-fma-panels, and forced sse2 must agree tightly."""
     res_auto = _run_worker("auto")
     res_sse2 = _run_worker("sse2")
+    res_panels = _run_worker("avx2-fma-panels")
 
-    assert res_auto["gmres_converged"]
-    assert res_sse2["gmres_converged"]
-    assert res_auto["gmres_rel_residual"] <= 1e-10
-    assert res_sse2["gmres_rel_residual"] <= 1e-10
+    assert not res_auto["avx2_analysis_panels_enabled"]
+    assert not res_sse2["avx2_analysis_panels_enabled"]
 
-    assert res_auto["bicg_converged"]
-    assert res_sse2["bicg_converged"]
-    assert res_auto["bicg_rel_residual"] <= 1e-10
-    assert res_sse2["bicg_rel_residual"] <= 1e-10
+    for res in (res_auto, res_sse2, res_panels):
+        assert res["gmres_converged"]
+        assert res["gmres_rel_residual"] <= 1e-10
+        assert res["bicg_converged"]
+        assert res["bicg_rel_residual"] <= 1e-10
 
-    for key, rtol in [
-        ("gmres_T", 1e-9),
-        ("gmres_u", 1e-9),
-        ("bicg_T", 1e-9),
-        ("int_T", 1e-12),
-    ]:
-        a = np.asarray(res_auto[key], dtype=np.float64)
-        b = np.asarray(res_sse2[key], dtype=np.float64)
-        rel_l2 = float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
-        assert rel_l2 < rtol, f"{key} relative L2 diff {rel_l2:.3e} >= {rtol:.3e}"
+    for label, candidate in (("auto", res_auto), ("avx2-fma-panels", res_panels)):
+        for key, rtol in [
+            ("gmres_T", 1e-9),
+            ("gmres_u", 1e-9),
+            ("bicg_T", 1e-9),
+            ("int_T", 1e-12),
+        ]:
+            a = np.asarray(candidate[key], dtype=np.float64)
+            b = np.asarray(res_sse2[key], dtype=np.float64)
+            rel_l2 = float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+            assert rel_l2 < rtol, f"{label} {key} relative L2 diff {rel_l2:.3e} >= {rtol:.3e}"
 
 
 _AVX2_SECTION_NAME = ".text.openlbm.avx2"

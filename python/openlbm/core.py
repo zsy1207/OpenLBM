@@ -331,6 +331,7 @@ class OpenLBMLib:
         self.has_create_v2_transient: bool = False
         self.has_vertical_grid: bool = False
         self.has_hdiff_momentum_mode: bool = False
+        self.has_avx2_analysis_panels_enabled: bool = False
         self.has_get_num_threads: bool = False
         self.has_solve_steady_spec_ex: bool = False
         self.has_solve_steady_grid_ex: bool = False
@@ -485,6 +486,10 @@ class OpenLBMLib:
 
         lib.openlbm_version.argtypes = []
         lib.openlbm_version.restype = c_cp
+
+        self.has_avx2_analysis_panels_enabled = self._bind_optional(
+            "openlbm_avx2_analysis_panels_enabled", [], c_i
+        )
 
         lib.openlbm_memory_bytes.argtypes = [c_vp]
         lib.openlbm_memory_bytes.restype = c_sz

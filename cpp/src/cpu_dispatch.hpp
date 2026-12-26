@@ -31,8 +31,18 @@ bool cpu_supports_avx2_fma() noexcept;
 // and the internal testing override hook.
 bool use_avx2_fma() noexcept;
 
+// Returns true when the opted-in AVX2+FMA horizontal-reduction forward Legendre
+// analysis panels should be used. Requires use_avx2_fma() == true AND either
+// OPENLBM_SIMD="avx2-fma-panels" (case-insensitive) or the internal testing
+// override hook. Disabled by default to preserve established checkpoint identity.
+bool use_avx2_fma_analysis_panels() noexcept;
+
 // Internal hook for unit tests to force the baseline SSE2 path on AVX2 hardware.
 void set_force_baseline_for_testing(bool force_baseline) noexcept;
+
+// Internal hook for unit tests to enable/disable the opted-in AVX2+FMA
+// horizontal-reduction analysis panels on AVX2 hardware.
+void set_avx2_fma_analysis_panels_for_testing(bool enable) noexcept;
 
 } // namespace openlbm::detail
 

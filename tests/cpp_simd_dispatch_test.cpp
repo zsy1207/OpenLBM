@@ -256,8 +256,13 @@ int main() {
 
     // Exercise both runtime-dispatched AVX2+FMA (when supported) and forced SSE2 baseline
     // in the same process and verify numerical parity across every hot kernel.
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
     DispatchRunResult baseline_res = run_workload();
     openlbm::detail::set_force_baseline_for_testing(false);
 
@@ -276,6 +281,30 @@ int main() {
     CHECK(rel_l2_diff(default_res.op_gw, baseline_res.op_gw) < 1e-12);
     CHECK(rel_l2_diff(default_res.gmres_x, baseline_res.gmres_x) < 1e-9);
     CHECK(rel_l2_diff(default_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+
+    // Exercise the opted-in AVX2+FMA horizontal-reduction analysis panels and verify
+    // parity against both the default path and forced SSE2 baseline.
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == openlbm::detail::use_avx2_fma());
+    DispatchRunResult panels_res = run_workload();
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+
+    CHECK(panels_res.gmres_info.pinned_converged == 1);
+    CHECK(panels_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(panels_res.bicgstab_info.pinned_converged == 1);
+    CHECK(panels_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(rel_l2_diff(panels_res.s2g_out, baseline_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.g2s_out, baseline_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.uv_u, baseline_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.uv_v, baseline_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.curl_out, baseline_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.div_out, baseline_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.op_apply, baseline_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.op_gw, baseline_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(panels_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
 #endif
 
     if (g_failures > 0) {

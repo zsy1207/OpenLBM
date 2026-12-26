@@ -30,6 +30,19 @@ from .model import MAX_TRUNCATION, DryLBM
 
 _DAY = 86400
 _VERSION = "experimental-dry-tintgr-1"
+_AVX2_ANALYSIS_PANELS_TAG = "numerical_path:avx2-fma-analysis-panels-1"
+
+
+def _avx2_analysis_panels_enabled(model):
+    core_lib = getattr(model, "_core", None)
+    lib = getattr(model, "_lib", None)
+    if (
+        core_lib is not None
+        and lib is not None
+        and getattr(core_lib, "has_avx2_analysis_panels_enabled", False)
+    ):
+        return bool(lib.openlbm_avx2_analysis_panels_enabled())
+    return False
 
 
 def _degrees(truncation):
@@ -287,6 +300,7 @@ class LegacyTintgrDry:
             raise TypeError("model must report effective basic-state projection")
         self._projection = model.spectral_truncate
         self._version = model.version
+        self._avx2_analysis_panels = _avx2_analysis_panels_enabled(model)
         # The model's public coordinate arrays are cached Python values.
         # Require an actual native readback at construction and catch later
         # unsupported edits without making ordinary public arrays immutable.
@@ -414,6 +428,8 @@ class LegacyTintgrDry:
                 digest.update(f"{key}:disabled".encode())
             else:
                 _hash_array(digest, key, np.broadcast_to(val, (self._nlev,)))
+        if self._avx2_analysis_panels:
+            digest.update(_AVX2_ANALYSIS_PANELS_TAG.encode())
         self._fingerprint = digest.hexdigest()
         self._require_fixed()
 
@@ -439,6 +455,7 @@ class LegacyTintgrDry:
             or _config(self._model) != self._config
             or self._model.spectral_truncate is not self._projection
             or self._model.version != self._version
+            or _avx2_analysis_panels_enabled(self._model) is not self._avx2_analysis_panels
             or self._dimensions
             != (
                 self._model.truncation,

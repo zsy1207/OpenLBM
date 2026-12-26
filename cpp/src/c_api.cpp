@@ -1,4 +1,5 @@
 #include "openlbm/c_api.hpp"
+#include "cpu_dispatch.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
@@ -1140,6 +1141,10 @@ const char* openlbm_last_error(const OpenLBMHandle* handle) {
 
 const char* openlbm_version(void) {
     return OPENLBM_VERSION;
+}
+
+int openlbm_avx2_analysis_panels_enabled(void) {
+    return openlbm::detail::use_avx2_fma_analysis_panels() ? 1 : 0;
 }
 
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {

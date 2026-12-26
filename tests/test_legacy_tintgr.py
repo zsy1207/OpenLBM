@@ -343,3 +343,196 @@ def test_copied_field_and_immutable_history_guard(native):
     with pytest.raises(ValueError, match="readonly"):
         stepper.advance(replace(state, current_spec=state.current_spec.copy()))
     assert state.nominal_step == 0
+
+
+def test_avx2_analysis_panels_checkpoint_compatibility_contract():
+    """Opt-in OPENLBM_SIMD=avx2-fma-panels must version its checkpoint fingerprint
+    and reject cross-mode checkpoints while preserving same-mode bitwise continuation
+    and curl_div optional-output bitwise equality."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    python_dir = str(repo_root / "python")
+    worker = r"""
+import json
+import numpy as np
+from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+from openlbm.legacy_tintgr import LegacyDryCheckpoint, LegacyTintgrDry
+
+with DryLBM(
+    truncation=5,
+    nlev=4,
+    nlat=12,
+    nlon=16,
+    num_threads=1,
+    vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ,
+    hdiff_momentum_mode=HdiffMomentumMode.HISTORICAL_SHIFTED,
+    hdiff_order=2,
+    hdiff_efold_sec=7200.0,
+    pi_damping=0.0,
+    transient_only=True,
+) as model:
+    phi = np.deg2rad(model.lat)[None, :, None]
+    lam = np.deg2rad(model.lon)[None, None, :]
+    s = model.sigma[:, None, None]
+    model.set_basic_state(
+        u=np.broadcast_to(
+            8.0 * np.sin(np.pi * s) * np.cos(phi) ** 2,
+            (model.nlev, model.nlat, model.nlon),
+        ),
+        v=np.zeros((model.nlev, model.nlat, model.nlon)),
+        T=250.0 + 35.0 * s - 12.0 * np.sin(phi) ** 2 + 2.0 * np.cos(phi) ** 2 * np.cos(lam),
+        ps=100000.0 + 180.0 * np.cos(phi[0]) * np.sin(2.0 * lam[0]),
+        spectral_truncate=False,
+    )
+    f = np.zeros(model.state_size, dtype=np.float64)
+    f_view = f.reshape(3 * model.nlev + 1, model.nmodes)
+    idx = np.arange(1, model.nmodes, dtype=np.float64)
+    for k in range(model.nlev):
+        f_view[2 * model.nlev + k, 1:] = 1e-6 * (k + 1) * np.sin(0.37 * idx + 0.5 * k)
+    stepper = LegacyTintgrDry(
+        model,
+        delta=1200,
+        f_spec=f,
+        historic_ke=True,
+        vor_tau_days=1000.0,
+        div_tau_days=1000.0,
+        temperature_tau_days=1000.0,
+    )
+    state = stepper.start()
+    for _ in range(6):
+        state = stepper.advance(state)
+    saved = stepper.checkpoint(state)
+    restored = stepper.restore(saved)
+    for _ in range(6):
+        state = stepper.advance(state)
+        restored = stepper.advance(restored)
+    same_mode_exact = bool(
+        np.array_equal(state.current_spec, restored.current_spec)
+        and np.array_equal(state.previous_spec, restored.previous_spec)
+        and np.array_equal(
+            state.current_pressure_anomaly_pa, restored.current_pressure_anomaly_pa
+        )
+        and np.array_equal(
+            state.previous_pressure_anomaly_pa, restored.previous_pressure_anomaly_pa
+        )
+    )
+    # Also verify curl_div dual-output vs single-output bitwise equality in this mode.
+    import ctypes
+    rng = np.random.default_rng(12345)
+    u = np.ascontiguousarray(rng.standard_normal((model.nlev, model.nlat, model.nlon)))
+    v = np.ascontiguousarray(rng.standard_normal((model.nlev, model.nlat, model.nlon)))
+    vor_both, div_both = model.uv_to_vordiv(u, v)
+    vor_only = np.empty_like(vor_both)
+    div_only = np.empty_like(div_both)
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    rc1 = model._lib.openlbm_uv_to_vordiv(
+        model._handle,
+        u.ctypes.data_as(c_dp),
+        v.ctypes.data_as(c_dp),
+        vor_only.ctypes.data_as(c_dp),
+        None,
+    )
+    rc2 = model._lib.openlbm_uv_to_vordiv(
+        model._handle,
+        u.ctypes.data_as(c_dp),
+        v.ctypes.data_as(c_dp),
+        None,
+        div_only.ctypes.data_as(c_dp),
+    )
+    curl_div_exact = bool(
+        rc1 == 0
+        and rc2 == 0
+        and np.array_equal(vor_both, vor_only)
+        and np.array_equal(div_both, div_only)
+    )
+    # Cross-mode rejection check when peer checkpoint is supplied via env.
+    import os
+    peer_rejected = None
+    peer_json = os.environ.get("OPENLBM_TEST_PEER_CKPT")
+    if peer_json:
+        peer = json.loads(peer_json)
+        ckpt = LegacyDryCheckpoint(
+            configuration_sha256=peer["sha256"],
+            current_spec=np.asarray(peer["current_spec"], dtype=np.float64),
+            previous_spec=np.asarray(peer["previous_spec"], dtype=np.float64),
+            current_pressure_anomaly_pa=np.asarray(peer["cur_p"], dtype=np.float64),
+            previous_pressure_anomaly_pa=np.asarray(peer["prev_p"], dtype=np.float64),
+            bootstrap_stages=peer["bootstrap_stages"],
+            nominal_step=peer["nominal_step"],
+        )
+        try:
+            stepper.restore(ckpt)
+            peer_rejected = False
+        except ValueError as exc:
+            peer_rejected = "different dry experiment" in str(exc)
+
+    print(
+        json.dumps(
+            {
+                "enabled": bool(
+                    model._core.has_avx2_analysis_panels_enabled
+                    and model._lib.openlbm_avx2_analysis_panels_enabled()
+                ),
+                "sha256": stepper.configuration_sha256,
+                "same_mode_exact": same_mode_exact,
+                "curl_div_exact": curl_div_exact,
+                "peer_rejected": peer_rejected,
+                "current_spec": saved.current_spec.tolist(),
+                "previous_spec": saved.previous_spec.tolist(),
+                "cur_p": saved.current_pressure_anomaly_pa.tolist(),
+                "prev_p": saved.previous_pressure_anomaly_pa.tolist(),
+                "bootstrap_stages": saved.bootstrap_stages,
+                "nominal_step": saved.nominal_step,
+            }
+        )
+    )
+"""
+
+    def run_mode(simd_value, peer=None):
+        env = os.environ.copy()
+        env["OPENLBM_SIMD"] = simd_value
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{python_dir}{os.pathsep}{existing}" if existing else python_dir
+        if peer is not None:
+            env["OPENLBM_TEST_PEER_CKPT"] = json.dumps(peer)
+        else:
+            env.pop("OPENLBM_TEST_PEER_CKPT", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", worker],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    res_auto = run_mode("auto")
+    res_sse2 = run_mode("sse2")
+    res_panels = run_mode("avx2-fma-panels", peer=res_auto)
+
+    assert not res_auto["enabled"]
+    assert not res_sse2["enabled"]
+    assert res_auto["same_mode_exact"]
+    assert res_sse2["same_mode_exact"]
+    assert res_panels["same_mode_exact"]
+    assert res_auto["curl_div_exact"]
+    assert res_sse2["curl_div_exact"]
+    assert res_panels["curl_div_exact"]
+    assert res_auto["sha256"] == res_sse2["sha256"]
+
+    if res_panels["enabled"]:
+        assert res_panels["sha256"] != res_auto["sha256"]
+        assert res_panels["peer_rejected"] is True
+        res_auto_vs_panels = run_mode("auto", peer=res_panels)
+        assert res_auto_vs_panels["peer_rejected"] is True
+        a = np.asarray(res_panels["current_spec"], dtype=np.float64)
+        b = np.asarray(res_auto["current_spec"], dtype=np.float64)
+        rel_l2 = float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+        assert rel_l2 < 1e-13
+    else:
+        assert res_panels["sha256"] == res_auto["sha256"]

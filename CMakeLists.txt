@@ -527,6 +527,8 @@ else()
         )
         if(TARGET cpp_spectral_batch_test)
             target_link_libraries(cpp_spectral_batch_test PRIVATE OpenMP::OpenMP_CXX)
+            add_test(NAME cpp_spectral_batch_test_avx2_fma_panels COMMAND cpp_spectral_batch_test)
+            set_tests_properties(cpp_spectral_batch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
         endif()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test

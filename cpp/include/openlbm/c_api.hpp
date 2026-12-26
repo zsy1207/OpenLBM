@@ -356,6 +356,13 @@ OPENLBM_C_API const char* openlbm_last_error(const OpenLBMHandle* handle);
 /** Return library version string (e.g. "0.1.0"). */
 OPENLBM_C_API const char* openlbm_version(void);
 
+/**
+ * Return 1 if the opted-in AVX2+FMA horizontal-reduction forward Legendre
+ * analysis panel path is active in this process (e.g. OPENLBM_SIMD=avx2-fma-panels
+ * on AVX2+FMA hardware), or 0 when the established default numerical path is active.
+ */
+OPENLBM_C_API int openlbm_avx2_analysis_panels_enabled(void);
+
 /** Return approximate heap memory footprint of the handle in bytes. */
 OPENLBM_C_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
 
