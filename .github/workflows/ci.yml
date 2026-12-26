@@ -244,16 +244,8 @@ jobs:
           fi
           python .github/scripts/smoke_test_wheel.py --wheel-dir wheelhouse --label "Wheel" --check-delvewheel "${extra[@]}"
 
-      - name: Configure ccache for sdist build (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          {
-            echo "CCACHE_DIR=${RUNNER_TEMP}/ccache"
-            echo "CCACHE_BASEDIR=${RUNNER_TEMP}/openlbm-sdist-verify"
-            echo "CCACHE_NOHASHDIR=true"
-            echo "CCACHE_MAXSIZE=256M"
-          } >> "$GITHUB_ENV"
+      - name: Set up compiler cache for sdist build
+        uses: ./.github/actions/setup-compiler-cache
 
       - name: Install ccache (Linux)
         if: runner.os == 'Linux'
@@ -270,68 +262,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-sdist-ccache-
 
-      - name: Configure MSVC and sccache for sdist build (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found" }
-          $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vsRoot) { throw "Visual Studio with VC.Tools.x86.x64 not found" }
-          $vcvars = Join-Path $vsRoot "VC\Auxiliary\Build\vcvars64.bat"
-          $existingPath = @($env:PATH -split ';' | Where-Object { $_ })
-          $envLines = cmd /c "`"$vcvars`" >nul && set"
-          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed" }
-          $vcVarsKeep = @('INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'VCToolsVersion', 'VSCMD_ARG_TGT_ARCH', 'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion')
-          foreach ($line in $envLines) {
-            if ($line -match '^([^=]+)=(.*)$') {
-              $name = $matches[1]
-              $value = $matches[2]
-              if ($name -ieq 'PATH') {
-                foreach ($p in ($value -split ';')) {
-                  if ($p -and ($existingPath -notcontains $p)) {
-                    Add-Content -Path $env:GITHUB_PATH -Value $p
-                    $env:PATH = "$p;$env:PATH"
-                  }
-                }
-              } elseif ($vcVarsKeep -contains $name) {
-                Add-Content -Path $env:GITHUB_ENV -Value "$name=$value"
-              }
-            }
-          }
-          where.exe cl
-          ninja --version
-          $sccacheVersion = "0.23.0"
-          $sccacheSha256 = "7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e"
-          $sccacheTag = "v$sccacheVersion"
-          $sccacheArchive = "sccache-$sccacheTag-x86_64-pc-windows-msvc.zip"
-          $sccacheUrl = "https://github.com/mozilla/sccache/releases/download/$sccacheTag/$sccacheArchive"
-          $sccacheZip = Join-Path $env:RUNNER_TEMP $sccacheArchive
-          $sccacheExtractDir = Join-Path $env:RUNNER_TEMP "sccache-extract"
-          Invoke-WebRequest -Uri $sccacheUrl -OutFile $sccacheZip
-          $actualHash = (Get-FileHash -Path $sccacheZip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualHash -ne $sccacheSha256) {
-            throw "sccache SHA-256 mismatch: expected $sccacheSha256, got $actualHash"
-          }
-          if (Test-Path $sccacheExtractDir) { Remove-Item -Recurse -Force $sccacheExtractDir }
-          Expand-Archive -Path $sccacheZip -DestinationPath $sccacheExtractDir -Force
-          $sccacheBinDir = Join-Path $sccacheExtractDir "sccache-$sccacheTag-x86_64-pc-windows-msvc"
-          $sccacheExe = Join-Path $sccacheBinDir "sccache.exe"
-          if (-not (Test-Path $sccacheExe)) { throw "Pinned sccache.exe not found at $sccacheExe" }
-          Add-Content -Path $env:GITHUB_PATH -Value $sccacheBinDir
-          $env:PATH = "$sccacheBinDir;$env:PATH"
-          $installedVersion = (& sccache --version).Trim()
-          Write-Output $installedVersion
-          if ($installedVersion -ne "sccache $sccacheVersion") {
-            throw "Expected sccache $sccacheVersion, got: $installedVersion"
-          }
-          $sccacheDir = Join-Path $env:RUNNER_TEMP "sccache"
-          New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
-          @(
-            "SCCACHE_DIR=$sccacheDir"
-            "SCCACHE_CACHE_SIZE=256M"
-          ) | Add-Content -Path $env:GITHUB_ENV
-
       - name: Cache sdist sccache compiler objects (Windows)
         if: runner.os == 'Windows'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -344,16 +274,10 @@ jobs:
       - name: Build sdist and verify sdist-to-wheel installation outside repository
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            ccache -z
-          elif [[ "$RUNNER_OS" == "Windows" ]]; then
-            test "$(sccache --version | tr -d '\r')" = "sccache 0.23.0"
-            sccache --start-server || true
-            sccache --zero-stats
-          fi
-
           python -m pip install --upgrade build
-          python - <<'PY'
+          sdist_script="${RUNNER_TEMP:-/tmp}/openlbm-verify-sdist.py"
+          trap 'rm -f "${sdist_script}"' EXIT
+          cat <<'PY' > "${sdist_script}"
           import os
           import shutil
           import subprocess
@@ -450,8 +374,10 @@ jobs:
               else:
                   pip_tmp = work_dir / "tmp"
                   pip_tmp.mkdir(parents=True, exist_ok=True)
+                  wheel_env["CCACHE_BASEDIR"] = str(work_dir)
                   wheel_env["TMPDIR"] = str(pip_tmp)
                   wheel_env["CMAKE_ARGS"] = (
+                      "-DCMAKE_C_COMPILER_LAUNCHER=ccache "
                       "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache "
                       "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF"
                   )
@@ -480,16 +406,16 @@ jobs:
           PY
 
           if [[ "$RUNNER_OS" == "Linux" ]]; then
+            ccache -z
+            python "${sdist_script}"
             ccache -s -v
             cacheable=$(ccache --print-stats | awk '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit|cache_miss)$/ { sum += $2 } END { print sum + 0 }')
             echo "ccache cacheable calls: ${cacheable}"
             test "${cacheable}" -gt 0
           elif [[ "$RUNNER_OS" == "Windows" ]]; then
-            stats=$(sccache --show-stats | tr -d '\r')
-            printf '%s\n' "${stats}"
-            cacheable=$(printf '%s\n' "${stats}" | awk '/^Cache (hits|misses)[[:space:]]+[0-9]+$/ { sum += $NF } END { print sum + 0 }')
-            echo "sccache cacheable calls: ${cacheable}"
-            test "${cacheable}" -gt 0
+            bash .github/scripts/run_with_sccache.sh python "${sdist_script}"
+          else
+            python "${sdist_script}"
           fi
 
       - name: Upload built wheels
