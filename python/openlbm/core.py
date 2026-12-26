@@ -339,6 +339,7 @@ class OpenLBMLib:
         self.has_compute_residual_diagnostics: bool = False
         self.has_integrate_spec_ex: bool = False
         self.has_integrate_grid_ex: bool = False
+        self.has_integrate_skips_null_info: bool = False
         self.has_solve_info_ex: bool = False
         self.has_is_grid_quadratic: bool = False
         self.has_set_basic_state_grid_ex: bool = False
@@ -445,6 +446,18 @@ class OpenLBMLib:
         if self.has_supports_solver_type:
             return bool(self.lib.openlbm_supports_solver_type(code))
         return code in (int(SolverType.GMRES), int(SolverType.BICGSTAB))
+
+    def integrate_skips_null_info(self) -> bool:
+        """Return whether native ``openlbm_integrate_spec*`` skips trailing residual on NULL info.
+
+        Older native libraries lacking ``openlbm_integrate_skips_null_info`` still
+        execute the trailing ``op.apply`` residual evaluation even when ``info`` is
+        ``NULL``, so chunked trajectory drivers must retain the info-producing path
+        to keep matvec counters truthful.
+        """
+        if self.has_integrate_skips_null_info:
+            return bool(self.lib.openlbm_integrate_skips_null_info())
+        return False
 
     def _bind(self) -> None:
         lib = self.lib
@@ -672,6 +685,10 @@ class OpenLBMLib:
             "openlbm_integrate_spec_ex",
             [c_vp, c_dp, c_dp, c_d, c_i, c_i, c_dp, info_ex_p],
             c_i,
+        )
+
+        self.has_integrate_skips_null_info = self._bind_optional(
+            "openlbm_integrate_skips_null_info", [], c_i
         )
 
         lib.openlbm_integrate_grid.argtypes = [

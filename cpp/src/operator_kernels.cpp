@@ -356,6 +356,13 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
 
         double* OPENLBM_RESTRICT Tfy_k = ctx.T_flux_y + base;
 
+        // Disjointness invariant for ivdep (see ApplyScratch::allocate,
+        // pack_basic_state_into_existing, and LinearOperator::apply): basic-state
+        // arrays, scratch buffers, per-worker tile buffers (omega_p_buf), and stack
+        // arrays (vadv_{u,v,T}) are pairwise-disjoint allocations. In-place outputs
+        // (u_fu, v_fv, vor_ke, div_tsr, T_fx) each read index t before writing index t
+        // through a single pointer with no cross-iteration dependencies.
+        OPENLBM_SIMD_IVDEP
         for (int t = 0; t < len; ++t) {
             const double up_t = u_fu[t];
             const double vp_t = v_fv[t];
@@ -410,6 +417,11 @@ void apply_phase4_tile_impl(const detail::ApplyPhase4TileContext& ctx, std::size
         double* OPENLBM_RESTRICT yv = ctx.y_vor + off;
         double* OPENLBM_RESTRICT yd = ctx.y_div + off;
         double* OPENLBM_RESTRICT yt = ctx.y_T + off;
+        // Disjointness invariant for ivdep (see LinearOperator::apply): x_{vor,div,T,pi}
+        // and y_{vor,div,T,pi} are distinct slices of non-overlapping state buffers x and y
+        // (Phase 3 overwrites y before Phase 4 reads x), ke_spec is a separate ApplyScratch
+        // buffer, and lam/hd/hd_mom/phi_below are stack-local tile arrays.
+        OPENLBM_SIMD_IVDEP
         for (std::size_t t = 0; t < len; ++t) {
             const double phi = hydro.advance_phi(phi_below[t], xt[t]);
             yv[t] -= (rv + hd_mom[t]) * xv[t];
