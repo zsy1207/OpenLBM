@@ -2664,7 +2664,7 @@ class DryLBM:
         x_curr_p = x_curr.ctypes.data_as(_DOUBLE_P)
         _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
 
-        def _store_snapshot(slot: int, state_ptr: _DOUBLE_P, t_sec: float) -> None:
+        def _store_snapshot(slot: int, state_ptr: _DoublePtr, t_sec: float) -> None:
             u_slot = out_u[slot]
             v_slot = out_v[slot]
             vor_slot = out_vor[slot]
