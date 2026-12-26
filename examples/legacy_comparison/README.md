@@ -1,5 +1,10 @@
 # Historical LBM comparison: dry-only protocol
 
+For the separate, explicitly opt-in historical dry TINTGR API comparison, see
+[historical dry comparison](historical-dry-comparison.md). It requires actual
+independently reviewed old dry runs and does not modify the modern SB/IMEX
+comparison described here.
+
 This is **an experiment template**, not a downloadable historical dataset, a legacy-model implementation, or a guarantee that OpenLBM and older LBM equations are identical. The separate old Fortran program and datasets are not provided or relicensed by OpenLBM's MIT license. Obtain the inputs, historical daily response files, SYSIN and checksum ledger lawfully, review the actual physical setup, and keep filled manifests/field outputs private unless their rights permit sharing. Do not paste credentials into a manifest.
 
 The template preserves the reviewed dry scientific computations, uses the actual Gaussian/sigma coordinates without interpolation, and restricts the input contract to these proposed dry heating-only protocols:

@@ -1,0 +1,185 @@
+# Explicit historical dry TINTGR comparison
+
+**No actual old dry result is published by this driver.** It provides a
+reproducible execution entry point for the two fixed heating-only classic dry
+T21L20 and T42L20 cases, once genuine old runs and independent review exist.
+The synthetic tests cover new-model mechanics and rejection controls only.
+They do not represent old-model executions or accuracy measurements.
+
+This procedure is separate from the established modern SB/IMEX comparison
+in [README.md](README.md), which remains unchanged. In particular the original
+schema-2 registration still contains modern numerical-method identifiers
+`vertical_scheme=0`, `hdiff_momentum_mode=0` and the two modern startup labels.
+Those identify the registered same-input *reference convention*, not the
+numerics executed here. Do not edit those manifest fields to select a scheme.
+The separate driver records both the original registration configuration and
+an explicit actual `historical_dry_ke` configuration. The default OpenLBM
+strict dry linear operator and modern time integration are unchanged.
+
+## Actual old reference (mandatory for both cases)
+
+1. Collect authorized *actual* old classic dry model output from a Slurm compute
+   node. Do not run calculations on the cluster login node. Follow the
+   [schema-2 dry reference contract](dry-reference-contract.md) including zero
+   raw basic Q, exact classic 3K+1 heating input, zero actual Q daily history
+   and terminal GA/GB Q (and QL where present), complete old run log, exact
+   original/executed SYSIN, source/build/executable identity, and raw U/V/T/Ps.
+   A wet basic-state run with thermal-only forcing is not a dry reference.
+2. Perform *exact-reference* registration with that case's new dry schema-2
+   ledger using the existing `register_manifest.py`, not a local-only
+   registration or the old historical non-dry ledger. The driver revalidates
+   hashes, exact Q readback, raw GT3 records/clock/units, actual input/forcing
+   correspondence and raw-to-reference NPZ parity. Keep the ledger in the
+   authorized archive and fill all paths as explicit absolute paths.
+3. Obtain actual accounting for the exact old model allocation, from the
+   authorized scheduler. For example the operator can capture the primary
+   allocation row with `sacct -n -P -X -j "$OLD_JOB_ID" --format=JobIDRaw,State,ExitCode,NodeList`.
+   The accounting file must contain a unique matching primary allocation,
+   `COMPLETED`, `0:0`, on the exact single compute node recorded in the actual
+   receipt (`slurm.job_id` and `slurm.node`). A retrieval/collector job, a batch
+   substep, a failed or cancelled allocation, or a fabricated receipt cannot
+   substitute for the actual old model allocation.
+4. Have an independent reviewer inspect the source/build and runtime
+   evidence, raw input/output and scheduler accounting. Keep their JSON
+   attestation and the captured `sacct` output as private archive files.
+   The attestation is **not** something either comparison program generates.
+   It requires the following exact fields, filled only after real verification:
+
+   - `schema`: `independent-actual-old-dry-review-1`
+   - `status`: `passed_independent_actual_old_dry_reference` (only after pass)
+   - `case`: the exact fixed case (`T21` or `T42`)
+   - `reviewer`: independent reviewer identity
+   - `old_slurm_job_id`: actual primary allocation ID, as a string
+   - `accounting_sha256`, `reference_ledger_sha256`: pinned actual file hashes
+   - `old_artifact_sha256`: the entire old artifact hash map from the existing
+     registered `legacy_compare.py` preflight (its `hashes` object excluding
+     only the new OpenLBM `native` hash), including any supplied sidecars
+   - `checks`: an object with exactly the following keys, all Boolean true
+     only if independently confirmed:
+     `independent_old_source_build_reviewed`,
+     `actual_scheduler_completion_reviewed`,
+     `actual_zero_q_input_history_restart_reviewed`,
+     `actual_raw_clock_and_units_reviewed`.
+
+   Evidence and attestation files must remain under the authorized archive
+   root. The driver verifies exact consistency and pins the review and
+   accounting bytes. It cannot cryptographically establish the human
+   reviewer's identity or authenticate a copied scheduler output. The
+   actual operator and independent reviewer must establish those facts;
+   do not synthesize a successful receipt, ledger, review or accounting file.
+
+## New-model execution
+
+Use a clean committed checkout containing this driver and the current
+historical API, with no stale Python bytecode, a neutral Python environment
+without an editable redirect to another checkout, and a separately built
+native artifact. Register that checkout/tree and native bytes. Separate hashes
+alone do not establish that a binary was built from that source. Provide the
+actual successful configure/build log, its SHA-256, and a private independent
+native-build review with the following exact fields:
+
+- `schema`: `independent-openlbm-native-build-review-1`
+- `status`: `passed_actual_openlbm_native_build_review` only after actual review
+- `reviewer`: independent reviewer identity
+- `native_sha256`: SHA-256 of the actual build output, matching registered library
+- `build_log_sha256`: SHA-256 of the actual successful configure/build log
+- `native_source_git_objects`: map of `cpp`, `CMakeLists.txt`, `Makefile` to the
+  exact respective Git tree/blob IDs from the source used to build the artifact
+  (`git rev-parse HEAD:cpp HEAD:CMakeLists.txt HEAD:Makefile`).
+- `checks`: an object of Boolean true for each confirmed observation exactly
+  named `actual_clean_source_and_build_config_reviewed`,
+  `actual_successful_build_log_reviewed`, `actual_built_artifact_hash_reviewed`.
+
+This independently reviewed build provenance allows reuse after Python-only
+or documentation-only commits provided these native build inputs remain
+identical. The reviewer must also confirm actual compiler/configure/build
+options, dependencies and the relationship between successful output and
+artifact bytes; the driver checks the exact evidence pins and source objects,
+not the reviewer's identity or an untrusted build log's authenticity. Both
+native-build evidence files reside in the authorized private archive.
+
+Use only an authorized Slurm allocation or the existing restricted, single-CPU, 2 GiB
+real WSL2 mode (see [README.md](README.md)); WSL archive files and output
+must be on local ext4. No computation on a login node.
+
+Run the following from the exact registered source checkout, using actual
+private files and independently pinned hashes:
+
+```sh
+python -B examples/legacy_comparison/historical_dry_compare.py \
+    --manifest "$REGISTERED_MANIFEST" --archive-root "$PRIVATE_ARCHIVE" \
+    --reference-ledger "$EXACT_DRY_LEDGER" \
+    --old-review "$ACTUAL_REVIEW" --old-review-sha "$REVIEW_SHA256" \
+    --old-accounting "$ACTUAL_SACCT" --accounting-sha "$SACCT_SHA256" \
+    --native-build-review "$BUILD_REVIEW" --native-build-review-sha "$BUILD_REVIEW_SHA256" \
+    --native-build-log "$BUILD_LOG" --native-build-log-sha "$BUILD_LOG_SHA256" \
+    --execution-mode slurm
+```
+
+Without `--execute` the program only validates the actual reference and
+source/content provenance. It does not import/load OpenLBM, advance a model,
+write an output directory, or report scientific equivalence. Keep its printed
+receipt private. For actual execution append `--execute --output "$NEW_OUTPUT"`
+where the fresh, absolute output directory is outside both the archive and
+source checkout. `--execution-mode wsl` is available only under the preexisting
+strict WSL2 runtime restrictions. Repeat separately for each fixed case.
+
+The new run explicitly uses the public `DryLBM` and
+`openlbm.legacy_tintgr.LegacyTintgrDry` APIs: Arakawa–Suarez vertical scheme,
+historical shifted momentum diffusion, fourth-order horizontal damping
+(order parameter 2), case-specific e-folding and Rayleigh/Newtonian profiles,
+registered physical constants, raw basic state, transient-only resources,
+heating-only packed forcing, `historic_ke=True`, and 1000-day implicit vertical
+mixing in vorticity, divergence and temperature. This is the historical
+finite-amplitude dry *discrete-time compatibility* path, not an assertion
+that historical KE is part of the strict linear operator. The program checks
+native config, grid axes (Gaussian lat/lon and weight registration tolerances,
+exact full/half sigma), damping, exact raw basic state readback after north-to-
+south axis reversal, and nonzero exclusively thermal packed forcing. It locks
+source and helper bytes, actual imported package modules, native artifact and
+input/reference bytes before and after the calculation.
+
+Both bootstrap stages are counted via actual `apply_operator` calls. The
+actual public daily averages have the following fixed clock:
+
+| Case | Step | Days | Nominal updates | Actual operator calls | Daily sample count |
+| --- | --- | --- | --- | --- | --- |
+| T21 | 2400 s | 30 | 1080 | 1082 | 35 first day, then 36 |
+| T42 | 1200 s | 12 | 864 | 866 | 71 first day, then 72 |
+
+The first-day counts are not a full day of samples. Daily labels are the
+nominal noon midpoints; duration is actual count times step. Output fields
+are the dry response in canonical archive order (surface-to-top, north-to-
+south, increasing longitude), U/V in m/s, T in K and physical surface
+pressure *anomaly* in Pa. Old raw pressure in mb is multiplied by 100 exactly
+once by the existing raw decoder. Historical daily physical pressure anomaly
+is independently accumulated by the time integrator; it is not equivalent to
+multiplying the averaged log-pressure anomaly by the basic pressure. No
+absolute or sea-level pressure is substituted.
+
+## Outputs and decision limits
+
+The private output directory contains `old_primary.npz`, `new_daily.npz`,
+`packed_forcing.npz`, `primary_metrics.csv`, and `run.json`. The metric CSV is
+computed independently by `primary_metrics.py` (Gaussian area, sigma-layer
+thickness, actual day duration weighting; global/East Asia, daily/all-days,
+per-level and total diagnostics). It includes SI RMSE, bias, absolute and
+normalized L-infinity, relative L2 and centered weighted spatial/temporal
+anomaly correlation. Constant-field correlations and zero-reference relative
+errors are undefined, not treated as passing values.
+
+A fixed and deliberately non-release aggregate screening gate requires for
+**each** of the four global all-days primary fields U/V/T/Ps:
+
+- relative weighted L2 strictly less than `1e-3`;
+- weighted anomaly correlation at least `0.999999` (defined).
+
+The combined U/V/T uses sigma thickness/time; pressure uses area/time. The
+run receipt retains all four gate metrics and full output hashes. A metric
+failure still saves the actual outputs and returns exit status 2. A preflight
+or runtime error fails with no completed-run receipt. The gate is not a proof
+of scientific equivalence, a validation of other settings, an assertion that
+local or per-day discrepancies are negligible, or a release approval. Review
+all diagnostic rows, independent operator checks and the genuine old runs for
+**both cases** before changing that status. No old data, source, executable,
+private review, or fabricated old-run results belong in this repository.
