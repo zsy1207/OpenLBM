@@ -558,3 +558,120 @@ def test_x86_64_hidden_visibility_isa_isolation_and_wheel_audit(tmp_path: Path, 
     assert wheel_summary["non_avx2_leaks"] == 0
     assert wheel_summary["avx2_ymm_instructions"] > 0
     assert wheel_summary["avx2_fma_instructions"] > 0
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Linux x86-64 GNU gold linker compatibility check",
+)
+def test_cmake_gold_linker_compatibility_and_skbuild_fail_closed(tmp_path: Path):
+    """GNU gold must succeed on standalone builds, fail closed on SKBUILD, and invalidate cache."""
+    cmake = shutil.which("cmake")
+    ctest = shutil.which("ctest")
+    ld_gold = shutil.which("ld.gold")
+    if cmake is None or ctest is None or ld_gold is None:
+        pytest.skip("cmake, ctest, or ld.gold not available")
+
+    # 1. Standalone Linux build with GNU gold skips the unsupported INSERT AFTER
+    #    linker script, links libopenlbm.so, and passes cpp_simd_dispatch_test.
+    gold_build_dir = tmp_path / "gold-standalone-build"
+    cfg_gold = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(gold_build_dir),
+            "-DSKBUILD=OFF",
+            "-DBUILD_TESTING=ON",
+            "-DOPENLBM_BUILD_STATIC=OFF",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "continuing standalone build without dedicated .text.openlbm.avx2" in cfg_gold.stdout
+
+    subprocess.run(
+        [
+            cmake,
+            "--build",
+            str(gold_build_dir),
+            "--target",
+            "openlbm",
+            "cpp_simd_dispatch_test",
+            "--parallel",
+        ],
+        check=True,
+    )
+    gold_lib = gold_build_dir / "libopenlbm.so"
+    assert gold_lib.is_file(), f"Missing built library {gold_lib}"
+
+    subprocess.run(
+        [
+            ctest,
+            "--test-dir",
+            str(gold_build_dir),
+            "--output-on-failure",
+            "-R",
+            "^cpp_simd_dispatch_test",
+        ],
+        check=True,
+    )
+
+    # 2. Re-configuring the same build directory with default linker flags must
+    #    invalidate the cached probe result and re-enable .text.openlbm.avx2.
+    readelf = shutil.which("readelf")
+    if readelf is not None:
+        gold_sections, _ = _read_exec_sections(readelf, gold_lib)
+        assert _AVX2_SECTION_NAME not in gold_sections
+
+        subprocess.run(
+            [
+                cmake,
+                "-S",
+                str(_REPO_ROOT),
+                "-B",
+                str(gold_build_dir),
+                "-DSKBUILD=OFF",
+                "-DBUILD_TESTING=OFF",
+                "-DOPENLBM_BUILD_STATIC=OFF",
+                "-DOPENLBM_NATIVE_ARCH=OFF",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_SHARED_LINKER_FLAGS=",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [cmake, "--build", str(gold_build_dir), "--target", "openlbm", "--parallel"],
+            check=True,
+        )
+        reconfigured_sections, _ = _read_exec_sections(readelf, gold_lib)
+        assert _AVX2_SECTION_NAME in reconfigured_sections
+
+    # 3. Wheel builds (SKBUILD=ON) default OPENLBM_REQUIRE_AVX2_SECTION=ON and
+    #    must fail closed at CMake configure time when the linker rejects the script.
+    skbuild_gold_dir = tmp_path / "gold-skbuild-build"
+    cfg_skbuild = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(skbuild_gold_dir),
+            "-DSKBUILD=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_skbuild.returncode != 0, "Expected SKBUILD=ON + -fuse-ld=gold to fail at configure"
+    combined_err = cfg_skbuild.stdout + "\n" + cfg_skbuild.stderr
+    assert "OPENLBM_REQUIRE_AVX2_SECTION" in combined_err
+    assert "GNU ld" in combined_err and "LLD" in combined_err
