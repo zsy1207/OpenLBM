@@ -126,6 +126,7 @@ endif()
 if(_openlbm_enable_avx2_dispatch)
     set(_openlbm_avx2_sources
         cpp/src/spectral_kernels_avx2.cpp
+        cpp/src/spectral_panels_avx2.cpp
         cpp/src/zonal_preconditioner_kernels_avx2.cpp
         cpp/src/operator_kernels_avx2.cpp
         cpp/src/solver_kernels_avx2.cpp

@@ -11,15 +11,7 @@
 #include <limits>
 
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-#include "cpu_dispatch.hpp"
 #include <immintrin.h>
-#if defined(_MSC_VER)
-#define OPENLBM_ANAL_AVX2_NOINLINE __declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-#define OPENLBM_ANAL_AVX2_NOINLINE __attribute__((noinline))
-#else
-#define OPENLBM_ANAL_AVX2_NOINLINE
-#endif
 #elif defined(__aarch64__)
 #include <arm_neon.h>
 #elif defined(__SSE2__) || (defined(_MSC_VER) && !defined(_M_ARM64EC) &&                           \
@@ -1512,7 +1504,8 @@ inline void gemm_anal_panel(const double* OPENLBM_RESTRICT T_table, int count, i
                                          (NB > 3) ? (in_base + 3 * level_stride) : nullptr, out);
 }
 
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
 inline double hsum256_pd(__m256d v) noexcept {
     const __m128d lo = _mm256_castpd256_pd128(v);
     const __m128d hi = _mm256_extractf128_pd(v, 1);
@@ -1522,11 +1515,12 @@ inline double hsum256_pd(__m256d v) noexcept {
 }
 
 template <bool Accumulate, int NB>
-OPENLBM_ANAL_AVX2_NOINLINE void gemm_anal_panel_impl_avx2_fma(
-    const double* OPENLBM_RESTRICT T_table, int count, int nh, double alpha,
-    const double* OPENLBM_RESTRICT in0, [[maybe_unused]] const double* OPENLBM_RESTRICT in1,
-    [[maybe_unused]] const double* OPENLBM_RESTRICT in2,
-    [[maybe_unused]] const double* OPENLBM_RESTRICT in3, double* OPENLBM_RESTRICT out) noexcept {
+inline void gemm_anal_panel_impl_avx2_fma(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                                          double alpha, const double* OPENLBM_RESTRICT in0,
+                                          [[maybe_unused]] const double* OPENLBM_RESTRICT in1,
+                                          [[maybe_unused]] const double* OPENLBM_RESTRICT in2,
+                                          [[maybe_unused]] const double* OPENLBM_RESTRICT in3,
+                                          double* OPENLBM_RESTRICT out) noexcept {
     int i = 0;
     for (; i + 2 <= count; i += 2) {
         const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
@@ -1687,10 +1681,11 @@ inline void gemm_anal_panel_avx2_fma(const double* OPENLBM_RESTRICT T_table, int
 }
 
 template <bool Accumulate, int NB>
-OPENLBM_ANAL_AVX2_NOINLINE void gemm_anal_pair_panel_avx2_fma(
-    const double* OPENLBM_RESTRICT T_table, int count, int nh, double alphaR, double alphaI,
-    const double* inR_base, const double* inI_base, std::size_t level_stride,
-    double* OPENLBM_RESTRICT outR, double* OPENLBM_RESTRICT outI) noexcept {
+inline void gemm_anal_pair_panel_avx2_fma(const double* OPENLBM_RESTRICT T_table, int count, int nh,
+                                          double alphaR, double alphaI, const double* inR_base,
+                                          const double* inI_base, std::size_t level_stride,
+                                          double* OPENLBM_RESTRICT outR,
+                                          double* OPENLBM_RESTRICT outI) noexcept {
     const double* OPENLBM_RESTRICT r0 = inR_base;
     [[maybe_unused]] const double* OPENLBM_RESTRICT r1 =
         (NB > 1) ? (inR_base + level_stride) : nullptr;
@@ -1802,7 +1797,7 @@ OPENLBM_ANAL_AVX2_NOINLINE void gemm_anal_pair_panel_avx2_fma(
 }
 
 template <bool Accumulate, int NB>
-OPENLBM_ANAL_AVX2_NOINLINE void gemm_anal_quad_panel_avx2_fma(
+inline void gemm_anal_quad_panel_avx2_fma(
     const double* OPENLBM_RESTRICT T_table, int count, int nh, double alphaAR, double alphaAI,
     double alphaBR, double alphaBI, const double* inAR_base, const double* inAI_base,
     const double* inBR_base, const double* inBI_base, std::size_t level_stride,
@@ -2037,21 +2032,18 @@ inline void accumulate_curl_div_batch_zonal_parity(
     [[maybe_unused]] double* div_spec, double* OPENLBM_RESTRICT c_pack) noexcept {
     if (count <= 0) return;
     const double* H = H_table + static_cast<std::size_t>(offset) * nh;
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-    const bool use_avx2_panels = detail::use_avx2_fma_analysis_panels();
-#endif
     if constexpr (DoCurl && DoDiv) {
         const std::size_t csz = static_cast<std::size_t>(count) * NB;
         double* c_buf = c_pack;
         double* d_buf = c_pack + csz;
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-        if (use_avx2_panels) {
-            gemm_anal_pair_panel_avx2_fma<false, NB>(H, count, nh, 1.0, -1.0, Ar_base, Br_base,
-                                                     level_stride, c_buf, d_buf);
-        } else
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_pair_panel_avx2_fma<false, NB>(H, count, nh, 1.0, -1.0, Ar_base, Br_base,
+                                                 level_stride, c_buf, d_buf);
+#else
+        gemm_anal_pair_panel<false, NB>(H, count, nh, 1.0, -1.0, Ar_base, Br_base, level_stride,
+                                        c_buf, d_buf);
 #endif
-            gemm_anal_pair_panel<false, NB>(H, count, nh, 1.0, -1.0, Ar_base, Br_base, level_stride,
-                                            c_buf, d_buf);
         for (int i = 0; i < count; ++i) {
             const int n = 2 * i + parity;
             for (int b = 0; b < NB; ++b) {
@@ -2061,12 +2053,12 @@ inline void accumulate_curl_div_batch_zonal_parity(
             }
         }
     } else if constexpr (DoCurl) {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-        if (use_avx2_panels) {
-            gemm_anal_panel_avx2_fma<false, NB>(H, count, nh, 1.0, Ar_base, level_stride, c_pack);
-        } else
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_panel_avx2_fma<false, NB>(H, count, nh, 1.0, Ar_base, level_stride, c_pack);
+#else
+        gemm_anal_panel<false, NB>(H, count, nh, 1.0, Ar_base, level_stride, c_pack);
 #endif
-            gemm_anal_panel<false, NB>(H, count, nh, 1.0, Ar_base, level_stride, c_pack);
         for (int i = 0; i < count; ++i) {
             const int n = 2 * i + parity;
             for (int b = 0; b < NB; ++b) {
@@ -2074,12 +2066,12 @@ inline void accumulate_curl_div_batch_zonal_parity(
             }
         }
     } else if constexpr (DoDiv) {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-        if (use_avx2_panels) {
-            gemm_anal_panel_avx2_fma<false, NB>(H, count, nh, -1.0, Br_base, level_stride, c_pack);
-        } else
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_panel_avx2_fma<false, NB>(H, count, nh, -1.0, Br_base, level_stride, c_pack);
+#else
+        gemm_anal_panel<false, NB>(H, count, nh, -1.0, Br_base, level_stride, c_pack);
 #endif
-            gemm_anal_panel<false, NB>(H, count, nh, -1.0, Br_base, level_stride, c_pack);
         for (int i = 0; i < count; ++i) {
             const int n = 2 * i + parity;
             for (int b = 0; b < NB; ++b) {
@@ -2109,28 +2101,21 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
     double* ci_buf = cr_buf + csz;
     double* dr_buf = ci_buf + csz;
     double* di_buf = dr_buf + csz;
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-    const bool use_avx2_panels = detail::use_avx2_fma_analysis_panels();
-#endif
 
     if constexpr (DoCurl && DoDiv) {
         // Share each P and H table sweep across both curl and div outputs (re+im fused)
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-        if (use_avx2_panels) {
-            gemm_anal_quad_panel_avx2_fma<false, NB>(P, count, nh, -md, md, -md, md, pBi, pBr, pAi,
-                                                     pAr, level_stride, cr_buf, ci_buf, dr_buf,
-                                                     di_buf);
-            gemm_anal_quad_panel_avx2_fma<true, NB>(H, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi,
-                                                    hBr, hBi, level_stride, cr_buf, ci_buf, dr_buf,
-                                                    di_buf);
-        } else
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_quad_panel_avx2_fma<false, NB>(P, count, nh, -md, md, -md, md, pBi, pBr, pAi, pAr,
+                                                 level_stride, cr_buf, ci_buf, dr_buf, di_buf);
+        gemm_anal_quad_panel_avx2_fma<true, NB>(H, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi, hBr,
+                                                hBi, level_stride, cr_buf, ci_buf, dr_buf, di_buf);
+#else
+        gemm_anal_quad_panel<false, NB>(P, count, nh, -md, md, -md, md, pBi, pBr, pAi, pAr,
+                                        level_stride, cr_buf, ci_buf, dr_buf, di_buf);
+        gemm_anal_quad_panel<true, NB>(H, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi, hBr, hBi,
+                                       level_stride, cr_buf, ci_buf, dr_buf, di_buf);
 #endif
-        {
-            gemm_anal_quad_panel<false, NB>(P, count, nh, -md, md, -md, md, pBi, pBr, pAi, pAr,
-                                            level_stride, cr_buf, ci_buf, dr_buf, di_buf);
-            gemm_anal_quad_panel<true, NB>(H, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi, hBr, hBi,
-                                           level_stride, cr_buf, ci_buf, dr_buf, di_buf);
-        }
         for (int i = 0; i < count; ++i) {
             const int ridx = rbase + 2 * (2 * i + parity);
             for (int b = 0; b < NB; ++b) {
@@ -2142,20 +2127,18 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
             }
         }
     } else if constexpr (DoCurl) {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-        if (use_avx2_panels) {
-            gemm_anal_pair_panel_avx2_fma<false, NB>(P, count, nh, -md, md, pBi, pBr, level_stride,
-                                                     cr_buf, ci_buf);
-            gemm_anal_pair_panel_avx2_fma<true, NB>(H, count, nh, 1.0, 1.0, hAr, hAi, level_stride,
-                                                    cr_buf, ci_buf);
-        } else
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_pair_panel_avx2_fma<false, NB>(P, count, nh, -md, md, pBi, pBr, level_stride,
+                                                 cr_buf, ci_buf);
+        gemm_anal_pair_panel_avx2_fma<true, NB>(H, count, nh, 1.0, 1.0, hAr, hAi, level_stride,
+                                                cr_buf, ci_buf);
+#else
+        gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pBi, pBr, level_stride, cr_buf,
+                                        ci_buf);
+        gemm_anal_pair_panel<true, NB>(H, count, nh, 1.0, 1.0, hAr, hAi, level_stride, cr_buf,
+                                       ci_buf);
 #endif
-        {
-            gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pBi, pBr, level_stride, cr_buf,
-                                            ci_buf);
-            gemm_anal_pair_panel<true, NB>(H, count, nh, 1.0, 1.0, hAr, hAi, level_stride, cr_buf,
-                                           ci_buf);
-        }
         for (int i = 0; i < count; ++i) {
             const int ridx = rbase + 2 * (2 * i + parity);
             for (int b = 0; b < NB; ++b) {
@@ -2165,20 +2148,18 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
             }
         }
     } else if constexpr (DoDiv) {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-        if (use_avx2_panels) {
-            gemm_anal_pair_panel_avx2_fma<false, NB>(P, count, nh, -md, md, pAi, pAr, level_stride,
-                                                     dr_buf, di_buf);
-            gemm_anal_pair_panel_avx2_fma<true, NB>(H, count, nh, -1.0, -1.0, hBr, hBi,
-                                                    level_stride, dr_buf, di_buf);
-        } else
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+        gemm_anal_pair_panel_avx2_fma<false, NB>(P, count, nh, -md, md, pAi, pAr, level_stride,
+                                                 dr_buf, di_buf);
+        gemm_anal_pair_panel_avx2_fma<true, NB>(H, count, nh, -1.0, -1.0, hBr, hBi, level_stride,
+                                                dr_buf, di_buf);
+#else
+        gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pAi, pAr, level_stride, dr_buf,
+                                        di_buf);
+        gemm_anal_pair_panel<true, NB>(H, count, nh, -1.0, -1.0, hBr, hBi, level_stride, dr_buf,
+                                       di_buf);
 #endif
-        {
-            gemm_anal_pair_panel<false, NB>(P, count, nh, -md, md, pAi, pAr, level_stride, dr_buf,
-                                            di_buf);
-            gemm_anal_pair_panel<true, NB>(H, count, nh, -1.0, -1.0, hBr, hBi, level_stride, dr_buf,
-                                           di_buf);
-        }
         for (int i = 0; i < count; ++i) {
             const int ridx = rbase + 2 * (2 * i + parity);
             for (int b = 0; b < NB; ++b) {
@@ -3013,6 +2994,7 @@ void fft_forward_grid(const detail::SpectralKernelContext& ctx,
         });
 }
 
+#if !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 template <bool Scaled, int B>
 void fft_inverse_batch(const detail::SpectralKernelContext& ctx, int jh0,
                        [[maybe_unused]] const double* OPENLBM_RESTRICT scale,
@@ -3386,9 +3368,11 @@ void fft_inverse_grid(const detail::SpectralKernelContext& ctx,
             fft_inverse_batch<Scaled, B>(ctx, jh, scale, s_re, s_im, a_re, a_im, sc, grid_out);
         });
 }
+#endif // !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 
 } // namespace
 
+#if !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 void g2s_2d_impl(const detail::SpectralKernelContext& ctx, const double* OPENLBM_RESTRICT grid_in,
                  double* OPENLBM_RESTRICT spec_out,
                  const detail::SpectralScratchView& sc) noexcept {
@@ -3546,7 +3530,20 @@ void s2g_2d_impl(const detail::SpectralKernelContext& ctx, const double* OPENLBM
 
     fft_inverse_grid<false>(ctx, nullptr, s_re, s_im, a_re, a_im, sc, grid_out);
 }
+#endif // !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
+void g2s_batch_panels_impl(const detail::SpectralKernelContext& ctx, const double* grid_in,
+                           double* spec_out, int nlev, std::size_t grid_stride,
+                           const detail::SpectralScratchView& sc) noexcept {
+    g2s_batch_multi_panels_impl(ctx, &grid_in, &spec_out, 1, nlev, grid_stride, sc);
+}
+
+void g2s_batch_multi_panels_impl(const detail::SpectralKernelContext& ctx,
+                                 const double* const* grid_in, double* const* spec_out, int nfields,
+                                 int nlev, std::size_t grid_stride,
+                                 const detail::SpectralScratchView& sc) noexcept {
+#else
 void g2s_batch_impl(const detail::SpectralKernelContext& ctx, const double* grid_in,
                     double* spec_out, int nlev, std::size_t grid_stride,
                     const detail::SpectralScratchView& sc) noexcept {
@@ -3556,6 +3553,7 @@ void g2s_batch_impl(const detail::SpectralKernelContext& ctx, const double* grid
 void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* grid_in,
                           double* const* spec_out, int nfields, int nlev, std::size_t grid_stride,
                           const detail::SpectralScratchView& sc) noexcept {
+#endif
     if (nfields <= 0 || nlev <= 0 || !grid_in || !spec_out) return;
     const std::size_t nf = static_cast<std::size_t>(nfields);
     const std::size_t nl = static_cast<std::size_t>(nlev);
@@ -3616,9 +3614,6 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
         }
 
         // Batched Legendre integration: 2x4 register-blocked GEMM per wavenumber m
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-        const bool use_avx2_panels = detail::use_avx2_fma_analysis_panels();
-#endif
         for (int m = 0; m <= ctx.T; ++m) {
             const int eo = ctx.even_offset[static_cast<std::size_t>(m)];
             const int oo = ctx.odd_offset[static_cast<std::size_t>(m)];
@@ -3633,28 +3628,27 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                                 const double* ai_base) {
                 dispatch_nb4(tile_nb, [&]<int NB>() {
                     if (m == 0) {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-                        if (use_avx2_panels) {
-                            gemm_anal_panel_avx2_fma<false, NB>(Pe, ne, nh, 1.0, sr_base,
-                                                                level_stride, c_pack);
-                        } else
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+                        gemm_anal_panel_avx2_fma<false, NB>(Pe, ne, nh, 1.0, sr_base, level_stride,
+                                                            c_pack);
+#else
+                        gemm_anal_panel<false, NB>(Pe, ne, nh, 1.0, sr_base, level_stride, c_pack);
 #endif
-                            gemm_anal_panel<false, NB>(Pe, ne, nh, 1.0, sr_base, level_stride,
-                                                       c_pack);
                         for (int ie = 0; ie < ne; ++ie) {
                             for (int b = 0; b < NB; ++b) {
                                 spec_ptrs[b][2 * ie] = c_pack[ie * NB + b];
                             }
                         }
                         if (no > 0) {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-                            if (use_avx2_panels) {
-                                gemm_anal_panel_avx2_fma<false, NB>(Po, no, nh, 1.0, ar_base,
-                                                                    level_stride, c_pack);
-                            } else
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+                            gemm_anal_panel_avx2_fma<false, NB>(Po, no, nh, 1.0, ar_base,
+                                                                level_stride, c_pack);
+#else
+                            gemm_anal_panel<false, NB>(Po, no, nh, 1.0, ar_base, level_stride,
+                                                       c_pack);
 #endif
-                                gemm_anal_panel<false, NB>(Po, no, nh, 1.0, ar_base, level_stride,
-                                                           c_pack);
                             for (int io = 0; io < no; ++io) {
                                 for (int b = 0; b < NB; ++b) {
                                     spec_ptrs[b][2 * io + 1] = c_pack[io * NB + b];
@@ -3665,21 +3659,20 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                         const int rbase = ctx.m_real_offset[static_cast<std::size_t>(m)];
                         double* vr_buf = c_pack;
                         double* vi_buf = c_pack + static_cast<std::size_t>(ne) * NB;
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-                        if (use_avx2_panels) {
-                            gemm_anal_pair_panel_avx2_fma<false, NB>(Pe, ne, nh, 1.0, 1.0, sr_base,
-                                                                     si_base, level_stride, vr_buf,
-                                                                     vi_buf);
-                        } else
-#endif
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+                        gemm_anal_pair_panel_avx2_fma<false, NB>(
+                            Pe, ne, nh, 1.0, 1.0, sr_base, si_base, level_stride, vr_buf, vi_buf);
+#else
 #if defined(OPENLBM_GCC_PACKED_SCALAR_ANALYSIS)
-                            if (NB == 4 && ne >= 4 && nh % 4 == 0 && nh <= N) {
+                        if (NB == 4 && ne >= 4 && nh % 4 == 0 && nh <= N) {
                             scalar_analysis_four(Pe, ne, nh, sr_base, si_base, level_stride, vr_buf,
                                                  vi_buf, sc);
                         } else
 #endif
                             gemm_anal_pair_panel<false, NB>(Pe, ne, nh, 1.0, 1.0, sr_base, si_base,
                                                             level_stride, vr_buf, vi_buf);
+#endif
                         for (int ie = 0; ie < ne; ++ie) {
                             const int ridx = rbase + 2 * (2 * ie);
                             for (int b = 0; b < NB; ++b) {
@@ -3691,15 +3684,14 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                         if (no > 0) {
                             double* or_buf = c_pack;
                             double* oi_buf = c_pack + static_cast<std::size_t>(no) * NB;
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-                            if (use_avx2_panels) {
-                                gemm_anal_pair_panel_avx2_fma<false, NB>(
-                                    Po, no, nh, 1.0, 1.0, ar_base, ai_base, level_stride, or_buf,
-                                    oi_buf);
-                            } else
-#endif
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) && defined(__AVX2__) &&                               \
+    (defined(__FMA__) || defined(_MSC_VER))
+                            gemm_anal_pair_panel_avx2_fma<false, NB>(Po, no, nh, 1.0, 1.0, ar_base,
+                                                                     ai_base, level_stride, or_buf,
+                                                                     oi_buf);
+#else
 #if defined(OPENLBM_GCC_PACKED_SCALAR_ANALYSIS)
-                                if (NB == 4 && no >= 4 && nh % 4 == 0 && nh <= N) {
+                            if (NB == 4 && no >= 4 && nh % 4 == 0 && nh <= N) {
                                 scalar_analysis_four(Po, no, nh, ar_base, ai_base, level_stride,
                                                      or_buf, oi_buf, sc);
                             } else
@@ -3707,6 +3699,7 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                                 gemm_anal_pair_panel<false, NB>(Po, no, nh, 1.0, 1.0, ar_base,
                                                                 ai_base, level_stride, or_buf,
                                                                 oi_buf);
+#endif
                             for (int io = 0; io < no; ++io) {
                                 const int ridx = rbase + 2 * (2 * io + 1);
                                 for (int b = 0; b < NB; ++b) {
@@ -3729,6 +3722,7 @@ void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
     }
 }
 
+#if !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 void s2g_batch_impl(const detail::SpectralKernelContext& ctx, const double* spec_in,
                     double* grid_out, int nlev, std::size_t grid_stride,
                     const detail::SpectralScratchView& sc) noexcept {
@@ -4199,10 +4193,18 @@ void curl_div_2d_impl(const detail::SpectralKernelContext& ctx,
         run_quadrature.template operator()<true, false>();
     }
 }
+#endif // !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 
+#if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
+void curl_div_batch_panels_impl(const detail::SpectralKernelContext& ctx, const double* A_grid,
+                                const double* B_grid, double* curl_spec, double* div_spec, int nlev,
+                                std::size_t grid_stride,
+                                const detail::SpectralScratchView& sc) noexcept {
+#else
 void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double* A_grid,
                          const double* B_grid, double* curl_spec, double* div_spec, int nlev,
                          std::size_t grid_stride, const detail::SpectralScratchView& sc) noexcept {
+#endif
     if (nlev <= 0 || (!curl_spec && !div_spec)) return;
     const int N = ctx.nlon;
     const int nh = ctx.nh;
@@ -4312,6 +4314,7 @@ void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double*
     }
 }
 
+#if !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 void zonal_projection_matrix_impl(const detail::SpectralKernelContext& ctx, int m,
                                   const double* g_lat, double* M_out,
                                   const detail::SpectralScratchView& sc) noexcept {
@@ -4357,5 +4360,6 @@ void zonal_projection_matrix_impl(const detail::SpectralKernelContext& ctx, int 
         }
     }
 }
+#endif // !defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU)
 
 } // namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE
