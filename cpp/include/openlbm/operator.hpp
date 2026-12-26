@@ -439,9 +439,13 @@ private:
     void release_precond_workspace(std::unique_ptr<PrecondWorkspace> ws) const noexcept;
     void prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
                                        const detail::ZonalPreconditioner* zonal) const;
+    void prepare_precond_workspace_with_zonal(PrecondWorkspace& ws, int nthreads, bool need_zonal,
+                                              std::size_t zonal_scratch_floats) const;
     ImexWorkspace acquire_imex_workspace(int nthreads) const;
     void release_imex_workspace(ImexWorkspace&& ws) const noexcept;
     void pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& out) const;
+    void pack_basic_state_into_existing(const BasicState& bs,
+                                        PaddedBasicStateCache& dst) const noexcept;
     ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;

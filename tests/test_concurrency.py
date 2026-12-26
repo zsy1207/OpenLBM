@@ -1684,8 +1684,10 @@ int main() {
     const std::size_t mem_1 = op.memory_bytes();
 
     // 1. Candidate-build std::bad_alloc during set_basic_state(bs2) leaves op intact on bs1.
+    //    With lazy preconditioner initialization and in-place bs_cache_ reuse, same-grid
+    //    3D-to-3D set_basic_state performs only the C_gw candidate allocation, so fail on 0.
     bool oom_threw = false;
-    g_alloc_fail_countdown.store(3, std::memory_order_seq_cst);
+    g_alloc_fail_countdown.store(0, std::memory_order_seq_cst);
     try {
         op.set_basic_state(bs2);
     } catch (const std::bad_alloc&) {

@@ -178,20 +178,26 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
             }
             split_lu_factor(Nm, sc.lu, ld, sc.perm);
             split_lu_inverse(Nm, sc.lu, ld, sc.perm, inv, sc.work);
-            for (std::size_t i = 0; i < mat; ++i)
-                store[i] = static_cast<float>(inv[i]);
-        };
-        invert(ctx.rayleigh_vor[usz(k)], true, inv_v, ctx.vor_inv + 2 * level);
-        invert(ctx.newtonian_T[usz(k)], false, inv_T, ctx.temp_inv + 2 * level);
-
-        float* vor_to_temp = ctx.vor_to_temp + level;
-        for (std::size_t j = 0; j < N; ++j) {
-            for (std::size_t i = 0; i < N; ++i) {
-                vor_to_temp[j * ld + i] =
-                    static_cast<float>(-md * sc.proj_dTdy[i * N + j] * inv_lap[j]);
+            if (store) {
+                for (std::size_t i = 0; i < mat; ++i)
+                    store[i] = static_cast<float>(inv[i]);
             }
-            for (std::size_t i = N; i < ld; ++i) {
-                vor_to_temp[j * ld + i] = 0.0f;
+        };
+        invert(ctx.rayleigh_vor[usz(k)], true, inv_v,
+               ctx.vor_inv ? ctx.vor_inv + 2 * level : nullptr);
+        invert(ctx.newtonian_T[usz(k)], false, inv_T,
+               ctx.temp_inv ? ctx.temp_inv + 2 * level : nullptr);
+
+        if (ctx.vor_to_temp) {
+            float* vor_to_temp = ctx.vor_to_temp + level;
+            for (std::size_t j = 0; j < N; ++j) {
+                for (std::size_t i = 0; i < N; ++i) {
+                    vor_to_temp[j * ld + i] =
+                        static_cast<float>(-md * sc.proj_dTdy[i * N + j] * inv_lap[j]);
+                }
+                for (std::size_t i = N; i < ld; ++i) {
+                    vor_to_temp[j * ld + i] = 0.0f;
+                }
             }
         }
 

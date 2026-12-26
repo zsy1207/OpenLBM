@@ -473,6 +473,39 @@ std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
            vbytes(tile_A_p) + vbytes(tile_DA_p) + vbytes(tile_sigdot_p_tb) + vbytes(tile_omega_p);
 }
 
+void LinearOperator::pack_basic_state_into_existing(const BasicState& bs,
+                                                    PaddedBasicStateCache& dst) const noexcept {
+    const std::size_t K = static_cast<std::size_t>(grid_.nlev);
+    const std::size_t n2d =
+        static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+    const std::size_t stride = dst.level_stride;
+    const std::size_t slice_bytes = n2d * sizeof(double);
+
+    auto pack_3d = [n2d, stride, slice_bytes](const std::vector<double>& src, PaddedBuffer& out,
+                                              std::size_t nlevels) noexcept {
+        const double* s = src.data();
+        double* d = out.data();
+        for (std::size_t k = 0; k < nlevels; ++k) {
+            std::memcpy(d + k * stride, s + k * n2d, slice_bytes);
+        }
+    };
+
+    pack_3d(bs.u, dst.bs_u, K);
+    pack_3d(bs.v, dst.bs_v, K);
+    pack_3d(bs.abs_vor, dst.bs_abs_vor, K);
+    pack_3d(bs.div, dst.bs_div, K);
+    pack_3d(bs.T, dst.bs_T, K);
+    pack_3d(bs.omega_over_p, dst.bs_omega_over_p, K);
+    pack_3d(bs.sigdot_half_tb, dst.bs_sigdot_half_tb, K + 1);
+    if (!bs.sigdot_over_sigma) {
+        for (std::size_t p = 1; p < K; ++p) {
+            double* face = dst.bs_sigdot_half_tb.data() + p * stride;
+            for (std::size_t i = 0; i < n2d; ++i)
+                face[i] /= grid_.sigma_half_tb[p];
+        }
+    }
+}
+
 void LinearOperator::pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& out) const {
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
     const std::size_t n2d =
@@ -480,7 +513,6 @@ void LinearOperator::pack_basic_state_into(const BasicState& bs, PaddedBasicStat
     const std::size_t stride = compute_level_stride(n2d);
     const std::size_t n3d = K * stride;
     const std::size_t n3d_half = (K + 1) * stride;
-    const std::size_t slice_bytes = n2d * sizeof(double);
 
     PaddedBasicStateCache next;
     next.level_stride = stride;
@@ -492,30 +524,7 @@ void LinearOperator::pack_basic_state_into(const BasicState& bs, PaddedBasicStat
     next.bs_omega_over_p.allocate(n3d, buffer_stagger_doubles(14));
     next.bs_sigdot_half_tb.allocate(n3d_half, buffer_stagger_doubles(15));
 
-    auto pack_3d = [n2d, stride, slice_bytes](const std::vector<double>& src, PaddedBuffer& dst,
-                                              std::size_t nlevels) {
-        const double* s = src.data();
-        double* d = dst.data();
-        for (std::size_t k = 0; k < nlevels; ++k) {
-            std::memcpy(d + k * stride, s + k * n2d, slice_bytes);
-        }
-    };
-
-    pack_3d(bs.u, next.bs_u, K);
-    pack_3d(bs.v, next.bs_v, K);
-    pack_3d(bs.abs_vor, next.bs_abs_vor, K);
-    pack_3d(bs.div, next.bs_div, K);
-    pack_3d(bs.T, next.bs_T, K);
-    pack_3d(bs.omega_over_p, next.bs_omega_over_p, K);
-    pack_3d(bs.sigdot_half_tb, next.bs_sigdot_half_tb, K + 1);
-    if (!bs.sigdot_over_sigma) {
-        for (std::size_t p = 1; p < K; ++p) {
-            double* face = next.bs_sigdot_half_tb.data() + p * stride;
-            for (std::size_t i = 0; i < n2d; ++i)
-                face[i] /= grid_.sigma_half_tb[p];
-        }
-    }
-
+    pack_basic_state_into_existing(bs, next);
     out = std::move(next);
 }
 
@@ -651,24 +660,33 @@ void LinearOperator::set_basic_state_impl(const BasicState& bs, bool steady_capa
 
     PaddedBasicStateCache next_bs_cache;
     std::vector<std::unique_ptr<ApplyScratch>> next_scratch_pool;
+    bool reuse_bs_cache = false;
     bool replace_scratch_pool = true;
+    const std::size_t n2d =
+        static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
     if (!bs.is_rest) {
-        pack_basic_state_into(bs, next_bs_cache);
-        if (bs_ != nullptr && !bs_->is_rest &&
-            bs_cache_.level_stride == next_bs_cache.level_stride) {
-            // Same-grid 3D-to-3D rebind: reuse the existing pooled ApplyScratch without
-            // allocating a duplicate scratch workspace.
+        const std::size_t expected_stride = compute_level_stride(n2d);
+        if (bs_ != nullptr && !bs_->is_rest && bs_cache_.level_stride == expected_stride &&
+            bs_cache_.bs_u.data() != nullptr && bs_cache_.bs_sigdot_half_tb.data() != nullptr) {
+            // Same-grid 3D-to-3D rebind: overwrite bs_cache_ in place during the noexcept commit
+            // phase and reuse the existing pooled ApplyScratch without allocating duplicates.
+            reuse_bs_cache = true;
             replace_scratch_pool = false;
         } else {
-            const std::size_t n2d =
-                static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-            const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
-            const std::size_t req_tile_threads =
-                static_cast<std::size_t>(SpectralTransform::active_team_size(0, cfg_.num_threads));
-            auto initial_scratch = std::make_unique<ApplyScratch>();
-            initial_scratch->allocate(n2d, K, next_bs_cache.level_stride, k_nm, req_tile_threads);
-            next_scratch_pool.reserve(kMaxPooledScratches);
-            next_scratch_pool.push_back(std::move(initial_scratch));
+            pack_basic_state_into(bs, next_bs_cache);
+            if (bs_ != nullptr && !bs_->is_rest &&
+                bs_cache_.level_stride == next_bs_cache.level_stride) {
+                replace_scratch_pool = false;
+            } else {
+                const std::size_t k_nm = K * static_cast<std::size_t>(grid_.nmodes);
+                const std::size_t req_tile_threads = static_cast<std::size_t>(
+                    SpectralTransform::active_team_size(0, cfg_.num_threads));
+                auto initial_scratch = std::make_unique<ApplyScratch>();
+                initial_scratch->allocate(n2d, K, next_bs_cache.level_stride, k_nm,
+                                          req_tile_threads);
+                next_scratch_pool.reserve(kMaxPooledScratches);
+                next_scratch_pool.push_back(std::move(initial_scratch));
+            }
         }
     }
 
@@ -693,7 +711,11 @@ void LinearOperator::set_basic_state_impl(const BasicState& bs, bool steady_capa
         C_gw_.swap(next_C_gw);
         btd_table_.swap(next_btd_table);
         zonal_precond_.swap(next_zonal_precond);
-        std::swap(bs_cache_, next_bs_cache);
+        if (reuse_bs_cache) {
+            pack_basic_state_into_existing(bs, bs_cache_);
+        } else {
+            std::swap(bs_cache_, next_bs_cache);
+        }
         if (replace_scratch_pool) {
             scratch_pool_.swap(next_scratch_pool);
         } else if (scratch_pool_.size() > 1) {
@@ -718,10 +740,12 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
 
     bool is_warm = false;
     int old_cutoff = -1;
+    std::shared_ptr<const detail::ZonalPreconditioner> current_zonal;
     {
         std::lock_guard<std::mutex> lock(btd_mutex_);
         is_warm = (btd_table_ != nullptr);
-        old_cutoff = zonal_precond_ ? zonal_precond_->schur_cutoff() : -1;
+        current_zonal = zonal_precond_;
+        old_cutoff = current_zonal ? current_zonal->schur_cutoff() : -1;
     }
     if (!is_warm) {
         // Preconditioner tables have not been built yet: store the resolved budget without
@@ -738,6 +762,64 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         cfg_.precond_max_bytes = resolved;
         return;
     }
+
+    const detail::ZonalPreconditioner::BasicStateView bs_view{
+        bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
+        bs_cache_.level_stride, bs_->T0};
+
+    // When both old and new cutoffs use the zonal preconditioner, share the immutable
+    // cutoff-independent level tables (vor_inv, temp_inv, vor_to_temp) and keep the unchanged
+    // m=0 BTD table. Stage the long-lived PrecondWorkspace before prepare_cutoff_change() so
+    // transient BuildScratch sits at the top of the heap and trims cleanly on return, and drop
+    // the old immutable ZonalPreconditioner before finish_cutoff_change() faults physical pages
+    // into the new contiguous cutoff_mat_ (if any external reference existed, the old instance
+    // remains completely immutable and valid).
+    if (current_zonal && new_cutoff >= 0) {
+        const int team = omp_num_slots(cfg_.num_threads);
+        const std::size_t need_zonal_floats =
+            detail::ZonalPreconditioner::scratch_size_for(grid_, new_cutoff);
+        bool reuse_ws_pool = false;
+        {
+            std::lock_guard<std::mutex> lock(precond_ws_pool_mutex_);
+            if (!precond_ws_pool_.empty() && precond_ws_pool_[0]->allocated &&
+                precond_ws_pool_[0]->with_zonal &&
+                precond_ws_pool_[0]->threads.size() >= static_cast<std::size_t>(team) &&
+                precond_ws_pool_[0]->zonal_scratch_size >= need_zonal_floats) {
+                reuse_ws_pool = true;
+            }
+        }
+        std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
+        if (!reuse_ws_pool) {
+            auto initial_ws = std::make_unique<PrecondWorkspace>();
+            prepare_precond_workspace_with_zonal(*initial_ws, team, true, need_zonal_floats);
+            next_precond_ws_pool.reserve(1);
+            next_precond_ws_pool.push_back(std::move(initial_ws));
+        }
+
+        auto plan = current_zonal->prepare_cutoff_change(
+            spec_, cfg_, bs_view,
+            detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw_, cor_minus_,
+                                                   cor_plus_, cor_beta_},
+            new_cutoff);
+        current_zonal.reset();
+
+        {
+            std::scoped_lock lock(precond_ws_pool_mutex_, btd_mutex_);
+            // Commit is strictly noexcept from here: release our reference to the old immutable
+            // ZonalPreconditioner before finish_cutoff_change() faults pages into the new
+            // cutoff_mat_ so old and new cutoff tables do not coexist in RSS when unshared.
+            zonal_precond_.reset();
+            zonal_precond_ = detail::ZonalPreconditioner::finish_cutoff_change(std::move(plan));
+            cfg_.precond_max_bytes = resolved;
+            if (!reuse_ws_pool) {
+                precond_ws_pool_.swap(next_precond_ws_pool);
+            } else if (precond_ws_pool_.size() > 1) {
+                precond_ws_pool_.resize(1);
+            }
+        }
+        return;
+    }
+    current_zonal.reset();
 
     // Build replacement preconditioner tables and workspace from the retained bs_cache_ and
     // C_gw_ before touching *this, preserving strong exception safety on allocation or lock
@@ -1279,32 +1361,36 @@ void LinearOperator::build_coriolis_preconditioner_for(
     // block-tridiagonal tables below cover the resting state, m == 0, and every m when the
     // zonal-mean tables exceed the memory budget.
     out_zonal_precond.reset();
+    int cutoff = -1;
     if (!bs.is_rest && T >= 1) {
         const std::size_t budget =
             (precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : precond_max_bytes;
-        const int cutoff =
-            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff, budget);
-        if (cutoff >= 0) {
-            out_zonal_precond = std::make_shared<const detail::ZonalPreconditioner>(
-                grid_, spec_, cfg_,
-                detail::ZonalPreconditioner::BasicStateView{
-                    bs_cache.bs_u.data(), bs_cache.bs_abs_vor.data(), bs_cache.bs_T.data(),
-                    bs_cache.level_stride, bs.T0},
-                detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw,
-                                                       cor_minus_, cor_plus_, cor_beta_},
-                cutoff);
-        }
+        cutoff = detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff, budget);
     }
 
-    out_btd = build_btd_table_for(bs, C_gw, out_zonal_precond.get());
-
-    // Pre-warm one workspace for the replacement preconditioner mode before committing.
+    // Stage long-lived PrecondWorkspace before ZonalPreconditioner so transient BuildScratch sits
+    // at the top of the heap and trims cleanly after construction.
+    const bool need_zonal = cutoff >= 0;
     auto initial_ws = std::make_unique<PrecondWorkspace>();
-    prepare_precond_workspace_for(*initial_ws, omp_num_slots(cfg_.num_threads),
-                                  out_zonal_precond.get());
+    prepare_precond_workspace_with_zonal(
+        *initial_ws, omp_num_slots(cfg_.num_threads), need_zonal,
+        need_zonal ? detail::ZonalPreconditioner::scratch_size_for(grid_, cutoff) : 0);
     out_ws_pool.clear();
     out_ws_pool.reserve(1);
     out_ws_pool.push_back(std::move(initial_ws));
+
+    if (need_zonal) {
+        const detail::ZonalPreconditioner::BasicStateView bs_view{
+            bs_cache.bs_u.data(), bs_cache.bs_abs_vor.data(), bs_cache.bs_T.data(),
+            bs_cache.level_stride, bs.T0};
+        out_zonal_precond = std::make_shared<const detail::ZonalPreconditioner>(
+            grid_, spec_, cfg_, bs_view,
+            detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw, cor_minus_,
+                                                   cor_plus_, cor_beta_},
+            cutoff);
+    }
+
+    out_btd = build_btd_table_for(bs, C_gw, out_zonal_precond.get());
 }
 
 std::shared_ptr<const LinearOperator::BtdTable>
@@ -1564,11 +1650,18 @@ void LinearOperator::release_precond_workspace(
 void LinearOperator::prepare_precond_workspace_for(PrecondWorkspace& ws, int nthreads,
                                                    const detail::ZonalPreconditioner* zonal) const {
     const bool need_zonal = zonal != nullptr;
-    const std::size_t need_zonal_size = need_zonal ? zonal->scratch_size() : 0;
+    prepare_precond_workspace_with_zonal(ws, nthreads, need_zonal,
+                                         need_zonal ? zonal->scratch_size() : 0);
+}
+
+void LinearOperator::prepare_precond_workspace_with_zonal(PrecondWorkspace& ws, int nthreads,
+                                                          bool need_zonal,
+                                                          std::size_t zonal_scratch_floats) const {
+    const std::size_t need_zonal_size = need_zonal ? zonal_scratch_floats : 0;
     const std::size_t req_threads = static_cast<std::size_t>(std::max(1, nthreads));
 
     if (ws.allocated && ws.threads.size() >= req_threads && ws.with_zonal == need_zonal &&
-        ws.zonal_scratch_size == need_zonal_size) {
+        (!need_zonal || ws.zonal_scratch_size >= need_zonal_size)) {
         return;
     }
 

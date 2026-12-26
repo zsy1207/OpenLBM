@@ -2740,3 +2740,268 @@ int main() {
         f"ApplyScratch aliasing test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
     )
     assert "ApplyScratch in-place aliasing and zero-alloc tests passed." in run.stdout
+
+
+def test_cutoff_only_rebuild_and_inplace_bs_cache_parity_and_exception_safety(
+    tmp_path: Path,
+) -> None:
+    """Verify bit-for-bit parity, exact memory_bytes, and std::bad_alloc rollback for
+    in-place bs_cache reuse in set_basic_state() and cutoff-only zonal rebuilds in
+    set_precond_max_bytes()."""
+    if sys.platform == "win32":
+        pytest.skip("ELF global operator new interposition test runs on POSIX targets")
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+
+    lib_path = _resolve_library_path()
+    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
+
+    alloc_hook_code = r"""
+#include <atomic>
+#include <cstddef>
+#include <cstdlib>
+#include <new>
+
+std::atomic<int> g_fail_after{-1};
+
+namespace {
+
+void* alloc_bytes(std::size_t n) {
+    int rem = g_fail_after.load(std::memory_order_relaxed);
+    if (rem >= 0) {
+        if (rem == 0) {
+            g_fail_after.store(-1, std::memory_order_relaxed);
+            throw std::bad_alloc();
+        }
+        g_fail_after.store(rem - 1, std::memory_order_relaxed);
+    }
+    if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
+    throw std::bad_alloc();
+}
+
+}  // namespace
+
+void* operator new(std::size_t n) { return alloc_bytes(n); }
+void* operator new[](std::size_t n) { return alloc_bytes(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+"""
+
+    cpp_code = r"""
+#include "openlbm/operator.hpp"
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <vector>
+
+extern std::atomic<int> g_fail_after;
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::cerr << "FAIL line " << __LINE__ << ": " #cond << "\n";                           \
+            ++g_failures;                                                                          \
+        }                                                                                          \
+    } while (0)
+
+static openlbm::BasicState make_3d_state(const openlbm::Grid& grid, double scale) {
+    openlbm::BasicState bs;
+    bs.allocate(grid);
+    bs.is_rest = false;
+    bs.T0 = openlbm::default_temperature_profile(grid.sigma);
+    bs.ps0 = grid.p_ref;
+    const int K = grid.nlev;
+    const int nlat = grid.nlat;
+    const int nlon = grid.nlon;
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * static_cast<std::size_t>(nlon);
+    bs.ps.assign(n2d, grid.p_ref);
+    for (int k = 0; k < K; ++k) {
+        for (int j = 0; j < nlat; ++j) {
+            const double c = grid.coslat[static_cast<std::size_t>(j)];
+            const double s = grid.mu[static_cast<std::size_t>(j)];
+            for (int i = 0; i < nlon; ++i) {
+                const double lon =
+                    2.0 * 3.14159265358979323846 * static_cast<double>(i) / static_cast<double>(nlon);
+                const std::size_t idx =
+                    static_cast<std::size_t>(k) * n2d + static_cast<std::size_t>(j) * nlon + i;
+                bs.u[idx] = 12.0 * scale * c * c * (1.0 + 0.1 * std::cos(2.0 * lon));
+                bs.v[idx] = 1.5 * scale * c * s * std::sin(2.0 * lon);
+                bs.T[idx] = bs.T0[static_cast<std::size_t>(k)] + 8.0 * scale * c * c;
+            }
+        }
+    }
+    return bs;
+}
+
+int main() {
+    openlbm::Config cfg = openlbm::Config::make_default(21, 10);
+    cfg.num_threads = 2;
+    cfg.precond_max_bytes = std::size_t{64} << 20;
+    openlbm::Grid grid = openlbm::Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(), cfg.radius, cfg.omega,
+        cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref, nullptr, cfg.vertical_scheme);
+    openlbm::SpectralTransform spec(grid);
+
+    const openlbm::BasicState bs1 = make_3d_state(grid, 1.0);
+    const openlbm::BasicState bs2 = make_3d_state(grid, 1.25);
+
+    openlbm::State rhs(grid);
+    for (std::size_t i = 0; i < rhs.data.size(); ++i) {
+        rhs.data[i] = 1e-6 * std::sin(0.13 * static_cast<double>(i + 1));
+    }
+
+    // 1. Same-grid 3D-to-3D set_basic_state in-place bs_cache overwrite parity
+    openlbm::LinearOperator op(grid, spec, cfg);
+    op.set_basic_state(bs1);
+    op.set_basic_state(bs2);
+
+    openlbm::LinearOperator fresh_bs2(grid, spec, cfg);
+    fresh_bs2.set_basic_state(bs2);
+
+    openlbm::State y_op(grid), y_ref(grid), z_op(grid), z_ref(grid);
+    op.apply(rhs, y_op);
+    fresh_bs2.apply(rhs, y_ref);
+    op.apply_preconditioner(rhs, z_op);
+    fresh_bs2.apply_preconditioner(rhs, z_ref);
+    CHECK(std::memcmp(y_op.data.data(), y_ref.data.data(), y_op.data.size() * sizeof(double)) == 0);
+    CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(), z_op.data.size() * sizeof(double)) == 0);
+    CHECK(op.memory_bytes() == fresh_bs2.memory_bytes());
+
+    // 2. Budget transitions after releasing unpadded 3D basic-state buffers (#122 packed-state
+    //    contract) and with a live OPENLBM_SCHUR_CUTOFF change (#161 binding-time snapshot):
+    //    full -> partial -> full -> BTD -> partial -> BTD -> full
+    openlbm::BasicState bs2_released = bs2;
+    openlbm::LinearOperator op_packed(grid, spec, cfg);
+    op_packed.set_basic_state(bs2_released);
+    bs2_released.release_3d_buffers();
+    op_packed.apply_preconditioner(rhs, z_op);
+    CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(), z_op.data.size() * sizeof(double)) == 0);
+
+    const std::size_t full_budget = std::size_t{64} << 20;
+    const std::size_t partial_budget = std::size_t{2} << 20;
+    const std::size_t btd_budget = std::size_t{1024};
+    const std::vector<std::size_t> seq = {
+        full_budget, partial_budget, full_budget, btd_budget,
+        partial_budget, btd_budget, full_budget,
+    };
+    ::setenv("OPENLBM_SCHUR_CUTOFF", "0", 1);
+    for (std::size_t b : seq) {
+        op.set_precond_max_bytes(b);
+        op_packed.set_precond_max_bytes(b);
+        ::unsetenv("OPENLBM_SCHUR_CUTOFF");
+        openlbm::Config c_ref = cfg;
+        c_ref.precond_max_bytes = b;
+        openlbm::LinearOperator ref(grid, spec, c_ref);
+        ref.set_basic_state(bs2);
+        ::setenv("OPENLBM_SCHUR_CUTOFF", "0", 1);
+
+        op.apply_preconditioner(rhs, z_op);
+        ref.apply_preconditioner(rhs, z_ref);
+        CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(), z_op.data.size() * sizeof(double)) == 0);
+        op_packed.apply_preconditioner(rhs, z_op);
+        CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(), z_op.data.size() * sizeof(double)) == 0);
+        // Workspace pool may retain a larger zonal scratch on shrink; at full budget bytes match.
+        if (b == full_budget) {
+            CHECK(op.memory_bytes() == ref.memory_bytes());
+            CHECK(op_packed.memory_bytes() == ref.memory_bytes());
+        }
+    }
+    ::unsetenv("OPENLBM_SCHUR_CUTOFF");
+
+    // 3. Strong exception safety on zonal-to-zonal set_precond_max_bytes
+    op.set_precond_max_bytes(full_budget);
+    op.apply_preconditioner(rhs, z_ref);
+    const std::size_t mem_before_budget = op.memory_bytes();
+    bool saw_budget_throw = false;
+    for (int k = 0; k < 25; ++k) {
+        g_fail_after.store(k, std::memory_order_relaxed);
+        try {
+            op.set_precond_max_bytes(partial_budget);
+            g_fail_after.store(-1, std::memory_order_relaxed);
+            op.set_precond_max_bytes(full_budget);
+            break;
+        } catch (const std::bad_alloc&) {
+            g_fail_after.store(-1, std::memory_order_relaxed);
+            saw_budget_throw = true;
+            op.apply_preconditioner(rhs, z_op);
+            CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(),
+                              z_op.data.size() * sizeof(double)) == 0);
+            CHECK(op.memory_bytes() == mem_before_budget);
+        }
+    }
+    CHECK(saw_budget_throw);
+
+    // 4. Strong exception safety on same-grid 3D-to-3D set_basic_state
+    op.apply(rhs, y_ref);
+    op.apply_preconditioner(rhs, z_ref);
+    const std::size_t mem_before_rebind = op.memory_bytes();
+    bool saw_rebind_throw = false;
+    for (int k = 0; k < 25; ++k) {
+        g_fail_after.store(k, std::memory_order_relaxed);
+        try {
+            op.set_basic_state(bs1);
+            g_fail_after.store(-1, std::memory_order_relaxed);
+            break;
+        } catch (const std::bad_alloc&) {
+            g_fail_after.store(-1, std::memory_order_relaxed);
+            saw_rebind_throw = true;
+            op.apply(rhs, y_op);
+            op.apply_preconditioner(rhs, z_op);
+            CHECK(std::memcmp(y_op.data.data(), y_ref.data.data(),
+                              y_op.data.size() * sizeof(double)) == 0);
+            CHECK(std::memcmp(z_op.data.data(), z_ref.data.data(),
+                              z_op.data.size() * sizeof(double)) == 0);
+            CHECK(op.memory_bytes() == mem_before_rebind);
+        }
+    }
+    CHECK(saw_rebind_throw);
+
+    if (g_failures > 0) {
+        std::cerr << g_failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "Cutoff-only rebuild and in-place bs_cache tests passed.\n";
+    return 0;
+}
+"""
+    alloc_hook_src = tmp_path / "cutoff_only_alloc_hook.cpp"
+    alloc_hook_src.write_text(alloc_hook_code, encoding="utf-8")
+    cpp_src = tmp_path / "cutoff_only_and_bs_cache_test.cpp"
+    cpp_src.write_text(cpp_code, encoding="utf-8")
+    exe_path = tmp_path / "cutoff_only_and_bs_cache_test"
+
+    compile_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{REPO_ROOT / 'cpp' / 'include'}",
+        str(cpp_src),
+        str(alloc_hook_src),
+        f"-L{lib_path.parent}",
+        "-lopenlbm",
+        f"-Wl,-rpath,{lib_path.parent}",
+        "-o",
+        str(exe_path),
+    ]
+    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
+    assert comp.returncode == 0, (
+        f"Failed to compile cutoff-only / bs_cache test:\n"
+        f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
+    )
+
+    run = run_native_binary(exe_path)
+    assert run.returncode == 0, (
+        f"Cutoff-only / bs_cache test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+    )
+    assert "Cutoff-only rebuild and in-place bs_cache tests passed." in run.stdout

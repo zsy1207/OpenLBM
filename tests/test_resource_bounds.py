@@ -2935,3 +2935,64 @@ def test_selective_allowlist_preserves_mandatory_damping_and_preflights_all_deps
             loaded_xr_profiles = loaded_xr.get_damping_profiles()
             for pname in DAMPING_PROFILE_NAMES:
                 np.testing.assert_allclose(loaded_xr_profiles[pname], expected_profiles[pname])
+
+
+def test_warm_budget_alternation_t42l20_peak_rss_bounded() -> None:
+    """Alternating precond_max_bytes (48 MiB <-> 1 GiB) interleaved with converged T42L20
+    4-thread GMRES solves must not grow VmHWM by ~43 MiB from old/new cutoff-table coexistence
+    or glibc brk-heap pinning."""
+    if not Path("/proc/self/status").exists():
+        pytest.skip("VmHWM check requires Linux /proc/self/status")
+
+    script = """
+import numpy as np
+from openlbm import DryLBM
+
+def read_hwm_mib() -> float:
+    with open("/proc/self/status", "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024.0
+    raise RuntimeError("VmHWM not found")
+
+with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
+    lat_rad = np.deg2rad(model.lat)
+    cos_lat = np.cos(lat_rad)
+    u2d = 15.0 * (cos_lat ** 3)[:, None] * np.ones((1, model.nlon))
+    u = np.broadcast_to(u2d, (model.nlev, model.nlat, model.nlon)).copy()
+    v = np.zeros_like(u)
+    T2d = 250.0 + 10.0 * (cos_lat ** 2)[:, None] * np.ones((1, model.nlon))
+    T = np.broadcast_to(T2d, (model.nlev, model.nlat, model.nlon)).copy()
+    ps = 1e5 * np.exp(0.01 * (cos_lat ** 2)[:, None] * np.ones((1, model.nlon)))
+    model.set_basic_state(u=u, v=v, T=T, ps=ps)
+
+    f = np.zeros(model.state_size, dtype=np.float64)
+    f[2 * model.nlev * model.nmodes + 5] = 1e-6
+    f[2 * model.nlev * model.nmodes + 12] = -0.5e-6
+    _, info0 = model.solve_steady_spec(f, max_iter=300, tol=1e-6)
+    assert info0.converged
+
+    hwm0 = read_hwm_mib()
+    mem0 = model.memory_bytes
+    for budget in (48 * 1024 * 1024, 1024 * 1024 * 1024) * 2:
+        rc = model._core.set_precond_max_bytes(model._handle, budget)
+        assert rc == 0, f"set_precond_max_bytes failed: {rc}"
+        _, info = model.solve_steady_spec(f, max_iter=300, tol=1e-6)
+        assert info.converged
+        if budget == 1024 * 1024 * 1024:
+            assert info.iterations == info0.iterations
+            assert model.memory_bytes == mem0
+
+    hwm1 = read_hwm_mib()
+    growth_mib = hwm1 - hwm0
+    assert growth_mib < 16.0, f"Warm-budget VmHWM grew by {growth_mib:.3f} MiB (expected < 16 MiB)"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Warm-budget alternation VmHWM test failed:\nstderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    )
