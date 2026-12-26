@@ -423,7 +423,10 @@ class LegacyTwoLevelTime:
             center = rhs[permutations[degree].T, np.arange(degree.size)]
             for row in range(1, k):
                 center[row] -= np.einsum("mr,rm->m", factors[degree, row, :row], center[:row])
-            for row in range(k - 1, -1, -1):
+            # The last triangular row has no upper terms (including K=1).
+            # Divide directly instead of invoking an empty einsum reduction.
+            center[k - 1] /= factors[degree, k - 1, k - 1]
+            for row in range(k - 2, -1, -1):
                 center[row] = (
                     center[row]
                     - np.einsum("mr,rm->m", factors[degree, row, row + 1 :], center[row + 1 :])
