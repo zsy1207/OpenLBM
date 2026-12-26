@@ -1168,7 +1168,11 @@ inline void gemm_anal_pair_panel(const double* OPENLBM_RESTRICT T_table, int cou
     }
 }
 
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+// The packed FMA analysis is validated for GCC/Clang AVX2. Keep MSVC/clang-cl on
+// the existing analysis implementation: /fp:precise has different contraction
+// rules, and its original summation rounding is important near solver tolerances.
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
+    (defined(__GNUC__) || defined(__clang__))
 // Pure layout transpose: each contiguous vector contains one latitude and four independent
 // levels. Keep each level's increasing-latitude sum order, without a horizontal reduction.
 inline void pack_anal_level4(double* OPENLBM_RESTRICT dst, const double* OPENLBM_RESTRICT src,
@@ -1553,7 +1557,8 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
     }
 }
 
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
+    (defined(__GNUC__) || defined(__clang__))
 // Only complete four-level, nonzonal AVX2 panels use the packed microkernel.
 // Both requested output components and each optional output follow identical rounding;
 // the single-output form avoids packing/accumulating the unrequested pair.
@@ -3590,7 +3595,8 @@ void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double*
                         const int rbase = ctx.m_real_offset[static_cast<std::size_t>(m)];
                         const double md = static_cast<double>(m);
 
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
+    (defined(__GNUC__) || defined(__clang__))
                         if constexpr (NB == 4) {
                             accumulate_curl_div_batch_level4<DoCurl, DoDiv>(
                                 ctx.P_even, ctx.H_even, eo, ne, nh, level_stride, nm, rbase, 0, md,
@@ -3600,15 +3606,20 @@ void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double*
                                 ctx.P_odd, ctx.H_odd, oo, no, nh, level_stride, nm, rbase, 1, md,
                                 aAr, aAi, sAr, sAi, aBr, aBi, sBr, sBi, curl_base, div_base, c_pack,
                                 sc, N);
-                            continue;
+                        } else {
+#endif
+                            accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
+                                ctx.P_even, ctx.H_even, eo, ne, nh, level_stride, nm, rbase, 0, md,
+                                sAr, sAi, aAr, aAi, sBr, sBi, aBr, aBi, curl_base, div_base,
+                                c_pack);
+                            accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
+                                ctx.P_odd, ctx.H_odd, oo, no, nh, level_stride, nm, rbase, 1, md,
+                                aAr, aAi, sAr, sAi, aBr, aBi, sBr, sBi, curl_base, div_base,
+                                c_pack);
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
+    (defined(__GNUC__) || defined(__clang__))
                         }
 #endif
-                        accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
-                            ctx.P_even, ctx.H_even, eo, ne, nh, level_stride, nm, rbase, 0, md, sAr,
-                            sAi, aAr, aAi, sBr, sBi, aBr, aBi, curl_base, div_base, c_pack);
-                        accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
-                            ctx.P_odd, ctx.H_odd, oo, no, nh, level_stride, nm, rbase, 1, md, aAr,
-                            aAi, sAr, sAi, aBr, aBi, sBr, sBi, curl_base, div_base, c_pack);
                     }
                 }
             });
