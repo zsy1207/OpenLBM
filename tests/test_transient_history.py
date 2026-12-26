@@ -110,13 +110,219 @@ def test_integrate_stops_immediately_on_nonfinite_chunk() -> None:
     """Chunked integration stops with a clear RuntimeError if any chunk overflows."""
     with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
-        with pytest.raises(RuntimeError, match="Non-finite"):
-            model.integrate(
+        chunk_calls = 0
+        orig_fn = model._lib.openlbm_integrate_spec_ex
+
+        def spy_fn(*args: object) -> int:
+            nonlocal chunk_calls
+            chunk_calls += 1
+            return int(orig_fn(*args))
+
+        model._lib.openlbm_integrate_spec_ex = spy_fn
+        try:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Non-finite state encountered during rk4 integration at step \d+/40 "
+                r"\(t=.*s, dt=1e\+06s\); try a smaller dt\.",
+            ):
+                model.integrate(
+                    forcing_T=Q,
+                    dt=1.0e6,
+                    nsteps=40,
+                    scheme=TimeScheme.RK4,
+                    output_interval=5,
+                )
+        finally:
+            model._lib.openlbm_integrate_spec_ex = orig_fn
+        assert 1 <= chunk_calls < 8
+
+
+def test_integrate_nonfinite_grid_snapshot_raises_runtime_error() -> None:
+    """Non-finite grid fields written directly into output slices raise RuntimeError."""
+    import ctypes
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        orig_fn = model._lib.openlbm_state_spec_to_grid
+
+        def inject_nan_u(
+            h: object,
+            state_p: object,
+            u_p: object,
+            v_p: object,
+            vor_p: object,
+            div_p: object,
+            T_p: object,
+            ps_p: object,
+        ) -> int:
+            rc = int(orig_fn(h, state_p, u_p, v_p, vor_p, div_p, T_p, ps_p))
+            ctypes.cast(u_p, ctypes.POINTER(ctypes.c_double))[0] = float("nan")
+            return rc
+
+        model._lib.openlbm_state_spec_to_grid = inject_nan_u
+        try:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Non-finite grid field 'u' encountered during semi_implicit "
+                r"integration at t=0s \(dt=1800s\); try a smaller dt\.",
+            ):
+                model.integrate(
+                    forcing_T=Q,
+                    dt=1800.0,
+                    nsteps=2,
+                    scheme=TimeScheme.SEMI_IMPLICIT,
+                    output_interval=1,
+                    include_initial=True,
+                )
+        finally:
+            model._lib.openlbm_state_spec_to_grid = orig_fn
+
+
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+def test_integrate_trajectory_matvecs_and_null_info_chunks(scheme: TimeScheme) -> None:
+    """Intermediate trajectory chunks pass NULL info, reuse x_curr in place, and report exact matvecs."""
+    import ctypes
+
+    matvecs_per_step = 4 if scheme == TimeScheme.RK4 else 2
+    nsteps = 16
+    dt = 600.0
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+
+        # Spy on openlbm_integrate_spec_ex to ensure intermediate chunks pass None for info
+        # and alias x_out_spec == x0_spec in place.
+        calls: list[tuple[int, bool, bool]] = []
+        orig_ex = model._lib.openlbm_integrate_spec_ex
+
+        def spy_ex(
+            h: object,
+            x0_p: object,
+            f_p: object,
+            dt_arg: float,
+            n_arg: int,
+            scheme_arg: int,
+            x_out_p: object,
+            info_p: object,
+        ) -> int:
+            x0_addr = ctypes.cast(x0_p, ctypes.c_void_p).value
+            xout_addr = ctypes.cast(x_out_p, ctypes.c_void_p).value
+            calls.append((int(n_arg), info_p is None, x0_addr == xout_addr))
+            return int(orig_ex(h, x0_p, f_p, dt_arg, n_arg, scheme_arg, x_out_p, info_p))
+
+        model._lib.openlbm_integrate_spec_ex = spy_ex
+        try:
+            res = model.integrate(
                 forcing_T=Q,
-                dt=1.0e6,
-                nsteps=40,
-                scheme=TimeScheme.RK4,
-                output_interval=5,
+                dt=dt,
+                nsteps=nsteps,
+                scheme=scheme,
+                output_interval=1,
+                include_initial=True,
+            )
+        finally:
+            model._lib.openlbm_integrate_spec_ex = orig_ex
+
+        assert res["info"].matvecs == matvecs_per_step * nsteps + 1
+        assert len(calls) == nsteps
+        assert all(n_arg == 1 and is_null and aliased for n_arg, is_null, aliased in calls[:-1])
+        assert calls[-1] == (1, False, True)
+
+        # Also verify uneven final chunk (nsteps=10, output_interval=4 -> chunks 4, 4, 2)
+        res_uneven = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=10,
+            scheme=scheme,
+            output_interval=4,
+            include_initial=True,
+        )
+        assert res_uneven["info"].matvecs == matvecs_per_step * 10 + 1
+
+        # Verify legacy fallback when openlbm_integrate_spec_ex is unavailable
+        legacy_calls: list[tuple[int, bool]] = []
+        orig_legacy = model._lib.openlbm_integrate_spec
+        orig_has_ex = model._core.has_integrate_spec_ex
+
+        def spy_legacy(
+            h: object,
+            x0_p: object,
+            f_p: object,
+            dt_arg: float,
+            n_arg: int,
+            scheme_arg: int,
+            x_out_p: object,
+            info_p: object,
+        ) -> int:
+            legacy_calls.append((int(n_arg), info_p is None))
+            return int(orig_legacy(h, x0_p, f_p, dt_arg, n_arg, scheme_arg, x_out_p, info_p))
+
+        model._core.has_integrate_spec_ex = False
+        model._lib.openlbm_integrate_spec = spy_legacy
+        try:
+            res_legacy = model.integrate(
+                forcing_T=Q,
+                dt=dt,
+                nsteps=6,
+                scheme=scheme,
+                output_interval=2,
+                include_initial=True,
+            )
+        finally:
+            model._core.has_integrate_spec_ex = orig_has_ex
+            model._lib.openlbm_integrate_spec = orig_legacy
+
+        assert res_legacy["info"].matvecs == matvecs_per_step * 6 + 1
+        assert legacy_calls == [(2, True), (2, True), (2, False)]
+
+
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+def test_integrate_trajectory_matches_single_chunk_outputs_and_info(scheme: TimeScheme) -> None:
+    """Trajectory outputs and final SolveInfo match single-chunk integration for both schemes."""
+    dt = 600.0
+    nsteps = 10
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        single = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=nsteps,
+            scheme=scheme,
+        )
+        for interval in (1, 4):
+            traj = model.integrate(
+                forcing_T=Q,
+                dt=dt,
+                nsteps=nsteps,
+                scheme=scheme,
+                output_interval=interval,
+                include_initial=True,
+            )
+            expected_steps = [*range(0, nsteps, interval), nsteps]
+            np.testing.assert_allclose(
+                traj["time"],
+                np.array([s * dt for s in expected_steps], dtype=np.float64),
+                rtol=0.0,
+                atol=0.0,
+            )
+            for key in ("u", "v", "vor", "div", "T", "ps"):
+                np.testing.assert_allclose(traj[key][-1], single[key], rtol=1e-12, atol=1e-13)
+
+            info_t = traj["info"]
+            info_s = single["info"]
+            assert info_t.converged is True
+            assert info_t.iterations == info_s.iterations == nsteps
+            assert info_t.matvecs == info_s.matvecs
+            np.testing.assert_allclose(
+                info_t.abs_residual, info_s.abs_residual, rtol=1e-12, atol=1e-14
+            )
+            np.testing.assert_allclose(
+                info_t.rel_residual, info_s.rel_residual, rtol=1e-12, atol=1e-14
+            )
+            np.testing.assert_allclose(
+                info_t.pinned_abs_residual, info_s.pinned_abs_residual, rtol=1e-12, atol=1e-14
+            )
+            np.testing.assert_allclose(
+                info_t.pinned_rel_residual, info_s.pinned_rel_residual, rtol=1e-12, atol=1e-14
             )
 
 

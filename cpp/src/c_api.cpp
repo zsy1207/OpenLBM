@@ -862,7 +862,7 @@ int run_integrate_spec(const OpenLBMHandle* h, const double* x0_spec, const doub
         OpenLBMSolveInfoEx full_info{
             sizeof(OpenLBMSolveInfoEx), 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0};
         openlbm::integrate_time_ex(h->grid, *h->op, x0_spec, f_spec, dt, nsteps, scheme, x_out_spec,
-                                   &full_info);
+                                   out_full_info ? &full_info : nullptr);
         if (out_full_info) {
             *out_full_info = full_info;
         }

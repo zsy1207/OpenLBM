@@ -2577,61 +2577,114 @@ class DryLBM:
         x_curr = (
             np.zeros(self.state_size, dtype=np.float64)
             if x0_spec is None
-            else np.array(x0_spec, dtype=np.float64, copy=True)
+            else np.array(x0_spec, dtype=np.float64, order="C", copy=True)
         )
+        x_curr_p = x_curr.ctypes.data_as(_DOUBLE_P)
+        _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
 
-        def _store_snapshot(slot: int, state_vec: np.ndarray, t_sec: float) -> None:
-            snap = self.state_spec_to_grid(state_vec)
-            for fname, arr in snap.items():
+        def _store_snapshot(slot: int, state_ptr: _DOUBLE_P, t_sec: float) -> None:
+            u_slot = out_u[slot]
+            v_slot = out_v[slot]
+            vor_slot = out_vor[slot]
+            div_slot = out_div[slot]
+            T_slot = out_T[slot]
+            ps_slot = out_ps[slot]
+            self._check(
+                self._lib.openlbm_state_spec_to_grid(
+                    h,
+                    state_ptr,
+                    u_slot.ctypes.data_as(_DOUBLE_P),
+                    v_slot.ctypes.data_as(_DOUBLE_P),
+                    vor_slot.ctypes.data_as(_DOUBLE_P),
+                    div_slot.ctypes.data_as(_DOUBLE_P),
+                    T_slot.ctypes.data_as(_DOUBLE_P),
+                    ps_slot.ctypes.data_as(_DOUBLE_P),
+                )
+            )
+            for fname, arr in (
+                ("u", u_slot),
+                ("v", v_slot),
+                ("vor", vor_slot),
+                ("div", div_slot),
+                ("T", T_slot),
+                ("ps", ps_slot),
+            ):
                 if not np.all(np.isfinite(arr)):
                     raise RuntimeError(
                         f"Non-finite grid field '{fname}' encountered during "
                         f"{scheme_enum.name.lower()} integration at t={t_sec:g}s (dt={dt_val:g}s); "
                         f"try a smaller dt."
                     )
-            out_u[slot] = snap["u"]
-            out_v[slot] = snap["v"]
-            out_vor[slot] = snap["vor"]
-            out_div[slot] = snap["div"]
-            out_T[slot] = snap["T"]
-            out_ps[slot] = snap["ps"]
             out_time[slot] = t_sec
 
         t_start = _time.perf_counter()
         slot = 0
         if include_initial:
-            _store_snapshot(slot, x_curr, 0.0)
+            _store_snapshot(slot, x_curr_p, 0.0)
             slot += 1
 
         total_matvecs = 0
         steps_done = 0
         if not chunks:
-            x_curr, last_info = self.integrate_spec(
-                x0_spec=x_curr,
-                f_spec=f_spec,
-                dt=dt_val,
+            last_info = self._dispatch_integrate(
+                ex_symbol="openlbm_integrate_spec_ex",
+                has_ex=self._core.has_integrate_spec_ex,
+                legacy_symbol="openlbm_integrate_spec",
+                call_args=(h, x_curr_p, fp, dt_val, 0, int(scheme_enum), x_curr_p),
+                dt_val=dt_val,
                 nsteps=0,
-                scheme=scheme_enum,
+                scheme_enum=scheme_enum,
             )
             total_matvecs += last_info.matvecs
         else:
-            for chunk in chunks:
-                x_curr, last_info = self.integrate_spec(
-                    x0_spec=x_curr,
-                    f_spec=f_spec,
-                    dt=dt_val,
-                    nsteps=chunk,
-                    scheme=scheme_enum,
-                )
-                steps_done += chunk
-                total_matvecs += last_info.matvecs
-                if not last_info.converged or not np.all(np.isfinite(x_curr)):
-                    raise RuntimeError(
-                        f"Non-finite state encountered during {scheme_enum.name.lower()} "
-                        f"integration at step {steps_done}/{nsteps} "
-                        f"(t={steps_done * dt_val:g}s, dt={dt_val:g}s); try a smaller dt."
+            integrate_spec_fn = (
+                self._lib.openlbm_integrate_spec_ex
+                if self._core.has_integrate_spec_ex
+                else self._lib.openlbm_integrate_spec
+            )
+            matvecs_per_step = 4 if scheme_enum == TimeScheme.RK4 else 2
+            last_chunk_idx = len(chunks) - 1
+            for idx, chunk in enumerate(chunks):
+                if idx < last_chunk_idx:
+                    self._check(
+                        integrate_spec_fn(
+                            h,
+                            x_curr_p,
+                            fp,
+                            dt_val,
+                            chunk,
+                            int(scheme_enum),
+                            x_curr_p,
+                            None,
+                        )
                     )
-                _store_snapshot(slot, x_curr, float(steps_done * dt_val))
+                    steps_done += chunk
+                    total_matvecs += chunk * matvecs_per_step
+                    if not np.all(np.isfinite(x_curr)):
+                        raise RuntimeError(
+                            f"Non-finite state encountered during {scheme_enum.name.lower()} "
+                            f"integration at step {steps_done}/{nsteps} "
+                            f"(t={steps_done * dt_val:g}s, dt={dt_val:g}s); try a smaller dt."
+                        )
+                else:
+                    last_info = self._dispatch_integrate(
+                        ex_symbol="openlbm_integrate_spec_ex",
+                        has_ex=self._core.has_integrate_spec_ex,
+                        legacy_symbol="openlbm_integrate_spec",
+                        call_args=(h, x_curr_p, fp, dt_val, chunk, int(scheme_enum), x_curr_p),
+                        dt_val=dt_val,
+                        nsteps=chunk,
+                        scheme_enum=scheme_enum,
+                    )
+                    steps_done += chunk
+                    total_matvecs += last_info.matvecs
+                    if not last_info.converged or not np.all(np.isfinite(x_curr)):
+                        raise RuntimeError(
+                            f"Non-finite state encountered during {scheme_enum.name.lower()} "
+                            f"integration at step {steps_done}/{nsteps} "
+                            f"(t={steps_done * dt_val:g}s, dt={dt_val:g}s); try a smaller dt."
+                        )
+                _store_snapshot(slot, x_curr_p, float(steps_done * dt_val))
                 slot += 1
 
         elapsed_sec = _time.perf_counter() - t_start

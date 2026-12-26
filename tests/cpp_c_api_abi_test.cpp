@@ -648,6 +648,70 @@ void test_invalid_solver_type_and_scheme_enums() {
     openlbm_destroy(h);
 }
 
+void test_integrate_spec_null_info_and_aliasing() {
+    OpenLBMConfigV2 cfg{};
+    REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 5, 3) == 0);
+    cfg.num_threads = 1;
+    OpenLBMHandle* h = openlbm_create_v2(&cfg);
+    REQUIRE(h != nullptr);
+
+    const std::size_t N = static_cast<std::size_t>(openlbm_get_state_size(h));
+    std::vector<double> x0(N, 0.0);
+    std::vector<double> f_spec(N, 0.0);
+    x0[1] = 1.0e-6;
+    f_spec[2] = 2.0e-9;
+
+    const int schemes[2] = {OPENLBM_SCHEME_SEMI_IMPLICIT, OPENLBM_SCHEME_RK4};
+    for (int scheme : schemes) {
+        std::vector<double> x_ref(N, 0.0);
+        OpenLBMSolveInfo info{};
+        REQUIRE(openlbm_integrate_spec(h, x0.data(), f_spec.data(), 600.0, 3, scheme, x_ref.data(),
+                                       &info) == 0);
+        const int expected_matvecs = (scheme == OPENLBM_SCHEME_RK4) ? (4 * 3 + 1) : (2 * 3 + 1);
+        REQUIRE(info.converged == 1);
+        REQUIRE(info.iterations == 3);
+        REQUIRE(info.matvecs == expected_matvecs);
+
+        // openlbm_integrate_spec with info == nullptr (separate output and in-place aliasing)
+        std::vector<double> x_null(N, 0.0);
+        REQUIRE(openlbm_integrate_spec(h, x0.data(), f_spec.data(), 600.0, 3, scheme, x_null.data(),
+                                       nullptr) == 0);
+        REQUIRE(x_null == x_ref);
+
+        std::vector<double> x_alias = x0;
+        REQUIRE(openlbm_integrate_spec(h, x_alias.data(), f_spec.data(), 600.0, 3, scheme,
+                                       x_alias.data(), nullptr) == 0);
+        REQUIRE(x_alias == x_ref);
+
+        // openlbm_integrate_spec_ex with info_ex == nullptr (separate output and in-place aliasing)
+        std::vector<double> x_ref_ex(N, 0.0);
+        OpenLBMSolveInfoEx info_ex{};
+        info_ex.struct_size = sizeof(OpenLBMSolveInfoEx);
+        REQUIRE(openlbm_integrate_spec_ex(h, x0.data(), f_spec.data(), 600.0, 3, scheme,
+                                          x_ref_ex.data(), &info_ex) == 0);
+        REQUIRE(x_ref_ex == x_ref);
+        REQUIRE(info_ex.matvecs == expected_matvecs);
+
+        std::vector<double> x_null_ex(N, 0.0);
+        REQUIRE(openlbm_integrate_spec_ex(h, x0.data(), f_spec.data(), 600.0, 3, scheme,
+                                          x_null_ex.data(), nullptr) == 0);
+        REQUIRE(x_null_ex == x_ref);
+
+        std::vector<double> x_alias_ex = x0;
+        REQUIRE(openlbm_integrate_spec_ex(h, x_alias_ex.data(), f_spec.data(), 600.0, 3, scheme,
+                                          x_alias_ex.data(), nullptr) == 0);
+        REQUIRE(x_alias_ex == x_ref);
+
+        // Zero-step call with nullptr info preserves x0 without requiring diagnostics
+        std::vector<double> x_zero(N, 0.0);
+        REQUIRE(openlbm_integrate_spec_ex(h, x0.data(), f_spec.data(), 600.0, 0, scheme,
+                                          x_zero.data(), nullptr) == 0);
+        REQUIRE(x_zero == x0);
+    }
+
+    openlbm_destroy(h);
+}
+
 } // namespace
 
 int main() {
@@ -658,5 +722,6 @@ int main() {
     test_v2_future_extended_header_caller();
     test_v2_invalid_size_and_abi_version();
     test_invalid_solver_type_and_scheme_enums();
+    test_integrate_spec_null_info_and_aliasing();
     return 0;
 }
