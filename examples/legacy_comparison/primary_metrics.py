@@ -134,14 +134,16 @@ def primary_metrics(reference, estimate, weights):
         rc = rc - weighted_mean(rc, w)
     if ec is not None:
         ec = ec - weighted_mean(ec, w)
+    # Expose the scales already used for correlation, including when the other
+    # array is constant. Never infer variance by subtracting squared raw moments.
+    sr = weighted_rms(rc, w) if rc is not None else 0.0
+    se = weighted_rms(ec, w) if ec is not None else 0.0
     corr = None
-    if rc is not None and ec is not None:
-        sr, se = weighted_rms(rc, w), weighted_rms(ec, w)
-        if sr > 0 and se > 0:
-            corr = float(np.sum(w * (rc / sr) * (ec / se)))
-            if not math.isfinite(corr) or abs(corr) > 1 + 1e-12:
-                raise ValueError("invalid weighted correlation")
-            corr = float(np.clip(corr, -1, 1))
+    if sr > 0 and se > 0:
+        corr = float(np.sum(w * (rc / sr) * (ec / se)))
+        if not math.isfinite(corr) or abs(corr) > 1 + 1e-12:
+            raise ValueError("invalid weighted correlation")
+        corr = float(np.clip(corr, -1, 1))
     return dict(
         shape=list(r.shape),
         reference_mean=mr,
@@ -156,6 +158,10 @@ def primary_metrics(reference, estimate, weights):
         normalized_linf=err_peak / ref_peak if ref_peak > 0 else None,
         anomaly_correlation=corr,
         correlation_defined=corr is not None,
+        # Exact constants are zero. An underflowed nonconstant scale is
+        # unavailable, never evidence that an observed field was constant.
+        reference_anomaly_rms=sr if rc is None or sr > 0 else None,
+        estimate_anomaly_rms=se if ec is None or se > 0 else None,
     )
 
 
@@ -286,6 +292,8 @@ CSV_FIELDS = (
     "reference_global_mass_equivalent_kg",
     "estimate_global_mass_equivalent_kg",
     "mass_difference_kg",
+    "reference_anomaly_rms",
+    "estimate_anomaly_rms",
 )
 
 

@@ -1198,10 +1198,11 @@ inline void pack_anal_level4(double* OPENLBM_RESTRICT dst, const double* OPENLBM
     }
 }
 
-// In the validated GCC 14 Release build, the existing AVX2 loop for complete
-// four-latitude groups rounds the product before summing in latitude order.
-// Reproduce that behavior explicitly rather than contracting a multiply-add.
-#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCOMPILER)
+// GCC 14's canonical portable Release (-O3) rounds each product before
+// summing these complete latitude groups. Other flags can contract the old
+// scalar loop instead; their original path must retain checkpoint identity.
+#if defined(OPENLBM_GCC14_CANONICAL_SCALAR) && defined(__GNUC__) && __GNUC__ == 14 &&              \
+    defined(__OPTIMIZE__) && defined(NDEBUG) && !defined(__FAST_MATH__) && !defined(__clang__)
 #define OPENLBM_GCC_PACKED_SCALAR_ANALYSIS 1
 template <int Rows>
 __attribute__((optimize("fp-contract=off"))) inline void

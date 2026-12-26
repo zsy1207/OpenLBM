@@ -150,11 +150,28 @@ resolved cubic-term drift check. The additional
 combined AS + `historical_shifted` test uses an independent nonlinear FD
 reference with integer-power momentum rates, both sigma storage orders and
 adjacent Richardson comparisons (per-block relative L2 tolerance 1e-7).
-These separate synthetic tests use the native default SI constants. They do
-not overwrite or extend the original exact ee528ad acceptance report's 602
-actions, establish FD coverage for every custom historical constant set, or
-validate a complete finite-amplitude `LegacyTintgrDry(historic_ke=True)`
-trajectory against the old model.
+Those default-constants synthetic tests are supplemented by a separate
+custom-constants holdout in `tests/test_historical_hdiff.py`: two explicit
+SI constant sets paired with different model settings (T3/power-2 and
+T7/power-4, not a full factorial), four unequal sigma layers in both storage orders,
+strong asymmetric wind, temperature and pressure basic states, distinct
+per-layer damping, and degree-power historical momentum diffusion. Its six
+directions and five fixed central steps exercise all four adjacent Richardson
+pairs on independent weighted grid RMS, grid maximum and spectral maximum.
+It checks resolvable mixed-direction cubic drift as well as the linear error.
+The independent dense spherical/Exner equations use supplied radius,
+rotation, gas constant and heat capacity. Gravity cancels in these flat dry
+hydrostatic pressure-coordinate equations, and changing the log-pressure
+datum `p_ref` at fixed physical basic-state Pa changes no derivative; the
+tests check both invariants separately and the actual default initialized
+surface pressure. The fixed Richardson gate uses the existing per-variable
+dimensional floors and relative tolerance 1e-7; the separate invariance gate
+uses those floors and relative tolerance 2e-10. None is fitted to an old
+numerical result.
+These are synthetic regression tests, not an extension of the immutable
+ee528ad 602-action report, coverage of every possible constant set, or
+a validation of complete finite-amplitude `LegacyTintgrDry(historic_ke=True)`
+trajectories against the old executable.
 
 Run smoke first and inspect its status and term-level results. Then use
 separate locked manifests for core and quadrature:

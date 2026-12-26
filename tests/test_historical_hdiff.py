@@ -258,3 +258,198 @@ def test_cli_historical_shifted_selects_n2_momentum_rate(tmp_path):
         output = read_netcdf(target)
         assert output["attrs"]["hdiff_momentum_mode"] == "historical_shifted"
         np.testing.assert_allclose(output["fields"]["u"], direct["u"], rtol=1e-10, atol=1e-12)
+
+
+# Independent custom-constants holdout. These are manufactured SI configurations,
+# not a claim about any historical executable, input archive or old trajectory.
+_CUSTOM_CONSTANTS = (
+    dict(radius=5820000.0, omega=4.75e-5, gravity=8.91, r_gas=304.5, cp=1116.0, p_ref=91200.0),
+    dict(radius=7160000.0, omega=1.12e-4, gravity=11.23, r_gas=248.7, cp=923.4, p_ref=116500.0),
+)
+_CUSTOM_EPS = (0.25, 0.125, 0.0625, 0.03125, 0.015625)
+_CUSTOM_FIELDS = ("vor", "div", "temp", "pi")
+_CUSTOM_FLOORS = np.array([1e-18, 1e-18, 1e-12, 1e-14])[:, None]
+
+
+def _custom_norms(x, sph, col):
+    state = State.unpack(x, col.nlev, sph.nmodes)
+    norms = []
+    for field in _CUSTOM_FIELDS:
+        a = getattr(state, field)
+        g = sph.synth(a)
+        r = np.sum(g**2 * sph.weight, axis=-1)
+        rms = np.sqrt(r if field == "pi" else col.from_tb(col.ds) @ r)
+        norms.append((rms, np.max(np.abs(g)), np.max(np.abs(a))))
+    return np.asarray(norms)
+
+
+def _custom_base(sph, s):
+    b = State.zeros(len(s), sph.nmodes)
+    b.temp[:, 0] = 215 + 95 * s
+    b.vor[:, sph.idx(0, 1)] = (1.5 + 2.4 * s) * 1e-6
+    b.vor[:, sph.idx(1, 2, True)] = (2.5 + 1.2 * s) * 1e-6
+    b.div[:, sph.idx(1, 1)] = (1.9 + 2.2 * s) * 1e-6
+    b.div[:, sph.idx(2, 3, True)] = (0.9 + 1.3 * s) * 1e-6
+    b.temp[:, sph.idx(1, 2)] = 4.5 + 5 * s
+    b.temp[:, sph.idx(2, 3, True)] = -(2.5 + 2 * s)
+    b.pi[0] = np.log(1.06)
+    b.pi[sph.idx(1, 1, True)] = 0.025
+    b.pi[sph.idx(2, 3)] = -0.019
+    if sph.degree >= 7:
+        b.vor[:, sph.idx(3, 5)] = (0.7 + s) * 1e-6
+        b.div[:, sph.idx(4, 6, True)] = (1.1 + s) * 1e-6
+        b.temp[:, sph.idx(3, 7, True)] = 2 + 4 * s
+        b.pi[sph.idx(4, 5, True)] = 0.012
+    return b
+
+
+def _custom_directions(sph, col, reverse):
+    rng = np.random.default_rng(17219)
+    mixed = State.zeros(col.nlev, sph.nmodes)
+    for field, scale in (
+        ("vor", 8 * np.sqrt(-sph.lap)),
+        ("div", 7 * np.sqrt(-sph.lap)),
+        ("temp", 6.0),
+        ("pi", 0.03),
+    ):
+        a = getattr(mixed, field)
+        a[:] = rng.uniform(-1, 1, a.shape) * scale / np.sqrt(sph.nmodes)
+        if reverse and field != "pi":
+            a[:] = a[::-1].copy()
+    for field in (*_CUSTOM_FIELDS, "mixed", "pressure_mean"):
+        h = State.zeros(col.nlev, sph.nmodes)
+        if field == "mixed":
+            h = mixed
+        elif field == "pressure_mean":
+            h.pi[0] = 0.03
+        else:
+            getattr(h, field)[:] = getattr(mixed, field)
+        yield field, h
+
+
+@pytest.mark.parametrize("degree,index,power,tau", [(3, 0, 2, 27111.0), (7, 1, 4, 44117.0)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_custom_constants_as_historical_shifted_independent_fd(degree, index, power, tau, reverse):
+    physical = _CUSTOM_CONSTANTS[index]
+    orientation = -1 if reverse else 1
+    s = np.array([0.035, 0.19, 0.49, 0.87])[::orientation]
+    interfaces = np.array([0.0, 0.09, 0.32, 0.70, 1.0])[::orientation]
+    sph = DenseSphere(
+        degree, 24 if degree == 3 else 40, 64 if degree == 3 else 128, radius=physical["radius"]
+    )
+    col = ASColumn(s, interfaces, r_gas=physical["r_gas"], cp=physical["cp"])
+    k, nm = col.nlev, sph.nmodes
+    rv, rd, rt = (
+        np.array(x)[::orientation] * 1e-6
+        for x in ([9.0, 5.0, 3.0, 4.0], [15.0, 7.0, 4.0, 9.0], [8.0, 3.0, 5.0, 7.0])
+    )
+    rp = 2.75e-6
+    b = _custom_base(sph, s)
+    ref = HistoricalReference(
+        sph,
+        col,
+        tau=tau,
+        power=power,
+        omega=physical["omega"],
+        cp=physical["cp"],
+        damping=Damping(rv, rd, rt, rp),
+        T_target=b.temp[:, 0],
+    )
+    shape = (k, sph.nlat, sph.nlon)
+    u, v = sph.velocity(b.vor, b.div)
+    grid = dict(
+        u=u.reshape(shape),
+        v=v.reshape(shape),
+        T=sph.synth(b.temp).reshape(shape),
+        ps=physical["p_ref"] * np.exp(sph.synth(b.pi).reshape(shape[1:])),
+    )
+    assert grid["T"].min() > 0 and grid["ps"].min() > 1
+    cfg = dict(
+        truncation=degree,
+        nlev=k,
+        nlat=sph.nlat,
+        nlon=sph.nlon,
+        sigma=s,
+        sigma_half=interfaces,
+        vertical_scheme="arakawa_suarez",
+        hdiff_momentum_mode="historical_shifted",
+        rayleigh_vor=rv,
+        rayleigh_div=rd,
+        newtonian_T=rt,
+        pi_damping=rp,
+        hdiff_order=power,
+        hdiff_efold_sec=tau,
+        num_threads=1,
+        transient_only=True,
+        physical_constants=physical,
+    )
+    directions = list(_custom_directions(sph, col, reverse))
+    native = {}
+    with DryLBM(**cfg) as model:
+        assert {name: model.get_physical_config()[name] for name in physical} == physical
+        np.testing.assert_array_equal(model.sigma, s)
+        np.testing.assert_array_equal(model.sigma_half, interfaces)
+        np.testing.assert_allclose(np.sin(np.deg2rad(model.lat)), sph.mu, rtol=0, atol=3e-15)
+        np.testing.assert_allclose(np.deg2rad(model.lon), sph.lon, rtol=0, atol=2e-15)
+        np.testing.assert_array_equal(
+            model.get_basic_state()["ps"], np.full(shape[1:], physical["p_ref"])
+        )
+        model.set_basic_state(**grid, spectral_truncate=False, warn_subtruncation=False)
+        actual = model.get_basic_state()
+        for name, x in grid.items():
+            np.testing.assert_array_equal(actual[name], x)
+        for field, h in directions:
+            y = model.apply_operator(h.pack())
+            native[field] = y
+            assert np.isfinite(y).all()
+            centers = []
+            bounds = []
+            for eps in _CUSTOM_EPS:
+                plus = ref.nonlinear(State.unpack(b.pack() + eps * h.pack(), k, nm))[0]
+                minus = ref.nonlinear(State.unpack(b.pack() - eps * h.pack(), k, nm))[0]
+                centers.append((plus - minus) / (2 * eps))
+                bounds.append(
+                    64
+                    * np.finfo(float).eps
+                    * (_custom_norms(plus, sph, col) + _custom_norms(minus, sph, col))
+                    / (2 * eps)
+                )
+            c3 = ref.cubic_coefficient(h)
+            measured, resolved = [], []
+            for j, (left, right) in enumerate(pairwise(centers)):
+                target = (4 * right - left) / 3
+                budget = _CUSTOM_FLOORS + 1e-7 * _custom_norms(target, sph, col)
+                # All four adjacent pairs, every variable and independent
+                # weighted grid RMS, grid maximum and coefficient maximum.
+                err = _custom_norms(y - target, sph, col)
+                assert np.all(err <= budget), (degree, reverse, field, j, err, budget)
+                drift = left - right
+                predicted = (_CUSTOM_EPS[j] ** 2 - _CUSTOM_EPS[j + 1] ** 2) * c3
+                e = _custom_norms(drift - predicted, sph, col)
+                pn = _custom_norms(predicted, sph, col)
+                assert np.all(e <= 2 * budget)
+                active = pn > 100 * (bounds[j] + bounds[j + 1])
+                assert np.all(e[active] <= 0.01 * pn[active])
+                measured.append(_custom_norms(drift, sph, col))
+                resolved.append(active)
+            if field == "mixed":
+                both = [a & b for a, b in pairwise(resolved)]
+                assert any(a.any() for a in both)
+                for j, active in enumerate(both):
+                    order = np.log2(measured[j][active] / measured[j + 1][active])
+                    assert np.all((1.98 < order) & (order < 2.02))
+    # Gravity cancels for these flat hydrostatic sigma-pressure equations;
+    # p_ref shifts only the uniform log-pressure datum at fixed physical Pa.
+    # Changes of either constant alone do not change the physical linear
+    # operator. The default initialized pressure *does* follow supplied p_ref.
+    for name, default in (("gravity", 9.80665), ("p_ref", 100000.0)):
+        changed = {**physical, name: default}
+        with DryLBM(**{**cfg, "physical_constants": changed}) as model:
+            np.testing.assert_array_equal(
+                model.get_basic_state()["ps"], np.full(shape[1:], changed["p_ref"])
+            )
+            model.set_basic_state(**grid, spectral_truncate=False, warn_subtruncation=False)
+            for field, h in directions:
+                y = native[field]
+                e = _custom_norms(model.apply_operator(h.pack()) - y, sph, col)
+                assert np.all(e <= _CUSTOM_FLOORS + 2e-10 * _custom_norms(y, sph, col))
