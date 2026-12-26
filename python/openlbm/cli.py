@@ -14,7 +14,6 @@ import numpy as np
 
 from . import __version__
 from .io import (
-    DAMPING_PROFILE_NAMES,
     FIELD_META,
     _contradicts_field,
     _decode_str_attr,
@@ -30,13 +29,9 @@ from .io import (
     write_netcdf,
 )
 from .model import (
-    _DEFAULT_HDIFF_EFOLD_SEC,
-    _DEFAULT_HDIFF_ORDER,
-    _DEFAULT_PI_DAMPING,
     _INT32_MAX,
     DryLBM,
-    _default_damping_profiles,
-    _midpoint_sigma_half_tb,
+    _check_grib_nonroundtrippable_config,
     _resolve_selected_sigma,
     _validate_vertical_coord_types,
 )
@@ -183,53 +178,6 @@ def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any
     return {**data, **output, "var_attrs": var_attrs}
 
 
-def _has_non_default_damping_metadata(data: Mapping[str, Any]) -> bool:
-    attrs = data.get("attrs") or {}
-    damping_preset = attrs.get("damping_preset")
-    if damping_preset is not None and str(damping_preset).strip().lower() != "default":
-        return True
-    hdiff_order = attrs.get("hdiff_order")
-    if hdiff_order is not None:
-        try:
-            if int(hdiff_order) != _DEFAULT_HDIFF_ORDER:
-                return True
-        except (TypeError, ValueError):
-            return True
-    hdiff_efold_sec = attrs.get("hdiff_efold_sec")
-    if hdiff_efold_sec is not None:
-        try:
-            efold = float(hdiff_efold_sec)
-            if not math.isfinite(efold) or not math.isclose(
-                efold, _DEFAULT_HDIFF_EFOLD_SEC, rel_tol=1e-12, abs_tol=0.0
-            ):
-                return True
-        except (TypeError, ValueError):
-            return True
-    pi_damping = attrs.get("pi_damping")
-    if pi_damping is not None:
-        try:
-            pi_val = float(pi_damping)
-            if not math.isfinite(pi_val) or not math.isclose(
-                pi_val, _DEFAULT_PI_DAMPING, rel_tol=0.0, abs_tol=0.0
-            ):
-                return True
-        except (TypeError, ValueError):
-            return True
-    damping_profiles = data.get("damping_profiles") or {}
-    sigma = data.get("sigma")
-    if damping_profiles and sigma is not None:
-        sig_arr = np.asarray(sigma, dtype=np.float64)
-        default_profiles = _default_damping_profiles(sig_arr)
-        for pname in DAMPING_PROFILE_NAMES:
-            if pname in damping_profiles and damping_profiles[pname] is not None:
-                arr = np.asarray(damping_profiles[pname], dtype=np.float64)
-                if arr.shape != default_profiles[pname].shape or not np.allclose(
-                    arr, default_profiles[pname], rtol=1e-12, atol=1e-15
-                ):
-                    return True
-    return False
-
-
 def _write_any(path: Path, data):
     _validate_io_field_axes(data, tuple(data["fields"]))
     damping_profiles = data.get("damping_profiles") or {}
@@ -239,21 +187,18 @@ def _write_any(path: Path, data):
     )
     if is_grib_path(path):
         attrs = data.get("attrs") or {}
-        vscheme = attrs.get("vertical_scheme")
-        is_non_legacy = vscheme is not None and str(vscheme).strip().lower() != "legacy_midpoint"
-        hdiff_mode = attrs.get("hdiff_momentum_mode")
-        is_non_legacy_hdiff = hdiff_mode is not None and str(hdiff_mode).strip().lower() != "legacy"
-        sh = data.get("sigma_half")
-        sigma = data.get("sigma")
-        has_non_midpoint = False
-        if sh is not None and sigma is not None:
-            sh_arr = np.asarray(sh, dtype=np.float64)
-            sh_tb = sh_arr[::-1] if (sh_arr.size >= 2 and sh_arr[0] > sh_arr[-1]) else sh_arr
-            has_non_midpoint = not np.allclose(
-                sh_tb, _midpoint_sigma_half_tb(sigma), atol=1e-12, rtol=0.0
-            )
-        has_non_default_damping = _has_non_default_damping_metadata(data)
-        if is_non_legacy or has_non_midpoint or is_non_legacy_hdiff or has_non_default_damping:
+        flags = _check_grib_nonroundtrippable_config(
+            vertical_scheme=attrs.get("vertical_scheme"),
+            hdiff_momentum_mode=attrs.get("hdiff_momentum_mode"),
+            sigma=data.get("sigma"),
+            sigma_half=data.get("sigma_half"),
+            damping_preset=attrs.get("damping_preset"),
+            hdiff_order=attrs.get("hdiff_order"),
+            hdiff_efold_sec=attrs.get("hdiff_efold_sec"),
+            pi_damping=attrs.get("pi_damping"),
+            damping_profiles=damping_profiles,
+        )
+        if any(flags.values()):
             warnings.warn(
                 "GRIB2 output does not store vertical_scheme, sigma_half interfaces, "
                 "hdiff_momentum_mode, or damping/hyper-diffusion settings; pass these "

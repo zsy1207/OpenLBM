@@ -6,97 +6,20 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
-#include "openlbm/portability.hpp"
 #include "slab_basis.hpp"
 
 namespace openlbm::detail {
-
-// Single-precision column store on top of SlabBasis.
-class FloatBasis {
-public:
-    FloatBasis(std::size_t n, int requested_slab_cols, int max_cols)
-        : n_(n), store_((n + 1) / 2, requested_slab_cols, max_cols) {}
-
-    float* ensure_col(int j) {
-        if (j < 0) {
-            throw std::invalid_argument("FloatBasis::ensure_col: negative column index");
-        }
-        const std::size_t target = static_cast<std::size_t>(j);
-        if (cols_.size() <= target) {
-            cols_.reserve(target + 1);
-        }
-        float* p = reinterpret_cast<float*>(store_.ensure_col(j));
-        if (cols_.size() <= target) {
-            cols_.resize(target + 1, nullptr);
-        }
-        cols_[target] = p;
-        return p;
-    }
-
-    const float* col(int j) const noexcept { return cols_[static_cast<std::size_t>(j)]; }
-
-    float* col(int j) noexcept { return cols_[static_cast<std::size_t>(j)]; }
-
-    // out[0..len) = sum_{i < count} c[i] * column_i[b .. b + len), accumulated in double
-    void combine_tile(const double* c, int count, std::size_t b, std::size_t len,
-                      double* OPENLBM_RESTRICT out) const noexcept {
-        std::fill_n(out, len, 0.0);
-        int i = 0;
-        for (; i + 4 <= count; i += 4) {
-            const float* OPENLBM_RESTRICT z0 = cols_[static_cast<std::size_t>(i)] + b;
-            const float* OPENLBM_RESTRICT z1 = cols_[static_cast<std::size_t>(i) + 1] + b;
-            const float* OPENLBM_RESTRICT z2 = cols_[static_cast<std::size_t>(i) + 2] + b;
-            const float* OPENLBM_RESTRICT z3 = cols_[static_cast<std::size_t>(i) + 3] + b;
-            const double c0 = c[i], c1 = c[i + 1], c2 = c[i + 2], c3 = c[i + 3];
-            for (std::size_t t = 0; t < len; ++t) {
-                out[t] += c0 * z0[t] + c1 * z1[t] + c2 * z2[t] + c3 * z3[t];
-            }
-        }
-        for (; i < count; ++i) {
-            const float* OPENLBM_RESTRICT zi = cols_[static_cast<std::size_t>(i)] + b;
-            for (std::size_t t = 0; t < len; ++t) {
-                out[t] += c[i] * zi[t];
-            }
-        }
-    }
-
-    std::size_t n() const noexcept { return n_; }
-    int max_cols() const noexcept { return store_.max_cols(); }
-    std::size_t allocated_cols() const noexcept { return store_.allocated_cols(); }
-
-    void reconfigure(int requested_slab_cols, int max_cols) noexcept {
-        store_.reconfigure(requested_slab_cols, max_cols);
-        if (cols_.size() > store_.allocated_cols()) {
-            cols_.resize(store_.allocated_cols());
-            if (cols_.empty()) {
-                std::vector<float*>().swap(cols_);
-            }
-        }
-    }
-
-    void set_max_cols(int max_cols) noexcept { reconfigure(max_cols, max_cols); }
-
-    std::size_t memory_bytes() const noexcept {
-        return store_.memory_bytes() + cols_.capacity() * sizeof(float*);
-    }
-
-private:
-    std::size_t n_;
-    SlabBasis store_;
-    std::vector<float*> cols_;
-};
 
 // Reusable per-solve Krylov workspace pooled on LinearOperator for opt-in GCRO-DR.
 // Each concurrent solve_gcrodr_ex caller leases an exclusive workspace via KrylovWorkspaceLease.
 struct KrylovWorkspace {
     std::size_t n = 0;
     std::unique_ptr<SlabBasis> V;
-    std::unique_ptr<FloatBasis> Z;
-    std::unique_ptr<FloatBasis> V_tilde;
+    std::unique_ptr<FloatSlabBasis> Z;
+    std::unique_ptr<FloatSlabBasis> V_tilde;
     std::vector<double> b;
     AlignedPtr r_buf;
     std::size_t r_buf_bytes = 0;
@@ -150,7 +73,7 @@ struct KrylovWorkspace {
         if (flexible) {
             if (z_max_cols > 0) {
                 if (!Z) {
-                    Z = std::make_unique<FloatBasis>(req_n, z_max_cols, z_max_cols);
+                    Z = std::make_unique<FloatSlabBasis>(req_n, z_max_cols, z_max_cols);
                 } else {
                     Z->reconfigure(z_max_cols, z_max_cols);
                 }
@@ -159,7 +82,7 @@ struct KrylovWorkspace {
             }
             if (vt_max_cols > 0) {
                 if (!V_tilde) {
-                    V_tilde = std::make_unique<FloatBasis>(req_n, vt_max_cols, vt_max_cols);
+                    V_tilde = std::make_unique<FloatSlabBasis>(req_n, vt_max_cols, vt_max_cols);
                 } else {
                     V_tilde->reconfigure(vt_max_cols, vt_max_cols);
                 }
@@ -179,8 +102,8 @@ struct KrylovWorkspace {
         std::size_t bytes = sizeof(*this) + vbytes(b) + r_buf_bytes + vbytes(z) + vbytes(dx) +
                             vbytes(u_tmp) + w_buf_bytes;
         if (V) bytes += sizeof(SlabBasis) + V->memory_bytes();
-        if (Z) bytes += sizeof(FloatBasis) + Z->memory_bytes();
-        if (V_tilde) bytes += sizeof(FloatBasis) + V_tilde->memory_bytes();
+        if (Z) bytes += sizeof(FloatSlabBasis) + Z->memory_bytes();
+        if (V_tilde) bytes += sizeof(FloatSlabBasis) + V_tilde->memory_bytes();
         return bytes;
     }
 };

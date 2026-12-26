@@ -494,13 +494,7 @@ void SpectralTransform::g2s_2d_impl(const double* OPENLBM_RESTRICT grid_in,
                                     ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::g2s_2d_impl(ctx, grid_in, spec_out, sv);
-        return;
-    }
-#endif
-    kernels::baseline::g2s_2d_impl(ctx, grid_in, spec_out, sv);
+    detail::dispatch_g2s_2d(ctx, grid_in, spec_out, sv);
 }
 
 void SpectralTransform::s2g_2d_impl(const double* OPENLBM_RESTRICT spec_in,
@@ -508,26 +502,14 @@ void SpectralTransform::s2g_2d_impl(const double* OPENLBM_RESTRICT spec_in,
                                     ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::s2g_2d_impl(ctx, spec_in, grid_out, sv);
-        return;
-    }
-#endif
-    kernels::baseline::s2g_2d_impl(ctx, spec_in, grid_out, sv);
+    detail::dispatch_s2g_2d(ctx, spec_in, grid_out, sv);
 }
 
 void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, int nlev,
                                        std::size_t grid_stride, ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::g2s_batch_impl(ctx, grid_in, spec_out, nlev, grid_stride, sv);
-        return;
-    }
-#endif
-    kernels::baseline::g2s_batch_impl(ctx, grid_in, spec_out, nlev, grid_stride, sv);
+    detail::dispatch_g2s_batch(ctx, grid_in, spec_out, nlev, grid_stride, sv);
 }
 
 void SpectralTransform::g2s_batch_multi_impl(const double* const* grid_in, double* const* spec_out,
@@ -535,26 +517,14 @@ void SpectralTransform::g2s_batch_multi_impl(const double* const* grid_in, doubl
                                              ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::g2s_batch_multi_impl(ctx, grid_in, spec_out, nfields, nlev, grid_stride, sv);
-        return;
-    }
-#endif
-    kernels::baseline::g2s_batch_multi_impl(ctx, grid_in, spec_out, nfields, nlev, grid_stride, sv);
+    detail::dispatch_g2s_batch_multi(ctx, grid_in, spec_out, nfields, nlev, grid_stride, sv);
 }
 
 void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, int nlev,
                                        std::size_t grid_stride, ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::s2g_batch_impl(ctx, spec_in, grid_out, nlev, grid_stride, sv);
-        return;
-    }
-#endif
-    kernels::baseline::s2g_batch_impl(ctx, spec_in, grid_out, nlev, grid_stride, sv);
+    detail::dispatch_s2g_batch(ctx, spec_in, grid_out, nlev, grid_stride, sv);
 }
 
 template <typename Fn> void SpectralTransform::with_scratch(Fn&& fn) const {
@@ -571,13 +541,7 @@ void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, doubl
                                              ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::s2g_batch_multi_impl(ctx, spec_in, grid_out, nfields, nlev, grid_stride, sv);
-        return;
-    }
-#endif
-    kernels::baseline::s2g_batch_multi_impl(ctx, spec_in, grid_out, nfields, nlev, grid_stride, sv);
+    detail::dispatch_s2g_batch_multi(ctx, spec_in, grid_out, nfields, nlev, grid_stride, sv);
 }
 
 void SpectralTransform::grad_2d_impl(const double* OPENLBM_RESTRICT f_spec,
@@ -585,13 +549,7 @@ void SpectralTransform::grad_2d_impl(const double* OPENLBM_RESTRICT f_spec,
                                      ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::grad_2d_impl(ctx, f_spec, df_dx, df_dy, sv);
-        return;
-    }
-#endif
-    kernels::baseline::grad_2d_impl(ctx, f_spec, df_dx, df_dy, sv);
+    detail::dispatch_grad_2d(ctx, f_spec, df_dx, df_dy, sv);
 }
 
 void SpectralTransform::vordiv_to_uv_2d_impl(const double* OPENLBM_RESTRICT vor_spec,
@@ -601,13 +559,7 @@ void SpectralTransform::vordiv_to_uv_2d_impl(const double* OPENLBM_RESTRICT vor_
                                              ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::vordiv_to_uv_2d_impl(ctx, vor_spec, div_spec, u_grid, v_grid, sv);
-        return;
-    }
-#endif
-    kernels::baseline::vordiv_to_uv_2d_impl(ctx, vor_spec, div_spec, u_grid, v_grid, sv);
+    detail::dispatch_vordiv_to_uv_2d(ctx, vor_spec, div_spec, u_grid, v_grid, sv);
 }
 
 void SpectralTransform::vordiv_to_uv_batch_impl(const double* vor_spec, const double* div_spec,
@@ -616,15 +568,8 @@ void SpectralTransform::vordiv_to_uv_batch_impl(const double* vor_spec, const do
                                                 ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::vordiv_to_uv_batch_impl(ctx, vor_spec, div_spec, u_grid, v_grid, nlev,
-                                               grid_stride, sv);
-        return;
-    }
-#endif
-    kernels::baseline::vordiv_to_uv_batch_impl(ctx, vor_spec, div_spec, u_grid, v_grid, nlev,
-                                               grid_stride, sv);
+    detail::dispatch_vordiv_to_uv_batch(ctx, vor_spec, div_spec, u_grid, v_grid, nlev, grid_stride,
+                                        sv);
 }
 
 void SpectralTransform::curl_div_2d_impl(const double* OPENLBM_RESTRICT A_grid,
@@ -634,13 +579,7 @@ void SpectralTransform::curl_div_2d_impl(const double* OPENLBM_RESTRICT A_grid,
                                          ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::curl_div_2d_impl(ctx, A_grid, B_grid, curl_spec, div_spec, sv);
-        return;
-    }
-#endif
-    kernels::baseline::curl_div_2d_impl(ctx, A_grid, B_grid, curl_spec, div_spec, sv);
+    detail::dispatch_curl_div_2d(ctx, A_grid, B_grid, curl_spec, div_spec, sv);
 }
 
 void SpectralTransform::curl_div_batch_impl(const double* A_grid, const double* B_grid,
@@ -649,28 +588,15 @@ void SpectralTransform::curl_div_batch_impl(const double* A_grid, const double* 
                                             ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::curl_div_batch_impl(ctx, A_grid, B_grid, curl_spec, div_spec, nlev,
-                                           grid_stride, sv);
-        return;
-    }
-#endif
-    kernels::baseline::curl_div_batch_impl(ctx, A_grid, B_grid, curl_spec, div_spec, nlev,
-                                           grid_stride, sv);
+    detail::dispatch_curl_div_batch(ctx, A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride,
+                                    sv);
 }
 
 void SpectralTransform::zonal_projection_matrix_impl(int m, const double* g_lat, double* M_out,
                                                      ThreadScratch& sc) const noexcept {
     const auto ctx = OPENLBM_SPECTRAL_CTX();
     const auto sv = detail::make_scratch_view(sc);
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (detail::use_avx2_fma()) {
-        kernels::avx2::zonal_projection_matrix_impl(ctx, m, g_lat, M_out, sv);
-        return;
-    }
-#endif
-    kernels::baseline::zonal_projection_matrix_impl(ctx, m, g_lat, M_out, sv);
+    detail::dispatch_zonal_projection_matrix(ctx, m, g_lat, M_out, sv);
 }
 
 #undef OPENLBM_SPECTRAL_CTX
