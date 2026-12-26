@@ -1813,6 +1813,12 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                 const double cm = cor_minus_[cidx];
                 const double cp = cor_plus_[cidx];
 
+                // L_T^{-1} r_T is independent of the receiving level k.
+                // Use the already leased LU scratch before lu_solve overwrites it,
+                // preserving each row's accumulation order and rounded division.
+                for (int q = 0; q < K; ++q) {
+                    tmp_x[q] = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
+                }
                 for (int k = 0; k < K; ++k) {
                     cdouble val = get_c(r_div, m, n, k);
                     // Subtract T_n contribution: +lam * G * (L_T^{-1} r_T)
@@ -1820,8 +1826,7 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
                     for (int q = 0; q < K; ++q) {
                         const double gkq = grid_.hydro_G[static_cast<std::size_t>(k) * K_sz + q];
                         if (gkq != 0.0) {
-                            const cdouble tq = get_c(r_T, m, n, q) / precond_temp_diag(m, n, q);
-                            tsum += gkq * tq;
+                            tsum += gkq * tmp_x[q];
                         }
                     }
                     val += lam * tsum;
@@ -1892,13 +1897,18 @@ void LinearOperator::apply_preconditioner(const double* r, double* z) const {
             const double cm = cor_minus_[cidx];
             const double cp = cor_plus_[cidx];
 
+            // The LU solve is complete. Gather D_n once into the same private
+            // scratch instead of reloading strided spectral coefficients per row.
+            for (int l = 0; l < K; ++l) {
+                tmp_x[l] = get_c(z_div, m, n, l);
+            }
             for (int k = 0; k < K; ++k) {
                 // T_n = (r_T - C_gw * D_n) / precond_temp_diag
                 cdouble t_rhs = get_c(r_T, m, n, k);
                 const double* Ck = C_gw_.data() + static_cast<std::size_t>(k) * K_sz;
                 for (int l = 0; l < K; ++l) {
                     if (Ck[l] != 0.0) {
-                        t_rhs -= Ck[l] * get_c(z_div, m, n, l);
+                        t_rhs -= Ck[l] * tmp_x[l];
                     }
                 }
                 set_c(z_T, m, n, k, t_rhs / precond_temp_diag(m, n, k));
