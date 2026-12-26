@@ -61,9 +61,14 @@ commute (e.g. uniform thermal damping). Do not take this historical
 choice as a universally preferable discretization.
 
 The Python implementation factors each degree block with partial
-pivoting, never a cached inverse. A retained-factor memory gate
-covers the three stage plans. It is an experimental reference-style
-primitive, not a claim of an optimized native implementation.
+pivoting, never a cached inverse. It stores each degree's LU and permutation
+once for each stage; a retained-factor memory gate covers the three plans.
+The triangular recurrence and fast split evaluate contiguous bounded groups
+of packed modes, gathering only one row of each degree's factor at a time.
+No factor is expanded to a dense per-mode matrix. Floating-point contraction
+order can differ from earlier per-degree Python implementations at roundoff;
+exact bitwise replay requires the same software revision and runtime.
+This remains an experimental Python primitive, not a native integrator.
 
 ## Bootstrap, physical pressure history and sample clock
 

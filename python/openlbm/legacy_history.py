@@ -237,7 +237,7 @@ class LegacyTwoLevelTime:
                 for m in range(1, self.truncation + 1)
             ]
         )
-        self._groups = tuple(np.flatnonzero(degrees == n) for n in range(self.truncation + 1))
+        self._degree = _readonly(degrees)
         n = np.arange(self.truncation + 1, dtype=np.float64)
         # Two divisions avoid unnecessary radius-squared overflow.
         with np.errstate(over="raise", invalid="raise", divide="raise"):
@@ -253,7 +253,7 @@ class LegacyTwoLevelTime:
             or max_factor_bytes < 0
         ):
             raise ValueError("max_factor_bytes must be a nonnegative integer")
-        estimate = len(self._stages) * len(self._groups) * (k * k + k) * 8
+        estimate = len(self._stages) * (self.truncation + 1) * (k * k + k) * 8
         if estimate > max_factor_bytes:
             raise ValueError(
                 f"historical midpoint factors require {estimate} bytes; cap is {max_factor_bytes}"
@@ -263,15 +263,20 @@ class LegacyTwoLevelTime:
         self._factors = {}
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             for dt in self._stages:
-                factors = []
-                for j in range(len(self._groups)):
+                # Same retained LU/permutation bytes as the per-degree factors;
+                # place them contiguously for bounded packed-mode gathers.
+                factors = np.empty((self.truncation + 1, k, k))
+                permutations = np.empty((self.truncation + 1, k), dtype=np.int64)
+                for j in range(self.truncation + 1):
                     b = 1 + 2 * dt * self._rd[:, j]
                     c = 1 + 2 * dt * self._rt[:, j]
                     a = np.diag(b * c) - (dt * self._lap[j]) * dt * (
                         hm + np.outer(c * self._g, self._s)
                     )
-                    factors.append(_ModeLU(a))
-                self._factors[dt] = tuple(factors)
+                    factor = _ModeLU(a)
+                    factors[j] = factor._lu
+                    permutations[j] = factor._permutation
+                self._factors[dt] = (_readonly(factors), _readonly(permutations))
 
     @property
     def truncation(self) -> int:
@@ -388,35 +393,45 @@ class LegacyTwoLevelTime:
         now = current.reshape(old.shape)
         physical = tendency.reshape(old.shape)
         out = np.empty_like(old)
-        for n, which in enumerate(self._groups):
-            z, D, T, pi = (
-                old[:k, which],
-                old[k : 2 * k, which],
-                old[2 * k : 3 * k, which],
-                old[-1, which],
-            )
-            az, ad, at, ap = (
-                now[:k, which],
-                now[k : 2 * k, which],
-                now[2 * k : 3 * k, which],
-                now[-1, which],
-            )
-            rv, rd, rt = self._rv[:, n, None], self._rd[:, n, None], self._rt[:, n, None]
-            lap = self._lap[n]
-            # E = total physical tendency - chosen fast tendency at A.
-            fz = physical[:k, which] + rv * az
-            fd = physical[k : 2 * k, which] + rd * ad + lap * (self._h @ at + self._g[:, None] * ap)
-            ft = physical[2 * k : 3 * k, which] + rt * at + self._m @ ad
-            fp = physical[-1, which] + self._s @ ad
+        factors, permutations = self._factors[dt]
+        # Bound temporary column matrices by a moderate packed-mode chunk, at
+        # least one of the original degree-group widths. Contiguous slices
+        # avoid packed-state copies. No K*K*nmodes factor expansion.
+        width = min(
+            self.nmodes,
+            max(2 * self.truncation + 1, min(512, 2 * 1024 * 1024 // (8 * k * 24))),
+        )
+        for first in range(0, self.nmodes, width):
+            m = slice(first, min(first + width, self.nmodes))
+            degree = self._degree[m]
+            z, D, T, pi = old[:k, m], old[k : 2 * k, m], old[2 * k : 3 * k, m], old[-1, m]
+            az, ad, at, ap = now[:k, m], now[k : 2 * k, m], now[2 * k : 3 * k, m], now[-1, m]
+            rv, rd, rt = self._rv[:, degree], self._rd[:, degree], self._rt[:, degree]
+            lap = self._lap[degree]
+            fz = physical[:k, m] + rv * az
+            fd = physical[k : 2 * k, m] + rd * ad + lap * (self._h @ at + self._g[:, None] * ap)
+            ft = physical[2 * k : 3 * k, m] + rt * at + self._m @ ad
+            fp = physical[-1, m] + self._s @ ad
             c = 1.0 + 2 * dt * rt
             rhs = c * ((1 + dt * rd) * D + dt * fd) - dt * lap * (
                 self._h @ ((1 + dt * rt) * T + dt * ft) + c * self._g[:, None] * (pi + dt * fp)
             )
-            center = self._factors[dt][n].solve(rhs)
-            out[:k, which] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)
-            out[k : 2 * k, which] = 2 * center - D
-            out[2 * k : 3 * k, which] = (T + 2 * dt * (ft - self._m @ center)) / c
-            out[-1, which] = pi + 2 * dt * (fp - self._s @ center)
+            # Each real packed mode uses the factor for its degree. The
+            # triangular row recurrence is unchanged; gather just one row of
+            # coefficients for a column chunk at a time, not all K*K*modes.
+            # BLAS/einsum contraction order may differ at floating roundoff.
+            center = rhs[permutations[degree].T, np.arange(degree.size)]
+            for row in range(1, k):
+                center[row] -= np.einsum("mr,rm->m", factors[degree, row, :row], center[:row])
+            for row in range(k - 1, -1, -1):
+                center[row] = (
+                    center[row]
+                    - np.einsum("mr,rm->m", factors[degree, row, row + 1 :], center[row + 1 :])
+                ) / factors[degree, row, row]
+            out[:k, m] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)
+            out[k : 2 * k, m] = 2 * center - D
+            out[2 * k : 3 * k, m] = (T + 2 * dt * (ft - self._m @ center)) / c
+            out[-1, m] = pi + 2 * dt * (fp - self._s @ center)
         if not np.isfinite(out).all():
             raise FloatingPointError("historical midpoint produced a nonfinite state")
         return out.ravel()
