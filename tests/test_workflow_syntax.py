@@ -79,6 +79,52 @@ def test_all_workflows_yaml_and_release_gate():
             assert job.get("permissions", {}).get("contents") != "write"
 
 
+def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
+    yaml = pytest.importorskip("yaml")
+    release_path = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+    release = yaml.safe_load(release_path.read_text(encoding="utf-8"))
+
+    upload_steps = []
+    expanded_names = []
+    for job_name, job in release["jobs"].items():
+        matrix = job.get("strategy", {}).get("matrix", {})
+        matrix_os_values = matrix.get("os")
+        legs = (
+            [{"os": os_name} for os_name in matrix_os_values]
+            if isinstance(matrix_os_values, list) and matrix_os_values
+            else [{}]
+        )
+        for step in job.get("steps", []):
+            uses = step.get("uses", "")
+            if not uses.startswith("actions/upload-artifact@"):
+                continue
+            upload_steps.append((job_name, step))
+            step_with = step.get("with", {})
+            assert step_with.get("overwrite") is True, (
+                f"{job_name} / {step.get('name')} must set overwrite: true"
+            )
+            assert step_with.get("if-no-files-found") == "error", (
+                f"{job_name} / {step.get('name')} must set if-no-files-found: error"
+            )
+            artifact_name = step_with.get("name")
+            assert isinstance(artifact_name, str) and artifact_name.strip()
+
+            step_if = step.get("if", "")
+            for leg in legs:
+                os_name = leg.get("os", "")
+                if "runner.os == 'Linux'" in step_if and not os_name.startswith("ubuntu"):
+                    continue
+                if "runner.os == 'Windows'" in step_if and not os_name.startswith("windows"):
+                    continue
+                resolved_name = artifact_name.replace("${{ matrix.os }}", os_name)
+                expanded_names.append(resolved_name)
+
+    assert len(upload_steps) == 6
+    assert len(expanded_names) == len(set(expanded_names)), (
+        f"Duplicate release artifact names across jobs/matrix legs: {expanded_names}"
+    )
+
+
 def _makefile_recipe(makefile: str, target: str) -> str:
     match = re.search(rf"^{re.escape(target)}:[^\n]*\n((?:\t[^\n]*\n?)+)", makefile, re.MULTILINE)
     assert match is not None, f"Target {target!r} not found in Makefile"
@@ -153,6 +199,10 @@ def test_linux_ccache_ci_contract():
         (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
         Loader=yaml.BaseLoader,
     )
+    action_doc = yaml.load(
+        (repo_root / ".github/actions/setup-compiler-cache/action.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
     agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
 
     build_job = ci_doc["jobs"]["build-and-test"]
@@ -162,16 +212,20 @@ def test_linux_ccache_ci_contract():
     assert "needs" not in build_job
     assert "needs" not in cpp_job
 
+    cfg_step = next(
+        s for s in action_doc["runs"]["steps"] if s.get("name") == "Configure ccache (Linux)"
+    )
+    cfg_run = cfg_step["run"]
+    assert 'echo "CMAKE_C_COMPILER_LAUNCHER=ccache"' in cfg_run
+    assert 'echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"' in cfg_run
+    assert '"$GITHUB_ENV"' in cfg_run
+
     for job, install_step_name in (
         (build_job, "Install system dependencies (Ubuntu)"),
         (cpp_job, "Install C++ build dependencies (Ubuntu)"),
     ):
         steps = job["steps"]
-        cfg_step = next(s for s in steps if s.get("name") == "Configure ccache (Linux)")
-        cfg_run = cfg_step["run"]
-        assert 'echo "CMAKE_C_COMPILER_LAUNCHER=ccache"' in cfg_run
-        assert 'echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"' in cfg_run
-        assert '"$GITHUB_ENV"' in cfg_run
+        assert any(s.get("uses") == "./.github/actions/setup-compiler-cache" for s in steps)
 
         install_step = next(s for s in steps if s.get("name") == install_step_name)
         install_run = install_step["run"]
@@ -187,10 +241,25 @@ def test_linux_ccache_ci_contract():
     win_cache = next(
         s for s in build_steps if s.get("name") == "Cache sccache compiler objects (Windows)"
     )
+    cpp_linux_cache = next(
+        s for s in cpp_job["steps"] if s.get("name") == "Cache ccache compiler objects (Linux)"
+    )
     expected_hash = (
         "hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
     )
-    assert expected_hash in linux_cache["with"]["key"]
+    assert (
+        linux_cache["with"]["key"]
+        == f"${{{{ runner.os }}}}-py${{{{ matrix.python-version }}}}-ccache-v2-${{{{ {expected_hash} }}}}"
+    )
+    assert (
+        linux_cache["with"]["restore-keys"].strip()
+        == "${{ runner.os }}-py${{ matrix.python-version }}-ccache-v2-"
+    )
+    assert (
+        cpp_linux_cache["with"]["key"]
+        == f"${{{{ runner.os }}}}-cpp-ccache-v2-${{{{ {expected_hash} }}}}"
+    )
+    assert cpp_linux_cache["with"]["restore-keys"].strip() == "${{ runner.os }}-cpp-ccache-v2-"
     assert expected_hash in win_cache["with"]["key"]
 
     linux_install = next(
@@ -360,3 +429,134 @@ def test_makefile_ctest_preexisting_build_testing_off_cache(tmp_path):
     combined = disabled_test.stdout + disabled_test.stderr
     assert disabled_test.returncode != 0, combined
     assert "No tests were found" in combined
+
+
+def test_composite_actions_yaml_and_ci_compiler_cache():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+    action_paths = sorted((repo_root / ".github/actions").glob("*/action.yml"))
+    assert action_paths, "Expected at least one composite action under .github/actions/*/action.yml"
+
+    actions = {}
+    for path in action_paths:
+        source = path.read_text(encoding="utf-8")
+        yaml.safe_load(source)
+        doc = yaml.load(source, Loader=yaml.BaseLoader)
+        assert doc.get("runs", {}).get("using") == "composite"
+        steps = doc["runs"].get("steps", [])
+        assert steps, f"Composite action {path} must define at least one step"
+        for step in steps:
+            if "run" in step:
+                assert step.get("shell"), f"Composite action {path} run step missing explicit shell"
+        actions[path.parent.name] = (doc, source)
+
+    assert "setup-compiler-cache" in actions
+    _, action_source = actions["setup-compiler-cache"]
+    assert '$sccacheVersion = "0.23.0"' in action_source
+    assert "SCCACHE_VERSION=$sccacheVersion" in action_source
+
+    ci_path = repo_root / ".github/workflows/ci.yml"
+    ci_source = ci_path.read_text(encoding="utf-8")
+    ci_doc = yaml.load(ci_source, Loader=yaml.BaseLoader)
+    assert "sccache 0.23.0" not in ci_source
+
+    wrapper_path = repo_root / ".github/scripts/run_with_sccache.sh"
+    assert wrapper_path.is_file()
+
+    for job_name in ("build-and-test", "cpp-tests"):
+        steps = ci_doc["jobs"][job_name]["steps"]
+        assert any(s.get("uses") == "./.github/actions/setup-compiler-cache" for s in steps), (
+            f"{job_name} must use ./.github/actions/setup-compiler-cache"
+        )
+        assert any(".github/scripts/run_with_sccache.sh" in s.get("run", "") for s in steps), (
+            f"{job_name} must invoke .github/scripts/run_with_sccache.sh"
+        )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("bash"),
+    reason="run_with_sccache.sh mock test requires POSIX bash",
+)
+def test_run_with_sccache_wrapper_behavior(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / ".github/scripts/run_with_sccache.sh"
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    mock_sccache = mock_bin / "sccache"
+    mock_sccache.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$1" in\n'
+        '  --version) printf "sccache %s\\r\\n" "${MOCK_SCCACHE_VERSION:-0.23.0}" ;;\n'
+        "  --start-server) exit 0 ;;\n"
+        "  --zero-stats) exit 0 ;;\n"
+        "  --show-stats)\n"
+        '    printf "Compile requests                 %s\\r\\n" "${MOCK_TOTAL:-2}"\n'
+        '    printf "Cache hits                       %s\\r\\n" "${MOCK_HITS:-1}"\n'
+        '    printf "Cache misses                     %s\\r\\n" "${MOCK_MISSES:-1}"\n'
+        "    ;;\n"
+        '  *) echo "unexpected sccache arg: $1" >&2; exit 2 ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    mock_sccache.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{mock_bin}:{os.environ.get('PATH', '')}",
+        "SCCACHE_VERSION": "0.23.0",
+    }
+
+    ok = subprocess.run(
+        ["bash", str(script), "echo", "build-ran"],
+        cwd=repo_root,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert "build-ran" in ok.stdout
+    assert "sccache cacheable calls: 2" in ok.stdout
+
+    bad_ver = subprocess.run(
+        ["bash", str(script), "echo", "should-not-run"],
+        cwd=repo_root,
+        env={**base_env, "MOCK_SCCACHE_VERSION": "0.22.0"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_ver.returncode != 0
+    assert "should-not-run" not in bad_ver.stdout
+
+    zero_calls = subprocess.run(
+        ["bash", str(script), "echo", "build-ran"],
+        cwd=repo_root,
+        env={**base_env, "MOCK_HITS": "0", "MOCK_MISSES": "0"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert zero_calls.returncode != 0
+    assert "sccache cacheable calls: 0" in zero_calls.stdout
+
+    cmd_fail = subprocess.run(
+        ["bash", str(script), "false"],
+        cwd=repo_root,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cmd_fail.returncode != 0
+
+    missing_ver_env = {k: v for k, v in base_env.items() if k != "SCCACHE_VERSION"}
+    missing_ver = subprocess.run(
+        ["bash", str(script), "echo", "should-not-run"],
+        cwd=repo_root,
+        env=missing_ver_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_ver.returncode != 0
