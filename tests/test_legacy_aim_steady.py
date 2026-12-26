@@ -365,3 +365,113 @@ def test_project_then_solve_does_not_erase_nonzero_retained_source():
         projected = F.project(f)
         r = LegacyAIMSteadyDry(F, Z).solve(projected)
         assert r.verification == "analytic_zero" and not np.any(r.state_spec)
+
+
+def test_cached_preconditioner_operand_encoding_is_lossless():
+    # The storage is the original FP32/complex64 LU output, NOT a new
+    # quantization of the rescaled FP64 preconditioned vector.
+    pytest.importorskip("scipy")
+    with _pair(T=4, K=3) as (F, Z):
+        solver = LegacyAIMSteadyDry(F, Z)
+        solver._ensure_factors()
+        q, cols = solver._q, 9
+        cache = np.full((q, cols), np.nan, dtype=np.float32, order="F")
+        peaks = np.full((solver._T + 1, cols), np.nan)
+        rng = np.random.default_rng(74925)
+        original = np.empty((q, cols), order="F")
+        for j in range(cols):
+            v = rng.normal(size=q)
+            for m, (r, i) in enumerate(solver._indexes):
+                factor = (0.0, 1e-120, 0.23, 1e120, 84.0)[(j + m) % 5]
+                v[r] *= factor
+                if i is not None:
+                    v[i] *= factor
+            original[:, j] = solver._precondition(v)
+            returned = solver._precondition(v, cache[:, j], peaks[:, j])
+            np.testing.assert_array_equal(returned.view(np.uint64), original[:, j].view(np.uint64))
+            decoded = np.empty(q)
+            cursor = 0
+            for m, (r, i) in enumerate(solver._indexes):
+                vals = v[r] if i is None else v[r] + 1j * v[i]
+                assert peaks[m, j] == np.max(np.abs(vals))
+                for ids in (r,) if i is None else (r, i):
+                    n = len(ids)
+                    decoded[ids] = cache[cursor : cursor + n, j].astype(np.float64) * peaks[m, j]
+                    cursor += n
+            assert cursor == q
+            np.testing.assert_array_equal(decoded.view(np.uint64), original[:, j].view(np.uint64))
+        coeff = rng.normal(size=cols)
+        true_update = original @ coeff
+        for tile_rows in (1, 7, q):
+            previous = rng.normal(size=q)
+            actual = previous.copy()
+            solver._add_cached_update(actual, cache, peaks, coeff, np.empty((tile_rows, cols)))
+            expected = previous + true_update
+            np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=0.0)
+        # Reuse a formerly nonzero column for zero source. No stale cache
+        # values may survive a restart, even when the old column was nonzero.
+        zero = solver._precondition(np.zeros(q), cache[:, 0], peaks[:, 0])
+        assert not np.any(zero) and not np.any(cache[:, 0]) and not np.any(peaks[:, 0])
+
+
+def test_exact_cache_internal_workspace_budget_and_lifetime(monkeypatch):
+    pytest.importorskip("scipy")
+    with _pair(T=6, K=3) as (F, Z):
+        solver = LegacyAIMSteadyDry(F, Z)
+        q, restart = solver._q, 5
+        physical_tile_cap = min(128, solver._T * solver._fields)
+        sizes = {
+            (q, restart + 1): np.dtype(np.float64),
+            (q, restart): np.dtype(np.float32),
+            (solver._T + 1, restart): np.dtype(np.float64),
+            (physical_tile_cap, restart): np.dtype(np.float64),
+        }
+        live = {}
+        original = np.empty
+
+        def track(shape, *args, **kwargs):
+            a = original(shape, *args, **kwargs)
+            if isinstance(shape, tuple) and shape in sizes and kwargs.get("order") == "F":
+                assert a.dtype == sizes[shape]
+                assert shape not in live
+                live[shape] = weakref.ref(a)
+            return a
+
+        verify = solver._streamed_target
+
+        def stream(x):
+            assert set(live) == set(sizes)
+            assert all(ref() is None for ref in live.values())
+            return verify(x)
+
+        monkeypatch.setattr(np, "empty", track)
+        monkeypatch.setattr(solver, "_streamed_target", stream)
+        result = solver.solve(_sample(F), tol=1e-14, restart=restart, max_iter=7)
+        assert result.iterations > restart
+        actual_basis_bytes = sum(r * c * dtype.itemsize for (r, c), dtype in sizes.items())
+        assert result.estimated_workspace_bytes >= actual_basis_bytes
+
+
+@pytest.mark.parametrize("restart,expected_budget", [(1, 31008), (2, 32808), (3, 34656)])
+def test_small_restart_retains_original_dense_workspace_cap(restart, expected_budget, monkeypatch):
+    pytest.importorskip("scipy")
+    with _pair(T=3, K=2) as (F, Z):
+        f = _sample(F)
+        solver = LegacyAIMSteadyDry(F, Z, max_workspace_bytes=expected_budget)
+        old = np.empty
+        bases = []
+
+        def watch(shape, *args, **kwargs):
+            out = old(shape, *args, **kwargs)
+            if isinstance(shape, tuple) and shape == (solver._q, restart):
+                bases.append(out.dtype)
+            return out
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(np, "empty", watch)
+            result = solver.solve(f, restart=restart, max_iter=restart)
+        assert result.estimated_workspace_bytes == expected_budget
+        assert bases == [np.dtype(np.float64)]
+        rejected = LegacyAIMSteadyDry(F, Z, max_workspace_bytes=expected_budget - 1)
+        with pytest.raises(ValueError, match="workspace"):
+            rejected.solve(f, restart=restart, max_iter=restart)

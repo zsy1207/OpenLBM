@@ -151,9 +151,19 @@ scientific old parity or a small unprojected modern residual.
 
 Factor-build and mapping estimates are checked before solver numerical
 array allocation, and the Krylov workspace estimate is checked before
-case-specific allocation. The solver creates only one pair of FP64
-Krylov basis arrays per call, reuses them across restarts, then releases
-them before final verification. There is no full global-state dense
+case-specific allocation. The Arnoldi basis is FP64. The solver uses the smaller
+of two conservative workspace estimates, retaining the original FP64 preconditioned
+basis for small systems or restarts when tiling and storing order scales would cost
+more. For the lower-memory representation, each preconditioned
+basis column stores the original real/imaginary FP32 LAPACK outputs
+and the original FP64 rescaling factor for each zonal order. This representation
+reconstructs the original FP64 preconditioned entries without additional
+rounding; it does not cast the already rescaled column to FP32. Arnoldi uses
+the actual FP64 preconditioned vector. At an update, a bounded FP64 row tile
+reconstructs the saved entries and accumulates the solution. Its matrix-vector
+summation may differ at ordinary FP64 roundoff from a single dense BLAS call.
+These storage arrays are reused across restarts and released before final
+independent verification. There is no full global-state dense
 matrix. The factors may be reused for subsequent forcings, or released
 explicitly with `clear_factors()`. A process-level allocation failure
 propagates; a successfully constructed factor cache remains usable.
