@@ -63,14 +63,10 @@ option(
     OFF
 )
 
-set(_openlbm_require_avx2_section_default OFF)
-if(SKBUILD)
-    set(_openlbm_require_avx2_section_default ON)
-endif()
 option(
     OPENLBM_REQUIRE_AVX2_SECTION
-    "Require linker support for the dedicated .text.openlbm.avx2 ELF section on portable Linux x86-64 builds (ON by default for SKBUILD wheel builds)."
-    ${_openlbm_require_avx2_section_default}
+    "Require linker support for the dedicated .text.openlbm.avx2 ELF section on standalone portable Linux x86-64 builds (always required for SKBUILD wheel builds)."
+    OFF
 )
 
 find_package(OpenMP REQUIRED)
@@ -383,20 +379,30 @@ if(_openlbm_enable_avx2_dispatch AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
     endif()
 
+    set(_openlbm_require_avx2_section OFF)
+    if(SKBUILD OR OPENLBM_REQUIRE_AVX2_SECTION)
+        set(_openlbm_require_avx2_section ON)
+    endif()
+
     if(_OPENLBM_HAS_AVX2_LDSCRIPT)
         target_link_options(openlbm PRIVATE "LINKER:-T,${_openlbm_avx2_ldscript}")
         set_property(TARGET openlbm APPEND PROPERTY LINK_DEPENDS "${_openlbm_avx2_ldscript}")
-    elseif(OPENLBM_REQUIRE_AVX2_SECTION)
+    elseif(_openlbm_require_avx2_section)
         set(_openlbm_avx2_probe_details "")
         if(EXISTS "${_openlbm_avx2_probe_log}")
             file(READ "${_openlbm_avx2_probe_log}" _openlbm_avx2_probe_details)
         endif()
+        if(SKBUILD)
+            set(_openlbm_avx2_require_reason "SKBUILD wheel builds require")
+        else()
+            set(_openlbm_avx2_require_reason "OPENLBM_REQUIRE_AVX2_SECTION=ON requires")
+        endif()
         message(FATAL_ERROR
-            "OPENLBM_REQUIRE_AVX2_SECTION is ON, but the configured linker does not support "
-            "openlbm_avx2_section.ld (GNU 'INSERT AFTER .text' syntax) required for the "
-            "dedicated .text.openlbm.avx2 ELF section. Use GNU ld (ld.bfd) or LLD (ld.lld), "
-            "or set -DOPENLBM_REQUIRE_AVX2_SECTION=OFF for standalone builds that do not "
-            "require manylinux wheel ISA section auditing.\n"
+            "${_openlbm_avx2_require_reason} linker support for openlbm_avx2_section.ld "
+            "(GNU 'INSERT AFTER .text' syntax) to emit the dedicated .text.openlbm.avx2 ELF "
+            "section on portable Linux x86-64 builds. Use GNU ld (ld.bfd) or LLD (ld.lld) "
+            "(for standalone builds without wheel ISA section auditing, configure with "
+            "-DSKBUILD=OFF -DOPENLBM_REQUIRE_AVX2_SECTION=OFF).\n"
             "Probe output:\n${_openlbm_avx2_probe_details}"
         )
     else()

@@ -622,8 +622,35 @@ def test_cmake_gold_linker_compatibility_and_skbuild_fail_closed(tmp_path: Path)
         check=True,
     )
 
-    # 2. Re-configuring the same build directory with default linker flags must
-    #    invalidate the cached probe result and re-enable .text.openlbm.avx2.
+    # 2. Re-configuring the same standalone build directory for a wheel build
+    #    (SKBUILD=ON) must still fail closed even though the reused cache holds
+    #    OPENLBM_REQUIRE_AVX2_SECTION=OFF from the standalone configure.
+    cfg_reused_skbuild = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(gold_build_dir),
+            "-DSKBUILD=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_reused_skbuild.returncode != 0, (
+        "Expected reused standalone build dir reconfigured with SKBUILD=ON + -fuse-ld=gold to fail"
+    )
+    reused_err = cfg_reused_skbuild.stdout + "\n" + cfg_reused_skbuild.stderr
+    assert "SKBUILD" in reused_err
+    assert "GNU ld" in reused_err and "LLD" in reused_err
+
+    # 3. Re-configuring the same build directory back to standalone with default
+    #    linker flags must invalidate the cached probe result and re-enable
+    #    .text.openlbm.avx2.
     readelf = shutil.which("readelf")
     if readelf is not None:
         gold_sections, _ = _read_exec_sections(readelf, gold_lib)
@@ -652,8 +679,9 @@ def test_cmake_gold_linker_compatibility_and_skbuild_fail_closed(tmp_path: Path)
         reconfigured_sections, _ = _read_exec_sections(readelf, gold_lib)
         assert _AVX2_SECTION_NAME in reconfigured_sections
 
-    # 3. Wheel builds (SKBUILD=ON) default OPENLBM_REQUIRE_AVX2_SECTION=ON and
-    #    must fail closed at CMake configure time when the linker rejects the script.
+    # 4. Fresh wheel builds (SKBUILD=ON) must fail closed at CMake configure time
+    #    when the linker rejects the script, and standalone builds with explicit
+    #    OPENLBM_REQUIRE_AVX2_SECTION=ON must likewise fail closed.
     skbuild_gold_dir = tmp_path / "gold-skbuild-build"
     cfg_skbuild = subprocess.run(
         [
@@ -673,5 +701,29 @@ def test_cmake_gold_linker_compatibility_and_skbuild_fail_closed(tmp_path: Path)
     )
     assert cfg_skbuild.returncode != 0, "Expected SKBUILD=ON + -fuse-ld=gold to fail at configure"
     combined_err = cfg_skbuild.stdout + "\n" + cfg_skbuild.stderr
-    assert "OPENLBM_REQUIRE_AVX2_SECTION" in combined_err
+    assert "SKBUILD" in combined_err
     assert "GNU ld" in combined_err and "LLD" in combined_err
+
+    cfg_standalone_strict = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(tmp_path / "gold-standalone-strict-build"),
+            "-DSKBUILD=OFF",
+            "-DOPENLBM_REQUIRE_AVX2_SECTION=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_standalone_strict.returncode != 0, (
+        "Expected SKBUILD=OFF + OPENLBM_REQUIRE_AVX2_SECTION=ON + -fuse-ld=gold to fail"
+    )
+    strict_err = cfg_standalone_strict.stdout + "\n" + cfg_standalone_strict.stderr
+    assert "OPENLBM_REQUIRE_AVX2_SECTION=ON" in strict_err
+    assert "GNU ld" in strict_err and "LLD" in strict_err
